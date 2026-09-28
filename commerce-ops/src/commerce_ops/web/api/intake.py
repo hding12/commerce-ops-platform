@@ -867,6 +867,7 @@ def project_session(
     capabilities: frozenset[str],
     media_assets: tuple[MediaAsset, ...],
     product_types: tuple[ProductTypeOption, ...],
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把一个持久 ``IntakeSession`` 投影为公开 data（固定结构）。
 
@@ -891,7 +892,7 @@ def project_session(
         "ai": _ai_state(session),
         "proposal": _proposal_to_public(session.proposal),
         "media": {"assets": [_media_asset_to_public(asset, session.session_id) for asset in media_assets]},
-        "diagnostics": _diagnostics(session),
+        "diagnostics": dict(_diagnostics(session) if diagnostics is None else diagnostics),
         "product_types": [_option_to_public(option) for option in product_types],
         "category_catalog": category_catalog_public(
             option.product_type_key for option in product_types
@@ -1554,11 +1555,24 @@ def _projected(
     ctx: ExecutionContext,
     services: IntakeApiServices,
 ) -> Response:
+    diagnostics = _diagnostics(session)
+    diagnose = getattr(services.validation, "diagnose", None)
+    if callable(diagnose):
+        for item in diagnose(session):
+            code = getattr(item, "code", None)
+            variant_ids = getattr(item, "variant_ids", None)
+            if not isinstance(code, str) or not isinstance(variant_ids, tuple):
+                continue
+            diagnostics.setdefault("sku_preflight", []).append({
+                "code": code,
+                "variant_ids": list(variant_ids),
+            })
     data = project_session(
         session,
         capabilities=frozenset(item.value for item in ctx.capabilities),
         media_assets=services.media.list_assets(session_id=session.session_id),
         product_types=services.product_types.list_product_types(),
+        diagnostics=diagnostics,
     )
     return _json_data(data)
 

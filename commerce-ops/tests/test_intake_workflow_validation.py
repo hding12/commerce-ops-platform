@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -51,6 +52,7 @@ from commerce_ops.application.intake import (
 from commerce_ops.application.intake.workflow_validation import (
     IntakeProposalValidationPort,
     IntakeValidationService,
+    SkuPreflightDiagnostic,
     ValidationFindings,
 )
 
@@ -318,6 +320,35 @@ def test_successful_validation_single_port_single_cas() -> None:
     assert result.proposal is not None
     assert result.proposal.errors == ("some_error",)
     assert result.proposal.warnings == ("low_conf_a",)
+
+
+def test_read_only_diagnose_bridges_optional_validator_preflight() -> None:
+    repo = _FakeSessions()
+    reviewed = _session(status=IntakeSessionStatus.REVIEW, proposal=_proposal_clean())
+    validator = _FakeValidator()
+    validator.preflight_proposal_sku = lambda proposal: SimpleNamespace(
+        code="sku_preflight_duplicate",
+        collisions=(SimpleNamespace(variant_ids=("va-1", "va-2")),),
+    )
+    svc, _ = _service(repo, validator)
+
+    diagnostics = svc.diagnose(reviewed)
+
+    assert diagnostics == (
+        SkuPreflightDiagnostic(
+            code="sku_preflight_duplicate",
+            variant_ids=("va-1", "va-2"),
+        ),
+    )
+
+
+def test_read_only_diagnose_keeps_legacy_fakes_compatible() -> None:
+    svc, _ = _service(_FakeSessions())
+
+    assert svc.diagnose(_session(
+        status=IntakeSessionStatus.REVIEW,
+        proposal=_proposal_clean(),
+    )) == ()
 
 
 def test_clean_structure_low_confidence_never_promoted_to_error() -> None:

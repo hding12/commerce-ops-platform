@@ -893,6 +893,34 @@ def test_intake_js_diagnostics_generic_missing_facts(tmp_path: Path) -> None:
     assert "事实" in text
 
 
+def test_intake_js_sku_preflight_diagnostic_names_and_applying_text(tmp_path: Path) -> None:
+    """重复 SKU 诊断列出全部关联变体，并对 APPLYING 保留入库中的状态提示。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node unavailable")
+    (tmp_path / "intake.mjs").write_bytes(_INT_AKE_JS.read_bytes())
+    driver = tmp_path / "sku-preflight.mjs"
+    driver.write_text(
+        """import assert from 'node:assert/strict';
+import {skuPreflightIssueText, applyErrorText} from './intake.mjs';
+const variants = [
+  {variant_id: 'va-1', review_name: 'Rojo / M'},
+  {variant_id: 'va-2', review_name: 'Rojo / L'},
+];
+const text = skuPreflightIssueText({variant_ids: ['va-1', 'va-2']}, variants);
+assert(text.includes('Rojo / M'));
+assert(text.includes('Rojo / L'));
+assert(text.includes('确认真实颜色/尺码'));
+assert(text.includes('人工合并重复变体'));
+assert.equal(applyErrorText('applying', '服务错误'), '资料已保存，入库尚未完成');
+assert.equal(applyErrorText('review', '服务错误'), '服务错误');
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 # ---------------------------------------------------------------------------
 # 创建端点结构化计数日志（只记数量；不含文件名 / 正文 / 路径 / bytes / token）
 # ---------------------------------------------------------------------------

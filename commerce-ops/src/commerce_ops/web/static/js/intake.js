@@ -150,6 +150,7 @@ export const DIAGNOSTICS_ZH = Object.freeze({
   media_landscape: "有图片为横图",
   product_type_not_registered: "该品类缺少已登记的 Product Type Adapter（待补适配器），Apply 将被阻止；请补齐适配器后再重新生成。",
   generic_missing_facts: "通用兼容类目仍有商品事实字段缺失；缺失项已按未知处理，可补充后重新生成，不阻断入库。",
+  sku_preflight_duplicate: "SKU 特征无法区分，请到商品结构确认真实颜色/尺码，或人工合并重复变体。",
 });
 export const DIAGNOSTICS_FALLBACK = "存在校验未通过项";
 
@@ -274,6 +275,36 @@ export function diagnosticsZh(code) {
     return DIAGNOSTICS_ZH[code];
   }
   return DIAGNOSTICS_FALLBACK;
+}
+
+/** 重复 SKU 诊断：只用稳定 variant_id 查找审核稿中的展示名。 */
+export function skuPreflightIssueText(diagnostic, variants = []) {
+  const rows = Array.isArray(variants) ? variants : [];
+  const byId = new Map();
+  for (const variant of rows) {
+    if (!variant || typeof variant !== "object") continue;
+    const id = variant.variant_id;
+    if (typeof id !== "string" || !id || byId.has(id)) continue;
+    const name = typeof variant.review_name === "string" && variant.review_name
+      ? variant.review_name
+      : id;
+    byId.set(id, name);
+  }
+  const ids = diagnostic && Array.isArray(diagnostic.variant_ids)
+    ? diagnostic.variant_ids
+    : [];
+  const names = ids
+    .filter((id) => typeof id === "string" && id)
+    .map((id) => byId.get(id) || id);
+  const prefix = names.length
+    ? `SKU 特征无法区分：${names.join("、")}。`
+    : "SKU 特征无法区分。";
+  return `${prefix}请到商品结构确认真实颜色/尺码，或人工合并重复变体。`;
+}
+
+/** APPLYING 期间服务端拒绝重提交时，保留“已保存、仍在处理”的用户语义。 */
+export function applyErrorText(status, message) {
+  return status === "applying" ? "资料已保存，入库尚未完成" : message;
 }
 
 //: Apply 期 ValidationFailedError.details.fields 的安全中文摘要。
@@ -2439,6 +2470,7 @@ function initSessionPage() {
     const errorCodes = Array.isArray(diag.errors) ? diag.errors : [];
     const warningCodes = Array.isArray(diag.warnings) ? diag.warnings : [];
     const structureIssues = Array.isArray(diag.structure_issues) ? diag.structure_issues : [];
+    const skuPreflight = Array.isArray(diag.sku_preflight) ? diag.sku_preflight : [];
     const styleCount = styles().length;
     const variantCount = allVariantIds().length;
     const mediaCount = assets().length;
@@ -2457,7 +2489,7 @@ function initSessionPage() {
     lists.append(
       el("div", { class: "check-col" }, [
         el("h3", { text: "错误（Error）" }),
-        codeIssueList(errorCodes, "error", structureIssues),
+        codeIssueList(errorCodes, "error", structureIssues, skuPreflight),
       ]),
       el("div", { class: "check-col" }, [
         el("h3", { text: "警告（Warning）" }),
@@ -2551,7 +2583,7 @@ function initSessionPage() {
         announce(alert, "入库成功：已写入正式商品。");
         await refresh();
       } catch (err) {
-        checkError = err.message;
+        checkError = applyErrorText(sessionStatus(), err.message);
         clearError(alert);
         renderAll();
         applyBtn.disabled = false;
@@ -2561,13 +2593,25 @@ function initSessionPage() {
     body.append(gate);
   }
 
-  function codeIssueList(codes, kind, structureIssues = []) {
+  function codeIssueList(codes, kind, structureIssues = [], skuPreflight = []) {
     const ul = el("ul", { class: "issue-list" });
     if (!codes || !codes.length) {
       ul.append(el("li", { class: "issue-" + kind, text: kind === "error" ? "无错误" : "无警告" }));
       return ul;
     }
     for (const code of codes) {
+      if (code === "sku_preflight_duplicate") {
+        const related = skuPreflight.filter((item) => item && item.code === code);
+        if (related.length) {
+          for (const diagnostic of related) {
+            ul.append(el("li", { class: "issue-" + kind }, [
+              el("span", { class: "issue-glyph", "aria-hidden": "true", text: kind === "error" ? "✕" : "!" }),
+              el("span", { text: skuPreflightIssueText(diagnostic, allVariants()) }),
+            ]));
+          }
+          continue;
+        }
+      }
       const related = structureIssues.filter((item) => item && item.code === code);
       const text = related.length
         ? related.map(structureIssueText).join("；")
@@ -2580,6 +2624,11 @@ function initSessionPage() {
       );
     }
     return ul;
+  }
+  function allVariants() {
+    const out = [];
+    for (const style of styles()) for (const variant of style.variants || []) out.push(variant);
+    return out;
   }
   function structureIssueText(issue) {
     const names = [];

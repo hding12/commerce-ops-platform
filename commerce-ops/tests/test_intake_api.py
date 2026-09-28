@@ -31,6 +31,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -973,6 +974,26 @@ def test_review_projection_is_complete_and_sanitized() -> None:
         }
         for marker in (MARKER_MANIFEST, MARKER_RAW, MARKER_CREDENTIAL, MARKER_INTERNAL_URL, "staging_relative_path"):
             assert marker not in resp.text
+
+
+def test_get_projection_includes_optional_sku_preflight_diagnostics() -> None:
+    services = Services()
+    services.repo.create(_review_session())
+    services.media.register(SID, _session_assets())
+    services.validator.preflight_proposal_sku = lambda proposal: SimpleNamespace(
+        code="sku_preflight_duplicate",
+        collisions=(SimpleNamespace(variant_ids=("va-1", "va-2")),),
+    )
+
+    with _client(_build(services), "bob") as client:
+        resp = client.get(f"/api/v1/intake/sessions/{SID}")
+
+    assert resp.status_code == 200
+    diagnostics = resp.json()["data"]["diagnostics"]
+    assert diagnostics["sku_preflight"] == [{
+        "code": "sku_preflight_duplicate",
+        "variant_ids": ["va-1", "va-2"],
+    }]
 
 
 def test_review_projection_reports_current_structure_and_drops_stale_structure_codes() -> None:

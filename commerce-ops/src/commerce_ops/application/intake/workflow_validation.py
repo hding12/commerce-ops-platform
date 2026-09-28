@@ -78,6 +78,7 @@ from .contracts import (
 
 __all__ = [
     "ValidationFindings",
+    "SkuPreflightDiagnostic",
     "IntakeProposalValidationPort",
     "IntakeValidationService",
 ]
@@ -191,6 +192,45 @@ class ValidationFindings:
         return _redacted_repr(self)
 
 
+@dataclass(frozen=True, slots=True)
+class SkuPreflightDiagnostic:
+    """Read-only SKU collision projection for a stable set of Variant IDs."""
+
+    code: str
+    variant_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "code", _clean_machine(self.code, field="code"))
+        if isinstance(self.variant_ids, (str, bytes)):
+            raise InvalidArgumentError(
+                "variant_ids must be a sequence of opaque IDs",
+                details={"field": "variant_ids", "reason": _REASON_REQUEST_INVALID},
+            )
+        try:
+            ids = tuple(self.variant_ids)
+        except TypeError:
+            raise InvalidArgumentError(
+                "variant_ids must be a sequence of opaque IDs",
+                details={"field": "variant_ids", "reason": _REASON_REQUEST_INVALID},
+            ) from None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in ids:
+            token = _clean_opaque(item, field="variant_ids")
+            if token not in seen:
+                seen.add(token)
+                cleaned.append(token)
+        if len(cleaned) < 2:
+            raise InvalidArgumentError(
+                "a SKU preflight diagnostic must identify at least two variants",
+                details={"field": "variant_ids", "reason": _REASON_REQUEST_INVALID},
+            )
+        object.__setattr__(self, "variant_ids", tuple(cleaned))
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self)
+
+
 # ---------------------------------------------------------------------------
 # IntakeProposalValidationPort
 # ---------------------------------------------------------------------------
@@ -252,6 +292,40 @@ class IntakeValidationService:
         _require_dependency(validator, IntakeProposalValidationPort, "validator")
         self._sessions = sessions
         self._validator = validator
+
+    def diagnose(
+        self, session: object,
+    ) -> tuple[SkuPreflightDiagnostic, ...]:
+        """Return optional read-only SKU diagnostics for a session Proposal.
+
+        The legacy validation Port contract remains unchanged.  Production
+        adapters may expose ``preflight_proposal_sku`` as an additive pure
+        helper; test and older fakes without that method simply yield no extra
+        diagnostics.  This method performs no repository access, persistence,
+        model call, or status transition.
+        """
+        if not isinstance(session, IntakeSession) or session.proposal is None:
+            return ()
+        preflight = getattr(self._validator, "preflight_proposal_sku", None)
+        if not callable(preflight):
+            return ()
+        try:
+            result = preflight(session.proposal)
+            code = getattr(result, "code", None)
+            collisions = getattr(result, "collisions", ())
+            if not isinstance(code, str) or not isinstance(collisions, Iterable):
+                return ()
+            diagnostics: list[SkuPreflightDiagnostic] = []
+            for collision in collisions:
+                variant_ids = getattr(collision, "variant_ids", None)
+                try:
+                    diagnostics.append(SkuPreflightDiagnostic(
+                        code=code, variant_ids=variant_ids))
+                except (InvalidArgumentError, TypeError):
+                    continue
+            return tuple(diagnostics)
+        except Exception:  # noqa: BLE001 - optional read-only bridge is fail-closed
+            return ()
 
     def execute(
         self,
