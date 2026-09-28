@@ -314,6 +314,9 @@ def build_intake_api_services(
     from commerce_ops.infrastructure.sqlite.mutation_uow import (
         SQLiteProductApplyIntentRepository,
     )
+    from commerce_ops.infrastructure.sqlite.intake_recovery import (
+        SQLiteIntakeRecoveryRepository,
+    )
 
     sessions = SQLiteIntakeSessionRepository(runtime.database)
     upload = IntakeUploadAdapter(runtime.data_paths)  # = upload port + temp storage
@@ -348,6 +351,9 @@ def build_intake_api_services(
 
     # ---- 真实 Application 服务（九字段对应 web.api.intake 注入面） ------------
     from commerce_ops.application.intake.apply import IntakeApplyService as ApplySvc
+    from commerce_ops.application.intake.recovery_review import (
+        IntakeFailedApplyReviewService,
+    )
     from commerce_ops.application.intake.workflow_ai import IntakeAiWorkflowService
     from commerce_ops.application.intake.workflow_generation import (
         CompleteGenerationService,
@@ -424,6 +430,13 @@ def build_intake_api_services(
         preparation=IntakeSubmissionPreparationAdapter(),
         apply=apply_service,
     )
+    recovery_review = IntakeFailedApplyReviewService(
+        sessions=sessions,
+        commit=SQLiteIntakeRecoveryRepository(runtime.database),
+        media=upload,
+        maintenance_gate=runtime.maintenance_gate,
+        write_lock=runtime.lock,
+    )
     media_query = _SessionMediaQuery(sessions=sessions, storage=upload)
 
     # ---- Product Type 选项（受控配置且精确注册的类型；含通用兼容类型）
@@ -454,6 +467,7 @@ def build_intake_api_services(
         media=media_query,
         media_upload=media_upload,
         product_types=product_types_query,
+        recovery_review=recovery_review,
     )
     _validate_bundle(bundle)
     return bundle
@@ -510,6 +524,7 @@ def _validate_bundle(bundle: "IntakeApiServices") -> None:
         IntakeMediaUploadService,
         IntakeProductTypesQuery,
         IntakeQueryService,
+        IntakeRecoveryReviewService,
         IntakeReviewService,
         IntakeSubmissionService,
         IntakeValidationService,
@@ -540,6 +555,16 @@ def _validate_bundle(bundle: "IntakeApiServices") -> None:
             "intake_services.media_upload must satisfy IntakeMediaUploadService",
             details={
                 "field": "intake_services.media_upload",
+                "reason": "dependency_invalid",
+            },
+        )
+    if bundle.recovery_review is not None and not isinstance(
+        bundle.recovery_review, IntakeRecoveryReviewService
+    ):
+        raise ConfigurationError(
+            "intake_services.recovery_review must satisfy IntakeRecoveryReviewService",
+            details={
+                "field": "intake_services.recovery_review",
                 "reason": "dependency_invalid",
             },
         )

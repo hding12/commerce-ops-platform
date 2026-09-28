@@ -792,6 +792,21 @@ class IntakeProductTypesQuery(Protocol):
 
 
 @runtime_checkable
+class IntakeRecoveryReviewService(Protocol):
+    """失败 Apply 返审服务的最小 Web 消费面（可选组合依赖）。"""
+
+    def create_review(
+        self,
+        *,
+        source_session_id: str,
+        context: ExecutionContext,
+        expected_source_version: int,
+    ) -> Any:
+        """创建或幂等返回关联 REVIEW 子会话。"""
+        ...
+
+
+@runtime_checkable
 class IntakeAiScheduler(Protocol):
     """进程内 AI 后台调度 Port。
 
@@ -820,6 +835,8 @@ class IntakeApiServices:
     product_types: IntakeProductTypesQuery
     # 追加详情图是可选依赖，保留 None 以兼容只读/测试路由组合。
     media_upload: IntakeMediaUploadService | None = None
+    # APPLYING 失败返审是可选依赖，旧组合/测试 fixture 缺失时由路由返回受控配置错误。
+    recovery_review: IntakeRecoveryReviewService | None = None
 
 
 class InProcessAiBackgroundScheduler:
@@ -882,7 +899,7 @@ def project_session(
     （mutation_id / apply hash）、文件路径、媒体 bytes 与任何敏感字段。
     ``natural_language`` 只出现于成功 data（本投影为受保护内部面）。
     """
-    return {
+    data = {
         "session_id": session.session_id,
         "status": session.status.value,
         "version": session.version,
@@ -900,6 +917,10 @@ def project_session(
         ),
         "capabilities": sorted(capabilities),
     }
+    if session.recovery_of_session_id is not None:
+        # 子会话只公开来源 Session token，供返审页面回链；不公开 mutation/计划哈希。
+        data["recovery"] = {"source_session_id": session.recovery_of_session_id}
+    return data
 
 
 def _ai_state(session: IntakeSession) -> dict[str, Any]:
@@ -1439,6 +1460,51 @@ def create_intake_router(
         )
         return _projected(session, ctx, services)
 
+    # -- 失败 Apply 返审 ------------------------------------------------------
+
+    @router.post(
+        "/sessions/{session_id}/recover-review",
+        name="intake:recover_review",
+    )
+    def recover_review(
+        session_id: str,
+        body: _ExpectedVersionBody,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        session_id = _require_session_token(session_id, field="session_id")
+        # Viewer 在依赖检查之前拒绝，避免把缺失的可选服务暴露为配置细节。
+        if not ctx.has_capability(Capability.PRODUCT_WRITE):
+            raise PermissionDeniedError(
+                "actor lacks the product.write capability",
+                details={"reason": "product_write_required"},
+            )
+        recovery = services.recovery_review
+        if recovery is None:
+            raise ConfigurationError(
+                "intake recovery review is not configured",
+                details={"field": "recovery_review", "reason": "dependency_invalid"},
+            )
+        result = recovery.create_review(
+            source_session_id=session_id,
+            context=ctx,
+            expected_source_version=body.expected_version,
+        )
+        child = getattr(result, "child_session", None)
+        created = getattr(result, "created", None)
+        if not isinstance(child, IntakeSession) or type(created) is not bool:
+            raise ConfigurationError(
+                "the recovery review service returned an invalid result",
+                details={"field": "recovery_review", "reason": "result_invalid"},
+            )
+        data = project_session(
+            child,
+            capabilities=frozenset(item.value for item in ctx.capabilities),
+            media_assets=services.media.list_assets(session_id=child.session_id),
+            product_types=services.product_types.list_product_types(),
+        )
+        data["created"] = created
+        return _json_data(data)
+
     # -- Apply（B5 提交门面：构造真实 IntakeSubmissionCommand 并恰一次调用）-----
 
     @router.post("/sessions/{session_id}/apply", name="intake:apply")
@@ -1644,6 +1710,7 @@ __all__ = [
     "IntakeMediaService",
     "IntakeMediaUploadService",
     "IntakeProductTypesQuery",
+    "IntakeRecoveryReviewService",
     "IntakeAiScheduler",
     "InProcessAiBackgroundScheduler",
     # Web 侧中性值

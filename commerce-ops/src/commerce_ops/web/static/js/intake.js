@@ -52,6 +52,7 @@ export const API = {
     `/api/v1/intake/sessions/${encodeURIComponent(id)}/ai-runs/${encodeURIComponent(runId)}/cancel`,
   review: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/review/actions`,
   validate: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/validate`,
+  recoveryReview: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/recover-review`,
   apply: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/apply`,
   mediaUpload: (id) => `/api/v1/intake/sessions/${encodeURIComponent(id)}/media`,
 };
@@ -150,7 +151,7 @@ export const DIAGNOSTICS_ZH = Object.freeze({
   media_landscape: "有图片为横图",
   product_type_not_registered: "该品类缺少已登记的 Product Type Adapter（待补适配器），Apply 将被阻止；请补齐适配器后再重新生成。",
   generic_missing_facts: "通用兼容类目仍有商品事实字段缺失；缺失项已按未知处理，可补充后重新生成，不阻断入库。",
-  sku_preflight_duplicate: "SKU 特征无法区分，请到商品结构确认真实颜色/尺码，或人工合并重复变体。",
+  sku_preflight_duplicate: "SKU 特征无法区分，请到「商品内容」确认真实颜色/尺码；若确为重复变体，到「商品结构」人工合并。",
 });
 export const DIAGNOSTICS_FALLBACK = "存在校验未通过项";
 
@@ -168,6 +169,13 @@ const ERROR_TEXT = Object.freeze({
 });
 const ERROR_REASON_TEXT = Object.freeze({
   maintenance_read_only: "系统当前处于只读维护状态，请管理员启用写入后重试",
+  source_not_applying: "当前会话尚未进入待恢复状态，请等待恢复检查",
+  source_session_missing: "未找到待恢复的失败入库会话",
+  source_session_changed: "失败入库状态已变化，请重新读取会话状态",
+  missing_apply_identity: "失败入库缺少恢复身份，当前记录仍待恢复检查",
+  formal_apply_side_effect_detected: "当前入库状态仍需恢复检查，暂不能创建返审会话",
+  child_association_mismatch: "返审会话关联不一致，暂不能继续操作",
+  missing_recovery_audit: "返审记录不完整，暂不能继续操作",
 });
 
 /* ---------------------------------------------------------------------------
@@ -180,6 +188,10 @@ export function isOpaqueToken(value) {
 
 export function appliedProductUrl(productKey) {
   return isOpaqueToken(productKey) ? `/products/${encodeURIComponent(productKey)}` : "";
+}
+
+export function recoverySourceUrl(sessionId) {
+  return isOpaqueToken(sessionId) ? `/intake/${encodeURIComponent(sessionId)}` : "";
 }
 
 /** 可选的渠道发布入口；入库完成默认进入商品详情。 */
@@ -299,7 +311,7 @@ export function skuPreflightIssueText(diagnostic, variants = []) {
   const prefix = names.length
     ? `SKU 特征无法区分：${names.join("、")}。`
     : "SKU 特征无法区分。";
-  return `${prefix}请到商品结构确认真实颜色/尺码，或人工合并重复变体。`;
+  return `${prefix}请到「商品内容」确认真实颜色/尺码；若确为重复变体，到「商品结构」人工合并。`;
 }
 
 /** APPLYING 期间服务端拒绝重提交时，保留“已保存、仍在处理”的用户语义。 */
@@ -2501,6 +2513,38 @@ function initSessionPage() {
       ]),
     );
     body.append(lists);
+    const recoverySource = pick(session, "recovery.source_session_id", "");
+    const recoveryUrl = recoverySourceUrl(recoverySource);
+    if (recoveryUrl) {
+      body.append(el("p", { class: "notice notice-info" }, [
+        el("span", { text: "本审核稿来自失败入库返审，原记录：" }),
+        el("a", { href: recoveryUrl, text: "查看原入库记录" }),
+      ]));
+    }
+    if (sessionStatus() === "applying" && canWrite) {
+      const recoverButton = el("button", {
+        class: "button button-ghost write-action",
+        type: "button",
+        text: "修正失败入库",
+      });
+      recoverButton.addEventListener("click", async () => {
+        recoverButton.disabled = true;
+        try {
+          const data = await apiFetch(API.recoveryReview(sessionId), {
+            method: "POST",
+            body: JSON.stringify({ expected_version: version() }),
+          });
+          const childId = pick(data, "session_id");
+          if (!isOpaqueToken(childId)) throw new Error("返审会话标识无效，请稍后重试");
+          window.location.assign(`/intake/${encodeURIComponent(childId)}`);
+        } catch (err) {
+          checkError = err.message;
+          clearError(alert);
+          renderAll();
+        }
+      });
+      body.append(el("div", { class: "button-row" }, [recoverButton]));
+    }
     if (canWrite) {
       const recheck = el("button", { class: "button button-ghost write-action", type: "button", text: "重新校验" });
       recheck.addEventListener("click", () => runValidate());
@@ -2527,7 +2571,9 @@ function initSessionPage() {
     );
     const applyBtn = el("button", { class: "button button-primary write-action", type: "button", text: "确认并入库" });
     function blocked() {
-      return errorCodes.length > 0 || (warningCodes.length > 0 && !warnInput.checked);
+      return sessionStatus() !== "review"
+        || errorCodes.length > 0
+        || (warningCodes.length > 0 && !warnInput.checked);
     }
     applyBtn.disabled = blocked();
     warnInput.addEventListener("change", () => {

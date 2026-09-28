@@ -910,8 +910,8 @@ const variants = [
 const text = skuPreflightIssueText({variant_ids: ['va-1', 'va-2']}, variants);
 assert(text.includes('Rojo / M'));
 assert(text.includes('Rojo / L'));
-assert(text.includes('确认真实颜色/尺码'));
-assert(text.includes('人工合并重复变体'));
+assert(text.includes('「商品内容」确认真实颜色/尺码'));
+assert(text.includes('「商品结构」人工合并'));
 assert.equal(applyErrorText('applying', '服务错误'), '资料已保存，入库尚未完成；服务错误');
 assert.equal(applyErrorText('review', '服务错误'), '服务错误');
 """,
@@ -932,6 +932,37 @@ def test_intake_js_apply_error_rechecks_authoritative_session_source() -> None:
     assert "adopt(latest);" in segment
     assert "未能确认最新入库状态" in segment
     assert "apiFetch(API.apply(sessionId)" not in segment
+
+
+def test_intake_js_recovery_link_and_safe_reason_mapping(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node unavailable")
+    (tmp_path / "intake.mjs").write_bytes(_INT_AKE_JS.read_bytes())
+    driver = tmp_path / "recovery.mjs"
+    driver.write_text(
+        """import assert from 'node:assert/strict';
+import {recoverySourceUrl, safeErrorText} from './intake.mjs';
+assert.equal(recoverySourceUrl('source-0001'), '/intake/source-0001');
+assert.equal(recoverySourceUrl('../source'), '');
+assert.equal(safeErrorText({error: {code: 'invalid_state', details: {reason: 'formal_apply_side_effect_detected'}}}), '当前入库状态仍需恢复检查，暂不能创建返审会话');
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    assert 'text: "修正失败入库"' in js
+    assert "API.recoveryReview(sessionId)" in js
+    assert "查看原入库记录" in js
+
+
+def test_intake_js_apply_button_blocks_error_diagnostics_source() -> None:
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    start = js.index("function blocked() {")
+    segment = js[start: js.index("warnInput.addEventListener", start)]
+    assert "errorCodes.length > 0" in segment
+    assert "applyBtn.disabled = blocked();" in segment
 
 
 # ---------------------------------------------------------------------------
