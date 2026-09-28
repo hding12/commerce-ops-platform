@@ -187,6 +187,7 @@ _STRUCTURE_DIAGNOSTIC_CODES = frozenset({
     "variant_missing_hero_media",
     "variant_missing_detail_media",
 })
+_SKU_PREFLIGHT_DIAGNOSTIC_CODE = "sku_preflight_duplicate"
 
 
 def _redacted_repr(value: object) -> str:
@@ -1556,6 +1557,12 @@ def _projected(
     services: IntakeApiServices,
 ) -> Response:
     diagnostics = _diagnostics(session)
+    # SKU 预检是当前 Proposal 的只读派生诊断：先移除持久化的旧码，再按本次
+    # preflight 结果加入，避免结构已修正后初始 GET 仍把旧码当作 Apply 阻断项。
+    diagnostics["errors"] = [
+        code for code in diagnostics.get("errors", [])
+        if code != _SKU_PREFLIGHT_DIAGNOSTIC_CODE
+    ]
     diagnose = getattr(services.validation, "diagnose", None)
     if callable(diagnose):
         for item in diagnose(session):
@@ -1567,6 +1574,10 @@ def _projected(
                 "code": code,
                 "variant_ids": list(variant_ids),
             })
+    if diagnostics.get("sku_preflight"):
+        diagnostics["errors"].append(_SKU_PREFLIGHT_DIAGNOSTIC_CODE)
+    else:
+        diagnostics.pop("sku_preflight", None)
     data = project_session(
         session,
         capabilities=frozenset(item.value for item in ctx.capabilities),

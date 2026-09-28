@@ -304,7 +304,11 @@ export function skuPreflightIssueText(diagnostic, variants = []) {
 
 /** APPLYING 期间服务端拒绝重提交时，保留“已保存、仍在处理”的用户语义。 */
 export function applyErrorText(status, message) {
-  return status === "applying" ? "资料已保存，入库尚未完成" : message;
+  if (status !== "applying") return message;
+  const detail = typeof message === "string" ? message.trim() : "";
+  return detail && detail !== "资料已保存，入库尚未完成"
+    ? `资料已保存，入库尚未完成；${detail}`
+    : "资料已保存，入库尚未完成";
 }
 
 //: Apply 期 ValidationFailedError.details.fields 的安全中文摘要。
@@ -2583,7 +2587,21 @@ function initSessionPage() {
         announce(alert, "入库成功：已写入正式商品。");
         await refresh();
       } catch (err) {
-        checkError = applyErrorText(sessionStatus(), err.message);
+        // Apply 可能已经把服务端 Session 推进到 APPLYING，而本地仍停留在 REVIEW。
+        // 只读 GET 一次确认权威状态；确认失败时不给出可误导的旧状态，也不自动重试 Apply。
+        let latestConfirmed = false;
+        try {
+          const latest = await apiFetch(API.session(sessionId));
+          if (isProjection(latest)) {
+            adopt(latest);
+            latestConfirmed = true;
+          }
+        } catch (_) {
+          // 下面使用固定状态提示，不回显第二次 GET 的异常正文。
+        }
+        checkError = latestConfirmed
+          ? applyErrorText(sessionStatus(), err.message)
+          : "未能确认最新入库状态，请稍后重试。";
         clearError(alert);
         renderAll();
         applyBtn.disabled = false;

@@ -990,10 +990,25 @@ def test_get_projection_includes_optional_sku_preflight_diagnostics() -> None:
 
     assert resp.status_code == 200
     diagnostics = resp.json()["data"]["diagnostics"]
+    assert "sku_preflight_duplicate" in diagnostics["errors"]
     assert diagnostics["sku_preflight"] == [{
         "code": "sku_preflight_duplicate",
         "variant_ids": ["va-1", "va-2"],
     }]
+
+
+def test_get_projection_drops_stale_sku_preflight_code_without_collision() -> None:
+    services = Services()
+    services.repo.create(_review_session(errors=("sku_preflight_duplicate",)))
+    services.media.register(SID, _session_assets())
+
+    with _client(_build(services), "bob") as client:
+        resp = client.get(f"/api/v1/intake/sessions/{SID}")
+
+    assert resp.status_code == 200
+    diagnostics = resp.json()["data"]["diagnostics"]
+    assert "sku_preflight_duplicate" not in diagnostics["errors"]
+    assert "sku_preflight" not in diagnostics
 
 
 def test_review_projection_reports_current_structure_and_drops_stale_structure_codes() -> None:

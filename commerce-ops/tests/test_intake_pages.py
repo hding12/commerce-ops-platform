@@ -912,13 +912,26 @@ assert(text.includes('Rojo / M'));
 assert(text.includes('Rojo / L'));
 assert(text.includes('确认真实颜色/尺码'));
 assert(text.includes('人工合并重复变体'));
-assert.equal(applyErrorText('applying', '服务错误'), '资料已保存，入库尚未完成');
+assert.equal(applyErrorText('applying', '服务错误'), '资料已保存，入库尚未完成；服务错误');
 assert.equal(applyErrorText('review', '服务错误'), '服务错误');
 """,
         encoding="utf-8",
     )
     result = subprocess.run([node, str(driver)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_intake_js_apply_error_rechecks_authoritative_session_source() -> None:
+    """Apply 异常先只读确认服务端状态，不自动再次提交。"""
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    start = js.index('const data = await apiFetch(API.apply(sessionId)')
+    catch = js.index('} catch (err) {', start)
+    end = js.index('    });', catch)
+    segment = js[catch:end]
+    assert "const latest = await apiFetch(API.session(sessionId));" in segment
+    assert "adopt(latest);" in segment
+    assert "未能确认最新入库状态" in segment
+    assert "apiFetch(API.apply(sessionId)" not in segment
 
 
 # ---------------------------------------------------------------------------
