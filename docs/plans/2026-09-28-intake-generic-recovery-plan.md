@@ -1,10 +1,10 @@
 # 新品类通用入库与提交恢复修复方案
 
-状态：分析/待实施，2026-09-28。用户明确新品类是主流，方案不能要求逐类目注册后才能入库。
+状态：用户已确认，隔离实施与验收中，2026-09-28。用户明确新品类是主流，方案不能要求逐类目注册后才能入库。
 
 **Goal:** 未注册新品类仍可完整审核入库；模型字段位置错误可无损处理；首次提交和恢复都原子形成Revision、SKU、初始主图与审计，不新增重复商品或SKU。
 
-**执行说明：** 本次只交付方案。实施沿用当前AGENTS的隔离、任务合同和Codex验收流程；新增失败返审动作属于生命周期合同扩展，编码前先由Codex冻结状态转换、失败证据及幂等规则，不能直接放宽现有APPLYING编辑限制。
+**执行说明：** 用户已授权实施；新增合同见 `2026-09-28-intake-repair-contract.md`。实施沿用当前AGENTS的隔离、任务合同和Codex验收流程；新增失败返审动作属于生命周期合同扩展，编码前先由Codex冻结状态转换、失败证据及幂等规则，不能直接放宽现有APPLYING编辑限制。
 
 **Architecture:** 保留通用Product Type入口、严格领域校验和ProductApply专用事务。不通过取消守卫、直接修改业务数据库或删除pending文件解封。将模型事实表达与商品身份维度分开，在Proposal边界完成作用域对齐与用户可见修正；已进入APPLYING的冻结提交只走原mutation的恢复/重放。
 
@@ -119,7 +119,9 @@ APPLYING按持久化mutation和冻结identity重建；IntakeApplyService遇pendi
 
 各实现任务先运行直接相关测试；一次集成屏障汇总ProductApply、Recovery、Intake/Registry/codec/API和安全授权受影响测试，不重复无关项目全量。所有自动测试使用显式临时COMMERCE_OPS_DATA_ROOT/COMMERCE_OPS_SECRETS_ROOT、合成媒体/凭证；PYTHONDONTWRITEBYTECODE=1，pytest -p no:cacheprovider。需要真实模型质量评估时使用合成/获授权开发样本，不消费封存盲测。
 
-执行者按当前AGENTS：Codex冻结合同、复杂Debug与验收，Pi-web承担普通隔离实施；失败测试先行，每个任务明确allowlist和不变量。实施尚未开始，本计划不是通过验收的代码补丁。
+“编辑后为何未保存有效维度”的根因按用户要求排后，见 `../backlog/2026-09-28-intake-dimension-persistence.md`。
+
+执行者按当前AGENTS：Codex冻结合同、复杂Debug与验收，Pi-web承担普通隔离实施；失败测试先行，每个任务明确allowlist和不变量。本计划不等于通过验收的代码补丁；实际测试和部署状态以交付证据为准。
 
 ## 6. 替代方案
 
@@ -127,6 +129,6 @@ APPLYING按持久化mutation和冻结identity重建；IntakeApplyService遇pendi
 - 放开所有字段/关闭scope校验或SKU守卫：隐藏契约问题，可能形成错误SKU与无审计商品，不采用。
 - 推荐：有版本的通用scope合同 + 无损Proposal整理 + 可操作审核 + 修复事务恢复，统一解决新品类和旧稿。
 
-## 7. 本次工作边界
+## 7. 方案形成时的工作边界
 
 只读分析生产会话、intent/计数及源码哈希；合成复现使用临时根。未修改生产数据库、session、文件Revision、模型配置或服务，未运行生产恢复、未发生产模型或渠道写请求。只新增本方案文档。研究/未跟踪锁文件保持不变。

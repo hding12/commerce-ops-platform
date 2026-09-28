@@ -81,6 +81,9 @@ _SESSION_KEYS = frozenset(
         "apply_plan_sha256",
         "mutation_id",
         "apply_idempotency_key",
+        "recovery_of_session_id",
+        "recovery_of_mutation_id",
+        "recovery_of_apply_plan_sha256",
         "created_at",
         "updated_at",
         "input_text",
@@ -175,13 +178,34 @@ _NULLABLE_STR_KEYS = frozenset(
         "hero_version_id",
         "apply_plan_sha256",
         "mutation_id",
+        "recovery_of_session_id",
+        "recovery_of_mutation_id",
+        "recovery_of_apply_plan_sha256",
     }
 )
 
 
 #: 无 Apply 计划检查点键的旧版会话文档键集（向前兼容解码用）。
 _SESSION_KEYS_LEGACY = frozenset(
+    _SESSION_KEYS
+    - {
+        "hero_version_id",
+        "apply_plan_sha256",
+        "recovery_of_session_id",
+        "recovery_of_mutation_id",
+        "recovery_of_apply_plan_sha256",
+    }
+)
+_SESSION_KEYS_LEGACY_WITH_RECOVERY = frozenset(
     _SESSION_KEYS - {"hero_version_id", "apply_plan_sha256"}
+)
+_SESSION_KEYS_WITHOUT_RECOVERY = frozenset(
+    _SESSION_KEYS
+    - {
+        "recovery_of_session_id",
+        "recovery_of_mutation_id",
+        "recovery_of_apply_plan_sha256",
+    }
 )
 
 
@@ -429,6 +453,10 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
     doc_keys = frozenset(raw.keys())
     if doc_keys == _SESSION_KEYS:
         legacy = False
+    elif doc_keys == _SESSION_KEYS_WITHOUT_RECOVERY:
+        legacy = False
+    elif doc_keys == _SESSION_KEYS_LEGACY_WITH_RECOVERY:
+        legacy = True
     elif doc_keys == _SESSION_KEYS_LEGACY:
         legacy = True
     else:
@@ -486,6 +514,16 @@ def _session_from_raw(raw: Mapping[str, Any]) -> IntakeSession:
         apply_plan_sha256=_expect_nullable_str(obj.get("apply_plan_sha256"), "session.apply_plan_sha256"),
         mutation_id=_expect_nullable_str(obj["mutation_id"], "session.mutation_id"),
         apply_idempotency_key=_expect_nullable_str(obj["apply_idempotency_key"], "session.apply_idempotency_key"),
+        recovery_of_session_id=_expect_nullable_str(
+            obj.get("recovery_of_session_id"), "session.recovery_of_session_id"
+        ),
+        recovery_of_mutation_id=_expect_nullable_str(
+            obj.get("recovery_of_mutation_id"), "session.recovery_of_mutation_id"
+        ),
+        recovery_of_apply_plan_sha256=_expect_nullable_str(
+            obj.get("recovery_of_apply_plan_sha256"),
+            "session.recovery_of_apply_plan_sha256",
+        ),
         created_at=_iso_to_datetime(obj["created_at"], "session.created_at"),
         updated_at=_iso_to_datetime(obj["updated_at"], "session.updated_at"),
     )
@@ -513,16 +551,49 @@ def decode_session(payload: bytes | str) -> IntakeSession:
 
     parsed = _contracts._decode_strict_object(text, field="payload", reject_float=True)
     doc_keys = frozenset(parsed.keys())
-    legacy = doc_keys == _SESSION_KEYS_LEGACY
+    legacy = doc_keys in (_SESSION_KEYS_LEGACY, _SESSION_KEYS_LEGACY_WITH_RECOVERY)
+    missing_recovery = doc_keys in (_SESSION_KEYS_WITHOUT_RECOVERY, _SESSION_KEYS_LEGACY)
     session = _session_from_raw(parsed)
     canonical = encode_session(session)
-    if legacy:
-        # 旧版文档没有两个计划检查点键：去掉 encode 补写的 null 键后逐字节复核。
+    has_recovery_keys = {
+        "recovery_of_session_id",
+        "recovery_of_mutation_id",
+        "recovery_of_apply_plan_sha256",
+    } <= set(parsed)
+    if has_recovery_keys and not any(
+        (
+            session.recovery_of_session_id,
+            session.recovery_of_mutation_id,
+            session.recovery_of_apply_plan_sha256,
+        )
+    ):
+        # Null association keys are accepted for a transition period while
+        # encode_session omits them for byte-compatible old documents.
+        canonical_doc = _contracts._decode_strict_object(
+            canonical.decode("utf-8"), field="payload", reject_float=True
+        )
+        canonical_doc.update(
+            {
+                "recovery_of_session_id": None,
+                "recovery_of_mutation_id": None,
+                "recovery_of_apply_plan_sha256": None,
+            }
+        )
+        canonical = _contracts._canonical_dumps(canonical_doc).encode("utf-8")
+    if missing_recovery:
+        # 兼容缺少恢复关联键的旧文档；真正旧版还缺两个计划检查点。
         legacy_doc = _contracts._decode_strict_object(
             canonical.decode("utf-8"), field="payload", reject_float=True
         )
+        legacy_doc.pop("recovery_of_session_id", None)
+        legacy_doc.pop("recovery_of_mutation_id", None)
+        legacy_doc.pop("recovery_of_apply_plan_sha256", None)
         legacy_doc.pop("hero_version_id", None)
         legacy_doc.pop("apply_plan_sha256", None)
+        if not legacy:
+            # 当前版本的旧文档保留 Apply 检查点，只移除恢复关联键。
+            legacy_doc["hero_version_id"] = parsed.get("hero_version_id")
+            legacy_doc["apply_plan_sha256"] = parsed.get("apply_plan_sha256")
         canonical = _contracts._canonical_dumps(legacy_doc).encode("utf-8")
     if canonical != original_bytes:
         _fail("payload", "non_canonical", "payload must be canonical JSON")
@@ -641,7 +712,7 @@ def _session_doc(session: IntakeSession) -> dict[str, Any]:
     proposal_audit_doc: dict[str, Any] | None = (
         None if session.proposal_ai_run_audit is None else _audit_doc(session.proposal_ai_run_audit)
     )
-    return {
+    doc: dict[str, Any] = {
         "doc_type": DOC_TYPE,
         "session_id": session.session_id,
         "created_by": session.created_by,
@@ -664,6 +735,21 @@ def _session_doc(session: IntakeSession) -> dict[str, Any]:
         "proposal_ai_run_audit": proposal_audit_doc,
         "proposal": proposal_doc,
     }
+    if any(
+        (
+            session.recovery_of_session_id,
+            session.recovery_of_mutation_id,
+            session.recovery_of_apply_plan_sha256,
+        )
+    ):
+        doc.update(
+            {
+                "recovery_of_session_id": session.recovery_of_session_id,
+                "recovery_of_mutation_id": session.recovery_of_mutation_id,
+                "recovery_of_apply_plan_sha256": session.recovery_of_apply_plan_sha256,
+            }
+        )
+    return doc
 
 
 def encode_session(session: IntakeSession) -> bytes:

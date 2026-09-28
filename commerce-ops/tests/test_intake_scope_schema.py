@@ -78,3 +78,26 @@ def test_reviewable_key_does_not_discard_unknown_fact_but_other_enums_stay_stric
     assert value == original
     value['product_fields'][0]['confidence'] = 'invented'
     assert IntakeReviewableSchemaValidator().validate(value=value, schema=schema)
+
+
+def test_unknown_model_fact_reaches_review_but_cannot_pass_definition_validation():
+    from test_intake_type_defaults import _Provider, _proposal, _resolver, _started, _request, _context, T0
+    from commerce_ops.application.intake.contracts import IntakeSessionStatus, PENDING_PRODUCT_TYPE_KEY
+    from commerce_ops.cli.intake_settings import load_intake_product_types
+    from commerce_ops.infrastructure.intake import IntakeProposalValidationAdapter
+    data = _proposal(candidate='categoria-nueva')
+    data['product_fields'] = [{'field_key': 'unknown_fact',
+                              'value': {'state': 'value', 'value': {'locale': 'es-CL', 'value': 'Dato sintético'}},
+                              'label_zh': '未知附加事实', 'explanation_zh': '保留供审核', 'confidence': 'high'}]
+    resolver, settings = _resolver()
+    _, workflow, running, profile = _started(_Provider([data]), resolver)
+    done = workflow.complete(session_id=running.session_id, expected_version=running.version,
+                             context=_context(), request=resolver.build_target_request(
+                                 _request(profile), PENDING_PRODUCT_TYPE_KEY,
+                                 settings.adapter_version_for(PENDING_PRODUCT_TYPE_KEY)),
+                             product_type_key=PENDING_PRODUCT_TYPE_KEY,
+                             adapter_version=settings.adapter_version_for(PENDING_PRODUCT_TYPE_KEY), at=T0)
+    assert done.status is IntakeSessionStatus.REVIEW
+    assert done.proposal.product_fields[0].field_key == 'unknown_fact'
+    validator = IntakeProposalValidationAdapter(product_types=load_intake_product_types())
+    assert 'unknown_field' in validator.validate_proposal(done.proposal).errors

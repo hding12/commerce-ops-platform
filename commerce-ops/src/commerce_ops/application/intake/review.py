@@ -158,6 +158,9 @@ def _rebuild(session: IntakeSession, *, at: object | None = None, **fields: obje
         "apply_plan_sha256": session.apply_plan_sha256,
         "mutation_id": session.mutation_id,
         "apply_idempotency_key": session.apply_idempotency_key,
+        "recovery_of_session_id": session.recovery_of_session_id,
+        "recovery_of_mutation_id": session.recovery_of_mutation_id,
+        "recovery_of_apply_plan_sha256": session.recovery_of_apply_plan_sha256,
         "created_at": session.created_at,
         "updated_at": updated,
     }

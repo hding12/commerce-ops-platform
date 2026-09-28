@@ -1186,6 +1186,9 @@ class IntakeSession:
     apply_plan_sha256: str | None
     mutation_id: str | None
     apply_idempotency_key: str | None
+    recovery_of_session_id: str | None
+    recovery_of_mutation_id: str | None
+    recovery_of_apply_plan_sha256: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -1210,11 +1213,17 @@ class IntakeSession:
         apply_plan_sha256: object = None,
         mutation_id: object = None,
         apply_idempotency_key: object = None,
+        recovery_of_session_id: object = None,
+        recovery_of_mutation_id: object = None,
+        recovery_of_apply_plan_sha256: object = None,
         created_at: object = None,
         updated_at: object = None,
     ) -> None:
         cleaned_status = _coerce_enum(IntakeSessionStatus, status, field="status")
         cleaned_version = _clean_non_negative_int(version, field="version")
+        cleaned_session_id = _clean_opaque(
+            session_id, field="session_id", max_length=MAX_SESSION_ID
+        )
         cleaned_manifest = _manifest_strict_object_bytes(input_manifest_json, field="input_manifest_json")
         cleaned_proposal: ProposalDraft | None
         if proposal is None:
@@ -1240,6 +1249,21 @@ class IntakeSession:
         cleaned_apply_plan_sha256 = None if apply_plan_sha256 is None else _clean_sha256(apply_plan_sha256, field="apply_plan_sha256")
         cleaned_mutation_id = None if mutation_id is None else _clean_opaque(mutation_id, field="mutation_id")
         cleaned_apply_idem = None if apply_idempotency_key is None else _clean_opaque(apply_idempotency_key, field="apply_idempotency_key")
+        cleaned_recovery_session = (
+            None if recovery_of_session_id is None
+            else _clean_opaque(recovery_of_session_id, field="recovery_of_session_id")
+        )
+        cleaned_recovery_mutation = (
+            None if recovery_of_mutation_id is None
+            else _clean_opaque(recovery_of_mutation_id, field="recovery_of_mutation_id")
+        )
+        cleaned_recovery_plan = (
+            None if recovery_of_apply_plan_sha256 is None
+            else _clean_sha256(
+                recovery_of_apply_plan_sha256,
+                field="recovery_of_apply_plan_sha256",
+            )
+        )
         cleaned_proposal_audit: AiRunAudit | None = None
         if proposal_ai_run_audit is not None:
             if not isinstance(proposal_ai_run_audit, AiRunAudit):
@@ -1259,14 +1283,23 @@ class IntakeSession:
             cleaned_apply_plan_sha256,
             cleaned_mutation_id,
             cleaned_apply_idem,
+            cleaned_recovery_session,
+            cleaned_recovery_mutation,
+            cleaned_recovery_plan,
         )
+        if cleaned_recovery_session == cleaned_session_id:
+            _fail(
+                "recovery_of_session_id",
+                "self_reference",
+                "a recovery session must refer to a different source session",
+            )
 
         normalized_created = _normalize_time(created_at, field="created_at")
         normalized_updated = _normalize_time(updated_at if updated_at is not None else normalized_created, field="updated_at")
         if normalized_updated < normalized_created:
             _fail("updated_at", "invalid_time", "updated_at must not be before created_at")
 
-        object.__setattr__(self, "session_id", _clean_opaque(session_id, field="session_id", max_length=MAX_SESSION_ID))
+        object.__setattr__(self, "session_id", cleaned_session_id)
         object.__setattr__(self, "created_by", _clean_identity(created_by, field="created_by"))
         object.__setattr__(self, "status", cleaned_status)
         object.__setattr__(self, "version", cleaned_version)
@@ -1284,6 +1317,9 @@ class IntakeSession:
         object.__setattr__(self, "apply_plan_sha256", cleaned_apply_plan_sha256)
         object.__setattr__(self, "mutation_id", cleaned_mutation_id)
         object.__setattr__(self, "apply_idempotency_key", cleaned_apply_idem)
+        object.__setattr__(self, "recovery_of_session_id", cleaned_recovery_session)
+        object.__setattr__(self, "recovery_of_mutation_id", cleaned_recovery_mutation)
+        object.__setattr__(self, "recovery_of_apply_plan_sha256", cleaned_recovery_plan)
         object.__setattr__(self, "created_at", normalized_created)
         object.__setattr__(self, "updated_at", normalized_updated)
 
@@ -1301,6 +1337,9 @@ class IntakeSession:
         apply_plan_sha256: str | None,
         mutation_id: str | None,
         apply_idempotency_key: str | None,
+        recovery_of_session_id: str | None,
+        recovery_of_mutation_id: str | None,
+        recovery_of_apply_plan_sha256: str | None,
     ) -> None:
         identity_partial = (mutation_id is None) != (apply_idempotency_key is None)
         if identity_partial:
@@ -1321,6 +1360,34 @@ class IntakeSession:
                 "apply plan identity fields must be provided as a complete set",
             )
         has_plan = all(item is not None for item in plan_identity)
+        recovery_identity = (
+            recovery_of_session_id,
+            recovery_of_mutation_id,
+            recovery_of_apply_plan_sha256,
+        )
+        recovery_partial = any(item is not None for item in recovery_identity) and not all(
+            item is not None for item in recovery_identity
+        )
+        if recovery_partial:
+            _fail(
+                "status",
+                "invalid_status_invariants",
+                "recovery association fields must be provided as a complete set",
+            )
+        has_recovery = all(item is not None for item in recovery_identity)
+        if has_recovery and status not in (
+            IntakeSessionStatus.REVIEW,
+            IntakeSessionStatus.NEEDS_REGENERATION,
+            IntakeSessionStatus.AI_RUNNING,
+            IntakeSessionStatus.APPLYING,
+            IntakeSessionStatus.APPLIED,
+            IntakeSessionStatus.ABANDONED,
+        ):
+            _fail(
+                "status",
+                "invalid_status_invariants",
+                "recovery association is only allowed on a review/apply session",
+            )
         if has_identity and status not in (
             IntakeSessionStatus.APPLYING,
             IntakeSessionStatus.APPLIED,

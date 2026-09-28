@@ -27,3 +27,11 @@
 选择关联新 REVIEW 会话，原 APPLYING 会话与检查点不改写。每个失败 mutation 确定性对应唯一新会话 ID；新会话保留来源 session/mutation/plan hash，复制提案、原输入、AI 审计及媒体，使用新会话命名空间。因此新提交自然产生新 product/mutation/revision/hero identity，旧请求仍只关联原会话。
 
 原 journal 必须先由现有恢复服务收敛为 NEEDS_REVIEW。返审服务先检查 PRODUCT_WRITE、维护写门禁及 source version；媒体按 manifest 校验普通文件、哈希和路径，锁外原子复制。随后在全局短锁和 SQLite 事务内重读冻结源、journal/intent 与正式副作用证据，无 allocation/assignment/Revision/Hero/完成审计/库存渠道引用才创建新 REVIEW/version0 与审计。重复请求返回同一 child，冲突拒绝。源记录及 promoted 目录保留，禁止删除失败证据。该专用创建动作不放宽普通 create(DRAFT) 或普通审核状态机。
+
+## 执行与验收记录
+
+pi-web 在沙箱外探测 `127.0.0.1:8505` 返回 curl 退出码 7，按仓库例外由隔离 Luna 执行，Codex 审查与集成；未启动或重启代理服务。未使用主工作树实施普通代码修改。
+
+首批集成：预检、通用新旧定义、Schema/生成请求及旧多 Style 身份兼容。直接编译/生产 Port/SKU 预检/generic adapter/scope tests 124 项通过；Schema/旧版本身份/类型候选 12 项通过；生产 composition 17 项通过。均使用临时数据/凭证目录。尚不构成完整浏览器、返审恢复或部署验收。
+
+可整理字段键的生成约束仍进入模型 Schema；Intake 专用输出校验器只将三种已知字段位置的键枚举偏差交由 REVIEW 整理，值形状和其它枚举继续拒绝。精确 Registry 与 compile 仍阻断未知或错位字段；渠道 AI 校验不改变。
