@@ -372,7 +372,7 @@ def test_action_whitelist_string_tokens_are_stable():
         "edit_variant_color", "edit_variant_size",
         "assign_media", "unassign_media", "reorder_media", "reorder_unused_media",
         "switch_product_type", "refresh_validation", "recover_proposal",
-        "create_manual_proposal",
+        "create_manual_proposal", "auto_repair_fields", "resolve_field",
     }
     assert {member.value for member in ReviewAction} == expected
 
