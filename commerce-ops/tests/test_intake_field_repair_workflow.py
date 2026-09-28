@@ -42,6 +42,16 @@ from commerce_ops.application.intake.workflow_review import (
     ReviewAction,
     ReviewCommand,
 )
+from test_intake_workflow_ai import (
+    _FakeProvider as _AiFakeProvider,
+    _Repo as _AiRepo,
+    _draft_session as _ai_draft_session,
+    _profile as _ai_profile,
+    _request as _ai_request,
+    T1 as _AI_T1,
+    ai_proposal as _ai_proposal,
+    editor as _ai_editor,
+)
 
 
 UTC = timezone.utc
@@ -215,6 +225,89 @@ def test_pending_ai_generic_is_upgraded_and_repaired_before_review():
     assert {record.action for record in result.records} == {"map"}
     assert "unknown_field" in {issue.code for issue in result.issues}
     assert json.loads(result.proposal.field_repair_history_json)["entries"]
+
+
+def test_pending_ai_workflow_runs_normalization_hook_before_review():
+    from commerce_ops.application.ai.service import AiService
+    from commerce_ops.application.intake.workflow_ai import IntakeAiWorkflowService
+
+    class _PendingResolver:
+        def normalize_review_proposal(self, draft):
+            return normalize_review_proposal(draft, _pending_registry())
+
+        def resolve_product_type_candidate(self, candidate):
+            return None
+
+    data = _ai_proposal(
+        product_type_candidate="producto_nuevo",
+        styles=[{
+            "style_id": "st_1",
+            "name_es": "Alfombra",
+            "variants": [{
+                "variant_id": "va_1",
+                "review_name": "Rojo",
+                "fields": [
+                    {"field_key": "categoria", "value": {"state": "value", "value": {"locale": "es-CL", "value": "alfombras"}},
+                     "label_zh": "类别", "explanation_zh": "类别", "confidence": "high", "evidence": []},
+                    {"field_key": "material", "value": {"state": "value", "value": {"locale": "es-CL", "value": "algodón"}},
+                     "label_zh": "材质", "explanation_zh": "材质", "confidence": "high", "evidence": []},
+                    {"field_key": "future_fact", "value": {"state": "value", "value": {"locale": "es-CL", "value": "dato"}},
+                     "label_zh": "未知", "explanation_zh": "未知", "confidence": "low", "evidence": []},
+                ],
+                "hero_media_ids": [], "detail_media_ids": [],
+            }],
+        }],
+        product_fields=[], unused_media_ids=[],
+    )
+    repo = _AiRepo()
+    _ai_draft_session(repo)
+    provider = _AiFakeProvider(raw_text=json.dumps(data))
+    service = IntakeAiWorkflowService(
+        sessions=repo,
+        ai_service=AiService(provider=provider),
+        product_type_defaults=_PendingResolver(),
+    )
+    service.start(
+        session_id="isn_1", expected_version=0, context=_ai_editor(),
+        profile=_ai_profile(), run_id="run-0001", at=_AI_T1,
+    )
+    finished = service.complete(
+        session_id="isn_1", expected_version=1, context=_ai_editor(),
+        request=_ai_request(), product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        adapter_version=PENDING_ADAPTER_VERSION,
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.proposal is not None
+    assert finished.proposal.adapter_version == GENERIC_ADAPTER_VERSION
+    assert [field.field_key for field in finished.proposal.product_fields] == ["categoria"]
+    variant_fields = finished.proposal.styles[0].variants[0].fields
+    assert {field.field_key for field in variant_fields} == {"material_visual", "future_fact"}
+    assert "unknown_field" in finished.proposal.errors
+    assert finished.proposal.field_repair_history_json is not None
+    assert len(provider.calls) == 1
+
+
+def test_formal_registered_type_workflow_stays_compatible_without_repair_hook():
+    from commerce_ops.application.ai.service import AiService
+    from commerce_ops.application.intake.workflow_ai import IntakeAiWorkflowService
+    repo = _AiRepo()
+    _ai_draft_session(repo)
+    provider = _AiFakeProvider(raw_text=json.dumps(_ai_proposal()))
+    service = IntakeAiWorkflowService(
+        sessions=repo, ai_service=AiService(provider=provider),
+    )
+    service.start(
+        session_id="isn_1", expected_version=0, context=_ai_editor(),
+        profile=_ai_profile(), run_id="run-0001", at=_AI_T1,
+    )
+    finished = service.complete(
+        session_id="isn_1", expected_version=1, context=_ai_editor(),
+        request=_ai_request(), product_type_key="footwear", adapter_version="v1",
+    )
+    assert finished.status is IntakeSessionStatus.REVIEW
+    assert finished.proposal is not None
+    assert finished.proposal.product_type_key == "footwear"
+    assert finished.proposal.adapter_version == "v1"
 
 
 def test_projection_exposes_legal_targets_and_formal_unknown_note_is_history_only():
