@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final
 
-from core.product_types import FieldType, ProductTypeDefinition
+from core.product_types import FieldType, ProductTypeDefinition, DimensionUsage
 from core.v2.enums import FieldScope, FieldState
 from core.v2.fields import FormalText
 from core.v2.values import (
@@ -310,6 +310,24 @@ def _field_map(definition: ProductTypeDefinition) -> dict[str, object]:
     return {field.field_key: field for field in definition.fields}
 
 
+def _ensure_definition_matches(
+    proposal: ProposalDraft, definition: ProductTypeDefinition,
+) -> None:
+    if (proposal.product_type_key != definition.product_type_key
+            or proposal.adapter_version != definition.adapter_version):
+        raise ValueError("proposal and definition identity must match exactly")
+
+
+def _dimension_usage(
+    definition: ProductTypeDefinition, key: str,
+) -> DimensionUsage | None:
+    if key == "color":
+        return definition.dimension_policy.color
+    if key == "size":
+        return definition.dimension_policy.size
+    return None
+
+
 def _canonical_key(
     definition: ProductTypeDefinition, key: str, *, generic: bool,
 ) -> str:
@@ -343,8 +361,13 @@ def _controlled_from_field(field: ProposalField) -> ControlledValue | None:
         return None
 
 
-def _typed_value(field: ProposalField, field_definition: object) -> tuple[bool, object | None]:
-    """解析并校验 Proposal value 的公开 core 类型；不自行推断字段类型。"""
+def _typed_value(
+    field: ProposalField,
+    field_definition: object,
+    *,
+    scope: FieldScope | None = None,
+) -> tuple[bool, object | None]:
+    """使用公开 core 值对象解析，并校验 Definition 约束与目标 scope。"""
     raw = _json_object(field)
     if raw is None or "state" not in raw:
         return False, None
@@ -353,8 +376,14 @@ def _typed_value(field: ProposalField, field_definition: object) -> tuple[bool, 
     except (TypeError, ValueError):
         return False, None
     if state is not FieldState.VALUE:
-        return (set(raw) <= {"state", "value"}
-                and raw.get("value") in (None,)), None
+        if set(raw) != {"state", "value"} or raw.get("value") is not None:
+            return False, None
+        if scope is not None:
+            policy = next((item for item in field_definition.scope_policies
+                           if item.scope is scope), None)
+            if policy is None or state not in policy.allowed_states:
+                return False, None
+        return True, None
     if set(raw) != {"state", "value"}:
         return False, None
     node = raw.get("value")
@@ -372,6 +401,11 @@ def _typed_value(field: ProposalField, field_definition: object) -> tuple[bool, 
             if type(node) is not int:
                 return False, None
             parsed = node
+            bounds = field_definition.constraints
+            if bounds.minimum is not None and parsed < bounds.minimum:
+                return False, None
+            if bounds.maximum is not None and parsed > bounds.maximum:
+                return False, None
         elif field_type is FieldType.BOOLEAN:
             if type(node) is not bool:
                 return False, None
@@ -391,7 +425,36 @@ def _typed_value(field: ProposalField, field_definition: object) -> tuple[bool, 
             }[field_type]
             if type(parsed) is not expected:
                 return False, None
-            if hasattr(parsed, "unit_code") and parsed.unit_code not in field_definition.constraints.allowed_units:
+            if field_type is FieldType.DECIMAL:
+                bounds = field_definition.constraints
+                if bounds.minimum is not None and parsed.value < bounds.minimum.value:
+                    return False, None
+                if bounds.maximum is not None and parsed.value > bounds.maximum.value:
+                    return False, None
+            elif field_type is FieldType.ENUM:
+                option = next((item for item in field_definition.constraints.options
+                               if item.code == parsed.code), None)
+                if option is None or parsed.label_es.value != option.label_es.value:
+                    return False, None
+            elif field_type is FieldType.MULTI_ENUM:
+                by_code = {item.code: item for item in field_definition.constraints.options}
+                for item in parsed.items:
+                    option = by_code.get(item.code)
+                    if option is None or item.label_es.value != option.label_es.value:
+                        return False, None
+            elif field_type in (FieldType.MEASUREMENT, FieldType.RANGE,
+                                FieldType.DURATION):
+                if parsed.unit_code != field_definition.constraints.unit_code:
+                    return False, None
+            elif field_type is FieldType.IDENTIFIER:
+                allowed = field_definition.constraints.allowed_schemes
+                if parsed.scheme is not None and allowed \
+                        and parsed.scheme not in allowed:
+                    return False, None
+        if scope is not None:
+            policy = next((item for item in field_definition.scope_policies
+                           if item.scope is scope), None)
+            if policy is None:
                 return False, None
         return True, parsed
     except Exception:  # noqa: BLE001 - all invalid values stay in the Proposal
@@ -568,14 +631,15 @@ def _move_or_merge(
                target_scope=target_scope, target_style_id=target_style_id,
                target_variant_id=target_variant_id, target_field_key=target_key)
         return
+    if (target_scope is source.scope
+            and target_style_id == source.style_id
+            and target_variant_id == source.variant_id
+            and target_key == source.field.field_key):
+        return
     fields = working.fields_for(target_container)
     existing = next((field for field in fields if field.field_key == target_key), None)
     if existing is not None:
         if existing.value_json != source.field.value_json:
-            _record(records, source, "conflict", target_scope=target_scope,
-                    target_style_id=target_style_id,
-                    target_variant_id=target_variant_id,
-                    target_field_key=target_key)
             _issue(issues, source, "field_conflict", "目标字段已有不同值，保留双方事实",
                    target_scope=target_scope, target_style_id=target_style_id,
                    target_variant_id=target_variant_id, target_field_key=target_key)
@@ -617,27 +681,40 @@ def _repair_one(
         return
     field_map = _field_map(definition)
     target_key = _canonical_key(definition, current.field.field_key, generic=generic)
+
+    # Generic color/size fields are identity candidates even when the legacy
+    # Definition did not declare that key at the Variant scope (and ``size``
+    # has no generic TEXT field at all).  Only an explicit controlled value is
+    # eligible; ordinary text remains an ordinary fact or unknown field.
+    usage = _dimension_usage(definition, target_key)
+    if (generic and current.scope is FieldScope.VARIANT
+            and target_key in _DIMENSION_KEYS):
+        controlled = _controlled_from_field(current.field)
+        if controlled is not None:
+            if usage is DimensionUsage.NOT_USED:
+                _issue(issues, current, "dimension_not_used",
+                       "当前 Product Type 不使用该身份维度")
+                return
+            if _dimension_normalize(working, current, current.field, controlled,
+                                    records, issues):
+                return
+
     field_definition = field_map.get(target_key)
     if field_definition is None:
         _issue(issues, current, "unknown_field", "字段未在当前 Product Type 定义中注册")
         return
 
-    controlled = None
-    if generic and current.scope is FieldScope.VARIANT \
-            and target_key in _DIMENSION_KEYS \
-            and _scope_allowed(definition, target_key, current.scope):
-        controlled = _controlled_from_field(current.field)
-        if controlled is not None:
-            if _dimension_normalize(working, current, current.field, controlled,
-                                    records, issues):
-                return
-
-    valid, _ = _typed_value(current.field, field_definition)
+    valid, _ = _typed_value(current.field, field_definition, scope=None)
     if not valid:
         _issue(issues, current, "invalid_value", "字段值与 Definition 类型不兼容")
         return
 
     if _scope_allowed(definition, target_key, current.scope):
+        if not _typed_value(current.field, field_definition,
+                            scope=current.scope)[0]:
+            _issue(issues, current, "invalid_state",
+                   "字段状态未被当前作用域允许")
+            return
         if target_key != current.field.field_key:
             _move_or_merge(
                 working, current, target_scope=current.scope,
@@ -645,6 +722,15 @@ def _repair_one(
                 target_variant_id=current.variant_id,
                 target_key=target_key, action="map",
                 records=records, issues=issues)
+        return
+
+    # Automatic scope repair is deliberately conservative for non-TEXT
+    # fields.  The explicit API may grow a complete typed-map path later;
+    # silently relocating an unverified structured value is unsafe.
+    if field_definition.field_type is not FieldType.TEXT:
+        _issue(issues, current, "scope_requires_review",
+               "非文本字段的作用域整理需要人工审核",
+               target_field_key=target_key)
         return
 
     candidates = _target_locations(working, current, definition, target_key)
@@ -655,6 +741,14 @@ def _repair_one(
         _issue(issues, current, code, message, target_field_key=target_key)
         return
     target = candidates[0]
+    if not _typed_value(current.field, field_definition,
+                        scope=target.scope)[0]:
+        _issue(issues, current, "invalid_state",
+               "字段状态未被目标作用域允许",
+               target_scope=target.scope, target_style_id=target.style_id,
+               target_variant_id=target.variant_id,
+               target_field_key=target_key)
+        return
     _move_or_merge(
         working, current, target_scope=target.scope,
         target_style_id=target.style_id, target_variant_id=target.variant_id,
@@ -670,6 +764,7 @@ def repair_proposal(
         raise TypeError("proposal must be a ProposalDraft")
     if type(definition) is not ProductTypeDefinition:
         raise TypeError("definition must be a ProductTypeDefinition")
+    _ensure_definition_matches(proposal, definition)
     working = _WorkingProposal(proposal)
     records: list[FieldRepairRecord] = []
     issues: list[FieldRepairIssue] = []
@@ -697,6 +792,17 @@ def _source_for_explicit(
     return matches[0] if len(matches) == 1 else None
 
 
+def _style_ids_for_variant(
+    working: _WorkingProposal, variant_id: str,
+) -> tuple[str, ...]:
+    return tuple(
+        style.source.style_id
+        for style in working.styles
+        if any(variant.source.variant_id == variant_id
+               for variant in style.variants)
+    )
+
+
 def resolve_field(
     proposal: ProposalDraft,
     definition: ProductTypeDefinition,
@@ -718,6 +824,7 @@ def resolve_field(
         raise TypeError("proposal must be a ProposalDraft")
     if type(definition) is not ProductTypeDefinition:
         raise TypeError("definition must be a ProductTypeDefinition")
+    _ensure_definition_matches(proposal, definition)
     working = _WorkingProposal(proposal)
     records: list[FieldRepairRecord] = []
     issues: list[FieldRepairIssue] = []
@@ -746,7 +853,9 @@ def resolve_field(
             field_definition = field_map[canonical]
             if any(policy.required for policy in field_definition.scope_policies):
                 _issue(issues, source, "ignore_not_allowed", "不能忽略必填字段")
-            elif _scope_allowed(definition, canonical, source.scope):
+            elif (_scope_allowed(definition, canonical, source.scope)
+                  and _typed_value(source.field, field_definition,
+                                   scope=source.scope)[0]):
                 _issue(issues, source, "ignore_not_allowed", "不能忽略合法字段")
             else:
                 _remove(working, source)
@@ -756,34 +865,51 @@ def resolve_field(
             _record(records, source, "ignore")
         return RepairResult(working.to_proposal(proposal), tuple(records), tuple(issues))
 
+    if action == "note":
+        source_definition = field_map.get(canonical)
+        source_valid = False
+        if source_definition is not None:
+            source_valid = _typed_value(
+                source.field, source_definition, scope=source.scope)[0]
+        if (not generic or source.field.field_key in _DIMENSION_KEYS
+                and source.scope is FieldScope.VARIANT
+                or source_definition is not None
+                and any(policy.required for policy in source_definition.scope_policies)
+                or source_definition is not None
+                and source_valid
+                and _scope_allowed(definition, canonical, source.scope)):
+            _issue(issues, source, "note_not_allowed",
+                   "note 只允许处置通用类型的未知或非法附加字段")
+            return RepairResult(proposal, (), tuple(issues))
+        # note is an audit disposition only.  It deliberately does not inject
+        # a formal description and has no formal target location.
+        _remove(working, source)
+        _record(records, source, "note")
+        return RepairResult(working.to_proposal(proposal), tuple(records), tuple(issues))
+
     if target_scope is None:
         target_scope = source.scope
     if target_style_id is None and target_scope is FieldScope.STYLE:
         target_style_id = source.style_id
-    if target_variant_id is None and target_scope is FieldScope.VARIANT:
-        target_variant_id = source.variant_id
-
-    if action == "note":
-        if not generic or target_scope is not source.scope \
-                or target_field_key != "descripcion_factual":
-            _issue(issues, source, "note_not_allowed", "note 只允许通用类型同作用域映射事实描述")
-            return RepairResult(proposal, (), tuple(issues))
-
-        target_definition = field_map.get("descripcion_factual")
-        if target_definition is None or not _typed_value(source.field, target_definition)[0]:
-            _issue(issues, source, "invalid_value", "审核备注必须是合法的事实描述文本",
-                   target_scope=target_scope, target_style_id=target_style_id,
-                   target_variant_id=target_variant_id,
-                   target_field_key="descripcion_factual")
-            return RepairResult(proposal, (), tuple(issues))
-        # note is an audit disposition only.  It deliberately does not inject
-        # an extra formal description or overwrite an existing one.
-        _remove(working, source)
-        _record(records, source, "note", target_scope=target_scope,
-                target_style_id=target_style_id,
-                target_variant_id=target_variant_id,
-                target_field_key="descripcion_factual")
-        return RepairResult(working.to_proposal(proposal), tuple(records), tuple(issues))
+    if target_scope is FieldScope.VARIANT:
+        if target_variant_id is None:
+            target_variant_id = source.variant_id
+        if target_style_id is None:
+            if (source.scope is FieldScope.VARIANT
+                    and target_variant_id == source.variant_id):
+                target_style_id = source.style_id
+            elif target_variant_id is not None:
+                style_ids = _style_ids_for_variant(working, target_variant_id)
+                if len(style_ids) == 1:
+                    target_style_id = style_ids[0]
+                else:
+                    code = "target_not_found" if not style_ids else "target_ambiguous"
+                    message = "目标 Variant 不存在" if not style_ids else \
+                        "目标 Variant 所属 Style 不唯一，需人工选择"
+                    _issue(issues, source, code, message,
+                           target_scope=target_scope,
+                           target_variant_id=target_variant_id)
+                    return RepairResult(proposal, (), tuple(issues))
     target_key = target_field_key or canonical
     target_key = _canonical_key(definition, target_key, generic=generic)
     target_definition = field_map.get(target_key)
@@ -792,7 +918,14 @@ def resolve_field(
                target_scope=target_scope, target_style_id=target_style_id,
                target_variant_id=target_variant_id, target_field_key=target_key)
         return RepairResult(proposal, (), tuple(issues))
-    if not _typed_value(source.field, target_definition)[0]:
+    if target_definition.field_type is not FieldType.TEXT:
+        _issue(issues, source, "unsupported_type",
+               "显式字段整理暂不自动处理非文本类型",
+               target_scope=target_scope, target_style_id=target_style_id,
+               target_variant_id=target_variant_id, target_field_key=target_key)
+        return RepairResult(proposal, (), tuple(issues))
+    if not _typed_value(source.field, target_definition,
+                        scope=target_scope)[0]:
         _issue(issues, source, "invalid_value", "字段值与目标字段类型不兼容",
                target_scope=target_scope, target_style_id=target_style_id,
                target_variant_id=target_variant_id, target_field_key=target_key)

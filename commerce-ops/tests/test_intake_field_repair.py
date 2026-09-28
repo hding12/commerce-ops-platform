@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from dataclasses import replace
 
+import pytest
+
 from core.product_types import (
     CopyRules,
     DimensionPolicy,
@@ -89,7 +91,10 @@ def proposal(
     style_fields: tuple[ProposalField, ...] = (),
     variant_fields: tuple[ProposalField, ...] = (),
     color_dimension: ProposalDimension | None = None,
+    size_dimension: ProposalDimension | None = None,
     styles: tuple[DraftStyle, ...] | None = None,
+    product_type_key: str = "alfombras",
+    adapter_version: str = GENERIC_ADAPTER_VERSION,
 ) -> ProposalDraft:
     if styles is None:
         styles = (
@@ -101,6 +106,7 @@ def proposal(
                     variant_id="va_1",
                     review_name="Rojo",
                     color_dimension=color_dimension,
+                    size_dimension=size_dimension,
                     fields=variant_fields,
                     hero_media_ids=("h_1",),
                     detail_media_ids=("d_1",),
@@ -109,8 +115,8 @@ def proposal(
         )
     return ProposalDraft(
         ai_run_id="run_1",
-        product_type_key="alfombras",
-        adapter_version=GENERIC_ADAPTER_VERSION,
+        product_type_key=product_type_key,
+        adapter_version=adapter_version,
         product_key_candidate="alfombra",
         name_es="Alfombra",
         product_fields=product_fields,
@@ -190,13 +196,15 @@ def test_alias_maps_to_canonical_and_is_idempotent() -> None:
 def test_illegal_scope_moves_only_to_unique_legal_existing_container() -> None:
     original = field("material", text_value("algodón"))
     moved = repair_proposal(
-        proposal(product_fields=(original,)), style_only_definition())
+        proposal(product_fields=(original,), product_type_key="scope-test",
+                 adapter_version="1.0.0"), style_only_definition())
     assert moved.proposal.product_fields == ()
     assert moved.proposal.styles[0].fields[0].field_key == "material"
     assert moved.records[0].target_scope is FieldScope.STYLE
 
     ambiguous = proposal(
         product_fields=(original,),
+        product_type_key="scope-test", adapter_version="1.0.0",
         styles=(
             DraftStyle("st_1", "A", variants=(DraftVariant("va_1", "A"),)),
             DraftStyle("st_2", "B", variants=(DraftVariant("va_2", "B"),)),
@@ -236,6 +244,37 @@ def test_dimension_normalization_requires_controlled_unedited_value() -> None:
     assert "system_normalization" in variant.color_dimension.warning_codes
     assert any(item.evidence_type == "system_normalization" for item in variant.color_dimension.evidence)
     assert result.records[0].action == "normalize_dimension"
+
+    size_source = field("size", controlled_value("m", "M"))
+    sized = repair_proposal(
+        proposal(variant_fields=(size_source,)), generic_definition())
+    sized_variant = sized.proposal.styles[0].variants[0]
+    assert sized_variant.fields == ()
+    assert sized_variant.size_dimension is not None
+    assert sized_variant.size_dimension.current == ControlledValue("m", "M")
+
+    legacy = build_generic_definition_v1(
+        product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
+        sku_category_code="ALF")
+    legacy_result = repair_proposal(
+        proposal(variant_fields=(source,), adapter_version="0.1.0"), legacy)
+    assert legacy_result.proposal.styles[0].variants[0].fields == ()
+    assert legacy_result.proposal.styles[0].variants[0].color_dimension is not None
+
+    generic = generic_definition()
+    color_unused = replace(
+        generic,
+        dimension_policy=DimensionPolicy(
+            color=DimensionUsage.NOT_USED, size=DimensionUsage.OPTIONAL),
+        uniqueness=replace(
+            generic.uniqueness,
+            identity_dimensions=(DimensionKey.SIZE,),
+        ),
+    )
+    blocked = repair_proposal(
+        proposal(variant_fields=(source,)), color_unused)
+    assert blocked.proposal.styles[0].variants[0].fields == (source,)
+    assert any(issue.code == "dimension_not_used" for issue in blocked.issues)
 
     plain = field("color", text_value("azul marino"))
     kept = repair_proposal(proposal(variant_fields=(plain,)), generic_definition())
@@ -286,7 +325,8 @@ def test_unknown_and_invalid_values_stay_visible_and_formal_definition_does_not_
         product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
         sku_category_code="ALF")
     style_field = field("material_visual", text_value("algodón"))
-    formal_result = repair_proposal(proposal(style_fields=(style_field,)), legacy)
+    formal_result = repair_proposal(
+        proposal(style_fields=(style_field,), adapter_version="0.1.0"), legacy)
     assert formal_result.proposal.styles[0].fields == ()
     assert formal_result.proposal.product_fields == (style_field,)
     assert formal_result.issues == ()
@@ -308,6 +348,20 @@ def test_resolve_field_actions_are_explicit_and_safe() -> None:
     )
     assert noted.proposal.product_fields == ()
     assert noted.records[0].action == "note"
+    assert noted.records[0].target_scope is None
+
+    structured_unknown = field(
+        "unknown_structured",
+        canon({"state": "value", "value": {"kind": "custom", "payload": {"x": 1}}}),
+    )
+    structured_note = resolve_field(
+        proposal(product_fields=(structured_unknown,)), generic_definition(),
+        source_scope=FieldScope.PRODUCT,
+        source_field_key="unknown_structured",
+        action="note",
+    )
+    assert structured_note.proposal.product_fields == ()
+    assert structured_note.records[0].original_field == structured_unknown
 
     existing_description = field("descripcion_factual", text_value("existente"))
     conflict = resolve_field(
@@ -320,6 +374,26 @@ def test_resolve_field_actions_are_explicit_and_safe() -> None:
     )
     assert conflict.proposal.product_fields == (existing_description, source)
     assert any(issue.code == "field_conflict" for issue in conflict.issues)
+    assert conflict.records == ()
+    canonical = field("material_visual", text_value("algodón"))
+    auto_conflict = repair_proposal(
+        proposal(product_fields=(canonical, field("material", text_value("lana")))),
+        generic_definition())
+    assert auto_conflict.records == ()
+    repeated = repair_proposal(auto_conflict.proposal, generic_definition())
+    assert repeated.records == ()
+    assert any(issue.code == "field_conflict" for issue in repeated.issues)
+
+    noop = resolve_field(
+        proposal(product_fields=(canonical,)), generic_definition(),
+        source_scope=FieldScope.PRODUCT,
+        source_field_key="material_visual",
+        action="map",
+        target_scope=FieldScope.PRODUCT,
+        target_field_key="material_visual",
+    )
+    assert noop.proposal.product_fields == (canonical,)
+    assert noop.records == ()
 
     ignored = resolve_field(
         proposal(product_fields=(source,)), generic_definition(),
@@ -330,9 +404,20 @@ def test_resolve_field_actions_are_explicit_and_safe() -> None:
     assert ignored.proposal.product_fields == ()
     assert ignored.records[0].action == "ignore"
 
+    invalid_additional = field("material_visual", controlled_value("x", "X"))
+    ignored_invalid = resolve_field(
+        proposal(product_fields=(invalid_additional,)), generic_definition(),
+        source_scope=FieldScope.PRODUCT,
+        source_field_key="material_visual",
+        action="ignore",
+    )
+    assert ignored_invalid.proposal.product_fields == ()
+    assert ignored_invalid.records[0].original_field == invalid_additional
+
     required = field("material", text_value("algodón"))
     required_result = resolve_field(
-        proposal(style_fields=(required,)), required_style_definition(),
+        proposal(style_fields=(required,), product_type_key="scope-test",
+                 adapter_version="1.0.0"), required_style_definition(),
         source_scope=FieldScope.STYLE,
         source_style_id="st_1",
         source_field_key="material",
@@ -340,6 +425,24 @@ def test_resolve_field_actions_are_explicit_and_safe() -> None:
     )
     assert required_result.proposal.styles[0].fields == (required,)
     assert any(issue.code == "ignore_not_allowed" for issue in required_result.issues)
+
+    variant_target = resolve_field(
+        proposal(product_fields=(source,)), generic_definition(),
+        source_scope=FieldScope.PRODUCT,
+        source_field_key="unknown_note",
+        action="map",
+        target_scope=FieldScope.VARIANT,
+        target_variant_id="va_1",
+        target_field_key="material_visual",
+    )
+    assert variant_target.proposal.product_fields == ()
+    assert variant_target.proposal.styles[0].variants[0].fields[0].field_key == "material_visual"
+    assert variant_target.records[0].target_style_id == "st_1"
+
+    with pytest.raises(ValueError, match="identity must match exactly"):
+        repair_proposal(proposal(), build_generic_definition_v1(
+            product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
+            sku_category_code="ALF"))
 
     identity = field("color", text_value("rojo"))
     rejected = resolve_field(
