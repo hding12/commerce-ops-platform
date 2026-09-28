@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
-from commerce_ops.application.contracts import Capability, ExecutionContext
+from commerce_ops.application.contracts import Capability, ExecutionContext, Source, ensure_aware_datetime, to_iso8601
 from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
@@ -80,6 +80,26 @@ class IntakeRecoveryCommitPort(Protocol):
         context: ExecutionContext,
     ) -> IntakeSession:
         ...
+
+    def validate_abort_source(
+        self,
+        *,
+        source_session: IntakeSession,
+        expected_source_version: int,
+    ) -> IntakeSession:
+        """Read-only abort evidence preflight before a media clone."""
+
+    def abort_recovery_review(
+        self,
+        *,
+        source_session: IntakeSession,
+        child_session: IntakeSession,
+        expected_source_version: int,
+        context: ExecutionContext,
+        reason: str,
+        at: datetime,
+    ) -> IntakeSession:
+        """Atomically persist the child, audit, and source journal termination."""
 
 
 class IntakeRecoverySessionReadPort(Protocol):
@@ -227,8 +247,116 @@ class IntakeFailedApplyReviewService:
             )
         return RecoveryReviewResult(child_session=stored, created=stored is child and existing is None)
 
+    def resolve_failed_apply(
+        self,
+        *,
+        source_session_id: str,
+        context: ExecutionContext,
+        expected_source_version: int,
+        reason: str,
+        at: datetime | None = None,
+    ) -> RecoveryReviewResult:
+        """Terminate one proven failed Apply and create/reuse its review child.
+
+        This is deliberately a CLI/Admin maintenance operation.  It does not
+        call the normal product write gate and has no generic gate bypass
+        switch; the narrow source and capability checks happen before any
+        repository, lock, or media I/O.
+        """
+        if not isinstance(context, ExecutionContext):
+            raise InvalidArgumentError(
+                "failed Apply resolution requires an ExecutionContext",
+                details={"field": "context", "reason": "invalid_type"},
+            )
+        if context.source is not Source.CLI:
+            raise PermissionDeniedError(
+                "failed Apply resolution requires the CLI source",
+                details={"reason": "cli_source_required"},
+            )
+        if not context.has_capability(Capability.ADMIN):
+            raise PermissionDeniedError(
+                "actor lacks the admin capability",
+                details={"reason": "admin_required"},
+            )
+        if not isinstance(reason, str) or not reason.strip() or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reason
+        ):
+            raise InvalidArgumentError(
+                "reason must be a non-empty safe string",
+                details={"field": "reason", "reason": "invalid_reason"},
+            )
+        if isinstance(expected_source_version, bool) or not isinstance(expected_source_version, int) \
+                or expected_source_version < 0:
+            raise InvalidArgumentError(
+                "expected_source_version must be a non-negative integer",
+                details={"field": "expected_source_version", "reason": "invalid_version"},
+            )
+        source_id = _clean_token(source_session_id, "source_session_id")
+        resolved_at = ensure_aware_datetime(at if at is not None else utc_now(), field="at")
+        source = self._sessions.get(source_id)
+        if source is None:
+            raise InvalidStateError(
+                "the failed Apply source session is unavailable",
+                details={"reason": "source_session_missing"},
+            )
+        if source.status is not IntakeSessionStatus.APPLYING:
+            raise InvalidStateError(
+                "failed Apply resolution requires an APPLYING source session",
+                details={"reason": "source_not_applying"},
+            )
+        if source.version != expected_source_version:
+            raise InvalidStateError(
+                "the failed Apply source version does not match the expected checkpoint",
+                details={"reason": "source_session_changed"},
+            )
+        if source.mutation_id is None or source.apply_plan_sha256 is None:
+            raise InvalidStateError(
+                "failed Apply resolution requires a complete source identity",
+                details={"reason": "missing_apply_identity"},
+            )
+        child_id = derive_recovery_session_id(source.session_id, source.mutation_id)
+        existing = self._sessions.get(child_id)
+        if existing is not None:
+            if (
+                existing.recovery_of_session_id != source.session_id
+                or existing.recovery_of_mutation_id != source.mutation_id
+                or existing.recovery_of_apply_plan_sha256 != source.apply_plan_sha256
+            ):
+                raise InvalidStateError(
+                    "the deterministic recovery child is associated with another source",
+                    details={"reason": "child_association_mismatch"},
+                )
+            child = existing
+        else:
+            child = _build_child(
+                source,
+                child_id=child_id,
+                actor=context.actor,
+                at=resolved_at,
+            )
+            self._commit.validate_abort_source(
+                source_session=source,
+                expected_source_version=expected_source_version,
+            )
+            self._media.clone_session_media(
+                source.session_id,
+                child.session_id,
+                expected_manifest=source.input_manifest_json,
+            )
+        with self._write_lock:
+            stored = self._commit.abort_recovery_review(
+                source_session=source,
+                child_session=child,
+                expected_source_version=expected_source_version,
+                context=context,
+                reason=reason.strip(),
+                at=resolved_at,
+            )
+        return RecoveryReviewResult(child_session=stored, created=stored is child and existing is None)
+
 
 RECOVERY_REVIEW_OPERATION = "intake.recovery_review"
+RECOVERY_ABORT_OPERATION = "intake.recovery_abort"
 
 
 __all__ = [
@@ -236,6 +364,7 @@ __all__ = [
     "IntakeRecoveryMediaClonePort",
     "IntakeRecoveryCommitPort",
     "RECOVERY_REVIEW_OPERATION",
+    "RECOVERY_ABORT_OPERATION",
     "RecoveryReviewResult",
     "IntakeFailedApplyReviewService",
 ]
