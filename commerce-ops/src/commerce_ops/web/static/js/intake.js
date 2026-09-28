@@ -816,9 +816,21 @@ function resolveFieldParams(args) {
   if (scope === "style") {
     if (!isOpaqueToken(args.source_style_id)) throw new Error("source style id is required");
     params.source_style_id = args.source_style_id;
+    if (args.source_variant_id != null) {
+      if (!isOpaqueToken(args.source_variant_id)) throw new Error("source variant id is invalid");
+      params.source_variant_id = args.source_variant_id;
+    }
   } else if (scope === "variant") {
     if (!isOpaqueToken(args.source_variant_id)) throw new Error("source variant id is required");
     params.source_variant_id = args.source_variant_id;
+    if (args.source_style_id != null) {
+      if (!isOpaqueToken(args.source_style_id)) throw new Error("source style id is invalid");
+      params.source_style_id = args.source_style_id;
+    }
+  } else {
+    if (args.source_style_id != null || args.source_variant_id != null) {
+      throw new Error("product field source must not have style or variant id");
+    }
   }
   if (action !== "map") return params;
   if (!["product", "style", "variant"].includes(args.target_scope)) {
@@ -832,9 +844,17 @@ function resolveFieldParams(args) {
   if (args.target_scope === "style") {
     if (!isOpaqueToken(args.target_style_id)) throw new Error("target style id is required");
     params.target_style_id = args.target_style_id;
+    if (args.target_variant_id != null) {
+      if (!isOpaqueToken(args.target_variant_id)) throw new Error("target variant id is invalid");
+      params.target_variant_id = args.target_variant_id;
+    }
   } else if (args.target_scope === "variant") {
     if (!isOpaqueToken(args.target_variant_id)) throw new Error("target variant id is required");
     params.target_variant_id = args.target_variant_id;
+    if (args.target_style_id != null) {
+      if (!isOpaqueToken(args.target_style_id)) throw new Error("target style id is invalid");
+      params.target_style_id = args.target_style_id;
+    }
   }
   return params;
 }

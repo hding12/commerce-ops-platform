@@ -404,8 +404,8 @@ const out = {
   fieldActionsRecognized: m.isReviewAction("auto_repair_fields") && m.isReviewAction("resolve_field"),
   fieldAutoParams: m.reviewActionParams("auto_repair_fields", { forged: "ignored" }),
   fieldResolveMapParams: m.reviewActionParams("resolve_field", {
-    source_scope: "variant", source_variant_id: "v1", source_field_key: "material",
-    action: "map", target_scope: "style", target_style_id: "s1", target_field_key: "material",
+    source_scope: "variant", source_style_id: "s1", source_variant_id: "v1", source_field_key: "material",
+    action: "map", target_scope: "variant", target_style_id: "s1", target_variant_id: "v2", target_field_key: "material",
   }),
   fieldResolveNoteParams: m.reviewActionParams("resolve_field", {
     source_scope: "product", source_field_key: "material", action: "note",
@@ -839,8 +839,8 @@ def test_intake_js_field_repair_actions_and_projection_ui(tmp_path: Path) -> Non
     assert facts["fieldActionsRecognized"] is True
     assert facts["fieldAutoParams"] == {}
     assert facts["fieldResolveMapParams"] == {
-        "source_scope": "variant", "source_variant_id": "v1", "source_field_key": "material",
-        "action": "map", "target_scope": "style", "target_style_id": "s1", "target_field_key": "material",
+        "source_scope": "variant", "source_style_id": "s1", "source_variant_id": "v1", "source_field_key": "material",
+        "action": "map", "target_scope": "variant", "target_style_id": "s1", "target_variant_id": "v2", "target_field_key": "material",
     }
     assert facts["fieldResolveNoteParams"] == {
         "source_scope": "product", "source_field_key": "material", "action": "note",
