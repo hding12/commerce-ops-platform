@@ -53,6 +53,8 @@ import hashlib
 import json
 import os
 import re
+import fcntl
+import tempfile
 from pathlib import Path
 import stat
 from collections.abc import Sequence
@@ -119,6 +121,7 @@ REASON_MEDIA_HASH_MISMATCH = "intake_media_hash_mismatch"
 REASON_UNEXPECTED_ENTRY = "unexpected_entry"
 REASON_CLEANUP_FAILED = "cleanup_failed"
 REASON_STORAGE_FAILURE = "storage_failure"
+REASON_RECOVERY_MEDIA_CONFLICT = "recovery_media_conflict"
 
 #: 声明 MIME → MediaFact.image_format（小写稳定码；product-ingest 门禁已保证
 #: detected_mime 只可能是这三种之一）。
@@ -454,6 +457,34 @@ def _best_effort_remove(root: str) -> None:
         pass
 
 
+def _write_new_file(path: str, content: bytes) -> None:
+    """写入受控新文件；O_EXCL 防止 clone 过程覆盖既有内容。"""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise ConflictError(
+            "recovery media clone encountered an existing file",
+            details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+        ) from exc
+    except OSError as exc:
+        raise _storage_failure() from exc
+    try:
+        offset = 0
+        while offset < len(content):
+            written = os.write(fd, content[offset:])
+            if written <= 0:
+                raise OSError("short write")
+            offset += written
+        os.fsync(fd)
+    except OSError as exc:
+        raise _storage_failure() from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 class IntakeUploadAdapter:
     """Intake 临时上传/暂存 Adapter（实现 ``IntakeUploadPort`` + ``IntakeTemporaryStorage``）。
 
@@ -656,6 +687,220 @@ class IntakeUploadAdapter:
             if isinstance(exc, (InvalidArgumentError, InvalidStateError, ConflictError, CommerceOpsError)):
                 raise
             raise _internal(REASON_INTAKE_PROCESS_FAILED, "intake media append failed") from exc
+
+    # ------------------------------------------------------------ failed Apply recovery
+
+    def clone_session_media(
+        self,
+        source_session_id: str,
+        target_session_id: str,
+        *,
+        expected_manifest: bytes,
+    ) -> None:
+        """复制已校验的 Intake 媒体到确定性 child Session。
+
+        此方法是恢复流程的独立最小适配器能力，不改变 ``IntakeTemporaryStorage``
+        Protocol。源会话只读；目标目录先在唯一临时目录中完成逐项校验，再以单次
+        原子目录 rename 安装，任何中途失败都只清理由本调用新建的临时目录。相同
+        目标且内容逐字节一致时幂等，目标已有不同内容或未知条目时拒绝。
+        """
+        if not isinstance(expected_manifest, bytes) or not expected_manifest:
+            raise InvalidArgumentError(
+                "expected_manifest must be non-empty bytes",
+                details={"field": "expected_manifest", "reason": "invalid_manifest"},
+            )
+        try:
+            expected_document = _decode_strict_object(expected_manifest.decode("utf-8"))
+            expected_entries = _extract_controlled_media(expected_document)
+        except (UnicodeDecodeError, CommerceOpsError):
+            raise InvalidStateError(
+                "the recovery source manifest is corrupt",
+                details={"reason": REASON_MANIFEST_CORRUPT},
+            ) from None
+        source_root = self._session_root(source_session_id)
+        target_root = self._session_root(target_session_id)
+        if source_root == target_root:
+            raise InvalidArgumentError(
+                "recovery media source and target must differ",
+                details={"field": "target_session_id", "reason": "same_session"},
+            )
+        try:
+            source_info = os.lstat(source_root)
+        except FileNotFoundError:
+            # Pure-text / all-rejected uploads intentionally remove their empty
+            # staging directory.  A missing root is valid only when the
+            # frozen Session manifest also declares no media.
+            if expected_entries:
+                raise InvalidStateError(
+                    "the recovery media source session is missing",
+                    details={"reason": REASON_MEDIA_MISSING},
+                ) from None
+            return
+        except OSError as exc:
+            raise _storage_failure() from exc
+        if stat.S_ISLNK(source_info.st_mode) or not stat.S_ISDIR(source_info.st_mode):
+            raise InvalidStateError(
+                "the recovery media source session is not a safe directory",
+                details={"reason": REASON_MEDIA_UNSAFE},
+            )
+        entries = _parse_manifest_entries(source_root)
+        source_manifest = read_regular_file(os.path.join(source_root, MANIFEST_FILE_NAME))
+        if source_manifest != expected_manifest or entries != expected_entries:
+            raise InvalidStateError(
+                "the recovery media source manifest drifted",
+                details={"reason": REASON_MEDIA_HASH_MISMATCH},
+            )
+        source_blobs: dict[str, bytes] = {}
+        for media_id, _relative, expected_sha256 in entries:
+            blob = self.read_media(source_session_id, media_id)
+            if blob is None or hashlib.sha256(blob).hexdigest() != expected_sha256:
+                raise InvalidStateError(
+                    "the recovery media source is incomplete",
+                    details={"reason": REASON_MEDIA_HASH_MISMATCH},
+                )
+            source_blobs[media_id] = blob
+
+        if not _is_missing(target_root):
+            try:
+                target_info = os.lstat(target_root)
+            except OSError as exc:
+                raise _storage_failure() from exc
+            if stat.S_ISLNK(target_info.st_mode) or not stat.S_ISDIR(target_info.st_mode):
+                raise ConflictError(
+                    "the recovery media target is occupied",
+                    details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                )
+            try:
+                target_manifest = read_regular_file(
+                    os.path.join(target_root, MANIFEST_FILE_NAME)
+                )
+                target_entries = _parse_manifest_entries(target_root)
+                _validate_cleanup(target_root)
+            except CommerceOpsError:
+                raise ConflictError(
+                    "the recovery media target is not an exact clone",
+                    details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                ) from None
+            if target_manifest != source_manifest or target_entries != entries:
+                raise ConflictError(
+                    "the recovery media target differs from the source",
+                    details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                )
+            for media_id, _relative, _expected_sha256 in entries:
+                try:
+                    target_blob = self.read_media(target_session_id, media_id)
+                except (CommerceOpsError, OSError):
+                    raise ConflictError(
+                        "the recovery media target differs from the source",
+                        details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                    ) from None
+                if target_blob != source_blobs[media_id]:
+                    raise ConflictError(
+                        "the recovery media target differs from the source",
+                        details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                    )
+            return
+
+        staging_base = self._paths.require_ready(STAGING_INTAKE_RELATIVE)
+        target_token = validate_opaque_ref(target_session_id, field="target_session_id")
+        # A persistent per-target flock serializes clones across processes while
+        # the final directory is installed with one atomic rename.
+        lock_path = os.path.join(staging_base, f".{target_token}.clone.lock")
+        lock_fd: int | None = None
+        try:
+            lock_fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            lock_stat = os.fstat(lock_fd)
+            if not stat.S_ISREG(lock_stat.st_mode):
+                raise OSError("clone lock is not a regular file")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            raise _storage_failure() from exc
+        temp_root: str | None = None
+        try:
+            # Build and validate a private sibling directory first.  The final
+            # session directory is installed only after every byte and the
+            # manifest pass the existing cleanup validator.
+            temp_root = tempfile.mkdtemp(prefix=f".{target_token}.clone-", dir=staging_base)
+            os.chmod(temp_root, _SESSION_DIR_MODE)
+            if entries:
+                media_dir = os.path.join(temp_root, _MEDIA_DIR)
+                os.mkdir(media_dir, _SESSION_DIR_MODE)
+                for media_id, relative, _expected_sha256 in entries:
+                    target = os.path.join(temp_root, relative)
+                    require_within(self._session_real_root(temp_root), target)
+                    _write_new_file(target, source_blobs[media_id])
+                media_fd = os.open(os.path.join(temp_root, _MEDIA_DIR), os.O_RDONLY)
+                try:
+                    os.fsync(media_fd)
+                finally:
+                    os.close(media_fd)
+            _write_new_file(
+                os.path.join(temp_root, MANIFEST_FILE_NAME), source_manifest
+            )
+            _validate_cleanup(temp_root)
+            dir_fd = os.open(temp_root, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            if not _is_missing(target_root):
+                try:
+                    target_info = os.lstat(target_root)
+                    if stat.S_ISLNK(target_info.st_mode) or not stat.S_ISDIR(target_info.st_mode):
+                        raise ConflictError(
+                            "the recovery media target is occupied",
+                            details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                        )
+                    target_manifest = read_regular_file(os.path.join(target_root, MANIFEST_FILE_NAME))
+                    target_entries = _parse_manifest_entries(target_root)
+                    _validate_cleanup(target_root)
+                    exact = target_manifest == expected_manifest and target_entries == expected_entries
+                    if exact:
+                        for media_id, _relative, _expected_sha256 in entries:
+                            if self.read_media(target_session_id, media_id) != source_blobs[media_id]:
+                                exact = False
+                                break
+                    if not exact:
+                        raise ConflictError(
+                            "the recovery media target differs from the source",
+                            details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                        )
+                except ConflictError:
+                    raise
+                except (CommerceOpsError, OSError):
+                    raise ConflictError(
+                        "the recovery media target is not an exact clone",
+                        details={"reason": REASON_RECOVERY_MEDIA_CONFLICT},
+                    ) from None
+                _best_effort_remove(temp_root)
+                temp_root = None
+                return
+            # The target is absent while the per-target lock is held.  Install
+            # the complete validated tree in one rename; no target file is
+            # replaced or exposed half-copied.
+            os.rename(temp_root, target_root)
+            temp_root = None
+            parent_fd = os.open(staging_base, os.O_RDONLY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        except Exception:
+            if temp_root is not None:
+                _best_effort_remove(temp_root)
+            raise
+        finally:
+            try:
+                assert lock_fd is not None
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     def _exclusive_create(self, root: str) -> None:
         """以 O_EXCL 语义创建 0700 session 目录；已存在/竞态/非空占位 fail-closed。
