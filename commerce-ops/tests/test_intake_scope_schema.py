@@ -63,6 +63,8 @@ def test_production_resolver_scopes_each_container_and_keeps_input():
     assert root['styles']['items']['properties']['variants']['items']['properties']['fields']['items']['properties']['field_key']['enum'] == [
         field['field_key'] for field in scoped.context['target_scope_contract']['variant']]
     assert 'Contrato obligatorio por contenedor' in scoped.prompt
+    assert 'target_scope_contract' in scoped.prompt
+    assert '"allowed_empty_states"' not in scoped.prompt  # 合同仅在 context 传一次。
 
 
 def test_reviewable_key_does_not_discard_unknown_fact_but_other_enums_stay_strict():

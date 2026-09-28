@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import json
 
 from core.product_types import ProductTypeDefinition, definition_to_dict
 from core.v2.enums import FieldScope
@@ -52,11 +51,11 @@ def scoped_proposal_schema(schema: dict, definition: ProductTypeDefinition) -> t
 
 
 def scope_contract_prompt(contract: dict) -> str:
+    # Provider 已将完整 context 序列化进同一请求；这里仅引用，避免合同重复传输。
     return (
         "\nContrato obligatorio por contenedor (PRODUCT=product_fields, STYLE=styles[].fields, "
-        "VARIANT=styles[].variants[].fields): "
-        + json.dumps(contract, ensure_ascii=False, separators=(",", ":"))
-        + "\nNo copies nombres de variantes a dimensiones. Color descriptivo no sustituye "
+        "VARIANT=styles[].variants[].fields): usa target_scope_contract del contexto estructurado."
+        "\nNo copies nombres de variantes a dimensiones. Color descriptivo no sustituye "
         "color/size de identidad. Si no hay dimensión confirmada, omite la propiedad.\n"
     )
 
