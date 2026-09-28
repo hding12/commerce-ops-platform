@@ -80,6 +80,8 @@ export const REVIEW_ACTIONS = Object.freeze([
   "switch_product_type",
   "edit_variant_color",
   "edit_variant_size",
+  "auto_repair_fields",
+  "resolve_field",
 ]);
 
 //: VLM 运行状态（data.ai.status，D1 投影）→ 中文。
@@ -785,9 +787,56 @@ export function reviewActionParams(action, args) {
     case "edit_variant_color":
     case "edit_variant_size":
       return editVariantDimensionParams(args);
+    case "auto_repair_fields":
+      return {};
+    case "resolve_field":
+      return resolveFieldParams(args);
     default:
       throw new Error("unknown review action");
   }
+}
+
+function resolveFieldParams(args) {
+  const scope = args.source_scope;
+  const action = args.action;
+  if (!["product", "style", "variant"].includes(scope)) {
+    throw new Error("field source scope is invalid");
+  }
+  if (!["map", "note", "ignore"].includes(action)) {
+    throw new Error("field resolution action is invalid");
+  }
+  if (typeof args.source_field_key !== "string" || !args.source_field_key.trim()) {
+    throw new Error("source field key is required");
+  }
+  const params = {
+    source_scope: scope,
+    source_field_key: args.source_field_key,
+    action,
+  };
+  if (scope === "style") {
+    if (!isOpaqueToken(args.source_style_id)) throw new Error("source style id is required");
+    params.source_style_id = args.source_style_id;
+  } else if (scope === "variant") {
+    if (!isOpaqueToken(args.source_variant_id)) throw new Error("source variant id is required");
+    params.source_variant_id = args.source_variant_id;
+  }
+  if (action !== "map") return params;
+  if (!["product", "style", "variant"].includes(args.target_scope)) {
+    throw new Error("field target scope is required");
+  }
+  if (typeof args.target_field_key !== "string" || !args.target_field_key.trim()) {
+    throw new Error("target field key is required");
+  }
+  params.target_scope = args.target_scope;
+  params.target_field_key = args.target_field_key;
+  if (args.target_scope === "style") {
+    if (!isOpaqueToken(args.target_style_id)) throw new Error("target style id is required");
+    params.target_style_id = args.target_style_id;
+  } else if (args.target_scope === "variant") {
+    if (!isOpaqueToken(args.target_variant_id)) throw new Error("target variant id is required");
+    params.target_variant_id = args.target_variant_id;
+  }
+  return params;
 }
 
 function scopeFieldParams(args) {

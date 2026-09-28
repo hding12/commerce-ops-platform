@@ -401,6 +401,22 @@ const out = {
     source_scope: "variant", source_variant_id: "v1", source_field_key: "material",
     action: "map", target_scope: "style", target_style_id: "s1", target_field_key: "material",
   }),
+  fieldActionsRecognized: m.isReviewAction("auto_repair_fields") && m.isReviewAction("resolve_field"),
+  fieldAutoParams: m.reviewActionParams("auto_repair_fields", { forged: "ignored" }),
+  fieldResolveMapParams: m.reviewActionParams("resolve_field", {
+    source_scope: "variant", source_variant_id: "v1", source_field_key: "material",
+    action: "map", target_scope: "style", target_style_id: "s1", target_field_key: "material",
+  }),
+  fieldResolveNoteParams: m.reviewActionParams("resolve_field", {
+    source_scope: "product", source_field_key: "material", action: "note",
+    target_scope: "variant", target_variant_id: "forged", target_field_key: "forged",
+  }),
+  fieldResolveRejectsMissingTarget: throws(() => m.reviewActionParams("resolve_field", {
+    source_scope: "variant", source_variant_id: "v1", source_field_key: "material", action: "map",
+  })),
+  fieldResolveRejectsBadAction: throws(() => m.reviewActionParams("resolve_field", {
+    source_scope: "product", source_field_key: "material", action: "random",
+  })),
   aiStart: m.aiStartBody(3, "apparel"),
   aiStartHasExpected: has(m.aiStartBody(3, "apparel"), "expected_version"),
   aiStartNoVersionKey: !has(m.aiStartBody(3, "apparel"), "version"),
@@ -820,6 +836,17 @@ def test_intake_js_field_repair_actions_and_projection_ui(tmp_path: Path) -> Non
     }
     assert facts["fieldResolveBody"]["action"] == "resolve_field"
     assert facts["fieldResolveBody"]["params"]["target_field_key"] == "material"
+    assert facts["fieldActionsRecognized"] is True
+    assert facts["fieldAutoParams"] == {}
+    assert facts["fieldResolveMapParams"] == {
+        "source_scope": "variant", "source_variant_id": "v1", "source_field_key": "material",
+        "action": "map", "target_scope": "style", "target_style_id": "s1", "target_field_key": "material",
+    }
+    assert facts["fieldResolveNoteParams"] == {
+        "source_scope": "product", "source_field_key": "material", "action": "note",
+    }
+    assert facts["fieldResolveRejectsMissingTarget"] is True
+    assert facts["fieldResolveRejectsBadAction"] is True
     js = _INT_AKE_JS.read_text(encoding="utf-8")
     for text in (
         "需要整理的字段", "自动整理无歧义字段", "确认映射",
