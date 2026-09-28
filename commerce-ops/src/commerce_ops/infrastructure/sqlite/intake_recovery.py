@@ -475,6 +475,34 @@ class SQLiteIntakeRecoveryRepository:
                     or encode_session(stored_source) != encode_session(source_session)
                 ):
                     raise _conflict("source_session_changed")
+                terminal = conn.execute(
+                    "SELECT status FROM mutation_journal WHERE mutation_id = ?",
+                    (stored_source.mutation_id,),
+                ).fetchone()
+                if terminal is not None and terminal["status"] == "aborted":
+                    # Read-only reuse of an administrator's completed recovery;
+                    # the normal Web path cannot terminate a journal record.
+                    _require_abort_schema(conn)
+                    _require_abort_checkpoint(conn, stored_source)
+                    resolved = _session_locked(conn, child_session.session_id)
+                    if resolved is None or (
+                        resolved.recovery_of_session_id != stored_source.session_id
+                        or resolved.recovery_of_mutation_id != stored_source.mutation_id
+                        or resolved.recovery_of_apply_plan_sha256 != stored_source.apply_plan_sha256
+                    ):
+                        raise _conflict("aborted_recovery_missing_child_or_audit")
+                    _require_review_audit(conn, resolved.session_id)
+                    audit = conn.execute(
+                        "SELECT action, object_type, object_id, result FROM audit_events WHERE event_id = ?",
+                        (f"recovery-abort-audit-{resolved.session_id}",),
+                    ).fetchone()
+                    if audit is None or audit["action"] != RECOVERY_ABORT_OPERATION or (
+                        audit["object_type"] != "intake.session"
+                        or audit["object_id"] != resolved.session_id
+                        or audit["result"] != AuditResult.SUCCESS.value
+                    ):
+                        raise _conflict("aborted_recovery_missing_child_or_audit")
+                    return resolved
                 product_id = _require_apply_checkpoint(conn, stored_source)
                 existing = _session_locked(conn, child_session.session_id)
                 if existing is not None:
@@ -559,6 +587,7 @@ class SQLiteIntakeRecoveryRepository:
                 _require_review_audit(conn, child.session_id)
                 _require_applied_child_identity(conn, child)
                 _assert_source_identity_side_effects(conn, stored_source, product_id)
+                _assert_no_formal_side_effects(conn, stored_source, product_id)
             return stored_source
         except (ConfigurationError, ConflictError, InvalidStateError, NotFoundError):
             raise
@@ -596,6 +625,7 @@ class SQLiteIntakeRecoveryRepository:
             _require_abort_schema(conn)
             _require_maintenance_mode(conn)
             with self._database.transaction(conn):
+                _require_maintenance_mode(conn)
                 stored_source = _session_locked(conn, source_session.session_id)
                 if stored_source is None:
                     raise NotFoundError("intake session not found", details={"reason": "source_session_missing"})
@@ -654,6 +684,10 @@ class SQLiteIntakeRecoveryRepository:
                     _assert_source_identity_side_effects(conn, stored_source, product_id)
                     _require_review_audit(conn, existing.session_id)
                     _require_applied_child_identity(conn, existing)
+                    # Association alone never exempts formal product-key
+                    # evidence. Legacy applied children require separate
+                    # investigation and cannot be terminated by this command.
+                    _assert_no_formal_side_effects(conn, stored_source, product_id)
 
                 try:
                     previous_updated_at = datetime.fromisoformat(journal_updated_at)

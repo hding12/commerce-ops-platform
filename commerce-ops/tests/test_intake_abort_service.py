@@ -137,6 +137,20 @@ def test_abort_creates_child_audit_and_terminates_journal_after_schema19(tmp_pat
     )
     assert result.created is True
     assert result.child_session.status is IntakeSessionStatus.REVIEW
+    repeated = service.resolve_failed_apply(
+        source_session_id=source.session_id, context=_admin_context(request_id="retry"),
+        expected_source_version=source.version,
+        reason="duplicate SKU failure was reviewed by maintenance", at=ABORT_AT,
+    )
+    assert repeated.created is False
+    assert repeated.child_session == result.child_session
+    web_reopen = service.create_review(
+        source_session_id=source.session_id,
+        context=ExecutionContext(actor="operator", source=Source.WEB, capabilities=(Capability.PRODUCT_WRITE,)),
+        expected_source_version=source.version, at=ABORT_AT,
+    )
+    assert web_reopen.created is False
+    assert web_reopen.child_session == result.child_session
     conn = database.connect()
     try:
         journal = conn.execute(
@@ -229,7 +243,7 @@ def test_abort_rejects_time_regression_without_child_or_journal_change(tmp_path)
     assert not os.path.exists(paths.intake_session_root(derive_recovery_session_id(source.session_id, MUTATION)))
 
 
-def test_abort_replay_returns_applied_child_without_rechecking_child_side_effects(tmp_path) -> None:
+def test_abort_rejects_legacy_applied_child_with_formal_side_effects(tmp_path) -> None:
     database = _db(tmp_path)
     if database.schema_version() < 19:
         pytest.skip("schema19 is supplied by the schema migration task")
@@ -282,17 +296,19 @@ def test_abort_replay_returns_applied_child_without_rechecking_child_side_effect
             )
     finally:
         conn.close()
-    first_abort = service.resolve_failed_apply(
-        source_session_id=source.session_id, context=_admin_context(),
-        expected_source_version=source.version, reason="reviewed duplicate SKU", at=ABORT_AT,
-    )
-    second_abort = service.resolve_failed_apply(
-        source_session_id=source.session_id, context=_admin_context(request_id="abort-retry"),
-        expected_source_version=source.version, reason="reviewed duplicate SKU", at=ABORT_AT,
-    )
-    assert first_abort.created is False and second_abort.created is False
-    assert first_abort.child_session.status is IntakeSessionStatus.APPLIED
-    assert second_abort.child_session == first_abort.child_session
+    with pytest.raises(ConflictError) as exc:
+        service.resolve_failed_apply(
+            source_session_id=source.session_id, context=_admin_context(),
+            expected_source_version=source.version, reason="reviewed duplicate SKU", at=ABORT_AT,
+        )
+    assert exc.value.details == {"reason": "formal_apply_side_effect_detected"}
+    assert sessions.get(child.session_id) == applied
+    conn = database.connect()
+    try:
+        assert conn.execute("SELECT status FROM mutation_journal WHERE mutation_id = ?", (MUTATION,)).fetchone()[0] == "needs_review"
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action = 'intake.recovery_abort'").fetchone()[0] == 0
+    finally:
+        conn.close()
 
 
 def test_abort_audit_failure_rolls_back_child_and_journal(tmp_path) -> None:
