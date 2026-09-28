@@ -1,8 +1,9 @@
 """Mutation Journal 合同（S1-01，V2 设计 4.1、6.2）。
 
-- ``MutationStatus`` **只包含** ``pending``、``completed``、``needs_review`` 三个值
-  （新增/删除须 Codex 审核）。
-- ``MutationJournalRecord`` 是不可变 journal 记录：pending → completed / needs_review
+- ``MutationStatus`` 包含 ``pending``、``completed``、``needs_review`` 与仅用于
+  ``product.apply`` 失败终止的 ``aborted``。
+- ``MutationJournalRecord`` 是不可变 journal 记录：pending → completed / needs_review，
+  以及 needs_review → aborted
   的迁移返回**新实例**，原实例不变（供审计与并发比较）。
 - ``payload_ref`` 为不透明机器引用（如待落盘的 Revision 临时产物引用），由
   S1-04 Mutation 执行器在恢复时使用；不在此层展开含义。
@@ -23,11 +24,12 @@ from .errors import InvalidArgumentError, InvalidStateError
 
 
 class MutationStatus(StrEnum):
-    """Mutation Journal 状态（冻结三值）。"""
+    """Mutation Journal 状态。``aborted`` 只表示 Product Apply 的失败终止。"""
 
     PENDING = "pending"
     COMPLETED = "completed"
     NEEDS_REVIEW = "needs_review"
+    ABORTED = "aborted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,15 +88,20 @@ class MutationJournalRecord:
             )
         object.__setattr__(self, "completed_at", completed_at)
         reason = clean_free_text(self.needs_review_reason, field="needs_review_reason")
-        if self.status is MutationStatus.NEEDS_REVIEW and reason is None:
+        if self.status in (MutationStatus.NEEDS_REVIEW, MutationStatus.ABORTED) and reason is None:
             raise InvalidArgumentError(
-                "a needs_review journal record requires a reason",
+                "a review or aborted journal record requires a reason",
                 details={"field": "needs_review_reason", "reason": "missing"},
             )
-        if self.status is not MutationStatus.NEEDS_REVIEW and reason is not None:
+        if self.status not in (MutationStatus.NEEDS_REVIEW, MutationStatus.ABORTED) and reason is not None:
             raise InvalidStateError(
-                "needs_review_reason is only allowed for needs_review records",
+                "needs_review_reason is only allowed for needs_review or aborted records",
                 details={"field": "needs_review_reason", "reason": "invalid_status"},
+            )
+        if self.status is MutationStatus.ABORTED and self.operation != "product.apply":
+            raise InvalidStateError(
+                "only product.apply journal records can be aborted",
+                details={"field": "operation", "reason": "invalid_aborted_operation"},
             )
         object.__setattr__(self, "needs_review_reason", reason)
 
@@ -146,6 +153,30 @@ class MutationJournalRecord:
             status=MutationStatus.NEEDS_REVIEW,
             updated_at=at,
             needs_review_reason=cleaned,
+        )
+
+    def mark_aborted(self, *, at: datetime | None = None) -> "MutationJournalRecord":
+        """needs_review → aborted（仅 ``product.apply``；保留原失败原因）。"""
+        if self.status is not MutationStatus.NEEDS_REVIEW:
+            raise InvalidStateError(
+                "only needs_review journal records can be aborted",
+                details={"field": "status", "reason": "invalid_transition"},
+            )
+        if self.operation != "product.apply":
+            raise InvalidStateError(
+                "only product.apply journal records can be aborted",
+                details={"field": "operation", "reason": "invalid_aborted_operation"},
+            )
+        at = ensure_aware_datetime(at, field="at") if at is not None else utc_now()
+        if at < self.updated_at:
+            raise InvalidStateError(
+                "abort timestamp must not be earlier than updated_at",
+                details={"field": "at", "reason": "invalid_timeline"},
+            )
+        return replace(
+            self,
+            status=MutationStatus.ABORTED,
+            updated_at=at,
         )
 
     def to_public(self) -> dict[str, Any]:

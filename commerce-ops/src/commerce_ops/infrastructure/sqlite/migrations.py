@@ -326,6 +326,59 @@ CREATE UNIQUE INDEX uq_mutation_journal_idempotency_key
     WHERE idempotency_key IS NOT NULL
 """
 
+# ---------------------------------------------------------------- 版本 19（Product Apply 失败终止）
+
+# v1 的 journal DDL 保持不变；v19 以同名临时表无损重建约束。创建新父表时
+# 原表仍在，DROP/RENAME 发生在同一延迟外键事务中，避免子表外键短暂跟随到
+# ``*_old`` 名称。reason 继续保留 NEEDS_REVIEW 的失败原因，并允许 ABORTED。
+_MUTATION_JOURNAL_V19_DDL = """
+CREATE TABLE mutation_journal_new (
+    mutation_id          TEXT PRIMARY KEY NOT NULL
+                         CHECK (mutation_id <> ''),
+    operation            TEXT NOT NULL
+                         CHECK (operation <> ''),
+    status               TEXT NOT NULL
+                         CHECK (status IN ('pending', 'completed', 'needs_review', 'aborted')),
+    idempotency_key      TEXT
+                         CHECK (idempotency_key IS NULL OR idempotency_key <> ''),
+    payload_ref          TEXT
+                         CHECK (payload_ref IS NULL OR payload_ref <> ''),
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    completed_at         TEXT,
+    needs_review_reason  TEXT
+                         CHECK (needs_review_reason IS NULL OR needs_review_reason <> ''),
+    CHECK (completed_at IS NULL OR status = 'completed'),
+    CHECK (status <> 'completed' OR completed_at IS NOT NULL),
+    CHECK (completed_at IS NULL OR completed_at >= created_at),
+    CHECK (needs_review_reason IS NULL OR status IN ('needs_review', 'aborted')),
+    CHECK (status NOT IN ('needs_review', 'aborted') OR needs_review_reason IS NOT NULL),
+    CHECK (status <> 'aborted' OR operation = 'product.apply'),
+    CHECK (updated_at >= created_at)
+)
+"""
+
+_MUTATION_JOURNAL_V19_COPY_DDL = """
+INSERT INTO mutation_journal_new (
+    mutation_id, operation, status, idempotency_key, payload_ref,
+    created_at, updated_at, completed_at, needs_review_reason
+)
+SELECT mutation_id, operation, status, idempotency_key, payload_ref,
+       created_at, updated_at, completed_at, needs_review_reason
+FROM mutation_journal
+"""
+
+_MUTATION_JOURNAL_V19_FK_GUARD_DDL = """
+CREATE TEMP TABLE mutation_journal_v19_fk_guard (
+    violation_count INTEGER NOT NULL CHECK (violation_count = 0)
+)
+"""
+
+_MUTATION_JOURNAL_V19_FK_GUARD_INSERT_DDL = """
+INSERT INTO mutation_journal_v19_fk_guard (violation_count)
+SELECT count(*) FROM pragma_foreign_key_check
+"""
+
 _PRODUCT_REVISIONS_DDL = """
 CREATE TABLE product_revisions (
     revision_id           TEXT PRIMARY KEY NOT NULL
@@ -3888,6 +3941,24 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _PRODUCT_STRUCTURE_INTENTS_DDL,
             _PRODUCT_STRUCTURE_INTENTS_NO_UPDATE_DDL,
             _PRODUCT_STRUCTURE_INTENTS_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=19,
+        name="enable-aborted-product-apply-mutations",
+        statements=(
+            # 保持 foreign_keys=ON；仅推迟本事务内 DROP/RENAME 期间的检查。
+            "PRAGMA defer_foreign_keys = ON",
+            _MUTATION_JOURNAL_V19_DDL,
+            _MUTATION_JOURNAL_V19_COPY_DDL,
+            "DROP TABLE mutation_journal",
+            "ALTER TABLE mutation_journal_new RENAME TO mutation_journal",
+            _UQ_MUTATION_JOURNAL_IDEMPOTENCY_KEY_DDL,
+            # 在关闭 deferred FK 前先让 SQLite 对全库当前引用做显式零计数校验。
+            _MUTATION_JOURNAL_V19_FK_GUARD_DDL,
+            _MUTATION_JOURNAL_V19_FK_GUARD_INSERT_DDL,
+            "DROP TABLE mutation_journal_v19_fk_guard",
+            "PRAGMA defer_foreign_keys = OFF",
         ),
     ),
 )

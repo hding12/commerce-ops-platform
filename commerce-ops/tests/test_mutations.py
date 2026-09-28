@@ -32,11 +32,12 @@ def _record(**overrides: object) -> MutationJournalRecord:
     return MutationJournalRecord(**defaults)  # type: ignore[arg-type]
 
 
-def test_mutation_status_frozen_to_three_values() -> None:
+def test_mutation_status_values_include_product_apply_abort() -> None:
     assert {status.value for status in MutationStatus} == {
         "pending",
         "completed",
         "needs_review",
+        "aborted",
     }
 
 
