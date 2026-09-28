@@ -2392,7 +2392,8 @@ function initSessionPage() {
       const autoButton = el("button", {
         class: "button button-primary write-action",
         type: "button",
-        text: count > 0 ? `自动整理无歧义字段（${count}项）` : "自动整理无歧义字段",
+        text: repair.upgrade_available ? "更新通用字段规则并自动整理"
+          : count > 0 ? `自动整理无歧义字段（${count}项）` : "自动整理无歧义字段",
         disabled: !reviewable,
         "data-business-disabled": reviewable ? "0" : "1",
       });
