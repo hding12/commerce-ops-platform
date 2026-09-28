@@ -43,6 +43,9 @@ from commerce_ops.infrastructure.paths import DataPaths
 from commerce_ops.infrastructure.sqlite.repositories import (
     SQLiteMutationJournalRepository,
 )
+from commerce_ops.infrastructure.sqlite.migrations import (
+    current_schema_version as _current_schema_version,
+)
 
 _DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 _SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
@@ -190,9 +193,15 @@ def _row_by_id(payload: dict, check_id: str) -> dict:
 
 def test_module_import_has_zero_env_file_network_side_effects(tmp_path) -> None:
     """隔离子进程导入：零 env/文件/网络副作用，不引入 web/FastAPI 依赖。"""
-    src = str(Path(__file__).resolve().parents[2] / "src")
+    worktree_root = Path(__file__).resolve().parents[2]
+    source_roots = [
+        str(worktree_root / "commerce-ops" / "src"),
+        str(worktree_root / "product-core" / "app-src" / "src"),
+        str(worktree_root / "product-core" / "tool-src" / "src"),
+        str(worktree_root / "product-ingest" / "src"),
+    ]
     script = (
-        "import sys;"
+        f"import sys; sys.path[:0] = {source_roots!r};"
         " import commerce_ops.cli.system as s;"
         " assert 'commerce_ops.web' not in sys.modules;"
         " assert 'fastapi' not in sys.modules and 'starlette' not in sys.modules;"
@@ -203,7 +212,6 @@ def test_module_import_has_zero_env_file_network_side_effects(tmp_path) -> None:
     )
     probe_dir = tmp_path / "probe"
     env = {
-        "PYTHONPATH": src,
         "PYTHONDONTWRITEBYTECODE": "1",
         "PATH": os.environ.get("PATH", ""),
     }
@@ -800,6 +808,7 @@ def _patch_operator(
 
 def _current_binding_map(config: RuntimeConfig, repo_root: str, lock_bytes: bytes) -> dict[str, object]:
     """按生产探针同一派生规则计算当前绑定（S7-05A；合成源仅用于测试）。"""
+    schema_version = _current_schema_version()
     realpath_hash = _data_root_realpath_hash(config.data_root)
     return {
         "source_commit": "0" * 40,  # 调用方以实际 commit 覆盖
@@ -811,8 +820,8 @@ def _current_binding_map(config: RuntimeConfig, repo_root: str, lock_bytes: byte
         "data_root": {
             "realpath_hash": realpath_hash,
             "data_root_id": _data_root_id_of(realpath_hash),
-            "db_schema_version": "17",
-            "migration_head": _migration_head_of(17),
+            "db_schema_version": str(schema_version),
+            "migration_head": _migration_head_of(schema_version),
         },
     }
 
