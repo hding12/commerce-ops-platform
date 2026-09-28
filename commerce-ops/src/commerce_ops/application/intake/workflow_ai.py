@@ -131,14 +131,20 @@ _FIELD_AI_SCHEMA: dict[str, Any] = {
     },
 }
 
-#: Variant Schema。``color`` / ``size`` 刻意**不**声明（PureSchemaValidator 无 nullable
-#: 联合类型；null=维度不适用由 ``map_ai_proposal`` 严格解释，避免把“不适用”误判为失败）。
+#: 维度为可选受控对象；无维度时省略。归一化先删除可选 null，严格映射仍兼容历史 null。
+_CONTROLLED_AI_SCHEMA = {
+    "type": "object",
+    "required": ["code", "label_es"],
+    "properties": {"code": {"type": "string"}, "label_es": {"type": "string"}},
+}
 _VARIANT_AI_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["variant_id", "review_name"],
     "properties": {
         "variant_id": {"type": "string"},
         "review_name": {"type": "string"},
+        "color": _CONTROLLED_AI_SCHEMA,
+        "size": _CONTROLLED_AI_SCHEMA,
         "fields": {"type": "array", "items": _FIELD_AI_SCHEMA},
         "hero_media_ids": {"type": "array", "items": {"type": "string"}},
         "detail_media_ids": {"type": "array", "items": {"type": "string"}},

@@ -688,7 +688,7 @@ class StartGenerationService:
         prompt / JSON-safe context / 媒体 —— 任何非法都在零 CAS 下失败。
         """
         try:
-            return AiRunRequest(
+            request = AiRunRequest(
                 run_id=command.run_id,
                 profile=config.profile,
                 prompt=config.prompt,
@@ -696,6 +696,12 @@ class StartGenerationService:
                 context=ai_input.context,
                 media=ai_input.media,
             )
+            build_target = getattr(self._config, "build_target_request", None)
+            if callable(build_target):
+                request = build_target(request, command.product_type_key, config.adapter_version)
+                if not isinstance(request, AiRunRequest):
+                    raise _config("request", _REASON_REQUEST_INVALID, "invalid scoped generation request")
+            return request
         except InvalidArgumentError:
             raise
         except Exception as exc:
