@@ -4,11 +4,12 @@
 
 - 注册表：migration 16 名称 ``create-channel-media-uploads`` 连续追加在
   index 15（版本连续、无重复、名称唯一）；历史 migration 1–15 的语句/checksum
-  不改写（重建校验与注册一致）；当前尾版已推进到 migration 17
-  （``create-write-authorization`` 的 ``write_authorization`` 表，见
+  不改写（重建校验与注册一致）；当前尾版已推进到 migration 19
+  （``enable-aborted-product-apply-mutations``，并保留
+  ``create-write-authorization`` 的 ``write_authorization`` 表，见
   ``test_sqlite_database.py``/write-authorization 测试）。本文件仍验证 v16 自身
   命名阶段增量语义。
-- fresh 0→当前尾版 v17：整批应用、幂等重跑、schema_version、单张 STRICT
+- fresh 0→当前尾版 v19：整批应用、幂等重跑、schema_version、单张 STRICT
   ``channel_media_uploads`` 表列形状、UNIQUE (channel_account_key, sha256)、
   integrity 与 foreign_key_check。
 - v15 旧台账升级：只追加应用 version 16，旧台账行 name/checksum 不动。
@@ -170,24 +171,25 @@ def _insert_pending(
         conn.close()
 
 
-# ------------------------------------------------------------ 注册表（v16 index15 / v17 尾版）
+# ------------------------------------------------------------ 注册表（v16 index15 / v17 历史 / v19 尾版）
 
 
-def test_registry_is_contiguous_and_v17_write_authorization_at_tail() -> None:
-    """完整注册表连续；migration 16 在 index 15 追加，当前尾版为 migration 17
-    write_authorization；历史版本语句/checksum 不被改写。"""
+def test_registry_is_contiguous_and_v17_write_authorization_is_preserved() -> None:
+    """完整注册表连续；migration 16/17 的历史身份保留，当前尾版为 migration 19。"""
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(range(1, 19))
-    assert len({migration.name for migration in registered}) == 18
+    assert [migration.version for migration in registered] == list(range(1, len(registered) + 1))
+    assert len({migration.name for migration in registered}) == len(registered)
     # migration 16（本文件命名阶段）在 index 15，identity 冻结未被改写。
     assert registered[15].version == 16
     assert registered[15].name == _V16_NAME
     # v15（guarded delete）在 index 14 保持冻结，名称不被改写。
     assert registered[14].version == 15
     assert registered[14].name == "enable-discard-of-unstarted-reallocation-plans"
-    # migration 17（S7-05A）在 index 16 追加为当前尾版。
+    # migration 17（S7-05A）在 index 16 保留为历史版本。
     assert registered[16].version == 17
     assert registered[16].name == _V17_NAME
+    assert registered[-1].version == 19
+    assert registered[-1].name == "enable-aborted-product-apply-mutations"
     # 重建校验：checksum 由语句文本稳定派生，注册与重建一致（历史不改写）。
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)
@@ -216,16 +218,17 @@ def test_migration_16_statements_cover_table_triggers_and_constraints() -> None:
         assert fragment in text, fragment
 
 
-# ------------------------------------------------------------ fresh 0→当前尾版（v17）
+# ------------------------------------------------------------ fresh 0→当前尾版（v19）
 
 
 def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -> None:
-    """fresh migrate 完整应用至当前尾版 v17（v16 channel media + v17
-    write_authorization）；表/trigger 齐备且幂等、只读检查 ok。"""
+    """fresh migrate 完整应用至当前尾版 v19（保留 v16/v17 表）；表/trigger
+    齐备且幂等、只读检查 ok。"""
     database = SQLiteDatabase(db_path)
     assert database.schema_version() == 0
-    assert database.migrate() == tuple(range(1, 19))
-    assert database.schema_version() == 18
+    expected = tuple(migration.version for migration in get_migrations())
+    assert database.migrate() == expected
+    assert database.schema_version() == expected[-1]
     assert _UPLOAD_TABLE in _tables(db_path)
     assert _UPLOAD_TRIGGERS <= _triggers(db_path)
     assert _WRITE_AUTH_TABLE in _tables(db_path)
@@ -233,7 +236,7 @@ def test_fresh_migrate_applies_through_current_tail_and_is_idempotent(db_path) -
     assert database.integrity_check()[0].detail == "ok"
     assert database.foreign_key_check() == ()
     assert database.migrate() == ()
-    assert len(_ledger(db_path)) == 18
+    assert len(_ledger(db_path)) == len(expected)
     assert _count(db_path) == 0
 
 

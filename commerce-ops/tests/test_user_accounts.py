@@ -3,7 +3,8 @@
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模正反例，无 fuzz）：
 
 - migration 14：首建幂等/重复执行空元组；v14 不再为尾版（当前尾版为
-  migration 17 ``create-write-authorization``），仍验证 v14 台账 name/checksum
+  migration 19 ``enable-aborted-product-apply-mutations``），仍验证 v14 台账
+  name/checksum
   不被改写、users 表与 no-delete/username-immutable trigger 存在、checksum 漂移
   fail-closed、DB CHECK 防御（角色白名单、enabled 0/1、username 冻结规则、时间线）。
 - Application DTO/清洗规则：username 冻结规则边界（首字符允许点/下划线/连字符、
@@ -122,17 +123,18 @@ def test_migration_14_applies_idempotently_and_no_longer_tail(db_path) -> None:
     db = SQLiteDatabase(db_path)
     real = get_migrations()
     assert db.schema_version() == 0
-    assert db.migrate() == tuple(range(1, 18))
-    assert db.schema_version() == 17
+    expected = tuple(migration.version for migration in get_migrations())
+    assert db.migrate() == expected
+    assert db.schema_version() == expected[-1]
     assert db.migrate() == ()  # 幂等：重复执行不重复写
-    assert current_schema_version() == 17
+    assert current_schema_version() == expected[-1]
     # migration 14（users）仍冻结在 index 13，名称不被改写。
     assert real[13].version == 14
     assert real[13].name == "create-user-accounts"
-    # 当前尾版已推进到 migration 17（S7-05A write_authorization）。
+    # 当前尾版已推进到 migration 19（Product Apply aborted journal）。
     tail = get_migrations()[-1]
-    assert tail.version == 17
-    assert tail.name == "create-write-authorization"
+    assert tail.version == 19
+    assert tail.name == "enable-aborted-product-apply-mutations"
     conn = _raw(db_path)
     try:
         row = conn.execute(

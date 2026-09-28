@@ -114,8 +114,8 @@ def _binding(**overrides: object) -> dict[str, object]:
         "data_root": {
             "realpath_hash": _h("data-root"),
             "data_root_id": "root-000000000000000000000000",
-            "db_schema_version": "17",
-            "migration_head": "17:create-write-authorization",
+            "db_schema_version": "19",
+            "migration_head": "19:enable-aborted-product-apply-mutations",
         },
     }
     for key, value in overrides.items():
@@ -190,8 +190,8 @@ def _cli_admin(actor: str = "admin-1", **overrides: object) -> ExecutionContext:
 def _health(**overrides: object) -> RuntimeHealth:
     values: dict[str, object] = {
         "schema_current": True,
-        "database_version": 17,
-        "registry_version": 17,
+        "database_version": 19,
+        "registry_version": 19,
         "layout_safe": True,
         "integrity_ok": True,
         "foreign_keys_ok": True,
@@ -1248,7 +1248,7 @@ def test_runtime_health_source_healthy_and_lock_detection(tmp_path) -> None:
     )
     health = health_source.snapshot()
     assert health.schema_current is True
-    assert health.database_version == 18 and health.registry_version == 18
+    assert health.database_version == 19 and health.registry_version == 19
     assert health.layout_safe is True
     assert health.integrity_ok is True and health.foreign_keys_ok is True
     assert health.pending_journal_count == 0 and health.needs_review_journal_count == 0
@@ -1347,8 +1347,8 @@ def test_runtime_binding_probe_derives_deterministic_binding(tmp_path) -> None:
             "data_root": {
                 "realpath_hash": data_root_realpath_hash(config.data_root),
                 "data_root_id": data_root_id_of(data_root_realpath_hash(config.data_root)),
-                "db_schema_version": "18",
-                "migration_head": "18:create-product-structure-intents",
+                "db_schema_version": "19",
+                "migration_head": "19:enable-aborted-product-apply-mutations",
             },
         }
     )
