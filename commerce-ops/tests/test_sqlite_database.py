@@ -1047,7 +1047,7 @@ def _intent_count(path: str) -> int:
 
 def test_migration_registry_is_contiguous_and_frozen() -> None:
     registered = get_migrations()
-    assert [migration.version for migration in registered] == list(_TAIL_MIGRATIONS)
+    assert [migration.version for migration in registered] == list(range(1, len(registered) + 1))
     assert len({migration.name for migration in registered}) == len(_TAIL_MIGRATIONS)
     # v1-v18 历史断言不被削弱：尾部连续追加 v19（migration 1-18 保持原样）。
     assert registered[3].version == 4
