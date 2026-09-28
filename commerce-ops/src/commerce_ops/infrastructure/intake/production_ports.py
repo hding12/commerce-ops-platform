@@ -134,7 +134,7 @@ from commerce_ops.application.intake.sku_preflight import (
     preflight_sku_allocation,
 )
 from commerce_ops.application.intake.generic_adapter import (
-    GENERIC_ADAPTER_VERSION,
+    GENERIC_ADAPTER_VERSIONS,
     GENERIC_FACT_GROUPS,
     GENERIC_MISSING_FACTS_WARNING,
     generic_product_type_keys,
@@ -1506,26 +1506,19 @@ class ConfiguredIntakeGenerationResolver:
                 "target product type definition is unavailable",
                 details={"reason": REASON_PRODUCT_TYPE_UNCONFIGURED},
             )
-        field_keys = sorted(field.field_key for field in definition.fields)
-        schema = request.schema
-        product_fields = schema.get("properties", {}).get("product_fields")
-        if isinstance(product_fields, dict):
-            items = product_fields.get("items")
-            if isinstance(items, dict):
-                properties = items.get("properties")
-                if isinstance(properties, dict) and "field_key" in properties:
-                    properties["field_key"] = {
-                        "type": "string", "enum": field_keys,
-                    }
+        from commerce_ops.application.intake.schema_contract import (
+            scoped_proposal_schema, scope_contract_prompt,
+        )
+        schema, scope_contract = scoped_proposal_schema(request.schema, definition)
         context = request.context
         context["target_product_type_key"] = product_type_key
         context["target_adapter_version"] = adapter_version
-        context["target_field_keys"] = field_keys
+        context["target_field_keys"] = sorted(field.field_key for field in definition.fields)
+        context["target_scope_contract"] = scope_contract
         prompt = (
             self._settings.prompt
             + "\nTipo objetivo exacto: " + product_type_key
-            + ". Usa únicamente estos field_key: " + ", ".join(field_keys)
-            + ". No devuelvas campos de otro tipo.\n"
+            + scope_contract_prompt(scope_contract)
         )
         return AiRunRequest(
             run_id=request.run_id,
@@ -1728,10 +1721,7 @@ class IntakeSubmissionPreparationAdapter:
         generic_multi_style = (
             len(proposal.styles) > 1
             and proposal.product_type_key in generic_product_type_keys()
-            and proposal.adapter_version in {
-                GENERIC_ADAPTER_VERSION,
-                PENDING_ADAPTER_VERSION,
-            }
+            and proposal.adapter_version in (GENERIC_ADAPTER_VERSIONS | {PENDING_ADAPTER_VERSION})
         )
         if len(proposal.styles) != 1 and not generic_multi_style:
             raise InvalidStateError(

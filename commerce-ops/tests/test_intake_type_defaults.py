@@ -25,6 +25,8 @@ from commerce_ops.application.intake.contracts import (
     IntakeSessionStatus,
     PENDING_PRODUCT_TYPE_KEY,
 )
+from commerce_ops.application.intake.normalization import normalize_intake_output
+from commerce_ops.application.intake.schema_contract import IntakeReviewableSchemaValidator
 from commerce_ops.application.intake.workflow_ai import (
     INTAKE_PROPOSAL_SCHEMA,
     IntakeAiWorkflowService,
@@ -147,7 +149,8 @@ def _started(provider: _Provider, resolver: ConfiguredIntakeGenerationResolver):
         input_manifest_json=b'{"lang":"es-CL"}', at=T0))
     workflow = IntakeAiWorkflowService(
         sessions=repo,
-        ai_service=AiService(provider=provider),
+        ai_service=AiService(provider=provider, output_normalizer=normalize_intake_output,
+                            validator=IntakeReviewableSchemaValidator()),
         product_type_defaults=resolver,
     )
     profile = _profile()
@@ -238,7 +241,8 @@ def test_second_generation_failure_keeps_previous_review_draft() -> None:
     assert prior.status is IntakeSessionStatus.REVIEW
     second_provider = _Provider([_proposal(candidate="leggings"), "not-json"])
     workflow = IntakeAiWorkflowService(
-        sessions=repo, ai_service=AiService(provider=second_provider),
+        sessions=repo, ai_service=AiService(provider=second_provider, output_normalizer=normalize_intake_output,
+                                            validator=IntakeReviewableSchemaValidator()),
         product_type_defaults=resolver)
     running = workflow.start(
         session_id=prior.session_id, expected_version=prior.version,

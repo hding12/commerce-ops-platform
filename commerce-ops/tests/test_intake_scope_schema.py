@@ -58,8 +58,10 @@ def test_production_resolver_scopes_each_container_and_keeps_input():
     assert 'target_scope_contract' in scoped.context
     assert 'target_scope_contract' not in request.context
     root = scoped.schema['properties']
-    assert root['product_fields']['items']['properties']['field_key']['enum'] != (
-        root['styles']['items']['properties']['variants']['items']['properties']['fields']['items']['properties']['field_key']['enum'])
+    assert root['product_fields']['items']['properties']['field_key']['enum'] == [
+        field['field_key'] for field in scoped.context['target_scope_contract']['product']]
+    assert root['styles']['items']['properties']['variants']['items']['properties']['fields']['items']['properties']['field_key']['enum'] == [
+        field['field_key'] for field in scoped.context['target_scope_contract']['variant']]
     assert 'Contrato obligatorio por contenedor' in scoped.prompt
 
 
