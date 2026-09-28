@@ -70,7 +70,7 @@ def _text(value: str) -> str:
     return _canon({"state": "value", "value": {"locale": "es-CL", "value": value}})
 
 
-def _field(key: str, value: str = "algodón") -> ProposalField:
+def _field(key: str, value: str = "algodón", *, warnings=()) -> ProposalField:
     return ProposalField(
         field_key=key,
         value_json=_text(value),
@@ -79,6 +79,7 @@ def _field(key: str, value: str = "algodón") -> ProposalField:
         explanation_zh="审核稿字段",
         confidence=Confidence.HIGH,
         evidence=(EvidenceItem("image", "media_1", "图片证据"),),
+        warning_codes=tuple(warnings),
     )
 
 
@@ -133,6 +134,19 @@ def _pending_registry():
             sku_category_code="GNR", adapter_version=GENERIC_ADAPTER_VERSION,
         ),
     ))
+
+
+def _production_pending_resolver() -> ConfiguredIntakeGenerationResolver:
+    settings = IntakeGenerationSettings(
+        profile_key="intake_proposal_e2e",
+        provider_kind="openai_compatible",
+        base_url="https://models.example.invalid/v1",
+        model="intake-model",
+        capabilities=("text", "vision"),
+        prompt="Devuelve el Proposal JSON de prueba.",
+        adapter_versions={PENDING_PRODUCT_TYPE_KEY: GENERIC_ADAPTER_VERSION},
+    )
+    return ConfiguredIntakeGenerationResolver(settings, _pending_registry())
 
 
 class _Repo(IntakeSessionRepository):
@@ -254,25 +268,19 @@ def test_pending_ai_workflow_runs_normalization_hook_before_review():
                 "hero_media_ids": [], "detail_media_ids": [],
             }],
         }],
-        product_fields=[], unused_media_ids=[],
+        product_fields=[
+            {"field_key": "material", "value": {"state": "value", "value": {"locale": "es-CL", "value": "producto"}},
+             "label_zh": "材质", "explanation_zh": "商品材质", "confidence": "high", "evidence": []},
+        ],
+        unused_media_ids=[],
     )
     repo = _AiRepo()
     _ai_draft_session(repo)
     provider = _AiFakeProvider(raw_text=json.dumps(data))
-    settings = IntakeGenerationSettings(
-        profile_key="intake_proposal_e2e",
-        provider_kind="openai_compatible",
-        base_url="https://models.example.invalid/v1",
-        model="intake-model",
-        capabilities=("text", "vision"),
-        prompt="Devuelve el Proposal JSON de prueba.",
-        adapter_versions={PENDING_PRODUCT_TYPE_KEY: GENERIC_ADAPTER_VERSION},
-    )
     service = IntakeAiWorkflowService(
         sessions=repo,
         ai_service=AiService(provider=provider),
-        product_type_defaults=ConfiguredIntakeGenerationResolver(
-            settings, _pending_registry()),
+        product_type_defaults=_production_pending_resolver(),
     )
     service.start(
         session_id="isn_1", expected_version=0, context=_ai_editor(),
@@ -286,12 +294,46 @@ def test_pending_ai_workflow_runs_normalization_hook_before_review():
     assert finished.status is IntakeSessionStatus.REVIEW
     assert finished.proposal is not None
     assert finished.proposal.adapter_version == GENERIC_ADAPTER_VERSION
-    assert [field.field_key for field in finished.proposal.product_fields] == ["categoria"]
+    assert [field.field_key for field in finished.proposal.product_fields] == [
+        "material_visual", "categoria",
+    ]
+    assert finished.proposal.product_fields[0].value_json == _text("producto")
     variant_fields = finished.proposal.styles[0].variants[0].fields
     assert {field.field_key for field in variant_fields} == {"material_visual", "future_fact"}
     assert "unknown_field" in finished.proposal.errors
     assert finished.proposal.field_repair_history_json is not None
     assert len(provider.calls) == 1
+
+
+def test_brand_normalization_only_changes_brand_and_removes_system_default():
+    from commerce_ops.application.intake.workflow_ai import _normalize_resolved_brand
+
+    resolver = _production_pending_resolver()
+    raw = _ai_proposal(
+        product_fields=[
+            {"field_key": "material", "value": {"state": "value", "value": {"locale": "es-CL", "value": "raw"}},
+             "label_zh": "材质", "explanation_zh": "原始材质", "confidence": "high", "evidence": []},
+        ],
+    )
+    request = _ai_request()
+    system_default = _proposal(
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        fields=(_field("brand", "Genérica", warnings=("default_brand",)),
+                _field("material_visual", "canonical", warnings=("kept",))),
+    )
+    cleaned = _normalize_resolved_brand(system_default, raw, request, resolver)
+    assert [field.field_key for field in cleaned.product_fields] == ["material_visual"]
+    assert cleaned.product_fields[0].warning_codes == ("kept",)
+
+    real_brand = _proposal(
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        fields=(_field("brand", "Nike"), _field("material_visual", "canonical")),
+    )
+    preserved = _normalize_resolved_brand(real_brand, raw, request, resolver)
+    assert [field.field_key for field in preserved.product_fields] == [
+        "brand", "material_visual",
+    ]
+    assert preserved.product_fields[0].value_json == _text("Nike")
 
 
 def test_formal_registered_type_workflow_stays_compatible_without_repair_hook():

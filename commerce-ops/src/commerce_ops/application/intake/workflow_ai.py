@@ -504,9 +504,22 @@ def _normalize_resolved_brand(
     # ``draft`` may already contain deterministic field repair results. Merge
     # by the target field key so the normalized brand replaces its prior value
     # without discarding repaired facts or their history.
-    merged = list(draft.product_fields)
+    # normalization.py owns the brand/marca choice and default cleanup. Its
+    # output may also contain raw product facts; those are intentionally not
+    # re-applied here because field repair may already have moved or
+    # canonicalized them. Only the two brand contract keys participate.
+    normalized_brands = tuple(
+        field for field in normalized_fields if field.field_key in {"brand", "marca"}
+    )
+    merged = [
+        field for field in draft.product_fields
+        if not (
+            field.field_key in {"brand", "marca"}
+            and "default_brand" in field.warning_codes
+        )
+    ]
     indexes = {field.field_key: index for index, field in enumerate(merged)}
-    for field in normalized_fields:
+    for field in normalized_brands:
         index = indexes.get(field.field_key)
         if index is None:
             indexes[field.field_key] = len(merged)
