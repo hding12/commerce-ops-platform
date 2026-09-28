@@ -303,9 +303,11 @@ def test_credential_failure_is_stable_terminal_without_ref_or_key() -> None:
 
 
 def test_ai_application_layer_has_no_credential_resolution_path() -> None:
-    """统一 AiService 只消费 Provider + OutputValidator：Application 层不解析凭据。"""
+    """统一 AiService 只消费 Provider/Validator/纯 normalizer；Application 层不解析凭据。"""
     params = inspect.signature(AiService.__init__).parameters
-    assert set(params) == {"self", "provider", "validator"}
+    assert set(params) == {"self", "provider", "validator", "output_normalizer"}
+    assert params["output_normalizer"].default is None
+    assert "credential_resolver" not in params
     request = _request(
         schema={"type": "object"},
         profile=_profile(credential_ref=LEAK_REF),

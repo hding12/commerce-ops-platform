@@ -57,6 +57,20 @@ from typing import Any, Callable
 
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
+from core.product_types import (
+    CopyRules,
+    DimensionPolicy,
+    DimensionUsage,
+    FieldDefinition,
+    FieldType,
+    MediaRequirements,
+    ProductTypeDefinition,
+    ProductTypeRegistry,
+    ScopeFieldPolicy,
+    TextConstraint,
+    UniquenessPolicy,
+)
+from core.v2.enums import FieldScope
 
 from commerce_ops.application.ai.contracts import (
     AiCapability,
@@ -136,6 +150,67 @@ PRODUCT_TYPES: tuple[ProductTypeOption, ...] = (
         adapter_version="fixture-v2",
     ),
 )
+
+
+def _fixture_product_type_registry() -> ProductTypeRegistry:
+    """为真实 ``IntakeReviewService`` 提供最小、明确的合成字段目录。"""
+    def field(key: str, scope: FieldScope, label_es: str, label_zh: str) -> FieldDefinition:
+        return FieldDefinition(
+            field_key=key,
+            field_type=FieldType.TEXT,
+            constraints=TextConstraint(max_length=120),
+            label_es=label_es,
+            label_zh=label_zh,
+            explanation_zh="fixture synthetic field",
+            scope_policies=(ScopeFieldPolicy(
+                scope=scope,
+                required=False,
+                allowed_states=frozenset(),
+            ),),
+        )
+
+    def definition(
+        *, key: str, sku_code: str, adapter_version: str,
+        name_es: str, name_zh: str,
+    ) -> ProductTypeDefinition:
+        return ProductTypeDefinition(
+            product_type_key=key,
+            sku_category_code=sku_code,
+            name_es=name_es,
+            name_zh=name_zh,
+            adapter_version=adapter_version,
+            fields=(
+                field("brand", FieldScope.PRODUCT, "Marca", "品牌"),
+                field("material", FieldScope.VARIANT, "Material", "材质"),
+            ),
+            dimension_policy=DimensionPolicy(
+                color=DimensionUsage.NOT_USED,
+                size=DimensionUsage.NOT_USED,
+            ),
+            uniqueness=UniquenessPolicy(
+                identity_dimensions=(),
+                multiple_styles_allowed=True,
+            ),
+            copy_rules=CopyRules(name_template_fields=("brand",)),
+            media_requirements=MediaRequirements(),
+        )
+
+    return ProductTypeRegistry((
+        definition(
+            key="calzas_deportivas",
+            sku_code="CZD",
+            adapter_version="1.0.0",
+            name_es="Calzas deportivas",
+            name_zh="运动紧身裤",
+        ),
+        definition(
+            key="lamina_decorativa",
+            sku_code="LMD",
+            adapter_version="2.0.0",
+            name_es="Lámina decorativa",
+            name_zh="装饰画",
+        ),
+    ))
 
 #: 合成模型 Profile（base_url 使用保留 ``.invalid`` 域名；从不建立连接）。
 FIXTURE_BASE_URL = "https://intake-fixture.invalid/v1"
@@ -440,7 +515,10 @@ class FixtureConfigResolver:
         return IntakeGenerationConfig(
             profile=profile,
             prompt=FIXTURE_PROMPT,
-            adapter_version="fixture-v1",
+            adapter_version={
+                "calzas_deportivas": "1.0.0",
+                "lamina_decorativa": "2.0.0",
+            }.get(product_type_key, "1.0.0"),
             timeout_seconds=30.0,
         )
 
@@ -734,7 +812,11 @@ class FixtureComposition:
             workflow=self.ai_workflow,
         )
         self.generation_complete = CompleteGenerationService(workflow=self.ai_workflow)
-        self.review = IntakeReviewService(sessions=self.repo)
+        self.product_type_registry = _fixture_product_type_registry()
+        self.review = IntakeReviewService(
+            sessions=self.repo,
+            product_types=self.product_type_registry,
+        )
         self.validator = FixtureProposalValidator()
         self.validation = IntakeValidationService(
             sessions=self.repo, validator=self.validator

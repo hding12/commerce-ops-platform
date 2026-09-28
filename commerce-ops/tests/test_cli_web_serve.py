@@ -1206,7 +1206,7 @@ def test_default_intake_env_parsed_and_assembled_after_recovery(tmp_path) -> Non
     assert settings.adapter_rows == derive_intake_adapter_rows(settings.product_types)
     assert ("leggings", "1.0.0") in settings.adapter_rows
     assert ("shawl", "1.0.0") in settings.adapter_rows
-    assert ("alfombras", "0.1.0") in settings.adapter_rows
+    assert ("alfombras", "0.2.0") in settings.adapter_rows
     assert settings.generation_settings.profile.base_url == _GOOD_BASE_URL
     assert received["web_kwargs"]["intake_services"] is not None
     assert received["web_kwargs"]["channel_services"] is not None
