@@ -61,6 +61,9 @@ from commerce_ops.application.intake.category_catalog import (
 from commerce_ops.application.intake.contracts import PENDING_PRODUCT_TYPE_KEY
 from commerce_ops.application.intake.generic_adapter import (
     GENERIC_ADAPTER_VERSION,
+    GENERIC_ADAPTER_VERSION_V1,
+    GENERIC_ADAPTER_VERSION_V2,
+    GENERIC_ADAPTER_VERSIONS,
     GENERIC_FACT_ALIASES,
     GENERIC_FACT_FIELDS,
     GENERIC_FACT_FIELD_KEYS,
@@ -69,6 +72,8 @@ from commerce_ops.application.intake.generic_adapter import (
     GENERIC_MISSING_FACTS_WARNING,
     REASON_GENERIC_CATALOG_INVALID,
     build_generic_definition,
+    build_generic_definition_v1,
+    build_generic_definition_v2,
     build_intake_product_types,
     generic_product_type_keys,
     is_generic_product_type,
@@ -219,11 +224,16 @@ def test_generic_definitions_are_optional_product_text_allowing_unset() -> None:
         == tuple(sorted(GENERIC_FACT_FIELD_KEYS))
     for field in sample.fields:
         assert field.field_type is FieldType.TEXT
-        assert len(field.scope_policies) == 1
-        policy = field.scope_policies[0]
-        assert policy.scope is FieldScope.PRODUCT
-        assert policy.required is False
-        assert FieldState.UNSET in policy.allowed_states
+        expected_scopes = (
+            (FieldScope.PRODUCT,)
+            if field.field_key == "categoria"
+            else (FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT)
+        )
+        assert tuple(policy.scope for policy in field.scope_policies) == expected_scopes
+        for policy in field.scope_policies:
+            assert policy.scope in expected_scopes
+            assert policy.required is False
+            assert FieldState.UNSET in policy.allowed_states
     assert sample.dimension_policy.color is DimensionUsage.OPTIONAL
     assert sample.dimension_policy.size is DimensionUsage.OPTIONAL
     assert sample.uniqueness.multiple_styles_allowed is True
@@ -235,6 +245,29 @@ def test_generic_definitions_are_optional_product_text_allowing_unset() -> None:
     assert "待补" not in entry.name_es.value
     assert "通用" in entry.name_zh
     assert entry.name_zh
+
+
+def test_generic_versioned_definition_interfaces_preserve_legacy_scopes() -> None:
+    kwargs = {
+        "product_type_key": "versioned-generic",
+        "name_es": "Genérico",
+        "name_zh": "通用",
+        "sku_category_code": "VGN",
+    }
+    legacy = build_generic_definition_v1(**kwargs)
+    current = build_generic_definition_v2(**kwargs)
+    default = build_generic_definition(**kwargs)
+    assert GENERIC_ADAPTER_VERSION_V1 == "0.1.0"
+    assert GENERIC_ADAPTER_VERSION_V2 == "0.2.0"
+    assert GENERIC_ADAPTER_VERSIONS == frozenset({"0.1.0", "0.2.0"})
+    assert legacy.adapter_version == "0.1.0"
+    assert default == current
+    for field in legacy.fields:
+        assert tuple(p.scope for p in field.scope_policies) == (FieldScope.PRODUCT,)
+    for field in current.fields:
+        expected = (FieldScope.PRODUCT,) if field.field_key == "categoria" else (
+            FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT)
+        assert tuple(p.scope for p in field.scope_policies) == expected
 
 
 def test_is_generic_product_type_rejects_formal_definitions() -> None:

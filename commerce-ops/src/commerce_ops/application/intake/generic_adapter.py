@@ -15,18 +15,19 @@
   写法提供**兼容别名**（如 ``material``→``material_visual``、``descripcion``
   →``descripcion_factual``、``dimensiones``→``medidas``），避免模型或历史草稿
   使用别名时命中 ``unknown_field``。全部为
-  ``FieldType.TEXT``、PRODUCT 作用域、``required=False`` 且显式允许
-  ``FieldState.UNSET``（缺失允许 UNSET）——通用类目**没有**必填业务字段，
-  因此缺失事实只由校验层给出 ``generic_missing_facts`` **warning**，不阻断
-  Apply。
+  ``FieldType.TEXT``、``required=False`` 且显式允许 ``FieldState.UNSET``（缺失
+  允许 UNSET）。旧 ``0.1.0`` Definition 保持 PRODUCT-only；当前 ``0.2.0``
+  Definition 对除 ``categoria`` 外的已知事实同时声明 PRODUCT/STYLE/VARIANT，
+  让审核稿可以保存款式/变体事实。通用类目**没有**必填业务字段，因此缺失事实
+  只由校验层给出 ``generic_missing_facts`` **warning**，不阻断 Apply。
 - **确定性 SKU 品类代码**：每个通用 key 的 ``sku_category_code`` 由本模块冻结
   的显式表给出（未知 key 用确定性推导兜底），构造期经
   ``ProductTypeRegistry`` 再次校验唯一性；同一 key 跨版本保持稳定，不同 key
   绝不共码。
-- **版本纪律**：通用 Definition 固定使用 ``GENERIC_ADAPTER_VERSION``（数值
-  版本键）。``derive_intake_adapter_rows`` 取每个 key 的确定性版本序末项，因此
-  未来为同一 key 发布更高版本的正式 Definition 时，正式定义会自然接管，无需
-  改动调用方。
+- **版本纪律**：当前通用 Definition 使用 ``GENERIC_ADAPTER_VERSION``（数值
+  版本键），旧 ``GENERIC_LEGACY_ADAPTER_VERSION`` 保留用于精确读取和 replay。
+  ``derive_intake_adapter_rows`` 取每个 key 的确定性版本序末项，因此新草稿使用
+  ``0.2.0``，而显式载入 ``0.1.0`` 的旧稿不会被升级。
 - **零 IO / 零副作用**：本模块只读内存中的只读目录，不读环境变量、路径、
   媒体、数据根或网络；公开错误 details 只含稳定 ``reason``，不回显输入正文。
 """
@@ -60,6 +61,10 @@ from .contracts import PENDING_PRODUCT_TYPE_KEY
 
 __all__ = [
     "GENERIC_ADAPTER_VERSION",
+    "GENERIC_ADAPTER_VERSION_V1",
+    "GENERIC_ADAPTER_VERSION_V2",
+    "GENERIC_ADAPTER_VERSIONS",
+    "GENERIC_LEGACY_ADAPTER_VERSION",
     "GENERIC_FACT_ALIASES",
     "GENERIC_FACT_FIELDS",
     "GENERIC_FACT_FIELD_KEYS",
@@ -68,6 +73,8 @@ __all__ = [
     "GENERIC_MISSING_FACTS_WARNING",
     "REASON_GENERIC_CATALOG_INVALID",
     "build_generic_definition",
+    "build_generic_definition_v1",
+    "build_generic_definition_v2",
     "build_intake_product_types",
     "generic_product_type_keys",
     "is_generic_product_type",
@@ -77,12 +84,21 @@ __all__ = [
 # 冻结常量（追加/修改须 Codex 审核）
 # ---------------------------------------------------------------------------
 
-#: 通用兼容 Definition 的受控 adapter 版本。
+#: 旧通用兼容 Definition 的受控 adapter 版本。
 #:
 #: 必须是合法**数值**版本键（product-core ``_VERSION_RE``）：``derive_intake_adapter_rows``
 #: 取每个 key 的确定性版本序末项，数值版本保证未来正式 Definition（``1.0.0``）
 #: 发布后自动接管。
-GENERIC_ADAPTER_VERSION: Final[str] = "0.1.0"
+GENERIC_LEGACY_ADAPTER_VERSION: Final[str] = "0.1.0"
+
+#: 当前通用兼容 Definition 的受控 adapter 版本；新草稿默认使用此版本。
+GENERIC_ADAPTER_VERSION: Final[str] = "0.2.0"
+GENERIC_ADAPTER_VERSION_V1: Final[str] = GENERIC_LEGACY_ADAPTER_VERSION
+GENERIC_ADAPTER_VERSION_V2: Final[str] = GENERIC_ADAPTER_VERSION
+GENERIC_ADAPTER_VERSIONS: Final[frozenset[str]] = frozenset({
+    GENERIC_LEGACY_ADAPTER_VERSION,
+    GENERIC_ADAPTER_VERSION,
+})
 
 #: 通用类目缺失事实的机器 warning code（不阻断 Apply）。
 GENERIC_MISSING_FACTS_WARNING: Final[str] = "generic_missing_facts"
@@ -283,10 +299,14 @@ def generic_product_type_keys() -> frozenset[str]:
 
 
 def is_generic_product_type(definition: object) -> bool:
-    """是否为**本模块构造**的通用兼容 Definition（精确匹配 key + 受控版本）。"""
+    """是否为本模块构造的通用 Definition（精确匹配 key + 受控版本）。
+
+    ``0.1.0`` 和 ``0.2.0`` 都是受控通用版本；这个判定不能把正式定义的
+    其它版本误判为 generic。
+    """
     return (
         isinstance(definition, ProductTypeDefinition)
-        and definition.adapter_version == GENERIC_ADAPTER_VERSION
+        and definition.adapter_version in GENERIC_ADAPTER_VERSIONS
         and definition.product_type_key in generic_product_type_keys()
     )
 
@@ -298,8 +318,10 @@ def is_generic_product_type(definition: object) -> bool:
 
 def _generic_field(
     key: str, label_es: str, label_zh: str, explanation_zh: str,
+    *,
+    scopes: tuple[FieldScope, ...],
 ) -> FieldDefinition:
-    """一个可选 PRODUCT TEXT 事实字段（缺失允许 UNSET）。"""
+    """一个可选 TEXT 事实字段（缺失允许 UNSET）。"""
     return FieldDefinition(
         field_key=key,
         field_type=FieldType.TEXT,
@@ -307,12 +329,13 @@ def _generic_field(
         label_es=FormalText(label_es),
         label_zh=label_zh,
         explanation_zh=explanation_zh,
-        scope_policies=(
+        scope_policies=tuple(
             ScopeFieldPolicy(
-                scope=FieldScope.PRODUCT,
+                scope=scope,
                 required=False,
                 allowed_states=frozenset({FieldState.UNSET}),
-            ),
+            )
+            for scope in scopes
         ),
     )
 
@@ -323,16 +346,53 @@ def build_generic_definition(
     name_es: str,
     name_zh: str,
     sku_category_code: str,
+    adapter_version: str = GENERIC_ADAPTER_VERSION,
 ) -> ProductTypeDefinition:
-    """构造一个通用兼容 ``ProductTypeDefinition``（纯内存、确定性）。
+    """构造受控版本的通用 ``ProductTypeDefinition``（纯内存、确定性）。
 
-    全部事实字段可选 PRODUCT TEXT；维度使用 ``OPTIONAL``（有维度事实就记录，
-    没有也不阻断），身份维度与维度策略一致；允许多个 Style，以保留模型识别
-    的不同图案/设计（``multiple_styles_allowed=True``）。媒体门槛沿用 V2
-    基础门槛。
+    该函数保留为后续调用方的统一入口；显式 ``adapter_version`` 可读取旧
+    ``0.1.0``，省略时构造当前 ``0.2.0``。需要明确表达版本意图时可直接使用
+    ``build_generic_definition_v1`` / ``build_generic_definition_v2``。
     """
+    if adapter_version == GENERIC_LEGACY_ADAPTER_VERSION:
+        return build_generic_definition_v1(
+            product_type_key=product_type_key,
+            name_es=name_es,
+            name_zh=name_zh,
+            sku_category_code=sku_category_code,
+        )
+    if adapter_version == GENERIC_ADAPTER_VERSION:
+        return build_generic_definition_v2(
+            product_type_key=product_type_key,
+            name_es=name_es,
+            name_zh=name_zh,
+            sku_category_code=sku_category_code,
+        )
+    raise ConfigurationError(
+        "the intake generic adapter version is invalid",
+        details={"reason": REASON_GENERIC_CATALOG_INVALID},
+    )
+
+
+def _build_generic_definition_for_scopes(
+    *,
+    product_type_key: str,
+    name_es: str,
+    name_zh: str,
+    sku_category_code: str,
+    adapter_version: str,
+    scopes_for_field: tuple[tuple[str, tuple[FieldScope, ...]], ...],
+) -> ProductTypeDefinition:
+    """按冻结版本和作用域表构造 Definition。"""
+    scopes_by_key = dict(scopes_for_field)
     fields = tuple(
-        _generic_field(key, label_es, label_zh, explanation_zh)
+        _generic_field(
+            key,
+            label_es,
+            label_zh,
+            explanation_zh,
+            scopes=scopes_by_key[key],
+        )
         for key, label_es, label_zh, explanation_zh in GENERIC_FACT_FIELDS
     )
     return ProductTypeDefinition(
@@ -340,7 +400,7 @@ def build_generic_definition(
         sku_category_code=sku_category_code,
         name_es=FormalText(name_es),
         name_zh=name_zh,
-        adapter_version=GENERIC_ADAPTER_VERSION,
+        adapter_version=adapter_version,
         fields=fields,
         dimension_policy=DimensionPolicy(
             color=DimensionUsage.OPTIONAL, size=DimensionUsage.OPTIONAL),
@@ -350,6 +410,53 @@ def build_generic_definition(
         ),
         copy_rules=CopyRules(description_fields=("descripcion_factual",)),
         media_requirements=MediaRequirements(),
+    )
+
+
+def build_generic_definition_v1(
+    *,
+    product_type_key: str,
+    name_es: str,
+    name_zh: str,
+    sku_category_code: str,
+) -> ProductTypeDefinition:
+    """构造历史 ``0.1.0`` Definition；全部事实严格保持 PRODUCT-only。"""
+    return _build_generic_definition_for_scopes(
+        product_type_key=product_type_key,
+        name_es=name_es,
+        name_zh=name_zh,
+        sku_category_code=sku_category_code,
+        adapter_version=GENERIC_LEGACY_ADAPTER_VERSION,
+        scopes_for_field=tuple(
+            (key, (FieldScope.PRODUCT,))
+            for key, *_ in GENERIC_FACT_FIELDS
+        ),
+    )
+
+
+def build_generic_definition_v2(
+    *,
+    product_type_key: str,
+    name_es: str,
+    name_zh: str,
+    sku_category_code: str,
+) -> ProductTypeDefinition:
+    """构造当前 ``0.2.0`` Definition；事实允许落在产品/款式/变体容器。"""
+    return _build_generic_definition_for_scopes(
+        product_type_key=product_type_key,
+        name_es=name_es,
+        name_zh=name_zh,
+        sku_category_code=sku_category_code,
+        adapter_version=GENERIC_ADAPTER_VERSION,
+        scopes_for_field=tuple(
+            (
+                key,
+                (FieldScope.PRODUCT,)
+                if key == "categoria"
+                else (FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT),
+            )
+            for key, *_ in GENERIC_FACT_FIELDS
+        ),
     )
 
 
@@ -365,8 +472,8 @@ def build_intake_product_types(builtin: object) -> ProductTypeRegistry:
       ``ConfigurationError``，reason ``intake_generic_catalog_invalid``）；其全部
       ``(key, version)`` 定义**原样保留**（不静默丢弃、不覆盖）。
     - 只为 ``INTAKE_CATEGORY_CATALOG`` 中**尚未**有正式定义的历史类目与
-      ``PENDING_PRODUCT_TYPE_KEY`` 追加通用 Definition；已有正式定义的 key
-      （如 ``leggings`` / ``shawl``）绝不追加通用版本。
+      ``PENDING_PRODUCT_TYPE_KEY`` 追加 ``0.1.0`` / ``0.2.0`` 两个通用 Definition；
+      已有正式定义的 key（如 ``leggings`` / ``shawl``）绝不追加通用版本。
     - SKU 品类代码来自冻结显式表（未知 key 确定性推导兜底），并在构造前检查
       与正式目录及彼此的唯一性；任何冲突 / 非法 → 稳定 ``ConfigurationError``。
     """
@@ -398,21 +505,25 @@ def build_intake_product_types(builtin: object) -> ProductTypeRegistry:
             continue
         code = _sku_code_for(hint.key, taken_codes)
         taken_codes.add(code)
-        definitions.append(build_generic_definition(
-            product_type_key=hint.key,
-            name_es=hint.label_es,
-            name_zh=hint.label_zh,
-            sku_category_code=code,
-        ))
+        for version in (GENERIC_LEGACY_ADAPTER_VERSION, GENERIC_ADAPTER_VERSION):
+            definitions.append(build_generic_definition(
+                product_type_key=hint.key,
+                name_es=hint.label_es,
+                name_zh=hint.label_zh,
+                sku_category_code=code,
+                adapter_version=version,
+            ))
     if PENDING_PRODUCT_TYPE_KEY not in existing_keys:
         code = _sku_code_for(PENDING_PRODUCT_TYPE_KEY, taken_codes)
         taken_codes.add(code)
-        definitions.append(build_generic_definition(
-            product_type_key=PENDING_PRODUCT_TYPE_KEY,
-            name_es=_GENERIC_ENTRY_NAME_ES,
-            name_zh=_GENERIC_ENTRY_NAME_ZH,
-            sku_category_code=code,
-        ))
+        for version in (GENERIC_LEGACY_ADAPTER_VERSION, GENERIC_ADAPTER_VERSION):
+            definitions.append(build_generic_definition(
+                product_type_key=PENDING_PRODUCT_TYPE_KEY,
+                name_es=_GENERIC_ENTRY_NAME_ES,
+                name_zh=_GENERIC_ENTRY_NAME_ZH,
+                sku_category_code=code,
+                adapter_version=version,
+            ))
 
     try:
         return ProductTypeRegistry(tuple(definitions))
