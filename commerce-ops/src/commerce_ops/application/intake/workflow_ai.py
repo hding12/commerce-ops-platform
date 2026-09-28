@@ -84,6 +84,7 @@ from .contracts import (
 )
 from .category_catalog import resolve_product_type_candidate
 from .normalization import normalize_intake_output
+from .field_repair import FieldRepairIssue
 
 #: ``AiService.run`` 的默认基础超时（秒）；视觉媒体的追加预算由编排层按数量计算。
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -501,6 +502,26 @@ def _normalize_resolved_brand(
     ))
 
 
+def _normalize_review_fields(draft: ProposalDraft, resolver: object) -> ProposalDraft:
+    """调用 resolver 的纯 repair hook；repair issues 留在 Review errors。"""
+    hook = getattr(resolver, "normalize_review_proposal", None)
+    if not callable(hook):
+        return draft
+    result = hook(draft)
+    normalized = getattr(result, "proposal", None)
+    issues = getattr(result, "issues", ())
+    if not isinstance(normalized, ProposalDraft):
+        raise InvalidArgumentError(
+            "review normalization returned an invalid proposal",
+            details={"field": "proposal", "reason": "invalid_type"},
+        )
+    codes = tuple(issue.code for issue in issues if isinstance(issue, FieldRepairIssue))
+    if not codes:
+        return normalized
+    merged = tuple(dict.fromkeys((*normalized.errors, *codes)))
+    return replace(normalized, errors=merged)
+
+
 def resolve_vlm_product_type(
     proposal: ProposalDraft,
     product_type_resolver: object = None,
@@ -814,8 +835,10 @@ class IntakeAiWorkflowService:
                     generated_at=result.finished_at,
                 )
                 product_type_resolver = self._product_type_defaults
+                draft = _normalize_review_fields(draft, product_type_resolver)
                 draft = resolve_vlm_product_type(draft, product_type_resolver)
                 draft = _normalize_resolved_brand(draft, result.proposal, request, product_type_resolver)
+                draft = _normalize_review_fields(draft, product_type_resolver)
                 # 候选命中后，只有目标 Definition 与通用稿字段兼容时才直接
                 # 转移身份；不兼容时以同一 active run 生成一次目标稿，严禁
                 # 再次分类或无限重试。Resolver 负责提供目标 schema/context。
@@ -869,6 +892,8 @@ class IntakeAiWorkflowService:
                                 product_type_reason=original_reason,
                                 product_type_match_status=ProductTypeMatchStatus.MATCHED,
                             )
+                            draft = _normalize_review_fields(
+                                draft, product_type_resolver)
                             validate_target = getattr(
                                 product_type_resolver,
                                 "validate_target_proposal",
@@ -876,8 +901,20 @@ class IntakeAiWorkflowService:
                             )
                             if callable(validate_target):
                                 findings = validate_target(draft)
+                                repairable = {
+                                    "unknown_field",
+                                    "missing_scope_policy",
+                                    "state_not_allowed",
+                                }
                                 if findings.errors:
-                                    draft = None
+                                    if all(code in repairable for code in findings.errors):
+                                        draft = replace(
+                                            draft,
+                                            errors=tuple(dict.fromkeys(
+                                                (*draft.errors, *findings.errors))),
+                                        )
+                                    else:
+                                        draft = None
                 # 媒体完整性门禁：输入 media_id 必须被绑定到 hero/detail 或显式列入
                 # unused；否则按 mapping failure 拒绝，不允许媒体静默丢失。
                 if draft is not None and missing_media_bindings(

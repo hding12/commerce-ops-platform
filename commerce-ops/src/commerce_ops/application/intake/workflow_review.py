@@ -62,7 +62,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
@@ -75,13 +75,21 @@ from commerce_ops.application.contracts import (
     NotFoundError,
     PermissionDeniedError,
 )
+from core.v2.enums import FieldScope
 
 from . import review
-from .codec import canonical_object_text
+from .codec import _field_doc, canonical_object_text
+from .field_repair import resolve_field
+from .field_repair_workflow import (
+    append_repair_history,
+    normalize_review_proposal,
+    project_repair,
+)
 from .contracts import (
     ControlledValue,
     IntakeSession,
     IntakeSessionRepository,
+    IntakeSessionStatus,
     _clean_non_negative_int,
     _clean_opaque,
 )
@@ -164,6 +172,8 @@ class ReviewAction(StrEnum):
     REFRESH_VALIDATION = "refresh_validation"
     RECOVER_PROPOSAL = "recover_proposal"
     CREATE_MANUAL_PROPOSAL = "create_manual_proposal"
+    AUTO_REPAIR_FIELDS = "auto_repair_fields"
+    RESOLVE_FIELD = "resolve_field"
 
 
 def _coerce_action(value: object) -> ReviewAction:
@@ -273,6 +283,18 @@ _ACTION_SPECS: Mapping[ReviewAction, Mapping[str, tuple[bool, str]]] = {
         "variant_name": (True, _STR),
         "product_type_key": (True, _STR),
         "adapter_version": (True, _STR),
+    },
+    ReviewAction.AUTO_REPAIR_FIELDS: {},
+    ReviewAction.RESOLVE_FIELD: {
+        "source_scope": (True, _STR),
+        "source_field_key": (True, _STR),
+        "action": (True, _STR),
+        "source_style_id": (False, _STR),
+        "source_variant_id": (False, _STR),
+        "target_scope": (False, _STR),
+        "target_style_id": (False, _STR),
+        "target_variant_id": (False, _STR),
+        "target_field_key": (False, _STR),
     },
 }
 
@@ -569,6 +591,8 @@ class IntakeReviewService:
         if transition is None and command.action not in (
             ReviewAction.RECOVER_PROPOSAL,
             ReviewAction.CREATE_MANUAL_PROPOSAL,
+            ReviewAction.AUTO_REPAIR_FIELDS,
+            ReviewAction.RESOLVE_FIELD,
         ):  # pragma: no cover - ReviewAction 与白名单表须同步
             raise _invalid("action", _REASON_UNKNOWN_ACTION, "unknown review action")
 
@@ -595,13 +619,185 @@ class IntakeReviewService:
                     product_types=self._product_types,
                     **cleaned,
                 )
+        elif command.action is ReviewAction.AUTO_REPAIR_FIELDS:
+            updated = self._auto_repair_fields(session)
+        elif command.action is ReviewAction.RESOLVE_FIELD:
+            updated = self._resolve_field(session, cleaned, actor=command.context.actor)
         else:
             # 调用唯一白名单过渡函数（纯状态机；任何失败在此抛出 → 零保存）。
             updated = transition(session, **cleaned)
 
+        # 字段整理的纯 helper 用原 Session 表示无变化；不为重复自动整理制造
+        # version/history 噪声，也不执行一次无意义的 CAS。
+        if updated is session:
+            return session
+
         # 恰好一次线性化 CAS；冲突（并发版本漂移）原样抛回，不覆盖并发状态。
         self._sessions.save(updated, expected_version=session.version)
         return updated
+
+    def _definition_for(self, proposal: object) -> object:
+        if self._product_types is None or proposal is None:
+            raise _invalid("proposal", _REASON_REQUEST_INVALID,
+                           "field repair requires a product type registry")
+        getter = getattr(self._product_types, "get", None)
+        if not callable(getter):
+            raise _invalid("product_types", _REASON_REQUEST_INVALID,
+                           "field repair requires exact product type lookup")
+        definition = getter(proposal.product_type_key, proposal.adapter_version)
+        if definition is None:
+            raise _invalid("proposal", _REASON_REQUEST_INVALID,
+                           "proposal definition is not registered")
+        return definition
+
+    def diagnose_fields(self, session: IntakeSession) -> dict[str, object]:
+        """返回 JSON-safe 的只读字段整理投影，绝不保存或预写 history。"""
+        if not isinstance(session, IntakeSession):
+            raise _invalid("session", _REASON_REQUEST_INVALID,
+                           "field diagnosis requires an intake session")
+        proposal = session.proposal
+        if proposal is None:
+            raise _invalid("proposal", _REASON_REQUEST_INVALID,
+                           "field diagnosis requires a proposal")
+        definition = self._definition_for(proposal)
+        projection = project_repair(proposal, definition)
+
+        def original_field(issue: object) -> dict[str, object] | None:
+            if issue.source_scope.value == "product":
+                locations = list(proposal.product_fields)
+            elif issue.source_scope.value == "style":
+                locations = []
+                for style in proposal.styles:
+                    if style.style_id == issue.source_style_id:
+                        locations = list(style.fields)
+                        break
+            elif issue.source_scope.value == "variant":
+                locations = []
+                for style in proposal.styles:
+                    for variant in style.variants:
+                        if (style.style_id == issue.source_style_id
+                                and variant.variant_id == issue.source_variant_id):
+                            locations = list(variant.fields)
+                            break
+            else:
+                locations = []
+            field = next((item for item in locations if item.field_key == issue.field_key), None)
+            return None if field is None else _field_doc(field)
+
+        issues = []
+        for issue in projection.issues:
+            source = original_field(issue)
+            item: dict[str, object] = {
+                "source_scope": issue.source_scope.value,
+                "source_style_id": issue.source_style_id,
+                "source_variant_id": issue.source_variant_id,
+                "field_key": issue.field_key,
+                "code": issue.code,
+                "message_zh": issue.message_zh,
+                "original_field": source,
+            }
+            if source is None:
+                item["value"] = None
+            issues.append(item)
+
+        targets = [
+            {
+                "source_scope": target.source_scope.value,
+                "source_style_id": target.source_style_id,
+                "source_variant_id": target.source_variant_id,
+                "source_field_key": target.source_field_key,
+                "target_scope": target.target_scope.value,
+                "target_style_id": target.target_style_id,
+                "target_variant_id": target.target_variant_id,
+                "target_field_key": target.target_field_key,
+            }
+            for target in projection.targets
+        ]
+        history: list[object] = []
+        if projection.history_json is not None:
+            history = json.loads(projection.history_json)["entries"]
+        return {
+            "issues": issues,
+            "targets": targets,
+            "history": {"entries": history},
+            "auto_change_count": projection.auto_change_count,
+            "upgrade_available": projection.upgrade_available,
+        }
+
+    def _auto_repair_fields(self, session: IntakeSession) -> IntakeSession:
+        if session.status not in {
+            IntakeSessionStatus.REVIEW,
+            IntakeSessionStatus.NEEDS_REGENERATION,
+        }:
+            raise _invalid("action", "invalid_status",
+                           "auto repair requires a reviewable session")
+        proposal = session.proposal
+        if proposal is None:
+            raise _invalid("proposal", _REASON_REQUEST_INVALID,
+                           "field repair requires a proposal")
+        self._definition_for(proposal)
+        result = normalize_review_proposal(proposal, self._product_types)
+        normalized = result.proposal
+        if result.issues:
+            errors = tuple(dict.fromkeys((*normalized.errors, *(issue.code for issue in result.issues))))
+            normalized = replace(normalized, errors=errors)
+        if normalized == proposal:
+            return session
+        return review._rebuild(session, proposal=normalized)
+
+    def _resolve_field(
+        self,
+        session: IntakeSession,
+        params: dict[str, object],
+        *,
+        actor: str,
+    ) -> IntakeSession:
+        if session.status not in {
+            IntakeSessionStatus.REVIEW,
+            IntakeSessionStatus.NEEDS_REGENERATION,
+        }:
+            raise _invalid("action", "invalid_status",
+                           "field resolution requires a reviewable session")
+        proposal = session.proposal
+        if proposal is None:
+            raise _invalid("proposal", _REASON_REQUEST_INVALID,
+                           "field resolution requires a proposal")
+        definition = self._definition_for(proposal)
+        try:
+            source_scope = FieldScope(params["source_scope"])
+            action = str(params["action"])
+            target_scope = (
+                None if params.get("target_scope") is None
+                else FieldScope(params["target_scope"])
+            )
+        except (KeyError, TypeError, ValueError):
+            raise _invalid("params", _REASON_INVALID_TYPE,
+                           "field resolution parameters are invalid") from None
+        try:
+            result = resolve_field(
+                proposal,
+                definition,
+                source_scope=source_scope,
+                source_field_key=params["source_field_key"],
+                source_style_id=params.get("source_style_id"),
+                source_variant_id=params.get("source_variant_id"),
+                action=action,
+                target_scope=target_scope,
+                target_style_id=params.get("target_style_id"),
+                target_variant_id=params.get("target_variant_id"),
+                target_field_key=params.get("target_field_key"),
+            )
+        except (TypeError, ValueError):
+            raise _invalid("params", _REASON_INVALID_TYPE,
+                           "field resolution parameters are invalid") from None
+        if result.issues:
+            raise _invalid("params", "field_repair_issue",
+                           "field resolution requires a valid conflict-free action")
+        if result.proposal == proposal:
+            return session
+        updated_proposal = append_repair_history(
+            result.proposal, result.records, kind="manual", actor=actor)
+        return review._rebuild(session, proposal=updated_proposal)
 
     @staticmethod
     def _require_product_write(context: ExecutionContext) -> None:

@@ -871,7 +871,7 @@ def resolve_field(
         if source_definition is not None:
             source_valid = _typed_value(
                 source.field, source_definition, scope=source.scope)[0]
-        if (not generic or source.field.field_key in _DIMENSION_KEYS
+        if (source.field.field_key in _DIMENSION_KEYS
                 and source.scope is FieldScope.VARIANT
                 or source_definition is not None
                 and any(policy.required for policy in source_definition.scope_policies)

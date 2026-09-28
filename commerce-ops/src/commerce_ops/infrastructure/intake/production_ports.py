@@ -1494,6 +1494,35 @@ class ConfiguredIntakeGenerationResolver:
         return IntakeProposalValidationAdapter(
             product_types=self._product_types).validate_proposal(proposal)
 
+    def normalize_review_proposal(self, draft: ProposalDraft):
+        """按 Registry 精确 Definition 执行一次纯字段整理并追加 system history。"""
+        if self._product_types is None:
+            raise _invalid("product_types", REASON_GENERATION_SETTINGS_INVALID,
+                           "review normalization requires a product type registry")
+        from commerce_ops.application.intake.field_repair_workflow import (
+            normalize_review_proposal,
+        )
+        try:
+            return normalize_review_proposal(draft, self._product_types)
+        except (TypeError, ValueError) as exc:
+            raise _invalid("proposal", REASON_GENERATION_SETTINGS_INVALID,
+                           "review proposal normalization is unavailable") from exc
+
+    def diagnose_review_proposal(self, draft: ProposalDraft):
+        """返回纯 repair projection，供 Review/UI 读取 issues 与合法目标。"""
+        if self._product_types is None:
+            raise _invalid("product_types", REASON_GENERATION_SETTINGS_INVALID,
+                           "review diagnosis requires a product type registry")
+        from commerce_ops.application.intake.field_repair_workflow import (
+            project_repair,
+        )
+        definition = self._product_types.get(
+            draft.product_type_key, draft.adapter_version)
+        if definition is None:
+            raise _invalid("proposal", REASON_GENERATION_SETTINGS_INVALID,
+                           "proposal definition is not registered")
+        return project_repair(draft, definition)
+
     def build_target_request(
         self, request: AiRunRequest, product_type_key: str, adapter_version: str,
     ) -> AiRunRequest:

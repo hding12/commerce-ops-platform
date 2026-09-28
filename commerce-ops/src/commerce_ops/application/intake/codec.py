@@ -129,6 +129,7 @@ _PROPOSAL_OPTIONAL_KEYS = frozenset(
         "product_type_confidence",
         "product_type_reason",
         "product_type_match_status",
+        "field_repair_history_json",
     })
 _STYLE_KEYS = frozenset({"style_id", "name_es", "fields", "variants"})
 _VARIANT_KEYS = frozenset(
@@ -421,6 +422,10 @@ def _proposal_from_raw(raw: Mapping[str, Any], where: str) -> ProposalDraft:
             else _expect_str(obj["product_type_match_status"],
                              f"{where}.product_type_match_status")
         ),
+        field_repair_history_json=_expect_nullable_str(
+            obj.get("field_repair_history_json"),
+            f"{where}.field_repair_history_json",
+        ),
         product_key_candidate=_expect_str(obj["product_key_candidate"], f"{where}.product_key_candidate"),
         name_es=_expect_str(obj["name_es"], f"{where}.name_es"),
         initial_hero_version_name=_expect_str(obj["initial_hero_version_name"], f"{where}.initial_hero_version_name"),
@@ -690,6 +695,8 @@ def _proposal_doc(proposal: ProposalDraft) -> dict[str, Any]:
         doc["product_type_reason"] = proposal.product_type_reason
     if proposal.product_type_match_status is not None:
         doc["product_type_match_status"] = proposal.product_type_match_status.value
+    if proposal.field_repair_history_json is not None:
+        doc["field_repair_history_json"] = proposal.field_repair_history_json
     return doc
 
 

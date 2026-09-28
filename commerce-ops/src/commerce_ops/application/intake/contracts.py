@@ -945,6 +945,7 @@ class ProposalDraft:
     unused_media_ids: tuple[str, ...]
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
+    field_repair_history_json: str | None
     generated_at: datetime
 
     def __init__(
@@ -967,6 +968,7 @@ class ProposalDraft:
         unused_media_ids: object = (),
         warnings: object = (),
         errors: object = (),
+        field_repair_history_json: object = None,
         generated_at: object = None,
     ) -> None:
         cleaned_product_fields = _iterable_of(product_fields, ProposalField, field="product_fields")
@@ -977,6 +979,27 @@ class ProposalDraft:
         cleaned_unused = _clean_media_ids(unused_media_ids, field="unused_media_ids")
         cleaned_warnings = _clean_unique_machine_tokens(warnings, field="warnings")
         cleaned_errors = _clean_unique_machine_tokens(errors, field="errors")
+        cleaned_repair_history: str | None = None
+        if field_repair_history_json is not None:
+            if not isinstance(field_repair_history_json, str):
+                _fail("field_repair_history_json", "invalid_type",
+                      "field_repair_history_json must be a canonical JSON object")
+            parsed_history = _decode_strict_object(
+                field_repair_history_json,
+                field="field_repair_history_json",
+                reject_float=True,
+            )
+            if set(parsed_history) != {"entries"} \
+                    or not isinstance(parsed_history["entries"], list):
+                _fail("field_repair_history_json", "invalid_shape",
+                      "field_repair_history_json must contain an entries array")
+            if _canonical_dumps(parsed_history) != field_repair_history_json:
+                _fail("field_repair_history_json", "non_canonical",
+                      "field_repair_history_json must be canonical JSON")
+            # Empty history carries no semantic state and must stay omitted by
+            # the codec so old Proposal bytes remain byte-for-byte compatible.
+            if parsed_history["entries"]:
+                cleaned_repair_history = field_repair_history_json
 
         # AI 新类目候选（可选）：machine token + 可选西语 label；两者均安全校验，
         # 绝不允许渠道 category ID（只接受小写 token 形状）。有 label 必须有候选。
@@ -1047,6 +1070,7 @@ class ProposalDraft:
         object.__setattr__(self, "unused_media_ids", cleaned_unused)
         object.__setattr__(self, "warnings", cleaned_warnings)
         object.__setattr__(self, "errors", cleaned_errors)
+        object.__setattr__(self, "field_repair_history_json", cleaned_repair_history)
         object.__setattr__(self, "generated_at", _normalize_time(generated_at, field="generated_at"))
 
     def __repr__(self) -> str:

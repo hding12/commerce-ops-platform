@@ -1,0 +1,322 @@
+"""字段整理 workflow 接缝：history、显式升级和 Review CAS。"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from dataclasses import replace
+
+import pytest
+
+from core.product_types import ProductTypeRegistry
+from core.v2.enums import FieldScope
+
+from commerce_ops.application.contracts import ExecutionContext, Source
+from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError
+from commerce_ops.application.intake import (
+    AiRunAudit,
+    AiRunAuditStatus,
+    Confidence,
+    DraftStyle,
+    DraftVariant,
+    EvidenceItem,
+    IntakeSession,
+    IntakeSessionRepository,
+    IntakeSessionStatus,
+    ProposalDraft,
+    ProposalField,
+)
+from commerce_ops.application.intake.codec import decode_session, encode_session
+from commerce_ops.application.intake.field_repair_workflow import (
+    normalize_review_proposal,
+    project_repair,
+)
+from commerce_ops.application.intake.generic_adapter import (
+    GENERIC_ADAPTER_VERSION,
+    GENERIC_LEGACY_ADAPTER_VERSION,
+    build_generic_definition,
+)
+from commerce_ops.application.intake.contracts import PENDING_ADAPTER_VERSION, PENDING_PRODUCT_TYPE_KEY
+from commerce_ops.application.intake.workflow_review import (
+    IntakeReviewService,
+    ReviewAction,
+    ReviewCommand,
+)
+
+
+UTC = timezone.utc
+T0 = datetime(2026, 9, 29, 9, 0, tzinfo=UTC)
+
+
+def _canon(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _text(value: str) -> str:
+    return _canon({"state": "value", "value": {"locale": "es-CL", "value": value}})
+
+
+def _field(key: str, value: str = "algodón") -> ProposalField:
+    return ProposalField(
+        field_key=key,
+        value_json=_text(value),
+        original_ai_value_json=_text(value),
+        label_zh="材质",
+        explanation_zh="审核稿字段",
+        confidence=Confidence.HIGH,
+        evidence=(EvidenceItem("image", "media_1", "图片证据"),),
+    )
+
+
+def _proposal(*, product_type_key="alfombras", version: str = GENERIC_ADAPTER_VERSION,
+              fields=(), style_fields=(), variant_fields=(), errors=(), history=None) -> ProposalDraft:
+    return ProposalDraft(
+        ai_run_id="run_1",
+        product_type_key=product_type_key,
+        adapter_version=version,
+        product_key_candidate="alfombra",
+        name_es="Alfombra",
+        product_fields=tuple(fields),
+        styles=(DraftStyle(
+            style_id="st_1",
+            name_es="Único",
+            fields=tuple(style_fields),
+            variants=(DraftVariant(
+                variant_id="va_1",
+                review_name="Rojo",
+                fields=tuple(variant_fields),
+                hero_media_ids=("hero_1",),
+                detail_media_ids=("detail_1",),
+            ),),
+        ),),
+        errors=tuple(errors),
+        field_repair_history_json=history,
+        generated_at=T0,
+    )
+
+
+def _registry():
+    return ProductTypeRegistry((
+        build_generic_definition(
+            product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
+            sku_category_code="ALF", adapter_version=GENERIC_LEGACY_ADAPTER_VERSION,
+        ),
+        build_generic_definition(
+            product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
+            sku_category_code="ALF", adapter_version=GENERIC_ADAPTER_VERSION,
+        ),
+    ))
+
+
+def _pending_registry():
+    return ProductTypeRegistry((
+        build_generic_definition(
+            product_type_key=PENDING_PRODUCT_TYPE_KEY, name_es="Pendiente", name_zh="待定",
+            sku_category_code="GNR", adapter_version=GENERIC_LEGACY_ADAPTER_VERSION,
+        ),
+        build_generic_definition(
+            product_type_key=PENDING_PRODUCT_TYPE_KEY, name_es="Pendiente", name_zh="待定",
+            sku_category_code="GNR", adapter_version=GENERIC_ADAPTER_VERSION,
+        ),
+    ))
+
+
+class _Repo(IntakeSessionRepository):
+    def __init__(self, session: IntakeSession):
+        self.session = session
+        self.save_count = 0
+
+    def get(self, session_id: str):
+        return self.session if session_id == self.session.session_id else None
+
+    def create(self, session: IntakeSession):
+        self.session = session
+
+    def get_by_mutation_id(self, mutation_id: str):
+        return None
+
+    def save(self, session: IntakeSession, *, expected_version: int):
+        assert expected_version == self.session.version
+        self.save_count += 1
+        self.session = session
+
+
+def _ctx(actor: str = "alice", *, write: bool = True) -> ExecutionContext:
+    capabilities = ["read"] + (["product.write"] if write else [])
+    return ExecutionContext(
+        actor=actor, source=Source.WEB, capabilities=capabilities, request_id="req_1",
+    )
+
+
+def _session(proposal: ProposalDraft, *, status=IntakeSessionStatus.REVIEW) -> IntakeSession:
+    now = datetime.now(UTC)
+    audit = AiRunAudit(
+        run_id=proposal.ai_run_id,
+        profile_summary=_canon({
+            "profile_key": "intake_classify", "task_type": "classify",
+            "provider_kind": "test", "base_url": "http://127.0.0.1:1234/v1",
+            "model": "test", "prompt_version": "v1", "schema_version": "v1",
+            "capabilities": ["text"],
+        }),
+        status=AiRunAuditStatus.SUCCESS,
+        started_at=T0,
+        finished_at=T0,
+    )
+    return IntakeSession(
+        session_id="isn_1",
+        created_by="owner",
+        input_manifest_json=b'{"lang":"es-CL","media":[]}',
+        status=status,
+        version=4,
+        proposal=proposal,
+        proposal_ai_run_audit=audit,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _command(action, params, *, version=4, context=None):
+    return ReviewCommand(
+        session_id="isn_1", expected_version=version, action=action,
+        params=params, context=context or _ctx(),
+    )
+
+
+def test_history_roundtrip_preserves_original_field_and_is_canonical():
+    assert _proposal(history='{"entries":[]}').field_repair_history_json is None
+    proposal = _proposal(version=GENERIC_LEGACY_ADAPTER_VERSION, fields=(_field("material"),))
+    result = normalize_review_proposal(proposal, _registry())
+    assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
+    assert result.records[0].original_field == proposal.product_fields[0]
+    history = json.loads(result.proposal.field_repair_history_json)
+    assert history["entries"][0]["action"] == "generic_upgrade"
+    assert history["entries"][0]["old_adapter_version"] == GENERIC_LEGACY_ADAPTER_VERSION
+    assert history["entries"][1]["original_field"]["field_key"] == "material"
+    assert history["entries"][1]["source_scope"] == "product"
+    payload = encode_session(_session(result.proposal))
+    decoded = decode_session(payload)
+    assert decoded.proposal.field_repair_history_json == result.proposal.field_repair_history_json
+    assert decoded.proposal.styles[0].variants[0].hero_media_ids == ("hero_1",)
+
+
+def test_pending_ai_generic_is_upgraded_and_repaired_before_review():
+    proposal = _proposal(
+        product_type_key=PENDING_PRODUCT_TYPE_KEY,
+        version=PENDING_ADAPTER_VERSION,
+        variant_fields=(_field("categoria", "alfombras"), _field("material"),
+                        _field("future_fact")),
+    )
+    result = normalize_review_proposal(proposal, _pending_registry())
+    assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
+    assert [field.field_key for field in result.proposal.product_fields] == ["categoria"]
+    assert {field.field_key for field in result.proposal.styles[0].variants[0].fields} == {
+        "material_visual", "future_fact",
+    }
+    assert {record.action for record in result.records} == {"map"}
+    assert "unknown_field" in {issue.code for issue in result.issues}
+    assert json.loads(result.proposal.field_repair_history_json)["entries"]
+
+
+def test_projection_exposes_legal_targets_and_formal_unknown_note_is_history_only():
+    proposal = _proposal(fields=(_field("not_a_declared_fact"),))
+    definition = _registry().require("alfombras", GENERIC_ADAPTER_VERSION)
+    projection = project_repair(proposal, definition)
+    assert projection.issues
+    assert projection.history_json is None
+    assert projection.targets
+    assert {target.target_scope for target in projection.targets} == {
+        FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT,
+    }
+
+    from commerce_ops.application.intake.field_repair import repair_proposal
+    noted = repair_proposal(proposal, definition)
+    assert noted.proposal.product_fields == proposal.product_fields
+    assert all(record.action != "note" for record in noted.records)
+
+
+def test_variant_projection_keeps_targets_in_its_style_chain():
+    base = _proposal(variant_fields=(_field("future_fact"),))
+    first = base.styles[0].variants[0]
+    many = replace(base, styles=(replace(base.styles[0], variants=(
+        first,
+        DraftVariant(variant_id="va_2", review_name="Azul"),
+        DraftVariant(variant_id="va_3", review_name="Verde"),
+    )),))
+    definition = _registry().require("alfombras", GENERIC_ADAPTER_VERSION)
+    targets = project_repair(many, definition).targets
+    assert targets
+    assert {target.target_variant_id for target in targets} <= {None, "va_1"}
+
+
+def test_diagnose_fields_is_json_safe_and_does_not_preview_write_history():
+    proposal = _proposal(
+        version=GENERIC_LEGACY_ADAPTER_VERSION,
+        fields=(_field("material", "producto"),),
+        style_fields=(_field("material", "estilo"),),
+    )
+    repo = _Repo(_session(proposal))
+    service = IntakeReviewService(sessions=repo, product_types=_registry())
+    diagnosis = service.diagnose_fields(repo.session)
+    assert diagnosis["upgrade_available"] is True
+    assert diagnosis["auto_change_count"] == 2
+    assert diagnosis["history"] == {"entries": []}
+    assert len(diagnosis["issues"]) == 1
+    assert diagnosis["issues"][0]["original_field"]["value_json"] == _text("estilo")
+    assert repo.save_count == 0
+    json.dumps(diagnosis)
+
+
+def test_auto_repair_is_one_cas_and_second_run_is_noop():
+    repo = _Repo(_session(_proposal(version=GENERIC_LEGACY_ADAPTER_VERSION, fields=(_field("material"),))))
+    service = IntakeReviewService(sessions=repo, product_types=_registry())
+    updated = service.execute(_command(ReviewAction.AUTO_REPAIR_FIELDS, {}))
+    assert repo.save_count == 1
+    assert updated.version == 5
+    assert updated.proposal.adapter_version == GENERIC_ADAPTER_VERSION
+    second = service.execute(_command(ReviewAction.AUTO_REPAIR_FIELDS, {}, version=5))
+    assert second == repo.session
+    assert repo.save_count == 1
+
+
+def test_resolve_field_manual_history_and_conflict_zero_save():
+    proposal = _proposal(fields=(_field("not_a_declared_fact"),))
+    repo = _Repo(_session(proposal))
+    service = IntakeReviewService(sessions=repo, product_types=_registry())
+    updated = service.execute(_command(
+        ReviewAction.RESOLVE_FIELD,
+        {
+            "source_scope": "product", "source_field_key": "not_a_declared_fact",
+            "action": "note",
+        },
+    ))
+    assert repo.save_count == 1
+    entry = json.loads(updated.proposal.field_repair_history_json)["entries"][0]
+    assert entry["kind"] == "manual" and entry["actor"] == "alice"
+    assert entry["target_field_key"] is None
+    assert updated.proposal.product_fields == ()
+
+    conflict_repo = _Repo(_session(_proposal(fields=(_field("material", "algodón"), _field("material_visual", "lino")))))
+    conflict_service = IntakeReviewService(sessions=conflict_repo, product_types=_registry())
+    with pytest.raises(InvalidArgumentError):
+        conflict_service.execute(_command(
+            ReviewAction.RESOLVE_FIELD,
+            {
+                "source_scope": "product", "source_field_key": "material",
+                "action": "map", "target_scope": "product", "target_field_key": "material_visual",
+            },
+        ))
+    assert conflict_repo.save_count == 0
+
+
+def test_viewer_and_bad_action_are_rejected_without_save():
+    repo = _Repo(_session(_proposal(fields=(_field("material"),))))
+    service = IntakeReviewService(sessions=repo, product_types=_registry())
+    with pytest.raises(PermissionDeniedError):
+        service.execute(_command(ReviewAction.AUTO_REPAIR_FIELDS, {}, context=_ctx(write=False)))
+    assert repo.save_count == 0
+    with pytest.raises(InvalidArgumentError):
+        service.execute(_command(
+            ReviewAction.RESOLVE_FIELD,
+            {"source_scope": "product", "source_field_key": "material", "action": "wat"},
+        ))
+    assert repo.save_count == 0
