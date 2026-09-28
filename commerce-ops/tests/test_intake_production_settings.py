@@ -333,6 +333,8 @@ def test_load_intake_product_types_includes_generic_definitions() -> None:
     from commerce_ops.application.intake.contracts import PENDING_PRODUCT_TYPE_KEY
     from commerce_ops.application.intake.generic_adapter import (
         GENERIC_ADAPTER_VERSION,
+        GENERIC_ADAPTER_VERSION_V1,
+        GENERIC_ADAPTER_VERSION_V2,
         GENERIC_FACT_FIELD_KEYS,
         GENERIC_FACT_FIELDS,
         is_generic_product_type,
@@ -375,11 +377,12 @@ def test_load_intake_product_types_includes_generic_definitions() -> None:
         for field in definition.fields:
             assert field.field_type is FieldType.TEXT
             assert field.constraints.max_length > 0
-            assert len(field.scope_policies) == 1
-            policy = field.scope_policies[0]
-            assert policy.scope is FieldScope.PRODUCT
-            assert policy.required is False
-            assert FieldState.UNSET in policy.allowed_states
+            expected_scopes = (FieldScope.PRODUCT,) if field.field_key == "categoria" else (
+                FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT)
+            assert tuple(policy.scope for policy in field.scope_policies) == expected_scopes
+            for policy in field.scope_policies:
+                assert policy.required is False
+                assert FieldState.UNSET in policy.allowed_states
         assert definition.dimension_policy.color.value == "optional"
         assert definition.dimension_policy.size.value == "optional"
     # 通用 SKU 品类代码全局唯一（含与正式目录不冲突）。
@@ -397,6 +400,16 @@ def test_load_intake_product_types_includes_generic_definitions() -> None:
     assert len(codes) == len(set(codes))
     assert not (set(codes) & set(formal_codes))
     assert len(GENERIC_FACT_FIELDS) == len(GENERIC_FACT_FIELD_KEYS)
+    # Registry carries both generic contracts; the old one remains PRODUCT-only.
+    for key in generic_keys + [PENDING_PRODUCT_TYPE_KEY]:
+        old = registry.get(key, GENERIC_ADAPTER_VERSION_V1)
+        new = registry.get(key, GENERIC_ADAPTER_VERSION_V2)
+        assert old is not None and new is not None
+        assert all(
+            tuple(policy.scope for policy in field.scope_policies)
+            == (FieldScope.PRODUCT,)
+            for field in old.fields
+        )
 
 
 def test_generic_adapter_definition_is_reusable_and_stable() -> None:
