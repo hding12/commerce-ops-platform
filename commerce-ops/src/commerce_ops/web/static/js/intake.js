@@ -2204,6 +2204,277 @@ function initSessionPage() {
     return "badge-neutral";
   }
 
+  function fieldRepairProjection() {
+    if (!Object.prototype.hasOwnProperty.call(session || {}, "field_repair")) return null;
+    const value = pick(session, "field_repair", null);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { invalid: true, issues: [], targets: [], history: { entries: [] } };
+    }
+    const issues = value.issues;
+    const targets = value.targets;
+    const history = value.history;
+    const invalidItems = !Array.isArray(issues) || issues.some((item) => !item || typeof item !== "object")
+      || !Array.isArray(targets) || targets.some((item) => !item || typeof item !== "object")
+      || !history || typeof history !== "object"
+      || !Array.isArray(history.entries)
+      || history.entries.some((item) => !item || typeof item !== "object");
+    return {
+      ...value,
+      invalid: invalidItems,
+      issues: Array.isArray(issues) ? issues : [],
+      targets: Array.isArray(targets) ? targets : [],
+      history: history && typeof history === "object" && Array.isArray(history.entries)
+        ? history : { entries: [] },
+    };
+  }
+
+  function fieldRepairReviewable() {
+    return canWrite && (sessionStatus() === "review" || sessionStatus() === "needs_regeneration");
+  }
+
+  function fieldRepairScopeText(scope) {
+    return scope === "product" ? "商品"
+      : scope === "style" ? "款式"
+        : scope === "variant" ? "变体" : "未知范围";
+  }
+
+  function fieldRepairOwnerText(scope, styleId, variantId) {
+    if (scope === "product") return "商品级";
+    if (scope === "style") {
+      const style = findStyle(styleId);
+      return style ? `款式：${style.name_es || style.style_id}` : `款式：${styleId || "未知"}`;
+    }
+    if (scope === "variant") {
+      const variant = findVariantById(variantId);
+      return variant ? `变体：${variant.review_name || variant.variant_id}` : `变体：${variantId || "未知"}`;
+    }
+    return `${fieldRepairScopeText(scope)}：未知`;
+  }
+
+  function fieldRepairIssueText(issue) {
+    const code = issue && typeof issue.code === "string" ? issue.code : "unknown";
+    return issue && typeof issue.message_zh === "string" && issue.message_zh.trim()
+      ? issue.message_zh.trim() : `字段整理问题（${code}）`;
+  }
+
+  function fieldRepairValue(issue) {
+    const field = issue && issue.original_field;
+    const text = fieldDisplayText(field);
+    if (text) return text;
+    if (issue && Object.prototype.hasOwnProperty.call(issue, "value")) {
+      if (typeof issue.value === "string" && issue.value) return issue.value;
+      if (issue.value != null) {
+        try { return JSON.stringify(issue.value); } catch { return "（原始值不可展示）"; }
+      }
+    }
+    return "（原始值为空或不可展示）";
+  }
+
+  function fieldRepairTargetMatches(issue, target) {
+    return target && target.source_scope === issue.source_scope
+      && (target.source_style_id || null) === (issue.source_style_id || null)
+      && (target.source_variant_id || null) === (issue.source_variant_id || null)
+      && target.source_field_key === issue.field_key;
+  }
+
+  function fieldRepairTargetText(target) {
+    return `${fieldRepairOwnerText(target.target_scope, target.target_style_id, target.target_variant_id)} · ${target.target_field_key || "字段"}`;
+  }
+
+  function fieldRepairActionText(action) {
+    return action === "map" ? "确认映射"
+      : action === "note" ? "保留为审核备注"
+        : action === "ignore" ? "忽略（保留原值）" : "已执行整理";
+  }
+
+  function fieldRepairHistoryText(entry) {
+    if (entry && entry.action === "generic_upgrade") {
+      const oldVersion = entry.old_adapter_version || "旧规则";
+      const newVersion = entry.new_adapter_version || "新规则";
+      return `已完成通用字段规则整理：${oldVersion} → ${newVersion}`;
+    }
+    const owner = fieldRepairOwnerText(entry && entry.source_scope,
+      entry && entry.source_style_id, entry && entry.source_variant_id);
+    const field = entry && entry.original_field;
+    const key = field && field.field_key ? field.field_key : entry && entry.source_field_key;
+    return `${fieldRepairActionText(entry && entry.action)} · ${owner} · ${key || "字段"} · 原始值：${fieldRepairValue({ original_field: field })}`;
+  }
+
+  function renderFieldRepairPanel() {
+    const repair = fieldRepairProjection();
+    if (!repair) return null;
+    const box = el("section", { class: "field-repair-panel" });
+    box.append(el("h3", { class: "h-card", text: "需要整理的字段" }));
+    if (repair.invalid) {
+      box.append(el("p", { class: "alert alert-error", text: "字段整理诊断格式异常，请重新读取页面或联系管理员。" }));
+      return box;
+    }
+    const reviewable = fieldRepairReviewable();
+    if (!reviewable) {
+      box.append(el("p", {
+        class: "muted",
+        text: canWrite
+          ? "当前会话状态暂不能整理字段；进入待审核后可继续处理。"
+          : "只读角色：可以查看字段问题与历史，但不能执行整理。",
+      }));
+    }
+    if (repair.upgrade_available || Number(repair.auto_change_count) > 0) {
+      const count = Number(repair.auto_change_count);
+      const autoButton = el("button", {
+        class: "button button-primary write-action",
+        type: "button",
+        text: count > 0 ? `自动整理无歧义字段（${count}项）` : "自动整理无歧义字段",
+        disabled: !reviewable,
+        "data-business-disabled": reviewable ? "0" : "1",
+      });
+      const autoError = el("p", { class: "field-error", hidden: true });
+      let busy = false;
+      autoButton.addEventListener("click", async () => {
+        if (busy || !reviewable) return;
+        busy = true;
+        autoButton.disabled = true;
+        autoButton.setAttribute("data-business-disabled", "1");
+        clearError(autoError);
+        try {
+          const data = await reviewAction("auto_repair_fields", {});
+          if (isProjection(data)) adopt(data);
+          else await refresh();
+          await runValidate();
+        } catch (err) {
+          showError(autoError, err.message);
+          busy = false;
+          autoButton.disabled = false;
+          autoButton.setAttribute("data-business-disabled", reviewable ? "0" : "1");
+        }
+      });
+      box.append(el("div", { class: "button-row" }, [autoButton]), autoError);
+    }
+    for (const issue of repair.issues) {
+      if (!issue || typeof issue !== "object") continue;
+      const card = el("article", { class: "field-repair-item" });
+      const label = issue.original_field && issue.original_field.label_zh
+        ? issue.original_field.label_zh : issue.field_key || "字段";
+      card.append(
+        el("h4", { class: "field-name", text: `${fieldRepairOwnerText(issue.source_scope, issue.source_style_id, issue.source_variant_id)} · ${label}` }),
+        el("p", { class: "field-explain", text: fieldRepairIssueText(issue) }),
+        el("p", { class: "field-basis", text: `原始值：${fieldRepairValue(issue)}（${issue.field_key || "字段 key 未知"}）` }),
+      );
+      const targets = repair.targets.filter((target) => fieldRepairTargetMatches(issue, target));
+      const select = el("select", {
+        class: "field-repair-target",
+        disabled: !reviewable,
+        "data-business-disabled": reviewable ? "0" : "1",
+      });
+      select.append(el("option", {
+        value: "",
+        text: targets.length ? "选择合法目标后确认映射" : "没有可确认的无歧义目标",
+      }));
+      targets.forEach((target, index) => {
+        select.append(el("option", { value: String(index), text: fieldRepairTargetText(target) }));
+      });
+      const actionRow = el("div", { class: "button-row" });
+      const errorLine = el("p", { class: "field-error", hidden: true });
+      const mapButton = el("button", {
+        class: "button button-ghost write-action",
+        type: "button",
+        text: "确认映射",
+        disabled: !reviewable || !targets.length || !select.value,
+        "data-business-disabled": "1",
+      });
+      const noteButton = el("button", {
+        class: "button button-ghost write-action",
+        type: "button",
+        text: "保留为审核备注",
+        disabled: !reviewable,
+        "data-business-disabled": reviewable ? "0" : "1",
+      });
+      const ignoreButton = el("button", {
+        class: "button button-ghost write-action",
+        type: "button",
+        text: "忽略（保留原值）",
+        disabled: !reviewable,
+        "data-business-disabled": reviewable ? "0" : "1",
+      });
+      let busy = false;
+      const runAction = async (action, target) => {
+        if (busy || !reviewable) return;
+        busy = true;
+        [mapButton, noteButton, ignoreButton].forEach((button) => {
+          button.disabled = true;
+          button.setAttribute("data-business-disabled", "1");
+        });
+        clearError(errorLine);
+        const params = {
+          source_scope: issue.source_scope,
+          source_field_key: issue.field_key,
+          action,
+        };
+        if (issue.source_style_id != null) params.source_style_id = issue.source_style_id;
+        if (issue.source_variant_id != null) params.source_variant_id = issue.source_variant_id;
+        if (action === "map" && target) {
+          params.target_scope = target.target_scope;
+          params.target_field_key = target.target_field_key;
+          if (target.target_style_id != null) params.target_style_id = target.target_style_id;
+          if (target.target_variant_id != null) params.target_variant_id = target.target_variant_id;
+        }
+        try {
+          const data = await reviewAction("resolve_field", params);
+          if (isProjection(data)) adopt(data);
+          else await refresh();
+          await runValidate();
+        } catch (err) {
+          showError(errorLine, err.message);
+          busy = false;
+          [mapButton, noteButton, ignoreButton].forEach((button) => {
+            const enabled = button === mapButton ? targets.length > 0 && Boolean(select.value) : true;
+            button.disabled = !reviewable || !enabled;
+            button.setAttribute("data-business-disabled", !reviewable || !enabled ? "1" : "0");
+          });
+        }
+      };
+      select.addEventListener("change", () => {
+        if (!busy) {
+          mapButton.disabled = !reviewable || !select.value;
+          mapButton.setAttribute("data-business-disabled", !reviewable || !select.value ? "1" : "0");
+        }
+      });
+      mapButton.addEventListener("click", () => {
+        if (!select.value) {
+          showError(errorLine, "请先选择一个合法目标后再确认映射。");
+          return;
+        }
+        const index = Number(select.value);
+        const target = Number.isInteger(index) && index >= 0 ? targets[index] : null;
+        if (!target) {
+          showError(errorLine, "所选字段目标无效，请重新选择后再试。");
+          return;
+        }
+        runAction("map", target);
+      });
+      noteButton.addEventListener("click", () => runAction("note", null));
+      ignoreButton.addEventListener("click", () => runAction("ignore", null));
+      actionRow.append(mapButton, noteButton, ignoreButton);
+      card.append(select, actionRow, errorLine);
+      box.append(card);
+    }
+    const historyEntries = repair.history.entries;
+    if (historyEntries.length) {
+      const details = el("details", { class: "field-repair-history" });
+      details.append(el("summary", { text: `已执行整理记录（${historyEntries.length}）` }));
+      const list = el("ul", { class: "issue-list" });
+      for (const entry of historyEntries) {
+        if (entry && typeof entry === "object") list.append(el("li", { text: fieldRepairHistoryText(entry) }));
+      }
+      details.append(list);
+      box.append(details);
+    }
+    if (!repair.issues.length && !repair.upgrade_available
+        && Number(repair.auto_change_count) <= 0 && !historyEntries.length) {
+      box.append(el("p", { class: "muted", text: "当前没有需要整理的字段。" }));
+    }
+    return box;
+  }
+
   /* ---------- 商品内容步（Step3） ---------- */
   function renderContentPanel(body) {
     if (!proposalReady()) {
@@ -2277,6 +2548,9 @@ function initSessionPage() {
       ptypeRow.append(el("div", { class: "button-row" }, [apply]));
     }
     body.append(ptypeRow);
+
+    const fieldRepair = renderFieldRepairPanel();
+    if (fieldRepair) body.append(fieldRepair);
 
     body.append(sectionBlock("商品（product）字段", prop.product_fields || [], "product", null, null));
     for (const style of styles()) {
@@ -2508,6 +2782,11 @@ function initSessionPage() {
     const warningCodes = Array.isArray(diag.warnings) ? diag.warnings : [];
     const structureIssues = Array.isArray(diag.structure_issues) ? diag.structure_issues : [];
     const skuPreflight = Array.isArray(diag.sku_preflight) ? diag.sku_preflight : [];
+    const fieldRepair = fieldRepairProjection();
+    const fieldRepairBlocked = Boolean(fieldRepair && (
+      fieldRepair.invalid || fieldRepair.issues.length > 0 || fieldRepair.upgrade_available
+      || Number(fieldRepair.auto_change_count) > 0
+    ));
     const styleCount = styles().length;
     const variantCount = allVariantIds().length;
     const mediaCount = assets().length;
@@ -2534,6 +2813,8 @@ function initSessionPage() {
       ]),
     );
     body.append(lists);
+    const fieldRepairPanel = renderFieldRepairPanel();
+    if (fieldRepairPanel) body.append(fieldRepairPanel);
     const recoverySource = pick(session, "recovery.source_session_id", "");
     const recoveryUrl = recoverySourceUrl(recoverySource);
     if (recoveryUrl) {
@@ -2578,6 +2859,14 @@ function initSessionPage() {
     const gate = el("div", { class: "apply-gate" });
     if (checkError) gate.append(el("p", { class: "alert alert-error", role: "alert", text: checkError }));
     if (errorCodes.length) gate.append(el("p", { class: "alert alert-error", text: "存在错误，暂不能入库，请先修正。" }));
+    if (fieldRepairBlocked) {
+      gate.append(el("p", {
+        class: "alert alert-error",
+        text: fieldRepair && fieldRepair.invalid
+          ? "字段整理诊断不可用，暂不能入库，请重新读取页面。"
+          : "仍有字段需要整理，暂不能入库；请先完成自动整理或明确处置。",
+      }));
+    }
     if (!canWrite) {
       gate.append(el("p", { class: "muted", text: "只读角色：无法执行入库操作。" }));
       body.append(gate);
@@ -2594,6 +2883,7 @@ function initSessionPage() {
     function blocked() {
       return sessionStatus() !== "review"
         || errorCodes.length > 0
+        || fieldRepairBlocked
         || (warningCodes.length > 0 && !warnInput.checked);
     }
     function setApplyDisabled(disabled) {

@@ -1651,6 +1651,25 @@ def _projected(
         product_types=services.product_types.list_product_types(),
         diagnostics=diagnostics,
     )
+    # 字段整理诊断是可选的只读 Application 能力，旧组合 / fake 没有该方法时
+    # 保持旧投影。方法一旦存在，任何实际异常都必须继续向异常处理中继，不能
+    # 静默变成“无问题”；返回值也要先确认确实可 JSON 编码再公开。
+    diagnose_fields = getattr(services.review, "diagnose_fields", None)
+    if session.proposal is not None and callable(diagnose_fields):
+        field_repair = diagnose_fields(session)
+        if not isinstance(field_repair, dict):
+            raise ConfigurationError(
+                "intake field diagnosis returned an invalid result",
+                details={"field": "field_repair", "reason": "diagnose_result_invalid"},
+            )
+        try:
+            json.dumps(field_repair, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(
+                "intake field diagnosis returned an invalid result",
+                details={"field": "field_repair", "reason": "diagnose_result_invalid"},
+            ) from exc
+        data["field_repair"] = field_repair
     return _json_data(data)
 
 

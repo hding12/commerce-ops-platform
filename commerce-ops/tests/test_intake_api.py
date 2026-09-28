@@ -916,6 +916,22 @@ def test_viewer_get_draft_session_projection_without_leaks() -> None:
             assert marker not in resp.text
 
 
+def test_draft_projection_does_not_call_field_diagnosis_without_proposal() -> None:
+    services = Services()
+    services.repo.create(_draft_session())
+    services.media.register(SID, _session_assets())
+
+    def fail_diagnosis(session: IntakeSession) -> dict[str, Any]:
+        raise AssertionError("draft diagnosis must not be called")
+
+    services.review.diagnose_fields = fail_diagnosis
+    with _client(_build(services), "bob") as client:
+        resp = client.get(f"/api/v1/intake/sessions/{SID}")
+
+    assert resp.status_code == 200
+    assert "field_repair" not in resp.json()["data"]
+
+
 def test_review_projection_is_complete_and_sanitized() -> None:
     services = Services()
     services.repo.create(_review_session(errors=("missing_hero_media",), warnings=("low_confidence",)))
@@ -1009,6 +1025,57 @@ def test_get_projection_drops_stale_sku_preflight_code_without_collision() -> No
     diagnostics = resp.json()["data"]["diagnostics"]
     assert "sku_preflight_duplicate" not in diagnostics["errors"]
     assert "sku_preflight" not in diagnostics
+
+
+def test_get_projection_includes_field_repair_diagnostics() -> None:
+    services = Services()
+    services.repo.create(_review_session())
+    services.media.register(SID, _session_assets())
+    expected = {
+        "issues": [{
+            "source_scope": "variant",
+            "source_style_id": "st-1",
+            "source_variant_id": "va-1",
+            "field_key": "material",
+            "code": "field_wrong_scope",
+            "message_zh": "字段应归入款式",
+            "original_field": {"field_key": "material", "value_json": '{"text":"棉"}'},
+        }],
+        "targets": [{
+            "source_scope": "variant",
+            "source_style_id": "st-1",
+            "source_variant_id": "va-1",
+            "source_field_key": "material",
+            "target_scope": "style",
+            "target_style_id": "st-1",
+            "target_variant_id": None,
+            "target_field_key": "material",
+        }],
+        "history": {"entries": [{"action": "map", "source_field_key": "material", "original_field": {"value_json": '{"text":"棉"}'}}]},
+        "auto_change_count": 1,
+        "upgrade_available": True,
+    }
+    services.review.diagnose_fields = lambda session: expected
+
+    with _client(_build(services), "bob") as client:
+        resp = client.get(f"/api/v1/intake/sessions/{SID}")
+
+    assert resp.status_code == 200
+    assert resp.json()["data"]["field_repair"] == expected
+
+
+def test_field_repair_diagnostic_failure_is_not_reported_as_empty() -> None:
+    services = Services()
+    services.repo.create(_review_session())
+    services.media.register(SID, _session_assets())
+
+    def fail_diagnosis(session: IntakeSession) -> dict[str, Any]:
+        raise RuntimeError("diagnostic backend unavailable")
+
+    services.review.diagnose_fields = fail_diagnosis
+    with pytest.raises(RuntimeError, match="diagnostic backend unavailable"):
+        with _client(_build(services), "bob") as client:
+            client.get(f"/api/v1/intake/sessions/{SID}")
 
 
 def test_review_projection_reports_current_structure_and_drops_stale_structure_codes() -> None:

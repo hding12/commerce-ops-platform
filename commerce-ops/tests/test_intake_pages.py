@@ -396,6 +396,11 @@ const out = {
   editFieldProduct: R("edit_field", {
     field_key: "k", original_value_json: JSON.stringify({ es: "Ropa" }), value: "Camisa", scope: "product" }),
   body: m.reviewRequestBody(7, "delete_variant", { variant_id: "v1" }),
+  fieldAutoRepairBody: m.reviewRequestBody(8, "auto_repair_fields", {}),
+  fieldResolveBody: m.reviewRequestBody(9, "resolve_field", {
+    source_scope: "variant", source_variant_id: "v1", source_field_key: "material",
+    action: "map", target_scope: "style", target_style_id: "s1", target_field_key: "material",
+  }),
   aiStart: m.aiStartBody(3, "apparel"),
   aiStartHasExpected: has(m.aiStartBody(3, "apparel"), "expected_version"),
   aiStartNoVersionKey: !has(m.aiStartBody(3, "apparel"), "version"),
@@ -806,6 +811,28 @@ def test_intake_js_product_type_candidate_not_applyable_source() -> None:
     apply_seg = seg[seg.index('const apply = el("button"'):]
     assert "product_type_candidate" not in apply_seg
     assert "ptypeSelect.value = currentType" in seg  # 仅正式 product_type_key 决定选中值
+
+
+def test_intake_js_field_repair_actions_and_projection_ui(tmp_path: Path) -> None:
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["fieldAutoRepairBody"] == {
+        "expected_version": 8, "action": "auto_repair_fields", "params": {},
+    }
+    assert facts["fieldResolveBody"]["action"] == "resolve_field"
+    assert facts["fieldResolveBody"]["params"]["target_field_key"] == "material"
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    for text in (
+        "需要整理的字段", "自动整理无歧义字段", "确认映射",
+        "保留为审核备注", "忽略（保留原值）", "已执行整理记录",
+        "data-business-disabled", "field_repair",
+    ):
+        assert text in js
+    assert 'reviewAction("auto_repair_fields", {})' in js
+    assert 'reviewAction("resolve_field", params)' in js
+    assert "target_field_key" in js
+    assert "await runValidate();" in js
+    assert "generic_upgrade" in js
+    assert "请先选择一个合法目标后再确认映射。" in js
 
 
 def test_intake_js_file_ref_index_and_diagnostics_zh(tmp_path: Path) -> None:
