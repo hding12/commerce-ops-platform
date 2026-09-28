@@ -41,3 +41,38 @@ def test_absent_dimension_is_omitted_but_malformed_present_dimension_rejected():
     assert any(i.field.endswith('size.label_es') for i in issues)
     variant['size']['label_es'] = 'M'
     assert PureSchemaValidator().validate(value=normalized, schema=INTAKE_PROPOSAL_SCHEMA) == []
+
+
+def test_production_resolver_scopes_each_container_and_keeps_input():
+    from commerce_ops.application.ai.contracts import AiRunRequest
+    from commerce_ops.cli.intake_settings import load_intake_product_types
+    from commerce_ops.infrastructure.intake import ConfiguredIntakeGenerationResolver
+    from test_intake_generic_adapter import _production_settings
+    registry = load_intake_product_types()
+    settings = _production_settings()
+    resolver = ConfiguredIntakeGenerationResolver(settings, product_types=registry)
+    request = AiRunRequest(run_id='scoped-run', profile=settings.profile, prompt=settings.prompt,
+                           schema=INTAKE_PROPOSAL_SCHEMA, context={'marker': 'synthetic'}, media=())
+    scoped = resolver.build_target_request(request, 'leggings', registry.versions('leggings')[-1])
+    assert scoped.context['marker'] == 'synthetic'
+    assert 'target_scope_contract' in scoped.context
+    assert 'target_scope_contract' not in request.context
+    root = scoped.schema['properties']
+    assert root['product_fields']['items']['properties']['field_key']['enum'] != (
+        root['styles']['items']['properties']['variants']['items']['properties']['fields']['items']['properties']['field_key']['enum'])
+    assert 'Contrato obligatorio por contenedor' in scoped.prompt
+
+
+def test_reviewable_key_does_not_discard_unknown_fact_but_other_enums_stay_strict():
+    from commerce_ops.application.intake.schema_contract import IntakeReviewableSchemaValidator
+    definition = build_generic_definition(product_type_key='ai-unclassified', name_es='General',
+                                          name_zh='通用', sku_category_code='GNR')
+    schema, _ = scoped_proposal_schema(INTAKE_PROPOSAL_SCHEMA, definition)
+    value = {'name_es': 'Producto', 'product_key_candidate': 'producto', 'styles': [],
+             'product_fields': [{'field_key': 'unknown_fact', 'value': {'state': 'unset'},
+                                 'label_zh': '待整理', 'explanation_zh': '原事实', 'confidence': 'high'}]}
+    original = deepcopy(value)
+    assert IntakeReviewableSchemaValidator().validate(value=value, schema=schema) == []
+    assert value == original
+    value['product_fields'][0]['confidence'] = 'invented'
+    assert IntakeReviewableSchemaValidator().validate(value=value, schema=schema)

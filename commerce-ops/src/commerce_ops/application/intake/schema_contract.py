@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
-from core.product_types import ProductTypeDefinition
+from core.product_types import ProductTypeDefinition, definition_to_dict
 from core.v2.enums import FieldScope
 
 
@@ -19,6 +19,7 @@ def scoped_proposal_schema(schema: dict, definition: ProductTypeDefinition) -> t
     style = root["styles"]["items"]["properties"]
     variant = style["variants"]["items"]["properties"]
     contract = {}
+    serialized = {item["field_key"]: item for item in definition_to_dict(definition)["fields"]}
     for scope, container, name in (
         (FieldScope.PRODUCT, root, "product_fields"),
         (FieldScope.STYLE, style, "fields"),
@@ -31,6 +32,7 @@ def scoped_proposal_schema(schema: dict, definition: ProductTypeDefinition) -> t
                 fields.append({
                     "field_key": field.field_key,
                     "value_type": field.field_type.value,
+                    "constraints": serialized[field.field_key]["constraints"],
                     "required": policy.required,
                     "allowed_empty_states": sorted(state.value for state in policy.allowed_states),
                 })
@@ -57,3 +59,21 @@ def scope_contract_prompt(contract: dict) -> str:
         + "\nNo copies nombres de variantes a dimensiones. Color descriptivo no sustituye "
         "color/size de identidad. Si no hay dimensión confirmada, omite la propiedad.\n"
     )
+
+
+class IntakeReviewableSchemaValidator:
+    """保留可审核的字段位置/未知键；值形状错误仍由基础 Schema 拒绝。
+
+    发给模型的 enum 是生成约束。字段键的合法性由精确 Definition 的 REVIEW
+    校验与 compile 再次权威检查，以免可整理事实只剩一次失败 AI 运行。
+    仅 Intake 组合注入，不能用于渠道或通用 AI 校验。
+    """
+    def validate(self, *, value: object, schema: object):
+        import re
+        from commerce_ops.application.ai.validation import PureSchemaValidator
+        path = re.compile(
+            r"(?:product_fields\[\d+\]|styles\[\d+\]\.fields\[\d+\]|"
+            r"styles\[\d+\]\.variants\[\d+\]\.fields\[\d+\])\.field_key"
+        )
+        return [issue for issue in PureSchemaValidator().validate(value=value, schema=schema)
+                if not (issue.code == "value_not_allowed" and path.fullmatch(issue.field))]
