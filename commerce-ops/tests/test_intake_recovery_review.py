@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+import commerce_ops.infrastructure.intake.upload as upload_module
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import ConflictError, ConfigurationError, InvalidStateError, PermissionDeniedError
@@ -56,9 +57,9 @@ MUTATION = "mut-failed-1"
 PLAN_SHA = "a" * 64
 
 
-def _png() -> bytes:
+def _png(color: tuple[int, int, int] = (120, 20, 20)) -> bytes:
     buf = BytesIO()
-    Image.new("RGB", (1000, 1200), (120, 20, 20)).save(buf, "PNG")
+    Image.new("RGB", (1000, 1200), color).save(buf, "PNG")
     return buf.getvalue()
 
 
@@ -264,6 +265,81 @@ def test_clone_rejects_source_symlink_and_occupied_target(tmp_path) -> None:
         )
 
 
+def test_clone_rejects_frozen_manifest_hash_drift_without_target(tmp_path) -> None:
+    paths, upload = _filesystem(tmp_path)
+    prepared = upload.upload("source-1", (UploadFileInput(
+        file_ref="hero", client_filename="hero.png", declared_mime="image/png", content=_png(),
+    ),))
+    document = json.loads(prepared.manifest_json.decode("utf-8"))
+    source_file = os.path.join(paths.intake_session_root("source-1"), document["media"][0]["staging_relative_path"])
+    Path(source_file).write_bytes(b"hash drift")
+    child_id = derive_recovery_session_id("source-1", MUTATION)
+    with pytest.raises(InvalidStateError) as exc:
+        upload.clone_session_media("source-1", child_id, expected_manifest=prepared.manifest_json)
+    assert exc.value.details == {"reason": "intake_media_hash_mismatch"}
+    assert not os.path.exists(paths.intake_session_root(child_id))
+
+
+@pytest.mark.parametrize("fail_at", (2, 3), ids=("second-media", "manifest"))
+def test_clone_write_failure_leaves_no_target_and_retry_is_exact(tmp_path, monkeypatch, fail_at) -> None:
+    paths, upload = _filesystem(tmp_path)
+    prepared = upload.upload("source-1", (
+        UploadFileInput(file_ref="hero", client_filename="hero.png", declared_mime="image/png", content=_png()),
+        UploadFileInput(file_ref="detail", client_filename="detail.png", declared_mime="image/png", content=_png((20, 120, 20))),
+    ))
+    document = json.loads(prepared.manifest_json.decode("utf-8"))
+    source_root = Path(paths.intake_session_root("source-1"))
+    source_bytes = {
+        entry["staging_relative_path"]: (source_root / entry["staging_relative_path"]).read_bytes()
+        for entry in document["media"]
+    }
+    child_id = derive_recovery_session_id("source-1", MUTATION)
+    real_write = upload_module._write_new_file
+    calls = 0
+
+    def fail_once(path: str, content: bytes) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise upload_module.IntakeStagingError(
+                "injected clone write failure", details={"reason": "storage_failure"}
+            )
+        real_write(path, content)
+
+    monkeypatch.setattr(upload_module, "_write_new_file", fail_once)
+    with pytest.raises(upload_module.IntakeStagingError):
+        upload.clone_session_media("source-1", child_id, expected_manifest=prepared.manifest_json)
+    assert not os.path.exists(paths.intake_session_root(child_id))
+    assert not any(item.name.startswith(f".{child_id}.clone-") for item in source_root.parent.iterdir())
+    assert {
+        relative: (source_root / relative).read_bytes() for relative in source_bytes
+    } == source_bytes
+    monkeypatch.setattr(upload_module, "_write_new_file", real_write)
+    upload.clone_session_media("source-1", child_id, expected_manifest=prepared.manifest_json)
+    target_root = Path(paths.intake_session_root(child_id))
+    assert {
+        relative: (target_root / relative).read_bytes() for relative in source_bytes
+    } == source_bytes
+
+
+def test_clone_lock_symlink_is_rejected_without_modifying_target(tmp_path) -> None:
+    paths, upload = _filesystem(tmp_path)
+    prepared = upload.upload("source-1", (UploadFileInput(
+        file_ref="hero", client_filename="hero.png", declared_mime="image/png", content=_png(),
+    ),))
+    child_id = derive_recovery_session_id("source-1", MUTATION)
+    lock_path = Path(paths.intake_session_root("source-1")).parent / f".{child_id}.clone.lock"
+    pointed_file = tmp_path / "lock-sentinel"
+    pointed_file.write_bytes(b"must survive")
+    lock_path.symlink_to(pointed_file)
+    with pytest.raises(upload_module.IntakeStagingError) as exc:
+        upload.clone_session_media("source-1", child_id, expected_manifest=prepared.manifest_json)
+    assert exc.value.details == {"reason": "storage_failure"}
+    assert lock_path.is_symlink()
+    assert pointed_file.read_bytes() == b"must survive"
+    assert not os.path.exists(paths.intake_session_root(child_id))
+
+
 def test_service_is_atomic_and_replay_ignores_at_request_and_child_payload(tmp_path) -> None:
     database = _db(tmp_path)
     _paths, upload = _filesystem(tmp_path)
@@ -420,3 +496,79 @@ def test_source_cas_drift_rejects_before_clone(tmp_path) -> None:
     with pytest.raises((ConflictError, InvalidStateError)):
         _service(database, sessions, upload).create_review(source_session_id="source-1", context=_context(), expected_source_version=1)
     assert not os.path.exists(paths.intake_session_root(derive_recovery_session_id("source-1", MUTATION)))
+
+
+def test_gate_turning_read_only_after_clone_leaves_only_exact_child_media(tmp_path) -> None:
+    database = _db(tmp_path)
+    paths, upload = _filesystem(tmp_path)
+    prepared = upload.upload("source-1", (UploadFileInput(
+        file_ref="hero", client_filename="hero.png", declared_mime="image/png", content=_png(),
+    ),))
+    source = _source(prepared.manifest_json)
+    sessions = _persist_source(database, source)
+    child_id = derive_recovery_session_id("source-1", MUTATION)
+
+    class _GateAfterClone(_Gate):
+        def require_write_allowed(self, context, operation):
+            super().require_write_allowed(context, operation)
+            if self.calls == 2:
+                raise PermissionDeniedError("maintenance read-only", details={"reason": "maintenance_read_only"})
+
+    gate = _GateAfterClone()
+    with pytest.raises(PermissionDeniedError):
+        _service(database, sessions, upload, gate).create_review(
+            source_session_id="source-1", context=_context(), expected_source_version=1,
+        )
+    assert sessions.get(child_id) is None
+    conn = database.connect()
+    try:
+        assert conn.execute(
+            "SELECT count(*) FROM audit_events WHERE action = 'intake.recovery_review'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+    target_root = Path(paths.intake_session_root(child_id))
+    assert target_root.is_dir()
+    assert (target_root / "canonical.manifest.json").read_bytes() == prepared.manifest_json
+    assert not any(item.name.startswith(f".{child_id}.clone-") for item in target_root.parent.iterdir())
+    retry = _service(database, sessions, upload)
+    result = retry.create_review(
+        source_session_id="source-1", context=_context(request_id="retry"), expected_source_version=1,
+    )
+    assert result.created is True
+
+
+def test_source_cas_drift_after_clone_has_no_child_or_audit(tmp_path) -> None:
+    database = _db(tmp_path)
+    paths, upload = _filesystem(tmp_path)
+    prepared = upload.upload("source-1", (UploadFileInput(
+        file_ref="hero", client_filename="hero.png", declared_mime="image/png", content=_png(),
+    ),))
+    source = _source(prepared.manifest_json)
+    sessions = _persist_source(database, source)
+    child_id = derive_recovery_session_id("source-1", MUTATION)
+
+    class _DriftAfterClone:
+        def clone_session_media(self, source_session_id, target_session_id, *, expected_manifest):
+            upload.clone_session_media(
+                source_session_id, target_session_id, expected_manifest=expected_manifest,
+            )
+            sessions.save(_rebuild(source, at=T1, input_text="drift-after-clone"), expected_version=1)
+
+    with pytest.raises(ConflictError) as exc:
+        _service(database, sessions, _DriftAfterClone()).create_review(
+            source_session_id="source-1", context=_context(), expected_source_version=1,
+        )
+    assert exc.value.details == {"reason": "source_session_changed"}
+    assert sessions.get(child_id) is None
+    conn = database.connect()
+    try:
+        assert conn.execute(
+            "SELECT count(*) FROM audit_events WHERE action = 'intake.recovery_review'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+    target_root = Path(paths.intake_session_root(child_id))
+    assert target_root.is_dir()
+    assert (target_root / "canonical.manifest.json").read_bytes() == prepared.manifest_json
+    assert not any(item.name.startswith(f".{child_id}.clone-") for item in target_root.parent.iterdir())
