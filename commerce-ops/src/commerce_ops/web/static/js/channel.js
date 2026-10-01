@@ -893,33 +893,100 @@ export function linkUnassignedToSingleSizeGridRow({grid = null, selected = [], v
   return {linked};
 }
 
-/** Fill only unassigned selected SKUs when exactly one canonical size row matches. */
+/** Return rows matching one value. Main ``size`` always wins over the current
+ * Grid's official ``filtrable_size`` fallback; values from another Grid are
+ * never inferred or compared here. */
+function sizeGridValueCandidates(rows, value) {
+  const key = canonicalSizeKey(value);
+  if (!key) return [];
+  const main = rows.filter(row => canonicalSizeKey(row?.size) === key);
+  if (main.length) return main;
+  return rows.filter(row => canonicalSizeKey(row?.filtrable_size) === key);
+}
+
+function sizeGridRowSizeMatches(row, value) {
+  const key = canonicalSizeKey(value);
+  return !key || key === canonicalSizeKey(row?.size) || key === canonicalSizeKey(row?.filtrable_size);
+}
+
+function sizeGridMatchReason(code, detail = {}) {
+  return {code, ...detail};
+}
+
+/**
+ * Fill only blank selected SKU rows when the internal and channel size values
+ * identify one consistent row in the current Grid. Existing row IDs are
+ * validated and preserved, including a manually entered valid SIZE value.
+ */
 export function matchSizeGridRows({grid = null, selected = [], options = [], variationAttributes = {}, variationAttributeSources = {}} = {}) {
   const rows = Array.isArray(grid?.rows) ? grid.rows : [];
   const bySku = new Map((Array.isArray(options) ? options : []).map(option => [option.internal_sku, option]));
-  let matched = 0, ambiguous = 0;
-  for (const member of Array.isArray(selected) ? selected : []) {
-    const sku = member?.internal_sku;
-    if (!sku) continue;
+  const members = (Array.isArray(selected) ? selected : []).filter(member => typeof member?.internal_sku === "string" && member.internal_sku.trim());
+  let matched = 0, ambiguous = 0, assigned = 0, conflicts = 0, invalidExisting = 0;
+  const reasons = {};
+  for (const member of members) {
+    const sku = member.internal_sku;
     const attrs = variationAttributes[sku] || {};
     const existingRowId = typeof attrs.SIZE_GRID_ROW_ID === "string" ? attrs.SIZE_GRID_ROW_ID.trim() : "";
     if (existingRowId) {
       const selectedRow = rows.find(row => row?.row_id === existingRowId);
-      if (selectedRow?.size && attrs.SIZE !== selectedRow.size) {
+      if (!selectedRow) {
+        invalidExisting++;
+        reasons[sku] = sizeGridMatchReason("invalid_existing", {message: "已填写的尺码表行不在当前尺码表中", rowId: existingRowId});
+        continue;
+      }
+      if (!sizeGridRowSizeMatches(selectedRow, attrs.SIZE)) {
+        invalidExisting++;
+        reasons[sku] = sizeGridMatchReason("invalid_existing", {message: `已选行与尺码 ${attrs.SIZE} 不一致`, rowId: existingRowId});
+        continue;
+      }
+      // A valid manually selected SIZE is user data. Only recover SIZE when it
+      // is absent (e.g. a restored plan that stored the row ID alone).
+      if (!canonicalSizeKey(attrs.SIZE) && selectedRow.size) {
         attrs.SIZE = selectedRow.size;
         variationAttributes[sku] = attrs;
         const sources = variationAttributeSources[sku] || (variationAttributeSources[sku] = {});
         sources.SIZE = "manual";
       }
+      assigned++;
+      reasons[sku] = sizeGridMatchReason("existing_valid", {message: "已关联现有尺码表行", rowId: existingRowId, size: attrs.SIZE || selectedRow.size});
       continue;
     }
+
     const option = bySku.get(sku);
-    const size = attrs.SIZE || option?.dimensions?.size || option?.dimensions?.SIZE || "";
-    const key = canonicalSizeKey(size);
-    if (!key) continue;
-    const candidates = rows.filter(row => canonicalSizeKey(row?.size) === key);
+    const internalSize = option?.dimensions?.size || option?.dimensions?.SIZE || "";
+    const channelSize = typeof attrs.SIZE === "string" ? attrs.SIZE : "";
+    const internalCandidates = sizeGridValueCandidates(rows, internalSize);
+    const channelCandidates = sizeGridValueCandidates(rows, channelSize);
+    const channelIds = new Set(channelCandidates.map(row => row?.row_id).filter(Boolean));
+    let candidates = [];
+    if (canonicalSizeKey(internalSize) && canonicalSizeKey(channelSize)
+        && (!internalCandidates.length || !channelCandidates.length)) {
+      reasons[sku] = sizeGridMatchReason("unmatched", {message: "内部尺码或渠道尺码不在当前尺码表中", internalSize, channelSize});
+      continue;
+    }
+    if (internalCandidates.length && channelCandidates.length) {
+      candidates = internalCandidates.filter(row => channelIds.has(row?.row_id));
+      if (!candidates.length) {
+        conflicts++;
+        reasons[sku] = sizeGridMatchReason("conflict", {message: "内部尺码与渠道尺码分别指向不同尺码表行", internalSize, channelSize});
+        continue;
+      }
+    } else if (internalCandidates.length) {
+      // An unknown channel value must not mask a valid internal size.
+      candidates = internalCandidates;
+    } else if (channelCandidates.length) {
+      candidates = channelCandidates;
+    }
     if (candidates.length !== 1) {
-      if (candidates.length > 1) ambiguous++;
+      if (candidates.length > 1) {
+        ambiguous++;
+        reasons[sku] = sizeGridMatchReason("ambiguous", {message: "存在多个候选尺码表行", candidates: candidates.map(row => row.row_id)});
+      } else if (!internalCandidates.length && !channelCandidates.length) {
+        reasons[sku] = sizeGridMatchReason("missing_size", {message: "当前尺码表没有可匹配行", internalSize, channelSize});
+      } else {
+        reasons[sku] = sizeGridMatchReason("unmatched", {message: "未找到当前尺码表对应行", internalSize, channelSize});
+      }
       continue;
     }
     const row = candidates[0];
@@ -929,8 +996,31 @@ export function matchSizeGridRows({grid = null, selected = [], options = [], var
     const sources = variationAttributeSources[sku] || (variationAttributeSources[sku] = {});
     sources.SIZE = sources.SIZE_GRID_ROW_ID = "manual";
     matched++;
+    assigned++;
+    reasons[sku] = sizeGridMatchReason("matched", {message: "已自动关联尺码表行", rowId: row.row_id, size: attrs.SIZE});
   }
-  return {matched, ambiguous};
+  const total = members.length;
+  return {
+    matched, ambiguous, assigned, total, unmatched: Math.max(0, total - assigned), conflicts, invalidExisting,
+    reasons,
+  };
+}
+
+/** Human-readable status for the current SKU-to-Grid association pass. */
+export function sizeGridMatchStatusText(result = {}) {
+  const total = Number.isFinite(result.total) ? result.total : 0;
+  const assigned = Number.isFinite(result.assigned) ? result.assigned : 0;
+  const unmatched = Number.isFinite(result.unmatched) ? result.unmatched : Math.max(0, total - assigned);
+  let text = `已关联${assigned}/${total}个SKU`;
+  if (!unmatched) return `${text}。`;
+  const details = Object.entries(result.reasons || {})
+    .filter(([, reason]) => reason?.code && !["matched", "existing_valid"].includes(reason.code))
+    .map(([sku, reason]) => `${sku}：${reason.message || "需要手动选择"}`);
+  text += `，剩余${unmatched}个需要选择`;
+  if (!details.length) return `${text}。`;
+  const shown = details.slice(0, 3);
+  if (details.length > shown.length) shown.push(`另有${details.length - shown.length}个待处理`);
+  return `${text}（${shown.join("；")}）`;
 }
 
 export function attributeAllowsCustom(attr) {
@@ -3353,7 +3443,7 @@ async function initPlanPage() {
     const revision = state.targetRevision;
     const previous = Array.isArray(pending?.previous) ? pending.previous : state.selected.slice();
     try {
-      const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js?v=size-reconcile-20260924");
+      const {openSizeVariantEditor, groupSizeSources} = await import("/static/js/size_variant_editor.js?v=size-grid-match-clarity-20261001");
       if (!pending && state.targetAccount?.channel === "mercado_libre"
         && (!state.category?.category_id || state.loadedCategoryId !== state.category.category_id)) {
         throw new Error("请先选择类目并加载官方属性，再根据尺码表配置 SKU。");
@@ -3455,7 +3545,15 @@ async function initPlanPage() {
           fillText("plan-revision", state.targetRevision); paintContent();
           autoFillAttributesFromProduct(); paintCategoryAttributes($("category-attributes"));
           history.replaceState(null, "", `/channel/plans/new?channel_account_key=${encodeURIComponent(state.targetAccountKey)}&product_key=${encodeURIComponent(productKey)}`);
-          setNotice(`已选择 ${assignments.length} 个尺码组合：新增 ${result.created_count ?? assignments.length}，复用 ${result.reused_count ?? 0}，归档 ${result.retired_count ?? 0}。请核对尺码表行、价格与真实库存。历史记录已保留。`);
+          const createdCount = result.created_count ?? 0;
+          const reusedCount = result.reused_count ?? assignments.length;
+          const retiredCount = result.retired_count ?? 0;
+          const changes = [];
+          if (createdCount) changes.push(`新增 ${createdCount} 个 SKU`);
+          if (reusedCount) changes.push(`沿用 ${reusedCount} 个现有 SKU 和图片`);
+          if (retiredCount) changes.push(`已归档 ${retiredCount} 个 SKU，历史记录已保留`);
+          const inventoryNote = createdCount ? "新 SKU 初始库存为 0，已有库存不变。" : "库存不变。";
+          setNotice(`尺码配置已保存：${changes.join("，") || "已关联现有 SKU"}。${inventoryNote}`);
         },
       });
     } catch (err) { setNotice(err.message || "无法打开尺码表单。", "editor"); }
@@ -3650,7 +3748,8 @@ async function initPlanPage() {
         const grid = selectedSizeGrid();
         const chartRow = grid?.rows.find(item => item.row_id === row.SIZE_GRID_ROW_ID);
         if (grid && row.SIZE_GRID_ROW_ID && !chartRow) issues.push(`SKU ${member.internal_sku} 的行 ID 不在当前尺码表中`);
-        if (chartRow && row.SIZE && String(row.SIZE).trim().toLocaleLowerCase() !== chartRow.size.trim().toLocaleLowerCase()) {
+        if (chartRow && row.SIZE && ![chartRow.size, chartRow.filtrable_size]
+          .some(value => canonicalSizeKey(value) && canonicalSizeKey(value) === canonicalSizeKey(row.SIZE))) {
           issues.push(`SKU ${member.internal_sku} 的尺码 ${row.SIZE} 与所选尺码表行 ${chartRow.size} 不一致`);
         }
       }
@@ -5004,7 +5103,9 @@ async function initPlanPage() {
     const chart = selectedSizeGrid();
     if (state.selected.length && state.selected.every(member => {
       const attrs = state.variationAttributes[member.internal_sku] || {};
-      return chart.rows.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID && row.size === attrs.SIZE);
+      const size = String(attrs.SIZE || "").trim().toLocaleLowerCase();
+      return chart.rows.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID
+        && size && [row.size, row.filtrable_size].some(value => String(value || "").trim().toLocaleLowerCase() === size));
     })) {
       setNotice("");
     }
@@ -5048,8 +5149,14 @@ async function initPlanPage() {
         const selected = new Set(state.selected.map(item => item.internal_sku));
         const groups = new Set(state.options.filter(option => selected.has(option.internal_sku)).map(option => JSON.stringify([option.style_key, option.dimensions?.color || ""])));
         host.append(el("p", { class: "hint", text: `${grid.name} · ${grid.rows.map(row => row.size).join(" / ")}。${groups.size} 组颜色 × ${grid.rows.length} 个尺码 = ${groups.size * grid.rows.length} 个目标 SKU；保存前可取消不销售的尺码。` }));
+        const matchResult = matchSizeGridRows({
+          grid, selected: state.selected, options: state.options,
+          variationAttributes: state.variationAttributes,
+          variationAttributeSources: state.variationAttributeSources,
+        });
+        host.append(el("p", { class: "hint size-grid-match-status", role: "status", text: sizeGridMatchStatusText(matchResult) }));
         if (caps.canWrite && !state.confirmed) {
-          host.append(button("新增缺少的尺码 SKU（可选）", "button-ghost", () => { void openSizeExpansion(); }));
+          host.append(button("设置销售尺码", "button-ghost", () => { void openSizeExpansion(); }));
           if (grid.rows.length === 1) {
             const unlinked = state.selected.filter(member => {
               const row = state.variationAttributes[member.internal_sku] || {};
@@ -5142,7 +5249,7 @@ async function initPlanPage() {
         });
         paintVariationPanel();
         const notice = $("plan-variation-block").querySelector("[data-grid-match-status]");
-        if (notice) notice.textContent = `已匹配 ${result.matched} 个空行${result.ambiguous ? `；${result.ambiguous} 个 SKU 存在多个同义尺码行，未自动选择` : ""}。请核对尺码与测量值；未匹配的请手动选择。`;
+        if (notice) notice.textContent = sizeGridMatchStatusText(result);
       });
       matchStatus.setAttribute("data-grid-match-status", "");
       host.append(el("div", { class: "sku-bulk-toolbar" }, [match, matchStatus]));

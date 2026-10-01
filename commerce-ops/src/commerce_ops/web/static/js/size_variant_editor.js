@@ -103,13 +103,46 @@ function node(tag, text, cls) {
   if (cls) item.className = cls;
   return item;
 }
+
+function sourceStyleText(source) {
+  return String(source?.style_name || source?.style_key || "").trim();
+}
+
+function sourceColorText(source, sourceColors = {}) {
+  return String(sourceColors[source?.variant_id] || source?.dimensions?.color || source?.dimensions?.COLOR || "").normalize("NFKC").trim();
+}
+
+function renderSourceSizeTable(sources, sourceColors, sizes) {
+  const includeStyle = new Set(sources.map(sourceStyleText).filter(Boolean)).size > 1;
+  const groups = new Map();
+  for (const source of sources) {
+    const style = sourceStyleText(source), color = sourceColorText(source, sourceColors);
+    const key = JSON.stringify([style, colorKey(color)]);
+    if (!groups.has(key)) groups.set(key, {style, color});
+  }
+  const table = node("table", null, "size-variant-source-table");
+  const head = node("tr");
+  if (includeStyle) head.append(node("th", "款式"));
+  head.append(node("th", "颜色"), node("th", "销售尺码"));
+  const thead = node("thead"); thead.append(head); table.append(thead);
+  const body = node("tbody");
+  for (const group of groups.values()) {
+    const row = node("tr");
+    if (includeStyle) row.append(node("td", group.style || "未填写款式"));
+    row.append(node("td", group.color || "待补充颜色"), node("td", sizes.join(" / ")));
+    body.append(row);
+  }
+  table.append(body);
+  return table;
+}
+
 export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, existingOptions = [], initialSizes = [], initialColors = {}, initialRetireVariantIds = [], sizeGrid = null, resumePending = false, submit, onComplete}) {
   if (document.querySelector("dialog.size-variant-editor")) return;
   const focus = document.activeElement;
   const dialog = node("dialog", null, "size-variant-editor");
   dialog.setAttribute("aria-labelledby", "size-variant-title");
-  const title = node("h2", "配置颜色与尺码组合"); title.id = "size-variant-title";
-  const intro = node("p", `已选择 ${sources.length} 组款式与颜色。已有尺码组合直接复用，只创建缺少的组合，并沿用图片。`, "muted");
+  const title = node("h2", "设置销售尺码"); title.id = "size-variant-title";
+  const intro = node("p", "为选中的款式与颜色设置销售尺码，并关联对应尺码表行。", "muted");
   const label = node("label", "尺码（以逗号或换行分隔）");
   const seenInitialSizes = new Set(), displayInitialSizes = [];
   for (const value of initialSizes) {
@@ -124,9 +157,14 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       const choice = node("label"), check = node("input");
       check.type = "checkbox"; check.checked = !resumePending || new Set(initialSizes.map(canonicalSizeKey)).has(canonicalSizeKey(row.size));
       check.disabled = resumePending; check.value = row.row_id;
-      choice.append(check, document.createTextNode(` ${row.size} · ${row.row_id}`));
+      check.setAttribute("aria-label", `销售尺码 ${row.size}`);
+      choice.append(check, document.createTextNode(` ${row.size}`));
       gridFields.append(choice); gridInputs.push({check, row});
     }
+    const details = node("details");
+    details.append(node("summary", "查看尺码表详情"));
+    for (const row of sizeGrid.rows || []) details.append(node("div", `${row.size} · ${row.row_id}`, "muted"));
+    gridFields.append(details);
   }
   function selectedRows() { return gridInputs.filter(item => item.check.checked).map(item => item.row); }
   function sizesValue() {
@@ -136,7 +174,8 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
   const colorFields = node("div", null, "size-variant-colors"), colorInputs = new Map();
   const needsColor = sources.some(source => source.dimensions?.color);
   for (const source of sources.filter(source => !source.dimensions?.color)) {
-    const colorLabel = node("label", `${source.label}：${needsColor ? "请补充颜色" : "颜色（如适用）"}`);
+    const sourceName = sourceStyleText(source) || source.internal_sku || source.variant_id || "此 SKU";
+    const colorLabel = node("label", `${sourceName}：${needsColor ? "请补充颜色" : "颜色（如适用）"}`);
     const colorInput = node("input"); colorInput.type = "text"; colorInput.maxLength = 80;
     colorInput.placeholder = "例如：Azul rey"; colorInput.value = initialColors[source.variant_id] || ""; colorInput.disabled = resumePending;
     colorLabel.append(colorInput); colorFields.append(colorLabel); colorInputs.set(source.variant_id, colorInput);
@@ -184,7 +223,7 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
     const allowed = new Set(candidates.map(option => option.variant_id));
     return [...retireSelection].filter(variantId => allowed.has(variantId)).sort();
   }
-  const note = node("p", "被替代的无尺码 SKU、补色后对应的旧空颜色 SKU 会按既有规则归档；其它旧尺码只有在上方明确勾选后才归档，历史记录保留。有库存或渠道占用时会提示先处理。已有尺码 SKU 的库存不变，新 SKU 初始库存为 0；尺码来自已选尺码表时，将自动关联对应行。", "muted");
+  const note = node("p", "", "muted size-variant-note");
   if (resumePending) note.append(node("span", " 有一次尚未完成的生成，请继续完成原请求，避免重复创建。"));
   if (previousPlan) note.append(node("span", " 本次将建立新发布草稿，原计划保留。"));
   if (inventoryUrl) {
@@ -193,7 +232,7 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
   const error = node("p", "", "size-variant-error"); error.setAttribute("role", "alert");
   const actions = node("div", null, "size-variant-actions");
   const cancel = node("button", "取消", "button button-ghost"); cancel.type = "button";
-  const confirm = node("button", "保存并选择组合", "button button-primary"); confirm.type = "button";
+  const confirm = node("button", "保存尺码配置", "button button-primary"); confirm.type = "button";
   actions.append(cancel, confirm); dialog.append(title, intro, colorFields, sizeGrid ? gridFields : label, preview, retireFields, note, error, actions);
   let busy = false, pendingBody = null, completed = null, requestLocked = resumePending;
   function render() {
@@ -206,7 +245,6 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       const retireCandidates = retirableSizeVariants({sources, existingOptions, sizes, sourceColors});
       const automaticRetireIds = automaticSizeRetireVariantIds({sources, existingOptions, sizes, sourceColors});
       renderRetireFields(retireCandidates);
-      preview.append(node("strong", `${sources.length} 组颜色 × ${sizes.length} 个尺码 = ${count} 个目标 SKU`));
       let reused = 0;
       for (const source of sources) for (const size of sizes) {
         const color = sourceColors[source.variant_id] || source.dimensions?.color || "";
@@ -217,11 +255,22 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       const created = count - reused;
       const optionalRetireIds = selectedOptionalRetireIds(retireCandidates);
       const retired = new Set([...automaticRetireIds, ...optionalRetireIds]).size;
-      preview.append(node("p", `预计复用 ${reused} 个，新增 ${created} 个，归档 ${retired} 个；最终活动 SKU ${existingOptions.length + created - retired} 个。保存时以最新商品校验为准。`, "muted"));
-      const list = node("ul");
-      for (const source of sources.slice(0, 8)) list.append(node("li", `${source.label} → ${sizes.join(" / ")}`));
-      if (sources.length > 8) list.append(node("li", `另有 ${sources.length - 8} 个变体`));
-      preview.append(list); confirm.disabled = false;
+      if (created === 0 && retired === 0) {
+        preview.append(node("strong", `共${reused}个SKU，全部已存在`));
+        preview.append(node("p", "本次沿用现有SKU和图片，关联对应尺码表行。不会新增或归档SKU，库存不变。", "muted"));
+      } else {
+        preview.append(node("strong", "尺码配置预览"));
+        const changes = [];
+        if (reused) changes.push(`沿用 ${reused} 个现有 SKU 和图片`);
+        if (created) changes.push(`新增 ${created} 个 SKU（初始库存为 0）`);
+        if (retired) changes.push(`归档 ${retired} 个 SKU，历史记录保留`);
+        preview.append(node("p", `${changes.join("；")}。已有 SKU 库存不变。`, "muted"));
+      }
+      preview.append(renderSourceSizeTable(sources, sourceColors, sizes));
+      if (retired) {
+        preview.append(node("p", `将归档 ${retired} 个旧 SKU，历史记录保留；若有库存或渠道占用，需先处理。`, "muted"));
+      }
+      confirm.disabled = false;
     } catch (err) { error.textContent = err.message; confirm.disabled = true; }
   }
   for (const field of colorInputs.values()) field.addEventListener("input", () => { pendingBody = null; render(); });
@@ -253,7 +302,7 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       for (const {check} of gridInputs) check.disabled = !!completed || requestLocked;
       for (const field of colorInputs.values()) field.disabled = !!completed || requestLocked;
       for (const check of retireFields.querySelectorAll("input[type=checkbox]")) check.disabled = !!completed || requestLocked;
-      confirm.disabled = false; confirm.textContent = completed ? "重新载入已保存组合" : "保存并选择组合";
+      confirm.disabled = false; confirm.textContent = completed ? "重新载入已保存组合" : "保存尺码配置";
     }
   });
   document.body.append(dialog); dialog.showModal(); render(); (gridInputs[0]?.check || input).focus();

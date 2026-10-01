@@ -807,6 +807,10 @@
 .size-variant-preview { margin: 16px 0; padding: 14px; background: var(--primary-soft, #eef7f5); border-radius: 10px; }
 .size-variant-preview:empty { display: none; }
 .size-variant-preview ul { padding-left: 20px; margin-bottom: 0; }
+.size-variant-source-table { width: 100%; margin-top: 12px; border-collapse: collapse; text-align: left; }
+.size-variant-source-table th, .size-variant-source-table td { padding: 8px 10px; border-top: 1px solid var(--border, #ddd); vertical-align: top; }
+.size-variant-source-table th { font-size: .9em; color: var(--muted, #667085); }
+.size-variant-note:empty { display: none; }
 .size-variant-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 .size-variant-error { color: var(--danger, #b42318); }
 @media (max-width: 520px) { .size-variant-editor { padding: 18px; } .size-variant-actions { flex-wrap: wrap; } }
@@ -817,5 +821,8 @@
 .size-variant-colors input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 .size-grid-choices { border: 1px solid var(--border, #ddd); border-radius: 8px; padding: 12px; display: grid; gap: 8px; }
+.size-grid-choices[hidden] { display: none; }
 .size-grid-choices label { display: flex; align-items: center; gap: 8px; padding: 8px; }
 .size-grid-choices input[type="checkbox"] { width: auto; margin: 0; }
+.size-grid-choices details { margin-top: 4px; padding: 8px; border-top: 1px solid var(--border, #ddd); }
+.size-grid-choices details div { padding-top: 4px; font-size: .9em; }

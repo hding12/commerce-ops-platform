@@ -438,21 +438,94 @@ const attrs={'SKU-A':{},'SKU-B':{SIZE_GRID_ROW_ID:'grid:9',SIZE:'M'},'SKU-C':{}}
 const sources={};
 const unique={rows:[{size:'Única',row_id:'grid:1'},{size:'M',row_id:'grid:2'}]};
 let result=matchSizeGridRows({grid:unique,selected,options,variationAttributes:attrs,variationAttributeSources:sources});
-assert.deepEqual(result,{matched:2,ambiguous:0});
+assert.equal(result.matched,2);assert.equal(result.ambiguous,0);assert.equal(result.assigned,2);assert.equal(result.total,3);assert.equal(result.unmatched,1);assert.equal(result.invalidExisting,1);
 assert.deepEqual(attrs['SKU-A'],{SIZE:'Única',SIZE_GRID_ROW_ID:'grid:1'});
 assert.deepEqual(attrs['SKU-B'],{SIZE_GRID_ROW_ID:'grid:9',SIZE:'M'});
 assert.deepEqual(attrs['SKU-C'],{SIZE:'M',SIZE_GRID_ROW_ID:'grid:2'});
 const restored={'SKU-B':{SIZE_GRID_ROW_ID:'grid:2'}};
 result=matchSizeGridRows({grid:unique,selected:[selected[1]],options,variationAttributes:restored,variationAttributeSources:{}});
-assert.deepEqual(result,{matched:0,ambiguous:0});
+assert.equal(result.matched,0);assert.equal(result.ambiguous,0);assert.equal(result.assigned,1);assert.equal(result.invalidExisting,0);
 assert.deepEqual(restored['SKU-B'],{SIZE_GRID_ROW_ID:'grid:2',SIZE:'M'});
 const ambiguous={rows:[{size:'one_size',row_id:'grid:1'},{size:'Única',row_id:'grid:2'}]};
 const pending={'SKU-A':{}};
 result=matchSizeGridRows({grid:ambiguous,selected:[selected[0]],options,variationAttributes:pending,variationAttributeSources:{}});
-assert.deepEqual(result,{matched:0,ambiguous:1});
+assert.equal(result.matched,0);assert.equal(result.ambiguous,1);assert.equal(result.assigned,0);assert.equal(result.unmatched,1);
 assert.deepEqual(pending,{'SKU-A':{}});
 const duplicate=duplicateColorSkus({A:{COLOR:'Rojo',SIZE:'one_size'},B:{COLOR:'rojo',SIZE:'Única'}},[{internal_sku:'A'},{internal_sku:'B'}]);
 assert.deepEqual([...duplicate].sort(),['A','B']);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_size_grid_matching_uses_internal_and_channel_values_without_overwriting_existing_rows(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'size-grid-match-regression.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+import {matchSizeGridRows, sizeGridMatchStatusText} from './channel.mjs';
+const grid={rows:[
+  {row_id:'grid:1',size:'12',filtrable_size:'XS'},
+  {row_id:'grid:2',size:'13',filtrable_size:'S'},
+  {row_id:'grid:3',size:'12',filtrable_size:'XS-alt'},
+  {row_id:'grid:4',size:'M',filtrable_size:'M'},
+]};
+const options=[
+  {internal_sku:'SKU-12',dimensions:{size:'12'}},
+  {internal_sku:'SKU-conflict',dimensions:{size:'12'}},
+  {internal_sku:'SKU-ambiguous',dimensions:{size:'12'}},
+  {internal_sku:'SKU-manual',dimensions:{size:'12'}},
+  {internal_sku:'SKU-stale',dimensions:{size:'12'}},
+  {internal_sku:'SKU-missing',dimensions:{size:'99'}},
+  {internal_sku:'SKU-unknown-channel',dimensions:{size:'13'}},
+];
+const attrs={
+  'SKU-12':{SIZE:'XS'},
+  'SKU-conflict':{SIZE:'S'},
+  'SKU-ambiguous':{SIZE:'12'},
+  'SKU-manual':{SIZE_GRID_ROW_ID:'grid:1',SIZE:'XS'},
+  'SKU-stale':{SIZE_GRID_ROW_ID:'old:9',SIZE:'12'},
+  'SKU-missing':{},
+  'SKU-unknown-channel':{SIZE:'not-a-grid-size'},
+};
+const sources={};
+const result=matchSizeGridRows({grid,selected:options,options,variationAttributes:attrs,variationAttributeSources:sources});
+assert.equal(result.total,7);
+assert.equal(result.assigned,2);
+assert.equal(result.matched,1);
+assert.equal(result.ambiguous,1);
+assert.equal(result.conflicts,1);
+assert.equal(result.invalidExisting,1);
+assert.equal(result.unmatched,5);
+assert.equal(attrs['SKU-12'].SIZE_GRID_ROW_ID,'grid:1');
+assert.equal(attrs['SKU-12'].SIZE,'12');
+assert.equal(attrs['SKU-manual'].SIZE_GRID_ROW_ID,'grid:1');
+assert.equal(attrs['SKU-manual'].SIZE,'XS');
+assert.equal(attrs['SKU-stale'].SIZE_GRID_ROW_ID,'old:9');
+assert.equal(attrs['SKU-stale'].SIZE,'12');
+assert.equal(attrs['SKU-unknown-channel'].SIZE_GRID_ROW_ID,undefined);
+assert.equal(attrs['SKU-unknown-channel'].SIZE,'not-a-grid-size');
+assert.equal(result.reasons['SKU-conflict'].code,'conflict');
+assert.equal(result.reasons['SKU-ambiguous'].code,'ambiguous');
+assert.equal(result.reasons['SKU-stale'].code,'invalid_existing');
+assert.equal(result.reasons['SKU-missing'].code,'missing_size');
+assert.match(sizeGridMatchStatusText(result),/^已关联2\/7个SKU，剩余5个需要选择/);
+
+const allAssigned={
+  'A':{SIZE_GRID_ROW_ID:'grid:1',SIZE:'XS'}, 'B':{SIZE_GRID_ROW_ID:'grid:2',SIZE:'S'},
+  'C':{SIZE_GRID_ROW_ID:'grid:3',SIZE:'12'}, 'D':{SIZE_GRID_ROW_ID:'grid:4',SIZE:'M'},
+  'E':{SIZE:'S'}, 'F':{SIZE:'M'},
+};
+const all=matchSizeGridRows({grid,selected:['A','B','C','D','E','F'].map(internal_sku=>({internal_sku})),options:[
+  {internal_sku:'A',dimensions:{size:'12'}},{internal_sku:'B',dimensions:{size:'13'}},
+  {internal_sku:'C',dimensions:{size:'12'}},{internal_sku:'D',dimensions:{size:'M'}},
+  {internal_sku:'E',dimensions:{size:'13'}},{internal_sku:'F',dimensions:{size:'M'}},
+],variationAttributes:allAssigned,variationAttributeSources:{}});
+assert.equal(all.assigned,6);assert.equal(all.total,6);assert.equal(all.unmatched,0);
+assert.equal(sizeGridMatchStatusText(all),'已关联6/6个SKU。');
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -547,7 +620,7 @@ const attrs={}; const sources={};
 const unknownAttrs={};
 const unknown=matchSizeGridRows({grid:{rows:[{row_id:'grid:1',size:'Única'}]},selected:[{internal_sku:'SKU-A'}],
   options:[{internal_sku:'SKU-A',dimensions:{size:'talla especial'}}],variationAttributes:unknownAttrs,variationAttributeSources:{}});
-assert.deepEqual(unknown,{matched:0,ambiguous:0});assert.deepEqual(unknownAttrs,{});
+assert.equal(unknown.matched,0);assert.equal(unknown.ambiguous,0);assert.equal(unknown.assigned,0);assert.equal(unknown.unmatched,1);assert.deepEqual(unknownAttrs,{});
 const linked=linkUnassignedToSingleSizeGridRow({grid:{rows:[{row_id:'grid:1',size:'Única'}]},selected,variationAttributes:attrs,variationAttributeSources:sources});
 assert.equal(linked.linked,4);
 assert.equal(attrs['SKU-A'].SIZE_GRID_ROW_ID,'grid:1');
