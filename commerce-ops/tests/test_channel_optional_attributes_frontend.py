@@ -486,7 +486,7 @@ const attrs={
   'SKU-12':{SIZE:'XS'},
   'SKU-conflict':{SIZE:'S'},
   'SKU-ambiguous':{SIZE:'12'},
-  'SKU-manual':{SIZE_GRID_ROW_ID:'grid:1',SIZE:'XS'},
+  'SKU-manual':{SIZE_GRID_ROW_ID:'grid:1',SIZE:'12'},
   'SKU-stale':{SIZE_GRID_ROW_ID:'old:9',SIZE:'12'},
   'SKU-missing':{},
   'SKU-unknown-channel':{SIZE:'not-a-grid-size'},
@@ -503,7 +503,7 @@ assert.equal(result.unmatched,5);
 assert.equal(attrs['SKU-12'].SIZE_GRID_ROW_ID,'grid:1');
 assert.equal(attrs['SKU-12'].SIZE,'12');
 assert.equal(attrs['SKU-manual'].SIZE_GRID_ROW_ID,'grid:1');
-assert.equal(attrs['SKU-manual'].SIZE,'XS');
+assert.equal(attrs['SKU-manual'].SIZE,'12');
 assert.equal(attrs['SKU-stale'].SIZE_GRID_ROW_ID,'old:9');
 assert.equal(attrs['SKU-stale'].SIZE,'12');
 assert.equal(attrs['SKU-unknown-channel'].SIZE_GRID_ROW_ID,undefined);
@@ -511,11 +511,11 @@ assert.equal(attrs['SKU-unknown-channel'].SIZE,'not-a-grid-size');
 assert.equal(result.reasons['SKU-conflict'].code,'conflict');
 assert.equal(result.reasons['SKU-ambiguous'].code,'ambiguous');
 assert.equal(result.reasons['SKU-stale'].code,'invalid_existing');
-assert.equal(result.reasons['SKU-missing'].code,'missing_size');
+assert.equal(result.reasons['SKU-missing'].code,'unmatched');
 assert.match(sizeGridMatchStatusText(result),/^已关联2\/7个SKU，剩余5个需要选择/);
 
 const allAssigned={
-  'A':{SIZE_GRID_ROW_ID:'grid:1',SIZE:'XS'}, 'B':{SIZE_GRID_ROW_ID:'grid:2',SIZE:'S'},
+  'A':{SIZE_GRID_ROW_ID:'grid:1',SIZE:'12'}, 'B':{SIZE_GRID_ROW_ID:'grid:2',SIZE:'13'},
   'C':{SIZE_GRID_ROW_ID:'grid:3',SIZE:'12'}, 'D':{SIZE_GRID_ROW_ID:'grid:4',SIZE:'M'},
   'E':{SIZE:'S'}, 'F':{SIZE:'M'},
 };
@@ -526,6 +526,10 @@ const all=matchSizeGridRows({grid,selected:['A','B','C','D','E','F'].map(interna
 ],variationAttributes:allAssigned,variationAttributeSources:{}});
 assert.equal(all.assigned,6);assert.equal(all.total,6);assert.equal(all.unmatched,0);
 assert.equal(sizeGridMatchStatusText(all),'已关联6/6个SKU。');
+const mismatched={A:{SIZE_GRID_ROW_ID:'grid:1',SIZE:'XS'}};
+const warning=matchSizeGridRows({grid,selected:[{internal_sku:'A'}],variationAttributes:mismatched});
+assert.equal(warning.invalidExisting,1);assert.equal(warning.assigned,0);
+assert.equal(mismatched.A.SIZE,'XS');assert.equal(mismatched.A.SIZE_GRID_ROW_ID,'grid:1');
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

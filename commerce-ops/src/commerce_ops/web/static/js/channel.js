@@ -906,7 +906,7 @@ function sizeGridValueCandidates(rows, value) {
 
 function sizeGridRowSizeMatches(row, value) {
   const key = canonicalSizeKey(value);
-  return !key || key === canonicalSizeKey(row?.size) || key === canonicalSizeKey(row?.filtrable_size);
+  return !key || key === canonicalSizeKey(row?.size);
 }
 
 function sizeGridMatchReason(code, detail = {}) {
@@ -982,8 +982,8 @@ export function matchSizeGridRows({grid = null, selected = [], options = [], var
       if (candidates.length > 1) {
         ambiguous++;
         reasons[sku] = sizeGridMatchReason("ambiguous", {message: "存在多个候选尺码表行", candidates: candidates.map(row => row.row_id)});
-      } else if (!internalCandidates.length && !channelCandidates.length) {
-        reasons[sku] = sizeGridMatchReason("missing_size", {message: "当前尺码表没有可匹配行", internalSize, channelSize});
+      } else if (!canonicalSizeKey(internalSize) && !canonicalSizeKey(channelSize)) {
+        reasons[sku] = sizeGridMatchReason("missing_size", {message: "商品尺码和渠道尺码均未填写"});
       } else {
         reasons[sku] = sizeGridMatchReason("unmatched", {message: "未找到当前尺码表对应行", internalSize, channelSize});
       }
@@ -3748,8 +3748,7 @@ async function initPlanPage() {
         const grid = selectedSizeGrid();
         const chartRow = grid?.rows.find(item => item.row_id === row.SIZE_GRID_ROW_ID);
         if (grid && row.SIZE_GRID_ROW_ID && !chartRow) issues.push(`SKU ${member.internal_sku} 的行 ID 不在当前尺码表中`);
-        if (chartRow && row.SIZE && ![chartRow.size, chartRow.filtrable_size]
-          .some(value => canonicalSizeKey(value) && canonicalSizeKey(value) === canonicalSizeKey(row.SIZE))) {
+        if (chartRow && row.SIZE && String(row.SIZE).trim().toLocaleLowerCase() !== chartRow.size.trim().toLocaleLowerCase()) {
           issues.push(`SKU ${member.internal_sku} 的尺码 ${row.SIZE} 与所选尺码表行 ${chartRow.size} 不一致`);
         }
       }
@@ -5103,9 +5102,7 @@ async function initPlanPage() {
     const chart = selectedSizeGrid();
     if (state.selected.length && state.selected.every(member => {
       const attrs = state.variationAttributes[member.internal_sku] || {};
-      const size = String(attrs.SIZE || "").trim().toLocaleLowerCase();
-      return chart.rows.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID
-        && size && [row.size, row.filtrable_size].some(value => String(value || "").trim().toLocaleLowerCase() === size));
+      return chart.rows.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID && row.size === attrs.SIZE);
     })) {
       setNotice("");
     }
@@ -5149,12 +5146,6 @@ async function initPlanPage() {
         const selected = new Set(state.selected.map(item => item.internal_sku));
         const groups = new Set(state.options.filter(option => selected.has(option.internal_sku)).map(option => JSON.stringify([option.style_key, option.dimensions?.color || ""])));
         host.append(el("p", { class: "hint", text: `${grid.name} · ${grid.rows.map(row => row.size).join(" / ")}。${groups.size} 组颜色 × ${grid.rows.length} 个尺码 = ${groups.size * grid.rows.length} 个目标 SKU；保存前可取消不销售的尺码。` }));
-        const matchResult = matchSizeGridRows({
-          grid, selected: state.selected, options: state.options,
-          variationAttributes: state.variationAttributes,
-          variationAttributeSources: state.variationAttributeSources,
-        });
-        host.append(el("p", { class: "hint size-grid-match-status", role: "status", text: sizeGridMatchStatusText(matchResult) }));
         if (caps.canWrite && !state.confirmed) {
           host.append(button("设置销售尺码", "button-ghost", () => { void openSizeExpansion(); }));
           if (grid.rows.length === 1) {
