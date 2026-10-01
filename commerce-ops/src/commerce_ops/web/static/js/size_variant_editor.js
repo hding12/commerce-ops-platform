@@ -142,7 +142,7 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
   const dialog = node("dialog", null, "size-variant-editor");
   dialog.setAttribute("aria-labelledby", "size-variant-title");
   const title = node("h2", "设置销售尺码"); title.id = "size-variant-title";
-  const intro = node("p", "为选中的款式与颜色设置销售尺码，并关联对应尺码表行。", "muted");
+  const intro = node("p", sizeGrid ? "为选中的款式与颜色设置销售尺码，并关联对应尺码表行。" : "为选中的款式与颜色设置销售尺码。", "muted");
   const label = node("label", "尺码（以逗号或换行分隔）");
   const seenInitialSizes = new Set(), displayInitialSizes = [];
   for (const value of initialSizes) {
@@ -256,8 +256,8 @@ export function openSizeVariantEditor({sources, previousPlan, inventoryUrl, exis
       const optionalRetireIds = selectedOptionalRetireIds(retireCandidates);
       const retired = new Set([...automaticRetireIds, ...optionalRetireIds]).size;
       if (created === 0 && retired === 0) {
-        preview.append(node("strong", `共${reused}个SKU，全部已存在`));
-        preview.append(node("p", "本次沿用现有SKU和图片，关联对应尺码表行。不会新增或归档SKU，库存不变。", "muted"));
+        preview.append(node("strong", `共 ${reused} 个 SKU，全部已存在`));
+        preview.append(node("p", `本次沿用现有 SKU 和图片${sizeGrid ? "，关联对应尺码表行" : ""}。不会新增或归档 SKU，库存不变。`, "muted"));
       } else {
         preview.append(node("strong", "尺码配置预览"));
         const changes = [];
