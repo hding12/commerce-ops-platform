@@ -14,3 +14,14 @@
 5. Codex 审查后合并，远端可达时按既有部署门禁发布；不可达则明确未部署。
 
 执行：pi-web 沙箱外探测不可用，按仓库例外使用隔离 Luna high 实施；Codex 独立复核与验收。线上失败历史仍未证实；本地已重现 SIZE 优先取渠道值导致12/XS无法匹配。保持区分缺陷复现与实际用户事件根因。
+
+## 验收与部署结果（2026-10-01）
+
+已发布运行源码 `15651be4ee1bce334f51ab7d96613049b7d12b36`，release `size-grid-15651be`。原发布校验保留；去除渲染时新增的草稿修改副作用。人工有效行保留，不一致行提示重选；未发生生产商品、库存或渠道提交写入。
+
+- 本地及 Linux 定向回归：`test_channel_optional_attributes_frontend.py`、`test_size_variant_editor.py`，各 20 passed，退出 0。最终 Linux 14.16 秒。
+- 真实 Chrome 154 合成夹具验证：打开弹窗、表格、保存回调、刷新夹具持久化，以及12/XS、冲突、人工绑定、失效行；不宣称夹具存储等于生产数据库验收。组件证据 `/tmp/size-grid-evidence/browser.json`、`browser.png`。
+- 非 editable Linux 发行安装内容与源码核验 322 个文件，无差异；服务账号发行启动检查通过。
+- 未触及后端/领域/库存/门禁，复用先前已验收且保留原文的全量证据；未重新执行全平台全量测试。
+- 官方 deploy update 成功，三个服务 active；最终门禁13/13，官方 enable-writes 已恢复。报告 `/var/lib/commerce-ops-evidence/size-grid-15651be/final-gate-report.json`，SHA256 `fdcef76d064feef12539c335124f6c82e7443143d7ff45e6d6d9242540272402`。
+- 线上该商品现有6个SKU行绑定均正确，计划已confirmed；现存快照全部在人工选择之后，无法断言原始事件就是12/XS冲突。用户原有研究目录与锁文件未改。
