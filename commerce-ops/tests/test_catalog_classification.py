@@ -1,0 +1,109 @@
+from types import SimpleNamespace
+
+from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+from commerce_ops.application.contracts.errors import ConflictError, IdempotencyConflictError, PermissionDeniedError
+from commerce_ops.application.product.catalog_classification import CatalogClassificationService
+from commerce_ops.infrastructure.sqlite.catalog_classification import SQLiteCatalogClassificationStore
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+
+
+class Gate:
+    def __init__(self): self.calls = 0
+    def require_write_allowed(self, context, operation): self.calls += 1
+
+
+class DenyGate(Gate):
+    def require_write_allowed(self, context, operation):
+        self.calls += 1
+        raise PermissionDeniedError("maintenance", details={"reason": "maintenance_read_only"})
+
+
+class FlipGate(Gate):
+    def require_write_allowed(self, context, operation):
+        self.calls += 1
+        if self.calls == 2:
+            raise PermissionDeniedError("maintenance", details={"reason": "maintenance_read_only"})
+
+
+class Lock:
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+
+
+class Products:
+    def list_products(self, context):
+        return SimpleNamespace(items=(SimpleNamespace(product_key="p1", name="Mat"),))
+
+
+def _service(tmp_path, gate=None):
+    db = SQLiteDatabase(tmp_path / "catalog.db")
+    db.migrate()
+    return CatalogClassificationService(store=SQLiteCatalogClassificationStore(db), gate=gate or Gate(), write_lock=Lock(), product_catalog=Products())
+
+
+def test_service_projection_and_manual_null(tmp_path):
+    service = _service(tmp_path)
+    read = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ}))
+    read_data = service.list_classifications(read)
+    assert read_data
+    assert read_data["items"][0]["classification_version"] == 0
+    editor = ExecutionContext(actor="editor", source=Source.WEB, capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE}), idempotency_key="assign-1")
+    result = service.apply_classifications(updates=[{"product_key": "p1", "category_id": None, "expected_version": 0}], change_reason="manual review", context=editor)
+    assert result["items"][0]["classification_source"] == "manual"
+    assert result["items"][0]["needs_refinement"] is True
+
+
+def test_viewer_cannot_write_and_admin_can_manage_only(tmp_path):
+    service = _service(tmp_path)
+    viewer = ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ}), idempotency_key="v1")
+    try:
+        service.apply_classifications(updates=[{"product_key": "p1", "category_id": "floor-mats", "expected_version": 0}], change_reason="x", context=viewer)
+    except PermissionDeniedError:
+        pass
+    else:
+        raise AssertionError("viewer write unexpectedly succeeded")
+    editor = ExecutionContext(actor="editor", source=Source.WEB, capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE}), idempotency_key="c1")
+    try:
+        service.update_category(category_id="new", parent_id="clothing", label="New", sort_order=1, expected_taxonomy_version=1, context=editor)
+    except PermissionDeniedError:
+        pass
+    else:
+        raise AssertionError("editor category management unexpectedly succeeded")
+
+
+def test_gate_is_checked_before_idempotent_replay(tmp_path):
+    service = _service(tmp_path, DenyGate())
+    editor = ExecutionContext(actor="editor", source=Source.WEB, capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE}), idempotency_key="same")
+    try:
+        service.apply_classifications(updates=[{"product_key": "p1", "category_id": None, "expected_version": 0}], change_reason="x", context=editor)
+    except PermissionDeniedError as exc:
+        assert exc.details["reason"] == "maintenance_read_only"
+    else:
+        raise AssertionError("maintenance write unexpectedly succeeded")
+
+
+def test_gate_is_checked_again_inside_lock(tmp_path):
+    gate = FlipGate()
+    service = _service(tmp_path, gate)
+    editor = ExecutionContext(actor="editor", source=Source.WEB, capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE}), idempotency_key="inside-lock")
+    try:
+        service.apply_classifications(updates=[{"product_key": "p1", "category_id": None, "expected_version": 0}], change_reason="x", context=editor)
+    except PermissionDeniedError:
+        assert gate.calls == 2
+    else:
+        raise AssertionError("lock recheck unexpectedly allowed a gated write")
+
+
+def test_idempotency_fingerprint_is_bound_to_actor(tmp_path):
+    service = _service(tmp_path)
+    capabilities = frozenset({Capability.READ, Capability.PRODUCT_WRITE})
+    first = ExecutionContext(actor="editor-a", source=Source.WEB, capabilities=capabilities, idempotency_key="actor-bound")
+    second = ExecutionContext(actor="editor-b", source=Source.WEB, capabilities=capabilities, idempotency_key="actor-bound")
+    payload = [{"product_key": "p1", "category_id": None, "expected_version": 0}]
+    service.apply_classifications(updates=payload, change_reason="x", context=first)
+    try:
+        service.apply_classifications(updates=payload, change_reason="x", context=second)
+    except IdempotencyConflictError:
+        pass
+    else:
+        raise AssertionError("cross-actor idempotency replay unexpectedly succeeded")

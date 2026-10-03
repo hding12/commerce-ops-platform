@@ -3635,6 +3635,85 @@ CREATE TABLE write_authorization (
 )
 """
 
+# ---------------------------------------------------------------- 版本 20（独立商品导航分类元数据）
+
+# 分类元数据故意不引用 product_revisions：商品可先入库再归类，且分类变化不能
+# 令 Revision/Listing Plan 失效。审计、幂等台账与业务行由 Application 在同一
+# BEGIN IMMEDIATE 事务内写入。
+_CATALOG_TAXONOMY_DDL = (
+"""
+CREATE TABLE catalog_taxonomy_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    taxonomy_version INTEGER NOT NULL CHECK (typeof(taxonomy_version) = 'integer' AND taxonomy_version >= 1)
+)
+""",
+"""
+CREATE TABLE catalog_categories (
+    category_id TEXT PRIMARY KEY NOT NULL CHECK (category_id <> ''),
+    parent_id TEXT REFERENCES catalog_categories(category_id),
+    label TEXT NOT NULL CHECK (label <> ''),
+    sort_order INTEGER NOT NULL CHECK (typeof(sort_order) = 'integer' AND sort_order >= 0),
+    UNIQUE(parent_id, label)
+)
+""",
+"""
+CREATE INDEX catalog_categories_parent_order ON catalog_categories(parent_id, sort_order, category_id);
+""",
+"""
+CREATE TABLE catalog_classifications (
+    product_key TEXT PRIMARY KEY NOT NULL CHECK (product_key <> ''),
+    category_id TEXT REFERENCES catalog_categories(category_id),
+    classification_source TEXT NOT NULL CHECK (classification_source IN ('manual', 'suggested', 'unclassified')),
+    classification_version INTEGER NOT NULL CHECK (typeof(classification_version) = 'integer' AND classification_version >= 0),
+    needs_refinement INTEGER NOT NULL CHECK (needs_refinement IN (0, 1))
+)
+""",
+"""
+CREATE TABLE catalog_classification_idempotency (
+    operation TEXT NOT NULL CHECK (operation <> ''),
+    idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+    request_fingerprint TEXT NOT NULL CHECK (length(request_fingerprint) = 64 AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    response_json TEXT NOT NULL CHECK (response_json <> ''),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(operation, idempotency_key)
+)
+""",
+"""
+CREATE TRIGGER catalog_categories_no_delete
+BEFORE DELETE ON catalog_categories
+BEGIN SELECT RAISE(ABORT, 'catalog categories are not deletable'); END;
+""",
+)
+
+_CATALOG_TAXONOMY_SEED_DDL = """
+INSERT INTO catalog_taxonomy_state (id, taxonomy_version) VALUES (1, 1)
+"""
+_CATALOG_TAXONOMY_CATEGORIES_SEED_DDL = """
+INSERT INTO catalog_categories (category_id, parent_id, label, sort_order) VALUES
+('home-textiles', NULL, '家居家纺', 0), ('floor-mats', 'home-textiles', '地垫', 1),
+('underwear-socks', NULL, '内衣与袜子', 2), ('kids-underwear', 'underwear-socks', '儿童内衣', 3),
+('boys-underpants', 'kids-underwear', '男童内裤', 4), ('adult-underwear', 'underwear-socks', '成人内衣', 5),
+('men-underpants', 'adult-underwear', '男士内裤', 6), ('baby-socks', 'underwear-socks', '婴儿袜', 7),
+('women-underpants', 'adult-underwear', '女士内裤', 8), ('clothing', NULL, '服装', 9),
+('women-clothing', 'clothing', '女士服装', 10), ('women-camisoles', 'women-clothing', '吊带衫', 11),
+('cleaning', NULL, '清洁用品', 12), ('cleaning-wipes', 'cleaning', '清洁湿巾', 13),
+('cushions-covers', 'home-textiles', '坐垫与抱枕', 14), ('seat-cushions', 'cushions-covers', '坐垫', 15),
+('bathroom-textiles', 'home-textiles', '卫浴用品', 16), ('shower-curtains', 'bathroom-textiles', '浴帘', 17),
+('bathroom-sets', 'bathroom-textiles', '卫浴三件套', 18), ('cushion-covers', 'cushions-covers', '抱枕套', 19),
+('girls-underpants', 'kids-underwear', '女童内裤', 20), ('hats-accessories', NULL, '帽子与配饰', 21),
+('hats', 'hats-accessories', '帽子', 22), ('adult-sun-hats', 'hats', '成人遮阳帽', 23),
+('towels', 'home-textiles', '毛巾与浴巾', 24), ('towel-sets', 'towels', '毛巾套装', 25),
+('women-trousers', 'women-clothing', '长裤与打底裤', 26), ('luggage-travel', NULL, '箱包出行', 27),
+('rolling-luggage', 'luggage-travel', '拉杆行李箱', 28), ('electronics', NULL, '数码设备', 29),
+('touchscreen-displays', 'electronics', '触控显示设备', 30), ('dance-handkerchiefs', 'hats-accessories', '舞蹈手帕', 31),
+('women-pajamas', 'women-clothing', '睡衣套装', 32), ('men-clothing', 'clothing', '男士服装', 33),
+('men-ponchos', 'men-clothing', '斗篷', 34), ('shawls', 'hats-accessories', '披肩', 35),
+('women-shorts', 'women-clothing', '短裤', 36), ('girls-sun-hats', 'hats', '女童遮阳帽', 37),
+('cowboy-hats', 'hats', '牛仔帽', 38), ('sports-bras', 'adult-underwear', '运动内衣', 39),
+('beach-towels', 'towels', '沙滩巾', 40), ('kids-clothing', 'clothing', '童装', 41),
+('girls-cropped-tops', 'kids-clothing', '女童短背心', 42);
+"""
+
 
 # ---------------------------------------------------------------- 注册表
 
@@ -3960,6 +4039,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             "DROP TABLE mutation_journal_v19_fk_guard",
             "PRAGMA defer_foreign_keys = OFF",
         ),
+    ),
+    SchemaMigration(
+        version=20,
+        name="create-catalog-taxonomy-classifications",
+        statements=(*_CATALOG_TAXONOMY_DDL, _CATALOG_TAXONOMY_SEED_DDL, _CATALOG_TAXONOMY_CATEGORIES_SEED_DDL),
     ),
 )
 

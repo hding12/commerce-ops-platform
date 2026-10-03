@@ -111,6 +111,7 @@ from commerce_ops.infrastructure.sqlite.product_catalog_repository import (
 )
 from commerce_ops.adapters.product_core import ProductCoreRevisionAdapter
 from commerce_ops.application.product.catalog import ProductCatalogQueryService
+from commerce_ops.application.product.catalog_classification import CatalogClassificationService
 from commerce_ops.infrastructure.system import (
     RuntimeHealthSource,
     RuntimeStartupEvidenceSource,
@@ -118,6 +119,7 @@ from commerce_ops.infrastructure.system import (
     SQLiteSystemStateRepository,
     SQLiteWriteAuthorizationStore,
 )
+from commerce_ops.infrastructure.sqlite.catalog_classification import SQLiteCatalogClassificationStore
 
 # ---------------------------------------------------------------------------
 # S7-05B2 启动授权复验接线（依赖组合 + release 根推导；规则只在 Application 服务）
@@ -661,6 +663,7 @@ class Runtime:
         "_revision_metadata_repository",
         "_product_catalog_repository",
         "_product_catalog_query",
+        "_catalog_classification",
         "_mutation_unit_of_work",
         "_audit_repository",
         "_system_state_repository",
@@ -710,6 +713,12 @@ class Runtime:
             state_audit_repository=system_state_audit_repository,
             audit_repository=audit_repository,
         )
+        catalog_classification = CatalogClassificationService(
+            store=SQLiteCatalogClassificationStore(database, audit_repository),
+            gate=maintenance_gate,
+            write_lock=lock,
+            product_catalog=product_catalog_query,
+        )
         recovery_service = MutationRecoveryService(
             write_lock=lock,
             journal_repository=journal_repository,
@@ -737,6 +746,7 @@ class Runtime:
         self._revision_metadata_repository = revision_metadata_repository
         self._product_catalog_repository = product_catalog_repository
         self._product_catalog_query = product_catalog_query
+        self._catalog_classification = catalog_classification
         self._mutation_unit_of_work = mutation_unit_of_work
         self._audit_repository = audit_repository
         self._system_state_repository = system_state_repository
@@ -804,6 +814,10 @@ class Runtime:
     def product_catalog_query(self) -> ProductCatalogQueryService:
         """商品列表 / 落地页的 Application 只读查询服务（Web 页面组注入）。"""
         return self._product_catalog_query
+
+    @property
+    def catalog_classification(self) -> CatalogClassificationService:
+        return self._catalog_classification
 
     @property
     def mutation_unit_of_work(self) -> SQLiteMutationUnitOfWork:
@@ -901,6 +915,7 @@ class Runtime:
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
         source_description: Any | None = None,
+        catalog_classification: Any | None = None,
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
@@ -1074,6 +1089,8 @@ class Runtime:
         if source_description is None:
             from commerce_ops.cli.source_description_composition import build_source_description_service
             source_description = build_source_description_service(self)
+        if catalog_classification is None:
+            catalog_classification = self._catalog_classification
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -1088,6 +1105,7 @@ class Runtime:
             product_catalog=product_catalog,
             product_structure=product_structure,
             source_description=source_description,
+            catalog_classification=catalog_classification,
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1130,6 +1148,7 @@ class WebDependencies:
     product_catalog: Any | None = None
     product_structure: Any | None = None
     source_description: Any | None = None
+    catalog_classification: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
         """返回可直接 ``create_app(**kwargs)`` 的参数字典（浅拷贝，安全标量）。"""
@@ -1147,6 +1166,7 @@ class WebDependencies:
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,
             "source_description": self.source_description,
+            "catalog_classification": self.catalog_classification,
         }
 
     def __repr__(self) -> str:

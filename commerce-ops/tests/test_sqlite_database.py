@@ -25,7 +25,7 @@ from commerce_ops.infrastructure.sqlite.migrations import SchemaMigration
 _FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
 _HEX64 = "a" * 64
 
-# 当前尾部版本为 migration 19（本文件负责当前尾版本的总注册表断言，已发布
+# 当前尾部版本为 migration 20（本文件负责当前尾版本的总注册表断言，已发布
 # v1–v14 的历史断言不改写；migration 14 只做尾部连续追加，migration 15 把
 # migration 12 三张 reallocation plan 表的无条件 no-delete trigger 替换为
 # guarded delete：仅未启动（DRAFT/APPROVED）且无 occupancy_change_history 的
@@ -226,6 +226,13 @@ _V16_ADDED_TRIGGERS = frozenset(
 _V17_ADDED_TABLES = {
     "write_authorization",
 }
+_V20_ADDED_TABLES = {
+    "catalog_taxonomy_state",
+    "catalog_categories",
+    "catalog_classifications",
+    "catalog_classification_idempotency",
+}
+_V20_ADDED_TRIGGERS = {"catalog_categories_no_delete"}
 
 
 @pytest.fixture
@@ -422,7 +429,7 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
         "intake_sessions",
     } | _EVIDENCE_TABLES | _HERO_TABLES | _GALLERY_TABLES | _V10_ADDED_TABLES \
         | _V11_ADDED_TABLES | _V12_ADDED_TABLES | _V13_ADDED_TABLES | _V14_ADDED_TABLES \
-        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | {"product_structure_intents"}
+        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | _V20_ADDED_TABLES | {"product_structure_intents"}
     assert _triggers(db_path) == {
         "audit_events_no_update",
         "audit_events_no_delete",
@@ -437,7 +444,7 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     } | _EVIDENCE_TRIGGERS | _HERO_TRIGGERS | _GALLERY_TRIGGERS \
         | _V10_ADDED_TRIGGERS | _V11_ADDED_TRIGGERS \
         | (_V12_ADDED_TRIGGERS - _V15_DROPPED_TRIGGERS) \
-        | _V15_ADDED_TRIGGERS | _V13_ADDED_TRIGGERS | _V14_ADDED_TRIGGERS | _V16_ADDED_TRIGGERS | {"product_structure_intents_no_update", "product_structure_intents_no_delete"}
+        | _V15_ADDED_TRIGGERS | _V13_ADDED_TRIGGERS | _V14_ADDED_TRIGGERS | _V16_ADDED_TRIGGERS | _V20_ADDED_TRIGGERS | {"product_structure_intents_no_update", "product_structure_intents_no_delete"}
     assert db.migrate() == ()  # 幂等：重复执行不重复写
     ledger = _ledger(db_path)
     assert len(ledger) == len(_TAIL_MIGRATIONS)
@@ -884,7 +891,7 @@ def test_v1_ledger_upgrades_to_current_version_without_reapplying_v1(db_path, mo
         "intake_sessions",
     } | _EVIDENCE_TABLES | _HERO_TABLES | _GALLERY_TABLES | _V10_ADDED_TABLES \
         | _V11_ADDED_TABLES | _V12_ADDED_TABLES | _V13_ADDED_TABLES | _V14_ADDED_TABLES \
-        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | {"product_structure_intents"}
+        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | _V20_ADDED_TABLES | {"product_structure_intents"}
 
 
 def test_migrate_fails_closed_on_v2_checksum_drift(db_path) -> None:

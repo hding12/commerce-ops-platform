@@ -163,6 +163,7 @@ from .api.source_description import (
     SourceDescriptionApiService,
     create_source_description_router,
 )
+from .api.catalog_classification import create_catalog_classification_router
 from .errors import register_error_handlers
 from .pages import STATIC_DIR
 from .pages.intake import router as intake_pages_router
@@ -469,6 +470,7 @@ def create_app(
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
+    catalog_classification: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -594,6 +596,7 @@ def create_app(
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
     app.state.source_description = source_description
+    app.state.catalog_classification = catalog_classification
     # -- S7 商品库修复：商品目录页面组显式组合装配（校验已在 FastAPI 构造前完成）
     # 进入本段即代表组合合法：列表页与落地页同时注册（不半启用）。页面导航与
     # 跨页（图片 / 库存 / 新建入库）链接按**实际注册路由**渲染，只出真实可用入口。
@@ -603,6 +606,8 @@ def create_app(
         app.include_router(create_product_structure_router(product_structure))
     if source_description is not None:
         app.include_router(create_source_description_router(source_description))
+    if catalog_classification is not None:
+        app.include_router(create_catalog_classification_router(catalog_classification))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------
