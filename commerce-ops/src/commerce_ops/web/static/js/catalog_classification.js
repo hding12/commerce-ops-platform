@@ -161,6 +161,7 @@ function writePending(pending) {
 
 function clearPending() {
   try { globalThis.sessionStorage?.removeItem(pendingStorageKey()); } catch (_) { /* private mode */ }
+  document.querySelectorAll("[data-catalog-pending], [data-detail-pending]").forEach(node => { node.hidden = true; });
 }
 
 function pendingStorageKey() {
