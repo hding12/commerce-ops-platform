@@ -17,7 +17,6 @@ fixture 只在临时数据根中运行，不读取正式数据、凭证或媒体
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -62,12 +61,22 @@ def _patch_paused_zero_listing(composition: Any) -> None:
             "family_id": "FAMILY-SYNTHETIC-001",
             "catalog_product_id": "CAT-SYNTHETIC-001",
             "tags": "paused_by_seller,out_of_stock",
+            # 合成 fixture URL，特意使用不对应真实商品的图片路径；前端仍直接请求官方 CDN host。
+            "picture_ids": "fixture-listing-picture",
+            "pictures_count": 1,
+            "picture.fixture-listing-picture.url": "https://http2.mlstatic.com/D_NQ_NP_fixture-listing-picture.jpg",
         })
-        for member in current.members:
+        for index, member in enumerate(current.members):
             if member.external_variant_id:
+                picture_a = f"fixture-variant-{index}-front"
+                picture_b = f"fixture-variant-{index}-back"
                 values[f"variation.{member.external_variant_id}.available_quantity"] = 0
                 values[f"variation.{member.external_variant_id}.price"] = 15990
                 values[f"variation.{member.external_variant_id}.seller_sku"] = member.effective_seller_sku
+                values[f"variation.{member.external_variant_id}.picture_ids"] = f"{picture_a},{picture_b}"
+                values[f"variation.{member.external_variant_id}.pictures_count"] = 2
+                values[f"picture.{picture_a}.url"] = f"https://http2.mlstatic.com/D_NQ_NP_fixture-variant-{index}-front.jpg"
+                values[f"picture.{picture_b}.url"] = f"https://http2.mlstatic.com/D_NQ_NP_fixture-variant-{index}-back.jpg"
         doc["values"] = values
         return channel_fixture.ChannelResult(doc)
 
@@ -129,8 +138,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run_fixture_server(*, host: str = "127.0.0.1", port: int = 8891, actor: str = "alice") -> None:
-    if os.environ.get("COMMERCE_OPS_DATA_ROOT") or os.environ.get("COMMERCE_OPS_SECRETS_ROOT"):
-        raise ValueError("synthetic fixture refuses configured production data or secrets roots")
+    channel_fixture.validate_fixture_environment()
     composition, app = build_fixture(port=port, actor=actor)
     import uvicorn
 

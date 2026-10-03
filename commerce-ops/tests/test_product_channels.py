@@ -61,6 +61,19 @@ def test_channel_panel_contract_uses_safe_endpoint_and_text_only_rendering() -> 
     assert "@media" in css
 
 
+def test_channel_picture_ui_contract_is_compact_variant_scoped_and_remote_only() -> None:
+    script = (ROOT / "static/js/product_channels.js").read_text()
+    css = (ROOT / "static/css/product_channels.css").read_text()
+
+    assert 'variation.${member.external_variant_id}.' in script
+    assert "picture_ids" in script and "pictures_count" in script
+    assert "mlstatic.com" in script
+    assert "referrerPolicy" in script
+    assert "product-channel-gallery" in script
+    assert "product-channel-member" in css
+    assert "product-channel-gallery" in css
+
+
 def test_channel_api_projection_has_only_associated_accounts() -> None:
     """投影合同：账户摘要不得包含凭证引用或无关账号。"""
     source = (ROOT / "api/channel.py").read_text()
@@ -99,11 +112,15 @@ class N {
   set textContent(value) { this._text=String(value); this.children=[]; }
   get textContent() { return this._text + this.children.map((node)=>node.textContent).join(""); }
   set className(value) { this.attrs.class=String(value); }
-  setAttribute(k,v) { this.attrs[k]=String(v); }
+  setAttribute(k,v) { this.attrs[k]=String(v); if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=String(v); }
   getAttribute(k) { return this.attrs[k] ?? null; }
+  remove() { if (this.parentNode) this.parentNode.children=this.parentNode.children.filter((child)=>child!==this); }
+  replaceWith(node) { if (!this.parentNode) return; const siblings=this.parentNode.children; const index=siblings.indexOf(this); if (index>=0) { node.parentNode=this.parentNode; siblings.splice(index,1,node); } }
+  showModal() { this.open=true; }
+  close() { this.open=false; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   dispatch(type, event={}) { for (const fn of this.listeners[type] || []) fn(event); }
-  matches(selector) { const match=/^\[([^=\]]+)(?:=["']?([^\]"']+)["']?)?\]$/.exec(selector); if (!match) return false; const actual=match[1] === "data-channel" ? this.dataset.channel : this.attrs[match[1]]; return actual !== undefined && (match[2] === undefined || actual===match[2]); }
+  matches(selector) { if (selector.startsWith(".")) return (this.attrs.class || "").split(/\s+/).includes(selector.slice(1)); if (/^[a-z]+$/i.test(selector)) return this.tagName === selector.toUpperCase(); const match=/^\[([^=\]]+)(?:=["']?([^\]"']+)["']?)?\]$/.exec(selector); if (!match) return false; const actual=match[1] === "data-channel" ? this.dataset.channel : this.attrs[match[1]]; return actual !== undefined && (match[2] === undefined || actual===match[2]); }
   descendants() { return this.children.flatMap((child)=>[child,...child.descendants()]); }
   querySelector(selector) { return this.descendants().find((node)=>node.matches(selector)) || null; }
   querySelectorAll(selector) { return this.descendants().filter((node)=>node.matches(selector)); }
@@ -122,26 +139,45 @@ globalThis.document={
 Object.defineProperty(N.prototype,"textContent",{get(){return this._text + (this.attrs.value || "") + this.children.map((node)=>node.textContent).join("");},set(value){this._text=String(value);this.children=[];}});
 globalThis.CSS={escape:(value)=>value}; globalThis.IntersectionObserver=class { constructor(fn){this.fn=fn;observer=this;} observe(){} };
 globalThis.window={location:{hash:""},addEventListener(){}};
-const ml={listing_key:"ml-1",channel:"mercado_libre",channel_account_key:"ml",product_key:"prod-1",external_listing_id:"EXT-ML",lifecycle_status:"active",listing_mode:"one_listing_per_sku",members:[]};
+const ml={listing_key:"ml-1",channel:"mercado_libre",channel_account_key:"ml",product_key:"prod-1",external_listing_id:"EXT-ML",lifecycle_status:"active",listing_mode:"one_listing_with_variations",members:[{internal_sku:"SKU-A",variant_key:"rojo",external_variant_id:"VAR-A",seller_sku:"SELLER-A"},{internal_sku:"SKU-B",variant_key:"azul",external_variant_id:"VAR-B",seller_sku:"SELLER-B"}]};
 const paris={...ml,listing_key:"paris-1",channel:"paris",channel_account_key:"paris",external_listing_id:"EXT-PARIS"};
-let listingCalls=[]; let failNext=false; let malformedNext=false; let firstMlResolve;
-const firstMlResponse=new Promise((resolve)=>{ firstMlResolve=resolve; });
-let firstMlPending=true;
+let listingCalls=[]; let failNext=false; let malformedNext=false; let delayedMlResolve;
+let delayMlResponse=false;
 globalThis.fetch=async (url, options={})=>{
   listingCalls.push(url);
   if (url.includes("/products/")) return {ok:true,json:async()=>({data:{product_key:"prod-1",listings:[ml,paris],accounts:[{channel_account_key:"ml",channel:"mercado_libre",display_name:"ML",status:"enabled"},{channel_account_key:"paris",channel:"paris",display_name:"Paris",status:"enabled"}]}})};
   if (failNext) { failNext=false; throw new Error("network"); }
-  if (url.includes("ml-1") && firstMlPending) { firstMlPending=false; return firstMlResponse; }
+  if (url.includes("ml-1") && delayMlResponse) { delayMlResponse=false; return new Promise((resolve)=>{ delayedMlResolve=resolve; }); }
   const row=url.includes("paris-1")?paris:ml;
   if (malformedNext) { malformedNext=false; return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",snapshot:null}}})}; }
-  return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:{channel_status:"active",available_quantity:2}}}}})};
+  return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:row.channel==="mercado_libre"?{channel_status:"active",available_quantity:2,price:15990,currency_id:"CLP",sold_quantity:3,picture_ids:"PIC-GENERIC",pictures_count:1,"picture.PIC-GENERIC.url":"https://http2.mlstatic.com/D_NQ_NP_123-A.webp","variation.VAR-A.picture_ids":"PIC-A1,PIC-A2","variation.VAR-A.pictures_count":2,"picture.PIC-A1.url":"https://http2.mlstatic.com/D_NQ_NP_456-A.webp","picture.PIC-A2.url":"https://mlstatic.com/D_NQ_NP_789-A.webp","variation.VAR-A.price":14990,"variation.VAR-A.currency_id":"CLP","variation.VAR-A.available_quantity":0,"variation.VAR-A.sold_quantity":1,"variation.VAR-B.picture_ids":"PIC-B1","variation.VAR-B.pictures_count":1,"picture.PIC-B1.url":"https://img.mlstatic.com.evil.example/D_NQ_NP_654-B.webp","variation.VAR-B.price":16990,"variation.VAR-B.currency_id":"CLP","variation.VAR-B.available_quantity":4,"variation.VAR-B.sold_quantity":2}: {channel_status:"active",available_quantity:2}}}}})};
 };
 await import("./product_channels.mjs"); observer.fn([{isIntersecting:true}]); await new Promise((r)=>setTimeout(r,10));
 assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,1); assert.ok(listingCalls.at(-1).includes("ml-1"));
+assert.match(results.textContent,/SKU-A/); assert.match(results.textContent,/SKU-B/);
+assert.match(results.textContent,/14990/); assert.match(results.textContent,/16990/);
+assert.equal(results.querySelectorAll('[data-picture-scope="listing"]').length,1);
+assert.equal(results.querySelectorAll('[data-picture-scope="variant"]').length,2);
+const pictureButtons=results.querySelectorAll('[data-picture-scope="variant"]');
+assert.match(pictureButtons[0].textContent,/2/); assert.match(pictureButtons[1].textContent,/1/);
+pictureButtons[0].dispatch("click");
+let gallery=results.querySelector(".product-channel-gallery");
+assert.ok(gallery); assert.match(gallery.textContent,/PIC-A1/); assert.match(gallery.textContent,/PIC-A2/); assert.doesNotMatch(gallery.textContent,/PIC-B1/);
+const galleryClose=gallery.querySelector("[data-gallery-close]"); galleryClose.dispatch("click");
+assert.equal(results.querySelector(".product-channel-gallery"),null); assert.equal(pictureButtons[0].focused,true);
+const sharedButton=results.querySelector('[data-picture-scope="listing"]'); sharedButton.dispatch("click");
+gallery=results.querySelector(".product-channel-gallery"); assert.match(gallery.textContent,/PIC-GENERIC/); assert.doesNotMatch(gallery.textContent,/PIC-A1|PIC-B1/);
+gallery.querySelector("[data-gallery-close]").dispatch("click");
+pictureButtons[1].dispatch("click"); gallery=results.querySelector(".product-channel-gallery");
+assert.match(gallery.textContent,/PIC-B1/); assert.doesNotMatch(gallery.textContent,/PIC-A1/);
+assert.equal(gallery.querySelectorAll("img").length,0); assert.match(gallery.textContent,/图片地址未返回/);
+gallery.dispatch("keydown",{key:"Escape",preventDefault(){this.prevented=true;}});
+assert.equal(results.querySelector(".product-channel-gallery"),null); assert.equal(pictureButtons[1].focused,true);
+delayMlResponse=true; tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
 tabs.querySelector('[data-channel="paris"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
-assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,2); assert.ok(listingCalls.at(-1).includes("paris-1"));
+assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,3); assert.ok(listingCalls.at(-1).includes("paris-1"));
 assert.match(results.textContent,/EXT-PARIS/); assert.doesNotMatch(results.textContent,/EXT-ML/);
-firstMlResolve({ok:true,json:async()=>({data:{listing:ml,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:{channel_status:"active",available_quantity:99}}}}})});
+delayedMlResolve({ok:true,json:async()=>({data:{listing:ml,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:{channel_status:"active",available_quantity:99}}}}})});
 await new Promise((r)=>setTimeout(r,10));
 assert.match(results.textContent,/EXT-PARIS/); assert.doesNotMatch(results.textContent,/EXT-ML/);
 tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));

@@ -23,6 +23,7 @@ if (root) {
   let selectedChannel = null;
   let controller = null;
   let entered = false;
+  let closeActiveGallery = null;
   const historyByListing = new Map();
 
   const text = (value, fallback = "—") => {
@@ -37,6 +38,15 @@ if (root) {
     try {
       const url = new URL(value);
       if (url.username || url.password || !officialHosts[channel]?.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))) return null;
+      return url.href;
+    } catch { return null; }
+  };
+  const safePictureUrl = (value) => {
+    if (typeof value !== "string") return null;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+      if (url.hostname !== "mlstatic.com" && !url.hostname.endsWith(".mlstatic.com")) return null;
       return url.href;
     } catch { return null; }
   };
@@ -68,6 +78,81 @@ if (root) {
     }
     return listing.members?.length === 1 && fallbackNames ? valueOf(values, fallbackNames) : null;
   };
+  const pictureInfo = (values, member, listing, listingScope = false) => {
+    if (listing.channel !== "mercado_libre") return { state: "unsupported", count: null, ids: [] };
+    const useListingPictures = listingScope || (!member.external_variant_id && listing.members?.length === 1);
+    const prefix = useListingPictures ? "" : member.external_variant_id ? `variation.${member.external_variant_id}.` : null;
+    if (prefix === null) return { state: "unknown", count: null, ids: [] };
+    const idsKey = `${prefix}picture_ids`;
+    const countKey = `${prefix}pictures_count`;
+    const rawIds = Object.prototype.hasOwnProperty.call(values, idsKey) ? values[idsKey] : null;
+    const rawCount = Object.prototype.hasOwnProperty.call(values, countKey) ? values[countKey] : null;
+    const count = typeof rawCount === "number" && Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : null;
+    if (count === 0) return { state: "empty", count: 0, ids: [] };
+    const ids = typeof rawIds === "string" ? [...new Set(rawIds.split(",").filter((id) => /^[A-Za-z0-9_-]{1,128}$/.test(id)))].slice(0, 100) : [];
+    const truncated = values[`${prefix}pictures_truncated`] === 1 || values[`${prefix}pictures_truncated`] === "1";
+    if (!ids.length) return { state: count === null && rawIds === null ? "unknown" : "unavailable", count, ids, truncated };
+    return { state: "ready", count: count ?? ids.length, ids, truncated };
+  };
+  const pictureLabel = (info) => {
+    if (info.state === "unsupported") return "该渠道暂未提供图片";
+    if (info.state === "empty") return "平台未配置图片";
+    if (info.state === "unknown") return "未返回图片信息";
+    if (info.state === "unavailable") return "图片地址未返回";
+    return `${info.count} 张${info.truncated ? " · 图片列表已截断" : ""}`;
+  };
+  const pictureUrlFor = (values, id) => safePictureUrl(values[`picture.${id}.url`]);
+  const showGallery = (button, ids, values, historical) => {
+    closeActiveGallery?.();
+    const dialog = document.createElement("dialog"); dialog.className = "product-channel-gallery";
+    dialog.setAttribute("aria-label", "美客多链接图片");
+    const heading = document.createElement("h3"); heading.textContent = historical ? "美客多链接图片 · 历史快照" : "美客多链接图片";
+    const close = document.createElement("button"); close.type = "button"; close.setAttribute("data-gallery-close", ""); close.textContent = "关闭";
+    const galleryList = document.createElement("ol"); galleryList.className = "product-channel-gallery-list";
+    let closed = false;
+    const finish = () => { if (closed) return; closed = true; closeActiveGallery = null; dialog.close(); dialog.remove(); button.focus(); };
+    closeActiveGallery = finish;
+    close.addEventListener("click", finish);
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(); });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") { event.preventDefault(); finish(); }
+      else if (event.key === "Tab") { event.preventDefault(); close.focus(); }
+    });
+    for (const [index, id] of ids.entries()) {
+      const item = document.createElement("li");
+      const label = document.createElement("span"); label.textContent = `图片 ${index + 1} · ${id}`; item.append(label);
+      const url = pictureUrlFor(values, id);
+      if (url) {
+        const image = document.createElement("img"); image.src = url; image.alt = `美客多图片 ${index + 1}`; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
+        image.addEventListener("error", () => { const failed = document.createElement("span"); failed.className = "product-channel-image-error"; failed.textContent = "图片加载失败"; image.replaceWith(failed); });
+        item.append(image);
+      } else { const missing = document.createElement("span"); missing.className = "product-channel-image-missing"; missing.textContent = "图片地址未返回"; item.append(missing); }
+      galleryList.append(item);
+    }
+    dialog.append(heading, close, galleryList); results.append(dialog); dialog.showModal(); close.focus();
+  };
+  const renderPictures = (member, listing, values, historical, listingScope = false) => {
+    const info = pictureInfo(values, member, listing, listingScope);
+    const section = document.createElement("div"); section.className = "product-channel-pictures";
+    const button = document.createElement("button"); button.type = "button"; button.className = "product-channel-picture-button";
+    button.setAttribute("data-picture-scope", listingScope ? "listing" : member.external_variant_id ? "variant" : "listing");
+    const listingPictureLabel = listingScope || (!member.external_variant_id && listing.members?.length === 1) ? "此链接图片 · " : "";
+    button.setAttribute("aria-label", `${member.external_variant_id ? `变体 ${member.variant_key || member.internal_sku}` : "此链接图片"}：${listingPictureLabel}${pictureLabel(info)}`);
+    const hasImages = info.state === "ready";
+    button.disabled = !hasImages;
+    const thumbs = document.createElement("span"); thumbs.className = "product-channel-thumbnails";
+    if (hasImages) for (const id of info.ids.slice(0, 3)) {
+      const url = pictureUrlFor(values, id);
+      if (url) {
+        const image = document.createElement("img"); image.src = url; image.alt = ""; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
+        image.addEventListener("error", () => { image.replaceWith(document.createTextNode("加载失败")); }); thumbs.append(image);
+      } else { const missing = document.createElement("span"); missing.className = "product-channel-image-missing"; missing.textContent = "地址缺失"; thumbs.append(missing); }
+    }
+    const count = document.createElement("span"); count.textContent = `${listingPictureLabel}${pictureLabel(info)}`; button.append(thumbs, count);
+    if (hasImages) button.addEventListener("click", () => showGallery(button, info.ids, values, historical));
+    section.append(button);
+    return section;
+  };
   const makeLink = (url, channel) => {
     const href = safeUrl(url, channel);
     if (!href) return null;
@@ -75,18 +160,17 @@ if (root) {
     link.href = href; link.target = "_blank"; link.rel = "noopener noreferrer"; link.textContent = "打开渠道链接";
     return link;
   };
-  const renderMember = (member, query, listing) => {
+  const renderMember = (member, query, listing, historical) => {
     const values = snapshotValues(query);
     const row = document.createElement("li"); row.className = "product-channel-member";
     const identity = document.createElement("div"); identity.className = "product-channel-member-identity";
-    addText(identity, "SKU ", member.internal_sku); identity.append(document.createTextNode(" · "));
-    addText(identity, "变体 ", member.variant_key); identity.append(document.createElement("br"));
-    addText(identity, "external_variant_id ", member.external_variant_id);
+    identity.textContent = `${member.internal_sku || listing.external_listing_id || "SKU"} · ${member.variant_key || "变体"}`;
+    if (member.external_variant_id) addText(identity, " · 渠道 SKU ", memberValue(values, member, listing, "seller_sku", null) || member.seller_sku || member.internal_sku);
     const facts = document.createElement("dl"); facts.className = "product-channel-member-facts";
-    facts.append(dlItem("seller_sku", memberValue(values, member, listing, "seller_sku", null) || member.seller_sku || member.internal_sku), dlItem("价格", memberValue(values, member, listing, "price", ["price", "price_clp"])), dlItem("可售数量", memberValue(values, member, listing, "available_quantity", ["available_quantity", "available_units", "quantity"])), dlItem("已售", memberValue(values, member, listing, "sold_quantity", ["sold_quantity"])));
-    const note = document.createElement("p"); note.className = "muted product-channel-member-note";
-    if (listing.listing_mode === "one_listing_with_variations") note.textContent = "传统变体继承 Listing 渠道状态；成员数据按 external_variant_id 对应。";
-    row.append(identity, facts, note); return row;
+    const price = memberValue(values, member, listing, "price", ["price", "price_clp"]);
+    const currency = valueOf(values, ["currency_id", "currency"]);
+    facts.append(dlItem("价格", price === null || price === undefined ? null : `${price}${currency ? ` ${currency}` : ""}`), dlItem("可售", memberValue(values, member, listing, "available_quantity", ["available_quantity", "available_units", "quantity"])), dlItem("已售", memberValue(values, member, listing, "sold_quantity", ["sold_quantity"])));
+    row.append(identity, renderPictures(member, listing, values, historical), facts); return row;
   };
   const renderListing = (listing, payload) => {
     const query = payload?.query || null;
@@ -102,19 +186,35 @@ if (root) {
     else if (payload?.error && query?.snapshot) queryState.textContent = `实时查询失败；以下为历史快照（${formatTime(query.snapshot.observed_at)}），不代表当前渠道状态`;
     else if (payload?.error) queryState.textContent = "实时查询失败；没有可用历史快照。";
     else if (!query) queryState.textContent = "账号已停用或暂未查询；未发起渠道请求。";
-    else if (query.query_status === "succeeded" && query.snapshot) queryState.textContent = `实时查询成功 · ${formatTime(query.queried_at)}`;
+    else if (query.query_status === "succeeded" && query.snapshot) queryState.textContent = "实时查询成功";
     else if (query.query_status === "succeeded") queryState.textContent = "实时查询响应异常；没有可用历史快照。";
     else queryState.textContent = query.snapshot_is_stale ? `实时查询失败 · 以下为历史快照（${formatTime(query.snapshot?.observed_at)}），不代表当前渠道状态` : "实时查询失败 · 没有可用历史快照";
     card.append(queryState);
+    const link = makeLink(valueOf(values, ["permalink", "url", "permalink_url"]), listing.channel); if (link) head.append(link);
+    const summary = document.createElement("div"); summary.className = "product-channel-summary";
+    const summaryText = document.createElement("span"); summaryText.textContent = `${statusText(remoteStatus)} · 查询 ${formatTime(query?.queried_at || query?.snapshot?.observed_at)}`; summary.append(summaryText);
+    if (!(listing.members || []).length) {
+      const compactFacts = document.createElement("span"); compactFacts.textContent = `${valueOf(values, ["price", "price_clp"]) ?? "—"} ${valueOf(values, ["currency_id", "currency"]) ?? ""} · 可售 ${valueOf(values, ["available_quantity", "available_units", "quantity"]) ?? "—"} · 已售 ${valueOf(values, ["sold_quantity"]) ?? "—"}`; summary.append(compactFacts);
+    }
+    card.append(summary);
+    const more = document.createElement("details"); more.className = "product-channel-more";
+    const moreLabel = document.createElement("summary"); moreLabel.textContent = "更多技术详情";
     const meta = document.createElement("dl"); meta.className = "product-channel-facts";
-    meta.append(dlItem("Listing 外部 ID", listing.external_listing_id), dlItem("本地生命周期", listing.external_listing_id ? (lifecycleNames[listing.lifecycle_status] || listing.lifecycle_status) : "尚未发布/未关联外部 ID"), dlItem("渠道状态", statusText(remoteStatus)), dlItem("sub_status", tokenText(valueOf(values, ["sub_status"]))), dlItem("价格", valueOf(values, ["price", "price_clp"])), dlItem("币种", valueOf(values, ["currency_id", "currency"])), dlItem("可售数量", valueOf(values, ["available_quantity", "available_units", "quantity"])), dlItem("已售", valueOf(values, ["sold_quantity"])), dlItem("UP ID", valueOf(values, ["user_product_id"])), dlItem("Family ID", valueOf(values, ["family_id"])), dlItem("Catalog Product ID", valueOf(values, ["catalog_product_id"])), dlItem("标签", valueOf(values, ["tags"])));
-    card.append(meta);
-    const link = makeLink(valueOf(values, ["permalink", "url", "permalink_url"]), listing.channel); if (link) card.append(link);
+    meta.append(dlItem("Listing 外部 ID", listing.external_listing_id), dlItem("本地生命周期", listing.external_listing_id ? (lifecycleNames[listing.lifecycle_status] || listing.lifecycle_status) : "尚未发布/未关联外部 ID"), dlItem("渠道状态", statusText(remoteStatus)), dlItem("sub_status", tokenText(valueOf(values, ["sub_status"]))), dlItem("UP ID", valueOf(values, ["user_product_id"])), dlItem("Family ID", valueOf(values, ["family_id"])), dlItem("Catalog Product ID", valueOf(values, ["catalog_product_id"])), dlItem("标签", valueOf(values, ["tags"])));
+    more.append(moreLabel, meta); card.append(more);
+    if ((listing.members || []).length !== 1) {
+      const sharedPictures = document.createElement("details"); sharedPictures.className = "product-channel-shared-pictures";
+      const sharedLabel = document.createElement("summary"); sharedLabel.textContent = "链接公共图片";
+      sharedPictures.append(sharedLabel, renderPictures({ internal_sku: "", variant_key: "", external_variant_id: null }, listing, values, Boolean(payload?.error || query?.snapshot_is_stale), true));
+      card.append(sharedPictures);
+    }
     const members = document.createElement("ul"); members.className = "product-channel-members";
-    for (const member of listing.members || []) members.append(renderMember(member, query, listing));
+    for (const member of listing.members || []) members.append(renderMember(member, query, listing, Boolean(payload?.error || query?.snapshot_is_stale)));
+    if (!(listing.members || []).length) members.append(renderMember({ internal_sku: listing.external_listing_id, variant_key: "", external_variant_id: null }, query, { ...listing, members: [null] }, Boolean(payload?.error || query?.snapshot_is_stale)));
     card.append(members); return card;
   };
   const renderSelected = async () => {
+    closeActiveGallery?.();
     if (controller) controller.abort();
     controller = new AbortController();
     const signal = controller.signal;
