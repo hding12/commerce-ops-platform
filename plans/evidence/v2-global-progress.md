@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-03，Linux 源码 `09d27a2115dd09f4933f9d55d325a065ee1d81d3`，release `catalog-taxonomy-09d27a2-r2`；多级商品分类上线，87 件商品已归类，schema 20，重启后 `write_enabled`，mingyue/dzk 可写。详见 [商品分类交付](2026-10-03-catalog-taxonomy-delivery.md)。
+- 最新部署：2026-10-03，Linux 源码 `6580c644a3e30251270c9ae57f47e72fa09057cf`，release `catalog-nav-6580c64`；多级商品分类上线并支持默认一级/子级折叠，87 件商品已归类，schema 20，重启后 `write_enabled`，mingyue/dzk 可写。详见 [商品分类交付](2026-10-03-catalog-taxonomy-delivery.md)。
 - 最新模型配置：2026-09-25，入库共享模型切换为 `qwen/qwen3.8-27b`，150 KB压缩及现有参数保持；真实合成图片冒烟和写入权限检查通过。见 [研究模型集成](2026-09-25-intake-qwen-integration.md)。
 - 并发策略：上限 10 个 Pi Session；只按真实依赖和互斥写集并行，不为占满并发而拆分。
 

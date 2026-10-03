@@ -27,3 +27,11 @@
 清理本轮三个过期 release 副本，保留正确产物和备份。清理后磁盘可用3.1G、使用90%，未做无关清理。
 
 代码隔离实施后由 Codex 审查合入；测试使用合成数据。生产商品元数据读取和归类在用户授权范围内；未读取真实凭证内容、未复制真实媒体、未执行渠道 API 写入。正式商品映射及请求保留私有运行目录，未提交 Git。未推送 GitHub。
+
+## 导航折叠补充（同日）
+
+源码 `6580c644a3e30251270c9ae57f47e72fa09057cf`，release `catalog-nav-6580c64`。仅修改 `catalog_classification.js` 与 `catalog.css`：默认一级，点击类目筛选并展开下一级，独立箭头/键盘收起，刷新选中子类时展开其路径。无业务数据写入或合同变更。
+
+本机与 Linux 各33项相关测试通过（2个原有弃用警告）；本机首次采集因旧安装 core 失败，显式源码路径后通过；Linux 首次因 PATH 缺 Node 跳过3项，补齐现有 Node 路径后全部通过。真实 CUA 浏览器验证默认一级、两级展开、三级筛选、独立收起不改筛选、键盘、刷新路径和搜索保留折叠。线上浏览器连接超时；线上 HTTP 验证 JS/CSS 字节与源码一致、87件分类保持、mingyue/dzk 可写。部署与重启退出0，最终 write_enabled、4项状态检查零错误零警告。
+
+复用未变更领域/安全/迁移证据并绑定当前版本：`/var/lib/commerce-ops-evidence/catalog-taxonomy-6580c64`，报告 SHA256 `0add4a402be866e2bacd67337234757dc0e95cd2688c764bd53f6a5e8ef11e8c`。最终检查 `/var/lib/commerce-ops-evidence/catalog-nav-6580c64-final-check.json`；本轮原始测试与浏览器记录 `/tmp/catalog-nav-evidence/`。未读取凭证内容，未修改商品、库存或渠道数据。
