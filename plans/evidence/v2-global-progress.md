@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-03，Linux 源码 `f93d95a14889dbe51addec2cfba8777c37f0160a`，release `channel-pictures-f93d95a`；渠道状态紧凑展示及美客多变体图片上线，schema 20，重启后 `write_enabled`，mingyue/dzk 可写。详见 [渠道图片交付](2026-10-03-channel-pictures-delivery.md)。
+- 最新部署：2026-10-03，Linux 源码 `7faf722a1bafb96b82075bf6a422b49912525792`，release `product-nav-7faf722`；商品资料/结构/渠道拆分独立页面，取消滚动查询；schema 20，重启后 `write_enabled`，mingyue/dzk 可写。详见 [商品导航交付](2026-10-03-product-navigation-delivery.md)。
 - 最新模型配置：2026-09-25，入库共享模型切换为 `qwen/qwen3.8-27b`，150 KB压缩及现有参数保持；真实合成图片冒烟和写入权限检查通过。见 [研究模型集成](2026-09-25-intake-qwen-integration.md)。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 
