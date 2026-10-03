@@ -12,6 +12,9 @@
 - Viewer 不得发布；公开异常不得泄漏凭证、路径或内部异常。数据根、迁移、恢复与写入门禁不得通过环境变量或入口绕过。
 - 任何冻结合同变更须 Codex 审核，不得改变用户已确认的 V2 决策。任务合同不能静默扩展架构、安全边界或写集。
 
+
+- 商品库多级导航分类使用独立 SQLite 运营元数据与原子审计；单件/批量归类须经 Application、PRODUCT_WRITE 与维护门禁，类目树管理须 ADMIN。分类调整不改 Product Revision/渠道计划；只读查询可返回保守确定性建议但不得落库或调用模型。
+
 ## 按任务读取
 
 - 架构、包边界、授权或数据合同：读取根 `plans/2026-09-02-commerce-ops-platform-v2-design.md` 对应章节；阶段验收读取 `plans/2026-09-02-commerce-ops-platform-v2-implementation.md`。

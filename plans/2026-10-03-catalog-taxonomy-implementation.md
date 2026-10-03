@@ -23,3 +23,6 @@
 3. 浏览器：合成数据+正式组合启动临时fixture；父子筛选、搜索、图片、空状态、单改/批量、CAS/只读、刷新持久化、窄屏；写真实后端临时数据，不能只用HTML断言。
 4. 集成：定向回归与迁移/授权/应用组合测试串行一次，逻辑复核Product/SKU/库存/Revision/发布无变化；按需要扩大失败相关测试。
 5. 部署：核对Linux磁盘与服务状态；发布前备份；Linux构建，维护窗口显式迁移schema20后启动；既有发布清单/开启写入授权流程不绕过。经Application导入已批准映射，验收mingyue/dzk PRODUCT_WRITE、Viewer拒写、发布相关Revision不变。线上只做授权范围内的分类写入，无渠道平台API写入。
+
+## 本次执行记录
+受控 pi-web dispatch 在沙箱外无法连接 localhost:8505，两个Session均未启动并自动回滚。依据根AGENTS既有故障例外，改用两个受限Luna high实施工作区（同任务ID/基线3b620b3，根代理验收），不放宽写集/安全边界。原有research目录与两个未跟踪锁文件未修改；临时Git排除已恢复。后端追加 test_sqlite_database.py 尾版本回归写集，历史迁移保持不变。

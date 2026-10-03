@@ -15,7 +15,8 @@
     "product-core/tool-src/src/core/catalog_taxonomy.py",
     "commerce-ops/tests/test_catalog_classification*.py",
     "product-core/tool-src/tests/test_catalog_taxonomy.py",
-    "commerce-ops/tests/test_sqlite_migrations.py"
+    "commerce-ops/tests/test_sqlite_migrations.py",
+    "commerce-ops/tests/test_sqlite_database.py"
   ],
   "forbidden_paths": [
     "**/workspace/**",

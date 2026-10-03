@@ -34,6 +34,9 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 不同项目的源码、设计文档和运行态不得混放。跨项目字段合同或目录职责变化必须同步更新根说明和受影响项目说明。
 
+
+商品库导航类目独立于 `Product Type` 与渠道类目：树规则归 `product-core`，运营分类元数据保存于统一 SQLite，经 Application 权限/维护门禁/幂等/CAS/原子审计写入。仅调整导航分类不创建 Product Revision，不改变 SKU、库存或渠道计划；未知导航类目不作为入库/渠道发布阻断条件。人工分类优先。
+
 ## V2 数据根与运行态
 
 - 统一环境变量：`COMMERCE_OPS_DATA_ROOT`（正式运行态数据根：Files + SQLite）、`COMMERCE_OPS_SECRETS_ROOT`（凭证/API Key）。
