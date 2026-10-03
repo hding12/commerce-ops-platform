@@ -14,8 +14,63 @@
       {% if intake_url %}
         <a class="button button-primary" href="{{ intake_url }}">进入商品工作台</a>
       {% endif %}
+      {% if role_value == 'admin' %}
+        <button class="button button-ghost" type="button" data-open-category-editor>维护类目</button>
+      {% endif %}
     </div>
   </section>
+
+  <section class="catalog-classification-toolbar" data-catalog-classification
+           data-can-write="{{ '1' if can_write else '0' }}"
+           data-can-manage="{{ '1' if role_value == 'admin' else '0' }}"
+           aria-label="商品分类工具">
+    <div class="catalog-search-row">
+      <label class="catalog-search-label" for="catalog-search">搜索商品</label>
+      <input id="catalog-search" class="catalog-search" type="search" autocomplete="off"
+             placeholder="按名称或商品 key 搜索" data-catalog-search />
+      <p class="catalog-filter-status muted" data-catalog-filter-status role="status" aria-live="polite"></p>
+    </div>
+    <div class="catalog-bulk-row" data-catalog-bulk hidden>
+      <strong><span data-selected-count>0</span> 件商品已选</strong>
+      <label for="bulk-category-select">批量归类</label>
+      <select id="bulk-category-select" data-bulk-category>
+        <option value="">选择类目</option>
+        <option value="__unclassified__">明确标记为待分类</option>
+      </select>
+      <button class="button button-primary" type="button" data-apply-bulk>应用</button>
+      <button class="button button-ghost" type="button" data-clear-selection>清空选择</button>
+      <p class="catalog-action-status muted" data-catalog-action-status role="status" aria-live="polite"></p>
+    </div>
+    <div class="catalog-pending-row" data-catalog-pending hidden>
+      <p class="alert alert-warning" role="status" data-catalog-pending-message>上一次归类请求结果未知。</p>
+      <button class="button button-secondary" type="button" data-retry-pending>用原请求重试</button>
+      <button class="button button-ghost" type="button" data-dismiss-pending>暂不重试</button>
+    </div>
+  </section>
+
+  {% if role_value == 'admin' %}
+  <section class="category-editor card" data-admin-category-editor hidden aria-labelledby="category-editor-title">
+    <div class="panel-head">
+      <h2 id="category-editor-title">Admin 类目维护</h2>
+      <p class="panel-desc muted">只允许新增或调整名称、父节点和排序；树深度最多三级。</p>
+    </div>
+    <form data-category-form>
+      <div class="category-editor-grid">
+        <label>操作<select data-category-target><option value="">新建类目</option></select></label>
+        <label>名称<input name="label" required maxlength="120" /></label>
+        <label>上级类目<select name="parent_id" data-category-parent><option value="">顶级类目</option></select></label>
+        <label>排序<input name="sort_order" type="number" min="0" step="1" value="0" /></label>
+      </div>
+      <input name="category_id" type="hidden" data-category-id />
+      <p class="hint muted" data-generated-category-id>新建类目将生成不可变的 custom-… 标识。</p>
+      <div class="button-row">
+        <button class="button button-primary" type="submit">保存类目</button>
+        <button class="button button-ghost" type="button" data-close-category-editor>关闭</button>
+        <span class="catalog-action-status muted" data-category-action-status role="status" aria-live="polite"></span>
+      </div>
+    </form>
+  </section>
+  {% endif %}
 
   {% if catalog_error %}
     <div class="alert alert-error" role="alert">
@@ -23,9 +78,17 @@
       <p class="alert-hint">可稍后刷新重试；若持续出现，请联系管理员检查商品数据与存储状态。</p>
     </div>
   {% elif items %}
-    <section class="catalog-grid" aria-label="商品列表">
+    <div class="catalog-browser">
+      <aside class="catalog-taxonomy" data-taxonomy-tree aria-label="商品分类">
+        <div class="taxonomy-head"><h2>商品分类</h2><button type="button" class="button button-ghost" data-clear-category>全部</button></div>
+        <p class="muted taxonomy-status" data-taxonomy-status role="status">正在读取分类…</p>
+        <ul class="taxonomy-list" data-taxonomy-list></ul>
+      </aside>
+      <section class="catalog-grid" aria-label="商品列表">
       {% for item in items %}
-        <article class="product-card">
+        <article class="product-card" data-product-card data-product-key="{{ item.product_key }}"
+                 data-product-name="{{ item.name }}">
+          {% if can_write %}<label class="product-select"><input type="checkbox" data-product-select aria-label="选择商品：{{ item.name }}" /><span>选择</span></label>{% endif %}
           <a class="product-cover" href="{{ item.detail_url }}" aria-label="打开商品：{{ item.name }}">
             {% if item.thumbnail_url %}
               <img src="{{ item.thumbnail_url }}" data-src="{{ item.thumbnail_url }}" alt="{{ item.name }}" loading="lazy"
@@ -39,7 +102,7 @@
             {% endif %}
           </a>
           <div class="product-card-body">
-            <p class="product-type">{{ item.product_type_label }}</p>
+            <p class="product-type" data-category-path>{{ item.product_type_label }}</p>
             <h2 class="product-name">
               <a href="{{ item.detail_url }}">{{ item.name }}</a>
             </h2>
@@ -56,6 +119,7 @@
                 <span class="muted">主图版本：{{ item.thumbnail_hero_version_name }}</span>
               {% endif %}
             </p>
+            <p class="classification-source muted" data-classification-source hidden></p>
             <div class="product-actions">
               <a class="button button-primary" href="{{ item.detail_url }}">查看商品</a>
               {% if item.media_url %}
@@ -71,7 +135,8 @@
           </div>
         </article>
       {% endfor %}
-    </section>
+      </section>
+    </div>
   {% else %}
     <section class="catalog-empty card" aria-label="空状态">
       <h2 class="h-card">暂无商品</h2>
@@ -88,4 +153,7 @@
       {% endif %}
     </section>
   {% endif %}
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
 {% endblock %}

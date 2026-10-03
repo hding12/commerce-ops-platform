@@ -153,6 +153,39 @@
 .catalog-empty { max-width: 70ch; }
 .alert-hint { margin: var(--space-1) 0 0; font-size: 0.9em; }
 
+/* ---------------- 商品分类导航与维护 ---------------- */
+.catalog-classification-toolbar { display: grid; gap: var(--space-1); margin-bottom: var(--space-2); padding: var(--space-2); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.catalog-search-row, .catalog-bulk-row, .catalog-pending-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
+.catalog-search-label, .catalog-bulk-row label { font-weight: 700; font-size: .86em; }
+.catalog-search { min-width: min(360px, 100%); flex: 1 1 240px; }
+.catalog-filter-status, .catalog-action-status { margin: 0; font-size: .84em; }
+.catalog-pending-row .alert { margin: 0; flex: 1 1 280px; }
+.catalog-browser { display: grid; grid-template-columns: minmax(190px, 230px) minmax(0, 1fr); gap: var(--space-2); align-items: start; }
+.catalog-taxonomy { position: sticky; top: var(--space-2); padding: var(--space-2); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.taxonomy-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); }
+.taxonomy-head h2 { margin: 0; font-size: 1rem; }
+.taxonomy-head .button { padding: 4px 8px; font-size: .8em; }
+.taxonomy-status { margin: 5px 0; font-size: .8em; }
+.taxonomy-list { list-style: none; margin: 0; padding: 0; }
+.taxonomy-link { display: flex; justify-content: space-between; width: 100%; padding: 6px 8px; padding-left: calc(8px + var(--taxonomy-depth) * 12px); border: 0; border-radius: 5px; background: transparent; color: var(--ink); text-align: left; cursor: pointer; }
+.taxonomy-link:hover, .taxonomy-link:focus-visible { background: var(--primary-soft); color: var(--primary); }
+.taxonomy-link.is-active { background: var(--primary); color: var(--primary-ink); }
+.taxonomy-count { min-width: 1.5em; color: var(--muted); text-align: right; font-size: .8em; }
+.taxonomy-link.is-active .taxonomy-count { color: inherit; }
+.product-card { position: relative; }
+.product-select { position: absolute; z-index: 2; top: 8px; left: 8px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px; background: rgba(255,255,255,.94); border: 1px solid var(--border); border-radius: 4px; font-size: .76em; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+.product-select input { accent-color: var(--primary); }
+.classification-source { font-size: .78em; }
+.classification-path { margin: 0 0 var(--space-1); color: var(--primary); font-weight: 700; }
+.category-editor { margin-bottom: var(--space-2); }
+.category-editor-grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: var(--space-1); }
+.category-editor-grid label, .classification-editor label { display: grid; gap: 4px; color: var(--muted); font-size: .82em; font-weight: 700; }
+.category-editor-grid input, .category-editor-grid select, .classification-editor select { width: 100%; }
+.classification-editor { display: grid; gap: var(--space-1); max-width: 520px; margin-top: var(--space-1); }
+.classification-panel { border-top: 3px solid var(--primary); }
+.classification-suggestion { margin-top: var(--space-2); padding: var(--space-2); background: var(--bg); border: 1px solid var(--border); border-left: 3px solid var(--primary); border-radius: 6px; }
+.classification-suggestion p { margin: 0; }
+
 /* ---------------- 落地页：身份栏 ---------------- */
 .detail-identity {
   display: grid;
@@ -588,6 +621,9 @@
 
 /* ---------------- 窄屏回落（桌面优先） ---------------- */
 @media (max-width: 900px) {
+  .catalog-browser { grid-template-columns: 1fr; }
+  .catalog-taxonomy { position: static; }
+  .category-editor-grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
   .detail-layout { grid-template-columns: 1fr; }
   .catalog-side-nav { position: static; }
   .profile-overview-grid { grid-template-columns: 1fr; }
@@ -595,6 +631,7 @@
   .variant-row { grid-template-columns: 1fr; }
 }
 @media (max-width: 560px) {
+  .category-editor-grid { grid-template-columns: 1fr; }
   .catalog-grid { grid-template-columns: 1fr; }
   .detail-identity { grid-template-columns: 1fr; }
   .identity-cover { width: 140px; }

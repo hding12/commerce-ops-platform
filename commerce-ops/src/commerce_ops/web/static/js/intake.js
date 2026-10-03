@@ -2574,7 +2574,7 @@ function initSessionPage() {
           : "当前商品类型（只读展示；本角色不可切换）。",
       }),
     ]);
-    const ptypeSelect = el("select", { "data-ptype": "1", disabled: !canWrite });
+    const ptypeSelect = el("select", { "data-ptype": "1", "data-intake-product-type": "1", disabled: !canWrite });
     const typeOptions = productTypeOptions(
       pick(session, "product_types", []),
       pick(session, "category_catalog", []),
@@ -2757,6 +2757,7 @@ function initSessionPage() {
       el("p", { class: "field-explain", text: explain || "" }),
     ]);
     const input = el("input", { type: "text", disabled: !canWrite });
+    if (action === "edit_product_name") input.setAttribute("data-intake-product-name", "1");
     input.value = value || "";
     input.addEventListener("change", () => {
       if (!canWrite) return;

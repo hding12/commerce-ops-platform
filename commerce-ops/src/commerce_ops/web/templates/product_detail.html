@@ -236,9 +236,45 @@
               {% endif %}
             </section>
 
+            <section class="profile-block classification-panel" data-product-classification
+                     data-product-key="{{ detail.product_key }}"
+                     data-can-write="{{ '1' if can_write else '0' }}"
+                     aria-labelledby="classification-title">
+              <header class="profile-block-head">
+                <span class="profile-index" aria-hidden="true">04</span>
+                <div>
+                  <p class="profile-eyebrow">商品导航元数据</p>
+                  <h3 id="classification-title">商品分类</h3>
+                </div>
+              </header>
+              <p class="classification-path" data-detail-category-path>正在读取分类…</p>
+              <p class="classification-source muted" data-detail-classification-source role="status" aria-live="polite"></p>
+              {% if can_write %}
+              <div class="catalog-pending-row" data-detail-pending hidden>
+                <p class="alert alert-warning" role="status" data-detail-pending-message>上一次归类请求结果未知。</p>
+                <button type="button" class="button button-secondary" data-detail-retry-pending>用原请求重试</button>
+                <button type="button" class="button button-ghost" data-detail-dismiss-pending>暂时收起</button>
+              </div>
+              {% endif %}
+              {% if can_write %}
+              <div class="classification-editor" data-detail-classification-editor hidden>
+                <label for="detail-category-select">选择类目</label>
+                <select id="detail-category-select" data-detail-category-select>
+                  <option value="">正在读取…</option>
+                </select>
+                <div class="button-row">
+                  <button type="button" class="button button-primary" data-save-detail-category>保存分类</button>
+                  <button type="button" class="button button-ghost" data-cancel-detail-category>取消</button>
+                  <span class="catalog-action-status muted" data-detail-category-status role="status" aria-live="polite"></span>
+                </div>
+              </div>
+              <button type="button" class="button button-secondary" data-edit-detail-category>编辑分类</button>
+              {% endif %}
+            </section>
+
             <section class="profile-actions-block" aria-labelledby="profile-actions-title">
               <div class="profile-actions-copy">
-                <span class="profile-index" aria-hidden="true">04</span>
+                <span class="profile-index" aria-hidden="true">05</span>
                 <div>
                   <p class="profile-eyebrow">运营入口</p>
                   <h3 id="profile-actions-title">下一步操作</h3>
@@ -404,5 +440,6 @@
   <script type="module" src="/static/js/product_detail.js"></script>
   <script type="module" src="/static/js/source_description.js"></script>
   <script type="module" src="/static/js/product_structure.js?v=variant-archive-20260922"></script>
+  <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
   {% if request.app.state.channel_pages_enabled %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
 {% endblock %}

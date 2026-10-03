@@ -67,6 +67,10 @@
         <div class="panel" data-panel="3" aria-labelledby="p3-title" hidden>
           <h2 id="p3-title" class="h-card">商品内容</h2>
           <div class="panel-body" data-panel-body="3"><p class="muted">正在载入…</p></div>
+          <div class="classification-suggestion" data-intake-classification aria-label="只读类目建议">
+            <p class="field-name">商品导航建议（只读）</p>
+            <p class="muted" data-intake-classification-status role="status" aria-live="polite">填写审核稿名称后读取建议；建议失败不影响入库。</p>
+          </div>
         </div>
         <div class="panel" data-panel="4" aria-labelledby="p4-title" hidden>
           <h2 id="p4-title" class="h-card">检查并入库</h2>
@@ -121,4 +125,5 @@
 {% endblock %}
 {% block scripts %}
 <script type="module" src="/static/js/intake.js?v=20260929-intake-repair-v2"></script>
+<script type="module" src="/static/js/intake_classification.js?v=20261003-taxonomy-ui"></script>
 {% endblock %}
