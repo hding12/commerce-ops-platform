@@ -6,10 +6,10 @@
 
 ## 冻结观测键
 
-- `pictures_count` 保留平台 pictures 数组长度；新增 `picture_ids` 为平台商品级图片 ID 按原顺序去重的逗号字符串（空数组用空串；字段缺失不写）。
+- `pictures_count` 保留平台 pictures 数组长度；新增 `picture_ids` 为平台商品级图片 ID 按原顺序去重的逗号字符串（空数组不写ID串、以 pictures_count=0 表达；字段缺失不写）。
 - `picture.<ID>.url`：仅接受美客多 `pictures` 中该 ID 的 secure_url/url；规范为 HTTPS，主机仅 mlstatic.com 或其子域，禁止 credentials/非默认端口。不能由 ID 拼 URL。不保存 source 或无关响应。ID 仅 ASCII 字母、数字、下划线、连字符，1..128字符。
-- `variation.<external_id>.picture_ids`：每个变体返回的 picture_ids 原顺序去重，允许未解析 ID 以便提示；字段缺失不写，明确空数组写空串。`variation.<external_id>.pictures_count` 为合法去重 ID 数。严格按外部变体 ID，不按数组索引。本映射仅可丢弃快照，原图地址不代表审核成功。
-- 已知 mapping 数量有界：最多250个商品图片、每个变体最多250个ID；拒绝格式错误 token；截断须额外 `.pictures_truncated=1`/`pictures_truncated=1` 标量并在UI明示，不假称完整。渠道正常上限远小于此界限。
+- `variation.<external_id>.picture_ids`：每个变体返回的 picture_ids 原顺序去重，允许未解析 ID 以便提示；字段缺失不写，明确空数组不写ID串、以 pictures_count=0 表达。`variation.<external_id>.pictures_count` 为合法去重 ID 数。严格按外部变体 ID，不按数组索引。本映射仅可丢弃快照，原图地址不代表审核成功。
+- 已知 mapping 数量有界：最多100个商品图片、每个变体最多100个ID（保证ID串不超过既有20000字符标量上限）；拒绝格式错误 token；截断须额外 `.pictures_truncated=1`/`pictures_truncated=1` 标量并在UI明示，不假称完整。渠道正常上限远小于此界限。
 
 ## UI 已明确方向
 
