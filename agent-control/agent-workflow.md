@@ -2,19 +2,21 @@
 
 本文件承接根 AGENTS.md；仅在调度、诊断、验收或清理代理任务时读取。分工与安全边界以根规则为准，本文不授予额外权限。
 
-### Luna 协作代理
+### Codex 原生 Luna 子代理（默认）
 
-- 使用 `gpt-5.6-luna`，推理强度**按任务实际调整**，不再固定 `max`：
+- 使用 `gpt-6-luna`，推理强度**按任务实际调整**，不再固定 `max`：
   - `low`：机械检索、状态检查、简单测试执行。
   - `medium`：失败归因、跨文件检查和普通调试。
   - `high`：边界明确但复杂的跨模块排障。
   - `max`：仅用于高风险、高歧义且其他档位不足的任务。
-- 默认负责 Codex 调度下的只读搜索、事实核对、批量检查和测试执行。
+- 默认通过 Codex 原生 `spawn_agent` 调度，显式设置 `model="gpt-6-luna"` 与相应推理档位；传递最小充分上下文。负责边界明确的代码实施、只读搜索、事实核对和测试。
 - 不承担严格验收，不得替 Codex 给出最终通过结论。
-- 用户选择 Luna，或 Codex 根据根 AGENTS.md 的执行代理例外调度时，可承担边界明确的代码修改；必须有独立 worktree、任务写集和验收标准，最终补丁仍由 Codex 审查和验收。
+- 写任务必须先创建独立 worktree，并声明下述八字段任务合同；通过原生消息工具续接与收取结果，禁止在正式工作树写代码。最终补丁由 Codex 审查、验收并合入。
 - 默认只读任务不得修改源码或正式运行态；测试所需的临时 fixture 和缓存按测试例外处理。
 
-### Pi + DeepSeek 代码代理（pi-web 唯一启动链路）
+### Pi + DeepSeek（仅用户明确指定时）
+
+以下为保留的兼容执行规则，不是默认链路；未经用户指定，不调用 pi-web 或切换到 DeepSeek。
 
 - 使用全局 Pi Coding Agent，provider 为 `deepseek`，普通代码模型为 `deepseek-v4-flash`。
 - Pi-web 当前对 DeepSeek 暴露的推理档位**仅**为 `off`、`low`、`high`、`max`；任务合同和 API 请求不得填写 `medium`、`xhigh` 或其它值。派发前应通过 Session 的 `thinking-levels` API 核对可用值，避免依赖旧版本经验。
@@ -31,9 +33,9 @@
 - 不得直接在正式源码、正式商品库或生产运行态中写入。
 - 不得自行改变架构合同、认证或生产 gate。依赖调整遵循根 AGENTS.md 的依赖变更规则，并受任务写集约束。
 
-## Pi-web / 隔离代理任务合同
+## 隔离代理任务合同
 
-每个 pi-web Session 必须声明：
+每个子代理写任务（包括原生 Luna 和用户指定的 pi-web Session）必须声明：
 
 - `task_id`
 - `project_dir`
@@ -48,7 +50,7 @@
 
 隔离 worktree 默认位于 `/private/tmp/mercado-ops-worktrees/<task-id>/`。Session 只接收该 worktree 作为 `cwd`；正式补丁由 Codex 审查后通过本地 Git 合并，并按分层门禁检查集成影响。
 
-## pi-web Session 生命周期
+## pi-web Session 生命周期（仅显式指定时）
 
 生命周期与纪律：
 
