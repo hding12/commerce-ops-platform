@@ -164,8 +164,15 @@ if (root) {
     const values = snapshotValues(query);
     const row = document.createElement("li"); row.className = "product-channel-member";
     const identity = document.createElement("div"); identity.className = "product-channel-member-identity";
-    identity.textContent = `${member.internal_sku || listing.external_listing_id || "SKU"} · ${member.variant_key || "变体"}`;
-    if (member.external_variant_id) addText(identity, " · 渠道 SKU ", memberValue(values, member, listing, "seller_sku", null) || member.seller_sku || member.internal_sku);
+    const sku = member.internal_sku || listing.external_listing_id || "SKU";
+    const skuLabel = document.createElement("strong"); skuLabel.textContent = sku; identity.append(skuLabel);
+    if (member.variant_key && member.variant_key !== sku) {
+      const variant = document.createElement("span"); variant.textContent = member.variant_key; identity.append(variant);
+    }
+    const sellerSku = memberValue(values, member, listing, "seller_sku", null) || member.seller_sku;
+    if (sellerSku && sellerSku !== sku) {
+      const seller = document.createElement("span"); seller.textContent = `渠道 SKU ${sellerSku}`; identity.append(seller);
+    }
     const facts = document.createElement("dl"); facts.className = "product-channel-member-facts";
     const price = memberValue(values, member, listing, "price", ["price", "price_clp"]);
     const currency = valueOf(values, ["currency_id", "currency"]);
@@ -181,37 +188,38 @@ if (root) {
     head.append(title, local); card.append(head);
     const values = snapshotValues(query);
     const remoteStatus = valueOf(values, ["status", "channel_status", "item_status"]);
+    const remoteBadge = document.createElement("span"); remoteBadge.className = "product-channel-remote-status"; remoteBadge.textContent = statusText(remoteStatus); head.append(remoteBadge);
     const queryState = document.createElement("p"); queryState.className = `product-channel-query ${query?.query_status === "succeeded" && query.snapshot ? "is-success" : "is-failure"}`;
     if (!listing.external_listing_id) queryState.textContent = "尚未发布/未关联外部 ID，未发起渠道查询。";
     else if (payload?.error && query?.snapshot) queryState.textContent = `实时查询失败；以下为历史快照（${formatTime(query.snapshot.observed_at)}），不代表当前渠道状态`;
     else if (payload?.error) queryState.textContent = "实时查询失败；没有可用历史快照。";
     else if (!query) queryState.textContent = "账号已停用或暂未查询；未发起渠道请求。";
-    else if (query.query_status === "succeeded" && query.snapshot) queryState.textContent = "实时查询成功";
+    else if (query.query_status === "succeeded" && query.snapshot) queryState.textContent = `实时查询成功 · ${formatTime(query.queried_at)}`;
     else if (query.query_status === "succeeded") queryState.textContent = "实时查询响应异常；没有可用历史快照。";
     else queryState.textContent = query.snapshot_is_stale ? `实时查询失败 · 以下为历史快照（${formatTime(query.snapshot?.observed_at)}），不代表当前渠道状态` : "实时查询失败 · 没有可用历史快照";
     card.append(queryState);
     const link = makeLink(valueOf(values, ["permalink", "url", "permalink_url"]), listing.channel); if (link) head.append(link);
     const summary = document.createElement("div"); summary.className = "product-channel-summary";
-    const summaryText = document.createElement("span"); summaryText.textContent = `${statusText(remoteStatus)} · 查询 ${formatTime(query?.queried_at || query?.snapshot?.observed_at)}`; summary.append(summaryText);
     if (!(listing.members || []).length) {
       const compactFacts = document.createElement("span"); compactFacts.textContent = `${valueOf(values, ["price", "price_clp"]) ?? "—"} ${valueOf(values, ["currency_id", "currency"]) ?? ""} · 可售 ${valueOf(values, ["available_quantity", "available_units", "quantity"]) ?? "—"} · 已售 ${valueOf(values, ["sold_quantity"]) ?? "—"}`; summary.append(compactFacts);
     }
-    card.append(summary);
+    if (summary.children.length) card.append(summary);
     const more = document.createElement("details"); more.className = "product-channel-more";
     const moreLabel = document.createElement("summary"); moreLabel.textContent = "更多技术详情";
     const meta = document.createElement("dl"); meta.className = "product-channel-facts";
     meta.append(dlItem("Listing 外部 ID", listing.external_listing_id), dlItem("本地生命周期", listing.external_listing_id ? (lifecycleNames[listing.lifecycle_status] || listing.lifecycle_status) : "尚未发布/未关联外部 ID"), dlItem("渠道状态", statusText(remoteStatus)), dlItem("sub_status", tokenText(valueOf(values, ["sub_status"]))), dlItem("UP ID", valueOf(values, ["user_product_id"])), dlItem("Family ID", valueOf(values, ["family_id"])), dlItem("Catalog Product ID", valueOf(values, ["catalog_product_id"])), dlItem("标签", valueOf(values, ["tags"])));
-    more.append(moreLabel, meta); card.append(more);
+    more.append(moreLabel, meta);
+    const tools = document.createElement("div"); tools.className = "product-channel-tools"; tools.append(more);
     if ((listing.members || []).length !== 1) {
       const sharedPictures = document.createElement("details"); sharedPictures.className = "product-channel-shared-pictures";
       const sharedLabel = document.createElement("summary"); sharedLabel.textContent = "链接公共图片";
       sharedPictures.append(sharedLabel, renderPictures({ internal_sku: "", variant_key: "", external_variant_id: null }, listing, values, Boolean(payload?.error || query?.snapshot_is_stale), true));
-      card.append(sharedPictures);
+      tools.append(sharedPictures);
     }
     const members = document.createElement("ul"); members.className = "product-channel-members";
     for (const member of listing.members || []) members.append(renderMember(member, query, listing, Boolean(payload?.error || query?.snapshot_is_stale)));
     if (!(listing.members || []).length) members.append(renderMember({ internal_sku: listing.external_listing_id, variant_key: "", external_variant_id: null }, query, { ...listing, members: [null] }, Boolean(payload?.error || query?.snapshot_is_stale)));
-    card.append(members); return card;
+    card.append(members, tools); return card;
   };
   const renderSelected = async () => {
     closeActiveGallery?.();

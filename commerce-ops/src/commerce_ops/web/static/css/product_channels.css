@@ -46,3 +46,14 @@
   .product-channel-member-identity { grid-column: 1 / -1; }
   .product-channel-listing { padding: var(--space-1); }
 }
+
+/* 头部状态与行末详情共享空间，避免每个 SKU 重复占据多行。 */
+.product-channel-listing-head { justify-content: flex-start; gap: 6px 12px; }
+.product-channel-listing-head > a { margin-left: auto; }
+.product-channel-remote-status { font-size: .84em; font-weight: 600; }
+.product-channel-query { font-size: .78em; margin: 4px 0; }
+.product-channel-member-identity { display: grid; gap: 2px; }
+.product-channel-member-identity span { font-size: .85em; color: var(--muted); }
+.product-channel-thumbnails img { width: 42px; height: 42px; object-fit: contain; }
+.product-channel-tools { display: flex; flex-wrap: wrap; align-items: start; gap: 4px 16px; font-size: .82em; }
+.product-channel-tools details[open] { flex: 1 1 100%; }
