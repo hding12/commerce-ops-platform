@@ -22,7 +22,6 @@ if (root) {
   let model = { listings: [], accounts: [] };
   let selectedChannel = null;
   let controller = null;
-  let entered = false;
   let closeActiveGallery = null;
   const historyByListing = new Map();
 
@@ -235,7 +234,7 @@ if (root) {
       while (cursor < rows.length) {
         const index = cursor++; const listing = rows[index];
         try {
-          const response = await fetch(`/api/v1/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.listing_key)}`, { signal, headers: { Accept: "application/json" } });
+          const response = await fetch(`/api/v1/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.listing_key)}`, { signal, cache: "no-store", headers: { Accept: "application/json" } });
           if (!response.ok) throw new Error("request failed");
           const data = (await response.json()).data || {};
           if (signal.aborted) return;
@@ -287,16 +286,17 @@ if (root) {
     }
   };
   const selectChannel = (channel) => {
+    if (channel === selectedChannel) return;
     selectedChannel = channel;
     for (const button of tabs.querySelectorAll("[data-channel]")) button.ariaSelected = String(button.dataset.channel === selectedChannel);
-    if (entered) renderSelected();
+    renderSelected();
   };
   const load = async () => {
     if (!productKey) return;
     if (controller) controller.abort(); controller = new AbortController(); const signal = controller.signal;
     status.textContent = "正在读取渠道关联…"; results.replaceChildren();
     try {
-      const response = await fetch(`/api/v1/channel/products/${encodeURIComponent(productKey)}/listings`, { signal, headers: { Accept: "application/json" } });
+      const response = await fetch(`/api/v1/channel/products/${encodeURIComponent(productKey)}/listings`, { signal, cache: "no-store", headers: { Accept: "application/json" } });
       if (!response.ok) throw new Error("request failed");
       const body = await response.json();
       if (signal.aborted) return;
@@ -305,13 +305,7 @@ if (root) {
       if (selectedChannel) await renderSelected();
     } catch (error) { if (error?.name !== "AbortError") status.textContent = "渠道关联读取失败，请刷新或重新进入该分区。"; }
   };
-  const observer = new IntersectionObserver((entries) => {
-    const entry = entries[0];
-    if (entry.isIntersecting) { if (!entered) { entered = true; load(); } } else { entered = false; if (controller) controller.abort(); }
-  }, { threshold: 0 });
-  observer.observe(root);
-  const channelLink = document.querySelector('a[href="#detail-channels"]');
-  channelLink?.addEventListener("click", () => { if (!entered) { entered = true; load(); } });
-  window.addEventListener("hashchange", () => { if (window.location.hash === "#detail-channels" && !entered) { entered = true; load(); } });
-  if (window.location.hash === "#detail-channels") { root.scrollIntoView({ block: "start" }); entered = true; load(); }
+  window.addEventListener("pageshow", (event) => { if (event.persisted) load(); });
+  window.addEventListener("pagehide", () => { if (controller) controller.abort(); closeActiveGallery?.(); });
+  load();
 }

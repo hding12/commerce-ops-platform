@@ -222,7 +222,7 @@ def test_inventory_zh_ia_groups_real_links_and_no_placeholders() -> None:
             assert nav.count(f'href="/products/{KEY}/media/{section}"') == 1
         # 已存在的商品详情路由以真实链接呈现（含款式与变体锚点）
         assert nav.count(f'href="/products/{KEY}"') == 1
-        assert nav.count(f'href="/products/{KEY}#detail-styles"') == 1
+        assert nav.count(f'href="/products/{KEY}/styles"') == 1
         assert "商品资料" in nav and "款式与变体" in nav
         # 无功能的占位项已移除
         assert "后续开放" not in nav

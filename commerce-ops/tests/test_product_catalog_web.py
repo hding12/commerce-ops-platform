@@ -517,8 +517,10 @@ def test_product_detail_page_has_identity_and_section_nav(tmp_path) -> None:
     )
     with _client(runtime) as client:
         response = client.get("/products/cal-0001")
+        styles_response = client.get("/products/cal-0001/styles")
     assert response.status_code == 200
     body = response.text
+    styles_body = styles_response.text
     assert "Calza deportiva negra" in body
     assert "cal-0001" in body
     assert "calzado-deportivo" in body
@@ -532,10 +534,10 @@ def test_product_detail_page_has_identity_and_section_nav(tmp_path) -> None:
     assert 'class="profile-version"' in body
     assert "下一步操作" in body
     assert '<table class="fact-table">' not in body
-    # 款式与变体结构。
-    assert "Estilo base" in body
-    assert "NEGRO-42" in body
-    assert "ROJO-42" in body
+    # 款式与变体结构在独立页展示。
+    assert "Estilo base" in styles_body
+    assert "NEGRO-42" in styles_body
+    assert "ROJO-42" in styles_body
     # 图片 / 库存真实入口（已装配；详情图与主图版本路由已存在，不放死链）。
     assert 'href="/products/cal-0001/media/gallery"' in body
     assert 'href="/products/cal-0001/media/detail"' in body
@@ -561,10 +563,12 @@ def test_product_detail_page_identity_and_variant_media_hooks(tmp_path) -> None:
     )
     with _client(runtime) as client:
         response = client.get("/products/cal-0001")
+        styles_response = client.get("/products/cal-0001/styles")
     assert response.status_code == 200
     body = response.text
+    styles_body = styles_response.text
     # 顶部身份卡：名称 / 商品 key / 类型 / 当前 Revision / 商品状态 / 结构统计。
-    assert 'data-product-detail data-product-key="cal-0001"' in body
+    assert 'data-product-detail data-product-key="cal-0001" data-product-view="profile"' in body
     assert "当前 Revision" in body
     assert "已应用 Revision" in body
     assert "启用中变体" in body
@@ -584,16 +588,16 @@ def test_product_detail_page_identity_and_variant_media_hooks(tmp_path) -> None:
     assert nav is not None
     assert re.findall(r">([^<>]+)</a>", nav.group(1)) == ["主图版本", "详情图", "素材库"]
     # 每个变体都有主图位与详情图缩略图位（含总数说明）。
-    assert body.count('data-media-role="hero"') == 2
-    assert body.count('data-media-role="detail"') == 2
-    assert 'data-variant-id="v-1"' in body
-    assert 'data-variant-id="v-2"' in body
-    assert "data-detail-thumbs" in body
-    assert "data-detail-note" in body
-    assert "共 1 张" in body
+    assert styles_body.count('data-media-role="hero"') == 2
+    assert styles_body.count('data-media-role="detail"') == 2
+    assert 'data-variant-id="v-1"' in styles_body
+    assert 'data-variant-id="v-2"' in styles_body
+    assert "data-detail-thumbs" in styles_body
+    assert "data-detail-note" in styles_body
+    assert "共 1 张" in styles_body
     # 媒体模块与共享预览层随页面加载（本地静态资源，无外部依赖）。
-    assert 'src="/static/js/product_detail.js"' in body
-    assert 'src="/static/js/media_preview.js"' in body
+    assert 'src="/static/js/product_detail.js"' in styles_body
+    assert 'src="/static/js/media_preview.js"' in styles_body
     assert 'href="/static/css/media_preview.css"' in body
 
 
@@ -623,7 +627,7 @@ def test_product_detail_page_deemphasizes_archived_style_and_variant(tmp_path) -
         mutation_id="mut-3",
     )
     with _client(runtime) as client:
-        body = client.get("/products/cal-0003").text
+        body = client.get("/products/cal-0003/styles").text
     assert 'data-style-key="archivado"' in body
     assert 'class="style-card is-archived"' in body
     assert 'class="variant-row is-archived"' in body
@@ -814,7 +818,7 @@ def test_media_and_inventory_pages_cross_link_detail_and_each_other(tmp_path) ->
         # 返回商品列表 + 返回商品资料（含款式与变体锚点）。
         assert 'href="/products"' in text
         assert 'href="/products/cal-0001"' in text
-        assert 'href="/products/cal-0001#detail-styles"' in text
+        assert 'href="/products/cal-0001/styles"' in text
         # 无功能的占位项不出现。
         assert "后续开放" not in text
     # 图片页 → 库存。
@@ -822,6 +826,67 @@ def test_media_and_inventory_pages_cross_link_detail_and_each_other(tmp_path) ->
     # 库存页 → 图片四区。
     for section in ("gallery", "detail", "hero", "diagnostics"):
         assert f'href="/products/cal-0001/media/{section}"' in inventory_page.text
+
+
+def test_product_profile_styles_and_channels_are_independent_pages(tmp_path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    _RevisionSeeder(runtime).seed(
+        _product("cal-0001", "Calza deportiva negra"),
+        revision_id="rev-1",
+        revision_number=1,
+        mutation_id="mut-cal",
+    )
+    with _client(runtime) as client:
+        profile = client.get("/products/cal-0001")
+        styles = client.get("/products/cal-0001/styles")
+        missing = client.get("/products/missing-product/styles")
+
+    assert profile.status_code == styles.status_code == 200
+    assert missing.status_code == 404
+    assert 'href="/products/cal-0001" aria-current="page"' in profile.text
+    assert 'href="/products/cal-0001/styles" aria-current="page"' in styles.text
+    assert 'id="detail-overview"' in profile.text and 'id="detail-styles"' not in profile.text
+    assert 'id="detail-styles"' in styles.text and 'id="detail-overview"' not in styles.text
+    assert 'data-product-channels' not in profile.text
+    assert 'src="/static/js/product_channels.js"' not in profile.text
+
+
+def test_product_channels_page_is_absent_without_channel_module(tmp_path) -> None:
+    runtime = _seeded_runtime(tmp_path)
+    _RevisionSeeder(runtime).seed(
+        _product("cal-0001", "Calza deportiva negra"),
+        revision_id="rev-1",
+        revision_number=1,
+        mutation_id="mut-cal",
+    )
+    with _client(runtime) as client:
+        profile = client.get("/products/cal-0001")
+        channels = client.get("/products/cal-0001/channels")
+    assert profile.status_code == 200
+    assert 'href="/products/cal-0001/channels"' not in profile.text
+    assert channels.status_code == 404
+
+
+def test_channels_page_renders_only_when_channel_service_is_composed(tmp_path) -> None:
+    from support.product_channels_fixture import PRODUCT_KEY, build_fixture
+
+    composition, app = build_fixture()
+    try:
+        with TestClient(app, headers={X_AUTHENTICATED_USER: "alice"}) as client:
+            profile = client.get(f"/products/{PRODUCT_KEY}")
+            channels = client.get(f"/products/{PRODUCT_KEY}/channels")
+            missing = client.get("/products/missing-product/channels")
+        assert profile.status_code == channels.status_code == 200
+        assert missing.status_code == 404
+        assert 'data-product-channels' not in profile.text
+        assert 'src="/static/js/product_channels.js"' not in profile.text
+        assert 'data-product-channels' in channels.text
+        assert 'id="detail-overview"' not in channels.text
+        assert 'id="detail-styles"' not in channels.text
+        assert 'src="/static/js/product_channels.js"' in channels.text
+        assert 'aria-current="page">渠道链接与状态</a>' in channels.text
+    finally:
+        composition.close()
 
 
 def test_home_redirects_to_product_list_and_detail_is_reachable(tmp_path) -> None:
@@ -937,10 +1002,13 @@ def test_browser_fixture_click_paths_open_with_real_media(tmp_path, monkeypatch)
         assert match is None
         # 详情页不内联媒体 URL，只提供媒体渲染钩子与只读媒体模块。
         detail = client.get(PRODUCT_PATHS["detail"]).text
+        styles = client.get("/products/calzas-rojas/styles").text
         assert 'data-product-detail data-product-key="calzas-rojas"' in detail
-        assert 'data-media-role="hero"' in detail
-        assert 'data-media-role="detail"' in detail
         assert 'src="/static/js/product_detail.js"' in detail
+        assert 'id="detail-styles"' not in detail
+        assert 'data-media-role="hero"' in styles
+        assert 'data-media-role="detail"' in styles
+        assert 'id="detail-styles"' in styles
         assert "/api/v1/products/calzas-rojas/gallery/" not in detail
         inventory = client.get(
             "/api/v1/products/calzas-rojas/inventory-workspace"

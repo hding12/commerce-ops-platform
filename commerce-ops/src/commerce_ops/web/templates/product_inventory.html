@@ -55,10 +55,11 @@
           <h2 class="side-group-title">商品</h2>
           <ul class="side-list">
             <li><a class="side-link" href="{{ nav_product_detail_url }}">商品资料</a></li>
-            <li><a class="side-link" href="{{ nav_styles_url }}">款式与变体</a></li>
+            {% if nav_styles_url %}<li><a class="side-link" href="{{ nav_styles_url }}">款式与变体</a></li>{% endif %}
           </ul>
         </div>
         {% endif %}
+        {% if nav_channels_url %}<div class="side-group"><h2 class="side-group-title">渠道</h2><ul class="side-list"><li><a class="side-link" href="{{ nav_channels_url }}">渠道链接与状态</a></li></ul></div>{% endif %}
         {% if nav_media_gallery_url %}
         <div class="side-group">
           <h2 class="side-group-title">图片</h2>

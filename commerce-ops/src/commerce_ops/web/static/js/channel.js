@@ -3563,7 +3563,7 @@ async function initPlanPage() {
     const hint = $("plan-members-hint");
     if (hint && state.targetProductKey) {
       hint.replaceChildren(el("span", { text: "选择要发布的颜色、尺码组合。一个尺码对应一个独立 SKU。 " }),
-        el("a", { href: `/products/${encodeURIComponent(state.targetProductKey)}#detail-styles`,
+        el("a", { href: `/products/${encodeURIComponent(state.targetProductKey)}/styles`,
           target: "_blank", rel: "noopener", text: "打开款式与变体" }));
       if (caps.canWrite && !state.confirmed) {
         const expand = el("button", {type:"button", class:"button button-ghost button-small", text:"配置尺码组合"});

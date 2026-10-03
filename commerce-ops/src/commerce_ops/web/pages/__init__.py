@@ -87,7 +87,12 @@ def product_nav_targets(request: Request, product_key: str) -> dict[str, str | N
     return {
         "nav_product_list_url": _PRODUCT_LIST_PATH if has_catalog else None,
         "nav_product_detail_url": detail if has_catalog else None,
-        "nav_styles_url": f"{detail}#detail-styles" if has_catalog else None,
+        "nav_styles_url": f"{detail}/styles" if has_catalog else None,
+        "nav_channels_url": (
+            f"{detail}/channels"
+            if has_catalog and bool(getattr(request.app.state, "channel_pages_enabled", False))
+            else None
+        ),
         "nav_media_gallery_url": media_url("gallery"),
         "nav_media_detail_url": media_url("detail"),
         "nav_media_hero_url": media_url("hero"),

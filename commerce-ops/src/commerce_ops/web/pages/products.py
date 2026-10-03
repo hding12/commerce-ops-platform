@@ -307,13 +307,13 @@ def _list_response(
     )
 
 
-def _render_product_detail(request: Request, product_key: str, *, query: CatalogQueryProtocol):
+def _render_product_detail(request: Request, product_key: str, *, query: CatalogQueryProtocol, view: str = "profile"):
     """渲染商品落地页；未知 / 无权限 / 数据不一致给出稳定中文错误页与状态码。"""
     context = web_execution_context(request)
     try:
         detail = query.get_product(product_key, context)
         public = detail.to_public()  # type: ignore[attr-defined]
-        view = _detail_view(public, targets=product_nav_targets(request, product_key))
+        detail_view = _detail_view(public, targets=product_nav_targets(request, product_key))
     except CommerceOpsError as exc:
         if isinstance(exc, NotFoundError):
             message, status = _NOT_FOUND_TEXT, 404
@@ -326,11 +326,11 @@ def _render_product_detail(request: Request, product_key: str, *, query: Catalog
             message, status = _DETAIL_ERROR_TEXT, http_status_for(exc.code)
         if status >= 500:
             logger.warning("product detail failed: %s", exc.code.value)
-        return _detail_response(request, product_key, detail=None, error=message, status=status)
+        return _detail_response(request, product_key, detail=None, error=message, status=status, view=view)
     except Exception:  # noqa: BLE001 —— 页面壳不向浏览器抛 JSON/traceback
         logger.exception("unexpected product detail error")
-        return _detail_response(request, product_key, detail=None, error=_UNEXPECTED_TEXT, status=500)
-    return _detail_response(request, product_key, detail=view, error=None)
+        return _detail_response(request, product_key, detail=None, error=_UNEXPECTED_TEXT, status=500, view=view)
+    return _detail_response(request, product_key, detail=detail_view, error=None, view=view)
 
 
 def _detail_response(
@@ -340,6 +340,7 @@ def _detail_response(
     detail: dict[str, Any] | None,
     error: str | None,
     status: int = 200,
+    view: str = "profile",
 ):
     targets = product_nav_targets(request, product_key)
     image_nav = {
@@ -356,6 +357,7 @@ def _detail_response(
         "product_detail.html",
         page_context(
             request,
+            view=view,
             product_key=product_key,
             detail=detail,
             error=error,
@@ -367,6 +369,8 @@ def _detail_response(
             nav_media_hero_url=targets["nav_media_hero_url"],
             nav_media_diagnostics_url=targets["nav_media_diagnostics_url"],
             nav_inventory_url=targets["nav_inventory_url"],
+            nav_styles_url=targets["nav_styles_url"],
+            nav_channels_url=targets["nav_channels_url"],
         ),
         status_code=status,
     )
@@ -406,7 +410,21 @@ def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
 
     @router.get("/products/{product_key}", include_in_schema=False)
     def product_detail(request: Request, product_key: str):
-        """单个商品落地页（固定身份栏 + 分区导航 + 款式/变体结构）。"""
+        """单个商品资料页（固定身份栏 + 商品资料）。"""
         return _render_product_detail(request, product_key, query=query)
+
+    @router.get("/products/{product_key}/styles", include_in_schema=False)
+    def product_styles(request: Request, product_key: str):
+        """款式与变体独立页面。"""
+        return _render_product_detail(request, product_key, query=query, view="styles")
+
+    @router.get("/products/{product_key}/channels", include_in_schema=False)
+    def product_channels(request: Request, product_key: str):
+        """渠道状态独立页面；没有渠道页面组时安全 404。"""
+        from fastapi import HTTPException
+
+        if not bool(getattr(request.app.state, "channel_pages_enabled", False)):
+            raise HTTPException(status_code=404)
+        return _render_product_detail(request, product_key, query=query, view="channels")
 
     return router

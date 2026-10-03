@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 
-{% block title %}商品工作台 · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
+{% block title %}{% if view == 'styles' %}款式与变体{% elif view == 'channels' %}渠道链接与状态{% else %}商品资料{% endif %} · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
 {% block styles %}
   <link rel="stylesheet" href="/static/css/catalog.css" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
-  {% if request.app.state.channel_pages_enabled %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
+  {% if view == 'channels' %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
   {# 共享图片预览层（window.CommerceOpsMediaPreview）的样式；与 product_detail.js 配套。 #}
   <link rel="stylesheet" href="/static/css/media_preview.css" />
 {% endblock %}
@@ -13,7 +13,9 @@
   <nav class="crumb" aria-label="面包屑">
     <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
     <a href="/products">商品</a><span class="crumb-sep" aria-hidden="true">/</span>
-    <span aria-current="page">{% if detail %}{{ detail.name }}{% else %}{{ product_key }}{% endif %}</span>
+    {% if view == 'profile' %}<span aria-current="page">{% if detail %}{{ detail.name }}{% else %}{{ product_key }}{% endif %}</span>{% else %}
+    <a href="{{ nav_product_detail_url }}">{% if detail %}{{ detail.name }}{% else %}{{ product_key }}{% endif %}</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">{{ '款式与变体' if view == 'styles' else '渠道链接与状态' }}</span>{% endif %}
   </nav>
 
   {% if error %}
@@ -28,7 +30,7 @@
   {% else %}
     {# 页面根：只透出商品 key；媒体预览由 product_detail.js 经既有只读接口组合，
        模板本身不拼接任何图片 URL、不写内联事件。 #}
-    <div id="product-detail" data-product-detail data-product-key="{{ detail.product_key }}">
+    <div id="product-detail" data-product-detail data-product-key="{{ detail.product_key }}" data-product-view="{{ view }}">
 
       {# ---- 商品身份卡：名称 / 商品 key / 类型 / 当前 Revision / 状态 / 结构统计 ---- #}
       <header class="detail-identity" aria-label="商品身份">
@@ -66,7 +68,7 @@
         </div>
       </header>
 
-      {% if can_write %}
+      {% if can_write and view == 'profile' %}
       <div class="button-row">
         {% if image_nav.hrefs.hero %}<a class="button" href="{{ image_nav.hrefs.hero }}">修改主图</a>{% endif %}
         <a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>
@@ -80,15 +82,15 @@
           <div class="side-group">
             <h2 class="side-group-title">商品</h2>
             <ul class="side-list">
-              <li><a class="side-link is-active" href="#detail-overview" aria-current="page">商品资料</a></li>
-              <li><a class="side-link" href="#detail-styles">款式与变体</a></li>
+              <li><a class="side-link{% if view == 'profile' %} is-active{% endif %}" href="{{ nav_product_detail_url }}"{% if view == 'profile' %} aria-current="page"{% endif %}>商品资料</a></li>
+              {% if nav_styles_url %}<li><a class="side-link{% if view == 'styles' %} is-active{% endif %}" href="{{ nav_styles_url }}"{% if view == 'styles' %} aria-current="page"{% endif %}>款式与变体</a></li>{% endif %}
             </ul>
           </div>
-          {% if request.app.state.channel_pages_enabled %}
+          {% if nav_channels_url %}
           <div class="side-group">
             <h2 class="side-group-title">渠道</h2>
             <ul class="side-list">
-              <li><a class="side-link" href="#detail-channels">渠道链接与状态</a></li>
+              <li><a class="side-link{% if view == 'channels' %} is-active{% endif %}" href="{{ nav_channels_url }}"{% if view == 'channels' %} aria-current="page"{% endif %}>渠道链接与状态</a></li>
             </ul>
           </div>
           {% endif %}
@@ -124,6 +126,7 @@
 
         <div class="detail-sections">
           {# ---- 商品资料：身份 / 版本上下文 / 结构统计 / 下一步操作 ---- #}
+          {% if view == 'profile' %}
           <section id="detail-overview" class="section-panel product-profile-panel" aria-labelledby="overview-title">
             <header class="panel-head profile-panel-head">
               <div>
@@ -295,8 +298,10 @@
               </div>
             </section>
           </section>
+          {% endif %}
 
           {# ---- 款式与变体：按款式分组、按当前已应用 Revision 权威顺序展开 ---- #}
+          {% if view == 'styles' %}
           <section id="detail-styles" class="section-panel" aria-labelledby="styles-title">
             <header class="panel-head">
               <h2 id="styles-title">款式与变体</h2>
@@ -414,8 +419,9 @@
               <p class="state-line muted">该商品当前已应用的 Revision 中没有任何款式。请到商品入库流程补充结构后重新 Apply。</p>
             {% endif %}
           </section>
+          {% endif %}
 
-          {% if request.app.state.channel_pages_enabled %}
+          {% if view == 'channels' and request.app.state.channel_pages_enabled %}
           <section id="detail-channels" class="section-panel product-channels-panel" aria-labelledby="channels-title" data-product-channels>
             <header class="panel-head">
               <p class="catalog-kicker">只读实时查询</p>
@@ -434,13 +440,17 @@
 {% endblock %}
 
 {% block scripts %}
-  <script type="module" src="/static/js/product_size_editor.js?v=bulk-sizes-20260924"></script>
-  {# 共享图片预览层（稳定全局入口 window.CommerceOpsMediaPreview）。 #}
+  {# 三页共用身份卡的主图读取与预览初始化；各业务模块仍按当前页单独加载。 #}
   <script type="module" src="/static/js/media_preview.js"></script>
-  {# 本页只读媒体模块：经既有 media-workspace / hero-versions 组合展示预览。 #}
   <script type="module" src="/static/js/product_detail.js"></script>
-  <script type="module" src="/static/js/source_description.js"></script>
+  {% if view == 'styles' %}
+  <script type="module" src="/static/js/product_size_editor.js?v=bulk-sizes-20260924"></script>
   <script type="module" src="/static/js/product_structure.js?v=variant-archive-20260922"></script>
+  {% endif %}
+  {% if view == 'profile' %}
+  <script type="module" src="/static/js/source_description.js"></script>
   <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
-  {% if request.app.state.channel_pages_enabled %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
+  {% endif %}
+  {% if view == 'profile' %}<script type="module" src="/static/js/product_navigation.js"></script>{% endif %}
+  {% if view == 'channels' %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
 {% endblock %}
