@@ -1,0 +1,40 @@
+{
+  "task_id": "product-page-navigation",
+  "project_dir": "/private/tmp/mercado-ops-worktrees/product-page-navigation",
+  "objective": "实现已确认的商品资料、结构、渠道独立页面及精确渠道查询触发，参考 plans/2026-10-03-product-page-navigation.md",
+  "mode": "write isolated worktree; gpt-6-luna high",
+  "allowed_write_paths": [
+    "commerce-ops/src/commerce_ops/web/pages/__init__.py",
+    "commerce-ops/src/commerce_ops/web/pages/products.py",
+    "commerce-ops/src/commerce_ops/web/templates/product_detail.html",
+    "commerce-ops/src/commerce_ops/web/templates/product_media.html",
+    "commerce-ops/src/commerce_ops/web/templates/product_inventory.html",
+    "commerce-ops/src/commerce_ops/web/static/js/product_channels.js",
+    "commerce-ops/src/commerce_ops/web/static/js/product_navigation.js",
+    "commerce-ops/src/commerce_ops/web/static/js/channel.js",
+    "commerce-ops/tests/test_product_catalog_web.py",
+    "commerce-ops/tests/test_product_channels.py",
+    "commerce-ops/tests/test_product_detail_frontend.py",
+    "commerce-ops/tests/test_product_navigation.py",
+    "commerce-ops/tests/support/product_channels_fixture.py"
+  ],
+  "forbidden_paths": [
+    "正式工作树",
+    "secrets",
+    "正式数据与日志",
+    "认证与生产 gate",
+    "业务 Application/Domain 与 schema",
+    "任何未列路径"
+  ],
+  "verification_commands": [
+    "临时 COMMERCE_OPS_DATA_ROOT/COMMERCE_OPS_SECRETS_ROOT，PYTHONDONTWRITEBYTECODE=1，PYTHONPATH 指向 worktree 下各源码目录，用主工作树 commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider commerce-ops/tests/test_product_catalog_web.py commerce-ops/tests/test_product_channels.py commerce-ops/tests/test_product_detail_frontend.py commerce-ops/tests/test_product_navigation.py"
+  ],
+  "acceptance_criteria": [
+    "用户已确认方案全部实现",
+    "先失败反例后实施，定向测试无弱化",
+    "没有滚动监听引起渠道请求",
+    "独立路由/菜单/旧 hash/能力门禁正确",
+    "保留渠道图片和异步保护",
+    "提交补丁并报告文件清单/命令退出码/风险，不自行部署或合主线"
+  ]
+}
