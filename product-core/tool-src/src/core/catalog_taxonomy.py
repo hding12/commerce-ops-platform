@@ -160,7 +160,7 @@ def suggest_category(name: str, product_type_key: str | None = None, *, tree: Ta
 
     # First establish the physical product kind, then use an explicit audience signal.
     # A product type token alone is intentionally never enough to infer children/gender.
-    item_underwear = has("内裤", "underpant", "underwear", "brief", "briefs", "panties", "calzón", "calzon", "braga", "bóxer", "boxer", "boxers")
+    item_underwear = has_name("内裤", "underpant", "underwear", "brief", "briefs", "panties", "calzón", "calzon", "braga", "bóxer", "boxer", "boxers")
     child_girl = has_name("女童", "girls", "girl", "niña", "nina")
     child_boy = has_name("男童", "boys", "boy", "niño", "nino")
     adult_woman = has_name("女士", "women", "woman", "mujer")
@@ -208,7 +208,7 @@ def suggest_category(name: str, product_type_key: str | None = None, *, tree: Ta
     if explicit_kinds > 1:
         return ClassificationSuggestion(None, (), True)
     for category_id, needles in (("hats", ("帽", "hat", "sombrero", "gorro")), ("towels", ("毛巾", "towel", "toalla")), ("clothing", ("服装", "clothing", "ropa")), ("home-textiles", ("家居", "textile", "hogar"))):
-        if any(needle in signal for needle in needles):
+        if has(*needles):
             return ClassificationSuggestion(category_id, tree.path(category_id), True)
     return ClassificationSuggestion(None, (), True)
 

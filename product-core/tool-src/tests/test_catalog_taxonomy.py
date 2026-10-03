@@ -23,3 +23,8 @@ def test_conservative_specific_rules_and_conflict():
     assert suggest_category("Pijama").category_id is None
     assert suggest_category("Pijama para niño").category_id is None
     assert suggest_category("Chaleco para mujer").category_id is None
+
+
+def test_unrelated_words_and_wrong_type_do_not_infer_underwear():
+    assert suggest_category("Sombrero mujer", "boys_briefs").category_id == "hats"
+    assert suggest_category("That new gadget").category_id is None

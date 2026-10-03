@@ -2632,6 +2632,7 @@ function initSessionPage() {
         body.append(variantContentBlock(v));
       }
     }
+    document.dispatchEvent(new Event("intake:content-rendered"));
   }
 
   //: 颜色/尺码 置信度 / 警告 / 已人工修改 标签（对 Viewer/Editor 均渲染；只读展示来源）。

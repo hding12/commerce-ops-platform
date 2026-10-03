@@ -92,11 +92,15 @@ export function categoryTree(categories) {
     if (!children.has(key)) children.set(key, []);
     children.get(key).push(category);
   }
-  return { sorted, children };
+  const ordered = [];
+  const visit = parent => { for (const node of children.get(parent) || []) { ordered.push(node); visit(node.category_id); } };
+  visit(null);
+  return { sorted: ordered, children };
 }
 
 export function itemBelongsToCategory(item, categoryId) {
   if (!categoryId) return true;
+  if (categoryId === "__unclassified__") return item?.category_id == null;
   return Array.isArray(item?.category_path) && item.category_path.includes(categoryId);
 }
 
@@ -148,7 +152,11 @@ function readPending() {
 }
 
 function writePending(pending) {
-  try { globalThis.sessionStorage?.setItem(pendingStorageKey(), JSON.stringify(pending)); } catch (_) { /* private mode */ }
+  try {
+    const encoded = JSON.stringify(pending);
+    globalThis.sessionStorage.setItem(pendingStorageKey(), encoded);
+    return globalThis.sessionStorage.getItem(pendingStorageKey()) === encoded;
+  } catch (_) { return false; }
 }
 
 function clearPending() {
@@ -197,7 +205,12 @@ async function postFrozen(path, pending) {
   let payload = null;
   try { payload = await response.json(); } catch (_) { /* unknown result */ }
   if (!response.ok) {
-    const error = new Error(payload?.error?.message || "分类保存被拒绝");
+    const reason = payload?.error?.details?.reason;
+    const explanation = reason === "invalid_taxonomy" ? "类目不能重名、循环嵌套或超过三级，请检查名称和上级类目。"
+      : response.status === 403 ? "当前账号无权执行此操作。"
+      : response.status === 409 || response.status === 412 ? "分类已变化，请刷新后重新选择。"
+      : "保存未通过校验，请检查所选商品、类目和填写内容。";
+    const error = new Error(explanation);
     error.status = response.status;
     error.payload = payload;
     throw error;
@@ -240,14 +253,14 @@ function setWriteBusy(root, busy) {
     .forEach((node) => { node.disabled = busy || root.dataset.classificationAvailable === "0"; });
 }
 
-function validateClassificationSuccess(payload, updates) {
+export function validateClassificationSuccess(payload, updates) {
   const data = payload?.data;
-  if (!data || !Array.isArray(data.items)) throw Object.assign(new Error("分类成功响应缺少完整商品结果"), { status: 0 });
+  if (!data || typeof data.replayed !== "boolean" || !Array.isArray(data.items) || data.items.length !== updates.length || data.items.some(item => !validItem(item))) throw Object.assign(new Error("分类成功响应缺少完整商品结果"), { status: 0 });
   const byKey = new Map(data.items.map((item) => [item?.product_key, item]));
   for (const update of updates) {
     const item = byKey.get(update.product_key);
     if (!item || !Number.isInteger(item.classification_version)
-        || item.classification_version < update.expected_version
+        || item.classification_version !== update.expected_version + 1
         || item.category_id !== (update.category_id ?? null)) {
       throw Object.assign(new Error("分类成功响应未覆盖全部目标或版本"), { status: 0 });
     }
@@ -255,10 +268,10 @@ function validateClassificationSuccess(payload, updates) {
   return data;
 }
 
-function validateCategorySuccess(payload, categoryId, expectedVersion = null) {
+export function validateCategorySuccess(payload, categoryId, expectedVersion = null) {
   const data = payload?.data;
-  if (!data || !Number.isInteger(data.taxonomy_version) || !Array.isArray(data.categories)
-      || (Number.isInteger(expectedVersion) && data.taxonomy_version < expectedVersion + 1)
+  if (!data || typeof data.replayed !== "boolean" || !Number.isInteger(data.taxonomy_version) || !Array.isArray(data.categories) || data.categories.some(category => !validCategory(category))
+      || (Number.isInteger(expectedVersion) && data.taxonomy_version !== expectedVersion + 1)
       || !data.categories.some((category) => category?.category_id === categoryId)) {
     throw Object.assign(new Error("类目成功响应缺少完整目标或版本"), { status: 0 });
   }
@@ -275,11 +288,11 @@ function updateUrl(query, categoryId) {
 function renderCategoryOptions(select, categories, includeUnclassified = false) {
   if (!select) return;
   const current = select.value;
-  select.replaceChildren(new Option("选择类目", ""));
+  select.replaceChildren(new Option(select.matches("[data-category-parent]") ? "无（顶级类目）" : "选择类目", ""));
   if (includeUnclassified) select.append(new Option("明确标记为待分类", "__unclassified__"));
   for (const category of categoryTree(categories).sorted) {
     const prefix = "　".repeat(Math.max(0, categoryPathIds(category.category_id, categories).length - 1));
-    select.append(new Option(`${prefix}${category.label}`, category.category_id));
+    select.append(new Option(categoryPathLabel(category.category_id, categories), category.category_id));
   }
   if ([...select.options].some((option) => option.value === current)) select.value = current;
 }
@@ -313,6 +326,17 @@ function renderTree(root, categories, items, activeId, onSelect) {
       }
     }
   };
+  if (categories.length) {
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `taxonomy-link${activeId === "__unclassified__" ? " is-active" : ""}`;
+    button.style.setProperty("--taxonomy-depth", "0");
+    button.dataset.categoryId = "__unclassified__";
+    button.textContent = `待分类 ${items.filter(item => item.category_id === null).length}`;
+    button.addEventListener("click", () => onSelect("__unclassified__"));
+    li.append(button); list.append(li);
+  }
   append(null, 0, list);
 }
 
@@ -335,7 +359,7 @@ function applyCardState(root, items, categories, query, categoryId) {
     const path = card.querySelector("[data-category-path]");
     const source = card.querySelector("[data-classification-source]");
     const label = item.category_id ? categoryPathLabel(item.category_id, categories) : "待分类";
-    if (path && item.category_id) path.textContent = label;
+    if (path && item.classification_source) path.textContent = label;
     if (source) {
       source.textContent = item.classification_source === "suggested" ? "系统建议 · 可人工调整" : item.classification_source === "manual" ? "人工分类" : "尚未分类";
       source.hidden = !item.classification_source;
@@ -374,6 +398,11 @@ async function initList(root) {
     state.items = normalized.items;
     state.taxonomyVersion = normalized.taxonomy_version;
     state.classificationAvailable = !fallback;
+    for (const card of cards) {
+      const checkbox = card.querySelector("[data-product-select]");
+      if (checkbox) checkbox.disabled = fallback || !normalized.can_write;
+    }
+    root.querySelectorAll("[data-apply-bulk], [data-bulk-category]").forEach(node => { node.disabled = fallback || !normalized.can_write; });
     root.dataset.classificationAvailable = fallback ? "0" : "1";
     const categoryEditorButton = document.querySelector("[data-open-category-editor]");
     if (categoryEditorButton) categoryEditorButton.disabled = fallback || !normalized.can_manage;
@@ -428,9 +457,9 @@ async function initList(root) {
 
   async function submitClassification(pending, updates) {
     if (state.writeBusy) return;
-    state.writeBusy = true;
     const request = { ...pending, endpoint: CLASSIFICATION_API };
-    writePending(request);
+    if (!writePending(request)) { setText(actionStatus, "浏览器无法保留重试记录，请允许本地存储后再保存。"); return; }
+    state.writeBusy = true;
     setWriteBusy(root, true);
     setText(actionStatus, "正在保存分类…");
     try {
@@ -492,7 +521,7 @@ async function initList(root) {
     } else if (pending) void submitClassification(pending, []);
   });
   root.querySelector("[data-dismiss-pending]")?.addEventListener("click", () => { show(pendingRow, false); setText(actionStatus, "待确认请求已收起；确认前不能发起新的分类写操作。"); });
-  root.querySelector("[data-clear-category]")?.addEventListener("click", () => { state.categoryId = ""; updateUrl(state.query, ""); render(); });
+  document.querySelector("[data-clear-category]")?.addEventListener("click", () => { state.categoryId = ""; updateUrl(state.query, ""); render(); });
   search?.addEventListener("input", () => { state.query = search.value; updateUrl(state.query, state.categoryId); render(); });
   for (const card of cards) card.querySelector("[data-product-select]")?.addEventListener("change", (event) => {
     if (event.currentTarget.checked) state.selected.add(card.dataset.productKey); else state.selected.delete(card.dataset.productKey);
@@ -528,7 +557,8 @@ async function initList(root) {
     event.preventDefault();
     if (state.writeBusy) return;
     if (readPending()) { setText(editor.querySelector("[data-category-action-status]"), "存在结果未知的请求，请先重试或刷新确认。"); show(pendingRow); return; }
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     const body = {
       category_id: String(form.get("category_id") || "").trim(),
       parent_id: String(form.get("parent_id") || "").trim() || null,
@@ -538,8 +568,8 @@ async function initList(root) {
     };
     const categoryStatus = editor.querySelector("[data-category-action-status]");
     const pending = { ...freezeClassificationRequest(body), endpoint: CATEGORY_API };
+    if (!writePending(pending)) { setText(categoryStatus, "浏览器无法保留重试记录，请允许本地存储后再保存。"); return; }
     state.writeBusy = true;
-    writePending(pending);
     setWriteBusy(root, true);
     setText(categoryStatus, "正在保存类目…");
     try {
@@ -551,7 +581,7 @@ async function initList(root) {
       renderCategoryOptions(root.querySelector("[data-bulk-category]"), state.categories, true);
       renderCategoryOptions(editor.querySelector("[data-category-parent]"), state.categories, false);
       await load();
-      event.currentTarget.reset();
+      formElement.reset();
       if (categoryTarget) categoryTarget.value = "";
       updateCategoryTarget();
       setText(categoryStatus, data.replayed ? "类目请求已安全重放。" : "类目已保存。");
@@ -592,6 +622,7 @@ async function initDetail(root) {
   async function load() {
     try {
       const payload = normalizeClassificationPayload(await getJson(CLASSIFICATION_API));
+      root.dataset.classificationAvailable = "1";
       categories = payload.categories;
       snapshot = payload.items.find((item) => item.product_key === productKey);
       if (!snapshot) throw new Error("分类响应缺少当前商品记录");
@@ -602,6 +633,8 @@ async function initDetail(root) {
       if (select) select.value = snapshot.category_id || "__unclassified__";
       root.querySelector("[data-edit-detail-category]")?.removeAttribute("disabled");
     } catch (_) {
+      snapshot = null;
+      root.dataset.classificationAvailable = "0";
       setText(path, "分类暂不可用，商品资料仍可正常查看。");
       setText(source, "分类服务暂不可用");
       root.querySelectorAll("[data-edit-detail-category], [data-save-detail-category]").forEach((node) => { node.disabled = true; });
@@ -616,8 +649,8 @@ async function initDetail(root) {
     if (readPending()) { setText(status, "存在结果未知的请求，请先重试或刷新确认。"); show(pendingRow); return; }
     const body = buildClassificationBody([{ product_key: productKey, category_id: select.value === "__unclassified__" ? null : select.value, expected_version: snapshot.classification_version ?? 0 }], "web_product_detail_classification");
     const pending = { ...freezeClassificationRequest(body), endpoint: CLASSIFICATION_API };
+    if (!writePending(pending)) { setText(status, "浏览器无法保留重试记录，请允许本地存储后再保存。"); return; }
     writeBusy = true;
-    writePending(pending);
     setWriteBusy(root, true);
     setText(status, "正在保存分类…");
     try {
@@ -633,7 +666,7 @@ async function initDetail(root) {
     } catch (error) {
       if (isConflictError(error)) {
         clearPending();
-        setText(status, "分类版本已变化，请重新读取后再保存。");
+        setText(status, "分类已被修改，已载入最新结果；请重新选择后保存。");
         await load();
       } else if (!isUnknownWriteError(error)) {
         clearPending();

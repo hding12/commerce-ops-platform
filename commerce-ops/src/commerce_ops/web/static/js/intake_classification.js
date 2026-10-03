@@ -23,7 +23,7 @@ export function suggestionText(value, categories = []) {
   return `类目建议：${path.length ? path.join(" / ") : data.category_id}${data.needs_refinement ? "（建议入库后进一步细分）" : ""}。该建议只供审核参考，不会阻塞入库。`;
 }
 
-async function loadSuggestion(root) {
+async function loadSuggestion(root, isCurrent = () => true) {
   const name = root.querySelector("[data-intake-product-name]")?.value || document.querySelector("[data-intake-product-name]")?.value || root.dataset.productName || "";
   const productTypeKey = root.querySelector("[data-intake-product-type]")?.value || document.querySelector("[data-intake-product-type]")?.value || root.dataset.productTypeKey || "";
   const status = root.querySelector("[data-intake-classification-status]");
@@ -38,9 +38,9 @@ async function loadSuggestion(root) {
       const taxonomy = await fetch("/api/v1/catalog/classifications", { headers: { Accept: "application/json" }, credentials: "same-origin" });
       if (taxonomy.ok) categories = (await taxonomy.json())?.data?.categories || [];
     } catch (_) { /* suggestion remains non-blocking */ }
-    if (status) status.textContent = suggestionText(payload, categories);
+    if (isCurrent() && status) status.textContent = suggestionText(payload, categories);
   } catch (_) {
-    if (status) status.textContent = "类目建议暂不可用；不影响入库，请继续人工审核。";
+    if (isCurrent() && status) status.textContent = "类目建议暂不可用；不影响入库，请继续人工审核。";
   }
 }
 
@@ -49,9 +49,11 @@ export function initIntakeClassification(documentRoot = globalThis.document) {
   const root = documentRoot.querySelector("[data-intake-classification]");
   if (!root) return;
   let timer = null;
+  let generation = 0;
   const refresh = () => {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => { void loadSuggestion(root); }, 300);
+    const current = ++generation;
+    timer = setTimeout(() => { void loadSuggestion(root, () => generation === current); }, 300);
   };
   documentRoot.addEventListener("input", (event) => {
     if (event.target?.matches?.("[data-intake-product-name]")) refresh();
@@ -59,6 +61,7 @@ export function initIntakeClassification(documentRoot = globalThis.document) {
   documentRoot.addEventListener("change", (event) => {
     if (event.target?.matches?.("[data-intake-product-type], [data-ptype]")) refresh();
   });
+  documentRoot.addEventListener("intake:content-rendered", refresh);
   refresh();
 }
 

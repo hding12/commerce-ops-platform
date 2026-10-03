@@ -167,6 +167,7 @@
 .taxonomy-head .button { padding: 4px 8px; font-size: .8em; }
 .taxonomy-status { margin: 5px 0; font-size: .8em; }
 .taxonomy-list { list-style: none; margin: 0; padding: 0; }
+.taxonomy-list:not(.taxonomy-list-nested) { max-height: min(65vh, 720px); overflow-y: auto; }
 .taxonomy-link { display: flex; justify-content: space-between; width: 100%; padding: 6px 8px; padding-left: calc(8px + var(--taxonomy-depth) * 12px); border: 0; border-radius: 5px; background: transparent; color: var(--ink); text-align: left; cursor: pointer; }
 .taxonomy-link:hover, .taxonomy-link:focus-visible { background: var(--primary-soft); color: var(--primary); }
 .taxonomy-link.is-active { background: var(--primary); color: var(--primary-ink); }
@@ -623,6 +624,7 @@
 @media (max-width: 900px) {
   .catalog-browser { grid-template-columns: 1fr; }
   .catalog-taxonomy { position: static; }
+  .taxonomy-list:not(.taxonomy-list-nested) { max-height: 220px; }
   .category-editor-grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
   .detail-layout { grid-template-columns: 1fr; }
   .catalog-side-nav { position: static; }
@@ -642,3 +644,9 @@
   .profile-stat-value { font-size: 1.65rem; }
   .variant-media { grid-template-columns: 1fr; }
 }
+
+/* Component layout must not override native hidden state (filters/editors/recovery). */
+.catalog-browser [hidden],
+.catalog-classification-toolbar [hidden],
+.classification-panel [hidden],
+.category-editor[hidden] { display: none !important; }

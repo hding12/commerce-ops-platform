@@ -88,3 +88,18 @@ def test_intake_suggestion_is_read_only_and_maps_human_path(tmp_path: Path) -> N
     assert "不会阻塞入库" in result["text"]
     assert "missing-internal-id" not in result["unavailable"]
     assert "暂不可用" in result["unavailable"]
+
+
+def test_write_ack_requires_complete_exact_next_version(tmp_path: Path) -> None:
+    script = f"""
+      import {{ validateClassificationSuccess, validateCategorySuccess }} from {json.dumps(CATALOG_JS.as_uri())};
+      const update={{product_key:'synthetic',category_id:null,expected_version:2}};
+      const item={{...update,category_path:[],classification_source:'manual',classification_version:3,needs_refinement:true}};
+      const run=data=>{{try {{ validateClassificationSuccess({{data}},[update]);return true; }} catch (_) {{return false;}}}};
+      const category={{category_id:'synthetic-category',parent_id:null,label:'合成',sort_order:0}};
+      const cat=data=>{{try {{validateCategorySuccess({{data}},'synthetic-category',2);return true;}} catch (_) {{return false;}}}};
+      console.log(JSON.stringify({{assignment:[run({{items:[item],replayed:false}}),run({{items:[item]}}),run({{items:[],replayed:false}}),run({{items:[{{...item,classification_version:2}}],replayed:true}}),run({{items:[{{...item,classification_version:4}}],replayed:false}})],category:[cat({{taxonomy_version:3,categories:[category],replayed:false}}),cat({{taxonomy_version:3,categories:[category]}}),cat({{taxonomy_version:2,categories:[category],replayed:true}})]}}));
+    """
+    result = run_node(tmp_path, script)
+    assert result["assignment"] == [True, False, False, False, False]
+    assert result["category"] == [True, False, False]
