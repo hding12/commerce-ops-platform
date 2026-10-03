@@ -7,13 +7,14 @@
   "allowed_write_paths": [
     "commerce-ops/src/commerce_ops/web/templates/products.html",
     "commerce-ops/src/commerce_ops/web/templates/product_detail.html",
-    "commerce-ops/src/commerce_ops/web/templates/intake.html",
     "commerce-ops/src/commerce_ops/web/static/css/catalog.css",
     "commerce-ops/src/commerce_ops/web/static/js/catalog_classification.js",
     "commerce-ops/src/commerce_ops/web/static/js/intake_classification.js",
     "commerce-ops/src/commerce_ops/web/pages/products.py",
     "commerce-ops/tests/test_catalog_classification_ui.py",
-    "commerce-ops/tests/support/catalog_classification_fixture.py"
+    "commerce-ops/tests/support/catalog_classification_fixture.py",
+    "commerce-ops/src/commerce_ops/web/templates/intake_session.html",
+    "commerce-ops/src/commerce_ops/web/static/js/intake.js"
   ],
   "forbidden_paths": [
     "**/workspace/**",
