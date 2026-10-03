@@ -1,0 +1,260 @@
+[
+  {
+    "category_id": "home-textiles",
+    "parent_id": null,
+    "label": "家居家纺",
+    "sort_order": 0
+  },
+  {
+    "category_id": "floor-mats",
+    "parent_id": "home-textiles",
+    "label": "地垫",
+    "sort_order": 1
+  },
+  {
+    "category_id": "underwear-socks",
+    "parent_id": null,
+    "label": "内衣与袜子",
+    "sort_order": 2
+  },
+  {
+    "category_id": "kids-underwear",
+    "parent_id": "underwear-socks",
+    "label": "儿童内衣",
+    "sort_order": 3
+  },
+  {
+    "category_id": "boys-underpants",
+    "parent_id": "kids-underwear",
+    "label": "男童内裤",
+    "sort_order": 4
+  },
+  {
+    "category_id": "adult-underwear",
+    "parent_id": "underwear-socks",
+    "label": "成人内衣",
+    "sort_order": 5
+  },
+  {
+    "category_id": "men-underpants",
+    "parent_id": "adult-underwear",
+    "label": "男士内裤",
+    "sort_order": 6
+  },
+  {
+    "category_id": "baby-socks",
+    "parent_id": "underwear-socks",
+    "label": "婴儿袜",
+    "sort_order": 7
+  },
+  {
+    "category_id": "women-underpants",
+    "parent_id": "adult-underwear",
+    "label": "女士内裤",
+    "sort_order": 8
+  },
+  {
+    "category_id": "clothing",
+    "parent_id": null,
+    "label": "服装",
+    "sort_order": 9
+  },
+  {
+    "category_id": "women-clothing",
+    "parent_id": "clothing",
+    "label": "女士服装",
+    "sort_order": 10
+  },
+  {
+    "category_id": "women-camisoles",
+    "parent_id": "women-clothing",
+    "label": "吊带衫",
+    "sort_order": 11
+  },
+  {
+    "category_id": "cleaning",
+    "parent_id": null,
+    "label": "清洁用品",
+    "sort_order": 12
+  },
+  {
+    "category_id": "cleaning-wipes",
+    "parent_id": "cleaning",
+    "label": "清洁湿巾",
+    "sort_order": 13
+  },
+  {
+    "category_id": "cushions-covers",
+    "parent_id": "home-textiles",
+    "label": "坐垫与抱枕",
+    "sort_order": 14
+  },
+  {
+    "category_id": "seat-cushions",
+    "parent_id": "cushions-covers",
+    "label": "坐垫",
+    "sort_order": 15
+  },
+  {
+    "category_id": "bathroom-textiles",
+    "parent_id": "home-textiles",
+    "label": "卫浴用品",
+    "sort_order": 16
+  },
+  {
+    "category_id": "shower-curtains",
+    "parent_id": "bathroom-textiles",
+    "label": "浴帘",
+    "sort_order": 17
+  },
+  {
+    "category_id": "bathroom-sets",
+    "parent_id": "bathroom-textiles",
+    "label": "卫浴三件套",
+    "sort_order": 18
+  },
+  {
+    "category_id": "cushion-covers",
+    "parent_id": "cushions-covers",
+    "label": "抱枕套",
+    "sort_order": 19
+  },
+  {
+    "category_id": "girls-underpants",
+    "parent_id": "kids-underwear",
+    "label": "女童内裤",
+    "sort_order": 20
+  },
+  {
+    "category_id": "hats-accessories",
+    "parent_id": null,
+    "label": "帽子与配饰",
+    "sort_order": 21
+  },
+  {
+    "category_id": "hats",
+    "parent_id": "hats-accessories",
+    "label": "帽子",
+    "sort_order": 22
+  },
+  {
+    "category_id": "adult-sun-hats",
+    "parent_id": "hats",
+    "label": "成人遮阳帽",
+    "sort_order": 23
+  },
+  {
+    "category_id": "towels",
+    "parent_id": "home-textiles",
+    "label": "毛巾与浴巾",
+    "sort_order": 24
+  },
+  {
+    "category_id": "towel-sets",
+    "parent_id": "towels",
+    "label": "毛巾套装",
+    "sort_order": 25
+  },
+  {
+    "category_id": "women-trousers",
+    "parent_id": "women-clothing",
+    "label": "长裤与打底裤",
+    "sort_order": 26
+  },
+  {
+    "category_id": "luggage-travel",
+    "parent_id": null,
+    "label": "箱包出行",
+    "sort_order": 27
+  },
+  {
+    "category_id": "rolling-luggage",
+    "parent_id": "luggage-travel",
+    "label": "拉杆行李箱",
+    "sort_order": 28
+  },
+  {
+    "category_id": "electronics",
+    "parent_id": null,
+    "label": "数码设备",
+    "sort_order": 29
+  },
+  {
+    "category_id": "touchscreen-displays",
+    "parent_id": "electronics",
+    "label": "触控显示设备",
+    "sort_order": 30
+  },
+  {
+    "category_id": "dance-handkerchiefs",
+    "parent_id": "hats-accessories",
+    "label": "舞蹈手帕",
+    "sort_order": 31
+  },
+  {
+    "category_id": "women-pajamas",
+    "parent_id": "women-clothing",
+    "label": "睡衣套装",
+    "sort_order": 32
+  },
+  {
+    "category_id": "men-clothing",
+    "parent_id": "clothing",
+    "label": "男士服装",
+    "sort_order": 33
+  },
+  {
+    "category_id": "men-ponchos",
+    "parent_id": "men-clothing",
+    "label": "斗篷",
+    "sort_order": 34
+  },
+  {
+    "category_id": "shawls",
+    "parent_id": "hats-accessories",
+    "label": "披肩",
+    "sort_order": 35
+  },
+  {
+    "category_id": "women-shorts",
+    "parent_id": "women-clothing",
+    "label": "短裤",
+    "sort_order": 36
+  },
+  {
+    "category_id": "girls-sun-hats",
+    "parent_id": "hats",
+    "label": "女童遮阳帽",
+    "sort_order": 37
+  },
+  {
+    "category_id": "cowboy-hats",
+    "parent_id": "hats",
+    "label": "牛仔帽",
+    "sort_order": 38
+  },
+  {
+    "category_id": "sports-bras",
+    "parent_id": "adult-underwear",
+    "label": "运动内衣",
+    "sort_order": 39
+  },
+  {
+    "category_id": "beach-towels",
+    "parent_id": "towels",
+    "label": "沙滩巾",
+    "sort_order": 40
+  },
+  {
+    "category_id": "kids-clothing",
+    "parent_id": "clothing",
+    "label": "童装",
+    "sort_order": 41
+  },
+  {
+    "category_id": "girls-cropped-tops",
+    "parent_id": "kids-clothing",
+    "label": "女童短背心",
+    "sort_order": 42
+  }
+]
