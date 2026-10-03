@@ -298,7 +298,7 @@ function renderCategoryOptions(select, categories, includeUnclassified = false) 
   if ([...select.options].some((option) => option.value === current)) select.value = current;
 }
 
-function renderTree(root, categories, items, activeId, onSelect) {
+function renderTree(root, categories, items, activeId, expanded, onSelect) {
   const list = root?.querySelector("[data-taxonomy-list]");
   if (!list) return;
   const { children } = categoryTree(categories);
@@ -316,12 +316,35 @@ function renderTree(root, categories, items, activeId, onSelect) {
       button.style.setProperty("--taxonomy-depth", String(depth));
       button.innerHTML = `<span>${escapeHtml(category.label)}</span><span class="taxonomy-count">${counts.get(category.category_id) || 0}</span>`;
       button.addEventListener("click", () => onSelect(category.category_id));
-      li.append(button);
+      const row = document.createElement("div");
+      row.className = "taxonomy-row";
+      row.append(button);
+      li.append(row);
       container.append(li);
       const childCategories = children.get(category.category_id) || [];
       if (childCategories.length) {
         const childList = document.createElement("ul");
         childList.className = "taxonomy-list taxonomy-list-nested";
+        childList.id = `taxonomy-children-${category.category_id}`;
+        childList.hidden = !expanded.has(category.category_id);
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "taxonomy-toggle";
+        toggle.dataset.categoryToggle = category.category_id;
+        toggle.setAttribute("aria-controls", childList.id);
+        const syncToggle = () => {
+          toggle.setAttribute("aria-expanded", String(!childList.hidden));
+          toggle.setAttribute("aria-label", `${childList.hidden ? "展开" : "收起"}${category.label}子类`);
+          toggle.textContent = childList.hidden ? "▸" : "▾";
+        };
+        syncToggle();
+        toggle.addEventListener("click", () => {
+          if (expanded.has(category.category_id)) expanded.delete(category.category_id);
+          else expanded.add(category.category_id);
+          childList.hidden = !expanded.has(category.category_id);
+          syncToggle();
+        });
+        row.append(toggle);
         li.append(childList);
         append(category.category_id, depth + 1, childList);
       }
@@ -381,15 +404,19 @@ async function initList(root) {
   const taxonomy = document.querySelector("[data-taxonomy-tree]");
   const cardsRoot = document.querySelector(".catalog-browser") || document;
   const cards = [...document.querySelectorAll("[data-product-card]")];
-  const state = { categories: [], items: [], taxonomyVersion: 0, selected: new Set(), query: "", categoryId: "", classificationAvailable: true };
+  const state = { categories: [], items: [], taxonomyVersion: 0, selected: new Set(), expanded: new Set(), query: "", categoryId: "", classificationAvailable: true };
   const pendingRow = root.querySelector("[data-catalog-pending]");
   const pendingMessage = root.querySelector("[data-catalog-pending-message]");
   const actionStatus = root.querySelector("[data-catalog-action-status]");
 
+  function revealCategory() {
+    for (const id of categoryPathIds(state.categoryId, state.categories)) state.expanded.add(id);
+  }
+
   function render() {
     if (search && search.value !== state.query) search.value = state.query;
     const result = applyCardState(cardsRoot, state.items, state.categories, state.query, state.categoryId);
-    renderTree(taxonomy, state.categories, state.items, state.categoryId, (id) => { state.categoryId = id; updateUrl(state.query, id); render(); });
+    renderTree(taxonomy, state.categories, state.items, state.categoryId, state.expanded, (id) => { state.categoryId = id; revealCategory(); updateUrl(state.query, id); render(); });
     setText(status, `${result.visible} / ${result.total} 件商品`);
   }
 
@@ -427,6 +454,8 @@ async function initList(root) {
       if (cards.some((card) => !normalized.items.some((item) => item.product_key === card.dataset.productKey))) {
         throw new Error("分类响应缺少商品记录");
       }
+      state.categories = normalized.categories;
+      revealCategory();
       applyPayload(normalized);
     } catch (error) {
       state.categoryId = "";
@@ -528,7 +557,7 @@ async function initList(root) {
     if (event.currentTarget.checked) state.selected.add(card.dataset.productKey); else state.selected.delete(card.dataset.productKey);
     updateSelectionUi();
   });
-  window.addEventListener("popstate", () => { Object.assign(state, listStateFromUrl()); render(); });
+  window.addEventListener("popstate", () => { Object.assign(state, listStateFromUrl()); revealCategory(); render(); });
   Object.assign(state, listStateFromUrl());
   if (readPending()) show(pendingRow);
 
