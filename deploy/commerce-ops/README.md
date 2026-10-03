@@ -156,6 +156,14 @@ CommandRunner 不在此执行）与 S7-01ag 可迁移 release 构建/部署前�
 build-release.sh <绝对输出目录>
 ```
 
+Linux 生产构建使用系统 Python，并禁用构建缓存，避免服务用户无法访问构建用户家目录中的解释器，或本地路径依赖复用旧 wheel：
+
+```sh
+UV_PYTHON_PREFERENCE=only-system UV_NO_CACHE=1 deploy/commerce-ops/build-release.sh /tmp/<唯一产物目录>
+```
+
+部署前检查 `venv/bin/python` 最终指向系统 Python 3.12，并以服务用户执行产物的 `commerce-ops --version`。核对本轮变更的已安装源码/静态资源与 Git 源文件校验和；仅 `.git/HEAD` 一致不足以证明打包正确。同一提交重新构建时使用新的 release ID，避免部署指纹判定为无变化。重启后等待 HTTP 就绪再验收，systemd active 不等于已经监听端口。这是操作规程，构建脚本尚未自动强制上述环境变量。
+
 - 前置：仓库根含 `.git` 与 `commerce-ops/uv.lock`；**Git 工作树干净**（拒绝 tracked
   修改/未跟踪文件，release 只从干净基线构建）；构建机可用 `git` / `uv` / python 3.12。
 - 只接受**绝对输出目录**；拒绝符号链接目标、已存在非空目标（空目录目标允许并原子替换）。
