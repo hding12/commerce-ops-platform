@@ -16,7 +16,12 @@
     "commerce-ops/tests/test_product_channels.py",
     "commerce-ops/tests/test_product_detail_frontend.py",
     "commerce-ops/tests/test_product_navigation.py",
-    "commerce-ops/tests/support/product_channels_fixture.py"
+    "commerce-ops/tests/support/product_channels_fixture.py",
+    "commerce-ops/tests/test_media_pages.py",
+    "commerce-ops/tests/test_inventory_frontend_contracts.py",
+    "commerce-ops/tests/test_product_bulk_sizes.py",
+    "commerce-ops/tests/test_structure_editor_frontend.py",
+    "commerce-ops/tests/test_catalog_classification_ui.py"
   ],
   "forbidden_paths": [
     "正式工作树",
