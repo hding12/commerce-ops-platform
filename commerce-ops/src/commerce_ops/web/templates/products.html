@@ -15,12 +15,13 @@
         <a class="button button-primary" href="{{ intake_url }}">进入商品工作台</a>
       {% endif %}
       {% if role_value == 'admin' %}
-        <button class="button button-ghost" type="button" data-open-category-editor>维护类目</button>
+        <button class="button button-ghost" type="button" data-open-category-editor>类目管理</button>
       {% endif %}
     </div>
   </section>
 
   <section class="catalog-classification-toolbar" data-catalog-classification
+           data-pending-actor="{{ actor }}"
            data-can-write="{{ '1' if can_write else '0' }}"
            data-can-manage="{{ '1' if role_value == 'admin' else '0' }}"
            aria-label="商品分类工具">
@@ -51,7 +52,7 @@
   {% if role_value == 'admin' %}
   <section class="category-editor card" data-admin-category-editor hidden aria-labelledby="category-editor-title">
     <div class="panel-head">
-      <h2 id="category-editor-title">Admin 类目维护</h2>
+      <h2 id="category-editor-title">类目管理</h2>
       <p class="panel-desc muted">只允许新增或调整名称、父节点和排序；树深度最多三级。</p>
     </div>
     <form data-category-form>
@@ -62,7 +63,6 @@
         <label>排序<input name="sort_order" type="number" min="0" step="1" value="0" /></label>
       </div>
       <input name="category_id" type="hidden" data-category-id />
-      <p class="hint muted" data-generated-category-id>新建类目将生成不可变的 custom-… 标识。</p>
       <div class="button-row">
         <button class="button button-primary" type="submit">保存类目</button>
         <button class="button button-ghost" type="button" data-close-category-editor>关闭</button>

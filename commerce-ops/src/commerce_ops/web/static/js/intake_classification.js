@@ -17,7 +17,9 @@ export function suggestionText(value, categories = []) {
   if (!data || typeof data !== "object") return "暂时没有可用的类目建议。";
   if (!data.category_id) return "暂未识别到明确类目；入库后可人工归类。";
   const labels = new Map((categories || []).map((category) => [category.category_id, category.label]));
-  const path = Array.isArray(data.category_path) ? data.category_path.filter((entry) => typeof entry === "string").map((entry) => labels.get(entry) || entry) : [];
+  const ids = Array.isArray(data.category_path) ? data.category_path.filter((entry) => typeof entry === "string") : [];
+  if (!ids.length || ids.some((entry) => !labels.has(entry))) return "类目建议暂不可用；入库后可人工归类。";
+  const path = ids.map((entry) => labels.get(entry));
   return `类目建议：${path.length ? path.join(" / ") : data.category_id}${data.needs_refinement ? "（建议入库后进一步细分）" : ""}。该建议只供审核参考，不会阻塞入库。`;
 }
 
