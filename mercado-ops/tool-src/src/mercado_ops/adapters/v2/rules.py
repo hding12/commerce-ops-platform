@@ -33,6 +33,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 # 官方渠道事实（既有实测/官方响应；变更须 Codex 审核）
 SITE_ID = "MLC"
@@ -926,6 +927,29 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
     pictures = item_doc.get("pictures")
     if isinstance(pictures, list):
         result["pictures_count"] = len(pictures)
+        picture_ids: list[str] = []
+        seen_picture_ids: set[str] = set()
+        picture_truncated = False
+        for picture in pictures:
+            if not isinstance(picture, Mapping):
+                continue
+            picture_id = _observed_picture_id(picture.get("id"))
+            if picture_id is None or picture_id in seen_picture_ids:
+                continue
+            seen_picture_ids.add(picture_id)
+            if len(picture_ids) == 100:
+                picture_truncated = True
+                continue
+            picture_ids.append(picture_id)
+            url = _safe_observed_picture_url(picture.get("secure_url"))
+            if url is None:
+                url = _safe_observed_picture_url(picture.get("url"))
+            if url is not None:
+                result[f"picture.{picture_id}.url"] = url
+        if picture_ids:
+            result["picture_ids"] = ",".join(picture_ids)
+        if picture_truncated:
+            result["pictures_truncated"] = 1
     variations = item_doc.get("variations")
     if isinstance(variations, list):
         result["variations_count"] = len(variations)
@@ -940,6 +964,25 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
             if not variant_id.isascii() or not variant_id.isdecimal():
                 continue
             prefix = f"variation.{variant_id}."
+            variation_picture_ids = variation.get("picture_ids")
+            if isinstance(variation_picture_ids, list):
+                seen_variant_ids: set[str] = set()
+                variant_picture_ids: list[str] = []
+                variant_truncated = False
+                for raw_picture_id in variation_picture_ids:
+                    picture_id = _observed_picture_id(raw_picture_id)
+                    if picture_id is None or picture_id in seen_variant_ids:
+                        continue
+                    seen_variant_ids.add(picture_id)
+                    if len(variant_picture_ids) == 100:
+                        variant_truncated = True
+                        continue
+                    variant_picture_ids.append(picture_id)
+                if variant_picture_ids:
+                    result[prefix + "picture_ids"] = ",".join(variant_picture_ids)
+                result[prefix + "pictures_count"] = len(seen_variant_ids)
+                if variant_truncated:
+                    result[prefix + "pictures_truncated"] = 1
             for field in ("price", "available_quantity", "sold_quantity"):
                 raw_value = variation.get(field)
                 # 数量只能采用平台实际返回的非负整数，不能把小数四舍五入成库存。
@@ -959,6 +1002,41 @@ def observed_item_values(item_doc: Mapping[str, Any]) -> dict[str, int | str]:
                             result[prefix + "seller_sku"] = value
                         break
     return result
+
+
+_OBSERVED_PICTURE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
+
+
+def _observed_picture_id(value: Any) -> str | None:
+    if not isinstance(value, str) or _OBSERVED_PICTURE_ID_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _safe_observed_picture_url(value: Any) -> str | None:
+    """仅投影无凭证、默认端口的美客多 CDN URL；禁止从 picture ID 拼接。"""
+    if not isinstance(value, str) or not value or len(value) > 2000:
+        return None
+    if any(ord(char) <= 0x20 or ord(char) == 0x7F for char in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
+        return None
+    host = host.lower()
+    if host != "mlstatic.com" and not host.endswith(".mlstatic.com"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if port is not None and port not in ({443} if parsed.scheme.lower() == "https" else {80}):
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+    return urlunsplit(("https", host, parsed.path, parsed.query, parsed.fragment))
 
 
 def check_observed_publication(
