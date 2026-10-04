@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-05，Linux 源码 `c7bad27c857284ff9dc6af824c7bdf0ec736c94c`，release `machine-catalog-c7bad27`，schema 21。462 项 Linux 定向测试、真实 Caddy 与 13 维门禁通过。Admin 显式恢复写入，重启后 `write_enabled`；mingyue/dzk `can_write=true`。专用机器隧道及权限拒绝已实测，见 [商品分类机器访问验收](2026-10-04-machine-catalog-v1.md)。
+- 最新部署：2026-10-05，Linux 源码 `aea3581f6daf89cf0d8c4909115eec43dc3459c5`，release `card-publication-aea3581`，schema 21。商品卡片发布摘要、首次入库倒序及根导航总数已上线；161 项 Linux 定向测试、真实浏览器与13维门禁通过，重启后 `write_enabled`，mingyue/dzk `can_write=true`。见 [本次验收](2026-10-05-catalog-publication.md)；机器专用入口沿用[此前验收](2026-10-04-machine-catalog-v1.md)。
 - 最新模型配置：2026-10-04，渠道属性独立设置 `text_p2` / `openai/gpt-6-luna`，真实合成文本验证通过；Intake 三项配置在部署前后逐字一致，仍沿用此前 `qwen/qwen3.8-27b` 与 150 KB 路径，本轮不重新验收视觉入库。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 - 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。
