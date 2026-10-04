@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -41,6 +41,12 @@ from commerce_ops.application.channel._common import (
     clean_optional_identity_token,
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
+from commerce_ops.application.channel.attribute_advisory import (
+    TEXT_PROMPT, parse_advisory_output,
+)
+from commerce_ops.application.channel.attribute_evidence import (
+    EvidenceClaim, EvidencePreview, build_evidence_preview,
+)
 from commerce_ops.application.channel.adapter import (
     AttributeSchemaResult,
     CategoryAttribute,
@@ -123,6 +129,46 @@ def _optional_attributes_schema(
     }
 
 
+def _advisory_output_schema(
+    candidates: tuple[CategoryAttribute, ...],
+    variant_candidates: tuple[CategoryAttribute, ...],
+    variant_keys: tuple[str, ...],
+) -> dict[str, Any]:
+    attribute_row = {
+        "type": "object",
+        "properties": {
+            "attribute_id": {"type": "string"}, "value": {"type": "string"},
+            "evidence_ids": {"type": "array", "items": {"type": "string"}},
+            "confidence": {"type": "string", "enum": ["high", "medium", "none"]},
+            "state": {"type": "string", "enum": ["suggested", "blank"]},
+            "blank_reason": {"type": "string"},
+        },
+        "required": ["attribute_id", "value", "evidence_ids", "confidence", "state", "blank_reason"],
+        "additionalProperties": False,
+    }
+    variant_row = {**attribute_row,
+        "properties": {**attribute_row["properties"], "variant_key": {"type": "string"}},
+        "required": [*attribute_row["required"], "variant_key"],
+    }
+    conflict_row = {
+        "type": "object", "properties": {
+            "attribute_id": {"type": "string"}, "scope": {"type": "string", "enum": ["product", "variant"]},
+            "variant_key": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}},
+            "state": {"type": "string", "enum": ["unresolved"]},
+            "resolution_needed": {"type": "string", "enum": ["user_confirmation"]},
+        }, "required": ["attribute_id", "scope", "variant_key", "evidence_ids", "state", "resolution_needed"],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object", "properties": {
+            "schema_version": {"type": "string", "enum": ["attribute-advisory.v1"]},
+            "product_attributes": {"type": "array", "items": attribute_row},
+            "variant_attributes": {"type": "array", "items": variant_row},
+            "conflicts": {"type": "array", "items": conflict_row},
+        },
+        "required": ["schema_version", "product_attributes", "variant_attributes", "conflicts"],
+        "additionalProperties": False,
+    }
 def _key_words(key: str) -> tuple[str, ...]:
     """键名词元：先拆 camelCase，再按非字母数字切分小写（与 AI 层同一词法）。"""
     step = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
@@ -221,6 +267,7 @@ class OptionalAttributeInputSnapshot:
     hero_version_id: str
     context: Mapping[str, Any]
     media: tuple[AiRunMedia, ...]
+    source_description: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,7 +297,7 @@ class OptionalAttributeSuggestion:
 
 
 def _optional_candidates(
-    schema: AttributeSchemaResult, category_id: str,
+    schema: AttributeSchemaResult, category_id: str, *, include_required_gender: bool = False,
 ) -> tuple[CategoryAttribute, ...]:
     """官方 Schema → 可选属性白名单（官方顺序；重复 ID / 类目漂移 fail-closed）。
 
@@ -267,7 +314,9 @@ def _optional_candidates(
             raise _state("catalog", "duplicate_attribute",
                          "the official attribute schema contains duplicate attribute ids")
         seen.add(attribute.attribute_id)
-        if attribute.required or attribute.allow_variations or attribute.read_only:
+        if attribute.allow_variations or attribute.read_only:
+            continue
+        if attribute.required and not (include_required_gender and attribute.attribute_id == "GENDER"):
             continue
         if is_decision_or_sensitive_key(attribute.attribute_id):
             continue
@@ -393,6 +442,8 @@ class ChannelOptionalAttributeService:
         self, account: ChannelAccount, context: ExecutionContext, *,
         product_key: object, source_revision_id: object, category_id: object,
         hero_version_id: object = None, description: object = None,
+        evidence_preview_id: object = None, approved_evidence_ids: object = (),
+        locked_attributes: object = (), locked_variant_attributes: object = None,
     ) -> OptionalAttributeSuggestion:
         """READ + AI_INVOKE（先于任何 IO）→ 输入投影 → 官方白名单 → AI 恰一次。"""
         if not isinstance(account, ChannelAccount):
@@ -404,6 +455,15 @@ class ChannelOptionalAttributeService:
         hero_ref = clean_optional_identity_token(hero_version_id, field="hero_version_id")
         user_description = clean_optional_free_text(
             description, field="description", max_length=MAX_DESCRIPTION)
+
+        if self._is_text_profile():
+            return self._suggest_text(
+                account, context, product_key=key, source_revision_id=revision,
+                category_id=category, evidence_preview_id=evidence_preview_id,
+                approved_evidence_ids=approved_evidence_ids,
+                locked_attributes=locked_attributes,
+                locked_variant_attributes=locked_variant_attributes,
+            )
 
         snapshot = self._call(
             self._inputs.load, context, field="inputs", product_key=key,
@@ -451,6 +511,279 @@ class ChannelOptionalAttributeService:
             self._run_ai(run_context, snapshot.media, candidates, variant_candidates, variant_keys),
             candidates, snapshot, variant_candidates, variant_keys)
 
+    def _is_text_profile(self) -> bool:
+        return (self._profile.prompt_version == "channel_attributes_p2_v1"
+                and self._profile.schema_version == "channel_attributes_evidence_v1")
+
+    def _load_text_snapshot(
+        self, context: ExecutionContext, *, product_key: str,
+        source_revision_id: str,
+    ) -> OptionalAttributeInputSnapshot:
+        loader = getattr(self._inputs, "load_text", None)
+        if not callable(loader):
+            raise ConfigurationError(
+                "text-only attribute evidence is unavailable",
+                details={"field": "inputs", "reason": "text_input_unavailable"},
+            )
+        snapshot = self._call(loader, context, field="inputs", product_key=product_key,
+                              source_revision_id=source_revision_id, hero_version_id=None)
+        if not isinstance(snapshot, OptionalAttributeInputSnapshot) or not isinstance(snapshot.context, Mapping):
+            raise _state("inputs", "invalid_result", "the text input projection returned an invalid value")
+        if snapshot.source_revision_id != source_revision_id:
+            raise _state("inputs", "revision_drift", "the projected product revision does not match the request")
+        if snapshot.media:
+            raise _state("inputs", "unexpected_media", "the text-only input projection must not include media")
+        return snapshot
+
+    @staticmethod
+    def _evidence_binding(
+        context: ExecutionContext, profile: ProfileSnapshot,
+        schema: AttributeSchemaResult, candidates: tuple[CategoryAttribute, ...],
+        variant_candidates: tuple[CategoryAttribute, ...],
+    ) -> object:
+        return {
+            "actor": context.actor,
+            "profile": [profile.profile_key, profile.model, profile.prompt_version,
+                        profile.schema_version, profile.parameters],
+            "category_schema": {"category_id": schema.category_id,
+                "attributes": [item.to_public() for item in schema.attributes]},
+            "candidate_ids": [item.attribute_id for item in candidates],
+            "variant_candidate_ids": [item.attribute_id for item in variant_candidates],
+        }
+
+    def _make_evidence_preview(
+        self, context: ExecutionContext, *, product_key: str, source_revision_id: str,
+        category_id: str, snapshot: OptionalAttributeInputSnapshot,
+        schema: AttributeSchemaResult, issued_at: int,
+    ) -> EvidencePreview:
+        candidates = _optional_candidates(schema, category_id, include_required_gender=True)
+        variant_candidates = _variant_candidates(schema, category_id)
+        allowed = {item.attribute_id for item in (*candidates, *variant_candidates)}
+        preview = build_evidence_preview(
+            source_description=snapshot.source_description,
+            product_key=product_key, source_revision_id=source_revision_id,
+            category_id=category_id, context=snapshot.context,
+            binding=self._evidence_binding(context, self._profile, schema, candidates, variant_candidates),
+            issued_at=issued_at,
+        )
+        claims = tuple(claim for claim in preview.claims if claim.attribute_id in allowed)
+        return self._rebind_evidence_preview(
+            preview, claims, product_key, source_revision_id, category_id,
+            self._evidence_binding(context, self._profile, schema, candidates, variant_candidates), issued_at,
+        )
+
+    @staticmethod
+    def _rebind_evidence_preview(
+        preview: EvidencePreview, claims: tuple[EvidenceClaim, ...], product_key: str,
+        revision: str, category: str, binding: object, issued_at: int,
+    ) -> EvidencePreview:
+        from commerce_ops.application.channel.attribute_evidence import EvidencePreview as Preview
+        import hashlib, json
+        packed = json.dumps([product_key, revision, category, binding, [
+            (c.evidence_id, c.attribute_id, c.value, c.scope, c.variant_key, c.source_type,
+             c.confirmed, c.source_span) for c in claims], preview.excluded_count],
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(packed.encode()).hexdigest()[:32]
+        return Preview(f"ep_{issued_at}_{digest}", claims, preview.excluded_count)
+
+    def preview_evidence(
+        self, account: ChannelAccount, context: ExecutionContext, product_key: object,
+        source_revision_id: object, category_id: object,
+    ) -> dict[str, Any]:
+        """只读预览；vision profile 不加载输入，text profile 仅本地抽取且不调用模型。"""
+        if not isinstance(account, ChannelAccount):
+            raise _invalid("account", "invalid_type", "account must be a ChannelAccount")
+        self._require_capabilities(context)
+        key = clean_identity_token(product_key, field="product_key")
+        revision = clean_identity_token(source_revision_id, field="source_revision_id")
+        category = clean_identity_token(category_id, field="category_id")
+        if not self._is_text_profile():
+            return {"mode": "vision", "source_revision_id": revision,
+                    "evidence_preview_id": "", "claims": [], "excluded_count": 0}
+        snapshot = self._load_text_snapshot(context, product_key=key, source_revision_id=revision)
+        schema = self._call(self._catalog.attribute_schema, account, category, field="catalog")
+        if not isinstance(schema, AttributeSchemaResult):
+            raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
+        issued_at = int(self._clock().timestamp())
+        preview = self._make_evidence_preview(
+            context, product_key=key, source_revision_id=revision, category_id=category,
+            snapshot=snapshot, schema=schema, issued_at=issued_at,
+        )
+        return {
+            "mode": "text", "source_revision_id": revision,
+            "evidence_preview_id": preview.preview_id,
+            "claims": [{"evidence_id": claim.evidence_id, "attribute_id": claim.attribute_id,
+                        "value": claim.value, "label": claim.label} for claim in preview.claims
+                       if claim.source_type == "user_original"],
+            "excluded_count": preview.excluded_count,
+        }
+
+    def _suggest_text(
+        self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
+        source_revision_id: str, category_id: str, evidence_preview_id: object,
+        approved_evidence_ids: object, locked_attributes: object,
+        locked_variant_attributes: object,
+    ) -> OptionalAttributeSuggestion:
+        if not isinstance(evidence_preview_id, str) or not evidence_preview_id:
+            raise _invalid("evidence_preview_id", "evidence_preview_required",
+                           "a current evidence preview is required")
+        if isinstance(approved_evidence_ids, (str, bytes)) or not isinstance(approved_evidence_ids, Sequence):
+            raise _invalid("approved_evidence_ids", "invalid_type", "approved evidence ids must be a sequence")
+        if len(approved_evidence_ids) > 200 or any(not isinstance(item, str) for item in approved_evidence_ids) \
+                or len(set(approved_evidence_ids)) != len(approved_evidence_ids):
+            raise _invalid("approved_evidence_ids", "invalid_value", "approved evidence ids must be unique strings")
+        try:
+            _, timestamp, _ = evidence_preview_id.split("_", 2)
+            issued_at = int(timestamp)
+        except (ValueError, AttributeError):
+            raise _invalid("evidence_preview_id", "evidence_preview_mismatch",
+                           "the evidence preview is invalid") from None
+        now = int(self._clock().timestamp())
+        if issued_at > now or now - issued_at > 15 * 60:
+            raise _invalid("evidence_preview_id", "evidence_preview_expired",
+                           "the evidence preview has expired")
+        if isinstance(locked_attributes, (str, bytes)) or not isinstance(locked_attributes, Sequence) \
+                or any(not isinstance(item, str) for item in locked_attributes):
+            raise _invalid("locked_attributes", "invalid_type", "locked attributes must be a sequence")
+        if locked_variant_attributes is None:
+            locked_variant_attributes = {}
+        if not isinstance(locked_variant_attributes, Mapping) or any(
+                not isinstance(k, str) or isinstance(v, (str, bytes)) or not isinstance(v, Sequence)
+                or any(not isinstance(item, str) for item in v)
+                for k, v in locked_variant_attributes.items()):
+            raise _invalid("locked_variant_attributes", "invalid_type", "locked variant attributes must be a mapping")
+        snapshot = self._load_text_snapshot(context, product_key=product_key,
+                                            source_revision_id=source_revision_id)
+        schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
+        if not isinstance(schema, AttributeSchemaResult):
+            raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
+        candidates = _optional_candidates(schema, category_id, include_required_gender=True)
+        variant_candidates = _variant_candidates(schema, category_id)
+        preview = self._make_evidence_preview(
+            context, product_key=product_key, source_revision_id=source_revision_id,
+            category_id=category_id, snapshot=snapshot, schema=schema, issued_at=issued_at,
+        )
+        if preview.preview_id != evidence_preview_id:
+            raise _invalid("evidence_preview_id", "evidence_preview_mismatch",
+                           "the evidence preview no longer matches the current source")
+        original_ids = {claim.evidence_id for claim in preview.claims if claim.source_type == "user_original"}
+        if any(item not in original_ids for item in approved_evidence_ids):
+            raise _invalid("approved_evidence_ids", "unknown_evidence",
+                           "an approved evidence id is not part of this preview")
+        locked = set(locked_attributes)
+        candidate_ids = {item.attribute_id for item in candidates}
+        schema_ids = {item.attribute_id for item in schema.attributes}
+        if locked - schema_ids:
+            raise _invalid("locked_attributes", "unknown_attribute", "a locked attribute is not in the current schema")
+        variant_ids = {item.attribute_id for item in variant_candidates}
+        variant_keys = _variant_keys(snapshot.context) if variant_candidates else ()
+        for key, ids in locked_variant_attributes.items():
+            if key not in variant_keys or set(ids) - variant_ids:
+                raise _invalid("locked_variant_attributes", "unknown_attribute",
+                               "a locked variant attribute is not in the current schema")
+        locked_variant = {key: set(ids) for key, ids in locked_variant_attributes.items()}
+        approved_claims = [claim for claim in preview.claims
+                           if claim.source_type == "user_original" and claim.evidence_id in approved_evidence_ids]
+        approved_values = {(claim.attribute_id, claim.scope, claim.variant_key, claim.value.casefold())
+                           for claim in approved_claims}
+        send_claims = tuple(
+            claim for claim in preview.claims
+            if (claim.source_type != "user_original" and
+                (claim.attribute_id, claim.scope, claim.variant_key, claim.value.casefold()) not in approved_values)
+            or claim.evidence_id in approved_evidence_ids
+        )
+        model_claims = tuple(claim for claim in send_claims
+                             if claim.attribute_id not in locked
+                             and claim.attribute_id not in locked_variant.get(claim.variant_key or "", set()))
+        product_model_candidates = tuple(item for item in candidates if item.attribute_id not in locked)
+        allowed_variant_by_key = {
+            key: tuple(item.attribute_id for item in variant_candidates
+                       if item.attribute_id not in locked_variant.get(key, set()))
+            for key in variant_keys
+        }
+        variant_model_candidates = tuple(item for item in variant_candidates
+                                         if any(item.attribute_id in allowed_variant_by_key[key]
+                                                for key in variant_keys))
+        # Unsupported numeric units fail closed and are reported without reaching the model.
+        unsupported = {item.attribute_id for item in product_model_candidates
+                       if item.value_type in {"number", "numeric", "integer", "decimal"}
+                       and item.attribute_id != "UNITS_PER_PACK"}
+        product_model_candidates = tuple(item for item in product_model_candidates
+                                         if item.attribute_id not in unsupported)
+        run_context = {
+            "request": {
+                "schema_version": "attribute-advisory.v1",
+                "product_attributes": [{"attribute_id": item.attribute_id,
+                    "value_type": item.value_type, "allow_custom_value": item.allow_custom_value,
+                    "domain": list(item.domain) if item.domain is not None else None}
+                    for item in product_model_candidates],
+                "variant_attributes": [{"variant_key": key, "attribute_id": item.attribute_id,
+                    "value_type": item.value_type, "allow_custom_value": item.allow_custom_value,
+                    "domain": list(item.domain) if item.domain is not None else None}
+                    for key in variant_keys for item in variant_model_candidates
+                    if item.attribute_id not in locked_variant.get(key, set())],
+            },
+            "evidence_ledger": [{
+                "evidence_id": claim.evidence_id, "attribute_id": claim.attribute_id,
+                "scope": claim.scope, "variant_key": claim.variant_key,
+                "value_or_span": claim.value, "source_type": claim.source_type,
+                "author_kind": claim.author_kind, "confirmed": claim.confirmed,
+                "manually_edited": claim.manually_edited, "supersedes": list(claim.supersedes),
+                "confidence": claim.confidence, "source_ref": claim.source_ref,
+                "recorded_at": None, "revision_id": claim.revision_ref,
+                "model_id": None,
+            } for claim in model_claims],
+        }
+        if model_claims and (product_model_candidates or variant_model_candidates):
+            result = self._run_ai(run_context, (), product_model_candidates,
+                                  variant_model_candidates, variant_keys,
+                                  prompt=TEXT_PROMPT, schema=_advisory_output_schema(
+                                      product_model_candidates, variant_model_candidates,
+                                      variant_keys))
+            values, blank, variants, variant_blank = parse_advisory_output(
+                result, product_attributes=product_model_candidates,
+                variant_attributes=variant_model_candidates, variant_keys=variant_keys,
+                claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
+            )
+        else:
+            values, variants = {}, {}
+            blank = {item.attribute_id: (
+                "manual_value_locked" if item.attribute_id in locked else
+                "schema_mismatch" if item.attribute_id in unsupported else "no_evidence")
+                for item in candidates}
+            variant_blank = {key: {item.attribute_id: (
+                "manual_value_locked" if item.attribute_id in locked_variant.get(key, set())
+                else "no_evidence") for item in variant_candidates}
+                for key in variant_keys}
+        for item in candidates:
+            aid = item.attribute_id
+            if aid in locked:
+                blank[aid] = "manual_value_locked"
+            elif aid in unsupported:
+                blank[aid] = "schema_mismatch"
+            elif aid not in values and aid not in blank:
+                blank[aid] = "input_missing"
+        for key in variant_keys:
+            target = variant_blank.setdefault(key, {})
+            for item in variant_candidates:
+                if item.attribute_id in locked_variant.get(key, set()):
+                    target[item.attribute_id] = "manual_value_locked"
+                elif item.attribute_id not in variants.get(key, {}) and item.attribute_id not in target:
+                    target[item.attribute_id] = "input_missing"
+        return OptionalAttributeSuggestion(
+            attributes=tuple((item.attribute_id, values[item.attribute_id])
+                             for item in candidates if item.attribute_id in values),
+            hero_version_id=snapshot.hero_version_id,
+            source_revision_id=snapshot.source_revision_id,
+            unfilled_attributes=tuple((item.attribute_id, blank[item.attribute_id])
+                                      for item in candidates if item.attribute_id in blank),
+            variant_attributes=tuple((key, tuple((item.attribute_id, variants[key][item.attribute_id])
+                                      for item in variant_candidates if item.attribute_id in variants.get(key, {})))
+                                     for key in variant_keys if variants.get(key)),
+            unfilled_variant_attributes=tuple((key, tuple(reasons.items()))
+                                              for key, reasons in variant_blank.items() if reasons),
+        )
+
     @staticmethod
     def _require_capabilities(context: object) -> None:
         if not isinstance(context, ExecutionContext):
@@ -478,13 +811,15 @@ class ChannelOptionalAttributeService:
         candidates: tuple[CategoryAttribute, ...],
         variant_candidates: tuple[CategoryAttribute, ...] = (),
         variant_keys: tuple[str, ...] = (),
+        *, prompt: str | None = None, schema: dict[str, Any] | None = None,
     ) -> object:
         """构造并执行恰一次 AI run；provider 失败转稳定 ``provider_unavailable``。"""
         try:
             request = AiRunRequest(
                 run_id=self._run_id_factory(self._clock()),
-                profile=self._profile, prompt=_PROMPT, context=run_context,
-                schema=_optional_attributes_schema(candidates, variant_candidates, variant_keys), media=media)
+                profile=self._profile, prompt=prompt if prompt is not None else _PROMPT, context=run_context,
+                schema=schema if schema is not None else _optional_attributes_schema(
+                    candidates, variant_candidates, variant_keys), media=media)
         except CommerceOpsError:
             raise
         except Exception as exc:

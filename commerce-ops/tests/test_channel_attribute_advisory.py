@@ -1,0 +1,160 @@
+"""Application strict P2 text advisory contract tests."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from commerce_ops.application.contracts import Capability, InvalidArgumentError
+from commerce_ops.application.channel.adapter import CategoryAttribute
+from commerce_ops.application.channel.optional_attributes import OptionalAttributeInputSnapshot
+from test_channel_optional_attributes import (
+    Harness, _catalog_attributes, _ctx, _profile, _snapshot, _account, FakeCatalog, FakeInputs,
+)
+
+
+class TextInputs(FakeInputs):
+    def __init__(self, snapshot=None):
+        super().__init__(snapshot)
+        self.text_calls = []
+
+    def load_text(self, context, **kwargs):
+        self.text_calls.append(dict(kwargs))
+        return self.snapshot
+
+
+def _harness(source="Mujer"):
+    base = _snapshot(context={
+        "product": {"product_key": "p-1", "facts": []}, "variants": [],
+    }, media=())
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id=base.source_revision_id, hero_version_id="", context=base.context,
+        media=(), source_description=source,
+    ))
+    catalog = FakeCatalog(attributes=(
+        CategoryAttribute("GENDER", required=True), *_catalog_attributes(),
+    ))
+    h = Harness(catalog=catalog, inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v1",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["mode"] == "text"
+    return h, inputs, context, preview
+
+
+def _payload(candidates, claim_id, *, gender="Mujer", changes=None):
+    rows = []
+    for attribute_id in candidates:
+        if attribute_id == "GENDER" and gender is not None:
+            row = {"attribute_id": attribute_id, "value": gender,
+                   "evidence_ids": [claim_id], "confidence": "high",
+                   "state": "suggested", "blank_reason": ""}
+        else:
+            row = {"attribute_id": attribute_id, "value": "", "evidence_ids": [],
+                   "confidence": "none", "state": "blank", "blank_reason": "no_evidence"}
+        rows.append(row)
+    if changes:
+        for key, value in changes.items():
+            if key == "rows":
+                rows = value
+    return {"schema_version": "attribute-advisory.v1", "product_attributes": rows,
+            "variant_attributes": [], "conflicts": []}
+
+
+def _candidates(h):
+    return [item.attribute_id for item in h.catalog.attributes
+            if not item.required and not item.allow_variations and not item.read_only
+            and item.attribute_id not in {"PRICE", "SALE_PRICE", "UNIT_COST"}]
+
+
+def _suggest(h, context, preview, claim_id, payload):
+    h.provider.raw_text = json.dumps(payload)
+    return h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(claim_id,),
+    )
+
+
+def test_text_preview_requires_explicit_approval_and_keeps_source_local():
+    h, inputs, context, preview = _harness("Mujer")
+    assert preview["claims"][0]["attribute_id"] == "GENDER"
+    assert h.provider.calls == []
+    claim_id = preview["claims"][0]["evidence_id"]
+    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    result = _suggest(h, context, preview, claim_id, payload)
+    assert dict(result.attributes)["GENDER"] == "Mujer"
+    assert inputs.text_calls
+    request = h.provider.calls[0][0]
+    assert "source_description" not in request.context
+    assert "Mujer" in repr(request.context)
+    assert "rev-2" not in repr(request.context)
+
+
+def test_text_advisory_rejects_bad_contract_after_valid_preview():
+    h, _, context, preview = _harness()
+    claim_id = preview["claims"][0]["evidence_id"]
+    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload["top"] = True
+    h.provider.raw_text = json.dumps(payload)
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service.suggest(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+            approved_evidence_ids=(claim_id,),
+        )
+    assert error.value.details["reason"] == "schema_mismatch"
+    assert len(h.provider.calls) == 1
+
+
+@pytest.mark.parametrize(("row_mutation", "reason"), [
+    (lambda rows, claim: [{**row, "attribute_id": "UNKNOWN"} if row["attribute_id"] == "GENDER" else row for row in rows], "unknown_or_missing_attribute"),
+    (lambda rows, claim: [{**row, "evidence_ids": ["ev_forged"]} if row["attribute_id"] == "GENDER" else row for row in rows], "unknown_evidence"),
+    (lambda rows, claim: [{**row, "value": "Hombre"} if row["attribute_id"] == "GENDER" else row for row in rows], "evidence_scope_mismatch"),
+])
+def test_rejects_unknown_fields_and_evidence_with_current_preview(row_mutation, reason):
+    h, _, context, preview = _harness()
+    claim_id = preview["claims"][0]["evidence_id"]
+    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload["product_attributes"] = row_mutation(payload["product_attributes"], claim_id)
+    h.provider.raw_text = json.dumps(payload)
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service.suggest(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+            approved_evidence_ids=(claim_id,),
+        )
+    assert error.value.details["reason"] == reason
+    assert len(h.provider.calls) == 1
+
+
+def test_locked_required_gender_is_not_sent_or_returned():
+    h, _, context, preview = _harness()
+    claim_id = preview["claims"][0]["evidence_id"]
+    payload = _payload(["MLC-MATERIAL", "MLC-FIT"], claim_id)
+    h.provider.raw_text = json.dumps(payload)
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(claim_id,), locked_attributes=("GENDER", "MLC-REQUIRED"),
+    )
+    assert "GENDER" not in dict(result.attributes)
+    assert dict(result.unfilled_attributes)["GENDER"] == "manual_value_locked"
+    assert "GENDER" not in repr(h.provider.calls[0][0].context)
+
+
+def test_preview_is_actor_bound_and_expires():
+    h, _, context, preview = _harness()
+    claim_id = preview["claims"][0]["evidence_id"]
+    h.provider.raw_text = json.dumps(_payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id))
+    other_actor = _ctx(Capability.READ, Capability.AI_INVOKE)
+    object.__setattr__(other_actor, "actor", "another-editor")
+    with pytest.raises(InvalidArgumentError, match="evidence preview"):
+        h.service.suggest(
+            _account(), other_actor, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+            approved_evidence_ids=(claim_id,),
+        )
