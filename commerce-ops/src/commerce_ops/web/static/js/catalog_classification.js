@@ -370,7 +370,7 @@ function escapeHtml(value) {
   return div.innerHTML;
 }
 
-function applyCardState(root, items, categories, query, categoryId) {
+export function applyCardState(root, items, categories, query, categoryId) {
   const itemByKey = new Map(items.map((item) => [item.product_key, item]));
   const cards = [...root.querySelectorAll("[data-product-card]")];
   let visible = 0;

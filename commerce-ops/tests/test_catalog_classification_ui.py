@@ -73,6 +73,33 @@ def test_templates_preserve_existing_card_actions_and_add_navigation() -> None:
     assert 'href="{{ item.inventory_url }}"' in products
     assert 'data-product-classification' in detail
     assert 'catalog_classification.js' in detail
+    assert 'data-catalog-root-count>{{ total }}</span>' in products
+    assert 'data-catalog-root-count>0</span>' in products
+    assert 'data-catalog-root-count>—</span>' in products
+    assert 'data-clear-category' in products
+
+
+def test_filtering_hides_cards_without_changing_order_or_total(tmp_path: Path) -> None:
+    script = f"""
+      import {{ applyCardState }} from {json.dumps(CATALOG_JS.as_uri())};
+      const makeCard = productKey => ({{dataset:{{productKey,productName:productKey}},hidden:false,querySelector:()=>null}});
+      const cards = [makeCard('new'),makeCard('old'),makeCard('middle')];
+      const root = {{querySelectorAll:()=>cards}};
+      const items = [
+        {{product_key:'new',name:'新商品',category_id:'recent',category_path:['recent']}},
+        {{product_key:'old',name:'旧商品',category_id:'archive',category_path:['archive']}},
+        {{product_key:'middle',name:'中间商品',category_id:'recent',category_path:['recent']}},
+      ];
+      const first = applyCardState(root,items,[],'','recent');
+      const order = cards.map(card=>card.dataset.productKey);
+      const second = applyCardState(root,items,[],'旧','');
+      console.log(JSON.stringify({{order,hidden:cards.map(card=>card.hidden),first,second}}));
+    """
+    result = run_node(tmp_path, script)
+    assert result["order"] == ["new", "old", "middle"]
+    assert result["hidden"] == [True, False, True]
+    assert result["first"] == {"visible": 2, "total": 3}
+    assert result["second"] == {"visible": 1, "total": 3}
 
 
 def test_intake_suggestion_is_read_only_and_maps_human_path(tmp_path: Path) -> None:

@@ -35,6 +35,7 @@ from __future__ import annotations
 import logging
 import unicodedata
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any, Final, Protocol, runtime_checkable
 from urllib.parse import quote
 
@@ -177,6 +178,7 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
         "status_label": _status_label(item["status"], PRODUCT_STATUS_ZH),
         "revision_id": item["revision_id"],
         "revision_number": item["revision_number"],
+        "intake_created_at": item.get("intake_created_at"),
         "style_count": item["style_count"],
         "variant_count": item["variant_count"],
         "active_variant_count": item["active_variant_count"],
@@ -195,6 +197,22 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
         "media_diagnostics_url": targets["nav_media_diagnostics_url"],
         "inventory_url": targets["nav_inventory_url"],
     }
+
+
+def _order_catalog_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按首版入库时间倒序排序；缺失时间置后，时间相同时按 key 升序。"""
+    def sort_key(item: Mapping[str, Any]) -> tuple[int, float, str]:
+        value = item.get("intake_created_at")
+        if isinstance(value, str):
+            try:
+                created_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if created_at.tzinfo is not None and created_at.utcoffset() is not None:
+                    return (0, -created_at.astimezone(timezone.utc).timestamp(), str(item.get("product_key", "")))
+            except (OverflowError, ValueError):
+                pass
+        return (1, 0.0, str(item.get("product_key", "")))
+
+    return sorted(items, key=sort_key)
 
 
 def _variant_view(variant: Mapping[str, Any]) -> dict[str, Any]:
@@ -280,6 +298,7 @@ def _render_products_list(request: Request, *, query: CatalogQueryProtocol):
             _summary_view(item, targets=product_nav_targets(request, item["product_key"]))
             for item in public["items"]
         ]
+        items = _order_catalog_items(items)
     except CommerceOpsError as exc:
         logger.warning("product catalog listing failed: %s", exc.code.value)
         return _list_response(request, items=[], error=_LIST_ERROR_TEXT, status=http_status_for(exc.code))

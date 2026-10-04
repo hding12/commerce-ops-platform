@@ -77,10 +77,13 @@
       <p>{{ catalog_error }}</p>
       <p class="alert-hint">可稍后刷新重试；若持续出现，请联系管理员检查商品数据与存储状态。</p>
     </div>
+    <aside class="catalog-taxonomy" data-taxonomy-tree aria-label="商品分类">
+      <div class="taxonomy-head"><h2>商品分类</h2><button type="button" class="button button-ghost" data-clear-category>全部 <span data-catalog-root-count>—</span></button></div>
+    </aside>
   {% elif items %}
     <div class="catalog-browser">
       <aside class="catalog-taxonomy" data-taxonomy-tree aria-label="商品分类">
-        <div class="taxonomy-head"><h2>商品分类</h2><button type="button" class="button button-ghost" data-clear-category>全部</button></div>
+        <div class="taxonomy-head"><h2>商品分类</h2><button type="button" class="button button-ghost" data-clear-category>全部 <span data-catalog-root-count>{{ total }}</span></button></div>
         <p class="muted taxonomy-status" data-taxonomy-status role="status">正在读取分类…</p>
         <ul class="taxonomy-list" data-taxonomy-list></ul>
       </aside>
@@ -156,20 +159,27 @@
       </dialog>
     </div>
   {% else %}
-    <section class="catalog-empty card" aria-label="空状态">
-      <h2 class="h-card">暂无商品</h2>
-      <p class="muted">
-        商品库中还没有任何已应用的活动 Revision。请先通过「商品入库」完成录入与 Apply；
-        入库成功后返回的落地页地址即为本列表中的商品详情。
-      </p>
-      {% if intake_url %}
-        <div class="button-row">
-          <a class="button button-primary" href="{{ intake_url }}">前往商品入库</a>
-        </div>
-      {% else %}
-        <p class="muted">当前部署未启用商品入库模块，请联系管理员。</p>
-      {% endif %}
-    </section>
+    <div class="catalog-browser">
+      <aside class="catalog-taxonomy" data-taxonomy-tree aria-label="商品分类">
+        <div class="taxonomy-head"><h2>商品分类</h2><button type="button" class="button button-ghost" data-clear-category>全部 <span data-catalog-root-count>0</span></button></div>
+        <p class="muted taxonomy-status" data-taxonomy-status role="status">选择类目查看商品</p>
+        <ul class="taxonomy-list" data-taxonomy-list></ul>
+      </aside>
+      <section class="catalog-empty card" aria-label="空状态">
+        <h2 class="h-card">暂无商品</h2>
+        <p class="muted">
+          商品库中还没有任何已应用的活动 Revision。请先通过「商品入库」完成录入与 Apply；
+          入库成功后返回的落地页地址即为本列表中的商品详情。
+        </p>
+        {% if intake_url %}
+          <div class="button-row">
+            <a class="button button-primary" href="{{ intake_url }}">前往商品入库</a>
+          </div>
+        {% else %}
+          <p class="muted">当前部署未启用商品入库模块，请联系管理员。</p>
+        {% endif %}
+      </section>
+    </div>
   {% endif %}
 {% endblock %}
 {% block scripts %}

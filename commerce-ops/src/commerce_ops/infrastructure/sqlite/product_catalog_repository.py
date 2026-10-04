@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 
 from commerce_ops.application.contracts.revisions import RevisionMetadata
 
@@ -43,6 +44,17 @@ WHERE current.revision_number = (
     WHERE candidate.product_key = current.product_key
 )
 ORDER BY current.product_key ASC
+"""
+
+# 首次入库时间按最小 revision_number 定义，与活动 Revision 查询彼此独立。
+_LIST_INITIAL_REVISION_CREATED_AT_SQL = """
+SELECT * FROM product_revisions AS initial
+WHERE initial.revision_number = (
+    SELECT MIN(candidate.revision_number)
+    FROM product_revisions AS candidate
+    WHERE candidate.product_key = initial.product_key
+)
+ORDER BY initial.product_key ASC
 """
 
 
@@ -71,6 +83,19 @@ class SQLiteProductCatalogRepository:
             _require_schema(conn, table=self._TABLE)
             rows = conn.execute(_LIST_ACTIVE_REVISIONS_SQL).fetchall()
             return tuple(_parse_revision_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_initial_revision_created_at(self) -> dict[str, datetime]:
+        """批量返回每个商品首次入库 Revision 的 created_at；不影响活动列表排序。"""
+        conn = self._database.connect()
+        try:
+            _require_schema(conn, table=self._TABLE)
+            rows = conn.execute(_LIST_INITIAL_REVISION_CREATED_AT_SQL).fetchall()
+            metadata = tuple(_parse_revision_row(row) for row in rows)
+            return {row.product_key: row.created_at for row in metadata}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

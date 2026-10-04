@@ -37,8 +37,9 @@ adapters / web / cli / worker / sqlite / files / 路径 / 环境变量 / 网络�
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
 from core.v2 import ItemStatus, MediaRef, Product, ProductStatus
@@ -54,6 +55,7 @@ from ..contracts import (
     RevisionMetadata,
     RevisionMetadataRepository,
 )
+from ..contracts.dto import ensure_aware_datetime, to_iso8601
 from ..product.hero import HeroVersionBinding
 from ..contracts._tokens import clean_required_token
 
@@ -65,6 +67,7 @@ __all__ = [
     "CatalogVariantView",
     "ProductCatalogQueryService",
     "ProductCatalogRepository",
+    "ProductCatalogIntakeTimeRepository",
     "ProductRevisionReader",
     "CatalogHeroVersionRepository",
 ]
@@ -198,6 +201,15 @@ class ProductCatalogRepository(Protocol):
 
     def list_active_revisions(self) -> Sequence[RevisionMetadata]:
         """返回每个商品的活动 Revision 元数据（``product_key`` 升序）。"""
+        ...
+
+
+@runtime_checkable
+class ProductCatalogIntakeTimeRepository(Protocol):
+    """可选的首版入库时间批量只读 Port（兼容旧 ProductCatalogRepository）。"""
+
+    def list_initial_revision_created_at(self) -> Mapping[str, datetime | None]:
+        """返回每个商品最小 revision_number 对应的创建时间；不按最新 Revision 推断。"""
         ...
 
 
@@ -397,6 +409,7 @@ class CatalogProductSummary:
     active_variant_count: int
     thumbnail_sha256: str | None
     thumbnail_hero_version_name: str | None = None
+    intake_created_at: datetime | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "product_key", clean_required_token(self.product_key, field="product_key"))
@@ -426,6 +439,14 @@ class CatalogProductSummary:
                 "thumbnail_hero_version_name",
                 _require_text(self.thumbnail_hero_version_name, field="thumbnail_hero_version_name"),
             )
+        if self.intake_created_at is not None:
+            if not isinstance(self.intake_created_at, datetime):
+                raise _invalid("intake_created_at", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+            try:
+                created_at = ensure_aware_datetime(self.intake_created_at, field="intake_created_at")
+            except (TypeError, ValueError) as exc:
+                raise _invalid("intake_created_at", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID) from exc
+            object.__setattr__(self, "intake_created_at", created_at)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -443,6 +464,7 @@ class CatalogProductSummary:
             "active_variant_count": self.active_variant_count,
             "thumbnail_sha256": self.thumbnail_sha256,
             "thumbnail_hero_version_name": self.thumbnail_hero_version_name,
+            "intake_created_at": to_iso8601(self.intake_created_at) if self.intake_created_at else None,
         }
 
 
@@ -608,12 +630,15 @@ class ProductCatalogQueryService:
         revisions = self._call(self._catalog.list_active_revisions, field="catalog")
         if not isinstance(revisions, Sequence) or isinstance(revisions, (str, bytes)):
             raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+        initial_created_at = self._list_initial_revision_created_at()
         items: list[CatalogProductSummary] = []
         for raw in revisions:
             if not isinstance(raw, RevisionMetadata):
                 raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
             product = self._decode_product(raw)
-            items.append(self._build_summary(raw, product))
+            items.append(
+                self._build_summary(raw, product, intake_created_at=initial_created_at.get(raw.product_key))
+            )
         return CatalogListing(items=tuple(items))
 
     def get_product(self, product_key: object, context: object) -> CatalogProductDetail:
@@ -710,7 +735,7 @@ class ProductCatalogQueryService:
     # ------------------------------------------------------------ 结构投影
 
     def _build_summary(
-        self, metadata: RevisionMetadata, product: Product
+        self, metadata: RevisionMetadata, product: Product, *, intake_created_at: datetime | None = None
     ) -> CatalogProductSummary:
         """严格投影为列表项（结构违约 fail-closed）。"""
         try:
@@ -731,6 +756,7 @@ class ProductCatalogQueryService:
                 active_variant_count=sum(style.active_variant_count for style in styles),
                 thumbnail_sha256=thumbnail_sha256,
                 thumbnail_hero_version_name=thumbnail_name,
+                intake_created_at=intake_created_at,
             )
         except InvalidArgumentError as exc:
             raise _state(
@@ -739,6 +765,30 @@ class ProductCatalogQueryService:
                 _MSG_VIEW_INVALID,
                 product_key=metadata.product_key,
             ) from exc
+
+    def _list_initial_revision_created_at(self) -> Mapping[str, datetime | None]:
+        """调用可选批量 Port；旧目录 Repository 保留 None 回退，不逐商品查询。"""
+        if not isinstance(self._catalog, ProductCatalogIntakeTimeRepository):
+            return {}
+        rows = self._call(
+            self._catalog.list_initial_revision_created_at,
+            field="catalog",
+        )
+        if not isinstance(rows, Mapping):
+            raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+        result: dict[str, datetime | None] = {}
+        for product_key, value in rows.items():
+            if not isinstance(product_key, str):
+                raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+            if value is not None:
+                if not isinstance(value, datetime):
+                    raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE)
+                try:
+                    value = ensure_aware_datetime(value, field="intake_created_at")
+                except (TypeError, ValueError) as exc:
+                    raise _state("catalog", _REASON_REVISION_LIST_INVALID, _MSG_REVISION_LIST_TYPE) from exc
+            result[product_key] = value
+        return result
 
     def _build_detail(
         self, metadata: RevisionMetadata, product: Product
