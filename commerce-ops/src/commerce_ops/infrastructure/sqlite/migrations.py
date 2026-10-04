@@ -3714,6 +3714,58 @@ INSERT INTO catalog_categories (category_id, parent_id, label, sort_order) VALUE
 ('girls-cropped-tops', 'kids-clothing', '女童短背心', 42);
 """
 
+# ---------------------------------------------------------------- 版本 21（机器身份凭证）
+
+_MACHINE_CREDENTIALS_DDL = """
+CREATE TABLE machine_credentials (
+    credential_id TEXT PRIMARY KEY NOT NULL
+        CHECK (length(credential_id) BETWEEN 16 AND 64 AND credential_id NOT GLOB '*[^A-Za-z0-9_-]*'),
+    name TEXT NOT NULL
+        CHECK (length(name) BETWEEN 1 AND 64 AND name GLOB '[A-Za-z0-9]*' AND name NOT GLOB '*[^A-Za-z0-9._-]*'),
+    role TEXT NOT NULL CHECK (role IN ('viewer', 'editor', 'publisher', 'admin')),
+    scopes_json TEXT NOT NULL CHECK (scopes_json <> ''),
+    token_sha256 TEXT NOT NULL CHECK (length(token_sha256) = 64 AND token_sha256 NOT GLOB '*[^0-9a-f]*'),
+    issued_at REAL NOT NULL CHECK (typeof(issued_at) IN ('integer', 'real') AND issued_at >= 0),
+    expires_at REAL NOT NULL CHECK (typeof(expires_at) IN ('integer', 'real') AND expires_at > issued_at AND expires_at - issued_at <= 2592000),
+    revoked_at REAL CHECK (revoked_at IS NULL OR (typeof(revoked_at) IN ('integer', 'real') AND revoked_at >= issued_at))
+) STRICT
+"""
+_MACHINE_CREDENTIAL_AUDIT_DDL = """
+CREATE TABLE machine_credential_audit (
+    event_id TEXT PRIMARY KEY NOT NULL CHECK (event_id <> ''),
+    credential_id TEXT NOT NULL REFERENCES machine_credentials(credential_id),
+    event_type TEXT NOT NULL CHECK (event_type IN ('issued', 'revoked')),
+    actor TEXT NOT NULL CHECK (actor <> ''),
+    reason TEXT NOT NULL CHECK (reason <> ''),
+    occurred_at REAL NOT NULL CHECK (typeof(occurred_at) IN ('integer', 'real') AND occurred_at >= 0)
+) STRICT
+"""
+_MACHINE_CREDENTIAL_IDENTITY_IMMUTABLE_DDL = """
+CREATE TRIGGER machine_credentials_identity_immutable
+BEFORE UPDATE ON machine_credentials
+WHEN NEW.credential_id IS NOT OLD.credential_id
+  OR NEW.name IS NOT OLD.name OR NEW.role IS NOT OLD.role
+  OR NEW.scopes_json IS NOT OLD.scopes_json OR NEW.token_sha256 IS NOT OLD.token_sha256
+  OR NEW.issued_at IS NOT OLD.issued_at OR NEW.expires_at IS NOT OLD.expires_at
+  OR OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL
+BEGIN SELECT RAISE(ABORT, 'machine credential identity is immutable'); END
+"""
+_MACHINE_CREDENTIAL_NO_DELETE_DDL = """
+CREATE TRIGGER machine_credentials_no_delete
+BEFORE DELETE ON machine_credentials
+BEGIN SELECT RAISE(ABORT, 'machine credentials are not deletable'); END
+"""
+_MACHINE_CREDENTIAL_AUDIT_IMMUTABLE_DDL = """
+CREATE TRIGGER machine_credential_audit_no_update
+BEFORE UPDATE ON machine_credential_audit
+BEGIN SELECT RAISE(ABORT, 'machine credential audit is immutable'); END
+"""
+_MACHINE_CREDENTIAL_AUDIT_NO_DELETE_DDL = """
+CREATE TRIGGER machine_credential_audit_no_delete
+BEFORE DELETE ON machine_credential_audit
+BEGIN SELECT RAISE(ABORT, 'machine credential audit is immutable'); END
+"""
+
 
 # ---------------------------------------------------------------- 注册表
 
@@ -4044,6 +4096,18 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=20,
         name="create-catalog-taxonomy-classifications",
         statements=(*_CATALOG_TAXONOMY_DDL, _CATALOG_TAXONOMY_SEED_DDL, _CATALOG_TAXONOMY_CATEGORIES_SEED_DDL),
+    ),
+    SchemaMigration(
+        version=21,
+        name="create-machine-identity-credentials",
+        statements=(
+            _MACHINE_CREDENTIALS_DDL,
+            _MACHINE_CREDENTIAL_AUDIT_DDL,
+            _MACHINE_CREDENTIAL_IDENTITY_IMMUTABLE_DDL,
+            _MACHINE_CREDENTIAL_NO_DELETE_DDL,
+            _MACHINE_CREDENTIAL_AUDIT_IMMUTABLE_DDL,
+            _MACHINE_CREDENTIAL_AUDIT_NO_DELETE_DDL,
+        ),
     ),
 )
 
