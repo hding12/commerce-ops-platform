@@ -164,6 +164,7 @@ export const CHANNEL_API = {
     `/api/v1/channel/categories/search?channel_account_key=${encodeURIComponent(accountKey)}&q=${encodeURIComponent(q)}`,
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
   optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
+  attributeEvidencePreview: () => `/api/v1/channel/ai/attribute-evidence-preview`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
   plans: () => `/api/v1/channel/plans`,
   planAction: (planId) =>
@@ -1384,8 +1385,13 @@ export function sizeGridRowProblemSkus(gridId, rows = {}, members = []) {
 
 export function optionalAttributesRequest({
   channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId = "", description = "",
+  evidencePreviewId = "", approvedEvidenceIds = [], lockedAttributes = [], lockedVariantAttributes = {},
 } = {}) {
   const clean = (value) => typeof value === "string" ? value.trim() : "";
+  const idList = (value) => Array.isArray(value) ? [...new Set(value.filter((id) => typeof id === "string" && id.trim()).map(clean))] : [];
+  const variantLocks = Object.fromEntries(Object.entries(lockedVariantAttributes || {})
+    .filter(([key, ids]) => typeof key === "string" && Array.isArray(ids))
+    .map(([key, ids]) => [key, idList(ids)]).filter(([, ids]) => ids.length));
   return {
     channel_account_key: clean(channelAccountKey),
     product_key: clean(productKey),
@@ -1393,11 +1399,17 @@ export function optionalAttributesRequest({
     category_id: clean(categoryId),
     hero_version_id: clean(heroVersionId) || null,
     description: clean(description).slice(0, 12000) || null,
+    ...(clean(evidencePreviewId) ? {
+      evidence_preview_id: clean(evidencePreviewId),
+      approved_evidence_ids: idList(approvedEvidenceIds),
+      locked_attributes: idList(lockedAttributes),
+      locked_variant_attributes: variantLocks,
+    } : {}),
   };
 }
 
 /** 将 VLM 建议合并到现有属性：非空、manual、变体维度和值域外值一律保留/忽略。 */
-export function mergeOptionalAttributes({ schema = [], existing = {}, sources = {}, suggestions = {} } = {}) {
+export function mergeOptionalAttributes({ schema = [], existing = {}, sources = {}, suggestions = {}, includeRequiredGender = false } = {}) {
   const values = Object.assign({}, existing || {});
   const nextSources = Object.assign({}, sources || {});
   const filled = [];
@@ -1405,7 +1417,8 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
   for (const [id, raw] of Object.entries(suggestions || {})) {
     const attr = byId.get(id);
     const value = typeof raw === "string" ? raw.trim() : "";
-    if (!attr || attr.read_only === true || attr.required || attr.allow_variations || !value) continue;
+    if (!attr || attr.read_only === true || (attr.required && !(includeRequiredGender && id === "GENDER"))
+        || attr.allow_variations || !value) continue;
     if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length > 0 && !attr.domain.includes(value)) continue;
     if (typeof values[id] === "string" && values[id].trim()) continue;
     if (nextSources[id] === "manual") continue;
@@ -2960,6 +2973,7 @@ async function initPlanPage() {
     attributeSources: {},      // {attribute_id: 来源 token（商品库/默认品牌/…）}
     autoAttributes: new Set(), // 本次自动预填的属性 id（人工值不在此集合）
     optionalAi: { status: "idle", context: "", request: 0, attempted: false, error: "", variantAttributes: {}, unfilledVariant: {} },
+    attributeEvidence: { status: "idle", mode: "", context: "", request: 0, previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" },
     modelCleared: false,       // 用户是否显式清空 MODEL（区别于“从未填写”的自动默认）
     variationAttributes: {},   // S7-01x：{internal_sku → attribute_id → 西语值}（每 SKU）
     variationAttributeSources: {},
@@ -3337,7 +3351,7 @@ async function initPlanPage() {
     } catch { /* 损坏的本地草稿不覆盖服务端商品。 */ }
   }
 
-  window.addEventListener("pagehide", () => rememberSizeSelection());
+  window.addEventListener("pagehide", () => { rememberSizeSelection(); invalidateOptionalAi(); });
 
   async function onProductSelected(productKey) {
     if (!productKey || !state.targetAccount) return;
@@ -4766,10 +4780,18 @@ async function initPlanPage() {
   //: 来源提示文本（未知来源 → 待补充；不伪造）。
   function attributeSourceText(id) {
     const token = state.attributeSources[id];
-    return `来源：${token === "ai" ? "VLM 建议" : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
+    const aiLabel = isTextAttributeResearch() ? "文本辅助建议" : "VLM 建议";
+    return `来源：${token === "ai" ? aiLabel : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
   }
 
   const OPTIONAL_UNFILLED_ZH = Object.freeze({
+    no_evidence: "没有可用的商品证据，请手动填写",
+    input_missing: "商品资料中缺少可用信息，请手动填写",
+    conflicting_evidence: "商品资料中的信息有冲突，请手动确认",
+    weak_visual_only: "图片线索较弱，不能作为文本证据",
+    not_applicable: "该属性不适用",
+    schema_mismatch: "属性已不符合当前类目要求，请手动核对",
+    manual_value_locked: "已保留你的人工值",
     insufficient_evidence: "VLM 暂无法判断，请补充信息或手动填写",
     not_returned: "VLM 未返回建议，可重试或手动填写",
     invalid_suggestion: "VLM 建议不符合官方要求，请手动填写",
@@ -4781,8 +4803,82 @@ async function initPlanPage() {
 
   function optionalAiSummaryText() {
     const pending = Object.keys(state.optionalAi.unfilled || {}).length;
-    if (pending > 0) return `VLM 已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
-    return state.optionalAi.filled > 0 ? `VLM 已填 ${state.optionalAi.filled} 项可选属性（请复核）` : "VLM 未找到可补全的可选属性。";
+    const source = isTextAttributeResearch() ? "文本辅助" : "VLM";
+    if (pending > 0) return `${source}已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
+    return state.optionalAi.filled > 0 ? `${source}已填 ${state.optionalAi.filled} 项可选属性（请复核）` : `${source}未找到可补全的可选属性。`;
+  }
+
+  function attributeEvidenceContext() {
+    return [state.targetAccountKey || "", state.targetProductKey || "", state.targetRevision || "",
+      state.category?.category_id || ""].join("\u001f");
+  }
+
+  function isTextAttributeResearch() {
+    return state.attributeEvidence.mode === "text" && state.attributeEvidence.context === attributeEvidenceContext();
+  }
+
+  function lockedAttributeValues() {
+    const locked = [];
+    for (const attr of (Array.isArray(state.categorySchema) ? state.categorySchema : [])) {
+      const id = attr.attribute_id;
+      const value = state.attributes[id];
+      if (state.attributeSources[id] === "manual" || (typeof value === "string" && value.trim())) locked.push(id);
+    }
+    return locked;
+  }
+
+  function lockedVariantAttributeValues() {
+    const locked = {};
+    for (const item of Array.isArray(state.selected) ? state.selected : []) {
+      const sku = item.internal_sku;
+      const variantKey = item.variant_key;
+      if (!variantKey) continue;
+      const row = state.variationAttributes[sku] || {};
+      const sources = state.variationAttributeSources[sku] || {};
+      const attrs = [];
+      for (const id of state.variationDims) {
+        if (sources[id] === "manual" || (typeof row[id] === "string" && row[id].trim())) attrs.push(id);
+      }
+      if (attrs.length) locked[variantKey] = attrs;
+    }
+    return locked;
+  }
+
+  function paintAttributeEvidence(host) {
+    const research = state.attributeEvidence;
+    const inCurrentContext = research.context === attributeEvidenceContext();
+    if (!inCurrentContext || research.mode === "vision" || (!isTextAttributeResearch() && !["loading", "error"].includes(research.status))) return;
+    const box = el("section", { class: "attribute-evidence-preview", "aria-label": "文本属性证据预览" });
+    box.append(el("p", { class: "attributes-group-title", text: "文本属性证据预览（不分析图片）" }));
+    if (research.status === "loading") {
+      box.append(el("p", { class: "state-line muted", role: "status", "aria-live": "polite", text: "正在准备证据…" }));
+    } else if (research.status === "error") {
+      box.append(el("p", { class: "state-line error", role: "status", text: research.error || "证据准备失败，可手动填写或重试。" }));
+      box.append(button("重新准备证据", "button-ghost", () => { void requestAttributeEvidencePreview({ retry: true }); }));
+    } else {
+      box.append(el("p", { class: "state-line muted", role: "status", text: "可勾选商品属性证据" }));
+      box.append(el("p", { class: "hint muted", text: "勾选表示你确认该属性信息准确，并同意仅用于本次辅助填写。" }));
+      const claims = Array.isArray(research.claims) ? research.claims : [];
+      if (claims.length) {
+        for (const claim of claims) {
+          if (!claim || typeof claim.evidence_id !== "string") continue;
+          const id = claim.evidence_id;
+          const label = typeof claim.label === "string" && claim.label.trim() ? claim.label.trim() : claim.attribute_id;
+          const text = `确认属性信息准确：${label || "属性"}：${claim.value || ""}`;
+          const checkbox = el("input", { type: "checkbox", checked: research.selected[id] === true,
+            "aria-label": `确认以下信息准确并同意用于本次辅助填写：${text}` });
+          checkbox.addEventListener("change", () => { research.selected[id] = checkbox.checked; });
+          box.append(el("label", { class: "attribute-evidence-claim" }, [checkbox, el("span", { text })]));
+        }
+        box.append(button("确认并辅助填写", "button-primary", () => {
+          void requestOptionalAttributes({ manual: true, approvedEvidenceIds: Object.keys(research.selected).filter((id) => research.selected[id]) });
+        }));
+      } else {
+        box.append(el("p", { class: "state-line muted", text: "无可用文本证据，可仅使用商品资料生成辅助建议，或手动填写。" }));
+      }
+      box.append(button("仅使用商品资料", "button-ghost", () => { void requestOptionalAttributes({ manual: true, approvedEvidenceIds: [] }); }));
+    }
+    host.append(box);
   }
 
   //: 一个商品级属性的输入控件（官方值域存在 → 只能选官方值；无值域 → 自由文本）。
@@ -4859,15 +4955,19 @@ async function initPlanPage() {
     const title = el("h4", { class: "block-subtitle", text: `类目属性：${state.category ? state.category.category_id : ""}` });
     host.append(title);
     const aiStatus = el("div", { class: "optional-ai-status", role: "status", "aria-live": "polite" });
-    const aiText = state.optionalAi.status === "loading" ? "正在分析商品图片并填充可选属性，请等待"
+    const aiText = state.optionalAi.status === "loading" ? (isTextAttributeResearch()
+      ? "正在依据已确认的商品资料生成文本属性建议，请等待" : "正在分析商品图片并填充可选属性，请等待")
       : state.optionalAi.status === "success" ? optionalAiSummaryText()
-      : state.optionalAi.status === "error" ? (state.optionalAi.error || "识别失败，可手动重试。")
-      : "可选属性可由 VLM 建议补全，也可手动填写。";
+      : state.optionalAi.status === "error" ? (state.optionalAi.error || "属性辅助失败，可手动填写或重试。")
+      : isTextAttributeResearch() ? "文本属性辅助尚未提交；也可手动填写。"
+      : "属性辅助建议仅供参考，也可手动填写。";
     aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
     if (state.optionalAi.status === "error" || state.optionalAi.status === "success") {
-      aiStatus.append(button("重试", "button-ghost optional-ai-retry", () => requestOptionalAttributes({ manual: true })));
+      aiStatus.append(button(isTextAttributeResearch() ? "仅用商品资料重试" : "重试", "button-ghost optional-ai-retry",
+        () => requestOptionalAttributes({ manual: true })));
     }
     host.append(aiStatus);
+    paintAttributeEvidence(host);
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "该类目无额外属性要求。" }));
     } else {
@@ -4877,6 +4977,7 @@ async function initPlanPage() {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
         const cell = (attr) => el("div", { class: "field-group" + (optionalUnfilledReason(attr.attribute_id) ? " has-unfilled" : "") }, productInputFor(attr));
+        const textResearch = isTextAttributeResearch();
         const required = gridAttrs.filter((attr) => attributeRequirement(attr) === "required"
           || (attr.attribute_id === "SIZE_GRID_ID" && state.sizeGrids.required));
         const conditional = gridAttrs.filter((attr) => attributeRequirement(attr) === "conditional"
@@ -4920,6 +5021,49 @@ async function initPlanPage() {
   function invalidateOptionalAi() {
     state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
       attempted: false, error: "" };
+    state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
+      previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+  }
+
+  async function requestAttributeEvidencePreview({ retry = false } = {}) {
+    if (state.step !== 2 || !caps.canWrite || !state.category || !state.targetProductKey || !state.targetAccountKey || !state.targetRevision) return false;
+    const context = attributeEvidenceContext();
+    const current = state.attributeEvidence;
+    if (current.context === context && current.status === "loading") return false;
+    if (!retry && current.context === context && current.status !== "idle" && current.status !== "error") return true;
+    const requestId = current.request + 1;
+    state.attributeEvidence = { status: "loading", mode: "", context, request: requestId,
+      previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+    paintCategoryAttributes($("category-attributes"));
+    try {
+      const payload = await apiFetch(CHANNEL_API.attributeEvidencePreview(), { method: "POST", body: {
+        channel_account_key: state.targetAccountKey,
+        product_key: state.targetProductKey,
+        source_revision_id: state.targetRevision,
+        category_id: state.category.category_id,
+      } });
+      if (requestId !== state.attributeEvidence.request || context !== attributeEvidenceContext() || state.step !== 2) return false;
+      const data = requireObject(payload, "属性证据预览");
+      if (data.source_revision_id !== state.targetRevision || !["text", "vision"].includes(data.mode)) {
+        throw new Error("商品版本或证据模式已变化，请刷新后重试。");
+      }
+      if (data.mode === "text" && (typeof data.evidence_preview_id !== "string" || !data.evidence_preview_id.trim())) {
+        throw new Error("证据预览已失效，请重试或手动填写。");
+      }
+      state.attributeEvidence = { status: "ready", mode: data.mode, context, request: requestId,
+        previewId: typeof data.evidence_preview_id === "string" ? data.evidence_preview_id : "",
+        claims: Array.isArray(data.claims) ? data.claims.filter((claim) => claim && typeof claim.evidence_id === "string"
+          && typeof claim.attribute_id === "string" && typeof claim.value === "string") : [],
+        excludedCount: Number.isInteger(data.excluded_count) ? data.excluded_count : 0, selected: {}, error: "" };
+      paintCategoryAttributes($("category-attributes"));
+      return true;
+    } catch (err) {
+      if (requestId !== state.attributeEvidence.request || context !== attributeEvidenceContext()) return false;
+      state.attributeEvidence = { status: "error", mode: "", context, request: requestId,
+        previewId: "", claims: [], excludedCount: 0, selected: {}, error: err && err.message ? err.message : "证据准备失败，可手动填写或重试。" };
+      paintCategoryAttributes($("category-attributes"));
+      return false;
+    }
   }
 
   function applyVariantAiSuggestions() {
@@ -4939,21 +5083,31 @@ async function initPlanPage() {
     if (state.step === 2 && state.categorySchema.length) paintVariationPanel();
   }
 
-  async function requestOptionalAttributes({ manual = false } = {}) {
+  async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
     if (state.step !== 2) return false;
     if (!caps.canWrite || !state.category || !state.targetProductKey || !state.targetAccountKey) return false;
     if (state.optionalAi.status === "loading") return false;
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return false;
+    const evidenceContext = attributeEvidenceContext();
+    if (state.attributeEvidence.context !== evidenceContext || state.attributeEvidence.status === "idle"
+        || state.attributeEvidence.status === "error") {
+      if (!await requestAttributeEvidencePreview()) return false;
+    }
+    if (state.attributeEvidence.status === "loading") return false;
+    const textResearch = isTextAttributeResearch();
+    if (textResearch && (state.attributeEvidence.status !== "ready" || !state.attributeEvidence.previewId
+        || state.attributeEvidence.context !== evidenceContext)) return false;
+    if (textResearch && !manual) return false;
     if (!manual && state.optionalAi.attempted) return false;
     const eligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((attr) => attr.read_only !== true && !attr.required && !attr.allow_variations);
+      .filter((attr) => attr.read_only !== true && (!attr.required || (textResearch && attr.attribute_id === "GENDER")) && !attr.allow_variations);
     const variantEligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
       .filter((attr) => attr.read_only !== true && attr.allow_variations === true);
-    if ((eligible.length === 0 && variantEligible.length === 0)
+    if (!textResearch && ((eligible.length === 0 && variantEligible.length === 0)
         || (variantEligible.length === 0 && eligible.every((attr) => {
       const value = state.attributes[attr.attribute_id];
       return (typeof value === "string" && value.trim()) || state.attributeSources[attr.attribute_id] === "manual";
-    }))) {
+    })))) {
       state.optionalAi = { status: "success", context: optionalAiContext(), request: state.optionalAi.request,
         attempted: true, error: "", filled: 0 };
       paintCategoryAttributes($("category-attributes"));
@@ -4976,16 +5130,22 @@ async function initPlanPage() {
           sourceRevisionId: state.targetRevision,
           categoryId: state.category.category_id,
           heroVersionId: state.heroRef,
-          description,
+          description: textResearch ? "" : description,
+          evidencePreviewId: textResearch ? state.attributeEvidence.previewId : "",
+          approvedEvidenceIds: textResearch ? approvedEvidenceIds.filter((id) => state.attributeEvidence.claims
+            .some((claim) => claim.evidence_id === id)) : [],
+          lockedAttributes: textResearch ? lockedAttributeValues() : {},
+          lockedVariantAttributes: textResearch ? lockedVariantAttributeValues() : {},
         }),
       });
-      if (requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
+      if (state.step !== 2 || requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
       const data = requireObject(payload, "可选属性");
       const result = mergeOptionalAttributes({
         schema: state.categorySchema,
         existing: state.attributes,
         sources: state.attributeSources,
         suggestions: data.attributes || data.optional_attributes || {},
+        includeRequiredGender: textResearch,
       });
       state.attributes = result.values;
       state.attributeSources = result.sources;
@@ -4998,7 +5158,7 @@ async function initPlanPage() {
       const rawUnfilled = data.unfilled_attributes && typeof data.unfilled_attributes === "object"
         ? data.unfilled_attributes : {};
       for (const attr of (Array.isArray(state.categorySchema) ? state.categorySchema : [])) {
-        if (attr.required || attr.allow_variations || (state.attributes[attr.attribute_id] || "").trim()
+        if ((attr.required && !(textResearch && attr.attribute_id === "GENDER")) || attr.allow_variations || (state.attributes[attr.attribute_id] || "").trim()
             || state.attributeSources[attr.attribute_id] === "manual") continue;
         const reason = rawUnfilled[attr.attribute_id];
         if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
@@ -5011,8 +5171,13 @@ async function initPlanPage() {
       paintSteps();
       return true;
     } catch (err) {
-      if (requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
+      if (state.step !== 2 || requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
       const code = err && err.reason;
+      if (textResearch && ["evidence_preview_expired", "evidence_preview_mismatch"].includes(code)) {
+        state.attributeEvidence = { status: "error", mode: "", context: attributeEvidenceContext(),
+          request: state.attributeEvidence.request + 1, previewId: "", claims: [], excludedCount: 0,
+          selected: {}, error: "证据预览已过期或资料已变化，请重新准备并确认。" };
+      }
       const reason = {
         hero_version_unavailable: "主图版本不可用，请重新选择 READY 主图后重试。",
         hero_version_product_mismatch: "主图版本与当前商品不匹配，请重新选择主图后重试。",
@@ -5021,7 +5186,7 @@ async function initPlanPage() {
         provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",
       }[code];
       state.optionalAi = { status: "error", context, request: requestId, attempted: true,
-        error: reason || "VLM 可选属性识别失败，可手动填写。" };
+        error: reason || (textResearch ? "文本属性辅助失败，可手动填写或重试。" : "VLM 可选属性识别失败，可手动填写。") };
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return false;

@@ -84,7 +84,7 @@ const schema = [{attribute_id:'MATERIAL',required:false,allow_variations:false,d
   {attribute_id:'COLOR',required:false,allow_variations:false,domain:null}];
 const state = {step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',
   category:{category_id:'c'},categorySchema:[],attributes:{},attributeSources:{},variationDims:[],variationAttributes:[],selected:[],options:[],
-  optionalAi:{status:'idle',request:0,attempted:false},autoAttributes:new Set()};
+  optionalAi:{status:'idle',request:0,attempted:false},attributeEvidence:{status:'idle',request:0},autoAttributes:new Set()};
 let calls=0, resolve, reject, nextDisabled=false;
 const summary={textContent:''};
 const nodeStub={value:'descripción',append(){},querySelector:()=>summary};
@@ -93,6 +93,7 @@ const el=(tag,attrs)=>({value:attrs.value||'',textContent:attrs.text||'',attrs:{
   closest:()=>({classList:{remove(){}}}),addEventListener(k,fn){this.events[k]=fn;}});
 const apiFetch = async (url) => {
   if (url.includes('/categories/')) return {data:{attributes:schema}};
+  if (url.includes('attribute-evidence-preview')) return {data:{mode:'vision',source_revision_id:'r'}};
   calls++;
   return new Promise((yes,no)=>{resolve=yes;reject=no;});
 };
@@ -112,6 +113,7 @@ const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectC
 assert.equal(await request(),false); assert.equal(state.optionalAi.attempted,false);
 state.categorySchema=schema;
 const first=request();
+await new Promise(setImmediate);
 assert.equal(calls,1); assert.equal(state.optionalAi.status,'loading'); assert.equal(nextDisabled,true);
 assert.equal(await request({manual:true}),false); assert.equal(calls,1);
 state.attributes.MATERIAL='algodón'; state.attributeSources.MATERIAL='manual';
@@ -126,14 +128,14 @@ input.value='rojo';input.events.input();
 assert.equal(state.optionalAi.unfilled.COLOR,undefined);assert.equal(missing.hidden,true);
 assert.equal(input.attrs['aria-describedby'],undefined);assert.equal(summary.textContent.includes('待补'),false);
 state.attributes={};state.attributeSources={};invalidate();
-const late=request(); state.step=3; invalidate();resolve({data:{attributes:{MATERIAL:'lana'}}});
+const late=request(); await new Promise(setImmediate); state.step=3; invalidate();resolve({data:{attributes:{MATERIAL:'lana'}}});
 assert.equal(await late,false); assert.deepEqual(state.attributes,{});
-state.step=2;invalidate();const fail=request();reject({reason:'provider_unavailable'});
+state.step=2;invalidate();const fail=request();await new Promise(setImmediate);reject({reason:'provider_unavailable'});
 assert.equal(await fail,false);assert.equal(nextDisabled,false);assert.match(state.optionalAi.error,/VLM 服务暂不可用/);
 const count=calls;assert.equal(await request(),false);assert.equal(calls,count);
-const mismatch=request({manual:true});reject({reason:'hero_version_product_mismatch'});
+const mismatch=request({manual:true});await new Promise(setImmediate);reject({reason:'hero_version_product_mismatch'});
 assert.equal(await mismatch,false);assert.match(state.optionalAi.error,/当前商品不匹配/);
-const retry=request({manual:true});resolve({data:{attributes:{MATERIAL:'lana'}}});
+const retry=request({manual:true});await new Promise(setImmediate);resolve({data:{attributes:{MATERIAL:'lana'}}});
 assert.equal(await retry,true);assert.equal(state.attributes.MATERIAL,'lana');assert.equal(state.attributeSources.MATERIAL,'ai');
 assert.equal(nextDisabled,false);
 const merged=m.mergeOptionalAttributes({schema,existing:{MATERIAL:''},sources:{MATERIAL:'manual'},suggestions:{MATERIAL:'lana'}});
@@ -184,6 +186,105 @@ const schema=[{attribute_id:'COLOR',allow_variations:true,domain:['rojo']},{attr
 const out=m.mergeVariantAttributes({schema,dims:['COLOR','SIZE'],selected:[{internal_sku:'A',variant_key:'v-a'},{internal_sku:'B',variant_key:'v-b'}],existing:{B:{COLOR:'manual'}},sources:{B:{COLOR:'manual'}},suggestions:{'v-a':{COLOR:'rojo - regalos',SIZE:'M'},'v-b':{COLOR:'azul',SIZE:'M'}}});
 if(out.values.A.COLOR!=='rojo - regalos'||out.values.A.SIZE!=='M'||out.values.B.COLOR!=='manual'||out.values.B.SIZE!=='M') process.exit(1);
 ''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_text_attribute_evidence_request_and_required_gender_protection(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'evidence.mjs'
+    driver.write_text('''
+import * as m from './channel.mjs';
+import assert from 'node:assert/strict';
+const request=m.optionalAttributesRequest({channelAccountKey:'a',productKey:'p',sourceRevisionId:'r',categoryId:'c',
+  evidencePreviewId:'preview-1',approvedEvidenceIds:['e-1'],lockedAttributes:['MATERIAL','GENDER'],
+  lockedVariantAttributes:{'variant-a':['COLOR']}});
+assert.deepEqual(request.approved_evidence_ids,['e-1']);
+assert.deepEqual(request.locked_attributes,['MATERIAL','GENDER']);
+assert.deepEqual(request.locked_variant_attributes,{'variant-a':['COLOR']});
+assert.equal(Object.hasOwn(request,'claims'),false);
+assert.equal(Object.hasOwn(request,'evidence'),false);
+assert.equal(request.description,null,'text mode must not send the raw description');
+const schema=[{attribute_id:'GENDER',required:true,domain:['Mujer']},
+  {attribute_id:'MATERIAL',required:false,domain:['lana']}];
+let result=m.mergeOptionalAttributes({schema,suggestions:{GENDER:'Mujer',MATERIAL:'lana'}});
+assert.deepEqual(result.values,{MATERIAL:'lana'},'legacy vision suggestions still skip required attributes');
+result=m.mergeOptionalAttributes({schema,suggestions:{GENDER:'Mujer',MATERIAL:'lana'},includeRequiredGender:true});
+assert.deepEqual(result.values,{GENDER:'Mujer',MATERIAL:'lana'},'text research may assist required GENDER');
+result=m.mergeOptionalAttributes({schema,existing:{GENDER:'',MATERIAL:'manual'},sources:{GENDER:'manual'},
+  suggestions:{GENDER:'Mujer',MATERIAL:'lana'},includeRequiredGender:true});
+assert.equal(result.values.GENDER,'','manually cleared required value stays empty');
+assert.equal(result.values.MATERIAL,'manual','existing nonempty user value is retained');
+''', encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_text_attribute_evidence_requires_approval_and_preserves_late_manual_edits(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'evidence-lifecycle.mjs'
+    driver.write_text(r'''
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+import * as m from './channel.mjs';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
+const functions=source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
+  +source.slice(source.indexOf('  function optionalAiContext()'),source.indexOf('  //: 隐藏变体属性区'));
+const state={step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',category:{category_id:'c'},
+  categorySchema:[{attribute_id:'MATERIAL',required:false},{attribute_id:'GENDER',required:true},{attribute_id:'COLOR',allow_variations:true}],
+  attributes:{},attributeSources:{},autoAttributes:new Set(),variationDims:['COLOR'],variationAttributes:{},variationAttributeSources:{},
+  options:[],selected:[{internal_sku:'SKU-A',variant_key:'variant-a'}],optionalAi:{status:'idle',request:0,attempted:false},
+  attributeEvidence:{status:'idle',request:0}};
+const mk=(tag,attrs={},children=[])=>({tag,attrs:{...attrs},textContent:attrs.text||'',children:[...children],events:{},append(x){this.children.push(x);},
+  addEventListener(type,fn){this.events[type]=fn;},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}});
+const el=(tag,attrs={},children=[])=>mk(tag,attrs,children);
+const button=(text,klass,fn)=>{const n=mk('button',{text,class:klass});n.events.click=fn;return n;};
+let optionalBody=null, finishOptional;
+const apiFetch=async(url,opts={})=>{
+  if(url.includes('attribute-evidence-preview')) return {data:{mode:'text',source_revision_id:'r',evidence_preview_id:'preview-1',excluded_count:1,
+    claims:[{evidence_id:'e-1',attribute_id:'MATERIAL',value:'lana',label:'材质'}]}};
+  optionalBody=opts.body;return new Promise(resolve=>{finishOptional=resolve;});
+};
+const noop=()=>{};const args={state,caps:{canWrite:true},$:()=>mk('div'),apiFetch,requireObject:p=>p.data,
+  paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:noop,optionalAttributesContext:m.optionalAttributesContext,
+  optionalAttributesRequest:m.optionalAttributesRequest,mergeOptionalAttributes:m.mergeOptionalAttributes,
+  mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
+  usesSkuAttributes:()=>true,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{},
+  attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
+const api=new Function(...Object.keys(args),functions+';return {requestOptionalAttributes,paintAttributeEvidence};')(...Object.values(args));
+(async()=>{
+  assert.equal(await api.requestOptionalAttributes(),false);
+  assert.equal(optionalBody,null,'text mode must prepare evidence before any suggestion request');
+  assert.equal(state.attributeEvidence.mode,'text');
+  const preview=mk('div');api.paintAttributeEvidence(preview);
+  const all=[];const visit=n=>{if(!n)return;all.push(n);for(const child of n.children||[])visit(child);};visit(preview);
+  const checkbox=all.find(n=>n.tag==='input');assert.equal(checkbox.attrs.checked,false,'claims start unchecked');
+  assert.match(all.map(n=>n.textContent).join(' '),/确认该属性信息准确，并同意仅用于本次辅助填写/);
+  state.attributes.MATERIAL='';state.attributeSources.MATERIAL='manual';
+  state.attributes.GENDER='';state.attributeSources.GENDER='manual';
+  state.variationAttributes['SKU-A']={COLOR:'azul'};state.variationAttributeSources['SKU-A']={COLOR:'manual'};
+  const pending=api.requestOptionalAttributes({manual:true,approvedEvidenceIds:['e-1']});
+  await new Promise(setImmediate);
+  assert.deepEqual(optionalBody.approved_evidence_ids,['e-1']);
+  assert.deepEqual(optionalBody.locked_attributes,['MATERIAL','GENDER']);
+  assert.deepEqual(optionalBody.locked_variant_attributes,{'variant-a':['COLOR']});
+  assert.equal(Object.hasOwn(optionalBody,'claims'),false);
+  assert.equal(optionalBody.description,null);
+  state.attributes.MATERIAL='人手填写';state.attributeSources.MATERIAL='manual';
+  finishOptional({data:{attributes:{MATERIAL:'lana',GENDER:'Mujer'},variant_attributes:{'variant-a':{COLOR:'rojo'}}}});
+  assert.equal(await pending,true);
+  assert.equal(state.attributes.MATERIAL,'人手填写','late text suggestion preserves a value edited while awaiting response');
+  assert.equal(state.attributes.GENDER,'','manual clear remains protected');
+  assert.equal(state.variationAttributes['SKU-A'].COLOR,'azul','manual variant remains protected');
+})();
+''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
 
