@@ -18,6 +18,7 @@ class _Server(ThreadingHTTPServer):
     requests: list[tuple[str, str, dict[str, str], object]]
     response_status = 200
     response_body: object = {"data": {"items": []}}
+    response_bodies: list[object] | None = None
     redirect = False
 
 
@@ -34,7 +35,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "http://127.0.0.1:1/steal")
             self.end_headers()
             return
-        encoded = json.dumps(self.server.response_body).encode()  # type: ignore[attr-defined]
+        bodies = self.server.response_bodies  # type: ignore[attr-defined]
+        response_body = bodies.pop(0) if bodies else self.server.response_body  # type: ignore[attr-defined]
+        encoded = json.dumps(response_body).encode()
         self.send_response(self.server.response_status)  # type: ignore[attr-defined]
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
@@ -143,6 +146,80 @@ def test_token_file_rejects_symlink_and_permissive_mode(token_file: Path, tmp_pa
     token_file.chmod(0o644)
     with pytest.raises(ops_client._ClientError):
         ops_client._read_token(str(token_file))
+
+
+def test_token_file_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "token-fifo"
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(ops_client._ClientError):
+        ops_client._read_token(str(fifo))
+
+
+@pytest.mark.parametrize("token", ["token with space", " token", "token ", "nonascii-é", "bad=value", "line\nbreak"])
+def test_token_rejects_whitespace_and_non_opaque_characters(token: str, tmp_path: Path) -> None:
+    path = tmp_path / "token"
+    path.write_text(token, encoding="utf-8")
+    path.chmod(0o600)
+    with pytest.raises(ops_client._ClientError):
+        ops_client._read_token(str(path))
+
+
+def test_http_client_repr_does_not_contain_token() -> None:
+    client = ops_client._HttpClient("http://127.0.0.1:18081", "synthetic-secret-token")
+    assert "synthetic-secret-token" not in repr(client)
+
+
+def test_environment_proxy_never_receives_bearer(service: _Server, token_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _Server(("127.0.0.1", 0), _Handler)
+    proxy.requests = []
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+        code, _, _ = _run(service, token_file, "discover")
+        assert code == 0
+        assert len(service.requests) == 1
+        assert proxy.requests == []
+    finally:
+        proxy.shutdown()
+        thread.join()
+        proxy.server_close()
+
+
+def test_catalog_all_uses_validated_next_offset(service: _Server, token_file: Path) -> None:
+    service.response_bodies = [
+        {"data": {"items": [{"key": "a"}], "next_offset": 1}},
+        {"data": {"items": [{"key": "b"}], "next_offset": None}},
+    ]
+    code, output, _ = _run(service, token_file, "catalog-list", "--all", "--limit", "1")
+    assert code == 0
+    assert json.loads(output)["data"]["items"] == [{"key": "a"}, {"key": "b"}]
+    assert [entry[1] for entry in service.requests] == [
+        "/machine/v1/products?limit=1&offset=0&q=",
+        "/machine/v1/products?limit=1&offset=1&q=",
+    ]
+
+
+def test_catalog_all_rejects_invalid_page_without_partial_success(service: _Server, token_file: Path) -> None:
+    service.response_body = {"data": {"items": [{"key": "a"}], "next_offset": 0}}
+    code, output, stderr = _run(service, token_file, "catalog-list", "--all", "--limit", "1")
+    assert code == 1
+    assert output == ""
+    assert "next_offset" in stderr
+    assert len(service.requests) == 1
+
+
+@pytest.mark.parametrize("key", ["bad key", "é", "_start", "a" * 129])
+def test_write_rejects_invalid_idempotency_key_before_network(
+    service: _Server, token_file: Path, tmp_path: Path, key: str,
+) -> None:
+    source = tmp_path / "payload.json"
+    source.write_text("{}", encoding="utf-8")
+    code, _, stderr = _run(service, token_file, "assign", "--input", str(source), "--idempotency-key", key)
+    assert code == 2
+    assert "幂等键" in stderr
+    assert service.requests == []
 
 
 def test_timeout_has_bounded_failure_without_secret(service: _Server, token_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:

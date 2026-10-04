@@ -11,7 +11,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 _MAX_TOKEN_BYTES = 4096
@@ -33,7 +33,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _read_token(path: str) -> str:
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
         fd = os.open(path, flags)
         try:
             info = os.fstat(fd)
@@ -51,10 +52,16 @@ def _read_token(path: str) -> str:
     except OSError:
         raise _ClientError("无法安全读取 token 文件。", 3) from None
     try:
-        token = data.decode("utf-8").strip()
+        token = data.decode("utf-8")
     except UnicodeDecodeError:
         raise _ClientError("token 文件格式无效。", 3) from None
-    if not token or any(ord(char) < 32 or ord(char) == 127 for char in token):
+    if token.endswith("\r\n"):
+        token = token[:-2]
+    elif token.endswith(("\n", "\r")):
+        token = token[:-1]
+    if not token or any(ord(char) > 127 or char.isspace() for char in token) or not all(
+        char.isascii() and (char.isalnum() or char in "._~-") for char in token
+    ):
         raise _ClientError("token 文件格式无效。", 3)
     return token
 
@@ -103,7 +110,7 @@ def _read_json_file(path: str) -> object:
 @dataclass
 class _HttpClient:
     base_url: str
-    token: str
+    token: str = field(repr=False)
 
     def request(self, method: str, path: str, *, query: dict[str, object] | None = None,
                 body: object | None = None, idempotency_key: str | None = None) -> object:
@@ -118,7 +125,7 @@ class _HttpClient:
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        opener = urllib.request.build_opener(_NoRedirect)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
         try:
             with opener.open(request, timeout=_TIMEOUT_SECONDS) as response:
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
@@ -159,11 +166,15 @@ class _HttpClient:
 
 
 def _configure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--base-url", default="http://127.0.0.1:8080")
+    parser.description = "仅允许 HTTP(S) 字面回环 IP；HTTPS 使用系统证书验证。"
+    parser.add_argument(
+        "--base-url", default="http://127.0.0.1:18081",
+        help="本地回环服务地址（默认: http://127.0.0.1:18081；HTTPS 使用系统证书验证）",
+    )
     parser.add_argument("--token-file", required=True)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("discover", help="读取机器 API capabilities")
-    listing = actions.add_parser("catalog-list", help="读取商品 catalog 页面")
+    listing = actions.add_parser("catalog-list", help="读取商品 catalog 页面；--all 只读遍历，最多 1000 页")
     listing.add_argument("--limit", type=int, default=100)
     listing.add_argument("--offset", type=int, default=0)
     listing.add_argument("--q", default="")
@@ -197,21 +208,30 @@ def _handler(args: argparse.Namespace) -> int:
                 result = client.request("GET", "/machine/v1/products", query=query)
             else:
                 items: list[object] = []
+                pages = 0
                 while True:
+                    if pages >= 1000:
+                        raise _ClientError("catalog 分页超过 1000 页上限。")
+                    pages += 1
                     page = client.request("GET", "/machine/v1/products", query=query)
                     data = page.get("data") if isinstance(page, dict) else None
                     rows = data.get("items") if isinstance(data, dict) else None
-                    if not isinstance(rows, list):
-                        result = page
-                        break
+                    next_offset = data.get("next_offset") if isinstance(data, dict) else "missing"
+                    if not isinstance(rows, list) or next_offset == "missing":
+                        raise _ClientError("catalog 分页响应缺少有效 items 或 next_offset。")
                     items.extend(rows)
-                    if len(rows) < args.limit:
+                    if next_offset is None:
                         result = {"data": {"items": items, "count": len(items), "offset": args.offset}}
                         break
-                    query["offset"] = int(query["offset"]) + args.limit
+                    current_offset = int(query["offset"])
+                    if (not isinstance(next_offset, int) or isinstance(next_offset, bool)
+                            or not current_offset < next_offset <= current_offset + args.limit):
+                        raise _ClientError("catalog next_offset 无效。")
+                    query["offset"] = next_offset
         else:
             key = args.idempotency_key
-            if not key or len(key) > 200 or any(ord(char) < 32 or ord(char) == 127 for char in key):
+            if (not key or len(key) > 128 or not key[0].isascii() or not key[0].isalnum()
+                    or not all(char.isascii() and (char.isalnum() or char in "._-") for char in key)):
                 raise _ClientError("幂等键格式无效。", 2)
             body = _read_json_file(args.input)
             endpoint = "/machine/v1/catalog/classifications" if action == "assign" else "/machine/v1/catalog/categories"
