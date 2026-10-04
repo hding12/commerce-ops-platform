@@ -247,6 +247,8 @@ commerce-ops user disable <username>
 - 部署根目录定义：`DEPLOY_CONFIG_ROOT=/etc/commerce-ops-platform`、`DEPLOY_DATA_ROOT=/var/lib/commerce-ops-platform`、`DEPLOY_SECRETS_ROOT=/etc/commerce-ops-platform/secrets`、`DEPLOY_RELEASE_ROOT=/opt/commerce-ops`——这四个默认值**只出现在部署 env/模板与 install 默认值中，代码内引用一律经 env 注入**。
 - 环境文件内容（冻结键集，全部非敏感；模板占位符不允许真实值入库）：`COMMERCE_OPS_DATA_ROOT`、`COMMERCE_OPS_SECRETS_ROOT`、`COMMERCE_OPS_CADDY_USERS_FILE`（默认 `/etc/commerce-ops-platform/caddy/users.caddy`）、`WEB_BIND=127.0.0.1:8000`、`CADDY_PUBLIC_ADDR=:8080`、`CADDY_UPSTREAM=127.0.0.1:8000`、`CADDY_BIN=/usr/bin/caddy`、`RELEASE_ID`、`APP_VERSION`。env 文件不含任何明文 secret；渠道/AI 凭证由 CLI 写入 secrets 根，运行态只保存 `credential_ref`；users.caddy 由 `commerce-ops user` 命令维护，不经 env/模板渲染。
 
+- 2026-10-04 渠道文本属性研究集成扩展（Codex 审核）：受管 env 可选成对提供 `CHANNEL_ATTRIBUTE_AI_MODE=text_p2` 与 `CHANNEL_ATTRIBUTE_AI_MODEL`。两项均缺失时保持既有视觉属性模式；只给一项、空值或未知模式均拒绝。更新、规范化落盘与失败回滚必须保留合法配置；模板只给注释示例，不默认启用。协议版本固定于代码，不增加秘密、服务权限或写门禁开关。商品入库的既有 `INTAKE_AI_*` 配置不受影响。
+
 ### 4.3 systemd 单元合同
 
 三个单元模板/文件：`commerce-ops-web.service`、`commerce-ops-worker.service`、`commerce-ops-caddy.service`（部署资产随包安装并在 apply 时渲染）。冻结要点：
