@@ -160,9 +160,18 @@ def parse_advisory_output(
         confidence, state, reason = row.get("confidence"), row.get("state"), row.get("blank_reason")
         subject = (aid, scope, variant_key)
         if state == "blank":
-            if value != "" or evidence_ids != [] or confidence != "none" \
+            if value != "" or confidence != "none" or not isinstance(evidence_ids, list) \
                     or not isinstance(reason, str) or reason not in _BLANK_REASONS:
                 raise _invalid("invalid_blank")
+            if evidence_ids:
+                if reason != "conflicting_evidence" or len(evidence_ids) > 200 \
+                        or any(not isinstance(eid, str) or eid not in known_claims for eid in evidence_ids) \
+                        or len(set(evidence_ids)) != len(evidence_ids):
+                    raise _invalid("invalid_blank")
+                cited = [known_claims[eid] for eid in evidence_ids]
+                if any((c.attribute_id, c.scope, c.variant_key) != subject for c in cited) \
+                        or len({c.value.strip().casefold() for c in cited}) < 2:
+                    raise _invalid("invalid_conflict_evidence")
             if subject in locked_conflicts or subject in model_conflicts:
                 return None, "conflicting_evidence"
             return None, str(reason)

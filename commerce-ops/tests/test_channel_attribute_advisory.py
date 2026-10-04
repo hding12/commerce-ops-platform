@@ -309,3 +309,19 @@ def test_only_unsupported_numeric_evidence_skips_model_call():
     )
     assert h.provider.calls == []
     assert dict(result.unfilled_attributes)["MATERIAL"] == "schema_mismatch"
+
+
+def test_known_conflict_is_excluded_before_model_without_blocking_gender():
+    h, _, context, _ = _harness('女款；材质：棉；材质：聚酯')
+    h.catalog.attributes=(CategoryAttribute('GENDER',required=True),CategoryAttribute('MATERIAL'))
+    preview=h.service.preview_evidence(_account(),context,'p-1','rev-2','MLC1051')
+    gender=next(c for c in preview['claims'] if c['attribute_id']=='GENDER')
+    h.provider.raw_text=json.dumps(_payload(['GENDER'],gender['evidence_id']))
+    result=h.service.suggest(_account(),context,product_key='p-1',source_revision_id='rev-2',
+        category_id='MLC1051',evidence_preview_id=preview['evidence_preview_id'],
+        approved_evidence_ids=[c['evidence_id'] for c in preview['claims']])
+    assert dict(result.attributes)=={'GENDER':'Mujer'}
+    assert dict(result.unfilled_attributes)=={'MATERIAL':'conflicting_evidence'}
+    request=h.provider.calls[0][0].context
+    assert [a['attribute_id'] for a in request['request']['product_attributes']]==['GENDER']
+    assert all(c['attribute_id']=='GENDER' for c in request['evidence_ledger'])

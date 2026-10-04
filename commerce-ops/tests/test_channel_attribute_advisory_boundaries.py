@@ -69,3 +69,15 @@ def test_fabricated_conflict_cannot_reference_another_field():
     with pytest.raises(InvalidArgumentError):
         parse_advisory_output(data, product_attributes=[attr], variant_attributes=[], variant_keys=[],
             claims=[claim('e-g','Mujer',attribute='GENDER'),claim('e-red','Rojo'),claim('e-blue','Azul')])
+
+@pytest.mark.parametrize('refs,accepted', [(['e-red','e-blue'],True),(['e-red','e-forged'],False),(['e-red'],False)])
+def test_blank_conflict_can_cite_verified_contradictory_evidence(refs, accepted):
+    attr=CategoryAttribute('COLOR')
+    data=payload(products=[dict(attribute_id='COLOR',value='',evidence_ids=refs,
+        confidence='none',state='blank',blank_reason='conflicting_evidence')])
+    kwargs=dict(product_attributes=[attr],variant_attributes=[],variant_keys=[],
+                claims=[claim('e-red','Rojo'),claim('e-blue','Azul')])
+    if accepted:
+        assert parse_advisory_output(data,**kwargs)[:2]==({},{'COLOR':'conflicting_evidence'})
+    else:
+        with pytest.raises(InvalidArgumentError):parse_advisory_output(data,**kwargs)

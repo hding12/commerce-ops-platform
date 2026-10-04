@@ -42,7 +42,7 @@ from commerce_ops.application.channel._common import (
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
-    TEXT_PROMPT, parse_advisory_output,
+    TEXT_PROMPT, evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
@@ -706,10 +706,13 @@ class ChannelOptionalAttributeService:
         model_claims = tuple(claim for claim in send_claims
                              if claim.attribute_id not in locked
                              and claim.attribute_id not in locked_variant.get(claim.variant_key or "", set()))
-        product_model_candidates = tuple(item for item in candidates if item.attribute_id not in locked)
+        known_conflicts = evidence_conflicts(model_claims)
+        product_model_candidates = tuple(item for item in candidates if item.attribute_id not in locked
+                                         and (item.attribute_id, "product", None) not in known_conflicts)
         allowed_variant_by_key = {
             key: tuple(item.attribute_id for item in variant_candidates
-                       if item.attribute_id not in locked_variant.get(key, set()))
+                       if item.attribute_id not in locked_variant.get(key, set())
+                       and (item.attribute_id, "variant", key) not in known_conflicts)
             for key in variant_keys
         }
         variant_model_candidates = tuple(item for item in variant_candidates
@@ -737,7 +740,7 @@ class ChannelOptionalAttributeService:
                     "value_type": item.value_type, "allow_custom_value": item.allow_custom_value,
                     "domain": list(item.domain) if item.domain is not None else None}
                     for key in variant_keys for item in variant_model_candidates
-                    if item.attribute_id not in locked_variant.get(key, set())],
+                    if item.attribute_id in allowed_variant_by_key[key]],
             },
             "evidence_ledger": [{
                 "evidence_id": claim.evidence_id, "attribute_id": claim.attribute_id,
@@ -777,6 +780,8 @@ class ChannelOptionalAttributeService:
             aid = item.attribute_id
             if aid in locked:
                 blank[aid] = "manual_value_locked"
+            elif (aid, "product", None) in known_conflicts:
+                blank[aid] = "conflicting_evidence"
             elif aid in unsupported:
                 blank[aid] = "schema_mismatch"
             elif aid not in values and aid not in blank:
@@ -786,6 +791,8 @@ class ChannelOptionalAttributeService:
             for item in variant_candidates:
                 if item.attribute_id in locked_variant.get(key, set()):
                     target[item.attribute_id] = "manual_value_locked"
+                elif (item.attribute_id, "variant", key) in known_conflicts:
+                    target[item.attribute_id] = "conflicting_evidence"
                 elif item.attribute_id not in variants.get(key, {}) and item.attribute_id not in target:
                     target[item.attribute_id] = "input_missing"
         return OptionalAttributeSuggestion(
