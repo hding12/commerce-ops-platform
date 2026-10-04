@@ -156,6 +156,7 @@ from commerce_ops.application.channel import (
     PlanMember,
     PlanValidation,
     Submission,
+    SubmissionStatus,
     SizeGridResult,
 )
 from commerce_ops.application.channel.media_preparation import (
@@ -187,6 +188,8 @@ ACCOUNT_PATH: Final[str] = "/accounts/{channel_account_key}"
 LISTING_PATH: Final[str] = "/listings/{channel_account_key}/{listing_key}"
 # 商品工作台渠道关联（仅本地聚合，不触发任何渠道 API）。
 PRODUCT_LISTINGS_PATH: Final[str] = "/products/{product_key}/listings"
+# 商品卡片发布摘要（一次只读本地聚合；不触发任何渠道 API）。
+CATALOG_PUBLICATIONS_PATH: Final[str] = "/catalog-publications"
 #: 设置渠道售价端点相对路径。
 PRICES_PATH: Final[str] = "/prices"
 #: 官方类目候选实时查询端点相对路径。
@@ -1595,6 +1598,137 @@ def _execute_product_listings(
     )
 
 
+def _execute_catalog_publications(
+    query_service: ChannelQueryProtocol,
+    *,
+    ctx: ExecutionContext,
+) -> Response:
+    """商品卡片发布摘要：一次读取所有账号的本地运营记录。
+
+    只有本地 Listing 已关联 external_listing_id 才能确认已发布。计划和
+    Submission 状态只用于区分待发布与结果待核实；这里绝不调用渠道实时查询。
+    """
+    _require_read(ctx)
+    accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
+    plans_by_product: dict[str, list[ListingPlan]] = {}
+    listings_by_product: dict[str, list[ChannelListing]] = {}
+    submissions_by_product: dict[str, list[Submission]] = {}
+    account_by_key = {account.channel_account_key: account for account in accounts}
+    plan_product: dict[tuple[str, str], str] = {}
+    listing_product: dict[tuple[str, str], str] = {}
+    submissions: list[Submission] = []
+
+    for account in accounts:
+        account_key = account.channel_account_key
+        plans = _checked_rows(
+            query_service.list_plans_for_account(ctx, account_key), ListingPlan, "plan",
+        )
+        listings = _checked_rows(
+            query_service.list_listings_for_account(ctx, account_key), ChannelListing, "listing",
+        )
+        account_submissions = _checked_rows(
+            query_service.list_submissions_for_account(ctx, account_key), Submission, "submission",
+        )
+        for plan in plans:
+            if plan.channel_account_key != account_key or plan.channel is not account.channel:
+                raise _invalid_state()
+            plans_by_product.setdefault(plan.product_key, []).append(plan)
+            plan_product[(account_key, plan.plan_id)] = plan.product_key
+        for listing in listings:
+            if listing.channel_account_key != account_key or listing.channel is not account.channel:
+                raise _invalid_state()
+            listings_by_product.setdefault(listing.product_key, []).append(listing)
+            listing_product[(account_key, listing.listing_key)] = listing.product_key
+        for submission in account_submissions:
+            if submission.channel_account_key != account_key or submission.channel is not account.channel:
+                raise _invalid_state()
+            submissions.append(submission)
+
+    for submission in submissions:
+        product_key = listing_product.get((submission.channel_account_key, submission.listing_key))
+        from_plan = plan_product.get((submission.channel_account_key, submission.plan_id or ""))
+        if product_key is not None and from_plan is not None and product_key != from_plan:
+            raise _invalid_state()
+        product_key = product_key or from_plan
+        if product_key is None:
+            raise _invalid_state()
+        submissions_by_product.setdefault(product_key, []).append(submission)
+
+    products: dict[str, dict[str, Any]] = {}
+    product_keys = set(plans_by_product) | set(listings_by_product) | set(submissions_by_product)
+    uncertain_statuses = {
+        SubmissionStatus.UNKNOWN,
+        SubmissionStatus.RECONCILING,
+        SubmissionStatus.NEEDS_REVIEW,
+        SubmissionStatus.SENDING,
+        # A success record without the corresponding external listing ID is an
+        # inconsistent outcome that needs reconciliation, not an unpublished claim.
+        SubmissionStatus.SUCCEEDED,
+    }
+    pending_submission_statuses = {
+        SubmissionStatus.CONFIRMED,
+        SubmissionStatus.QUEUED,
+        SubmissionStatus.SENDING,
+    }
+    for product_key in sorted(product_keys):
+        listings = listings_by_product.get(product_key, [])
+        published = [listing for listing in listings if listing.external_listing_id]
+        product_submissions = submissions_by_product.get(product_key, [])
+        uncertain = any(submission.status in uncertain_statuses for submission in product_submissions)
+        published_plan_ids = {
+            (listing.channel_account_key, listing.created_from_plan_id) for listing in published
+        }
+        by_plan: dict[tuple[str, str], list[Submission]] = {}
+        for submission in product_submissions:
+            if submission.plan_id is not None:
+                by_plan.setdefault(
+                    (submission.channel_account_key, submission.plan_id), [],
+                ).append(submission)
+        pending_count = 0
+        for plan in plans_by_product.get(product_key, []):
+            if plan.status is ListingPlanStatus.DRAFT:
+                pending_count += 1
+                continue
+            if plan.status is not ListingPlanStatus.CONFIRMED:
+                continue
+            if (plan.channel_account_key, plan.plan_id) in published_plan_ids:
+                continue
+            related = by_plan.get((plan.channel_account_key, plan.plan_id), [])
+            states = {submission.status for submission in related}
+            if not states or states & pending_submission_statuses:
+                pending_count += 1
+
+        channels_by_name: dict[str, dict[str, ChannelAccount]] = {}
+        for listing in published:
+            account = account_by_key.get(listing.channel_account_key)
+            if account is None or listing.channel is not account.channel:
+                raise _invalid_state()
+            channels_by_name.setdefault(listing.channel.value, {})[
+                account.channel_account_key
+            ] = account
+        channels = [
+            {
+                "channel": channel,
+                "accounts": [
+                    {
+                        "channel_account_key": account.channel_account_key,
+                        "display_name": account.display_name,
+                    }
+                    for account in sorted(
+                        channel_accounts.values(), key=lambda row: row.channel_account_key,
+                    )
+                ],
+            }
+            for channel, channel_accounts in sorted(channels_by_name.items())
+        ]
+        products[product_key] = {
+            "state": "published" if published else "uncertain" if uncertain else "unpublished",
+            "pending_count": pending_count,
+            "channels": channels,
+        }
+    return _json_data({"products": products})
+
+
 def _execute_listing_detail(
     query_service: ChannelQueryProtocol,
     live_service: ChannelListingLiveQueryService,
@@ -2332,6 +2466,12 @@ def create_channel_router(
             ctx=ctx,
         )
 
+    @router.get(CATALOG_PUBLICATIONS_PATH, name="channel:catalog_publications")
+    def channel_catalog_publications(
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_catalog_publications(query_service, ctx=ctx)
+
     # ------------------------------------------------------- 设置渠道售价
 
     @router.post(PRICES_PATH, name="channel:prices")
@@ -2506,6 +2646,7 @@ __all__ = [
     "ACCOUNT_PATH",
     "LISTING_PATH",
     "PRODUCT_LISTINGS_PATH",
+    "CATALOG_PUBLICATIONS_PATH",
     "PRICES_PATH",
     "CATEGORY_SEARCH_PATH",
     "CATEGORY_ATTRIBUTES_PATH",

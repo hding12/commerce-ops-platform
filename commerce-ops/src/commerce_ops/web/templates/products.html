@@ -120,6 +120,11 @@
               {% endif %}
             </p>
             <p class="classification-source muted" data-classification-source hidden></p>
+            <section class="catalog-publication" data-catalog-publication data-product-key="{{ item.product_key }}" aria-label="发布状态" title="按本系统已关联记录">
+              <p class="catalog-publication-status" data-publication-status role="status">正在读取发布信息…</p>
+              <div class="catalog-publication-channels" data-publication-channels></div>
+              <p class="catalog-publication-source muted">按本系统已关联记录</p>
+            </section>
             <div class="product-actions">
               <a class="button button-primary" href="{{ item.detail_url }}">查看商品</a>
               {% if item.media_url %}
@@ -136,6 +141,19 @@
         </article>
       {% endfor %}
       </section>
+      <dialog class="catalog-publication-dialog" data-publication-dialog aria-labelledby="publication-dialog-title">
+        <div class="catalog-publication-dialog-head">
+          <div>
+            <p class="catalog-kicker">渠道发布信息</p>
+            <h2 id="publication-dialog-title" data-publication-dialog-title>渠道</h2>
+          </div>
+          <button type="button" class="button button-ghost" data-publication-close aria-label="关闭发布信息">关闭</button>
+        </div>
+        <nav class="catalog-publication-tabs" data-publication-tabs aria-label="已发布渠道"></nav>
+        <p class="catalog-publication-dialog-status muted" data-publication-dialog-status role="status" aria-live="polite"></p>
+        <div class="catalog-publication-dialog-results" data-publication-dialog-results></div>
+        <a class="button button-ghost catalog-publication-detail-link" data-publication-detail-link>打开商品渠道详情</a>
+      </dialog>
     </div>
   {% else %}
     <section class="catalog-empty card" aria-label="空状态">
@@ -156,4 +174,5 @@
 {% endblock %}
 {% block scripts %}
   <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
+  <script type="module" src="/static/js/catalog_publication.js?v=20261005-publication"></script>
 {% endblock %}
