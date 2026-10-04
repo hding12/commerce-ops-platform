@@ -105,7 +105,7 @@ chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此�
 
 ## 4. Caddy 与网络边界
 
-- Caddy 只监听 `CADDY_PUBLIC_ADDR`（默认 `:8080`，可配置；禁止 80/443）；不提供加密跳转。
+- Caddy 公网只监听 `CADDY_PUBLIC_ADDR`（默认 `:8080`，可配置；禁止 80/443）；另设机器专用 `127.0.0.1:8081`，只允许 SSH 隧道访问，不提供公网机器认证入口。操作见 [机器访问运行说明](../../plans/machine-access/operations.md)。
 - Web(FastAPI) 只监听回环（`WEB_BIND`，默认 `127.0.0.1:8000`；只允许回环地址+合法
   端口），公网唯一入口为 Caddy。S7-01v 起 `web serve` 在**实际分派时**从同一 environ
   解析 `WEB_BIND` 生效（显式 CLI `--host`/`--port` 可逐字段覆盖），因此 systemd 声明的

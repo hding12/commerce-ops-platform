@@ -1091,6 +1091,8 @@ class Runtime:
             source_description = build_source_description_service(self)
         if catalog_classification is None:
             catalog_classification = self._catalog_classification
+        from commerce_ops.application.system.machine_identity import MachineIdentityService
+        from commerce_ops.infrastructure.sqlite.machine_identity import SQLiteMachineIdentityStore
         return WebDependencies(
             resolve_user_role=self._user_resolver,
             csrf_secret=csrf_secret,
@@ -1106,6 +1108,7 @@ class Runtime:
             product_structure=product_structure,
             source_description=source_description,
             catalog_classification=catalog_classification,
+            machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database)),
         )
 
     def worker_bundle(self) -> "WorkerBundle":
@@ -1149,6 +1152,7 @@ class WebDependencies:
     product_structure: Any | None = None
     source_description: Any | None = None
     catalog_classification: Any | None = None
+    machine_identity: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
         """返回可直接 ``create_app(**kwargs)`` 的参数字典（浅拷贝，安全标量）。"""
@@ -1167,6 +1171,7 @@ class WebDependencies:
             "product_structure": self.product_structure,
             "source_description": self.source_description,
             "catalog_classification": self.catalog_classification,
+            "machine_identity": self.machine_identity,
         }
 
     def __repr__(self) -> str:

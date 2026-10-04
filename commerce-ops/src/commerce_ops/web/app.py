@@ -423,11 +423,12 @@ def _validate_intake_composition(
 class SecurityMiddleware:
     """把 SecurityGate 的检查结果用于放行/拒绝，并把 GateState 写入 scope state。"""
 
-    __slots__ = ("app", "_gate")
+    __slots__ = ("app", "_gate", "_machine_gate")
 
-    def __init__(self, app: Any, gate: SecurityGate) -> None:
+    def __init__(self, app: Any, gate: SecurityGate, machine_gate: Any = None) -> None:
         self.app = app
         self._gate = gate
+        self._machine_gate = machine_gate
 
     async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
         if not self._gate.should_apply(scope):
@@ -435,7 +436,12 @@ class SecurityMiddleware:
             return
         state: GateState | None
         err: ErrorResult | None
-        state, err = self._gate.inspect(scope)
+        if scope.get("path", "").startswith("/machine"):
+            from .security.machine import MachineSecurityGate
+            machine_gate = self._machine_gate or MachineSecurityGate(None, self._gate.trusted_proxy_hosts)
+            state, err = machine_gate.inspect(scope)
+        else:
+            state, err = self._gate.inspect(scope)
         if err is not None:
             response = JSONResponse(status_code=err.status, content=err.to_envelope())
             await response(scope, receive, send)
@@ -471,6 +477,7 @@ def create_app(
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
     catalog_classification: Any | None = None,
+    machine_identity: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -585,7 +592,8 @@ def create_app(
     app.state.allowed_hosts = gate.allowed_hosts
 
     register_error_handlers(app)
-    app.add_middleware(SecurityMiddleware, gate=gate)
+    from .security.machine import MachineSecurityGate
+    app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts))
     app.include_router(pages.router)
     # 页面组可用性标记：导航与跨页链接只渲染真实可用入口（未装配组不出链接）。
     app.state.catalog_pages_enabled = product_catalog is not None
@@ -608,6 +616,10 @@ def create_app(
         app.include_router(create_source_description_router(source_description))
     if catalog_classification is not None:
         app.include_router(create_catalog_classification_router(catalog_classification))
+    if machine_identity is not None and catalog_classification is not None and product_catalog is not None:
+        from .api.machine_catalog import create_machine_catalog_router
+        app.include_router(create_catalog_classification_router(catalog_classification, prefix="/machine/v1/catalog"))
+        app.include_router(create_machine_catalog_router(product_catalog, catalog_classification))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), name="static")
 
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------

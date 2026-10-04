@@ -100,15 +100,33 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
         "\tadmin 127.0.0.1:2020\n"
         "}\n"
         ":8080 {\n"
+        "\t@machine path /machine /machine/*\n"
+        "\thandle @machine {\n"
+        "\t\trespond 404\n"
+        "\t}\n"
         "\thandle {\n"
         "\t\tbasicauth {\n"
         "\t\t\timport /etc/commerce-ops-platform/caddy/users.caddy\n"
         "\t\t}\n"
         "\t\treverse_proxy 127.0.0.1:8000 {\n"
         "\t\t\theader_up X-Authenticated-User {http.auth.user.id}\n"
+        "\t\t\theader_up -X-Commerce-Machine-Transport\n"
         "\t\t}\n"
         "\t}\n"
         "}\n"
+    )
+    expected += (
+        "\n# 仅供受限 SSH permitopen=127.0.0.1:8081；禁止直接转发到 FastAPI。\n"
+        "http://127.0.0.1:8081 {\n"
+        "\tbind 127.0.0.1\n"
+        "\t@machine path /machine/v1/*\n"
+        "\thandle @machine {\n"
+        "\t\treverse_proxy 127.0.0.1:8000 {\n"
+        "\t\t\theader_up Host machine.internal\n"
+        "\t\t\theader_up -X-Authenticated-User\n"
+        "\t\t\theader_up X-Commerce-Machine-Transport loopback-proxy-v1\n"
+        "\t\t}\n\t}\n"
+        "\thandle {\n\t\trespond 404\n\t}\n}\n"
     )
     assert rendered == expected
     assert rendered.endswith("\n")
@@ -117,7 +135,7 @@ def test_caddy_render_snapshot_matches_frozen_layout() -> None:
 def test_caddy_template_has_only_three_frozen_markers() -> None:
     template = m.load_asset_text(str(ASSET_ROOT), m.ASSET_CADDY_TEMPLATE)
     for marker in m.CADDY_TEMPLATE_MARKERS:
-        assert template.count(marker) == 1
+        assert template.count(marker) == (2 if marker == m.CADDY_UPSTREAM_MARKER else 1)
     leftovers = m._PLACEHOLDER_RE.findall(template)  # type: ignore[attr-defined]
     assert set(leftovers) == set(m.CADDY_TEMPLATE_MARKERS)
 
@@ -908,6 +926,7 @@ def test_templates_are_free_of_banned_literals() -> None:
     )
     for name in caddy_assets:
         text = m.load_asset_text(str(ASSET_ROOT), name).lower()
+        text = text.replace("http://127.0.0.1:8081 {", "127.0.0.1:8081 {")
         banned = ("https://", "http://", "tls", "s-ui", "oauth", "vpn")
         hits = [token for token in banned if token in text]
         assert not hits, f"{name} 包含被禁止字面量：{hits}"

@@ -27,10 +27,10 @@ def _body_object(body: object) -> dict[str, object]:
     return body
 
 
-def create_catalog_classification_router(service: CatalogClassificationApiService) -> APIRouter:
+def create_catalog_classification_router(service: CatalogClassificationApiService, *, prefix: str = "/api/v1/catalog") -> APIRouter:
     if not isinstance(service, CatalogClassificationApiService):
         raise TypeError("service must implement CatalogClassificationApiService")
-    router = APIRouter(prefix="/api/v1/catalog", tags=["catalog-classification"])
+    router = APIRouter(prefix=prefix, tags=["catalog-classification"])
 
     @router.get("/classifications")
     async def get_classifications(context: ExecutionContext = Depends(web_execution_context)) -> dict[str, object]:

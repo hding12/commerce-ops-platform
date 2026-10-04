@@ -363,6 +363,8 @@ class EnvConfig:
             mapping["CADDY_PUBLIC_ADDR"], key="CADDY_PUBLIC_ADDR", forbid=True
         )
         upstream = _parse_loopback(mapping["CADDY_UPSTREAM"], key="CADDY_UPSTREAM")
+        if 8081 in (public_addr.port, upstream.port, web_bind.port):
+            raise _config("8081 为机器回环入口保留端口", reason=REASON_PORT_FORBIDDEN)
 
         caddy_bin = _normalize_absolute(mapping["CADDY_BIN"], key="CADDY_BIN")
         _check_no_placeholder(caddy_bin, key="CADDY_BIN")
@@ -762,13 +764,16 @@ def render_caddyfile(
     - 输出确定性字节文本（重复调用一致）；不执行 caddy、无网络/进程副作用。
     """
     for marker in CADDY_TEMPLATE_MARKERS:
-        if template_text.count(marker) != 1:
+        expected_count = 2 if marker == CADDY_UPSTREAM_MARKER and "http://127.0.0.1:8081 {" in template_text else 1
+        if template_text.count(marker) != expected_count:
             raise _config("Caddy 模板标记缺失或重复", reason=REASON_MARKER_MISSING)
     found = set(_PLACEHOLDER_RE.findall(template_text))
     if found != set(CADDY_TEMPLATE_MARKERS):
         raise _config("Caddy 模板含未知标记", reason=REASON_UNEXPECTED_MARKER)
     public_spec = _parse_listen(public_addr, key="CADDY_PUBLIC_ADDR", forbid=True)
     upstream_spec = _parse_loopback(upstream, key="CADDY_UPSTREAM")
+    if 8081 in (public_spec.port, upstream_spec.port):
+        raise _config("8081 为机器回环入口保留端口", reason=REASON_PORT_FORBIDDEN)
     if not isinstance(users_file, str) or not os.path.isabs(users_file):
         raise _config("用户文件导入路径必须是绝对路径", reason=REASON_NOT_ABSOLUTE)
     _check_no_placeholder(users_file, key="COMMERCE_OPS_CADDY_USERS_FILE")
@@ -880,7 +885,8 @@ def check_caddyfile_structure(text: str) -> tuple[str, ...]:
             if kind == "reverse_proxy":
                 if len(tokens) < 2:
                     problems.append("reverse_proxy 缺少上游目标")
-                saw_reverse_proxy_index = index
+                if saw_reverse_proxy_index is None:
+                    saw_reverse_proxy_index = index
                 if not stack or stack[-1] != "handle":
                     problems.append("reverse_proxy 必须位于 handle 块内")
             elif kind in {"basic_auth", "basicauth"}:
@@ -943,7 +949,8 @@ def check_caddy_literals(text: str) -> tuple[str, ...]:
     - ``reverse_proxy`` 块的上游目标必须为字面回环（渲染产物断言；模板标记跳过）。
     """
     problems: list[str] = []
-    lower = text.lower()
+    # 唯一批准的明文 URL 字面量只用于回环机器 listener；其它地址仍拒绝。
+    lower = text.replace("http://127.0.0.1:8081 {", "127.0.0.1:8081 {").lower()
     for banned in _BANNED_LITERALS:
         if banned in lower:
             problems.append(f"配置含被禁止的配置面字面量：{banned}")
@@ -957,6 +964,8 @@ def check_caddy_literals(text: str) -> tuple[str, ...]:
             if not tokens or tokens[0] in block_keywords:
                 continue
             candidate = tokens[0]
+            if candidate == "http://127.0.0.1:8081":
+                candidate = "127.0.0.1:8081"
             if _PLACEHOLDER_RE.fullmatch(candidate):
                 continue  # 模板标记（渲染前）；渲染产物不会含标记
             try:

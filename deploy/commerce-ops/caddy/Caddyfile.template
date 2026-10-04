@@ -6,12 +6,33 @@
 	admin 127.0.0.1:2020
 }
 __CADDY_PUBLIC_ADDR__ {
+	@machine path /machine /machine/*
+	handle @machine {
+		respond 404
+	}
 	handle {
 		basicauth {
 			import __CADDY_USERS_FILE__
 		}
 		reverse_proxy __CADDY_UPSTREAM__ {
 			header_up X-Authenticated-User {http.auth.user.id}
+			header_up -X-Commerce-Machine-Transport
 		}
+	}
+}
+
+# 仅供受限 SSH permitopen=127.0.0.1:8081；禁止直接转发到 FastAPI。
+http://127.0.0.1:8081 {
+	bind 127.0.0.1
+	@machine path /machine/v1/*
+	handle @machine {
+		reverse_proxy __CADDY_UPSTREAM__ {
+			header_up Host machine.internal
+			header_up -X-Authenticated-User
+			header_up X-Commerce-Machine-Transport loopback-proxy-v1
+		}
+	}
+	handle {
+		respond 404
 	}
 }

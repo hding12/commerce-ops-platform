@@ -1,0 +1,68 @@
+"""显式机器入口；复用 Application 角色权限，不允许退回浏览器认证。"""
+from __future__ import annotations
+
+import re
+import uuid
+from typing import Any
+
+from commerce_ops.application.contracts import Capability, ErrorCode
+from commerce_ops.application.contracts.capabilities import capabilities_for_role
+
+from .gate import ErrorResult, GateState, _single_header, _IDEMPOTENCY_RE
+
+PREFIX = "/machine/v1"
+TRANSPORT_HEADER = "x-commerce-machine-transport"
+TRANSPORT_VALUE = "loopback-proxy-v1"
+MACHINE_HOST = "machine.internal"
+OPERATIONS = {
+    ("GET", PREFIX + "/capabilities"): (None, Capability.READ),
+    ("GET", PREFIX + "/products"): ("catalog.read", Capability.READ),
+    ("GET", PREFIX + "/catalog/classifications"): ("catalog.read", Capability.READ),
+    ("GET", PREFIX + "/catalog/classification-suggestion"): ("catalog.read", Capability.READ),
+    ("POST", PREFIX + "/catalog/classifications"): ("catalog.classify", Capability.PRODUCT_WRITE),
+    ("POST", PREFIX + "/catalog/categories"): ("catalog.manage", Capability.ADMIN),
+}
+
+
+class MachineSecurityGate:
+    def __init__(self, service: Any, trusted_proxy_hosts: frozenset[str]) -> None:
+        self.service = service
+        self.trusted_proxy_hosts = trusted_proxy_hosts
+
+    def inspect(self, scope: dict[str, Any]) -> tuple[GateState | None, ErrorResult | None]:
+        def reject(status: int, reason: str) -> tuple[None, ErrorResult]:
+            code = {400: ErrorCode.INVALID_ARGUMENT, 401: ErrorCode.UNAUTHORIZED, 403: ErrorCode.FORBIDDEN}[status]
+            return None, ErrorResult(status, code, reason)
+
+        headers = scope.get("headers", [])
+        peer = scope.get("client")
+        if not peer or str(peer[0]).lower() not in self.trusted_proxy_hosts:
+            return reject(401, "untrusted_source")
+        if (_single_header(headers, "host") != MACHINE_HOST
+                or _single_header(headers, TRANSPORT_HEADER) != TRANSPORT_VALUE):
+            return reject(401, "machine_transport_required")
+        # Even empty/duplicate ambient credentials are forbidden; no browser fallback.
+        if any(k.lower() in (b"origin", b"cookie", b"x-authenticated-user") for k, _ in headers):
+            return reject(403, "machine_ambient_identity_forbidden")
+        auth = _single_header(headers, "authorization")
+        if not auth or not re.fullmatch(r"Bearer [A-Za-z0-9._~-]{32,512}", auth):
+            return reject(401, "machine_credential_invalid")
+        try:
+            identity = self.service.authenticate(auth[7:]) if self.service is not None else None
+        except Exception:
+            return reject(401, "machine_credential_invalid")
+        if identity is None:
+            return reject(401, "machine_credential_invalid")
+        operation = OPERATIONS.get((scope.get("method"), scope.get("path")))
+        if operation is None:
+            return reject(403, "machine_operation_not_allowed")
+        required_scope, capability = operation
+        if capability not in capabilities_for_role(identity.role) or (required_scope and required_scope not in identity.scopes):
+            return reject(403, "machine_scope_denied")
+        idem = None
+        if scope.get("method") == "POST":
+            idem = _single_header(headers, "idempotency-key")
+            if idem is None or _IDEMPOTENCY_RE.fullmatch(idem) is None:
+                return reject(400, "invalid_idempotency_key")
+        scope.setdefault("state", {})["machine_scopes"] = identity.scopes
+        return GateState(identity.actor, identity.role, MACHINE_HOST, uuid.uuid4().hex, idem), None

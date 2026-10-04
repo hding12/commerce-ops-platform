@@ -2,6 +2,19 @@
 
 本文对应机器访问合同 v1。机器调用复用商品分类 Application 服务和 SQLite 分类元数据；浏览器与机器调用共享同一份分类状态、版本、写门禁、审计和幂等记录。机器 API 提供受限 JSON 能力，不提供商品/Product Revision、SKU、库存、图片或渠道写操作。
 
+## 平台能力覆盖台账
+
+| 平台能力 | 现有界面能力 | 第一版机器能力 |
+| --- | --- | --- |
+| 商品库分类 | 搜索、树导航、单件/批量归类、管理员维护类目 | 已覆盖对应业务操作；视觉展开状态不属于机器合同 |
+| 商品卡片与图片 | 卡片主图、图片管理与查看 | 仅返回摘要和主图标识；不开放媒体读取/写入 |
+| 商品资料、原始描述、结构、尺码与 SKU | 按现有界面权限和工作流操作 | 未开放 |
+| 库存、成本与渠道分配 | 按现有界面权限、库存一致性和占用约束操作 | 未开放 |
+| 入库与 AI 辅助 | 按现有确认、证据、Proposal/Apply 及恢复流程操作 | 未开放 |
+| 渠道链接状态、上架计划与发布 | 按现有账号、角色和渠道写门禁操作 | 未开放，包括只读渠道查询 |
+
+“未开放”表示机器白名单不提供该能力，不能凭 Admin 角色改 URL 调用。后续每次扩展都要把对应界面的具体限制补入本台账，并以共享服务及测试证明一致。
+
 ## 入口与身份
 
 | 能力 | 浏览器 UI | 机器 API |
@@ -13,12 +26,12 @@
 | 类目树维护 | 管理员界面新建或调整名称、父类和排序 | `POST /machine/v1/catalog/categories`，管理员身份且有 `catalog.manage` scope |
 | 合同发现 | 页面控件按当前 GET 返回的 `can_write` / `can_manage` 显示或禁用 | `GET /machine/v1/capabilities` 返回本身份可执行操作、输入模式及上限 |
 
-机器请求必须来自显式配置的可信代理 peer，Host 为 `machine.internal`，并携带 `X-Commerce-Machine-Transport: loopback-proxy-v1` 与 `Authorization: Bearer <synthetic-token>`。示例 token 只用于测试，至少 32 个合法字符；真实 token 由调用端安全配置提供，不应写入文档或日志。机器请求拒绝 `Origin`、`Cookie`、`X-Authenticated-User`，也不会回退浏览器身份。除能力表列出的精确 method/path 组合外，其余机器路由均拒绝。浏览器仍使用原来的 `X-Authenticated-User`、可信代理与 Host 校验；浏览器写操作仍需要 CSRF token，机器凭证不会绕过浏览器 CSRF。
+后端机器请求必须来自显式配置的可信代理 peer，Host 为 `machine.internal`，并携带内部传输标记与 Bearer 认证。Host 和 `X-Commerce-Machine-Transport: loopback-proxy-v1` **由专用回环 Caddy 覆盖**，运营客户端只提供 Bearer，不直接访问后端或伪造代理头。真实 token 只能由管理员签发并从受限文件读取，不应写入文档或日志。机器请求拒绝 `Origin`、`Cookie`、`X-Authenticated-User`，也不会回退浏览器身份。除能力表列出的精确 method/path 组合外，其余机器路由均拒绝。浏览器仍使用原来的可信代理身份与 Host 校验；浏览器写操作仍需要 CSRF token，机器凭证不会绕过浏览器 CSRF。
 
 ## 业务约束
 
 - 分类是独立导航元数据，不等于 `Product Type` 或渠道类目。分类写入不创建 Product Revision，不改变 SKU、库存或渠道计划；未分类/未知建议不阻断商品入库或渠道发布。
-- 分类查询需 `READ`。单件与批量归类需 `PRODUCT_WRITE`、`catalog.classify` scope 和维护写门禁；类目维护需 `ADMIN` 与 `catalog.manage` scope。角色本身不足以扩大 token scope。
+- 两个入口的分类查询均需 `READ`，归类均需 `PRODUCT_WRITE` 和维护写门禁，类目维护均需 `ADMIN`。机器侧额外分别要求 `catalog.read`、`catalog.classify`、`catalog.manage` scope，角色本身不足以扩大 token scope。
 - 每次分类更新对象精确包含 `product_key`、`category_id`（字符串或 `null`）和 `expected_version`（非负整数）。批次至少 1 条、最多 100 条；不得重复商品 key；商品必须存在；分类节点必须存在。`null` 是人工明确标记待分类。
 - `change_reason` 必须是非空、去除两端空白后且不含控制字符的字符串。请求不接受额外字段。商品搜索参数只允许单次出现的 `q`、`category_id`、`limit`、`offset`；`limit` 为 1–100，默认 100，`offset` 为非负整数。搜索是商品 key 与名称的大小写不敏感子串匹配。
 - 分类版本使用逐商品 CAS：当前版本必须等于 `expected_version`，写成功后加一。任一批次成员冲突时整批不写。未写过的分类版本为 0。
@@ -41,7 +54,7 @@
 
 ## 代表性调用形状
 
-以下仅为合成数据示意，不含任何真实 token：
+以下为专用代理到后端的合成请求示意，不是让客户端直连后端的命令，不含任何真实 token。客户端操作见 [运行说明](operations.md)。
 
 ```http
 GET /machine/v1/catalog/classifications HTTP/1.1

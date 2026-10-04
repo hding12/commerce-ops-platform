@@ -39,6 +39,8 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 ## V2 数据根与运行态
 
+商品分类机器访问是用户批准的受限入口，合同与界面能力对照见 [机机访问方案](plans/machine-access/2026-10-04-catalog-v1.md)。必须复用既有 Application 业务约束；新增机器操作须补齐对照、权限与验收，不允许通用透传或绕过生产门禁。
+
 - 统一环境变量：`COMMERCE_OPS_DATA_ROOT`（正式运行态数据根：Files + SQLite）、`COMMERCE_OPS_SECRETS_ROOT`（凭证/API Key）。
 - CLI / FastAPI / Worker 启动时必须解析到同一数据根，不一致则启动失败；测试必须使用显式临时数据根。
 - 本机正式数据示意：`../mercado-ops-data/`（源码目录的兄弟目录）；服务器示意：数据 `/var/lib/commerce-ops-platform/`、配置 `/etc/commerce-ops-platform/`、凭证 `/etc/commerce-ops-platform/secrets/`。

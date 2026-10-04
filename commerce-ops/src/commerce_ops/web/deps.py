@@ -34,10 +34,19 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "request identity was not established",
             details={"reason": "missing_identity"},
         )
+    capabilities = capabilities_for_role(role)
+    machine_scopes = getattr(state, "machine_scopes", None)
+    if machine_scopes is not None:
+        allowed = {Capability.READ}
+        if "catalog.classify" in machine_scopes:
+            allowed.add(Capability.PRODUCT_WRITE)
+        if "catalog.manage" in machine_scopes:
+            allowed.add(Capability.ADMIN)
+        capabilities = capabilities.intersection(allowed)
     return ExecutionContext(
         actor=actor,
         source=_WEB_SOURCE,
-        capabilities=capabilities_for_role(role),
+        capabilities=capabilities,
         request_id=getattr(state, "request_id", None),
         idempotency_key=getattr(state, "idempotency_key", None),
     )

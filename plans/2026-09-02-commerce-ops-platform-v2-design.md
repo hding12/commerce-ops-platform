@@ -56,7 +56,7 @@
 ### 1.3 非目标（Out of Scope）
 
 - 不引入：PostgreSQL、Redis、Kafka、微服务、SPA 重写、Node 工具链、多租户。
-- 不建设：外部 Agent API、Agent Token/Scope、Agent 自主操作、公共用户、注册/找回密码/邀请/邮箱验证。
+- 不建设通用 Agent 自主操作、公共用户、注册/找回密码/邀请/邮箱验证。2026-10-04 用户批准例外：商品分类受限机器 API、独立短期凭证与 scope；范围及约束见 [商品分类机器访问合同](machine-access/2026-10-04-catalog-v1.md)，不得扩展为任意 API 透传。
 - 首版渠道只完整接入 Mercado Libre 与 Paris；Walmart、Ripley、Falabella 保留现有独立工具与兼容入口，核心稳定后再逐个接入统一 Channel Service。
 - Mercado 订单、投诉、取消诊断、Insights、Ads 等原有功能不整体迁入 Product Browser；继续保留渠道项目 CLI 能力。
 - 不做通用“历史上架经验规则库”、规则编辑界面或 AI 判断系统；实施前由人工复盘既有 Paris/Mercado 上架实测，以确定性校验、适配器结构与定向测试承载已知教训。
@@ -793,7 +793,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 - 订单、投诉、取消诊断、Insights、Ads 的商品页化（保留渠道项目 CLI 能力）；Ads 模块权限与账号范围授权。
 - Walmart、Ripley、Falabella 接入统一 Channel Service；Group/跨商品自定义分组 `CUSTOM_GROUPS`。
-- 外部 Agent API / Agent Token / Agent Scope / Agent 自主操作。
+- 除 2026-10-04 批准的商品分类机器入口外，通用外部 Agent API 与自主操作仍不在范围内。`commerce-ops ops` 是远程 HTTP 客户端，不是直连 Application 的维护 CLI；服务器认证后以 `source=web`、`actor=machine:<name>` 执行。凭证签发/撤销仍为 Admin-only 维护操作。业务权限、CAS、幂等、维护门禁、审计均与浏览器共用。
 - 多租户/账号级数据隔离；供应商资料模块。
 - 渠道销售扣减、退货、渠道预占/释放流水类型；订单库存联动。
 - 汇率换算、加权成本、利润/会计库存价值、非 CLP 币种。

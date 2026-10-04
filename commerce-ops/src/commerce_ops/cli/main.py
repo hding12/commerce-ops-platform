@@ -467,6 +467,10 @@ def main(
     if registrar is None:
         registrar_impl = Registrar()
         register_default_commands(registrar_impl, include_channel=True)
+        from .machine_identity import machine_identity_command
+        from .ops_client import ops_client_command
+        registrar_impl.register(machine_identity_command())
+        registrar_impl.register(ops_client_command())
     else:
         registrar_impl = registrar
     return _run(registrar_impl, effective_argv, dispatch)
