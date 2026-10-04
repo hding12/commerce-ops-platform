@@ -167,6 +167,39 @@ def test_cli_writes_private_token_file_and_never_prints_token(identity_runtime, 
     assert "token_sha256" not in revoke_output and token not in revoke_output
 
 
+def test_leading_hyphen_random_id_component_remains_cli_revoke_safe(identity_runtime, tmp_path, monkeypatch, capsys):
+    _, service, _, _ = identity_runtime
+
+    generated = 0
+
+    def leading_hyphen_token(length):
+        nonlocal generated
+        generated += 1
+        return "-" + f"{generated:02d}" + ("a" * max(0, length * 4 // 3 - 3))
+
+    monkeypatch.setattr("commerce_ops.application.system.machine_identity.secrets.token_urlsafe", leading_hyphen_token)
+
+    class Authorization:
+        def require_system_operator(self):
+            return None
+
+    context = MachineIdentityCommandContext(service, Authorization(), lambda: "os-admin")
+    token_path = tmp_path / "private" / "identity.token"
+    token_path.parent.mkdir(mode=0o700)
+    assert run(
+        ["issue", "--name", "worker", "--role", "viewer", "--scope", "catalog.read", "--expires-in-seconds", "60", "--reason", "approved", "--token-file", str(token_path)],
+        lambda: context,
+    ) == 0
+    issued_output = capsys.readouterr().out
+    credential_id = json.loads(issued_output)["credential"]["credential_id"]
+    assert credential_id.startswith("mc_-")
+    assert run(
+        ["revoke", "--credential-id", credential_id, "--reason", "retired"],
+        lambda: context,
+    ) == 0
+    assert json.loads(capsys.readouterr().out)["credential"]["revoked"] is True
+
+
 def test_token_file_rejects_symlink_and_unsafe_parent(tmp_path):
     private = tmp_path / "private"
     private.mkdir(mode=0o700)

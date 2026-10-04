@@ -186,7 +186,9 @@ class MachineIdentityService:
         now = float(self._clock())
         if not math.isfinite(now) or now < 0:
             raise ConfigurationError("machine identity clock is invalid", details={"reason": "invalid_clock"})
-        credential_id = secrets.token_urlsafe(18)
+        # Fixed alphabetic prefix ensures the CLI value is safe after --credential-id,
+        # even when the random token_urlsafe component begins with '-'.
+        credential_id = f"mc_{secrets.token_urlsafe(18)}"
         secret = secrets.token_urlsafe(32)
         token = f"m1.{credential_id}.{secret}"
         credential = MachineCredential(credential_id, clean_name, parsed_role, clean_scopes, now, now + expires_in_seconds, None)
