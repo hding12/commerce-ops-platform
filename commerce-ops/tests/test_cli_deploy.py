@@ -1102,6 +1102,33 @@ def test_update_success_swaps_release_and_tokens(
     assert not list(parent.glob("commerce-ops.previous-*"))
 
 
+def test_update_preserves_channel_attribute_profile_in_env(
+    tmp_path: Path, fake_caddy: Path, release2: Path
+) -> None:
+    """真实 update 序列化应保留显式渠道属性模型覆盖。"""
+    ctx, roots, config_root, _release_root = applied_ctx(tmp_path, fake_caddy)
+    env_path = config_root / "commerce-ops.env"
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8")
+        + "CHANNEL_ATTRIBUTE_AI_MODE=text_p2\n"
+        + "CHANNEL_ATTRIBUTE_AI_MODEL=openai/gpt-6-luna\n",
+        encoding="utf-8",
+    )
+    ctx2 = m.DeployContext(roots=roots, runner=ctx.runner, out=io.StringIO())  # type: ignore[attr-defined]
+
+    assert run(
+        ctx2,
+        "update",
+        release_dir=str(release2),
+        release_id="rel-v2",
+        app_version="0.2.0",
+    ) == 0
+
+    env_text = env_path.read_text(encoding="utf-8")
+    assert "CHANNEL_ATTRIBUTE_AI_MODE=text_p2\n" in env_text
+    assert "CHANNEL_ATTRIBUTE_AI_MODEL=openai/gpt-6-luna\n" in env_text
+
+
 def test_update_noop_same_release(tmp_path: Path, fake_caddy: Path, release1: Path) -> None:
     ctx, roots, config_root, _rel = installed_ctx(tmp_path, fake_caddy, release=release1)
     add_users_file(config_root)
@@ -1137,7 +1164,14 @@ def test_update_rolls_back_release_env_config_on_failure(
     tmp_path: Path, fake_caddy: Path, release2: Path
 ) -> None:
     ctx, roots, config_root, release_root = applied_ctx(tmp_path, fake_caddy)
-    env_before = (config_root / "commerce-ops.env").read_bytes()
+    env_path = config_root / "commerce-ops.env"
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8")
+        + "CHANNEL_ATTRIBUTE_AI_MODE=text_p2\n"
+        + "CHANNEL_ATTRIBUTE_AI_MODEL=openai/gpt-6-luna\n",
+        encoding="utf-8",
+    )
+    env_before = env_path.read_bytes()
     state_before = state_of(config_root)
     caddy_before = (config_root / "caddy" / "Caddyfile").read_bytes()
     runner = ctx.runner  # type: ignore[attr-defined]
@@ -1152,7 +1186,7 @@ def test_update_rolls_back_release_env_config_on_failure(
     # release 换回 v1、env/state/caddy 恢复
     store_template = (release_root / "share" / "deploy" / "caddy" / "Caddyfile.template").read_text(encoding="utf-8")
     assert "# v1 marker line" in store_template
-    assert (config_root / "commerce-ops.env").read_bytes() == env_before
+    assert env_path.read_bytes() == env_before
     assert (config_root / "caddy" / "Caddyfile").read_bytes() == caddy_before
     restored = state_of(config_root)
     assert (restored.release_id, restored.app_version) == (state_before.release_id, state_before.app_version)

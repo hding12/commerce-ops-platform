@@ -17,7 +17,8 @@
 - 错误面：复用平台稳定错误模型（``ConfigurationError`` 等）；公开 message 不含路径值、
   输入值或秘密内容（details 携带稳定 reason token）。
 - 确定性：所有渲染/校验为纯函数，重复调用字节一致（渲染快照据此测试）。
-- 本模块只用 Python 标准库 + 平台错误模型（``commerce_ops.application.contracts.errors``）。
+- 本模块使用 Python 标准库、平台错误模型与渠道属性配置 resolver；profile 校验复用
+  ``commerce_ops.cli.channel_attribute_settings`` 的正式入口。
 
 公共 API（冻结面；新增须 Codex 审核）：
 - 常量：``SERVICE_USER``/``SERVICE_GROUP``、``FORBIDDEN_PORTS``、冻结默认路径
@@ -51,6 +52,12 @@ from dataclasses import dataclass
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ConfigurationError,
+)
+from commerce_ops.cli.channel_attribute_settings import (
+    CHANNEL_ATTRIBUTE_AI_MODE,
+    CHANNEL_ATTRIBUTE_AI_MODEL,
+    CHANNEL_ATTRIBUTE_TEXT_MODE,
+    resolve_channel_attribute_settings,
 )
 
 # ---------------------------------------------------------------------------
@@ -117,6 +124,14 @@ ENV_TEMPLATE_KEYS: tuple[str, ...] = (
     "RELEASE_ID",
     "APP_VERSION",
 )
+
+# 可被显式 env 文件启用的成对覆盖，不加入默认模板键集；legacy env 与新模板默认
+# 缺失时都保留既有 profile。序列化键序由 ENV_CONFIG_KEYS 统一维护。
+OPTIONAL_ENV_TEMPLATE_KEYS: tuple[str, ...] = (
+    CHANNEL_ATTRIBUTE_AI_MODE,
+    CHANNEL_ATTRIBUTE_AI_MODEL,
+)
+ENV_CONFIG_KEYS: tuple[str, ...] = ENV_TEMPLATE_KEYS + OPTIONAL_ENV_TEMPLATE_KEYS
 
 #: 商品入库 AI 三项 env 键的**非敏感**占位默认（S7-01ac；模板默认值；example.invalid
 #: 为保留反例域名——正式部署必须替换；模型/引用为明显占位形态，不落真实模型账号）。
@@ -278,6 +293,8 @@ class EnvConfig:
     intake_ai_base_url: str
     intake_ai_model: str
     intake_ai_credential_ref: str
+    channel_attribute_ai_mode: str | None
+    channel_attribute_ai_model: str | None
     caddy_public_addr: ListenSpec
     caddy_upstream: ListenSpec
     caddy_bin: str
@@ -302,7 +319,7 @@ class EnvConfig:
         missing = [key for key in ENV_TEMPLATE_KEYS if key not in mapping]
         if missing:
             raise _config("部署 env 键不完整", reason=REASON_MISSING_KEY)
-        unknown = sorted(set(mapping) - set(ENV_TEMPLATE_KEYS))
+        unknown = sorted(set(mapping) - set(ENV_CONFIG_KEYS))
         if unknown:
             raise _config("部署 env 包含未冻结的键", reason=REASON_UNKNOWN_KEY)
 
@@ -335,6 +352,13 @@ class EnvConfig:
         intake_ai_credential_ref = _clean_env_text_value(
             mapping["INTAKE_AI_CREDENTIAL_REF"], key="INTAKE_AI_CREDENTIAL_REF"
         )
+        if CHANNEL_ATTRIBUTE_AI_MODEL in mapping:
+            normalized_mapping = dict(mapping)
+            normalized_mapping[CHANNEL_ATTRIBUTE_AI_MODEL] = _clean_env_text_value(
+                mapping[CHANNEL_ATTRIBUTE_AI_MODEL], key=CHANNEL_ATTRIBUTE_AI_MODEL
+            )
+            mapping = normalized_mapping
+        channel_attribute_settings = resolve_channel_attribute_settings(mapping)
         public_addr = _parse_listen(
             mapping["CADDY_PUBLIC_ADDR"], key="CADDY_PUBLIC_ADDR", forbid=True
         )
@@ -353,6 +377,14 @@ class EnvConfig:
             intake_ai_base_url=intake_ai_base_url,
             intake_ai_model=intake_ai_model,
             intake_ai_credential_ref=intake_ai_credential_ref,
+            channel_attribute_ai_mode=(
+                CHANNEL_ATTRIBUTE_TEXT_MODE if channel_attribute_settings is not None else None
+            ),
+            channel_attribute_ai_model=(
+                channel_attribute_settings.model
+                if channel_attribute_settings is not None
+                else None
+            ),
             caddy_public_addr=public_addr,
             caddy_upstream=upstream,
             caddy_bin=caddy_bin,
@@ -362,7 +394,7 @@ class EnvConfig:
 
     def as_env_mapping(self) -> dict[str, str]:
         """冻结键序的规范字符串映射（供 env 落盘/渲染与测试断言）。"""
-        return {
+        values = {
             "COMMERCE_OPS_DATA_ROOT": self.data_root,
             "COMMERCE_OPS_SECRETS_ROOT": self.secrets_root,
             "COMMERCE_OPS_CADDY_USERS_FILE": self.caddy_users_file,
@@ -377,6 +409,10 @@ class EnvConfig:
             "RELEASE_ID": self.release_id,
             "APP_VERSION": self.app_version,
         }
+        if self.channel_attribute_ai_mode is not None:
+            values[CHANNEL_ATTRIBUTE_AI_MODE] = self.channel_attribute_ai_mode
+            values[CHANNEL_ATTRIBUTE_AI_MODEL] = self.channel_attribute_ai_model or ""
+        return {key: values[key] for key in ENV_CONFIG_KEYS if key in values}
 
 
 @dataclass(frozen=True, slots=True)

@@ -168,6 +168,16 @@ def test_env_template_keys_match_frozen_order() -> None:
     raw = m.parse_env_text(template)  # 未渲染模板仍可解析（占位符无控制字符）
     placeholder_keys = sorted(k for k, v in raw.items() if "__" in v)
     assert placeholder_keys == ["APP_VERSION", "RELEASE_ID"]
+    assert "CHANNEL_ATTRIBUTE_AI_MODE" not in raw
+    assert "CHANNEL_ATTRIBUTE_AI_MODEL" not in raw
+    rendered = m.render_env_template(
+        template, release_id=RELEASE_ID, app_version=APP_VERSION
+    )
+    cfg = m.EnvConfig.parse(m.parse_env_text(rendered))
+    assert cfg.channel_attribute_ai_mode is None
+    assert cfg.channel_attribute_ai_model is None
+    assert "# CHANNEL_ATTRIBUTE_AI_MODE=text_p2" in template
+    assert "# CHANNEL_ATTRIBUTE_AI_MODEL=openai/gpt-6-luna" in template
 
 
 def test_env_template_intake_keys_non_sensitive_defaults() -> None:
@@ -215,13 +225,17 @@ def test_env_config_intake_keys_parse_and_roundtrip() -> None:
         "INTAKE_AI_BASE_URL",
         "INTAKE_AI_MODEL",
         "INTAKE_AI_CREDENTIAL_REF",
+        "CHANNEL_ATTRIBUTE_AI_MODE",
+        "CHANNEL_ATTRIBUTE_AI_MODEL",
     ):
-        del legacy[key]
+        legacy.pop(key, None)
     legacy_cfg = m.EnvConfig.parse(legacy)
     assert legacy_cfg.intake_ai_base_url == m.DEFAULT_INTAKE_AI_BASE_URL
     assert legacy_cfg.intake_ai_model == m.DEFAULT_INTAKE_AI_MODEL
     assert legacy_cfg.intake_ai_credential_ref == m.DEFAULT_INTAKE_AI_CREDENTIAL_REF
-    assert list(legacy_cfg.as_env_mapping()) == list(m.ENV_TEMPLATE_KEYS)
+    legacy_emitted = legacy_cfg.as_env_mapping()
+    assert "CHANNEL_ATTRIBUTE_AI_MODE" not in legacy_emitted
+    assert "CHANNEL_ATTRIBUTE_AI_MODEL" not in legacy_emitted
 
 
 def test_env_config_intake_blank_or_placeholder_rejected() -> None:
@@ -239,6 +253,54 @@ def test_env_config_intake_blank_or_placeholder_rejected() -> None:
         with pytest.raises(ConfigurationError) as err:
             m.EnvConfig.parse(placeholder)
         _assert_config_error(err.value, m.REASON_LEFT_PLACEHOLDER)
+
+
+def test_env_config_channel_attribute_profile_roundtrips_and_legacy_stays_legacy() -> None:
+    """渠道属性配置按 resolver 规则成对解析；旧 env 序列化时不注入空键。"""
+    configured = _env_mapping(
+        CHANNEL_ATTRIBUTE_AI_MODE="text_p2",
+        CHANNEL_ATTRIBUTE_AI_MODEL="openai/gpt-6-luna",
+    )
+    cfg = m.EnvConfig.parse(configured)
+    emitted = cfg.as_env_mapping()
+    assert emitted["CHANNEL_ATTRIBUTE_AI_MODE"] == "text_p2"
+    assert emitted["CHANNEL_ATTRIBUTE_AI_MODEL"] == "openai/gpt-6-luna"
+    assert list(emitted) == list(m.ENV_CONFIG_KEYS)
+    assert m.EnvConfig.parse(emitted).as_env_mapping() == emitted
+
+    legacy = _env_mapping()
+    legacy.pop("CHANNEL_ATTRIBUTE_AI_MODE", None)
+    legacy.pop("CHANNEL_ATTRIBUTE_AI_MODEL", None)
+    legacy_emitted = m.EnvConfig.parse(legacy).as_env_mapping()
+    assert "CHANNEL_ATTRIBUTE_AI_MODE" not in legacy_emitted
+    assert "CHANNEL_ATTRIBUTE_AI_MODEL" not in legacy_emitted
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"CHANNEL_ATTRIBUTE_AI_MODE": "text_p2"},
+        {"CHANNEL_ATTRIBUTE_AI_MODEL": "openai/gpt-6-luna"},
+        {"CHANNEL_ATTRIBUTE_AI_MODE": "", "CHANNEL_ATTRIBUTE_AI_MODEL": "openai/gpt-6-luna"},
+        {"CHANNEL_ATTRIBUTE_AI_MODE": "text_p2", "CHANNEL_ATTRIBUTE_AI_MODEL": "  "},
+        {"CHANNEL_ATTRIBUTE_AI_MODE": "vision", "CHANNEL_ATTRIBUTE_AI_MODEL": "openai/gpt-6-luna"},
+        {"CHANNEL_ATTRIBUTE_AI_MODE": "text_p2", "CHANNEL_ATTRIBUTE_AI_MODEL": "__MODEL__"},
+        {
+            "CHANNEL_ATTRIBUTE_AI_MODE": "text_p2",
+            "CHANNEL_ATTRIBUTE_AI_MODEL": "openai/gpt-6-luna",
+            "CHANNEL_ATTRIBUTE_AI_PROFILE": "unknown",
+        },
+    ],
+)
+def test_env_config_channel_attribute_profile_rejects_invalid_or_unknown_keys(
+    overrides: dict[str, str],
+) -> None:
+    mapping = _env_mapping()
+    mapping.pop("CHANNEL_ATTRIBUTE_AI_MODE", None)
+    mapping.pop("CHANNEL_ATTRIBUTE_AI_MODEL", None)
+    mapping.update(overrides)
+    with pytest.raises(ConfigurationError):
+        m.EnvConfig.parse(mapping)
 
 
 # ---------------------------------------------------------------------------

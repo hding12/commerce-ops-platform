@@ -76,7 +76,7 @@ from commerce_ops.cli.deploy_assets import (
     DEFAULT_ENV_FILE,
     DEFAULT_RELEASE_ROOT,
     DEFAULT_SECRETS_ROOT,
-    ENV_TEMPLATE_KEYS,
+    ENV_CONFIG_KEYS,
     REQUIRED_ASSETS,
     SERVICE_GROUP,
     SERVICE_USER,
@@ -425,12 +425,14 @@ def parse_env_config(
 
 
 def canonical_env_text(cfg: EnvConfig) -> str:
-    """把 ``EnvConfig`` 序列化为规范 KEY=VALUE 文本（冻结键序；供 update 改写）。"""
+    """按冻结键序序列化 env；旧配置未启用的可选 profile 键保持省略。"""
     mapping = cfg.as_env_mapping()
-    unknown = sorted(set(mapping) - set(ENV_TEMPLATE_KEYS))
+    unknown = sorted(set(mapping) - set(ENV_CONFIG_KEYS))
     if unknown:
         raise _cfg("env 映射含未冻结键", reason=REASON_ENV_INVALID)
-    return "".join(f"{key}={mapping[key]}\n" for key in ENV_TEMPLATE_KEYS)
+    return "".join(
+        f"{key}={mapping[key]}\n" for key in ENV_CONFIG_KEYS if key in mapping
+    )
 
 
 def render_env_text(

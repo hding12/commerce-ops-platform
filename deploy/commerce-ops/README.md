@@ -36,7 +36,7 @@ release 目录（build-release.sh 产物，安装目标 /opt/commerce-ops）布�
 
 统一数据根：`COMMERCE_OPS_DATA_ROOT=/var/lib/commerce-ops-platform`、
 `COMMERCE_OPS_SECRETS_ROOT=/etc/commerce-ops-platform/secrets`（二者相同/嵌套一律 fail-closed）。
-`env`/`units`/`caddy` 内的模板**只含默认值与占位符，不含真实值、密码或哈希**；真实值只在
+`env`/`units`/`caddy` 内的模板**只含安全默认值与占位符，不含凭证、密码或哈希**；真实值只在
 安装/用户命令运行时由管理员输入或由 CLI 原子写入。
 
 ## 2. 目录、用户与权限（冻结矩阵摘要）
@@ -226,3 +226,13 @@ install/update --release-dir` 在任何复制/服务账号/CSRF/目录动作前�
   受控常量（`commerce_ops.cli.intake_settings`），**env 不能注入任意 prompt 或 secret**。
 - 变更 env 后执行 `commerce-ops deploy apply` 生效；`web serve` 缺三项、base URL 非
   HTTPS/回环、坏 model/ref 或内置商品类型目录为空时，都会在引导/业务写之前稳定失败。
+
+## 8.1 渠道属性文本模型覆盖（可选）
+
+部署 env 可选成对配置 `CHANNEL_ATTRIBUTE_AI_MODE=text_p2` 与
+`CHANNEL_ATTRIBUTE_AI_MODEL=openai/gpt-6-luna`。模板中只注释示范这对设置，新安装默认沿用
+既有 profile；需要启用时应在 env 文件中取消注释并保留成对值。两项规则由
+`commerce_ops.cli.channel_attribute_settings.resolve_channel_attribute_settings` 校验；
+缺少两键时保留既有渠道属性 profile，半配或空值会 fail-closed，未知键仍拒绝。旧 env
+缺少这两项时，`deploy update` 不会补写键，成功更新与失败
+回滚都会保留当前解析结果。该设置只选择渠道属性文本建议模型，不改变 Intake 模型配置。
