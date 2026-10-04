@@ -1,6 +1,6 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-10-04
+> 更新时间：2026-10-05
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
@@ -9,10 +9,10 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-04，Linux 源码 `262157e18c495cdb3ead2ca3c5d6af0af45a4d6e`，release `channel-attributes-262157e`；渠道文本属性 P2 已启用，666 项测试与 13 维门禁通过。Admin 已显式开启写入，重启后 `write_enabled`；mingyue/dzk `can_write=true`，未认证 HTTP 401。见 [渠道研究集成交付](2026-10-04-channel-research-integration.md)。
+- 最新部署：2026-10-05，Linux 源码 `c7bad27c857284ff9dc6af824c7bdf0ec736c94c`，release `machine-catalog-c7bad27`，schema 21。462 项 Linux 定向测试、真实 Caddy 与 13 维门禁通过。Admin 显式恢复写入，重启后 `write_enabled`；mingyue/dzk `can_write=true`。专用机器隧道及权限拒绝已实测，见 [商品分类机器访问验收](2026-10-04-machine-catalog-v1.md)。
 - 最新模型配置：2026-10-04，渠道属性独立设置 `text_p2` / `openai/gpt-6-luna`，真实合成文本验证通过；Intake 三项配置在部署前后逐字一致，仍沿用此前 `qwen/qwen3.8-27b` 与 150 KB 路径，本轮不重新验收视觉入库。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
-- 2026-10-04 后续迭代：商品分类机器访问已完成本地实现及合成双入口闭环，见 [本轮验收与待部署项](2026-10-04-machine-catalog-v1.md)。当前 SSH 22 / HTTP 8080 从执行环境连接超时，未进行远端 Linux 构建、迁移或部署；上方部署与写入状态是此前核验记录，不据此推断当前服务器状态。
+- 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。
 
 ## 2. 各 Stage 进度
 

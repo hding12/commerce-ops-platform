@@ -1,6 +1,6 @@
-# 商品分类机器访问第一版本地验收
+# 商品分类机器访问第一版验收与部署
 
-状态：本地实现与闭环通过，生产部署待网络恢复。正式业务数据、用户账号和生产写门禁未改动；未推送 GitHub。
+状态：2026-10-05 完成 Linux 部署、schema 21 迁移与专用机器入口开通。部署源码 `c7bad27c857284ff9dc6af824c7bdf0ec736c94c`；Admin 按验收门禁恢复写入，重启后 mingyue/dzk 均可写。未推送 GitHub。
 
 ## 交付
 
@@ -37,8 +37,24 @@
 
 临时浏览器页面和服务已关闭，合成 token 已删除。实现未读取真实凭证内容、生产日志、订单或正式商品数据；连接探测仅使用既有 SSH key 路径，没有输出其内容。
 
-## 未完成与下一步
+## 远端 Linux 部署与验收（2026-10-05）
 
-服务器 SSH 连接超时，沙箱外重试同样失败，HTTP healthz 也超时；因此没有远端 Linux 构建、正式 schema 21 迁移、Caddy 更新、受限 SSH 账号开通、正式机器凭证签发或账号写权限复核。
+连接曾因直连路径不稳定中断；恢复后使用本次专用 SSH 复用连接。Linux 从同一提交干净副本按 `build-release.sh`、frozen / no-editable / 系统 Python 3.12 构建，13 个变更安装文件及部署模板逐字核对通过。相关 `pytest -q -p no:cacheprovider` 在显式临时数据/凭证根执行：**462 passed，2 个第三方弃用 warning，exit 0，32.47s**。测试范围包括机器身份、真实 Caddy、客户端、分类 API、SQLite 迁移、bootstrap、部署、写入授权、维护门禁与 security acceptance；不与本地重叠批次相加。
 
-恢复连接后按既有 Linux 发布流程：备份与维护 → 构建/迁移/发布 → 当前代码与配置绑定验收 → Admin 显式恢复写入 → 配置专用无 shell SSH 转发账号 → 签发最小范围凭证 → 只读验证正式分类查询及 mingyue/dzk 既有权限。业务写闭环已用合成数据验证，不为验收随意改正式商品分类。SSH 的实际禁 shell/禁其它端口仍属部署验收待办，不能用文档配置代替验证。
+进入维护后停止 Web/Worker，备份旧 release、非秘密配置和 SQLite 一致快照，再经原迁移器在同一事务从 20 升至 21。迁移前后所有既有业务表内容指纹一致，integrity/foreign-key 检查通过，商品文件未修改。磁盘限制下没有复制 2.4 GB 商品文件；该数据库快照只用于本次切换阶段回退，**恢复写入后不得直接覆盖新业务数据**，后续回退须先核对新增写入并制定恢复方案。
+
+官方 `deploy update` 成功，13 维验收报告通过，Admin `system enable-writes` 后重启 Web/Worker，实测：
+
+- `write_enabled`，system status 4 项检查、0 errors、0 warnings；mingyue/dzk `can_write=true`。
+- 普通未登录入口 401；公网 `/machine` 和 `/machine/v1/capabilities` 即使伪造内部身份头仍 404。
+- FastAPI 8000 与机器代理 8081 均只监听 `127.0.0.1`；原公网入口 8080 保留。
+- 新专用系统账号没有 shell/sudo，仅公钥认证、仅允许本地转发至 8081；真实 SSH shell、8000/22 转发及 reverse forwarding 均被拒绝。`sshd -t` 和有效配置核对通过，公钥文件 root 拥有且只读。
+- 实际 `ops discover/catalog-list/classifications` 经受限 SSH 隧道成功。缺凭证 401，Origin 混入、Admin 类目管理、未知操作均 403。
+- 短期验收凭证撤销后下一请求立即 401，临时明文清理；运营凭证 Editor + catalog.read/catalog.classify，有效期七天，保存在本机私有 0600 文件，服务器不保留明文。
+- 渠道 AI 仍为 text_p2/openai/gpt-6-luna，Intake 仍为 qwen/qwen3.8-27b；部署前后非 release 配置不变。本轮无正式分类、商品、库存、SKU 或渠道 API 写入。
+
+验收 bundle：`/var/lib/commerce-ops-evidence/machine-catalog-c7bad27`；报告哈希 `25294cec7e46ba86583a08c8049a77b5476cbb1ad87b842475725e165a2221c5`。上线运行检查、SSH/HTTP 拒绝与吊销证据另存 `machine-catalog-c7bad27-operations`，不改动已授权 bundle；回滚材料保存在 `machine-catalog-c7bad27-rollback`，不含真实业务内容的本地摘要在 `/private/tmp/machine-catalog-rollout`。
+
+真实浏览器业务写闭环复用上方同版本合成验收；线上只读验证不随意改商品分类。未读取订单、生产日志或原始商品图片；本次仅按部署授权访问配置、数据库快照、机器凭证和分类只读摘要，凭证内容不进入聊天/文档/Git。
+
+收尾：已清理本次远端源码副本、测试 venv、候选 release 和传输 bundle；保留正式 release 与回滚材料。最终根盘剩余约 2.8 GB（91% 使用），服务全部 active，schema 21/21，无 pending journal。

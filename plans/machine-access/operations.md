@@ -87,3 +87,16 @@ commerce-ops ops --base-url http://127.0.0.1:18081 --token-file /secure-private-
 - 参数错误：修正字段、合法类目、层级或批次规模；规则与界面共用。
 
 当前图片查看仍通过商品库界面，机器摘要只提供主图摘要标识，不提供图片字节。机器没有库存、SKU、入库或渠道发布能力。服务端发现接口仅列出当前凭证可调用操作；新增能力必须同步对照文档及限制测试。
+
+## 已安装的本机运营入口
+
+本机已部署独立、non-editable 客户端，固定使用本次 release 对应依赖，不依赖临时 worktree，也不改已有开发虚拟环境。默认私有目录为 `~/.local/share/commerce-ops/machine-access/`；目录 0700，私钥和 token 0600，不纳入 Git。连接和客户端脚本在此目录，不含凭证正文。
+
+```sh
+~/.local/share/commerce-ops/machine-access/connect
+~/.local/share/commerce-ops/machine-access/catalog-ops discover
+~/.local/share/commerce-ops/machine-access/catalog-ops catalog-list --limit 100 --offset 0
+~/.local/share/commerce-ops/machine-access/catalog-ops classifications
+```
+
+`catalog-ops assign --input <绝对JSON路径> --idempotency-key <唯一键>` 沿用上文请求格式和错误处理。脚本不自动重试写入。当前七天凭证为 Editor + 查询/归类，类目树管理仍需 Admin；过期通过管理员 CLI 重新签发。后续运营任务先运行 `discover` 确认实际能力，不读取服务器数据根或借用管理员 SSH 密钥。连接信息及关闭隧道命令见本机私有目录内 README，凭证正文不复制到任务记录。
