@@ -147,6 +147,12 @@ def test_rendered_caddy_machine_proxy_is_loopback_scoped_and_overwrites_identity
                 child_env.pop(name, None)
             child_env["NO_PROXY"] = "127.0.0.1,localhost"
             child_env["no_proxy"] = child_env["NO_PROXY"]
+            xdg_config_home = scratch_path / "xdg-config"
+            xdg_data_home = scratch_path / "xdg-data"
+            xdg_config_home.mkdir()
+            xdg_data_home.mkdir()
+            child_env["XDG_CONFIG_HOME"] = str(xdg_config_home)
+            child_env["XDG_DATA_HOME"] = str(xdg_data_home)
             caddy_process = subprocess.Popen(
                 [binary, "run", "--config", str(config_file), "--adapter", "caddyfile"],
                 stdout=log_file, stderr=subprocess.STDOUT, env=child_env,
