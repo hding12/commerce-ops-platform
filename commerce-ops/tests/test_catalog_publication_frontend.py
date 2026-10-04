@@ -49,10 +49,11 @@ const tabs=new N(); const dialogStatus=new N(); const results=new N(); const tit
 dialog.parts={"[data-publication-tabs]":tabs,"[data-publication-dialog-status]":dialogStatus,"[data-publication-dialog-results]":results,"[data-publication-dialog-title]":title,"[data-publication-close]":close,"[data-publication-detail-link]":detailLink};
 globalThis.document={querySelectorAll:(selector)=>selector==="[data-catalog-publication]"?[card]:[],querySelector:(selector)=>selector==="[data-publication-dialog]"?dialog:null,createElement:(tag)=>new N(tag)};
 const calls=[];
+const longAccountName="<img src=x>"+"Tienda".repeat(48);
 globalThis.fetch=async (url,options={})=>{
   calls.push({url,options});
-  if (url==="/api/v1/channel/catalog-publications") return {ok:true,json:async()=>({data:{products:{"prod-1":{state:"published",pending_count:0,channels:[{channel:"mercado_libre",accounts:[{channel_account_key:"ml-a",display_name:"<img src=x>店铺"}]}]}}}})};
-  if (url==="/api/v1/channel/products/prod-1/listings") return {ok:true,json:async()=>({data:{product_key:"prod-1",accounts:[{channel_account_key:"ml-a",display_name:"<img src=x>店铺",status:"enabled"}],listings:[{listing_key:"local-1",channel:"mercado_libre",channel_account_key:"ml-a",product_key:"prod-1",external_listing_id:"EXT-1",lifecycle_status:"active"}]}})};
+  if (url==="/api/v1/channel/catalog-publications") return {ok:true,json:async()=>({data:{products:{"prod-1":{state:"published",pending_count:0,channels:[{channel:"mercado_libre",accounts:[{channel_account_key:"ml-a",display_name:longAccountName}]}]}}}})};
+  if (url==="/api/v1/channel/products/prod-1/listings") return {ok:true,json:async()=>({data:{product_key:"prod-1",accounts:[{channel_account_key:"ml-a",display_name:longAccountName,status:"enabled"}],listings:[{listing_key:"local-1",channel:"mercado_libre",channel_account_key:"ml-a",product_key:"prod-1",external_listing_id:"EXT-1",lifecycle_status:"active"}]}})};
   if (url.includes("/listings/ml-a/local-1")) return {ok:true,json:async()=>({data:{listing:{listing_key:"local-1",channel:"mercado_libre",channel_account_key:"ml-a",product_key:"prod-1",external_listing_id:"EXT-1"},query:{query_status:"succeeded",queried_at:"2026-10-05T00:00:00Z",snapshot:{observed_at:"2026-10-05T00:00:00Z",values:{channel_status:"active",permalink:"https://www.mercadolibre.cl/item/EXT-1"}}}}})};
   throw new Error(`unexpected fetch ${url}`);
 };
@@ -61,7 +62,7 @@ await import("./catalog_publication.mjs"); await tick(); await tick();
 assert.equal(calls.length,1,"page load only reads the local summary API");
 assert.equal(statusNode.textContent,"已发布");
 assert.equal(channels.children.length,1);
-assert.match(channels.textContent,/<img src=x>店铺/);
+assert.ok(channels.textContent.endsWith("Tienda".repeat(48)),"long account names remain present for wrapping");
 assert.equal(channels.querySelector?.("img"),null,"untrusted account labels are text, never markup");
 channels.children[0].click(); await tick(); await tick(); await tick();
 assert.equal(dialog.open,true,"channel detail opens a native dialog");

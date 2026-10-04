@@ -130,6 +130,7 @@
   cursor: pointer;
   text-align: left;
 }
+.catalog-publication-channel { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
 .catalog-publication-channel:hover,
 .catalog-publication-channel:focus-visible,
 .catalog-publication-tab:hover,
