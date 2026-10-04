@@ -560,7 +560,9 @@ class ChannelOptionalAttributeService:
     ) -> EvidencePreview:
         candidates = _optional_candidates(schema, category_id, include_required_gender=True)
         variant_candidates = _variant_candidates(schema, category_id)
-        allowed = {item.attribute_id for item in (*candidates, *variant_candidates)}
+        product_ids = {item.attribute_id for item in candidates}
+        variant_ids = {item.attribute_id for item in variant_candidates}
+        variant_keys = set(_variant_keys(snapshot.context)) if variant_candidates else set()
         preview = build_evidence_preview(
             source_description=snapshot.source_description,
             product_key=product_key, source_revision_id=source_revision_id,
@@ -568,7 +570,10 @@ class ChannelOptionalAttributeService:
             binding=self._evidence_binding(context, self._profile, schema, candidates, variant_candidates),
             issued_at=issued_at,
         )
-        claims = tuple(claim for claim in preview.claims if claim.attribute_id in allowed)
+        claims = tuple(claim for claim in preview.claims
+                       if (claim.scope == "product" and claim.attribute_id in product_ids)
+                       or (claim.scope == "variant" and claim.attribute_id in variant_ids
+                           and claim.variant_key in variant_keys))
         preview = EvidencePreview(
             preview.preview_id, preview.claims,
             preview.excluded_count + len(preview.claims) - len(claims),
@@ -585,7 +590,7 @@ class ChannelOptionalAttributeService:
     ) -> EvidencePreview:
         from commerce_ops.application.channel.attribute_evidence import EvidencePreview as Preview
         import hashlib, json
-        packed = json.dumps([product_key, revision, category, binding, [
+        packed = json.dumps([product_key, revision, category, binding, issued_at, [
             (c.evidence_id, c.attribute_id, c.value, c.scope, c.variant_key, c.source_type,
              c.confirmed, c.source_span) for c in claims], preview.excluded_count],
             sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -716,6 +721,11 @@ class ChannelOptionalAttributeService:
                        and item.attribute_id != "UNITS_PER_PACK"}
         product_model_candidates = tuple(item for item in product_model_candidates
                                          if item.attribute_id not in unsupported)
+        requested_subjects = {(item.attribute_id, "product", None) for item in product_model_candidates}
+        requested_subjects.update((aid, "variant", key)
+                                  for key, ids in allowed_variant_by_key.items() for aid in ids)
+        model_claims = tuple(claim for claim in model_claims
+                             if (claim.attribute_id, claim.scope, claim.variant_key) in requested_subjects)
         run_context = {
             "request": {
                 "schema_version": "attribute-advisory.v1",

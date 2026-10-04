@@ -51,6 +51,7 @@ def test_explicit_text_profile_isolated_from_category_profile() -> None:
     )
     assert type(settings) is ChannelAttributeSettings
     profile = derive_channel_attribute_ai_profile(_base_profile(), settings)
+    assert profile.capabilities == frozenset({AiCapability.TEXT})
     assert profile.profile_key == "channel_optional_attributes_v1"
     assert profile.task_type == CHANNEL_ATTRIBUTE_TASK_TYPE
     assert profile.model == "openai/gpt-6-luna"

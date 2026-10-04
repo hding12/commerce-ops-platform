@@ -104,7 +104,7 @@ const args = {state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_va
   mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,
   duplicateColorSkus:m.duplicateColorSkus,
   updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
-      attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
+      attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
       attributeAllowsCustom:m.attributeAllowsCustom,attributeRequirement:m.attributeRequirement,fillText:noop,
       autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
   alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
@@ -257,7 +257,7 @@ const noop=()=>{};const args={state,caps:{canWrite:true},$:()=>mk('div'),apiFetc
   optionalAttributesRequest:m.optionalAttributesRequest,mergeOptionalAttributes:m.mergeOptionalAttributes,
   mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
   usesSkuAttributes:()=>true,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{},
-  attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
+  attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
 const api=new Function(...Object.keys(args),functions+';return {requestOptionalAttributes,paintAttributeEvidence};')(...Object.values(args));
 (async()=>{
   assert.equal(await api.requestOptionalAttributes(),false);

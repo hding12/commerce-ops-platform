@@ -1,0 +1,71 @@
+"""Deterministic acceptance cases for evidence scope and official values."""
+import pytest
+from commerce_ops.application.channel.adapter import CategoryAttribute
+from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+from commerce_ops.application.contracts import InvalidArgumentError
+
+
+def claim(eid, value, key=None, attribute='COLOR'):
+    return EvidenceClaim(eid, attribute, value, 'synthetic',
+                         scope='variant' if key else 'product', variant_key=key)
+
+
+def row(value, eid, key=None, attribute='COLOR'):
+    result = dict(attribute_id=attribute, value=value, evidence_ids=[eid],
+                  confidence='high', state='suggested', blank_reason='')
+    if key: result['variant_key'] = key
+    return result
+
+
+def payload(products=(), variants=(), conflicts=()):
+    return dict(schema_version='attribute-advisory.v1', product_attributes=list(products),
+                variant_attributes=list(variants), conflicts=list(conflicts))
+
+
+def test_variant_evidence_cannot_supply_another_sku_color():
+    attrs = [CategoryAttribute('COLOR', allow_variations=True, domain=('Rojo','Azul'))]
+    claims = [claim('e-red','Rojo','v-red'), claim('e-blue','Azul','v-blue')]
+    data = payload(variants=[row('Azul','e-blue','v-red'), row('Azul','e-blue','v-blue')])
+    with pytest.raises(InvalidArgumentError):
+        parse_advisory_output(data, product_attributes=[], variant_attributes=attrs,
+                              variant_keys=['v-red','v-blue'], claims=claims)
+
+
+def test_same_color_sizes_and_reordered_output_are_valid():
+    attrs = [CategoryAttribute('COLOR', allow_variations=True, domain=('rojo',))]
+    claims = [claim('e-s','Rojo','v-s'), claim('e-m','Rojo','v-m')]
+    data = payload(variants=[row('rojo','e-m','v-m'), row('rojo','e-s','v-s')])
+    _, _, values, _ = parse_advisory_output(data, product_attributes=[], variant_attributes=attrs,
+                                           variant_keys=['v-s','v-m'], claims=claims)
+    assert values == {'v-s': {'COLOR':'rojo'}, 'v-m': {'COLOR':'rojo'}}
+
+
+@pytest.mark.parametrize('value_type,custom,accepted', [('list',True,False), ('string',True,True), ('string',False,False)])
+def test_custom_string_and_official_list_have_distinct_rules(value_type, custom, accepted):
+    attr = CategoryAttribute('COLOR', domain=('Rojo',), value_type=value_type, allow_custom_value=custom)
+    data = payload(products=[row('Beige','e-beige')])
+    kwargs = dict(product_attributes=[attr], variant_attributes=[], variant_keys=[], claims=[claim('e-beige','Beige')])
+    if accepted:
+        assert parse_advisory_output(data, **kwargs)[0] == {'COLOR':'Beige'}
+    else:
+        with pytest.raises(InvalidArgumentError): parse_advisory_output(data, **kwargs)
+
+
+def test_conflicting_claims_force_blank_even_if_model_chooses_a_side():
+    attr = CategoryAttribute('COLOR', domain=('Rojo','Azul'))
+    data = payload(products=[row('Rojo','e-red')])
+    values, missing, _, _ = parse_advisory_output(data, product_attributes=[attr], variant_attributes=[],
+        variant_keys=[], claims=[claim('e-red','Rojo'),claim('e-blue','Azul')])
+    assert not values
+    assert missing == {'COLOR':'conflicting_evidence'}
+
+
+def test_fabricated_conflict_cannot_reference_another_field():
+    attr = CategoryAttribute('GENDER', domain=('Mujer','Hombre'))
+    data = payload(products=[row('Mujer','e-g',attribute='GENDER')], conflicts=[dict(
+        attribute_id='GENDER', scope='product', variant_key='', evidence_ids=['e-red','e-blue'],
+        state='unresolved', resolution_needed='user_confirmation')])
+    with pytest.raises(InvalidArgumentError):
+        parse_advisory_output(data, product_attributes=[attr], variant_attributes=[], variant_keys=[],
+            claims=[claim('e-g','Mujer',attribute='GENDER'),claim('e-red','Rojo'),claim('e-blue','Azul')])

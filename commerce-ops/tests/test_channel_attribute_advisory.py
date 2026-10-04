@@ -263,3 +263,49 @@ def test_preview_is_actor_bound_and_expires():
         )
     assert error.value.details["reason"] == "evidence_preview_expired"
     assert len(h.inputs.text_calls) == original_reads
+
+
+def test_preview_timestamp_cannot_be_changed_to_extend_approval():
+    from datetime import timedelta
+    from test_channel_optional_attributes import T0
+    h, _, context, preview = _harness()
+    claim_id = preview["claims"][0]["evidence_id"]
+    h.service._clock = lambda: T0 + timedelta(seconds=901)
+    _, _, digest = preview["evidence_preview_id"].split("_", 2)
+    changed_id = f"ep_{int(h.service._clock().timestamp())}_{digest}"
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service.suggest(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=changed_id,
+            approved_evidence_ids=(claim_id,),
+        )
+    assert error.value.details["reason"] == "evidence_preview_mismatch"
+    assert h.provider.calls == []
+
+
+def test_product_wide_color_does_not_become_variant_evidence():
+    h, _, context, _ = _harness("color: Rojo")
+    h.catalog.attributes = (*h.catalog.attributes,
+        CategoryAttribute("COLOR", allow_variations=True))
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["claims"] == []
+    h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    assert h.provider.calls == []
+
+
+def test_only_unsupported_numeric_evidence_skips_model_call():
+    h, _, context, _ = _harness("材质：棉")
+    h.catalog.attributes = (CategoryAttribute("MATERIAL", value_type="number"),
+                            CategoryAttribute("GENDER", required=True))
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=tuple(c["evidence_id"] for c in preview["claims"]),
+    )
+    assert h.provider.calls == []
+    assert dict(result.unfilled_attributes)["MATERIAL"] == "schema_mismatch"

@@ -4863,8 +4863,8 @@ async function initPlanPage() {
         for (const claim of claims) {
           if (!claim || typeof claim.evidence_id !== "string") continue;
           const id = claim.evidence_id;
-          const label = typeof claim.label === "string" && claim.label.trim() ? claim.label.trim() : claim.attribute_id;
-          const text = `确认属性信息准确：${label || "属性"}：${claim.value || ""}`;
+          const label = claim.attribute_id === "GENDER" ? "性别 GENDER" : attributeShortLabel(claim.attribute_id);
+          const text = `${label || "属性"}：${claim.value || ""}（来自原始描述）`;
           const checkbox = el("input", { type: "checkbox", checked: research.selected[id] === true,
             "aria-label": `确认以下信息准确并同意用于本次辅助填写：${text}` });
           checkbox.addEventListener("change", () => { research.selected[id] = checkbox.checked; });

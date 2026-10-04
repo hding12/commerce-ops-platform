@@ -2,7 +2,7 @@
 
 缺省时不创建属性覆盖，继续使用既有渠道 AI Profile 与视觉流程。显式选择
 ``text_p2`` 后，属性任务使用单独模型和固定的文本协议版本；provider、base URL、
-凭证引用、参数与能力仍从已经校验的渠道 profile 继承。
+凭证引用与参数仍从已经校验的渠道 profile 继承；能力限定为 TEXT。
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from commerce_ops.application.ai import ProfileSnapshot
+from commerce_ops.application.ai import AiCapability, ProfileSnapshot
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 __all__ = [
@@ -139,7 +139,7 @@ def derive_channel_attribute_ai_profile(
             model=settings.model,
             prompt_version=settings.prompt_version,
             schema_version=settings.schema_version,
-            capabilities=channel_profile.capabilities,
+            capabilities=(AiCapability.TEXT,),
             parameters=channel_profile.parameters,
             credential_ref=channel_profile.credential_ref,
         )

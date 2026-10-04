@@ -494,6 +494,21 @@
   font-weight: 600;
   font-size: 0.9em;
 }
+.attribute-evidence-preview {
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.attribute-evidence-claim {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0;
+}
+.attribute-evidence-claim input { width: auto; flex-shrink: 0; margin-top: 4px; }
+.attribute-evidence-preview button { margin: 6px 8px 0 0; }
 .conditional-title { color: #8a5a00; }
 .attributes-optional {
   margin-top: var(--space-1);

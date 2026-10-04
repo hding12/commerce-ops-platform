@@ -250,6 +250,6 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
     claims_binding = [(c.evidence_id, c.attribute_id, c.value, c.scope, c.variant_key,
                        c.source_type, c.confirmed, c.source_span) for c in frozen]
     token_time = max(0, int(issued_at))
-    preview_binding = [product_key, source_revision_id, category_id, binding,
+    preview_binding = [product_key, source_revision_id, category_id, binding, token_time,
                        claims_binding, excluded]
     return EvidencePreview(f"ep_{token_time}_{_opaque('', preview_binding)}", frozen, excluded)
