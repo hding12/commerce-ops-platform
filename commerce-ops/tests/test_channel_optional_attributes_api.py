@@ -413,3 +413,73 @@ def test_service_errors_map_to_stable_json(error: Exception) -> None:
     assert resp.status_code in (403, 409)
     assert resp.json()["error"]["details"]["reason"] in {"media_missing", "read_required"}
     assert "cred-ml-primary" not in resp.text
+
+
+class FakeEvidenceAttributes(FakeOptionalAttributes):
+    def preview_evidence(self, account, context, **kwargs):
+        self.calls.append(kwargs)
+        return {"mode": "text", "source_revision_id": kwargs["source_revision_id"],
+                "evidence_preview_id": "preview-1", "claims": [], "excluded_count": 0}
+
+    def suggest(self, account, context, **kwargs):
+        self.calls.append(kwargs)
+        return OptionalAttributeSuggestion(attributes=(), hero_version_id="", source_revision_id=kwargs["source_revision_id"])
+
+
+def test_evidence_preview_is_read_only_and_requires_authorization():
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake)
+    url = f"{API_PREFIX}/ai/attribute-evidence-preview"
+    with harness.client("bob") as client:
+        response = client.post(url, json=_body(), headers=harness.headers("bob"))
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["mode"] == "text"
+    assert len(fake.calls) == 1
+    fake.calls.clear()
+    with harness.client("alice") as client:
+        response = client.post(url, json=_body(), headers=harness.headers("alice"))
+    assert response.status_code == 403
+    assert not fake.calls
+
+
+def test_evidence_approval_passes_only_ids_and_locks():
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake)
+    with harness.client("bob") as client:
+        response = client.post(_URL, json=_body(evidence_preview_id="preview-1",
+            approved_evidence_ids=["e-1"], locked_attributes=["GENDER"],
+            locked_variant_attributes={"v-1": ["COLOR"]}), headers=harness.headers("bob"))
+    assert response.status_code == 200, response.text
+    assert fake.calls[0]["approved_evidence_ids"] == ["e-1"]
+    assert fake.calls[0]["locked_variant_attributes"] == {"v-1": ["COLOR"]}
+
+
+@pytest.mark.parametrize("extra", [{"claims": [{"value": "secret"}]},
+    {"approved_evidence_ids": ["e"] * 201}, {"locked_attributes": ["GENDER"] * 201}])
+def test_evidence_rejects_raw_claims_and_unbounded_lists(extra):
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake)
+    with harness.client("bob") as client:
+        response = client.post(_URL, json=_body(**extra), headers=harness.headers("bob"))
+    assert response.status_code == 400
+    assert not fake.calls
+
+
+@pytest.mark.parametrize("user,status", [(None, 401), ("bob", 403)])
+def test_evidence_preview_auth_and_csrf_before_reads(user, status):
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake)
+    with harness.client(user) as client:
+        response = client.post(f"{API_PREFIX}/ai/attribute-evidence-preview", json=_body())
+    assert response.status_code == status
+    assert not fake.calls and not harness.query.account_calls
+
+
+def test_evidence_preview_forbids_raw_text():
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake)
+    with harness.client("bob") as client:
+        response = client.post(f"{API_PREFIX}/ai/attribute-evidence-preview",
+            json=_body(source_description="raw"), headers=harness.headers("bob"))
+    assert response.status_code == 400
+    assert not fake.calls

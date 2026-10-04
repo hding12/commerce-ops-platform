@@ -199,6 +199,7 @@ SIZE_GRIDS_PATH: Final[str] = "/categories/{category_id}/size-grids"
 AI_SUGGESTIONS_PATH: Final[str] = "/ai/suggestions"
 #: AI 官方可选属性建议端点相对路径（S7-01af；只读建议，不写任何状态）。
 AI_OPTIONAL_ATTRIBUTES_PATH: Final[str] = "/ai/optional-attributes"
+AI_ATTRIBUTE_EVIDENCE_PATH: Final[str] = "/ai/attribute-evidence-preview"
 #: 计划详情（GET/PATCH）端点相对路径。
 PLAN_PATH: Final[str] = "/plans/{plan_id}"
 #: 计划创建端点相对路径。
@@ -577,6 +578,17 @@ class _OptionalAttributesBody(_StrictBody):
     category_id: _Opaque
     hero_version_id: _Opaque | None = None
     description: str | None = Field(default=None, max_length=_MAX_OPTIONAL_DESCRIPTION)
+    evidence_preview_id: _Opaque | None = None
+    approved_evidence_ids: list[_Opaque] = Field(default_factory=list, max_length=200)
+    locked_attributes: list[_Opaque] = Field(default_factory=list, max_length=200)
+    locked_variant_attributes: dict[_Opaque, Annotated[list[_Opaque], Field(max_length=200)]] = Field(default_factory=dict, max_length=200)
+
+
+class _AttributeEvidenceBody(_StrictBody):
+    channel_account_key: _Opaque
+    product_key: _Opaque
+    source_revision_id: _Opaque
+    category_id: _Opaque
 
 
 class _PlanActionBody(_StrictBody):
@@ -608,6 +620,7 @@ _CLONE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ClonePlanBody)
 _PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
 _AI_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AiSuggestionBody)
 _OPTIONAL_ATTRIBUTES_ADAPTER: TypeAdapter[Any] = TypeAdapter(_OptionalAttributesBody)
+_ATTRIBUTE_EVIDENCE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AttributeEvidenceBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
 _MEDIA_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaActionBody)
 _SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
@@ -940,6 +953,10 @@ class ChannelOptionalAttributeService(Protocol):
         category_id: str,
         hero_version_id: str | None = None,
         description: str | None = None,
+        evidence_preview_id: str | None = None,
+        approved_evidence_ids: Sequence[str] = (),
+        locked_attributes: Sequence[str] = (),
+        locked_variant_attributes: Mapping[str, Sequence[str]] | None = None,
     ) -> OptionalAttributeSuggestion:
         """返回该商品官方可选属性建议（只读；授权由 Application 自行复核）。"""
 
@@ -1764,6 +1781,11 @@ def _execute_optional_attributes(
             details={"field": "optional_attributes", "reason": _REASON_DEPENDENCY_INVALID},
         )
     account = _require_account_row(query_service, ctx, body.channel_account_key)
+    # Preserve older injected services for requests without the new protocol.
+    evidence_options: dict[str, Any] = {}
+    for field in ("evidence_preview_id", "approved_evidence_ids", "locked_attributes", "locked_variant_attributes"):
+        if field in body.model_fields_set:
+            evidence_options[field] = getattr(body, field)
     result = optional_service.suggest(
         account,
         ctx,
@@ -1772,10 +1794,30 @@ def _execute_optional_attributes(
         category_id=body.category_id,
         hero_version_id=body.hero_version_id,
         description=body.description,
+        **evidence_options,
     )
     if not isinstance(result, OptionalAttributeSuggestion):
         raise _invalid_state()
     return _json_data(result.to_public())
+
+
+def _execute_attribute_evidence(query_service, optional_service, *, payload, ctx) -> Response:
+    """Authorized local preview; delegates evidence selection without invoking AI."""
+    _require_read(ctx)
+    _require_ai_invoke(ctx)
+    body = _parse_body(_ATTRIBUTE_EVIDENCE_ADAPTER, payload)
+    preview = getattr(optional_service, "preview_evidence", None)
+    if not callable(preview):
+        raise ConfigurationError("attribute evidence preview is not configured",
+            details={"field": "optional_attributes", "reason": _REASON_DEPENDENCY_INVALID})
+    account = _require_account_row(query_service, ctx, body.channel_account_key)
+    result = preview(account, ctx, product_key=body.product_key,
+                     source_revision_id=body.source_revision_id, category_id=body.category_id)
+    if not isinstance(result, dict):
+        raise _invalid_state()
+    response = _json_data(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _draft_dto(content: _ContentBody) -> ListingContent:
@@ -2356,6 +2398,13 @@ def create_channel_router(
         return _execute_ai_suggestions(
             query_service, ai_service, payload=payload, ctx=ctx,
         )
+
+    @router.post(AI_ATTRIBUTE_EVIDENCE_PATH, name="channel:ai_attribute_evidence")
+    def channel_ai_attribute_evidence(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_attribute_evidence(query_service, optional_service, payload=payload, ctx=ctx)
 
     @router.post(AI_OPTIONAL_ATTRIBUTES_PATH, name="channel:ai_optional_attributes")
     def channel_ai_optional_attributes(

@@ -142,7 +142,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 ### 3.3 不变量
 
 - Product 只保存通用西班牙语事实与基础文案；渠道标题、描述、类目、属性映射、价格、素材选择属于 Listing Plan。
-- Product 可选保存 `source_description` 作为用户入库原文的多语内部来源备注；它不属于正式西语描述或可导出事实，不自动进入 AI 提示、渠道 payload 或生成文案，并随 Product Revision 保留。
+- Product 可选保存 `source_description` 作为用户入库原文的多语内部来源备注；它不属于正式西语描述或可导出事实，不自动进入 AI 提示、渠道 payload 或生成文案，并随 Product Revision 保留。 2026-10-04 用户批准的受控例外：渠道属性文本辅助可在本地按允许清单提取短属性证据，用户逐次预览并选择后才发送所选证据；必须绑定当前 Product Revision、校验作用域和证据引用，不发送整段原文、内部身份或敏感信息，不自动用于渠道 payload。未批准的原始描述仍不得进入 AI。
 - 同一事实不在 Product 与 Listing Plan 两处保存冲突值：通用商品事实写回商品并建新 Revision；渠道专属设置只写 Listing Plan。
 - 商品列表/详情页面不得被渠道可用性拖慢；渠道实时查询只发生在用户明确进入的渠道状态场景。
 

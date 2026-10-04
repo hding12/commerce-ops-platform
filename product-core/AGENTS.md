@@ -46,7 +46,7 @@
 
 约束：渠道发布结果不反写 Product；渠道标题/描述/类目/属性映射/价格/素材选择属于 Listing Plan，不落 Product 权威（V2 3.3、12.4）。
 
-例外：`Product.source_description` 是用户授权的多语内部来源备注，可随 Product Revision 保存但不属于正式西语 description、渠道导出或 AI 输入；缺省时必须保持旧 snapshot 的兼容语义。
+例外：`Product.source_description` 是用户授权的多语内部来源备注，可随 Product Revision 保存但不属于正式西语 description、渠道导出或 AI 输入；缺省时必须保持旧 snapshot 的兼容语义。 2026-10-04 用户批准的受控例外：渠道属性文本辅助可在本地按允许清单提取短属性证据，用户逐次预览并选择后才发送所选证据；必须绑定当前 Product Revision、校验作用域和证据引用，不发送整段原文、内部身份或敏感信息，不自动用于渠道 payload。未批准的原始描述仍不得进入 AI。
 
 ### 2.3 Application / Domain / Adapter / Storage 边界（V2 目标分层）
 

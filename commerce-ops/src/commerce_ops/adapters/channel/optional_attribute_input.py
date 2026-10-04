@@ -39,6 +39,8 @@ from commerce_ops.application.channel.optional_attributes import (
 )
 from commerce_ops.application.contracts import (
     CommerceOpsError,
+    Capability,
+    PermissionDeniedError,
     ExecutionContext,
     InvalidArgumentError,
     InvalidStateError,
@@ -114,9 +116,10 @@ class ImmutableMediaSource(Protocol):
 class ProductCoreOptionalAttributeInput:
     """只读输入投影 Adapter（三个注入 Port；``load`` 确定性、无写路径）。"""
 
-    __slots__ = ("_workspace", "_heroes", "_media")
+    __slots__ = ("_workspace", "_heroes", "_media", "_source_descriptions")
 
-    def __init__(self, *, workspace: object, heroes: object, media: object) -> None:
+    def __init__(self, *, workspace: object, heroes: object, media: object,
+                 source_descriptions: object | None = None) -> None:
         for value, protocol, field in (
             (workspace, WorkspaceProductQuery, "workspace"),
             (heroes, HeroVersionCatalog, "heroes"),
@@ -125,6 +128,10 @@ class ProductCoreOptionalAttributeInput:
             if not isinstance(value, protocol):
                 raise _invalid(field, _REASON_DEPENDENCY_INVALID,
                                "the optional attribute input requires a conforming dependency")
+        if source_descriptions is not None and not callable(getattr(source_descriptions, "get", None)):
+            raise _invalid("source_descriptions", _REASON_DEPENDENCY_INVALID,
+                           "the source description query is invalid")
+        self._source_descriptions = source_descriptions
         self._workspace: WorkspaceProductQuery = workspace  # type: ignore[assignment]
         self._heroes: HeroVersionCatalog = heroes  # type: ignore[assignment]
         self._media: ImmutableMediaSource = media  # type: ignore[assignment]
@@ -172,6 +179,43 @@ class ProductCoreOptionalAttributeInput:
             context=_build_context(view, active, sha_by_variant, ordered_shas),
             media=media,
         )
+
+    def load_text(
+        self, context: ExecutionContext, *, product_key: object,
+        source_revision_id: object, hero_version_id: object = None,
+    ) -> OptionalAttributeInputSnapshot:
+        """文本研究输入；原始备注留在私有字段，绝不读主图或媒体。"""
+        from commerce_ops.application.product.source_description import SourceDescriptionView
+
+        if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.READ):
+            raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
+        key = clean_identity_token(product_key, field="product_key")
+        revision = clean_identity_token(source_revision_id, field="source_revision_id")
+        hero_ref = clean_optional_identity_token(hero_version_id, field="hero_version_id")
+        view = self._call(self._workspace.query, key, context, field="workspace")
+        if not isinstance(view, MediaWorkspaceView) or view.product_key != key:
+            raise _state("workspace", _REASON_WORKSPACE_INVALID, "the product workspace is invalid")
+        if view.revision_id != revision:
+            raise _state("revision", _REASON_REVISION_DRIFT, "the product revision has changed")
+        active = tuple((style, variant) for style in view.styles if style.status == "active"
+                       for variant in style.variants if variant.status == "active")
+        if not active:
+            raise _state("variants", _REASON_NO_ACTIVE_VARIANTS, "the product has no active variants")
+        source = None
+        if self._source_descriptions is not None:
+            source_view = self._call(self._source_descriptions.get, key, context, field="source_descriptions")
+            if not isinstance(source_view, SourceDescriptionView) or source_view.product_key != key:
+                raise _state("source_descriptions", _REASON_WORKSPACE_INVALID, "the source projection is invalid")
+            if source_view.revision_id != revision:
+                raise _state("source_descriptions", _REASON_REVISION_DRIFT, "the source revision has changed")
+            source = source_view.source_description
+        # Reuse the existing key filter; image placeholders never leave this method.
+        projected = _build_context(view, active, {v.variant_id: "" for _, v in active}, ())
+        for row in projected["variants"]:
+            row.pop("image_id", None)
+        return OptionalAttributeInputSnapshot(
+            source_revision_id=revision, hero_version_id=hero_ref or "",
+            context=projected, media=(), source_description=source)
 
     # ------------------------------------------------------------ 依赖调用
 

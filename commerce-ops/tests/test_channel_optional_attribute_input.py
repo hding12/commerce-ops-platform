@@ -394,3 +394,51 @@ def test_construction_rejects_non_conforming_dependencies() -> None:
         ProductCoreOptionalAttributeInput(workspace=FakeWorkspace(), heroes=object(), media=FakeMedia())
     with pytest.raises(InvalidArgumentError):
         ProductCoreOptionalAttributeInput(workspace=FakeWorkspace(), heroes=FakeHeroes(), media=object())
+
+
+class FakeSourceDescriptions:
+    def __init__(self, *, revision='rev-2', product_key='p-1'):
+        from commerce_ops.application.product.source_description import SourceDescriptionView
+        self.view = SourceDescriptionView(product_key, revision, '性别：女；材质：棉')
+        self.calls = []
+
+    def get(self, product_key, context):
+        self.calls.append(product_key)
+        return self.view
+
+
+def test_text_input_keeps_source_private_and_never_reads_images():
+    source = FakeSourceDescriptions()
+    heroes, media = FakeHeroes(), FakeMedia()
+    adapter = ProductCoreOptionalAttributeInput(
+        workspace=FakeWorkspace(), heroes=heroes, media=media, source_descriptions=source)
+    result = adapter.load_text(_ctx(), product_key='p-1', source_revision_id='rev-2')
+    assert result.source_description == '性别：女；材质：棉'
+    assert result.media == ()
+    assert 'source_description' not in result.context
+    assert '性别' not in json.dumps(dict(result.context), ensure_ascii=False)
+    assert result.context['images'] == []
+    assert all('image_id' not in row for row in result.context['variants'])
+    assert source.calls == ['p-1']
+    assert heroes.list_calls == [] and heroes.get_calls == []
+    assert media.calls == []
+
+
+@pytest.mark.parametrize('revision,product_key', [('rev-old', 'p-1'), ('rev-2', 'other')])
+def test_text_input_rejects_source_revision_or_product_drift(revision, product_key):
+    adapter = ProductCoreOptionalAttributeInput(
+        workspace=FakeWorkspace(), heroes=FakeHeroes(), media=FakeMedia(),
+        source_descriptions=FakeSourceDescriptions(revision=revision, product_key=product_key))
+    with pytest.raises(InvalidStateError):
+        adapter.load_text(_ctx(), product_key='p-1', source_revision_id='rev-2')
+
+
+def test_text_input_permission_precedes_source_read():
+    source = FakeSourceDescriptions()
+    adapter = ProductCoreOptionalAttributeInput(
+        workspace=FakeWorkspace(), heroes=FakeHeroes(), media=FakeMedia(), source_descriptions=source)
+    context = ExecutionContext(actor='viewer', source=Source.WEB, capabilities=frozenset())
+    from commerce_ops.application.contracts import PermissionDeniedError
+    with pytest.raises(PermissionDeniedError):
+        adapter.load_text(context, product_key='p-1', source_revision_id='rev-2')
+    assert not source.calls

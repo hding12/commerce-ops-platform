@@ -30,7 +30,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 分层总体关系：Browser → Caddy（Basic Auth + 覆盖身份 Header）→ FastAPI（仅监听 127.0.0.1）→ Authorization → Application Layer → Product/Channel/AI Service →（product-core Domain / Paris、ML Adapter / Model Provider Port）→ Files + SQLite 存储。CLI 与 Worker 直接经 Application Layer（不经 HTTP）。三个入口共用同一套校验、Mutation、Revision、审计、幂等逻辑，均不得直接操作 Repository、product.json 或平台 API。
 
-`Product.source_description` 是用户授权保留的多语内部来源备注例外：原文进入 Product Revision 后才清理 Intake 临时输入；该字段不作为正式西语 description，不自动进入 AI 或渠道导出，编辑必须经 Application Mutation/Revision。
+`Product.source_description` 是用户授权保留的多语内部来源备注例外：原文进入 Product Revision 后才清理 Intake 临时输入；该字段不作为正式西语 description，不自动进入 AI 或渠道导出，编辑必须经 Application Mutation/Revision。 2026-10-04 用户批准的受控例外：渠道属性文本辅助可在本地按允许清单提取短属性证据，用户逐次预览并选择后才发送所选证据；必须绑定当前 Product Revision、校验作用域和证据引用，不发送整段原文、内部身份或敏感信息，不自动用于渠道 payload。未批准的原始描述仍不得进入 AI。
 
 不同项目的源码、设计文档和运行态不得混放。跨项目字段合同或目录职责变化必须同步更新根说明和受影响项目说明。
 
