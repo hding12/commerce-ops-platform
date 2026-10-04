@@ -337,7 +337,17 @@ def _build_optional_attribute_input(runtime: "Runtime") -> object:
         workspace=workspace,
         heroes=runtime.hero_versions,
         media=media_source,
+        source_descriptions=_build_source_description_service(runtime),
     )
+
+
+def _build_source_description_service(runtime: "Runtime") -> object:
+    """按需构造原始来源描述只读接口（构造零 IO）。"""
+    from commerce_ops.cli.source_description_composition import (
+        build_source_description_service,
+    )
+
+    return build_source_description_service(runtime)
 
 
 def _build_optional_attribute_service(
@@ -580,6 +590,7 @@ def build_channel_api_services(
     runtime: "Runtime",
     *,
     ai_profile: object,
+    optional_attribute_profile: object | None = None,
     credential_resolver: object | None = None,
     mercado_transport: object | None = None,
     ai_transport: object | None = None,
@@ -623,6 +634,8 @@ def build_channel_api_services(
             "channel composition requires an opened bootstrap.Runtime instance"
         )
     _require_profile(ai_profile)
+    if optional_attribute_profile is not None:
+        _require_profile(optional_attribute_profile)
 
     try:
         resolved_clock = clock if clock is not None else SystemClock()
@@ -708,7 +721,11 @@ def build_channel_api_services(
         optional_attributes = _build_optional_attribute_service(
             runtime,
             catalog=read_services,
-            profile=ai_profile,
+            profile=(
+                optional_attribute_profile
+                if optional_attribute_profile is not None
+                else ai_profile
+            ),
             resolver=resolver,
             ai_transport=ai_transport,
             run_id_factory=default_run_id_factory,

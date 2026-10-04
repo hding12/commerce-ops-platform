@@ -1223,6 +1223,7 @@ def test_serve_default_settings_real_four_group_bundles(tmp_path) -> None:
     app_factory/runner 拦截，不启动真实 uvicorn。"""
     from commerce_ops.application.system import SystemRuntimeMode
     from commerce_ops.cli import bootstrap as bootstrap_mod
+    from commerce_ops.cli import channel_attribute_settings as attribute_settings_mod
     from commerce_ops.cli import intake_settings as intake_settings_mod
     from commerce_ops.web.api import (
         ChannelApiServices,
@@ -1272,11 +1273,74 @@ def test_serve_default_settings_real_four_group_bundles(tmp_path) -> None:
     assert channel_profile.base_url == _GOOD_BASE_URL
     assert channel_profile.model == _GOOD_MODEL
     assert channel_profile.credential_ref == _GOOD_REF
+    attribute_profile = deps["channel_services"].optional_attributes._profile
+    assert attribute_profile is channel_profile
     # 服务启动未绕过维护只读门禁（重新打开后运行模式仍 MAINTENANCE_READ_ONLY）
     reopened = bootstrap_mod.open_runtime(config)
     assert reopened.runtime_mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY
+
+    # 显式文本协议只覆盖属性任务；同一 Runtime 重新装配不调用模型或读取凭证。
+    attribute_settings = attribute_settings_mod.resolve_channel_attribute_settings(
+        {
+            attribute_settings_mod.CHANNEL_ATTRIBUTE_AI_MODE: "text_p2",
+            attribute_settings_mod.CHANNEL_ATTRIBUTE_AI_MODEL: "openai/gpt-6-luna",
+        }
+    )
+    deps.clear()
+    cli_web.serve(
+        config,
+        csrf_secret=_CSRF,
+        intake_settings=settings,
+        channel_attribute_settings=attribute_settings,
+        app_factory=capture_app,
+        runner=capture_runner,
+    )
+    channel_profile = deps["channel_services"].ai._profile
+    attribute_profile = deps["channel_services"].optional_attributes._profile
+    assert channel_profile.model == _GOOD_MODEL
+    assert channel_profile.task_type == cli_web.CHANNEL_AI_TASK_TYPE
+    assert attribute_profile.model == "openai/gpt-6-luna"
+    assert attribute_profile.task_type == "channel_optional_attribute_suggestion"
+    assert attribute_profile.prompt_version == "channel_attributes_p2_v1"
+    assert attribute_profile.schema_version == "channel_attributes_evidence_v1"
+    assert attribute_profile.credential_ref == _GOOD_REF
     blob = f"{settings!r} | {config.data_root} | {config.secrets_root}"
     assert _GOOD_BASE_URL not in blob
+
+
+def test_dispatch_resolves_explicit_attribute_text_profile_from_same_environment(
+    monkeypatch,
+) -> None:
+    """生产分派从同一 environ 解析属性 opt-in，并传给 serve；不构造运行时。"""
+    from commerce_ops.cli import channel_attribute_settings as attribute_settings_mod
+
+    captured: dict[str, Any] = {}
+
+    def capture_serve(_config: RuntimeConfig, **kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cli_web, "serve", capture_serve)
+    environment = {
+        ENV_DATA_ROOT: "/private/tmp/attribute-profile-data",
+        ENV_SECRETS_ROOT: "/private/tmp/attribute-profile-secrets",
+        "WEB_BIND": "127.0.0.1:8000",
+        ENV_ALLOWED_HOSTS: "example.invalid",
+        attribute_settings_mod.CHANNEL_ATTRIBUTE_AI_MODE: "text_p2",
+        attribute_settings_mod.CHANNEL_ATTRIBUTE_AI_MODEL: "openai/gpt-6-luna",
+    }
+    result = cli_web.dispatch(
+        SimpleNamespace(web_leaf=cli_web.SERVE_LEAF, host=None, port=None),
+        environ=environment,
+        csrf_secret=_CSRF,
+        intake_settings=object(),
+        intake_services=_intake_services(),
+        channel_services=None,
+    )
+    assert result == 0
+    settings = captured["channel_attribute_settings"]
+    assert settings.model == "openai/gpt-6-luna"
+    assert settings.prompt_version == "channel_attributes_p2_v1"
+    assert settings.schema_version == "channel_attributes_evidence_v1"
 
 
 def test_default_channel_assembled_after_recovery_on_same_runtime(tmp_path) -> None:

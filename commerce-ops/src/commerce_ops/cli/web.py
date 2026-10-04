@@ -109,6 +109,7 @@ from commerce_ops.application.contracts import (
     ErrorCode,
 )
 from commerce_ops.cli import bootstrap
+from commerce_ops.cli import channel_attribute_settings as _channel_attribute_settings
 from commerce_ops.cli import deploy_assets
 from commerce_ops.cli import intake_settings as _intake_settings
 from commerce_ops.cli._errors import ExitCode
@@ -128,6 +129,7 @@ __all__ = [
     "CHANNEL_AI_TASK_TYPE",
     "STARTUP_REVALIDATION_ACTOR",
     "derive_channel_ai_profile",
+    "derive_channel_attribute_ai_profile",
     "configure",
     "dispatch",
     "serve",
@@ -419,6 +421,13 @@ def derive_channel_ai_profile(settings: Any) -> Any:
     )
 
 
+def derive_channel_attribute_ai_profile(channel_profile: Any, settings: Any) -> Any:
+    """按显式属性配置派生独立 Profile；缺省时原样返回以保持旧流程。"""
+    return _channel_attribute_settings.derive_channel_attribute_ai_profile(
+        channel_profile, settings
+    )
+
+
 # ---------------------------------------------------------------------------
 # 生产默认实现（惰性导入 web/uvicorn；导入本模块零副作用）
 # ---------------------------------------------------------------------------
@@ -524,6 +533,7 @@ def serve(
     clock: Callable[[], float] | None = None,
     intake_services: Any | None = None,
     intake_settings: Any | None = None,
+    channel_attribute_settings: Any | None = None,
     build_intake_services: Callable[[Any, Any], Any] | None = None,
     media_services: Any | None = None,
     inventory_services: Any | None = None,
@@ -676,7 +686,15 @@ def serve(
                 details={"reason": "dependency_invalid"},
             )
         ai_profile = derive_channel_ai_profile(intake_settings)
-        channel_services = builder(runtime, ai_profile)
+        attribute_profile = derive_channel_attribute_ai_profile(
+            ai_profile, channel_attribute_settings
+        )
+        if build_channel_services is None:
+            channel_services = _default_build_channel_services(
+                runtime, ai_profile, optional_attribute_profile=attribute_profile
+            )
+        else:
+            channel_services = builder(runtime, ai_profile)
     deps = runtime.web_dependencies(
         require_all_groups=True,
         csrf_secret=csrf_secret,
@@ -721,7 +739,12 @@ def _default_build_intake_services(runtime: Any, settings: Any) -> Any:
     return build_default_intake_api_services(runtime, settings=settings)
 
 
-def _default_build_channel_services(runtime: Any, ai_profile: Any) -> Any:
+def _default_build_channel_services(
+    runtime: Any,
+    ai_profile: Any,
+    *,
+    optional_attribute_profile: Any | None = None,
+) -> Any:
     """生产 Channel 默认装配：同一 Runtime + 派生渠道 AI Profile → 真实
     ``ChannelApiServices``。
 
@@ -732,7 +755,11 @@ def _default_build_channel_services(runtime: Any, ai_profile: Any) -> Any:
         build_channel_api_services,
     )
 
-    return build_channel_api_services(runtime, ai_profile=ai_profile)
+    return build_channel_api_services(
+        runtime,
+        ai_profile=ai_profile,
+        optional_attribute_profile=optional_attribute_profile,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -813,6 +840,7 @@ def dispatch(
     clock: Callable[[], float] | None = None,
     intake_services: Any | None = None,
     intake_settings: Any | None = None,
+    channel_attribute_settings: Any | None = None,
     build_intake_services: Callable[[Any, Any], Any] | None = None,
     media_services: Any | None = None,
     inventory_services: Any | None = None,
@@ -889,6 +917,12 @@ def dispatch(
             intake_settings = _intake_settings.resolve_intake_production_settings(
                 environ
             )
+        if channel_services is None and channel_attribute_settings is None:
+            channel_attribute_settings = (
+                _channel_attribute_settings.resolve_channel_attribute_settings(
+                    environ
+                )
+            )
         serve(
             config,
             host=host,
@@ -900,6 +934,7 @@ def dispatch(
             clock=clock,
             intake_services=intake_services,
             intake_settings=intake_settings,
+            channel_attribute_settings=channel_attribute_settings,
             build_intake_services=build_intake_services,
             media_services=media_services,
             inventory_services=inventory_services,
