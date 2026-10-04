@@ -318,6 +318,8 @@ def _optional_candidates(
             continue
         if attribute.required and not (include_required_gender and attribute.attribute_id == "GENDER"):
             continue
+        if include_required_gender and attribute.attribute_id == "BRAND":
+            continue
         if is_decision_or_sensitive_key(attribute.attribute_id):
             continue
         candidates.append(attribute)
@@ -567,6 +569,10 @@ class ChannelOptionalAttributeService:
             issued_at=issued_at,
         )
         claims = tuple(claim for claim in preview.claims if claim.attribute_id in allowed)
+        preview = EvidencePreview(
+            preview.preview_id, preview.claims,
+            preview.excluded_count + len(preview.claims) - len(claims),
+        )
         return self._rebind_evidence_preview(
             preview, claims, product_key, source_revision_id, category_id,
             self._evidence_binding(context, self._profile, schema, candidates, variant_candidates), issued_at,
@@ -727,7 +733,9 @@ class ChannelOptionalAttributeService:
                 "evidence_id": claim.evidence_id, "attribute_id": claim.attribute_id,
                 "scope": claim.scope, "variant_key": claim.variant_key,
                 "value_or_span": claim.value, "source_type": claim.source_type,
-                "author_kind": claim.author_kind, "confirmed": claim.confirmed,
+                "author_kind": claim.author_kind,
+                "confirmed": claim.source_type == "user_original"
+                    and claim.evidence_id in approved_evidence_ids,
                 "manually_edited": claim.manually_edited, "supersedes": list(claim.supersedes),
                 "confidence": claim.confidence, "source_ref": claim.source_ref,
                 "recorded_at": None, "revision_id": claim.revision_ref,

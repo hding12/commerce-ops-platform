@@ -55,7 +55,7 @@ class EvidenceClaim:
     variant_key: str | None = None
     source_type: str = "user_original"
     author_kind: str = "unknown"
-    confirmed: bool = True
+    confirmed: bool = False
     manually_edited: bool = False
     revision_id: str | None = None
     revision_ref: str | None = None
@@ -86,7 +86,7 @@ def _claim(attribute_id: str, value: str, *, product_key: str, revision: str,
     return EvidenceClaim(
         evidence_id=evidence_id, attribute_id=attribute_id, value=value, label=label,
         scope=scope, variant_key=variant_key,
-        source_type=source_type, confirmed=source_type == "user_original",
+        source_type=source_type, confirmed=False,
         revision_id=revision, revision_ref=_opaque("rv_", [product_key, revision, category_id]),
         source_span=span, source_ref=_opaque("src_", [product_key, revision, span]),
         confidence="unknown",

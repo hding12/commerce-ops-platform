@@ -139,11 +139,103 @@ def test_locked_required_gender_is_not_sent_or_returned():
     result = h.service.suggest(
         _account(), context, product_key="p-1", source_revision_id="rev-2",
         category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
-        approved_evidence_ids=(claim_id,), locked_attributes=("GENDER", "MLC-REQUIRED"),
+        approved_evidence_ids=(claim_id,),
+        locked_attributes=("GENDER", "MLC-MATERIAL", "MLC-FIT", "MLC-REQUIRED"),
     )
     assert "GENDER" not in dict(result.attributes)
     assert dict(result.unfilled_attributes)["GENDER"] == "manual_value_locked"
-    assert "GENDER" not in repr(h.provider.calls[0][0].context)
+    assert h.provider.calls == []
+
+
+def test_no_evidence_returns_diagnostics_without_calling_ai():
+    h, inputs, context, _ = _harness(source=None)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert h.provider.calls == []
+    assert set(dict(result.unfilled_attributes).values()) == {"no_evidence"}
+    assert inputs.text_calls
+
+
+def test_current_attribute_is_local_allowlisted_evidence_without_human_provenance():
+    from commerce_ops.application.channel.attribute_evidence import build_evidence_preview
+
+    h, inputs, context, _ = _harness(source=None)
+    input_context = {"product": {"product_key": "p-1", "facts": [
+        {"field": "material", "value": "Cotton"},
+    ]}, "variants": []}
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context=input_context,
+        media=(), source_description=None,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True),
+        CategoryAttribute("MATERIAL", domain=("Algodón",), value_type="list"),
+        CategoryAttribute("MLC-FIT"),
+    )
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    current = build_evidence_preview(
+        source_description=None, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", context=input_context,
+    ).claims[0]
+    assert preview["claims"] == []
+    payload = _payload(["GENDER", "MATERIAL", "MLC-FIT"], current.evidence_id,
+                       gender=None)
+    payload["product_attributes"][1] = {
+        "attribute_id": "MATERIAL", "value": "Algodón",
+        "evidence_ids": [current.evidence_id], "confidence": "high",
+        "state": "suggested", "blank_reason": "",
+    }
+    h.provider.raw_text = json.dumps(payload)
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    assert dict(result.attributes)["MATERIAL"] == "Algodón"
+    ledger = h.provider.calls[0][0].context["evidence_ledger"]
+    assert ledger[0]["source_type"] == "current_attribute"
+    assert ledger[0]["author_kind"] == "unknown"
+    assert ledger[0]["confirmed"] is False
+    assert ledger[0]["recorded_at"] is None and ledger[0]["model_id"] is None
+    assert ledger[0]["revision_id"].startswith("rv_")
+    assert ledger[0]["revision_id"] != "rev-2"
+
+
+def test_brand_stays_out_of_text_model_candidate_allowlist():
+    h, _, context, _ = _harness()
+    h.catalog.attributes = (*h.catalog.attributes, CategoryAttribute("BRAND"))
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    claim_id = preview["claims"][0]["evidence_id"]
+    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    h.provider.raw_text = json.dumps(payload)
+    h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(claim_id,),
+    )
+    request_context = h.provider.calls[0][0].context
+    assert all(item["attribute_id"] != "BRAND"
+               for item in request_context["request"]["product_attributes"])
+
+
+def test_malformed_nested_model_fields_fail_with_contract_error():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    claim = EvidenceClaim("ev-1", "GENDER", "Mujer", "synthetic")
+    row = {"attribute_id": "GENDER", "value": "Mujer", "evidence_ids": ["ev-1"],
+           "confidence": [], "state": "suggested", "blank_reason": ""}
+    output = {"schema_version": "attribute-advisory.v1", "product_attributes": [row],
+              "variant_attributes": [], "conflicts": []}
+    with pytest.raises(InvalidArgumentError) as error:
+        parse_advisory_output(output, product_attributes=(CategoryAttribute("GENDER"),),
+                              variant_attributes=(), variant_keys=(), claims=(claim,))
+    assert error.value.details["reason"] == "invalid_suggestion"
 
 
 def test_preview_is_actor_bound_and_expires():
@@ -158,3 +250,16 @@ def test_preview_is_actor_bound_and_expires():
             category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
             approved_evidence_ids=(claim_id,),
         )
+
+    original_reads = len(h.inputs.text_calls)
+    from datetime import timedelta
+    from test_channel_optional_attributes import T0
+    h.service._clock = lambda: T0 + timedelta(seconds=901)
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service.suggest(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+            approved_evidence_ids=(claim_id,),
+        )
+    assert error.value.details["reason"] == "evidence_preview_expired"
+    assert len(h.inputs.text_calls) == original_reads

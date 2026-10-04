@@ -89,9 +89,17 @@ def parse_advisory_output(
 
     prod_rows = _rows(proposal["product_attributes"], "product_attributes")
     expected_prod = [getattr(item, "attribute_id") for item in product_attributes]
-    if len(prod_rows) != len(expected_prod) or {row.get("attribute_id") for row in prod_rows} != set(expected_prod):
+    if any(not isinstance(row.get("attribute_id"), str) for row in prod_rows):
+        raise _invalid("unknown_or_missing_attribute")
+    product_row_map = {row.get("attribute_id"): row for row in prod_rows}
+    if len(prod_rows) != len(expected_prod) or len(product_row_map) != len(prod_rows) \
+            or set(product_row_map) != set(expected_prod):
         raise _invalid("unknown_or_missing_attribute")
     variant_rows = _rows(proposal["variant_attributes"], "variant_attributes")
+    if any(not isinstance(row.get("variant_key"), str)
+           or not isinstance(row.get("attribute_id"), str) for row in variant_rows):
+        raise _invalid("unknown_or_missing_variant")
+    variant_row_map = {(row.get("variant_key"), row.get("attribute_id")): row for row in variant_rows}
     available_variant_ids = {getattr(item, "attribute_id"): item for item in variant_attributes}
     allowed_variant_ids = variant_allowed_by_key or {
         key: tuple(available_variant_ids) for key in variant_keys
@@ -114,11 +122,13 @@ def parse_advisory_output(
         variant_key = row.get("variant_key")
         subject = (row.get("attribute_id"), scope,
                    None if scope == "product" and variant_key == "" else variant_key)
-        if scope not in {"product", "variant"} or row.get("state") != "unresolved" \
+        if not isinstance(scope, str) or scope not in {"product", "variant"} \
+                or row.get("state") != "unresolved" \
                 or row.get("resolution_needed") != "user_confirmation" \
                 or not isinstance(row.get("evidence_ids"), list) \
                 or len(row["evidence_ids"]) < 2 \
-                or any(eid not in known_claims for eid in row["evidence_ids"]):
+                or len(row["evidence_ids"]) > 200 \
+                or any(not isinstance(eid, str) or eid not in known_claims for eid in row["evidence_ids"]):
             raise _invalid("malformed_conflict")
         if scope == "product" and variant_key != "":
             raise _invalid("invalid_conflict_scope")
@@ -136,6 +146,8 @@ def parse_advisory_output(
                 or len({claim.evidence_id for claim in scoped_conflict_claims}) < 2 \
                 or len({claim.value.strip().casefold() for claim in scoped_conflict_claims}) < 2:
             raise _invalid("invalid_conflict_evidence")
+        if subject in model_conflicts:
+            raise _invalid("duplicate_conflict")
         model_conflicts.add(subject)
 
     def value_for(row: Mapping[str, Any], attr: object, scope: str,
@@ -148,14 +160,19 @@ def parse_advisory_output(
         confidence, state, reason = row.get("confidence"), row.get("state"), row.get("blank_reason")
         subject = (aid, scope, variant_key)
         if state == "blank":
-            if value != "" or evidence_ids != [] or confidence != "none" or reason not in _BLANK_REASONS:
+            if value != "" or evidence_ids != [] or confidence != "none" \
+                    or not isinstance(reason, str) or reason not in _BLANK_REASONS:
                 raise _invalid("invalid_blank")
             if subject in locked_conflicts or subject in model_conflicts:
                 return None, "conflicting_evidence"
             return None, str(reason)
-        if state != "suggested" or reason != "" or confidence not in {"high", "medium"} \
+        if state != "suggested" or reason != "" \
+                or not isinstance(confidence, str) or confidence not in {"high", "medium"} \
                 or not isinstance(value, str) or not value.strip() \
-                or not isinstance(evidence_ids, list) or not evidence_ids:
+                or len(value.strip()) > 2000 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value) \
+                or not isinstance(evidence_ids, list) or not evidence_ids or len(evidence_ids) > 200 \
+                or any(not isinstance(eid, str) for eid in evidence_ids) \
+                or len(set(evidence_ids)) != len(evidence_ids):
             raise _invalid("invalid_suggestion")
         matched = [known_claims.get(eid) for eid in evidence_ids]
         if any(claim is None for claim in matched):
@@ -165,15 +182,20 @@ def parse_advisory_output(
         if len(scoped) != len(evidence_ids) \
                 or value.strip().casefold() not in claim_values.get(subject, set()):
             raise _invalid("evidence_scope_mismatch")
+        value_type = getattr(attr, "value_type", None)
         domain = getattr(attr, "domain", None)
-        if domain is not None and value not in domain and not (
-                getattr(attr, "value_type", None) == "string"
-                and getattr(attr, "allow_custom_value", False)):
-            raise _invalid("schema_mismatch")
-        if getattr(attr, "value_type", None) in {"number", "numeric", "integer", "decimal"} \
+        if value_type not in {None, "string", "list", "enum", "boolean", "bool",
+                              "number", "numeric", "integer", "decimal"}:
+            return None, "schema_mismatch"
+        if value_type in {"list", "enum"} and domain is None:
+            return None, "schema_mismatch"
+        if value_type in {"number", "numeric", "integer", "decimal"} \
                 and aid != "UNITS_PER_PACK":
             return None, "schema_mismatch"
-        if getattr(attr, "value_type", None) in {"boolean", "bool"} \
+        if domain is not None and value not in domain and not (
+                value_type == "string" and getattr(attr, "allow_custom_value", False)):
+            raise _invalid("schema_mismatch")
+        if value_type in {"boolean", "bool"} \
                 and value.casefold() not in {"sí", "si", "no", "true", "false"}:
             raise _invalid("invalid_boolean")
         if subject in locked_conflicts or subject in model_conflicts:
@@ -182,7 +204,8 @@ def parse_advisory_output(
 
     product_values: dict[str, str] = {}
     product_missing: dict[str, str] = {}
-    for row, attr in zip(prod_rows, product_attributes, strict=True):
+    for attr in product_attributes:
+        row = product_row_map[getattr(attr, "attribute_id")]
         result, reason = value_for(row, attr, "product")
         if result is None:
             product_missing[getattr(attr, "attribute_id")] = reason
@@ -190,12 +213,10 @@ def parse_advisory_output(
             product_values[getattr(attr, "attribute_id")] = result
     variant_values: dict[str, dict[str, str]] = {}
     variant_missing: dict[str, dict[str, str]] = {}
-    index = 0
     for key in variant_keys:
         for attribute_id in allowed_variant_ids[key]:
             attr = available_variant_ids[attribute_id]
-            row = variant_rows[index]
-            index += 1
+            row = variant_row_map[(key, attribute_id)]
             result, reason = value_for(row, attr, "variant", key)
             if result is None:
                 variant_missing.setdefault(key, {})[getattr(attr, "attribute_id")] = reason
