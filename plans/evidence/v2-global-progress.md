@@ -1,6 +1,6 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-10-03
+> 更新时间：2026-10-04
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
@@ -9,8 +9,8 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-03，Linux 源码 `7faf722a1bafb96b82075bf6a422b49912525792`，release `product-nav-7faf722`；商品资料/结构/渠道拆分独立页面，取消滚动查询；schema 20，重启后 `write_enabled`，mingyue/dzk 可写。详见 [商品导航交付](2026-10-03-product-navigation-delivery.md)。
-- 最新模型配置：2026-09-25，入库共享模型切换为 `qwen/qwen3.8-27b`，150 KB压缩及现有参数保持；真实合成图片冒烟和写入权限检查通过。见 [研究模型集成](2026-09-25-intake-qwen-integration.md)。
+- 最新部署：2026-10-04，Linux 源码 `262157e18c495cdb3ead2ca3c5d6af0af45a4d6e`，release `channel-attributes-262157e`；渠道文本属性 P2 已启用，666 项测试与 13 维门禁通过。Admin 已显式开启写入，重启后 `write_enabled`；mingyue/dzk `can_write=true`，未认证 HTTP 401。见 [渠道研究集成交付](2026-10-04-channel-research-integration.md)。
+- 最新模型配置：2026-10-04，渠道属性独立设置 `text_p2` / `openai/gpt-6-luna`，真实合成文本验证通过；Intake 三项配置在部署前后逐字一致，仍沿用此前 `qwen/qwen3.8-27b` 与 150 KB 路径，本轮不重新验收视觉入库。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 
 ## 2. 各 Stage 进度

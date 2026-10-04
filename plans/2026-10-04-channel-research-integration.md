@@ -1,6 +1,6 @@
 # 渠道属性研究集成准备方案
 
-日期：2026-10-04。状态：A/B/C 已实现并完成本地验收；D 的真实模型/泛化验证及部署未执行。代码基线：`bc175fc`。
+日期：2026-10-04。状态：A/B/C 已验收；D 已完成独立合成真实模型验证、Linux 测试及部署（`262157e`），最终写入授权及重启后账号复核通过（write_enabled，mingyue/dzk 可写）。初始代码基线：`bc175fc`。最新事实见交付记录末尾。
 
 **目标：** 将已验证的文本属性研究转成受控的渠道辅助填写能力，减少人工补填，同时保留人工值、SKU、库存和发布门禁。
 
@@ -90,4 +90,4 @@ COMMERCE_OPS_DATA_ROOT=/private/tmp/channel-research-test-data COMMERCE_OPS_SECR
 
 用户已确认按 A → B/C 实施，包括“预览并确认后发送属性证据片段”这一受控方式。未经确认可使用现有合规商品事实做接口与适配验证，但不能宣称已完整集成输入 C 或达到研究指标。
 
-实现与验收见 [交付记录](evidence/2026-10-04-channel-research-integration.md)。本次不修改研究原件或运行配置；未读取真实凭证、生产日志、商品业务数据或原始媒体，未调用真实模型或平台写 API。正式工作树原有两个未跟踪 uv.lock 和 research/ 均保留。
+实现与验收见 [交付记录](evidence/2026-10-04-channel-research-integration.md)。研究原件未修改；后续 D 阶段仅通过现有 CredentialResolver 调用合成文本模型，部署时启用非敏感独立配置，未读取真实商品/媒体或调用平台写 API。正式工作树原有两个未跟踪 uv.lock 和 research/ 均保留。

@@ -75,3 +75,24 @@ Linux 临时证据目录为 `/tmp/channel-attribute-live-evidence`、`channel-at
 真实 IAB 在当前修复源码的本地合成页面再次操作：勾选 Hombre 与 Algodón/Poliéster 两条冲突证据后，性别 Hombre、SKU Negro/M 正常补全，品牌 Genérica 保留；材质为空并显示“商品资料中的信息有冲突，请手动确认”。未保存真实商品或发布。
 
 部署前检查另发现受管部署 env 尚不接受渠道模型两项配置；补齐解析、规范化落盘和 update/rollback 兼容后才允许启用。旧 env 缺省继续原模式，不写空开关，不影响入库模型及权限门禁。最终 Linux 测试、构建和运行态验收见后续记录。
+
+## Linux 部署与最终运行态验收（2026-10-04）
+
+运行源码已从 `7faf722` 切换至 `262157e18c495cdb3ead2ca3c5d6af0af45a4d6e`，release 为 `channel-attributes-262157e`。配置已显式启用 `text_p2` / `openai/gpt-6-luna`，部署脚本确认三项 Intake 配置逐字不变。
+
+- `a116ebc` 冲突修复；`4624387` 实际验证记录与部署合同；`262157e` 受管配置补丁（代理原提交 `2caaa7e`）。代理只修改 6 个授权路径，主代理完成审查与合入。
+- 配置定向回归：205 passed，exit 0。初次环境缺少源码 PYTHONPATH 与中途模板缺省断言问题均保留诊断，最终消除；模板只保留注释示例，不默认启用。
+- Linux 集中验收：666 passed / 2 既有依赖弃用 warnings，exit 0，87.52s；涵盖属性/advisory/evidence/API/真实 Node 前端测试、Provider、配置、deploy/update/失败回滚与 `acceptance/security`。命令与临时根见 `/tmp/channel-attribute-linux-evidence/tests.json`；未以没有 Node 的早期 349 passed / 41 skipped 作为验收。
+- 官方 `build-release.sh` 干净源码构建，`UV_PYTHON_PREFERENCE=only-system UV_NO_CACHE=1`，frozen/no-dev/no-editable。12 个变更的已安装源码文件与源码逐字一致，部署模板/README 一致；解释器 `/usr/bin/python3.12`，服务用户 `--version` 冒烟通过。
+- 受控 `deploy update` exit 0，三项服务和 system/deploy doctor 在随后门禁组装时通过。13 个维度 passed，failed/unknown/missing/stale 均为 0；受影响领域采用当前测试，未变更的 media/inventory/compat 引用已审查的旧验收。最终 bundle 路径 `/var/lib/commerce-ops-evidence/channel-attributes-262157e`。
+- 当前程序回退包为 `/tmp/channel-attribute-rollback-release-7faf722.tar.gz`（69 MB）；变更前非敏感 env 存于受管 backups 的 `channel-attribute-env-262157e/before.env`。不含或复制真实凭证。
+
+最终授权期间曾出现 SSH/HTTP 建连超时；恢复连接后核实三服务 active、上一次授权命令没有执行，随后按受控 CLI 开启写入成功。报告 SHA-256 为 `0a30ec0cb9fe7c3f8a8f5fb34b69dfb6385f18d30826e789a7a5674a0c6de218`。`deploy restart` exit 0；首次紧接重启的 HTTP 核查早于监听就绪而 connection refused，未重复重启，稍后只读核查 exit 0：
+
+- mode=`write_enabled`；系统 4 项检查 errors=0/warnings=0。
+- mingyue/dzk 的只读能力查询均 `can_write=true`；未修改角色或密码。
+- 未认证 HTTP 返回 401；线上 `channel.js` / `channel.css` 与当前源码逐字一致。
+- 渠道模式 `text_p2`，模型 `openai/gpt-6-luna`；入库模型实测仍为 `qwen/qwen3.8-27b`。
+- 最终结果 `/var/lib/commerce-ops-evidence/channel-attributes-final-262157e.json`；没有真实商品/SKU/库存更改或生产渠道 API 写入，没有推送 GitHub。
+
+本轮已完成。模型评估仅代表这些合成文本案例，不能外推为所有品类准确率；复杂成分、无明确证据等仍留空。图片压缩与新品类视觉入库不属于本轮变更。
