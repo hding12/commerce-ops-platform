@@ -286,6 +286,15 @@ def test_env_config_channel_attribute_profile_roundtrips_and_legacy_stays_legacy
     assert list(emitted) == list(m.ENV_CONFIG_KEYS)
     assert m.EnvConfig.parse(emitted).as_env_mapping() == emitted
 
+    bound_vision = _env_mapping(
+        CHANNEL_ATTRIBUTE_AI_MODE="bound_vision_p2",
+        CHANNEL_ATTRIBUTE_AI_MODEL="openai/gpt-6-luna",
+    )
+    bound_emitted = m.EnvConfig.parse(bound_vision).as_env_mapping()
+    assert bound_emitted["CHANNEL_ATTRIBUTE_AI_MODE"] == "bound_vision_p2"
+    assert bound_emitted["CHANNEL_ATTRIBUTE_AI_MODEL"] == "openai/gpt-6-luna"
+    assert m.EnvConfig.parse(bound_emitted).as_env_mapping() == bound_emitted
+
     legacy = _env_mapping()
     legacy.pop("CHANNEL_ATTRIBUTE_AI_MODE", None)
     legacy.pop("CHANNEL_ATTRIBUTE_AI_MODEL", None)

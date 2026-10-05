@@ -56,7 +56,6 @@ from commerce_ops.application.contracts.errors import (
 from commerce_ops.cli.channel_attribute_settings import (
     CHANNEL_ATTRIBUTE_AI_MODE,
     CHANNEL_ATTRIBUTE_AI_MODEL,
-    CHANNEL_ATTRIBUTE_TEXT_MODE,
     resolve_channel_attribute_settings,
 )
 
@@ -380,7 +379,9 @@ class EnvConfig:
             intake_ai_model=intake_ai_model,
             intake_ai_credential_ref=intake_ai_credential_ref,
             channel_attribute_ai_mode=(
-                CHANNEL_ATTRIBUTE_TEXT_MODE if channel_attribute_settings is not None else None
+                channel_attribute_settings.mode
+                if channel_attribute_settings is not None
+                else None
             ),
             channel_attribute_ai_model=(
                 channel_attribute_settings.model

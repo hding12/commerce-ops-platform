@@ -12,6 +12,8 @@ from commerce_ops.cli.channel_attribute_settings import (
     CHANNEL_ATTRIBUTE_AI_PROMPT_VERSION,
     CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION,
     CHANNEL_ATTRIBUTE_AI_TASK_TYPE,
+    CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION,
+    CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
     CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION,
     CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION,
     CHANNEL_ATTRIBUTE_TASK_TYPE,
@@ -62,16 +64,38 @@ def test_explicit_text_profile_isolated_from_category_profile() -> None:
     assert _base_profile().model == "category-model"
 
 
+def test_bound_vision_profile_uses_fixed_protocol_and_capabilities() -> None:
+    settings = resolve_channel_attribute_settings(
+        {
+            CHANNEL_ATTRIBUTE_AI_MODE: CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
+            CHANNEL_ATTRIBUTE_AI_MODEL: "openai/gpt-6-luna",
+        }
+    )
+    assert settings is not None
+    profile = derive_channel_attribute_ai_profile(_base_profile(), settings)
+    assert settings.mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
+    assert profile.capabilities == frozenset({AiCapability.TEXT, AiCapability.VISION})
+    assert profile.prompt_version == CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION
+    assert profile.schema_version == CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION
+    assert profile.model == "openai/gpt-6-luna"
+
+
 @pytest.mark.parametrize(
     "environment",
     [
         {CHANNEL_ATTRIBUTE_AI_MODE: "visual"},
+        {CHANNEL_ATTRIBUTE_AI_MODE: CHANNEL_ATTRIBUTE_BOUND_VISION_MODE},
         {CHANNEL_ATTRIBUTE_AI_MODEL: "model-without-mode"},
         {CHANNEL_ATTRIBUTE_AI_MODE: "text_p2"},
         {
             CHANNEL_ATTRIBUTE_AI_MODE: "text_p2",
             CHANNEL_ATTRIBUTE_AI_MODEL: "candidate-model",
             CHANNEL_ATTRIBUTE_AI_PROMPT_VERSION: "unknown_prompt_v9",
+        },
+        {
+            CHANNEL_ATTRIBUTE_AI_MODE: CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
+            CHANNEL_ATTRIBUTE_AI_MODEL: "candidate-model",
+            CHANNEL_ATTRIBUTE_AI_PROMPT_VERSION: CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION,
         },
         {
             CHANNEL_ATTRIBUTE_AI_MODE: "text_p2",

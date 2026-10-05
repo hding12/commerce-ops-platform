@@ -36,9 +36,11 @@ CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION = "CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION"
 CHANNEL_ATTRIBUTE_AI_TASK_TYPE = "CHANNEL_ATTRIBUTE_AI_TASK_TYPE"
 
 CHANNEL_ATTRIBUTE_TEXT_MODE = "text_p2"
+CHANNEL_ATTRIBUTE_BOUND_VISION_MODE = "bound_vision_p2"
 CHANNEL_ATTRIBUTE_PROFILE_KEY = "channel_optional_attributes_v1"
 CHANNEL_ATTRIBUTE_TASK_TYPE = "channel_optional_attribute_suggestion"
 CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION = "channel_attributes_p2_v1"
+CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION = "channel_attributes_bound_p2_v1"
 CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION = "channel_attributes_evidence_v1"
 
 _ENV_KEYS = (
@@ -52,15 +54,16 @@ _ENV_KEYS = (
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ChannelAttributeSettings:
-    """Explicit text-profile overrides. ``repr`` never reveals configured model text."""
+    """Explicit attribute profile overrides; repr never reveals configured model text."""
 
     model: str
     prompt_version: str = CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION
     schema_version: str = CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION
     task_type: str = CHANNEL_ATTRIBUTE_TASK_TYPE
+    mode: str = CHANNEL_ATTRIBUTE_TEXT_MODE
 
     def __repr__(self) -> str:
-        return "ChannelAttributeSettings(mode='text_p2')"
+        return f"ChannelAttributeSettings(mode={self.mode!r})"
 
 
 def resolve_channel_attribute_settings(
@@ -80,7 +83,7 @@ def resolve_channel_attribute_settings(
         return None
 
     mode = values[CHANNEL_ATTRIBUTE_AI_MODE]
-    if mode != CHANNEL_ATTRIBUTE_TEXT_MODE:
+    if mode not in (CHANNEL_ATTRIBUTE_TEXT_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_MODE):
         raise _configuration_error(CHANNEL_ATTRIBUTE_AI_MODE, "unsupported_mode")
     model = values[CHANNEL_ATTRIBUTE_AI_MODEL]
     if not isinstance(model, str) or not model.strip():
@@ -91,8 +94,13 @@ def resolve_channel_attribute_settings(
     if len(model) > 200 or any(ord(char) < 33 or ord(char) == 127 for char in model):
         raise _configuration_error(CHANNEL_ATTRIBUTE_AI_MODEL, "invalid_value")
 
+    prompt_version = (
+        CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION
+        if mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
+        else CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION
+    )
     fixed_values = (
-        (CHANNEL_ATTRIBUTE_AI_PROMPT_VERSION, CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION),
+        (CHANNEL_ATTRIBUTE_AI_PROMPT_VERSION, prompt_version),
         (CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION, CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION),
         (CHANNEL_ATTRIBUTE_AI_TASK_TYPE, CHANNEL_ATTRIBUTE_TASK_TYPE),
     )
@@ -101,7 +109,7 @@ def resolve_channel_attribute_settings(
         if value is not None and value != expected:
             raise _configuration_error(key, "unsupported_value")
 
-    return ChannelAttributeSettings(model=model)
+    return ChannelAttributeSettings(model=model, prompt_version=prompt_version, mode=mode)
 
 
 def derive_channel_attribute_ai_profile(
@@ -121,8 +129,14 @@ def derive_channel_attribute_ai_profile(
             "channel attribute profile settings are invalid",
             details={"field": "channel_attribute_settings", "reason": "dependency_invalid"},
         )
+    expected_prompt_version = (
+        CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION
+        if settings.mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
+        else CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION
+    )
     if (
-        settings.prompt_version != CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION
+        settings.mode not in (CHANNEL_ATTRIBUTE_TEXT_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_MODE)
+        or settings.prompt_version != expected_prompt_version
         or settings.schema_version != CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION
         or settings.task_type != CHANNEL_ATTRIBUTE_TASK_TYPE
     ):
@@ -139,7 +153,11 @@ def derive_channel_attribute_ai_profile(
             model=settings.model,
             prompt_version=settings.prompt_version,
             schema_version=settings.schema_version,
-            capabilities=(AiCapability.TEXT,),
+            capabilities=(
+                (AiCapability.TEXT, AiCapability.VISION)
+                if settings.mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
+                else (AiCapability.TEXT,)
+            ),
             parameters=channel_profile.parameters,
             credential_ref=channel_profile.credential_ref,
         )
