@@ -9,8 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 待上线候选：2026-10-06，`30efc9d` 渠道/库存机器入口与共享库存保护完成隔离验收；Linux 2319 项通过，6 项旧 V1 迁移基线失败明确排除、2 项跳过。schema 21→22 生产迁移待明确授权，未签发新凭证、未部署。[验收与上线步骤](2026-10-06-machine-channel-inventory.md)。
-- 最新部署：2026-10-05，Linux 源码 `287a4899e441ff1466cd2834021a368b8427ba02`，release `attribute-autostart-287a489`，schema 21。渠道属性自动辅助启动，原始描述仍需逐次勾选；修复无需图片识别时误报缺图。125 项 Linux 定向测试、真实浏览器及13维门禁通过；`write_enabled`，mingyue/dzk `can_write=true`。见 [本次验收](2026-10-05-attribute-autostart.md)；[绑定主图集成](2026-10-05-bound-image-attributes.md) 保留。
+- 最新部署：2026-10-06，Linux 源码 `30efc9dd9834dc801ed3651dc09be5cd9ffc9831`，release `machine-channel-30efc9d`，schema 22。渠道/库存机器入口及共享库存 CAS、占用保护上线；49 张原表内容不变，13 维门禁通过，`write_enabled`，mingyue/dzk `can_write=true`。Linux 2319 项通过，6 项旧 V1 迁移基线失败明确排除、2 项跳过；真实 Caddy 边界补验通过。[本次验收](2026-10-06-machine-channel-inventory.md)。
 - 最新模型配置：2026-10-05，渠道属性 `bound_vision_p2` / `openai/gpt-6-luna`，使用固定绑定主图 P2 提示词；纯文本 `text_p2` 可回退。Intake 配置逐字不变，仍为 `qwen/qwen3.8-27b`，150000 bytes 单图压缩路径保留。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 - 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。

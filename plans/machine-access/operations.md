@@ -88,7 +88,7 @@ commerce-ops ops --base-url http://127.0.0.1:18081 --token-file /secure-private-
 
 分类 v1 凭证仅提供分类能力。新增渠道/库存入口的合同见下节；能否使用以已部署版本和 `discover` 为准，旧凭证不会自动扩权。
 
-## 渠道与库存扩展（待部署验收）
+## 渠道与库存扩展（2026-10-06 已部署）
 
 完整范围见 [界面/机器对照](channel-inventory-ui-machine-parity.md)。命令仅接受注册的操作名，路径参数、查询参数和请求体均为 JSON 文件；不接受任意 URL。先运行 `discover` 获取当前凭证的操作、参数 schema 和分支权限。读取商品、主图和库存后，查询官方类目/属性，等待 AI 返回并核对，再保存草稿；图片准备、确认发布和结果查询是独立步骤。
 
@@ -120,3 +120,13 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 ```
 
 `catalog-ops assign --input <绝对JSON路径> --idempotency-key <唯一键>` 沿用上文请求格式和错误处理。脚本不自动重试写入。当前七天凭证为 Editor + 查询/归类，类目树管理仍需 Admin；过期通过管理员 CLI 重新签发。后续运营任务先运行 `discover` 确认实际能力，不读取服务器数据根或借用管理员 SSH 密钥。连接信息及关闭隧道命令见本机私有目录内 README，凭证正文不复制到任务记录。
+
+渠道和库存入口已完成 schema 22 部署及写入验收。独立入口如下，仍使用既有受限 SSH 隧道；旧 `catalog-ops` 保持原权限：
+
+```sh
+~/.local/share/commerce-ops/machine-access/connect
+~/.local/share/commerce-ops/machine-access/channel-ops discover
+~/.local/share/commerce-ops/machine-access/channel-ops invoke inventory.workspace --params /private/tmp/product-params.json
+```
+
+`channel-ops` 使用单独签发的七天 Publisher 凭证，包含本节批准的 channel/inventory scopes，不包含分类树管理。凭证文件与脚本权限受限，正文不得复制到聊天或 Git。库存、售价及发布数量须以用户确认事实为准，开放接口不代表已为真实商品补库存或发布。

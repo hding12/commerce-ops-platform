@@ -1,6 +1,6 @@
 # 渠道与库存机器入口：候选版本验收
 
-日期：2026-10-06。代码候选 `30efc9dd9834dc801ed3651dc09be5cd9ffc9831`，基线 `4ce430c83965353f467bb71e67c59c59c411e445`。已完成代码审查及隔离验证，尚未部署、迁移生产数据库或签发新权限凭证。
+日期：2026-10-06。代码候选 `30efc9dd9834dc801ed3651dc09be5cd9ffc9831`，基线 `4ce430c83965353f467bb71e67c59c59c411e445`。已完成代码审查、隔离验证与用户批准后的生产部署。Linux 运行源码为该候选提交，schema 22，写入已恢复。
 
 ## 交付范围
 
@@ -20,11 +20,20 @@
 
 原始证据：本机 `/private/tmp/machine-channel-acceptance/`（`browser.json`、`tests.log`、`baseline-migration-full.log`、`security-tests.log`）；Linux 临时目录 `/tmp/machine-channel-30efc9d-evidence/`（`tests.json`、`tests.log`、`artifact-verification.json`、完整含基线失败日志）。命令、退出码及明确排除项保存在 tests.json。
 
-## 待授权上线步骤
+## 上线授权与执行方案
 
-自动审批拒绝了生产迁移脚本的准备，要求明确授权 schema 21→22 生产持久化变更，因此尚未创建该脚本。
+自动审批曾要求明确授权 schema 21→22 生产持久化变更；用户随后回复“允许”。以下步骤据此执行。
 
 1. 进入维护状态、停止 Web/Worker，备份一致的数据库、当前 release 和配置，记录恢复点；核对磁盘空间后执行 schema 21→22。
 2. 检查数据库完整性、既有表内容摘要不变，部署已验证 Linux 包，验证真实机器隧道、账号权限与写入门禁；通过后恢复原有写入状态，并按批准 scope 签发机器凭证。
 3. 若在新增业务写入前失败，成套恢复旧数据库与旧 release/配置；若已产生新业务写入，停止写入后单独制定恢复方案，不直接覆盖数据库。
 4. 上线后再进行首件真实商品流程；实际库存等缺失事实由用户提供，涉及尺码表的商品先跳过并列明。
+
+## 生产结果
+
+- 回退包先行完成；schema 21→22 成功，49 张既有业务表摘要不变，新幂等表为空，完整性与外键检查通过。
+- release `machine-channel-30efc9d`；运行绑定的 13 维验收通过，Admin 执行 `system enable-writes`，服务重启后仍为 `write_enabled`。mingyue/dzk 均 `can_write=true`；状态检查 4 项、0 错误、0 警告。重启后的首次立即探测早于监听就绪而连接拒绝，随后服务 active 且完整检查通过，无重复写入授权。
+- 真实 Caddy 8081 仅监听回环：无凭证 401，公网机器路径 404，直接 API 机器请求 401，非白名单路径 404，未授予分类管理 scope 返回 403；商品/库存读取均 200。新凭证可发现 30 项操作，业务写入测试为 0。
+- 新机器凭证为 Publisher，仅授予已批准的 9 个 channel/inventory scopes，有效期 7 天。本机既定私有目录新增 `channel-ops` 和受限 token 文件；旧分类凭证不变。
+- 原始证据与回退包分别位于服务器 `/var/lib/commerce-ops-evidence/machine-channel-30efc9d`、`machine-channel-30efc9d-rollback`；最终状态 `machine-channel-final-30efc9d.json`。
+- 本轮尚未发布真实商品、改变库存数量或调用真实 AI；首件真实流程仍需确认实际库存等事实。
