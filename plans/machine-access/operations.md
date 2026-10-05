@@ -1,4 +1,4 @@
-# 商品分类机器访问操作
+# 商品分类、渠道与库存机器访问操作
 
 ## 能力边界
 
@@ -86,7 +86,27 @@ commerce-ops ops --base-url http://127.0.0.1:18081 --token-file /secure-private-
 - 403：角色/scope 不足或维护门禁关闭。不得绕过，按既有管理员流程处理。
 - 参数错误：修正字段、合法类目、层级或批次规模；规则与界面共用。
 
-当前图片查看仍通过商品库界面，机器摘要只提供主图摘要标识，不提供图片字节。机器没有库存、SKU、入库或渠道发布能力。服务端发现接口仅列出当前凭证可调用操作；新增能力必须同步对照文档及限制测试。
+分类 v1 凭证仅提供分类能力。新增渠道/库存入口的合同见下节；能否使用以已部署版本和 `discover` 为准，旧凭证不会自动扩权。
+
+## 渠道与库存扩展（待部署验收）
+
+完整范围见 [界面/机器对照](channel-inventory-ui-machine-parity.md)。命令仅接受注册的操作名，路径参数、查询参数和请求体均为 JSON 文件；不接受任意 URL。先运行 `discover` 获取当前凭证的操作、参数 schema 和分支权限。读取商品、主图和库存后，查询官方类目/属性，等待 AI 返回并核对，再保存草稿；图片准备、确认发布和结果查询是独立步骤。
+
+管理员按需选择最少 scope。Viewer 可获 `channel.read`、`channel.sync`、`inventory.read`；Editor 另可获 `channel.ai`、`channel.draft`、`channel.price`、`inventory.write`、`inventory.allocate`；Publisher 另可获 `channel.publish`。角色和 scope 同时校验；克隆还需要 draft，重新提交还需要 sync。保持旧分类凭证不变，单独签发新凭证。
+
+以下文件名及商品均为合成示例。`product-params.json` 内容为 `{"product_key":"synthetic-bag"}`；写请求须先按最新 schema 生成文件并经事实核对。
+
+```sh
+commerce-ops ops --token-file /secure-private-dir/channel.token invoke inventory.workspace --params /private/tmp/product-params.json
+commerce-ops ops --token-file /secure-private-dir/channel.token invoke inventory.actions --params /private/tmp/product-params.json --input /private/tmp/confirmed-inventory.json --idempotency-key inventory-review-01
+commerce-ops ops --token-file /secure-private-dir/channel.token invoke channel.ai_optional_attributes --input /private/tmp/reviewed-ai-input.json --idempotency-key attribute-review-01
+```
+
+AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout` 设置 1–600 秒。客户端不自动重试。超时、截断或无法解析的写响应视为结果未知：保留原 body/key，先查询结果，不能换 key 盲目重发。媒体读取使用 `media.gallery_read --params <JSON文件> --output <新文件>`，只保存该商品授权读取的 JPEG/PNG/WebP，拒绝覆盖已有文件。
+
+库存 receive/issue 是增量，stocktake 是实盘总数；三者必须携带读取时的 `expected_balance_revision`。余额变化则刷新、重新核对后再确认；原成功请求的相同 body/key 可以核对重放。出库或盘点不得低于各渠道 confirmed 与 UNKNOWN 占用总和，先处理渠道占用。分配接口仅创建 DRAFT，不能当作分配执行完成。内部重分类库存操作尚未开放。
+
+模型建议不能自动覆盖人工属性，原始描述短证据须明确选中；未选证据默认不发送。更换商品 Revision、类目或主图后重新获取辅助。上传渠道图片可能产生外部写入；确认发布前核对商品、店铺、SKU、价格、数量和媒体 READY。UNKNOWN 只读对账后再决策，不能自动重新发布。
 
 ## 已安装的本机运营入口
 

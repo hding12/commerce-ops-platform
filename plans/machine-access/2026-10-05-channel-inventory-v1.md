@@ -36,3 +36,7 @@
 用户明确同意界面与机器库存修改补充期待余额版本：读取后库存变化则拒绝旧请求，刷新数量并重新确认；同一成功请求的幂等重放仍返回原结果。内部兼容调用不解释为Web/机器可省略校验。
 
 用户另明确确认角色可签发scope：Viewer 为 channel.read / channel.sync / inventory.read；Editor 增加 channel.ai / channel.draft / channel.price / inventory.write / inventory.allocate；Publisher 增加 channel.publish；Admin 可签发全部已注册范围。每个凭证仅获得签发时选择的scope，scope与原角色能力交集，旧凭证不自动扩权。库存分配对应既有 PRODUCT_WRITE；正式渠道图片上传、确认/取消和显式重新提交对应 CHANNEL_PUBLISH。混合动作必须再次按具体动作验证。
+
+用户进一步明确批准修复占用下限：扣减或盘点后库存低于各渠道 confirmed + UNKNOWN 安全占用之和时，在同一 SQLite 写事务拒绝，UI/机器一致。该修复通过后才开放库存减量；需要先处理渠道占用再减少库存。读取期版本校验不能替代此提交期下限检查。
+
+验收补充：真实时钟推进下验证同一 HTTP 请求重放，不仅测试固定时钟。库存新版本请求的服务端时间不得使相同 body/key 产生不同业务指纹。渠道草稿创建/编辑、价格记录也必须保证原请求重放不重复写、不覆盖之后的编辑；仅要求传 Idempotency-Key 而不消费该键不构成验收通过。修复必须在共享 Application/同一存储事务内完成，不能只在机器边缘缓存响应而留下业务提交与记录之间的崩溃窗口。

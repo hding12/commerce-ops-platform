@@ -1110,11 +1110,11 @@ def test_js_stock_movement_workspace_entries_and_preview(facts: dict[str, Any]) 
     assert p["recvEmpty"]["ok"] is False
     assert p["recvMax"]["ok"] is False
     assert "超出可处理范围" in p["recvMax"]["message"]
-    # 出库边界：超过总库存不可提交；低于占用合计可提交但提示 BLOCKED 风险
+    # 出库边界：超过总库存不可提交；低于占用合计提示服务端将拒绝
     assert p["issueOk"]["ok"] is True and p["issueOk"]["delta"] == -3
     assert p["issueLast"]["ok"] is True and p["issueLast"]["projected"] == 5
     assert p["issueBreach"]["ok"] is True and p["issueBreach"]["tone"] == "warn"
-    assert "BLOCKED" in p["issueBreach"]["message"]
+    assert "保存时会被拒绝" in p["issueBreach"]["message"]
     assert p["issueOver"]["ok"] is False
     assert "超过当前总库存" in p["issueOver"]["message"]
     assert p["badOp"]["ok"] is False
@@ -1158,5 +1158,5 @@ def test_js_issue_guard_hints(facts: dict[str, Any]) -> None:
     g = facts["guard"]
     assert g["over"] is not None and "超过当前总库存" in g["over"]
     assert g["ok"] is None
-    assert g["blockedWarn"] is not None and "BLOCKED" in g["blockedWarn"]
+    assert g["blockedWarn"] is not None and "保存时会被拒绝" in g["blockedWarn"]
     assert g["fineOccupied"] is None

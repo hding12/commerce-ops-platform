@@ -17,11 +17,11 @@
 | 属性辅助 | POST channel/ai/optional-attributes | channel.ai | 等待同步响应，人工已有字段/锁定字段保留；短证据逐次选中才发送；建议不自动保存 |
 | 渠道售价 | POST channel/prices | channel.price | CLP 正整数、单账号单 SKU；不推测或跨店复制 |
 | 保存/编辑草稿 | POST channel/plans、PATCH channel/plans/{plan_id} | channel.draft | 同一商品、账号、来源 Revision、成员 SKU、结构及版本约束；非确认不产生发布 |
-| 克隆计划 | POST channel/plans 的 clone_of_plan_id 分支 | channel.publish（另需路由要求） | 原计划状态与克隆规则；不能用 draft scope 冒充 publish |
+| 克隆计划 | POST channel/plans 的 clone_of_plan_id 分支 | channel.draft + channel.publish | 原计划状态与克隆规则；不能用 draft scope 冒充 publish |
 | 准备渠道图片 | POST channel/plans/{plan_id}/media/actions | channel.publish | 仅 prepare，真实外部图片上传；不等于修改商品图片 |
 | 确认/取消计划 | POST channel/plans/{plan_id}/actions | channel.publish | 当前检查通过、媒体 READY、库存占用、安全冻结；取消遵循状态机 |
 | 对账 | POST channel/submissions/{submission_id}/actions 的 reconcile | channel.sync | 只读渠道核查 UNKNOWN；不能由此获得重新提交能力 |
-| 重新提交/取消任务 | 同上 resubmit/requeue/cancel | channel.publish | 原有状态机和显式动作，禁止超时自动重试 |
+| 重新提交/取消任务 | 同上 resubmit/requeue/cancel | channel.sync + channel.publish | 原有状态机和显式动作，禁止超时自动重试 |
 | 库存/流水 | GET products/{product_key}/inventory-workspace、inventory/skus/{internal_sku}/movements | inventory.read | 商品/SKU 归属、流水有界、余额/占用/版本信息 |
 | 入库/出库/盘点 | POST products/{product_key}/inventory/actions | inventory.write | receive/issue 正整数；stocktake 实盘数非负；理由必需；expected_balance_revision 与事务内校验 |
 | 分配计划 | POST products/{product_key}/inventory/reallocations | inventory.allocate | 绝对目标数量，先减后增、安全占用；返回 DRAFT 不表示已执行完成 |
@@ -37,6 +37,8 @@
 - 列表全局属性与逐 SKU 属性必须区分；同色多尺码合法，不能只按颜色误判重复；本批需要尺码处理的商品暂缓。
 - 库存修改必须先展示原值、动作、目标/差额和占用影响，用户明确数量后提交；不能使用其它商品历史的数量。版本冲突重新读取并确认，不能自动用新版本覆盖旧请求。
 - 同一逻辑请求必须保存原 body 和幂等 key；结果未知先读回。API 幂等不等于可用新 key 任意重复发布。
+- 库存减量与盘点在同一事务内检查各渠道 confirmed + UNKNOWN 占用总和，低于占用时整次拒绝；正向入库允许修复既有异常。旧页面余额版本不能覆盖新库存，旧批次不自动补新版本。
+- 草稿创建/编辑、克隆、售价的幂等记录必须与业务提交原子落库；原请求重放返回原结果，不重复追加，也不回退之后的草稿或价格。该保护由共用 Application 实现，不能只依赖客户端传键。
 
 ## 验收记录要求
 

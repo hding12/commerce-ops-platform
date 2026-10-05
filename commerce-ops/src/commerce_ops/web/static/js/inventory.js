@@ -565,7 +565,7 @@ export function issueGuard(quantity, balance, availability) {
       && Number.isInteger(availability.unknown_exposure)) {
     const occupied = availability.confirmed_allocated + availability.unknown_exposure;
     if (onHand - quantity < occupied) {
-      return `出库后总库存将低于确认与不确定占用合计 ${fmtInt(occupied)}，可能造成渠道 BLOCKED`;
+      return `出库后总库存将低于渠道占用合计 ${fmtInt(occupied)}，保存时会被拒绝；请先减少渠道占用`;
     }
   }
   return null;
@@ -596,7 +596,7 @@ export function entryFieldName(op) {
 //: `op` ∈ receive / issue / stocktake；`raw` 为输入原文（内部按类型解析）。
 //: 返回 `{ op, ok, tone, system, delta, projected, message }`：
 //:   - `ok=false` + `tone="error"`：当前输入不可提交（非法或越过库存边界）；
-//:   - `ok=true` + `tone="warn"`：可提交，但出库后会低于渠道占用合计（BLOCKED 风险）；
+//:   - `ok=true` + `tone="warn"`：预览低于占用；服务端按提交时占用原子拒绝；
 //:   - `ok=true` + `tone="ok"`：可提交。
 //: `delta` 为本次变动量（入库为正、出库为负、盘点为实盘 − 系统），`projected` 为
 //: 调整后预计总库存。
@@ -1541,7 +1541,7 @@ function stocktakeAllocationWarning(sku, projected) {
     ? availability.unknown_exposure : 0;
   const occupied = confirmed + unknown;
   return projected < occupied
-    ? `警告：盘点后库存低于渠道占用 ${fmtInt(occupied)}，可能造成 BLOCKED` : "";
+    ? `盘点后库存低于渠道占用 ${fmtInt(occupied)}，保存时会被拒绝；请先减少渠道占用` : "";
 }
 
 function executeBulkBatch() {
@@ -2013,13 +2013,13 @@ const ENTRY_OP_META = Object.freeze({
     summary: "发出减少库存",
     intro: "按实际发出减少总库存：数量必须为正整数，且不得超过当前总库存。",
     fieldLabel: "出库数量（正整数）",
-    fieldHint: "数量必须是大于等于 1 的整数；出库后低于渠道占用合计时可能造成 BLOCKED。",
+    fieldHint: "数量必须是大于等于 1 的整数；出库后库存不得低于渠道确认与状态未知占用合计。",
   }),
   stocktake: Object.freeze({
     title: "库存盘点",
     tab: "库存盘点",
     summary: "实盘校正账面",
-    intro: "以实盘数为准校正账面：提交后账面等于实盘数，允许实盘数为 0。",
+    intro: "以实盘数校正账面；实盘数不能低于渠道确认与状态未知占用合计。无渠道占用时可填 0。",
     fieldLabel: "实盘数（物理清点结果）",
     fieldHint: "实盘数必须是大于等于 0 的整数；差额 = 实盘数 − 系统数。",
   }),
