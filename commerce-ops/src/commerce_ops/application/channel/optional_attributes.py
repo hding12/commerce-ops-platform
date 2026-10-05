@@ -20,8 +20,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import math
 import re
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -42,7 +46,7 @@ from commerce_ops.application.channel._common import (
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
-    TEXT_PROMPT, evidence_conflicts, parse_advisory_output,
+    BOUND_PROMPT, TEXT_PROMPT, evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
@@ -366,6 +370,42 @@ def _variant_keys(context: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _without_variant_images(context: Mapping[str, Any]) -> dict[str, Any]:
+    """Comparable non-media projection used to pair text and bound Hero inputs."""
+    result = dict(context)
+    result.pop("images", None)
+    variants = result.get("variants")
+    if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)):
+        result["variants"] = [
+            {key: value for key, value in row.items() if key != "image_id"}
+            for row in variants if isinstance(row, Mapping)
+        ]
+    return result
+
+
+def _visual_claim_blocklist(snapshot: OptionalAttributeInputSnapshot, *,
+                            product_key: str, revision: str,
+                            category_id: str) -> set[tuple[str, str, str | None]]:
+    """Keep image evidence from overriding any locally recognized text/fact claim."""
+    all_claims = build_evidence_preview(
+        source_description=snapshot.source_description, product_key=product_key,
+        source_revision_id=revision, category_id=category_id, context=snapshot.context,
+    ).claims
+    return {(claim.attribute_id, claim.scope, claim.variant_key) for claim in all_claims}
+
+
+def _visual_candidate_ids(candidates: Sequence[CategoryAttribute]) -> frozenset[str]:
+    """Restrict image-backed candidates to existing, schema-supported visible fields."""
+    supported_types = {None, "string", "list", "enum"}
+    return frozenset(
+        item.attribute_id for item in candidates
+        if item.attribute_id in {"COLOR", "PATTERN"}
+        and item.value_type in supported_types
+        and (item.value_type not in {"list", "enum"} or item.domain is not None)
+        and (item.domain is not None or item.allow_custom_value)
+    )
+
+
 def _variant_size_map(context: Mapping[str, Any]) -> dict[str, str | None]:
     """Return only explicit SKU size facts for duplicate-color validation.
 
@@ -404,7 +444,7 @@ class ChannelOptionalAttributeService:
     """
 
     __slots__ = ("_ai", "_profile", "_catalog", "_inputs",
-                 "_run_id_factory", "_clock", "_timeout_seconds")
+                 "_run_id_factory", "_clock", "_timeout_seconds", "_evidence_hmac_key")
 
     def __init__(
         self, *, ai: object, profile: object, catalog: object, inputs: object,
@@ -437,6 +477,7 @@ class ChannelOptionalAttributeService:
         self._run_id_factory: Callable[[datetime], str] = run_id_factory  # type: ignore[assignment]
         self._clock: Callable[[], datetime] = clock  # type: ignore[assignment]
         self._timeout_seconds: float = float(timeout_seconds)
+        self._evidence_hmac_key = secrets.token_bytes(32)
 
     # ------------------------------------------------------------ 入口
 
@@ -458,13 +499,14 @@ class ChannelOptionalAttributeService:
         user_description = clean_optional_free_text(
             description, field="description", max_length=MAX_DESCRIPTION)
 
-        if self._is_text_profile():
+        if self._is_text_profile() or self._is_bound_profile():
             return self._suggest_text(
                 account, context, product_key=key, source_revision_id=revision,
                 category_id=category, evidence_preview_id=evidence_preview_id,
                 approved_evidence_ids=approved_evidence_ids,
                 locked_attributes=locked_attributes,
                 locked_variant_attributes=locked_variant_attributes,
+                bound_vision=self._is_bound_profile(), hero_version_id=hero_ref,
             )
 
         snapshot = self._call(
@@ -517,6 +559,10 @@ class ChannelOptionalAttributeService:
         return (self._profile.prompt_version == "channel_attributes_p2_v1"
                 and self._profile.schema_version == "channel_attributes_evidence_v1")
 
+    def _is_bound_profile(self) -> bool:
+        return (self._profile.prompt_version == "channel_attributes_bound_p2_v1"
+                and self._profile.schema_version == "channel_attributes_evidence_v1")
+
     def _load_text_snapshot(
         self, context: ExecutionContext, *, product_key: str,
         source_revision_id: str,
@@ -537,11 +583,52 @@ class ChannelOptionalAttributeService:
             raise _state("inputs", "unexpected_media", "the text-only input projection must not include media")
         return snapshot
 
-    @staticmethod
+    def _load_bound_snapshot(
+        self, context: ExecutionContext, *, product_key: str,
+        source_revision_id: str, hero_version_id: str | None,
+    ) -> tuple[OptionalAttributeInputSnapshot, str, str]:
+        """Load the verified Hero projection, falling back only for an unavailable binding."""
+        try:
+            snapshot = self._call(self._inputs.load, context, field="inputs", product_key=product_key,
+                                  source_revision_id=source_revision_id,
+                                  hero_version_id=hero_version_id)
+        except CommerceOpsError as exc:
+            reason = exc.details.get("reason") if isinstance(exc.details, Mapping) else None
+            fallback_reasons = {"hero_version_unavailable", "hero_binding_missing", "media_missing"}
+            if reason not in fallback_reasons:
+                raise
+            if hero_version_id is not None and reason == "hero_version_unavailable":
+                raise
+            text_snapshot = self._load_text_snapshot(
+                context, product_key=product_key, source_revision_id=source_revision_id)
+            return text_snapshot, "text_only", str(reason)
+        if not isinstance(snapshot, OptionalAttributeInputSnapshot) \
+                or not isinstance(snapshot.context, Mapping):
+            raise _state("inputs", "invalid_result",
+                         "the bound image input projection returned an invalid value")
+        if snapshot.source_revision_id != source_revision_id:
+            raise _state("inputs", "revision_drift",
+                         "the projected product revision does not match the request")
+        if hero_version_id is not None and snapshot.hero_version_id != hero_version_id:
+            raise _state("inputs", "hero_version_drift",
+                         "the projected hero version does not match the request")
+        text_snapshot = self._load_text_snapshot(
+            context, product_key=product_key, source_revision_id=source_revision_id)
+        if _without_variant_images(snapshot.context) != _without_variant_images(text_snapshot.context):
+            raise _state("inputs", "input_context_mismatch",
+                         "the text and bound image projections do not match")
+        return OptionalAttributeInputSnapshot(
+            source_revision_id=snapshot.source_revision_id,
+            hero_version_id=snapshot.hero_version_id, context=snapshot.context,
+            media=snapshot.media, source_description=text_snapshot.source_description,
+        ), "ready", ""
+
     def _evidence_binding(
+        self,
         context: ExecutionContext, profile: ProfileSnapshot,
         schema: AttributeSchemaResult, candidates: tuple[CategoryAttribute, ...],
-        variant_candidates: tuple[CategoryAttribute, ...],
+        variant_candidates: tuple[CategoryAttribute, ...], snapshot: OptionalAttributeInputSnapshot,
+        requested_hero_version_id: str | None = None,
     ) -> object:
         return {
             "actor": context.actor,
@@ -551,12 +638,26 @@ class ChannelOptionalAttributeService:
                 "attributes": [item.to_public() for item in schema.attributes]},
             "candidate_ids": [item.attribute_id for item in candidates],
             "variant_candidate_ids": [item.attribute_id for item in variant_candidates],
+            "bound_inputs": {
+                "hero_version_id": None if not snapshot.hero_version_id else snapshot.hero_version_id,
+                "requested_hero_version_id": requested_hero_version_id,
+                "variant_images": [
+                    (item.get("variant_key"), item.get("image_id"))
+                    for item in snapshot.context.get("variants", ()) if isinstance(item, Mapping)
+                ],
+                "images": [
+                    (item.get("position"), item.get("image_id"), tuple(item.get("variant_keys", ())))
+                    for item in snapshot.context.get("images", ()) if isinstance(item, Mapping)
+                ],
+                "media": [(media.media_id, media.sha256) for media in snapshot.media],
+            },
         }
 
     def _make_evidence_preview(
         self, context: ExecutionContext, *, product_key: str, source_revision_id: str,
         category_id: str, snapshot: OptionalAttributeInputSnapshot,
         schema: AttributeSchemaResult, issued_at: int,
+        requested_hero_version_id: str | None = None,
     ) -> EvidencePreview:
         candidates = _optional_candidates(schema, category_id, include_required_gender=True)
         variant_candidates = _variant_candidates(schema, category_id)
@@ -567,7 +668,8 @@ class ChannelOptionalAttributeService:
             source_description=snapshot.source_description,
             product_key=product_key, source_revision_id=source_revision_id,
             category_id=category_id, context=snapshot.context,
-            binding=self._evidence_binding(context, self._profile, schema, candidates, variant_candidates),
+            binding=self._evidence_binding(context, self._profile, schema, candidates,
+                                           variant_candidates, snapshot, requested_hero_version_id),
             issued_at=issued_at,
         )
         claims = tuple(claim for claim in preview.claims
@@ -580,26 +682,149 @@ class ChannelOptionalAttributeService:
         )
         return self._rebind_evidence_preview(
             preview, claims, product_key, source_revision_id, category_id,
-            self._evidence_binding(context, self._profile, schema, candidates, variant_candidates), issued_at,
+            self._evidence_binding(context, self._profile, schema, candidates,
+                                   variant_candidates, snapshot, requested_hero_version_id), issued_at,
         )
 
-    @staticmethod
     def _rebind_evidence_preview(
-        preview: EvidencePreview, claims: tuple[EvidenceClaim, ...], product_key: str,
+        self, preview: EvidencePreview, claims: tuple[EvidenceClaim, ...], product_key: str,
         revision: str, category: str, binding: object, issued_at: int,
     ) -> EvidencePreview:
         from commerce_ops.application.channel.attribute_evidence import EvidencePreview as Preview
-        import hashlib, json
         packed = json.dumps([product_key, revision, category, binding, issued_at, [
             (c.evidence_id, c.attribute_id, c.value, c.scope, c.variant_key, c.source_type,
              c.confirmed, c.source_span) for c in claims], preview.excluded_count],
             sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        digest = hashlib.sha256(packed.encode()).hexdigest()[:32]
+        digest = hmac.new(self._evidence_hmac_key, packed.encode(), hashlib.sha256).hexdigest()[:32]
         return Preview(f"ep_{issued_at}_{digest}", claims, preview.excluded_count)
+
+    def _visual_projection(
+        self, snapshot: OptionalAttributeInputSnapshot, *,
+        allowed_by_variant: Mapping[str, Sequence[str]],
+        visual_candidate_ids: frozenset[str],
+        blocked_subjects: set[tuple[str, str, str | None]], issued_at: int,
+    ) -> tuple[dict[str, Any], tuple[AiRunMedia, ...], tuple[dict[str, Any], ...],
+               dict[str, tuple[str, str, str | None]]]:
+        """Build anonymous, binding-scoped visual evidence for COLOR/PATTERN only."""
+        context = snapshot.context
+        raw_images, raw_variants = context.get("images"), context.get("variants")
+        if not snapshot.media or not isinstance(raw_images, Sequence) or isinstance(raw_images, (str, bytes)) \
+                or not isinstance(raw_variants, Sequence) or isinstance(raw_variants, (str, bytes)):
+            projected = dict(context)
+            product = context.get("product")
+            if isinstance(product, Mapping):
+                projected["product"] = {key: value for key, value in product.items()
+                                        if key != "product_key"}
+            if isinstance(raw_variants, Sequence) and not isinstance(raw_variants, (str, bytes)):
+                safe_variants = []
+                for row in raw_variants:
+                    if not isinstance(row, Mapping):
+                        continue
+                    clean_row = {field: value for field, value in row.items()
+                                 if field not in {"style_key", "image_id"}}
+                    dimensions = row.get("dimensions")
+                    if isinstance(dimensions, Mapping):
+                        clean_row["dimensions"] = {
+                            key: value for key, value in dimensions.items()
+                            if not is_decision_or_sensitive_key(key)
+                        }
+                    safe_variants.append(clean_row)
+                projected["variants"] = safe_variants
+            projected["images"] = []
+            return projected, (), (), {}
+        if len(raw_images) != len(snapshot.media):
+            raise _state("inputs", "invalid_media_mapping", "the bound image projection is inconsistent")
+
+        by_image: dict[str, tuple[int, AiRunMedia, tuple[str, ...]]] = {}
+        for index, (image, media) in enumerate(zip(raw_images, snapshot.media, strict=True)):
+            if not isinstance(image, Mapping) or image.get("position") != index + 1 \
+                    or not isinstance(image.get("image_id"), str) or image.get("image_id") != media.sha256 \
+                    or not isinstance(image.get("variant_keys"), Sequence) \
+                    or isinstance(image.get("variant_keys"), (str, bytes)):
+                raise _state("inputs", "invalid_media_mapping", "the bound image projection is inconsistent")
+            keys = tuple(image["variant_keys"])
+            if any(not isinstance(key, str) for key in keys) or len(set(keys)) != len(keys) \
+                    or image["image_id"] in by_image:
+                raise _state("inputs", "invalid_media_mapping", "the bound image projection is inconsistent")
+            by_image[image["image_id"]] = (index + 1, media, keys)
+
+        variant_image: dict[str, str] = {}
+        for row in raw_variants:
+            if not isinstance(row, Mapping) or not isinstance(row.get("variant_key"), str) \
+                    or not isinstance(row.get("image_id"), str):
+                raise _state("inputs", "invalid_media_mapping", "the bound image projection is inconsistent")
+            key, image_id = row["variant_key"], row["image_id"]
+            if key in variant_image or image_id not in by_image or key not in by_image[image_id][2]:
+                raise _state("inputs", "invalid_media_mapping", "the bound image projection is inconsistent")
+            variant_image[key] = image_id
+
+        image_ref: dict[str, str] = {}
+        visual_rows: list[dict[str, Any]] = []
+        visual_refs: dict[str, tuple[str, str, str | None]] = {}
+        media_rows: list[AiRunMedia] = []
+        image_rows: list[dict[str, Any]] = []
+        included_variant_keys: set[str] = set()
+        for key, raw_ids in allowed_by_variant.items():
+            allowed = tuple(aid for aid in raw_ids if aid in visual_candidate_ids
+                            and (aid, "variant", key) not in blocked_subjects
+                            and (aid, "product", None) not in blocked_subjects)
+            original_image_id = variant_image.get(key)
+            if not allowed or original_image_id is None:
+                continue
+            _position, media, _keys = by_image[original_image_id]
+            if original_image_id not in image_ref:
+                image_ref[original_image_id] = "vi_" + hmac.new(
+                    self._evidence_hmac_key,
+                    json.dumps([issued_at, snapshot.hero_version_id, media.sha256],
+                               separators=(",", ":")).encode(), hashlib.sha256,
+                ).hexdigest()[:24]
+                media_rows.append(media)
+                image_rows.append({"position": len(image_rows) + 1,
+                                   "image_id": image_ref[original_image_id], "variant_keys": []})
+            target_image = next(row for row in image_rows
+                                if row["image_id"] == image_ref[original_image_id])
+            target_image["variant_keys"].append(key)
+            included_variant_keys.add(key)
+            for aid in allowed:
+                evidence_id = "ve_" + hmac.new(
+                    self._evidence_hmac_key,
+                    json.dumps([issued_at, snapshot.hero_version_id, media.sha256, key, aid],
+                               separators=(",", ":")).encode(), hashlib.sha256,
+                ).hexdigest()[:24]
+                visual_refs[evidence_id] = (aid, "variant", key)
+                visual_rows.append({"evidence_id": evidence_id,
+                                    "image_position": target_image["position"],
+                                    "variant_key": key, "attribute_id": aid})
+
+        projected = dict(context)
+        projected["images"] = image_rows
+        product = context.get("product")
+        if isinstance(product, Mapping):
+            projected["product"] = {key: value for key, value in product.items()
+                                    if key != "product_key"}
+        safe_variants = []
+        for row in raw_variants:
+            if not isinstance(row, Mapping):
+                continue
+            clean_row = {field: value for field, value in row.items()
+                         if field not in {"style_key", "image_id"}}
+            dimensions = row.get("dimensions")
+            if isinstance(dimensions, Mapping):
+                clean_row["dimensions"] = {
+                    key: value for key, value in dimensions.items()
+                    if not is_decision_or_sensitive_key(key)
+                }
+            key = row.get("variant_key")
+            if key in included_variant_keys:
+                clean_row["image_id"] = image_ref[variant_image[key]]
+            safe_variants.append(clean_row)
+        projected["variants"] = safe_variants
+        # image_position above is the renumbered position in the submitted media list.
+        return projected, tuple(media_rows), tuple(visual_rows), visual_refs
 
     def preview_evidence(
         self, account: ChannelAccount, context: ExecutionContext, product_key: object,
-        source_revision_id: object, category_id: object,
+        source_revision_id: object, category_id: object, *, hero_version_id: object = None,
     ) -> dict[str, Any]:
         """只读预览；vision profile 不加载输入，text profile 仅本地抽取且不调用模型。"""
         if not isinstance(account, ChannelAccount):
@@ -608,10 +833,16 @@ class ChannelOptionalAttributeService:
         key = clean_identity_token(product_key, field="product_key")
         revision = clean_identity_token(source_revision_id, field="source_revision_id")
         category = clean_identity_token(category_id, field="category_id")
-        if not self._is_text_profile():
+        hero_ref = clean_optional_identity_token(hero_version_id, field="hero_version_id")
+        if self._is_bound_profile():
+            snapshot, visual_status, visual_reason = self._load_bound_snapshot(
+                context, product_key=key, source_revision_id=revision, hero_version_id=hero_ref)
+        elif self._is_text_profile():
+            snapshot = self._load_text_snapshot(context, product_key=key, source_revision_id=revision)
+            visual_status, visual_reason = "text_only", "text_profile"
+        else:
             return {"mode": "vision", "source_revision_id": revision,
                     "evidence_preview_id": "", "claims": [], "excluded_count": 0}
-        snapshot = self._load_text_snapshot(context, product_key=key, source_revision_id=revision)
         schema = self._call(self._catalog.attribute_schema, account, category, field="catalog")
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
@@ -619,14 +850,34 @@ class ChannelOptionalAttributeService:
         preview = self._make_evidence_preview(
             context, product_key=key, source_revision_id=revision, category_id=category,
             snapshot=snapshot, schema=schema, issued_at=issued_at,
+            requested_hero_version_id=hero_ref if self._is_bound_profile() else None,
         )
+        image_count = 0
+        if self._is_bound_profile() and visual_status == "ready":
+            variant_candidates = _variant_candidates(schema, category)
+            visual_ids = tuple(_visual_candidate_ids(variant_candidates))
+            keys = _variant_keys(snapshot.context) if variant_candidates else ()
+            blocked = _visual_claim_blocklist(snapshot, product_key=key, revision=revision,
+                                              category_id=category)
+            _projected, media, _visual_rows, _refs = self._visual_projection(
+                snapshot, allowed_by_variant={key: visual_ids for key in keys},
+                visual_candidate_ids=frozenset(visual_ids),
+                blocked_subjects=blocked, issued_at=issued_at)
+            image_count = len(media)
+            if image_count == 0:
+                visual_status, visual_reason = "text_only", "no_visual_candidates"
         return {
-            "mode": "text", "source_revision_id": revision,
+            "mode": "bound_vision" if self._is_bound_profile() else "text",
+            "source_revision_id": revision,
             "evidence_preview_id": preview.preview_id,
             "claims": [{"evidence_id": claim.evidence_id, "attribute_id": claim.attribute_id,
                         "value": claim.value, "label": claim.label} for claim in preview.claims
                        if claim.source_type == "user_original"],
             "excluded_count": preview.excluded_count,
+            **({"image_count": image_count, "visual_status": visual_status,
+                "visual_reason": visual_reason,
+                "hero_version_id": snapshot.hero_version_id or hero_ref or ""}
+               if self._is_bound_profile() else {}),
         }
 
     def _suggest_text(
@@ -634,6 +885,7 @@ class ChannelOptionalAttributeService:
         source_revision_id: str, category_id: str, evidence_preview_id: object,
         approved_evidence_ids: object, locked_attributes: object,
         locked_variant_attributes: object,
+        bound_vision: bool = False, hero_version_id: str | None = None,
     ) -> OptionalAttributeSuggestion:
         if not isinstance(evidence_preview_id, str) or not evidence_preview_id:
             raise _invalid("evidence_preview_id", "evidence_preview_required",
@@ -663,8 +915,13 @@ class ChannelOptionalAttributeService:
                 or any(not isinstance(item, str) for item in v)
                 for k, v in locked_variant_attributes.items()):
             raise _invalid("locked_variant_attributes", "invalid_type", "locked variant attributes must be a mapping")
-        snapshot = self._load_text_snapshot(context, product_key=product_key,
-                                            source_revision_id=source_revision_id)
+        if bound_vision:
+            snapshot, _visual_status, _visual_reason = self._load_bound_snapshot(
+                context, product_key=product_key, source_revision_id=source_revision_id,
+                hero_version_id=hero_version_id)
+        else:
+            snapshot = self._load_text_snapshot(context, product_key=product_key,
+                                                source_revision_id=source_revision_id)
         schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
@@ -673,8 +930,9 @@ class ChannelOptionalAttributeService:
         preview = self._make_evidence_preview(
             context, product_key=product_key, source_revision_id=source_revision_id,
             category_id=category_id, snapshot=snapshot, schema=schema, issued_at=issued_at,
+            requested_hero_version_id=hero_version_id if bound_vision else None,
         )
-        if preview.preview_id != evidence_preview_id:
+        if not hmac.compare_digest(preview.preview_id, evidence_preview_id):
             raise _invalid("evidence_preview_id", "evidence_preview_mismatch",
                            "the evidence preview no longer matches the current source")
         original_ids = {claim.evidence_id for claim in preview.claims if claim.source_type == "user_original"}
@@ -729,6 +987,24 @@ class ChannelOptionalAttributeService:
                                   for key, ids in allowed_variant_by_key.items() for aid in ids)
         model_claims = tuple(claim for claim in model_claims
                              if (claim.attribute_id, claim.scope, claim.variant_key) in requested_subjects)
+        request_media: tuple[AiRunMedia, ...] = ()
+        visual_rows: tuple[dict[str, Any], ...] = ()
+        visual_refs: dict[str, tuple[str, str, str | None]] = {}
+        bound_context: dict[str, Any] = {}
+        if bound_vision:
+            blocked_subjects = _visual_claim_blocklist(
+                snapshot, product_key=product_key, revision=source_revision_id,
+                category_id=category_id)
+            blocked_subjects.update({
+                (claim.attribute_id, claim.scope, claim.variant_key) for claim in preview.claims
+            })
+            blocked_subjects.update((aid, "product", None) for aid in locked)
+            blocked_subjects.update((aid, "variant", key)
+                                    for key, ids in locked_variant.items() for aid in ids)
+            bound_context, request_media, visual_rows, visual_refs = self._visual_projection(
+                snapshot, allowed_by_variant=allowed_variant_by_key,
+                visual_candidate_ids=_visual_candidate_ids(variant_candidates),
+                blocked_subjects=blocked_subjects, issued_at=issued_at)
         run_context = {
             "request": {
                 "schema_version": "attribute-advisory.v1",
@@ -755,16 +1031,23 @@ class ChannelOptionalAttributeService:
                 "model_id": None,
             } for claim in model_claims],
         }
-        if model_claims and (product_model_candidates or variant_model_candidates):
-            result = self._run_ai(run_context, (), product_model_candidates,
+        if bound_vision:
+            run_context.update({"product": bound_context.get("product", {}),
+                                "variants": bound_context.get("variants", []),
+                                "images": bound_context.get("images", []),
+                                "visual_evidence": list(visual_rows)})
+        if (model_claims or visual_refs) and (product_model_candidates or variant_model_candidates):
+            result = self._run_ai(run_context, request_media, product_model_candidates,
                                   variant_model_candidates, variant_keys,
-                                  prompt=TEXT_PROMPT, schema=_advisory_output_schema(
+                                  prompt=BOUND_PROMPT if bound_vision else TEXT_PROMPT,
+                                  schema=_advisory_output_schema(
                                       product_model_candidates, variant_model_candidates,
                                       variant_keys))
             values, blank, variants, variant_blank = parse_advisory_output(
                 result, product_attributes=product_model_candidates,
                 variant_attributes=variant_model_candidates, variant_keys=variant_keys,
                 claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
+                visual_evidence=visual_refs,
             )
         else:
             values, variants = {}, {}
@@ -798,7 +1081,7 @@ class ChannelOptionalAttributeService:
         return OptionalAttributeSuggestion(
             attributes=tuple((item.attribute_id, values[item.attribute_id])
                              for item in candidates if item.attribute_id in values),
-            hero_version_id=snapshot.hero_version_id,
+            hero_version_id=snapshot.hero_version_id or (hero_version_id if bound_vision else ""),
             source_revision_id=snapshot.source_revision_id,
             unfilled_attributes=tuple((item.attribute_id, blank[item.attribute_id])
                                       for item in candidates if item.attribute_id in blank),

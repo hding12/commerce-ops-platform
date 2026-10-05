@@ -81,3 +81,44 @@ def test_blank_conflict_can_cite_verified_contradictory_evidence(refs, accepted)
         assert parse_advisory_output(data,**kwargs)[:2]==({},{'COLOR':'conflicting_evidence'})
     else:
         with pytest.raises(InvalidArgumentError):parse_advisory_output(data,**kwargs)
+
+
+def test_visual_ref_is_confined_to_its_allowlisted_variant_subject():
+    attrs = [CategoryAttribute("PATTERN", allow_variations=True, value_type="string",
+                               allow_custom_value=True)]
+    data = payload(variants=[row("Rayas", "ve_pattern_v1", "v1", "PATTERN"),
+                             dict(attribute_id="PATTERN", variant_key="v2", value="",
+                                  evidence_ids=[], confidence="none", state="blank",
+                                  blank_reason="no_evidence")])
+    _, _, values, _ = parse_advisory_output(
+        data, product_attributes=[], variant_attributes=attrs, variant_keys=["v1", "v2"],
+        claims=[], variant_allowed_by_key={"v1": ["PATTERN"], "v2": ["PATTERN"]},
+        visual_evidence={"ve_pattern_v1": ("PATTERN", "variant", "v1")},
+    )
+    assert values == {"v1": {"PATTERN": "Rayas"}}
+
+    forged = payload(variants=[row("Rayas", "ve_pattern_v1", "v2", "PATTERN"),
+                               dict(attribute_id="PATTERN", variant_key="v1", value="",
+                                    evidence_ids=[], confidence="none", state="blank",
+                                    blank_reason="no_evidence")])
+    with pytest.raises(InvalidArgumentError):
+        parse_advisory_output(
+            forged, product_attributes=[], variant_attributes=attrs, variant_keys=["v1", "v2"],
+            claims=[], variant_allowed_by_key={"v1": ["PATTERN"], "v2": ["PATTERN"]},
+            visual_evidence={"ve_pattern_v1": ("PATTERN", "variant", "v1")},
+        )
+
+
+def test_visual_refs_cannot_support_gender_or_override_same_subject_text():
+    attrs = [CategoryAttribute("PATTERN", allow_variations=True, value_type="string",
+                               allow_custom_value=True)]
+    with pytest.raises(InvalidArgumentError):
+        parse_advisory_output(payload(), product_attributes=[], variant_attributes=attrs,
+            variant_keys=["v1"], claims=[], visual_evidence={
+                "ve_gender": ("GENDER", "variant", "v1")})
+
+    data = payload(variants=[row("Rayas", "ve_pattern_v1", "v1", "PATTERN")])
+    with pytest.raises(InvalidArgumentError):
+        parse_advisory_output(data, product_attributes=[], variant_attributes=attrs,
+            variant_keys=["v1"], claims=[claim("e-text", "Flores", "v1", "PATTERN")],
+            visual_evidence={"ve_pattern_v1": ("PATTERN", "variant", "v1")})

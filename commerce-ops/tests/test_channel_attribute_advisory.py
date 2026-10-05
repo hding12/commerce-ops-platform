@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+import hashlib
 
 import pytest
 
-from commerce_ops.application.contracts import Capability, InvalidArgumentError
+from commerce_ops.application.contracts import (
+    Capability, InvalidArgumentError, InvalidStateError,
+)
 from commerce_ops.application.channel.adapter import CategoryAttribute
 from commerce_ops.application.channel.optional_attributes import OptionalAttributeInputSnapshot
+from commerce_ops.application.ai import AiRunMedia, ProviderTextResponse
+from commerce_ops.application.ai.service import AiService
 from test_channel_optional_attributes import (
     Harness, _catalog_attributes, _ctx, _profile, _snapshot, _account, FakeCatalog, FakeInputs,
 )
@@ -21,6 +26,95 @@ class TextInputs(FakeInputs):
     def load_text(self, context, **kwargs):
         self.text_calls.append(dict(kwargs))
         return self.snapshot
+
+
+class BoundInputs:
+    def __init__(self, *, source="Mujer", first_color="Rojo"):
+        first, second = b"synthetic-first-hero", b"synthetic-second-hero"
+        sha_first, sha_second = hashlib.sha256(first).hexdigest(), hashlib.sha256(second).hexdigest()
+        self.bound = OptionalAttributeInputSnapshot(
+            source_revision_id="rev-2", hero_version_id="hero-ready",
+            context={
+                "product": {"product_key": "p-1", "product_name": "Producto", "facts": []},
+                "variants": [
+                    {"variant_key": "v-1", "style_key": "style-secret", "style_name": "Estilo",
+                     "dimensions": {"color": first_color} if first_color else {}, "image_id": sha_first},
+                    {"variant_key": "v-2", "style_key": "style-secret", "style_name": "Estilo",
+                     "dimensions": {}, "image_id": sha_second},
+                ],
+                "images": [
+                    {"position": 1, "image_id": sha_first, "variant_keys": ["v-1"]},
+                    {"position": 2, "image_id": sha_second, "variant_keys": ["v-2"]},
+                ],
+            },
+            media=(AiRunMedia(sha_first, "image/png", sha_first, first),
+                   AiRunMedia(sha_second, "image/png", sha_second, second)),
+        )
+        self.text = OptionalAttributeInputSnapshot(
+            source_revision_id="rev-2", hero_version_id="", context={
+                "product": {"product_key": "p-1", "product_name": "Producto", "facts": []},
+                "variants": [
+                    {"variant_key": "v-1", "style_key": "style-secret", "style_name": "Estilo",
+                     "dimensions": {"color": first_color} if first_color else {}},
+                    {"variant_key": "v-2", "style_key": "style-secret", "style_name": "Estilo",
+                     "dimensions": {}},
+                ], "images": [],
+            }, media=(), source_description=source,
+        )
+        self.calls = []
+
+    def load(self, context, **kwargs):
+        self.calls.append(("bound", dict(kwargs)))
+        return self.bound
+
+    def load_text(self, context, **kwargs):
+        self.calls.append(("text", dict(kwargs)))
+        return self.text
+
+
+class BoundProvider:
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, request, *, timeout_seconds):
+        self.calls.append((request, timeout_seconds))
+        context = request.context
+        visual = context["visual_evidence"]
+        ledger = context["evidence_ledger"]
+        product_rows = []
+        for item in context["request"]["product_attributes"]:
+            claim = next((claim for claim in ledger if claim["attribute_id"] == item["attribute_id"]), None)
+            if claim:
+                product_rows.append({"attribute_id": item["attribute_id"],
+                    "value": claim["value_or_span"], "evidence_ids": [claim["evidence_id"]],
+                    "confidence": "high", "state": "suggested", "blank_reason": ""})
+            else:
+                product_rows.append({"attribute_id": item["attribute_id"], "value": "",
+                    "evidence_ids": [], "confidence": "none", "state": "blank",
+                    "blank_reason": "no_evidence"})
+        variant_rows = []
+        for item in context["request"]["variant_attributes"]:
+            aid, key = item["attribute_id"], item["variant_key"]
+            visual_ref = next((row["evidence_id"] for row in visual
+                               if row["attribute_id"] == aid and row["variant_key"] == key), None)
+            text_claim = next((claim for claim in ledger if claim["attribute_id"] == aid
+                               and claim["scope"] == "variant" and claim["variant_key"] == key), None)
+            if visual_ref:
+                value, refs = ("Rayas" if aid == "PATTERN" else "Azul"), [visual_ref]
+                confidence, state, reason = "high", "suggested", ""
+            elif text_claim:
+                value, refs = text_claim["value_or_span"], [text_claim["evidence_id"]]
+                confidence, state, reason = "high", "suggested", ""
+            else:
+                value, refs = "", []
+                confidence, state, reason = "none", "blank", "no_evidence"
+            variant_rows.append({"attribute_id": aid, "variant_key": key, "value": value,
+                "evidence_ids": refs, "confidence": confidence, "state": state,
+                "blank_reason": reason})
+        return ProviderTextResponse(raw_text=json.dumps({
+            "schema_version": "attribute-advisory.v1", "product_attributes": product_rows,
+            "variant_attributes": variant_rows, "conflicts": [],
+        }))
 
 
 def _harness(source="Mujer"):
@@ -325,3 +419,162 @@ def test_known_conflict_is_excluded_before_model_without_blocking_gender():
     request=h.provider.calls[0][0].context
     assert [a['attribute_id'] for a in request['request']['product_attributes']]==['GENDER']
     assert all(c['attribute_id']=='GENDER' for c in request['evidence_ledger'])
+
+
+def _bound_harness(attributes, *, source="Mujer", first_color="Rojo"):
+    inputs = BoundInputs(source=source, first_color=first_color)
+    h = Harness(catalog=FakeCatalog(attributes=tuple(attributes)), inputs=inputs)
+    h.provider = BoundProvider()
+    h.service._ai = AiService(provider=h.provider)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_bound_p2_v1",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    return h, inputs, _ctx(Capability.READ, Capability.AI_INVOKE)
+
+
+def test_bound_mode_sends_only_supported_visual_candidates_and_approved_short_text():
+    h, _inputs, context = _bound_harness((
+        CategoryAttribute("GENDER", required=True),
+        CategoryAttribute("COLOR", allow_variations=True, domain=("Rojo", "Azul")),
+        CategoryAttribute("PATTERN", allow_variations=True, value_type="string", allow_custom_value=True),
+        CategoryAttribute("BRAND"), CategoryAttribute("MATERIAL"),
+    ), source="Mujer; precio $999")
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["mode"] == "bound_vision"
+    assert preview["visual_status"] == "ready" and preview["image_count"] == 2
+    gender = next(item["evidence_id"] for item in preview["claims"]
+                  if item["attribute_id"] == "GENDER")
+    result = h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(gender,))
+    assert dict(result.attributes)["GENDER"] == "Mujer"
+    assert dict(dict(result.variant_attributes)["v-1"])["PATTERN"] == "Rayas"
+    request = h.provider.calls[0][0]
+    serialized = json.dumps(request.context, ensure_ascii=False)
+    assert "source_description" not in serialized and "precio" not in serialized
+    assert "style-secret" not in serialized and "p-1" not in serialized
+    assert all(item["attribute_id"] not in {"BRAND", "MATERIAL"}
+               for item in request.context["visual_evidence"])
+    assert "图片均不随请求发送" not in request.prompt
+    assert len(request.media) == 2
+
+
+def test_bound_existing_color_text_does_not_block_pattern_image_evidence():
+    h, _inputs, context = _bound_harness((
+        CategoryAttribute("COLOR", allow_variations=True, domain=("Rojo", "Azul")),
+        CategoryAttribute("PATTERN", allow_variations=True, value_type="string", allow_custom_value=True),
+    ), source=None)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["image_count"] == 2
+    result = h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"])
+    assert h.provider.calls
+    request = h.provider.calls[0][0]
+    visual = request.context["visual_evidence"]
+    assert {row["attribute_id"] for row in visual} == {"COLOR", "PATTERN"}
+    # Existing explicit COLOR evidence for v-1 does not suppress image evidence for PATTERN.
+    assert any(row["variant_key"] == "v-1" and row["attribute_id"] == "PATTERN" for row in visual)
+    assert not any(row["variant_key"] == "v-1" and row["attribute_id"] == "COLOR" for row in visual)
+    assert dict(dict(result.variant_attributes)["v-1"])["PATTERN"] == "Rayas"
+
+
+def test_bound_pattern_image_triggers_model_when_text_ledger_is_empty():
+    h, _inputs, context = _bound_harness((
+        CategoryAttribute("PATTERN", allow_variations=True, value_type="string", allow_custom_value=True),
+    ), source=None, first_color=None)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"])
+    assert h.provider.calls
+    request = h.provider.calls[0][0]
+    assert request.context["evidence_ledger"] == []
+    assert request.context["visual_evidence"]
+    assert dict(dict(result.variant_attributes)["v-1"])["PATTERN"] == "Rayas"
+
+
+def test_product_color_text_blocks_visual_color_from_becoming_variant_conflict():
+    h, _inputs, context = _bound_harness((
+        CategoryAttribute("COLOR", allow_variations=True, domain=("Rojo", "Azul")),
+    ), source="color: Rojo", first_color=None)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["visual_status"] == "text_only"
+    assert preview["visual_reason"] == "no_visual_candidates" and preview["image_count"] == 0
+    result = h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"])
+    assert not h.provider.calls
+    assert dict(dict(result.unfilled_variant_attributes)["v-1"])["COLOR"] == "no_evidence"
+
+
+def test_bound_projection_renumbers_a_later_image_and_binds_preview_to_media():
+    h, inputs, context = _bound_harness((
+        CategoryAttribute("COLOR", allow_variations=True, domain=("Rojo", "Azul")),
+    ), source=None, first_color="Rojo")
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["image_count"] == 1
+    # Swap the second bound image after preview while preserving product revision and Hero id.
+    old = inputs.bound
+    second = old.media[1]
+    changed = old.media[0]
+    new_media = (old.media[0], AiRunMedia(second.media_id, second.mime_type,
+                    hashlib.sha256(b"changed-second-image").hexdigest(), b"changed-second-image"))
+    new_sha = new_media[1].sha256
+    changed_context = dict(old.context)
+    changed_context["variants"] = [dict(row) for row in old.context["variants"]]
+    changed_context["variants"][1]["image_id"] = new_sha
+    changed_context["images"] = [dict(row) for row in old.context["images"]]
+    changed_context["images"][1]["image_id"] = new_sha
+    inputs.bound = OptionalAttributeInputSnapshot(
+        source_revision_id=old.source_revision_id, hero_version_id=old.hero_version_id,
+        context=changed_context, media=new_media,
+    )
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"])
+    assert error.value.details["reason"] == "evidence_preview_mismatch"
+
+    # A fresh projection with v-1 COLOR grounded in text sends only v-2's image at position 1.
+    inputs.bound = old
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"])
+    request = h.provider.calls[0][0]
+    assert len(request.media) == 1 and request.media[0].sha256 == old.media[1].sha256
+    assert len(request.context["images"]) == 1
+    assert request.context["images"][0]["position"] == 1
+    assert request.context["images"][0]["variant_keys"] == ["v-2"]
+    assert request.context["images"][0]["image_id"].startswith("vi_")
+    assert old.media[1].sha256 not in json.dumps(request.context)
+    assert request.context["visual_evidence"][0]["variant_key"] == "v-2"
+    assert request.context["visual_evidence"][0]["image_position"] == 1
+
+
+def test_bound_missing_hero_falls_back_to_text_but_identity_errors_fail_closed():
+    class MissingBinding(BoundInputs):
+        def load(self, context, **kwargs):
+            raise InvalidStateError("no usable hero", details={
+                "field": "heroes", "reason": "hero_binding_missing"})
+
+    inputs = MissingBinding(source="Mujer")
+    h = Harness(catalog=FakeCatalog(attributes=(CategoryAttribute("GENDER", required=True),)), inputs=inputs)
+    h.service._profile = _profile(prompt_version="channel_attributes_bound_p2_v1",
+                                  schema_version="channel_attributes_evidence_v1")
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051",
+                                         hero_version_id="hero-requested")
+    assert preview["mode"] == "bound_vision" and preview["visual_status"] == "text_only"
+    assert preview["visual_reason"] == "hero_binding_missing"
+    assert preview["image_count"] == 0 and preview["hero_version_id"] == "hero-requested"
+
+    class RevisionDrift(BoundInputs):
+        def load(self, context, **kwargs):
+            raise InvalidStateError("revision changed", details={
+                "field": "revision", "reason": "revision_drift"})
+
+    drift = RevisionDrift(source="Mujer")
+    h.inputs = drift
+    h.service._inputs = drift
+    with pytest.raises(InvalidStateError) as error:
+        h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert error.value.details["reason"] == "revision_drift"
+    assert not any(kind == "text" for kind, _kwargs in drift.calls)
