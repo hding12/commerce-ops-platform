@@ -4,12 +4,12 @@
 
 - 注册表：migration 16 名称 ``create-channel-media-uploads`` 连续追加在
   index 15（版本连续、无重复、名称唯一）；历史 migration 1–15 的语句/checksum
-  不改写（重建校验与注册一致）；当前尾版已推进到 migration 19
-  （``enable-aborted-product-apply-mutations``，并保留
+  不改写（重建校验与注册一致）；当前尾版已推进到 migration 22
+  （``create-channel-command-idempotency``，并保留
   ``create-write-authorization`` 的 ``write_authorization`` 表，见
   ``test_sqlite_database.py``/write-authorization 测试）。本文件仍验证 v16 自身
   命名阶段增量语义。
-- fresh 0→当前尾版 v19：整批应用、幂等重跑、schema_version、单张 STRICT
+- fresh 0→当前尾版 v22：整批应用、幂等重跑、schema_version、单张 STRICT
   ``channel_media_uploads`` 表列形状、UNIQUE (channel_account_key, sha256)、
   integrity 与 foreign_key_check。
 - v15 旧台账升级：只追加应用 version 16，旧台账行 name/checksum 不动。
@@ -171,11 +171,11 @@ def _insert_pending(
         conn.close()
 
 
-# ------------------------------------------------------------ 注册表（v16 index15 / v17 历史 / v19 尾版）
+# ------------------------------------------------------------ 注册表（v16 index15 / v17 历史 / v22 尾版）
 
 
 def test_registry_is_contiguous_and_v17_write_authorization_is_preserved() -> None:
-    """完整注册表连续；migration 16/17 的历史身份保留，当前尾版为 migration 19。"""
+    """完整注册表连续；migration 16/17/19 历史身份保留，当前尾版为 migration 22。"""
     registered = get_migrations()
     assert [migration.version for migration in registered] == list(range(1, len(registered) + 1))
     assert len({migration.name for migration in registered}) == len(registered)
@@ -188,8 +188,10 @@ def test_registry_is_contiguous_and_v17_write_authorization_is_preserved() -> No
     # migration 17（S7-05A）在 index 16 保留为历史版本。
     assert registered[16].version == 17
     assert registered[16].name == _V17_NAME
-    assert registered[-1].version == 19
-    assert registered[-1].name == "enable-aborted-product-apply-mutations"
+    assert registered[18].version == 19
+    assert registered[18].name == "enable-aborted-product-apply-mutations"
+    assert registered[-1].version == 22
+    assert registered[-1].name == "create-channel-command-idempotency"
     # 重建校验：checksum 由语句文本稳定派生，注册与重建一致（历史不改写）。
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)

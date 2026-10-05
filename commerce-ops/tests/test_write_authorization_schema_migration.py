@@ -3,7 +3,7 @@
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模断言，无 fuzz）：
 
 - 注册表：migration 17 名称固定 ``create-write-authorization``，并保留在当前
-  v19 注册表中；名称/语句数/checksum 冻结（checksum 由语句唯一决定）；历史
+  v22 注册表中；名称/语句数/checksum 冻结（checksum 由语句唯一决定）；历史
   migration 16 名称继续冻结（重建校验）。
 - fresh 0→权威尾版：整批应用、幂等重跑、schema_version == 权威尾版、
   ``write_authorization`` 表结构（单行 id=1 CHECK、report_sha256 /
@@ -107,12 +107,14 @@ def _row(path: str) -> sqlite3.Row | None:
 
 def test_registry_preserves_version_17_write_authorization() -> None:
     registered = get_migrations()
-    assert registered[-1].version == 21
-    assert registered[-1].name == "create-machine-identity-credentials"
+    assert registered[-1].version == 22
+    assert registered[-1].name == "create-channel-command-idempotency"
     assert registered[19].version == 20
     assert registered[19].name == "create-catalog-taxonomy-classifications"
     assert registered[18].version == 19
     assert registered[18].name == "enable-aborted-product-apply-mutations"
+    assert registered[20].version == 21
+    assert registered[20].name == "create-machine-identity-credentials"
     assert registered[17].version == 18
     assert registered[17].name == "create-product-structure-intents"
     assert registered[_V17_INDEX].version == 17

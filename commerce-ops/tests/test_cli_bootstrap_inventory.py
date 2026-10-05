@@ -532,6 +532,7 @@ def test_create_app_registers_inventory_routes_with_default_real_bundle(
                 "action": "stocktake",
                 "internal_sku": "sku-0001",
                 "actual_quantity": 5,
+                "expected_balance_revision": 0,
                 "reason": "composition maintenance probe",
             },
         )
