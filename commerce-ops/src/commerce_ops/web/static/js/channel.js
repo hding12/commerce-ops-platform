@@ -2973,7 +2973,7 @@ async function initPlanPage() {
     attributeSources: {},      // {attribute_id: 来源 token（商品库/默认品牌/…）}
     autoAttributes: new Set(), // 本次自动预填的属性 id（人工值不在此集合）
     optionalAi: { status: "idle", context: "", request: 0, attempted: false, error: "", variantAttributes: {}, unfilledVariant: {} },
-    attributeEvidence: { status: "idle", mode: "", context: "", request: 0, previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" },
+    attributeEvidence: { status: "idle", mode: "", context: "", request: 0, previewId: "", claims: [], excludedCount: 0, selected: {}, error: "", imageCount: 0, visualStatus: "", visualReason: "", heroVersionId: "" },
     modelCleared: false,       // 用户是否显式清空 MODEL（区别于“从未填写”的自动默认）
     variationAttributes: {},   // S7-01x：{internal_sku → attribute_id → 西语值}（每 SKU）
     variationAttributeSources: {},
@@ -4780,7 +4780,9 @@ async function initPlanPage() {
   //: 来源提示文本（未知来源 → 待补充；不伪造）。
   function attributeSourceText(id) {
     const token = state.attributeSources[id];
-    const aiLabel = isTextAttributeResearch() ? "文本辅助建议" : "VLM 建议";
+    const aiLabel = isEvidenceAttributeResearch()
+      ? (state.attributeEvidence.mode === "bound_vision" ? "文本＋主图辅助建议" : "文本辅助建议")
+      : "VLM 建议";
     return `来源：${token === "ai" ? aiLabel : (ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing)}`;
   }
 
@@ -4803,18 +4805,25 @@ async function initPlanPage() {
 
   function optionalAiSummaryText() {
     const pending = Object.keys(state.optionalAi.unfilled || {}).length;
-    const source = isTextAttributeResearch() ? "文本辅助" : "VLM";
+    const source = isEvidenceAttributeResearch()
+      ? (state.attributeEvidence.mode === "bound_vision" ? "文本＋主图辅助" : "文本辅助")
+      : "VLM";
     if (pending > 0) return `${source}已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
     return state.optionalAi.filled > 0 ? `${source}已填 ${state.optionalAi.filled} 项可选属性（请复核）` : `${source}未找到可补全的可选属性。`;
   }
 
   function attributeEvidenceContext() {
     return [state.targetAccountKey || "", state.targetProductKey || "", state.targetRevision || "",
-      state.category?.category_id || ""].join("\u001f");
+      state.category?.category_id || "", state.heroRef || ""].join("\u001f");
   }
 
-  function isTextAttributeResearch() {
-    return state.attributeEvidence.mode === "text" && state.attributeEvidence.context === attributeEvidenceContext();
+  function isEvidenceAttributeResearch() {
+    return ["text", "bound_vision"].includes(state.attributeEvidence.mode)
+      && state.attributeEvidence.context === attributeEvidenceContext();
+  }
+
+  function evidenceAssistanceLabel() {
+    return state.attributeEvidence.mode === "bound_vision" ? "文本＋主图辅助" : "文本辅助";
   }
 
   function lockedAttributeValues() {
@@ -4847,15 +4856,26 @@ async function initPlanPage() {
   function paintAttributeEvidence(host) {
     const research = state.attributeEvidence;
     const inCurrentContext = research.context === attributeEvidenceContext();
-    if (!inCurrentContext || research.mode === "vision" || (!isTextAttributeResearch() && !["loading", "error"].includes(research.status))) return;
-    const box = el("section", { class: "attribute-evidence-preview", "aria-label": "文本属性证据预览" });
-    box.append(el("p", { class: "attributes-group-title", text: "文本属性证据预览（不分析图片）" }));
+    if (!inCurrentContext || research.mode === "vision" || (!isEvidenceAttributeResearch() && !["loading", "error"].includes(research.status))) return;
+    const boundVision = research.mode === "bound_vision";
+    const box = el("section", { class: "attribute-evidence-preview", "aria-label": boundVision ? "文本与绑定主图属性证据预览" : "文本属性证据预览" });
+    box.append(el("p", { class: "attributes-group-title", text: boundVision ? "文本＋主图辅助证据预览" : "文本属性证据预览（不分析图片）" }));
     if (research.status === "loading") {
       box.append(el("p", { class: "state-line muted", role: "status", "aria-live": "polite", text: "正在准备证据…" }));
     } else if (research.status === "error") {
       box.append(el("p", { class: "state-line error", role: "status", text: research.error || "证据准备失败，可手动填写或重试。" }));
       box.append(button("重新准备证据", "button-ghost", () => { void requestAttributeEvidencePreview({ retry: true }); }));
     } else {
+      if (boundVision) {
+        const imageSummary = research.visualStatus === "ready" && research.imageCount > 0
+          ? `已绑定 ${research.imageCount} 张主图，将用于本次辅助。`
+          : research.imageCount === 0
+            ? "没有可用的绑定主图，已降级为文本辅助。"
+            : "绑定主图当前不可用于辅助，已降级为文本辅助。";
+        box.append(el("p", { class: "state-line muted", role: "status", text: imageSummary }));
+      } else if (research.mode === "text") {
+        box.append(el("p", { class: "state-line muted", role: "status", text: "本次仅使用文本资料辅助，未使用主图。" }));
+      }
       box.append(el("p", { class: "state-line muted", role: "status", text: "可勾选商品属性证据" }));
       box.append(el("p", { class: "hint muted", text: "勾选表示你确认该属性信息准确，并同意仅用于本次辅助填写。" }));
       const claims = Array.isArray(research.claims) ? research.claims : [];
@@ -4874,9 +4894,17 @@ async function initPlanPage() {
           void requestOptionalAttributes({ manual: true, approvedEvidenceIds: Object.keys(research.selected).filter((id) => research.selected[id]) });
         }));
       } else {
-        box.append(el("p", { class: "state-line muted", text: "无可用文本证据，可仅使用商品资料生成辅助建议，或手动填写。" }));
+        box.append(el("p", { class: "state-line muted", text: boundVision
+          ? (research.imageCount > 0
+            ? "暂无可勾选的原始描述短证据；仍可使用商品资料与主图辅助，或手动填写。"
+            : "暂无可勾选的原始描述短证据；可使用商品资料辅助，或手动填写。")
+          : "无可用文本证据，可仅使用商品资料生成辅助建议，或手动填写。" }));
       }
-      box.append(button("仅使用商品资料", "button-ghost", () => { void requestOptionalAttributes({ manual: true, approvedEvidenceIds: [] }); }));
+      const sourceOnlyLabel = boundVision
+        ? (research.imageCount > 0 ? "不选原始描述短证据，仅用商品资料与主图" : "不选原始描述短证据，仅用商品资料")
+        : "仅使用商品资料";
+      box.append(button(sourceOnlyLabel, "button-ghost",
+        () => { void requestOptionalAttributes({ manual: true, approvedEvidenceIds: [] }); }));
     }
     host.append(box);
   }
@@ -4955,15 +4983,21 @@ async function initPlanPage() {
     const title = el("h4", { class: "block-subtitle", text: `类目属性：${state.category ? state.category.category_id : ""}` });
     host.append(title);
     const aiStatus = el("div", { class: "optional-ai-status", role: "status", "aria-live": "polite" });
-    const aiText = state.optionalAi.status === "loading" ? (isTextAttributeResearch()
-      ? "正在依据已确认的商品资料生成文本属性建议，请等待" : "正在分析商品图片并填充可选属性，请等待")
+    const aiText = state.optionalAi.status === "loading" ? (isEvidenceAttributeResearch()
+      ? (state.attributeEvidence.mode === "bound_vision"
+        ? "正在依据已确认的商品资料和绑定主图生成属性建议，请等待"
+        : "正在依据已确认的商品资料生成文本属性建议，请等待")
+      : "正在分析商品图片并填充可选属性，请等待")
       : state.optionalAi.status === "success" ? optionalAiSummaryText()
       : state.optionalAi.status === "error" ? (state.optionalAi.error || "属性辅助失败，可手动填写或重试。")
-      : isTextAttributeResearch() ? "文本属性辅助尚未提交；也可手动填写。"
+      : isEvidenceAttributeResearch() ? `${evidenceAssistanceLabel()}尚未提交；也可手动填写。`
       : "属性辅助建议仅供参考，也可手动填写。";
     aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
     if (state.optionalAi.status === "error" || state.optionalAi.status === "success") {
-      aiStatus.append(button(isTextAttributeResearch() ? "仅用商品资料重试" : "重试", "button-ghost optional-ai-retry",
+      const retryLabel = isEvidenceAttributeResearch()
+        ? (state.attributeEvidence.mode === "text" ? "仅用商品资料重试" : `${evidenceAssistanceLabel()}重试`)
+        : "重试";
+      aiStatus.append(button(retryLabel, "button-ghost optional-ai-retry",
         () => requestOptionalAttributes({ manual: true })));
     }
     host.append(aiStatus);
@@ -4977,7 +5011,7 @@ async function initPlanPage() {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
         const cell = (attr) => el("div", { class: "field-group" + (optionalUnfilledReason(attr.attribute_id) ? " has-unfilled" : "") }, productInputFor(attr));
-        const textResearch = isTextAttributeResearch();
+        const textResearch = isEvidenceAttributeResearch();
         const required = gridAttrs.filter((attr) => attributeRequirement(attr) === "required"
           || (attr.attribute_id === "SIZE_GRID_ID" && state.sizeGrids.required));
         const conditional = gridAttrs.filter((attr) => attributeRequirement(attr) === "conditional"
@@ -5041,20 +5075,35 @@ async function initPlanPage() {
         product_key: state.targetProductKey,
         source_revision_id: state.targetRevision,
         category_id: state.category.category_id,
+        hero_version_id: state.heroRef || null,
       } });
       if (requestId !== state.attributeEvidence.request || context !== attributeEvidenceContext() || state.step !== 2) return false;
       const data = requireObject(payload, "属性证据预览");
-      if (data.source_revision_id !== state.targetRevision || !["text", "vision"].includes(data.mode)) {
+      if (data.source_revision_id !== state.targetRevision || !["text", "vision", "bound_vision"].includes(data.mode)) {
         throw new Error("商品版本或证据模式已变化，请刷新后重试。");
       }
-      if (data.mode === "text" && (typeof data.evidence_preview_id !== "string" || !data.evidence_preview_id.trim())) {
+      if (["text", "bound_vision"].includes(data.mode)
+          && (typeof data.evidence_preview_id !== "string" || !data.evidence_preview_id.trim())) {
         throw new Error("证据预览已失效，请重试或手动填写。");
+      }
+      if (data.mode === "bound_vision") {
+        if (!Number.isInteger(data.image_count) || data.image_count < 0
+            || !["ready", "text_only"].includes(data.visual_status)
+            || (data.visual_status === "ready" && data.image_count === 0)
+            || (data.hero_version_id !== null && typeof data.hero_version_id !== "string")
+            || (state.heroRef && data.hero_version_id !== state.heroRef)) {
+          throw new Error("主图版本或图像状态已变化，请重新准备证据。");
+        }
       }
       state.attributeEvidence = { status: "ready", mode: data.mode, context, request: requestId,
         previewId: typeof data.evidence_preview_id === "string" ? data.evidence_preview_id : "",
         claims: Array.isArray(data.claims) ? data.claims.filter((claim) => claim && typeof claim.evidence_id === "string"
           && typeof claim.attribute_id === "string" && typeof claim.value === "string") : [],
-        excludedCount: Number.isInteger(data.excluded_count) ? data.excluded_count : 0, selected: {}, error: "" };
+        excludedCount: Number.isInteger(data.excluded_count) ? data.excluded_count : 0, selected: {}, error: "",
+        imageCount: data.mode === "bound_vision" ? data.image_count : 0,
+        visualStatus: data.mode === "bound_vision" ? data.visual_status : "text_only",
+        visualReason: data.mode === "bound_vision" && typeof data.visual_reason === "string" ? data.visual_reason : "",
+        heroVersionId: typeof data.hero_version_id === "string" ? data.hero_version_id : "" };
       paintCategoryAttributes($("category-attributes"));
       return true;
     } catch (err) {
@@ -5094,7 +5143,7 @@ async function initPlanPage() {
       if (!await requestAttributeEvidencePreview()) return false;
     }
     if (state.attributeEvidence.status === "loading") return false;
-    const textResearch = isTextAttributeResearch();
+    const textResearch = isEvidenceAttributeResearch();
     if (textResearch && (state.attributeEvidence.status !== "ready" || !state.attributeEvidence.previewId
         || state.attributeEvidence.context !== evidenceContext)) return false;
     if (textResearch && !manual) return false;
@@ -5185,8 +5234,11 @@ async function initPlanPage() {
         revision_drift: "商品 Revision 已变化，请刷新商品上下文后重试。",
         provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",
       }[code];
+      const genericError = state.attributeEvidence.mode === "bound_vision"
+        ? "文本＋主图辅助失败，可手动填写或重试。"
+        : textResearch ? "文本属性辅助失败，可手动填写或重试。" : "VLM 可选属性识别失败，可手动填写。";
       state.optionalAi = { status: "error", context, request: requestId, attempted: true,
-        error: reason || (textResearch ? "文本属性辅助失败，可手动填写或重试。" : "VLM 可选属性识别失败，可手动填写。") };
+        error: reason || genericError };
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return false;

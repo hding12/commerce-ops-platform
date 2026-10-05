@@ -289,6 +289,82 @@ const api=new Function(...Object.keys(args),functions+';return {requestOptionalA
     assert result.returncode == 0, result.stderr
 
 
+def test_bound_vision_evidence_uses_selected_hero_and_p2_approval_flow(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'bound-vision.mjs'
+    driver.write_text(r'''
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+import * as m from './channel.mjs';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
+const functions=source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
+  +source.slice(source.indexOf('  function optionalAiContext()'),source.indexOf('  //: 隐藏变体属性区'));
+const state={step:2,targetAccountKey:'account-a',targetProductKey:'product-a',targetRevision:'revision-a',heroRef:'hero-a',category:{category_id:'category-a'},
+  categorySchema:[{attribute_id:'MATERIAL',required:false}],attributes:{MATERIAL:''},attributeSources:{MATERIAL:'manual'},variationDims:[],variationAttributes:{},
+  variationAttributeSources:{},selected:[],options:[],optionalAi:{status:'idle',request:0,attempted:false,variantAttributes:{}},
+  attributeEvidence:{status:'idle',mode:'',context:'',request:0,previewId:'',claims:[],excludedCount:0,selected:{},error:''}};
+const makeNode=(tag,attrs={})=>({tag,attrs:{...attrs},textContent:attrs.text||'',children:[],events:{},append(node){this.children.push(node);},
+  addEventListener(type,fn){this.events[type]=fn;}});
+const el=(tag,attrs={},children=[])=>{const node=makeNode(tag,attrs);node.children=[...children];return node;};
+const button=(text,klass,fn)=>{const node=makeNode('button',{text,class:klass});node.events.click=fn;return node;};
+let previewPayload={mode:'bound_vision',source_revision_id:'revision-a',evidence_preview_id:'preview-a',claims:[{evidence_id:'e-a',attribute_id:'MATERIAL',value:'lana'}],
+  excluded_count:0,image_count:2,visual_status:'ready',visual_reason:null,hero_version_id:'hero-a'};
+let previewBody=null,optionalBody=null;
+const apiFetch=async(url,options={})=>{
+  if(url.includes('attribute-evidence-preview')){previewBody=options.body;return {data:previewPayload};}
+  optionalBody=options.body;return {data:{attributes:{MATERIAL:'lana'}}};
+};
+const noop=()=>{};
+const args={state,caps:{canWrite:true},$:()=>makeNode('div'),apiFetch,requireObject:p=>p.data,paintCategoryAttributes:noop,
+  paintVariationPanel:noop,paintSteps:noop,optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
+  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
+  usesSkuAttributes:()=>false,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{missing:'待补充'},
+  attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
+const api=new Function(...Object.keys(args),functions+';return {requestAttributeEvidencePreview,requestOptionalAttributes,paintAttributeEvidence,attributeEvidenceContext};')(...Object.values(args));
+(async()=>{
+  const originalContext=api.attributeEvidenceContext();
+  assert.equal(await api.requestAttributeEvidencePreview(),true);
+  assert.equal(previewBody.hero_version_id,'hero-a','preview is bound to the selected existing hero version');
+  assert.equal(state.attributeEvidence.mode,'bound_vision');
+  assert.equal(state.attributeEvidence.imageCount,2);
+  const host=makeNode('section');api.paintAttributeEvidence(host);
+  const all=[];const visit=n=>{all.push(n);for(const child of n.children||[])visit(child);};visit(host);
+  const text=all.map(n=>n.textContent).join(' ');
+  assert.match(text,/文本＋主图辅助证据预览/);
+  assert.match(text,/已绑定 2 张主图/);
+  assert.match(text,/来自原始描述/);
+  const imageAction=all.find(n=>n.tag==='button'&&n.textContent.includes('商品资料与主图'));
+  assert.ok(imageAction,'the no-text-evidence action must not claim pure text assistance');
+  assert.equal(await api.requestOptionalAttributes({manual:true,approvedEvidenceIds:['e-a','not-approved']}),true);
+  assert.equal(optionalBody.description,null,'raw description stays out of the selected-evidence request');
+  assert.equal(optionalBody.evidence_preview_id,'preview-a');
+  assert.deepEqual(optionalBody.approved_evidence_ids,['e-a']);
+  assert.deepEqual(optionalBody.locked_attributes,['MATERIAL']);
+  assert.equal(api.attributeEvidenceContext(),originalContext,'successful evidence keeps the current revision/category/hero binding');
+  const heroContext=api.attributeEvidenceContext();
+  state.heroRef='hero-empty';
+  assert.notEqual(api.attributeEvidenceContext(),heroContext,'changing the selected hero invalidates the preview context');
+  previewPayload={mode:'bound_vision',source_revision_id:'revision-a',evidence_preview_id:'preview-empty',claims:[],excluded_count:0,
+    image_count:0,visual_status:'text_only',visual_reason:'no_bound_images',hero_version_id:'hero-empty'};
+  assert.equal(await api.requestAttributeEvidencePreview(),true);
+  assert.equal(previewBody.hero_version_id,'hero-empty');
+  const fallback=makeNode('section');api.paintAttributeEvidence(fallback);
+  const fallbackText=[];const walk=n=>{fallbackText.push(n.textContent);for(const child of n.children||[])walk(child);};walk(fallback);
+  assert.ok(fallbackText.some(value=>value.includes('没有可用的绑定主图，已降级为文本辅助')));
+  assert.ok(fallbackText.includes('不选原始描述短证据，仅用商品资料'));
+  assert.ok(!fallbackText.some(value=>value.includes('仅用商品资料与主图')));
+  const changed=api.attributeEvidenceContext();state.targetRevision='revision-b';assert.notEqual(api.attributeEvidenceContext(),changed);
+  state.targetRevision='revision-a';state.category={category_id:'category-b'};assert.notEqual(api.attributeEvidenceContext(),changed);
+})();
+''', encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_member_selection_navigation_and_price_rows(tmp_path):
     """默认勾选、全取消、返回重选均走页面实际同步与导航函数。"""
     node = shutil.which('node')

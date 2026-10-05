@@ -592,6 +592,7 @@ class _AttributeEvidenceBody(_StrictBody):
     product_key: _Opaque
     source_revision_id: _Opaque
     category_id: _Opaque
+    hero_version_id: _Opaque | None = None
 
 
 class _PlanActionBody(_StrictBody):
@@ -1946,7 +1947,8 @@ def _execute_attribute_evidence(query_service, optional_service, *, payload, ctx
             details={"field": "optional_attributes", "reason": _REASON_DEPENDENCY_INVALID})
     account = _require_account_row(query_service, ctx, body.channel_account_key)
     result = preview(account, ctx, product_key=body.product_key,
-                     source_revision_id=body.source_revision_id, category_id=body.category_id)
+                     source_revision_id=body.source_revision_id, category_id=body.category_id,
+                     hero_version_id=body.hero_version_id)
     if not isinstance(result, dict):
         raise _invalid_state()
     response = _json_data(result)

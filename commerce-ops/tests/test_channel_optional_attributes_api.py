@@ -431,15 +431,46 @@ def test_evidence_preview_is_read_only_and_requires_authorization():
     harness = Harness(optional=fake)
     url = f"{API_PREFIX}/ai/attribute-evidence-preview"
     with harness.client("bob") as client:
-        response = client.post(url, json=_body(), headers=harness.headers("bob"))
+        response = client.post(url, json=_body(hero_version_id="hero-bound"), headers=harness.headers("bob"))
     assert response.status_code == 200, response.text
     assert response.json()["data"]["mode"] == "text"
     assert len(fake.calls) == 1
+    assert fake.calls[0]["hero_version_id"] == "hero-bound"
     fake.calls.clear()
     with harness.client("alice") as client:
         response = client.post(url, json=_body(), headers=harness.headers("alice"))
     assert response.status_code == 403
     assert not fake.calls
+
+
+def test_bound_vision_preview_forwards_selected_hero_and_safe_visual_summary():
+    class BoundVision(FakeEvidenceAttributes):
+        def preview_evidence(self, account, context, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                "mode": "bound_vision",
+                "source_revision_id": kwargs["source_revision_id"],
+                "evidence_preview_id": "preview-bound",
+                "claims": [],
+                "excluded_count": 0,
+                "image_count": 2,
+                "visual_status": "ready",
+                "visual_reason": None,
+                "hero_version_id": kwargs["hero_version_id"],
+            }
+
+    fake = BoundVision()
+    harness = Harness(optional=fake)
+    url = f"{API_PREFIX}/ai/attribute-evidence-preview"
+    with harness.client("bob") as client:
+        response = client.post(url, json=_body(hero_version_id="hero-bound"), headers=harness.headers("bob"))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert fake.calls[0]["hero_version_id"] == "hero-bound"
+    assert data["mode"] == "bound_vision"
+    assert data["image_count"] == 2
+    assert data["visual_status"] == "ready"
+    assert data["hero_version_id"] == "hero-bound"
 
 
 def test_evidence_approval_passes_only_ids_and_locks():
