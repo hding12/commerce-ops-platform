@@ -48,7 +48,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(self.server.response_status)  # type: ignore[attr-defined]
         content_type = self.server.binary_content_type if binary is not None else "application/json"  # type: ignore[attr-defined]
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Length", str(len(encoded) + getattr(self.server, "length_extra", 0)))
         self.end_headers()
         self.wfile.write(encoded)
 
@@ -115,6 +115,24 @@ def _operation(name: str, method: str, path: str, *, path_params: tuple[str, ...
         required_capability=SimpleNamespace(value=capability),
         response_kind="json", content_types=(),
     )
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PATCH"])
+def test_incomplete_http_response_is_not_success(service: _Server, method: str) -> None:
+    service.length_extra = 5
+    client = ops_client._HttpClient(f"http://127.0.0.1:{service.server_port}", "synthetic-token")
+    with pytest.raises(ops_client._ClientError) as caught:
+        client.request(method, "/machine/v1/synthetic", body={} if method != "GET" else None,
+                       idempotency_key="same-key" if method != "GET" else None)
+    assert ("结果未知" in str(caught.value)) == (method != "GET")
+    assert len(service.requests) == 1
+
+
+def test_union_schema_is_not_mistaken_for_body_field_names() -> None:
+    operation = _operation("inventory.actions", "POST", "/machine/v1/products/{product_key}/inventory/actions",
+                           path_params=("product_key",), schema={"oneOf": [{"type": "object"}]})
+    body = {"action": "receive", "quantity": 1}
+    assert ops_client._operation_request(operation, {"product_key": "synthetic"}, {}, body)[3] == body
 
 
 def test_read_and_write_routes_headers_and_payload(service: _Server, token_file: Path, tmp_path: Path) -> None:
@@ -371,7 +389,7 @@ def test_invoke_patch_requires_idempotency_and_invalid_response_is_unknown(
 ) -> None:
     _install_registry(monkeypatch, _operation(
         "channel.plan_patch", "PATCH", "/machine/v1/channel/plans/{plan_id}",
-        path_params=("plan_id",), schema={"properties": {"expected_version": {}, "name": {}}},
+        path_params=("plan_id",), schema={"properties": {"expected_version": {}, "name": {}}, "additionalProperties": False},
     ))
     params = tmp_path / "params.json"
     params.write_text('{"plan_id":"plan-1"}', encoding="utf-8")

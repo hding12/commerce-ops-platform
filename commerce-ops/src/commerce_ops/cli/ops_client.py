@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import math
@@ -181,9 +182,8 @@ def _operation_request(operation: Any, params: dict[str, object], query: dict[st
             schema = operation.input_schema
             if isinstance(schema, dict):
                 fields = schema.get("properties")
-                if fields is None and "type" not in schema:
-                    fields = schema
-                if isinstance(fields, dict) and set(body) - set(fields):
+                if (isinstance(fields, dict) and schema.get("additionalProperties") is False
+                        and set(body) - set(fields)):
                     raise _ClientError("input 包含该操作 schema 未注册的字段。", 2)
             request_body = body
     else:
@@ -282,17 +282,21 @@ class _HttpClient:
                 max_bytes = _MAX_MEDIA_BYTES if expect_media else _MAX_RESPONSE_BYTES
                 raw = response.read(max_bytes + 1)
                 content_type = response.headers.get_content_type().lower()
+                declared_length = response.headers.get("Content-Length")
+                if declared_length is not None and len(raw) <= max_bytes:
+                    if not declared_length.isdigit() or int(declared_length) != len(raw):
+                        raise http.client.IncompleteRead(raw)
         except urllib.error.HTTPError as error:
             try:
                 raw = error.read(_MAX_RESPONSE_BYTES + 1)
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 raw = b""
             self._emit_error(raw, error.code, self.token)
             message = "服务错误 envelope 已输出。"
             if method in {"POST", "PATCH"} and (error.code >= 500 or 300 <= error.code < 400):
                 message += " 写入结果未知；请用相同幂等键核对，不会自动重发。"
             raise _ClientError(message) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
             message = "无法连接本地服务或请求超时。"
             if method in {"POST", "PATCH"}:
                 message += "写入结果未知；请用相同幂等键核对，不会自动重发。"
@@ -420,7 +424,7 @@ def _handler(args: argparse.Namespace) -> int:
             timeout = args.timeout
             if timeout is None:
                 timeout = _AI_TIMEOUT_SECONDS if (
-                    capability_value == "ai_invoke" or operation.name.startswith("channel.ai_")
+                    capability_value == "ai.invoke" or operation.name.startswith("channel.ai_")
                 ) else _TIMEOUT_SECONDS
             result = client.request(
                 request_method, path, query=request_query or None, body=request_body,
