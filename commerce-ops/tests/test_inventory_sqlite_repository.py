@@ -313,6 +313,79 @@ def test_adjustment_batch_failure_writes_nothing(ledger, db_path) -> None:
     )
 
 
+def test_stale_expected_revision_rejects_entire_multi_sku_batch(ledger, db_path) -> None:
+    before_operations = _movement_count(db_path, "inventory_operations")
+    before_movements = _movement_count(db_path, "inventory_movements")
+    request = InventoryAdjustmentRequest(
+        operation_id="op-stale-batch",
+        actor_id="alice",
+        reason="multi SKU receipt",
+        idempotency_key="idem-stale-batch",
+        occurred_at=_at(1),
+        lines=(
+            InventoryAdjustmentLine(
+                internal_sku=_SKU_A, movement_type=MovementType.RECEIPT,
+                quantity_delta=3, expected_balance_revision=1,
+            ),
+            InventoryAdjustmentLine(
+                internal_sku=_SKU_B, movement_type=MovementType.RECEIPT,
+                quantity_delta=4, expected_balance_revision=0,
+            ),
+        ),
+    )
+    with pytest.raises(ConflictError) as exc:
+        ledger.commit_adjustment(request)
+    assert exc.value.details == {
+        "field": "expected_balance_revision",
+        "reason": "balance_revision_conflict",
+    }
+    assert _movement_count(db_path, "inventory_operations") == before_operations
+    assert _movement_count(db_path, "inventory_movements") == before_movements
+    assert (ledger.get_balance(_SKU_A).on_hand, ledger.get_balance(_SKU_A).revision) == (0, 1)
+    assert (ledger.get_balance(_SKU_B).on_hand, ledger.get_balance(_SKU_B).revision) == (0, 1)
+
+
+def test_expected_revision_fingerprint_and_idempotent_replay_precede_cas(ledger, db_path) -> None:
+    def receipt(*, expected_revision: int, operation_id: str, idempotency_key: str,
+                occurred_at: dt.datetime | None = None):
+        return InventoryAdjustmentRequest(
+            operation_id=operation_id,
+            actor_id="alice",
+            reason="revision checked receipt",
+            idempotency_key=idempotency_key,
+            occurred_at=occurred_at or _at(1),
+            lines=(InventoryAdjustmentLine(
+                internal_sku=_SKU_A,
+                movement_type=MovementType.RECEIPT,
+                quantity_delta=2,
+                expected_balance_revision=expected_revision,
+            ),),
+        )
+
+    original = receipt(expected_revision=1, operation_id="op-revision-replay",
+                       idempotency_key="idem-revision-replay")
+    first = ledger.commit_adjustment(original)
+    ledger.commit_adjustment(receipt(expected_revision=2, operation_id="op-advance",
+                                     idempotency_key="idem-advance"))
+    count = _movement_count(db_path, "inventory_movements")
+    # The Web builds occurred_at on each retry; advancing server time must still
+    # replay the same committed revision-guarded body/key instead of drifting.
+    assert ledger.commit_adjustment(receipt(
+        expected_revision=1, operation_id="op-revision-replay",
+        idempotency_key="idem-revision-replay", occurred_at=_at(90),
+    )) == first
+    assert _movement_count(db_path, "inventory_movements") == count
+    assert ledger.get_balance(_SKU_A).revision == 3
+    with pytest.raises(ConflictError) as exc:
+        ledger.commit_adjustment(receipt(
+            expected_revision=2,
+            operation_id="op-revision-replay",
+            idempotency_key="idem-revision-replay",
+        ))
+    assert exc.value.details == {"reason": "operation_content_mismatch"}
+    assert _movement_count(db_path, "inventory_movements") == count
+
+
 def test_initial_requires_unopened_and_registered_sku(ledger) -> None:
     # 已开户 SKU 不得再次 INITIAL。
     opened = InventoryAdjustmentRequest(

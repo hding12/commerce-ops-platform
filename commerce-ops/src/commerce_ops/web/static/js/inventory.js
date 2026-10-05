@@ -127,6 +127,8 @@ const ERROR_REASON_ZH = Object.freeze({
   unknown_state: "渠道状态未知，需人工核对，不能当作成功",
   needs_review: "操作进入“需复核”状态，请核对渠道侧结果",
   conflict_stale: "操作基于的库存已变化，请刷新后重试",
+  balance_revision_conflict: "库存版本已变化。请刷新工作区，重新核对并确认；旧请求不会自动重发。",
+  inventory_below_channel_occupancy: "本次操作会令总库存低于渠道确认与状态未知占用合计。请先减少渠道占用，再重新盘点或扣减。",
 });
 const ERROR_FALLBACK_TEXT = "操作未完成，请稍后重试";
 
@@ -224,15 +226,24 @@ export function buildBulkOperations(skus, action, rawValue, rawReason, keyFactor
   const items = selected.map((sku) => {
     let body;
     if (action === "receive") {
-      body = { action, internal_sku: sku.internal_sku, quantity: parsed.value, reason };
+      const expectedBalanceRevision = balanceRevision(sku);
+      if (expectedBalanceRevision == null) return null;
+      body = { action, internal_sku: sku.internal_sku, quantity: parsed.value,
+        expected_balance_revision: expectedBalanceRevision, reason };
     } else if (action === "stocktake") {
-      body = { action, internal_sku: sku.internal_sku, actual_quantity: parsed.value, reason };
+      const expectedBalanceRevision = balanceRevision(sku);
+      if (expectedBalanceRevision == null) return null;
+      body = { action, internal_sku: sku.internal_sku, actual_quantity: parsed.value,
+        expected_balance_revision: expectedBalanceRevision, reason };
     } else {
       body = { action, internal_sku: sku.internal_sku, amount: parsed.value,
         currency: "CLP", reason, set_as_current: true };
     }
     return { body, bodyText: JSON.stringify(body), key: keyFactory(), status: "pending", message: "" };
   });
+  if (items.some((item) => item === null)) {
+    return { ok: false, message: "库存版本不可用，请刷新工作区后重新预览", items: [] };
+  }
   return { ok: true, items };
 }
 
@@ -486,9 +497,9 @@ export function reallocationReview(rows, totalStock) {
 
 //: 动作请求体（受控白名单 + 键集合固定；未知动作/多余键一律拒绝）。
 const ENTRY_FIELDS = Object.freeze({
-  receive: ["internal_sku", "quantity", "reason"],
-  issue: ["internal_sku", "quantity", "reason"],
-  stocktake: ["internal_sku", "actual_quantity", "reason"],
+  receive: ["internal_sku", "quantity", "expected_balance_revision", "reason"],
+  issue: ["internal_sku", "quantity", "expected_balance_revision", "reason"],
+  stocktake: ["internal_sku", "actual_quantity", "expected_balance_revision", "reason"],
   record_cost: ["internal_sku", "amount", "currency", "reason",
                 "set_as_current", "receipt_reference"],
 });
@@ -907,6 +918,13 @@ function balanceOnHand(sku) {
   return b && Number.isInteger(b.on_hand) ? b.on_hand : 0;
 }
 
+function balanceRevision(sku) {
+  const balance = pick(sku, "balance");
+  if (balance == null) return 0;
+  return Number.isInteger(balance.revision) && balance.revision >= 0
+    ? balance.revision : null;
+}
+
 function availabilityOf(sku) {
   return pick(sku, "availability");
 }
@@ -1304,6 +1322,11 @@ function loadBulkDraft() {
       const body = JSON.parse(item.bodyText);
       if (!body || !["receive", "stocktake", "record_cost"].includes(body.action)
           || !isSkuToken(body.internal_sku)) throw new Error("bad body");
+      // Legacy drafts without a revision cannot be safely rebased. Require a fresh
+      // preview; never synthesize a current revision into a previously confirmed body.
+      if (["receive", "stocktake"].includes(body.action)
+          && (!Number.isInteger(body.expected_balance_revision)
+            || body.expected_balance_revision < 0)) throw new Error("missing balance revision");
       const status = item.status === "succeeded" ? "succeeded"
         : item.status === "failed" ? "failed"
           : item.status === "in_flight" ? "unknown"
@@ -1351,7 +1374,7 @@ function renderBulkRecovery(host) {
   if (!state.bulkDraft) return;
   const note = el("p", { class: "bulk-lock-note" });
   note.textContent = state.bulkDraft.invalid
-    ? "发现无法验证的本地批次记录。批量写入已锁定，请先人工核对工作区状态。"
+    ? "发现无法验证或缺少库存版本的旧批次记录。批量写入已锁定；先刷新核对服务端余额，再明确放弃旧批次并重新预览。"
     : "发现未完成批次；不会自动重提。请刷新工作区核对 SKU 状态；继续时仅重试未决项，并保持原请求体与幂等键。";
   host.append(note);
   const controls = el("div", { class: "form-buttons" });
@@ -1359,12 +1382,33 @@ function renderBulkRecovery(host) {
   refresh.addEventListener("click", () => {
     if (isBusy()) return;
     refreshAll({ keepEntry: true }).then(() => {
+      if (state.bulkDraft.invalid) {
+        state.bulkDraft.reviewed = true;
+        renderBulkPanel();
+        return;
+      }
       state.bulkDraft.reviewed = true;
       state.bulkDraft.validated = validateBulkDraftAgainstWorkspace();
       renderBulkPanel();
     }).catch((error) => setBulkStatus(`刷新失败：${error.message}`, "error"));
   });
   controls.append(refresh);
+  if (state.bulkDraft.invalid) {
+    const discard = el("button", { id: "bulk-discard-invalid", class: "inv-btn",
+      type: "button", text: "我已核对余额，放弃旧批次并重新预览",
+      disabled: !state.bulkDraft.reviewed });
+    discard.addEventListener("click", () => {
+      if (isBusy() || !state.bulkDraft?.invalid || !state.bulkDraft.reviewed) return;
+      clearBulkDraftStorage();
+      state.bulkDraft = null;
+      state.selectedBulkSkus = [];
+      state.bulkOverrides = {};
+      setInventoryWritesDisabled(false);
+      renderAll();
+      setBulkStatus("旧批次已放弃；请重新预览当前余额后确认。若旧请求可能已提交，请先核对流水。", "warn");
+    });
+    controls.append(discard);
+  }
   const canResume = !state.bulkDraft.invalid
     && !state.bulkDraft.items.some((item) => item.status === "failed")
     && state.bulkDraft.validated && validateBulkDraftAgainstWorkspace();
@@ -2297,11 +2341,11 @@ function costEntryForm(sku) {
   return form;
 }
 
-function entryFields(op, code, value, reason) {
+function entryFields(op, code, value, reason, expectedBalanceRevision) {
   if (op === "stocktake") {
-    return { internal_sku: code, actual_quantity: value, reason };
+    return { internal_sku: code, actual_quantity: value, expected_balance_revision: expectedBalanceRevision, reason };
   }
-  return { internal_sku: code, quantity: value, reason };
+  return { internal_sku: code, quantity: value, expected_balance_revision: expectedBalanceRevision, reason };
 }
 
 async function postEntryAction(op, fields) {
@@ -2331,7 +2375,11 @@ function commitStockEntry(op, code, controls, submitBtn) {
     submitBtn.textContent = "提交中…";
     setStatus(`正在提交${meta.title}…`, "");
     try {
-      await postEntryAction(op, entryFields(op, code, parsed.value, reason));
+      const expectedRevision = balanceRevision(sku);
+      if (expectedRevision == null) {
+        throw new Error("库存版本不可用，请刷新工作区后重新预览");
+      }
+      await postEntryAction(op, entryFields(op, code, parsed.value, reason, expectedRevision));
       await refreshAll({ keepEntry: true });
       const after = skuOf(code);
       const onHand = after ? balanceOnHand(after) : null;

@@ -414,6 +414,31 @@ def _allocation_rows_for_sku(
     )
 
 
+def require_inventory_at_or_above_occupancy(
+    conn: sqlite3.Connection,
+    *,
+    internal_sku: str,
+    resulting_on_hand: int,
+) -> None:
+    """拒绝把总库存降到已确认及 UNKNOWN 占用之下（调用方须持有写事务）。
+
+    通过现有缓存 + writer history 的严格读取路径复用占用权威数据；BEGIN IMMEDIATE
+    让库存扣减与占用增加互斥，避免先读后写竞态。库存接收/其它正向恢复不调用此守卫。
+    """
+    occupied = sum(
+        row.total_exposure_quantity
+        for row in _allocation_rows_for_sku(conn, internal_sku)
+    )
+    if resulting_on_hand < occupied:
+        raise ConflictError(
+            "inventory cannot be reduced below channel occupancy",
+            details={
+                "field": "on_hand",
+                "reason": "inventory_below_channel_occupancy",
+            },
+        )
+
+
 # ---------------------------------------------------------------- 不超分配 CAS / 行写入
 
 

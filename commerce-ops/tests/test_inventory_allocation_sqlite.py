@@ -40,6 +40,8 @@ from commerce_ops.application.inventory import (
     InventoryAdjustmentLine,
     InventoryAdjustmentRequest,
     MovementType,
+    StocktakeLine,
+    StocktakeRequest,
 )
 from commerce_ops.application.inventory.allocation import (
     ChannelAllocation,
@@ -67,6 +69,7 @@ from commerce_ops.infrastructure.sqlite import (
     SQLiteReallocationRepository,
     SQLiteReconciliationRepository,
 )
+from commerce_ops.infrastructure.sqlite import inventory_repository as inventory_repo_module
 
 _SKU = "SKU-A"
 _CHANNEL_A = "ml-1"
@@ -482,22 +485,185 @@ def test_publish_cannot_exceed_on_hand(allocations, ledger) -> None:
         _apply_and_commit(allocations, extra2, ChannelMutationOutcome.UNKNOWN)
 
 
-def test_blocked_after_shrink_allows_release_but_rejects_increment(
+def test_inventory_adjustments_respect_confirmed_and_unknown_occupancy_atomically(
+    allocations, ledger, db_path,
+) -> None:
+    _seed_channel_allocations(ledger, allocations, on_a=3, on_b=2)
+    unknown = _change("chg-floor-unknown", "op-floor-unknown", _CHANNEL_A, delta=2)
+    unknown = _to_queued(allocations, unknown)
+    _apply_and_commit(allocations, unknown, ChannelMutationOutcome.UNKNOWN)
+    # Total safety occupancy is 3 confirmed + 2 UNKNOWN on ml-1 plus 2 confirmed on ml-2.
+    assert allocations.get_allocation(_SKU, _CHANNEL_A).total_exposure_quantity == 5
+    assert allocations.get_allocation(_SKU, _CHANNEL_B).total_exposure_quantity == 2
+
+    # Equality with confirmed+UNKNOWN occupancy is allowed.
+    to_floor = InventoryAdjustmentRequest(
+        operation_id="op-floor-equal",
+        actor_id="alice",
+        reason="reduce to safe floor",
+        idempotency_key="idem-floor-equal",
+        occurred_at=_at(2),
+        lines=(InventoryAdjustmentLine(
+            internal_sku=_SKU,
+            movement_type=MovementType.MANUAL_ADJUSTMENT,
+            quantity_delta=-13,
+        ),),
+    )
+    equal_result = ledger.commit_adjustment(to_floor)
+    assert equal_result.balances[0].on_hand == 7
+
+    movements_before = len(ledger.list_movements(_SKU))
+    operations_before = _history_count(db_path, "inventory_operations")
+    for operation_id, kind in (("op-floor-issue", "issue"), ("op-floor-stocktake", "stocktake")):
+        if kind == "issue":
+            request = InventoryAdjustmentRequest(
+                operation_id=operation_id,
+                actor_id="alice",
+                reason="reduce below occupied quantity",
+                idempotency_key=f"idem-{operation_id}",
+                occurred_at=_at(3),
+                lines=(InventoryAdjustmentLine(
+                    internal_sku=_SKU,
+                    movement_type=MovementType.MANUAL_ADJUSTMENT,
+                    quantity_delta=-1,
+                ),),
+            )
+            commit = ledger.commit_adjustment
+        else:
+            request = StocktakeRequest(
+                operation_id=operation_id,
+                actor_id="alice",
+                reason="count below occupied quantity",
+                idempotency_key=f"idem-{operation_id}",
+                occurred_at=_at(4),
+                lines=(StocktakeLine(internal_sku=_SKU, counted_on_hand=6),),
+            )
+            commit = ledger.commit_stocktake
+        with pytest.raises(ConflictError) as exc:
+            commit(request)
+        assert exc.value.details == {
+            "field": "on_hand",
+            "reason": "inventory_below_channel_occupancy",
+        }
+        assert ledger.get_balance(_SKU).on_hand == 7
+        assert ledger.get_balance(_SKU).revision == equal_result.balances[0].revision
+        assert len(ledger.list_movements(_SKU)) == movements_before
+        assert _history_count(db_path, "inventory_operations") == operations_before
+
+
+def test_concurrent_inventory_shrink_and_allocation_increase_are_serialized(db_path) -> None:
+    database = SQLiteDatabase(db_path)
+    database.migrate()
+    _seed_sku(db_path, _SKU)
+    ledger = SQLiteInventoryLedgerRepository(database)
+    allocations = SQLiteChannelAllocationRepository(database)
+    _seed_channel_allocations(ledger, allocations, on_a=3, on_b=2)
+    _set_on_hand(ledger, _SKU, 10, "concurrent-floor")
+    queued = _to_queued(
+        allocations, _change("chg-floor-race", "op-floor-race", _CHANNEL_A, delta=3)
+    )
+    barrier = threading.Barrier(2)
+    successes: list[str] = []
+    conflicts: list[str] = []
+    failures: list[Exception] = []
+    lock = threading.Lock()
+
+    def attempt_inventory_shrink() -> None:
+        try:
+            barrier.wait(timeout=10)
+            ledger.commit_adjustment(InventoryAdjustmentRequest(
+                operation_id="op-floor-shrink",
+                actor_id="alice",
+                reason="concurrent issue",
+                idempotency_key="idem-floor-shrink",
+                occurred_at=_at(2),
+                lines=(InventoryAdjustmentLine(
+                    internal_sku=_SKU,
+                    movement_type=MovementType.MANUAL_ADJUSTMENT,
+                    quantity_delta=-3,
+                ),),
+            ))
+            with lock:
+                successes.append("inventory")
+        except ConflictError:
+            with lock:
+                conflicts.append("inventory")
+        except Exception as exc:  # pragma: no cover - diagnostic guard
+            with lock:
+                failures.append(exc)
+
+    def attempt_allocation_increase() -> None:
+        try:
+            barrier.wait(timeout=10)
+            _apply_and_commit(allocations, queued, ChannelMutationOutcome.CONFIRMED)
+            with lock:
+                successes.append("allocation")
+        except ConflictError:
+            with lock:
+                conflicts.append("allocation")
+        except Exception as exc:  # pragma: no cover - diagnostic guard
+            with lock:
+                failures.append(exc)
+
+    threads = [threading.Thread(target=attempt_inventory_shrink),
+               threading.Thread(target=attempt_allocation_increase)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert failures == []
+    assert len(successes) == len(conflicts) == 1
+    balance = ledger.get_balance(_SKU)
+    occupied = sum(row.total_exposure_quantity for row in allocations.get_allocations(_SKU))
+    assert balance.on_hand >= occupied
+
+
+def test_occupied_inventory_cannot_be_shrunk_but_allocation_release_remains_available(
     allocations, ledger
 ) -> None:
     _seed_channel_allocations(ledger, allocations, on_a=8, on_b=4)
-    # 盘点/缩量：总库存降到 10 → 占用 12 超额（BLOCKED 存量事实允许保存）。
-    _set_on_hand(ledger, _SKU, 10, "b")
-    # BLOCKED 下普通增量（新渠道）一律拒绝。
-    extra = _change("chg-3", "op-3", _CHANNEL_B, delta=1)
-    extra = _to_queued(allocations, extra)
-    with pytest.raises(ConflictError):
-        _apply_and_commit(allocations, extra, ChannelMutationOutcome.CONFIRMED)
-    # BLOCKED 下减量照常（修复入口）。
+    # Inventory shrink is rejected before creating an over-allocated stored state.
+    with pytest.raises(ConflictError) as exc:
+        _set_on_hand(ledger, _SKU, 10, "b")
+    assert exc.value.details["reason"] == "inventory_below_channel_occupancy"
+    assert ledger.get_balance(_SKU).on_hand == 20
+    # Channel occupancy can still be safely released through its existing workflow.
     release = _change("chg-4", "op-4", _CHANNEL_A, delta=-2)
     release = _to_queued(allocations, release)
     _, row = _apply_and_commit(allocations, release, ChannelMutationOutcome.CONFIRMED)
     assert row.confirmed_quantity == 6
+    # An allocation increase above the remaining physical stock is still rejected.
+    extra = _change("chg-3", "op-3", _CHANNEL_B, delta=11)
+    extra = _to_queued(allocations, extra)
+    with pytest.raises(ConflictError):
+        _apply_and_commit(allocations, extra, ChannelMutationOutcome.CONFIRMED)
+
+
+def test_receipt_can_restore_legacy_inventory_below_channel_occupancy(
+    ledger, allocations, monkeypatch,
+) -> None:
+    _seed_channel_allocations(ledger, allocations, on_a=5, on_b=3)
+    # Mimic pre-guard persisted state. A positive receipt must remain a recovery path.
+    with monkeypatch.context() as patcher:
+        patcher.setattr(inventory_repo_module, "_require_occupancy_floor",
+                        lambda *_args: None)
+        _set_on_hand(ledger, _SKU, 4, "legacy-below-floor")
+    receipt = InventoryAdjustmentRequest(
+        operation_id="op-restore-below-floor",
+        actor_id="alice",
+        reason="receive recovery stock",
+        idempotency_key="idem-restore-below-floor",
+        occurred_at=_at(2),
+        lines=(InventoryAdjustmentLine(
+            internal_sku=_SKU,
+            movement_type=MovementType.RECEIPT,
+            quantity_delta=2,
+        ),),
+    )
+    result = ledger.commit_adjustment(receipt)
+    assert result.balances[0].on_hand == 6
+    assert sum(row.total_exposure_quantity for row in allocations.get_allocations(_SKU)) == 8
 
 
 def test_concurrent_last_unit_race_allows_only_one_success(db_path) -> None:
@@ -776,8 +942,11 @@ def test_decrease_unknown_stops_then_reconcile_continues(
 
 
 def test_blocked_repair_reallocation_release_is_allowed(
-    ledger, allocations, reallocations
+    ledger, allocations, reallocations, monkeypatch,
 ) -> None:
+    # Model a legacy BLOCKED state written before the inventory floor existed.
+    monkeypatch.setattr(inventory_repo_module, "_require_occupancy_floor",
+                        lambda *_args: None)
     _seed_channel_allocations(ledger, allocations, on_a=12, on_b=6)
     # 缩量到 10 → 占用 18 > on_hand（BLOCKED）。
     _set_on_hand(ledger, _SKU, 10, "b")
@@ -798,8 +967,13 @@ def test_blocked_repair_reallocation_release_is_allowed(
         _apply_and_commit(allocations, extra, ChannelMutationOutcome.CONFIRMED)
 
 
-def test_repair_increment_beyond_on_hand_is_rejected(ledger, allocations, reallocations) -> None:
+def test_repair_increment_beyond_on_hand_is_rejected(
+    ledger, allocations, reallocations, monkeypatch,
+) -> None:
     """重分配增量若把占用推到 on_hand 之上（净减量不足）→ 提交侧 CAS 拒绝。"""
+    # Model a legacy BLOCKED state written before the inventory floor existed.
+    monkeypatch.setattr(inventory_repo_module, "_require_occupancy_floor",
+                        lambda *_args: None)
     _seed_channel_allocations(ledger, allocations, on_a=6, on_b=2)
     # 缩减到 6：当前占用 8 > 6。计划 A -4、B +3 最终合计 7 > 6 → 增量步必须拒绝。
     _set_on_hand(ledger, _SKU, 6, "b")

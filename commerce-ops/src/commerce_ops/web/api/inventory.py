@@ -378,6 +378,7 @@ class _ReceiveBody(_InventoryActionBase):
     action: Literal["receive"]
     internal_sku: _Opaque
     quantity: int = Field(ge=1, le=2147483647)
+    expected_balance_revision: int = Field(ge=0, le=2147483647)
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -387,6 +388,7 @@ class _IssueBody(_InventoryActionBase):
     action: Literal["issue"]
     internal_sku: _Opaque
     quantity: int = Field(ge=1, le=2147483647)
+    expected_balance_revision: int = Field(ge=0, le=2147483647)
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -396,6 +398,7 @@ class _StocktakeBody(_InventoryActionBase):
     action: Literal["stocktake"]
     internal_sku: _Opaque
     actual_quantity: int = Field(ge=0, le=2147483647)
+    expected_balance_revision: int = Field(ge=0, le=2147483647)
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -844,6 +847,7 @@ def _adjustment_request(
     internal_sku: str,
     movement_type: MovementType,
     quantity_delta: int,
+    expected_balance_revision: int,
     clock: InventoryClockProtocol,
 ) -> InventoryAdjustmentRequest:
     """构造单行批量库存调整请求（receive/issue 共用）。
@@ -862,6 +866,7 @@ def _adjustment_request(
                 internal_sku=internal_sku,
                 movement_type=movement_type,
                 quantity_delta=quantity_delta,
+                expected_balance_revision=expected_balance_revision,
             ),
         ),
     )
@@ -874,6 +879,7 @@ def _stocktake_request(
     reason: str,
     internal_sku: str,
     actual_quantity: int,
+    expected_balance_revision: int,
     clock: InventoryClockProtocol,
 ) -> StocktakeRequest:
     """构造盘点请求（实盘数为准，确定性差额由 Repository 推导）。"""
@@ -883,7 +889,11 @@ def _stocktake_request(
         reason=reason,
         idempotency_key=ctx.idempotency_key,
         occurred_at=clock.now(),
-        lines=(StocktakeLine(internal_sku=internal_sku, counted_on_hand=actual_quantity),),
+        lines=(StocktakeLine(
+            internal_sku=internal_sku,
+            counted_on_hand=actual_quantity,
+            expected_balance_revision=expected_balance_revision,
+        ),),
     )
 
 
@@ -1301,6 +1311,7 @@ def _execute_action(
             ctx=ctx, operation_id=operation_id,
             reason=body.reason, internal_sku=body.internal_sku,
             movement_type=MovementType.RECEIPT, quantity_delta=body.quantity,
+            expected_balance_revision=body.expected_balance_revision,
             clock=clock,
         )
         result = command_service.receive(ctx, key, request)
@@ -1313,7 +1324,9 @@ def _execute_action(
             ctx=ctx, operation_id=operation_id,
             reason=body.reason, internal_sku=body.internal_sku,
             movement_type=MovementType.MANUAL_ADJUSTMENT,
-            quantity_delta=-body.quantity, clock=clock,
+            quantity_delta=-body.quantity,
+            expected_balance_revision=body.expected_balance_revision,
+            clock=clock,
         )
         result = command_service.issue(ctx, key, request)
         return _json_data(_project_adjustment_result(result))
@@ -1324,7 +1337,9 @@ def _execute_action(
         request = _stocktake_request(
             ctx=ctx, operation_id=operation_id,
             reason=body.reason, internal_sku=body.internal_sku,
-            actual_quantity=body.actual_quantity, clock=clock,
+            actual_quantity=body.actual_quantity,
+            expected_balance_revision=body.expected_balance_revision,
+            clock=clock,
         )
         result = command_service.stocktake(ctx, key, request)
         return _json_data(_project_adjustment_result(result))

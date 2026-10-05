@@ -509,6 +509,39 @@ def test_adjustment_line_accepts_exactly_the_three_direct_types() -> None:
     InventoryAdjustmentLine(internal_sku=_SKU_A, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-2)
 
 
+def test_expected_balance_revision_is_optional_legacy_input_or_nonnegative_strict_integer() -> None:
+    assert InventoryAdjustmentLine(
+        internal_sku=_SKU_A,
+        movement_type=MovementType.RECEIPT,
+        quantity_delta=1,
+    ).expected_balance_revision is None
+    assert InventoryAdjustmentLine(
+        internal_sku=_SKU_A,
+        movement_type=MovementType.RECEIPT,
+        quantity_delta=1,
+        expected_balance_revision=0,
+    ).expected_balance_revision == 0
+    assert StocktakeLine(
+        internal_sku=_SKU_A,
+        counted_on_hand=0,
+        expected_balance_revision=1,
+    ).expected_balance_revision == 1
+    for invalid in (-1, True, 1.0, "1"):
+        with pytest.raises(InvalidArgumentError):
+            InventoryAdjustmentLine(
+                internal_sku=_SKU_A,
+                movement_type=MovementType.RECEIPT,
+                quantity_delta=1,
+                expected_balance_revision=invalid,  # type: ignore[arg-type]
+            )
+        with pytest.raises(InvalidArgumentError):
+            StocktakeLine(
+                internal_sku=_SKU_A,
+                counted_on_hand=0,
+                expected_balance_revision=invalid,  # type: ignore[arg-type]
+            )
+
+
 @pytest.mark.parametrize("delta", [0, -2, 5])
 def test_adjustment_line_rejects_stocktake_type_regardless_of_delta(delta: int) -> None:
     # 盘点不能绕过 StocktakeRequest 经普通调整请求单条提交。

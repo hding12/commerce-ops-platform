@@ -510,6 +510,7 @@ class InventoryAdjustmentLine:
     quantity_delta: int
     reference_type: str | None = None
     reference_id: str | None = None
+    expected_balance_revision: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "internal_sku", _clean_identity_token(self.internal_sku, field="internal_sku"))
@@ -535,6 +536,16 @@ class InventoryAdjustmentLine:
             )
         delta = _require_int(self.quantity_delta, field="quantity_delta")
         object.__setattr__(self, "quantity_delta", delta)
+        if self.expected_balance_revision is not None:
+            object.__setattr__(
+                self,
+                "expected_balance_revision",
+                _require_int(
+                    self.expected_balance_revision,
+                    field="expected_balance_revision",
+                    minimum=0,
+                ),
+            )
         _check_delta_for_type(movement_type, delta)
         ref_type, ref_id = _clean_reference_pair(self.reference_type, self.reference_id)
         object.__setattr__(self, "reference_type", ref_type)
@@ -726,6 +737,7 @@ class StocktakeLine:
 
     internal_sku: str
     counted_on_hand: int
+    expected_balance_revision: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "internal_sku", _clean_identity_token(self.internal_sku, field="internal_sku"))
@@ -734,6 +746,16 @@ class StocktakeLine:
             "counted_on_hand",
             _require_int(self.counted_on_hand, field="counted_on_hand", minimum=0),
         )
+        if self.expected_balance_revision is not None:
+            object.__setattr__(
+                self,
+                "expected_balance_revision",
+                _require_int(
+                    self.expected_balance_revision,
+                    field="expected_balance_revision",
+                    minimum=0,
+                ),
+            )
 
 
 @dataclass(frozen=True, slots=True)

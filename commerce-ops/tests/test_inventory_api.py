@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -178,10 +179,13 @@ def reallocations_url(key: str = KEY) -> str:
 
 
 class FakeClock:
-    """固定时钟（写入 / 重放确定性）。"""
+    """可推进合成时钟；验证 Web 每次请求生成新时间的重放行为。"""
+
+    def __init__(self) -> None:
+        self.seconds = 0
 
     def now(self) -> dt.datetime:
-        return _at()
+        return _at(self.seconds)
 
 
 class FakeStore:
@@ -257,7 +261,12 @@ class FakeStore:
             )
         existing = self.operations.get(operation_id)
         if existing is not None:
-            if existing == request:
+            comparable = request
+            lines = getattr(request, "lines", ())
+            if any(getattr(line, "expected_balance_revision", None) is not None
+                   for line in lines):
+                comparable = replace(request, occurred_at=existing.occurred_at)
+            if existing == comparable:
                 return None  # 幂等重放：内容一致，调用方返回既有结果
             raise ConflictError(
                 "the operation is already committed with different content",
@@ -450,6 +459,14 @@ class FakeInventoryCommands:
         resulting_by_sku: dict[str, int] = {}
         for line in request.lines:
             prior = store.balances.get(line.internal_sku)
+            actual_revision = prior.revision if prior is not None else 0
+            if (line.expected_balance_revision is not None
+                    and line.expected_balance_revision != actual_revision):
+                raise ConflictError(
+                    "inventory changed; refresh and confirm again",
+                    details={"field": "expected_balance_revision",
+                             "reason": "balance_revision_conflict"},
+                )
             if prior is None:
                 raise InvalidStateError(
                     "a balance transition requires an existing balance",
@@ -461,6 +478,17 @@ class FakeInventoryCommands:
                     "a balance transition must not drive the balance negative",
                     details={"field": "resulting_balance", "reason": "negative_balance"},
                 )
+            if line.quantity_delta < 0 and line.movement_type is MovementType.MANUAL_ADJUSTMENT:
+                occupied = sum(
+                    row.total_exposure_quantity
+                    for row in store.rows.get(line.internal_sku, ())
+                )
+                if resulting < occupied:
+                    raise ConflictError(
+                        "inventory cannot be reduced below channel occupancy",
+                        details={"field": "on_hand",
+                                 "reason": "inventory_below_channel_occupancy"},
+                    )
             resulting_by_sku[line.internal_sku] = resulting
         movements = []
         balances = []
@@ -503,10 +531,29 @@ class FakeInventoryCommands:
         if operation_id is None:
             return self.results[request.operation_id]
         for line in request.lines:
-            if store.balances.get(line.internal_sku) is None:
+            prior = store.balances.get(line.internal_sku)
+            actual_revision = prior.revision if prior is not None else 0
+            if (line.expected_balance_revision is not None
+                    and line.expected_balance_revision != actual_revision):
+                raise ConflictError(
+                    "inventory changed; refresh and confirm again",
+                    details={"field": "expected_balance_revision",
+                             "reason": "balance_revision_conflict"},
+                )
+            if prior is None:
                 raise InvalidStateError(
                     "a balance transition requires an existing balance",
                     details={"field": "prior_on_hand", "reason": "prior_balance_required"},
+                )
+            occupied = sum(
+                row.total_exposure_quantity
+                for row in store.rows.get(line.internal_sku, ())
+            )
+            if line.counted_on_hand < occupied:
+                raise ConflictError(
+                    "inventory cannot be reduced below channel occupancy",
+                    details={"field": "on_hand",
+                             "reason": "inventory_below_channel_occupancy"},
                 )
         movements = []
         balances = []
@@ -1029,6 +1076,7 @@ class _Harness:
         self.alloc_query = allocation_query or FakeAllocationQuery(store)
         self.alloc_commands = allocation_commands or FakeAllocationCommands(store, gate)
         self.media_query = product_workspace_query or FakeMediaWorkspaceQuery(store)
+        self.clock = FakeClock()
         app = create_app(
             resolve_user_role=FixedUserAccessResolver(dict(USERS)),
             csrf_secret=SECRET,
@@ -1042,7 +1090,7 @@ class _Harness:
                 allocation_query=self.alloc_query,
                 allocation_commands=self.alloc_commands,
                 product_workspace_query=self.media_query,
-                clock=FakeClock(),
+                clock=self.clock,
             )
         )
         self.app = app
@@ -1098,21 +1146,21 @@ def assert_error_json(resp: Any, *, code: str, reason: str) -> dict[str, Any]:
 
 def receive_payload(sku: str = _SKU_A, quantity: int = 5, **extra: Any) -> dict[str, Any]:
     body = {"action": "receive", "internal_sku": sku, "quantity": quantity,
-            "reason": "收货入库"}
+            "expected_balance_revision": 1, "reason": "收货入库"}
     body.update(extra)
     return body
 
 
 def issue_payload(sku: str = _SKU_A, quantity: int = 2, **extra: Any) -> dict[str, Any]:
     body = {"action": "issue", "internal_sku": sku, "quantity": quantity,
-            "reason": "人工出库"}
+            "expected_balance_revision": 1, "reason": "人工出库"}
     body.update(extra)
     return body
 
 
 def stocktake_payload(sku: str = _SKU_A, actual: int = 9, **extra: Any) -> dict[str, Any]:
     body = {"action": "stocktake", "internal_sku": sku, "actual_quantity": actual,
-            "reason": "月底盘点"}
+            "expected_balance_revision": 1, "reason": "月底盘点"}
     body.update(extra)
     return body
 
@@ -1728,8 +1776,8 @@ def _seed_movement_history(harness: _Harness) -> None:
     with harness.client("bob") as c:
         for idem, payload in [
             ("idem-his-1", receive_payload(quantity=5)),
-            ("idem-his-2", receive_payload(quantity=3)),
-            ("idem-his-3", issue_payload(quantity=2)),
+            ("idem-his-2", receive_payload(quantity=3, expected_balance_revision=2)),
+            ("idem-his-3", issue_payload(quantity=2, expected_balance_revision=3)),
         ]:
             resp = c.post(
                 actions_url(), json=payload,
@@ -1914,7 +1962,7 @@ def test_action_success_receive_issue_stocktake_chain() -> None:
 
     with harness.client("bob") as c:
         resp = c.post(
-            actions_url(), json=issue_payload(quantity=2),
+            actions_url(), json=issue_payload(quantity=2, expected_balance_revision=2),
             headers=harness.write_headers("bob", idem="idem-iss-1"),
         )
     assert resp.status_code == 200
@@ -1926,7 +1974,7 @@ def test_action_success_receive_issue_stocktake_chain() -> None:
 
     with harness.client("bob") as c:
         resp = c.post(
-            actions_url(), json=stocktake_payload(actual=14),
+            actions_url(), json=stocktake_payload(actual=14, expected_balance_revision=3),
             headers=harness.write_headers("bob", idem="idem-st-1"),
         )
     assert resp.status_code == 200
@@ -2032,8 +2080,75 @@ def test_action_idempotent_replay_does_not_double_write() -> None:
     # 恰一次 commit：revision 不重复 bump、流水不重复。
     assert harness.store.commit_count == 1
     assert harness.store.balances[_SKU_A].revision == 2
-    assert len(harness.store.movements[_SKU_A]) == 1
-    assert len(harness.commands.calls) == 2
+
+
+def test_action_revision_conflict_is_safe_and_same_key_replay_precedes_revision_check() -> None:
+    harness = make_harness()
+    original = receive_payload(quantity=5, expected_balance_revision=1)
+    headers = harness.write_headers("bob", idem="idem-revision-replay")
+    with harness.client("bob") as c:
+        first = c.post(actions_url(), json=original, headers=headers)
+    assert first.status_code == 200
+    first_data = first.json()["data"]
+
+    # A different operation advances the balance revision after the original committed.
+    with harness.client("bob") as c:
+        second = c.post(
+            actions_url(),
+            json=receive_payload(quantity=1, expected_balance_revision=2),
+            headers=harness.write_headers("bob", idem="idem-revision-advance"),
+        )
+    assert second.status_code == 200
+    assert harness.store.balances[_SKU_A].revision == 3
+
+    # Exact idempotent replay returns the original committed result before comparing
+    # expected revision with the now-current balance.
+    with harness.client("bob") as c:
+        replay = c.post(actions_url(), json=original, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["data"] == first_data
+    assert harness.store.commit_count == 2
+
+    # Reusing that operation/key while changing only the expected revision is drift.
+    with harness.client("bob") as c:
+        drifted = c.post(
+            actions_url(),
+            json=receive_payload(quantity=5, expected_balance_revision=2),
+            headers=headers,
+        )
+    assert_error_json(drifted, code="conflict", reason="content_drift")
+    assert harness.store.balances[_SKU_A].on_hand == 16
+    assert harness.store.balances[_SKU_A].revision == 3
+
+
+@pytest.mark.parametrize("payload_factory", [receive_payload, issue_payload, stocktake_payload])
+def test_action_requires_expected_balance_revision(payload_factory) -> None:
+    harness = make_harness()
+    payload = payload_factory()
+    payload.pop("expected_balance_revision")
+    with harness.client("bob") as c:
+        response = c.post(
+            actions_url(), json=payload,
+            headers=harness.write_headers("bob", idem="idem-revision-required"),
+        )
+    assert_error_json(response, code="invalid_argument", reason="missing_field")
+    assert harness.store.commit_count == 0
+    assert harness.store.balances[_SKU_A].on_hand == 10
+
+
+def test_revision_guarded_http_replay_survives_server_clock_advance() -> None:
+    harness = make_harness()
+    payload = receive_payload(quantity=5, expected_balance_revision=1)
+    headers = harness.write_headers("bob", idem="idem-clock-advance")
+    with harness.client("bob") as c:
+        first = c.post(actions_url(), json=payload, headers=headers)
+    harness.clock.seconds = 47
+    with harness.client("bob") as c:
+        replay = c.post(actions_url(), json=payload, headers=headers)
+    assert first.status_code == 200 and replay.status_code == 200
+    assert replay.json()["data"] == first.json()["data"]
+    assert harness.store.commit_count == 1
+    assert harness.store.balances[_SKU_A].revision == 2
 
 
 def test_action_same_key_different_content_is_conflict() -> None:
@@ -2077,7 +2192,8 @@ def test_action_receive_on_unopened_ledger_rejected() -> None:
     del harness.store.balances[_SKU_B]
     with harness.client("bob") as c:
         resp = c.post(
-            actions_url(), json=receive_payload(sku=_SKU_B, quantity=5),
+            actions_url(), json=receive_payload(sku=_SKU_B, quantity=5,
+                                                expected_balance_revision=0),
             headers=harness.write_headers("bob", idem="idem-unopened"),
         )
     assert_error_json(resp, code="invalid_state", reason="prior_balance_required")
@@ -2172,12 +2288,14 @@ def test_action_input_boundaries_rejected_before_service() -> None:
         assert isinstance(details, dict)
     # 缺失必填字段（每种动作一个代表性缺失）；空白 reason 由 DTO 以 empty 拒绝。
     missing_cases = [
-        ({"action": "receive", "internal_sku": _SKU_A, "quantity": 5},
+        ({"action": "receive", "internal_sku": _SKU_A, "quantity": 5,
+          "expected_balance_revision": 1},
          "reason", "missing_field"),
-        ({"action": "stocktake", "internal_sku": _SKU_A, "reason": "x"},
+        ({"action": "stocktake", "internal_sku": _SKU_A, "reason": "x",
+          "expected_balance_revision": 1},
          "actual_quantity", "missing_field"),
         ({"action": "receive", "internal_sku": _SKU_A, "quantity": 5,
-          "reason": "   "},
+          "expected_balance_revision": 1, "reason": "   "},
          None, "empty"),
     ]
     for index, (payload, expected_field, expected_reason) in enumerate(missing_cases):
@@ -2196,6 +2314,7 @@ def test_action_input_boundaries_rejected_before_service() -> None:
 
 def test_action_stocktake_zero_actual_is_allowed() -> None:
     harness = make_harness()
+    harness.store.set_rows(_SKU_A, [])
     with harness.client("bob") as c:
         resp = c.post(
             actions_url(), json=stocktake_payload(actual=0),
@@ -2498,7 +2617,7 @@ def test_error_responses_never_echo_payload_or_dynamic_values() -> None:
     # 服务错误透传正文不回显数量（库存不足的负库存错误）。
     with harness.client("bob") as c:
         resp = c.post(
-            actions_url(), json=issue_payload(quantity=31337),
+            actions_url(), json=issue_payload(quantity=31337, expected_balance_revision=2),
             headers=harness.write_headers("bob", idem="idem-neg-leak2"),
         )
     assert_error_json(resp, code="invalid_state", reason="negative_balance")

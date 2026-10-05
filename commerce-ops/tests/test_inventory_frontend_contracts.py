@@ -495,6 +495,10 @@ out.err = {
     details: { reason: "maintenance_read_only" }, message: "secret" } }),
   blockedReason: m.apiErrorZh({ error: { code: "conflict",
     details: { reason: "blocked" }, message: "hidden" } }),
+  occupancyFloor: m.apiErrorZh({ error: { code: "conflict",
+    details: { reason: "inventory_below_channel_occupancy" }, message: "hidden" } }),
+  staleRevision: m.apiErrorZh({ error: { code: "conflict",
+    details: { reason: "balance_revision_conflict" }, message: "hidden" } }),
   unknownCode: m.apiErrorZh({ error: { code: "wat", message: "x" } }),
   fallback: m.apiErrorZh(null),
   noServerText: m.apiErrorZh({ error: { code: "forbidden", message: "leaked" } }),
@@ -613,7 +617,8 @@ out.reviewBad = {
 };
 
 // ---- 动作请求体（动作白名单 / 键集合固定 / 多余字段拒绝） ----
-const src = { internal_sku: "CAL-0001-STD" };
+const src = { internal_sku: "CAL-0001-STD", expected_balance_revision: 3 };
+const costSrc = { internal_sku: src.internal_sku };
 out.bodies = {
   receive: m.entryActionBody("receive",
     { ...src, quantity: 5, reason: "入库收货 GRN-1" }),
@@ -621,12 +626,12 @@ out.bodies = {
     { ...src, quantity: 2, reason: "发出给渠道仓" }),
   stocktake: m.entryActionBody("stocktake",
     { ...src, actual_quantity: 9, reason: "盘点实盘 9" }),
-  cost: m.entryActionBody("record_cost", { ...src, amount: 1800,
+  cost: m.entryActionBody("record_cost", { ...costSrc, amount: 1800,
     currency: "CLP", reason: "采购成本", set_as_current: true }),
-  costNoRef: m.entryActionBody("record_cost", { ...src, amount: 1800,
+  costNoRef: m.entryActionBody("record_cost", { ...costSrc, amount: 1800,
     currency: "CLP", reason: "采购成本", set_as_current: false,
     receipt_reference: null }),
-  costWithRef: m.entryActionBody("record_cost", { ...src, amount: 1800,
+  costWithRef: m.entryActionBody("record_cost", { ...costSrc, amount: 1800,
     currency: "CLP", reason: "采购成本", set_as_current: true,
     receipt_reference: "GRN-9" }),
 };
@@ -960,6 +965,8 @@ def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
     # details.reason 优先于 code 的中文映射
     assert "只读维护" in err["maintenance"]
     assert "BLOCKED" in err["blockedReason"] or "库存不足" in err["blockedReason"]
+    assert "先减少渠道占用" in err["occupancyFloor"]
+    assert "刷新工作区" in err["staleRevision"]
     assert err["unknownCode"] == "操作未完成，请稍后重试"
     assert err["fallback"] == "操作未完成，请稍后重试"
     assert "leaked" not in err["noServerText"]
@@ -1043,14 +1050,17 @@ def test_js_row_delta_and_reallocation_review(facts: dict[str, Any]) -> None:
 def test_js_entry_action_bodies(facts: dict[str, Any]) -> None:
     b = facts["bodies"]
     assert b["receive"] == {"action": "receive", "internal_sku": "CAL-0001-STD",
-                            "quantity": 5, "reason": "入库收货 GRN-1"}
+                            "quantity": 5, "expected_balance_revision": 3,
+                            "reason": "入库收货 GRN-1"}
     assert b["issue"]["quantity"] == 2 and b["issue"]["action"] == "issue"
+    assert b["issue"]["expected_balance_revision"] == 3
     assert b["stocktake"] == {"action": "stocktake",
                               "internal_sku": "CAL-0001-STD",
-                              "actual_quantity": 9, "reason": "盘点实盘 9"}
+                              "actual_quantity": 9, "expected_balance_revision": 3,
+                              "reason": "盘点实盘 9"}
     keys = facts["bodyKeys"]
-    assert keys["receive"] == "action,internal_sku,quantity,reason"
-    assert keys["stocktake"] == "action,actual_quantity,internal_sku,reason"
+    assert keys["receive"] == "action,expected_balance_revision,internal_sku,quantity,reason"
+    assert keys["stocktake"] == "action,actual_quantity,expected_balance_revision,internal_sku,reason"
     assert keys["cost"] == "action,amount,currency,internal_sku,reason,set_as_current"
     assert keys["costNoRefHasRef"] is False     # 空参考不携带
     assert keys["costWithRefHasRef"] is True    # 有参考才带（原样）

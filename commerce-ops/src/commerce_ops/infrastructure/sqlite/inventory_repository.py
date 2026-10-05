@@ -40,6 +40,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from dataclasses import replace
 from collections.abc import Sequence
 from datetime import datetime
 
@@ -231,13 +232,31 @@ def _decode_time(text: object) -> datetime:
 def _operation_fingerprint(kind: str, request: object) -> str:
     """稳定请求指纹：kind + 请求的确定性公开序列化（UTC 归一）的 SHA-256。
 
-    同一逻辑请求（含等价时区表示）恒产生同一指纹；任何字段（operation_id /
-    actor_id / reason / idempotency_key / occurred_at / 行内容）变化都改变指纹，
-    供 operation 内容漂移检测。
+    同一逻辑请求（含等价时区表示）恒产生同一指纹；请求身份、业务字段及行内容
+    变化会改变指纹。旧内部请求仍把 occurred_at 纳入指纹；显式携带余额版本的
+    Web 请求将服务器生成的 occurred_at 视为元数据，重试时复用已存 operation 时间。
     """
-    canonical = json.dumps(
-        as_public(request), sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    )
+    payload = as_public(request)
+    # Older internal callers may omit expected revisions. Preserve their historical
+    # fingerprints so persisted successful operations remain replayable after upgrade.
+    if kind in (_KIND_ADJUSTMENT, _KIND_STOCKTAKE) and isinstance(payload, dict):
+        lines = payload.get("lines")
+        if isinstance(lines, list):
+            versioned = any(
+                isinstance(line, dict)
+                and line.get("expected_balance_revision") is not None
+                for line in lines
+            )
+            for line in lines:
+                if isinstance(line, dict) and line.get("expected_balance_revision") is None:
+                    line.pop("expected_balance_revision", None)
+            # Web supplies a fresh server timestamp on each HTTP attempt. For new,
+            # revision-guarded requests it is metadata, not user intent: excluding it
+            # lets an exact body/key retry replay the committed result. Legacy internal
+            # requests retain the historical timestamp-sensitive fingerprint.
+            if versioned:
+                payload.pop("occurred_at", None)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(f"{kind}\n{canonical}".encode("utf-8")).hexdigest()
 
 
@@ -516,6 +535,9 @@ def _derive_balance_movement(
     movement_type = line.movement_type  # type: ignore[attr-defined]
     delta = line.quantity_delta  # type: ignore[attr-defined]
     prior_on_hand = prior.on_hand if prior is not None else None
+    _check_expected_balance_revision(
+        line.expected_balance_revision, prior,
+    )
     if movement_type is MovementType.INITIAL and prior_on_hand is None:
         # 开户只允许对已注册 SKU（未注册走稳定 unknown_internal_sku）。
         _require_assigned(conn, sku)
@@ -523,6 +545,8 @@ def _derive_balance_movement(
         (prior_on_hand + delta) if prior_on_hand is not None else delta
     )
     validate_balance_transition(movement_type, prior_on_hand, delta, resulting)
+    if movement_type is MovementType.MANUAL_ADJUSTMENT and delta < 0:
+        _require_occupancy_floor(conn, sku, resulting)
     return InventoryMovement(
         movement_id=movement_id,
         operation_id=request.operation_id,  # type: ignore[attr-defined]
@@ -536,6 +560,40 @@ def _derive_balance_movement(
         occurred_at=request.occurred_at,  # type: ignore[attr-defined]
         reference_type=line.reference_type,  # type: ignore[attr-defined]
         reference_id=line.reference_id,  # type: ignore[attr-defined]
+    )
+
+
+def _check_expected_balance_revision(
+    expected_revision: int | None,
+    prior: InventoryBalance | None,
+) -> None:
+    """原子写事务内校验客户端读取时的余额版本。未开户 SKU 版本为 0。"""
+    if expected_revision is None:
+        return
+    actual_revision = prior.revision if prior is not None else 0
+    if expected_revision != actual_revision:
+        raise ConflictError(
+            "inventory changed; refresh and confirm again",
+            details={
+                "field": "expected_balance_revision",
+                "reason": "balance_revision_conflict",
+            },
+        )
+
+
+def _require_occupancy_floor(
+    conn: sqlite3.Connection,
+    internal_sku: str,
+    resulting_on_hand: int,
+) -> None:
+    """共享分配仓储的严格占用读取，必须在当前 BEGIN IMMEDIATE 内执行。"""
+    # allocation_repository 依赖本模块的严格 balance reader；延迟导入避免模块循环。
+    from .allocation_repository import require_inventory_at_or_above_occupancy
+
+    require_inventory_at_or_above_occupancy(
+        conn,
+        internal_sku=internal_sku,
+        resulting_on_hand=resulting_on_hand,
     )
 
 
@@ -751,7 +809,7 @@ class SQLiteInventoryLedgerRepository:
         operation_id = request.operation_id  # type: ignore[attr-defined]
         idempotency_key = request.idempotency_key  # type: ignore[attr-defined]
         row = conn.execute(
-            "SELECT kind, idempotency_key, request_fingerprint"
+            "SELECT kind, idempotency_key, request_fingerprint, occurred_at"
             " FROM inventory_operations WHERE operation_id = ?",
             (operation_id,),
         ).fetchone()
@@ -787,7 +845,18 @@ class SQLiteInventoryLedgerRepository:
                 "the operation was already committed with different content",
                 details={"reason": "operation_content_mismatch"},
             )
-        return _RESULT_BUILDERS[kind](conn, request)  # type: ignore[arg-type]
+        replay_request = request
+        lines = getattr(request, "lines", ())
+        if any(getattr(line, "expected_balance_revision", None) is not None
+               for line in lines):
+            try:
+                replay_request = replace(
+                    request,
+                    occurred_at=decode_datetime(_canonical_text(row, "occurred_at")),
+                )
+            except (TypeError, ValueError) as exc:
+                raise _corrupt_record() from exc
+        return _RESULT_BUILDERS[kind](conn, replay_request)  # type: ignore[arg-type]
 
     # ------------------------------------------------------------ 原子提交
 
@@ -882,6 +951,9 @@ class SQLiteInventoryLedgerRepository:
         entries: list[tuple[InventoryBalance | None, InventoryMovement]] = []
         for line in request.lines:
             prior = _read_strict_balance(conn, line.internal_sku)
+            _check_expected_balance_revision(
+                line.expected_balance_revision, prior,
+            )
             prior_on_hand = prior.on_hand if prior is not None else None
             if prior_on_hand is None:
                 # 未开户 SKU：经 validate_balance_transition 拒绝（先经 INITIAL 开户）。
@@ -899,6 +971,7 @@ class SQLiteInventoryLedgerRepository:
                 delta,
                 line.counted_on_hand,
             )
+            _require_occupancy_floor(conn, line.internal_sku, line.counted_on_hand)
             movement = InventoryMovement(
                 movement_id=uuid.uuid4().hex,
                 operation_id=request.operation_id,

@@ -26,7 +26,7 @@ def _facts(tmp_path: Path) -> dict[str, Any]:
     driver.write_text(
         f'''import {{ bulkSkuStatus, bulkEditableSkus, buildBulkOperations,
   runBulkOperations, bulkReleaseAllowed, bulkResultMatches }} from {json.dumps(module.as_uri())};
-const active = {{internal_sku:"A", balance:{{on_hand:4}}, cost_current:null}};
+const active = {{internal_sku:"A", balance:{{on_hand:4,revision:3}}, cost_current:null}};
 const archived = {{internal_sku:"B", status:"archived", balance:{{on_hand:9}}}};
 const unknown = {{internal_sku:"C", status:"retired", balance:{{on_hand:2}}}};
 const failedDraft = {{reviewed:true, items:[{{status:"succeeded"}},{{status:"failed"}}]}};
@@ -63,6 +63,7 @@ facts.afterFirst=sent.slice();
 facts.second=await runBulkOperations(items, async (body,key)=>{{ sent.push({{body:JSON.parse(body),key}}); return {{ok:true}}; }});
 facts.afterSecond=sent.slice();
 facts.edited=buildBulkOperations([active], "stocktake", "1", "复盘", ()=>"fresh-key").items[0];
+facts.revisions=items.map(item=>JSON.parse(item.bodyText).expected_balance_revision);
 const failedItems=buildBulkOperations([active,{{...active,internal_sku:"F"}}], "receive", "1", "失败例", (()=>{{let n=0;return()=>"fail-"+(++n)}})()).items;
 facts.failed=await runBulkOperations(failedItems, async ()=>{{ throw new Error("known failure"); }});
 console.log(JSON.stringify(facts));
@@ -82,8 +83,10 @@ def test_bulk_filter_permission_validation_and_zero_stocktake(tmp_path: Path) ->
     assert facts["empty"] == 0
     assert facts["zero"]["ok"] is True
     assert facts["zero"]["items"][0]["body"] == {
-        "action": "stocktake", "internal_sku": "A", "actual_quantity": 0, "reason": "盘点"
+        "action": "stocktake", "internal_sku": "A", "actual_quantity": 0,
+        "expected_balance_revision": 3, "reason": "盘点"
     }
+    assert facts["revisions"] == [3, 3, 3]
     assert facts["invalid"] is False
     assert facts["costs"]["body"] == {
         "action": "record_cost", "internal_sku": "A", "amount": 120,
