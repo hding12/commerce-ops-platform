@@ -99,7 +99,15 @@ class MachineOperation:
                 "available": action_available,
             })
         public_schema = self.input_schema if base_available else None
-        if public_schema is not None and self.name == "channel.plans":
+        clone_rule_available = any(
+            rule.field == "clone_of_plan_id"
+            and allowed(
+                self.required_scopes | rule.extra_scopes,
+                base_caps | rule.extra_capabilities,
+            )
+            for rule in self.body_actions
+        )
+        if public_schema is not None and self.name == "channel.plans" and not clone_rule_available:
             public_schema = deepcopy(public_schema)
             definitions = public_schema.get("$defs", {})
             variants = public_schema.get("oneOf", [])

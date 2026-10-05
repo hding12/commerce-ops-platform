@@ -52,8 +52,6 @@ def web_execution_context(request: Request) -> ExecutionContext:
         for scope_name, capability in scope_capabilities.items():
             if scope_name in machine_scopes:
                 allowed.add(capability)
-        if "catalog.manage" in machine_scopes:
-            allowed.add(Capability.ADMIN)
         capabilities = capabilities.intersection(allowed)
     return ExecutionContext(
         actor=actor,
