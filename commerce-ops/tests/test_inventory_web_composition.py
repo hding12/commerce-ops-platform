@@ -179,18 +179,34 @@ def build_composition_app(
     return create_app(**kwargs)
 
 
-def receive_payload(sku: str = SKU_ROJ, quantity: int = 4) -> dict[str, Any]:
+def _seed_balance_revision(sku: str) -> int:
+    return {SKU_STD: 4, SKU_ROJ: 3, SKU_NEG: 2}[sku]
+
+
+def receive_payload(
+    sku: str = SKU_ROJ, quantity: int = 4, *, expected_revision: int | None = None,
+) -> dict[str, Any]:
     return {"action": "receive", "internal_sku": sku, "quantity": quantity,
+            "expected_balance_revision": (_seed_balance_revision(sku)
+                                           if expected_revision is None else expected_revision),
             "reason": "收货入库"}
 
 
-def issue_payload(sku: str = SKU_ROJ, quantity: int = 3) -> dict[str, Any]:
+def issue_payload(
+    sku: str = SKU_ROJ, quantity: int = 3, *, expected_revision: int | None = None,
+) -> dict[str, Any]:
     return {"action": "issue", "internal_sku": sku, "quantity": quantity,
+            "expected_balance_revision": (_seed_balance_revision(sku)
+                                           if expected_revision is None else expected_revision),
             "reason": "人工出库"}
 
 
-def stocktake_payload(sku: str = SKU_ROJ, actual: int = 9) -> dict[str, Any]:
+def stocktake_payload(
+    sku: str = SKU_ROJ, actual: int = 9, *, expected_revision: int | None = None,
+) -> dict[str, Any]:
     return {"action": "stocktake", "internal_sku": sku, "actual_quantity": actual,
+            "expected_balance_revision": (_seed_balance_revision(sku)
+                                           if expected_revision is None else expected_revision),
             "reason": "月底盘点"}
 
 
@@ -361,8 +377,8 @@ def test_inventory_actions_still_reject_merged_domain_action() -> None:
             assert err["details"]["reason"] == "unknown_action"
         # 四个既有动作仍各自独立接受（严格请求体）
         for index, payload in enumerate((receive_payload(SKU_ROJ, 2),
-                                         issue_payload(SKU_ROJ, 1),
-                                         stocktake_payload(SKU_ROJ, 9),
+                                         issue_payload(SKU_ROJ, 1, expected_revision=4),
+                                         stocktake_payload(SKU_ROJ, 9, expected_revision=5),
                                          cost_payload(SKU_ROJ, 8100)), start=1):
             resp = client.post(ACTIONS, json=payload,
                                headers=write_headers(app, "bob",
@@ -572,6 +588,65 @@ def test_fixture_viewer_write_denied_at_backend() -> None:
         assert err["details"]["reason"] == "pricing_write_required"
 
 
+def test_sqlite_browser_fixture_enforces_stale_revision_and_occupancy_floor() -> None:
+    composition = fixture.build_fixture_composition(use_sqlite=True)
+    try:
+        app = fixture.build_fixture_app(composition)
+        with client_for(app, "bob") as client:
+            data, rows = workspace_rows(client)
+            original_revision = rows[SKU_ROJ]["balance"]["revision"]
+            assert rows[SKU_ROJ]["balance"]["on_hand"] == 6
+            assert rows[SKU_ROJ]["availability"]["confirmed_allocated"] == 4
+            assert rows[SKU_ROJ]["availability"]["unknown_exposure"] == 1
+
+            # 另一页面成功入库 +1，旧页面随后携带旧版本请求，必须整笔冲突。
+            fresh = client.post(
+                ACTIONS,
+                json={**receive_payload(SKU_ROJ, 1),
+                      "expected_balance_revision": original_revision},
+                headers=write_headers(app, "bob", idempotency="sqlite-rev-advance"),
+            )
+            assert fresh.status_code == 200, fresh.text
+            movements_after_receive = len(composition.ledger.list_movements(SKU_ROJ))
+            stale = client.post(
+                ACTIONS,
+                json={**issue_payload(SKU_ROJ, 1),
+                      "expected_balance_revision": original_revision},
+                headers=write_headers(app, "bob", idempotency="sqlite-stale-issue"),
+            )
+            stale_error = stale.json()["error"]
+            assert stale.status_code == 409
+            assert stale_error["details"]["reason"] == "balance_revision_conflict"
+            assert len(composition.ledger.list_movements(SKU_ROJ)) == movements_after_receive
+            assert composition.ledger.get_balance(SKU_ROJ).on_hand == 7
+
+            # 已刷新版本后，低于 confirmed+UNKNOWN=5 的 issue 必须零写。
+            current_revision = composition.ledger.get_balance(SKU_ROJ).revision
+            below_floor = client.post(
+                ACTIONS,
+                json={**issue_payload(SKU_ROJ, 3),
+                      "expected_balance_revision": current_revision},
+                headers=write_headers(app, "bob", idempotency="sqlite-floor-reject"),
+            )
+            floor_error = below_floor.json()["error"]
+            assert below_floor.status_code == 409
+            assert floor_error["details"]["reason"] == "inventory_below_channel_occupancy"
+            assert composition.ledger.get_balance(SKU_ROJ).on_hand == 7
+            assert len(composition.ledger.list_movements(SKU_ROJ)) == movements_after_receive
+
+            # 恰等于占用下限允许：7 - 2 = 5。
+            equal_floor = client.post(
+                ACTIONS,
+                json={**issue_payload(SKU_ROJ, 2),
+                      "expected_balance_revision": current_revision},
+                headers=write_headers(app, "bob", idempotency="sqlite-floor-equal"),
+            )
+            assert equal_floor.status_code == 200, equal_floor.text
+            assert composition.ledger.get_balance(SKU_ROJ).on_hand == 5
+    finally:
+        composition.close()
+
+
 def test_fixture_receive_issue_stocktake_cost_and_refresh_persistence() -> None:
     """Editor 主链路：入库 → 出库 → 盘点 → 成本录入；每次动作后重查（刷新等价）
     观察到持久化状态；历史端点按提交顺序返回最新流水。"""
@@ -585,13 +660,13 @@ def test_fixture_receive_issue_stocktake_cost_and_refresh_persistence() -> None:
         data, rows = workspace_rows(client)
         assert rows[SKU_ROJ]["balance"]["on_hand"] == 10
         # 出库 −3：10 → 7。
-        resp = client.post(ACTIONS, json=issue_payload(SKU_ROJ, 3),
+        resp = client.post(ACTIONS, json=issue_payload(SKU_ROJ, 3, expected_revision=4),
                            headers=write_headers(app, "bob", idempotency="flow-issue"))
         assert resp.status_code == 200, resp.text
         _, rows = workspace_rows(client)
         assert rows[SKU_ROJ]["balance"]["on_hand"] == 7
         # 盘点至 9（差额 +2）。
-        resp = client.post(ACTIONS, json=stocktake_payload(SKU_ROJ, 9),
+        resp = client.post(ACTIONS, json=stocktake_payload(SKU_ROJ, 9, expected_revision=5),
                            headers=write_headers(app, "bob", idempotency="flow-stk"))
         assert resp.status_code == 200, resp.text
         data = resp.json()["data"]

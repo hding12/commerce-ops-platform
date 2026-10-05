@@ -1,9 +1,11 @@
 """S5-03C 商品「库存与成本」Web 合成 fixture（仅供测试 / 真实浏览器验收）。
 
 本模块把「库存与成本」页（S5-03B 页面壳 + S5-03A 库存/成本/占用 API）装配成可
-运行的 FastAPI 应用，并为缩略图展示同时装配 S4 媒体 Gallery 组（受控读取）。**全部
-业务状态在内存中**：不读取/写入任何数据根文件、不使用正式商品库、真实凭证或真实
-媒体；图片为确定性合成 PNG bytes；商品内容使用合成西语（es-CL），界面为中文。
+运行的 FastAPI 应用，并为缩略图展示同时装配 S4 媒体 Gallery 组（受控读取）。TestClient
+默认模式使用内存状态；真实浏览器模式使用进程独占、自动清理的临时 SQLite 文件，以
+验证真实库存 ledger、allocation、revision 与占用下限语义。两种模式均不读取/写入
+COMMERCE_OPS_DATA_ROOT 中的业务文件、不使用正式商品库、真实凭证或真实媒体；图片为
+确定性合成 PNG bytes；商品内容使用合成西语（es-CL），界面为中文。
 
 装配原则（与既有 Intake / Media 浏览器 fixture 同一纪律；只使用临时数据根语义，
 见 ``validate_fixture_environment``）：
@@ -21,15 +23,15 @@
   推导可用量六值；能力（READ / product.write / pricing.write）、维护只读门禁
   operation token、身份/幂等键一致性、SKU 归属与幂等重放语义按冻结 Application
   服务顺序镜像，保证页面主链路（查询、入库、出库、盘点、成本录入、历史、重分配、
-  BLOCKED）可被真实浏览器完整走通并在**刷新后保持持久化状态**（状态在应用进程
-  内存中跨请求存活）。
+  BLOCKED）可被真实浏览器完整走通并在**刷新后保持持久化状态**（默认内存模式下跨请求
+  存活；浏览器模式由临时 SQLite 状态跨请求持久化）。
 
 fixture 只监听回环；身份由 ``demo_identity`` 包装在回环 peer 且缺少
 ``X-Authenticated-User`` 时注入演示 actor（viewer alice / editor bob /
 admin dana）；非回环 peer 不做任何注入，仍走安全门禁 fail-closed。
 ``allowed_hosts`` / Origin / CSRF 支持带端口的真实浏览器同源写请求。
 
-环境守卫（fail-closed）：本 fixture 是纯内存合成件，**不需要**任何数据根。若
+环境守卫（fail-closed）：本 fixture 使用合成状态，**不读取**配置的数据根。若
 ``COMMERCE_OPS_DATA_ROOT`` / ``COMMERCE_OPS_SECRETS_ROOT`` 已被设置，则二者必须
 同时指向**临时/可丢弃**绝对路径（``/private/tmp`` / ``/tmp`` / macOS pytest
 ``/private/var/folders`` 前缀），任何指向正式数据根形态的值都会在启动/装配前被
@@ -62,6 +64,7 @@ import argparse
 import hashlib
 import io
 import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -84,10 +87,15 @@ from commerce_ops.application.contracts import (
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
 from commerce_ops.application.inventory.allocation import (
     ChannelAllocation,
+    ChannelMutationOutcome,
     derive_availability_snapshot,
+    OccupancyChange,
+    OccupancyChangeStatus,
     ReallocationPlan,
     ReallocationStatus,
     ReallocationStep,
+    apply_outcome,
+    transition_change,
 )
 from commerce_ops.application.inventory.allocation_service import (
     ALLOCATION_WRITE_OPERATION,
@@ -96,6 +104,8 @@ from commerce_ops.application.inventory.allocation_service import (
     SkuAllocationView,
 )
 from commerce_ops.application.inventory.contracts import (
+    InventoryAdjustmentLine,
+    InventoryAdjustmentRequest,
     InventoryAdjustmentResult,
     InventoryBalance,
     InventoryMovement,
@@ -120,6 +130,13 @@ from commerce_ops.application.media.workspace_query_service import (
 from commerce_ops.web import FixedUserAccessResolver, create_app
 from commerce_ops.web.api import InventoryApiServices
 from commerce_ops.web.api.media import MediaApiServices
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.allocation_repository import (
+    SQLiteChannelAllocationRepository,
+)
+from commerce_ops.infrastructure.sqlite.inventory_repository import (
+    SQLiteInventoryLedgerRepository,
+)
 
 # ---------------------------------------------------------------------------
 # 冻结合成常量（全部为明确标注的合成值；不含真实店铺 / 凭证 / 生产数据）
@@ -558,8 +575,11 @@ class FixtureInventoryQuery:
     """结构 conform ``InventoryQueryProtocol``；镜像 InventoryQueryService
     （含 ``get_sku_movements`` 只读窄面）。"""
 
-    def __init__(self, state: FixtureState) -> None:
+    def __init__(
+        self, state: FixtureState, *, ledger: SQLiteInventoryLedgerRepository | None = None,
+    ) -> None:
         self._state = state
+        self._ledger = ledger
 
     def _product_skus(self, key: str) -> list[str]:
         if key != self._state.product_key:
@@ -579,7 +599,8 @@ class FixtureInventoryQuery:
             views.append(
                 SkuInventoryView(
                     internal_sku=sku,
-                    balance=self._state.balances.get(sku),
+                    balance=(self._ledger.get_balance(sku) if self._ledger is not None
+                             else self._state.balances.get(sku)),
                     cost_current=self._state.cost_current(sku),
                     cost_history=self._state.cost_history(sku),
                 )
@@ -598,7 +619,8 @@ class FixtureInventoryQuery:
                 "the requested internal sku is not registered",
                 details={"field": "internal_sku", "reason": _REASON_SKU_NOT_FOUND},
             )
-        items = self._state.movements_for(sku)
+        items = (self._ledger.list_movements(sku) if self._ledger is not None
+                 else self._state.movements_for(sku))
         if limit is not None and items:
             items = items[-int(limit):]
         return tuple(items)
@@ -608,9 +630,16 @@ class FixtureInventoryCommands:
     """结构 conform ``InventoryCommandProtocol``；镜像 InventoryCommandService：
     能力 → 维护门禁 → 身份边界 → SKU 归属 → 恰一次提交（幂等重放返回既有结果）。"""
 
-    def __init__(self, state: FixtureState, gate: FixtureMaintenanceGate) -> None:
+    def __init__(
+        self,
+        state: FixtureState,
+        gate: FixtureMaintenanceGate,
+        *,
+        ledger: SQLiteInventoryLedgerRepository | None = None,
+    ) -> None:
         self._state = state
         self._gate = gate
+        self._ledger = ledger
         self.results: dict[str, Any] = {}
 
     def _require_capability(self, ctx: ExecutionContext, cap: Capability) -> None:
@@ -663,6 +692,8 @@ class FixtureInventoryCommands:
     # ---- 通用批量调整（receive / issue 共用） ----
 
     def _commit_adjustment(self, request: Any) -> Any:
+        if self._ledger is not None:
+            return self._ledger.commit_adjustment(request)
         state = self._state
         operation_id = state.begin_operation(request)
         if operation_id is None:
@@ -717,6 +748,8 @@ class FixtureInventoryCommands:
         return result
 
     def _commit_stocktake(self, request: Any) -> Any:
+        if self._ledger is not None:
+            return self._ledger.commit_stocktake(request)
         state = self._state
         operation_id = state.begin_operation(request)
         if operation_id is None:
@@ -813,8 +846,25 @@ class FixtureAllocationQuery:
     """结构 conform ``AllocationQueryProtocol``；镜像 AllocationQueryService
     （实时读取占用行 + 总库存 → 真实 ``derive_availability_snapshot`` 推导）。"""
 
-    def __init__(self, state: FixtureState) -> None:
+    def __init__(
+        self,
+        state: FixtureState,
+        *,
+        ledger: SQLiteInventoryLedgerRepository | None = None,
+        allocations: SQLiteChannelAllocationRepository | None = None,
+    ) -> None:
         self._state = state
+        self._ledger = ledger
+        self._allocations = allocations
+
+    def _rows(self, sku: str) -> tuple[ChannelAllocation, ...]:
+        if self._allocations is not None:
+            return tuple(self._allocations.get_allocations(sku))
+        return self._state.allocation_rows(sku)
+
+    def _on_hand(self, sku: str) -> int:
+        balance = self._ledger.get_balance(sku) if self._ledger is not None else None
+        return balance.on_hand if balance is not None else self._state.on_hand(sku)
 
     def _require_product(self, key: str) -> None:
         if key != self._state.product_key:
@@ -831,8 +881,8 @@ class FixtureAllocationQuery:
         self._require_product(key)
         views = []
         for sku in REGISTRY_SKUS:
-            rows = self._state.allocation_rows(sku)
-            snapshot = derive_availability_snapshot(sku, self._state.on_hand(sku), rows)
+            rows = self._rows(sku)
+            snapshot = derive_availability_snapshot(sku, self._on_hand(sku), rows)
             views.append(SkuAllocationView(internal_sku=sku, snapshot=snapshot, accounts=rows))
         return tuple(views)
 
@@ -848,8 +898,8 @@ class FixtureAllocationQuery:
                 "the requested internal sku is not registered",
                 details={"field": "internal_sku", "reason": _REASON_SKU_NOT_FOUND},
             )
-        rows = self._state.allocation_rows(sku)
-        snapshot = derive_availability_snapshot(sku, self._state.on_hand(sku), rows)
+        rows = self._rows(sku)
+        snapshot = derive_availability_snapshot(sku, self._on_hand(sku), rows)
         return SkuAllocationDetailView(
             internal_sku=sku, snapshot=snapshot, accounts=rows, history=()
         )
@@ -860,9 +910,18 @@ class FixtureAllocationCommands:
     ``create_reallocation``：能力/门禁/身份/SKU 归属 → 幂等重放 → 当前占用与总库存
     可行性 → BLOCKED 结构化结果（非异常）或 DRAFT 计划落库。"""
 
-    def __init__(self, state: FixtureState, gate: FixtureMaintenanceGate) -> None:
+    def __init__(
+        self,
+        state: FixtureState,
+        gate: FixtureMaintenanceGate,
+        *,
+        ledger: SQLiteInventoryLedgerRepository | None = None,
+        allocations: SQLiteChannelAllocationRepository | None = None,
+    ) -> None:
         self._state = state
         self._gate = gate
+        self._ledger = ledger
+        self._allocations = allocations
 
     def create_reallocation(
         self, context: object, product_key: object, request: object,
@@ -912,8 +971,10 @@ class FixtureAllocationCommands:
                 "the plan id is already used with different content",
                 details={"field": "plan_id", "reason": "content_drift"},
             )
-        rows = self._state.allocation_rows(sku)
-        on_hand = self._state.on_hand(sku)
+        rows = (tuple(self._allocations.get_allocations(sku)) if self._allocations is not None
+                else self._state.allocation_rows(sku))
+        balance = self._ledger.get_balance(sku) if self._ledger is not None else None
+        on_hand = balance.on_hand if balance is not None else self._state.on_hand(sku)
         current_total = sum(row.total_exposure_quantity for row in rows)
         net_delta = sum(step.quantity_delta for step in plan.steps)
         projected_total = current_total + net_delta
@@ -1028,28 +1089,141 @@ class FixtureMediaWorkspaceQuery:
 # ---------------------------------------------------------------------------
 
 
+def _seed_sqlite_inventory_fixture(
+    database: SQLiteDatabase,
+    state: FixtureState,
+) -> tuple[SQLiteInventoryLedgerRepository, SQLiteChannelAllocationRepository]:
+    """装入真实 SQLite 所需的合成商品、库存流水和渠道占用。"""
+    fixed = _T0.isoformat(timespec="microseconds")
+    conn = database.connect()
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        with database.transaction(conn):
+            conn.execute(
+                "INSERT INTO sku_product_allocations (product_id, product_key,"
+                " product_type_key, category_code, product_number, legacy_key, created_at)"
+                " VALUES ('fixture-product', ?, ?, 'ZZZZ', 1, 0, ?)",
+                (state.product_key, state.product_type_key, fixed),
+            )
+            for index, sku in enumerate(REGISTRY_SKUS, start=1):
+                conn.execute(
+                    "INSERT INTO sku_assignments (internal_sku, product_id, variant_id,"
+                    " variant_key, variant_legacy_key, basis_json, created_at)"
+                    " VALUES (?, 'fixture-product', ?, ?, 0, '{}', ?)",
+                    (sku, f"fixture-variant-{index}", f"fixture-variant-{index}", fixed),
+                )
+    finally:
+        conn.close()
+
+    ledger = SQLiteInventoryLedgerRepository(database)
+    allocations = SQLiteChannelAllocationRepository(database)
+    # ROJ starts with 6 units and confirmed+UNKNOWN occupancy 5.
+    for index, (sku, quantity) in enumerate(
+        ((SKU_STD, 18), (SKU_ROJ, 6), (SKU_NEG, 8)), start=1
+    ):
+        ledger.commit_adjustment(InventoryAdjustmentRequest(
+            operation_id=f"inventory-fixture-seed-{index}",
+            actor_id="browser-fixture",
+            reason="Synthetic inventory browser seed",
+            idempotency_key=f"inventory-fixture-seed-{index}",
+            occurred_at=_T0 + timedelta(seconds=index),
+            lines=(InventoryAdjustmentLine(
+                internal_sku=sku,
+                movement_type=MovementType.RECEIPT,
+                quantity_delta=quantity,
+            ),),
+        ))
+
+    sequence = 0
+
+    def seed_occupancy(sku: str, channel: str, confirmed: int, unknown: int = 0) -> None:
+        nonlocal sequence
+        for quantity, outcome in (
+            (confirmed, ChannelMutationOutcome.CONFIRMED),
+            (unknown, ChannelMutationOutcome.UNKNOWN),
+        ):
+            if quantity == 0:
+                continue
+            sequence += 1
+            base = allocations.get_allocation(sku, channel) or ChannelAllocation(
+                internal_sku=sku,
+                channel_account_key=channel,
+                confirmed_quantity=0,
+                unknown_exposure_quantity=0,
+            )
+            change = OccupancyChange(
+                change_id=f"allocation-fixture-seed-{sequence}",
+                operation_id=f"allocation-fixture-seed-{sequence}",
+                internal_sku=sku,
+                channel_account_key=channel,
+                quantity_delta=quantity,
+            )
+            allocations.commit_change(change, base)
+            change = transition_change(change, OccupancyChangeStatus.CONFIRMED)
+            allocations.commit_change(change, base)
+            change = transition_change(change, OccupancyChangeStatus.QUEUED)
+            allocations.commit_change(change, base)
+            change, resulting = apply_outcome(change, base, outcome)
+            allocations.commit_change(change, resulting)
+
+    seed_occupancy(SKU_STD, CHANNEL_ML, 12)
+    seed_occupancy(SKU_STD, CHANNEL_PARIS, 3)
+    seed_occupancy(SKU_ROJ, CHANNEL_ML, 4, unknown=1)
+    seed_occupancy(SKU_NEG, CHANNEL_ML, 8)
+    return ledger, allocations
+
+
 @dataclass
 class InventoryFixtureComposition:
-    """S5-03C 浏览器 fixture 组合：一个内存状态 + 全部注入服务。
+    """S5-03C fixture：默认内存态；浏览器入口可选合成 SQLite。
 
-    ``state`` 提供对内存状态的直接访问（种子断言 / 测试控制用）；服务对象都绑定
-    同一 state，因此「刷新 / 重查」能观察到已提交动作的持久化效果。
+    ``use_sqlite`` 模式让库存账本与渠道占用共用临时 SQLite，库存动作经正式
+    SQLite repository 验证 revision、幂等和原子占用下限。
     """
 
     state: FixtureState = field(default_factory=FixtureState)
+    use_sqlite: bool = False
 
     def __post_init__(self) -> None:
         self.clock = FixtureClock(self.state)
         _seed_state(self.state)
         self.gate = FixtureMaintenanceGate(self.state)
-        self.inventory_query = FixtureInventoryQuery(self.state)
-        self.inventory_commands = FixtureInventoryCommands(self.state, self.gate)
-        self.allocation_query = FixtureAllocationQuery(self.state)
-        self.allocation_commands = FixtureAllocationCommands(self.state, self.gate)
+        self._temporary_root: Any | None = None
+        self.database: SQLiteDatabase | None = None
+        self.ledger: SQLiteInventoryLedgerRepository | None = None
+        self.allocations: SQLiteChannelAllocationRepository | None = None
+        if self.use_sqlite:
+            temp_parent = "/private/tmp" if os.path.isdir("/private/tmp") else "/tmp"
+            self._temporary_root = tempfile.TemporaryDirectory(
+                prefix="inventory-browser-", dir=temp_parent
+            )
+            self.database = SQLiteDatabase(
+                str(Path(self._temporary_root.name) / "commerce-ops.sqlite3")
+            )
+            self.database.migrate()
+            self.ledger, self.allocations = _seed_sqlite_inventory_fixture(
+                self.database, self.state
+            )
+        self.inventory_query = FixtureInventoryQuery(self.state, ledger=self.ledger)
+        self.inventory_commands = FixtureInventoryCommands(
+            self.state, self.gate, ledger=self.ledger
+        )
+        self.allocation_query = FixtureAllocationQuery(
+            self.state, ledger=self.ledger, allocations=self.allocations
+        )
+        self.allocation_commands = FixtureAllocationCommands(
+            self.state, self.gate, ledger=self.ledger, allocations=self.allocations
+        )
         self.workspace_query = FixtureWorkspaceQuery(self.state)
         self.gallery_query = FixtureGalleryQuery(self.state)
         self.unused = _UnusedMediaService()
         self.media_workspace_query = FixtureMediaWorkspaceQuery(self.state)
+
+    def close(self) -> None:
+        """删除合成 fixture 自建的临时 SQLite 根（幂等）。"""
+        if self._temporary_root is not None:
+            self._temporary_root.cleanup()
+            self._temporary_root = None
 
     def inventory_bundle(self) -> InventoryApiServices:
         return InventoryApiServices(
@@ -1072,9 +1246,9 @@ class InventoryFixtureComposition:
         )
 
 
-def build_fixture_composition() -> InventoryFixtureComposition:
-    """构造合成组合（内存状态；确定性 seed；无网络 / 文件副作用）。"""
-    return InventoryFixtureComposition()
+def build_fixture_composition(*, use_sqlite: bool = False) -> InventoryFixtureComposition:
+    """构造合成组合；默认内存模式，SQLite 模式仅写独立临时目录。"""
+    return InventoryFixtureComposition(use_sqlite=use_sqlite)
 
 
 # ---------------------------------------------------------------------------
@@ -1197,7 +1371,7 @@ def run_fixture_server(
     """
     validate_fixture_environment()
     host = validate_loopback_host(host)
-    composition = build_fixture_composition()
+    composition = build_fixture_composition(use_sqlite=True)
     app = build_fixture_app(
         composition,
         allowed_hosts={
@@ -1214,12 +1388,18 @@ def run_fixture_server(
     )
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    print("真实 SQLite 合成库存 fixture：CAL-0001-ROJ 库存 6；ml-account-01 confirmed=4、UNKNOWN=1。")
+    print("旧版本并发场景：一个页面收货 +1；另一个页面用旧预览出库 1，应报版本冲突。")
+    print("占用下限场景：刷新后出库 2 或盘点到 4，应拒绝；出库 1 到 5 应允许。")
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="info")
+    finally:
+        composition.close()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="S5-03 库存与成本 Web 合成 fixture（内存状态；仅监听回环）"
+        description="S5-03 库存与成本 Web 合成 fixture（合成状态；仅监听回环）"
     )
     parser.add_argument(
         "--host",
