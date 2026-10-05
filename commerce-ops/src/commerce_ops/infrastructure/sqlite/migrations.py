@@ -3766,6 +3766,32 @@ BEFORE DELETE ON machine_credential_audit
 BEGIN SELECT RAISE(ABORT, 'machine credential audit is immutable'); END
 """
 
+# 渠道命令重放引用不可变 plan snapshot / price history 行；业务写与此 receipt
+# 在 SQLiteChannelStore 的同一 IMMEDIATE 事务内提交。
+_CHANNEL_COMMAND_IDEMPOTENCY_DDL = """
+CREATE TABLE channel_command_idempotency (
+    actor TEXT NOT NULL CHECK (actor <> ''),
+    operation TEXT NOT NULL CHECK (operation IN ('plan.create', 'plan.update', 'plan.clone', 'price.set')),
+    idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+    request_fingerprint TEXT NOT NULL CHECK (length(request_fingerprint) = 64 AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    result_kind TEXT NOT NULL CHECK (result_kind IN ('plan', 'price')),
+    result_id TEXT NOT NULL CHECK (result_id <> ''),
+    result_aux TEXT NOT NULL CHECK (result_aux <> ''),
+    result_seq INTEGER NOT NULL CHECK (typeof(result_seq) = 'integer' AND result_seq > 0),
+    PRIMARY KEY(actor, operation, idempotency_key)
+) STRICT
+"""
+_CHANNEL_COMMAND_IDEMPOTENCY_NO_UPDATE_DDL = """
+CREATE TRIGGER channel_command_idempotency_no_update
+BEFORE UPDATE ON channel_command_idempotency
+BEGIN SELECT RAISE(ABORT, 'channel command receipt is immutable'); END
+"""
+_CHANNEL_COMMAND_IDEMPOTENCY_NO_DELETE_DDL = """
+CREATE TRIGGER channel_command_idempotency_no_delete
+BEFORE DELETE ON channel_command_idempotency
+BEGIN SELECT RAISE(ABORT, 'channel command receipt is immutable'); END
+"""
+
 
 # ---------------------------------------------------------------- 注册表
 
@@ -4107,6 +4133,15 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _MACHINE_CREDENTIAL_NO_DELETE_DDL,
             _MACHINE_CREDENTIAL_AUDIT_IMMUTABLE_DDL,
             _MACHINE_CREDENTIAL_AUDIT_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=22,
+        name="create-channel-command-idempotency",
+        statements=(
+            _CHANNEL_COMMAND_IDEMPOTENCY_DDL,
+            _CHANNEL_COMMAND_IDEMPOTENCY_NO_UPDATE_DDL,
+            _CHANNEL_COMMAND_IDEMPOTENCY_NO_DELETE_DDL,
         ),
     ),
 )

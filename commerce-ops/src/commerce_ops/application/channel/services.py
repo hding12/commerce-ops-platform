@@ -36,6 +36,9 @@ Job** 的命令服务与只读查询服务，并为单 Worker（``commerce_ops.w
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -119,6 +122,7 @@ __all__ = [
     "job_type_for_operation",
     "ChannelWriteGate",
     "ChannelStore",
+    "ChannelCommandReceiptStore",
     "PlanConfirmResult",
     "SubmissionActionResult",
     "OccupancyEffectKind",
@@ -335,6 +339,35 @@ def _resolve_at(value: object | None) -> datetime:
     if not isinstance(value, datetime):
         raise _invalid("at", "invalid_type", "at must be an aware datetime")
     return value
+
+
+def _command_fingerprint(value: object, *, omit: frozenset[str] = frozenset()) -> str:
+    """Hash canonical business input; omit caller-selected service clock fields."""
+    def normalize(item: object) -> object:
+        if dataclasses.is_dataclass(item) and not isinstance(item, type):
+            return {
+                field.name: normalize(getattr(item, field.name))
+                for field in dataclasses.fields(item)
+                if field.name not in omit
+            }
+        if isinstance(item, Mapping):
+            return {
+                str(key): normalize(val)
+                for key, val in sorted(item.items(), key=lambda pair: str(pair[0]))
+            }
+        if isinstance(item, (tuple, list)):
+            return [normalize(val) for val in item]
+        if isinstance(item, datetime):
+            return item.isoformat()
+        enum_value = getattr(item, "value", None)
+        if isinstance(enum_value, (str, int)):
+            return enum_value
+        return item
+
+    encoded = json.dumps(
+        normalize(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _derive_listing_token(value: str) -> str:
@@ -784,6 +817,39 @@ class ChannelStore(Protocol):
         Listing/价格/图片。"""
 
 
+@runtime_checkable
+class ChannelCommandReceiptStore(Protocol):
+    """请求 receipt 扩展 Port；业务行与 receipt 必须由实现一次原子提交。"""
+
+    def get_plan_command_replay(self, actor: str, operation: str, key: str,
+                                fingerprint: str) -> ListingPlan | None: ...
+    def get_price_command_replay(self, actor: str, operation: str, key: str,
+                                 fingerprint: str) -> ChannelPriceRecord | None: ...
+    def create_plan_command(self, plan: ListingPlan, actor: str, operation: str,
+                            key: str, fingerprint: str) -> ListingPlan: ...
+    def update_plan_command(self, previous: ListingPlan, current: ListingPlan,
+                            actor: str, operation: str, key: str,
+                            fingerprint: str) -> ListingPlan: ...
+    def append_price_command(self, record: ChannelPriceRecord, actor: str,
+                             operation: str, key: str,
+                             fingerprint: str) -> ChannelPriceRecord: ...
+
+
+def _require_command_receipt_store(store: object) -> ChannelCommandReceiptStore:
+    methods = (
+        "get_plan_command_replay", "get_price_command_replay", "create_plan_command",
+        "update_plan_command", "append_price_command",
+    )
+    if not isinstance(store, ChannelCommandReceiptStore) or any(
+        not callable(getattr(store, method, None)) for method in methods
+    ):
+        raise InvalidStateError(
+            "channel command idempotency is unavailable",
+            details={"reason": "idempotency_unavailable"},
+        )
+    return store
+
+
 # ---------------------------------------------------------------------------
 # 只读查询服务
 # ---------------------------------------------------------------------------
@@ -1133,6 +1199,21 @@ class ChannelCommandService:
         去重，不产生重复历史。
         """
         context = self._require_write(context, Capability.PRICING_WRITE)
+        idem_key = context.idempotency_key
+        fingerprint = _command_fingerprint({
+            "channel_account_key": channel_account_key,
+            "internal_sku": internal_sku,
+            "amount": amount,
+            "note": note,
+            "occurred_at": occurred_at,
+        }) if idem_key is not None else ""
+        receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
+        if receipt_store is not None:
+            prior = receipt_store.get_price_command_replay(
+                context.actor, "price.set", idem_key, fingerprint
+            )
+            if prior is not None:
+                return prior
         account = self._require_account(channel_account_key)
         if not account.enabled:
             raise InvalidArgumentError(
@@ -1147,6 +1228,10 @@ class ChannelCommandService:
             occurred_at=occurred_at,
             note=note,
         )
+        if receipt_store is not None:
+            return receipt_store.append_price_command(
+                record, context.actor, "price.set", idem_key, fingerprint
+            )
         self._store.append_price_record(record)
         return record
 
@@ -1177,6 +1262,22 @@ class ChannelCommandService:
         返回既有草稿；内容漂移 → ``ConflictError``。
         """
         context = self._require_write(context, Capability.PRODUCT_WRITE)
+        idem_key = context.idempotency_key
+        fingerprint = _command_fingerprint({
+            "plan_id": plan_id, "channel_account_key": channel_account_key,
+            "product_key": product_key, "source_revision_id": source_revision_id,
+            "listing_mode": listing_mode, "members": members, "content": content,
+            "account_config_snapshot": account_config_snapshot,
+            "adapter_version": adapter_version, "rules_version": rules_version,
+            "schema_version": schema_version, "hero_version_refs": hero_version_refs,
+        }) if idem_key is not None else ""
+        receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
+        if receipt_store is not None:
+            prior = receipt_store.get_plan_command_replay(
+                context.actor, "plan.create", idem_key, fingerprint
+            )
+            if prior is not None:
+                return prior
         account = self._require_account(channel_account_key)
         if not account.enabled:
             raise InvalidArgumentError(
@@ -1224,8 +1325,12 @@ class ChannelCommandService:
             rules_version=rules_version,
             schema_version=schema_version,
             hero_version_refs=hero_version_refs,
-            created_at=created_at,
+            created_at=_resolve_at(created_at),
         )
+        if receipt_store is not None:
+            return receipt_store.create_plan_command(
+                draft, context.actor, "plan.create", idem_key, fingerprint
+            )
         existing = self._store.get_plan(draft.plan_id)
         if existing is not None:
             if existing == draft:
@@ -1250,7 +1355,23 @@ class ChannelCommandService:
     ) -> ListingPlan:
         """编辑草稿内容（需要 ``product.write``；只允许 DRAFT；返回新 DTO 并持久化）。"""
         context = self._require_write(context, Capability.PRODUCT_WRITE)
-        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        cleaned_plan_id = clean_identity_token(plan_id, field="plan_id")
+        idem_key = context.idempotency_key
+        fingerprint = _command_fingerprint({
+            "plan_id": cleaned_plan_id, "content": content, "members": members,
+            "hero_version_refs": hero_version_refs, "validation": validation,
+        }) if idem_key is not None else ""
+        receipt_store = (
+            _require_command_receipt_store(self._store)
+            if idem_key is not None and validation is None else None
+        )
+        if receipt_store is not None:
+            prior = receipt_store.get_plan_command_replay(
+                context.actor, "plan.update", idem_key, fingerprint
+            )
+            if prior is not None:
+                return prior
+        plan = self._store.get_plan(cleaned_plan_id)
         if plan is None:
             raise NotFoundError(
                 "the listing plan does not exist",
@@ -1268,6 +1389,10 @@ class ChannelCommandService:
             validation=validation,
             at=at,
         )
+        if receipt_store is not None:
+            return receipt_store.update_plan_command(
+                plan, updated, context.actor, "plan.update", idem_key, fingerprint
+            )
         self._store.save_plan(updated, expected_status=ListingPlanStatus.DRAFT)
         return updated
 
@@ -1285,7 +1410,21 @@ class ChannelCommandService:
         元数据；旧计划保留（不改写）。
         """
         context = self._require_write(context, Capability.CHANNEL_PUBLISH)
-        plan = self._store.get_plan(clean_identity_token(plan_id, field="plan_id"))
+        cleaned_plan_id = clean_identity_token(plan_id, field="plan_id")
+        new_id = clean_identity_token(new_plan_id, field="new_plan_id")
+        idem_key = context.idempotency_key
+        fingerprint = (
+            _command_fingerprint({"plan_id": cleaned_plan_id, "new_plan_id": new_id})
+            if idem_key is not None else ""
+        )
+        receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
+        if receipt_store is not None:
+            prior = receipt_store.get_plan_command_replay(
+                context.actor, "plan.clone", idem_key, fingerprint
+            )
+            if prior is not None:
+                return prior
+        plan = self._store.get_plan(cleaned_plan_id)
         if plan is None:
             raise NotFoundError(
                 "the listing plan does not exist",
@@ -1295,7 +1434,6 @@ class ChannelCommandService:
             raise _state("plan", _REASON_PLAN_NOT_DRAFT,
                          "only confirmed or blocked plans may be cloned")
         at = _resolve_at(at)
-        new_id = clean_identity_token(new_plan_id, field="new_plan_id")
         existing = self._store.get_plan(new_id)
         if existing is not None:
             if existing == plan:
@@ -1325,6 +1463,10 @@ class ChannelCommandService:
             snapshot["publishing_model"] = capability.publishing_model
             mode = ListingMode.ONE_LISTING_PER_SKU if capability.publishing_model == "user_product" else cloned.listing_mode
             cloned = replace(cloned, account_config_snapshot=snapshot, listing_mode=mode)
+        if receipt_store is not None:
+            return receipt_store.create_plan_command(
+                cloned, context.actor, "plan.clone", idem_key, fingerprint
+            )
         self._store.save_plan(cloned)
         return cloned
 

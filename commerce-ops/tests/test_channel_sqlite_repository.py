@@ -68,6 +68,8 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
 )
+from commerce_ops.application.channel.services import ChannelCommandService
+from commerce_ops.application.contracts.capabilities import capabilities_for_role
 from commerce_ops.infrastructure.sqlite import (
     SQLiteChannelAccountRepository,
     SQLiteChannelJobRepository,
@@ -77,7 +79,10 @@ from commerce_ops.infrastructure.sqlite import (
     SQLiteListingPlanRepository,
     SQLiteObservedSnapshotRepository,
     SQLiteSubmissionRepository,
+    SQLiteChannelStore,
 )
+from commerce_ops.infrastructure.sqlite import channel_repository as channel_repository_module
+from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 
 _HEX64 = "1eb2c388e0c16bfaf65f9073e14ab237a24b35aece35a689fe90d7ad7a4269e8"
 _FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
@@ -326,6 +331,211 @@ def seed_graph(db_path: str, *, account_key: str = "acct-1") -> None:
 def database(db_path):
     seed_graph(db_path)
     return SQLiteDatabase(db_path)
+
+
+class _AllowChannelWrites:
+    def require_write_allowed(self, context, operation):
+        return None
+
+
+def _command_context(*, actor="alice", role=Role.EDITOR, key="request-1"):
+    return ExecutionContext(
+        actor=actor, source=Source.WEB, capabilities=capabilities_for_role(role),
+        idempotency_key=key,
+    )
+
+
+def _channel_command(database):
+    return ChannelCommandService(store=SQLiteChannelStore(database), write_gate=_AllowChannelWrites())
+
+
+def _draft_request(plan_id="plan-command"):
+    base = validated_plan(plan_id=plan_id)
+    return {
+        "plan_id": plan_id,
+        "channel_account_key": "acct-1",
+        "product_key": "pkey-1",
+        "source_revision_id": "rev-1",
+        "listing_mode": base.listing_mode.value,
+        "members": base.members,
+        "content": base.content,
+        "adapter_version": base.adapter_version,
+        "rules_version": base.rules_version,
+        "schema_version": base.schema_version,
+        "hero_version_refs": base.hero_version_refs,
+    }
+
+
+def test_sqlite_channel_request_receipts_replay_originals_and_isolate_actor(database, monkeypatch):
+    from commerce_ops.application.channel import plans as plans_module
+    from commerce_ops.application.channel import prices as prices_module
+    from commerce_ops.application.contracts import dto as contracts_dto
+
+    clock = iter(t(index) for index in range(10, 40))
+    monkeypatch.setattr(plans_module, "utc_now", lambda: next(clock))
+    monkeypatch.setattr(prices_module, "utc_now", lambda: next(clock))
+    monkeypatch.setattr(contracts_dto, "utc_now", lambda: next(clock))
+    command = _channel_command(database)
+    store = SQLiteChannelStore(database)
+
+    create_ctx = _command_context(key="create-key")
+    created = command.create_plan_draft(create_ctx, **_draft_request())
+    assert command.create_plan_draft(create_ctx, **_draft_request()) == created
+    with pytest.raises(ConflictError):
+        command.create_plan_draft(
+            create_ctx, **{**_draft_request(), "content": make_content(title="Changed")}
+        )
+    assert len(SQLiteListingPlanRepository(database).history("plan-command")) == 1
+
+    first_edit_ctx = _command_context(key="patch-key")
+    first_edit_content = make_content(title="First edit")
+    first_edit = command.update_plan_draft(
+        first_edit_ctx, plan_id="plan-command", content=first_edit_content
+    )
+    later = command.update_plan_draft(
+        _command_context(key="later-patch"), plan_id="plan-command",
+        content=make_content(title="Later edit"),
+    )
+    # The confirmation preflight is an internal validation-only update and keeps
+    # using the caller context key without colliding with the prior PATCH receipt.
+    with_validation = command.update_plan_draft(
+        first_edit_ctx, plan_id="plan-command",
+        validation=validated_plan().validation, at=t(14),
+    )
+    repository = SQLiteListingPlanRepository(database)
+    confirmed_later = with_validation.confirm(payload=make_payload(), by="alice", at=t(15))
+    repository.save(with_validation, confirmed_later)
+    assert command.update_plan_draft(
+        first_edit_ctx, plan_id="plan-command", content=first_edit_content
+    ) == first_edit
+    assert store.get_plan("plan-command") == confirmed_later
+    assert len(SQLiteListingPlanRepository(database).history("plan-command")) == 5
+
+    price_ctx = _command_context(key="price-key")
+    first_price = command.set_channel_price(
+        price_ctx, channel_account_key="acct-1", internal_sku="SKU-1", amount=12000
+    )
+    assert command.set_channel_price(
+        price_ctx, channel_account_key="acct-1", internal_sku="SKU-1", amount=12000
+    ) == first_price
+    newer = command.set_channel_price(
+        _command_context(key="price-new"), channel_account_key="acct-1",
+        internal_sku="SKU-1", amount=13000,
+    )
+    assert command.set_channel_price(
+        price_ctx, channel_account_key="acct-1", internal_sku="SKU-1", amount=12000
+    ) == first_price
+    assert store.list_price_records("acct-1", "SKU-1") == (first_price, newer)
+    with pytest.raises(ConflictError):
+        command.set_channel_price(
+            price_ctx, channel_account_key="acct-1", internal_sku="SKU-1", amount=12500
+        )
+    # Receipt identity includes actor, so the same key from another actor is a new command.
+    other_actor_price = command.set_channel_price(
+        _command_context(actor="bob", key="price-key"), channel_account_key="acct-1",
+        internal_sku="SKU-1", amount=14000,
+    )
+    assert other_actor_price.set_by == "bob"
+    assert len(store.list_price_records("acct-1", "SKU-1")) == 3
+
+
+def test_sqlite_clone_receipt_fingerprints_source_plan(database):
+    plans = SQLiteListingPlanRepository(database)
+    source_a = plans.create(validated_plan(plan_id="source-a"))
+    source_b = plans.create(validated_plan(plan_id="source-b"))
+    confirmed_a = plans.save(source_a, source_a.confirm(payload=make_payload(), by="alice", at=t(6)))
+    plans.save(source_b, source_b.confirm(payload=make_payload(), by="alice", at=t(6)))
+    command = _channel_command(database)
+    ctx = _command_context(role=Role.PUBLISHER, key="clone-key")
+    clone = command.clone_plan(ctx, plan_id="source-a", new_plan_id="clone-a")
+    assert command.clone_plan(ctx, plan_id="source-a", new_plan_id="clone-a") == clone
+    with pytest.raises(ConflictError):
+        command.clone_plan(ctx, plan_id="source-b", new_plan_id="clone-a")
+    assert plans.history("clone-a") == (clone,)
+    assert plans.get("source-a") == confirmed_a
+
+
+def test_sqlite_command_receipt_insert_failure_rolls_back_business_write(database, monkeypatch):
+    command = _channel_command(database)
+
+    def fail_receipt(*args, **kwargs):
+        raise RuntimeError("injected receipt failure")
+
+    monkeypatch.setattr(channel_repository_module, "_insert_command_receipt", fail_receipt)
+    with pytest.raises(RuntimeError, match="injected receipt failure"):
+        command.create_plan_draft(_command_context(key="rollback-key"), **_draft_request("rollback-plan"))
+    assert SQLiteListingPlanRepository(database).get("rollback-plan") is None
+    conn = database.connect()
+    try:
+        assert conn.execute(
+            "SELECT count(*) FROM channel_command_idempotency WHERE idempotency_key='rollback-key'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_sqlite_plan_update_command_rejects_stale_expected_snapshot(database):
+    store = SQLiteChannelStore(database)
+    repository = SQLiteListingPlanRepository(database)
+    initial = repository.create(validated_plan(plan_id="stale-command"))
+    stale_update = initial.update_draft(content=make_content(title="Stale"), at=t(10))
+    current = initial.update_draft(content=make_content(title="Current"), at=t(11))
+    repository.save(initial, current)
+    with pytest.raises(ConflictError):
+        store.update_plan_command(
+            initial, stale_update, "alice", "plan.update", "stale-key", "a" * 64
+        )
+    assert repository.get("stale-command") == current
+    assert store.get_plan_command_replay("alice", "plan.update", "stale-key", "a" * 64) is None
+
+
+def test_sqlite_channel_commands_keep_legacy_none_key_calls(database):
+    command = _channel_command(database)
+    context = _command_context(key=None)
+    request = {**_draft_request("legacy-no-key"), "created_at": t(2)}
+    created = command.create_plan_draft(context, **request)
+    assert command.create_plan_draft(context, **request) == created
+    record = command.set_channel_price(
+        context, channel_account_key="acct-1", internal_sku="SKU-1",
+        amount=12500, occurred_at=t(3),
+    )
+    assert command.set_channel_price(
+        context, channel_account_key="acct-1", internal_sku="SKU-1",
+        amount=12500, occurred_at=t(3),
+    ) == record
+    assert SQLiteChannelPriceRepository(database).list("acct-1", "SKU-1") == (record,)
+
+
+def test_schema21_backup_upgrade_preserves_channel_plan_and_price_rows(tmp_path, monkeypatch):
+    import shutil
+
+    path = str(tmp_path / "legacy-channel.db")
+    backup = str(tmp_path / "legacy-channel-backup.db")
+    real = migrations_module.get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:21])
+    seed_graph(path)
+    database = SQLiteDatabase(path)
+    plans = SQLiteListingPlanRepository(database)
+    original_plan = plans.create(validated_plan(plan_id="legacy-plan"))
+    original_price = ch.ChannelPriceRecord(
+        channel=Channel.MERCADO_LIBRE, channel_account_key="acct-1",
+        internal_sku="SKU-1", amount=12990, set_by="alice", occurred_at=t(20),
+    )
+    price_repo = SQLiteChannelPriceRepository(database)
+    price_repo.append(original_price)
+    shutil.copy2(path, backup)
+
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    assert database.migrate() == (22,)
+    assert plans.history("legacy-plan") == (original_plan,)
+    assert price_repo.list("acct-1", "SKU-1") == (original_price,)
+    assert database.integrity_check()[0].detail == "ok"
+
+    # Restoring the pre-migration backup retains the same business rows and old schema.
+    restored = SQLiteDatabase(backup)
+    assert restored.schema_version() == 21
+    assert SQLiteListingPlanRepository(restored).history("legacy-plan") == (original_plan,)
+    assert SQLiteChannelPriceRepository(restored).list("acct-1", "SKU-1") == (original_price,)
 
 
 # ===========================================================================

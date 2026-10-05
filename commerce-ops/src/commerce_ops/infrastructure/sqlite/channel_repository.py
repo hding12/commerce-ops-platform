@@ -222,6 +222,59 @@ def _require_schema(conn: sqlite3.Connection) -> None:
         raise _schema_not_initialized()
 
 
+def _command_receipt(conn: sqlite3.Connection, actor: str, operation: str, key: str,
+                     fingerprint: str) -> sqlite3.Row | None:
+    if not _HEX64_RE.fullmatch(fingerprint):
+        raise _invalid_state("invalid_command_fingerprint")
+    row = conn.execute(
+        "SELECT request_fingerprint, result_kind, result_id, result_aux, result_seq"
+        " FROM channel_command_idempotency WHERE actor = ? AND operation = ?"
+        " AND idempotency_key = ?",
+        (actor, operation, key),
+    ).fetchone()
+    if row is not None and str(row["request_fingerprint"]) != fingerprint:
+        raise _conflict("idempotency_key_reused")
+    return row
+
+
+def _load_command_receipt_result(conn: sqlite3.Connection,
+                                 row: sqlite3.Row) -> ListingPlan | ChannelPriceRecord:
+    kind = str(row["result_kind"])
+    if kind == "plan":
+        plan_id = str(row["result_id"])
+        identity = conn.execute(
+            _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?", (plan_id,)
+        ).fetchone()
+        snapshot = conn.execute(
+            _PLAN_SNAPSHOT_SELECT + " WHERE plan_id = ? AND snapshot_seq = ?",
+            (plan_id, int(row["result_seq"])),
+        ).fetchone()
+        if identity is None or snapshot is None:
+            raise _corrupt_record()
+        return _decode_plan_snapshot(conn, identity, snapshot)
+    if kind == "price":
+        found = conn.execute(
+            _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ?"
+            " AND price_record_seq = ?",
+            (str(row["result_aux"]), str(row["result_id"]), int(row["result_seq"])),
+        ).fetchone()
+        if found is None:
+            raise _corrupt_record()
+        return _decode_price_row(found)
+    raise _corrupt_record()
+
+
+def _insert_command_receipt(conn: sqlite3.Connection, *, actor: str, operation: str,
+                            key: str, fingerprint: str, result_kind: str,
+                            result_id: str, result_aux: str, result_seq: int) -> None:
+    conn.execute(
+        "INSERT INTO channel_command_idempotency"
+        " (actor, operation, idempotency_key, request_fingerprint, result_kind,"
+        "  result_id, result_aux, result_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (actor, operation, key, fingerprint, result_kind, result_id, result_aux, result_seq),
+    )
+
+
 def _require_assigned(conn: sqlite3.Connection, internal_sku: str) -> None:
     """internal_sku 必须是已注册的不可变 sku_assignments 成员（稳定错误，不靠 FK）。"""
     row = conn.execute(
@@ -3533,6 +3586,194 @@ class SQLiteChannelStore:
 
     def get_plan(self, plan_id: str) -> ListingPlan | None:
         return self._plans.get(plan_id)
+
+    def _read_command_replay(self, actor: str, operation: str, key: str,
+                             fingerprint: str, expected: str) -> object | None:
+        actor_key = _clean_key(actor, field="actor")
+        idem_key = _clean_key(key, field="idempotency_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = _command_receipt(conn, actor_key, operation, idem_key, fingerprint)
+            if row is None:
+                return None
+            if str(row["result_kind"]) != expected:
+                raise _corrupt_record()
+            return _load_command_receipt_result(conn, row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_plan_command_replay(self, actor: str, operation: str, key: str,
+                                fingerprint: str) -> ListingPlan | None:
+        if operation not in ("plan.create", "plan.update", "plan.clone"):
+            raise _invalid_state("invalid_command_operation")
+        result = self._read_command_replay(actor, operation, key, fingerprint, "plan")
+        if result is not None and not isinstance(result, ListingPlan):
+            raise _corrupt_record()
+        return result
+
+    def get_price_command_replay(self, actor: str, operation: str, key: str,
+                                fingerprint: str) -> ChannelPriceRecord | None:
+        if operation != "price.set":
+            raise _invalid_state("invalid_command_operation")
+        result = self._read_command_replay(actor, operation, key, fingerprint, "price")
+        if result is not None and not isinstance(result, ChannelPriceRecord):
+            raise _corrupt_record()
+        return result
+
+    def create_plan_command(self, plan: ListingPlan, actor: str, operation: str,
+                            key: str, fingerprint: str) -> ListingPlan:
+        if operation not in ("plan.create", "plan.clone"):
+            raise _invalid_state("invalid_command_operation")
+        actor_key = _clean_key(actor, field="actor")
+        idem_key = _clean_key(key, field="idempotency_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                receipt = _command_receipt(conn, actor_key, operation, idem_key, fingerprint)
+                if receipt is not None:
+                    result = _load_command_receipt_result(conn, receipt)
+                    if not isinstance(result, ListingPlan):
+                        raise _corrupt_record()
+                    return result
+                existing = _load_latest_plan_snapshot(conn, plan.plan_id)
+                if existing is not None:
+                    if existing == plan:
+                        sequence = conn.execute(
+                            "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots"
+                            " WHERE plan_id = ?", (plan.plan_id,),
+                        ).fetchone()
+                        _insert_command_receipt(
+                            conn, actor=actor_key, operation=operation, key=idem_key,
+                            fingerprint=fingerprint, result_kind="plan",
+                            result_id=plan.plan_id, result_aux="-", result_seq=int(sequence[0]),
+                        )
+                        return existing
+                    raise _conflict("plan_id_already_exists")
+                self._plans._insert_plan(conn, plan)
+                identity = conn.execute(
+                    "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots WHERE plan_id = ?",
+                    (plan.plan_id,),
+                ).fetchone()
+                seq = int(identity[0])
+                loaded = _load_latest_plan_snapshot(conn, plan.plan_id)
+                if loaded is None:
+                    raise _corrupt_record()
+                _insert_command_receipt(
+                    conn, actor=actor_key, operation=operation, key=idem_key,
+                    fingerprint=fingerprint, result_kind="plan", result_id=plan.plan_id,
+                    result_aux="-", result_seq=seq,
+                )
+                return loaded
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def update_plan_command(self, previous: ListingPlan, current: ListingPlan,
+                            actor: str, operation: str, key: str,
+                            fingerprint: str) -> ListingPlan:
+        if operation != "plan.update":
+            raise _invalid_state("invalid_command_operation")
+        actor_key = _clean_key(actor, field="actor")
+        idem_key = _clean_key(key, field="idempotency_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                receipt = _command_receipt(conn, actor_key, operation, idem_key, fingerprint)
+                if receipt is not None:
+                    result = _load_command_receipt_result(conn, receipt)
+                    if not isinstance(result, ListingPlan):
+                        raise _corrupt_record()
+                    return result
+                stored = _load_latest_plan_snapshot(conn, current.plan_id)
+                if stored is None:
+                    raise _not_found("plan_id", "plan_not_found")
+                if stored != previous:
+                    raise _conflict("plan_state_conflict")
+                if stored.status is not ListingPlanStatus.DRAFT:
+                    raise _invalid_state("plan_not_draft")
+                self._plans._assert_plan_mutation_allowed(stored, current)
+                row = conn.execute(
+                    "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots WHERE plan_id = ?",
+                    (current.plan_id,),
+                ).fetchone()
+                seq = int(row[0]) + 1
+                self._plans._insert_snapshot(conn, current, snapshot_seq=seq)
+                loaded = _load_latest_plan_snapshot(conn, current.plan_id)
+                if loaded is None:
+                    raise _corrupt_record()
+                _insert_command_receipt(
+                    conn, actor=actor_key, operation=operation, key=idem_key,
+                    fingerprint=fingerprint, result_kind="plan", result_id=current.plan_id,
+                    result_aux="-", result_seq=seq,
+                )
+                return loaded
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def append_price_command(self, record: ChannelPriceRecord, actor: str,
+                             operation: str, key: str,
+                             fingerprint: str) -> ChannelPriceRecord:
+        if operation != "price.set":
+            raise _invalid_state("invalid_command_operation")
+        actor_key = _clean_key(actor, field="actor")
+        idem_key = _clean_key(key, field="idempotency_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                receipt = _command_receipt(conn, actor_key, operation, idem_key, fingerprint)
+                if receipt is not None:
+                    result = _load_command_receipt_result(conn, receipt)
+                    if not isinstance(result, ChannelPriceRecord):
+                        raise _corrupt_record()
+                    return result
+                _require_account(conn, record.channel_account_key)
+                _require_assigned(conn, record.internal_sku)
+                if _account_channel(conn, record.channel_account_key) != record.channel:
+                    raise _invalid_state("price_channel_mismatch")
+                tail = conn.execute(
+                    _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ?"
+                    " ORDER BY price_record_seq DESC LIMIT 1",
+                    (record.channel_account_key, record.internal_sku),
+                ).fetchone()
+                seq = int(tail["price_record_seq"]) + 1 if tail is not None else 1
+                if tail is not None and record.occurred_at < _decode_price_row(tail).occurred_at:
+                    raise _invalid_state("price_history_regression")
+                conn.execute(
+                    "INSERT INTO channel_price_records"
+                    " (channel_account_key, channel, internal_sku, price_record_seq,"
+                    " amount, currency, set_by, occurred_at, note)"
+                    " VALUES (?, ?, ?, ?, ?, 'CLP', ?, ?, ?)",
+                    (record.channel_account_key, record.channel.value, record.internal_sku,
+                     seq, record.amount, record.set_by, encode_datetime(record.occurred_at),
+                     record.note),
+                )
+                persisted = conn.execute(
+                    _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ?"
+                    " AND price_record_seq = ?",
+                    (record.channel_account_key, record.internal_sku, seq),
+                ).fetchone()
+                if persisted is None:
+                    raise _corrupt_record()
+                loaded = _decode_price_row(persisted)
+                _insert_command_receipt(
+                    conn, actor=actor_key, operation=operation, key=idem_key,
+                    fingerprint=fingerprint, result_kind="price", result_id=record.internal_sku,
+                    result_aux=record.channel_account_key, result_seq=seq,
+                )
+                return loaded
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
 
     def list_plans_for_account(self, channel_account_key: str) -> Sequence[ListingPlan]:
         account_key = _clean_key(channel_account_key, field="channel_account_key")

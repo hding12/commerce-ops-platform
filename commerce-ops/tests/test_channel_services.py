@@ -31,6 +31,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import itertools
+import dataclasses
 from collections.abc import Sequence
 
 import pytest
@@ -72,12 +74,15 @@ def t(seconds: int = 0) -> dt.datetime:
     return base + dt.timedelta(seconds=seconds)
 
 
+_context_key_counter = itertools.count(1)
+
+
 def ctx_for(role: Role, actor: str = "actor-1") -> ExecutionContext:
     return ExecutionContext(
         actor=actor,
         source=Source.WEB,
         capabilities=capabilities_for_role(role),
-        idempotency_key=f"idem-{actor}",
+        idempotency_key=f"idem-{actor}-{next(_context_key_counter)}",
     )
 
 
@@ -86,7 +91,7 @@ def ctx_with_capabilities(*capabilities: Capability, actor: str = "actor-2") -> 
         actor=actor,
         source=Source.WEB,
         capabilities=frozenset(capabilities),
-        idempotency_key=f"idem-{actor}",
+        idempotency_key=f"idem-{actor}-{next(_context_key_counter)}",
     )
 
 
@@ -189,6 +194,7 @@ class FakeChannelStore:
         self._submissions: dict[str, ch.Submission] = {}
         self._jobs: dict[str, ch.Job] = {}
         self._prices: dict[tuple[str, str], list[ch.ChannelPriceRecord]] = {}
+        self._command_receipts: dict[tuple[str, str, str], tuple[str, object]] = {}
         # 库存/占用台账：finalize_execution 的占用批次只经它落账（原子）。
         self.ledger = ledger if ledger is not None else LedgerInventory()
         # 测试注入：非 None 时 finalize_execution 模拟事务提交失败（先于任何写入抛出）。
@@ -339,6 +345,52 @@ class FakeChannelStore:
         if any(row == record for row in rows):
             return
         rows.append(record)
+
+    def _receipt_replay(self, actor, operation, key, fingerprint):
+        receipt = self._command_receipts.get((actor, operation, key))
+        if receipt is None:
+            return None
+        if receipt[0] != fingerprint:
+            raise ConflictError("idempotency key reused", details={"reason": "idempotency_key_reused"})
+        return receipt[1]
+
+    def get_plan_command_replay(self, actor, operation, key, fingerprint):
+        value = self._receipt_replay(actor, operation, key, fingerprint)
+        if value is not None and not isinstance(value, ch.ListingPlan):
+            raise AssertionError("invalid fake plan receipt")
+        return value
+
+    def get_price_command_replay(self, actor, operation, key, fingerprint):
+        value = self._receipt_replay(actor, operation, key, fingerprint)
+        if value is not None and not isinstance(value, ch.ChannelPriceRecord):
+            raise AssertionError("invalid fake price receipt")
+        return value
+
+    def create_plan_command(self, plan, actor, operation, key, fingerprint):
+        replay = self.get_plan_command_replay(actor, operation, key, fingerprint)
+        if replay is not None:
+            return replay
+        self.save_plan(plan)
+        self._command_receipts[(actor, operation, key)] = (fingerprint, plan)
+        return plan
+
+    def update_plan_command(self, previous, current, actor, operation, key, fingerprint):
+        replay = self.get_plan_command_replay(actor, operation, key, fingerprint)
+        if replay is not None:
+            return replay
+        if self.get_plan(current.plan_id) != previous:
+            raise ConflictError("stale plan", details={"reason": "stale_write"})
+        self.save_plan(current, expected_status=ch.ListingPlanStatus.DRAFT)
+        self._command_receipts[(actor, operation, key)] = (fingerprint, current)
+        return current
+
+    def append_price_command(self, record, actor, operation, key, fingerprint):
+        replay = self.get_price_command_replay(actor, operation, key, fingerprint)
+        if replay is not None:
+            return replay
+        self.append_price_record(record)
+        self._command_receipts[(actor, operation, key)] = (fingerprint, record)
+        return record
         rows.sort(key=lambda r: (r.occurred_at, r.amount))
 
     def create_job(self, job: ch.Job) -> None:
@@ -709,8 +761,13 @@ def set_price(
     account_key: str = "ml-main-01",
     at: dt.datetime | None = None,
 ) -> ch.ChannelPriceRecord:
+    # Each helper invocation models a separate HTTP request unless a test invokes
+    # the application command directly with a deliberately reused context.
+    request_ctx = dataclasses.replace(
+        ctx, idempotency_key=f"test-price-{next(_context_key_counter)}"
+    )
     return svc.set_channel_price(
-        ctx,
+        request_ctx,
         channel_account_key=account_key,
         internal_sku=sku,
         amount=amount,
@@ -945,8 +1002,9 @@ def test_clone_blocked_plan_creates_fresh_draft() -> None:
     assert cloned.frozen_payload is None
     assert cloned.plan_id == "plan-cl-new"
     assert store.get_plan("plan-cl").status is ch.ListingPlanStatus.BLOCKED_PRICE_CHANGED
-    with pytest.raises(ConflictError):
-        command.clone_plan(publisher, plan_id="plan-cl", new_plan_id="plan-cl-new", at=t(9))
+    assert command.clone_plan(
+        publisher, plan_id="plan-cl", new_plan_id="plan-cl-new", at=t(9)
+    ) == cloned
 
 
 def _svc_va_content(**overrides: object) -> ch.ListingContent:
@@ -1721,7 +1779,7 @@ def test_confirm_variations_payload_set_and_single_listing_hash_compat() -> None
     assert result.plan.frozen_payload.payload_bytes == ch.canonical_json_bytes(doc)
     # variations payload 集不允许 SKU 归属 / 多项。
     create_validated_draft(
-        command, publisher, plan_id="plan-var-bad",
+        command, ctx_for(Role.PUBLISHER), plan_id="plan-var-bad",
         mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=members,
     )
     with pytest.raises(InvalidArgumentError) as exc:
@@ -1878,9 +1936,20 @@ def test_set_price_appends_and_dedupes() -> None:
     set_price(command, editor, amount=10990, at=t(5))
     set_price(command, editor, amount=10990, at=t(5))  # 同内容幂等去重
     assert len(store.list_price_records("ml-main-01", "sku-1")) == 1
-    set_price(command, editor, amount=11990, at=t(6))
+    set_price(command, ctx_for(Role.EDITOR), amount=11990, at=t(6))
     assert len(store.list_price_records("ml-main-01", "sku-1")) == 2
     assert store.list_price_records("ml-main-01", "sku-1")[-1].amount == 11990
+
+
+def test_keyed_price_command_fails_closed_without_receipt_port() -> None:
+    command, _, store = service_pair()
+    store.get_price_command_replay = None  # type: ignore[method-assign]
+    with pytest.raises(InvalidStateError) as exc:
+        command.set_channel_price(
+            ctx_for(Role.EDITOR), channel_account_key="ml-main-01",
+            internal_sku="sku-1", amount=10990,
+        )
+    assert exc.value.details["reason"] == "idempotency_unavailable"
 
 
 def test_set_price_requires_pricing_write_and_enabled_account() -> None:
