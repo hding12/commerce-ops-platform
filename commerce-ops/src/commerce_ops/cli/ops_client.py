@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
+import re
 import stat
 import sys
 import urllib.error
@@ -16,8 +18,11 @@ from typing import Any
 
 _MAX_TOKEN_BYTES = 4096
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_MEDIA_BYTES = 20 * 1024 * 1024
 _MAX_INPUT_BYTES = 1024 * 1024
 _TIMEOUT_SECONDS = 20
+_AI_TIMEOUT_SECONDS = 180
+_PATH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 
 
 class _ClientError(Exception):
@@ -29,6 +34,12 @@ class _ClientError(Exception):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class _BinaryResponse:
+    content_type: str
+    data: bytes = field(repr=False)
 
 
 def _read_token(path: str) -> str:
@@ -98,13 +109,150 @@ def _read_json_file(path: str) -> object:
         raise _ClientError("无法读取 JSON 输入文件。", 2) from None
     if len(raw) > _MAX_INPUT_BYTES:
         raise _ClientError("JSON 输入文件过大。", 2)
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> object:
+        raise ValueError("non-finite JSON number")
+
     try:
-        value = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         raise _ClientError("JSON 输入文件格式无效。", 2) from None
     if not isinstance(value, dict):
         raise _ClientError("JSON 输入必须是对象。", 2)
     return value
+
+
+def _load_operations() -> dict[str, Any]:
+    """Load the shared explicit operation allowlist only when invoke/discover runs."""
+    try:
+        from commerce_ops.application.system.machine_operations import MACHINE_OPERATIONS
+    except (ImportError, AttributeError):
+        raise _ClientError("机器操作注册表不可用。", 3) from None
+    return {operation.name: operation for operation in MACHINE_OPERATIONS}
+
+
+def _read_optional_object(path: str | None, label: str) -> dict[str, object]:
+    if path is None:
+        return {}
+    value = _read_json_file(path)
+    if not isinstance(value, dict):  # Kept explicit for type narrowing and future loaders.
+        raise _ClientError(f"{label} JSON 必须是对象。", 2)
+    return value
+
+
+def _operation_request(operation: Any, params: dict[str, object], query: dict[str, object],
+                       body: dict[str, object] | None) -> tuple[str, str, dict[str, object], object | None, bool]:
+    expected_params = set(operation.path_params)
+    if set(params) != expected_params:
+        raise _ClientError("path 参数必须与操作注册表要求完全一致。", 2)
+    path = operation.path
+    if (not isinstance(path, str) or not path.startswith("/machine/v1/")
+            or "?" in path or "#" in path
+            or tuple(re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", path)) != tuple(operation.path_params)):
+        raise _ClientError("机器操作注册表 path 定义无效。", 3)
+    for name in operation.path_params:
+        value = params[name]
+        if not isinstance(value, str) or not _PATH_TOKEN.fullmatch(value):
+            raise _ClientError("path 参数必须是单个 ASCII 标识符 token。", 2)
+        path = path.replace("{" + name + "}", urllib.parse.quote(value, safe=""))
+    if "{" in path or "}" in path:
+        raise _ClientError("操作注册表中的 path 参数定义无效。", 3)
+
+    allowed_query = set(operation.allowed_query_fields)
+    if set(query) - allowed_query:
+        raise _ClientError("query 包含该操作未注册的字段。", 2)
+    for key, value in query.items():
+        if (not isinstance(key, str) or not key or not isinstance(value, (str, int, float, bool))
+                or isinstance(value, float) and not math.isfinite(value)):
+            raise _ClientError("query 值必须是单值字符串、数字或布尔值。", 2)
+    method = operation.method.upper()
+    if method in {"POST", "PATCH"}:
+        if body is None:
+            request_body: object | None = None
+        else:
+            schema = operation.input_schema
+            if isinstance(schema, dict):
+                fields = schema.get("properties")
+                if fields is None and "type" not in schema:
+                    fields = schema
+                if isinstance(fields, dict) and set(body) - set(fields):
+                    raise _ClientError("input 包含该操作 schema 未注册的字段。", 2)
+            request_body = body
+    else:
+        if body is not None:
+            raise _ClientError("只读操作不接受 --input。", 2)
+        request_body = None
+    response_kind = getattr(operation, "response_kind", "json")
+    if response_kind not in {"json", "binary"}:
+        raise _ClientError("机器操作注册表包含不支持的 response_kind。", 3)
+    if response_kind == "binary" and method != "GET":
+        raise _ClientError("只有 GET 操作可声明二进制响应。", 3)
+    content_types = tuple(getattr(operation, "content_types", ()))
+    allowed_media_types = {"image/jpeg", "image/png", "image/webp"}
+    if response_kind == "binary" and (
+        not content_types or not set(content_types) <= allowed_media_types
+    ):
+        raise _ClientError("媒体操作注册表的 Content-Type allowlist 无效。", 3)
+    return method, path, query, request_body, response_kind == "binary"
+
+
+def _write_media_exclusive(path: str, response: _BinaryResponse) -> int:
+    try:
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, flags, 0o600)
+    except (OSError, ValueError):
+        raise _ClientError("无法安全创建媒体输出文件；目标必须不存在且不能是符号链接。", 2) from None
+    size = 0
+    created = os.fstat(fd)
+    try:
+        if not stat.S_ISREG(created.st_mode) or created.st_uid != os.getuid() or created.st_mode & 0o077:
+            raise _ClientError("媒体输出文件权限或类型无效。", 2)
+        view = memoryview(response.data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            size += written
+            view = view[written:]
+        os.fsync(fd)
+    except _ClientError:
+        os.close(fd)
+        _remove_partial_media(path, created)
+        raise
+    except OSError:
+        os.close(fd)
+        _remove_partial_media(path, created)
+        raise _ClientError("写入媒体输出文件失败。", 2) from None
+    os.close(fd)
+    return size
+
+
+def _remove_partial_media(path: str, created: os.stat_result) -> None:
+    try:
+        current = os.lstat(path)
+        if stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _require_new_media_target(path: str) -> None:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        raise _ClientError("无法安全检查媒体输出路径。", 2) from None
+    raise _ClientError("媒体输出目标必须不存在；不会覆盖现有文件。", 2)
 
 
 @dataclass
@@ -113,11 +261,14 @@ class _HttpClient:
     token: str = field(repr=False)
 
     def request(self, method: str, path: str, *, query: dict[str, object] | None = None,
-                body: object | None = None, idempotency_key: str | None = None) -> object:
+                body: object | None = None, idempotency_key: str | None = None,
+                timeout: float | None = None, expect_media: bool = False,
+                allowed_content_types: tuple[str, ...] = ()) -> object:
         url = self.base_url + path
         if query is not None:
             url += "?" + urllib.parse.urlencode(query)
-        headers = {"Accept": "application/json", "Authorization": "Bearer " + self.token}
+        accept = ", ".join(allowed_content_types) if expect_media else "application/json"
+        headers = {"Accept": accept, "Authorization": "Bearer " + self.token}
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -127,23 +278,49 @@ class _HttpClient:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
         try:
-            with opener.open(request, timeout=_TIMEOUT_SECONDS) as response:
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+            with opener.open(request, timeout=_TIMEOUT_SECONDS if timeout is None else timeout) as response:
+                max_bytes = _MAX_MEDIA_BYTES if expect_media else _MAX_RESPONSE_BYTES
+                raw = response.read(max_bytes + 1)
+                content_type = response.headers.get_content_type().lower()
         except urllib.error.HTTPError as error:
             try:
                 raw = error.read(_MAX_RESPONSE_BYTES + 1)
             except OSError:
                 raw = b""
             self._emit_error(raw, error.code, self.token)
-            raise _ClientError("服务错误 envelope 已输出。") from None
+            message = "服务错误 envelope 已输出。"
+            if method in {"POST", "PATCH"} and (error.code >= 500 or 300 <= error.code < 400):
+                message += " 写入结果未知；请用相同幂等键核对，不会自动重发。"
+            raise _ClientError(message) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             message = "无法连接本地服务或请求超时。"
-            if method == "POST":
-                message += "写入结果未知；如需重试，请使用相同幂等键。"
+            if method in {"POST", "PATCH"}:
+                message += "写入结果未知；请用相同幂等键核对，不会自动重发。"
             raise _ClientError(message) from None
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise _ClientError("服务响应超过大小限制。")
-        return self._decode(raw)
+        max_bytes = _MAX_MEDIA_BYTES if expect_media else _MAX_RESPONSE_BYTES
+        if len(raw) > max_bytes:
+            message = "服务响应超过大小限制。"
+            if method in {"POST", "PATCH"}:
+                message += " 写入结果未知；请用相同幂等键核对，不会自动重发。"
+            raise _ClientError(message)
+        if expect_media:
+            if content_type not in set(allowed_content_types):
+                raise _ClientError("媒体读取返回了不支持的 Content-Type。")
+            if not raw:
+                raise _ClientError("媒体读取返回了空文件。")
+            return _BinaryResponse(content_type=content_type, data=raw)
+        if method in {"POST", "PATCH"} and not raw:
+            raise _ClientError(
+                "服务返回了空响应。写入结果未知；请用相同幂等键核对，不会自动重发。"
+            )
+        try:
+            return self._decode(raw)
+        except _ClientError as error:
+            if method in {"POST", "PATCH"}:
+                raise _ClientError(
+                    "服务返回了无效 JSON。写入结果未知；请用相同幂等键核对，不会自动重发。"
+                ) from None
+            raise error
 
     @staticmethod
     def _decode(raw: bytes) -> object:
@@ -186,6 +363,14 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     for parser in (assign, upsert):
         parser.add_argument("--input", required=True)
         parser.add_argument("--idempotency-key", required=True)
+    invoke = actions.add_parser("invoke", help="调用 registry 中明确注册的机器操作")
+    invoke.add_argument("operation", help="机器操作名；不接受任意 HTTP path")
+    invoke.add_argument("--params", help="path 参数 JSON 文件")
+    invoke.add_argument("--query", help="query JSON 文件")
+    invoke.add_argument("--input", help="JSON 请求体文件")
+    invoke.add_argument("--output", help="仅限已注册媒体读取操作；新文件路径")
+    invoke.add_argument("--idempotency-key")
+    invoke.add_argument("--timeout", type=float, help="覆盖等待时间，限 1 到 600 秒")
 
 
 def _handler(args: argparse.Namespace) -> int:
@@ -196,6 +381,58 @@ def _handler(args: argparse.Namespace) -> int:
         action = args.action
         if action == "discover":
             result = client.request("GET", "/machine/v1/capabilities")
+        elif action == "invoke":
+            operations = _load_operations()
+            operation = operations.get(args.operation)
+            if operation is None:
+                raise _ClientError("未知机器操作名。", 2)
+            method = operation.method.upper()
+            if method not in {"GET", "POST", "PATCH"}:
+                raise _ClientError("机器操作注册表包含不支持的 method。", 3)
+            params = _read_optional_object(args.params, "params")
+            query = _read_optional_object(args.query, "query")
+            body = _read_json_file(args.input) if args.input is not None else None
+            if body is not None and not isinstance(body, dict):
+                raise _ClientError("input JSON 必须是对象。", 2)
+            request_method, path, request_query, request_body, expect_media = _operation_request(
+                operation, params, query, body
+            )
+            if expect_media and args.output is None:
+                raise _ClientError("媒体读取操作必须提供 --output 新文件路径。", 2)
+            if not expect_media and args.output is not None:
+                raise _ClientError("--output 仅适用于已注册的媒体读取操作。", 2)
+            if expect_media:
+                _require_new_media_target(args.output)
+            is_write = request_method in {"POST", "PATCH"}
+            key = args.idempotency_key
+            if is_write:
+                if key is None:
+                    raise _ClientError("POST/PATCH 操作必须提供 --idempotency-key。", 2)
+                if (not key or len(key) > 128 or not key[0].isascii() or not key[0].isalnum()
+                        or not all(char.isascii() and (char.isalnum() or char in "._-") for char in key)):
+                    raise _ClientError("幂等键格式无效。", 2)
+            elif key is not None:
+                raise _ClientError("只读操作不接受 --idempotency-key。", 2)
+            if args.timeout is not None and not 1 <= args.timeout <= 600:
+                raise _ClientError("timeout 必须在 1 到 600 秒之间。", 2)
+            capability = getattr(operation, "required_capability", None)
+            capability_value = getattr(capability, "value", capability)
+            timeout = args.timeout
+            if timeout is None:
+                timeout = _AI_TIMEOUT_SECONDS if (
+                    capability_value == "ai_invoke" or operation.name.startswith("channel.ai_")
+                ) else _TIMEOUT_SECONDS
+            result = client.request(
+                request_method, path, query=request_query or None, body=request_body,
+                idempotency_key=key, timeout=timeout, expect_media=expect_media,
+                allowed_content_types=tuple(getattr(operation, "content_types", ())),
+            )
+            if expect_media:
+                if not isinstance(result, _BinaryResponse):
+                    raise _ClientError("媒体操作没有返回有效二进制响应。")
+                bytes_written = _write_media_exclusive(args.output, result)
+                result = {"content_type": result.content_type, "bytes_written": bytes_written,
+                          "output": args.output}
         elif action == "classifications":
             result = client.request("GET", "/machine/v1/catalog/classifications")
         elif action == "catalog-list":
