@@ -3,6 +3,7 @@
 缺省时不创建属性覆盖，继续使用既有渠道 AI Profile 与视觉流程。显式选择
 ``text_p2`` 后，属性任务使用单独模型和固定的文本协议版本；provider、base URL、
 凭证引用与参数仍从已经校验的渠道 profile 继承；能力限定为 TEXT。
+``bound_vision_p2`` 使用同一证据审批流程并追加经验证的绑定主图，能力为 TEXT + VISION。
 """
 
 from __future__ import annotations
@@ -20,9 +21,11 @@ __all__ = [
     "CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION",
     "CHANNEL_ATTRIBUTE_AI_TASK_TYPE",
     "CHANNEL_ATTRIBUTE_TEXT_MODE",
+    "CHANNEL_ATTRIBUTE_BOUND_VISION_MODE",
     "CHANNEL_ATTRIBUTE_PROFILE_KEY",
     "CHANNEL_ATTRIBUTE_TASK_TYPE",
     "CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION",
+    "CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION",
     "CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION",
     "ChannelAttributeSettings",
     "resolve_channel_attribute_settings",

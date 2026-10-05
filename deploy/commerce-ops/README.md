@@ -227,7 +227,7 @@ install/update --release-dir` 在任何复制/服务账号/CSRF/目录动作前�
 - 变更 env 后执行 `commerce-ops deploy apply` 生效；`web serve` 缺三项、base URL 非
   HTTPS/回环、坏 model/ref 或内置商品类型目录为空时，都会在引导/业务写之前稳定失败。
 
-## 8.1 渠道属性文本模型覆盖（可选）
+## 8.1 渠道属性辅助模型覆盖（可选）
 
 部署 env 可选成对配置 `CHANNEL_ATTRIBUTE_AI_MODE=text_p2` 与
 `CHANNEL_ATTRIBUTE_AI_MODEL=openai/gpt-6-luna`。模板中只注释示范这对设置，新安装默认沿用
@@ -235,4 +235,10 @@ install/update --release-dir` 在任何复制/服务账号/CSRF/目录动作前�
 `commerce_ops.cli.channel_attribute_settings.resolve_channel_attribute_settings` 校验；
 缺少两键时保留既有渠道属性 profile，半配或空值会 fail-closed，未知键仍拒绝。旧 env
 缺少这两项时，`deploy update` 不会补写键，成功更新与失败
-回滚都会保留当前解析结果。该设置只选择渠道属性文本建议模型，不改变 Intake 模型配置。
+回滚都会保留当前解析结果。该设置只影响渠道属性辅助，不改变 Intake 模型配置。
+
+`CHANNEL_ATTRIBUTE_AI_MODE=bound_vision_p2` 启用商品资料＋已确认短证据＋对应变体主图。
+图片仅支持颜色/图案；未获取有效绑定图时可降级文本，身份/版本错误仍拒绝。
+主图只读，不修改 SKU 或绑定。目的地与凭证引用继承已配置 AI 服务。
+该模式自动选择 `channel_attributes_bound_p2_v1`；部署 env 不需要添加 prompt 键。
+回退只需将 mode 改回 `text_p2` 并通过既有部署流程应用，model 保持不变。
