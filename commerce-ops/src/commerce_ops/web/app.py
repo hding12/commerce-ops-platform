@@ -83,6 +83,7 @@ Intake / Media / Inventory / Channel 四组相互独立：可分别关闭、只�
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -90,6 +91,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
+from commerce_ops.application.contracts import ErrorCode
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 from . import pages
@@ -439,7 +441,41 @@ class SecurityMiddleware:
         if scope.get("path", "").startswith("/machine"):
             from .security.machine import MachineSecurityGate
             machine_gate = self._machine_gate or MachineSecurityGate(None, self._gate.trusted_proxy_hosts)
-            state, err = machine_gate.inspect(scope)
+            machine_body: object = None
+            if machine_gate.requires_body(scope):
+                body = bytearray()
+                more_body = True
+                while more_body:
+                    message = await receive()
+                    if message.get("type") == "http.disconnect":
+                        return
+                    chunk = message.get("body", b"")
+                    if len(body) + len(chunk) > 10 * 1024 * 1024:
+                        response = JSONResponse(status_code=400, content=ErrorResult(
+                            400, ErrorCode.INVALID_ARGUMENT, "machine_action_not_allowed",
+                        ).to_envelope())
+                        await response(scope, receive, send)
+                        return
+                    body.extend(chunk)
+                    more_body = bool(message.get("more_body", False))
+                try:
+                    parsed = json.loads(body) if body else None
+                    machine_body = parsed if isinstance(parsed, dict) else None
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    machine_body = None
+                buffered = bytes(body)
+                replayed = False
+                original_receive = receive
+
+                async def replay_body() -> dict[str, Any]:
+                    nonlocal replayed
+                    if not replayed:
+                        replayed = True
+                        return {"type": "http.request", "body": buffered, "more_body": False}
+                    return await original_receive()
+
+                receive = replay_body
+            state, err = machine_gate.inspect(scope, body=machine_body)
         else:
             state, err = self._gate.inspect(scope)
         if err is not None:
@@ -593,7 +629,8 @@ def create_app(
 
     register_error_handlers(app)
     from .security.machine import MachineSecurityGate
-    app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts))
+    machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
+    app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
     app.include_router(pages.router)
     # 页面组可用性标记：导航与跨页链接只渲染真实可用入口（未装配组不出链接）。
     app.state.catalog_pages_enabled = product_catalog is not None
@@ -616,6 +653,10 @@ def create_app(
         app.include_router(create_source_description_router(source_description))
     if catalog_classification is not None:
         app.include_router(create_catalog_classification_router(catalog_classification))
+    if machine_identity is not None:
+        from .api.machine_catalog import create_machine_capabilities_router
+        catalog_machine_enabled = catalog_classification is not None and product_catalog is not None
+        app.include_router(create_machine_capabilities_router(catalog_enabled=catalog_machine_enabled))
     if machine_identity is not None and catalog_classification is not None and product_catalog is not None:
         from .api.machine_catalog import create_machine_catalog_router
         app.include_router(create_catalog_classification_router(catalog_classification, prefix="/machine/v1/catalog"))
@@ -687,4 +728,9 @@ def create_app(
                 clock=channel_services.clock,
             )
         )
+    if machine_identity is not None:
+        from .api.machine_operations import create_machine_operations_router
+        mounted_operations = create_machine_operations_router(app)
+        machine_gate.register_operations(mounted_operations)
+        app.state.machine_operations = mounted_operations
     return app

@@ -38,8 +38,20 @@ def web_execution_context(request: Request) -> ExecutionContext:
     machine_scopes = getattr(state, "machine_scopes", None)
     if machine_scopes is not None:
         allowed = {Capability.READ}
-        if "catalog.classify" in machine_scopes:
-            allowed.add(Capability.PRODUCT_WRITE)
+        scope_capabilities = {
+            "catalog.classify": Capability.PRODUCT_WRITE,
+            "catalog.manage": Capability.ADMIN,
+            "channel.sync": Capability.CHANNEL_SYNC,
+            "channel.ai": Capability.AI_INVOKE,
+            "channel.draft": Capability.PRODUCT_WRITE,
+            "channel.price": Capability.PRICING_WRITE,
+            "channel.publish": Capability.CHANNEL_PUBLISH,
+            "inventory.write": Capability.PRODUCT_WRITE,
+            "inventory.allocate": Capability.PRODUCT_WRITE,
+        }
+        for scope_name, capability in scope_capabilities.items():
+            if scope_name in machine_scopes:
+                allowed.add(capability)
         if "catalog.manage" in machine_scopes:
             allowed.add(Capability.ADMIN)
         capabilities = capabilities.intersection(allowed)

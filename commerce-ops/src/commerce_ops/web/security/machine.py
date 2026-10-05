@@ -4,9 +4,11 @@ from __future__ import annotations
 import re
 import uuid
 from typing import Any
+from urllib.parse import parse_qsl
 
 from commerce_ops.application.contracts import Capability, ErrorCode
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
+from commerce_ops.application.system.machine_operations import MachineOperation, match_machine_operation
 
 from .gate import ErrorResult, GateState, _single_header, _IDEMPOTENCY_RE
 
@@ -28,8 +30,19 @@ class MachineSecurityGate:
     def __init__(self, service: Any, trusted_proxy_hosts: frozenset[str]) -> None:
         self.service = service
         self.trusted_proxy_hosts = trusted_proxy_hosts
+        self.operations: tuple[MachineOperation, ...] = ()
 
-    def inspect(self, scope: dict[str, Any]) -> tuple[GateState | None, ErrorResult | None]:
+    def register_operations(self, operations: tuple[MachineOperation, ...]) -> None:
+        self.operations = operations
+
+    def operation_for(self, scope: dict[str, Any]) -> MachineOperation | None:
+        return match_machine_operation(scope.get("method", ""), scope.get("path", ""), self.operations)
+
+    def requires_body(self, scope: dict[str, Any]) -> bool:
+        operation = self.operation_for(scope)
+        return bool(operation and operation.body_actions)
+
+    def inspect(self, scope: dict[str, Any], body: object = None) -> tuple[GateState | None, ErrorResult | None]:
         def reject(status: int, reason: str) -> tuple[None, ErrorResult]:
             code = {400: ErrorCode.INVALID_ARGUMENT, 401: ErrorCode.UNAUTHORIZED, 403: ErrorCode.FORBIDDEN}[status]
             return None, ErrorResult(status, code, reason)
@@ -53,14 +66,36 @@ class MachineSecurityGate:
             return reject(401, "machine_credential_invalid")
         if identity is None:
             return reject(401, "machine_credential_invalid")
+        raw_path = scope.get("raw_path")
+        if isinstance(raw_path, bytes) and b"%" in raw_path:
+            return reject(400, "machine_path_invalid")
         operation = OPERATIONS.get((scope.get("method"), scope.get("path")))
         if operation is None:
-            return reject(403, "machine_operation_not_allowed")
-        required_scope, capability = operation
-        if capability not in capabilities_for_role(identity.role) or (required_scope and required_scope not in identity.scopes):
+            machine_operation = self.operation_for(scope)
+            if machine_operation is None:
+                return reject(403, "machine_operation_not_allowed")
+            try:
+                query_string = scope.get("query_string", b"").decode("ascii", errors="strict")
+                query_pairs = parse_qsl(query_string, keep_blank_values=True, strict_parsing=False)
+            except (AttributeError, UnicodeDecodeError):
+                return reject(400, "machine_query_invalid")
+            query_names = [name for name, _ in query_pairs]
+            if (set(query_names) - set(machine_operation.allowed_query_fields)
+                    or len(query_names) != len(set(query_names))):
+                return reject(400, "machine_query_invalid")
+            body_authorization = machine_operation.scope_for_body(body)
+            if body_authorization is None:
+                return reject(400, "machine_action_not_allowed")
+            required_scopes, required_capabilities = body_authorization
+        else:
+            required_scope, capability = operation
+            required_scopes = frozenset({required_scope}) if required_scope else frozenset()
+            required_capabilities = frozenset({capability})
+        if (not required_scopes <= identity.scopes
+                or not required_capabilities <= capabilities_for_role(identity.role)):
             return reject(403, "machine_scope_denied")
         idem = None
-        if scope.get("method") == "POST":
+        if scope.get("method") in {"POST", "PATCH"}:
             idem = _single_header(headers, "idempotency-key")
             if idem is None or _IDEMPOTENCY_RE.fullmatch(idem) is None:
                 return reject(400, "invalid_idempotency_key")

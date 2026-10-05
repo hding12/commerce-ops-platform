@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 
-from commerce_ops.application.contracts import ExecutionContext, InvalidArgumentError
+from commerce_ops.application.contracts import Capability, ExecutionContext, InvalidArgumentError
 from ..deps import web_execution_context
 from ..security.machine import OPERATIONS, PREFIX
 
@@ -15,28 +15,56 @@ def _normalize(value: str) -> str:
     return value.lower()
 
 
-def create_machine_catalog_router(catalog: Any, classification: Any) -> APIRouter:
-    router = APIRouter(prefix=PREFIX, tags=["machine-catalog"])
+def create_machine_capabilities_router(*, catalog_enabled: bool) -> APIRouter:
+    router = APIRouter(prefix=PREFIX, tags=["machine-capabilities"])
 
     @router.get("/capabilities")
     async def capabilities(request: Request, context: ExecutionContext = Depends(web_execution_context)) -> dict:
-        scopes = request.state.machine_scopes
+        scopes = frozenset(request.state.machine_scopes)
         operations = [
             {"method": method, "path": path, "scope": scope, "capability": capability.value}
             for (method, path), (scope, capability) in OPERATIONS.items()
-            if capability in context.capabilities and (scope is None or scope in scopes)
+            if (catalog_enabled or path == PREFIX + "/capabilities")
+            and capability in context.capabilities and (scope is None or scope in scopes)
         ]
+        operation_contracts = []
+        for operation in getattr(request.app.state, "machine_operations", ()):
+            if (operation.required_scopes <= scopes
+                    and operation.required_capability in context.capabilities):
+                operation_contracts.append(operation.to_public(
+                    available_scopes=scopes, capabilities=context.capabilities,
+                ))
+        schemas: dict[str, object] = {}
+        if catalog_enabled and "catalog.read" in scopes and Capability.READ in context.capabilities:
+            schemas["products_query"] = {
+                "q": "optional search text", "category_id": "optional node id (includes descendants) or __unclassified__",
+                "limit": "1..100, default100", "offset": "integer>=0",
+            }
+        if catalog_enabled and "catalog.classify" in scopes and Capability.PRODUCT_WRITE in context.capabilities:
+            schemas["assign"] = {
+                "updates": [{"product_key": "string", "category_id": "string|null", "expected_version": "integer>=0"}],
+                "change_reason": "nonempty string",
+            }
+        if catalog_enabled and "catalog.manage" in scopes and Capability.ADMIN in context.capabilities:
+            schemas["category_upsert"] = {
+                "category_id": "[a-z0-9][a-z0-9-]{0,63}", "parent_id": "same token|null",
+                "label": "string 1..120", "sort_order": "integer>=0", "expected_taxonomy_version": "integer>=1",
+            }
         return {"data": {
-            "contract_version": 1, "actor": context.actor, "operations": operations,
-            "limits": {"batch_items": 100, "category_depth": 3, "category_label_chars": 120,
-                       "page_limit": 100, "writes_require_idempotency_key": True,
-                       "writes_require_expected_version": True},
-            "schemas": {
-                "assign": {"updates": [{"product_key": "string", "category_id": "string|null", "expected_version": "integer>=0"}], "change_reason": "nonempty string"},
-                "category_upsert": {"category_id": "[a-z0-9][a-z0-9-]{0,63}", "parent_id": "same token|null", "label": "string 1..120", "sort_order": "integer>=0", "expected_taxonomy_version": "integer>=1"},
-                "products_query": {"q": "optional search text", "category_id": "optional node id (includes descendants) or __unclassified__", "limit": "1..100, default100", "offset": "integer>=0"},
-            },
+            "contract_version": 1, "actor": context.actor,
+            "operations": [*operations, *operation_contracts],
+            "limits": {"writes_require_idempotency_key": True,
+                       "catalog": {"batch_items": 100, "category_depth": 3,
+                                   "category_label_chars": 120, "page_limit": 100,
+                                   "writes_require_expected_version": True}},
+            "schemas": schemas,
         }}
+
+    return router
+
+
+def create_machine_catalog_router(catalog: Any, classification: Any) -> APIRouter:
+    router = APIRouter(prefix=PREFIX, tags=["machine-catalog"])
 
     @router.get("/products")
     async def products(request: Request, context: ExecutionContext = Depends(web_execution_context)) -> dict:

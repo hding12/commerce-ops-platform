@@ -183,6 +183,43 @@ def test_machine_category_admin_editor_denial_and_capabilities(tmp_path) -> None
     assert denied.json()["error"]["details"]["reason"] == "machine_scope_denied"
 
 
+def test_machine_product_catalog_alias_reuses_mounted_browser_handler_and_discovery(tmp_path) -> None:
+    identity = ScopedMachineIdentity(
+        Role.EDITOR, frozenset({"catalog.read", "channel.read"}),
+    )
+    harness = make_harness(tmp_path, identity=identity)
+    effective_routes = []
+    for registered in harness.app.routes:
+        route_contexts = getattr(registered, "effective_route_contexts", None)
+        if callable(route_contexts):
+            effective_routes.extend(route_contexts())
+        else:
+            effective_routes.append(registered)
+    browser_route = next(route for route in effective_routes if getattr(route, "name", None) == "catalog_list")
+    machine_route = next(route for route in harness.app.routes if getattr(route, "name", None) == "machine.products.catalog")
+    assert machine_route.endpoint is browser_route.endpoint
+    assert machine_route.path == "/machine/v1/products/catalog"
+
+    response = machine_get(harness.client, "/machine/v1/products/catalog")
+    assert response.status_code == 200
+    assert len(response.json()["data"]["items"]) == 11
+    discovered = machine_get(harness.client, "/machine/v1/capabilities")
+    assert discovered.status_code == 200
+    operation = next(item for item in discovered.json()["data"]["operations"] if item.get("name") == "products.catalog")
+    assert operation["source_route_name"] == "catalog_list"
+    assert operation["scope"] == "channel.read"
+
+
+def test_existing_catalog_credential_does_not_gain_product_or_channel_scopes(tmp_path) -> None:
+    harness = make_harness(tmp_path)
+    product_alias = machine_get(harness.client, "/machine/v1/products/catalog")
+    assert product_alias.status_code == 403
+    assert product_alias.json()["error"]["details"]["reason"] == "machine_scope_denied"
+    discovery = machine_get(harness.client, "/machine/v1/capabilities")
+    names = {item.get("name") for item in discovery.json()["data"]["operations"]}
+    assert "products.catalog" not in names
+
+
 @pytest.mark.parametrize(
     ("headers", "status", "reason"),
     [
