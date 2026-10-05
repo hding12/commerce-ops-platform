@@ -246,10 +246,10 @@ const mk=(tag,attrs={},children=[])=>({tag,attrs:{...attrs},textContent:attrs.te
   addEventListener(type,fn){this.events[type]=fn;},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}});
 const el=(tag,attrs={},children=[])=>mk(tag,attrs,children);
 const button=(text,klass,fn)=>{const n=mk('button',{text,class:klass});n.events.click=fn;return n;};
-let optionalBody=null, finishOptional;
+let optionalBody=null, finishOptional, previewCalls=0;
 const apiFetch=async(url,opts={})=>{
-  if(url.includes('attribute-evidence-preview')) return {data:{mode:'text',source_revision_id:'r',evidence_preview_id:'preview-1',excluded_count:1,
-    claims:[{evidence_id:'e-1',attribute_id:'MATERIAL',value:'lana',label:'材质'}]}};
+  if(url.includes('attribute-evidence-preview')) { previewCalls++; return {data:{mode:'text',source_revision_id:'r',evidence_preview_id:'preview-1',excluded_count:1,
+    claims:[{evidence_id:'e-1',attribute_id:'MATERIAL',value:'lana',label:'材质'}]}}; }
   optionalBody=opts.body;return new Promise(resolve=>{finishOptional=resolve;});
 };
 const noop=()=>{};const args={state,caps:{canWrite:true},$:()=>mk('div'),apiFetch,requireObject:p=>p.data,
@@ -260,9 +260,15 @@ const noop=()=>{};const args={state,caps:{canWrite:true},$:()=>mk('div'),apiFetc
   attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
 const api=new Function(...Object.keys(args),functions+';return {requestOptionalAttributes,paintAttributeEvidence};')(...Object.values(args));
 (async()=>{
-  assert.equal(await api.requestOptionalAttributes(),false);
-  assert.equal(optionalBody,null,'text mode must prepare evidence before any suggestion request');
+  const automatic=api.requestOptionalAttributes({approvedEvidenceIds:['e-1']});
+  const concurrentDuplicate=api.requestOptionalAttributes();
+  assert.equal(await concurrentDuplicate,false,'concurrent auto trigger is suppressed while preview is pending');
+  await new Promise(setImmediate);
+  assert.equal(previewCalls,1,'concurrent triggers issue one evidence preview');
   assert.equal(state.attributeEvidence.mode,'text');
+  assert.deepEqual(optionalBody.approved_evidence_ids,[],'automatic text assistance never approves source-description evidence');
+  assert.equal(optionalBody.description,null);
+  assert.equal(await api.requestOptionalAttributes(),false,'duplicate automatic trigger is suppressed');
   const preview=mk('div');api.paintAttributeEvidence(preview);
   const all=[];const visit=n=>{if(!n)return;all.push(n);for(const child of n.children||[])visit(child);};visit(preview);
   const checkbox=all.find(n=>n.tag==='input');assert.equal(checkbox.attrs.checked,false,'claims start unchecked');
@@ -270,6 +276,10 @@ const api=new Function(...Object.keys(args),functions+';return {requestOptionalA
   state.attributes.MATERIAL='';state.attributeSources.MATERIAL='manual';
   state.attributes.GENDER='';state.attributeSources.GENDER='manual';
   state.variationAttributes['SKU-A']={COLOR:'azul'};state.variationAttributeSources['SKU-A']={COLOR:'manual'};
+  finishOptional({data:{attributes:{MATERIAL:'lana',GENDER:'Mujer'},variant_attributes:{'variant-a':{COLOR:'rojo'}}}});
+  assert.equal(await automatic,true);
+  assert.equal(state.attributes.GENDER,'','manual clear remains protected after automatic completion');
+  state.attributes.MATERIAL='';state.attributeSources.MATERIAL='manual';
   const pending=api.requestOptionalAttributes({manual:true,approvedEvidenceIds:['e-1']});
   await new Promise(setImmediate);
   assert.deepEqual(optionalBody.approved_evidence_ids,['e-1']);
@@ -349,13 +359,19 @@ const api=new Function(...Object.keys(args),functions+';return {requestAttribute
   state.heroRef='hero-empty';
   assert.notEqual(api.attributeEvidenceContext(),heroContext,'changing the selected hero invalidates the preview context');
   previewPayload={mode:'bound_vision',source_revision_id:'revision-a',evidence_preview_id:'preview-empty',claims:[],excluded_count:0,
-    image_count:0,visual_status:'text_only',visual_reason:'no_bound_images',hero_version_id:'hero-empty'};
+    image_count:0,visual_status:'text_only',visual_reason:'no_visual_candidates',hero_version_id:'hero-empty'};
   assert.equal(await api.requestAttributeEvidencePreview(),true);
   assert.equal(previewBody.hero_version_id,'hero-empty');
   const fallback=makeNode('section');api.paintAttributeEvidence(fallback);
   const fallbackText=[];const walk=n=>{fallbackText.push(n.textContent);for(const child of n.children||[])walk(child);};walk(fallback);
-  assert.ok(fallbackText.some(value=>value.includes('没有可用的绑定主图，已降级为文本辅助')));
+  assert.ok(fallbackText.some(value=>value.includes('当前属性已有资料依据，或无需图片识别；本次使用商品资料辅助')));
+  assert.ok(!fallbackText.some(value=>value.includes('没有可用的绑定主图')),'no_visual_candidates must not be mislabeled as missing images');
   assert.ok(fallbackText.includes('不选原始描述短证据，仅用商品资料'));
+  state.heroRef='hero-missing';previewPayload={...previewPayload,evidence_preview_id:'preview-missing',visual_reason:'hero_binding_missing',hero_version_id:'hero-missing'};
+  assert.equal(await api.requestAttributeEvidencePreview(),true);
+  const missingHost=makeNode('section');api.paintAttributeEvidence(missingHost);
+  const missingText=[];const walkMissing=n=>{missingText.push(n.textContent);for(const child of n.children||[])walkMissing(child);};walkMissing(missingHost);
+  assert.ok(missingText.some(value=>value.includes('主图绑定信息不完整，本次使用商品资料辅助')));
   assert.ok(!fallbackText.some(value=>value.includes('仅用商品资料与主图')));
   const changed=api.attributeEvidenceContext();state.targetRevision='revision-b';assert.notEqual(api.attributeEvidenceContext(),changed);
   state.targetRevision='revision-a';state.category={category_id:'category-b'};assert.notEqual(api.attributeEvidenceContext(),changed);
@@ -388,7 +404,7 @@ const currentStepIssue=()=>state.step===2 && !state.selected.length ? '请选择
 const syncStep3Rows=()=>{rows=state.selected.map(m=>({...m}));};
 const defaultPriceFor=()=> '100'; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
 const noop=()=>{};
-const setNotice=noop,reconcileVariationState=noop,updateModeLockUI=noop,invalidateOptionalAi=noop;
+const setNotice=noop,reconcileVariationState=noop,updateModeLockUI=noop,invalidateOptionalAi=noop,suspendOptionalAi=noop;
 const paintStep4=noop,ensureContentPainted=noop,requestOptionalAttributes=noop,paintSteps=noop,applyVariantAiSuggestions=noop;
 ''' + functions + r'''
 bindStepNav();

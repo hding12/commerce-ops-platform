@@ -3028,7 +3028,7 @@ async function initPlanPage() {
   function gotoStep(step) {
     const previousStep = state.step;
     state.step = step;
-    if (previousStep === 2 && step !== 2) invalidateOptionalAi();
+    if (previousStep === 2 && step !== 2) suspendOptionalAi();
     if (step === 3) syncStep3Rows();
     if (step === 4) paintStep4();
     if (step === 2) {
@@ -4867,11 +4867,14 @@ async function initPlanPage() {
       box.append(button("重新准备证据", "button-ghost", () => { void requestAttributeEvidencePreview({ retry: true }); }));
     } else {
       if (boundVision) {
+        const visualFallback = {
+          no_visual_candidates: "当前属性已有资料依据，或无需图片识别；本次使用商品资料辅助。",
+          hero_binding_missing: "主图绑定信息不完整，本次使用商品资料辅助。",
+          text_profile: "当前模式不使用图片，已改用商品资料辅助。",
+        }[research.visualReason];
         const imageSummary = research.visualStatus === "ready" && research.imageCount > 0
           ? `已绑定 ${research.imageCount} 张主图，将用于本次辅助。`
-          : research.imageCount === 0
-            ? "没有可用的绑定主图，已降级为文本辅助。"
-            : "绑定主图当前不可用于辅助，已降级为文本辅助。";
+          : visualFallback || "绑定主图当前不可用于辅助，已改用商品资料辅助。";
         box.append(el("p", { class: "state-line muted", role: "status", text: imageSummary }));
       } else if (research.mode === "text") {
         box.append(el("p", { class: "state-line muted", role: "status", text: "本次仅使用文本资料辅助，未使用主图。" }));
@@ -4985,12 +4988,16 @@ async function initPlanPage() {
     const aiStatus = el("div", { class: "optional-ai-status", role: "status", "aria-live": "polite" });
     const aiText = state.optionalAi.status === "loading" ? (isEvidenceAttributeResearch()
       ? (state.attributeEvidence.mode === "bound_vision"
+          && state.attributeEvidence.visualStatus === "ready" && state.attributeEvidence.imageCount > 0
         ? "正在依据已确认的商品资料和绑定主图生成属性建议，请等待"
         : "正在依据已确认的商品资料生成文本属性建议，请等待")
       : "正在分析商品图片并填充可选属性，请等待")
+      : state.attributeEvidence.status === "loading" ? (state.attributeEvidence.mode === "bound_vision"
+        ? "正在准备商品资料与绑定主图辅助，请等待"
+        : "正在准备文本属性辅助，请等待")
       : state.optionalAi.status === "success" ? optionalAiSummaryText()
       : state.optionalAi.status === "error" ? (state.optionalAi.error || "属性辅助失败，可手动填写或重试。")
-      : isEvidenceAttributeResearch() ? `${evidenceAssistanceLabel()}尚未提交；也可手动填写。`
+      : isEvidenceAttributeResearch() ? "正在准备属性辅助，也可直接手动填写。"
       : "属性辅助建议仅供参考，也可手动填写。";
     aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
     if (state.optionalAi.status === "error" || state.optionalAi.status === "success") {
@@ -5054,9 +5061,23 @@ async function initPlanPage() {
 
   function invalidateOptionalAi() {
     state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
-      attempted: false, error: "" };
+      attempted: false, autoAttemptContext: "", error: "" };
     state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
       previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+  }
+
+  function suspendOptionalAi() {
+    const previous = state.optionalAi;
+    const wasInterrupted = previous.status === "loading"
+      || (state.attributeEvidence.status === "loading" && previous.autoAttemptContext === optionalAiContext());
+    state.optionalAi = { ...previous, status: wasInterrupted ? "error" : previous.status,
+      context: previous.context || "", request: previous.request + 1,
+      attempted: Boolean(previous.attempted || wasInterrupted), autoAttemptContext: previous.autoAttemptContext || "",
+      error: wasInterrupted ? "辅助请求已中断，可手动重试。" : previous.error || "" };
+    if (state.attributeEvidence.status === "loading") {
+      state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
+        previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+    }
   }
 
   async function requestAttributeEvidencePreview({ retry = false } = {}) {
@@ -5137,16 +5158,20 @@ async function initPlanPage() {
     if (!caps.canWrite || !state.category || !state.targetProductKey || !state.targetAccountKey) return false;
     if (state.optionalAi.status === "loading") return false;
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return false;
+    const context = optionalAiContext();
+    if (!manual && state.optionalAi.autoAttemptContext === context) return false;
+    if (!manual) state.optionalAi.autoAttemptContext = context;
     const evidenceContext = attributeEvidenceContext();
     if (state.attributeEvidence.context !== evidenceContext || state.attributeEvidence.status === "idle"
         || state.attributeEvidence.status === "error") {
       if (!await requestAttributeEvidencePreview()) return false;
+      if (state.step !== 2 || context !== optionalAiContext() || state.optionalAi.status === "loading"
+          || (!manual && state.optionalAi.autoAttemptContext !== context)) return false;
     }
     if (state.attributeEvidence.status === "loading") return false;
     const textResearch = isEvidenceAttributeResearch();
     if (textResearch && (state.attributeEvidence.status !== "ready" || !state.attributeEvidence.previewId
         || state.attributeEvidence.context !== evidenceContext)) return false;
-    if (textResearch && !manual) return false;
     if (!manual && state.optionalAi.attempted) return false;
     const eligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
       .filter((attr) => attr.read_only !== true && (!attr.required || (textResearch && attr.attribute_id === "GENDER")) && !attr.allow_variations);
@@ -5162,9 +5187,9 @@ async function initPlanPage() {
       paintCategoryAttributes($("category-attributes"));
       return false;
     }
-    const context = optionalAiContext();
     if (!state.targetRevision) return false;
-    state.optionalAi = { status: "loading", context, request: state.optionalAi.request + 1, attempted: true, error: "" };
+    state.optionalAi = { status: "loading", context, request: state.optionalAi.request + 1, attempted: true,
+      autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: "" };
     const requestId = state.optionalAi.request;
     paintCategoryAttributes($("category-attributes"));
     applyVariantAiSuggestions();
@@ -5181,7 +5206,7 @@ async function initPlanPage() {
           heroVersionId: state.heroRef,
           description: textResearch ? "" : description,
           evidencePreviewId: textResearch ? state.attributeEvidence.previewId : "",
-          approvedEvidenceIds: textResearch ? approvedEvidenceIds.filter((id) => state.attributeEvidence.claims
+          approvedEvidenceIds: textResearch && manual ? approvedEvidenceIds.filter((id) => state.attributeEvidence.claims
             .some((claim) => claim.evidence_id === id)) : [],
           lockedAttributes: textResearch ? lockedAttributeValues() : {},
           lockedVariantAttributes: textResearch ? lockedVariantAttributeValues() : {},
@@ -5213,7 +5238,7 @@ async function initPlanPage() {
         if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
       }
       state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "",
-        filled: result.filled.length, unfilled,
+        autoAttemptContext: state.optionalAi.autoAttemptContext || "", filled: result.filled.length, unfilled,
         variantAttributes: state.optionalAi.variantAttributes || {},
         unfilledVariant: state.optionalAi.unfilledVariant || {} };
       paintCategoryAttributes($("category-attributes"));
@@ -5238,7 +5263,7 @@ async function initPlanPage() {
         ? "文本＋主图辅助失败，可手动填写或重试。"
         : textResearch ? "文本属性辅助失败，可手动填写或重试。" : "VLM 可选属性识别失败，可手动填写。";
       state.optionalAi = { status: "error", context, request: requestId, attempted: true,
-        error: reason || genericError };
+        autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: reason || genericError };
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return false;
