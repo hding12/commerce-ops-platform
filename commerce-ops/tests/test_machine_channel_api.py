@@ -291,14 +291,16 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
     sys.path.insert(0, str(tests_dir))
     try:
         import test_inventory_api as inventory_tests
+        import test_inventory_allocation_sqlite as allocation_tests
         import test_sqlite_sku_repository as sku_tests
     finally:
         sys.path.remove(str(tests_dir))
 
     from datetime import datetime, timezone
+    from commerce_ops.application.contracts import PermissionDeniedError
     from commerce_ops.application.inventory.service import InventoryCommandService, InventoryQueryService
     from commerce_ops.infrastructure.sqlite import (
-        SQLiteDatabase, SQLiteInventoryLedgerRepository,
+        SQLiteChannelAllocationRepository, SQLiteDatabase, SQLiteInventoryLedgerRepository,
         SQLitePurchaseCostRepository, SQLiteSkuRegistryRepository,
     )
     from commerce_ops.web.api import InventoryApiServices
@@ -317,8 +319,16 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
     costs = SQLitePurchaseCostRepository(database)
 
     class WritableGate:
+        enabled = True
+
         def require_write_allowed(self, context, operation) -> None:
-            return None
+            if not self.enabled:
+                raise PermissionDeniedError(
+                    "inventory writes are disabled in this test",
+                    details={"reason": "maintenance_read_only"},
+                )
+
+    write_gate = WritableGate()
 
     class Clock:
         def now(self):
@@ -328,7 +338,7 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
     services = InventoryApiServices(
         inventory_query=InventoryQueryService(skus=skus, ledger=ledger, costs=costs),
         inventory_commands=InventoryCommandService(
-            ledger=ledger, costs=costs, skus=skus, maintenance_gate=WritableGate(),
+            ledger=ledger, costs=costs, skus=skus, maintenance_gate=write_gate,
         ),
         allocation_query=fake.alloc_query,
         allocation_commands=fake.alloc_commands,
@@ -336,12 +346,14 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
         clock=Clock(),
     )
 
+    identity = SimpleNamespace(
+        actor="machine:sqlite-test", role=Role.EDITOR,
+        scopes=frozenset({"inventory.read", "inventory.write"}),
+    )
+
     class Identity:
         def authenticate(self, token: str):
-            return SimpleNamespace(
-                actor="machine:sqlite-test", role=Role.EDITOR,
-                scopes=frozenset({"inventory.read", "inventory.write"}),
-            )
+            return identity
 
     app = create_app(
         resolve_user_role=FixedUserAccessResolver(dict(inventory_tests.USERS)),
@@ -360,6 +372,14 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
         "action": "stocktake", "internal_sku": internal_sku, "actual_quantity": 10,
         "expected_balance_revision": 1, "reason": "machine sqlite test",
     }
+
+    identity.scopes = frozenset({"inventory.read"})
+    denied_by_scope = client.post(
+        action_url, headers={**headers, "Idempotency-Key": "scope-denied-001"}, json=payload,
+    )
+    assert denied_by_scope.status_code == 403
+    assert denied_by_scope.json()["error"]["details"]["reason"] == "machine_scope_denied"
+    identity.scopes = frozenset({"inventory.read", "inventory.write"})
 
     first = client.post(action_url, headers={**headers, "Idempotency-Key": replay_key}, json=payload)
     assert first.status_code == 200, first.text
@@ -383,21 +403,62 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
     assert stale.status_code == 409
     assert stale.json()["error"]["details"]["reason"] == "balance_revision_conflict"
 
-    below_floor = client.post(
+    allocations = SQLiteChannelAllocationRepository(database)
+    confirmed = allocation_tests._change(
+        "machine-occupancy-confirmed", "machine-occupancy-confirmed-op",
+        allocation_tests._CHANNEL_A, delta=4, sku=internal_sku,
+    )
+    confirmed = allocation_tests._to_queued(allocations, confirmed)
+    allocation_tests._apply_and_commit(
+        allocations, confirmed, allocation_tests.ChannelMutationOutcome.CONFIRMED,
+    )
+    unknown = allocation_tests._change(
+        "machine-occupancy-unknown", "machine-occupancy-unknown-op",
+        allocation_tests._CHANNEL_B, delta=3, sku=internal_sku,
+    )
+    unknown = allocation_tests._to_queued(allocations, unknown)
+    allocation_tests._apply_and_commit(
+        allocations, unknown, allocation_tests.ChannelMutationOutcome.UNKNOWN,
+    )
+    assert sum(row.total_exposure_quantity for row in allocations.get_allocations(internal_sku)) == 7
+
+    below_occupancy_issue = client.post(
         action_url, headers={**headers, "Idempotency-Key": "issue-floor-001"},
         json={
-            "action": "issue", "internal_sku": internal_sku, "quantity": 11,
+            "action": "issue", "internal_sku": internal_sku, "quantity": 4,
             "expected_balance_revision": 2, "reason": "machine floor test",
         },
     )
-    assert below_floor.status_code == 409
-    assert below_floor.json()["error"]["details"]["reason"] == "negative_balance"
+    assert below_occupancy_issue.status_code == 409
+    assert below_occupancy_issue.json()["error"]["details"]["reason"] == "inventory_below_channel_occupancy"
+    below_occupancy_stocktake = client.post(
+        action_url, headers={**headers, "Idempotency-Key": "stocktake-floor-001"},
+        json={
+            "action": "stocktake", "internal_sku": internal_sku, "actual_quantity": 6,
+            "expected_balance_revision": 2, "reason": "machine stocktake floor test",
+        },
+    )
+    assert below_occupancy_stocktake.status_code == 409
+    assert below_occupancy_stocktake.json()["error"]["details"]["reason"] == "inventory_below_channel_occupancy"
     after_floor = client.get(
         f"/machine/v1/products/{product_key}/inventory/skus/{internal_sku}/movements?limit=10",
         headers=headers,
     )
     assert len(after_floor.json()["data"]) == 2
     assert after_floor.json()["data"][-1]["resulting_balance"] == 10
+
+    write_gate.enabled = False
+    maintenance_denied = client.post(
+        action_url, headers={**headers, "Idempotency-Key": "maintenance-denied-001"},
+        json=payload,
+    )
+    assert maintenance_denied.status_code == 403
+    assert maintenance_denied.json()["error"]["details"]["reason"] == "maintenance_read_only"
+    after_maintenance = client.get(
+        f"/machine/v1/products/{product_key}/inventory/skus/{internal_sku}/movements?limit=10",
+        headers=headers,
+    )
+    assert len(after_maintenance.json()["data"]) == 2
 
 
 def test_media_machine_aliases_are_read_only_and_binary_gallery_is_declared() -> None:
