@@ -39,7 +39,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 ## V2 数据根与运行态
 
-商品分类机器访问是用户批准的受限入口，合同与界面能力对照见 [机机访问方案](plans/machine-access/2026-10-04-catalog-v1.md)。必须复用既有 Application 业务约束；新增机器操作须补齐对照、权限与验收，不允许通用透传或绕过生产门禁。
+商品分类机器访问是用户批准的受限入口，合同与界面能力对照见 [机机访问方案](plans/machine-access/2026-10-04-catalog-v1.md)。2026-10-05 用户批准扩展渠道发布与库存机器操作，并明确角色与 scope 映射；实施范围及界面对照见 [渠道与库存合同](plans/machine-access/2026-10-05-channel-inventory-v1.md)。库存修改需用户明确 SKU、动作与数量；界面和机器入口共用库存版本校验。必须复用既有 Application 业务约束；新增机器操作须补齐对照、权限与验收，不允许通用透传或绕过生产门禁。
 
 - 统一环境变量：`COMMERCE_OPS_DATA_ROOT`（正式运行态数据根：Files + SQLite）、`COMMERCE_OPS_SECRETS_ROOT`（凭证/API Key）。
 - CLI / FastAPI / Worker 启动时必须解析到同一数据根，不一致则启动失败；测试必须使用显式临时数据根。

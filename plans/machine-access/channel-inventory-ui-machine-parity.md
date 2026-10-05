@@ -1,0 +1,43 @@
+# 渠道发布与库存：界面/机器能力对照
+
+对应 [实施合同](2026-10-05-channel-inventory-v1.md)。本文件为实施中台账，未有验收证据的行不能解释为已经部署。
+
+## 业务操作
+
+所有机器别名只将下表所列 `/api/v1/` 前缀换成 `/machine/v1/`，复用同一 endpoint 与 Application 依赖。分类原入口不变。
+
+| 界面操作 | 既有 API | 机器 scope | 共用限制 |
+| --- | --- | --- | --- |
+| 选择商品 | GET products/catalog、products/{product_key}/media-workspace | channel.read | 当前商品/Revision、活动 SKU 与安全事实；不返回任意文件 |
+| 查看已选主图 | GET products/{product_key}/hero-versions 及具体版本、所属 gallery/{sha256} | channel.read | 商品归属、版本状态和已有图片读取；不上传或改绑商品主图 |
+| 选择账号/查看计划 | GET channel/accounts/{channel_account_key}、plans/{plan_id}、jobs/{job_id} | channel.read | 本地已登记对象；权限和安全投影不变 |
+| 查询官方类目、属性、尺码表 | GET channel/categories/search、categories/{category_id}/attributes、size-grids | channel.sync | 官方结果、失败/缓存标识；不让 AI 发明正式类目 ID |
+| 查询在线状态 | GET channel/overview、listings/{channel_account_key}/{listing_key} | channel.sync | 只读外部查询；本地存在记录不等于平台真实上线 |
+| 查看原始描述短证据 | POST channel/ai/attribute-evidence-preview | channel.ai | 本地允许清单、当前 Revision/类目/主图上下文绑定；不是整段原文导出 |
+| 属性辅助 | POST channel/ai/optional-attributes | channel.ai | 等待同步响应，人工已有字段/锁定字段保留；短证据逐次选中才发送；建议不自动保存 |
+| 渠道售价 | POST channel/prices | channel.price | CLP 正整数、单账号单 SKU；不推测或跨店复制 |
+| 保存/编辑草稿 | POST channel/plans、PATCH channel/plans/{plan_id} | channel.draft | 同一商品、账号、来源 Revision、成员 SKU、结构及版本约束；非确认不产生发布 |
+| 克隆计划 | POST channel/plans 的 clone_of_plan_id 分支 | channel.publish（另需路由要求） | 原计划状态与克隆规则；不能用 draft scope 冒充 publish |
+| 准备渠道图片 | POST channel/plans/{plan_id}/media/actions | channel.publish | 仅 prepare，真实外部图片上传；不等于修改商品图片 |
+| 确认/取消计划 | POST channel/plans/{plan_id}/actions | channel.publish | 当前检查通过、媒体 READY、库存占用、安全冻结；取消遵循状态机 |
+| 对账 | POST channel/submissions/{submission_id}/actions 的 reconcile | channel.sync | 只读渠道核查 UNKNOWN；不能由此获得重新提交能力 |
+| 重新提交/取消任务 | 同上 resubmit/requeue/cancel | channel.publish | 原有状态机和显式动作，禁止超时自动重试 |
+| 库存/流水 | GET products/{product_key}/inventory-workspace、inventory/skus/{internal_sku}/movements | inventory.read | 商品/SKU 归属、流水有界、余额/占用/版本信息 |
+| 入库/出库/盘点 | POST products/{product_key}/inventory/actions | inventory.write | receive/issue 正整数；stocktake 实盘数非负；理由必需；expected_balance_revision 与事务内校验 |
+| 分配计划 | POST products/{product_key}/inventory/reallocations | inventory.allocate | 绝对目标数量，先减后增、安全占用；返回 DRAFT 不表示已执行完成 |
+
+采购成本写入、商品结构编辑、SKU 创建、主图改绑、原始描述编辑、凭证管理、订单/买家均未开放。库存动作不能借共用端点提交 record_cost。
+
+## 原有 UI 行为的等价要求
+
+- `BRAND` 按官方值域选择已确认品牌；缺品牌优先合法通用品牌，允许自定义时使用 `Genérica`。不允许自定义且无通用选项则明确缺失。
+- `MODEL` 按用户决定/事实及已有 UI 规则处理，显式清空必须保留，不能被辅助重新覆盖。
+- SKU 建议按 internal_sku/variant 身份对应；主图只代表绑定变体。非空人工值不被模型覆盖；必填、只读、枚举、自定义和变体维度限制均需核对。
+- 保存前先等待当前上下文的辅助完成；更换商品、Revision、类目或主图后，不得采用旧结果。
+- 列表全局属性与逐 SKU 属性必须区分；同色多尺码合法，不能只按颜色误判重复；本批需要尺码处理的商品暂缓。
+- 库存修改必须先展示原值、动作、目标/差额和占用影响，用户明确数量后提交；不能使用其它商品历史的数量。版本冲突重新读取并确认，不能自动用新版本覆盖旧请求。
+- 同一逻辑请求必须保存原 body 和幂等 key；结果未知先读回。API 幂等不等于可用新 key 任意重复发布。
+
+## 验收记录要求
+
+记录精确提交、测试命令/退出码、合成 fixture、机器/界面读回结果、生产部署版本、首件真实商品结果。真实商品资料与凭证不写入仓库文档；正式操作证据放在权限受限运行目录。

@@ -14,7 +14,7 @@
 
 
 - 商品库多级导航分类使用独立 SQLite 运营元数据与原子审计；单件/批量归类须经 Application、PRODUCT_WRITE 与维护门禁，类目树管理须 ADMIN。分类调整不改 Product Revision/渠道计划；只读查询可返回保守确定性建议但不得落库或调用模型。
-- 用户批准的商品分类机器入口见 [合同](../plans/machine-access/2026-10-04-catalog-v1.md) 和 [界面对照](../plans/machine-access/catalog-ui-machine-parity.md)。机器只能调用显式注册的分类操作，共用上述业务限制；独立凭证与 scope 只能收窄权限。远程 `ops` 客户端不直连 Repository；签发/撤销仍属 Admin 维护，不能把 scope 解释为其它业务权限。
+- 用户批准的商品分类机器入口见 [合同](../plans/machine-access/2026-10-04-catalog-v1.md) 和 [界面对照](../plans/machine-access/catalog-ui-machine-parity.md)。机器只能调用显式注册的操作，共用上述业务限制；2026-10-05 用户批准的渠道发布与库存扩展见 [合同](../plans/machine-access/2026-10-05-channel-inventory-v1.md) 及 [界面对照](../plans/machine-access/channel-inventory-ui-machine-parity.md)，旧分类凭证不扩权；独立凭证与 scope 只能收窄权限。远程 `ops` 客户端不直连 Repository；签发/撤销仍属 Admin 维护，不能把 scope 解释为其它业务权限。
 
 ## 按任务读取
 
