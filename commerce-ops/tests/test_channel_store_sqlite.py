@@ -34,6 +34,7 @@ root / workspace / state / secrets / 日志 / 网络。
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import threading
 
 import pytest
@@ -156,12 +157,15 @@ class AllowWriteGate:
         return None
 
 
+_request_key_counter = itertools.count(1)
+
+
 def ctx_for(role: Role, actor: str = "alice") -> ExecutionContext:
     return ExecutionContext(
         actor=actor,
         source=Source.WEB,
         capabilities=capabilities_for_role(role),
-        idempotency_key=f"idem-{actor}",
+        idempotency_key=f"idem-{actor}-{next(_request_key_counter)}",
     )
 
 
@@ -178,7 +182,18 @@ def ctx_writer(actor: str = "publisher-1") -> ExecutionContext:
                 Capability.CHANNEL_SYNC,
             }
         ),
-        idempotency_key=f"idem-{actor}",
+        idempotency_key=f"idem-{actor}-{next(_request_key_counter)}",
+    )
+
+
+def _request_context(context: ExecutionContext, request_suffix: str) -> ExecutionContext:
+    return ExecutionContext(
+        actor=context.actor,
+        source=context.source,
+        capabilities=context.capabilities,
+        request_id=context.request_id,
+        idempotency_key=f"{context.idempotency_key}:{request_suffix}",
+        triggered_by=context.triggered_by,
     )
 
 
@@ -441,7 +456,7 @@ def confirm_scenario(
     writer = ctx_writer()
     for member in members:
         svc.set_channel_price(
-            writer,
+            _request_context(writer, f"price:{member.internal_sku}:{member.price_clp}"),
             channel_account_key=account_key,
             internal_sku=member.internal_sku,
             amount=price_amount,
@@ -491,7 +506,8 @@ def per_sku_confirm_scenario(
     writer = ctx_writer()
     for member in members:
         svc.set_channel_price(
-            writer, channel_account_key=_ACCOUNT, internal_sku=member.internal_sku,
+            _request_context(writer, f"price:{member.internal_sku}:{member.price_clp}"),
+            channel_account_key=_ACCOUNT, internal_sku=member.internal_sku,
             amount=member.price_clp, occurred_at=t(5),
         )
     svc.create_plan_draft(
@@ -656,7 +672,8 @@ def test_store_per_sku_single_document_fail_closed(db_path: str) -> None:
     writer = ctx_writer()
     members = (make_member(_SKU), make_member(_SKU2, price=9990))
     for member in members:
-        svc.set_channel_price(writer, channel_account_key=_ACCOUNT,
+        svc.set_channel_price(_request_context(writer, f"price:{member.internal_sku}"),
+                              channel_account_key=_ACCOUNT,
                               internal_sku=member.internal_sku,
                               amount=member.price_clp, occurred_at=t(5))
     svc.create_plan_draft(
@@ -1062,14 +1079,14 @@ def test_store_list_prices_for_account_is_account_scoped_and_stable(db_path: str
     _, store = build_env(db_path)
     svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
     writer = ctx_writer()
-    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU,
+    svc.set_channel_price(_request_context(writer, "price:sku-1:first"), channel_account_key=_ACCOUNT, internal_sku=_SKU,
                           amount=10000, occurred_at=t(5))
-    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU2,
+    svc.set_channel_price(_request_context(writer, "price:sku-2:first"), channel_account_key=_ACCOUNT, internal_sku=_SKU2,
                           amount=11000, occurred_at=t(6))
     # 同刻同 SKU 追加：同 occurred_at 两条 → 以 price_record_seq 稳定定序。
-    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU,
+    svc.set_channel_price(_request_context(writer, "price:sku-1:second"), channel_account_key=_ACCOUNT, internal_sku=_SKU,
                           amount=12000, occurred_at=t(7))
-    svc.set_channel_price(writer, channel_account_key=_ACCOUNT, internal_sku=_SKU,
+    svc.set_channel_price(_request_context(writer, "price:sku-1:third"), channel_account_key=_ACCOUNT, internal_sku=_SKU,
                           amount=99999, note="dup-time", occurred_at=t(7))
 
     rows = store.list_prices_for_account(_ACCOUNT)
