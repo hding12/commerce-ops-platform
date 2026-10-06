@@ -815,17 +815,27 @@ export function captureSizeGridHandoffValues(state, root = document) {
   state.attributes ||= {};
   for (const input of root.querySelectorAll("[data-attr]")) {
     const id = input.dataset?.attr || input.getAttribute("data-attr");
-    if (id) state.attributes[id] = input.value;
+    if (!id) continue;
+    const value = input.value ?? "";
+    const changed = (state.attributes[id] ?? "") !== value;
+    state.attributes[id] = value;
+    if (changed) {
+      state.attributeSources ||= {};
+      state.attributeSources[id] = "manual";
+      state.autoAttributes?.delete?.(id);
+    }
   }
   state.variationAttributes ||= {};
   for (const input of root.querySelectorAll("[data-var-sku][data-var-attr]")) {
     const sku = input.dataset?.varSku || input.getAttribute("data-var-sku");
     const attr = input.dataset?.varAttr || input.getAttribute("data-var-attr");
     if (!sku || !attr) continue;
+    const value = input.value ?? "";
+    const changed = (state.variationAttributes[sku]?.[attr] ?? "") !== value;
     state.variationAttributes[sku] ||= {};
-    if (input.value) state.variationAttributes[sku][attr] = input.value;
+    if (value) state.variationAttributes[sku][attr] = value;
     else delete state.variationAttributes[sku][attr];
-    if (!input.readOnly) {
+    if (changed && !input.readOnly) {
       state.variationAttributeSources ||= {};
       state.variationAttributeSources[sku] ||= {};
       state.variationAttributeSources[sku][attr] = "manual";

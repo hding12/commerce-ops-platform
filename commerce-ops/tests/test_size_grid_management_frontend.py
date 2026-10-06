@@ -181,16 +181,32 @@ def test_size_grid_handoff_captures_live_form_dom_values_even_before_blur():
     assert match, "live DOM handoff snapshot helper is missing"
     harness = match.group(0).replace("export function", "function", 1) + '''
 const title = {value:"Fresh title"}; const description = {value:"Fresh description"};
-const attrs = [{dataset:{attr:"GENDER"},value:"female",getAttribute(){return "GENDER";}}];
-const variants = [{dataset:{varSku:"SKU-1",varAttr:"COLOR"},value:"Verde",readOnly:false,
-  getAttribute(name){return name === "data-var-sku" ? "SKU-1" : "COLOR";}}];
+const attrs = [
+  {dataset:{attr:"GENDER"},value:"female",getAttribute(){return "GENDER";}},
+  {dataset:{attr:"MODEL"},value:"model-ai",getAttribute(){return "MODEL";}},
+  {dataset:{attr:"SIZE"},value:"",getAttribute(){return "SIZE";}},
+];
+const variants = [
+  {dataset:{varSku:"SKU-1",varAttr:"COLOR"},value:"Verde",readOnly:false,
+    getAttribute(name){return name === "data-var-sku" ? "SKU-1" : "COLOR";}},
+  {dataset:{varSku:"SKU-1",varAttr:"MODEL"},value:"model-ai",readOnly:false,
+    getAttribute(name){return name === "data-var-sku" ? "SKU-1" : "MODEL";}},
+  {dataset:{varSku:"SKU-1",varAttr:"SIZE"},value:"",readOnly:false,
+    getAttribute(name){return name === "data-var-sku" ? "SKU-1" : "SIZE";}},
+];
 const root = {getElementById(id){return id === "plan-title-input" ? title : id === "plan-description-input" ? description : null;},
   querySelectorAll(selector){return selector === "[data-attr]" ? attrs : variants;}};
-const state = {title:"Old title",description:"Old description",attributes:{GENDER:"old"},variationAttributes:{"SKU-1":{}},variationAttributeSources:{}};
+const state = {title:"Old title",description:"Old description",attributes:{GENDER:"old",MODEL:"model-ai",SIZE:"old-size"},
+  attributeSources:{GENDER:"suggested",MODEL:"ai",SIZE:"suggested"},autoAttributes:new Set(["MODEL","SIZE"]),
+  variationAttributes:{"SKU-1":{MODEL:"model-ai",SIZE:"old-size"}},
+  variationAttributeSources:{"SKU-1":{COLOR:"suggested",MODEL:"ai",SIZE:"suggested"}}};
 captureSizeGridHandoffValues(state,root);
 if (state.title !== "Fresh title" || state.description !== "Fresh description") throw Error("handoff retained stale text state");
-if (state.attributes.GENDER !== "female" || state.variationAttributes["SKU-1"].COLOR !== "Verde") throw Error("handoff lost live attribute values");
-if (state.variationAttributeSources["SKU-1"].COLOR !== "manual") throw Error("manual variation source was not preserved");
+if (state.attributes.GENDER !== "female" || state.attributes.SIZE !== "" || state.variationAttributes["SKU-1"].COLOR !== "Verde") throw Error("handoff lost live attribute values");
+if (state.attributeSources.GENDER !== "manual" || state.attributeSources.SIZE !== "manual") throw Error("edited or cleared product attribute was not marked manual");
+if (state.attributeSources.MODEL !== "ai" || !state.autoAttributes.has("MODEL")) throw Error("unchanged product attribute source was overwritten");
+if (state.variationAttributeSources["SKU-1"].COLOR !== "manual" || state.variationAttributeSources["SKU-1"].SIZE !== "manual") throw Error("edited or cleared variation was not marked manual");
+if (state.variationAttributeSources["SKU-1"].MODEL !== "ai") throw Error("unchanged variation source was overwritten");
 '''
     result = subprocess.run(["node", "--input-type=module", "-e", harness], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
