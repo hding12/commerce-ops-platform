@@ -137,6 +137,7 @@ from .api.channel import (
     PlanPayloadComposer,
     create_channel_router,
 )
+from .api.size_grids import SizeGridService, create_size_grids_router
 # Media 组合内部：五个 Router 工厂与六字段 runtime Protocol 直接从各 ``media_*``
 # 具体模块导入（供组合装配与构造期校验使用），不经 ``web.api`` 根公开。
 from .api.media_detail import (
@@ -268,6 +269,12 @@ def _validate_channel_composition(
                 "field": "channel_services.optional_attributes",
                 "reason": "dependency_invalid",
             },
+        )
+    size_grid_management = channel_services.size_grid_management
+    if size_grid_management is not None and not isinstance(size_grid_management, SizeGridService):
+        raise ConfigurationError(
+            "channel_services.size_grid_management must satisfy SizeGridService",
+            details={"field": "channel_services.size_grid_management", "reason": "dependency_invalid"},
         )
 
 
@@ -728,6 +735,8 @@ def create_app(
                 clock=channel_services.clock,
             )
         )
+        if channel_services.size_grid_management is not None:
+            app.include_router(create_size_grids_router(channel_services.size_grid_management))
     if machine_identity is not None:
         from .api.machine_operations import create_machine_operations_router
         mounted_operations = create_machine_operations_router(app)

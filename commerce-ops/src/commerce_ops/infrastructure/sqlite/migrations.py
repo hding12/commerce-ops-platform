@@ -3792,6 +3792,72 @@ BEFORE DELETE ON channel_command_idempotency
 BEGIN SELECT RAISE(ABORT, 'channel command receipt is immutable'); END
 """
 
+_SIZE_GRID_DRAFTS_DDL = """
+CREATE TABLE size_grid_drafts (
+    draft_id TEXT PRIMARY KEY NOT NULL CHECK (draft_id <> ''),
+    channel_account_key TEXT NOT NULL CHECK (channel_account_key <> ''),
+    category_id TEXT NOT NULL CHECK (category_id <> ''),
+    domain_id TEXT,
+    name TEXT NOT NULL CHECK (name <> ''),
+    template_attributes_json TEXT NOT NULL CHECK (template_attributes_json <> ''),
+    rows_json TEXT NOT NULL CHECK (rows_json <> ''),
+    measure_type TEXT CHECK (measure_type IS NULL OR measure_type IN ('BODY_MEASURE', 'CLOTHING_MEASURE')),
+    schema_fingerprint TEXT NOT NULL CHECK (length(schema_fingerprint) = 64),
+    preview_json TEXT,
+    version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+    created_by TEXT NOT NULL CHECK (created_by <> ''),
+    updated_by TEXT NOT NULL CHECK (updated_by <> ''),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT
+"""
+_SIZE_GRID_MANAGED_DDL = """
+CREATE TABLE size_grid_managed (
+    channel_account_key TEXT NOT NULL CHECK (channel_account_key <> ''),
+    grid_id TEXT NOT NULL CHECK (grid_id <> ''),
+    category_id TEXT NOT NULL CHECK (category_id <> ''),
+    domain_id TEXT NOT NULL CHECK (domain_id <> ''),
+    name TEXT NOT NULL CHECK (name <> ''),
+    remote_fingerprint TEXT NOT NULL CHECK (length(remote_fingerprint) = 64),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+    updated_by TEXT NOT NULL CHECK (updated_by <> ''),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (channel_account_key, grid_id)
+) STRICT
+"""
+_SIZE_GRID_OPERATIONS_DDL = """
+CREATE TABLE size_grid_operations (
+    operation_id TEXT PRIMARY KEY NOT NULL CHECK (operation_id <> ''),
+    kind TEXT NOT NULL CHECK (kind IN ('create', 'rename')),
+    channel_account_key TEXT NOT NULL CHECK (channel_account_key <> ''),
+    category_id TEXT NOT NULL CHECK (category_id <> ''),
+    grid_id TEXT,
+    draft_id TEXT,
+    idempotency_key TEXT NOT NULL UNIQUE CHECK (idempotency_key <> ''),
+    request_fingerprint TEXT NOT NULL CHECK (length(request_fingerprint) = 64),
+    request_json TEXT NOT NULL CHECK (request_json <> ''),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed', 'unknown')),
+    result_json TEXT,
+    error_json TEXT,
+    actor TEXT NOT NULL CHECK (actor <> ''),
+    version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) STRICT
+"""
+_SIZE_GRID_LOCAL_IDEMPOTENCY_DDL = """
+CREATE TABLE size_grid_local_idempotency (
+    actor TEXT NOT NULL CHECK (actor <> ''),
+    action TEXT NOT NULL CHECK (action <> ''),
+    idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+    request_fingerprint TEXT NOT NULL CHECK (length(request_fingerprint) = 64),
+    result_json TEXT NOT NULL CHECK (result_json <> ''),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (actor, action, idempotency_key)
+) STRICT
+"""
+
 
 # ---------------------------------------------------------------- 注册表
 
@@ -4142,6 +4208,18 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _CHANNEL_COMMAND_IDEMPOTENCY_DDL,
             _CHANNEL_COMMAND_IDEMPOTENCY_NO_UPDATE_DDL,
             _CHANNEL_COMMAND_IDEMPOTENCY_NO_DELETE_DDL,
+        ),
+    ),
+    SchemaMigration(
+        version=23,
+        name="create-size-grid-management-state",
+        statements=(
+            _SIZE_GRID_DRAFTS_DDL,
+            _SIZE_GRID_MANAGED_DDL,
+            _SIZE_GRID_OPERATIONS_DDL,
+            _SIZE_GRID_LOCAL_IDEMPOTENCY_DDL,
+            "CREATE INDEX size_grid_drafts_by_account ON size_grid_drafts(channel_account_key, updated_at)",
+            "CREATE INDEX size_grid_operations_by_draft ON size_grid_operations(draft_id, created_at)",
         ),
     ),
 )

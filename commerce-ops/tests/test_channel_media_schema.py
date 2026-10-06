@@ -171,11 +171,11 @@ def _insert_pending(
         conn.close()
 
 
-# ------------------------------------------------------------ 注册表（v16 index15 / v17 历史 / v22 尾版）
+# ------------------------------------------------------------ 注册表（v16 index15 / v17 历史 / v23 尾版）
 
 
 def test_registry_is_contiguous_and_v17_write_authorization_is_preserved() -> None:
-    """完整注册表连续；migration 16/17/19 历史身份保留，当前尾版为 migration 22。"""
+    """完整注册表连续；migration 16/17/19 历史身份保留，当前尾版为 migration 23。"""
     registered = get_migrations()
     assert [migration.version for migration in registered] == list(range(1, len(registered) + 1))
     assert len({migration.name for migration in registered}) == len(registered)
@@ -190,8 +190,8 @@ def test_registry_is_contiguous_and_v17_write_authorization_is_preserved() -> No
     assert registered[16].name == _V17_NAME
     assert registered[18].version == 19
     assert registered[18].name == "enable-aborted-product-apply-mutations"
-    assert registered[-1].version == 22
-    assert registered[-1].name == "create-channel-command-idempotency"
+    assert registered[-1].version == 23
+    assert registered[-1].name == "create-size-grid-management-state"
     # 重建校验：checksum 由语句文本稳定派生，注册与重建一致（历史不改写）。
     rebuilt = tuple(
         SchemaMigration(version=m.version, name=m.name, statements=m.statements)

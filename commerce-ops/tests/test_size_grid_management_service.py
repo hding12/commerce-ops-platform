@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+
+from commerce_ops.application.channel.size_grid_management import SizeGridManagement
+from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
+from commerce_ops.application.contracts.errors import (
+    ConfigurationError, ConflictError, IdempotencyConflictError, NotFoundError, PermissionDeniedError,
+)
+from commerce_ops.application.system import MaintenanceWriteGate
+from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
+from commerce_ops.infrastructure.system import SQLiteSystemStateAuditRepository, SQLiteSystemStateRepository
+
+
+@dataclass(frozen=True)
+class Account:
+    channel_account_key: str
+
+
+class Accounts:
+    def get_account(self, key: str):
+        return Account(key) if key in {"acct-a", "acct-b"} else None
+
+
+class Gate:
+    def __init__(self):
+        self.allowed = True
+        self.calls = []
+
+    def require_write_allowed(self, context, operation):
+        self.calls.append(operation)
+        if not self.allowed:
+            raise PermissionDeniedError("maintenance read only", details={"reason": "maintenance_read_only"})
+
+    def require_write_allowed_in_transaction(self, context, operation, connection):
+        self.require_write_allowed(context, operation)
+
+
+class FakeAdapter:
+    def __init__(self, *, fail_create=False):
+        self.fail_create = fail_create
+        self.create_calls = 0
+        self.grids = []
+
+    def size_grid_schema(self, account, category_id, *, template_attributes):
+        return {
+            "category_id": category_id, "domain_id": "MLC-TSHIRTS", "site_id": "MLC",
+            "enabled": True, "required": True, "supported": True, "unsupported_reason": None,
+            "missing_template_attribute_ids": [],
+            "template_attributes": [{"id": "GENDER", "name": "Género", "value_type": "list",
+                                     "required": True, "read_only": False,
+                                     "values": [{"id": "female", "name": "Mujer"}],
+                                     "units": [], "supported_measure_types": [],
+                                     "description_zh": "选择官方值"}],
+            "filter_fields": [], "row_fields": [
+                {"id": "SIZE", "name": "Talla", "value_type": "string", "required": True,
+                 "read_only": False, "values": [], "units": [],
+                 "supported_measure_types": [], "description_zh": "尺码"},
+                {"id": "FILTRABLE_SIZE", "name": "Talla filtrable", "value_type": "list",
+                 "required": True, "read_only": False,
+                 "values": [{"id": "size-s", "name": "S"}], "units": [],
+                 "supported_measure_types": [], "description_zh": "官方尺码"},
+                {"id": "CHEST_FROM", "name": "Pecho", "value_type": "number_unit", "required": True,
+                 "read_only": False, "values": [], "units": ["cm"],
+                 "supported_measure_types": ["BODY_MEASURE"], "description_zh": "胸围"},
+            ], "supported_measure_types": ["BODY_MEASURE"],
+        }
+
+    def discover_size_grids(self, account, category_id, *, grid_id=None, template_attributes=None):
+        values = [grid for grid in self.grids if grid_id is None or grid["grid_id"] == grid_id]
+        return {"category_id": category_id, "grids": values, "retrieved_at": "2026-10-06T00:00:00+00:00"}
+
+    def preview_size_grid(self, account, category_id, *, name, template_attributes, rows, measure_type):
+        payload = {
+            "names": {"MLC": name}, "domain_id": "TSHIRTS", "site_id": "MLC",
+            "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer", "struct": None}]}],
+            "rows": [{"attributes": [
+                {"id": "SIZE", "values": [{"id": "S", "name": "S", "struct": None}]},
+                {"id": "FILTRABLE_SIZE", "values": [{"id": "size-s", "name": "S", "struct": None}]},
+                {"id": "CHEST_FROM", "values": [{"id": "CHEST_FROM", "name": "82 cm", "struct": {"number": 82, "unit": "cm"}}]},
+            ]}],
+        }
+        return {"valid": True, "payload": payload, "name": name, "domain_id": "MLC-TSHIRTS",
+                "site_id": "MLC", "measure_type": measure_type, "errors": [], "warnings": []}
+
+    def create_size_grid(self, account, preview):
+        self.create_calls += 1
+        grid = {"grid_id": "grid-1", "name": "Tallas tienda", "domain_id": "TSHIRTS", "site_id": "MLC",
+                "measure_type": "BODY_MEASURE",
+                "filters": {"GENDER": [{"id": "female", "name": "Mujer", "struct": None}]},
+                "rows": [{"row_id": "grid-1:1", "size": "S",
+                          "filtrable_size": [{"id": "size-s", "name": "S", "struct": None}],
+                          "measurements": {"CHEST_FROM": [{"id": "CHEST_FROM", "name": "82 cm",
+                                                               "struct": {"number": 82, "unit": "cm"}}]}}]}
+        self.grids = [grid]
+        if self.fail_create:
+            raise TimeoutError("synthetic lost response")
+        return grid
+
+
+def setup(tmp_path, *, role=Role.PUBLISHER, adapter=None):
+    database = SQLiteDatabase(tmp_path / "size-grid.sqlite")
+    database.migrate()
+    gate = Gate()
+    store = SQLiteSizeGridManagementStore(database, gate)
+    adapter = adapter or FakeAdapter()
+    service = SizeGridManagement(adapter, store, Accounts(), gate,
+                                 id_factory=iter([f"id-{i}" for i in range(1, 40)]).__next__)
+    caps = capabilities_for_role(role)
+    def context(key, *, actor="user:test"):
+        return ExecutionContext(actor=actor, source=Source.WEB, capabilities=caps, idempotency_key=key)
+    return database, store, gate, adapter, service, context
+
+
+def create_draft(service, context):
+    return service.create_draft(context("draft-key"), account_key="acct-a", category_id="MLC158467",
+        name="Tallas tienda", template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "S", "FILTRABLE_SIZE": ["size-s"], "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE")
+
+
+def test_draft_preview_are_cas_idempotent_and_audited_in_same_database(tmp_path):
+    database, store, _gate, _adapter, service, context = setup(tmp_path)
+    draft = create_draft(service, context)
+    replay = create_draft(service, context)
+    assert draft["draft_id"] == replay["draft_id"] and draft["version"] == 1
+    preview_result = service.preview(context("preview-key"), draft["draft_id"], expected_version=1)
+    assert preview_result["preview"]["valid"] is True
+    assert preview_result["draft"]["version"] == 1
+    replay_preview = service.preview(context("preview-key"), draft["draft_id"], expected_version=1)
+    assert replay_preview["preview"]["preview_id"] == preview_result["preview"]["preview_id"]
+    with pytest.raises(ConflictError):
+        service.patch_draft(context("patch-key"), draft["draft_id"], expected_version=7, changes={"name": "new"})
+    updated = service.patch_draft(context("patch-key"), draft["draft_id"], expected_version=1, changes={"name": "Nuevo"})
+    assert updated["version"] == 2 and updated["preview"] is None
+    conn = database.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM audit_events WHERE action LIKE 'size_grid.%'").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM size_grid_local_idempotency").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
+def test_publish_claim_is_one_shot_and_reconcile_requires_complete_account_scoped_match(tmp_path):
+    _, store, _, adapter, service, context = setup(tmp_path, adapter=FakeAdapter(fail_create=True))
+    draft = create_draft(service, context)
+    preview = service.preview(context("preview-key"), draft["draft_id"], expected_version=1)["preview"]
+    operation = service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                                preview_id=preview["preview_id"])
+    assert operation["status"] == "unknown" and adapter.create_calls == 1
+    replay = service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                             preview_id=preview["preview_id"])
+    assert replay["operation_id"] == operation["operation_id"] and adapter.create_calls == 1
+    with pytest.raises(ConflictError):
+        service.publish(context("different-key"), draft["draft_id"], expected_version=1,
+                        preview_id=preview["preview_id"])
+    reconciled = service.reconcile(context("reconcile-key"), operation["operation_id"],
+                                   expected_version=operation["version"])
+    assert reconciled["status"] == "succeeded", reconciled.get("error")
+
+
+def test_publish_rejects_maintenance_before_claim_and_cross_account_missing(tmp_path):
+    _db, store, gate, adapter, service, context = setup(tmp_path)
+    draft = create_draft(service, context)
+    preview = service.preview(context("preview-key"), draft["draft_id"], expected_version=1)["preview"]
+    gate.allowed = False
+    with pytest.raises(PermissionDeniedError):
+        service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                        preview_id=preview["preview_id"])
+    assert adapter.create_calls == 0
+    assert store.list_managed("acct-b", "MLC158467") == []
+    with pytest.raises(NotFoundError):
+        service.get_grid(context("read-key"), "unknown-account", "MLC158467", "grid-1")
+
+
+def test_same_idempotency_key_with_different_local_request_conflicts(tmp_path):
+    _db, _store, _gate, _adapter, service, context = setup(tmp_path)
+    create_draft(service, context)
+    with pytest.raises(IdempotencyConflictError):
+        service.create_draft(context("draft-key"), account_key="acct-a", category_id="MLC158467",
+            name="Different", template_attributes={"GENDER": "female"}, rows=[{"SIZE": "M"}],
+            measure_type="BODY_MEASURE")
+
+
+def test_transactional_gate_uses_locked_state_and_fails_closed(tmp_path):
+    database = SQLiteDatabase(tmp_path / "gate.sqlite")
+    database.migrate()
+    state_repository = SQLiteSystemStateRepository(database)
+    gate = MaintenanceWriteGate(
+        system_state_repository=state_repository,
+        state_audit_repository=SQLiteSystemStateAuditRepository(database),
+        audit_repository=SQLiteAuditEventRepository(database),
+    )
+    actor = ExecutionContext(actor="admin:test", source=Source.CLI,
+                             capabilities=capabilities_for_role(Role.ADMIN))
+
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            with pytest.raises(PermissionDeniedError):
+                gate.require_write_allowed_in_transaction(actor, "size_grid.publish", conn)
+    finally:
+        conn.close()
+
+    # Corrupt/unknown persisted modes fail closed through both entry points.
+    conn = database.connect()
+    try:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        with database.transaction(conn):
+            conn.execute("INSERT INTO system_state(id, mode) VALUES (1, 'unknown-mode')")
+    finally:
+        conn.close()
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            with pytest.raises(ConfigurationError):
+                gate.require_write_allowed_in_transaction(actor, "size_grid.publish", conn)
+    finally:
+        conn.close()
+    with pytest.raises(ConfigurationError):
+        gate.require_write_allowed(actor, "size_grid.publish")

@@ -107,8 +107,8 @@ def _row(path: str) -> sqlite3.Row | None:
 
 def test_registry_preserves_version_17_write_authorization() -> None:
     registered = get_migrations()
-    assert registered[-1].version == 22
-    assert registered[-1].name == "create-channel-command-idempotency"
+    assert registered[-1].version == 23
+    assert registered[-1].name == "create-size-grid-management-state"
     assert registered[19].version == 20
     assert registered[19].name == "create-catalog-taxonomy-classifications"
     assert registered[18].version == 19

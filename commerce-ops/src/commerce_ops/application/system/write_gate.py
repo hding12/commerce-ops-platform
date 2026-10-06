@@ -61,6 +61,7 @@ from commerce_ops.application.contracts import (
     ensure_aware_datetime,
 )
 from commerce_ops.application.contracts.errors import (
+    ConfigurationError,
     InvalidArgumentError,
     InvalidStateError,
     PermissionDeniedError,
@@ -326,6 +327,35 @@ class MaintenanceWriteGate:
             )
         cleaned_operation = _validate_operation(operation)
         state = self._system_state_repository.get()
+        if state.mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY:
+            if cleaned_operation not in MAINTENANCE_READ_ONLY_ALLOWLIST:
+                raise PermissionDeniedError(
+                    "operation is not allowed while the system is in maintenance read-only mode",
+                    details={"reason": "maintenance_read_only"},
+                )
+
+    def require_write_allowed_in_transaction(
+        self, context: ExecutionContext, operation: str, connection: object,
+    ) -> None:
+        """Apply the same maintenance policy using the caller's locked SQLite transaction.
+
+        This narrow seam is for an operation claim whose persisted intent must be
+        ordered atomically with the system's maintenance state. Capability checks
+        remain the Application use case's responsibility, as in the existing gate.
+        """
+        if not isinstance(context, ExecutionContext):
+            raise InvalidArgumentError(
+                "context must be an ExecutionContext",
+                details={"field": "context", "reason": "invalid_type"},
+            )
+        cleaned_operation = _validate_operation(operation)
+        read_locked = getattr(self._system_state_repository, "get_from_connection", None)
+        if not callable(read_locked):
+            raise ConfigurationError(
+                "system state repository cannot read within a transaction",
+                details={"reason": "transactional_state_read_unavailable"},
+            )
+        state = read_locked(connection)
         if state.mode is SystemRuntimeMode.MAINTENANCE_READ_ONLY:
             if cleaned_operation not in MAINTENANCE_READ_ONLY_ALLOWLIST:
                 raise PermissionDeniedError(

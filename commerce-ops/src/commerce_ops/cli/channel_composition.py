@@ -732,6 +732,28 @@ def build_channel_api_services(
             clock_now=clock_now,
         )
 
+        # 尺码表管理复用同一 Mercado Adapter、账号 reader、SQLite 与正式维护门禁。
+        # adapter 尚未实现窄接口时整组关闭；不会以旧的静态 SizeGridResult 猜新品类。
+        from commerce_ops.application.channel.accounts import Channel
+        from commerce_ops.application.channel.size_grid_management import SizeGridManagement
+        from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
+
+        mercado_bridge = real_adapters.get(Channel.MERCADO_LIBRE)
+        mercado_grid_adapter = getattr(mercado_bridge, "_adapter", None)
+        required_grid_methods = ("size_grid_schema", "discover_size_grids", "preview_size_grid",
+                                 "create_size_grid", "rename_size_grid")
+        size_grid_management = (
+            SizeGridManagement(
+                mercado_grid_adapter,
+                SQLiteSizeGridManagementStore(runtime.database, runtime.maintenance_gate),
+                reader,
+                runtime.maintenance_gate,
+            )
+            if mercado_grid_adapter is not None and all(
+                callable(getattr(mercado_grid_adapter, method, None)) for method in required_grid_methods
+            ) else None
+        )
+
         # ---- 组装 bundle 并逐字段窄校验（web.api.channel Router 词表） ------
         bundle = ChannelApiServices(
             query=query,
@@ -744,6 +766,7 @@ def build_channel_api_services(
             ai=ai,
             media_preparation=media_preparation,
             optional_attributes=optional_attributes,
+            size_grid_management=size_grid_management,
             clock=resolved_clock,
         )
     except Exception as exc:  # noqa: BLE001 - 依赖结构违约统一 fail-closed
@@ -832,6 +855,14 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
                 "reason": "dependency_invalid",
             },
         )
+    size_grid_management = getattr(bundle, "size_grid_management", None)
+    if size_grid_management is not None:
+        from commerce_ops.web.api.size_grids import SizeGridService
+        if not isinstance(size_grid_management, SizeGridService):
+            raise ConfigurationError(
+                "channel_services.size_grid_management must satisfy SizeGridService",
+                details={"field": "channel_services.size_grid_management", "reason": "dependency_invalid"},
+            )
 
 
 __all__ = [

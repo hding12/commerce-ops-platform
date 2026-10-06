@@ -65,6 +65,23 @@ class SQLiteSystemStateRepository:
         finally:
             conn.close()
 
+    def get_from_connection(self, connection: sqlite3.Connection) -> SystemRuntimeState:
+        """读取调用方已锁定事务中的状态，供claim与维护模式切换线性化。"""
+        if not isinstance(connection, sqlite3.Connection):
+            raise InvalidArgumentError(
+                "an active SQLite connection is required",
+                details={"field": "connection", "reason": "invalid_type"},
+            )
+        try:
+            row = connection.execute(
+                "SELECT mode, updated_at, updated_by, reason FROM system_state WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                return SystemRuntimeState.default()
+            return self._decode(row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+
     # ------------------------------------------------------------ replace
 
     def replace(self, state: SystemRuntimeState) -> None:
