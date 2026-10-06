@@ -116,6 +116,7 @@ class SQLiteSizeGridManagementStore:
                 replay = self._local_replay(conn, context, "draft.create", idem_request)
                 if replay is not None:
                     return replay
+                self._write_gate.require_write_allowed_in_transaction(context, "size_grid.draft", conn)
                 conn.execute(
                     "INSERT INTO size_grid_drafts(draft_id,channel_account_key,category_id,domain_id,name,"
                     "template_attributes_json,rows_json,measure_type,schema_fingerprint,preview_json,version,"
@@ -164,6 +165,7 @@ class SQLiteSizeGridManagementStore:
                 replay = self._local_replay(conn, context, "draft.update", request)
                 if replay is not None:
                     return replay
+                self._write_gate.require_write_allowed_in_transaction(context, "size_grid.draft", conn)
                 current = conn.execute("SELECT * FROM size_grid_drafts WHERE draft_id=?", (draft_id,)).fetchone()
                 if current is None:
                     raise NotFoundError("size-grid draft was not found", details={"reason": "draft_not_found"})
@@ -208,6 +210,7 @@ class SQLiteSizeGridManagementStore:
                 replay = self._local_replay(conn, context, "draft.preview", request)
                 if replay is not None:
                     return replay
+                self._write_gate.require_write_allowed_in_transaction(context, "size_grid.draft", conn)
                 row = conn.execute("SELECT * FROM size_grid_drafts WHERE draft_id=?", (draft_id,)).fetchone()
                 if row is None:
                     raise NotFoundError("size-grid draft was not found", details={"reason": "draft_not_found"})
@@ -235,6 +238,27 @@ class SQLiteSizeGridManagementStore:
         finally:
             conn.close()
 
+    def replay_operation(self, context: ExecutionContext, *, idempotency_key: str, kind: str,
+                         account_key: str, category_id: str, grid_id: str | None,
+                         draft_id: str | None, identity: dict[str, Any]) -> dict[str, Any] | None:
+        conn = self._database.connect()
+        try:
+            row = conn.execute("SELECT * FROM size_grid_operations WHERE idempotency_key=?",
+                               (idempotency_key,)).fetchone()
+            if row is None:
+                return None
+            request = _decode(row["request_json"])
+            if (row["actor"] != context.actor or row["kind"] != kind
+                    or row["channel_account_key"] != account_key
+                    or row["category_id"] != category_id or row["grid_id"] != grid_id
+                    or row["draft_id"] != draft_id or not isinstance(request, dict)
+                    or any(request.get(key) != value for key, value in identity.items())):
+                raise IdempotencyConflictError("idempotency key was used for another request",
+                    details={"reason": "idempotency_key_conflict"})
+            return self._operation(row)
+        finally:
+            conn.close()
+
     def claim_operation(self, context: ExecutionContext, *, operation_id: str, kind: str,
                         account_key: str, category_id: str, grid_id: str | None, draft_id: str | None,
                         idempotency_key: str, request_fingerprint: str,
@@ -245,7 +269,12 @@ class SQLiteSizeGridManagementStore:
             with self._database.transaction(conn):
                 prior = conn.execute("SELECT * FROM size_grid_operations WHERE idempotency_key=?", (idempotency_key,)).fetchone()
                 if prior is not None:
-                    if prior["request_fingerprint"] != request_fingerprint or prior["kind"] != kind:
+                    if (prior["request_fingerprint"] != request_fingerprint or prior["kind"] != kind
+                            or prior["actor"] != context.actor
+                            or prior["channel_account_key"] != account_key
+                            or prior["category_id"] != category_id
+                            or prior["grid_id"] != grid_id or prior["draft_id"] != draft_id
+                            or _json(_decode(prior["request_json"])) != _json(request)):
                         raise IdempotencyConflictError("idempotency key was used for another request", details={"reason": "idempotency_key_conflict"})
                     return self._operation(prior), False
                 if kind == "create" and draft_id:
@@ -323,7 +352,9 @@ class SQLiteSizeGridManagementStore:
                 )
                 if current["kind"] == "rename" and status == "succeeded" and result is not None:
                     request = _decode(current["request_json"]) or {}
-                    grid_doc = {key: result.get(key) for key in ("grid_id", "name", "domain_id", "site_id", "measure_type", "filters", "rows")}
+                    grid_doc = {key: result.get(key) for key in ("grid_id", "name", "domain_id", "site_id",
+                        "seller_id", "type", "measure_type", "filters", "rows")}
+                    grid_doc["category_id"] = result.get("category_id", current["category_id"])
                     fingerprint = _fingerprint(grid_doc)
                     conn.execute("UPDATE size_grid_managed SET name=?,remote_fingerprint=?,version=version+1,updated_by=?,updated_at=? "
                                  "WHERE channel_account_key=? AND grid_id=?",
@@ -354,6 +385,7 @@ class SQLiteSizeGridManagementStore:
                 replay = self._local_replay(conn, context, "managed.import", item)
                 if replay is not None:
                     return replay
+                self._write_gate.require_write_allowed_in_transaction(context, "size_grid.managed", conn)
                 existing = conn.execute(
                     "SELECT * FROM size_grid_managed WHERE channel_account_key=? AND grid_id=?",
                     (item["channel_account_key"], item["grid_id"]),
@@ -416,6 +448,7 @@ class SQLiteSizeGridManagementStore:
                 replay = self._local_replay(conn, context, "managed.set_enabled", request)
                 if replay is not None:
                     return replay
+                self._write_gate.require_write_allowed_in_transaction(context, "size_grid.managed", conn)
                 row = conn.execute("SELECT * FROM size_grid_managed WHERE channel_account_key=? AND grid_id=?",
                                    (account_key, grid_id)).fetchone()
                 if row is None:

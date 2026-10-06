@@ -732,6 +732,7 @@ def create_app(
                 ai=channel_services.ai,
                 media_preparation=channel_services.media_preparation,
                 optional_attributes=channel_services.optional_attributes,
+                size_grid_management=channel_services.size_grid_management,
                 clock=channel_services.clock,
             )
         )

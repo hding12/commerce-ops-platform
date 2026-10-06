@@ -59,6 +59,9 @@ class _SizeGridDraftPatchBody(_StrictBody):
     def has_change(self):
         if not any(key in self.model_fields_set for key in ("name", "template_attributes", "rows", "measure_type")):
             raise ValueError("at least one draft field must be provided")
+        if any(key in self.model_fields_set and getattr(self, key) is None
+               for key in ("name", "template_attributes", "rows")):
+            raise ValueError("name, template_attributes, and rows cannot be null")
         _validate_draft_json(self.template_attributes, self.rows)
         return self
 
@@ -138,6 +141,11 @@ def _template_attributes(raw: str | None) -> dict[str, Any]:
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         from commerce_ops.application.contracts.errors import InvalidArgumentError
         raise InvalidArgumentError("template_attributes must be a JSON object", details={"field": "template_attributes", "reason": "invalid_type"})
+    try:
+        _validate_draft_json(value, [])
+    except ValueError:
+        from commerce_ops.application.contracts.errors import InvalidArgumentError
+        raise InvalidArgumentError("template_attributes is invalid", details={"field": "template_attributes", "reason": "invalid_json_value"}) from None
     return value
 
 
@@ -181,8 +189,9 @@ def create_size_grids_router(service: SizeGridService) -> APIRouter:
     def get_grid(grid_id: str, channel_account_key: str, category_id: str,
                  template_attributes: str | None = Query(default=None),
                  context: ExecutionContext = Depends(web_execution_context)):
-        return {"grid": service.get_grid(context, channel_account_key, category_id, grid_id,
-                                          _template_attributes(template_attributes))}
+        attributes = _template_attributes(template_attributes)
+        return {"grid": {**service.get_grid(context, channel_account_key, category_id, grid_id, attributes),
+                          "template_attributes": attributes}}
 
     @router.post("/drafts", name="channel:size_grid_drafts")
     def create_draft(body: _SizeGridDraftBody, context: ExecutionContext = Depends(web_execution_context)):

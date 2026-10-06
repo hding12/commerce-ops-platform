@@ -1840,6 +1840,7 @@ def _execute_category_attributes(
 def _execute_size_grids(
     query_service: ChannelQueryProtocol,
     catalog_service: ChannelCatalogService,
+    size_grid_management: object | None = None,
     *,
     channel_account_key: str,
     category_id: str,
@@ -1862,7 +1863,19 @@ def _execute_size_grids(
     result = method(account, cleaned, cleaned_gender, grid_id)
     if not isinstance(result, SizeGridResult):
         raise _invalid_state()
-    return _json_data(result.to_public())
+    public = result.to_public()
+    managed_method = getattr(size_grid_management, "managed", None)
+    if callable(managed_method):
+        managed = managed_method(ctx, channel_account_key, cleaned)
+        by_id = {row["grid_id"]: row for row in managed if isinstance(row, dict) and isinstance(row.get("grid_id"), str)}
+        public["grids"] = [
+            {**grid,
+             "managed": grid.get("grid_id") in by_id,
+             "management_enabled": by_id[grid["grid_id"]]["enabled"] if grid.get("grid_id") in by_id else None,
+             "management_version": by_id[grid["grid_id"]]["version"] if grid.get("grid_id") in by_id else None}
+            for grid in public["grids"]
+        ]
+    return _json_data(public)
 
 
 def _execute_ai_suggestions(
@@ -2341,6 +2354,7 @@ def create_channel_router(
     ai: object,
     media_preparation: object,
     optional_attributes: object | None = None,
+    size_grid_management: object | None = None,
     clock: object | None = None,
 ) -> APIRouter:
     """构造 S6 渠道运营 JSON API router（显式注入；构造期 fail-closed 校验）。
@@ -2522,7 +2536,7 @@ def create_channel_router(
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         return _execute_size_grids(
-            query_service, catalog_service,
+            query_service, catalog_service, size_grid_management,
             channel_account_key=_require_account_key(channel_account_key),
             category_id=category_id,
             gender=gender,

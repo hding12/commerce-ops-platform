@@ -5,6 +5,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts import Capability, ExecutionContext
@@ -65,7 +66,8 @@ def _safe_error(exc: Exception) -> dict[str, str]:
 
 
 def _grid_fingerprint(grid: Mapping[str, Any]) -> str:
-    return _fingerprint({key: grid.get(key) for key in ("grid_id", "name", "domain_id", "site_id", "measure_type", "filters", "rows")})
+    return _fingerprint({key: grid.get(key) for key in ("grid_id", "name", "domain_id", "site_id",
+        "seller_id", "type", "category_id", "measure_type", "filters", "rows")})
 
 
 def _expected_public_rows(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -91,6 +93,40 @@ def _expected_public_filters(payload: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
 
 
+def _value_signature(value: Any) -> tuple[Any, ...]:
+    if not isinstance(value, Mapping):
+        return ("scalar", value)
+    struct = value.get("struct")
+    if isinstance(struct, Mapping):
+        number, unit = struct.get("number"), struct.get("unit")
+        if isinstance(number, (int, float)) and not isinstance(number, bool) and isinstance(unit, str):
+            try:
+                return ("number_unit", str(Decimal(str(number)).normalize()), unit)
+            except InvalidOperation:
+                pass
+    official_id = value.get("id")
+    if isinstance(official_id, str) and official_id:
+        return ("id", official_id)
+    name = value.get("name")
+    if isinstance(name, str):
+        return ("name", name)
+    return ("struct", _canonical(struct) if struct is not None else None)
+
+
+def _values_match(expected: Any, actual: Any) -> bool:
+    if not isinstance(expected, list) or not isinstance(actual, list) or len(expected) != len(actual):
+        return False
+    return sorted(map(_value_signature, expected), key=repr) == sorted(map(_value_signature, actual), key=repr)
+
+
+def _attribute_values_match(expected: Any, actual: Any) -> bool:
+    if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
+        return False
+    if expected.keys() != actual.keys():
+        return False
+    return all(_values_match(expected[key], actual[key]) for key in expected)
+
+
 def _canonical_domain(value: Any, site_id: Any) -> Any:
     if isinstance(value, str) and isinstance(site_id, str):
         return value.removeprefix(site_id + "-")
@@ -100,11 +136,30 @@ def _canonical_domain(value: Any, site_id: Any) -> Any:
 def _rows_match(expected: Any, actual: Any) -> bool:
     if not isinstance(expected, list) or not expected or not isinstance(actual, list) or len(expected) != len(actual):
         return False
-    for wanted, found in zip(expected, actual, strict=True):
-        if not isinstance(wanted, dict) or not isinstance(found, dict):
+    expected_by_size: dict[str, dict[str, Any]] = {}
+    actual_by_size: dict[str, dict[str, Any]] = {}
+    for target, rows in ((expected_by_size, expected), (actual_by_size, actual)):
+        for row in rows:
+            if not isinstance(row, Mapping) or not isinstance(row.get("size"), str):
+                return False
+            size = row["size"]
+            if size in target:
+                return False
+            target[size] = dict(row)
+    if expected_by_size.keys() != actual_by_size.keys():
+        return False
+    for size, wanted in expected_by_size.items():
+        found = actual_by_size[size]
+        if not _values_match(wanted.get("filtrable_size"), found.get("filtrable_size")):
             return False
-        observed = {key: found.get(key) for key in ("size", "filtrable_size", "measurements")}
-        if _canonical(wanted) != _canonical(observed):
+        expected_measurements = wanted.get("measurements")
+        actual_measurements = found.get("measurements")
+        if not isinstance(expected_measurements, Mapping) or not isinstance(actual_measurements, Mapping):
+            return False
+        if expected_measurements.keys() != actual_measurements.keys():
+            return False
+        if any(not _values_match(expected_measurements[key], actual_measurements[key])
+               for key in expected_measurements):
             return False
     return True
 
@@ -138,7 +193,7 @@ class SizeGridManagement:
 
     def schema(self, context: ExecutionContext, account_key: str, category_id: str,
                template_attributes: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        _require(context, Capability.CHANNEL_SYNC)
+        _require(context, Capability.READ)
         result = self._call("size_grid_schema", self._account(account_key), category_id,
                             template_attributes=template_attributes or {})
         if not isinstance(result, dict):
@@ -148,7 +203,7 @@ class SizeGridManagement:
     def discover(self, context: ExecutionContext, account_key: str, category_id: str,
                  *, grid_id: str | None = None,
                  template_attributes: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        _require(context, Capability.CHANNEL_SYNC)
+        _require(context, Capability.READ)
         result = self._call("discover_size_grids", self._account(account_key), category_id,
                             grid_id=grid_id, template_attributes=template_attributes or {})
         if not isinstance(result, dict) or not isinstance(result.get("grids"), list):
@@ -210,6 +265,8 @@ class SizeGridManagement:
                             rows=draft["rows"], measure_type=draft["measure_type"])
         if not isinstance(result, dict) or not isinstance(result.get("valid"), bool):
             raise InvalidStateError("size-grid preview result is invalid", details={"reason": "adapter_invalid_result"})
+        if result["valid"] and not (isinstance(result.get("seller_id"), str) and result["seller_id"]):
+            raise InvalidStateError("size-grid preview has no verified owner", details={"reason": "grid_owner_missing"})
         preview = {"preview_id": self._id(), "draft_id": draft_id, "draft_version": expected_version,
                    "valid": result["valid"], "errors": result.get("errors", []), "warnings": result.get("warnings", []),
                    "payload": result.get("payload"), "domain_id": result.get("domain_id"),
@@ -237,6 +294,12 @@ class SizeGridManagement:
         preview = draft.get("preview")
         if draft["version"] != expected_version or not isinstance(preview, dict) or preview.get("preview_id") != preview_id or preview.get("draft_version") != expected_version or preview.get("valid") is not True:
             raise ConflictError("a current valid preview is required", details={"reason": "preview_required"})
+        replay = self._store.replay_operation(context, idempotency_key=context.idempotency_key,
+            kind="create", account_key=draft["channel_account_key"], category_id=draft["category_id"],
+            grid_id=None, draft_id=draft_id,
+            identity={"draft_id": draft_id, "expected_version": expected_version, "preview_id": preview_id})
+        if replay is not None:
+            return replay
         schema = self.schema(context, draft["channel_account_key"], draft["category_id"], draft["template_attributes"])
         if schema["schema_fingerprint"] != preview.get("schema_fingerprint"):
             raise ConflictError("official size-grid schema changed; preview again", details={"reason": "schema_changed"})
@@ -258,9 +321,10 @@ class SizeGridManagement:
                 raise ValueError("created grid domain mismatch")
             if (result.get("category_id") not in (None, preview.get("category_id"))
                     or result.get("site_id") != preview.get("site_id")
-                    or result.get("seller_id") not in (None, preview.get("seller_id"))
+                    or result.get("seller_id") != preview.get("seller_id")
                     or result.get("name") != preview.get("name")
-                    or result.get("measure_type") != preview.get("measure_type")):
+                    or result.get("measure_type") != preview.get("measure_type")
+                    or result.get("type") != "SPECIFIC"):
                 raise ValueError("created grid metadata mismatch")
             settled = self._store.settle_operation(context, operation_id, status="succeeded",
                 expected_version=operation["version"], result=result)
@@ -297,14 +361,16 @@ class SizeGridManagement:
                 payload = preview.get("payload", {}) if isinstance(preview, dict) else {}
                 expected_rows = _expected_public_rows(payload) if isinstance(payload, dict) else []
                 for grid in grids:
-                    if (isinstance(grid, dict) and grid.get("name") == preview.get("name")
+                    if (isinstance(grid, dict) and bool(preview.get("seller_id"))
+                            and grid.get("type") == "SPECIFIC"
+                            and grid.get("name") == preview.get("name")
                             and grid.get("category_id", operation["category_id"]) == operation["category_id"]
                             and grid.get("seller_id") == preview.get("seller_id")
                             and _canonical_domain(grid.get("domain_id"), grid.get("site_id"))
                                 == _canonical_domain(preview.get("domain_id"), preview.get("site_id"))
                             and grid.get("site_id") == preview.get("site_id")
                             and grid.get("measure_type") == preview.get("measure_type")
-                            and _canonical(_expected_public_filters(payload)) == _canonical(grid.get("filters"))
+                            and _attribute_values_match(_expected_public_filters(payload), grid.get("filters"))
                             and _rows_match(expected_rows, grid.get("rows"))):
                         exact.append(grid)
             elif operation["kind"] == "rename":
@@ -324,7 +390,7 @@ class SizeGridManagement:
                 expected_version=expected_version, error=_safe_error(exc))
 
     def managed(self, context: ExecutionContext, account_key: str, category_id: str) -> list[dict[str, Any]]:
-        _require(context, Capability.CHANNEL_SYNC)
+        _require(context, Capability.READ)
         return self._store.list_managed(account_key, category_id)
 
     def import_managed(self, context: ExecutionContext, account_key: str, category_id: str,
@@ -337,6 +403,8 @@ class SizeGridManagement:
         if len(matches) != 1:
             raise NotFoundError("owned size grid was not found", details={"reason": "owned_grid_not_found"})
         grid = matches[0]
+        if grid.get("type") != "SPECIFIC" or not isinstance(grid.get("seller_id"), str) or not grid["seller_id"]:
+            raise ConflictError("only verified seller-owned specific grids can be managed", details={"reason": "grid_not_manageable"})
         return self._store.import_managed(context, {"channel_account_key": account_key, "category_id": category_id,
             "grid_id": grid_id, "domain_id": grid["domain_id"], "name": grid["name"],
             "remote_fingerprint": _grid_fingerprint(grid)})
@@ -353,16 +421,26 @@ class SizeGridManagement:
         self._write_gate.require_write_allowed(context, "size_grid.publish")
         if not isinstance(context.idempotency_key, str) or not context.idempotency_key:
             raise InvalidArgumentError("Idempotency-Key is required", details={"field": "idempotency_key", "reason": "missing_idempotency_key"})
+        replay = self._store.replay_operation(context, idempotency_key=context.idempotency_key,
+            kind="rename", account_key=account_key, category_id=category_id,
+            grid_id=grid_id, draft_id=None,
+            identity={"grid_id": grid_id, "new_name": new_name,
+                      "expected_remote_fingerprint": expected_remote_fingerprint})
+        if replay is not None:
+            return replay
         managed = self._store.get_managed(account_key, grid_id)
         if managed is None or managed["category_id"] != category_id:
             raise NotFoundError("managed owned size grid was not found", details={"reason": "owned_grid_not_found"})
         remote = self.get_grid(context, account_key, category_id, grid_id)
+        if remote.get("type") != "SPECIFIC":
+            raise ConflictError("only seller-owned specific size grids can be renamed", details={"reason": "grid_not_renameable"})
         if remote["remote_fingerprint"] != expected_remote_fingerprint or remote["remote_fingerprint"] != managed["remote_fingerprint"]:
             raise ConflictError("remote size-grid content changed", details={"reason": "remote_grid_changed"})
         request = {"grid_id": grid_id, "new_name": new_name, "domain_id": remote["domain_id"],
                    "expected_remote_fingerprint": expected_remote_fingerprint,
                    "expected_grid": {key: (new_name if key == "name" else remote.get(key))
-                                     for key in ("grid_id", "name", "domain_id", "site_id", "measure_type", "filters", "rows")},
+                                     for key in ("grid_id", "name", "domain_id", "site_id", "seller_id", "type",
+                                                 "category_id", "measure_type", "filters", "rows")},
                    "template_attributes": {field_id: ([value.get("id") for value in values]
                        if len(values) != 1 else values[0].get("id"))
                        for field_id, values in remote.get("filters", {}).items() if isinstance(values, list)} }
@@ -373,8 +451,17 @@ class SizeGridManagement:
             return operation
         try:
             result = self._call("rename_size_grid", self._account(account_key), grid_id, name=new_name)
-            if not isinstance(result, dict) or result.get("grid_id") != grid_id or result.get("domain_id") != remote["domain_id"]:
+            if not isinstance(result, dict):
                 raise ValueError("adapter returned an invalid renamed grid")
+            result = {**result, "category_id": result.get("category_id", category_id)}
+            expected_after = {key: (new_name if key == "name" else remote.get(key))
+                              for key in ("grid_id", "name", "domain_id", "site_id", "seller_id", "type",
+                                          "category_id", "measure_type", "filters", "rows")}
+            if (result.get("grid_id") != grid_id or result.get("type") != "SPECIFIC"
+                    or result.get("seller_id") != remote.get("seller_id")
+                    or result.get("name") != new_name
+                    or _grid_fingerprint(result) != _grid_fingerprint(expected_after)):
+                raise ValueError("adapter returned a mismatched renamed grid")
             return self._store.settle_operation(context, operation["id"], status="succeeded",
                 expected_version=operation["version"], result=result)
         except Exception as exc:

@@ -14,6 +14,7 @@ from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
 from commerce_ops.infrastructure.system import SQLiteSystemStateAuditRepository, SQLiteSystemStateRepository
+from commerce_ops.application.channel.size_grid_management import _attribute_values_match, _rows_match
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Gate:
     def __init__(self):
         self.allowed = True
         self.calls = []
+        self.transaction_calls = []
 
     def require_write_allowed(self, context, operation):
         self.calls.append(operation)
@@ -37,6 +39,8 @@ class Gate:
             raise PermissionDeniedError("maintenance read only", details={"reason": "maintenance_read_only"})
 
     def require_write_allowed_in_transaction(self, context, operation, connection):
+        assert connection.in_transaction
+        self.transaction_calls.append(operation)
         self.require_write_allowed(context, operation)
 
 
@@ -44,9 +48,11 @@ class FakeAdapter:
     def __init__(self, *, fail_create=False):
         self.fail_create = fail_create
         self.create_calls = 0
+        self.schema_calls = 0
         self.grids = []
 
     def size_grid_schema(self, account, category_id, *, template_attributes):
+        self.schema_calls += 1
         return {
             "category_id": category_id, "domain_id": "MLC-TSHIRTS", "site_id": "MLC",
             "enabled": True, "required": True, "supported": True, "unsupported_reason": None,
@@ -85,11 +91,13 @@ class FakeAdapter:
             ]}],
         }
         return {"valid": True, "payload": payload, "name": name, "domain_id": "MLC-TSHIRTS",
-                "site_id": "MLC", "measure_type": measure_type, "errors": [], "warnings": []}
+                "category_id": category_id, "seller_id": "seller-a", "site_id": "MLC",
+                "measure_type": measure_type, "errors": [], "warnings": []}
 
     def create_size_grid(self, account, preview):
         self.create_calls += 1
         grid = {"grid_id": "grid-1", "name": "Tallas tienda", "domain_id": "TSHIRTS", "site_id": "MLC",
+                "category_id": "MLC158467", "seller_id": "seller-a", "type": "SPECIFIC",
                 "measure_type": "BODY_MEASURE",
                 "filters": {"GENDER": [{"id": "female", "name": "Mujer", "struct": None}]},
                 "rows": [{"row_id": "grid-1:1", "size": "S",
@@ -163,6 +171,29 @@ def test_publish_claim_is_one_shot_and_reconcile_requires_complete_account_scope
     assert reconciled["status"] == "succeeded", reconciled.get("error")
 
 
+def test_operation_idempotency_is_bound_to_actor_and_draft_and_replay_skips_remote_schema(tmp_path):
+    _db, _store, _gate, adapter, service, context = setup(tmp_path, adapter=FakeAdapter())
+    first = create_draft(service, context)
+    preview = service.preview(context("preview-one"), first["draft_id"], expected_version=1)["preview"]
+    result = service.publish(context("shared-publish"), first["draft_id"], expected_version=1,
+                             preview_id=preview["preview_id"])
+    assert result["status"] == "succeeded"
+    calls = adapter.schema_calls
+    replay = service.publish(context("shared-publish"), first["draft_id"], expected_version=1,
+                             preview_id=preview["preview_id"])
+    assert replay["operation_id"] == result["operation_id"]
+    assert adapter.schema_calls == calls
+
+    second = service.create_draft(context("draft-two"), account_key="acct-b", category_id="MLC158467",
+        name="Tallas tienda", template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "S", "FILTRABLE_SIZE": ["size-s"], "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE")
+    second_preview = service.preview(context("preview-two"), second["draft_id"], expected_version=1)["preview"]
+    with pytest.raises(IdempotencyConflictError):
+        service.publish(context("shared-publish"), second["draft_id"], expected_version=1,
+                        preview_id=second_preview["preview_id"])
+
+
 def test_publish_rejects_maintenance_before_claim_and_cross_account_missing(tmp_path):
     _db, store, gate, adapter, service, context = setup(tmp_path)
     draft = create_draft(service, context)
@@ -175,7 +206,6 @@ def test_publish_rejects_maintenance_before_claim_and_cross_account_missing(tmp_
     assert store.list_managed("acct-b", "MLC158467") == []
     with pytest.raises(NotFoundError):
         service.get_grid(context("read-key"), "unknown-account", "MLC158467", "grid-1")
-
 
 def test_same_idempotency_key_with_different_local_request_conflicts(tmp_path):
     _db, _store, _gate, _adapter, service, context = setup(tmp_path)
@@ -223,3 +253,32 @@ def test_transactional_gate_uses_locked_state_and_fails_closed(tmp_path):
         conn.close()
     with pytest.raises(ConfigurationError):
         gate.require_write_allowed(actor, "size_grid.publish")
+
+
+def test_viewer_can_read_schema_and_search_without_draft_rights(tmp_path):
+    _database, _store, _gate, _adapter, service, _context = setup(tmp_path, role=Role.VIEWER)
+    viewer = ExecutionContext(actor="viewer:test", source=Source.WEB,
+                              capabilities=capabilities_for_role(Role.VIEWER))
+    assert service.schema(viewer, "acct-a", "MLC158467")["supported"] is True
+    assert service.discover(viewer, "acct-a", "MLC158467")["grids"] == []
+    with pytest.raises(PermissionDeniedError):
+        service.create_draft(viewer, account_key="acct-a", category_id="MLC158467",
+            name="Denied", template_attributes={"GENDER": "female"}, rows=[{"SIZE": "S"}],
+            measure_type="BODY_MEASURE")
+
+
+def test_reconcile_matching_ignores_official_value_order_and_display_normalization():
+    expected = [{"size": "S", "filtrable_size": [{"id": "official-s", "name": "S"}],
+                 "measurements": {"CHEST_FROM": [{"id": "CHEST_FROM", "name": "82 cm",
+                    "struct": {"number": 82, "unit": "cm"}}]}}]
+    observed = [{"size": "M", "filtrable_size": [{"id": "official-m", "name": "M", "struct": None}],
+                 "measurements": {"CHEST_FROM": [{"id": "CHEST_FROM", "name": "82.0 centimetros",
+                    "struct": {"number": 82.0, "unit": "cm"}}]}},
+                {"size": "S", "filtrable_size": [{"name": "Small", "id": "official-s", "struct": None}],
+                 "measurements": {"CHEST_FROM": [{"id": "CHEST_FROM", "name": "82,00 cm",
+                    "struct": {"number": 82.0, "unit": "cm"}}]}}]
+    expected_two = [expected[0], {"size": "M", "filtrable_size": [{"id": "official-m", "name": "M"}],
+                    "measurements": {"CHEST_FROM": [{"id": "CHEST_FROM", "struct": {"number": 82, "unit": "cm"}}]}}]
+    assert _rows_match(expected_two, observed)
+    assert _attribute_values_match({"GENDER": [{"id": "female", "name": "Mujer"}]},
+                                   {"GENDER": [{"name": "Mujer", "id": "female", "struct": None}]})
