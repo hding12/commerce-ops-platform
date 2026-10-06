@@ -1,0 +1,78 @@
+# 尺码表管理与机器入口实施方案
+
+用户已批准推荐方案与快速集成，新增要求是界面、机器访问同时开放。本文是实施合同与续接记录，不代表已完成验收或上线。
+
+## 目标与范围
+
+新增「渠道 → 尺码表管理」及渠道发布页面创建入口。第一版提供已有表查询/按ID纳入管理、动态规范查询、五步创建、详情/已知商品关联、复制新建、改名和本地停用。复杂行编辑暂缓。建表及选择行不创建SKU、不改变库存；缺组合进入已有单独配置入口确认。
+
+## 用户流程
+
+1. 选择渠道账号和商品/官方类目；发布页进入自动带入。
+2. 查询适用的已有表，优先复用。无匹配才新建。
+3. 根据官方模板选择性别、品牌等条件与测量方式；人体尺寸和衣服平铺尺寸明确区分，单位默认cm仅在官方允许时使用，不换算猜测。
+4. 动态行编辑表支持增删本地草稿行、粘贴TSV。表头显示中文解释及官方字段，必填、范围、枚举、单位逐格验证。未知复杂字段明确unsupported并保留草稿，不按胸围兜底。
+5. 完整预览后确认创建，回读真实grid与row ID。按原SKU尺码精确/既有别名匹配，仅有歧义者人工选择；返回发布向导保留原状态。
+
+管理页用现有平台样式和中文界面。列表默认紧凑，详情展开；五步向导一次只呈现当前必需信息。loading、空态、查询失败、字段错误、结果未知独立显示。键盘可操作、焦点明确、错误定位到行列；禁止innerHTML插入渠道文本。
+
+## 平台与安全边界
+
+Browser/机器 → 共用Application → 尺码管理Port → Mercado V2 Adapter → 官方API。不得shell旧脚本，旧临时脚本保留兼容但正式功能不依赖其路径、默认账号和workspace。现有正式数据根、凭证解析和写门禁不变。
+
+Application需要统一SQLite管理元数据及外部操作记录；迁移和schema升级需进入正式发布验收。草稿/本地停用使用CAS、幂等和原子审计。外部操作先持久化claim再出站，记录结果；进程中断/超时/响应畸形视为待核对，禁止自动再POST。同幂等键同请求回放；异请求冲突；换键不能绕过同一待核对创建。重新查询并比对账号、名称、domain及完整行内容才能确认已创建，不只凭同名认定。停用仅影响新选择，既有商品关联不自动改动。
+
+创建前重新获取官方schema并核对预览指纹；schema或上下文变化要求重新预览。官方不允许删除表/行或任意改主尺码，错误测量定义需复制新建，不能做假删除。来源只查询有权限账号；跨账号/站点/类目域不兼容必须拒绝。
+
+## 冻结适配接口（普通JSON对象）
+
+`SizeGridManagement(adapter)`：
+- `schema(account, category_id, template_attributes={})` → category_id/domain_id/site_id/enabled/required/supported/unsupported_reason/template_attributes/filter_fields/row_fields/supported_measure_types。
+- 字段对象：id/name/value_type/required/read_only/values[{id,name}]；行字段另有units和supported_measure_types。
+- `discover(account, category_id, grid_id=None, template_attributes={})` → 当前条件匹配的grids与retrieved_at；分页必须正确，不把首100条当全部。
+- `preview(account, category_id, name, template_attributes, rows, measure_type=None)` → valid/payload/errors[{code,field,message}]/warnings；正式rows为字段映射数组，例如`[{"SIZE":"S","FILTRABLE_SIZE":["official-id"],"CHEST_CIRCUMFERENCE":{"value":68,"unit":"cm"}}]`（仅形状示例，字段由实时schema决定）。枚举存官方ID；多值只限官方允许字段；number_unit仅在单位唯一时允许省略单位。
+- `create(account, preview)` → 回读后的grid；只接受Application持久化并重新校验的预览，不对外透传任意payload。
+- `rename(account, grid_id, name)` → grid；PUT /catalog/charts/{id}，只写names。
+
+schema来自active_domains、category/domain与technical_specs。枚举值使用官方ID；只读字段排除，测量上下界/数值有限性/重复尺码校验，不猜新品类定义。外部TransportFailure与不确定响应不能转换成可重试普通失败。
+
+## 机器能力与权限（已冻结，待验收）
+
+增加独立scope，旧凭证不扩权：`size_grid.read`（Viewer+）、`size_grid.draft`（Editor+，预览/草稿/本地元数据）、`size_grid.publish`（Publisher+，创建/改名/核对结果）。Admin签发时显式选取；原channel.publish不隐含新增操作。操作覆盖schema/search/get、draft创建/编辑/预览、publish、rename、import、set_enabled、reconcile。注册名随正式API统一冻结，不新增通用透传。查询不暗写管理记录，导入必须显式Editor操作。
+
+所有参数、字段错误、测量约束、CAS/幂等/UNKNOWN保护与界面相同。preview不等于授权create；create需引用预览ID及版本，修改输入后重新preview。机器入口返回可执行的下一步和缺失字段，不能绕过确认。补齐界面与机器逐项对照、discovery、角色/作用域反例与CLI使用文档。
+
+## 实施顺序与验收
+
+1. Adapter提取：新 `mercado-ops/tool-src/src/mercado_ops/adapters/v2/size_grid_management.py`，client必要endpoint包装；fake测试覆盖新品类动态字段、BODY/CLOTHING隔离、enum/unit、4xx与UNKNOWN、无重试。
+2. Application、SQLite与composition：独立size_grid管理服务/Port/store，新增迁移；先失败测试验证重复/并发/跨账号/门禁/CAS/中断/核对。
+3. API与机器：复用Application，严格DTO，独立scope；角色矩阵、CSRF与机器认证两入口校验一致，旧凭证无扩权。
+4. Web：管理页与五步向导，发布页带上下文并返回原状态；本地合成数据真实浏览器执行查表、新建预览、创建、回读、关联、返回、刷新和错误恢复。
+5. 主代理审查后集成，Linux构建，迁移/回滚验收，生产写门禁与相关全量屏障集中执行一次，部署后复核账户及写入模式。
+6. 运营：先只读盘点暂缓尺码类商品和已有grid。SIZE必填与必须尺码表分别判断；缺实际测量数据列清单向用户获取。套装仍按现有暂停指令，不因本模块上线自动发布。
+
+测试显式临时DATA_ROOT和SECRETS_ROOT，平台测试限定路径。新增发布写入安全边界测试不得省略；正式API不用于自动测试。
+
+## 当前续接点
+
+基线2730cff。主集成worktree `/private/tmp/mercado-ops-worktrees/size-grid-integration`。隔离adapter/platform/ui工作树已建立。
+
+用户已恢复额度，adapter/platform/ui三个隔离代理继续实施；尚未交付验收提交。下一步为适配器与Application安全验收、界面浏览器验收及机器能力对照。没有新建线上尺码表，没有改变SKU或库存。
+
+## 冻结 HTTP 合同
+
+界面前缀`/api/v1/channel/size-grids`；机器前缀`/machine/v1/channel/size-grids`，共用处理器和DTO。页面为`/channel/size-grids`及`/channel/size-grids/new`。返回地址仅允许已知内部发布路径及白名单参数。
+
+| 操作 | 路径（省略公共前缀） | 约束 |
+| --- | --- | --- |
+| 动态规范/查询 | GET /schema、/search | 账号、类目、模板条件；搜索不写本地元数据 |
+| 表详情 | GET /grids/{grid_id} | 账号、类目；可读标准表不等于可改名 |
+| 草稿 | POST /drafts、GET/PATCH /drafts/{draft_id} | Editor写；编辑expected_version，改变输入清理旧预览 |
+| 预览 | POST /drafts/{draft_id}/preview | expected_version；保存指纹及preview_id |
+| 纳入管理 | POST /managed | Editor；账号、类目、grid_id经过验证 |
+| 本地启停 | PATCH /managed/{grid_id} | Editor、CAS；限制新选择，保留已有计划 |
+| 创建 | POST /drafts/{draft_id}/publish | Publisher、expected_version、preview_id、幂等键 |
+| 改名 | POST /grids/{grid_id}/rename | Publisher、远端指纹、仅账号所有SPECIFIC表 |
+| 结果与核对 | GET /operations/{operation_id}、POST /operations/{operation_id}/reconcile | 读为Viewer；核对会落本地结果，须Publisher及expected_version |
+
+创建/改名返回operation_id和pending/succeeded/failed/unknown，不将unknown包装成成功或普通可重试失败。正式部署和验收结果另行记录。
