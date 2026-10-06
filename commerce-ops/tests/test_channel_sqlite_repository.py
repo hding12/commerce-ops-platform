@@ -526,9 +526,10 @@ def test_schema21_backup_upgrade_preserves_channel_plan_and_price_rows(tmp_path,
     shutil.copy2(path, backup)
 
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    assert database.migrate() == (22,)
+    assert database.migrate() == (22, 23)
     assert plans.history("legacy-plan") == (original_plan,)
     assert price_repo.list("acct-1", "SKU-1") == (original_price,)
+    assert database.schema_version() == 23
     assert database.integrity_check()[0].detail == "ok"
 
     # Restoring the pre-migration backup retains the same business rows and old schema.

@@ -299,10 +299,13 @@ def test_migration_preserves_preexisting_data(tmp_path):
             conn.close()
     finally:
         migrations.MIGRATIONS = full
-    assert database.migrate() == (21, 22)
+    assert database.migrate() == (21, 22, 23)
     conn = database.connect()
     try:
         assert conn.execute("SELECT taxonomy_version FROM catalog_taxonomy_state WHERE id=1").fetchone()[0] == 9
         assert conn.execute("SELECT count(*) FROM machine_credentials").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='size_grid_drafts'"
+        ).fetchone() is not None
     finally:
         conn.close()
