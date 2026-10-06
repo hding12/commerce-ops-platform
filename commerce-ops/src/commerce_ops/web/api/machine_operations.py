@@ -35,9 +35,16 @@ def _merge_schemas(*schemas: dict[str, Any]) -> dict[str, Any]:
 
 
 def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | None:
+    module_globals = route.endpoint.__globals__
+    # Product structure handlers read JSON through Request, so FastAPI has no
+    # body_field to introspect. Only the explicitly registered configure-sizes
+    # operation receives its strict request contract here.
+    if operation.name == "products.configure_sizes":
+        adapter = module_globals.get("_SizeConfigurationBody")
+        schema = getattr(adapter, "model_json_schema", None)
+        return schema() if callable(schema) else None
     if route.body_field is None:
         return None
-    module_globals = route.endpoint.__globals__
     adapters: dict[str, tuple[str, ...]] = {
         "channel.prices": ("_PRICE_ADAPTER",),
         "channel.ai_suggestions": ("_AI_ADAPTER",),

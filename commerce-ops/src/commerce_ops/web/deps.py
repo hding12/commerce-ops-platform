@@ -51,6 +51,8 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "size_grid.read": frozenset({Capability.READ}),
             "size_grid.draft": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
             "size_grid.publish": frozenset({Capability.READ, Capability.CHANNEL_PUBLISH}),
+            "product.structure.read": frozenset({Capability.READ}),
+            "product.sizes.write": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
         }
         for scope_name, scoped_capabilities in scope_capabilities.items():
             if scope_name in machine_scopes:

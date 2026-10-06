@@ -132,7 +132,7 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
         raise TypeError("service must implement ProductStructureApiService")
     router = APIRouter(prefix="/api/v1/products/{product_key}/structure", tags=["product-structure"])
 
-    @router.get("/options")
+    @router.get("/options", name="product-structure:options")
     async def options(product_key: str, ctx: ExecutionContext = Depends(web_execution_context)) -> dict[str, Any]:
         return {"data": await run_in_threadpool(service.options, product_key, ctx)}
 
@@ -182,7 +182,7 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
         public = result.to_public() if hasattr(result, "to_public") else result
         return {"data": public}
 
-    @router.post("/configure-sizes")
+    @router.post("/configure-sizes", name="product-structure:configure_sizes")
     async def configure_sizes(
         product_key: str,
         request: Request,
