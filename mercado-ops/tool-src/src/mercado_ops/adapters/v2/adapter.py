@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import rules
+from .size_grid_management import SizeGridManagement
 from ._clean import clean_optional_free_text, clean_required_free_text, utc_now
 from .client import (
     DEFAULT_API_BASE_URL,
@@ -433,6 +434,27 @@ class MercadoChannelAdapter:
             except Exception:
                 continue
         return SizeGridResult(category_id=category_id, domain_id=domain_id, enabled=enabled, required=required, static_required_attribute_ids=static_required, grids=tuple(grids), retrieved_at=utc_now())
+
+    # ------------------------------------------------------------------
+    # Explicit size-grid management port used by the platform application.
+    # Results are plain JSON-safe dictionaries; persistence/idempotency belongs
+    # to the application service.
+    # ------------------------------------------------------------------
+
+    def size_grid_schema(self, account: ChannelAccountView, category_id: str, *, template_attributes: Mapping[str, str] | None = None) -> dict[str, Any]:
+        return SizeGridManagement(self).schema(account, category_id, template_attributes=template_attributes)
+
+    def discover_size_grids(self, account: ChannelAccountView, category_id: str, *, grid_id: str | None = None, template_attributes: Mapping[str, str] | None = None) -> dict[str, Any]:
+        return SizeGridManagement(self).discover(account, category_id, grid_id=grid_id, template_attributes=template_attributes)
+
+    def preview_size_grid(self, account: ChannelAccountView, category_id: str, *, name: str, template_attributes: Mapping[str, str], rows: Sequence[Mapping[str, Any]], measure_type: str | None = None) -> dict[str, Any]:
+        return SizeGridManagement(self).preview(account, category_id, name=name, template_attributes=template_attributes, rows=rows, measure_type=measure_type)
+
+    def create_size_grid(self, account: ChannelAccountView, preview: Mapping[str, Any]) -> dict[str, Any]:
+        return SizeGridManagement(self).create(account, preview)
+
+    def rename_size_grid(self, account: ChannelAccountView, grid_id: str, *, name: str) -> dict[str, Any]:
+        return SizeGridManagement(self).rename(account, grid_id, name=name)
 
     # ------------------------------------------------------------------
     # 4. 最终 Preflight（实时类目/必填属性查询 + 确定性计划检查）

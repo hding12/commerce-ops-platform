@@ -376,12 +376,90 @@ class MeliClient:
             )
         return doc
 
+    def search_size_charts_all(
+        self, *, domain_id: str, seller_id: int | str,
+        attributes: list[dict[str, Any]] | None = None, credential_ref: str,
+    ) -> dict[str, Any]:
+        """Search every page; incomplete or inconsistent paging fails closed."""
+        limit = 100
+        charts: list[Any] = []
+        offset = 0
+        expected_total: int | None = None
+        while expected_total is None or offset < expected_total:
+            body = {"domain_id": domain_id, "site_id": self._site_id, "seller_id": seller_id,
+                    "type": "SPECIFIC", "attributes": list(attributes or [])}
+            doc = self._request_json(
+                "POST", f"/catalog/charts/search?offset={offset}&limit={limit}",
+                auth_required=True, credential_ref=credential_ref, body_doc=body,
+            )
+            if not isinstance(doc, dict) or not isinstance(doc.get("charts"), list) or not isinstance(doc.get("paging"), dict):
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned incomplete size chart paging", method="POST", endpoint="catalog/charts/search")
+            paging = doc["paging"]
+            total, page_offset, page_limit = paging.get("total"), paging.get("offset"), paging.get("limit")
+            if any(isinstance(value, bool) or not isinstance(value, int) for value in (total, page_offset, page_limit)) or total < 0 or page_offset != offset or page_limit <= 0 or page_limit > limit:
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned invalid size chart paging", method="POST", endpoint="catalog/charts/search")
+            if expected_total is None:
+                expected_total = total
+            expected_count = min(page_limit, max(total - offset, 0))
+            if total != expected_total or len(doc["charts"]) != expected_count:
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned inconsistent size chart paging", method="POST", endpoint="catalog/charts/search")
+            if any(not isinstance(item, dict) or item.get("id") is None for item in doc["charts"]):
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned an invalid size chart page", method="POST", endpoint="catalog/charts/search")
+            charts.extend(doc["charts"])
+            ids = [str(item["id"]) for item in charts]
+            if len(ids) != len(set(ids)):
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned duplicate size chart ids", method="POST", endpoint="catalog/charts/search")
+            if offset + page_limit >= expected_total:
+                break
+            offset += page_limit
+            if len(charts) > 100_000:
+                raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "size chart paging exceeded the safe result bound", method="POST", endpoint="catalog/charts/search")
+        return {"charts": charts, "paging": {"total": expected_total or 0, "offset": 0, "limit": limit}}
+
     def get_size_chart(self, grid_id: str, *, credential_ref: str) -> dict[str, Any]:
         doc = self._request_json(
             "GET", f"/catalog/charts/{grid_id}", auth_required=True, credential_ref=credential_ref
         )
         if not isinstance(doc, dict):
             raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object size chart document", method="GET", endpoint="catalog/charts/{id}")
+        return doc
+
+    def get_domain_technical_specs(self, domain_id: str) -> dict[str, Any]:
+        """Read the official domain input schema used to build size grids."""
+        doc = self._request_json("GET", f"/domains/{domain_id}/technical_specs")
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object domain technical specification", method="GET", endpoint="domains/{id}/technical_specs")
+        return doc
+
+    def get_size_grid_technical_specs(
+        self, domain_id: str, attributes: list[dict[str, Any]], *, credential_ref: str
+    ) -> dict[str, Any]:
+        """Resolve the official grid schema for explicit template attributes."""
+        doc = self._request_json(
+            "POST", f"/domains/{domain_id}/technical_specs?section=grids",
+            auth_required=True, credential_ref=credential_ref,
+            body_doc={"attributes": attributes},
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object size grid specification", method="POST", endpoint="domains/{id}/technical_specs")
+        return doc
+
+    def create_size_chart(self, payload_doc: dict[str, Any], *, credential_ref: str) -> dict[str, Any]:
+        """Create one size chart. The caller must treat transport failure as UNKNOWN."""
+        doc = self._request_json("POST", "/catalog/charts", auth_required=True, credential_ref=credential_ref, body_doc=payload_doc)
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object created size chart", method="POST", endpoint="catalog/charts")
+        return doc
+
+    def rename_size_chart(self, grid_id: str, name: str, *, credential_ref: str) -> dict[str, Any]:
+        """Rename a chart using the official names-only update contract."""
+        doc = self._request_json(
+            "PUT", f"/catalog/charts/{grid_id}", auth_required=True,
+            credential_ref=credential_ref,
+            body_doc={"names": {self._site_id: name}},
+        )
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object renamed size chart", method="PUT", endpoint="catalog/charts/{id}")
         return doc
 
     def post_item(self, payload_doc: Any, *, credential_ref: str) -> dict[str, Any]:
