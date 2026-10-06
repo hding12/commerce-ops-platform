@@ -702,6 +702,15 @@ def test_provider_failure_is_stable_and_does_not_leak(error: Exception) -> None:
     assert "secret detail" not in rendered
 
 
+def test_response_schema_failure_is_not_reported_as_provider_unavailable() -> None:
+    harness = Harness(raw_text="[]")
+    with pytest.raises(InvalidArgumentError) as exc:
+        harness.suggest()
+    _reason(exc, "model_output_invalid")
+    assert len(harness.provider.calls) == 1
+    assert "[]" not in f"{exc.value!r} {exc.value} {exc.value.details}"
+
+
 # ---------------------------------------------------------------------------
 # 构造期 / 输入校验
 # ---------------------------------------------------------------------------

@@ -133,6 +133,8 @@ assert.equal(await late,false); assert.deepEqual(state.attributes,{});
 state.step=2;invalidate();const fail=request();await new Promise(setImmediate);reject({reason:'provider_unavailable'});
 assert.equal(await fail,false);assert.equal(nextDisabled,false);assert.match(state.optionalAi.error,/VLM 服务暂不可用/);
 const count=calls;assert.equal(await request(),false);assert.equal(calls,count);
+const invalid=request({manual:true});await new Promise(setImmediate);reject({reason:'model_output_invalid'});
+assert.equal(await invalid,false);assert.match(state.optionalAi.error,/模型返回的属性格式或证据不符合要求，未应用结果/);
 const mismatch=request({manual:true});await new Promise(setImmediate);reject({reason:'hero_version_product_mismatch'});
 assert.equal(await mismatch,false);assert.match(state.optionalAi.error,/当前商品不匹配/);
 const retry=request({manual:true});await new Promise(setImmediate);resolve({data:{attributes:{MATERIAL:'lana'}}});

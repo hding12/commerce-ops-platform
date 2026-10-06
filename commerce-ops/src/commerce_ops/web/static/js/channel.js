@@ -5258,6 +5258,7 @@ async function initPlanPage() {
         hero_binding_missing: "主图绑定不完整，请重新选择主图后重试。",
         revision_drift: "商品 Revision 已变化，请刷新商品上下文后重试。",
         provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",
+        model_output_invalid: "模型返回的属性格式或证据不符合要求，未应用结果；请重试或手动填写。",
       }[code];
       const genericError = state.attributeEvidence.mode === "bound_vision"
         ? "文本＋主图辅助失败，可手动填写或重试。"

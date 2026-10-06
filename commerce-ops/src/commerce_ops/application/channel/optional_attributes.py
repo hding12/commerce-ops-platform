@@ -138,26 +138,42 @@ def _advisory_output_schema(
     variant_candidates: tuple[CategoryAttribute, ...],
     variant_keys: tuple[str, ...],
 ) -> dict[str, Any]:
+    def string_enum(values: tuple[str, ...] | list[str]) -> dict[str, Any]:
+        # Empty arrays are represented by a plain string schema; the application
+        # parser still requires the corresponding output rows to be empty.
+        return {"type": "string", **({"enum": list(values)} if values else {})}
+
+    product_ids = tuple(item.attribute_id for item in candidates)
+    variant_ids = tuple(item.attribute_id for item in variant_candidates)
     attribute_row = {
         "type": "object",
         "properties": {
-            "attribute_id": {"type": "string"}, "value": {"type": "string"},
-            "evidence_ids": {"type": "array", "items": {"type": "string"}},
+            "attribute_id": string_enum(product_ids),
+            "value": {"type": "string", "maxLength": MAX_ATTRIBUTE_VALUE},
+            "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
             "confidence": {"type": "string", "enum": ["high", "medium", "none"]},
             "state": {"type": "string", "enum": ["suggested", "blank"]},
-            "blank_reason": {"type": "string"},
+            "blank_reason": {"type": "string", "enum": [
+                "", "no_evidence", "input_missing", "weak_visual_only",
+                "conflicting_evidence", "not_applicable", "schema_mismatch",
+                "manual_value_locked",
+            ]},
         },
         "required": ["attribute_id", "value", "evidence_ids", "confidence", "state", "blank_reason"],
         "additionalProperties": False,
     }
     variant_row = {**attribute_row,
-        "properties": {**attribute_row["properties"], "variant_key": {"type": "string"}},
+        "properties": {**attribute_row["properties"],
+                       "attribute_id": string_enum(variant_ids),
+                       "variant_key": string_enum(variant_keys)},
         "required": [*attribute_row["required"], "variant_key"],
     }
     conflict_row = {
         "type": "object", "properties": {
-            "attribute_id": {"type": "string"}, "scope": {"type": "string", "enum": ["product", "variant"]},
-            "variant_key": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}},
+            "attribute_id": string_enum(tuple(dict.fromkeys((*product_ids, *variant_ids)))),
+            "scope": {"type": "string", "enum": ["product", "variant"]},
+            "variant_key": string_enum(["", *variant_keys]),
+            "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
             "state": {"type": "string", "enum": ["unresolved"]},
             "resolution_needed": {"type": "string", "enum": ["user_confirmation"]},
         }, "required": ["attribute_id", "scope", "variant_key", "evidence_ids", "state", "resolution_needed"],
@@ -1043,12 +1059,22 @@ class ChannelOptionalAttributeService:
                                   schema=_advisory_output_schema(
                                       product_model_candidates, variant_model_candidates,
                                       variant_keys))
-            values, blank, variants, variant_blank = parse_advisory_output(
-                result, product_attributes=product_model_candidates,
-                variant_attributes=variant_model_candidates, variant_keys=variant_keys,
-                claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
-                visual_evidence=visual_refs,
-            )
+            try:
+                values, blank, variants, variant_blank = parse_advisory_output(
+                    result, product_attributes=product_model_candidates,
+                    variant_attributes=variant_model_candidates, variant_keys=variant_keys,
+                    claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
+                    visual_evidence=visual_refs,
+                )
+            except InvalidArgumentError as exc:
+                # Keep parser diagnostics precise for direct callers/tests, while
+                # exposing one stable and non-sensitive model-output error here.
+                if exc.details.get("field") == "attribute_advisory":
+                    raise _invalid(
+                        "ai", "model_output_invalid",
+                        "The model returned attribute suggestions that failed validation.",
+                    ) from None
+                raise
         else:
             values, variants = {}, {}
             blank = {item.attribute_id: (
@@ -1144,6 +1170,11 @@ class ChannelOptionalAttributeService:
             raise ConfigurationError("the ai service returned an invalid result",
                                      details={"field": "ai", "reason": "invalid_result"})
         if result.status is not AiRunStatus.SUCCESS:
+            if any(getattr(issue, "field", None) != "provider" for issue in result.errors):
+                raise _invalid(
+                    "ai", "model_output_invalid",
+                    "The model returned an attribute response that failed validation.",
+                )
             raise _invalid("ai", "provider_unavailable",
                            "AI optional attribute suggestions are unavailable; please retry later.")
         if result.proposal is None:

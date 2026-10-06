@@ -10,7 +10,9 @@ from commerce_ops.application.contracts import (
     Capability, InvalidArgumentError, InvalidStateError,
 )
 from commerce_ops.application.channel.adapter import CategoryAttribute
-from commerce_ops.application.channel.optional_attributes import OptionalAttributeInputSnapshot
+from commerce_ops.application.channel.optional_attributes import (
+    OptionalAttributeInputSnapshot, _advisory_output_schema,
+)
 from commerce_ops.application.ai import AiRunMedia, ProviderTextResponse
 from commerce_ops.application.ai.service import AiService
 from test_channel_optional_attributes import (
@@ -164,6 +166,37 @@ def _candidates(h):
             and item.attribute_id not in {"PRICE", "SALE_PRICE", "UNIT_COST"}]
 
 
+def test_advisory_schema_limits_rows_to_request_candidates_without_empty_enums():
+    schema = _advisory_output_schema(
+        (CategoryAttribute("MATERIAL"),),
+        (CategoryAttribute("COLOR", allow_variations=True),),
+        ("variant-a", "variant-b"),
+    )
+    product_row = schema["properties"]["product_attributes"]["items"]
+    variant_row = schema["properties"]["variant_attributes"]["items"]
+    assert product_row["properties"]["attribute_id"]["enum"] == ["MATERIAL"]
+    assert variant_row["properties"]["attribute_id"]["enum"] == ["COLOR"]
+    assert variant_row["properties"]["variant_key"]["enum"] == ["variant-a", "variant-b"]
+    assert product_row["properties"]["blank_reason"]["enum"] == [
+        "", "no_evidence", "input_missing", "weak_visual_only", "conflicting_evidence",
+        "not_applicable", "schema_mismatch", "manual_value_locked",
+    ]
+    assert product_row["properties"]["value"]["maxLength"] == 2000
+    assert product_row["properties"]["evidence_ids"]["maxItems"] == 200
+
+    empty = _advisory_output_schema((), (), ())
+    empty_row = empty["properties"]["product_attributes"]["items"]
+    assert "enum" not in empty_row["properties"]["attribute_id"]
+
+
+def test_advisory_prompt_spells_out_state_field_combinations():
+    from commerce_ops.application.channel.attribute_advisory import TEXT_PROMPT
+
+    assert "suggested 时 value 是非空字符串" in TEXT_PROMPT
+    assert "blank 时 value 必须为空字符串" in TEXT_PROMPT
+    assert "不得混搭两种状态的字段" in TEXT_PROMPT
+
+
 def _suggest(h, context, preview, claim_id, payload):
     h.provider.raw_text = json.dumps(payload)
     return h.service.suggest(
@@ -200,16 +233,16 @@ def test_text_advisory_rejects_bad_contract_after_valid_preview():
             category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
             approved_evidence_ids=(claim_id,),
         )
-    assert error.value.details["reason"] == "schema_mismatch"
+    assert error.value.details["reason"] == "model_output_invalid"
     assert len(h.provider.calls) == 1
 
 
-@pytest.mark.parametrize(("row_mutation", "reason"), [
-    (lambda rows, claim: [{**row, "attribute_id": "UNKNOWN"} if row["attribute_id"] == "GENDER" else row for row in rows], "unknown_or_missing_attribute"),
-    (lambda rows, claim: [{**row, "evidence_ids": ["ev_forged"]} if row["attribute_id"] == "GENDER" else row for row in rows], "unknown_evidence"),
-    (lambda rows, claim: [{**row, "value": "Hombre"} if row["attribute_id"] == "GENDER" else row for row in rows], "evidence_scope_mismatch"),
+@pytest.mark.parametrize("row_mutation", [
+    lambda rows, claim: [{**row, "attribute_id": "UNKNOWN"} if row["attribute_id"] == "GENDER" else row for row in rows],
+    lambda rows, claim: [{**row, "evidence_ids": ["ev_forged"]} if row["attribute_id"] == "GENDER" else row for row in rows],
+    lambda rows, claim: [{**row, "value": "Hombre"} if row["attribute_id"] == "GENDER" else row for row in rows],
 ])
-def test_rejects_unknown_fields_and_evidence_with_current_preview(row_mutation, reason):
+def test_rejects_unknown_fields_and_evidence_with_current_preview(row_mutation):
     h, _, context, preview = _harness()
     claim_id = preview["claims"][0]["evidence_id"]
     payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
@@ -221,7 +254,7 @@ def test_rejects_unknown_fields_and_evidence_with_current_preview(row_mutation, 
             category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
             approved_evidence_ids=(claim_id,),
         )
-    assert error.value.details["reason"] == reason
+    assert error.value.details["reason"] == "model_output_invalid"
     assert len(h.provider.calls) == 1
 
 
@@ -330,6 +363,22 @@ def test_malformed_nested_model_fields_fail_with_contract_error():
         parse_advisory_output(output, product_attributes=(CategoryAttribute("GENDER"),),
                               variant_attributes=(), variant_keys=(), claims=(claim,))
     assert error.value.details["reason"] == "invalid_suggestion"
+
+
+def test_semantically_invalid_suggestion_is_safely_classified_without_retry():
+    h, _inputs, context, preview = _harness()
+    claim_id = preview["claims"][0]["evidence_id"]
+    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    row = payload["product_attributes"][0]
+    row.update(value="PRIVATE_SENTINEL", confidence="none")
+    h.provider.raw_text = json.dumps(payload)
+
+    with pytest.raises(InvalidArgumentError) as error:
+        _suggest(h, context, preview, claim_id, payload)
+
+    assert error.value.details == {"field": "ai", "reason": "model_output_invalid"}
+    assert "PRIVATE_SENTINEL" not in f"{error.value!r} {error.value} {error.value.details}"
+    assert len(h.provider.calls) == 1
 
 
 def test_preview_is_actor_bound_and_expires():
