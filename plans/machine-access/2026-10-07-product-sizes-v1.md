@@ -54,3 +54,17 @@
 6. Admin 独立签发最小新 scope 凭证（不更改旧凭证），部署后验证 discover；先对一款已授权商品核对尺码与库存，再推进其余商品。签发密文不打印、不写仓库。
 
 不开放通用结构 create、旧 size-variants、独立 archive-variant、任意商品资料/图片编辑或直接渠道 API。任何新增范围另行明确。
+
+## 验收与部署结果（2026-10-07）
+
+已部署 Linux 源码 `bf1a16b68e3c001d9ec6e01b7f57fb2e860e3b7b`（release `product-sizes-bf1a16b`），schema 23 不变。
+
+- 本地接口测试 42 项通过；库存下限兼容的测试修复 6 项通过；生产启动路径与 CLI/机器回归 70 项通过。Linux 最终屏障 **301 passed, 1 skipped**，退出码 0；6 个安装运行文件与源码逐字一致。
+- 唯一 skip 是合成 Caddy 测试所需固定 8081 端口已被生产服务占用；未中断服务来抢占端口。代理配置本次未改，沿用已有验收，实际 SSH 隧道上的机器请求另行验证成功。
+- 首次线上能力发现暴露生产结构路由后挂载问题，已用 `cli.web.serve` 真实 Runtime 回归复现并修复。最终新凭证 discover 恰好返回批准的两个操作，且 POST schema 为严格 DTO。此前阶段未使用缺失的接口修改正式 SKU。
+- 未修改界面模板/JS，浏览器控制工具本轮超时；未声称新的真实浏览器验收通过。沿用未变更界面证据，新增测试验证机器写后原界面 API 读回、同 handler 与唯一路由。
+- 13 维部署门禁通过，Admin 显式 enable-writes 后复核为 `write_enabled`，既有操作账号可写，系统 4 项检查 0 错误/警告，未认证站点仍 401。
+- 独立 Editor 凭证仅签发本合同两个 scope，有效期 7 天，旧凭证未扩权；密文仅在私有凭证目录，远端临时导出文件已删除，未进入仓库或工具输出。
+- 以用户已确认的九款商品完成业务验收：先一款再八款，最终 36 个活动 SKU（复用 2、新增 34、归档旧记录 7）；对应颜色、详情图及 READY 主图覆盖一致。通过独立库存接口按已授权事实录入每 SKU 30 件。本轮没有提交这些商品的渠道发布，尺码表/渠道属性须按新 Revision 重新核对。
+
+服务器验收 bundle：`/var/lib/commerce-ops-evidence/product-sizes-bf1a16b/`；最终运行检查：`/var/lib/commerce-ops-evidence/product-sizes-final-bf1a16b.json`。程序回滚备份保留在 `/var/lib/commerce-ops-evidence/product-sizes-rollback-9ef2280/`，回滚也须复验对应写门禁，不靠服务重启开放写入。候选 release 与临时源码已清理，磁盘剩余约 1.8 GiB；该数值仅为本次时点。

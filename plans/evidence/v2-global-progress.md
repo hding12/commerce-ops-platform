@@ -1,6 +1,6 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-10-06
+> 更新时间：2026-10-07
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-06，Linux 源码 `963bac843bb21afe463d0be5bf227250b83cfa5a`，release `size-grid-963bac8`，schema 23。尺码表五步管理与14个共用界面/机器操作上线；Linux 351 项通过、真实浏览器主链路通过，数据库备份/迁移完整性通过，13维门禁通过，`write_enabled`、既有操作账号可写。旧凭证不扩权，新 scope 由 Admin 显式签发。[本次验收与回滚说明](../size-grids/2026-10-06-platform-integration.md)。此前渠道/库存机器入口验收见[历史记录](2026-10-06-machine-channel-inventory.md)。
+- 最新部署：2026-10-07，Linux 源码 `bf1a16b68e3c001d9ec6e01b7f57fb2e860e3b7b`，release `product-sizes-bf1a16b`，schema 23 不变。商品结构读取与尺码配置两个受限机器操作上线；Linux 301 项通过、1 项固定端口代理测试跳过（配置未变且实际隧道验收通过），6 个运行文件核对一致，生产启动装配回归通过。13 维门禁通过，`write_enabled`、既有操作账号可写。独立最小 scope 凭证已签发，旧凭证不扩权；九款授权商品完成四码配置与库存录入，未在本轮提交渠道发布。[接口合同与验收](../machine-access/2026-10-07-product-sizes-v1.md)。此前尺码表管理部署见[说明](../size-grids/2026-10-06-platform-integration.md)。
 - 最新模型配置：2026-10-05，渠道属性 `bound_vision_p2` / `openai/gpt-6-luna`，使用固定绑定主图 P2 提示词；纯文本 `text_p2` 可回退。Intake 配置逐字不变，仍为 `qwen/qwen3.8-27b`，150000 bytes 单图压缩路径保留。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 - 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。
