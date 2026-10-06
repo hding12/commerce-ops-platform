@@ -1021,6 +1021,29 @@ class ChannelOptionalAttributeService:
                 snapshot, allowed_by_variant=allowed_variant_by_key,
                 visual_candidate_ids=_visual_candidate_ids(variant_candidates),
                 blocked_subjects=blocked_subjects, issued_at=issued_at)
+        supported_subjects = {
+            (claim.attribute_id, claim.scope, claim.variant_key) for claim in model_claims
+        } | set(visual_refs.values())
+        product_model_candidates = tuple(
+            item for item in product_model_candidates
+            if (item.attribute_id, "product", None) in supported_subjects
+        )
+        allowed_variant_by_key = {
+            key: tuple(aid for aid in ids if (aid, "variant", key) in supported_subjects)
+            for key, ids in allowed_variant_by_key.items()
+        }
+        variant_model_candidates = tuple(
+            item for item in variant_candidates
+            if any(item.attribute_id in allowed_variant_by_key[key] for key in variant_keys)
+        )
+        requested_subjects = {(item.attribute_id, "product", None)
+                              for item in product_model_candidates}
+        requested_subjects.update((aid, "variant", key)
+                                  for key, ids in allowed_variant_by_key.items() for aid in ids)
+        model_claims = tuple(
+            claim for claim in model_claims
+            if (claim.attribute_id, claim.scope, claim.variant_key) in requested_subjects
+        )
         run_context = {
             "request": {
                 "schema_version": "attribute-advisory.v1",
@@ -1079,10 +1102,12 @@ class ChannelOptionalAttributeService:
             values, variants = {}, {}
             blank = {item.attribute_id: (
                 "manual_value_locked" if item.attribute_id in locked else
+                "conflicting_evidence" if (item.attribute_id, "product", None) in known_conflicts else
                 "schema_mismatch" if item.attribute_id in unsupported else "no_evidence")
                 for item in candidates}
             variant_blank = {key: {item.attribute_id: (
                 "manual_value_locked" if item.attribute_id in locked_variant.get(key, set())
+                else "conflicting_evidence" if (item.attribute_id, "variant", key) in known_conflicts
                 else "no_evidence") for item in variant_candidates}
                 for key in variant_keys}
         for item in candidates:
@@ -1094,7 +1119,7 @@ class ChannelOptionalAttributeService:
             elif aid in unsupported:
                 blank[aid] = "schema_mismatch"
             elif aid not in values and aid not in blank:
-                blank[aid] = "input_missing"
+                blank[aid] = "no_evidence"
         for key in variant_keys:
             target = variant_blank.setdefault(key, {})
             for item in variant_candidates:
@@ -1103,7 +1128,7 @@ class ChannelOptionalAttributeService:
                 elif (item.attribute_id, "variant", key) in known_conflicts:
                     target[item.attribute_id] = "conflicting_evidence"
                 elif item.attribute_id not in variants.get(key, {}) and item.attribute_id not in target:
-                    target[item.attribute_id] = "input_missing"
+                    target[item.attribute_id] = "no_evidence"
         return OptionalAttributeSuggestion(
             attributes=tuple((item.attribute_id, values[item.attribute_id])
                              for item in candidates if item.attribute_id in values),

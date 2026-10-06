@@ -81,7 +81,7 @@ class BoundProvider:
     def complete(self, request, *, timeout_seconds):
         self.calls.append((request, timeout_seconds))
         context = request.context
-        visual = context["visual_evidence"]
+        visual = context.get("visual_evidence", [])
         ledger = context["evidence_ledger"]
         product_rows = []
         for item in context["request"]["product_attributes"]:
@@ -211,7 +211,7 @@ def test_text_preview_requires_explicit_approval_and_keeps_source_local():
     assert preview["claims"][0]["attribute_id"] == "GENDER"
     assert h.provider.calls == []
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload = _payload(["GENDER"], claim_id)
     result = _suggest(h, context, preview, claim_id, payload)
     assert dict(result.attributes)["GENDER"] == "Mujer"
     assert inputs.text_calls
@@ -310,9 +310,9 @@ def test_current_attribute_is_local_allowlisted_evidence_without_human_provenanc
         category_id="MLC1051", context=input_context,
     ).claims[0]
     assert preview["claims"] == []
-    payload = _payload(["GENDER", "MATERIAL", "MLC-FIT"], current.evidence_id,
+    payload = _payload(["MATERIAL"], current.evidence_id,
                        gender=None)
-    payload["product_attributes"][1] = {
+    payload["product_attributes"][0] = {
         "attribute_id": "MATERIAL", "value": "Algodón",
         "evidence_ids": [current.evidence_id], "confidence": "high",
         "state": "suggested", "blank_reason": "",
@@ -338,7 +338,7 @@ def test_brand_stays_out_of_text_model_candidate_allowlist():
     h.catalog.attributes = (*h.catalog.attributes, CategoryAttribute("BRAND"))
     preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload = _payload(["GENDER"], claim_id)
     h.provider.raw_text = json.dumps(payload)
     h.service.suggest(
         _account(), context, product_key="p-1", source_revision_id="rev-2",
@@ -470,6 +470,58 @@ def test_known_conflict_is_excluded_before_model_without_blocking_gender():
     assert all(c['attribute_id']=='GENDER' for c in request['evidence_ledger'])
 
 
+def test_model_request_only_contains_exactly_supported_product_subjects():
+    unsupported_ids = (
+        "CASING_TYPE", "INCLUDES_INNER_STRAPS", "SUITCASE_SIZE", "WITH_TSA_PADLOCK",
+        "WHEELS_COUNT", "CLOSURE_TYPE", "HANDLE_TYPE", "WATER_RESISTANT",
+        "CAPACITY", "DEPTH", "HEIGHT", "WIDTH",
+    )
+    h, _inputs, context, _ = _harness("color: Negro")
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True), CategoryAttribute("COLOR"),
+        CategoryAttribute("MAIN_COLOR"),
+        *(CategoryAttribute(attribute_id) for attribute_id in unsupported_ids),
+    )
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    color_claim = next(claim for claim in preview["claims"] if claim["attribute_id"] == "COLOR")
+    provider = BoundProvider()
+    h.provider = provider
+    h.service._ai = AiService(provider=provider)
+
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(color_claim["evidence_id"],),
+    )
+
+    request_context = provider.calls[0][0].context
+    assert [item["attribute_id"] for item in request_context["request"]["product_attributes"]] == ["COLOR"]
+    assert [(claim["attribute_id"], claim["scope"], claim["variant_key"])
+            for claim in request_context["evidence_ledger"]] == [("COLOR", "product", None)]
+    assert dict(result.attributes) == {"COLOR": "Negro"}
+    unfilled = dict(result.unfilled_attributes)
+    assert set(unfilled) == {"GENDER", "MAIN_COLOR", *unsupported_ids}
+    assert set(unfilled.values()) == {"no_evidence"}
+
+
+def test_conflict_and_lock_reasons_survive_when_no_supported_subject_reaches_model():
+    h, _, context, _ = _harness("材质：棉；材质：聚酯")
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True), CategoryAttribute("MATERIAL"),
+    )
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=tuple(claim["evidence_id"] for claim in preview["claims"]),
+        locked_attributes=("GENDER",),
+    )
+    assert h.provider.calls == []
+    assert dict(result.unfilled_attributes) == {
+        "GENDER": "manual_value_locked", "MATERIAL": "conflicting_evidence",
+    }
+
+
 def _bound_harness(attributes, *, source="Mujer", first_color="Rojo"):
     inputs = BoundInputs(source=source, first_color=first_color)
     h = Harness(catalog=FakeCatalog(attributes=tuple(attributes)), inputs=inputs)
@@ -526,6 +578,24 @@ def test_bound_existing_color_text_does_not_block_pattern_image_evidence():
     assert any(row["variant_key"] == "v-1" and row["attribute_id"] == "PATTERN" for row in visual)
     assert not any(row["variant_key"] == "v-1" and row["attribute_id"] == "COLOR" for row in visual)
     assert dict(dict(result.variant_attributes)["v-1"])["PATTERN"] == "Rayas"
+
+
+def test_variant_request_keeps_subjects_scoped_per_variant_after_locks():
+    h, _inputs, context = _bound_harness((
+        CategoryAttribute("COLOR", allow_variations=True, domain=("Rojo", "Azul")),
+        CategoryAttribute("PATTERN", allow_variations=True, value_type="string", allow_custom_value=True),
+    ), source=None)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        locked_variant_attributes={"v-2": ("PATTERN",)},
+    )
+    request = h.provider.calls[0][0].context["request"]["variant_attributes"]
+    assert {(row["variant_key"], row["attribute_id"]) for row in request} == {
+        ("v-1", "COLOR"), ("v-1", "PATTERN"), ("v-2", "COLOR"),
+    }
+    assert dict(dict(result.unfilled_variant_attributes)["v-2"])["PATTERN"] == "manual_value_locked"
 
 
 def test_bound_pattern_image_triggers_model_when_text_ledger_is_empty():
