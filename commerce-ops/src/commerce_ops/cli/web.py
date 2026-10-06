@@ -707,16 +707,25 @@ def serve(
         inventory_services=inventory_services,
         channel_services=channel_services,
     )
-    app = app_factory(**deps.to_create_app_kwargs())
-    # 真实生产 Runtime 上装配图片命名建议；注入的非 Web 测试 runner 保持窄 seam。
+    app_kwargs = deps.to_create_app_kwargs()
     from fastapi import FastAPI
     from commerce_ops.cli.bootstrap import Runtime
-    if isinstance(runtime, Runtime) and isinstance(app, FastAPI) and intake_settings is not None:
-        from commerce_ops.cli.name_suggestion_composition import configure_name_suggestions
-        configure_name_suggestions(app, runtime, intake_settings)
+    is_production_runtime = isinstance(runtime, Runtime)
+    if is_production_runtime and intake_settings is not None:
+        # create_app 在注册机器 alias 时必须已经看到结构源路由；将真实 Runtime 的
+        # structure service 放入同一次组合参数，确保 `/machine/v1/capabilities`
+        # 与后续原 Web route 来自同一 handler 注册表。
         from commerce_ops.cli.structure_composition import build_product_structure_service
-        from commerce_ops.web.api.product_structure import create_product_structure_router
-        app.include_router(create_product_structure_router(build_product_structure_service(runtime, intake_settings.product_types)))
+
+        app_kwargs["product_structure"] = build_product_structure_service(
+            runtime, intake_settings.product_types
+        )
+    app = app_factory(**app_kwargs)
+    # 真实生产 Runtime 上装配图片命名建议；注入的非 Web 测试 runner 保持窄 seam。
+    if is_production_runtime and isinstance(app, FastAPI) and intake_settings is not None:
+        from commerce_ops.cli.name_suggestion_composition import configure_name_suggestions
+
+        configure_name_suggestions(app, runtime, intake_settings)
     sys.stdout.write(
         f"commerce-ops web serve：Web 应用已就绪，仅监听回环 {host}:{port}"
         "（写面可用性由运行模式与维护门禁控制）。\n"
