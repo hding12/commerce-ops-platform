@@ -118,6 +118,23 @@ class SizeGridManagement:
     def _public_value(value: Mapping[str, Any]) -> dict[str, Any]:
         return {key: value[key] for key in ("id", "name", "struct") if value.get(key) is not None}
 
+    @staticmethod
+    def _chart_owner_id(chart: Mapping[str, Any]) -> str | None:
+        owner = chart.get("seller_id")
+        if owner in (None, ""):
+            owner = chart.get("user_id")
+        return str(owner) if owner not in (None, "") else None
+
+    @classmethod
+    def _seller_search_proves_owner(cls, charts: Any, grid_id: str, seller_id: str) -> bool:
+        if not isinstance(charts, list):
+            return False
+        match = next((item for item in charts if isinstance(item, Mapping) and str(item.get("id")) == grid_id), None)
+        if match is None or match.get("type") == "STANDARD":
+            return False
+        search_owner = cls._chart_owner_id(match)
+        return search_owner is None or search_owner == seller_id
+
     def _map_error(self, exc: Exception) -> None:
         if isinstance(exc, CredentialFailure):
             raise ChannelError(ChannelFailureKind.AUTHENTICATION, "credential for the account is unavailable", code="credential_unavailable") from exc
@@ -246,21 +263,25 @@ class SizeGridManagement:
                 if not domain_id:
                     raise ChannelError(ChannelFailureKind.LISTING, "category has no official size grid domain", code="size_grid_domain_missing")
                 user = self._client.get_current_user(credential_ref=account.credential_ref)
+                seller_id = str(user.get("id")) if user.get("id") not in (None, "") else None
                 chart = self._client.get_size_chart(grid_id, credential_ref=account.credential_ref)
                 if str(chart.get("id")) != grid_id or chart.get("site_id") != self._site_id or str(chart.get("domain_id", "")).removeprefix(self._site_id + "-") != domain_id.removeprefix(self._site_id + "-"):
                     raise ChannelError(ChannelFailureKind.LISTING, "size grid does not match the category domain and site", code="size_grid_context_mismatch")
-                owner = chart.get("seller_id", chart.get("user_id"))
-                if owner is not None and str(owner) != str(user.get("id")):
+                owner = self._chart_owner_id(chart)
+                is_standard = chart.get("type") == "STANDARD"
+                if not is_standard and seller_id is None:
+                    raise ChannelError(ChannelFailureKind.LISTING, "size grid ownership could not be verified", code="size_grid_owner_unverified")
+                if not is_standard and owner is not None and owner != seller_id:
                     raise ChannelError(ChannelFailureKind.LISTING, "size grid does not belong to this account", code="size_grid_owner_mismatch")
-                if owner is None:
+                if not is_standard and owner is None:
                     attrs = chart.get("attributes") if isinstance(chart.get("attributes"), list) else []
                     found = self._client.search_size_charts_all(domain_id=domain_id.removeprefix(self._site_id + "-"), seller_id=user.get("id"), attributes=attrs, credential_ref=account.credential_ref).get("charts", [])
-                    if not any(isinstance(item, Mapping) and str(item.get("id")) == grid_id for item in found):
+                    if seller_id is None or not self._seller_search_proves_owner(found, grid_id, seller_id):
                         raise ChannelError(ChannelFailureKind.LISTING, "size grid ownership could not be verified", code="size_grid_owner_unverified")
                 active = self._client.get_active_size_chart_domains(credential_ref=account.credential_ref)
                 active_domains = active.get("domains", [])
                 enabled = any(isinstance(item, Mapping) and item.get("domain_id") == domain_id for item in active_domains)
-                grid = self._grid_from_doc(chart, grid_id, domain_id)
+                grid = self._grid_from_doc(chart, grid_id, domain_id, verified_seller_id=None if is_standard else seller_id)
                 return {"category_id": category_id, "domain_id": domain_id, "enabled": bool(enabled), "required": bool(category_id in rules.SIZE_CHART_REQUIRED_CATEGORIES or domain_id in rules.SIZE_CHART_DOMAINS or "SIZE_GRID_ID" in rules.required_attribute_ids(category_attributes)), "supported": bool(enabled), "unsupported_reason": None if enabled else "size_grid_domain_disabled", "missing_template_attribute_ids": [], "static_required_attribute_ids": sorted(rules.required_attribute_ids(category_attributes)), "grids": [grid], "retrieved_at": utc_now().isoformat()}
             except (CredentialFailure, TransportFailure, HttpFailure) as exc:
                 self._map_error(exc)
@@ -284,6 +305,9 @@ class SizeGridManagement:
             if all(resolved): attrs.append({"id": aid, "values": resolved})
         try:
             user = self._client.get_current_user(credential_ref=account.credential_ref)
+            seller_id = str(user.get("id")) if user.get("id") not in (None, "") else None
+            if seller_id is None:
+                raise ChannelError(ChannelFailureKind.LISTING, "size grid ownership could not be verified", code="size_grid_owner_unverified")
             if grid_id:
                 if re.fullmatch(r"[0-9]+", grid_id) is None:
                     raise ChannelError(ChannelFailureKind.LISTING, "size grid id is invalid", code="size_grid_invalid")
@@ -310,6 +334,12 @@ class SizeGridManagement:
                     raw = self._client.get_size_chart(raw_id, credential_ref=account.credential_ref)
                 except (CredentialFailure, TransportFailure, HttpFailure) as exc:
                     self._map_error(exc)
+            raw_owner = self._chart_owner_id(raw)
+            is_standard = raw.get("type") == "STANDARD"
+            if not is_standard and raw_owner is not None and raw_owner != seller_id:
+                raise ChannelError(ChannelFailureKind.LISTING, "size grid does not belong to this account", code="size_grid_owner_mismatch")
+            if str(raw.get("id")) != raw_id or raw.get("site_id") != self._site_id or not isinstance(raw.get("domain_id"), str) or raw.get("domain_id").removeprefix(self._site_id + "-") != expected:
+                raise ChannelError(ChannelFailureKind.LISTING, "size grid does not match the category domain and site", code="size_grid_context_mismatch")
             name_doc = raw.get("names") or raw.get("name")
             name = name_doc.get(self._site_id) if isinstance(name_doc, Mapping) else name_doc
             chart_filters: dict[str, list[dict[str, Any]]] = {}
@@ -343,7 +373,7 @@ class SizeGridManagement:
                     if row_id.isdigit(): row_id = f"{raw_id}:{row_id}"
                     row_docs.append({"row_id": row_id, "size": size, "filtrable_size": filtrable, "measurements": measurements})
             if not isinstance(name, str) or not name.strip(): name = f"Size grid {raw_id}"
-            grids.append({"grid_id": raw_id, "name": name.strip(), "domain_id": expected, "site_id": self._site_id, "measure_type": raw.get("measure_type") if isinstance(raw.get("measure_type"), str) else None, "filters": chart_filters, "rows": row_docs})
+            grids.append({"grid_id": raw_id, "name": name.strip(), "domain_id": expected, "site_id": self._site_id, "seller_id": raw_owner if is_standard else raw_owner or seller_id, "type": raw.get("type") if isinstance(raw.get("type"), str) else None, "measure_type": raw.get("measure_type") if isinstance(raw.get("measure_type"), str) else None, "filters": chart_filters, "rows": row_docs})
         return {"category_id": category_id, "domain_id": schema["domain_id"], "enabled": schema["enabled"], "required": schema["required"], "supported": True, "unsupported_reason": schema.get("unsupported_reason"), "missing_template_attribute_ids": schema.get("missing_template_attribute_ids", []), "validation_errors": schema.get("validation_errors", []), "static_required_attribute_ids": schema.get("_static_required_attribute_ids", []), "grids": grids, "retrieved_at": utc_now().isoformat()}
 
     def preview(self, account: ChannelAccountView, category_id: str, *, name: str, template_attributes: Mapping[str, str], rows: Sequence[Mapping[str, Any]], measure_type: str | None = None) -> dict[str, Any]:
@@ -493,8 +523,11 @@ class SizeGridManagement:
         if not isinstance(preview, Mapping) or preview.get("valid") is not True or not isinstance(preview.get("payload"), Mapping):
             raise AdapterInputError("a valid persisted size grid preview is required", details={"field": "preview", "reason": "invalid_preview"})
         payload = dict(preview["payload"])
+        seller_id = str(preview.get("seller_id")) if preview.get("seller_id") not in (None, "") else None
         if payload.get("site_id") != self._site_id or not isinstance(payload.get("rows"), list) or not payload["rows"] or not isinstance(payload.get("names"), Mapping) or self._site_id not in payload["names"]:
             raise AdapterInputError("persisted size grid preview has an invalid payload", details={"field": "preview", "reason": "invalid_payload"})
+        if seller_id is None:
+            raise AdapterInputError("persisted size grid preview has no verified seller", details={"field": "preview", "reason": "seller_required"})
         try:
             result = self._client.create_size_chart(payload, credential_ref=account.credential_ref)
         except TransportFailure as exc:
@@ -510,14 +543,27 @@ class SizeGridManagement:
             chart = self._client.get_size_chart(str(grid_id), credential_ref=account.credential_ref)
         except (CredentialFailure, TransportFailure, HttpFailure) as exc:
             raise self._uncertain_after_write(exc, method="GET") from exc
-        discovered = self._grid_from_doc(chart, str(grid_id), preview.get("domain_id"))
         expected_name = payload["names"].get(self._site_id)
         expected_measure_type = payload.get("measure_type")
-        actual_owner = chart.get("seller_id", chart.get("user_id"))
-        if (discovered.get("name") != expected_name
-                or discovered.get("measure_type") != expected_measure_type
-                or (actual_owner not in (None, "") and str(actual_owner) != str(preview.get("seller_id")))):
+        actual_owner = self._chart_owner_id(chart)
+        names_doc = chart.get("names")
+        actual_name = names_doc.get(self._site_id) if isinstance(names_doc, Mapping) else None
+        actual_domain = chart.get("domain_id")
+        expected_domain = str(preview.get("domain_id", "")).removeprefix(self._site_id + "-")
+        if (str(chart.get("id")) != str(grid_id) or chart.get("site_id") != self._site_id or chart.get("type") != "SPECIFIC"
+                or not isinstance(actual_domain, str) or actual_domain.removeprefix(self._site_id + "-") != expected_domain
+                or actual_name != expected_name or chart.get("measure_type") != expected_measure_type
+                or (actual_owner is not None and actual_owner != seller_id)):
             raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "created size grid could not be fully reconciled; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
+        if actual_owner is None:
+            try:
+                domain = str(payload.get("domain_id", ""))
+                charts = self._client.search_size_charts_all(domain_id=domain.removeprefix(self._site_id + "-"), seller_id=seller_id, attributes=payload.get("attributes", []), credential_ref=account.credential_ref).get("charts", [])
+            except (CredentialFailure, TransportFailure, HttpFailure) as exc:
+                raise self._uncertain_after_write(exc, method="POST") from exc
+            if not self._seller_search_proves_owner(charts, str(grid_id), seller_id):
+                raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "created size grid could not be fully reconciled; outcome unknown", method="GET", endpoint="catalog/charts/search")
+        discovered = self._grid_from_doc(chart, str(grid_id), preview.get("domain_id"), verified_seller_id=seller_id)
         self._verify_created_rows(payload.get("rows", []), discovered.get("rows", []))
         self._verify_created_filters(payload.get("attributes", []), discovered.get("filters", {}))
         return discovered
@@ -600,7 +646,7 @@ class SizeGridManagement:
             if expected_sigs != actual_sigs:
                 raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "created size grid could not be fully reconciled; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
 
-    def _grid_from_doc(self, chart: Mapping[str, Any], grid_id: str, domain_id: Any) -> dict[str, Any]:
+    def _grid_from_doc(self, chart: Mapping[str, Any], grid_id: str, domain_id: Any, *, verified_seller_id: str | None = None) -> dict[str, Any]:
         if str(chart.get("id")) != grid_id:
             raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "channel response could not be parsed; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
         name_doc = chart.get("names")
@@ -629,7 +675,14 @@ class SizeGridManagement:
         expected_domain = domain_id.removeprefix(self._site_id + "-") if isinstance(domain_id, str) else None
         if chart.get("site_id") != self._site_id or not isinstance(actual_domain, str) or (expected_domain and actual_domain.removeprefix(self._site_id + "-") != expected_domain):
             raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "channel response could not be parsed; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
-        return {"grid_id": grid_id, "name": name if isinstance(name, str) else f"Size grid {grid_id}", "domain_id": actual_domain.removeprefix(self._site_id + "-"), "site_id": self._site_id, "measure_type": chart.get("measure_type") if isinstance(chart.get("measure_type"), str) else None, "filters": grid_filters, "rows": rows}
+        chart_type = chart.get("type") if isinstance(chart.get("type"), str) else None
+        raw_owner_id = self._chart_owner_id(chart)
+        owner_id = raw_owner_id if chart_type == "STANDARD" else raw_owner_id or verified_seller_id
+        if owner_id is None and chart_type != "STANDARD":
+            raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "channel response could not be parsed; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
+        if chart_type != "STANDARD" and verified_seller_id is not None and owner_id != verified_seller_id:
+            raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "channel response could not be fully reconciled; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
+        return {"grid_id": grid_id, "name": name if isinstance(name, str) else f"Size grid {grid_id}", "domain_id": actual_domain.removeprefix(self._site_id + "-"), "site_id": self._site_id, "seller_id": owner_id, "type": chart_type, "measure_type": chart.get("measure_type") if isinstance(chart.get("measure_type"), str) else None, "filters": grid_filters, "rows": rows}
 
     def rename(self, account: ChannelAccountView, grid_id: str, *, name: str) -> dict[str, Any]:
         self._account(account)
@@ -640,17 +693,20 @@ class SizeGridManagement:
             raise AdapterInputError("size grid name has an invalid shape", details={"field": "name", "reason": "invalid_shape"})
         try:
             user = self._client.get_current_user(credential_ref=account.credential_ref)
+            seller_id = str(user.get("id")) if user.get("id") not in (None, "") else None
+            if seller_id is None:
+                raise ChannelError(ChannelFailureKind.LISTING, "size grid ownership could not be verified", code="size_grid_owner_unverified")
             current = self._client.get_size_chart(grid_id, credential_ref=account.credential_ref)
             if str(current.get("id")) != grid_id or current.get("site_id") != self._site_id or current.get("type") != "SPECIFIC" or not isinstance(current.get("domain_id"), str):
                 raise ChannelError(ChannelFailureKind.LISTING, "size grid does not belong to the configured site", code="size_grid_context_mismatch")
-            owner_id = current.get("seller_id", current.get("user_id"))
-            if owner_id is not None and str(owner_id) != str(user.get("id")):
+            owner_id = self._chart_owner_id(current)
+            if owner_id is not None and owner_id != seller_id:
                 raise ChannelError(ChannelFailureKind.LISTING, "size grid does not belong to this account", code="size_grid_owner_mismatch")
             domain = current.get("domain_id")
             attrs = current.get("attributes") if isinstance(current.get("attributes"), list) else []
             owned = self._client.search_size_charts_all(domain_id=str(domain).removeprefix(self._site_id + "-"), seller_id=user.get("id"), attributes=attrs, credential_ref=account.credential_ref).get("charts", [])
             owner_entry = next((item for item in owned if isinstance(item, Mapping) and str(item.get("id")) == grid_id), None)
-            if owner_entry is None:
+            if owner_entry is None or not self._seller_search_proves_owner(owned, grid_id, seller_id):
                 raise ChannelError(ChannelFailureKind.LISTING, "size grid ownership could not be verified", code="size_grid_owner_unverified")
             for item in owned:
                 if not isinstance(item, Mapping) or str(item.get("id")) == grid_id: continue
@@ -679,6 +735,8 @@ class SizeGridManagement:
         except (CredentialFailure, TransportFailure, HttpFailure) as exc:
             raise self._uncertain_after_write(exc, method="GET") from exc
         reconciled_names = reconciled.get("names")
-        if not isinstance(reconciled_names, Mapping) or reconciled_names.get(self._site_id) != name:
+        if (not isinstance(reconciled_names, Mapping) or reconciled_names.get(self._site_id) != name
+                or reconciled.get("type") != "SPECIFIC"
+                or (self._chart_owner_id(reconciled) not in (None, seller_id))):
             raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "channel response could not be parsed; outcome unknown", method="PUT", endpoint="catalog/charts/{id}")
-        return self._grid_from_doc(reconciled, grid_id, current.get("domain_id"))
+        return self._grid_from_doc(reconciled, grid_id, current.get("domain_id"), verified_seller_id=seller_id)

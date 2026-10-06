@@ -71,6 +71,7 @@ def test_schema_and_preview_use_official_template_ids_units_and_body_measure_onl
         "SIZE": "S", "FILTRABLE_SIZE": ["size-s"], "CHEST_FROM": {"value": 82, "unit": "cm"},
     }], measure_type="BODY_MEASURE")
     assert result["valid"] is True, result["errors"]
+    assert result["seller_id"] == "77"
     row_attrs = {item["id"]: item for item in result["payload"]["rows"][0]["attributes"]}
     assert row_attrs["FILTRABLE_SIZE"]["values"][0]["id"] == "size-s"
     assert row_attrs["CHEST_FROM"]["values"][0]["struct"] == {"number": 82, "unit": "cm"}
@@ -93,6 +94,7 @@ def test_missing_template_is_guided_and_does_not_invent_chest_defaults():
     discovered = client.discover_size_grids(Account(), "MLC158467")
     assert discovered["missing_template_attribute_ids"] == ["GENDER"]
     assert discovered["grids"][0]["grid_id"] == "31"
+    assert discovered["grids"][0]["seller_id"] == "77"
 
 
 def test_missing_domain_is_explicit_and_does_not_assume_chest():
@@ -177,7 +179,7 @@ def test_duplicate_name_on_second_search_page_blocks_preview():
 
 
 def test_discovery_preserves_multiple_filter_and_row_values():
-    chart = {"id": "41", "names": {"MLC": "Tallas"}, "domain_id": "T_SHIRTS", "site_id": "MLC", "measure_type": "BODY_MEASURE", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}, {"id": "unisex", "name": "Unisex"}]}], "rows": [{"id": "41:1", "attributes": [
+    chart = {"id": "41", "names": {"MLC": "Tallas"}, "domain_id": "T_SHIRTS", "site_id": "MLC", "type": "SPECIFIC", "measure_type": "BODY_MEASURE", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}, {"id": "unisex", "name": "Unisex"}]}], "rows": [{"id": "41:1", "attributes": [
         {"id": "SIZE", "values": [{"name": "S"}]},
         {"id": "FILTRABLE_SIZE", "values": [{"id": "s", "name": "S"}, {"id": "m", "name": "M"}]},
         {"id": "CHEST_FROM", "values": [{"name": "80 cm", "struct": {"number": 80, "unit": "cm"}}]},
@@ -186,9 +188,68 @@ def test_discovery_preserves_multiple_filter_and_row_values():
     client, _ = adapter(responses)
     result = client.discover_size_grids(Account(), "MLC158467", template_attributes={"GENDER": "female"})
     grid = result["grids"][0]
+    assert grid["seller_id"] == "77"  # seller-scoped, complete search proves ownership
+    assert grid["type"] == "SPECIFIC"
     assert [item["id"] for item in grid["filters"]["GENDER"]] == ["female", "unisex"]
     assert [item["id"] for item in grid["rows"][0]["filtrable_size"]] == ["s", "m"]
     assert grid["rows"][0]["measurements"]["CHEST_FROM"][0]["struct"]["unit"] == "cm"
+
+
+def test_direct_discovery_reads_public_standard_without_owner_and_never_renames_it():
+    chart = {"id": "52", "names": {"MLC": "Official standard"}, "domain_id": "T_SHIRTS", "site_id": "MLC", "type": "STANDARD", "attributes": [], "rows": []}
+    responses = [
+        (200, {}, {"id": "MLC158467", "settings": {"catalog_domain": "MLC-T_SHIRTS"}}),
+        (200, {}, []),
+        (200, {}, {"id": 77}),
+        (200, {}, chart),
+        (200, {}, {"domains": [{"domain_id": "MLC-T_SHIRTS"}]}),
+    ]
+    client, transport = adapter(responses=responses)
+    result = client.discover_size_grids(Account(), "MLC158467", grid_id="52")
+    assert result["grids"][0]["seller_id"] is None
+    assert result["grids"][0]["type"] == "STANDARD"
+
+    client, transport = adapter(responses=[(200, {}, {"id": 77}), (200, {}, chart)])
+    with pytest.raises(ChannelError):
+        client.rename_size_grid(Account(), "52", name="Renamed")
+    assert [call["method"] for call in transport.calls] == ["GET", "GET"]
+
+
+def test_direct_specific_ownerless_grid_gets_seller_id_only_after_complete_owned_search():
+    chart = {"id": "54", "names": {"MLC": "Owned specific"}, "domain_id": "T_SHIRTS", "site_id": "MLC", "type": "SPECIFIC", "attributes": [], "rows": []}
+    responses = [
+        (200, {}, {"id": "MLC158467", "settings": {"catalog_domain": "MLC-T_SHIRTS"}}),
+        (200, {}, []),
+        (200, {}, {"id": 77}),
+        (200, {}, chart),
+        (200, {}, {"charts": [{"id": "54"}], "paging": {"total": 1, "offset": 0, "limit": 100}}),
+        (200, {}, {"domains": [{"domain_id": "MLC-T_SHIRTS"}]}),
+    ]
+    client, _ = adapter(responses=responses)
+    result = client.discover_size_grids(Account(), "MLC158467", grid_id="54")
+    assert result["grids"][0]["seller_id"] == "77"
+    assert result["grids"][0]["type"] == "SPECIFIC"
+
+
+@pytest.mark.parametrize("chart,search_charts,expected_code", [
+    ({"seller_id": 88}, [], "size_grid_owner_mismatch"),
+    ({}, [], "size_grid_owner_unverified"),
+    ({}, [{"id": "53", "seller_id": 88}], "size_grid_owner_unverified"),
+])
+def test_direct_discovery_rejects_wrong_or_unverified_owner(chart, search_charts, expected_code):
+    doc = {"id": "53", "names": {"MLC": "Synthetic"}, "domain_id": "T_SHIRTS", "site_id": "MLC", "type": "SPECIFIC", "attributes": [], "rows": [], **chart}
+    responses = [
+        (200, {}, {"id": "MLC158467", "settings": {"catalog_domain": "MLC-T_SHIRTS"}}),
+        (200, {}, []),
+        (200, {}, {"id": 77}),
+        (200, {}, doc),
+    ]
+    if chart.get("seller_id") is None:
+        responses.append((200, {}, {"charts": search_charts, "paging": {"total": len(search_charts), "offset": 0, "limit": 100}}))
+    client, _ = adapter(responses=responses)
+    with pytest.raises(ChannelError) as exc:
+        client.discover_size_grids(Account(), "MLC158467", grid_id="53")
+    assert exc.value.code == expected_code
 
 
 def test_range_checks_reject_reversed_and_incompatible_units():
@@ -203,7 +264,7 @@ def test_range_checks_reject_reversed_and_incompatible_units():
 
 
 def test_create_transport_unknown_is_not_retried_and_http_rejection_is_classified():
-    preview = {"valid": True, "payload": {"site_id": "MLC", "rows": [{"attributes": []}], "names": {"MLC": "Synthetic"}}}
+    preview = {"valid": True, "seller_id": "77", "payload": {"site_id": "MLC", "rows": [{"attributes": []}], "names": {"MLC": "Synthetic"}}}
     client, transport = adapter(failures=[TransportFailure(TransportFailureReason.TIMEOUT, "timeout", method="POST", endpoint="catalog/charts")])
     with pytest.raises(UncertainTransportError):
         client.create_size_grid(Account(), preview)
@@ -221,7 +282,7 @@ def test_create_transport_unknown_is_not_retried_and_http_rejection_is_classifie
 
 def test_create_success_reads_back_full_chart():
     created = {"id": "23"}
-    full = {"id": "23", "site_id": "MLC", "domain_id": "T_SHIRTS", "names": {"MLC": "Synthetic"}, "measure_type": "BODY_MEASURE", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}]}], "rows": [{"id": "23:1", "attributes": [
+    full = {"id": "23", "site_id": "MLC", "domain_id": "T_SHIRTS", "names": {"MLC": "Synthetic"}, "type": "SPECIFIC", "measure_type": "BODY_MEASURE", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}]}], "rows": [{"id": "23:1", "attributes": [
         {"id": "SIZE", "values": [{"name": "S"}]},
         {"id": "FILTRABLE_SIZE", "values": [{"id": "size-s", "name": "S"}, {"id": "size-m", "name": "M"}]},
         {"id": "CHEST_FROM", "values": [{"name": "80 cm", "struct": {"number": 80, "unit": "cm"}}]},
@@ -231,16 +292,19 @@ def test_create_success_reads_back_full_chart():
         {"id": "FILTRABLE_SIZE", "values": [{"id": "size-s", "name": "S", "struct": None}, {"id": "size-m", "name": "M", "struct": None}]},
         {"id": "CHEST_FROM", "values": [{"name": "80 cm", "struct": {"number": 80, "unit": "cm"}}]},
     ]}
-    client, transport = adapter(responses=[(200, {}, created), (200, {}, full)])
-    result = client.create_size_grid(Account(), {"valid": True, "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}]}], "rows": [expected_row], "names": {"MLC": "Synthetic"}, "measure_type": "BODY_MEASURE"}})
+    owner_search = {"charts": [{"id": "23"}], "paging": {"total": 1, "offset": 0, "limit": 100}}
+    client, transport = adapter(responses=[(200, {}, created), (200, {}, full), (200, {}, owner_search)])
+    result = client.create_size_grid(Account(), {"valid": True, "seller_id": "77", "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}]}], "rows": [expected_row], "names": {"MLC": "Synthetic"}, "measure_type": "BODY_MEASURE"}})
+    assert result["seller_id"] == "77"
+    assert result["type"] == "SPECIFIC"
     assert result["filters"]["GENDER"][0]["id"] == "female"
     assert result["rows"][0]["filtrable_size"][1]["id"] == "size-m"
     assert result["rows"][0]["measurements"]["CHEST_FROM"][0]["struct"]["number"] == 80
-    assert [call["method"] for call in transport.calls] == ["POST", "GET"]
+    assert [call["method"] for call in transport.calls] == ["POST", "GET", "POST"]
 
     client, transport = adapter(responses=[(200, {}, created), (404, {}, {"error": "not_found"})])
     with pytest.raises(UncertainTransportError):
-        client.create_size_grid(Account(), {"valid": True, "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "rows": [expected_row], "names": {"MLC": "Synthetic"}}})
+        client.create_size_grid(Account(), {"valid": True, "seller_id": "77", "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "rows": [expected_row], "names": {"MLC": "Synthetic"}}})
     assert [call["method"] for call in transport.calls] == ["POST", "GET"]
 
 
@@ -273,7 +337,7 @@ def test_create_readback_transport_failures_remain_unknown(failure, expected_rea
             return FakeHttpTransport(responses=[(200, {}, {"id": "23"})]).request(method, url, headers=headers, body_bytes=body_bytes, timeout_seconds=timeout_seconds)
     transport = FailReadback()
     client = MercadoChannelAdapter(transport=transport, token_provider=TokenProvider(), api_base_url="https://api.mercadolibre.test")
-    preview = {"valid": True, "payload": {"site_id": "MLC", "names": {"MLC": "Synthetic"}, "rows": [{"attributes": [{"id": "SIZE", "values": [{"name": "S"}]}]}]}}
+    preview = {"valid": True, "seller_id": "77", "payload": {"site_id": "MLC", "names": {"MLC": "Synthetic"}, "rows": [{"attributes": [{"id": "SIZE", "values": [{"name": "S"}]}]}]}}
     with pytest.raises(UncertainTransportError) as exc:
         client.create_size_grid(Account(), preview)
     assert exc.value.reason.value == expected_reason
