@@ -76,3 +76,26 @@ schema来自active_domains、category/domain与technical_specs。枚举值使用
 | 结果与核对 | GET /operations/{operation_id}、POST /operations/{operation_id}/reconcile | 读为Viewer；核对会落本地结果，须Publisher及expected_version |
 
 创建/改名返回operation_id和pending/succeeded/failed/unknown，不将unknown包装成成功或普通可重试失败。正式部署和验收结果另行记录。
+
+
+## 部署与回滚要点（schema 22 → 23）
+
+连接稳定且本地验收通过后，在 Linux 以干净提交和 frozen 锁构建候选 release；先完成 Linux 合成测试。当前 `deploy update` 不备份数据库，不可直接套用无 schema 变更的旧部署脚本。
+
+1. 用旧版运行时显式进入维护模式并记录审计，再停止 Web/Worker；保留旧 release 与受保护的配置备份。
+2. 用新 release Python 解析既有环境：`RuntimeConfig.from_env()` → `DataPaths(config).db_path` → `SQLiteDatabase(path)`。`open_runtime` 会拒绝待迁移库，不作为迁移入口。
+3. 在 `GlobalWriteLock(Path(db.path + '.lock'))` 内，以 SQLite backup API 创建独占、0600 的完整快照，检查快照版本 22、完整性与外键；不要复制运行中的主库文件而遗漏 WAL。
+4. 调用 `db.migrate()`，要求本次结果为 `(23,)`，复查 schema、完整性与外键，再执行受控 `deploy update`。
+5. 部署失败时保持服务停止，先恢复数据库 22 和旧 release/配置再启动。新代码已成功但需回滚时也遵循同样顺序；不得让旧代码启动到 schema 23。
+6. 新版只读验收、当前提交证据及绑定通过后，Admin 才经 `system enable-writes` 恢复写入；核对既有操作账号。新机器 scope 必须显式签发，不扩张旧凭证。
+
+数据库和配置快照只保留在服务器受保护目录，不进入 Git、测试 fixture 或本地交付物。尚未执行上述生产迁移。
+
+
+## 2026-10-06 本地验收进展
+
+功能提交至 `81cbd44`：五步创建、已有表查询/纳管、复制、TSV、改名、本地启停、真实行 ID 回读、UNKNOWN 刷新与只读核对、发布页往返均已用合成资料在真实浏览器操作通过。往返时未保存标题/描述已保留，测量数组显示为带单位数值，未改字段不误标人工来源。关联摘要按批准的原有读取权限隔离；机器同时要求三个读取 scope。停用表的新建/切换/克隆选择由同一数据库事务拒绝，原有引用不自动删除。
+
+集成屏障初跑 325 项中 321 通过，4 项为新增 v23 后旧版本期望值；已修正且相关三个测试文件 127 项全部通过，保留旧商品分类/渠道计划/价格及备份还原断言。前端定向 14 项通过，适配器定向 26 项通过，安全扫描 49 项通过。主代理复核补丁和现有证据；无需重复无关项目全量测试。本地验收文件位于 `/private/tmp/size-grid-acceptance/`，完整交付仍待 Linux 构建/测试和线上验证。
+
+远端曾短暂连通，随后多次 SSH 再次超时，包括沙箱外复查；未停止服务、未部署、未迁移正式数据库、未签发新凭证、未执行正式渠道写操作。已知连接期间根盘可用约 2 GiB（94% 已用），部署前必须再核对容量。测试仅用显式临时根与合成 fixture，未读取真实凭证内容或正式业务数据。
