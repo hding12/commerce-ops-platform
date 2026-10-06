@@ -1,5 +1,6 @@
 """Low-level UI contract checks for the size-grid management flow."""
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -153,3 +154,36 @@ if (measureTypeLabel("BODY_MEASURE") !== "人体尺寸" || measureTypeLabel("CLO
     result = subprocess.run(["node", "--input-type=module", "-e", script + harness],
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_legacy_disabled_grid_cannot_be_newly_selected_but_existing_reference_is_allowed():
+    channel = (WEB / "static/js/channel.js").read_text()
+    match = re.search(r"export function sizeGridCanSelect\(.*?\n}\n", channel, re.S)
+    assert match, "sizeGridCanSelect helper is missing"
+    harness = match.group(0) + '''
+const disabled = {grid_id:"grid-old",management_enabled:false};
+const enabled = {grid_id:"grid-new",management_enabled:true};
+if (!sizeGridCanSelect(disabled,"grid-old")) throw Error("existing disabled reference should remain selected");
+if (sizeGridCanSelect(disabled,"")) throw Error("disabled grid must not become a new selection");
+if (!sizeGridCanSelect(enabled,"")) throw Error("enabled grid should remain selectable");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", harness],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert 'disabled: !sizeGridCanSelect(grid, state.originalSizeGridId)' in channel
+    assert 'requestedGrid.grid_id !== state.originalSizeGridId' in channel
+    assert 'management_enabled === false ? " · 本地停用"' in channel
+
+
+def test_created_grid_standalone_view_shows_remote_rows_and_related_products_use_known_fields_only():
+    script = (WEB / "static/js/size_grids.js").read_text()
+    assert 'if (!fallback) { renderCreatedGrid(grid);' in script
+    assert 'text: id === "row_id" && !value ? "缺少回读行 ID" : summaryValue(value)' in script
+    assert 'button("查看尺码表"' in script
+    assert 'button("返回尺码表管理"' in script
+    assert 'grid.related_products_visible !== true' in script
+    related = script[script.index("function renderRelatedProducts"):script.index("async function returnPublisher")]
+    for field in ("plan_id", "product_key", "title", "status"):
+        assert field in related
+    assert "本平台已知的计划引用" in related and "不代表远端完整清单" in related
+    assert 'unitTokens.includes("cm") ? "cm"' in script

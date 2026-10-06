@@ -302,8 +302,9 @@ function rowCell(field, row, rowIndex) {
   if (["number_unit", "object"].includes(field.value_type) && field.units?.length) {
     const value = row[field.id] || {}; const box = el("div", { class: "size-grid-field" });
     const number = el("input", { type: "number", step: "any", value: value.value ?? "", "aria-label": `${label} 数值` });
+    const unitTokens = field.units.map(u => typeof u === "string" ? u : u.id);
     const unit = el("select", { "aria-label": `${label} 单位` }, [el("option", { value: "", text: "选择单位…" }), ...field.units.map(u => el("option", { value: typeof u === "string" ? u : u.id, text: typeof u === "string" ? u : u.name || u.id }))]);
-    unit.value = value.unit || "";
+    unit.value = value.unit || (unitTokens.includes("cm") ? "cm" : "");
     const save = () => { const numeric = number.value === "" ? null : Number(number.value);
       row[field.id] = { value: Number.isFinite(numeric) ? numeric : null, unit: unit.value }; scheduleSave(); };
     number.addEventListener("input", save); unit.addEventListener("change", save); box.append(number, unit); return box;
@@ -545,20 +546,75 @@ function draftRowsFromGrid(grid) {
     return draft;
   });
 }
+function renderCreatedGrid(grid) {
+  state.createdGrid = grid;
+  const host = $("size-grid-content"); host.replaceChildren();
+  const card = el("section", { class: "size-grid-step-card" }, [
+    el("h2", { text: "尺码表已创建" }),
+    el("p", { class: "size-grid-meta" }, [el("span", { text: `尺码表 ID：${grid.grid_id || grid.id || "未知"}` })]),
+    el("p", { class: "hint", text: "以下行 ID 来自服务端回读，可用于核对每个尺码与官方行的对应关系。" }),
+  ]);
+  const measurementIds = [...new Set((grid.rows || []).flatMap(row => Object.keys(row.measurements || {})))];
+  const columns = ["row_id", "size", "filtrable_size", ...measurementIds];
+  const table = el("table", { class: "size-grid-table" });
+  table.append(el("thead", {}, [el("tr", {}, columns.map(id => el("th", {
+    scope: "col", text: id === "row_id" ? "真实行 ID" : id === "size" ? "尺码" : id === "filtrable_size" ? "官方筛选尺码" : id,
+  })))]));
+  table.append(el("tbody", {}, (grid.rows || []).map(row => el("tr", {}, columns.map(id => {
+    const value = id === "row_id" ? row.row_id : id === "size" ? row.size
+      : id === "filtrable_size" ? row.filtrable_size : row.measurements?.[id];
+    return el("td", { text: id === "row_id" && !value ? "缺少回读行 ID" : summaryValue(value) });
+  })))));
+  card.append(el("div", { class: "size-grid-table-wrap" }, [table]));
+  actions(card, [button("查看尺码表", async () => {
+    const detail = await fetchGrid(grid.grid_id || grid.id);
+    if (detail) renderManagementDetail(detail, null);
+  }), button("返回尺码表管理", () => {
+    const manage = new URL("/channel/size-grids", location.origin);
+    if (state.account) manage.searchParams.set("channel_account_key", state.account);
+    if (state.category) manage.searchParams.set("category_id", state.category);
+    location.assign(manage.pathname + manage.search);
+  })]);
+  host.append(card);
+}
+function renderRelatedProducts(host, grid) {
+  if (grid.related_products_visible !== true) {
+    host.append(el("section", { class: "size-grid-card" }, [el("h3", { text: "本平台已知关联" }),
+      el("p", { class: "hint", text: "当前未提供本平台关联信息；这不代表远端没有其他引用。" })]));
+    return;
+  }
+  const related = grid.related_products && typeof grid.related_products === "object" ? grid.related_products : {};
+  const items = Array.isArray(related.items) ? related.items : [];
+  const panel = el("section", { class: "size-grid-card" }, [el("h3", { text: "本平台已知关联" }),
+    el("p", { class: "hint", text: `仅显示本平台已知的计划引用（${Number.isInteger(related.count) ? related.count : items.length} 项${related.truncated ? "，列表已截断" : ""}）；不代表远端完整清单。` })]);
+  if (!items.length) panel.append(el("p", { class: "size-grid-status", "data-state": "empty", text: "当前没有本平台已知的计划关联。" }));
+  const list = el("ul", { class: "size-grid-related-list" });
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const details = [item.title, item.product_key, item.status].filter(value => typeof value === "string" && value).map(value => el("span", { text: value }));
+    const links = [];
+    if (typeof item.plan_id === "string" && TOKEN.test(item.plan_id)) links.push(el("a", { href: `/channel/plans/${encodeURIComponent(item.plan_id)}`, text: `计划 ${item.plan_id}` }));
+    if (typeof item.product_key === "string" && TOKEN.test(item.product_key)) links.push(el("a", { href: `/products/${encodeURIComponent(item.product_key)}`, text: `商品 ${item.product_key}` }));
+    list.append(el("li", {}, [el("div", { class: "size-grid-meta" }, details), ...links]));
+  }
+  panel.append(list); host.append(panel);
+}
 async function returnPublisher(rawGrid) {
   const actual = await fetchGrid(rawGrid.id || rawGrid.grid_id) || rawGrid;
   const grid = publisherRows(actual);
+  const fallback = localReturnPath(state.returnTo);
   if (!grid.grid_id || !grid.rows.length || grid.rows.some(r => !/^\d+:\d+$/.test(String(r.row_id || "")) || !String(r.row_id).startsWith(`${grid.grid_id}:`))) {
-    status("尺码表已创建，但回读缺少真实行 ID；请在发布页重新查询后选择。", "unknown"); return;
+    if (fallback) status("尺码表已创建，但回读缺少完整的真实行 ID；请在发布页重新查询后核对。", "unknown");
+    else { renderCreatedGrid(grid); status("尺码表已创建，但回读缺少完整的真实行 ID；请在尺码表管理中核对。", "unknown"); }
+    return;
   }
+  if (!fallback) { renderCreatedGrid(grid); status("尺码表已创建并回读；已显示官方表 ID 和真实行 ID。", "success"); return; }
   try { sessionStorage.setItem("commerce-size-grid-handoff", JSON.stringify({ account: state.account,
     category: state.category, product: state.product, grid, return_to: state.returnTo })); }
-  catch { status("创建成功。当前浏览器无法保存回填状态，请返回发布页后重新查询。", "success"); return; }
+  catch { renderCreatedGrid(grid); status("尺码表已创建，但浏览器无法保存发布回填状态；请在管理页查看并手动核对。", "unknown"); return; }
   status("已保存发布页回填状态，正在返回…", "success");
   try { sessionStorage.removeItem(`commerce-size-grid-operation:${state.draft?.id || "new"}`); } catch { /* no-op */ }
-  const fallback = localReturnPath(state.returnTo);
-  if (fallback) location.assign(fallback);
-  else status("请返回发布页并查询新尺码表。", "success");
+  location.assign(fallback);
 }
 async function publishDraft() {
   if (!canPublish || !state.preview?.valid || state.busy) return;
@@ -695,6 +751,10 @@ function renderManagementDetail(grid, managed) {
   const body = el("tbody");
   (grid.rows || []).forEach(row => body.append(el("tr", {}, keys.map(key => el("td", { text: summaryValue(key === "row_id" ? row.row_id : key === "size" ? row.size : key === "filtrable_size" ? row.filtrable_size : row.measurements?.[key]) })))));
   table.append(body); card.append(el("div", { class: "size-grid-table-wrap" }, [table]));
+  renderRelatedProducts(card, grid);
+  if (state.createdGrid && (state.createdGrid.grid_id || state.createdGrid.id) === (grid.grid_id || grid.id)) {
+    actions(card, [button("返回创建结果", () => renderCreatedGrid(state.createdGrid))]);
+  }
   if (state.operation?.kind === "rename" && (state.operation.grid_id || state.operation.grid?.grid_id) === (grid.grid_id || grid.id)) {
     card.append(el("p", { class: "size-grid-status", "data-state": state.operation.status === "unknown" ? "unknown" : state.operation.status,
       text: ({ pending: "改名请求处理中。", unknown: "改名结果未确认；不会自动重复提交。", succeeded: "改名已回读确认。", failed: "改名失败。" })[state.operation.status] || "状态待确认。" }));
@@ -741,11 +801,22 @@ async function init() {
       await renderManagement();
       if (state.account && state.category) await discover(); else status("请选择账号和官方类目后查询。", "empty");
     } else {
+      let standaloneResultShown = false;
       const draftId = params.get("draft_id") || "";
-      if (draftId && TOKEN.test(draftId)) { await loadDraft(draftId); state.step = 5; }
-      else if (operationId && TOKEN.test(operationId)) { await loadOperation(operationId); state.step = 5; }
+      if (draftId && TOKEN.test(draftId)) {
+        await loadDraft(draftId); state.step = 5;
+        if (state.operation?.kind === "create" && state.operation.status === "succeeded" && state.operation.grid
+            && !localReturnPath(state.returnTo)) {
+          await returnPublisher(state.operation.grid); standaloneResultShown = true;
+        }
+      }
+      else if (operationId && TOKEN.test(operationId)) {
+        await loadOperation(operationId); state.step = 5;
+        standaloneResultShown = state.createdGrid != null;
+      }
       else if (state.account && state.category) { state.step = 2; await discover(); }
-      renderWizard(); if (!state.account) status("请选择 Mercado Libre 账号。", "empty");
+      if (!standaloneResultShown) renderWizard();
+      if (!state.account) status("请选择 Mercado Libre 账号。", "empty");
     }
   } catch (error) { status(error.message, "error"); if (state.mode === "manage") await renderManagement(); else renderWizard(); }
   finally { setBusy(false); }

@@ -821,6 +821,12 @@ export function sizeGridRowLabel(row) {
   return [row.size, ...measures].join(" · ");
 }
 
+// A locally disabled legacy grid remains selectable only when it is already
+// the confirmed value on this plan; it cannot become a new target.
+export function sizeGridCanSelect(grid, currentGridId = "") {
+  return grid?.management_enabled !== false || grid.grid_id === currentGridId;
+}
+
 const ONE_SIZE_ALIASES = new Set([
   "one_size", "onesize", "one size", "unica", "única", "talla unica", "talla única",
 ]);
@@ -2967,6 +2973,7 @@ async function initPlanPage() {
     category: null,            // {category_id, name}
     categorySchema: [],        // {attribute_id, required, allow_variations, domain}
     sizeGrids: { context: "", status: "idle", grids: [], required: false, error: "" },
+    originalSizeGridId: "",   // 已保存计划中的尺码表，仅此旧引用可在本地停用后保留
     loadedCategoryId: "",      // 已成功载入官方 Schema 的类目 ID（恢复草稿/重选判定）
     schemaLoadingFor: "",      // 正在请求 Schema 的类目 ID（防并发重复请求）
     attributes: {},            // {attribute_id: value}（商品级；与变体维度互斥）
@@ -4703,6 +4710,7 @@ async function initPlanPage() {
         || !Array.isArray(grid.rows) || grid.rows.some(row => sizeGridRowIssue(grid.grid_id, row.row_id))) return;
     try { sessionStorage.removeItem("commerce-size-grid-handoff"); } catch { /* current page state remains usable */ }
     state.attributes.SIZE_GRID_ID = grid.grid_id;
+    state.originalSizeGridId = grid.grid_id;
     state.attributeSources.SIZE_GRID_ID = "manual";
     state.sizeGrids = { context: sizeGridContext(), status: "success", grids: [grid], required: false, error: "" };
     matchSizeGridRows({ grid, selected: state.selected, options: state.options,
@@ -4823,6 +4831,7 @@ async function initPlanPage() {
   //: 都重新计算，避免旧商品的属性残留）。
   function resetAttributeState() {
     state.sizeGrids = { context: "", status: "idle", grids: [], required: false, error: "" };
+    state.originalSizeGridId = "";
     state.attributes = {};
     state.attributeSources = {};
     state.autoAttributes = new Set();
@@ -5361,6 +5370,13 @@ async function initPlanPage() {
       const result = requireObject(await apiFetch(`/api/v1/channel/categories/${encodeURIComponent(state.category.category_id)}/size-grids?${query}`), "尺码表");
       if (request !== sizeGridRequest || context !== sizeGridContext()) return;
       state.sizeGrids = { context, status: "success", grids: Array.isArray(result.grids) ? result.grids : [], required: result.required === true, error: "" };
+      const requestedGridId = (state.attributes.SIZE_GRID_ID || "").trim();
+      const requestedGrid = state.sizeGrids.grids.find(grid => grid.grid_id === requestedGridId);
+      if (requestedGrid?.management_enabled === false && requestedGrid.grid_id !== state.originalSizeGridId) {
+        state.attributes.SIZE_GRID_ID = "";
+        state.attributeSources.SIZE_GRID_ID = "manual";
+        setNotice("该尺码表已在本地停用，不能作为新选择；当前已有引用保持不变。", "editor");
+      } else if (requestedGrid && requestedGrid.management_enabled !== false) state.originalSizeGridId = requestedGrid.grid_id;
       const chart = selectedSizeGrid();
       if (chart) {
         matchSizeGridRows({
@@ -5432,10 +5448,23 @@ async function initPlanPage() {
     if (state.sizeGrids.status === "error") host.append(el("p", { role: "status", class: "attr-unfilled", text: `尺码表查询失败：${state.sizeGrids.error}。可重试；已填写的 ID 保留。` }));
     if (state.sizeGrids.context === sizeGridContext() && state.sizeGrids.status === "success") {
       const choices = el("select", { "aria-label": "选择已查询的尺码表" }, [el("option", { value: "", text: "选择尺码表…" })]);
-      for (const grid of state.sizeGrids.grids) choices.append(el("option", { value: grid.grid_id, text: `${grid.name} · ${grid.grid_id} · ${grid.rows.length} 个尺码` }));
+      for (const grid of state.sizeGrids.grids) choices.append(el("option", {
+        value: grid.grid_id, disabled: !sizeGridCanSelect(grid, state.originalSizeGridId),
+        text: `${grid.name} · ${grid.grid_id} · ${grid.rows.length} 个尺码${grid.management_enabled === false ? " · 本地停用" : ""}`,
+      }));
       choices.value = state.attributes.SIZE_GRID_ID || "";
       choices.addEventListener("change", () => {
-        state.attributes.SIZE_GRID_ID = choices.value;
+        const existing = state.originalSizeGridId || "";
+        const requested = choices.value;
+        const target = state.sizeGrids.grids.find(grid => grid.grid_id === requested);
+        if (target && !sizeGridCanSelect(target, existing)) {
+          choices.value = existing;
+          setNotice("该尺码表已在本地停用，不能新选择；当前已有引用保持不变。", "editor");
+          return;
+        }
+        state.attributes.SIZE_GRID_ID = requested;
+        if (target) state.originalSizeGridId = requested;
+        if (target) state.originalSizeGridId = requested;
         state.attributeSources.SIZE_GRID_ID = "manual";
         const grid = selectedSizeGrid();
         if (grid) {
@@ -5931,6 +5960,7 @@ async function initPlanPage() {
     state.loadedCategoryId = "";
     state.schemaLoadingFor = "";
     state.sizeGrids = { context: "", status: "idle", grids: [], required: false, error: "" };
+    state.originalSizeGridId = "";
     state.attributes = {};
     state.attributeSources = {};
     state.autoAttributes = new Set();
@@ -6077,6 +6107,7 @@ async function initPlanPage() {
     state.schemaLoadingFor = "";
     state.attributes = plan.content && plan.content.attributes
       ? Object.assign({}, plan.content.attributes) : {};
+    state.originalSizeGridId = typeof state.attributes.SIZE_GRID_ID === "string" ? state.attributes.SIZE_GRID_ID.trim() : "";
     // 服务端草稿值 = 已存权威值：全部视为“人工/已存”，预填不得覆盖（包括空）。
     state.attributeSources = {};
     state.autoAttributes = new Set();
