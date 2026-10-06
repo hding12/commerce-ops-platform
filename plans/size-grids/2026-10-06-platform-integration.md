@@ -99,3 +99,12 @@ schema来自active_domains、category/domain与technical_specs。枚举值使用
 集成屏障初跑 325 项中 321 通过，4 项为新增 v23 后旧版本期望值；已修正且相关三个测试文件 127 项全部通过，保留旧商品分类/渠道计划/价格及备份还原断言。前端定向 14 项通过，适配器定向 26 项通过，安全扫描 49 项通过。主代理复核补丁和现有证据；无需重复无关项目全量测试。本地验收文件位于 `/private/tmp/size-grid-acceptance/`，完整交付仍待 Linux 构建/测试和线上验证。
 
 远端曾短暂连通，随后多次 SSH 再次超时，包括沙箱外复查；未停止服务、未部署、未迁移正式数据库、未签发新凭证、未执行正式渠道写操作。已知连接期间根盘可用约 2 GiB（94% 已用），部署前必须再核对容量。测试仅用显式临时根与合成 fixture，未读取真实凭证内容或正式业务数据。
+
+
+## 2026-10-06 正式上线验收
+
+已在 Linux 构建并部署源码 `963bac843bb21afe463d0be5bf227250b83cfa5a`（release `size-grid-963bac8`）。Linux 定向屏障 **351 passed**，退出码 0；25 个变更运行文件与 non-editable release 逐字一致。此前本地真实浏览器完整流程证据复用，最后文档提交未改变行为。
+
+正式迁移在维护只读且 Web/Worker 停止后执行：SQLite backup API 创建 v22 快照，随后只应用 `(23,)`，迁移前后及快照 integrity/FK 检查通过。新页面、静态文件、既有操作账号权限、Caddy 未登录 401 均核验；13 维证据无失败/缺失，Admin 经 `system enable-writes` 恢复 `write_enabled`，两既有操作账号 `can_write=true`。配置与模型维持不变。
+
+服务器证据：`/var/lib/commerce-ops-evidence/size-grid-963bac8/`；最终只读检查：`/var/lib/commerce-ops-evidence/size-grid-final-963bac8.json`；受保护回滚备份：`/var/lib/commerce-ops-evidence/size-grid-963bac8-rollback/`。临时构建源与候选 release 在成功验收后清理；正式证据和回滚备份保留。未执行正式美客多建表/改名或商品发布，不更改商品 SKU、库存和旧机器凭证。新 scope 仍需 Admin 显式签发。
