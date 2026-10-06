@@ -113,7 +113,8 @@ def size_grid_management(request: Request):
     return templates.TemplateResponse(
         request,
         "channel_size_grids.html",
-        channel_page_context(request, size_grid_mode="manage", size_grid_context={}),
+        channel_page_context(request, size_grid_mode="manage",
+                             size_grid_context=_safe_size_grid_params(dict(request.query_params))),
     )
 
 

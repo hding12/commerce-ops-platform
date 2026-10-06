@@ -17,8 +17,9 @@ HEADERS = {'Host': MACHINE_HOST, TRANSPORT_HEADER: TRANSPORT_VALUE,
            'Authorization': 'Bearer synthetic-machine-token-0123456789abcdef'}
 
 
-def client_for(tmp_path, role, scopes):
+def client_for(tmp_path, role, scopes, *, related=None):
     _, _, gate, adapter, service, _ = setup(tmp_path)
+    service._related_products = related
     source = channel_tests._Harness(channel_tests.make_store())
     services = ChannelApiServices(query=source.queries, commands=source.commands,
         account_checks=source.checks, live_queries=source.live, catalog=source.catalog,
@@ -78,3 +79,35 @@ def test_machine_strict_version_rejected_before_service(tmp_path, field, value):
                            headers={**HEADERS,'Idempotency-Key':'invalid-version'})
     assert response.status_code in (400,422)
     assert adapter.create_calls == 0
+
+
+@pytest.mark.parametrize("scopes,visible", [
+    ({"size_grid.read"}, False),
+    ({"size_grid.read", "catalog.read"}, False),
+    ({"size_grid.read", "channel.read"}, False),
+    ({"size_grid.read", "catalog.read", "channel.read"}, True),
+])
+def test_related_products_require_all_existing_read_scopes(tmp_path, scopes, visible):
+    class Related:
+        calls = 0
+        def list_plans_for_account(self, context, account_key):
+            self.calls += 1
+            return (SimpleNamespace(plan_id="plan-visible", product_key="synthetic-product",
+                channel_account_key="acct-a", status=SimpleNamespace(value="draft"),
+                content=SimpleNamespace(category_id="MLC158467", title="Synthetic title",
+                    attributes={"SIZE_GRID_ID":"grid-1"}, description="INTERNAL_DO_NOT_EXPOSE")),)
+    related = Related()
+    client, _, adapter = client_for(tmp_path, Role.VIEWER, scopes, related=related)
+    preview = adapter.preview_size_grid(None, "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER":"female"}, rows=[], measure_type="BODY_MEASURE")
+    adapter.create_size_grid(None, preview)
+    result = data(client.get(BASE+"/grids/grid-1", params={"channel_account_key":"acct-a",
+                  "category_id":"MLC158467"}, headers=HEADERS))["grid"]
+    assert result["related_products_visible"] is visible
+    assert related.calls == int(visible)
+    assert "INTERNAL_DO_NOT_EXPOSE" not in str(result)
+    if visible:
+        assert result["related_products"]["items"] == [{"plan_id":"plan-visible",
+            "product_key":"synthetic-product","title":"Synthetic title","status":"draft"}]
+    else:
+        assert "related_products" not in result

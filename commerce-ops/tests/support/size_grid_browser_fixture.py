@@ -107,6 +107,12 @@ def build(port):
     root = tempfile.mkdtemp(prefix="size-grid-browser-", dir="/private/tmp")
     composition = fixture.build_fixture_composition(base_dir=root)
     port_adapter = SyntheticSizeGridPort()
+    # A pre-existing remote-only synthetic chart makes management recovery testable.
+    port_adapter.create_size_grid(None, port_adapter.preview_size_grid(
+        None, fixture.CATEGORY_ML, name="Tabla de ejemplo",
+        template_attributes={"GENDER": "fixture-female"},
+        rows=[{"SIZE": "S", "WAIST_FROM": {"value": 68, "unit": "cm"},
+               "WAIST_TO": {"value": 72, "unit": "cm"}}], measure_type="BODY_MEASURE"))
     class FixtureGridGate:
         def require_write_allowed(self, context, operation):
             composition.gate.require_write_allowed(context, operation)
@@ -116,7 +122,7 @@ def build(port):
 
     grid_gate = FixtureGridGate()
     service = SizeGridManagement(port_adapter, SQLiteSizeGridManagementStore(composition.database, grid_gate),
-                                 composition.store, grid_gate)
+                                 composition.store, grid_gate, related_products=composition.query)
     bundle = replace(composition.channel_bundle(), size_grid_management=service)
     app = create_app(resolve_user_role=FixedUserAccessResolver(dict(fixture.DEMO_USERS)),
                      csrf_secret=fixture.FIXTURE_CSRF_SECRET,
