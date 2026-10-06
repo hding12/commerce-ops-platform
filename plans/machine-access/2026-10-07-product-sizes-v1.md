@@ -47,9 +47,9 @@
 ## 实施与验收计划
 
 1. 在独立工作树增加失败测试：角色/scope、旧凭证拒绝、未注册结构操作拒绝、幂等键、discover schema 和同 handler 挂载。
-2. 修改 `application/system/machine_identity.py`、`machine_operations.py`、`web/api/machine_operations.py`、`product_structure.py` 和 `web/deps.py`；只为两个来源路由命名并提取明确 DTO schema。
-3. 用合成 runtime 走机器 HTTP：复用/新增、同 key 重放、改 body 冲突、过期 revision、维护、库存/渠道占用保护，以及原 UI API 读回。
-4. 定向测试 `test_product_sizes_machine_access.py`、`test_machine*.py`、`test_size_grid_machine_access.py`、`test_product_size_variants.py`、`test_size_matrix_acceptance.py` 和 `test_channel_size_expansion_flow.py`；每次显式临时数据/凭证根，不复制生产数据。
+2. 修改 `application/system/machine_identity.py`、`machine_operations.py`、`web/api/machine_operations.py`、`product_structure.py` 、`web/deps.py` 和 `cli/web.py`；为两个来源路由命名并提取明确 DTO schema，结构服务必须在应用工厂注册机器别名前注入，不能启动后追加路由。
+3. 先通过真实 `cli.web.serve` 生产启动路径检查别名注册与唯一界面路由，再用合成 runtime 走机器 HTTP：复用/新增、同 key 重放、改 body 冲突、过期 revision、维护、库存/渠道占用保护，以及原 UI API 读回。
+4. 定向测试 `test_product_sizes_web_composition.py`、`test_product_sizes_machine_access.py`、`test_machine*.py`、`test_size_grid_machine_access.py`、`test_product_size_variants.py`、`test_size_matrix_acceptance.py` 和 `test_channel_size_expansion_flow.py`；每次显式临时数据/凭证根，不复制生产数据。
 5. Codex 审查补丁与边界后合入；Linux 构建与受影响测试、保留现有部署门禁。无需数据库迁移。真实浏览器工具若不可用则明确记录，不能把 API 读回描述为浏览器验证。
 6. Admin 独立签发最小新 scope 凭证（不更改旧凭证），部署后验证 discover；先对一款已授权商品核对尺码与库存，再推进其余商品。签发密文不打印、不写仓库。
 
