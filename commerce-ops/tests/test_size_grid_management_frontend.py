@@ -44,3 +44,24 @@ def test_channel_publish_page_has_return_handoff_and_does_not_create_skus():
     assert "commerce-size-grid-handoff" in script
     assert "matchSizeGridRows({ grid" in script
     assert "setNotice(\"尺码表已回读并关联到当前发布草稿" in script
+
+
+def test_write_requests_receive_idempotency_and_explicit_replay_keeps_key():
+    script = (WEB / "static/js/size_grids.js").read_text()
+    harness = '''
+const captured = [];
+globalThis.document = {getElementById: () => null, querySelector: () => ({content: "fixture-csrf"})};
+globalThis.fetch = async (path, init) => {captured.push(init); return {ok:true,json:async()=>({data:{ok:true}})};};
+'''
+    checks = '''
+await api("/fixture", {method:"POST",body:{name:"S"}});
+await api("/fixture", {method:"PATCH",body:{version:1},key:"same-logical-request"});
+if (!captured[0].headers["Idempotency-Key"]) throw Error("missing write idempotency");
+if (captured[1].headers["Idempotency-Key"] !== "same-logical-request") throw Error("replay key changed");
+if (captured[0].headers["X-CSRF-Token"] !== "fixture-csrf") throw Error("missing CSRF");
+state.account = ""; state.category = "";
+if ((await getManaged()).length || captured.length !== 2) throw Error("incomplete filters made a request");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", harness + script + checks],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

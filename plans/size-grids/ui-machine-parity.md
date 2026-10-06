@@ -8,6 +8,8 @@
 
 Admin签发新scope，旧凭证不自动扩权：Viewer可授予`size_grid.read`；Editor可额外授予`size_grid.draft`；Publisher可额外授予`size_grid.publish`。角色能力与scope同时成立才允许操作。凭证位置和签发沿用现有机器访问机制，不另建认证通道。
 
+2026-10-06 用户逐项明确批准上述三个scope、角色映射和写入范围；其中publish包括在美客多创建、改名及核对结果。此授权不撤销写入门禁、业务校验或Admin显式签发要求。
+
 | 界面能力 | 机器HTTP操作 | scope | 共同限制 |
 | --- | --- | --- | --- |
 | 选择账号、类目，查看动态表格规范 | GET /schema | size_grid.read | 官方当前domain/template，明确缺失条件；不以硬编码品类兜底 |
