@@ -45,6 +45,27 @@ class SQLiteSizeGridManagementStore:
         self._write_gate = write_gate
 
     @staticmethod
+    def assert_selection_enabled_in_transaction(
+        connection: sqlite3.Connection, account_key: str, grid_id: str,
+    ) -> None:
+        """Reject a disabled managed grid using the caller's active write transaction.
+
+        Unmanaged grids remain selectable. A caller outside an active transaction is
+        rejected so the availability check cannot race a concurrent disable operation.
+        """
+        if not isinstance(connection, sqlite3.Connection) or not connection.in_transaction:
+            raise RuntimeError("size-grid availability must be checked in an active transaction")
+        row = connection.execute(
+            "SELECT enabled FROM size_grid_managed WHERE channel_account_key=? AND grid_id=?",
+            (account_key, grid_id),
+        ).fetchone()
+        if row is not None and int(row["enabled"]) != 1:
+            raise ConflictError(
+                "the selected size grid is disabled for new plans",
+                details={"field": "SIZE_GRID_ID", "reason": "size_grid_disabled"},
+            )
+
+    @staticmethod
     def _local_replay(conn: sqlite3.Connection, context: ExecutionContext, action: str,
                       request: Any) -> dict[str, Any] | None:
         key = context.idempotency_key

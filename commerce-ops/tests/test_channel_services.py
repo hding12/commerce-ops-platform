@@ -33,6 +33,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import dataclasses
+from types import SimpleNamespace
 from collections.abc import Sequence
 
 import pytest
@@ -63,6 +64,9 @@ from commerce_ops.application.channel.services import (
     OccupancyEffectKind,
     SkuOccupancyEffect,
 )
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelStore
+from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
 
 # ---------------------------------------------------------------------------
 # 时间 / 上下文 / DTO 夹具
@@ -297,8 +301,11 @@ class FakeChannelStore:
         self._accounts[account.channel_account_key] = account
 
     def save_plan(
-        self, plan: ch.ListingPlan, *, expected_status: ch.ListingPlanStatus | None = None
+        self, plan: ch.ListingPlan, *, expected_status: ch.ListingPlanStatus | None = None,
+        size_grid_guard: object | None = None,
     ) -> None:
+        if size_grid_guard is not None:
+            size_grid_guard(SimpleNamespace(in_transaction=True))
         current = self._plans.get(plan.plan_id)
         if current is not None and expected_status is not None and current.status is not expected_status:
             raise ConflictError(
@@ -366,21 +373,24 @@ class FakeChannelStore:
             raise AssertionError("invalid fake price receipt")
         return value
 
-    def create_plan_command(self, plan, actor, operation, key, fingerprint):
+    def create_plan_command(self, plan, actor, operation, key, fingerprint, *, size_grid_guard=None):
         replay = self.get_plan_command_replay(actor, operation, key, fingerprint)
         if replay is not None:
             return replay
-        self.save_plan(plan)
+        self.save_plan(plan, size_grid_guard=size_grid_guard)
         self._command_receipts[(actor, operation, key)] = (fingerprint, plan)
         return plan
 
-    def update_plan_command(self, previous, current, actor, operation, key, fingerprint):
+    def update_plan_command(self, previous, current, actor, operation, key, fingerprint, *, size_grid_guard=None):
         replay = self.get_plan_command_replay(actor, operation, key, fingerprint)
         if replay is not None:
             return replay
         if self.get_plan(current.plan_id) != previous:
             raise ConflictError("stale plan", details={"reason": "stale_write"})
-        self.save_plan(current, expected_status=ch.ListingPlanStatus.DRAFT)
+        self.save_plan(
+            current, expected_status=ch.ListingPlanStatus.DRAFT,
+            size_grid_guard=size_grid_guard,
+        )
         self._command_receipts[(actor, operation, key)] = (fingerprint, current)
         return current
 
@@ -985,6 +995,69 @@ def test_update_draft_only_allows_drafts() -> None:
         at=t(5),
     )
     assert updated.validation.failed_checks[0].check == "final_preflight"
+
+
+def test_disabled_size_grid_blocks_new_create_update_and_clone_selection() -> None:
+    class Guard:
+        disabled = {"grid-disabled"}
+
+        def assert_selection_enabled_in_transaction(self, connection, account_key, grid_id):
+            assert connection.in_transaction
+            if grid_id in self.disabled:
+                raise ConflictError(
+                    "disabled grid", details={"field": "SIZE_GRID_ID", "reason": "size_grid_disabled"}
+                )
+
+    guard = Guard()
+    store = make_store_with_account()
+    command = ChannelCommandService(
+        store=store, write_gate=AllowWriteGate(), size_grid_guard=guard
+    )
+    editor = ctx_for(Role.EDITOR)
+    with pytest.raises(ConflictError) as create_error:
+        command.create_plan_draft(
+            editor, plan_id="disabled-create", channel_account_key="ml-main-01",
+            product_key="prod-1", source_revision_id="rev-9",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),),
+            content=make_content(attributes={"SIZE_GRID_ID": "grid-disabled"}),
+            adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+            schema_version="mercado.publish.v1", created_at=t(1),
+        )
+    assert create_error.value.details["reason"] == "size_grid_disabled"
+    assert store.get_plan("disabled-create") is None
+
+    # A draft may keep an existing selection while editing unrelated content,
+    # but switching to a disabled grid is rejected.
+    draft = command.create_plan_draft(
+        ctx_for(Role.EDITOR), plan_id="switch-grid", channel_account_key="ml-main-01",
+        product_key="prod-1", source_revision_id="rev-9",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(),
+        adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+        schema_version="mercado.publish.v1", created_at=t(1),
+    )
+    with pytest.raises(ConflictError) as update_error:
+        command.update_plan_draft(
+            ctx_for(Role.EDITOR), plan_id=draft.plan_id,
+            content=make_content(attributes={"SIZE_GRID_ID": "grid-disabled"}), at=t(2),
+        )
+    assert update_error.value.details["reason"] == "size_grid_disabled"
+    assert store.get_plan(draft.plan_id) == draft
+
+    # Cloning is a new plan selection and receives the same check.
+    confirmed = validated_plan(
+        "confirmed-grid-source",
+        content=make_content(attributes={"SIZE_GRID_ID": "grid-disabled"}),
+    ).confirm(make_payload(), by="alice", at=t(5))
+    store.save_plan(confirmed)
+    with pytest.raises(ConflictError) as clone_error:
+        command.clone_plan(
+            ctx_for(Role.PUBLISHER), plan_id=confirmed.plan_id,
+            new_plan_id="disabled-clone", at=t(3),
+        )
+    assert clone_error.value.details["reason"] == "size_grid_disabled"
+    assert store.get_plan("disabled-clone") is None
     publisher = ctx_for(Role.PUBLISHER)
     result, _ = confirm_scenario(store, publisher, plan_id="plan-u2")
     with pytest.raises(InvalidStateError):
@@ -2094,3 +2167,54 @@ def test_gate_reasons_are_exported_stable_tokens() -> None:
         ),
     )
     assert gate is None
+
+
+def test_disabled_managed_grid_is_checked_in_plan_write_transaction(tmp_path) -> None:
+    database = SQLiteDatabase(tmp_path / "disabled-size-grid.sqlite")
+    database.migrate()
+    conn = database.connect()
+    try:
+        conn.execute(
+            "INSERT INTO size_grid_managed VALUES(?,?,?,?,?,?,0,1,?,?)",
+            ("ml-main-01", "grid-disabled", "MLC158467", "TSHIRTS", "Tallas",
+             "a" * 64, "test", t(1).isoformat()),
+        )
+    finally:
+        conn.close()
+
+    channel_store = SQLiteChannelStore(database)
+    size_grid_store = SQLiteSizeGridManagementStore(database, AllowWriteGate())
+    plan = validated_plan(
+        "blocked-by-disabled-grid",
+        content=make_content(attributes={"SIZE_GRID_ID": "grid-disabled"}),
+    )
+    with pytest.raises(ConflictError) as exc:
+        channel_store.save_plan(
+            plan,
+            size_grid_guard=lambda connection: size_grid_store.assert_selection_enabled_in_transaction(
+                connection, plan.channel_account_key, "grid-disabled"
+            ),
+        )
+    assert exc.value.details["reason"] == "size_grid_disabled"
+    assert channel_store.get_plan(plan.plan_id) is None
+
+    # Unmanaged grids remain selectable, and the guard callback runs under the
+    # repository's transaction before the plan snapshot is inserted.
+    unmanaged = validated_plan(
+        "unmanaged-grid-remains-selectable",
+        content=make_content(attributes={"SIZE_GRID_ID": "legacy-unmanaged"}),
+    )
+    checked = []
+
+    def allow_unmanaged(connection):
+        assert connection.in_transaction
+        checked.append(True)
+        size_grid_store.assert_selection_enabled_in_transaction(
+            connection, unmanaged.channel_account_key, "legacy-unmanaged"
+        )
+        raise RuntimeError("stop after proving the unmanaged selection check passed")
+
+    with pytest.raises(RuntimeError, match="unmanaged selection check passed"):
+        channel_store.save_plan(unmanaged, size_grid_guard=allow_unmanaged)
+    assert checked == [True]
+    assert channel_store.get_plan(unmanaged.plan_id) is None

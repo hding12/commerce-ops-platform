@@ -675,11 +675,17 @@ def build_channel_api_services(
             real_adapters=real_adapters,
             clock_now=clock_now,
         )
+        from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
+
+        size_grid_store = SQLiteSizeGridManagementStore(
+            runtime.database, runtime.maintenance_gate
+        )
         commands = ChannelCommandService(
             store=runtime.channel_store,
             write_gate=runtime.maintenance_gate,
             account_check=read_services,
             payload_validator=MercadoProductionPayloadValidator(real_adapters),
+            size_grid_guard=size_grid_store,
         )
 
         # ---- 确认前只读校验（同一 Adapter 注册表 + 真实售价/主图/库存） ----
@@ -736,7 +742,6 @@ def build_channel_api_services(
         # adapter 尚未实现窄接口时整组关闭；不会以旧的静态 SizeGridResult 猜新品类。
         from commerce_ops.application.channel.accounts import Channel
         from commerce_ops.application.channel.size_grid_management import SizeGridManagement
-        from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
 
         mercado_bridge = real_adapters.get(Channel.MERCADO_LIBRE)
         mercado_grid_adapter = getattr(mercado_bridge, "_adapter", None)
@@ -745,7 +750,7 @@ def build_channel_api_services(
         size_grid_management = (
             SizeGridManagement(
                 mercado_grid_adapter,
-                SQLiteSizeGridManagementStore(runtime.database, runtime.maintenance_gate),
+                size_grid_store,
                 reader,
                 runtime.maintenance_gate,
                 related_products=query,

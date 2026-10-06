@@ -740,7 +740,8 @@ class ChannelStore(Protocol):
         """创建/更新渠道账号（同 channel_account_key + 同内容幂等；漂移冲突）。"""
 
     def save_plan(
-        self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None
+        self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None,
+        size_grid_guard: object | None = None,
     ) -> None:
         """创建/更新 Plan；expected_status 非 None 时对当前行状态做乐观 CAS。"""
 
@@ -826,10 +827,12 @@ class ChannelCommandReceiptStore(Protocol):
     def get_price_command_replay(self, actor: str, operation: str, key: str,
                                  fingerprint: str) -> ChannelPriceRecord | None: ...
     def create_plan_command(self, plan: ListingPlan, actor: str, operation: str,
-                            key: str, fingerprint: str) -> ListingPlan: ...
+                            key: str, fingerprint: str, *,
+                            size_grid_guard: object | None = None) -> ListingPlan: ...
     def update_plan_command(self, previous: ListingPlan, current: ListingPlan,
                             actor: str, operation: str, key: str,
-                            fingerprint: str) -> ListingPlan: ...
+                            fingerprint: str, *,
+                            size_grid_guard: object | None = None) -> ListingPlan: ...
     def append_price_command(self, record: ChannelPriceRecord, actor: str,
                              operation: str, key: str,
                              fingerprint: str) -> ChannelPriceRecord: ...
@@ -1138,12 +1141,13 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator")
+    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard")
 
     def __init__(
         self, *, store: ChannelStore, write_gate: ChannelWriteGate,
         account_check: "AccountCheckPort | None" = None,
         payload_validator: "PayloadValidatorPort | None" = None,
+        size_grid_guard: object | None = None,
     ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
@@ -1155,6 +1159,27 @@ class ChannelCommandService:
         if payload_validator is not None and not callable(getattr(payload_validator, "validate", None)):
             raise _invalid("payload_validator", "dependency_invalid", "payload validator is invalid")
         self._payload_validator = payload_validator
+        if size_grid_guard is not None and not callable(
+            getattr(size_grid_guard, "assert_selection_enabled_in_transaction", None)
+        ):
+            raise _invalid("size_grid_guard", "dependency_invalid", "size-grid guard is invalid")
+        self._size_grid_guard = size_grid_guard
+
+    def _size_grid_transaction_guard(
+        self, plan: ListingPlan, previous: ListingPlan | None = None,
+    ) -> object | None:
+        if plan.channel.value != "mercado_libre" or self._size_grid_guard is None:
+            return None
+        target = (plan.content.attributes or {}).get("SIZE_GRID_ID")
+        previous_target = (
+            (previous.content.attributes or {}).get("SIZE_GRID_ID")
+            if previous is not None and previous.channel_account_key == plan.channel_account_key
+            else None
+        )
+        if not isinstance(target, str) or not target or target == previous_target:
+            return None
+        guard = getattr(self._size_grid_guard, "assert_selection_enabled_in_transaction")
+        return lambda connection: guard(connection, plan.channel_account_key, target)
 
     # ------------------------------------------------------------ 公共前置
 
@@ -1327,9 +1352,15 @@ class ChannelCommandService:
             hero_version_refs=hero_version_refs,
             created_at=_resolve_at(created_at),
         )
+        size_grid_guard = self._size_grid_transaction_guard(draft)
         if receipt_store is not None:
+            if size_grid_guard is None:
+                return receipt_store.create_plan_command(
+                    draft, context.actor, "plan.create", idem_key, fingerprint
+                )
             return receipt_store.create_plan_command(
-                draft, context.actor, "plan.create", idem_key, fingerprint
+                draft, context.actor, "plan.create", idem_key, fingerprint,
+                size_grid_guard=size_grid_guard,
             )
         existing = self._store.get_plan(draft.plan_id)
         if existing is not None:
@@ -1339,7 +1370,10 @@ class ChannelCommandService:
                 "a listing plan with this identity already exists",
                 details={"field": "plan_id", "reason": _REASON_CONTENT_DRIFT},
             )
-        self._store.save_plan(draft)
+        if size_grid_guard is None:
+            self._store.save_plan(draft)
+        else:
+            self._store.save_plan(draft, size_grid_guard=size_grid_guard)
         return draft
 
     def update_plan_draft(
@@ -1389,11 +1423,23 @@ class ChannelCommandService:
             validation=validation,
             at=at,
         )
+        size_grid_guard = self._size_grid_transaction_guard(updated, previous=plan)
         if receipt_store is not None:
+            if size_grid_guard is None:
+                return receipt_store.update_plan_command(
+                    plan, updated, context.actor, "plan.update", idem_key, fingerprint
+                )
             return receipt_store.update_plan_command(
-                plan, updated, context.actor, "plan.update", idem_key, fingerprint
+                plan, updated, context.actor, "plan.update", idem_key, fingerprint,
+                size_grid_guard=size_grid_guard,
             )
-        self._store.save_plan(updated, expected_status=ListingPlanStatus.DRAFT)
+        if size_grid_guard is None:
+            self._store.save_plan(updated, expected_status=ListingPlanStatus.DRAFT)
+        else:
+            self._store.save_plan(
+                updated, expected_status=ListingPlanStatus.DRAFT,
+                size_grid_guard=size_grid_guard,
+            )
         return updated
 
     def clone_plan(
@@ -1463,11 +1509,20 @@ class ChannelCommandService:
             snapshot["publishing_model"] = capability.publishing_model
             mode = ListingMode.ONE_LISTING_PER_SKU if capability.publishing_model == "user_product" else cloned.listing_mode
             cloned = replace(cloned, account_config_snapshot=snapshot, listing_mode=mode)
+        size_grid_guard = self._size_grid_transaction_guard(cloned)
         if receipt_store is not None:
+            if size_grid_guard is None:
+                return receipt_store.create_plan_command(
+                    cloned, context.actor, "plan.clone", idem_key, fingerprint
+                )
             return receipt_store.create_plan_command(
-                cloned, context.actor, "plan.clone", idem_key, fingerprint
+                cloned, context.actor, "plan.clone", idem_key, fingerprint,
+                size_grid_guard=size_grid_guard,
             )
-        self._store.save_plan(cloned)
+        if size_grid_guard is None:
+            self._store.save_plan(cloned)
+        else:
+            self._store.save_plan(cloned, size_grid_guard=size_grid_guard)
         return cloned
 
     # ------------------------------------------------------------ 确认并发布

@@ -3624,7 +3624,8 @@ class SQLiteChannelStore:
         return result
 
     def create_plan_command(self, plan: ListingPlan, actor: str, operation: str,
-                            key: str, fingerprint: str) -> ListingPlan:
+                            key: str, fingerprint: str, *,
+                            size_grid_guard: object | None = None) -> ListingPlan:
         if operation not in ("plan.create", "plan.clone"):
             raise _invalid_state("invalid_command_operation")
         actor_key = _clean_key(actor, field="actor")
@@ -3653,6 +3654,10 @@ class SQLiteChannelStore:
                         )
                         return existing
                     raise _conflict("plan_id_already_exists")
+                if size_grid_guard is not None:
+                    if not callable(size_grid_guard):
+                        raise TypeError("size_grid_guard must be callable")
+                    size_grid_guard(conn)
                 self._plans._insert_plan(conn, plan)
                 identity = conn.execute(
                     "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots WHERE plan_id = ?",
@@ -3675,7 +3680,8 @@ class SQLiteChannelStore:
 
     def update_plan_command(self, previous: ListingPlan, current: ListingPlan,
                             actor: str, operation: str, key: str,
-                            fingerprint: str) -> ListingPlan:
+                            fingerprint: str, *,
+                            size_grid_guard: object | None = None) -> ListingPlan:
         if operation != "plan.update":
             raise _invalid_state("invalid_command_operation")
         actor_key = _clean_key(actor, field="actor")
@@ -3698,6 +3704,10 @@ class SQLiteChannelStore:
                 if stored.status is not ListingPlanStatus.DRAFT:
                     raise _invalid_state("plan_not_draft")
                 self._plans._assert_plan_mutation_allowed(stored, current)
+                if size_grid_guard is not None:
+                    if not callable(size_grid_guard):
+                        raise TypeError("size_grid_guard must be callable")
+                    size_grid_guard(conn)
                 row = conn.execute(
                     "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots WHERE plan_id = ?",
                     (current.plan_id,),
@@ -4040,7 +4050,8 @@ class SQLiteChannelStore:
             conn.close()
 
     def save_plan(
-        self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None
+        self, plan: ListingPlan, *, expected_status: ListingPlanStatus | None = None,
+        size_grid_guard: object | None = None,
     ) -> None:
         """创建/更新 Plan（新计划必须 DRAFT 首快照；存量行按期望状态乐观 CAS）。"""
         if not isinstance(plan, ListingPlan):
@@ -4051,12 +4062,20 @@ class SQLiteChannelStore:
             with self._database.transaction(conn):
                 stored = _load_latest_plan_snapshot(conn, plan.plan_id)
                 if stored is None:
+                    if size_grid_guard is not None:
+                        if not callable(size_grid_guard):
+                            raise TypeError("size_grid_guard must be callable")
+                        size_grid_guard(conn)
                     self._plans._insert_plan(conn, plan)
                     return
                 if stored == plan:
                     return
                 _store_anchor(expected_status, stored.status)
                 self._plans._assert_plan_mutation_allowed(stored, plan)
+                if size_grid_guard is not None:
+                    if not callable(size_grid_guard):
+                        raise TypeError("size_grid_guard must be callable")
+                    size_grid_guard(conn)
                 max_seq = conn.execute(
                     "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots"
                     " WHERE plan_id = ?",
