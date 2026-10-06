@@ -57,7 +57,7 @@ schema来自active_domains、category/domain与technical_specs。枚举值使用
 
 基线2730cff。主集成worktree `/private/tmp/mercado-ops-worktrees/size-grid-integration`。隔离adapter/platform/ui工作树已建立。
 
-用户已恢复额度，adapter/platform/ui三个隔离代理继续实施；尚未交付验收提交。下一步为适配器与Application安全验收、界面浏览器验收及机器能力对照。没有新建线上尺码表，没有改变SKU或库存。
+2026-10-06 集成分支已接入适配器、Application/SQLite v23、14 个共用 HTTP/机器操作和五步界面。主代理正在验收；真实浏览器发现输入重渲染丢值与预览步骤缺陷，HTTP 集成测试发现旧 channel.sync 残留限制，均在修复。创建超时核对另补真实官方 owner 与字段规范化测试。尚未部署，没有新建线上尺码表，没有改变 SKU 或库存。
 
 ## 冻结 HTTP 合同
 

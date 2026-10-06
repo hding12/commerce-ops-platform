@@ -46,3 +46,20 @@ Admin签发新scope，旧凭证不自动扩权：Viewer可授予`size_grid.read`
 - 创建/改名失败及核对必须保留原始安全审计，不把未验证响应标记成功。
 
 验收证据至少包括：确切提交、定向正反例、CAS/幂等/中断恢复、跨账号和维护门禁、角色scope矩阵、真实浏览器完整创建主链路及刷新恢复、机器同输入结果对照、Linux迁移与上线版本。所有自动测试只用合成资料与fake平台。
+
+## Agent 调用入口
+
+现有 `channel-ops` 客户端通过 capabilities/discovery 获取操作，不直接调用美客多。操作名为 `channel.size_grid_schema`、`channel.size_grid_search`、`channel.size_grid`、`channel.size_grid_drafts`、`channel.size_grid_draft`、`channel.size_grid_draft_patch`、`channel.size_grid_preview`、`channel.size_grid_publish`、`channel.size_grid_operation`、`channel.size_grid_reconcile`、`channel.size_grid_managed`、`channel.size_grid_managed_import`、`channel.size_grid_managed_set_enabled`、`channel.size_grid_rename`。
+
+下面仅示意参数传递；账号和类目为无效占位值，实际字段以 discovery 和实时 schema 为准：
+
+```sh
+channel-ops invoke channel.size_grid_schema --query query.json
+channel-ops invoke channel.size_grid_drafts --input draft.json --idempotency-key draft-unique-key
+channel-ops invoke channel.size_grid_preview --params draft-path.json --input version.json --idempotency-key preview-unique-key
+channel-ops invoke channel.size_grid_publish --params draft-path.json --input confirmation.json --idempotency-key publish-unique-key
+```
+
+`query.json` 为 `{"channel_account_key":"synthetic-account","category_id":"MLC-PLACEHOLDER"}`；`draft-path.json` 为 `{"draft_id":"返回的草稿ID"}`；`version.json` 为 `{"expected_version":1}`；`confirmation.json` 另含服务器返回的 `preview_id`。版本必须取自该草稿当前已核对结果，不可硬编码或自动覆盖冲突。`draft.json` 包含账号、类目、名称、模板条件、测量方式和 schema 定义的 rows，不能照搬其它品类的测量列。
+
+超时后保留原幂等键和 operation_id，先读取结果，再以最新操作版本请求 reconcile。不要自动新建另一份同内容草稿。创建成功后仍走既有发布计划的 SKU/尺码行匹配与审核流程；尺码表模块不会修改库存。

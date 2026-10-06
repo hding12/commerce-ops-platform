@@ -164,11 +164,19 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
     from commerce_ops.web.security.roles import FixedUserAccessResolver
 
     source = channel_tests._Harness(channel_tests.make_store())
+    def unused_size_grid_operation(*args, **kwargs):
+        raise AssertionError("route-discovery fixture must not execute a size-grid operation")
+
+    size_grids = SimpleNamespace(**{name: unused_size_grid_operation for name in (
+        "schema", "discover", "get_grid", "create_draft", "get_draft", "patch_draft", "preview",
+        "publish", "get_operation", "reconcile", "managed", "import_managed", "set_enabled",
+        "rename", "rename_managed",
+    )})
     services = ChannelApiServices(
         query=source.queries, commands=source.commands, account_checks=source.checks,
         live_queries=source.live, catalog=source.catalog, plan_checks=source.plan_checks,
         payload_composer=source.composer, ai=source.ai,
-        media_preparation=source.media, clock=source.clock,
+        media_preparation=source.media, clock=source.clock, size_grid_management=size_grids,
     )
 
     class Identity:
@@ -215,6 +223,7 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
     })
     assert capabilities.status_code == 200
     operations = {item["name"]: item for item in capabilities.json()["data"]["operations"] if "name" in item}
+    assert not any(name.startswith("channel.size_grid_") for name in operations)
     assert operations["channel.submission_actions"]["input_schema"]["properties"]["action"]["enum"] == ["reconcile"]
     assert operations["channel.submission_actions"]["body_actions"][1]["available"] is False
     plan_schema = operations["channel.plans"]["input_schema"]
