@@ -175,6 +175,42 @@ if (!sizeGridCanSelect(enabled,"")) throw Error("enabled grid should remain sele
     assert 'management_enabled === false ? " · 本地停用"' in channel
 
 
+def test_size_grid_handoff_captures_live_form_dom_values_even_before_blur():
+    script = (WEB / "static/js/channel.js").read_text()
+    match = re.search(r"export function captureSizeGridHandoffValues\(.*?\n}\n", script, re.S)
+    assert match, "live DOM handoff snapshot helper is missing"
+    harness = match.group(0).replace("export function", "function", 1) + '''
+const title = {value:"Fresh title"}; const description = {value:"Fresh description"};
+const attrs = [{dataset:{attr:"GENDER"},value:"female",getAttribute(){return "GENDER";}}];
+const variants = [{dataset:{varSku:"SKU-1",varAttr:"COLOR"},value:"Verde",readOnly:false,
+  getAttribute(name){return name === "data-var-sku" ? "SKU-1" : "COLOR";}}];
+const root = {getElementById(id){return id === "plan-title-input" ? title : id === "plan-description-input" ? description : null;},
+  querySelectorAll(selector){return selector === "[data-attr]" ? attrs : variants;}};
+const state = {title:"Old title",description:"Old description",attributes:{GENDER:"old"},variationAttributes:{"SKU-1":{}},variationAttributeSources:{}};
+captureSizeGridHandoffValues(state,root);
+if (state.title !== "Fresh title" || state.description !== "Fresh description") throw Error("handoff retained stale text state");
+if (state.attributes.GENDER !== "female" || state.variationAttributes["SKU-1"].COLOR !== "Verde") throw Error("handoff lost live attribute values");
+if (state.variationAttributeSources["SKU-1"].COLOR !== "manual") throw Error("manual variation source was not preserved");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", harness], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_size_grid_measurement_arrays_render_readable_values_without_changing_row_ids():
+    script = (WEB / "static/js/channel.js").read_text()
+    start = re.search(r"function readableSizeGridMeasure\(.*?\n}\n", script, re.S)
+    label = re.search(r"export function sizeGridRowLabel\(.*?\n}\n", script, re.S)
+    assert start and label, "size-grid row presentation helpers are missing"
+    harness = start.group(0) + label.group(0).replace("export function", "function", 1) + '''
+const row = {row_id:"grid-1:row-9",size:"M",measurements:{WAIST_FROM:[{id:"measure-value",struct:{number:73,unit:"cm"}}]}};
+const before = row.row_id;
+if (sizeGridRowLabel(row) !== "M · WAIST_FROM 73 cm") throw Error("official measurement DTO was not formatted for display");
+if (row.row_id !== before) throw Error("display formatting changed the remote row id");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", harness], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_created_grid_standalone_view_shows_remote_rows_and_related_products_use_known_fields_only():
     script = (WEB / "static/js/size_grids.js").read_text()
     assert 'if (!fallback) { renderCreatedGrid(grid);' in script

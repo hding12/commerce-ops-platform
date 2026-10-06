@@ -796,6 +796,7 @@ async function init() {
     if (state.category && !state.categories.some(c => c.category_id === state.category)) state.categories = [{ category_id: state.category, name: `${state.category} · 从发布页带入` }];
     const params = new URL(location.href).searchParams;
     const operationId = params.get("operation_id") || "";
+    if (TOKEN.test(params.get("draft_id") || "")) state.mode = "create";
     if (state.mode === "manage") {
       if (operationId && TOKEN.test(operationId)) await loadOperation(operationId);
       await renderManagement();

@@ -807,6 +807,45 @@ export function variationValueKind(attr) {
  * 新版渠道 Schema 可通过 allow_custom/customizable 声明允许自定义值；COLOR
  * 保持向后兼容。未声明时默认官方枚举，避免把受限字段误放开。
  */
+export function captureSizeGridHandoffValues(state, root = document) {
+  const title = root.getElementById("plan-title-input");
+  const description = root.getElementById("plan-description-input");
+  if (title) state.title = title.value;
+  if (description) state.description = description.value;
+  state.attributes ||= {};
+  for (const input of root.querySelectorAll("[data-attr]")) {
+    const id = input.dataset?.attr || input.getAttribute("data-attr");
+    if (id) state.attributes[id] = input.value;
+  }
+  state.variationAttributes ||= {};
+  for (const input of root.querySelectorAll("[data-var-sku][data-var-attr]")) {
+    const sku = input.dataset?.varSku || input.getAttribute("data-var-sku");
+    const attr = input.dataset?.varAttr || input.getAttribute("data-var-attr");
+    if (!sku || !attr) continue;
+    state.variationAttributes[sku] ||= {};
+    if (input.value) state.variationAttributes[sku][attr] = input.value;
+    else delete state.variationAttributes[sku][attr];
+    if (!input.readOnly) {
+      state.variationAttributeSources ||= {};
+      state.variationAttributeSources[sku] ||= {};
+      state.variationAttributeSources[sku][attr] = "manual";
+    }
+  }
+  return state;
+}
+
+function readableSizeGridMeasure(value) {
+  if (Array.isArray(value)) return value.map(readableSizeGridMeasure).filter(Boolean).join(", ");
+  if (value && typeof value === "object") {
+    const struct = value.struct && typeof value.struct === "object" ? value.struct : value;
+    const number = struct.number ?? struct.value;
+    const unit = struct.unit || value.unit;
+    if (number != null) return `${number}${unit ? ` ${unit}` : ""}`;
+    return String(value.name || value.id || JSON.stringify(value));
+  }
+  return value == null ? "" : String(value);
+}
+
 export function sizeGridRowLabel(row) {
   const labels = {
     CHEST_CIRCUMFERENCE_FROM: "胸围从", CHEST_CIRCUMFERENCE_TO: "胸围至",
@@ -817,7 +856,7 @@ export function sizeGridRowLabel(row) {
     FOOT_LENGTH: "脚长", FOOT_LENGTH_TO: "脚长至",
     chest_from_cm: "胸围从(cm)", chest_to_cm: "胸围至(cm)",
   };
-  const measures = Object.entries(row.measurements || {}).map(([name, value]) => `${labels[name] || name} ${value}`);
+  const measures = Object.entries(row.measurements || {}).map(([name, value]) => `${labels[name] || name} ${readableSizeGridMeasure(value)}`);
   return [row.size, ...measures].join(" · ");
 }
 
@@ -3309,6 +3348,7 @@ async function initPlanPage() {
   function sizeGridNavigationKey() { return `commerce:grid-navigation:${state.targetAccountKey}:${state.targetProductKey}:${state.planId}`; }
   function saveSizeGridNavigation() {
     syncSelectionsFromContent();
+    captureSizeGridHandoffValues(state);
     const fields = ["selected", "heroRef", "category", "attributes", "attributeSources", "variationAttributes",
       "variationAttributeSources", "variationDims", "title", "description", "modelCleared", "step", "modeValue"];
     try {
