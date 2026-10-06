@@ -7,7 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
-from commerce_ops.application.contracts import ExecutionContext
+from commerce_ops.application.contracts import Capability, ExecutionContext
 from commerce_ops.web.deps import web_execution_context
 
 

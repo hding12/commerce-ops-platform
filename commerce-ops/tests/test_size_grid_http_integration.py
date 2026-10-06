@@ -30,7 +30,7 @@ def client_for(tmp_path, role, scopes, *, related=None):
             return SimpleNamespace(actor='machine:synthetic', role=role, scopes=frozenset(scopes))
     app = create_app(resolve_user_role=FixedUserAccessResolver(dict(channel_tests.USERS)),
         csrf_secret=channel_tests.SECRET, trusted_proxy_hosts={'testclient'},
-        allowed_hosts={MACHINE_HOST}, channel_services=services, machine_identity=Identity())
+        allowed_hosts={MACHINE_HOST, 'testserver'}, channel_services=services, machine_identity=Identity())
     return TestClient(app), gate, adapter
 
 
@@ -111,3 +111,14 @@ def test_related_products_require_all_existing_read_scopes(tmp_path, scopes, vis
             "product_key":"synthetic-product","title":"Synthetic title","status":"draft"}]
     else:
         assert "related_products" not in result
+
+
+def test_web_grid_details_use_real_web_capabilities(tmp_path):
+    client, _, adapter = client_for(tmp_path, Role.PUBLISHER, {"size_grid.read"})
+    preview = adapter.preview_size_grid(None, "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER":"female"}, rows=[], measure_type="BODY_MEASURE")
+    adapter.create_size_grid(None, preview)
+    response = client.get("/api/v1/channel/size-grids/grids/grid-1", params={
+        "channel_account_key":"acct-a", "category_id":"MLC158467"},
+        headers={"Host":"testserver", "X-Authenticated-User":"peter"})
+    assert data(response)["grid"]["related_products_visible"] is True
