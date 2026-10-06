@@ -354,11 +354,32 @@ def test_explicit_old_size_retirement_uses_real_sqlite_channel_guard(tmp_path, m
     change = _to_queued(repository, _change("size-reconcile-channel-change", "size-reconcile-channel-operation",
                                              "synthetic-channel", 1, sku=old_sku))
     _apply_and_commit(repository, change, ChannelMutationOutcome.CONFIRMED)
-    runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
-        operation_id="size-reconcile-channel-clear", actor_id="test", reason="synthetic channel guard",
-        idempotency_key="size-reconcile-channel-clear", occurred_at=datetime.now(timezone.utc),
-        lines=(InventoryAdjustmentLine(internal_sku=old_sku, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-1),),
-    ))
+    # 新库存下限必须拒绝把已确认渠道占用对应的库存清零。
+    with pytest.raises(CommerceOpsError) as caught:
+        runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
+            operation_id="size-reconcile-channel-clear", actor_id="test", reason="synthetic channel guard",
+            idempotency_key="size-reconcile-channel-clear", occurred_at=datetime.now(timezone.utc),
+            lines=(InventoryAdjustmentLine(
+                internal_sku=old_sku,
+                movement_type=MovementType.MANUAL_ADJUSTMENT,
+                quantity_delta=-1,
+            ),),
+        ))
+    assert caught.value.details["reason"] == "inventory_below_channel_occupancy"
+    persisted_balance = runtime.inventory_ledger.get_balance(old_sku)
+    assert persisted_balance is not None and persisted_balance.on_hand == 1
+
+    # 模拟历史异常状态：只在本次归档守卫后半段把测试读取投影为零库存。
+    # 库存与渠道占用仍由真实 SQLite repositories 提供，业务写逻辑不被替换。
+    get_balance = runtime.inventory_ledger.get_balance
+
+    def legacy_zero_balance(internal_sku):
+        balance = get_balance(internal_sku)
+        if internal_sku == old_sku and balance is not None:
+            return replace(balance, on_hand=0)
+        return balance
+
+    monkeypatch.setattr(runtime.inventory_ledger, "get_balance", legacy_zero_balance)
     before_revision = runtime.revision_metadata_repository.latest(key).revision_id
     before_allocation = service._sku.get_product_allocation(key)
 
