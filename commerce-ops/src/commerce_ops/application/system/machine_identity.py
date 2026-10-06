@@ -27,7 +27,8 @@ MACHINE_SCOPES = frozenset({
     "catalog.read", "catalog.classify", "catalog.manage",
     "channel.read", "channel.sync", "channel.ai", "channel.draft",
     "channel.price", "channel.publish", "inventory.read",
-    "inventory.write", "inventory.allocate",
+    "inventory.write", "inventory.allocate", "size_grid.read",
+    "size_grid.draft", "size_grid.publish",
 })
 MAX_CREDENTIAL_LIFETIME_SECONDS = 30 * 24 * 60 * 60
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -64,17 +65,18 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
         raise _invalid("invalid_scopes", "machine scopes are invalid")
     allowed: dict[Role, frozenset[str]] = {
         Role.VIEWER: frozenset({
-            "catalog.read", "channel.read", "channel.sync", "inventory.read",
+            "catalog.read", "channel.read", "channel.sync", "inventory.read", "size_grid.read",
         }),
         Role.EDITOR: frozenset({
             "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "inventory.read",
-            "inventory.write", "inventory.allocate",
+            "inventory.write", "inventory.allocate", "size_grid.read", "size_grid.draft",
         }),
         Role.PUBLISHER: frozenset({
             "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "channel.publish",
-            "inventory.read", "inventory.write", "inventory.allocate",
+            "inventory.read", "inventory.write", "inventory.allocate", "size_grid.read",
+            "size_grid.draft", "size_grid.publish",
         }),
         Role.ADMIN: MACHINE_SCOPES,
     }

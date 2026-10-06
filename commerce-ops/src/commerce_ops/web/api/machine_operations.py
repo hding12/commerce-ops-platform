@@ -48,6 +48,14 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         "channel.plan_actions": ("_PLAN_ACTION_ADAPTER",),
         "channel.media_actions": ("_MEDIA_ACTION_ADAPTER",),
         "channel.submission_actions": ("_SUBMISSION_ACTION_ADAPTER",),
+        "channel.size_grid_drafts": ("_SizeGridDraftBody",),
+        "channel.size_grid_draft_patch": ("_SizeGridDraftPatchBody",),
+        "channel.size_grid_preview": ("_SizeGridVersionBody",),
+        "channel.size_grid_publish": ("_SizeGridPublishBody",),
+        "channel.size_grid_reconcile": ("_SizeGridVersionBody",),
+        "channel.size_grid_managed_import": ("_SizeGridManagedImportBody",),
+        "channel.size_grid_managed_set_enabled": ("_SizeGridManagedEnabledBody",),
+        "channel.size_grid_rename": ("_SizeGridRenameBody",),
         "inventory.reallocations": ("_REALLOC_ADAPTER",),
     }
     selected = adapters.get(operation.name)
@@ -56,9 +64,17 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         for key in selected:
             adapter = module_globals.get(key)
             schema = getattr(adapter, "json_schema", None)
-            if not callable(schema):
+            if callable(schema):
+                schemas.append(schema())
+                continue
+            model_schema = getattr(adapter, "model_json_schema", None)
+            if callable(model_schema):
+                schemas.append(model_schema())
+                continue
+            try:
+                schemas.append(TypeAdapter(adapter).json_schema())
+            except (TypeError, ValueError):
                 return None
-            schemas.append(schema())
         return _merge_schemas(*schemas)
     if operation.name == "inventory.actions":
         # record_cost is intentionally excluded from the machine contract.

@@ -39,19 +39,22 @@ def web_execution_context(request: Request) -> ExecutionContext:
     if machine_scopes is not None:
         allowed = {Capability.READ}
         scope_capabilities = {
-            "catalog.classify": Capability.PRODUCT_WRITE,
-            "catalog.manage": Capability.ADMIN,
-            "channel.sync": Capability.CHANNEL_SYNC,
-            "channel.ai": Capability.AI_INVOKE,
-            "channel.draft": Capability.PRODUCT_WRITE,
-            "channel.price": Capability.PRICING_WRITE,
-            "channel.publish": Capability.CHANNEL_PUBLISH,
-            "inventory.write": Capability.PRODUCT_WRITE,
-            "inventory.allocate": Capability.PRODUCT_WRITE,
+            "catalog.classify": frozenset({Capability.PRODUCT_WRITE}),
+            "catalog.manage": frozenset({Capability.ADMIN}),
+            "channel.sync": frozenset({Capability.CHANNEL_SYNC}),
+            "channel.ai": frozenset({Capability.AI_INVOKE}),
+            "channel.draft": frozenset({Capability.PRODUCT_WRITE}),
+            "channel.price": frozenset({Capability.PRICING_WRITE}),
+            "channel.publish": frozenset({Capability.CHANNEL_PUBLISH}),
+            "inventory.write": frozenset({Capability.PRODUCT_WRITE}),
+            "inventory.allocate": frozenset({Capability.PRODUCT_WRITE}),
+            "size_grid.read": frozenset({Capability.READ}),
+            "size_grid.draft": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
+            "size_grid.publish": frozenset({Capability.READ, Capability.CHANNEL_PUBLISH}),
         }
-        for scope_name, capability in scope_capabilities.items():
+        for scope_name, scoped_capabilities in scope_capabilities.items():
             if scope_name in machine_scopes:
-                allowed.add(capability)
+                allowed.update(scoped_capabilities)
         capabilities = capabilities.intersection(allowed)
     return ExecutionContext(
         actor=actor,
