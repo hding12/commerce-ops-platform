@@ -844,6 +844,13 @@ export function captureSizeGridHandoffValues(state, root = document) {
   return state;
 }
 
+export function restoreSizeGridHandoffText(state, root = document) {
+  const title = root.getElementById("plan-title-input");
+  const description = root.getElementById("plan-description-input");
+  if (title) title.value = state.title ?? "";
+  if (description) description.value = state.description ?? "";
+}
+
 function readableSizeGridMeasure(value) {
   if (Array.isArray(value)) return value.map(readableSizeGridMeasure).filter(Boolean).join(", ");
   if (value && typeof value === "object") {
@@ -3382,6 +3389,7 @@ async function initPlanPage() {
       "variationAttributeSources", "variationDims", "title", "description", "modelCleared", "step", "modeValue"]) {
       if (Object.hasOwn(fields, key)) state[key] = fields[key];
     }
+    restoreSizeGridHandoffText(state);
     paintContent(); paintMembersTable(); paintCategoryAttributes($("category-attributes")); paintSteps();
     try { sessionStorage.removeItem(sizeGridNavigationKey()); } catch { /* restored in memory */ }
   }

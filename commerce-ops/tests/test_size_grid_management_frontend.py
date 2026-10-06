@@ -212,6 +212,20 @@ if (state.variationAttributeSources["SKU-1"].MODEL !== "ai") throw Error("unchan
     assert result.returncode == 0, result.stderr
 
 
+def test_size_grid_handoff_restores_title_and_description_inputs_including_empty_values():
+    script = (WEB / "static/js/channel.js").read_text()
+    match = re.search(r"export function restoreSizeGridHandoffText\(.*?\n}\n", script, re.S)
+    assert match, "handoff text DOM restore helper is missing"
+    harness = match.group(0).replace("export function", "function", 1) + '''
+const title = {value:"old server title"}; const description = {value:"old server description"};
+const root = {getElementById(id){return id === "plan-title-input" ? title : id === "plan-description-input" ? description : null;}};
+restoreSizeGridHandoffText({title:"Conservado",description:""},root);
+if (title.value !== "Conservado" || description.value !== "") throw Error("restored empty or edited text was not written to the DOM");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", harness], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_size_grid_measurement_arrays_render_readable_values_without_changing_row_ids():
     script = (WEB / "static/js/channel.js").read_text()
     start = re.search(r"function readableSizeGridMeasure\(.*?\n}\n", script, re.S)
