@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}尺码表管理{% endblock %}
+{% block styles %}
+  <meta name="app-can-size-grid-draft" content="{{ '1' if can_write else '' }}" />
+  <meta name="app-can-size-grid-publish" content="{{ '1' if can_publish else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+  <link rel="stylesheet" href="/static/css/size_grids.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel">渠道运营</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">尺码表管理</span>
+  </nav>
+  <div id="channel-size-grids" class="channel-page size-grid-page"
+        data-mode="{{ size_grid_mode }}"
+        data-context='{{ size_grid_context|tojson|forceescape }}'
+        data-can-draft="{{ '1' if can_write else '' }}"
+        data-can-publish="{{ '1' if can_publish else '' }}">
+    <header class="page-head size-grid-head">
+      <p class="identity-kicker">渠道运营 · 目录尺码表</p>
+      <h1>尺码表管理</h1>
+      <p class="muted">维护各账号可用的官方尺码表。创建和关联尺码表不会创建 SKU，也不会改变库存。</p>
+    </header>
+    <div id="size-grid-alert" class="alert alert-error" role="alert" hidden></div>
+    <p id="size-grid-status" class="live-status" role="status" aria-live="polite">正在准备页面…</p>
+    <div id="size-grid-content" aria-busy="true"></div>
+    <noscript><p class="notice notice-readonly">此页面需要启用 JavaScript 才能查询渠道尺码表。</p></noscript>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/size_grids.js"></script>
+{% endblock %}

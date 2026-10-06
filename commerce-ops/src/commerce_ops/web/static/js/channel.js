@@ -4659,6 +4659,31 @@ async function initPlanPage() {
   if (confirmBtn) confirmBtn.addEventListener("click", runConfirm);
   const mediaPrepareBtn = $("plan-media-prepare");
   if (mediaPrepareBtn) mediaPrepareBtn.addEventListener("click", runPrepare);
+  // 尺码表页经浏览器返回时接收服务端回读的真实 Grid/row ID；保留当前
+  // Listing Plan 内存状态，不创建 SKU、不改价格或库存。
+  const applySizeGridHandoff = () => {
+    let handoff;
+    try {
+      handoff = JSON.parse(sessionStorage.getItem("commerce-size-grid-handoff") || "null");
+    } catch { handoff = null; }
+    const grid = handoff?.grid;
+    if (!handoff || handoff.account !== state.targetAccountKey
+        || handoff.category !== state.category?.category_id
+        || !grid || (grid.grid_id !== grid.id && !isOpaqueToken(grid.grid_id))
+        || !Array.isArray(grid.rows) || grid.rows.some(row => sizeGridRowIssue(grid.grid_id, row.row_id))) return;
+    try { sessionStorage.removeItem("commerce-size-grid-handoff"); } catch { /* current page state remains usable */ }
+    state.attributes.SIZE_GRID_ID = grid.grid_id;
+    state.attributeSources.SIZE_GRID_ID = "manual";
+    state.sizeGrids = { context: sizeGridContext(), status: "success", grids: [grid], required: false, error: "" };
+    matchSizeGridRows({ grid, selected: state.selected, options: state.options,
+      variationAttributes: state.variationAttributes, variationAttributeSources: state.variationAttributeSources });
+    rememberSizeSelection(true);
+    paintMembersTable();
+    paintCategoryAttributes($("category-attributes"));
+    setNotice("尺码表已回读并关联到当前发布草稿。请检查每个 SKU 对应的真实尺码行。", "editor");
+  };
+  window.addEventListener("pageshow", (event) => { if (event.persisted) applySizeGridHandoff(); });
+  applySizeGridHandoff();
   $("plan-job-refresh").addEventListener("click", () => {
     if (!isOpaqueToken(jobTracker.jobId)) {
       setNotice("尚无运行中的任务可刷新。", "editor");
@@ -5357,6 +5382,12 @@ async function initPlanPage() {
     const required = attr?.required || state.sizeGrids.required;
     host.append(el("h4", { text: `尺码表${required ? " · 必填" : " · 按类目发布条件填写"}` }),
       el("p", { class: "hint muted", text: "整个商品使用一张尺码表，每个 SKU 对应其中一行。已有 SKU 只需关联对应尺码，不必新增或归档。填写已有 ID 后加载，或留空查询可用表；先核对性别等商品属性。" }));
+    const manageUrl = new URL("/channel/size-grids/new", window.location.origin);
+    if (state.targetAccountKey) manageUrl.searchParams.set("channel_account_key", state.targetAccountKey);
+    if (state.targetProductKey) manageUrl.searchParams.set("product_key", state.targetProductKey);
+    if (state.category?.category_id) manageUrl.searchParams.set("category_id", state.category.category_id);
+    manageUrl.searchParams.set("return_to", `${window.location.pathname}${window.location.search}`);
+    host.append(el("p", { class: "hint" }, [el("a", { href: manageUrl.pathname + manageUrl.search, text: "管理或新建尺码表" })]));
     host.append(el("div", { class: "field-group" }, productInputFor({ ...attr, required: !!required })));
     const load = button(state.sizeGrids.status === "loading" ? "正在查询…" : "查询尺码表", "button-ghost", () => { void loadSizeGrids(); });
     load.setAttribute("data-grid-query", "");
@@ -6345,6 +6376,7 @@ async function initChannelPage() {
     await initOverviewPage();
     return;
   }
+  if (document.getElementById("channel-size-grids")) return;
   if (document.getElementById("channel-account")) {
     await initAccountPage();
     return;

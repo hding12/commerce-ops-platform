@@ -81,6 +81,22 @@ def _safe_preselect(params: dict[str, str]) -> dict[str, str]:
     return safe
 
 
+def _safe_size_grid_params(params: dict[str, str]) -> dict[str, str]:
+    """Whitelist navigation context; return_to is constrained to a local plan page."""
+    safe = {key: value for key, value in _safe_preselect(params).items()}
+    for name in ("category_id", "draft_id"):
+        value = params.get(name)
+        if isinstance(value, str) and _IDENTITY_TOKEN_RE.fullmatch(value):
+            safe[name] = value
+    return_to = params.get("return_to", "")
+    if isinstance(return_to, str) and re.fullmatch(
+        r"/channel/plans/(?:new|[A-Za-z0-9][A-Za-z0-9._-]{0,255})(?:\?[A-Za-z0-9._=&%-]*)?",
+        return_to,
+    ):
+        safe["return_to"] = return_to
+    return safe
+
+
 @router.get("/channel", include_in_schema=False)
 def channel_overview(request: Request):
     """渠道运营总览页壳：账号轻量状态 + 本地统计（不逐 Listing 实时请求）。"""
@@ -88,6 +104,30 @@ def channel_overview(request: Request):
         request,
         "channel_overview.html",
         channel_page_context(request),
+    )
+
+
+@router.get("/channel/size-grids", include_in_schema=False)
+def size_grid_management(request: Request):
+    """尺码表管理列表页面壳；数据一律经共用渠道 API 加载。"""
+    return templates.TemplateResponse(
+        request,
+        "channel_size_grids.html",
+        channel_page_context(request, size_grid_mode="manage", size_grid_context={}),
+    )
+
+
+@router.get("/channel/size-grids/new", include_in_schema=False)
+def size_grid_create(request: Request):
+    """五步尺码表创建页壳；仅透出白名单导航上下文。"""
+    return templates.TemplateResponse(
+        request,
+        "channel_size_grids.html",
+        channel_page_context(
+            request,
+            size_grid_mode="create",
+            size_grid_context=_safe_size_grid_params(dict(request.query_params)),
+        ),
     )
 
 
