@@ -232,7 +232,7 @@ def test_create_success_reads_back_full_chart():
         {"id": "CHEST_FROM", "values": [{"name": "80 cm", "struct": {"number": 80, "unit": "cm"}}]},
     ]}
     client, transport = adapter(responses=[(200, {}, created), (200, {}, full)])
-    result = client.create_size_grid(Account(), {"valid": True, "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}]}], "rows": [expected_row], "names": {"MLC": "Synthetic"}}})
+    result = client.create_size_grid(Account(), {"valid": True, "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "attributes": [{"id": "GENDER", "values": [{"id": "female", "name": "Mujer"}]}], "rows": [expected_row], "names": {"MLC": "Synthetic"}, "measure_type": "BODY_MEASURE"}})
     assert result["filters"]["GENDER"][0]["id"] == "female"
     assert result["rows"][0]["filtrable_size"][1]["id"] == "size-m"
     assert result["rows"][0]["measurements"]["CHEST_FROM"][0]["struct"]["number"] == 80
@@ -242,6 +242,42 @@ def test_create_success_reads_back_full_chart():
     with pytest.raises(UncertainTransportError):
         client.create_size_grid(Account(), {"valid": True, "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "rows": [expected_row], "names": {"MLC": "Synthetic"}}})
     assert [call["method"] for call in transport.calls] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize("changed_field,changed_value", [
+    ("names", {"MLC": "Wrong name"}),
+    ("measure_type", "CLOTHING_MEASURE"),
+    ("seller_id", 88),
+])
+def test_create_readback_metadata_mismatch_is_uncertain(changed_field, changed_value):
+    chart = {"id": "23", "site_id": "MLC", "domain_id": "T_SHIRTS", "names": {"MLC": "Synthetic"}, "measure_type": "BODY_MEASURE", "seller_id": 77, "attributes": [], "rows": [{"id": "23:1", "attributes": [{"id": "SIZE", "values": [{"name": "S"}]}]}]}
+    chart[changed_field] = changed_value
+    row = {"attributes": [{"id": "SIZE", "values": [{"name": "S"}]}]}
+    client, transport = adapter(responses=[(200, {}, {"id": "23"}), (200, {}, chart)])
+    preview = {"valid": True, "seller_id": 77, "domain_id": "MLC-T_SHIRTS", "payload": {"site_id": "MLC", "names": {"MLC": "Synthetic"}, "measure_type": "BODY_MEASURE", "attributes": [], "rows": [row]}}
+    with pytest.raises(UncertainTransportError):
+        client.create_size_grid(Account(), preview)
+    assert [call["method"] for call in transport.calls] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize("failure,expected_reason", [
+    (TransportFailure(TransportFailureReason.DISCONNECT, "lost", method="GET", endpoint="catalog/charts/{id}"), "disconnect"),
+    (TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "bad body", method="GET", endpoint="catalog/charts/{id}"), "malformed_response"),
+])
+def test_create_readback_transport_failures_remain_unknown(failure, expected_reason):
+    class FailReadback:
+        def __init__(self): self.calls = []
+        def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+            self.calls.append(method)
+            if method == "GET": raise failure
+            return FakeHttpTransport(responses=[(200, {}, {"id": "23"})]).request(method, url, headers=headers, body_bytes=body_bytes, timeout_seconds=timeout_seconds)
+    transport = FailReadback()
+    client = MercadoChannelAdapter(transport=transport, token_provider=TokenProvider(), api_base_url="https://api.mercadolibre.test")
+    preview = {"valid": True, "payload": {"site_id": "MLC", "names": {"MLC": "Synthetic"}, "rows": [{"attributes": [{"id": "SIZE", "values": [{"name": "S"}]}]}]}}
+    with pytest.raises(UncertainTransportError) as exc:
+        client.create_size_grid(Account(), preview)
+    assert exc.value.reason.value == expected_reason
+    assert transport.calls == ["POST", "GET"]
 
 
 def test_rename_sends_names_only_and_unknown_result_is_not_retried():
@@ -269,6 +305,30 @@ def test_rename_sends_names_only_and_unknown_result_is_not_retried():
     with pytest.raises(UncertainTransportError):
         client.rename_size_grid(Account(), "22", name="New")
     assert transport.calls == ["GET", "GET", "POST", "PUT"]
+
+
+@pytest.mark.parametrize("readback_failure,expected_reason", [
+    (TransportFailure(TransportFailureReason.DISCONNECT, "lost", method="GET", endpoint="catalog/charts/{id}"), "disconnect"),
+    (TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "bad body", method="GET", endpoint="catalog/charts/{id}"), "malformed_response"),
+])
+def test_rename_readback_transport_failures_remain_unknown_without_retry(readback_failure, expected_reason):
+    existing = {"id": "22", "seller_id": 77, "site_id": "MLC", "domain_id": "T_SHIRTS", "type": "SPECIFIC", "names": {"MLC": "Old"}, "rows": []}
+    owner_search = {"charts": [{"id": "22", "names": {"MLC": "Old"}}], "paging": {"total": 1, "offset": 0, "limit": 100}}
+    class FailReadback:
+        def __init__(self):
+            self.inner = FakeHttpTransport(responses=[(200, {}, {"id": 77}), (200, {}, existing), (200, {}, owner_search), (200, {}, {"id": "22"})])
+            self.calls = []
+        def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+            self.calls.append(method)
+            if method == "GET" and url.endswith("/catalog/charts/22") and self.calls.count("GET") == 3:
+                raise readback_failure
+            return self.inner.request(method, url, headers=headers, body_bytes=body_bytes, timeout_seconds=timeout_seconds)
+    transport = FailReadback()
+    client = MercadoChannelAdapter(transport=transport, token_provider=TokenProvider(), api_base_url="https://api.mercadolibre.test")
+    with pytest.raises(UncertainTransportError) as exc:
+        client.rename_size_grid(Account(), "22", name="New")
+    assert exc.value.reason.value == expected_reason
+    assert transport.calls == ["GET", "GET", "POST", "PUT", "GET"]
 
 
 def test_rename_rejects_grid_owned_by_another_seller_before_write():

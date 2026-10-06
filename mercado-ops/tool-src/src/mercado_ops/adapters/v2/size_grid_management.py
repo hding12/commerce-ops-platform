@@ -15,7 +15,7 @@ from ._clean import clean_required_free_text, utc_now
 from .contracts import ChannelAccountView, is_mercado_libre
 from .errors import AdapterInputError, ChannelError, ChannelFailureKind, UncertainReasonKind, UncertainTransportError
 from .client import CredentialFailure
-from .transport import HttpFailure, TransportFailure
+from .transport import HttpFailure, TransportFailure, TransportFailureReason
 
 
 _MEASURE_TYPES = ("BODY_MEASURE", "CLOTHING_MEASURE")
@@ -464,9 +464,12 @@ class SizeGridManagement:
         payload = {"names": {self._site_id: name}, "domain_id": schema.get("domain_id", "").removeprefix(self._site_id + "-"), "site_id": self._site_id, "type": "SPECIFIC", "main_attribute": {"attributes": [{"site_id": self._site_id, "id": "SIZE"}]}, "attributes": schema.get("_template_inputs", []) + filters, "rows": built_rows}
         if selected_type: payload["measure_type"] = selected_type
         # Reject duplicate names within the exact official domain/filter context.
+        preview_seller_id: str | None = None
         if not errors:
             try:
                 user = self._client.get_current_user(credential_ref=account.credential_ref)
+                if user.get("id") is not None:
+                    preview_seller_id = str(user["id"])
                 charts = self._client.search_size_charts_all(domain_id=payload["domain_id"], seller_id=user.get("id"), attributes=payload["attributes"], credential_ref=account.credential_ref).get("charts", [])
                 for item in charts if isinstance(charts, list) else []:
                     if not isinstance(item, Mapping) or item.get("id") is None: continue
@@ -483,7 +486,7 @@ class SizeGridManagement:
                         break
             except (CredentialFailure, TransportFailure, HttpFailure) as exc:
                 self._map_error(exc)
-        return {"valid": not errors, "category_id": schema["category_id"], "domain_id": schema["domain_id"], "site_id": self._site_id, "name": name, "measure_type": selected_type, "payload": payload, "errors": errors, "warnings": []}
+        return {"valid": not errors, "category_id": schema["category_id"], "domain_id": schema["domain_id"], "site_id": self._site_id, "seller_id": preview_seller_id, "name": name, "measure_type": selected_type, "payload": payload, "errors": errors, "warnings": []}
 
     def create(self, account: ChannelAccountView, preview: Mapping[str, Any]) -> dict[str, Any]:
         self._account(account)
@@ -506,14 +509,32 @@ class SizeGridManagement:
         try:
             chart = self._client.get_size_chart(str(grid_id), credential_ref=account.credential_ref)
         except (CredentialFailure, TransportFailure, HttpFailure) as exc:
-            reason = exc.reason if isinstance(exc, TransportFailure) else UncertainReasonKind.MALFORMED_RESPONSE
-            if not isinstance(reason, UncertainReasonKind):
-                reason = UncertainReasonKind.MALFORMED_RESPONSE
-            raise UncertainTransportError(reason, "channel response could not be parsed; outcome unknown", method="GET", endpoint="catalog/charts/{id}") from exc
+            raise self._uncertain_after_write(exc, method="GET") from exc
         discovered = self._grid_from_doc(chart, str(grid_id), preview.get("domain_id"))
+        expected_name = payload["names"].get(self._site_id)
+        expected_measure_type = payload.get("measure_type")
+        actual_owner = chart.get("seller_id", chart.get("user_id"))
+        if (discovered.get("name") != expected_name
+                or discovered.get("measure_type") != expected_measure_type
+                or (actual_owner not in (None, "") and str(actual_owner) != str(preview.get("seller_id")))):
+            raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "created size grid could not be fully reconciled; outcome unknown", method="GET", endpoint="catalog/charts/{id}")
         self._verify_created_rows(payload.get("rows", []), discovered.get("rows", []))
         self._verify_created_filters(payload.get("attributes", []), discovered.get("filters", {}))
         return discovered
+
+    @staticmethod
+    def _uncertain_after_write(exc: Exception, *, method: str) -> UncertainTransportError:
+        if isinstance(exc, TransportFailure):
+            reason_map = {
+                TransportFailureReason.TIMEOUT: UncertainReasonKind.TIMEOUT,
+                TransportFailureReason.DISCONNECT: UncertainReasonKind.DISCONNECT,
+                TransportFailureReason.RESPONSE_LOST: UncertainReasonKind.RESPONSE_LOST,
+                TransportFailureReason.MALFORMED_RESPONSE: UncertainReasonKind.MALFORMED_RESPONSE,
+            }
+            reason = reason_map.get(exc.reason, UncertainReasonKind.MALFORMED_RESPONSE)
+        else:
+            reason = UncertainReasonKind.MALFORMED_RESPONSE
+        return UncertainTransportError(reason, "channel response could not be parsed; outcome unknown", method=method, endpoint="catalog/charts/{id}")
 
     @staticmethod
     def _value_signature(value: Mapping[str, Any]) -> tuple[Any, ...] | None:
@@ -656,8 +677,7 @@ class SizeGridManagement:
         try:
             reconciled = self._client.get_size_chart(grid_id, credential_ref=account.credential_ref)
         except (CredentialFailure, TransportFailure, HttpFailure) as exc:
-            reason = exc.reason if isinstance(exc, TransportFailure) else UncertainReasonKind.MALFORMED_RESPONSE
-            raise UncertainTransportError(reason, "channel response could not be parsed; outcome unknown", method="GET", endpoint="catalog/charts/{id}") from exc
+            raise self._uncertain_after_write(exc, method="GET") from exc
         reconciled_names = reconciled.get("names")
         if not isinstance(reconciled_names, Mapping) or reconciled_names.get(self._site_id) != name:
             raise UncertainTransportError(UncertainReasonKind.MALFORMED_RESPONSE, "channel response could not be parsed; outcome unknown", method="PUT", endpoint="catalog/charts/{id}")
