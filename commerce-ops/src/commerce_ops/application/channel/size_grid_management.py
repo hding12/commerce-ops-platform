@@ -375,10 +375,12 @@ class SizeGridManagement:
                         exact.append(grid)
             elif operation["kind"] == "rename":
                 for grid in grids:
+                    normalized_grid = ({**grid, "category_id": grid.get("category_id", operation["category_id"])}
+                                       if isinstance(grid, dict) else {})
                     if (isinstance(grid, dict) and grid.get("grid_id") == operation.get("grid_id")
                             and grid.get("name") == request.get("new_name")
-                            and _grid_fingerprint(grid) == _grid_fingerprint(request.get("expected_grid", {}))):
-                        exact.append(grid)
+                            and _grid_fingerprint(normalized_grid) == _grid_fingerprint(request.get("expected_grid", {}))):
+                        exact.append(normalized_grid)
             if len(exact) == 1:
                 return self._store.settle_operation(context, operation_id, status="succeeded",
                     expected_version=expected_version, result=exact[0])
@@ -405,9 +407,10 @@ class SizeGridManagement:
         grid = matches[0]
         if grid.get("type") != "SPECIFIC" or not isinstance(grid.get("seller_id"), str) or not grid["seller_id"]:
             raise ConflictError("only verified seller-owned specific grids can be managed", details={"reason": "grid_not_manageable"})
+        normalized_grid = {**grid, "category_id": grid.get("category_id", category_id)}
         return self._store.import_managed(context, {"channel_account_key": account_key, "category_id": category_id,
             "grid_id": grid_id, "domain_id": grid["domain_id"], "name": grid["name"],
-            "remote_fingerprint": _grid_fingerprint(grid)})
+            "remote_fingerprint": _grid_fingerprint(normalized_grid)})
 
     def set_enabled(self, context: ExecutionContext, account_key: str, grid_id: str,
                     *, expected_version: int, enabled: bool) -> dict[str, Any]:

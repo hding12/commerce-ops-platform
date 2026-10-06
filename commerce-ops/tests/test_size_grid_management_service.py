@@ -47,6 +47,7 @@ class Gate:
 class FakeAdapter:
     def __init__(self, *, fail_create=False):
         self.fail_create = fail_create
+        self.fail_rename_after_write = False
         self.create_calls = 0
         self.schema_calls = 0
         self.grids = []
@@ -78,6 +79,7 @@ class FakeAdapter:
 
     def discover_size_grids(self, account, category_id, *, grid_id=None, template_attributes=None):
         values = [grid for grid in self.grids if grid_id is None or grid["grid_id"] == grid_id]
+        values = [{key: value for key, value in grid.items() if key != "category_id"} for grid in values]
         return {"category_id": category_id, "grids": values, "retrieved_at": "2026-10-06T00:00:00+00:00"}
 
     def preview_size_grid(self, account, category_id, *, name, template_attributes, rows, measure_type):
@@ -108,6 +110,15 @@ class FakeAdapter:
         if self.fail_create:
             raise TimeoutError("synthetic lost response")
         return grid
+
+    def rename_size_grid(self, account, grid_id, *, name):
+        grid = next(grid for grid in self.grids if grid["grid_id"] == grid_id)
+        grid["name"] = name
+        result = {key: value for key, value in grid.items() if key != "category_id"}
+        if self.fail_rename_after_write:
+            self.fail_rename_after_write = False
+            raise TimeoutError("synthetic lost rename response")
+        return result
 
 
 def setup(tmp_path, *, role=Role.PUBLISHER, adapter=None):
@@ -282,3 +293,34 @@ def test_reconcile_matching_ignores_official_value_order_and_display_normalizati
     assert _rows_match(expected_two, observed)
     assert _attribute_values_match({"GENDER": [{"id": "female", "name": "Mujer"}]},
                                    {"GENDER": [{"name": "Mujer", "id": "female", "struct": None}]})
+
+
+def test_import_and_repeated_rename_use_the_same_category_aware_fingerprint(tmp_path):
+    adapter = FakeAdapter()
+    adapter.grids = [{"grid_id": "grid-1", "name": "Original", "domain_id": "TSHIRTS", "site_id": "MLC",
+        "category_id": "MLC158467", "seller_id": "seller-a", "type": "SPECIFIC", "measure_type": "BODY_MEASURE",
+        "filters": {"GENDER": [{"id": "female", "name": "Mujer", "struct": None}]},
+        "rows": [{"row_id": "grid-1:1", "size": "S", "filtrable_size": [{"id": "size-s", "name": "S", "struct": None}],
+                  "measurements": {"CHEST_FROM": [{"id": "CHEST_FROM", "name": "82 cm",
+                     "struct": {"number": 82, "unit": "cm"}}]}}]}]
+    _db, store, _gate, _adapter, service, context = setup(tmp_path, adapter=adapter)
+    managed = service.import_managed(context("import"), "acct-a", "MLC158467", "grid-1")
+    remote = service.get_grid(context("remote-1"), "acct-a", "MLC158467", "grid-1")
+    assert remote["remote_fingerprint"] == managed["remote_fingerprint"]
+    adapter.fail_rename_after_write = True
+    first = service.rename(context("rename-one"), "acct-a", "MLC158467", "grid-1",
+        new_name="Primer nombre", expected_remote_fingerprint=remote["remote_fingerprint"])
+    assert first["status"] == "unknown"
+    reconciled = service.reconcile(context("reconcile-one"), first["operation_id"], expected_version=first["version"])
+    assert reconciled["status"] == "succeeded"
+    replay = service.rename(context("rename-one"), "acct-a", "MLC158467", "grid-1",
+        new_name="Primer nombre", expected_remote_fingerprint=remote["remote_fingerprint"])
+    assert replay["operation_id"] == reconciled["operation_id"]
+    after_first = service.get_grid(context("remote-2"), "acct-a", "MLC158467", "grid-1")
+    assert after_first["remote_fingerprint"] == store.get_managed("acct-a", "grid-1")["remote_fingerprint"]
+    second = service.rename(context("rename-two"), "acct-a", "MLC158467", "grid-1",
+        new_name="Segundo nombre", expected_remote_fingerprint=after_first["remote_fingerprint"])
+    assert second["status"] == "succeeded"
+    after_second = service.get_grid(context("remote-3"), "acct-a", "MLC158467", "grid-1")
+    assert after_second["name"] == "Segundo nombre"
+    assert after_second["remote_fingerprint"] == store.get_managed("acct-a", "grid-1")["remote_fingerprint"]
