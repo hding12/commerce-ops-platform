@@ -748,6 +748,7 @@ def build_channel_api_services(
                 SQLiteSizeGridManagementStore(runtime.database, runtime.maintenance_gate),
                 reader,
                 runtime.maintenance_gate,
+                related_products=query,
             )
             if mercado_grid_adapter is not None and all(
                 callable(getattr(mercado_grid_adapter, method, None)) for method in required_grid_methods

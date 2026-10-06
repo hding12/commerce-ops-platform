@@ -211,7 +211,8 @@ class SizeGridManagement:
         return result
 
     def get_grid(self, context: ExecutionContext, account_key: str, category_id: str,
-                 grid_id: str, template_attributes: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                 grid_id: str, template_attributes: Mapping[str, Any] | None = None, *,
+                 include_related_products: bool = False) -> dict[str, Any]:
         result = self.discover(context, account_key, category_id, grid_id=grid_id,
                                template_attributes=template_attributes)
         grids = [item for item in result["grids"] if isinstance(item, dict) and item.get("grid_id") == grid_id]
@@ -223,6 +224,23 @@ class SizeGridManagement:
         managed = self._store.get_managed(account_key, grid_id)
         grid["enabled"] = managed["enabled"] if managed else True
         grid["remote_fingerprint"] = _grid_fingerprint(grid)
+        if include_related_products:
+            list_plans = getattr(self._related_products, "list_plans_for_account", None)
+            related = []
+            if callable(list_plans):
+                for plan in list_plans(context, account_key):
+                    content = getattr(plan, "content", None)
+                    attributes = getattr(content, "attributes", {}) or {}
+                    if (getattr(plan, "channel_account_key", None) == account_key
+                            and getattr(content, "category_id", None) == category_id
+                            and attributes.get("SIZE_GRID_ID") == grid_id):
+                        status = getattr(plan, "status", None)
+                        related.append({"plan_id": plan.plan_id, "product_key": plan.product_key,
+                                        "title": content.title,
+                                        "status": getattr(status, "value", status)})
+            grid["related_products"] = {"items": related[:50], "count": len(related),
+                                        "truncated": len(related) > 50,
+                                        "completeness": "known_local_plan_references_only"}
         return grid
 
     def create_draft(self, context: ExecutionContext, *, account_key: str, category_id: str,

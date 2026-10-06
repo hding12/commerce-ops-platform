@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from commerce_ops.application.contracts import ExecutionContext
@@ -15,7 +15,7 @@ from commerce_ops.web.deps import web_execution_context
 class SizeGridService(Protocol):
     def schema(self, context: ExecutionContext, account_key: str, category_id: str, template_attributes: dict[str, Any] | None = None) -> dict[str, Any]: ...
     def discover(self, context: ExecutionContext, account_key: str, category_id: str, *, grid_id: str | None = None, template_attributes: dict[str, Any] | None = None) -> dict[str, Any]: ...
-    def get_grid(self, context: ExecutionContext, account_key: str, category_id: str, grid_id: str, template_attributes: dict[str, Any] | None = None) -> dict[str, Any]: ...
+    def get_grid(self, context: ExecutionContext, account_key: str, category_id: str, grid_id: str, template_attributes: dict[str, Any] | None = None, *, include_related_products: bool = False) -> dict[str, Any]: ...
     def create_draft(self, context: ExecutionContext, **kwargs: Any) -> dict[str, Any]: ...
     def get_draft(self, context: ExecutionContext, draft_id: str) -> dict[str, Any]: ...
     def patch_draft(self, context: ExecutionContext, draft_id: str, *, expected_version: int, changes: dict[str, Any]) -> dict[str, Any]: ...
@@ -186,12 +186,20 @@ def create_size_grids_router(service: SizeGridService) -> APIRouter:
         return {**result, "grids": grids}
 
     @router.get("/grids/{grid_id}", name="channel:size_grid")
-    def get_grid(grid_id: str, channel_account_key: str, category_id: str,
+    def get_grid(request: Request, grid_id: str, channel_account_key: str, category_id: str,
                  template_attributes: str | None = Query(default=None),
                  context: ExecutionContext = Depends(web_execution_context)):
         attributes = _template_attributes(template_attributes)
-        return {"grid": {**service.get_grid(context, channel_account_key, category_id, grid_id, attributes),
-                          "template_attributes": attributes}}
+        machine_scopes = getattr(request.state, "machine_scopes", None)
+        if machine_scopes is None:
+            include_related_products = (context.has_capability(Capability.READ)
+                                        and context.has_capability(Capability.CHANNEL_SYNC))
+        else:
+            include_related_products = {"size_grid.read", "catalog.read", "channel.read"} <= set(machine_scopes)
+        grid = service.get_grid(context, channel_account_key, category_id, grid_id, attributes,
+                                include_related_products=include_related_products)
+        return {"grid": {**grid, "template_attributes": attributes,
+                          "related_products_visible": include_related_products}}
 
     @router.post("/drafts", name="channel:size_grid_drafts")
     def create_draft(body: _SizeGridDraftBody, context: ExecutionContext = Depends(web_execution_context)):

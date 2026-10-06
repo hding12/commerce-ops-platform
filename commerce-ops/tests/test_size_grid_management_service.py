@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
@@ -324,3 +325,36 @@ def test_import_and_repeated_rename_use_the_same_category_aware_fingerprint(tmp_
     after_second = service.get_grid(context("remote-3"), "acct-a", "MLC158467", "grid-1")
     assert after_second["name"] == "Segundo nombre"
     assert after_second["remote_fingerprint"] == store.get_managed("acct-a", "grid-1")["remote_fingerprint"]
+
+
+def test_detail_related_plans_are_read_only_local_and_explicitly_incomplete(tmp_path):
+    class Plans:
+        calls = 0
+        def list_plans_for_account(self, context, account_key):
+            self.calls += 1
+            return (
+                SimpleNamespace(plan_id="plan-a", channel_account_key="acct-a", product_key="product-a",
+                    content=SimpleNamespace(category_id="MLC158467", title="Camisa", description="secret",
+                        attributes={"SIZE_GRID_ID": "grid-1"}), status=SimpleNamespace(value="draft")),
+                SimpleNamespace(plan_id="plan-b", channel_account_key="acct-a", product_key="product-b",
+                    content=SimpleNamespace(category_id="MLC158467", title="Otra", attributes={"SIZE_GRID_ID": "other"}),
+                    status=SimpleNamespace(value="draft")),
+            )
+    plans = Plans()
+    adapter = FakeAdapter()
+    adapter.grids = [{"grid_id": "grid-1", "name": "Tallas", "domain_id": "TSHIRTS", "site_id": "MLC",
+        "category_id": "MLC158467", "seller_id": "seller-a", "type": "SPECIFIC", "measure_type": "BODY_MEASURE",
+        "filters": {}, "rows": []}]
+    database = SQLiteDatabase(tmp_path / "related.sqlite")
+    database.migrate()
+    gate = Gate()
+    store = SQLiteSizeGridManagementStore(database, gate)
+    service = SizeGridManagement(adapter, store, Accounts(), gate, related_products=plans)
+    viewer = ExecutionContext(actor="viewer:test", source=Source.WEB,
+                              capabilities=capabilities_for_role(Role.VIEWER))
+    grid = service.get_grid(viewer, "acct-a", "MLC158467", "grid-1", include_related_products=True)
+    assert plans.calls == 1
+    assert grid["related_products"] == {"items": [{"plan_id": "plan-a", "product_key": "product-a",
+        "title": "Camisa", "status": "draft"}], "count": 1, "truncated": False,
+        "completeness": "known_local_plan_references_only"}
+    assert "description" not in grid["related_products"]["items"][0]
