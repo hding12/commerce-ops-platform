@@ -30,6 +30,8 @@ def test_frontend_uses_frozen_operations_and_safe_dynamic_rendering():
     assert "CLOTHING_MEASURE: \"衣服平铺尺寸\"" in script
     assert "state.operation.status === \"unknown\"" in script
     assert "history.back()" in script
+    assert 'new Set(["text", "string", "number"' in script
+    assert "await runPreview({ save: false })" in script
 
 
 def test_size_grid_javascript_parses():
@@ -63,5 +65,91 @@ state.account = ""; state.category = "";
 if ((await getManaged()).length || captured.length !== 2) throw Error("incomplete filters made a request");
 '''
     result = subprocess.run(["node", "--input-type=module", "-e", harness + script + checks],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_tsv_measurements_require_explicit_schema_unit_and_preserve_specific_errors():
+    script = (WEB / "static/js/size_grids.js").read_text()
+    harness = '''
+const fields = [
+  {id:"SIZE",name:"Talla",value_type:"text",values:[]},
+  {id:"CHEST_FROM",name:"Pecho",value_type:"number_unit",units:["cm","in"]},
+  {id:"COUNT",name:"Cantidad",value_type:"integer",values:[]},
+];
+const rows = parseTsvRows("SIZE\\tCHEST_FROM\\tCOUNT\\nS\\t82 cm\\t2", fields);
+if (rows[0].CHEST_FROM.value !== 82 || rows[0].CHEST_FROM.unit !== "cm" || rows[0].COUNT !== 2) throw Error("valid explicit unit was not parsed");
+const jsonRows = parseTsvRows('SIZE\\tCHEST_FROM\\nM\\t{"value":91,"unit":"in"}', fields);
+if (jsonRows[0].CHEST_FROM.value !== 91 || jsonRows[0].CHEST_FROM.unit !== "in") throw Error("number_unit JSON was not parsed");
+for (const invalid of ["SIZE\\tCHEST_FROM\\nS\\t82", "SIZE\\tCHEST_FROM\\nS\\t82 mm", "SIZE\\tCOUNT\\nS\\t1.5"]) {
+  try { parseTsvRows(invalid, fields); throw Error("invalid TSV unexpectedly parsed"); }
+  catch (error) { if (!error.message.includes("第 2 行")) throw error; }
+}
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", script + harness],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_target_switch_clears_draft_flow_and_operation_id_is_normalized():
+    script = (WEB / "static/js/size_grids.js").read_text()
+    harness = '''
+globalThis.location = {href:"http://localhost/channel/size-grids/new?draft_id=draft-old&operation_id=op-old"};
+globalThis.history = {replaceState(_a,_b,url) { location.href = String(url); }};
+const stored = new Map([["commerce-size-grid-operation:draft-old", "pending"]]);
+globalThis.sessionStorage = {removeItem(key) { stored.delete(key); }, setItem(key,value) { stored.set(key,value); }};
+state.account = "acct-a"; state.category = "cat-a"; state.draft = {id:"draft-old"};
+state.rows = [{SIZE:"S"}]; state.preview = {preview_id:"preview-old"};
+state.operation = {id:"op-old",kind:"create"}; state.template = {GENDER:"female"};
+setTarget("acct-b", "cat-b");
+if (state.draft || state.preview || state.operation || state.rows.length || Object.keys(state.template).length) throw Error("target-specific workflow state survived switch");
+const params = new URL(location.href).searchParams;
+if (params.has("draft_id") || params.has("operation_id") || params.get("channel_account_key") !== "acct-b" || params.get("category_id") !== "cat-b") throw Error("target URL does not match cleared workflow");
+rememberOperation({operation_id:"operation-2",kind:"create",status:"pending",version:1});
+if (state.operation.id !== "operation-2" || new URL(location.href).searchParams.get("operation_id") !== "operation-2") throw Error("operation_id was not restored as id");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", script + harness],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_text_and_numeric_cells_sync_on_input_and_preview_adopts_returned_draft():
+    script = (WEB / "static/js/size_grids.js").read_text()
+    harness = '''
+class FakeElement {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.dataset = {}; }
+  setAttribute(key,value) { this[key] = value; }
+  addEventListener(name,callback) { (this.listeners[name] ||= []).push(callback); }
+  append(...children) { this.children.push(...children); }
+}
+globalThis.document = {createElement: tag => new FakeElement(tag)};
+globalThis.setTimeout = () => 1; globalThis.clearTimeout = () => {};
+const textRow = {}; const textCell = rowCell({id:"LABEL",name:"Label",value_type:"text"},textRow,0);
+const textInput = textCell.children[0]; textInput.value = "V-neck"; textInput.listeners.input[0]();
+if (textRow.LABEL !== "V-neck") throw Error("text fill did not synchronize state on input");
+const numberRow = {}; const numberCell = rowCell({id:"WAIST",name:"Waist",value_type:"number"},numberRow,0);
+const numberInput = numberCell.children[0]; numberInput.value = "74.5"; numberInput.listeners.input[0]();
+if (numberRow.WAIST !== 74.5) throw Error("numeric fill did not synchronize state on input");
+globalThis.document.getElementById = () => Object.assign(new FakeElement("div"), {textContent:"",hidden:false});
+globalThis.document.querySelector = () => ({content:"csrf"});
+globalThis.fetch = async () => ({ok:true,json:async()=>({data:{draft:{id:"draft-a",version:2,rows:[{SIZE:"S"}]},preview:{preview_id:"preview-a",valid:false,errors:[{field:"rows[0].WAIST",message:"required"}]}}})});
+globalThis.renderWizard = () => {};
+state.draft = {id:"draft-a",version:1}; state.preview = null; state.operation = null;
+await runPreview({save:false});
+if (state.draft.version !== 2 || state.preview.preview_id !== "preview-a" || state.preview.valid !== false) throw Error("preview response was not reflected in wizard state");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", script + harness],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_preview_summary_uses_official_names_and_chinese_measurement_labels():
+    script = (WEB / "static/js/size_grids.js").read_text()
+    harness = '''
+state.schema = {template_attributes:[{id:"GENDER",name:"Género",values:[{id:"female",name:"Mujer"}]}]};
+if (templateSummary({GENDER:"female"}) !== "Género：Mujer") throw Error("template summary did not resolve official name");
+if (measureTypeLabel("BODY_MEASURE") !== "人体尺寸" || measureTypeLabel("CLOTHING_MEASURE") !== "衣服平铺尺寸") throw Error("measure type was not localized");
+'''
+    result = subprocess.run(["node", "--input-type=module", "-e", script + harness],
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr

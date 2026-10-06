@@ -10,7 +10,7 @@ const state = { mode: root?.dataset.mode || "manage", step: 1, accounts: [], pro
   account: context.channel_account_key || "", product: context.product_key || "", category: context.category_id || "",
   grids: [], managed: [], selected: null, detail: null, schema: null, template: {}, measureType: "", rows: [], draft: null,
   preview: null, operation: null, returnTo: context.return_to || "", filterAccount: context.channel_account_key || "",
-  filterCategory: context.category_id || "", filterGridId: "", busy: false };
+  filterCategory: context.category_id || "", filterGridId: "", categorySearchTerm: "", tsv: "", busy: false };
 
 function el(tag, attrs = {}, children = []) {
   const out = document.createElement(tag);
@@ -30,6 +30,35 @@ function button(text, action, disabled = false, cls = "button button-ghost") {
 function status(text, kind = "") {
   const target = $("size-grid-status"); target.textContent = text || ""; target.hidden = !text;
   if (kind) target.dataset.state = kind; else delete target.dataset.state;
+}
+function clearFlowUrl() {
+  const next = new URL(location.href);
+  next.searchParams.delete("draft_id"); next.searchParams.delete("operation_id");
+  history.replaceState(null, "", next);
+}
+function resetDraftFlow() {
+  if (state.operation) {
+    try { sessionStorage.removeItem(operationStorageKey(state.operation)); } catch { /* storage may be unavailable */ }
+  }
+  if (state.draft?.id) {
+    try { sessionStorage.removeItem(`commerce-size-grid-operation:${state.draft.id}`); } catch { /* storage may be unavailable */ }
+  }
+  state.draft = null; state.draftName = ""; state.preview = null; state.operation = null;
+  clearFlowUrl();
+}
+function resetTargetState() {
+  resetDraftFlow();
+  state.grids = []; state.managed = []; state.selected = null; state.detail = null; state.schema = null;
+  state.template = {}; state.measureType = ""; state.rows = []; state.tsv = ""; state.filterGridId = "";
+  const next = new URL(location.href);
+  next.searchParams.set("channel_account_key", state.account);
+  next.searchParams.set("category_id", state.category);
+  history.replaceState(null, "", next);
+}
+function setTarget(account, category) {
+  const changed = state.account !== account || state.category !== category;
+  state.account = account; state.category = category;
+  if (changed) resetTargetState();
 }
 function setBusy(value) { $("size-grid-content").setAttribute("aria-busy", value ? "true" : "false"); }
 function safeMessage(payload) {
@@ -51,7 +80,7 @@ async function api(path, { method = "GET", body, key } = {}) {
   try { response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); }
   catch { throw new Error("无法连接服务，请检查网络后重试。"); }
   let result = {};
-  try { result = await response.json(); } catch { /* raw response is never displayed */ }
+  try { result = await response.json(); } catch { throw new Error("服务返回不完整，无法确认本次操作结果。请刷新状态核对。"); }
   if (!response.ok || result.error) { const error = new Error(safeMessage(result)); error.code = result?.error?.code || ""; throw error; }
   return result.data || result;
 }
@@ -99,7 +128,7 @@ function categoryChoices(host) {
   state.categories.forEach(item => {
     if (!item || !TOKEN.test(item.category_id || "")) return;
     const input = el("input", { type: "radio", name: "size-grid-category", value: item.category_id, checked: state.category === item.category_id });
-    input.addEventListener("change", () => { state.category = item.category_id; renderWizard(); });
+    input.addEventListener("change", () => { setTarget(state.account, item.category_id); renderWizard(); });
     field.append(el("label", { class: "candidate-item" }, [input, el("span", { text: item.name || item.category_id }), el("span", { class: "mono", text: item.category_id })]));
   });
   host.append(field);
@@ -128,11 +157,12 @@ function renderStepOne(host) {
   host.append(el("h3", { text: "第 1 步 · 选择渠道账号、商品和官方类目" }));
   const fields = el("div", { class: "size-grid-filter" });
   fields.append(selectField("Mercado Libre 账号", state.account, accountOptions(), value => {
-    state.account = value; state.category = ""; state.categories = []; renderWizard();
+    setTarget(value, ""); state.categories = []; state.categorySearchTerm = ""; renderWizard();
   }, "size-grid-account"));
   fields.append(selectField("商品（可选）", state.product, productOptions(), value => { state.product = value; }, "size-grid-product"));
   host.append(fields);
-  const search = el("input", { id: "size-grid-category-search", type: "search", placeholder: "搜索官方类目名称", "aria-label": "搜索官方类目" });
+  const search = el("input", { id: "size-grid-category-search", type: "search", value: state.categorySearchTerm, placeholder: "搜索官方类目名称", "aria-label": "搜索官方类目" });
+  search.addEventListener("input", () => { state.categorySearchTerm = search.value; });
   search.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); void categorySearch(search.value); } });
   actions(host, [search, button("搜索类目", () => void categorySearch(search.value), !state.account)]);
   categoryChoices(host);
@@ -145,7 +175,7 @@ function renderStepOne(host) {
 function renderStepTwo(host) {
   host.append(el("h3", { text: "第 2 步 · 优先复用已有尺码表" }), el("p", { class: "hint", text: "按账号、官方类目和模板条件查询。只读查询不会自动把远端表纳入本地管理。" }));
   const exactId = el("input", { type: "text", value: state.filterGridId, placeholder: "可选：按官方尺码表 ID 精确查询", "aria-label": "官方尺码表 ID" });
-  exactId.addEventListener("change", () => { state.filterGridId = exactId.value.trim(); });
+  exactId.addEventListener("input", () => { state.filterGridId = exactId.value.trim(); });
   host.append(el("label", { class: "size-grid-field" }, [el("span", { text: "指定官方尺码表 ID（可选）" }), exactId]));
   if (state.grids.length) {
     const list = el("div", { class: "size-grid-layout" });
@@ -181,11 +211,12 @@ function renderStepThree(host) {
       ? el("select", { id, "aria-label": field.name || field.id }, [el("option", { value: "", text: "请选择…" }), ...options.map(v => el("option", { value: v.id, text: v.name || v.id }))])
       : el("input", { id, value: state.template[field.id] || "", "aria-label": field.name || field.id });
     control.value = state.template[field.id] || "";
+    if (control.tagName === "INPUT") control.addEventListener("input", () => { state.template[field.id] = control.value; state.preview = null; });
     control.addEventListener("change", async () => { state.template[field.id] = control.value; state.preview = null; await getSchema(); renderWizard(); });
     host.append(el("div", { class: "size-grid-field" }, [el("label", { for: id, text: `${field.name || field.id}${field.required ? " · 必填" : ""}` }), control]));
   }
   const nameInput = el("input", { id: "size-grid-name", value: state.draftName ?? state.draft?.name ?? "", maxlength: 60, required: true, "aria-label": "尺码表名称" });
-  nameInput.addEventListener("change", () => { state.draftName = nameInput.value.trim(); state.preview = null; });
+  nameInput.addEventListener("input", () => { state.draftName = nameInput.value; state.preview = null; });
   host.append(el("div", { class: "size-grid-field" }, [el("label", { for: "size-grid-name", text: "尺码表名称" }), nameInput]));
   const types = state.schema.supported_measure_types || [];
   if (types.length) host.append(selectField("测量方式", state.measureType, types.map(v => ({ value: v, label: ({ BODY_MEASURE: "人体尺寸", CLOTHING_MEASURE: "衣服平铺尺寸" })[v] || v })), async value => { state.measureType = value; state.preview = null; await getSchema(); renderWizard(); }, "size-grid-measure-type"));
@@ -205,19 +236,77 @@ function renderStepThree(host) {
 let saveTimer;
 let draftWrite = Promise.resolve();
 function scheduleSave() { clearTimeout(saveTimer); state.preview = null; saveTimer = setTimeout(() => { void patchDraft().catch(error => status(error.message, "error")); }, 400); }
+function parseTsvRows(input, fields) {
+  const lines = String(input).replace(/\r/g, "").split("\n").filter(line => line.trim() !== "");
+  if (lines.length < 2) throw new Error("TSV 需要字段 ID 表头和至少一行数据。");
+  const header = lines.shift().split("\t").map(value => value.trim());
+  const byId = new Map(fields.map(field => [field.id, field]));
+  if (!header.includes("SIZE") || header.some(key => !byId.has(key)) || new Set(header).size !== header.length) {
+    throw new Error("TSV 表头需包含不重复的官方字段 ID，并且必须包含 SIZE。");
+  }
+  const officialIds = field => new Set((field.values || []).map(value => value.id));
+  const parseCell = (field, raw, lineNumber) => {
+    const invalid = reason => { throw new Error(`第 ${lineNumber} 行 · ${field.name || field.id}（${field.id}）：${reason}`); };
+    if (raw === "") return null;
+    if (["number", "integer"].includes(field.value_type)) {
+      const value = Number(raw);
+      if (!Number.isFinite(value) || (field.value_type === "integer" && !Number.isInteger(value))) invalid("请输入有效数值。");
+      return value;
+    }
+    if (field.value_type === "number_unit") {
+      const units = new Set((field.units || []).map(unit => typeof unit === "string" ? unit : unit.id));
+      let value; let unit;
+      if (raw.trim().startsWith("{")) {
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch { invalid("number_unit 必须是 JSON 对象或“数值 单位”（例如 82 cm）。"); }
+        value = Number(parsed?.value); unit = parsed?.unit;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+            || Object.keys(parsed).some(key => !["value", "unit"].includes(key))) invalid("JSON 仅可包含 value 和 unit。");
+      } else {
+        const match = raw.trim().match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s+(.+)$/);
+        if (!match) invalid("请明确填写数值和官方单位，或提供 {\"value\":82,\"unit\":\"cm\"}。");
+        value = Number(match[1]); unit = match[2].trim();
+      }
+      if (!Number.isFinite(value)) invalid("测量值必须是有限数值。");
+      if (typeof unit !== "string" || !units.has(unit)) invalid(`单位必须是官方单位：${[...units].join("、") || "未提供"}。`);
+      return { value, unit };
+    }
+    if (["object", "array", "list"].includes(field.value_type)) {
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch { invalid(`${field.value_type} 字段必须使用有效 JSON。`); }
+      if (field.value_type === "object" && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) invalid("此字段需要 JSON 对象。");
+      if (["array", "list"].includes(field.value_type) && !Array.isArray(parsed)) invalid("此字段需要 JSON 数组。");
+      if (field.value_type === "list" && (field.multivalued || Array.isArray(parsed))) {
+        if (!Array.isArray(parsed) || parsed.some(id => !officialIds(field).has(id))) invalid("请选择 schema 提供的官方 ID 数组。");
+      }
+      if (field.value_type === "list" && !field.multivalued && !Array.isArray(parsed) && !officialIds(field).has(parsed)) invalid("值必须是 schema 提供的官方 ID。");
+      return parsed;
+    }
+    if (["enum"].includes(field.value_type) && field.values?.length && !officialIds(field).has(raw)) invalid("值必须是 schema 提供的官方 ID。");
+    return raw;
+  };
+  return lines.map((line, rowIndex) => {
+    const cells = line.split("\t"); const lineNumber = rowIndex + 2;
+    if (cells.length !== header.length) throw new Error(`第 ${lineNumber} 行：TSV 列数与表头不一致，未导入任何行。`);
+    const row = {};
+    header.forEach((key, index) => { row[key] = parseCell(byId.get(key), cells[index], lineNumber); });
+    return row;
+  });
+}
 function rowCell(field, row, rowIndex) {
   const label = field.description_zh || field.name || field.id;
-  if (field.read_only || !["string", "number", "integer", "enum", "array", "object", "list", "number_unit"].includes(field.value_type)) {
+  if (field.read_only || !["text", "string", "number", "integer", "enum", "array", "object", "list", "number_unit"].includes(field.value_type)) {
     return el("div", {}, [el("span", { class: "hint", text: `${label} · 暂不支持此复杂字段` }), el("input", { disabled: true, "aria-label": label })]);
   }
   const id = `sg-row-${rowIndex}-${field.id}`; const values = field.values || [];
   if (["number_unit", "object"].includes(field.value_type) && field.units?.length) {
     const value = row[field.id] || {}; const box = el("div", { class: "size-grid-field" });
     const number = el("input", { type: "number", step: "any", value: value.value ?? "", "aria-label": `${label} 数值` });
-    const unit = el("select", { "aria-label": `${label} 单位` }, field.units.map(u => el("option", { value: typeof u === "string" ? u : u.id, text: typeof u === "string" ? u : u.name || u.id })));
-    unit.value = value.unit || (field.units.includes("cm") ? "cm" : field.units.length === 1 ? field.units[0] : "");
-    const save = () => { row[field.id] = { value: number.value === "" ? null : Number(number.value), unit: unit.value }; scheduleSave(); };
-    number.addEventListener("change", save); unit.addEventListener("change", save); box.append(number, unit); return box;
+    const unit = el("select", { "aria-label": `${label} 单位` }, [el("option", { value: "", text: "选择单位…" }), ...field.units.map(u => el("option", { value: typeof u === "string" ? u : u.id, text: typeof u === "string" ? u : u.name || u.id }))]);
+    unit.value = value.unit || "";
+    const save = () => { const numeric = number.value === "" ? null : Number(number.value);
+      row[field.id] = { value: Number.isFinite(numeric) ? numeric : null, unit: unit.value }; scheduleSave(); };
+    number.addEventListener("input", save); unit.addEventListener("change", save); box.append(number, unit); return box;
   }
   let control;
   if (values.length && field.multivalued) {
@@ -231,7 +320,7 @@ function rowCell(field, row, rowIndex) {
     const numeric = ["number", "integer"].includes(field.value_type);
     control = el("input", { id, type: numeric ? "number" : "text", step: field.value_type === "integer" ? "1" : "any",
       min: field.min_value, max: field.max_value, value: row[field.id] ?? "", "aria-label": label });
-    control.addEventListener("change", () => { row[field.id] = numeric && control.value !== "" ? Number(control.value) : control.value; scheduleSave(); });
+    control.addEventListener("input", () => { row[field.id] = numeric && control.value !== "" ? Number(control.value) : control.value; scheduleSave(); });
   }
   const box = el("div", {}, [control]);
   if (field.required) box.append(el("span", { class: "hint", text: "必填" }));
@@ -241,7 +330,7 @@ function rowCell(field, row, rowIndex) {
 function renderStepFour(host) {
   host.append(el("h3", { text: "第 4 步 · 添加尺码行" }), el("p", { class: "hint", text: "可逐格编辑或粘贴 TSV。首行使用官方字段 ID；系统只接受 schema 返回的字段。未知字段不会被自动翻译或填成胸围。" }));
   const fields = (state.schema.row_fields || []).filter(f => !f.supported_measure_types?.length || !state.measureType || f.supported_measure_types.includes(state.measureType));
-  const supportedTypes = new Set(["string", "number", "integer", "enum", "array", "object", "list", "number_unit"]);
+  const supportedTypes = new Set(["text", "string", "number", "integer", "enum", "array", "object", "list", "number_unit"]);
   const unsupported = fields.filter(f => !supportedTypes.has(f.value_type));
   if (unsupported.length) host.append(el("p", { class: "size-grid-unsupported", text: `未支持的字段：${unsupported.map(f => `${f.name || f.id}（${f.id}）`).join("、")}。如果官方要求这些字段，预览不会通过。` }));
   const table = el("table", { class: "size-grid-table" });
@@ -250,26 +339,19 @@ function renderStepFour(host) {
   state.rows.forEach((row, index) => body.append(el("tr", {}, [el("th", { scope: "row", text: String(index + 1) }), ...fields.map(f => el("td", {}, [rowCell(f, row, index)])),
     el("td", { class: "size-grid-row-actions" }, [button("删除行", () => { state.rows.splice(index, 1); scheduleSave(); renderWizard(); })])] )));
   table.append(head, body); host.append(el("div", { class: "size-grid-table-wrap" }, [table]));
-  const tsv = el("textarea", { rows: 4, "aria-label": "粘贴尺码行 TSV", placeholder: `${fields.map(f => f.id).join("\t")}\nS\t…` });
+  const tsv = el("textarea", { rows: 4, value: state.tsv, "aria-label": "粘贴尺码行 TSV", placeholder: `${fields.map(f => f.id).join("\t")}\nS\t…` });
+  tsv.addEventListener("input", () => { state.tsv = tsv.value; });
   host.append(el("label", { class: "size-grid-field" }, [el("span", { text: "粘贴 TSV（第一行必须是官方字段 ID）" }), tsv]));
   actions(host, [button("导入 TSV", () => {
-    const lines = tsv.value.trim().split(/\r?\n/).filter(Boolean).map(line => line.split("\t"));
-    if (lines.length < 2) return status("TSV 需要字段 ID 表头和至少一行数据。", "error");
-    const header = lines.shift(); const known = new Set(fields.map(f => f.id));
-    if (!header.includes("SIZE") || header.some(key => !known.has(key))) return status("TSV 表头需包含 SIZE 且全部是官方字段 ID。", "error");
-    const rows = [];
-    for (const values of lines) {
-      if (values.length !== header.length) return status("TSV 列数不一致，未导入任何行。", "error");
-      const row = {};
-      header.forEach((key, i) => { const field = fields.find(f => f.id === key); const raw = values[i];
-        if (["number", "integer"].includes(field.value_type)) row[key] = raw === "" ? null : Number(raw);
-        else if (field.value_type === "object") { try { row[key] = JSON.parse(raw); } catch { row[key] = raw; } }
-        else row[key] = raw;
-      }); rows.push(row);
-    }
-    state.rows = rows; scheduleSave(); renderWizard(); status(`已导入 ${rows.length} 行；请核对官方值、单位和实际测量数据。`, "success");
+    try {
+      const rows = parseTsvRows(tsv.value, fields);
+      state.rows = rows; state.tsv = ""; scheduleSave(); renderWizard(); status(`已导入 ${rows.length} 行；请核对官方值、单位和实际测量数据。`, "success");
+    } catch (error) { status(error.message, "error"); }
   }), button("添加一行", () => { state.rows.push({ SIZE: "" }); scheduleSave(); renderWizard(); }),
-  button("预览与确认", async () => { try { await patchDraft(); state.step = 5; renderWizard(); } catch { /* surfaced above */ } }, !canDraft),
+  button("预览与确认", async () => {
+    try { await patchDraft(); state.step = 5; renderWizard(); await runPreview({ save: false }); }
+    catch (error) { status(error.message, "error"); }
+  }, !canDraft),
   button("上一步", () => { state.step = 3; renderWizard(); })]);
 }
 function renderIssues(host, issues) {
@@ -281,7 +363,8 @@ function renderIssues(host, issues) {
     const rowMatch = fieldPath.match(/rows?(?:\[|\.)(\d+)/i);
     const fieldMatch = fieldPath.match(/(?:\.|\])([A-Z][A-Z0-9_]+)$/);
     const field = state.schema?.row_fields?.find(f => f.id === (fieldMatch?.[1] || fieldPath));
-    const location = rowMatch ? `第 ${Number(rowMatch[1]) + 1} 行 · ${field?.name || field?.id || fieldPath}` : (field?.name || field?.id || fieldPath || "预览");
+    const fieldLabel = field?.description_zh || field?.name || field?.id || fieldPath;
+    const location = rowMatch ? `第 ${Number(rowMatch[1]) + 1} 行 · ${fieldLabel}` : (fieldLabel || "预览");
     list.append(el("li", { text: `${location}：${issue.message || issue.code || "未通过"}` }));
   });
   summary.append(list); host.append(summary);
@@ -291,7 +374,7 @@ function renderStepFive(host) {
   if (!state.draft) { host.append(el("p", { class: "size-grid-status", "data-state": "unknown", text: "服务端草稿尚未保存。" })); actions(host, [button("保存草稿", async () => { await ensureDraft(); renderWizard(); }, !canDraft)]); return; }
   const review = el("dl", { class: "size-grid-review-grid" });
   [["账号", state.draft.channel_account_key], ["官方类目", state.draft.category_id], ["尺码表名称", state.draft.name],
-    ["模板条件", JSON.stringify(state.draft.template_attributes || {})], ["测量方式", state.draft.measure_type || "—"],
+    ["模板条件", templateSummary(state.draft.template_attributes)], ["测量方式", measureTypeLabel(state.draft.measure_type)],
     ["尺码行数", String(state.draft.rows?.length || 0)]].forEach(([label, value]) => review.append(el("dt", { text: label }), el("dd", { text: value })));
   host.append(review);
   const fields = [...new Set((state.draft.rows || []).flatMap(row => Object.keys(row)))];
@@ -334,8 +417,9 @@ async function getSchema() {
   if (!state.account || !state.category) return;
   setBusy(true); status("正在读取官方模板字段…");
   try {
-    state.schema = await api(url(`${API}/schema`, { channel_account_key: state.account, category_id: state.category,
+    const result = await api(url(`${API}/schema`, { channel_account_key: state.account, category_id: state.category,
       template_attributes: JSON.stringify(state.template) }));
+    state.schema = result.schema || result;
     status(state.schema.supported === false || state.schema.enabled === false ? "类目不支持尺码表或不要求创建。" : "官方字段定义已载入。",
       state.schema.supported === false || state.schema.enabled === false ? "unknown" : "success");
   } catch (error) { state.schema = null; status(error.message, "error"); }
@@ -380,19 +464,33 @@ async function patchDraft() {
   draftWrite = write.catch(() => undefined);
   return write;
 }
-async function runPreview() {
+async function runPreview({ save = true } = {}) {
   if (["pending", "unknown", "succeeded"].includes(state.operation?.status)) return;
   try {
-    await patchDraft(); status("正在校验字段和尺码行…");
+    if (save) await patchDraft();
+    status("正在校验字段和尺码行…");
     const result = await api(`${API}/drafts/${encodeURIComponent(state.draft.id)}/preview`, { method: "POST", body: { expected_version: state.draft.version } });
+    state.draft = result.draft || state.draft;
     state.preview = result.preview || result; renderWizard();
     status(state.preview.valid ? "官方字段预览通过。" : "预览未通过，请修正具体行列。", state.preview.valid ? "success" : "error");
   } catch (error) { status(error.message, "error"); }
 }
 function newOperationKey() { return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+function operationStorageKey(operation) {
+  if (operation?.kind === "rename") {
+    const gridId = operation.grid_id || operation.grid?.grid_id || operation.grid?.id || "unknown";
+    return `commerce-size-grid-operation:rename:${gridId}`;
+  }
+  return `commerce-size-grid-operation:${state.draft?.id || operation?.draft_id || "new"}`;
+}
 function rememberOperation(operation) {
-  state.operation = operation;
-  try { sessionStorage.setItem(`commerce-size-grid-operation:${state.draft?.id || "new"}`, JSON.stringify(operation)); } catch { /* UI still blocks repeat submission */ }
+  if (!operation || typeof operation !== "object") return;
+  state.operation = { ...operation, id: operation.id || operation.operation_id || "" };
+  try { sessionStorage.setItem(operationStorageKey(state.operation), JSON.stringify(state.operation)); } catch { /* UI still blocks repeat submission */ }
+  if (state.operation.id) {
+    const next = new URL(location.href); next.searchParams.set("operation_id", state.operation.id);
+    history.replaceState(null, "", next);
+  }
 }
 function publisherRows(grid) {
   const id = grid.id || grid.grid_id;
@@ -409,6 +507,21 @@ function summaryValue(value) {
     return value.name || value.id || JSON.stringify(value);
   }
   return value == null ? "" : String(value);
+}
+function templateSummary(attributes) {
+  const fields = [...(state.schema?.template_attributes || []), ...(state.schema?.filter_fields || [])];
+  const byId = new Map(fields.map(field => [field.id, field]));
+  return Object.entries(attributes || {}).map(([id, raw]) => {
+    const field = byId.get(id); const values = field?.values || [];
+    const labels = (Array.isArray(raw) ? raw : [raw]).map(value => {
+      const official = values.find(item => item.id === value);
+      return official?.name || official?.id || summaryValue(value);
+    });
+    return `${field?.name || field?.description_zh || id}：${labels.join("、")}`;
+  }).join("；") || "—";
+}
+function measureTypeLabel(value) {
+  return ({ BODY_MEASURE: "人体尺寸", CLOTHING_MEASURE: "衣服平铺尺寸" })[value] || value || "—";
 }
 function draftRowsFromGrid(grid) {
   return (grid.rows || []).map(row => {
@@ -455,7 +568,9 @@ async function publishDraft() {
   try {
     const result = await api(`${API}/drafts/${encodeURIComponent(state.draft.id)}/publish`, { method: "POST",
       body: { expected_version: state.draft.version, preview_id: state.preview.preview_id }, key });
-    rememberOperation(result.operation || result); renderWizard();
+    const operation = result.operation || result;
+    if (!TOKEN.test(operation.id || operation.operation_id || "") || !["pending", "unknown", "succeeded", "failed"].includes(operation.status)) throw new Error("创建结果不完整。");
+    rememberOperation(operation); renderWizard();
     if (state.operation.status === "succeeded" && state.operation.grid) await returnPublisher(state.operation.grid);
     else status(state.operation.status === "unknown" || state.operation.status === "pending" ? "结果待核对；未自动重试创建请求。" : "创建失败。", state.operation.status === "unknown" ? "unknown" : "error");
   } catch (error) {
@@ -475,13 +590,16 @@ async function reconcile() {
   try {
     const result = await api(`${API}/operations/${encodeURIComponent(state.operation.id)}/reconcile`, { method: "POST", body: { expected_version: state.operation.version } });
     rememberOperation(result.operation || result); renderWizard();
-    if (state.operation.status === "succeeded" && state.operation.grid) await returnPublisher(state.operation.grid);
-    else status("只读核对完成；结果仍未确认时不会重发。", state.operation.status === "unknown" ? "unknown" : "success");
+    if (state.operation.status === "succeeded" && state.operation.grid && state.operation.kind === "create") await returnPublisher(state.operation.grid);
+    else if (state.operation.kind === "rename") {
+      if (state.operation.status === "succeeded") { await discover(); status("改名结果已核对并回读。", "success"); }
+      else { await renderManagement(); status("只读核对完成；结果仍未确认时不会重发。", "unknown"); }
+    } else status("只读核对完成；结果仍未确认时不会重发。", state.operation.status === "unknown" ? "unknown" : "success");
   } catch (error) { status(error.message, "error"); }
 }
 async function loadOperation(id) {
   const result = await api(`${API}/operations/${encodeURIComponent(id)}`); rememberOperation(result.operation || result);
-  if (state.operation.status === "succeeded" && state.operation.grid) await returnPublisher(state.operation.grid);
+  if (state.operation.kind === "create" && state.operation.status === "succeeded" && state.operation.grid) await returnPublisher(state.operation.grid);
 }
 async function refreshOperation() {
   try {
@@ -493,7 +611,11 @@ async function refreshOperation() {
     if (!state.operation?.id) return;
     const result = await api(`${API}/operations/${encodeURIComponent(state.operation.id)}`);
     rememberOperation(result.operation || result); renderWizard();
-    if (state.operation.status === "succeeded" && state.operation.grid) await returnPublisher(state.operation.grid);
+    if (state.operation.status === "succeeded" && state.operation.grid && state.operation.kind === "create") await returnPublisher(state.operation.grid);
+    else if (state.operation.kind === "rename") {
+      if (state.operation.status === "succeeded") { await discover(); status("尺码表改名已确认。", "success"); }
+      else { await renderManagement(); status(state.operation.status === "unknown" ? "改名结果仍未知；可尝试只读核对。" : "改名状态已刷新。", state.operation.status === "unknown" ? "unknown" : "success"); }
+    }
     else status(state.operation.status === "unknown" ? "结果仍未知；可尝试只读核对。" : "操作状态已刷新。", state.operation.status === "unknown" ? "unknown" : "success");
   } catch (error) { status(error.message, "error"); }
 }
@@ -505,18 +627,33 @@ async function getManaged() {
 async function renderManagement() {
   const host = $("size-grid-content"); host.replaceChildren();
   if (!canDraft) host.append(readonlyNote());
+  if (state.operation?.kind === "rename") {
+    const operation = state.operation;
+    const panel = el("section", { class: "size-grid-card" }, [el("h2", { text: "改名操作状态" }),
+      el("p", { class: "size-grid-status", "data-state": operation.status === "unknown" ? "unknown" : operation.status,
+        text: ({ pending: "改名请求处理中。", unknown: "改名结果未确认；不会自动重复提交。", succeeded: "改名已回读确认。", failed: "改名失败。" })[operation.status] || "状态待确认。" })]);
+    const controls = [button("只读刷新状态", () => void refreshOperation())];
+    if (["pending", "unknown"].includes(operation.status)) controls.push(button("核对改名结果", () => void reconcile(), !canPublish || !operation.id));
+    actions(panel, controls); host.append(panel);
+  }
   const filter = el("section", { class: "size-grid-card" }, [el("h2", { text: "账号与官方类目" }),
     el("p", { class: "hint", text: "本地管理列表按账号和官方类目筛选；远端查询不会自动纳入管理。" })]);
   const fields = el("div", { class: "size-grid-filter" });
-  fields.append(selectField("Mercado Libre 账号", state.filterAccount, accountOptions(), value => { state.filterAccount = value; state.account = value; state.grids = []; state.managed = []; state.template = {}; void renderManagement(); }, "size-grid-filter-account"));
+  fields.append(selectField("Mercado Libre 账号", state.filterAccount, accountOptions(), value => {
+    state.filterAccount = value; state.filterCategory = ""; state.categories = []; state.categorySearchTerm = "";
+    setTarget(value, ""); void renderManagement();
+  }, "size-grid-filter-account"));
   const categories = state.categories.filter(c => TOKEN.test(c.category_id || "")).map(c => ({ value: c.category_id, label: c.name || c.category_id }));
   if (state.filterCategory && !categories.some(c => c.value === state.filterCategory)) categories.unshift({ value: state.filterCategory, label: `${state.filterCategory} · 当前选择` });
-  fields.append(selectField("官方类目", state.filterCategory, categories, value => { state.filterCategory = value; state.category = value; state.grids = []; state.template = {}; void renderManagement(); }, "size-grid-filter-category"));
-  const exactId = el("input", { id: "size-grid-filter-id", value: state.filterGridId, placeholder: "可选：尺码表 ID", "aria-label": "按尺码表 ID 筛选" });
-  exactId.addEventListener("change", () => { state.filterGridId = exactId.value.trim(); });
+  fields.append(selectField("官方类目", state.filterCategory, categories, value => {
+    state.filterCategory = value; setTarget(state.filterAccount, value); void renderManagement();
+  }, "size-grid-filter-category"));
+  const exactId = el("input", { id: "size-grid-filter-id", value: state.filterGridId, placeholder: "可选：尺码表 ID", "aria-label": "按尺码表筛选" });
+  exactId.addEventListener("input", () => { state.filterGridId = exactId.value.trim(); });
   fields.append(el("div", { class: "size-grid-field" }, [el("label", { for: "size-grid-filter-id", text: "尺码表 ID（可选）" }), exactId]));
   filter.append(fields);
-  const search = el("input", { id: "size-grid-filter-search", type: "search", placeholder: "搜索官方类目名称", "aria-label": "搜索官方类目" });
+  const search = el("input", { id: "size-grid-filter-search", type: "search", value: state.categorySearchTerm, placeholder: "搜索官方类目名称", "aria-label": "搜索官方类目" });
+  search.addEventListener("input", () => { state.categorySearchTerm = search.value; });
   actions(filter, [search, button("搜索官方类目", () => void categorySearch(search.value), !state.filterAccount),
     button("查询尺码表", async () => { state.account = state.filterAccount; state.category = state.filterCategory; await discover(); }, !state.filterAccount || !state.filterCategory),
     button("新建尺码表", () => { state.mode = "create"; state.step = 1; state.account = state.filterAccount; state.category = state.filterCategory; state.returnTo = ""; renderWizard(); }, !canDraft)]);
@@ -558,24 +695,35 @@ function renderManagementDetail(grid, managed) {
   const body = el("tbody");
   (grid.rows || []).forEach(row => body.append(el("tr", {}, keys.map(key => el("td", { text: summaryValue(key === "row_id" ? row.row_id : key === "size" ? row.size : key === "filtrable_size" ? row.filtrable_size : row.measurements?.[key]) })))));
   table.append(body); card.append(el("div", { class: "size-grid-table-wrap" }, [table]));
-  const name = el("input", { value: grid.name || "", "aria-label": "新尺码表名称" });
-  if (canPublish && managed) actions(card, [name, button("改名", async () => {
+  if (state.operation?.kind === "rename" && (state.operation.grid_id || state.operation.grid?.grid_id) === (grid.grid_id || grid.id)) {
+    card.append(el("p", { class: "size-grid-status", "data-state": state.operation.status === "unknown" ? "unknown" : state.operation.status,
+      text: ({ pending: "改名请求处理中。", unknown: "改名结果未确认；不会自动重复提交。", succeeded: "改名已回读确认。", failed: "改名失败。" })[state.operation.status] || "状态待确认。" }));
+    const controls = [button("只读刷新状态", () => void refreshOperation())];
+    if (["pending", "unknown"].includes(state.operation.status)) controls.push(button("核对改名结果", () => void reconcile(), !canPublish || !state.operation.id));
+    actions(card, controls);
+  }
+  const renameGridId = grid.grid_id || grid.id;
+  const name = el("input", { value: state.renameGridId === renameGridId ? state.renameName : (grid.name || ""), "aria-label": "新尺码表名称" });
+  name.addEventListener("input", () => { state.renameGridId = renameGridId; state.renameName = name.value; });
+  if (canPublish && managed && grid.type === "SPECIFIC") actions(card, [name, button("改名", async () => {
     if (!name.value.trim()) return status("请填写新名称。", "error");
     try {
       const result = await api(`${API}/grids/${encodeURIComponent(grid.grid_id || grid.id)}/rename`, { method: "POST",
         body: { channel_account_key: state.account, expected_remote_fingerprint: grid.remote_fingerprint, new_name: name.value.trim() }, key: newOperationKey() });
-      state.operation = result.operation || result; status(state.operation.status === "succeeded" ? "尺码表已改名并回读。" : "改名结果待核对。", state.operation.status === "succeeded" ? "success" : "unknown"); await discover();
+      rememberOperation(result.operation || result);
+      status(state.operation.status === "succeeded" ? "尺码表已改名并回读。" : "改名结果待核对。", state.operation.status === "succeeded" ? "success" : "unknown");
+      if (state.operation.status === "succeeded") await discover(); else renderManagementDetail(grid, managed);
     } catch (error) { status(error.message, "error"); }
   })]);
   if (canDraft) actions(card, [button("复制为新表", async () => {
+    resetDraftFlow();
     state.mode = "create"; state.step = 3;
-    state.draft = null; state.preview = null; state.operation = null;
     state.template = Object.fromEntries(Object.entries(grid.filters || {}).map(([key, values]) => {
       const selected = (values || []).map(v => v.id || v.name).filter(Boolean);
       return [key, selected.length === 1 ? selected[0] : selected];
     }));
     state.measureType = grid.measure_type || "";
-    await getSchema(); state.rows = draftRowsFromGrid(grid); state.draftName = `${grid.name || "尺码表"} 副本`; renderWizard();
+    await getSchema(); state.rows = draftRowsFromGrid(grid); state.draftName = `${grid.name || "尺码表"} Copia`; renderWizard();
   }), button("返回查询列表", () => renderManagement())]);
   host.append(card);
 }
@@ -586,12 +734,14 @@ async function init() {
     if (!state.account && state.accounts.length === 1) state.account = state.accounts[0].channel_account_key;
     state.filterAccount ||= state.account; state.filterCategory ||= state.category;
     if (state.category && !state.categories.some(c => c.category_id === state.category)) state.categories = [{ category_id: state.category, name: `${state.category} · 从发布页带入` }];
+    const params = new URL(location.href).searchParams;
+    const operationId = params.get("operation_id") || "";
     if (state.mode === "manage") {
+      if (operationId && TOKEN.test(operationId)) await loadOperation(operationId);
       await renderManagement();
       if (state.account && state.category) await discover(); else status("请选择账号和官方类目后查询。", "empty");
     } else {
-      const params = new URL(location.href).searchParams;
-      const draftId = params.get("draft_id") || ""; const operationId = params.get("operation_id") || "";
+      const draftId = params.get("draft_id") || "";
       if (draftId && TOKEN.test(draftId)) { await loadDraft(draftId); state.step = 5; }
       else if (operationId && TOKEN.test(operationId)) { await loadOperation(operationId); state.step = 5; }
       else if (state.account && state.category) { state.step = 2; await discover(); }
