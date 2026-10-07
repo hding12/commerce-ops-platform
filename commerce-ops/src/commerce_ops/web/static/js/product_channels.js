@@ -68,7 +68,7 @@ if (root) {
   const tokenText = (value) => value === null || value === undefined || value === "" ? "未知" : String(value).split(",").map((token) => token.trim()).filter(Boolean).map((token) => `${subStatusNames[token] || "未知"}（${token}）`).join("，") || "未知";
   const formatTime = (value) => value ? String(value).replace("T", " ").replace("+00:00", " UTC") : "—";
   const evidenceSectionLabel = (value) => ({ brand: "品牌", brand_name: "品牌", category: "类目", category_id: "类目",
-    picture: "图片", pictures: "图片", title: "标题", product_title: "标题", description: "描述" }[String(value || "").toLocaleLowerCase()] || value);
+    image: "图片", images: "图片", picture: "图片", pictures: "图片", title: "标题", product_title: "标题", description: "描述" }[String(value || "").toLocaleLowerCase()] || value);
   const dlItem = (label, value, cls = "") => {
     const wrap = document.createElement("div");
     wrap.className = "product-channel-fact";
@@ -84,7 +84,7 @@ if (root) {
   const moderationSummary = (reason, code = "") => {
     const normalized = String(reason || "").toLocaleLowerCase();
     const normalizedCode = String(code || "").toLocaleLowerCase();
-    const brandDenied = /(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion).{0,80}(brand|marca)|(brand|marca).{0,80}(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion)/.test(normalized);
+    const brandDenied = /(not accredited|not authorized|unauthorized|no ten[ií]as acreditaci[oó]n|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion).{0,80}(brand|marca)|(brand|marca).{0,80}(not accredited|not authorized|unauthorized|no ten[ií]as acreditaci[oó]n|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion)/.test(normalized);
     if (brandDenied) {
       return { summary: "品牌销售未获授权", suggestion: "核对商品品牌信息及对应销售授权。" };
     }

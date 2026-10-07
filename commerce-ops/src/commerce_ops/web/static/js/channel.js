@@ -2110,7 +2110,7 @@ function renderSnapshot(host, snapshot, { stale = false } = {}) {
       const article = el("article", { class: "snapshot-cell" });
       const low = String(reason).toLowerCase();
       const code = String(moderation[`${prefix}.code`] || "").toLowerCase();
-      const brandDenied = /(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion).{0,80}(brand|marca)|(brand|marca).{0,80}(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion)/.test(low);
+      const brandDenied = /(not accredited|not authorized|unauthorized|no ten[ií]as acreditaci[oó]n|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion).{0,80}(brand|marca)|(brand|marca).{0,80}(not accredited|not authorized|unauthorized|no ten[ií]as acreditaci[oó]n|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion)/.test(low);
       const summary = brandDenied
         ? "品牌销售未获授权" : /(wrong|incorrect) categor|categor(y|ía).{0,24}(wrong|incorrect|equivocad)/.test(low)
           || /categoría incorrecta|categoria incorrecta|mal categorizad|categoría equivocada/.test(low) || code === "domain"
@@ -2124,7 +2124,7 @@ function renderSnapshot(host, snapshot, { stale = false } = {}) {
           const ep = `${prefix}.evidence.${j}`;
           const section = String(moderation[`${ep}.section`] || "");
           const sectionLabel = ({ brand: "品牌", brand_name: "品牌", category: "类目", category_id: "类目",
-            picture: "图片", pictures: "图片", title: "标题", product_title: "标题", description: "描述" })[section.toLowerCase()] || section || "命中内容";
+            image: "图片", images: "图片", picture: "图片", pictures: "图片", title: "标题", product_title: "标题", description: "描述" })[section.toLowerCase()] || section || "命中内容";
           list.append(el("li", { text: `${sectionLabel}：${moderation[`${ep}.text`] || "—"}` }));
         }
         details.append(list); article.append(details);

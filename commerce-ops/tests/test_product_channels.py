@@ -96,7 +96,11 @@ def test_product_api_returns_only_associated_accounts_and_local_rows() -> None:
     assert all(item["product_key"] == "prod-1" for item in body["data"]["listings"])
 
 
-def test_product_channels_node_behavior_contract(tmp_path: Path) -> None:
+@pytest.mark.parametrize("brand_reason", [
+    "The seller is not authorized to sell this brand.",
+    "No tenías acreditación para vender esta marca.",
+])
+def test_product_channels_node_behavior_contract(tmp_path: Path, brand_reason: str) -> None:
     """执行真实 product_channels.js：选中渠道隔离、旧响应忽略、失败保留历史。"""
     node = shutil.which("node")
     if node is None:
@@ -206,6 +210,7 @@ for (const fn of windowListeners.pageshow || []) fn({persisted:true}); await new
 assert.ok(listingCalls.filter((u)=>u.includes("/listings/")).length>beforeBfcache);
 console.log("product channels behavior ok");
 '''
+    driver = driver.replace("The seller is not authorized to sell this brand.", brand_reason)
     (tmp_path / "driver.mjs").write_text(driver)
     result = subprocess.run([node, str(tmp_path / "driver.mjs")], capture_output=True, text=True)
     assert result.returncode == 0, f"Node 行为合同失败：\n{result.stdout}\n{result.stderr}"
