@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-07，Linux 源码 `bf1a16b68e3c001d9ec6e01b7f57fb2e860e3b7b`，release `product-sizes-bf1a16b`，schema 23 不变。商品结构读取与尺码配置两个受限机器操作上线；Linux 301 项通过、1 项固定端口代理测试跳过（配置未变且实际隧道验收通过），6 个运行文件核对一致，生产启动装配回归通过。13 维门禁通过，`write_enabled`、既有操作账号可写。独立最小 scope 凭证已签发，旧凭证不扩权；九款授权商品完成四码配置与库存录入，未在本轮提交渠道发布。[接口合同与验收](../machine-access/2026-10-07-product-sizes-v1.md)。此前尺码表管理部署见[说明](../size-grids/2026-10-06-platform-integration.md)。
+- 最新部署：2026-10-07，Linux 源码 `ac1c40aafe07cc9d7bae1c7e12aa2450a184f18f`，release `size-grid-auth-ac1c40a`，schema 23 不变。修复尺码模板鉴权遗漏、GENDER 重复筛选及官方 FILTRABLE_SIZE 创建规则，并转换安全错误提示；Linux 178 项通过，3 个运行源码文件与安装包一致，13 维门禁通过，`write_enabled` 与既有操作账号可写。真实机器入口已完成新表创建和回读，本轮 9 款四尺码商品共 36 个 SKU 已发布并逐项回读核验。[尺码表说明与验收](../size-grids/2026-10-06-platform-integration.md)。商品尺码机器接口继续遵循[受限合同](../machine-access/2026-10-07-product-sizes-v1.md)，旧凭证未扩权。
 - 最新模型配置：2026-10-05，渠道属性 `bound_vision_p2` / `openai/gpt-6-luna`，使用固定绑定主图 P2 提示词；纯文本 `text_p2` 可回退。Intake 配置逐字不变，仍为 `qwen/qwen3.8-27b`，150000 bytes 单图压缩路径保留。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 - 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。

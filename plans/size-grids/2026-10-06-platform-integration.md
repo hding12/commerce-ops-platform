@@ -108,3 +108,14 @@ schema来自active_domains、category/domain与technical_specs。枚举值使用
 正式迁移在维护只读且 Web/Worker 停止后执行：SQLite backup API 创建 v22 快照，随后只应用 `(23,)`，迁移前后及快照 integrity/FK 检查通过。新页面、静态文件、既有操作账号权限、Caddy 未登录 401 均核验；13 维证据无失败/缺失，Admin 经 `system enable-writes` 恢复 `write_enabled`，两既有操作账号 `can_write=true`。配置与模型维持不变。
 
 服务器证据：`/var/lib/commerce-ops-evidence/size-grid-963bac8/`；最终只读检查：`/var/lib/commerce-ops-evidence/size-grid-final-963bac8.json`；受保护回滚备份：`/var/lib/commerce-ops-evidence/size-grid-963bac8-rollback/`。临时构建源与候选 release 在成功验收后清理；正式证据和回滚备份保留。未执行正式美客多建表/改名或商品发布，不更改商品 SKU、库存和旧机器凭证。新 scope 仍需 Admin 显式签发。
+
+
+## 2026-10-07 真实渠道兼容修复
+
+部署源码 `ac1c40aafe07cc9d7bae1c7e12aa2450a184f18f`，schema 23 不变。补齐 domain technical_specs 的当前店铺鉴权；将已知渠道异常安全转换为固定中文提示，保留明确 4xx 失败与不确定传输 UNKNOWN 的区别；模板属性与 grid_filter 去重；按照[官方 TOPS/BOTTOMS 文档](https://developers.mercadolibre.com.ar/en_us/api-docs/first-steps-mkt)，仅对官方 list 且有枚举值的 FILTRABLE_SIZE 开放官方 ID 选择，其它只读限制不变，缺失必填值在预览阻止。
+
+Linux 最终定向屏障 178 passed，退出码 0；三个运行源码文件与 release 一致。测试覆盖当前账号 Authorization、真实 Adapter 错误、4xx failed、超时 UNKNOWN 与幂等不重发、重复 GENDER 和 FILTRABLE_SIZE 特殊 schema。第二轮测试曾加载旧依赖 wheel，按冻结锁重装当前 Mercado 包后通过；最终包重新构建并核对。13 维发布门禁通过并恢复 write_enabled。证据 `/var/lib/commerce-ops-evidence/size-grid-auth-ac1c40a/`。CUA 连接超时，未声称新增浏览器验收；前端资产未变，复用既有浏览器证据并验证共享 HTTP 入口。
+
+真实机器入口完成新表草稿、预览、创建与回读，记录到指定店铺的管理模块。原始失败操作保留，未重发 UNKNOWN。多尺码属性辅助发现模型将 2XL 改为 XXL 时被证据校验拒绝；发布运营使用既有 locked_variant_attributes 锁定已确认 SIZE，保留 SKU/尺码表精确映射，未放宽证据校验或修改 SKU。真实商品、店铺和发布结果清单仅保留在授权的私有运营目录，不进入 Git。
+
+已知表 ID 纳管改为按 ID 查询，仍核验站点、domain 和当前店铺归属；缺失 owner 时执行卖家范围查询证明，STANDARD 不可纳管。覆盖无模板导入、跨店拒绝和 STANDARD 拒绝且不写入的测试。授权的 9 款四尺码商品共 36 个 SKU 已发布并回读：渠道 active、价格/数量正确，既有实物库存及占用一致，未再次创建 SKU 或重复录入库存。
