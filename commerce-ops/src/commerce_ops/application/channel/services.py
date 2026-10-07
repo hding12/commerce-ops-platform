@@ -39,6 +39,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+from contextlib import contextmanager
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -1141,13 +1142,15 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard")
+    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard")
 
     def __init__(
         self, *, store: ChannelStore, write_gate: ChannelWriteGate,
         account_check: "AccountCheckPort | None" = None,
         payload_validator: "PayloadValidatorPort | None" = None,
         size_grid_guard: object | None = None,
+        write_lock: object | None = None,
+        product_status_guard: object | None = None,
     ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
@@ -1164,6 +1167,22 @@ class ChannelCommandService:
         ):
             raise _invalid("size_grid_guard", "dependency_invalid", "size-grid guard is invalid")
         self._size_grid_guard = size_grid_guard
+        if (write_lock is None) != (product_status_guard is None):
+            raise _invalid("product_status_guard", "dependency_invalid", "product status guard and global write lock must be configured together")
+        if write_lock is not None and not callable(product_status_guard):
+            raise _invalid("product_status_guard", "dependency_invalid", "product status guard is invalid")
+        self._write_lock = write_lock
+        self._product_status_guard = product_status_guard
+
+    @contextmanager
+    def _product_write_scope(self, product_key: str):
+        """Serialize plan writes with Product lifecycle mutations and recheck status."""
+        if self._write_lock is None:
+            yield
+            return
+        with self._write_lock:
+            self._product_status_guard(product_key)
+            yield
 
     def _size_grid_transaction_guard(
         self, plan: ListingPlan, previous: ListingPlan | None = None,
@@ -1353,28 +1372,29 @@ class ChannelCommandService:
             created_at=_resolve_at(created_at),
         )
         size_grid_guard = self._size_grid_transaction_guard(draft)
-        if receipt_store is not None:
-            if size_grid_guard is None:
+        with self._product_write_scope(draft.product_key):
+            if receipt_store is not None:
+                if size_grid_guard is None:
+                    return receipt_store.create_plan_command(
+                        draft, context.actor, "plan.create", idem_key, fingerprint
+                    )
                 return receipt_store.create_plan_command(
-                    draft, context.actor, "plan.create", idem_key, fingerprint
+                    draft, context.actor, "plan.create", idem_key, fingerprint,
+                    size_grid_guard=size_grid_guard,
                 )
-            return receipt_store.create_plan_command(
-                draft, context.actor, "plan.create", idem_key, fingerprint,
-                size_grid_guard=size_grid_guard,
-            )
-        existing = self._store.get_plan(draft.plan_id)
-        if existing is not None:
-            if existing == draft:
-                return existing  # 幂等重放
-            raise ConflictError(
-                "a listing plan with this identity already exists",
-                details={"field": "plan_id", "reason": _REASON_CONTENT_DRIFT},
-            )
-        if size_grid_guard is None:
-            self._store.save_plan(draft)
-        else:
-            self._store.save_plan(draft, size_grid_guard=size_grid_guard)
-        return draft
+            existing = self._store.get_plan(draft.plan_id)
+            if existing is not None:
+                if existing == draft:
+                    return existing  # 幂等重放
+                raise ConflictError(
+                    "a listing plan with this identity already exists",
+                    details={"field": "plan_id", "reason": _REASON_CONTENT_DRIFT},
+                )
+            if size_grid_guard is None:
+                self._store.save_plan(draft)
+            else:
+                self._store.save_plan(draft, size_grid_guard=size_grid_guard)
+            return draft
 
     def update_plan_draft(
         self,
@@ -1528,6 +1548,35 @@ class ChannelCommandService:
     # ------------------------------------------------------------ 确认并发布
 
     def confirm_plan(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        payload_document: object | None = None,
+        payloads: object | None = None,
+        at: object | None = None,
+    ) -> PlanConfirmResult:
+        """确认渠道计划前在共享全局写锁内复核 Product 生命周期。"""
+        checked = self._require_write(context, Capability.CHANNEL_PUBLISH)
+        key = clean_identity_token(plan_id, field="plan_id")
+        plan = self._store.get_plan(key)
+        if plan is None:
+            raise NotFoundError(
+                "the listing plan does not exist",
+                details={"field": "plan_id", "reason": _REASON_NOT_FOUND},
+            )
+        if not isinstance(plan, ListingPlan):
+            raise _state("store", _REASON_STORE_INVALID, "the store returned an invalid plan row")
+        with self._product_write_scope(plan.product_key):
+            return self._confirm_plan_locked(
+                checked,
+                plan_id=plan_id,
+                payload_document=payload_document,
+                payloads=payloads,
+                at=at,
+            )
+
+    def _confirm_plan_locked(
         self,
         context: object,
         *,

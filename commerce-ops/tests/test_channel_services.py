@@ -33,6 +33,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import dataclasses
+import threading
 from types import SimpleNamespace
 from collections.abc import Sequence
 
@@ -937,6 +938,62 @@ def test_maintenance_read_only_gate_denies_all_writes_before_store_io() -> None:
     with pytest.raises(PermissionDeniedError):
         command.cancel_submission(publisher, submission_id="s", reason="r", at=t(1))
     assert store._plans == {} and store._submissions == {} and store._prices == {}  # 零 IO
+
+
+def test_lifecycle_guard_serializes_and_blocks_new_plan_and_confirm() -> None:
+    """Production composition injects the same global lock used by product archive."""
+    class TrackingLock:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.entries = 0
+
+        def __enter__(self):
+            self._lock.acquire()
+            self.entries += 1
+            return self
+
+        def __exit__(self, *_args):
+            self._lock.release()
+
+    lock = TrackingLock()
+    calls: list[str] = []
+
+    def archived_guard(product_key: str) -> None:
+        calls.append(product_key)
+        raise InvalidStateError(
+            "archived products cannot be published",
+            details={"field": "product_key", "reason": "product_not_publishable"},
+        )
+
+    store = make_store_with_account()
+    guarded = ChannelCommandService(
+        store=store,
+        write_gate=AllowWriteGate(),
+        write_lock=lock,
+        product_status_guard=archived_guard,
+    )
+    editor = ctx_for(Role.EDITOR)
+    with pytest.raises(InvalidStateError, match="archived products"):
+        guarded.create_plan_draft(
+            editor, plan_id="blocked-plan", channel_account_key="ml-main-01",
+            product_key="prod-archived", source_revision_id="rev-1",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),), content=make_content(), adapter_version="a",
+            rules_version="r", schema_version="s", hero_version_refs=("h",), created_at=t(1),
+        )
+    assert store.get_plan("blocked-plan") is None
+
+    # A plan drafted before archiving is still checked in the lock immediately before confirm.
+    draft_service, _, existing_store = service_pair(store=store)
+    draft = create_validated_draft(draft_service, editor, plan_id="before-archive")
+    with pytest.raises(InvalidStateError, match="archived products"):
+        guarded.confirm_plan(
+            ctx_for(Role.PUBLISHER), plan_id=draft.plan_id,
+            payload_document={"title": "example"}, at=t(7),
+        )
+    assert existing_store.get_plan(draft.plan_id).status is ch.ListingPlanStatus.DRAFT
+    assert lock.entries == 2
+    assert calls == ["prod-archived", "prod-1"]
 
 
 def test_invalid_context_is_rejected() -> None:

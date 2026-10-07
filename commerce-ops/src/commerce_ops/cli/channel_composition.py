@@ -663,8 +663,22 @@ def build_channel_api_services(
             ChannelQueryService,
         )
         from commerce_ops.adapters.channel.production_validation import MercadoProductionPayloadValidator
+        from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
+        from commerce_ops.application.contracts import InvalidStateError
+        from core.v2 import ProductStatus
 
         query = ChannelQueryService(store=runtime.channel_store)
+        product_reader = ProductCoreRevisionAdapter(runtime.revision_files)
+
+        def require_publishable_product(product_key: str) -> None:
+            metadata = runtime.revision_metadata_repository.latest(product_key)
+            if metadata is None:
+                raise InvalidStateError("the product is unavailable for channel publishing", details={"field": "product_key", "reason": "product_missing"})
+            product = product_reader.get(product_key, metadata.revision_id)
+            if product is None:
+                raise InvalidStateError("the product is unavailable for channel publishing", details={"field": "product_key", "reason": "product_missing"})
+            if product.status not in (ProductStatus.ACTIVE, ProductStatus.STOPPING):
+                raise InvalidStateError("stopped or archived products cannot be published", details={"field": "product_key", "reason": "product_not_publishable"})
         # ---- 账号只读 reader（plan_checks / 媒体链共用） -------------------
         reader = _build_channel_account_reader(runtime)
 
@@ -686,6 +700,8 @@ def build_channel_api_services(
             account_check=read_services,
             payload_validator=MercadoProductionPayloadValidator(real_adapters),
             size_grid_guard=size_grid_store,
+            write_lock=runtime.lock,
+            product_status_guard=require_publishable_product,
         )
 
         # ---- 确认前只读校验（同一 Adapter 注册表 + 真实售价/主图/库存） ----
