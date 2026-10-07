@@ -156,6 +156,17 @@ class UncertainCreateAdapter(FakeAdapter):
         )
 
 
+class RejectedCreateAdapter(FakeAdapter):
+    def create_size_grid(self, account, preview):
+        self.create_calls += 1
+        raise MercadoChannelError(
+            MercadoChannelFailureKind.LISTING,
+            "safe adapter rejection",
+            code="size_grid_rejected",
+            details={"http_status": 422},
+        )
+
+
 def setup(tmp_path, *, role=Role.PUBLISHER, adapter=None):
     database = SQLiteDatabase(tmp_path / "size-grid.sqlite")
     database.migrate()
@@ -271,6 +282,22 @@ def test_converted_transport_failure_stays_unknown_and_is_not_retried(tmp_path):
                              preview_id=preview["preview_id"])
 
     assert operation["status"] == "unknown"
+    assert replay["operation_id"] == operation["operation_id"]
+    assert adapter.create_calls == 1
+
+
+def test_explicit_channel_rejection_stays_failed_with_no_retry(tmp_path):
+    adapter = RejectedCreateAdapter()
+    _, _, _, _, service, context = setup(tmp_path, adapter=adapter)
+    draft = create_draft(service, context)
+    preview = service.preview(context("preview-key"), draft["draft_id"], expected_version=1)["preview"]
+
+    operation = service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                                preview_id=preview["preview_id"])
+    replay = service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                             preview_id=preview["preview_id"])
+
+    assert operation["status"] == "failed"
     assert replay["operation_id"] == operation["operation_id"]
     assert adapter.create_calls == 1
 
