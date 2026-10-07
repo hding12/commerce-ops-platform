@@ -12,7 +12,7 @@
 | 查看已选主图 | GET products/{product_key}/hero-versions 及具体版本、所属 gallery/{sha256} | channel.read | 商品归属、版本状态和已有图片读取；不上传或改绑商品主图 |
 | 选择账号/查看计划 | GET channel/accounts/{channel_account_key}、plans/{plan_id}、jobs/{job_id} | channel.read | 本地已登记对象；权限和安全投影不变 |
 | 查询官方类目、属性、尺码表 | GET channel/categories/search、categories/{category_id}/attributes、size-grids | channel.sync | 官方结果、失败/缓存标识；不让 AI 发明正式类目 ID |
-| 查询在线状态 | GET channel/overview、listings/{channel_account_key}/{listing_key} | channel.sync | 只读外部查询；本地存在记录不等于平台真实上线 |
+| 查询在线状态与审核原因 | GET channel/overview、listings/{channel_account_key}/{listing_key} | channel.sync | 单链接实时查询读取平台状态及审核原因；`snapshot.values` 的 `moderation.*` 与界面同源，审核失败与状态查询分别标识，历史原因保留原时间；本地存在记录或创建成功不等于后续审核通过 |
 | 查看原始描述短证据 | POST channel/ai/attribute-evidence-preview | channel.ai | 本地允许清单、当前 Revision/类目/主图上下文绑定；不是整段原文导出 |
 | 属性辅助 | POST channel/ai/optional-attributes | channel.ai | 等待同步响应，人工已有字段/锁定字段保留；短证据逐次选中才发送；建议不自动保存 |
 | 渠道售价 | POST channel/prices | channel.price | CLP 正整数、单账号单 SKU；不推测或跨店复制 |
@@ -37,6 +37,7 @@
 - 列表全局属性与逐 SKU 属性必须区分；同色多尺码合法，不能只按颜色误判重复；本批需要尺码处理的商品暂缓。
 - 库存修改必须先展示原值、动作、目标/差额和占用影响，用户明确数量后提交；不能使用其它商品历史的数量。版本冲突重新读取并确认，不能自动用新版本覆盖旧请求。
 - 同一逻辑请求必须保存原 body 和幂等 key；结果未知先读回。API 幂等不等于可用新 key 任意重复发布。
+- 审核原因只读能力见 [2026-10-08 方案](../2026-10-08-channel-moderation-reasons.md)。机器无需新增 scope；原始原因、平台办法、命中证据及独立查询时间均只作观测。空结果不能解释为审核通过，失败不得自动改品牌/类目或重提发布。
 - 库存减量与盘点在同一事务内检查各渠道 confirmed + UNKNOWN 占用总和，低于占用时整次拒绝；正向入库允许修复既有异常。旧页面余额版本不能覆盖新库存，旧批次不自动补新版本。
 - 草稿创建/编辑、克隆、售价的幂等记录必须与业务提交原子落库；原请求重放返回原结果，不重复追加，也不回退之后的草稿或价格。该保护由共用 Application 实现，不能只依赖客户端传键。
 
