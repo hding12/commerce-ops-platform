@@ -31,7 +31,7 @@ from fixtures.channel import browser_fixture as channel_fixture  # noqa: E402
 PRODUCT_KEY = channel_fixture.PRODUCT_ROJAS
 
 
-def _patch_paused_zero_listing(composition: Any) -> None:
+def _patch_paused_zero_listing(composition: Any, moderation_scenario: str = "success") -> None:
     """给一个真实多变体 Listing 注入安全的暂停/零库存只读响应。"""
     listing = composition.store.get_listing(
         channel_fixture.ACCOUNT_ML, f"lst-{channel_fixture.PLAN_ML_OK}"
@@ -49,8 +49,8 @@ def _patch_paused_zero_listing(composition: Any) -> None:
         doc = result.to_public()
         values = dict(doc.get("values") or {})
         values.update({
-            "channel_status": "paused",
-            "sub_status": "paused_by_seller",
+            "channel_status": "under_review",
+            "sub_status": "forbidden",
             "available_quantity": 0,
             "available_units": 0,
             "currency_id": "CLP",
@@ -61,11 +61,41 @@ def _patch_paused_zero_listing(composition: Any) -> None:
             "family_id": "FAMILY-SYNTHETIC-001",
             "catalog_product_id": "CAT-SYNTHETIC-001",
             "tags": "paused_by_seller,out_of_stock",
+            "moderation.query_status": "succeeded",
+            "moderation.observed_at": "2026-10-08T02:14:00+00:00",
+            "moderation.is_stale": 0,
+            "moderation.count": 2,
+            "moderation.0.code": "BRAND_NOT_AUTHORIZED",
+            "moderation.0.id": "SYNTHETIC-REASON-001",
+            "moderation.0.date_created": "2026-10-08T02:10:00+00:00",
+            "moderation.0.reason": "The seller is not authorized to sell this brand.",
+            "moderation.0.remedy": "Submit documentation proving authorization to sell the brand.",
+            "moderation.0.evidence_count": 1,
+            "moderation.0.evidence.0.section": "brand",
+            "moderation.0.evidence.0.text": "Brand authorization could not be verified.",
+            "moderation.1.code": "WRONG_CATEGORY",
+            "moderation.1.id": "SYNTHETIC-REASON-002",
+            "moderation.1.date_created": "2026-10-08T02:11:00+00:00",
+            "moderation.1.reason": "The item is in the wrong category.",
+            "moderation.1.remedy": "Choose the category that best matches the product.",
+            "moderation.1.evidence_count": 1,
+            "moderation.1.evidence.0.section": "category_id",
+            "moderation.1.evidence.0.text": "Current category does not match item type.",
             # 合成 fixture URL，特意使用不对应真实商品的图片路径；前端仍直接请求官方 CDN host。
             "picture_ids": "fixture-listing-picture",
             "pictures_count": 1,
             "picture.fixture-listing-picture.url": "https://http2.mlstatic.com/D_NQ_NP_fixture-listing-picture.jpg",
         })
+        if moderation_scenario == "stale":
+            values["moderation.query_status"] = "failed"
+            values["moderation.queried_at"] = "2026-10-08T02:20:00+00:00"
+            values["moderation.is_stale"] = 1
+        elif moderation_scenario == "empty":
+            values["moderation.query_status"] = "succeeded"
+            values["moderation.count"] = 0
+            values["moderation.is_stale"] = 0
+        elif moderation_scenario != "success":
+            raise ValueError(f"unknown moderation scenario: {moderation_scenario}")
         for index, member in enumerate(current.members):
             if member.external_variant_id:
                 picture_a = f"fixture-variant-{index}-front"
@@ -111,10 +141,10 @@ def fixture_query_counts(composition: Any) -> dict[str, int]:
     }
 
 
-def build_fixture(*, port: int = 8891, actor: str = "alice") -> tuple[Any, Any]:
+def build_fixture(*, port: int = 8891, actor: str = "alice", moderation_scenario: str = "success") -> tuple[Any, Any]:
     """构造真实组合与商品详情 Web App；所有数据来自合成临时 SQLite。"""
     composition = channel_fixture.build_fixture_composition()
-    _patch_paused_zero_listing(composition)
+    _patch_paused_zero_listing(composition, moderation_scenario)
     _patch_read_logging(composition)
     app = channel_fixture.build_fixture_app(
         composition,
@@ -134,17 +164,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8891)
     parser.add_argument("--actor", choices=tuple(channel_fixture.DEMO_USERS), default="alice")
+    parser.add_argument("--moderation-scenario", choices=("success", "stale", "empty"), default="success")
     return parser.parse_args(argv)
 
 
-def run_fixture_server(*, host: str = "127.0.0.1", port: int = 8891, actor: str = "alice") -> None:
+def run_fixture_server(*, host: str = "127.0.0.1", port: int = 8891, actor: str = "alice", moderation_scenario: str = "success") -> None:
     channel_fixture.validate_fixture_environment()
-    composition, app = build_fixture(port=port, actor=actor)
+    composition, app = build_fixture(port=port, actor=actor, moderation_scenario=moderation_scenario)
     import uvicorn
 
     print("商品工作台渠道合成 fixture 已启动（真实临时 SQLite + fake Adapter）。")
     print(f"打开：http://{host}:{port}/products/{PRODUCT_KEY}#detail-channels")
-    print("预期数据：美客多有暂停/零库存、失败历史快照和未发布 Listing；Paris 有独立 Listing。")
+    print(f"审核场景：{moderation_scenario}；美客多有 under_review + forbidden；Paris 有独立 Listing。")
     print("查询计数：每次真实 read_listing 会打印到本终端；Python 辅助：fixture_query_counts(composition)。")
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
@@ -154,4 +185,4 @@ def run_fixture_server(*, host: str = "127.0.0.1", port: int = 8891, actor: str 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_fixture_server(host=args.host, port=args.port, actor=args.actor)
+    run_fixture_server(host=args.host, port=args.port, actor=args.actor, moderation_scenario=args.moderation_scenario)

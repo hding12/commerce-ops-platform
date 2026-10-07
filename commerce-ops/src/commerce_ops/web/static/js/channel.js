@@ -2080,9 +2080,61 @@ function renderSnapshot(host, snapshot, { stale = false } = {}) {
     host.append(el("p", { class: "state-line muted", text: stale ? "历史快照无观测值。" : "观测快照无可用值。" }));
     return;
   }
-  const entries = Object.entries(snapshot.values);
+  const entries = Object.entries(snapshot.values).filter(([key]) => !key.startsWith("moderation."));
+  const moderation = snapshot.values;
+  if (Object.prototype.hasOwnProperty.call(moderation, "moderation.query_status")) {
+    const status = moderation["moderation.query_status"];
+    const count = Number.isInteger(moderation["moderation.count"])
+      ? Math.max(0, Math.min(5, moderation["moderation.count"])) : 0;
+    const historical = stale || moderation["moderation.is_stale"] === 1 || moderation["moderation.is_stale"] === "1";
+    const box = el("section", { class: "snapshot-cell", "aria-label": "平台审核信息" });
+    box.append(el("strong", { text: "平台审核信息" }));
+    const message = status === "failed"
+      ? (historical && count ? "审核原因查询失败；以下为历史原因，商品状态可能已变化。" : "审核原因查询失败，暂时无法取得官方原因。")
+      : historical ? "以下审核原因来自历史记录，商品状态可能已变化。"
+        : count ? "官方审核原因" : "本次未返回具体审核原因；这不表示商品已通过审核。";
+    box.append(el("p", { class: status === "failed" ? "state-line error" : "state-line muted", text: message }));
+    const observed = moderation["moderation.observed_at"];
+    if (observed) box.append(el("p", { class: "state-line muted", text: `${historical ? "历史原因记录时间" : "审核原因更新时间"}：${String(observed)}` }));
+    if (status === "failed" && moderation["moderation.queried_at"]) {
+      box.append(el("p", { class: "state-line muted", text: `本次查询失败时间：${String(moderation["moderation.queried_at"])}` }));
+    }
+    const start = 0;
+    for (let i = 0; i < count; i++) {
+      const prefix = `moderation.${start + i}`;
+      const reason = moderation[`${prefix}.reason`];
+      const remedy = moderation[`${prefix}.remedy`];
+      const evidenceCount = Number.isInteger(moderation[`${prefix}.evidence_count`])
+        ? Math.max(0, Math.min(5, moderation[`${prefix}.evidence_count`])) : 0;
+      if ((reason == null || reason === "") && !remedy && !moderation[`${prefix}.code`] && evidenceCount === 0) continue;
+      const article = el("article", { class: "snapshot-cell" });
+      const low = String(reason).toLowerCase();
+      const code = String(moderation[`${prefix}.code`] || "").toLowerCase();
+      const brandDenied = /(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion).{0,80}(brand|marca)|(brand|marca).{0,80}(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion)/.test(low);
+      const summary = brandDenied
+        ? "品牌销售未获授权" : /(wrong|incorrect) categor|categor(y|ía).{0,24}(wrong|incorrect|equivocad)/.test(low)
+          || /categoría incorrecta|categoria incorrecta|mal categorizad|categoría equivocada/.test(low) || code === "domain"
+          ? "类目不匹配" : "平台审核限制";
+      article.append(el("strong", { text: summary }), el("p", { text: `官方原因原文：${reason == null || reason === "" ? "平台未返回原因正文" : String(reason)}` }));
+      if (remedy) article.append(el("p", { text: `官方办法：${String(remedy)}` }));
+      if (evidenceCount) {
+        const details = el("details", {} , [el("summary", { text: "查看平台命中位置" })]);
+        const list = el("ul");
+        for (let j = 0; j < evidenceCount; j++) {
+          const ep = `${prefix}.evidence.${j}`;
+          const section = String(moderation[`${ep}.section`] || "");
+          const sectionLabel = ({ brand: "品牌", brand_name: "品牌", category: "类目", category_id: "类目",
+            picture: "图片", pictures: "图片", title: "标题", product_title: "标题", description: "描述" })[section.toLowerCase()] || section || "命中内容";
+          list.append(el("li", { text: `${sectionLabel}：${moderation[`${ep}.text`] || "—"}` }));
+        }
+        details.append(list); article.append(details);
+      }
+      box.append(article);
+    }
+    host.append(box);
+  }
   if (entries.length === 0) {
-    host.append(el("p", { class: "state-line muted", text: "渠道侧未返回可展示的观测值。" }));
+    if (!host.children.length) host.append(el("p", { class: "state-line muted", text: "渠道侧未返回可展示的观测值。" }));
     return;
   }
   for (const [key, value] of entries) {

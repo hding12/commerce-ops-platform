@@ -54,13 +54,21 @@ if (root) {
     return null;
   };
   const statusText = (value) => value === null || value === undefined || value === "" ? "未知" : (statusNames[value] ? `${statusNames[value]}（${value}）` : `未知（${value}）`);
+  const listingStatusText = (values) => {
+    const remote = valueOf(values, ["status", "channel_status", "item_status"]);
+    const subs = String(valueOf(values, ["sub_status"]) || "").split(",").map((part) => part.trim());
+    return remote === "under_review" && subs.includes("forbidden")
+      ? "平台已停用（under_review + forbidden）" : statusText(remote);
+  };
   const subStatusNames = {
-    out_of_stock: "缺货", paused_by_seller: "卖家暂停", waiting_for_patch: "等待修复",
-    forbidden: "受限", held: "暂存", picture_download_pending: "等待下载图片",
-    picture_downloading_pending: "等待图片下载", pending_documentation: "等待资料",
+    out_of_stock: "缺货", paused_by_seller: "卖家暂停", waiting_for_patch: "待修改",
+    forbidden: "平台已停用", held: "平台审核中", picture_download_pending: "等待下载图片",
+    picture_downloading_pending: "等待图片下载", pending_documentation: "待补充材料",
   };
   const tokenText = (value) => value === null || value === undefined || value === "" ? "未知" : String(value).split(",").map((token) => token.trim()).filter(Boolean).map((token) => `${subStatusNames[token] || "未知"}（${token}）`).join("，") || "未知";
   const formatTime = (value) => value ? String(value).replace("T", " ").replace("+00:00", " UTC") : "—";
+  const evidenceSectionLabel = (value) => ({ brand: "品牌", brand_name: "品牌", category: "类目", category_id: "类目",
+    picture: "图片", pictures: "图片", title: "标题", product_title: "标题", description: "描述" }[String(value || "").toLocaleLowerCase()] || value);
   const dlItem = (label, value, cls = "") => {
     const wrap = document.createElement("div");
     wrap.className = "product-channel-fact";
@@ -69,6 +77,107 @@ if (root) {
     wrap.append(dt, dd); return wrap;
   };
   const snapshotValues = (query) => query?.snapshot?.values || {};
+  const moderationCount = (values, prefix) => {
+    const count = values[`${prefix}.count`];
+    return Number.isInteger(count) && count >= 0 ? Math.min(count, 5) : 0;
+  };
+  const moderationSummary = (reason, code = "") => {
+    const normalized = String(reason || "").toLocaleLowerCase();
+    const normalizedCode = String(code || "").toLocaleLowerCase();
+    const brandDenied = /(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion).{0,80}(brand|marca)|(brand|marca).{0,80}(not accredited|not authorized|unauthorized|no (?:está )?acreditad[oa]|no (?:está )?autorizad[oa]|sin autorización|sin autorizacion)/.test(normalized);
+    if (brandDenied) {
+      return { summary: "品牌销售未获授权", suggestion: "核对商品品牌信息及对应销售授权。" };
+    }
+    if (/(wrong|incorrect) categor|categor(y|ía).{0,24}(wrong|incorrect|equivocad)|categoría incorrecta|categoria incorrecta|mal categorizad|categoría equivocada/.test(normalized)
+      || normalizedCode === "domain") {
+      return { summary: "类目不匹配", suggestion: "根据商品实际用途核对当前发布类目。" };
+    }
+    return { summary: "平台审核原因", suggestion: "" };
+  };
+  const renderModeration = (values, { snapshotHistorical = false } = {}) => {
+    if (!Object.prototype.hasOwnProperty.call(values, "moderation.query_status")) return null;
+    const prefix = "moderation";
+    const status = values[`${prefix}.query_status`];
+    const count = moderationCount(values, prefix);
+    const stale = values[`${prefix}.is_stale`] === 1 || values[`${prefix}.is_stale`] === "1";
+    const historical = snapshotHistorical || stale;
+    const section = document.createElement("section"); section.className = "product-channel-moderation";
+    section.setAttribute("aria-label", "平台审核信息");
+    const heading = document.createElement("h5"); heading.textContent = "平台审核信息"; section.append(heading);
+    const note = document.createElement("p"); note.className = `product-channel-moderation-state${status === "failed" ? " is-failure" : ""}`;
+    if (status === "failed") {
+      note.textContent = count && historical
+        ? "审核原因查询失败；以下为历史原因，商品状态可能已变化。"
+        : "审核原因查询失败，暂时无法取得官方原因。";
+    } else if (historical) {
+      note.textContent = "以下审核原因来自历史记录，商品状态可能已变化。";
+    } else if (status === "succeeded" && count === 0) {
+      note.textContent = "本次未返回具体审核原因；这不表示商品已通过审核。";
+    } else if (status === "succeeded") {
+      note.textContent = "官方审核原因";
+    } else {
+      note.textContent = "审核信息状态未知。";
+    }
+    section.append(note);
+    const observedAt = values[`${prefix}.observed_at`];
+    if (observedAt) {
+      const observed = document.createElement("p"); observed.className = "product-channel-moderation-time";
+      observed.textContent = `${historical ? "历史原因记录时间" : "审核原因更新时间"}：${formatTime(observedAt)}`; section.append(observed);
+    }
+    if (status === "failed" && values[`${prefix}.queried_at`]) {
+      const attempted = document.createElement("p"); attempted.className = "product-channel-moderation-time";
+      attempted.textContent = `本次查询失败时间：${formatTime(values[`${prefix}.queried_at`])}`; section.append(attempted);
+    }
+    const start = 0;
+    for (let offset = 0; offset < count; offset++) {
+      const itemPrefix = `${prefix}.${start + offset}`;
+      const reason = values[`${itemPrefix}.reason`];
+      const codeValue = values[`${itemPrefix}.code`];
+      const remedy = values[`${itemPrefix}.remedy`];
+      const evidenceCountValue = values[`${itemPrefix}.evidence_count`];
+      const evidenceCount = Number.isInteger(evidenceCountValue) && evidenceCountValue >= 0
+        ? Math.min(evidenceCountValue, 5) : 0;
+      if ((reason === null || reason === undefined || reason === "")
+        && (codeValue == null || codeValue === "") && (remedy == null || remedy === "") && evidenceCount === 0) continue;
+      const item = document.createElement("article"); item.className = "product-channel-moderation-reason";
+      const summary = moderationSummary(reason, codeValue);
+      const local = document.createElement("strong"); local.textContent = summary.summary; item.append(local);
+      const official = document.createElement("p"); official.className = "product-channel-moderation-original";
+      official.append(document.createTextNode("官方原因原文："), text(reason, "平台未返回原因正文")); item.append(official);
+      if (remedy !== null && remedy !== undefined && remedy !== "") {
+        const remedyNode = document.createElement("p"); remedyNode.className = "product-channel-moderation-remedy";
+        remedyNode.append(document.createTextNode("官方办法："), text(remedy)); item.append(remedyNode);
+      }
+      if (summary.suggestion) {
+        const suggestion = document.createElement("p"); suggestion.className = "product-channel-moderation-suggestion";
+        suggestion.textContent = `本地建议（非官方说明）：${summary.suggestion}`; item.append(suggestion);
+      }
+      if (evidenceCount) {
+        const details = document.createElement("details"); details.className = "product-channel-moderation-evidence";
+        const label = document.createElement("summary"); label.textContent = "查看平台命中位置"; details.append(label);
+        const list = document.createElement("ul");
+        for (let evidenceIndex = 0; evidenceIndex < evidenceCount; evidenceIndex++) {
+          const evidencePrefix = `${itemPrefix}.evidence.${evidenceIndex}`;
+          const entry = document.createElement("li");
+          const part = values[`${evidencePrefix}.section`];
+          const evidenceText = values[`${evidencePrefix}.text`];
+          const partLabel = document.createElement("strong"); partLabel.textContent = part ? `${String(evidenceSectionLabel(part))}：` : "命中内容：";
+          entry.append(partLabel, text(evidenceText)); list.append(entry);
+        }
+        details.append(list); item.append(details);
+      }
+      const metadata = document.createElement("details"); metadata.className = "product-channel-moderation-meta";
+      const metadataLabel = document.createElement("summary"); metadataLabel.textContent = "官方记录信息"; metadata.append(metadataLabel);
+      const metaList = document.createElement("dl"); metaList.className = "product-channel-moderation-meta-list";
+      for (const [label, key] of [["原因代码", "code"], ["原因 ID", "id"], ["记录时间", "date_created"]]) {
+        const value = values[`${itemPrefix}.${key}`];
+        if (value !== null && value !== undefined && value !== "") metaList.append(dlItem(label, value));
+      }
+      if (metaList.children.length) { metadata.append(metaList); item.append(metadata); }
+      section.append(item);
+    }
+    return section;
+  };
   const memberValue = (values, member, listing, field, fallbackNames) => {
     if (member.external_variant_id) {
       const key = `variation.${member.external_variant_id}.${field}`;
@@ -187,7 +296,7 @@ if (root) {
     head.append(title, local); card.append(head);
     const values = snapshotValues(query);
     const remoteStatus = valueOf(values, ["status", "channel_status", "item_status"]);
-    const remoteBadge = document.createElement("span"); remoteBadge.className = "product-channel-remote-status"; remoteBadge.textContent = statusText(remoteStatus); head.append(remoteBadge);
+    const remoteBadge = document.createElement("span"); remoteBadge.className = `product-channel-remote-status${remoteStatus === "under_review" && String(valueOf(values, ["sub_status"]) || "").split(",").includes("forbidden") ? " is-disabled" : ""}`; remoteBadge.textContent = listingStatusText(values); head.append(remoteBadge);
     const queryState = document.createElement("p"); queryState.className = `product-channel-query ${query?.query_status === "succeeded" && query.snapshot ? "is-success" : "is-failure"}`;
     if (!listing.external_listing_id) queryState.textContent = "尚未发布/未关联外部 ID，未发起渠道查询。";
     else if (payload?.error && query?.snapshot) queryState.textContent = `实时查询失败；以下为历史快照（${formatTime(query.snapshot.observed_at)}），不代表当前渠道状态`;
@@ -203,6 +312,8 @@ if (root) {
       const compactFacts = document.createElement("span"); compactFacts.textContent = `${valueOf(values, ["price", "price_clp"]) ?? "—"} ${valueOf(values, ["currency_id", "currency"]) ?? ""} · 可售 ${valueOf(values, ["available_quantity", "available_units", "quantity"]) ?? "—"} · 已售 ${valueOf(values, ["sold_quantity"]) ?? "—"}`; summary.append(compactFacts);
     }
     if (summary.children.length) card.append(summary);
+    const moderation = renderModeration(values, { snapshotHistorical: Boolean(payload?.error || query?.snapshot_is_stale) });
+    if (moderation) card.append(moderation);
     const more = document.createElement("details"); more.className = "product-channel-more";
     const moreLabel = document.createElement("summary"); moreLabel.textContent = "更多技术详情";
     const meta = document.createElement("dl"); meta.className = "product-channel-facts";

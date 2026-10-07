@@ -984,6 +984,17 @@ def test_channel_js_no_innerhtml_no_external_urls() -> None:
     assert "encodeURIComponent(" in src
 
 
+def test_listing_snapshot_moderation_is_rendered_as_readable_text() -> None:
+    src = _code_only()
+    assert 'filter(([key]) => !key.startsWith("moderation."))' in src
+    assert 'hasOwnProperty.call(moderation, "moderation.query_status")' in src
+    assert "官方原因原文" in src
+    assert "官方办法" in src
+    assert "查看平台命中位置" in src
+    assert "这不表示商品已通过审核" in src
+    assert 'code === "domain"' in src
+
+
 def test_channel_js_api_and_media_paths_controlled() -> None:
     src = _src()
     for needle in ('/api/v1/channel/overview', '/api/v1/channel/accounts/',
