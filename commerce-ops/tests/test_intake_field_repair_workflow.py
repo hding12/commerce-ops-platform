@@ -225,12 +225,13 @@ def test_history_roundtrip_preserves_original_field_and_is_canonical():
     result = normalize_review_proposal(proposal, _registry())
     assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
     assert result.records[0].original_field == proposal.product_fields[0]
-    assert result.proposal.product_fields[0].field_key == "material_visual"
+    assert result.records[0].action == "preserve_upgrade"
+    assert result.proposal.product_fields[0].field_key == "material"
     history = json.loads(result.proposal.field_repair_history_json)
     assert history["entries"][0]["action"] == "generic_upgrade"
     assert history["entries"][0]["old_adapter_version"] == GENERIC_LEGACY_ADAPTER_VERSION
     assert history["entries"][1]["original_field"]["field_key"] == "material"
-    assert history["entries"][1]["target_field_key"] == "material_visual"
+    assert history["entries"][1]["target_field_key"] == "material"
     payload = encode_session(_session(result.proposal))
     decoded = decode_session(payload)
     assert decoded.proposal.field_repair_history_json == result.proposal.field_repair_history_json
@@ -248,6 +249,36 @@ def test_upgrade_clears_only_resolved_repair_errors():
     assert result.proposal.errors == ("unrelated_error",)
 
 
+def test_upgrade_preserves_material_and_visual_texture_without_collision():
+    base = _proposal(
+        version=GENERIC_ADAPTER_VERSION_V2,
+        style_fields=(_field("material", "Poliéster"),
+                      _field("material_visual", "Tela de malla")),
+    )
+    style = base.styles[0]
+    variants = (style.variants[0], DraftVariant("va_2", "Rojo"),
+                DraftVariant("va_3", "Azul"))
+    old_draft = replace(base, styles=(replace(style, variants=variants),))
+
+    result = normalize_review_proposal(old_draft, _registry())
+
+    assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
+    assert result.issues == ()
+    assert [(field.field_key, json.loads(field.value_json)["value"]["value"])
+            for field in result.proposal.styles[0].fields] == [
+        ("material", "Poliéster"), ("material_visual", "Tela de malla"),
+    ]
+    assert len(result.proposal.styles[0].variants) == 3
+    preserve_entries = [
+        entry for entry in json.loads(result.proposal.field_repair_history_json)["entries"]
+        if entry["action"] == "preserve_upgrade"
+    ]
+    assert [(entry["original_field"]["field_key"], entry["source_scope"])
+            for entry in preserve_entries] == [
+        ("material", "style"), ("material_visual", "style"),
+    ]
+
+
 def test_pending_ai_generic_is_upgraded_and_repaired_before_review():
     proposal = _proposal(
         product_type_key=PENDING_PRODUCT_TYPE_KEY,
@@ -261,7 +292,7 @@ def test_pending_ai_generic_is_upgraded_and_repaired_before_review():
     assert {field.field_key for field in result.proposal.styles[0].variants[0].fields} == {
         "material", "future_fact",
     }
-    assert {record.action for record in result.records} == {"map"}
+    assert {record.action for record in result.records} == {"map", "preserve_upgrade"}
     assert "unknown_field" in {issue.code for issue in result.issues}
     assert json.loads(result.proposal.field_repair_history_json)["entries"]
 

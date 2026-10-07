@@ -336,33 +336,25 @@ def normalize_review_proposal(
         target_definition = getter(draft.product_type_key, GENERIC_ADAPTER_VERSION)
         if target_definition is None:
             raise ValueError("generic target definition is not registered")
-        source_result = (
-            repair_proposal(
-                replace(draft, adapter_version=GENERIC_ADAPTER_VERSION),
-                target_definition,
+        # Explicit upgrade switches to the new semantic contract first. Keep
+        # every old key and value as supplied; do not replay 0.1/0.2 aliases
+        # through the old canonicalizer during this controlled upgrade.
+        draft_for_repair = replace(draft, adapter_version=GENERIC_ADAPTER_VERSION)
+        result = repair_proposal(draft_for_repair, target_definition)
+        preserved_fields = tuple(
+            FieldRepairRecord(
+                original_field=location.field,
+                source_scope=location.scope,
+                source_style_id=location.style_id,
+                source_variant_id=location.variant_id,
+                action="preserve_upgrade",
+                target_scope=location.scope,
+                target_style_id=location.style_id,
+                target_variant_id=location.variant_id,
+                target_field_key=location.field.field_key,
             )
-            if draft.adapter_version == PENDING_ADAPTER_VERSION
-            else repair_proposal(draft, definition)
-        )
-        ambiguous_material_conflict = any(
-            issue.code == "field_conflict"
-            and issue.field_key in {"material", "material_visual"}
-            for issue in source_result.issues
-        )
-        if ambiguous_material_conflict:
-            # Keep the draft on its historical contract until the user resolves
-            # a collision whose old alias semantics differ from 0.3.0.
-            normalized = append_repair_history(
-                source_result.proposal, source_result.records)
-            return RepairResult(normalized, source_result.records,
-                                source_result.issues)
-        draft_for_repair = replace(
-            source_result.proposal, adapter_version=GENERIC_ADAPTER_VERSION)
-        current_result = repair_proposal(draft_for_repair, target_definition)
-        result = RepairResult(
-            current_result.proposal,
-            (*source_result.records, *current_result.records),
-            (*source_result.issues, *current_result.issues),
+            for location in _WorkingProposal(draft).locations()
+            if location.field.field_key in {"material", "material_visual"}
         )
         repair_codes = {
             "unknown_field", "invalid_value", "invalid_state", "field_conflict",
@@ -386,8 +378,9 @@ def normalize_review_proposal(
             old_version=draft.adapter_version,
             new_version=GENERIC_ADAPTER_VERSION,
         )
-        normalized = append_repair_history(upgraded, result.records)
-        return RepairResult(normalized, result.records, result.issues)
+        records = (*preserved_fields, *result.records)
+        normalized = append_repair_history(upgraded, records)
+        return RepairResult(normalized, records, result.issues)
     result = repair_proposal(draft, definition)
     normalized = append_repair_history(result.proposal, result.records)
     return RepairResult(normalized, result.records, result.issues)
