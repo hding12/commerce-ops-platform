@@ -677,8 +677,8 @@ def build_channel_api_services(
             product = product_reader.get(product_key, metadata.revision_id)
             if product is None:
                 raise InvalidStateError("the product is unavailable for channel publishing", details={"field": "product_key", "reason": "product_missing"})
-            if product.status not in (ProductStatus.ACTIVE, ProductStatus.STOPPING):
-                raise InvalidStateError("stopped or archived products cannot be published", details={"field": "product_key", "reason": "product_not_publishable"})
+            if product.status is not ProductStatus.ACTIVE:
+                raise InvalidStateError("only active products can be published", details={"field": "product_key", "reason": "product_not_publishable"})
         # ---- 账号只读 reader（plan_checks / 媒体链共用） -------------------
         reader = _build_channel_account_reader(runtime)
 

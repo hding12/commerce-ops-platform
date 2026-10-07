@@ -11,6 +11,7 @@ from core.product_types import (
     ProductMediaEvidence,
     ProductTypeRegistry,
     ProductValidator,
+    TextConstraint,
 )
 from core.v2 import (
     FieldScope,
@@ -206,16 +207,25 @@ def _replace_product(
     )
 
 
-def _has_description_field(product: Product, product_types: ProductTypeRegistry) -> bool:
+def _description_field(product: Product, product_types: ProductTypeRegistry) -> Any | None:
     definition = product_types.get(product.product_type_key, product.adapter_version)
     if definition is None:
-        return False
-    return any(
-        field.field_key == "descripcion_factual"
-        and field.field_type is FieldType.TEXT
-        and any(policy.scope is FieldScope.PRODUCT for policy in field.scope_policies)
-        for field in definition.fields
+        return None
+    return next(
+        (
+            field
+            for field in definition.fields
+            if field.field_key == "descripcion_factual"
+            and field.field_type is FieldType.TEXT
+            and isinstance(field.constraints, TextConstraint)
+            and any(policy.scope is FieldScope.PRODUCT for policy in field.scope_policies)
+        ),
+        None,
     )
+
+
+def _has_description_field(product: Product, product_types: ProductTypeRegistry) -> bool:
+    return _description_field(product, product_types) is not None
 
 
 class ProductManagementPrecondition:
@@ -277,6 +287,12 @@ class ProductManagementPrecondition:
         elif self._action == "edit":
             if current.status is ProductStatus.ARCHIVED:
                 raise InvalidStateError("restore the archived product before editing", details={"field": "status", "reason": "archived"})
+            if (
+                proposed.product_type_key != current.product_type_key
+                or proposed.adapter_version != current.adapter_version
+                or proposed.legacy_key != current.legacy_key
+            ):
+                raise ConflictError("product edit changed protected identity fields", details={"reason": "management_scope_violation"})
             # The command is the only source of allowed edits; compare with a
             # safe product reconstructed from current state below in service.
             if proposed.status is not current.status or proposed.styles != current.styles or proposed.source_description != current.source_description or proposed.supplementary_facts != current.supplementary_facts:
@@ -289,6 +305,16 @@ class ProductManagementPrecondition:
             if not _has_description_field(current, self._product_types):
                 if proposed.fields.get("descripcion_factual") != current.fields.get("descripcion_factual"):
                     raise InvalidArgumentError("descripcion_factual is not an editable field for this product type", details={"field": "descripcion_factual", "reason": "field_not_registered"})
+            elif proposed.fields.get("descripcion_factual") != current.fields.get("descripcion_factual"):
+                field_definition = _description_field(current, self._product_types)
+                changed = proposed.fields.get("descripcion_factual")
+                if field_definition is None or not isinstance(field_definition.constraints, TextConstraint):
+                    raise InvalidStateError("the description field constraint is unavailable", details={"field": "descripcion_factual", "reason": "field_constraint_unavailable"})
+                if not isinstance(changed, FieldValue) or changed.state is not FieldState.VALUE:
+                    raise InvalidArgumentError("description must be a registered text value", details={"field": "description", "reason": "invalid_state"})
+                value = changed.value
+                if not isinstance(value, FormalText) or len(value.value) > field_definition.constraints.max_length:
+                    raise InvalidArgumentError("description exceeds the registered text limit", details={"field": "description", "reason": "max_length"})
             if proposed.name == current.name and proposed.fields == current.fields:
                 raise InvalidArgumentError("the edit does not change any field", details={"reason": "no_changes"})
         else:  # pragma: no cover - guarded by command parser
@@ -385,31 +411,56 @@ class ProductManagementService:
                     blockers.append({"code": "channel_listing_exists", "message": "暂不支持移除有关联渠道历史的商品"})
                     break
         allocation = self._sku_allocations.get_product_allocation(product.product_key)
-        if allocation is None or getattr(allocation, "product_key", None) != product.product_key:
+        if (
+            allocation is None
+            or getattr(allocation, "product_key", None) != product.product_key
+            or getattr(allocation, "product_id", None) != product.product_id
+        ):
             raise InvalidStateError("product SKU assignments are unavailable", details={"reason": "sku_assignments_unavailable"})
-        variant_ids = {variant.variant_id for style in product.styles for variant in style.variants}
+        all_variants = tuple(variant for style in product.styles for variant in style.variants)
+        variant_ids = {variant.variant_id for variant in all_variants}
+        active_variant_ids = {
+            variant.variant_id
+            for style in product.styles
+            if style.status.value == "active"
+            for variant in style.variants
+            if variant.status.value == "active"
+        }
         assignments = getattr(allocation, "assignments", None)
-        if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence):
+        if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence) or not assignments:
             raise InvalidStateError("product SKU assignments are unavailable", details={"reason": "sku_assignments_invalid"})
         skus: set[str] = set()
+        assigned_variant_ids: set[str] = set()
         for assignment in assignments:
             variant_id = getattr(assignment, "variant_id", None)
             sku = getattr(assignment, "internal_sku", None)
             if (
                 getattr(assignment, "product_key", None) != product.product_key
+                or not isinstance(variant_id, str)
                 or variant_id not in variant_ids
                 or not isinstance(sku, str)
                 or not sku
                 or sku in skus
+                or variant_id in assigned_variant_ids
             ):
                 raise InvalidStateError("product SKU assignments are inconsistent", details={"reason": "sku_assignments_invalid"})
             skus.add(sku)
+            assigned_variant_ids.add(variant_id)
+        if not active_variant_ids.issubset(assigned_variant_ids):
+            raise InvalidStateError("active product variants are missing SKU assignments", details={"reason": "sku_assignments_incomplete"})
         for sku in skus:
             allocations = self._allocations.get_allocations(sku)
             if isinstance(allocations, (str, bytes)) or not isinstance(allocations, Sequence):
                 raise InvalidStateError("channel allocations are unavailable", details={"reason": "allocation_store_invalid"})
-            if any(getattr(row, "confirmed_quantity", 0) > 0 or getattr(row, "unknown_exposure_quantity", 0) > 0 for row in allocations):
-                blockers.append({"code": "channel_allocation_exists", "message": "存在已确认或结果未知的渠道库存占用"})
+            for row in allocations:
+                confirmed = getattr(row, "confirmed_quantity", None)
+                unknown = getattr(row, "unknown_exposure_quantity", None)
+                if type(confirmed) is not int or confirmed < 0 or type(unknown) is not int or unknown < 0:
+                    raise InvalidStateError("channel allocation quantities are invalid", details={"reason": "allocation_store_invalid"})
+                if confirmed > 0 or unknown > 0:
+                    blockers.append({"code": "channel_allocation_exists", "message": "存在已确认或结果未知的渠道库存占用"})
+                    break
+            if any(item["code"] == "channel_allocation_exists" for item in blockers):
                 break
         # Stable deduplication keeps the public view deterministic.
         return tuple({"code": code, "message": message} for code, message in sorted({(item["code"], item["message"]) for item in blockers}))

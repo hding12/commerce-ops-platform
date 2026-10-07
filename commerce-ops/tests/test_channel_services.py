@@ -957,11 +957,19 @@ def test_lifecycle_guard_serializes_and_blocks_new_plan_and_confirm() -> None:
 
     lock = TrackingLock()
     calls: list[str] = []
+    product_statuses = {
+        "prod-archived": "archived",
+        "prod-stopping": "stopping",
+        "prod-1": "stopping",
+        "prod-active": "active",
+    }
 
-    def archived_guard(product_key: str) -> None:
+    def active_product_guard(product_key: str) -> None:
         calls.append(product_key)
+        if product_statuses.get(product_key) == "active":
+            return
         raise InvalidStateError(
-            "archived products cannot be published",
+            "only active products can be published",
             details={"field": "product_key", "reason": "product_not_publishable"},
         )
 
@@ -970,12 +978,12 @@ def test_lifecycle_guard_serializes_and_blocks_new_plan_and_confirm() -> None:
         store=store,
         write_gate=AllowWriteGate(),
         write_lock=lock,
-        product_status_guard=archived_guard,
+        product_status_guard=active_product_guard,
     )
     editor = ctx_for(Role.EDITOR)
-    with pytest.raises(InvalidStateError, match="archived products"):
+    with pytest.raises(InvalidStateError, match="only active products"):
         guarded.create_plan_draft(
-            editor, plan_id="blocked-plan", channel_account_key="ml-main-01",
+            ctx_for(Role.EDITOR), plan_id="blocked-plan", channel_account_key="ml-main-01",
             product_key="prod-archived", source_revision_id="rev-1",
             listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
             members=(make_member(),), content=make_content(), adapter_version="a",
@@ -983,17 +991,36 @@ def test_lifecycle_guard_serializes_and_blocks_new_plan_and_confirm() -> None:
         )
     assert store.get_plan("blocked-plan") is None
 
+    with pytest.raises(InvalidStateError, match="only active products"):
+        guarded.create_plan_draft(
+            ctx_for(Role.EDITOR), plan_id="stopping-plan", channel_account_key="ml-main-01",
+            product_key="prod-stopping", source_revision_id="rev-1",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(make_member(),), content=make_content(), adapter_version="a",
+            rules_version="r", schema_version="s", hero_version_refs=("h",), created_at=t(1),
+        )
+    assert store.get_plan("stopping-plan") is None
+
+    accepted = guarded.create_plan_draft(
+        ctx_for(Role.EDITOR), plan_id="active-plan", channel_account_key="ml-main-01",
+        product_key="prod-active", source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(), adapter_version="a",
+        rules_version="r", schema_version="s", hero_version_refs=("h",), created_at=t(1),
+    )
+    assert accepted.product_key == "prod-active"
+
     # A plan drafted before archiving is still checked in the lock immediately before confirm.
     draft_service, _, existing_store = service_pair(store=store)
     draft = create_validated_draft(draft_service, editor, plan_id="before-archive")
-    with pytest.raises(InvalidStateError, match="archived products"):
+    with pytest.raises(InvalidStateError, match="only active products"):
         guarded.confirm_plan(
             ctx_for(Role.PUBLISHER), plan_id=draft.plan_id,
             payload_document={"title": "example"}, at=t(7),
         )
     assert existing_store.get_plan(draft.plan_id).status is ch.ListingPlanStatus.DRAFT
-    assert lock.entries == 2
-    assert calls == ["prod-archived", "prod-1"]
+    assert lock.entries == 4
+    assert calls == ["prod-archived", "prod-stopping", "prod-active", "prod-1"]
 
 
 def test_invalid_context_is_rejected() -> None:
