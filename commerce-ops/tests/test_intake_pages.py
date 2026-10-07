@@ -411,6 +411,18 @@ const out = {
     source_scope: "product", source_field_key: "material", action: "note",
     target_scope: "variant", target_variant_id: "forged", target_field_key: "forged",
   }),
+  fieldResolveDeferParams: m.reviewActionParams("resolve_field", {
+    source_scope: "variant", source_style_id: "s1", source_variant_id: "v1",
+    source_field_key: "appearance_texture", action: "defer",
+  }),
+  fieldAllowedActions: m.allowedFieldRepairActions({
+    allowed_actions: ["map", "defer", "unknown", "defer", null],
+  }),
+  fieldAllowedActionsFailClosed: [
+    m.allowedFieldRepairActions({}),
+    m.allowedFieldRepairActions({ allowed_actions: "defer" }),
+    m.allowedFieldRepairActions(null),
+  ],
   fieldResolveRejectsMissingTarget: throws(() => m.reviewActionParams("resolve_field", {
     source_scope: "variant", source_variant_id: "v1", source_field_key: "material", action: "map",
   })),
@@ -845,17 +857,28 @@ def test_intake_js_field_repair_actions_and_projection_ui(tmp_path: Path) -> Non
     assert facts["fieldResolveNoteParams"] == {
         "source_scope": "product", "source_field_key": "material", "action": "note",
     }
+    assert facts["fieldResolveDeferParams"] == {
+        "source_scope": "variant", "source_style_id": "s1", "source_variant_id": "v1",
+        "source_field_key": "appearance_texture", "action": "defer",
+    }
+    assert facts["fieldAllowedActions"] == ["map", "defer"]
+    assert facts["fieldAllowedActionsFailClosed"] == [[], [], []]
     assert facts["fieldResolveRejectsMissingTarget"] is True
     assert facts["fieldResolveRejectsBadAction"] is True
     js = _INT_AKE_JS.read_text(encoding="utf-8")
     for text in (
         "需要整理的字段", "自动整理无歧义字段", "确认映射",
         "保留为审核备注", "忽略（保留原值）", "已执行整理记录",
-        "data-business-disabled", "field_repair",
+        "稍后补充，继续入库", "待补充（原始信息已保留）",
+        "data-business-disabled", "field_repair", "allowed_actions",
+        "材料成分与外观纹理等不同事实", "关键 SKU 与必填项仍需完成",
+        "还需处理${fieldRepair.issues.length}项字段问题", "定位字段整理面板",
+        "可以入库，有${deferredFieldCount}项待补充。",
     ):
         assert text in js
     assert 'reviewAction("auto_repair_fields", {})' in js
     assert 'reviewAction("resolve_field", params)' in js
+    assert 'deferButton.addEventListener("click", () => runAction("defer", null))' in js
     assert "target_field_key" in js
     assert "await runValidate();" in js
     assert "generic_upgrade" in js

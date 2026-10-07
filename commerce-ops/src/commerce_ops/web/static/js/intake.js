@@ -802,7 +802,7 @@ function resolveFieldParams(args) {
   if (!["product", "style", "variant"].includes(scope)) {
     throw new Error("field source scope is invalid");
   }
-  if (!["map", "note", "ignore"].includes(action)) {
+  if (!["map", "note", "ignore", "defer"].includes(action)) {
     throw new Error("field resolution action is invalid");
   }
   if (typeof args.source_field_key !== "string" || !args.source_field_key.trim()) {
@@ -857,6 +857,13 @@ function resolveFieldParams(args) {
     }
   }
   return params;
+}
+
+//: 每条服务端 field_repair issue 明确列出的操作才可展示；旧投影/畸形值 fail closed。
+export function allowedFieldRepairActions(issue) {
+  const allowed = ["map", "note", "ignore", "defer"];
+  if (!issue || typeof issue !== "object" || !Array.isArray(issue.allowed_actions)) return [];
+  return [...new Set(issue.allowed_actions.filter((action) => allowed.includes(action)))];
 }
 
 function scopeFieldParams(args) {
@@ -2347,13 +2354,18 @@ function initSessionPage() {
   }
 
   function fieldRepairTargetText(target) {
-    return `${fieldRepairOwnerText(target.target_scope, target.target_style_id, target.target_variant_id)} · ${target.target_field_key || "字段"}`;
+    const label = typeof target.target_label_zh === "string" && target.target_label_zh.trim()
+      ? target.target_label_zh.trim()
+      : typeof target.label_zh === "string" && target.label_zh.trim()
+        ? target.label_zh.trim() : "字段（名称未提供）";
+    return `${fieldRepairOwnerText(target.target_scope, target.target_style_id, target.target_variant_id)} · ${label}`;
   }
 
   function fieldRepairActionText(action) {
     return action === "map" ? "确认映射"
       : action === "note" ? "保留为审核备注"
-        : action === "ignore" ? "忽略（保留原值）" : "已执行整理";
+        : action === "ignore" ? "忽略（保留原值）"
+          : action === "defer" ? "待补充（原始信息已保留）" : "已执行整理";
   }
 
   function fieldRepairHistoryText(entry) {
@@ -2372,8 +2384,12 @@ function initSessionPage() {
   function renderFieldRepairPanel() {
     const repair = fieldRepairProjection();
     if (!repair) return null;
-    const box = el("section", { class: "field-repair-panel" });
+    const box = el("section", { class: "field-repair-panel", id: "field-repair-panel" });
     box.append(el("h3", { class: "h-card", text: "需要整理的字段" }));
+    box.append(el("p", {
+      class: "muted",
+      text: "自动整理会分别保留材料成分与外观纹理等不同事实。可选补充项可稍后处理；关键 SKU 与必填项仍需完成。",
+    }));
     if (repair.invalid) {
       box.append(el("p", { class: "alert alert-error", text: "字段整理诊断格式异常，请重新读取页面或联系管理员。" }));
       return box;
@@ -2430,46 +2446,66 @@ function initSessionPage() {
         el("p", { class: "field-basis", text: `原始值：${fieldRepairValue(issue)}（${issue.field_key || "字段 key 未知"}）` }),
       );
       const targets = repair.targets.filter((target) => fieldRepairTargetMatches(issue, target));
-      const select = el("select", {
-        class: "field-repair-target",
-        disabled: !reviewable,
-        "data-business-disabled": reviewable ? "0" : "1",
-      });
-      select.append(el("option", {
-        value: "",
-        text: targets.length ? "选择合法目标后确认映射" : "没有可确认的无歧义目标",
-      }));
-      targets.forEach((target, index) => {
-        select.append(el("option", { value: String(index), text: fieldRepairTargetText(target) }));
-      });
+      const allowedActions = allowedFieldRepairActions(issue);
+      const hasMap = allowedActions.includes("map");
+      let select = null;
+      if (hasMap) {
+        select = el("select", {
+          class: "field-repair-target",
+          disabled: !reviewable,
+          "data-business-disabled": reviewable ? "0" : "1",
+        });
+        select.append(el("option", {
+          value: "",
+          text: targets.length ? "选择合法目标后确认映射" : "没有可确认的无歧义目标",
+        }));
+        targets.forEach((target, index) => {
+          select.append(el("option", { value: String(index), text: fieldRepairTargetText(target) }));
+        });
+      }
       const actionRow = el("div", { class: "button-row" });
       const errorLine = el("p", { class: "field-error", hidden: true });
+      const actionButtons = [];
       const mapButton = el("button", {
         class: "button button-ghost write-action",
         type: "button",
         text: "确认映射",
-        disabled: !reviewable || !targets.length || !select.value,
+        hidden: !hasMap,
+        disabled: !reviewable || !hasMap || !targets.length,
         "data-business-disabled": "1",
       });
       const noteButton = el("button", {
         class: "button button-ghost write-action",
         type: "button",
         text: "保留为审核备注",
-        disabled: !reviewable,
+        hidden: !allowedActions.includes("note"),
+        disabled: !reviewable || !allowedActions.includes("note"),
         "data-business-disabled": reviewable ? "0" : "1",
       });
       const ignoreButton = el("button", {
         class: "button button-ghost write-action",
         type: "button",
         text: "忽略（保留原值）",
-        disabled: !reviewable,
+        hidden: !allowedActions.includes("ignore"),
+        disabled: !reviewable || !allowedActions.includes("ignore"),
         "data-business-disabled": reviewable ? "0" : "1",
+      });
+      const deferButton = el("button", {
+        class: "button button-ghost write-action",
+        type: "button",
+        text: "稍后补充，继续入库",
+        hidden: !allowedActions.includes("defer"),
+        disabled: !reviewable || !allowedActions.includes("defer"),
+        "data-business-disabled": reviewable && allowedActions.includes("defer") ? "0" : "1",
+      });
+      [mapButton, noteButton, ignoreButton, deferButton].forEach((button) => {
+        if (!button.hidden) actionButtons.push(button);
       });
       let busy = false;
       const runAction = async (action, target) => {
-        if (busy || !reviewable) return;
+        if (busy || !reviewable || !allowedActions.includes(action)) return;
         busy = true;
-        [mapButton, noteButton, ignoreButton].forEach((button) => {
+        actionButtons.forEach((button) => {
           button.disabled = true;
           button.setAttribute("data-business-disabled", "1");
         });
@@ -2495,21 +2531,21 @@ function initSessionPage() {
         } catch (err) {
           showError(errorLine, err.message);
           busy = false;
-          [mapButton, noteButton, ignoreButton].forEach((button) => {
-            const enabled = button === mapButton ? targets.length > 0 && Boolean(select.value) : true;
+          actionButtons.forEach((button) => {
+            const enabled = button === mapButton ? targets.length > 0 && Boolean(select && select.value) : true;
             button.disabled = !reviewable || !enabled;
             button.setAttribute("data-business-disabled", !reviewable || !enabled ? "1" : "0");
           });
         }
       };
-      select.addEventListener("change", () => {
+      if (select) select.addEventListener("change", () => {
         if (!busy) {
           mapButton.disabled = !reviewable || !select.value;
           mapButton.setAttribute("data-business-disabled", !reviewable || !select.value ? "1" : "0");
         }
       });
       mapButton.addEventListener("click", () => {
-        if (!select.value) {
+        if (!select || !select.value) {
           showError(errorLine, "请先选择一个合法目标后再确认映射。");
           return;
         }
@@ -2523,8 +2559,11 @@ function initSessionPage() {
       });
       noteButton.addEventListener("click", () => runAction("note", null));
       ignoreButton.addEventListener("click", () => runAction("ignore", null));
-      actionRow.append(mapButton, noteButton, ignoreButton);
-      card.append(select, actionRow, errorLine);
+      deferButton.addEventListener("click", () => runAction("defer", null));
+      actionRow.append(...actionButtons);
+      if (select) card.append(select);
+      if (actionButtons.length) card.append(actionRow);
+      card.append(errorLine);
       box.append(card);
     }
     const historyEntries = repair.history.entries;
@@ -2859,6 +2898,8 @@ function initSessionPage() {
       fieldRepair.invalid || fieldRepair.issues.length > 0 || fieldRepair.upgrade_available
       || Number(fieldRepair.auto_change_count) > 0
     ));
+    const deferredFieldCount = fieldRepair && !fieldRepair.invalid
+      ? fieldRepair.history.entries.filter((entry) => entry && entry.action === "defer").length : 0;
     const styleCount = styles().length;
     const variantCount = allVariantIds().length;
     const mediaCount = assets().length;
@@ -2936,7 +2977,15 @@ function initSessionPage() {
         class: "alert alert-error",
         text: fieldRepair && fieldRepair.invalid
           ? "字段整理诊断不可用，暂不能入库，请重新读取页面。"
-          : "仍有字段需要整理，暂不能入库；请先完成自动整理或明确处置。",
+          : `还需处理${fieldRepair.issues.length}项字段问题；请在上方“需要整理的字段”区域完成处理。`,
+      }));
+      if (fieldRepair && !fieldRepair.invalid) {
+        gate.append(el("a", { href: "#field-repair-panel", text: "定位字段整理面板" }));
+      }
+    } else if (!errorCodes.length && deferredFieldCount > 0) {
+      gate.append(el("p", {
+        class: "notice notice-info",
+        text: `可以入库，有${deferredFieldCount}项待补充。`,
       }));
     }
     if (!canWrite) {
