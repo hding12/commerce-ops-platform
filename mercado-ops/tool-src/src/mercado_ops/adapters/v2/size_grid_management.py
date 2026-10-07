@@ -438,7 +438,7 @@ class SizeGridManagement:
                 if field["read_only"]:
                     if aid in raw_row:
                         errors.append({"code": "row_field_read_only", "field": f"rows[{index-1}].{aid}", "message": "Field is read-only in the official schema."})
-                    elif field["required"]:
+                    elif aid == "FILTRABLE_SIZE" and field["required"]:
                         errors.append({"code": "row_field_required", "field": f"rows[{index-1}].{aid}", "message": "Required official field is missing."})
                     continue
                 if aid not in raw_row:
