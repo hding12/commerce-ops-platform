@@ -3,30 +3,35 @@ from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 from commerce_ops.infrastructure.sqlite.migrations import current_schema_version, get_migrations
 
 
-def test_migration22_channel_command_receipts_is_atomic_and_idempotent(tmp_path):
+def test_migration24_intake_deferred_notes_is_atomic_and_idempotent(tmp_path):
     db = SQLiteDatabase(tmp_path / "catalog.db")
-    assert current_schema_version() == 22
-    assert db.migrate()[-1] == 22
+    assert current_schema_version() == 24
+    assert db.migrate()[-1] == 24
     assert db.migrate() == ()
     conn = db.connect()
     try:
         assert conn.execute("select count(*) from catalog_categories").fetchone()[0] == 43
         assert conn.execute("select taxonomy_version from catalog_taxonomy_state where id=1").fetchone()[0] == 1
-        assert [row[0] for row in conn.execute("select version from schema_migrations order by version")] == list(range(1, 23))
+        assert [row[0] for row in conn.execute("select version from schema_migrations order by version")] == list(range(1, 25))
         assert conn.execute("select count(*) from machine_credentials").fetchone()[0] == 0
         assert conn.execute("select count(*) from machine_credential_audit").fetchone()[0] == 0
         assert conn.execute("select count(*) from channel_command_idempotency").fetchone()[0] == 0
+        assert conn.execute("select count(*) from intake_deferred_reviews").fetchone()[0] == 0
+        assert conn.execute("select count(*) from intake_deferred_review_idempotency").fetchone()[0] == 0
     finally:
         conn.close()
 
 
-def test_migration_tail_has_stable_v22_name():
+def test_migration_tail_has_stable_v24_name():
     migration = get_migrations()[-1]
-    assert migration.version == 22
-    assert migration.name == "create-channel-command-idempotency"
+    assert migration.version == 24
+    assert migration.name == "create-intake-deferred-reviews"
+    previous = get_migrations()[-2]
+    assert previous.version == 23
+    assert previous.name == "create-size-grid-management-state"
 
 
-def test_schema19_database_upgrades_to22_without_history_drift(tmp_path, monkeypatch):
+def test_schema19_database_upgrades_to24_without_history_drift(tmp_path, monkeypatch):
     db = SQLiteDatabase(tmp_path / "catalog.db")
     real = get_migrations()
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:19])
@@ -37,7 +42,7 @@ def test_schema19_database_upgrades_to22_without_history_drift(tmp_path, monkeyp
     finally:
         conn.close()
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    assert db.migrate() == (20, 21, 22)
+    assert db.migrate() == (20, 21, 22, 23, 24)
     conn = db.connect()
     try:
         assert conn.execute("select status from mutation_journal where mutation_id='legacy'").fetchone()[0] == "pending"
@@ -58,8 +63,8 @@ def test_schema21_backup_restore_then_upgrade_preserves_existing_state(tmp_path,
     assert db.migrate() == tuple(range(1, 22))
     shutil.copy2(db_path, backup_path)
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    assert db.migrate() == (22,)
-    assert db.schema_version() == 22
+    assert db.migrate() == (22, 23, 24)
+    assert db.schema_version() == 24
     assert db.integrity_check()[0].detail == "ok"
     # A pre-migration backup remains independently readable and can restore the prior schema.
     restored = SQLiteDatabase(backup_path)

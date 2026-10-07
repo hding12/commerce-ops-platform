@@ -3857,6 +3857,38 @@ CREATE TABLE size_grid_local_idempotency (
     PRIMARY KEY (actor, action, idempotency_key)
 ) STRICT
 """
+_INTAKE_DEFERRED_REVIEWS_DDL = """
+CREATE TABLE intake_deferred_reviews (
+    product_key TEXT NOT NULL CHECK (product_key <> ''),
+    note_id TEXT NOT NULL CHECK (note_id <> ''),
+    version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+    review_note TEXT NOT NULL CHECK (review_note <> '' AND length(review_note) <= 4000),
+    actor TEXT NOT NULL CHECK (actor <> ''),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (product_key, note_id)
+) STRICT
+"""
+_INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_DDL = """
+CREATE TABLE intake_deferred_review_idempotency (
+    actor TEXT NOT NULL CHECK (actor <> ''),
+    operation TEXT NOT NULL CHECK (operation <> ''),
+    idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+    request_fingerprint TEXT NOT NULL CHECK (length(request_fingerprint) = 64 AND request_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    response_json TEXT NOT NULL CHECK (response_json <> ''),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (actor, operation, idempotency_key)
+) STRICT
+"""
+_INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_IMMUTABLE_DDL = """
+CREATE TRIGGER intake_deferred_review_idempotency_no_update
+BEFORE UPDATE ON intake_deferred_review_idempotency
+BEGIN SELECT RAISE(ABORT, 'intake deferred review idempotency is immutable'); END
+"""
+_INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_NO_DELETE_DDL = """
+CREATE TRIGGER intake_deferred_review_idempotency_no_delete
+BEFORE DELETE ON intake_deferred_review_idempotency
+BEGIN SELECT RAISE(ABORT, 'intake deferred review idempotency is immutable'); END
+"""
 
 
 # ---------------------------------------------------------------- 注册表
@@ -4220,6 +4252,16 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _SIZE_GRID_LOCAL_IDEMPOTENCY_DDL,
             "CREATE INDEX size_grid_drafts_by_account ON size_grid_drafts(channel_account_key, updated_at)",
             "CREATE INDEX size_grid_operations_by_draft ON size_grid_operations(draft_id, created_at)",
+        ),
+    ),
+    SchemaMigration(
+        version=24,
+        name="create-intake-deferred-reviews",
+        statements=(
+            _INTAKE_DEFERRED_REVIEWS_DDL,
+            _INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_DDL,
+            _INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_IMMUTABLE_DDL,
+            _INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_NO_DELETE_DDL,
         ),
     ),
 )

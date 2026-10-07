@@ -3,7 +3,7 @@
 覆盖（真实 tmp_path SQLite + 显式迁移；确定性小规模断言，无 fuzz）：
 
 - 注册表：migration 17 名称固定 ``create-write-authorization``，并保留在当前
-  v22 注册表中；名称/语句数/checksum 冻结（checksum 由语句唯一决定）；历史
+  v24 注册表中；名称/语句数/checksum 冻结（checksum 由语句唯一决定）；历史
   migration 16 名称继续冻结（重建校验）。
 - fresh 0→权威尾版：整批应用、幂等重跑、schema_version == 权威尾版、
   ``write_authorization`` 表结构（单行 id=1 CHECK、report_sha256 /
@@ -107,8 +107,10 @@ def _row(path: str) -> sqlite3.Row | None:
 
 def test_registry_preserves_version_17_write_authorization() -> None:
     registered = get_migrations()
-    assert registered[-1].version == 23
-    assert registered[-1].name == "create-size-grid-management-state"
+    assert registered[-2].version == 23
+    assert registered[-2].name == "create-size-grid-management-state"
+    assert registered[-1].version == 24
+    assert registered[-1].name == "create-intake-deferred-reviews"
     assert registered[19].version == 20
     assert registered[19].name == "create-catalog-taxonomy-classifications"
     assert registered[18].version == 19
@@ -141,7 +143,7 @@ def test_migration_17_statement_creates_single_row_authorization_table() -> None
 
 
 # ---------------------------------------------------------------------------
-# fresh 0→权威尾版
+# fresh 0→权威尾版（v24；v23 size-grid 迁移仍保留在尾版之前）
 # ---------------------------------------------------------------------------
 
 

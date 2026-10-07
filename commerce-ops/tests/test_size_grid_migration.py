@@ -1,4 +1,4 @@
-"""Schema 22 -> 23 and backup recovery, entirely synthetic SQLite."""
+"""Frozen schema 22 -> 23 upgrade and subsequent current-tail recovery."""
 import sqlite3
 
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase
@@ -7,8 +7,12 @@ from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 
 def test_upgrade_preserves_old_schema_and_rows_and_backup_restores_v22(tmp_path, monkeypatch):
     latest = migrations_module.MIGRATIONS
-    assert latest[-1].version == 23
-    monkeypatch.setattr(migrations_module, 'MIGRATIONS', latest[:-1])
+    through_v22 = latest[:22]
+    through_v23 = latest[:23]
+    assert through_v22[-1].version == 22
+    assert through_v23[-1].version == 23
+    assert through_v23[-1].name == "create-size-grid-management-state"
+    monkeypatch.setattr(migrations_module, 'MIGRATIONS', through_v22)
     database = SQLiteDatabase(tmp_path / 'synthetic.sqlite')
     database.migrate()
     assert database.schema_version() == 22
@@ -19,7 +23,7 @@ def test_upgrade_preserves_old_schema_and_rows_and_backup_restores_v22(tmp_path,
     with sqlite3.connect(tmp_path / 'backup.sqlite') as backup:
         conn.backup(backup)
     conn.close()
-    monkeypatch.setattr(migrations_module, 'MIGRATIONS', latest)
+    monkeypatch.setattr(migrations_module, 'MIGRATIONS', through_v23)
     assert database.migrate() == (23,)
     assert database.migrate() == ()
     conn = database.connect()
@@ -32,4 +36,7 @@ def test_upgrade_preserves_old_schema_and_rows_and_backup_restores_v22(tmp_path,
     conn.close()
     restored = SQLiteDatabase(tmp_path / 'backup.sqlite')
     assert restored.schema_version() == 22
-    assert restored.migrate() == (23,)
+    monkeypatch.setattr(migrations_module, 'MIGRATIONS', latest)
+    assert database.migrate() == (24,)
+    assert restored.migrate() == (23, 24)
+    assert restored.schema_version() == 24
