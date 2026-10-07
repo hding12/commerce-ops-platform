@@ -1826,7 +1826,7 @@ function initSessionPage() {
         "aria-label": `为 ${variant.review_name || "当前变体"} ${role === "hero" ? "选择主图" : "添加详情图"}`,
       });
       locate.addEventListener("click", () => focusRoleMedia(role));
-      box.append(el("p", { class: "missing-media-hint", role: "status", text: role === "hero" ? "当前变体还没有单独分配主图；可从素材库选择，或上传图片后再选。" : "当前变体缺少详情图；可从素材库选择或上传。" }), locate);
+      box.append(el("p", { class: "missing-media-hint", role: "status", text: role === "hero" ? "当前变体缺独立主图；请选择或上传对应款式的图片，不要使用其他款式的图片。" : "当前变体缺少详情图；可从素材库选择或上传。" }), locate);
     }
     const ids = variantRoleMedia(variant, role);
     if (!ids.length) {
@@ -3147,7 +3147,7 @@ function initSessionPage() {
       const missingPanel = el("section", { class: "missing-media-list", "aria-labelledby": "missing-media-title" });
       missingPanel.append(
         el("h3", { id: "missing-media-title", text: `待补图片（${missingIssues.length}）` }),
-        el("p", { class: "missing-media-hint", text: "以下项目来自当前服务端诊断；选择一项可直接定位到对应变体和图片角色。" }),
+        el("p", { class: "missing-media-hint", text: "点击缺图项，前往对应款式补图；补齐后提示会自动消失。" }),
       );
       const list = el("ul", { class: "issue-list" });
       for (const issue of missingIssues) {

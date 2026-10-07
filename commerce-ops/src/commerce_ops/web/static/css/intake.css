@@ -228,6 +228,7 @@
 }
 .step.done .step-btn { color: var(--ok); }
 .step.done .step-btn::after { content: " ✓"; font-weight: 800; }
+.step.done.has-missing-media .step-btn::after { content: ""; }
 .step.has-missing-media .step-btn,
 .step.has-missing-media .step-btn[aria-invalid="true"] {
   color: var(--danger, #b42318);
