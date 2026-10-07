@@ -149,6 +149,32 @@ def test_custom_brand_filter_is_preserved_as_explicit_text():
     assert brand["values"] == [{"name": "Genérica"}]
 
 
+def test_grid_filter_template_attribute_is_not_duplicated_in_preview_or_duplicate_search():
+    grid = grid_schema()
+    grid["input"]["attributes"].insert(0, {
+        "id": "GENDER", "name": "Género", "value_type": "list",
+        "tags": {"grid_filter": True}, "values": [{"id": "female", "name": "Mujer"}],
+    })
+    responses = category_responses()[:4] + [
+        (200, {}, grid), (200, {}, {"id": 77}),
+        (200, {}, {"charts": [], "paging": {"total": 0, "offset": 0, "limit": 100}}),
+    ]
+    client, transport = adapter(responses)
+
+    result = client.preview_size_grid(
+        Account(), "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "S", "FILTRABLE_SIZE": ["size-s"],
+               "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE",
+    )
+
+    assert result["valid"] is True, result["errors"]
+    assert [attribute["id"] for attribute in result["payload"]["attributes"]].count("GENDER") == 1
+    search_body = json.loads(transport.calls[-1]["body"])
+    assert [attribute["id"] for attribute in search_body["attributes"]].count("GENDER") == 1
+
+
 def test_invalid_template_array_and_unknown_units_fail_closed():
     client, _ = adapter(category_responses())
     schema = client.size_grid_schema(Account(), "MLC158467", template_attributes={"GENDER": ["female"]})

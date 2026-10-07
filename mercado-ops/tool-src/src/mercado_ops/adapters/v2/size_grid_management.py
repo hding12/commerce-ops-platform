@@ -241,7 +241,11 @@ class SizeGridManagement:
                 base_result["supported"] = False
                 base_result["unsupported_reason"] = "main_attribute_schema_unsupported" if main_candidates else "main_attribute_candidate_missing"
             base_result["_grid_fields"] = fields
-            base_result["_filter_values"] = {aid: value for aid, value in template_attributes.items() if aid in filters_by_id}
+            template_ids = {item["id"] for item in template_docs}
+            base_result["_filter_values"] = {
+                aid: value for aid, value in template_attributes.items()
+                if aid in filters_by_id and aid not in template_ids
+            }
             return base_result
         except CredentialFailure as exc:
             raise ChannelError(ChannelFailureKind.AUTHENTICATION, "credential for the account is unavailable", code="credential_unavailable") from exc
