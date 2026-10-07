@@ -13,6 +13,8 @@ export function managementError(error) {
   if (/maintenance/.test(reason)) return "当前处于维护只读状态，请稍后重试。";
   if (/channel|allocation|reference|plan/.test(reason)) return "仍有关联的渠道记录或占用，请先到「渠道链接与状态」核对处理。";
   if (reason === "resume_validation_failed") return "商品资料还未满足启用要求，请检查款式、尺码和图片后重试。";
+  if (reason === "no_changes") return "内容没有变化，无需重复保存。";
+  if (reason === "max_length") return "内容超过该商品类型允许的长度，请缩短后再保存。";
   if (/invalid_review_note/.test(reason)) return "请填写有效的核对说明（最多 4000 字）。";
   if (/write_required|permission/.test(reason)) return "当前账号没有修改权限，请联系管理员。";
   return "操作未完成，请核对输入并刷新状态；已有内容不会被自动清除。";
@@ -83,7 +85,10 @@ async function initManagement(root, key) {
       const body = { action: selected, expected_revision_id: view.revision_id, change_reason: root.querySelector("[data-management-reason]").value.trim() };
       if (selected === "edit") {
         body.name = root.querySelector("[data-management-name]").value.trim();
-        if ((view.editable_fields || []).includes("description")) body.description = root.querySelector("[data-management-description]").value.trim();
+        if ((view.editable_fields || []).includes("description")) {
+          const description = root.querySelector("[data-management-description]").value.trim();
+          if (description || view.description) body.description = description;
+        }
       }
       pending = { key: createSubmissionKey(), body };
     }
