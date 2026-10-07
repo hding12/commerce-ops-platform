@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final
@@ -49,7 +50,20 @@ __all__ = [
 _SYSTEM_NORMALIZATION: Final[str] = "system_normalization"
 _SYSTEM_SOURCE_ID: Final[str] = "field_repair"
 _DIMENSION_KEYS: Final[frozenset[str]] = frozenset({"color", "size"})
-_ACTIONS: Final[frozenset[str]] = frozenset({"map", "note", "ignore"})
+_ACTIONS: Final[frozenset[str]] = frozenset({"map", "note", "ignore", "defer"})
+_DEFER_PROTECTED_KEYS: Final[frozenset[str]] = frozenset({
+    "categoria", "category", "estructura", "structure", "hechos_inmutables",
+    "immutable_facts", "color", "size", "embalaje_accesorios",
+})
+_PROTECTED_FACT_TOKENS: Final[frozenset[str]] = frozenset({
+    "amount", "bundle", "bundles", "count", "kit", "kits", "item", "items",
+    "pack", "packs", "package", "packaging", "piece", "pieces", "qty",
+    "quantity", "set", "sets", "unit", "units", "unidad", "unidades",
+    "cantidad", "conjunto", "piezas", "tamano", "size",
+})
+_DEFER_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset({
+    "unknown_field", "field_conflict",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +347,9 @@ def _canonical_key(
 ) -> str:
     if not generic:
         return key
+    # 0.1/0.2 preserve their original alias contract for exact replay.
+    if definition.adapter_version in {"0.1.0", "0.2.0"} and key == "material":
+        return "material_visual"
     aliases = dict(GENERIC_FACT_ALIASES)
     canonical = aliases.get(key, key)
     return canonical if canonical in _field_map(definition) else key
@@ -803,6 +820,45 @@ def _style_ids_for_variant(
     )
 
 
+def _defer_allowed(
+    proposal: ProposalDraft,
+    definition: ProductTypeDefinition,
+    source: _Location,
+    *,
+    generic: bool,
+) -> bool:
+    """Only diagnosed optional supplemental facts may be deferred."""
+    if not generic:
+        return False
+    key = _canonical_key(definition, source.field.field_key, generic=generic)
+    if _is_protected_critical_fact(key, source.field.field_key):
+        return False
+    field_definition = _field_map(definition).get(key)
+    if field_definition is not None and any(
+        policy.required for policy in field_definition.scope_policies
+    ):
+        return False
+    diagnosed = repair_proposal(proposal, definition)
+    return any(
+        issue.code in _DEFER_DIAGNOSTIC_CODES
+        and
+        issue.source_scope is source.scope
+        and issue.source_style_id == source.style_id
+        and issue.source_variant_id == source.variant_id
+        and issue.field_key == source.field.field_key
+        for issue in diagnosed.issues
+    )
+
+
+def _is_protected_critical_fact(*keys: str) -> bool:
+    if any(key in _DEFER_PROTECTED_KEYS for key in keys):
+        return True
+    return any(
+        frozenset(re.findall(r"[a-z0-9]+", key.lower())) & _PROTECTED_FACT_TOKENS
+        for key in keys
+    )
+
+
 def resolve_field(
     proposal: ProposalDraft,
     definition: ProductTypeDefinition,
@@ -845,8 +901,20 @@ def resolve_field(
     canonical = _canonical_key(definition, source.field.field_key, generic=generic)
     field_map = _field_map(definition)
 
+    if action == "defer":
+        if not _defer_allowed(proposal, definition, source, generic=generic):
+            _issue(issues, source, "defer_not_allowed",
+                   "稍后补充仅适用于存在诊断问题的非必填附加事实")
+        else:
+            _remove(working, source)
+            _record(records, source, "defer")
+        return RepairResult(working.to_proposal(proposal), tuple(records), tuple(issues))
+
     if action == "ignore":
-        if source.field.field_key in _DIMENSION_KEYS \
+        if _is_protected_critical_fact(canonical, source.field.field_key):
+            _issue(issues, source, "ignore_not_allowed",
+                   "不能忽略件数、包装或其它关键商品事实")
+        elif source.field.field_key in _DIMENSION_KEYS \
                 and source.scope is FieldScope.VARIANT:
             _issue(issues, source, "ignore_not_allowed", "不能忽略可售身份维度字段")
         elif canonical in field_map:
@@ -871,7 +939,8 @@ def resolve_field(
         if source_definition is not None:
             source_valid = _typed_value(
                 source.field, source_definition, scope=source.scope)[0]
-        if (source.field.field_key in _DIMENSION_KEYS
+        if (_is_protected_critical_fact(canonical, source.field.field_key)
+                or source.field.field_key in _DIMENSION_KEYS
                 and source.scope is FieldScope.VARIANT
                 or source_definition is not None
                 and any(policy.required for policy in source_definition.scope_policies)
@@ -912,6 +981,13 @@ def resolve_field(
                     return RepairResult(proposal, (), tuple(issues))
     target_key = target_field_key or canonical
     target_key = _canonical_key(definition, target_key, generic=generic)
+    # Mapping may only preserve the same registered semantic fact. Unknown
+    # source keys cannot be repurposed as arbitrary TEXT facts.
+    if canonical not in field_map or target_key != canonical:
+        _issue(issues, source, "target_not_allowed", "映射目标必须与来源字段语义一致",
+               target_scope=target_scope, target_style_id=target_style_id,
+               target_variant_id=target_variant_id, target_field_key=target_key)
+        return RepairResult(proposal, (), tuple(issues))
     target_definition = field_map.get(target_key)
     if target_definition is None or not _scope_allowed(definition, target_key, target_scope):
         _issue(issues, source, "target_not_allowed", "目标字段或作用域未注册",

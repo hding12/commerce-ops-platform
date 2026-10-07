@@ -33,6 +33,7 @@ from commerce_ops.application.intake.field_repair_workflow import (
 )
 from commerce_ops.application.intake.generic_adapter import (
     GENERIC_ADAPTER_VERSION,
+    GENERIC_ADAPTER_VERSION_V2,
     GENERIC_LEGACY_ADAPTER_VERSION,
     build_generic_definition,
 )
@@ -118,6 +119,10 @@ def _registry():
         ),
         build_generic_definition(
             product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
+            sku_category_code="ALF", adapter_version=GENERIC_ADAPTER_VERSION_V2,
+        ),
+        build_generic_definition(
+            product_type_key="alfombras", name_es="Alfombras", name_zh="地毯",
             sku_category_code="ALF", adapter_version=GENERIC_ADAPTER_VERSION,
         ),
     ))
@@ -128,6 +133,10 @@ def _pending_registry():
         build_generic_definition(
             product_type_key=PENDING_PRODUCT_TYPE_KEY, name_es="Pendiente", name_zh="待定",
             sku_category_code="GNR", adapter_version=GENERIC_LEGACY_ADAPTER_VERSION,
+        ),
+        build_generic_definition(
+            product_type_key=PENDING_PRODUCT_TYPE_KEY, name_es="Pendiente", name_zh="待定",
+            sku_category_code="GNR", adapter_version=GENERIC_ADAPTER_VERSION_V2,
         ),
         build_generic_definition(
             product_type_key=PENDING_PRODUCT_TYPE_KEY, name_es="Pendiente", name_zh="待定",
@@ -216,15 +225,27 @@ def test_history_roundtrip_preserves_original_field_and_is_canonical():
     result = normalize_review_proposal(proposal, _registry())
     assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
     assert result.records[0].original_field == proposal.product_fields[0]
+    assert result.proposal.product_fields[0].field_key == "material_visual"
     history = json.loads(result.proposal.field_repair_history_json)
     assert history["entries"][0]["action"] == "generic_upgrade"
     assert history["entries"][0]["old_adapter_version"] == GENERIC_LEGACY_ADAPTER_VERSION
     assert history["entries"][1]["original_field"]["field_key"] == "material"
-    assert history["entries"][1]["source_scope"] == "product"
+    assert history["entries"][1]["target_field_key"] == "material_visual"
     payload = encode_session(_session(result.proposal))
     decoded = decode_session(payload)
     assert decoded.proposal.field_repair_history_json == result.proposal.field_repair_history_json
     assert decoded.proposal.styles[0].variants[0].hero_media_ids == ("hero_1",)
+
+
+def test_upgrade_clears_only_resolved_repair_errors():
+    proposal = _proposal(
+        version=GENERIC_ADAPTER_VERSION_V2,
+        fields=(_field("material"),),
+        errors=("unknown_field", "field_conflict", "unrelated_error"),
+    )
+    result = normalize_review_proposal(proposal, _registry())
+    assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
+    assert result.proposal.errors == ("unrelated_error",)
 
 
 def test_pending_ai_generic_is_upgraded_and_repaired_before_review():
@@ -238,7 +259,7 @@ def test_pending_ai_generic_is_upgraded_and_repaired_before_review():
     assert result.proposal.adapter_version == GENERIC_ADAPTER_VERSION
     assert [field.field_key for field in result.proposal.product_fields] == ["categoria"]
     assert {field.field_key for field in result.proposal.styles[0].variants[0].fields} == {
-        "material_visual", "future_fact",
+        "material", "future_fact",
     }
     assert {record.action for record in result.records} == {"map"}
     assert "unknown_field" in {issue.code for issue in result.issues}
@@ -295,11 +316,11 @@ def test_pending_ai_workflow_runs_normalization_hook_before_review():
     assert finished.proposal is not None
     assert finished.proposal.adapter_version == GENERIC_ADAPTER_VERSION
     assert [field.field_key for field in finished.proposal.product_fields] == [
-        "material_visual", "categoria",
+        "material", "categoria",
     ]
     assert finished.proposal.product_fields[0].value_json == _text("producto")
     variant_fields = finished.proposal.styles[0].variants[0].fields
-    assert {field.field_key for field in variant_fields} == {"material_visual", "future_fact"}
+    assert {field.field_key for field in variant_fields} == {"material", "future_fact"}
     assert "unknown_field" in finished.proposal.errors
     assert finished.proposal.field_repair_history_json is not None
     assert len(provider.calls) == 1
@@ -365,10 +386,7 @@ def test_projection_exposes_legal_targets_and_formal_unknown_note_is_history_onl
     projection = project_repair(proposal, definition)
     assert projection.issues
     assert projection.history_json is None
-    assert projection.targets
-    assert {target.target_scope for target in projection.targets} == {
-        FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT,
-    }
+    assert projection.targets == ()
 
     from commerce_ops.application.intake.field_repair import repair_proposal
     noted = repair_proposal(proposal, definition)
@@ -386,8 +404,7 @@ def test_variant_projection_keeps_targets_in_its_style_chain():
     )),))
     definition = _registry().require("alfombras", GENERIC_ADAPTER_VERSION)
     targets = project_repair(many, definition).targets
-    assert targets
-    assert {target.target_variant_id for target in targets} <= {None, "va_1"}
+    assert targets == ()
 
 
 def test_diagnose_fields_is_json_safe_and_does_not_preview_write_history():
@@ -404,6 +421,9 @@ def test_diagnose_fields_is_json_safe_and_does_not_preview_write_history():
     assert diagnosis["history"] == {"entries": []}
     assert len(diagnosis["issues"]) == 1
     assert diagnosis["issues"][0]["original_field"]["value_json"] == _text("estilo")
+    assert "defer" in diagnosis["issues"][0]["allowed_actions"]
+    assert "map" in diagnosis["issues"][0]["allowed_actions"]
+    assert diagnosis["targets"][0]["target_label_zh"] == "视觉材质/纹理"
     assert repo.save_count == 0
     json.dumps(diagnosis)
 
@@ -436,6 +456,38 @@ def test_resolve_field_manual_history_and_conflict_zero_save():
     assert entry["kind"] == "manual" and entry["actor"] == "alice"
     assert entry["target_field_key"] is None
     assert updated.proposal.product_fields == ()
+
+    deferred_repo = _Repo(_session(_proposal(fields=(_field("extra_fact"),))))
+    deferred_service = IntakeReviewService(sessions=deferred_repo, product_types=_registry())
+    deferred = deferred_service.execute(_command(
+        ReviewAction.RESOLVE_FIELD,
+        {"source_scope": "product", "source_field_key": "extra_fact", "action": "defer"},
+    ))
+    deferred_entry = json.loads(deferred.proposal.field_repair_history_json)["entries"][0]
+    assert deferred_entry["action"] == "defer"
+    assert deferred_entry["actor"] == "alice"
+    assert deferred_entry["source_scope"] == "product"
+    assert deferred_entry["original_field"]["field_key"] == "extra_fact"
+    assert deferred.proposal.product_fields == ()
+
+    conflict_repo = _Repo(_session(_proposal(
+        version=GENERIC_ADAPTER_VERSION_V2,
+        fields=(_field("material_visual", "Tela de malla"),
+                _field("material", "Polyester")),
+    )))
+    conflict_service = IntakeReviewService(
+        sessions=conflict_repo, product_types=_registry())
+    resolved = conflict_service.execute(_command(
+        ReviewAction.RESOLVE_FIELD,
+        {"source_scope": "product", "source_field_key": "material", "action": "defer"},
+    ))
+    resolved_entry = json.loads(resolved.proposal.field_repair_history_json)["entries"][0]
+    assert resolved_entry["action"] == "defer"
+    assert resolved_entry["original_field"]["field_key"] == "material"
+    assert resolved_entry["actor"] == "alice"
+    assert [field.field_key for field in resolved.proposal.product_fields] == [
+        "material_visual",
+    ]
 
     conflict_repo = _Repo(_session(_proposal(fields=(_field("material", "algodón"), _field("material_visual", "lino")))))
     conflict_service = IntakeReviewService(sessions=conflict_repo, product_types=_registry())

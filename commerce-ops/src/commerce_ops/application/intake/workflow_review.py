@@ -687,6 +687,27 @@ class IntakeReviewService:
         issues = []
         for issue in projection.issues:
             source = original_field(issue)
+            allowed_actions: list[str] = []
+            if source is not None:
+                identity = (
+                    issue.source_scope, issue.source_style_id,
+                    issue.source_variant_id, issue.field_key,
+                )
+                if any((target.source_scope, target.source_style_id,
+                        target.source_variant_id, target.source_field_key) == identity
+                       for target in projection.targets):
+                    allowed_actions.append("map")
+                for action in ("defer", "note", "ignore"):
+                    dry_run = resolve_field(
+                        proposal, definition,
+                        source_scope=issue.source_scope,
+                        source_style_id=issue.source_style_id,
+                        source_variant_id=issue.source_variant_id,
+                        source_field_key=issue.field_key,
+                        action=action,
+                    )
+                    if not dry_run.issues and dry_run.records:
+                        allowed_actions.append(action)
             item: dict[str, object] = {
                 "source_scope": issue.source_scope.value,
                 "source_style_id": issue.source_style_id,
@@ -695,6 +716,7 @@ class IntakeReviewService:
                 "code": issue.code,
                 "message_zh": issue.message_zh,
                 "original_field": source,
+                "allowed_actions": allowed_actions,
             }
             if source is None:
                 item["value"] = None
@@ -710,6 +732,11 @@ class IntakeReviewService:
                 "target_style_id": target.target_style_id,
                 "target_variant_id": target.target_variant_id,
                 "target_field_key": target.target_field_key,
+                "target_label_zh": next(
+                    (field.label_zh for field in definition.fields
+                     if field.field_key == target.target_field_key),
+                    target.target_field_key,
+                ),
             }
             for target in projection.targets
         ]

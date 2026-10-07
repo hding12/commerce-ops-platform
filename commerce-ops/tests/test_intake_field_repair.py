@@ -39,6 +39,7 @@ from commerce_ops.application.intake.field_repair import (
 )
 from commerce_ops.application.intake.generic_adapter import (
     GENERIC_ADAPTER_VERSION,
+    GENERIC_ADAPTER_VERSION_V2,
     build_generic_definition,
     build_generic_definition_v1,
 )
@@ -125,12 +126,13 @@ def proposal(
     )
 
 
-def generic_definition():
+def generic_definition(version: str = GENERIC_ADAPTER_VERSION):
     return build_generic_definition(
         product_type_key="alfombras",
         name_es="Alfombras",
         name_zh="地毯",
         sku_category_code="ALF",
+        adapter_version=version,
     )
 
 
@@ -181,16 +183,81 @@ def required_style_definition() -> ProductTypeDefinition:
 
 def test_alias_maps_to_canonical_and_is_idempotent() -> None:
     original = field("material", text_value("algodón"), evidences=(evidence(),))
-    first = repair_proposal(proposal(product_fields=(original,)), generic_definition())
+    first = repair_proposal(
+        proposal(product_fields=(original,), adapter_version=GENERIC_ADAPTER_VERSION_V2),
+        generic_definition(GENERIC_ADAPTER_VERSION_V2))
     assert [item.field_key for item in first.proposal.product_fields] == ["material_visual"]
     assert first.records[0].original_field == original
     assert first.records[0].action == "map"
     assert first.issues == ()
 
-    second = repair_proposal(first.proposal, generic_definition())
+    second = repair_proposal(first.proposal, generic_definition(GENERIC_ADAPTER_VERSION_V2))
     assert second.proposal == first.proposal
     assert second.records == ()
     assert second.issues == ()
+
+
+def test_v3_material_composition_and_visual_texture_coexist_across_variants() -> None:
+    variants = tuple(
+        DraftVariant(
+            variant_id=f"va_{index}", review_name=f"Color {index}",
+            fields=(field("material", text_value("Poliéster")),
+                    field("material_visual", text_value("Tela de malla"))),
+        )
+        for index in range(1, 4)
+    )
+    original = proposal(styles=(DraftStyle("st_1", "Único", variants=variants),))
+    result = repair_proposal(original, generic_definition())
+    assert len(result.proposal.styles[0].variants) == 3
+    assert all(
+        tuple(field.field_key for field in variant.fields)
+        == ("material", "material_visual")
+        for variant in result.proposal.styles[0].variants
+    )
+    assert result.issues == ()
+
+
+def test_defer_requires_diagnosed_optional_fact_and_rejects_identity() -> None:
+    unknown = field("extra_fact", text_value("detalle"))
+    original = proposal(product_fields=(unknown,))
+    deferred = resolve_field(
+        original, generic_definition(), source_scope=FieldScope.PRODUCT,
+        source_field_key="extra_fact", action="defer")
+    assert deferred.proposal.product_fields == ()
+    assert deferred.records[0].action == "defer"
+    assert deferred.records[0].original_field == unknown
+
+    packed = field("units_per_pack", text_value("2"))
+    for action in ("defer", "note", "ignore"):
+        protected = resolve_field(
+            proposal(product_fields=(packed,)), generic_definition(),
+            source_scope=FieldScope.PRODUCT, source_field_key="units_per_pack",
+            action=action)
+        assert protected.proposal.product_fields == (packed,)
+        assert protected.issues
+
+    packaging = field("embalaje_accesorios", text_value("Incluye dos unidades"))
+    protected_packaging = resolve_field(
+        proposal(product_fields=(packaging,)), generic_definition(),
+        source_scope=FieldScope.PRODUCT, source_field_key="embalaje_accesorios",
+        action="defer")
+    assert protected_packaging.proposal.product_fields == (packaging,)
+    assert protected_packaging.issues
+
+    ordinary = field("material", text_value("Poliéster"))
+    rejected = resolve_field(
+        proposal(product_fields=(ordinary,)), generic_definition(),
+        source_scope=FieldScope.PRODUCT, source_field_key="material", action="defer")
+    assert rejected.proposal.product_fields == (ordinary,)
+    assert any(issue.code == "defer_not_allowed" for issue in rejected.issues)
+
+    identity = field("color", controlled_value("red", "Rojo"), manual=True)
+    rejected_identity = resolve_field(
+        proposal(variant_fields=(identity,)), generic_definition(),
+        source_scope=FieldScope.VARIANT, source_style_id="st_1",
+        source_variant_id="va_1", source_field_key="color", action="defer")
+    assert rejected_identity.proposal.styles[0].variants[0].fields == (identity,)
+    assert any(issue.code == "defer_not_allowed" for issue in rejected_identity.issues)
 
 
 def test_illegal_scope_moves_only_to_unique_legal_existing_container() -> None:
@@ -219,14 +286,16 @@ def test_collision_same_value_merges_and_different_value_is_retained() -> None:
     canonical = field("material_visual", text_value("algodón"), evidences=(evidence("m1"),))
     alias = field("material", text_value("algodón"), evidences=(evidence("m2"),))
     merged = repair_proposal(
-        proposal(product_fields=(canonical, alias)), generic_definition())
+        proposal(product_fields=(canonical, alias), adapter_version=GENERIC_ADAPTER_VERSION_V2),
+        generic_definition(GENERIC_ADAPTER_VERSION_V2))
     assert len(merged.proposal.product_fields) == 1
     assert {item.source_id for item in merged.proposal.product_fields[0].evidence} == {"m1", "m2"}
     assert merged.records[0].action == "merge"
 
     different = field("material", text_value("lana"), evidences=(evidence("m3"),))
     conflict = repair_proposal(
-        proposal(product_fields=(canonical, different)), generic_definition())
+        proposal(product_fields=(canonical, different), adapter_version=GENERIC_ADAPTER_VERSION_V2),
+        generic_definition(GENERIC_ADAPTER_VERSION_V2))
     assert [item.field_key for item in conflict.proposal.product_fields] == [
         "material_visual", "material"]
     assert any(issue.code == "field_conflict" for issue in conflict.issues)
@@ -373,14 +442,16 @@ def test_resolve_field_actions_are_explicit_and_safe() -> None:
         target_field_key="descripcion_factual",
     )
     assert conflict.proposal.product_fields == (existing_description, source)
-    assert any(issue.code == "field_conflict" for issue in conflict.issues)
+    assert any(issue.code == "target_not_allowed" for issue in conflict.issues)
     assert conflict.records == ()
     canonical = field("material_visual", text_value("algodón"))
     auto_conflict = repair_proposal(
-        proposal(product_fields=(canonical, field("material", text_value("lana")))),
-        generic_definition())
+        proposal(product_fields=(canonical, field("material", text_value("lana"))),
+                 adapter_version=GENERIC_ADAPTER_VERSION_V2),
+        generic_definition(GENERIC_ADAPTER_VERSION_V2))
     assert auto_conflict.records == ()
-    repeated = repair_proposal(auto_conflict.proposal, generic_definition())
+    repeated = repair_proposal(
+        auto_conflict.proposal, generic_definition(GENERIC_ADAPTER_VERSION_V2))
     assert repeated.records == ()
     assert any(issue.code == "field_conflict" for issue in repeated.issues)
 
@@ -435,9 +506,8 @@ def test_resolve_field_actions_are_explicit_and_safe() -> None:
         target_variant_id="va_1",
         target_field_key="material_visual",
     )
-    assert variant_target.proposal.product_fields == ()
-    assert variant_target.proposal.styles[0].variants[0].fields[0].field_key == "material_visual"
-    assert variant_target.records[0].target_style_id == "st_1"
+    assert variant_target.proposal.product_fields == (source,)
+    assert any(issue.code == "target_not_allowed" for issue in variant_target.issues)
 
     with pytest.raises(ValueError, match="identity must match exactly"):
         repair_proposal(proposal(), build_generic_definition_v1(

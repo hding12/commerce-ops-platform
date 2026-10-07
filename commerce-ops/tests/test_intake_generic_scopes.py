@@ -1,4 +1,4 @@
-"""通用适配器 0.1/0.2 作用域与消费路径定向测试。"""
+"""通用适配器版本作用域与消费路径定向测试。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from runtime.v2_product_store import decode_product_revision_documents
 from commerce_ops.application.intake.codec import decode_session, encode_session
 from commerce_ops.application.intake.generic_adapter import (
     GENERIC_ADAPTER_VERSION,
+    GENERIC_ADAPTER_VERSION_V2,
     GENERIC_LEGACY_ADAPTER_VERSION,
     build_generic_definition,
     build_generic_definition_v1,
@@ -38,9 +39,10 @@ def _generic_kwargs() -> dict[str, str]:
 
 def test_generic_registry_loads_both_versions_without_formal_expansion() -> None:
     registry = build_intake_product_types(load_builtin_catalog())
-    assert registry.versions("alfombras") == ("0.1.0", "0.2.0")
-    assert registry.versions("ai-unclassified") == ("0.1.0", "0.2.0")
-    for version in (GENERIC_LEGACY_ADAPTER_VERSION, GENERIC_ADAPTER_VERSION):
+    assert registry.versions("alfombras") == ("0.1.0", "0.2.0", "0.3.0")
+    assert registry.versions("ai-unclassified") == ("0.1.0", "0.2.0", "0.3.0")
+    for version in (GENERIC_LEGACY_ADAPTER_VERSION, GENERIC_ADAPTER_VERSION_V2,
+                    GENERIC_ADAPTER_VERSION):
         assert is_generic_product_type(registry.require("alfombras", version))
     for key in load_builtin_catalog().type_keys():
         assert registry.versions(key) == load_builtin_catalog().versions(key)
@@ -49,11 +51,14 @@ def test_generic_registry_loads_both_versions_without_formal_expansion() -> None
 
 def test_generic_scope_whitelist_keeps_legacy_product_only() -> None:
     legacy = build_generic_definition_v1(**_generic_kwargs())
-    current = build_generic_definition_v2(**_generic_kwargs())
-    assert build_generic_definition(**_generic_kwargs()) == current
+    historical = build_generic_definition_v2(**_generic_kwargs())
+    current = build_generic_definition(**_generic_kwargs())
+    assert current.adapter_version == "0.3.0"
+    assert historical.adapter_version == "0.2.0"
 
     for definition, expected_by_key in (
         (legacy, {"categoria": (FieldScope.PRODUCT,)}),
+        (historical, None),
         (current, None),
     ):
         for field in definition.fields:

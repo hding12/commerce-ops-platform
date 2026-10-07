@@ -206,10 +206,10 @@ def test_runtime_registry_is_exact_and_covers_generic() -> None:
 
 def test_generic_definitions_are_optional_product_text_allowing_unset() -> None:
     registry = load_intake_product_types()
-    # 12 个 canonical 事实 + 兼容别名；全部声明且 key 唯一。
-    assert len(GENERIC_FACT_PRIMARY_FIELDS) == 12
+    # 13 个 canonical 事实（成分与视觉纹理分开）+ 兼容别名。
+    assert len(GENERIC_FACT_PRIMARY_FIELDS) == 13
     assert len(GENERIC_FACT_ALIASES) >= 3
-    assert len(GENERIC_FACT_FIELDS) == 12 + len(GENERIC_FACT_ALIASES)
+    assert len(GENERIC_FACT_FIELDS) == 13 + len(GENERIC_FACT_ALIASES)
     assert len(GENERIC_FACT_FIELD_KEYS) == len(GENERIC_FACT_FIELDS)
     assert len(set(GENERIC_FACT_FIELD_KEYS)) == len(GENERIC_FACT_FIELD_KEYS)
     # canonical key 全部在前，别名不在 canonical 集合内。
@@ -255,16 +255,18 @@ def test_generic_versioned_definition_interfaces_preserve_legacy_scopes() -> Non
         "sku_category_code": "VGN",
     }
     legacy = build_generic_definition_v1(**kwargs)
-    current = build_generic_definition_v2(**kwargs)
+    historical = build_generic_definition_v2(**kwargs)
     default = build_generic_definition(**kwargs)
     assert GENERIC_ADAPTER_VERSION_V1 == "0.1.0"
     assert GENERIC_ADAPTER_VERSION_V2 == "0.2.0"
-    assert GENERIC_ADAPTER_VERSIONS == frozenset({"0.1.0", "0.2.0"})
+    assert GENERIC_ADAPTER_VERSIONS == frozenset({"0.1.0", "0.2.0", "0.3.0"})
     assert legacy.adapter_version == "0.1.0"
-    assert default == current
+    assert historical.adapter_version == "0.2.0"
+    assert default.adapter_version == "0.3.0"
+    assert default != historical
     for field in legacy.fields:
         assert tuple(p.scope for p in field.scope_policies) == (FieldScope.PRODUCT,)
-    for field in current.fields:
+    for field in historical.fields:
         expected = (FieldScope.PRODUCT,) if field.field_key == "categoria" else (
             FieldScope.PRODUCT, FieldScope.STYLE, FieldScope.VARIANT)
         assert tuple(p.scope for p in field.scope_policies) == expected
@@ -379,7 +381,7 @@ def test_validator_generic_alias_keys_do_not_trigger_unknown_field() -> None:
     registry = load_intake_product_types()
     adapter = IntakeProposalValidationAdapter(product_types=registry)
     alias_pairs = dict(GENERIC_FACT_ALIASES)
-    for alias in ("material", "descripcion", "dimensiones", "logo",
+    for alias in ("descripcion", "dimensiones", "logo",
                   "embalaje", "accesorios", "parametros",
                   "informacion_faltante", "faltantes", "hechos"):
         assert alias in alias_pairs, alias
@@ -390,13 +392,13 @@ def test_validator_generic_alias_keys_do_not_trigger_unknown_field() -> None:
     findings = adapter.validate(_session(_proposal(product_fields=fields)))
     assert "unknown_field" not in findings.errors
     assert findings.errors == ()
-    # 无别名的 canonical 分组仍缺失 → 仅单一 warning（不阻断）。
+    # canonical 分组仍缺失 → 仅单一 warning（不阻断）。
     assert findings.warnings == (GENERIC_MISSING_FACTS_WARNING,)
     assert GENERIC_FACT_GROUPS
 
 
 def test_validator_generic_alias_satisfies_canonical_missing_group() -> None:
-    """仅用别名声明 material/descripcion 时，对应 canonical 分组视为已提供。"""
+    """material 是 0.3 canonical；descripcion 仍是受控兼容别名。"""
     registry = load_intake_product_types()
     adapter = IntakeProposalValidationAdapter(product_types=registry)
     findings = adapter.validate(_session(_proposal(product_fields=(
