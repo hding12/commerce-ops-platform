@@ -74,6 +74,7 @@ export const REVIEW_ACTIONS = Object.freeze([
   "merge_variants",
   "split_variant",
   "assign_media",
+  "assign_detail_media_batch",
   "unassign_media",
   "reorder_media",
   "reorder_unused_media",
@@ -301,6 +302,27 @@ export function diagnosticsZh(code) {
     return DIAGNOSTICS_ZH[code];
   }
   return DIAGNOSTICS_FALLBACK;
+}
+
+/** 只把服务端当前投影中的缺图诊断作为结构导航标记来源。 */
+export function missingMediaStructureIssues(diagnostics) {
+  const issues = diagnostics && Array.isArray(diagnostics.structure_issues)
+    ? diagnostics.structure_issues : [];
+  const seen = new Set();
+  return issues.filter((issue) => {
+    if (!issue || typeof issue !== "object") return false;
+    if (!["variant_missing_hero_media", "variant_missing_detail_media"].includes(issue.code)) return false;
+    if (!isOpaqueToken(issue.variant_id) || !isOpaqueToken(issue.style_id)) return false;
+    const key = `${issue.variant_id}:${issue.code}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map((issue) => ({
+    code: issue.code,
+    style_id: issue.style_id,
+    variant_id: issue.variant_id,
+    role: issue.code === "variant_missing_hero_media" ? "hero" : "detail",
+  }));
 }
 
 /** 重复 SKU 诊断：只用稳定 variant_id 查找审核稿中的展示名。 */
@@ -778,6 +800,13 @@ export function reviewActionParams(action, args) {
     case "assign_media":
     case "unassign_media":
       return mediaBindParams(args);
+    case "assign_detail_media_batch":
+      if (!isOpaqueToken(args.media_id)) throw new Error("media id is invalid");
+      if (!Array.isArray(args.variant_ids) || !args.variant_ids.length
+        || args.variant_ids.some((id) => !isOpaqueToken(id))) {
+        throw new Error("variant ids are invalid");
+      }
+      return { media_id: args.media_id, variant_ids: [...new Set(args.variant_ids)] };
     case "reorder_media":
       return { variant_id: args.variant_id, media_id: args.media_id, role: args.role, position: args.position };
     case "reorder_unused_media":
@@ -1375,6 +1404,8 @@ function initSessionPage() {
   let defaultChosen = false; // 只在首次载入选默认步；此后保持用户当前步骤
   let pollTimer = null;
   let selectedVariantId = null;
+  let bulkDetailMediaId = null;
+  let bulkDetailVariantIds = new Set();
   let runEpoch = 0;
   let aiWriteBusy = false; // 单飞门闩：VLM start/cancel 一次点击只发一次请求
   let manualFormOpen = false;
@@ -1420,6 +1451,17 @@ function initSessionPage() {
   function diagnostics() {
     return pick(session, "diagnostics", { errors: [], warnings: [] });
   }
+  function missingMediaIssues() {
+    const valid = new Set(allVariantIds());
+    return missingMediaStructureIssues(diagnostics()).filter((issue) => valid.has(issue.variant_id)
+      && (findStyle(issue.style_id)?.variants || []).some((variant) => variant.variant_id === issue.variant_id));
+  }
+  function missingForVariant(variantId) {
+    return missingMediaIssues().filter((issue) => issue.variant_id === variantId);
+  }
+  function missingForRole(variantId, role) {
+    return missingForVariant(variantId).some((issue) => issue.role === role);
+  }
 
   // 采纳一份完整投影（写响应/GET 均返回投影）：替换权威 session 并同步版本/幂等键。
   function adopt(data) {
@@ -1432,6 +1474,13 @@ function initSessionPage() {
     }
     if (!selectedVariantId || !findVariantById(selectedVariantId)) {
       selectedVariantId = firstVariantId();
+    }
+    for (const id of bulkDetailVariantIds) {
+      if (!findVariantById(id)) bulkDetailVariantIds.delete(id);
+    }
+    if (bulkDetailMediaId && !assetById(bulkDetailMediaId)) {
+      bulkDetailMediaId = null;
+      bulkDetailVariantIds = new Set();
     }
   }
 
@@ -1447,9 +1496,21 @@ function initSessionPage() {
       } else {
         await refresh();
       }
+      clearError(alert);
       renderAll();
+      return true;
     } catch (err) {
-      showError(alert, err.message);
+      if (err.message === ERROR_TEXT.conflict) {
+        try {
+          await refresh();
+          showError(alert, "内容已变化，页面已刷新为当前状态，请重新确认后再操作。");
+        } catch {
+          showError(alert, "内容状态冲突，当前状态读取失败，请刷新页面后重试。");
+        }
+      } else {
+        showError(alert, err.message);
+      }
+      return false;
     }
   }
   function reviewAction(action, args) {
@@ -1532,9 +1593,29 @@ function initSessionPage() {
       defaultChosen = true;
     }
     renderAI();
+    updateMissingMediaStep();
     renderActive();
     toggleEditing(!aiRunning());
     switchStep(currentStep, false);
+  }
+
+  function updateMissingMediaStep() {
+    const issues = missingMediaIssues();
+    const li = document.querySelector('.step[data-step="2"]');
+    const btn = li && li.querySelector(".step-btn");
+    const count = document.getElementById("structure-missing-count");
+    const amount = issues.length;
+    if (li) li.classList.toggle("has-missing-media", amount > 0);
+    if (btn) {
+      btn.setAttribute("aria-label", amount
+        ? `商品结构，缺少 ${amount} 项主图或详情图`
+        : "商品结构");
+      btn.setAttribute("aria-invalid", amount ? "true" : "false");
+    }
+    if (count) {
+      count.hidden = amount === 0;
+      count.textContent = amount ? `缺图 ${amount}` : "";
+    }
   }
 
   function renderActive() {
@@ -1658,6 +1739,8 @@ function initSessionPage() {
     const treeList = el("ul", { class: "tree-list" });
     for (const style of styles()) {
       const styleRow = el("li", { class: "style-node", "data-style-id": style.style_id });
+      const styleHasMissing = (style.variants || []).some((v) => missingForVariant(v.variant_id).length > 0);
+      if (styleHasMissing) styleRow.classList.add("has-missing-media");
       const nameRow = el("div", { class: "node-row" }, [
         el("span", { class: "node-name", text: pick(style, "name_es", "（未命名 Style）") }),
       ]);
@@ -1676,10 +1759,21 @@ function initSessionPage() {
       const variantsUl = el("ul", { class: "tree-list" });
       for (const v of style.variants || []) {
         const active = v.variant_id === selectedVariantId;
-        const varRow = el("div", { class: "node-row variant-row" + (active ? " selected" : "") }, [
-          el("button", { class: "variant-select" + (active ? " selected" : ""), type: "button", text: pick(v, "review_name", "（未命名变体）") }),
+        const missing = missingForVariant(v.variant_id);
+        const variantButton = el("button", {
+          class: "variant-select" + (active ? " selected" : "") + (missing.length ? " has-missing-media" : ""),
+          type: "button",
+          text: pick(v, "review_name", "（未命名变体）"),
+          "aria-label": missing.length
+            ? `${pick(v, "review_name", "未命名变体")}，缺少${missing.map((issue) => issue.role === "hero" ? "主图" : "详情图").join("、")}`
+            : pick(v, "review_name", "（未命名变体）"),
+        });
+        if (missing.length) variantButton.setAttribute("aria-invalid", "true");
+        const varRow = el("div", { class: "node-row variant-row" + (active ? " selected" : "") + (missing.length ? " has-missing-media" : "") }, [
+          variantButton,
+          ...(missing.length ? [el("span", { class: "missing-media-label", text: `缺图 ${missing.length}`, "aria-hidden": "true" })] : []),
         ]);
-        varRow.querySelector("button").addEventListener("click", () => {
+        variantButton.addEventListener("click", () => {
           selectedVariantId = v.variant_id;
           renderActive();
         });
@@ -1720,25 +1814,38 @@ function initSessionPage() {
 
   function mediaRoleSection(role, variant) {
     const roleZh = role === "hero" ? "主图（hero）" : "详情图（detail）";
-    const box = el("div", { class: "media-role-sec" });
-    box.append(el("h4", { class: "sec-sub", text: roleZh }));
+    const missing = missingForRole(variant.variant_id, role);
+    const box = el("div", { class: "media-role-sec" + (missing ? " has-missing-media" : ""), "data-role-target": role });
+    const heading = el("h4", { class: "sec-sub", text: roleZh, tabindex: "-1" });
+    box.append(heading);
+    if (missing) {
+      const locate = el("button", {
+        class: "button button-ghost missing-media-action",
+        type: "button",
+        text: role === "hero" ? "定位选择主图" : "定位添加详情图",
+        "aria-label": `为 ${variant.review_name || "当前变体"} ${role === "hero" ? "选择主图" : "添加详情图"}`,
+      });
+      locate.addEventListener("click", () => focusRoleMedia(role));
+      box.append(el("p", { class: "missing-media-hint", role: "status", text: role === "hero" ? "当前变体还没有单独分配主图；可从素材库选择，或上传图片后再选。" : "当前变体缺少详情图；可从素材库选择或上传。" }), locate);
+    }
     const ids = variantRoleMedia(variant, role);
     if (!ids.length) {
       box.append(el("div", { class: "empty-state", text: "暂无" }));
-      if (canWrite && mediaLibraryIds(variant).length) {
+      if (canWrite && mediaLibraryIds(variant, role).length) {
         const hint = el("div", { class: "media-add-hint" }, [
           el("span", {
             text: role === "detail"
-              ? "请从下方素材库选择已上传图片作为详情图。"
-              : "请从下方素材库选择已上传图片作为主图。",
+              ? "请从下方素材库选择已上传图片作为详情图，也可在此上传新图片。"
+              : "请先上传图片到素材库，再从下方选择主图。",
           }),
           el("button", {
             class: "button button-ghost",
             type: "button",
             text: role === "detail" ? "从素材库添加详情图" : "从素材库选择主图",
+            "data-role-picker": role,
           }),
         ]);
-        hint.querySelector("button").addEventListener("click", () => focusUnusedMedia());
+        hint.querySelector("button").addEventListener("click", () => focusRoleMedia(role));
         box.append(hint);
       }
       if (role === "detail" && canWrite) box.append(detailUploadControl());
@@ -1796,19 +1903,21 @@ function initSessionPage() {
     return el("div", { class: "media-upload-control" }, [button, input]);
   }
 
-  function focusUnusedMedia() {
+  function focusRoleMedia(role) {
     const target = document.getElementById("intake-unused-media");
-    if (!target) return;
-    target.scrollIntoView({ behavior: "smooth", block: "center" });
-    const firstAction = target.querySelector("button[data-media-role='detail']");
-    if (firstAction) firstAction.focus({ preventScroll: true });
+    const selector = `button[data-media-role='${role}']`;
+    const firstAction = target && target.querySelector(selector);
+    const fallback = document.querySelector(`[data-role-target='${role}'] .missing-media-action`);
+    const upload = document.querySelector(".media-upload-control .button");
+    (target || fallback)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    (firstAction || upload || fallback)?.focus({ preventScroll: true });
   }
 
-  function mediaLibraryIds(variant) {
-    const alreadyInDetail = new Set(variantRoleMedia(variant, "detail"));
+  function mediaLibraryIds(variant, role = null) {
+    const alreadyInRole = role ? new Set(variantRoleMedia(variant, role)) : new Set();
     return assets()
       .map((asset) => asset && asset.media_id)
-      .filter((mediaId) => typeof mediaId === "string" && mediaId && !alreadyInDetail.has(mediaId));
+      .filter((mediaId) => typeof mediaId === "string" && mediaId && !alreadyInRole.has(mediaId));
   }
 
   function reorderRoleMedia(role, mediaId, rawPos) {
@@ -1826,7 +1935,7 @@ function initSessionPage() {
     const selected = findVariantById(selectedVariantId);
     const pool = selected ? mediaLibraryIds(selected) : [];
     if (!pool.length) {
-      box.append(el("div", { class: "empty-state", text: "没有可添加的图片（当前详情图已包含全部素材）。" }));
+      box.append(el("div", { class: "empty-state", text: "素材库还没有可选图片。" }));
       return box;
     }
     const unused = new Set(unusedIds());
@@ -1845,14 +1954,37 @@ function initSessionPage() {
       ]);
       if (canWrite) {
         const actions = el("div", { class: "media-card-actions" });
+        const selected = findVariantById(selectedVariantId);
+        const heroButton = el("button", {
+          class: "button button-ghost",
+          type: "button",
+          text: "选择为主图",
+          disabled: Boolean(selected && variantRoleMedia(selected, "hero").includes(mediaId)),
+        });
+        heroButton.dataset.mediaRole = "hero";
+        heroButton.addEventListener("click", () => withRefresh(() => assignMediaFlow("hero", mediaId)));
         const detailButton = el("button", {
           class: "button button-ghost",
           type: "button",
           text: "添加详情图",
+          disabled: Boolean(selected && variantRoleMedia(selected, "detail").includes(mediaId)),
         });
         detailButton.dataset.mediaRole = "detail";
         detailButton.addEventListener("click", () => withRefresh(() => assignMediaFlow("detail", mediaId)));
-        actions.append(detailButton);
+        actions.append(heroButton, detailButton);
+        const bulkPick = el("button", {
+          class: "button button-ghost",
+          type: "button",
+          text: bulkDetailMediaId === mediaId ? "当前批量详情图" : "选择作批量详情图",
+          "aria-pressed": bulkDetailMediaId === mediaId ? "true" : "false",
+        });
+        bulkPick.addEventListener("click", () => {
+          bulkDetailMediaId = mediaId;
+          bulkDetailVariantIds = new Set();
+          renderActive();
+          document.querySelector("[data-bulk-detail-picker] input")?.focus();
+        });
+        actions.append(bulkPick);
         const m = menuHost("素材操作", { text: "操作" });
         m.item("设为主图（当前变体）", () => withRefresh(() => assignMediaFlow("hero", mediaId)));
         m.item("设为详情图（当前变体）", () => withRefresh(() => assignMediaFlow("detail", mediaId)));
@@ -1862,6 +1994,89 @@ function initSessionPage() {
       grid.append(fig);
     }
     box.append(grid);
+    if (canWrite && bulkDetailMediaId && assetById(bulkDetailMediaId)) {
+      box.append(renderBulkDetailAssignment());
+    }
+    return box;
+  }
+
+  function variantDisplayName(style, variant) {
+    const color = dimensionCurrentText(asDimension(variant.color));
+    return [style.name_es, color && color !== "不适用" ? color : "", variant.review_name]
+      .filter((part) => typeof part === "string" && part.trim())
+      .join(" · ");
+  }
+
+  function renderBulkDetailAssignment() {
+    const mediaId = bulkDetailMediaId;
+    const asset = assetById(mediaId);
+    const box = el("section", { class: "bulk-detail-assignment", "aria-labelledby": "bulk-detail-title" });
+    box.append(el("h4", { id: "bulk-detail-title", class: "sec-sub", text: "批量添加详情图" }));
+    box.append(el("div", { class: "bulk-detail-preview" }, [
+      el("img", { class: "thumb-sm", alt: "", src: mediaUrl(mediaId) || undefined }),
+      el("span", { class: "file-name", text: mediaName(mediaId) }),
+    ]));
+    const list = el("div", { class: "bulk-detail-variants", "data-bulk-detail-picker": "true" });
+    const selectable = [];
+    for (const style of styles()) {
+      for (const variant of style.variants || []) {
+        const id = variant.variant_id;
+        if (!isOpaqueToken(id)) continue;
+        const label = variantDisplayName(style, variant) || "未命名变体";
+        const checkbox = el("input", { type: "checkbox", value: id, checked: bulkDetailVariantIds.has(id) });
+        checkbox.setAttribute("aria-label", `将图片添加到 ${label}`);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) bulkDetailVariantIds.add(id);
+          else bulkDetailVariantIds.delete(id);
+          updateBulkDetailCount();
+        });
+        list.append(el("label", { class: "bulk-detail-option" }, [checkbox, el("span", { text: label })]));
+        selectable.push({ id, checkbox });
+      }
+    }
+    box.append(list);
+    const count = el("p", { class: "muted", "data-bulk-detail-count": "true", "aria-live": "polite" });
+    box.append(count);
+    const apply = el("button", {
+      class: "button button-primary write-action",
+      type: "button",
+      text: "将这张详情图应用到所选款式",
+      disabled: true,
+    });
+    const cancel = el("button", { class: "button button-ghost", type: "button", text: "取消批量选择" });
+    const controls = el("div", { class: "button-row" }, [apply, cancel]);
+    box.append(controls);
+    const updateBulkDetailCount = () => {
+      const affected = selectable.filter(({ id }) => bulkDetailVariantIds.has(id)
+        && !(findVariantById(id).detail_media_ids || []).includes(mediaId)).length;
+      const chosen = bulkDetailVariantIds.size;
+      count.textContent = chosen
+        ? `已选择 ${chosen} 个变体；将新增到 ${affected} 个变体，已有这张详情图的变体会跳过。`
+        : "请选择要添加这张详情图的变体（默认未选中）。";
+      apply.disabled = chosen === 0 || affected === 0;
+      apply.setAttribute("aria-disabled", apply.disabled ? "true" : "false");
+    };
+    apply.addEventListener("click", async () => {
+      const variantIds = selectable.map(({ id }) => id).filter((id) => bulkDetailVariantIds.has(id));
+      const affected = variantIds.filter((id) => !(findVariantById(id).detail_media_ids || []).includes(mediaId));
+      if (!affected.length) return;
+      const message = `将“${mediaName(mediaId)}”添加到 ${affected.length} 个所选变体的详情图。已有详情图会保留；不会设置为主图。是否继续？`;
+      if (!window.confirm(message)) return;
+      apply.disabled = true;
+      const saved = await withRefresh(() => reviewAction("assign_detail_media_batch", { media_id: mediaId, variant_ids: variantIds }));
+      if (saved) {
+        bulkDetailVariantIds = new Set();
+        renderActive();
+      } else {
+        updateBulkDetailCount();
+      }
+    });
+    cancel.addEventListener("click", () => {
+      bulkDetailMediaId = null;
+      bulkDetailVariantIds = new Set();
+      renderActive();
+    });
+    updateBulkDetailCount();
     return box;
   }
 
@@ -2892,6 +3107,7 @@ function initSessionPage() {
     const errorCodes = Array.isArray(diag.errors) ? diag.errors : [];
     const warningCodes = Array.isArray(diag.warnings) ? diag.warnings : [];
     const structureIssues = Array.isArray(diag.structure_issues) ? diag.structure_issues : [];
+    const missingIssues = missingMediaIssues();
     const skuPreflight = Array.isArray(diag.sku_preflight) ? diag.sku_preflight : [];
     const fieldRepair = fieldRepairProjection();
     const fieldRepairBlocked = Boolean(fieldRepair && (
@@ -2912,6 +3128,7 @@ function initSessionPage() {
       chip(`初始主图版本 ${mainName || "—"}`),
       chip(`诊断 · 错误 ${errorCodes.length}`),
       chip(`诊断 · 警告 ${warningCodes.length}`),
+      ...(missingIssues.length ? [el("span", { class: "summary-chip summary-chip-error", text: `缺图 ${missingIssues.length}`, role: "status", "aria-label": `缺少 ${missingIssues.length} 项主图或详情图` })] : []),
     ]));
 
     const lists = el("div", { class: "check-lists" });
@@ -2926,6 +3143,33 @@ function initSessionPage() {
       ]),
     );
     body.append(lists);
+    if (missingIssues.length) {
+      const missingPanel = el("section", { class: "missing-media-list", "aria-labelledby": "missing-media-title" });
+      missingPanel.append(
+        el("h3", { id: "missing-media-title", text: `待补图片（${missingIssues.length}）` }),
+        el("p", { class: "missing-media-hint", text: "以下项目来自当前服务端诊断；选择一项可直接定位到对应变体和图片角色。" }),
+      );
+      const list = el("ul", { class: "issue-list" });
+      for (const issue of missingIssues) {
+        const style = findStyle(issue.style_id);
+        const variant = findVariantById(issue.variant_id);
+        const name = style && variant ? variantDisplayName(style, variant) : (variant && variant.review_name) || issue.variant_id;
+        const roleName = issue.role === "hero" ? "主图" : "详情图";
+        const jump = el("button", {
+          class: "missing-media-jump",
+          type: "button",
+          text: `${name} · 缺少${roleName} · 定位补图`,
+          "aria-label": `${name}缺少${roleName}，切换到商品结构并定位图片操作`,
+        });
+        jump.addEventListener("click", () => jumpToMissingMedia(issue));
+        list.append(el("li", { class: "issue-error" }, [
+          el("span", { class: "issue-glyph", "aria-hidden": "true", text: "✕" }),
+          jump,
+        ]));
+      }
+      missingPanel.append(list);
+      body.append(missingPanel);
+    }
     const fieldRepairPanel = renderFieldRepairPanel();
     if (fieldRepairPanel) body.append(fieldRepairPanel);
     const recoverySource = pick(session, "recovery.source_session_id", "");
@@ -2972,6 +3216,15 @@ function initSessionPage() {
     const gate = el("div", { class: "apply-gate" });
     if (checkError) gate.append(el("p", { class: "alert alert-error", role: "alert", text: checkError }));
     if (errorCodes.length) gate.append(el("p", { class: "alert alert-error", text: "存在错误，暂不能入库，请先修正。" }));
+    if (missingIssues.length) {
+      const locate = el("button", {
+        class: "button button-ghost missing-media-jump",
+        type: "button",
+        text: `定位商品结构缺图（${missingIssues.length}）`,
+      });
+      locate.addEventListener("click", () => jumpToMissingMedia(missingIssues[0]));
+      gate.append(el("p", { class: "alert alert-error missing-media-blocker", role: "alert", text: `商品结构仍缺少 ${missingIssues.length} 项主图或详情图，暂不能入库。` }), locate);
+    }
     if (fieldRepairBlocked) {
       gate.append(el("p", {
         class: "alert alert-error",
@@ -3135,11 +3388,21 @@ function initSessionPage() {
     const variant = findVariantById(issue.variant_id);
     if (style && typeof style.name_es === "string" && style.name_es) names.push(style.name_es);
     if (variant && typeof variant.review_name === "string" && variant.review_name) names.push(variant.review_name);
-    const base = issue.code === "variant_missing_hero_media"
-      || issue.code === "variant_missing_detail_media"
+    const base = issue.code === "variant_missing_hero_media" || issue.code === "variant_missing_detail_media"
       ? `${diagnosticsZh(issue.code)}，请到商品结构补齐图片后再入库`
       : diagnosticsZh(issue.code);
     return names.length ? `${base}（${names.join(" / ")}）` : base;
+  }
+  function jumpToMissingMedia(issue) {
+    if (!issue || !findVariantById(issue.variant_id)) return;
+    selectedVariantId = issue.variant_id;
+    switchStep(2);
+    renderActive();
+    const roleButton = document.querySelector(`[data-role-target='${issue.role}'] .missing-media-action`);
+    const mediaAction = document.querySelector(`#intake-unused-media button[data-media-role='${issue.role}']`);
+    const uploadAction = document.querySelector(".media-upload-control .button");
+    (mediaAction || uploadAction || roleButton)?.focus({ preventScroll: true });
+    (mediaAction || uploadAction || roleButton)?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
   function chip(text) {
     return el("span", { class: "summary-chip", text });

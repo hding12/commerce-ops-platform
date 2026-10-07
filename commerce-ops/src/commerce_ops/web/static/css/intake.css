@@ -228,6 +228,14 @@
 }
 .step.done .step-btn { color: var(--ok); }
 .step.done .step-btn::after { content: " ✓"; font-weight: 800; }
+.step.has-missing-media .step-btn,
+.step.has-missing-media .step-btn[aria-invalid="true"] {
+  color: var(--danger, #b42318);
+  border-color: var(--danger, #b42318);
+}
+.step.current.has-missing-media .step-btn { color: #fff; border-color: var(--danger, #b42318); background: var(--danger, #b42318); }
+.step-issue-count { color: var(--danger, #b42318); font-size: .78em; font-weight: 700; white-space: nowrap; }
+.step.current .step-issue-count { color: #fff; }
 .step-num {
   width: 22px; height: 22px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
@@ -410,9 +418,26 @@
 }
 .variant-select:hover, .variant-select.selected { background: var(--primary-soft); color: var(--primary); }
 .variant-row.selected { outline: 2px solid var(--primary); outline-offset: -2px; }
+.variant-select.has-missing-media { color: var(--danger, #b42318); font-weight: 700; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; }
+.variant-row.has-missing-media { border-inline-start: 3px solid var(--danger, #b42318); padding-inline-start: 5px; }
+.style-node.has-missing-media > .node-row::after { content: "缺图"; color: var(--danger, #b42318); font-size: .8em; font-weight: 700; }
+.missing-media-label { color: var(--danger, #b42318); font-size: .78em; font-weight: 700; white-space: nowrap; }
 
 /* 媒体角色区（右栏：主图/详情/未采用） */
 .media-role-sec { margin-bottom: var(--space-3); border-top: 1px dashed var(--border); padding-top: var(--space-1); }
+.media-role-sec.has-missing-media { border: 1px solid var(--danger, #b42318); border-radius: var(--radius); padding: var(--space-2); }
+.missing-media-hint, .missing-media-blocker { color: var(--danger, #b42318); font-weight: 700; }
+.missing-media-action { margin: 0 0 var(--space-1); }
+.summary-chip-error { color: var(--danger, #b42318); border-color: var(--danger, #b42318); background: color-mix(in srgb, var(--danger, #b42318) 8%, transparent); font-weight: 700; }
+.missing-media-list { margin-block: var(--space-3); padding: var(--space-2); border: 1px solid var(--danger, #b42318); border-radius: var(--radius); }
+.missing-media-jump { color: var(--danger, #b42318); font: inherit; font-weight: 700; text-align: left; background: transparent; border: 0; padding: 2px 4px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.missing-media-jump:focus-visible, .missing-media-action:focus-visible, .variant-select.has-missing-media:focus-visible { outline: 3px solid var(--danger, #b42318); outline-offset: 2px; }
+.bulk-detail-assignment { margin-top: var(--space-2); padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.bulk-detail-preview { display: flex; align-items: center; gap: var(--space-1); margin-bottom: var(--space-1); }
+.bulk-detail-variants { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 4px; max-height: 260px; overflow: auto; padding: 4px; }
+.bulk-detail-option { display: flex; align-items: flex-start; gap: 8px; padding: 5px; border-radius: 5px; }
+.bulk-detail-option:hover { background: var(--primary-soft); }
+.bulk-detail-option input { flex: 0 0 auto; width: auto; margin-top: 4px; }
 .sec-sub { margin: var(--space-2) 0 var(--space-1); font-size: 0.95rem; }
 .media-role-list { display: flex; flex-direction: column; gap: 6px; }
 .media-mini {

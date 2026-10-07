@@ -266,6 +266,7 @@ def test_intake_js_review_actions_only_whitelist() -> None:
         "merge_variants",
         "split_variant",
         "assign_media",
+        "assign_detail_media_batch",
         "unassign_media",
         "reorder_media",
         "reorder_unused_media",
@@ -284,7 +285,10 @@ def test_intake_js_review_actions_only_whitelist() -> None:
         "update_field",
         "refresh_validation",
     ):
-        assert removed not in js, f"不应存在已删除动作：{removed}"
+        if removed == "assign_detail_media":
+            assert '"assign_detail_media"' not in js, f"不应存在已删除动作：{removed}"
+        else:
+            assert removed not in js, f"不应存在已删除动作：{removed}"
     # 状态版本读 data.version（不读 expected_version）
     assert 'pick(session, "version"' in js
     # 非 review 写请求（VLM start/cancel、validate、apply）用导出纯函数构造，杜绝用
@@ -386,6 +390,8 @@ const out = {
   moveVariant: R("move_variant", { variant_id: "v1", to_style_id: "s2" }),
   mergeVariants: R("merge_variants", { target_variant_id: "t1", source_variant_id: "s1" }),
   assignMedia: R("assign_media", { variant_id: "v1", media_id: "m1", role: "hero" }),
+  assignDetailBatch: R("assign_detail_media_batch", { media_id: "m1", variant_ids: ["v1", "v2", "v1"] }),
+  assignDetailBatchBad: throws(() => R("assign_detail_media_batch", { media_id: "m1", variant_ids: ["../v1"] })),
   unassignMediaDetail: R("unassign_media", { variant_id: "v1", media_id: "m1", role: "detail" }),
   reorderMedia: R("reorder_media", { variant_id: "v1", media_id: "m1", role: "hero", position: 2 }),
   reorderUnused: R("reorder_unused_media", { media_id: "m1", position: 0 }),
@@ -516,6 +522,13 @@ const out = {
   ]),
   categoryCandidateUnknown: m.categoryCandidateText("categoria_nueva", []),
   diagKnown: m.diagnosticsZh("variant_missing_hero_media"),
+  currentMissingMedia: m.missingMediaStructureIssues({ structure_issues: [
+    { code: "variant_missing_hero_media", style_id: "s1", variant_id: "v1" },
+    { code: "variant_missing_detail_media", style_id: "s1", variant_id: "v1" },
+    { code: "product_type_not_registered", style_id: "s1", variant_id: "v1" },
+    { code: "variant_missing_hero_media", style_id: "s1", variant_id: "../bad" },
+    { code: "variant_missing_hero_media", style_id: "s1", variant_id: "v1" },
+  ] }),
   diagFallback: m.diagnosticsZh("some_unknown_code"),
   // 通用「待补适配器」：既有确定性校验码 product_type_not_registered → 中文提示
   diagAdapterMissing: m.diagnosticsZh("product_type_not_registered"),
@@ -729,6 +742,30 @@ def test_intake_js_review_params_reference_existing_ids(tmp_path: Path) -> None:
     assert facts["reorderMedia"] == {"variant_id": "v1", "media_id": "m1", "role": "hero", "position": 2}
     assert facts["reorderUnused"] == {"media_id": "m1", "position": 0}
     assert facts["mediaRejectsBadRole"] is True
+    assert facts["assignDetailBatch"] == {"media_id": "m1", "variant_ids": ["v1", "v2"]}
+    assert facts["assignDetailBatchBad"] is True
+
+
+def test_intake_missing_media_navigation_contract(tmp_path: Path) -> None:
+    """当前服务端缺图诊断决定定位；批量详情图 payload 只含素材和变体身份。"""
+    facts = _run_intake_js_facts(tmp_path)
+    assert facts["currentMissingMedia"] == [
+        {"code": "variant_missing_hero_media", "style_id": "s1", "variant_id": "v1", "role": "hero"},
+        {"code": "variant_missing_detail_media", "style_id": "s1", "variant_id": "v1", "role": "detail"},
+    ]
+    js = _INT_AKE_JS.read_text(encoding="utf-8")
+    template = _INT_AKE_JS.parents[2] / "templates" / "intake_session.html"
+    css = _INT_AKE_JS.parents[1] / "css" / "intake.css"
+    template_text = template.read_text(encoding="utf-8")
+    css_text = css.read_text(encoding="utf-8")
+    assert 'pick(session, "diagnostics"' in js
+    assert 'id="structure-missing-count"' in template_text
+    assert "jumpToMissingMedia(issue)" in js
+    assert "data-role-target" in js and "data-media-role" in js
+    assert "window.confirm(message)" in js
+    assert "step.has-missing-media" in css_text
+    assert ".variant-select.has-missing-media" in css_text
+    assert ".missing-media-jump:focus-visible" in css_text
 
 
 def test_intake_js_edit_field_bodies(tmp_path: Path) -> None:
