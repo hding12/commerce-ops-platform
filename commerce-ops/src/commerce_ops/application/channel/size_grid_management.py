@@ -473,8 +473,9 @@ class SizeGridManagement:
                        grid_id: str) -> dict[str, Any]:
         _require(context, Capability.PRODUCT_WRITE)
         self._write_gate.require_write_allowed(context, "size_grid.managed")
-        # Seller search (without a direct grid-id lookup) proves ownership before import.
-        result = self.discover(context, account_key, category_id)
+        # A direct known-id lookup verifies site/domain and seller ownership in the
+        # adapter, including a seller-scoped search when the remote chart omits owner.
+        result = self.discover(context, account_key, category_id, grid_id=grid_id)
         matches = [item for item in result["grids"] if item.get("grid_id") == grid_id]
         if len(matches) != 1:
             raise NotFoundError("owned size grid was not found", details={"reason": "owned_grid_not_found"})

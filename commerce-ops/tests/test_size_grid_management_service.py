@@ -65,6 +65,7 @@ class FakeAdapter:
         self.fail_rename_after_write = False
         self.create_calls = 0
         self.schema_calls = 0
+        self.discover_calls = []
         self.grids = []
 
     def size_grid_schema(self, account, category_id, *, template_attributes):
@@ -93,6 +94,7 @@ class FakeAdapter:
         }
 
     def discover_size_grids(self, account, category_id, *, grid_id=None, template_attributes=None):
+        self.discover_calls.append({"grid_id": grid_id, "template_attributes": template_attributes})
         values = [grid for grid in self.grids if grid_id is None or grid["grid_id"] == grid_id]
         values = [{key: value for key, value in grid.items() if key != "category_id"} for grid in values]
         return {"category_id": category_id, "grids": values, "retrieved_at": "2026-10-06T00:00:00+00:00"}
@@ -153,6 +155,16 @@ class UncertainCreateAdapter(FakeAdapter):
             "synthetic response lost",
             method="POST",
             endpoint="catalog/charts",
+        )
+
+
+class OwnerRejectingAdapter(FakeAdapter):
+    def discover_size_grids(self, account, category_id, *, grid_id=None, template_attributes=None):
+        self.discover_calls.append({"grid_id": grid_id, "template_attributes": template_attributes})
+        raise MercadoChannelError(
+            MercadoChannelFailureKind.LISTING,
+            "size grid ownership could not be verified",
+            code="size_grid_owner_mismatch",
         )
 
 
@@ -425,6 +437,7 @@ def test_import_and_repeated_rename_use_the_same_category_aware_fingerprint(tmp_
                      "struct": {"number": 82, "unit": "cm"}}]}}]}]
     _db, store, _gate, _adapter, service, context = setup(tmp_path, adapter=adapter)
     managed = service.import_managed(context("import"), "acct-a", "MLC158467", "grid-1")
+    assert adapter.discover_calls[0] == {"grid_id": "grid-1", "template_attributes": {}}
     remote = service.get_grid(context("remote-1"), "acct-a", "MLC158467", "grid-1")
     assert remote["remote_fingerprint"] == managed["remote_fingerprint"]
     adapter.fail_rename_after_write = True
@@ -444,6 +457,32 @@ def test_import_and_repeated_rename_use_the_same_category_aware_fingerprint(tmp_
     after_second = service.get_grid(context("remote-3"), "acct-a", "MLC158467", "grid-1")
     assert after_second["name"] == "Segundo nombre"
     assert after_second["remote_fingerprint"] == store.get_managed("acct-a", "grid-1")["remote_fingerprint"]
+
+
+def test_import_managed_rejects_adapter_owner_mismatch_without_writing(tmp_path):
+    adapter = OwnerRejectingAdapter()
+    _db, store, _gate, _adapter, service, context = setup(tmp_path, adapter=adapter)
+
+    with pytest.raises(InvalidStateError):
+        service.import_managed(context("foreign-import"), "acct-a", "MLC158467", "grid-foreign")
+
+    assert adapter.discover_calls == [{"grid_id": "grid-foreign", "template_attributes": {}}]
+    assert store.list_managed("acct-a", "MLC158467") == []
+
+
+def test_import_managed_rejects_standard_chart_without_writing(tmp_path):
+    adapter = FakeAdapter()
+    adapter.grids = [{"grid_id": "grid-standard", "name": "Official", "domain_id": "TSHIRTS",
+        "site_id": "MLC", "category_id": "MLC158467", "seller_id": "seller-a", "type": "STANDARD",
+        "measure_type": None, "filters": {}, "rows": []}]
+    _db, store, _gate, _adapter, service, context = setup(tmp_path, adapter=adapter)
+
+    with pytest.raises(ConflictError) as caught:
+        service.import_managed(context("standard-import"), "acct-a", "MLC158467", "grid-standard")
+
+    assert caught.value.details["reason"] == "grid_not_manageable"
+    assert adapter.discover_calls == [{"grid_id": "grid-standard", "template_attributes": {}}]
+    assert store.list_managed("acct-a", "MLC158467") == []
 
 
 def test_detail_related_plans_are_read_only_local_and_explicitly_incomplete(tmp_path):
