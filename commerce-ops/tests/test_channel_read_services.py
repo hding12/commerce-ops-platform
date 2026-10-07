@@ -652,6 +652,84 @@ def test_read_listing_second_read_refreshes_cache() -> None:
     assert len(adapter.calls) == 2
 
 
+def test_moderation_failure_keeps_only_identity_checked_history_and_success_clears_it() -> None:
+    adapter = FakeReadAdapter()
+    store = FakeSnapshotStore()
+    service = make_service({Channel.MERCADO_LIBRE: make_bridge(adapter)}, store=store)
+    account = make_account()
+    listing = make_listing(external_listing_id="EXT-1")
+    docs = adapter._docs["read_listing"]
+    docs["values"].update({
+        "moderation.query_status": "succeeded",
+        "moderation.observed_at": "2026-10-08T01:00:00+00:00",
+        "moderation.is_stale": 0,
+        "moderation.count": 1,
+        "moderation.0.reason": "prior reason",
+    })
+    original = service.read_listing(account, listing).snapshot
+    assert original is not None
+
+    docs["values"].update({
+        "price_clp": 12000,
+        "moderation.query_status": "failed",
+        "moderation.error_code": "timeout",
+        "moderation.queried_at": "2026-10-08T02:00:00+00:00",
+        "moderation.is_stale": 0,
+        "moderation.count": 0,
+    })
+    failed_once = service.read_listing(account, listing).snapshot
+    assert failed_once is not None
+    assert failed_once.values["price_clp"] == 12000
+    assert failed_once.values["moderation.query_status"] == "failed"
+    assert failed_once.values["moderation.error_code"] == "timeout"
+    assert failed_once.values["moderation.queried_at"] == "2026-10-08T02:00:00+00:00"
+    assert failed_once.values["moderation.is_stale"] == 1
+    assert failed_once.values["moderation.observed_at"] == "2026-10-08T01:00:00+00:00"
+    assert failed_once.values["moderation.0.reason"] == "prior reason"
+
+    docs["values"]["moderation.queried_at"] = "2026-10-08T03:00:00+00:00"
+    failed_twice = service.read_listing(account, listing).snapshot
+    assert failed_twice is not None
+    assert failed_twice.values["moderation.observed_at"] == "2026-10-08T01:00:00+00:00"
+    assert failed_twice.values["moderation.0.reason"] == "prior reason"
+    assert failed_twice.values["moderation.queried_at"] == "2026-10-08T03:00:00+00:00"
+
+    docs["values"].update({
+        "moderation.query_status": "succeeded",
+        "moderation.observed_at": "2026-10-08T04:00:00+00:00",
+        "moderation.is_stale": 0,
+        "moderation.count": 0,
+    })
+    docs["values"].pop("moderation.0.reason", None)
+    docs["values"].pop("moderation.queried_at", None)
+    docs["values"].pop("moderation.error_code", None)
+    empty_success = service.read_listing(account, listing).snapshot
+    assert empty_success is not None
+    assert empty_success.values["moderation.count"] == 0
+    assert empty_success.values["moderation.is_stale"] == 0
+    assert "moderation.0.reason" not in empty_success.values
+
+
+def test_moderation_history_requires_exact_external_id() -> None:
+    adapter = FakeReadAdapter()
+    store = FakeSnapshotStore()
+    history = ObservedSnapshot(
+        listing_key="L-1", channel=Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01", observed_at=_AWARE,
+        external_listing_id="other-id",
+        values={"moderation.query_status": "succeeded", "moderation.observed_at": _TS,
+                "moderation.count": 1, "moderation.0.reason": "do not leak"},
+    )
+    store.rows[("ml-main-01", "L-1")] = history
+    adapter._docs["read_listing"]["values"].update({
+        "moderation.query_status": "failed", "moderation.error_code": "timeout",
+        "moderation.queried_at": _TS, "moderation.count": 0, "moderation.is_stale": 0,
+    })
+    service = make_service({Channel.MERCADO_LIBRE: make_bridge(adapter)}, store=store)
+    with pytest.raises(ConfigurationError):
+        service.read_listing(make_account(), make_listing(external_listing_id="EXT-1"))
+
+
 def test_read_listing_paris_dispatch_single_call_and_put() -> None:
     adapter = FakeReadAdapter()
     store = FakeSnapshotStore()

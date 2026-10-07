@@ -29,7 +29,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from . import rules
+from . import moderations, rules
 from .size_grid_management import SizeGridManagement
 from ._clean import clean_optional_free_text, clean_required_free_text, utc_now
 from .client import (
@@ -880,6 +880,32 @@ class MercadoChannelAdapter:
         except TransportFailure as exc:
             raise self._uncertain_from_transport(exc) from exc
         values = rules.observed_item_values(item)
+        try:
+            moderation_records = self._client.get_last_moderation(
+                external_id, credential_ref=account.credential_ref
+            )
+        except CredentialFailure:
+            values.update(moderations.failed_moderation_values("authentication"))
+        except HttpFailure as exc:
+            error_code = (
+                "not_found"
+                if exc.status == 404
+                else "authentication"
+                if exc.status in {401, 403}
+                else "rate_limited"
+                if exc.status == 429
+                else "unavailable"
+                if exc.status >= 500
+                else "http_error"
+            )
+            values.update(moderations.failed_moderation_values(error_code))
+        except TransportFailure as exc:
+            values.update(moderations.failed_moderation_values(exc.reason.value))
+        else:
+            try:
+                values.update(moderations.observed_moderation_values(moderation_records))
+            except ValueError:
+                values.update(moderations.failed_moderation_values("malformed_response"))
         return ListingStatusResult(
             found=True,
             external_listing_id=external_id,

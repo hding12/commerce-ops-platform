@@ -30,6 +30,7 @@
 - ``POST /items``（写）→ item 文档（含 ``id``/``status``/``permalink``）。
 - ``PUT /items/{id}``（写）→ 更新后 item 文档。
 - ``GET /items/{id}``（读）→ item 文档。
+- ``GET /moderations/last_moderation/{id}-ITM``（读；需账号 token）→ 最近审核数组。
 - ``POST /pictures/items/upload``（写；multipart/form-data，字段名固定 ``file``）
   → JSON object；只校验并返回其 ``id``（渠道 picture_id，标识符形状）。文件名
   由受控 MIME 决定；空/畸形/不安全响应映射为既有稳定 ``TransportFailure``。
@@ -505,6 +506,23 @@ class MeliClient:
                 "channel returned a non-object item document",
                 method="GET",
                 endpoint="items/{id}",
+            )
+        return doc
+
+    def get_last_moderation(self, item_id: str, *, credential_ref: str) -> list[Any]:
+        """读取单个 listing 最近审核记录；官方路径要求外部 ID 带 ``-ITM``。"""
+        doc = self._request_json(
+            "GET",
+            f"/moderations/last_moderation/{item_id}-ITM",
+            auth_required=True,
+            credential_ref=credential_ref,
+        )
+        if not isinstance(doc, list):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned a non-list moderation document",
+                method="GET",
+                endpoint="moderations/last_moderation/{id}-ITM",
             )
         return doc
 

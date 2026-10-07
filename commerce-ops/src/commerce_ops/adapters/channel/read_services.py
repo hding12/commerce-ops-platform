@@ -434,6 +434,40 @@ class ChannelReadServices:
             )
         values = dict(result.values)
         _reject_sensitive_value_keys(values)
+        if values.get("moderation.query_status") == "failed":
+            previous = self._snapshot_store.get(
+                account.channel_account_key, listing.listing_key
+            )
+            if previous is not None:
+                if not isinstance(previous, ObservedSnapshot):
+                    raise ConfigurationError(
+                        "stored snapshot store returned a non-snapshot value",
+                        details={"field": "snapshot", "reason": "invalid_type"},
+                    )
+                if (
+                    previous.listing_key != listing.listing_key
+                    or previous.channel_account_key != account.channel_account_key
+                    or previous.channel != listing.channel
+                    or previous.external_listing_id != listing.external_listing_id
+                ):
+                    raise ConfigurationError(
+                        "stored snapshot identity does not match the requested listing",
+                        details={"field": "snapshot", "reason": "drift"},
+                    )
+                old_values = previous.values
+                old_status = old_values.get("moderation.query_status")
+                retained = old_values.get("moderation.is_stale") == 1
+                has_observation = isinstance(old_values.get("moderation.observed_at"), str)
+                if has_observation and (old_status == "succeeded" or retained):
+                    for key, value in old_values.items():
+                        if key.startswith("moderation.") and key not in {
+                            "moderation.query_status",
+                            "moderation.error_code",
+                            "moderation.queried_at",
+                            "moderation.is_stale",
+                        }:
+                            values[key] = value
+                    values["moderation.is_stale"] = 1
         snapshot = ObservedSnapshot(
             listing_key=listing.listing_key,
             channel=listing.channel,

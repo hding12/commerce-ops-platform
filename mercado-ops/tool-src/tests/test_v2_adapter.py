@@ -1134,6 +1134,82 @@ class TestSyncAndRead:
             )
         assert excinfo.value.reason is UncertainReasonKind.MALFORMED_RESPONSE
 
+    def test_read_listing_queries_authenticated_official_moderation_path(self) -> None:
+        transport = make_transport(responses=[
+            (200, {}, ITEM_OBSERVED),
+            (200, {}, [{"name": "moderation_code", "id": 9, "wordings": [
+                {"type": "REASON", "value": "title issue"}
+            ]}]),
+        ])
+        result = make_adapter(transport).read_listing(
+            FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+        )
+        assert result.values["moderation.query_status"] == "succeeded"
+        assert result.values["moderation.0.reason"] == "title issue"
+        assert transport.calls[1]["url"].endswith(
+            "/moderations/last_moderation/MLC0000000000-ITM"
+        )
+        assert transport.calls[1]["headers"]["authorization"] == f"Bearer {FAKE_TOKEN}"
+
+    def test_read_listing_empty_moderation_is_successful_no_reasons(self) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_OBSERVED), (200, {}, [])])
+        result = make_adapter(transport).read_listing(
+            FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+        )
+        assert result.values["moderation.query_status"] == "succeeded"
+        assert result.values["moderation.count"] == 0
+        assert result.values["moderation.is_stale"] == 0
+        assert not any(key.startswith("moderation.0.") for key in result.values)
+
+    def test_unknown_moderation_programming_exception_is_not_swallowed(self, monkeypatch: Any) -> None:
+        adapter = make_adapter(make_transport(responses=[(200, {}, ITEM_OBSERVED)]))
+
+        def boom(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("unexpected internal failure")
+
+        monkeypatch.setattr(adapter._client, "get_last_moderation", boom)
+        with pytest.raises(RuntimeError, match="unexpected internal failure"):
+            adapter.read_listing(
+                FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+            )
+
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ((403, {}, {"message": "private"}), "authentication"),
+            ((404, {}, {"message": "private"}), "not_found"),
+            ((200, {}, {"not": "a list"}), "malformed_response"),
+        ],
+    )
+    def test_moderation_failure_does_not_discard_item_observation(
+        self, response: Any, expected: str
+    ) -> None:
+        transport = make_transport(responses=[(200, {}, ITEM_OBSERVED), response])
+        result = make_adapter(transport).read_listing(
+            FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+        )
+        assert result.found is True and result.values["status"] == "paused"
+        assert result.values["moderation.query_status"] == "failed"
+        assert result.values["moderation.error_code"] == expected
+        assert result.values["moderation.count"] == 0
+
+    def test_moderation_timeout_is_independent_failure(self) -> None:
+        class TimeoutOnSecondRequest(FakeHttpTransport):
+            def request(self, method: str, url: str, *, headers: Mapping[str, str],
+                        body_bytes: bytes | None, timeout_seconds: float | None = None) -> Any:
+                if len(self.calls) == 1:
+                    self.calls.append({"method": method, "url": url, "headers": dict(headers), "body": body_bytes})
+                    raise TransportFailure(TransportFailureReason.TIMEOUT, "timeout")
+                return super().request(method, url, headers=headers, body_bytes=body_bytes,
+                                       timeout_seconds=timeout_seconds)
+
+        transport = TimeoutOnSecondRequest(responses=[(200, {}, ITEM_OBSERVED)])
+        result = make_adapter(transport).read_listing(
+            FakeAccount(), variation_listing(external_listing_id="MLC0000000000")
+        )
+        assert result.found is True
+        assert result.values["moderation.error_code"] == "timeout"
+
 
 # ---------------------------------------------------------------------------
 # 9. 发布后观测差异（发布后实际值核对）
