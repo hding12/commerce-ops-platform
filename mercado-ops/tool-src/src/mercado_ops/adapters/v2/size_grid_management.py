@@ -203,6 +203,13 @@ class SizeGridManagement:
                 doc = _field_doc(aid, field)
                 if aid in cat_by_id and not doc["values"]:
                     doc["values"] = _official_values(cat_by_id[aid].get("values"))
+                # Mercado documents FILTRABLE_SIZE as read_only even though custom
+                # size charts require the seller to choose one of its official list
+                # values per row. This exception is scoped to that exact schema shape.
+                if aid == "FILTRABLE_SIZE":
+                    doc["read_only"] = not (
+                        doc["value_type"] == "list" and bool(doc["values"])
+                    )
                 if _tagged(field, "main_attribute_candidate"):
                     main_candidates.append({"id": aid, "name": field.get("name") or aid, "value_type": field.get("value_type"), "read_only": doc["read_only"], "description_zh": "官方允许作为主尺码属性的候选字段。"})
                 if _tagged(field, "grid_filter"):
@@ -431,6 +438,8 @@ class SizeGridManagement:
                 if field["read_only"]:
                     if aid in raw_row:
                         errors.append({"code": "row_field_read_only", "field": f"rows[{index-1}].{aid}", "message": "Field is read-only in the official schema."})
+                    elif field["required"]:
+                        errors.append({"code": "row_field_required", "field": f"rows[{index-1}].{aid}", "message": "Required official field is missing."})
                     continue
                 if aid not in raw_row:
                     if field["required"]: errors.append({"code": "row_field_required", "field": f"rows[{index-1}].{aid}", "message": "Required official field is missing."})
@@ -441,7 +450,10 @@ class SizeGridManagement:
                     requested_values = value if isinstance(value, list) else [value]
                     if not requested_values or (len(requested_values) > 1 and not _tagged(fields.get(aid, {}), "multivalued")):
                         errors.append({"code": "enum_invalid", "field": f"rows[{index-1}].{aid}", "message": "Choose official enum values allowed by the schema."}); continue
-                    resolved = [next((v for v in field["values"] if isinstance(choice, str) and choice.casefold() in (v["id"].casefold(), v["name"].casefold())), None) for choice in requested_values]
+                    if aid == "FILTRABLE_SIZE":
+                        resolved = [next((v for v in field["values"] if isinstance(choice, str) and choice.casefold() == v["id"].casefold()), None) for choice in requested_values]
+                    else:
+                        resolved = [next((v for v in field["values"] if isinstance(choice, str) and choice.casefold() in (v["id"].casefold(), v["name"].casefold())), None) for choice in requested_values]
                     if any(item is None for item in resolved): errors.append({"code": "enum_invalid", "field": f"rows[{index-1}].{aid}", "message": "Value is not in the official enum."}); continue
                     ids = [item["id"] for item in resolved]
                     if len(set(ids)) != len(ids): errors.append({"code": "enum_duplicate", "field": f"rows[{index-1}].{aid}", "message": "Official enum values must be unique."}); continue

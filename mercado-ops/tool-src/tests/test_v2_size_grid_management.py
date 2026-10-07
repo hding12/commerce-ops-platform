@@ -175,6 +175,115 @@ def test_grid_filter_template_attribute_is_not_duplicated_in_preview_or_duplicat
     assert [attribute["id"] for attribute in search_body["attributes"]].count("GENDER") == 1
 
 
+def _tops_grid_schema(*, filtrable_type="list", filtrable_values=None):
+    spec = grid_schema()
+    filtrable = next(item for item in spec["input"]["attributes"] if item["id"] == "FILTRABLE_SIZE")
+    filtrable["tags"] = {"required": True, "read_only": True}
+    filtrable["value_type"] = filtrable_type
+    filtrable["values"] = ([{"id": "4147746", "name": "26"}, {"id": "3259523", "name": "27"}]
+                           if filtrable_values is None else filtrable_values)
+    spec["input"]["attributes"].append({
+        "id": "OTHER_READ_ONLY", "name": "Reserved list", "value_type": "list",
+        "tags": {"required": True, "read_only": True},
+        "values": [{"id": "reserved-1", "name": "Reserved"}],
+    })
+    return spec
+
+
+def _tops_schema_responses():
+    return category_responses()[:4] + [
+        (200, {}, _tops_grid_schema()), (200, {}, {"id": 77}),
+        (200, {}, {"charts": [], "paging": {"total": 0, "offset": 0, "limit": 100}}),
+    ]
+
+
+def test_required_readonly_filtrable_size_list_is_open_for_official_ids():
+    schema_client, _ = adapter(_tops_schema_responses()[:5])
+
+    schema = schema_client.size_grid_schema(Account(), "MLC158467", template_attributes={"GENDER": "female"})
+    field = next(item for item in schema["row_fields"] if item["id"] == "FILTRABLE_SIZE")
+    assert field["read_only"] is False
+    assert field["values"] == [{"id": "4147746", "name": "26"}, {"id": "3259523", "name": "27"}]
+    client, _ = adapter(_tops_schema_responses())
+    result = client.preview_size_grid(
+        Account(), "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "26", "FILTRABLE_SIZE": ["4147746"],
+               "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE",
+    )
+    assert result["valid"] is True, result["errors"]
+    filtrable = next(item for item in result["payload"]["rows"][0]["attributes"]
+                     if item["id"] == "FILTRABLE_SIZE")
+    assert filtrable["values"] == [{"id": "4147746", "name": "26", "struct": None}]
+
+
+def test_filtrable_size_requires_selection_and_other_readonly_fields_stay_blocked():
+    missing_client, _ = adapter(_tops_schema_responses())
+    missing = missing_client.preview_size_grid(
+        Account(), "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "26", "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE",
+    )
+    assert not missing["valid"]
+    assert any(item["code"] == "row_field_required" and item["field"] == "rows[0].FILTRABLE_SIZE"
+               for item in missing["errors"])
+
+    readonly_client, _ = adapter(_tops_schema_responses())
+    rejected = readonly_client.preview_size_grid(
+        Account(), "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "26", "FILTRABLE_SIZE": ["4147746"],
+               "OTHER_READ_ONLY": ["reserved-1"],
+               "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE",
+    )
+    assert not rejected["valid"]
+    assert any(item["code"] == "row_field_unknown" and item["field"] == "rows[0].OTHER_READ_ONLY"
+               for item in rejected["errors"])
+
+
+@pytest.mark.parametrize(
+    ("value_type", "values", "submitted"),
+    [("string", [{"id": "4147746", "name": "26"}], "26"), ("list", [], ["4147746"])],
+)
+def test_filtrable_size_exception_requires_list_type_and_official_values(value_type, values, submitted):
+    spec = _tops_grid_schema(filtrable_type=value_type, filtrable_values=values)
+    responses = category_responses()[:4] + [(200, {}, spec)]
+    client, _ = adapter(responses)
+
+    schema = client.size_grid_schema(Account(), "MLC158467", template_attributes={"GENDER": "female"})
+    field = next(item for item in schema["row_fields"] if item["id"] == "FILTRABLE_SIZE")
+    assert field["read_only"] is True
+
+    client, _ = adapter(category_responses()[:4] + [(200, {}, spec)])
+    result = client.preview_size_grid(
+        Account(), "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "26", "FILTRABLE_SIZE": submitted,
+               "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE",
+    )
+    assert not result["valid"]
+    assert any(item["code"] == "row_field_read_only" and item["field"] == "rows[0].FILTRABLE_SIZE"
+               for item in result["errors"])
+
+
+def test_filtrable_size_rejects_value_name_without_official_id():
+    client, _ = adapter(_tops_schema_responses())
+    result = client.preview_size_grid(
+        Account(), "MLC158467", name="Tallas tienda",
+        template_attributes={"GENDER": "female"},
+        rows=[{"SIZE": "26", "FILTRABLE_SIZE": ["26"],
+               "CHEST_FROM": {"value": 82, "unit": "cm"}}],
+        measure_type="BODY_MEASURE",
+    )
+    assert not result["valid"]
+    assert any(item["code"] == "enum_invalid" and item["field"] == "rows[0].FILTRABLE_SIZE"
+               for item in result["errors"])
+
+
 def test_invalid_template_array_and_unknown_units_fail_closed():
     client, _ = adapter(category_responses())
     schema = client.size_grid_schema(Account(), "MLC158467", template_attributes={"GENDER": ["female"]})
