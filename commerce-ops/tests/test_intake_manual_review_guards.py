@@ -172,5 +172,7 @@ def test_manual_create_does_not_replace_existing_review_draft() -> None:
         service.execute(_manual_command(created, context=_ctx(key="second-manual")))
     assert repo.saves == 1
     keys = {field.field_key for field in created.proposal.product_fields}
-    assert "material_visual" in keys
-    assert "material" not in keys
+    assert {"material", "material_visual"} <= keys
+    fields_by_key = {field.field_key: field for field in created.proposal.product_fields}
+    assert fields_by_key["material"].label_zh == "成分材质"
+    assert fields_by_key["material_visual"].label_zh == "视觉纹理"
