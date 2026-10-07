@@ -29,3 +29,5 @@
 - 从仓库根执行平台全量测试：`uv run --project commerce-ops pytest -q commerce-ops/tests`；定向测试将末尾路径换成受影响的明确测试文件。`--project` 不会替 pytest 切换工作目录，禁止省略测试路径。
 - 使用现有只读 Python 环境时设置 `PYTHONDONTWRITEBYTECODE=1`，pytest 加 `-p no:cacheprovider`；其他缓存限定任务临时目录。
 - 执行范围、证据复用、扩大回归的条件及浏览器验收统一遵循根 AGENTS.md。不得再默认要求主代理重复全量回归；V2 阶段合同指定检查仍必须完成。
+
+2026-10-07 用户批准入库非必填附加信息可明确延期处理及商品移除入口：成分与视觉纹理使用不同字段，关键 SKU/必填信息不得延期绕过。内部核对备注与原始提案分开持久化，经受控权限、维护门禁、CAS、幂等与原子审计写入，不作为正式属性进入 AI/渠道；正式商品移除采用既有生命周期归档而非物理删除。实施边界见 [方案](../plans/2026-10-07-intake-material-and-product-management.md)。

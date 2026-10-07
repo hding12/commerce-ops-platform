@@ -915,6 +915,8 @@ class Runtime:
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
         source_description: Any | None = None,
+        product_management: Any | None = None,
+        intake_notes: Any | None = None,
         catalog_classification: Any | None = None,
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
@@ -1089,6 +1091,12 @@ class Runtime:
         if source_description is None:
             from commerce_ops.cli.source_description_composition import build_source_description_service
             source_description = build_source_description_service(self)
+        if product_management is None:
+            from commerce_ops.cli.product_management_composition import build_product_management_service
+            product_management = build_product_management_service(self)
+        if intake_notes is None:
+            from commerce_ops.cli.intake_notes_composition import build_intake_notes_service
+            intake_notes = build_intake_notes_service(self)
         if catalog_classification is None:
             catalog_classification = self._catalog_classification
         from commerce_ops.application.system.machine_identity import MachineIdentityService
@@ -1107,6 +1115,8 @@ class Runtime:
             product_catalog=product_catalog,
             product_structure=product_structure,
             source_description=source_description,
+            product_management=product_management,
+            intake_notes=intake_notes,
             catalog_classification=catalog_classification,
             machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database)),
         )
@@ -1151,6 +1161,8 @@ class WebDependencies:
     product_catalog: Any | None = None
     product_structure: Any | None = None
     source_description: Any | None = None
+    product_management: Any | None = None
+    intake_notes: Any | None = None
     catalog_classification: Any | None = None
     machine_identity: Any | None = None
 
@@ -1170,6 +1182,8 @@ class WebDependencies:
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,
             "source_description": self.source_description,
+            "product_management": self.product_management,
+            "intake_notes": self.intake_notes,
             "catalog_classification": self.catalog_classification,
             "machine_identity": self.machine_identity,
         }

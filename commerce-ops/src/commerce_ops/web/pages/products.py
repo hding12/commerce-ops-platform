@@ -297,6 +297,7 @@ def _render_products_list(request: Request, *, query: CatalogQueryProtocol):
         items = [
             _summary_view(item, targets=product_nav_targets(request, item["product_key"]))
             for item in public["items"]
+            if (item["status"] == "archived") == (request.query_params.get("view") == "archived")
         ]
         items = _order_catalog_items(items)
     except CommerceOpsError as exc:
@@ -319,6 +320,7 @@ def _list_response(
             request,
             items=items,
             total=len(items),
+            archived_view=request.query_params.get("view") == "archived",
             catalog_error=error,
             intake_url=intake_url,
         ),
@@ -377,6 +379,8 @@ def _detail_response(
         page_context(
             request,
             view=view,
+            management_enabled=getattr(request.app.state, "product_management", None) is not None,
+            intake_notes_enabled=getattr(request.app.state, "intake_notes", None) is not None,
             product_key=product_key,
             detail=detail,
             error=error,

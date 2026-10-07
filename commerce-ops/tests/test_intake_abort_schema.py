@@ -25,7 +25,7 @@ def _migrate_to_v18(path: str, monkeypatch: pytest.MonkeyPatch) -> SQLiteDatabas
     monkeypatch.setattr(migrations_module, "MIGRATIONS", registered[:18])
     database = SQLiteDatabase(path)
     assert database.migrate() == tuple(range(1, 19))
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", registered)
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registered[:19])
     return database
 
 
@@ -185,7 +185,8 @@ def test_v19_rebuild_rolls_back_on_preexisting_fk_violation(tmp_path, monkeypatc
         conn.close()
 
 
-def test_fresh_v19_constraints_and_status_are_strict_and_idempotent(tmp_path) -> None:
+def test_fresh_v19_constraints_and_status_are_strict_and_idempotent(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", migrations_module.MIGRATIONS[:19])
     path = str(tmp_path / "fresh.sqlite")
     database = SQLiteDatabase(path)
     assert database.migrate()[-1] == 19

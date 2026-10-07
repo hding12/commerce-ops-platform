@@ -710,3 +710,11 @@
 .catalog-classification-toolbar [hidden],
 .classification-panel [hidden],
 .category-editor[hidden] { display: none !important; }
+
+/* 商品管理沿用现有表单节奏，保持窄操作区与清晰键盘焦点。 */
+[data-product-management], [data-intake-notes] { margin-block: 1rem; }
+[data-management-form] { max-width: 48rem; margin-top: 1rem; }
+[data-management-form] label { display: grid; gap: .4rem; margin-block: .8rem; }
+[data-management-form] input, [data-management-form] textarea, [data-intake-notes] textarea { width: 100%; box-sizing: border-box; font: inherit; }
+[data-intake-notes] article { padding: 1rem; border-top: 1px solid var(--border, #d5d9df); }
+[data-management-error] { color: #a52222; }

@@ -71,9 +71,39 @@
       {% if can_write and view == 'profile' %}
       <div class="button-row">
         {% if image_nav.hrefs.hero %}<a class="button" href="{{ image_nav.hrefs.hero }}">修改主图</a>{% endif %}
-        <a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>
+        {% if detail.status in ["active", "stopping"] %}<a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>{% endif %}
         <span class="hint muted">修改主图时保留原版本，并自动创建修改草稿。</span>
       </div>
+      {% endif %}
+
+      {% if view == 'profile' and management_enabled %}
+      <section class="profile-block" data-product-management data-can-write="{{ '1' if can_write else '0' }}" aria-labelledby="product-management-title">
+        <h2 id="product-management-title">商品管理</h2>
+        <p data-management-status role="status" aria-live="polite">正在读取可用操作…</p>
+        <div class="button-row" data-management-actions></div>
+        <form data-management-form hidden>
+          <h3 data-management-form-title></h3>
+          <p data-management-explanation></p>
+          <div data-management-edit-fields>
+            <label>商品名称（西班牙语）<input data-management-name required maxlength="500"></label>
+            <label>商品描述（西班牙语）<textarea data-management-description rows="5" maxlength="2000"></textarea></label>
+          </div>
+          <label>操作说明<input data-management-reason required maxlength="2000"></label>
+          <div class="button-row">
+            <button type="submit" class="button button-primary" data-management-submit>保存</button>
+            <button type="button" class="button button-ghost" data-management-cancel>取消</button>
+          </div>
+          <p data-management-error role="alert"></p>
+        </form>
+      </section>
+      {% endif %}
+      {% if view == 'profile' and intake_notes_enabled %}
+      <section class="profile-block" data-intake-notes data-can-write="{{ '1' if can_write else '0' }}" aria-labelledby="intake-notes-title" hidden>
+        <h2 id="intake-notes-title">入库待补充信息</h2>
+        <p class="muted">原始信息和来源始终保留。核对说明仅供内部使用，不会自动写入渠道属性；已确认的商品资料请通过对应编辑入口更新。</p>
+        <div data-intake-note-items></div>
+        <p data-intake-notes-status role="status" aria-live="polite"></p>
+      </section>
       {% endif %}
 
       <div class="detail-layout">
@@ -449,6 +479,7 @@
   {% endif %}
   {% if view == 'profile' %}
   <script type="module" src="/static/js/source_description.js"></script>
+  <script type="module" src="/static/js/product_management.js"></script>
   <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
   {% endif %}
   {% if view == 'profile' %}<script type="module" src="/static/js/product_navigation.js"></script>{% endif %}

@@ -108,7 +108,7 @@ INTAKE_PROVIDER_KIND = "openai_compatible"
 #: 生产能力固定含 text + vision（Web 入库支持图片与网页正文双模态）。
 INTAKE_CAPABILITIES: tuple[str, ...] = ("text", "vision")
 #: 受控 prompt / schema 版本标签（非敏感；与 ``INTAKE_PROPOSAL_SCHEMA`` 关联）。
-INTAKE_PROMPT_VERSION = "v2"
+INTAKE_PROMPT_VERSION = "v3"
 INTAKE_SCHEMA_VERSION = "v1"
 #: 单次远端生成基础超时（秒；与 workflow_generation.DEFAULT_TIMEOUT_SECONDS 同值）。
 # 文本/无图请求使用该值；视觉请求的总上限由 Application 按图片数量按每张
@@ -227,6 +227,9 @@ INTAKE_PRODUCTION_PROMPT = (
     "- Para categorías genéricas o no registradas usa EXACTAMENTE estas claves "
     f"de product_fields: {_generic_fact_field_prompt()}. "
     "Para un tipo formal registrado usa las claves de ese tipo.\n"
+    "- material conserva solo la composición declarada explícitamente por el usuario; "
+    "no infieras la composición desde imágenes. material_visual describe la textura "
+    "visible. Poliéster y tela de malla son hechos compatibles: consérvalos por separado.\n"
     "- Alias aceptados (equivalen a la clave canónica, no generan error): "
     f"{_generic_fact_alias_prompt()}.\n"
     "- descripcion_factual puede reescribir de forma factual la descripción en "

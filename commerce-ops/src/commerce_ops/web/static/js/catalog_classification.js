@@ -423,7 +423,8 @@ async function initList(root) {
   function applyPayload(payload, fallback = false) {
     const normalized = normalizeClassificationPayload(payload);
     state.categories = normalized.categories;
-    state.items = normalized.items;
+    const visibleKeys = new Set(cards.map((card) => card.dataset.productKey));
+    state.items = normalized.items.filter((item) => visibleKeys.has(item.product_key));
     state.taxonomyVersion = normalized.taxonomy_version;
     state.classificationAvailable = !fallback;
     for (const card of cards) {

@@ -1016,3 +1016,22 @@ def test_browser_fixture_click_paths_open_with_real_media(tmp_path, monkeypatch)
         assert inventory.status_code == 200, inventory.text
         assert len(inventory.json()["data"]["skus"]) == 3
     assert runtime.product_catalog_query is not None
+
+
+def test_archived_products_have_separate_history_and_remain_readable(tmp_path):
+    from dataclasses import replace
+    from core.v2 import ProductStatus
+    runtime = _seeded_runtime(tmp_path)
+    seeder = _RevisionSeeder(runtime)
+    seeder.seed(_product('active-example', 'Producto visible'), revision_id='rev-active', revision_number=1, mutation_id='mut-active')
+    seeder.seed(replace(_product('archived-example', 'Producto histórico'), status=ProductStatus.ARCHIVED), revision_id='rev-archived', revision_number=1, mutation_id='mut-archived')
+    with _client(runtime) as client:
+        active = client.get('/products')
+        history = client.get('/products?view=archived')
+        detail = client.get('/products/archived-example')
+    assert active.status_code == history.status_code == detail.status_code == 200
+    assert 'data-product-key="active-example"' in active.text
+    assert 'data-product-key="archived-example"' not in active.text
+    assert 'data-product-key="archived-example"' in history.text
+    assert 'data-product-key="active-example"' not in history.text
+    assert '历史商品' in history.text and 'Producto histórico' in detail.text

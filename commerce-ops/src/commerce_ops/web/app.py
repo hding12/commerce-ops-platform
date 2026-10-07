@@ -519,6 +519,8 @@ def create_app(
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
+    product_management: Any | None = None,
+    intake_notes: Any | None = None,
     catalog_classification: Any | None = None,
     machine_identity: Any | None = None,
 ) -> FastAPI:
@@ -607,6 +609,9 @@ def create_app(
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
+    for service_name, service in (("product_management", product_management), ("intake_notes", intake_notes)):
+        if service is not None and not all(callable(getattr(service, method, None)) for method in ("get", "update")):
+            raise ConfigurationError("product service is not configured", details={"field": service_name, "reason": "dependency_invalid"})
     _validate_collection(trusted_proxy_hosts, "trusted_proxy_hosts")
     _validate_collection(allowed_hosts, "allowed_hosts")
 
@@ -648,6 +653,8 @@ def create_app(
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
     app.state.source_description = source_description
+    app.state.product_management = product_management
+    app.state.intake_notes = intake_notes
     app.state.catalog_classification = catalog_classification
     # -- S7 商品库修复：商品目录页面组显式组合装配（校验已在 FastAPI 构造前完成）
     # 进入本段即代表组合合法：列表页与落地页同时注册（不半启用）。页面导航与
@@ -658,6 +665,12 @@ def create_app(
         app.include_router(create_product_structure_router(product_structure))
     if source_description is not None:
         app.include_router(create_source_description_router(source_description))
+    if product_management is not None:
+        from .api.product_management import create_product_management_router
+        app.include_router(create_product_management_router(product_management))
+    if intake_notes is not None:
+        from .api.intake_notes import create_intake_notes_router
+        app.include_router(create_intake_notes_router(intake_notes))
     if catalog_classification is not None:
         app.include_router(create_catalog_classification_router(catalog_classification))
     if machine_identity is not None:

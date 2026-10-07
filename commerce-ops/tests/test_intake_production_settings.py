@@ -69,7 +69,7 @@ def test_code_controlled_constants_frozen() -> None:
     assert s.INTAKE_PROFILE_KEY == "intake_production_v1"
     assert s.INTAKE_PROVIDER_KIND == "openai_compatible"
     assert s.INTAKE_CAPABILITIES == ("text", "vision")
-    assert s.INTAKE_PROMPT_VERSION == "v2"
+    assert s.INTAKE_PROMPT_VERSION == "v3"
     assert s.INTAKE_SCHEMA_VERSION == "v1"
     assert s.INTAKE_TIMEOUT_SECONDS == 60.0
     # env 键集只含三项引用值：不允许 env 注入 prompt 或 secret
@@ -124,13 +124,15 @@ def test_controlled_prompt_language_and_prohibitions() -> None:
     # 兼容别名（避免模型/历史草稿用 material/descripcion 触发 unknown_field）
     assert "Alias aceptados" in prompt
     for alias, canonical in (
-        ("material", "material_visual"),
         ("descripcion", "descripcion_factual"),
         ("dimensiones", "medidas"),
         ("logo", "logo_texto"),
         ("faltantes", "informacion_desconocida"),
     ):
         assert f"{alias}={canonical}" in prompt, alias
+    assert "material=material_visual" not in prompt
+    assert "no infieras la composición desde imágenes" in prompt
+    assert "consérvalos por separado" in prompt
     # 缺失信息 → 未知/faltante，不得猜测
     assert "faltante" in prompt
     assert "未知" in prompt
