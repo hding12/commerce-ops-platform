@@ -11,6 +11,7 @@ from typing import Any, Protocol, runtime_checkable
 from commerce_ops.application.contracts import Capability, ExecutionContext
 from commerce_ops.application.contracts.errors import (
     ConflictError,
+    ConfigurationError,
     InvalidArgumentError,
     InvalidStateError,
     NotFoundError,
@@ -42,6 +43,55 @@ class AccountReader(Protocol):
 
 class WriteGate(Protocol):
     def require_write_allowed(self, context: ExecutionContext, operation: str) -> None: ...
+
+
+_CHANNEL_FAILURE_KINDS = frozenset({
+    "sku", "listing", "account", "authentication", "rate_limit", "channel_unavailable",
+})
+_UNCERTAIN_CHANNEL_REASONS = frozenset({
+    "timeout", "disconnect", "connection_dropped", "response_lost",
+    "malformed_response", "response_parse_failed",
+})
+
+
+def _channel_call_error(exc: Exception) -> Exception | None:
+    """Convert the frozen adapter ``to_public`` error shape to safe platform errors.
+
+    Only stable kind/reason tokens and an integer HTTP status are consumed. Adapter
+    messages, response bodies, and arbitrary details never cross into Web output.
+    """
+    public = getattr(exc, "to_public", None)
+    if not callable(public):
+        return None
+    try:
+        document = public()
+    except Exception:
+        return None
+    if not isinstance(document, Mapping):
+        return None
+
+    kind = document.get("kind")
+    details = document.get("details")
+    status = details.get("http_status") if isinstance(details, Mapping) else None
+    safe_details: dict[str, Any] = {"field": "channel"}
+    if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
+        safe_details["http_status"] = status
+
+    if isinstance(kind, str) and kind in _CHANNEL_FAILURE_KINDS:
+        if kind in {"authentication", "account"}:
+            safe_details["reason"] = "credential_unavailable"
+            return ConfigurationError("无法使用渠道授权，请检查店铺连接后重试", details=safe_details)
+        if kind == "rate_limit":
+            safe_details["reason"] = "rate_limited"
+            return InvalidStateError("渠道请求过于频繁，请稍后重试", details=safe_details)
+        safe_details["reason"] = "channel_unavailable"
+        return InvalidStateError("暂时无法查询渠道尺码表，请稍后重试", details=safe_details)
+
+    reason = document.get("reason")
+    if isinstance(reason, str) and reason in _UNCERTAIN_CHANNEL_REASONS:
+        safe_details["reason"] = "channel_unavailable"
+        return InvalidStateError("暂时无法确认渠道查询结果，请稍后重试", details=safe_details)
+    return None
 
 
 def _canonical(value: Any) -> bytes:
@@ -189,7 +239,13 @@ class SizeGridManagement:
         candidate = getattr(self._adapter, method, None)
         if not callable(candidate):
             raise InvalidStateError("size-grid adapter is unavailable", details={"reason": "adapter_unavailable"})
-        return candidate(*args, **kwargs)
+        try:
+            return candidate(*args, **kwargs)
+        except Exception as exc:
+            converted = _channel_call_error(exc)
+            if converted is None:
+                raise
+            raise converted from exc
 
     def schema(self, context: ExecutionContext, account_key: str, category_id: str,
                template_attributes: Mapping[str, Any] | None = None) -> dict[str, Any]:

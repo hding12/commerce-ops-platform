@@ -5,7 +5,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import test_channel_api as channel_tests
-from test_size_grid_management_service import setup
+from test_size_grid_management_service import (
+    AdapterFailure, FailingSchemaAdapter, setup,
+)
 from commerce_ops.application.contracts import Role
 from commerce_ops.web.api import ChannelApiServices
 from commerce_ops.web.app import create_app
@@ -17,8 +19,8 @@ HEADERS = {'Host': MACHINE_HOST, TRANSPORT_HEADER: TRANSPORT_VALUE,
            'Authorization': 'Bearer synthetic-machine-token-0123456789abcdef'}
 
 
-def client_for(tmp_path, role, scopes, *, related=None):
-    _, _, gate, adapter, service, _ = setup(tmp_path)
+def client_for(tmp_path, role, scopes, *, related=None, adapter=None):
+    _, _, gate, adapter, service, _ = setup(tmp_path, adapter=adapter)
     service._related_products = related
     source = channel_tests._Harness(channel_tests.make_store())
     services = ChannelApiServices(query=source.queries, commands=source.commands,
@@ -51,6 +53,23 @@ def test_viewer_size_grid_read_reaches_real_service_without_channel_sync(tmp_pat
     assert data(client.get(BASE+'/schema', params=query, headers=HEADERS))['schema']['supported']
     assert data(client.get(BASE+'/search', params=query, headers=HEADERS))['grids'] == []
     assert data(client.get(BASE+'/managed', params=query, headers=HEADERS))['items'] == []
+
+
+def test_channel_authentication_failure_is_safe_and_actionable_over_http(tmp_path):
+    adapter = FailingSchemaAdapter(AdapterFailure({
+        "kind": "authentication", "message": "ignored response body",
+        "details": {"http_status": 401},
+    }))
+    client, _, _ = client_for(tmp_path, Role.VIEWER, {"size_grid.read"}, adapter=adapter)
+
+    response = client.get(BASE+"/schema", params={"channel_account_key":"acct-a",
+                            "category_id":"MLC158467"}, headers=HEADERS)
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "configuration_error"
+    assert response.json()["error"]["message"] == "无法使用渠道授权，请检查店铺连接后重试"
+    assert response.json()["error"]["details"]["reason"] == "credential_unavailable"
+    assert "ignored response body" not in response.text
 
 
 def test_publisher_machine_draft_preview_publish_replay_and_gate(tmp_path):

@@ -18,7 +18,11 @@ class Account:
 
 
 class TokenProvider:
+    def __init__(self):
+        self.refs = []
+
     def token_for(self, credential_ref: str) -> str:
+        self.refs.append(credential_ref)
         assert credential_ref == "fake-ref"
         return "synthetic-token"
 
@@ -81,6 +85,23 @@ def test_schema_and_preview_use_official_template_ids_units_and_body_measure_onl
         "GARMENT_WIDTH_FROM": {"value": 21, "unit": "cm"},
     }], measure_type="BODY_MEASURE")
     assert any(error["code"] == "measure_field_mismatch" for error in mixed["errors"])
+
+
+def test_domain_technical_specs_uses_account_credential():
+    transport = FakeHttpTransport(responses=category_responses())
+    provider = TokenProvider()
+    client = MercadoChannelAdapter(
+        transport=transport, token_provider=provider,
+        api_base_url="https://api.mercadolibre.test",
+    )
+
+    client.size_grid_schema(Account(), "MLC158467", template_attributes={"GENDER": "female"})
+
+    spec_calls = [call for call in transport.calls if call["url"].endswith("/domains/MLC-T_SHIRTS/technical_specs")]
+    assert len(spec_calls) == 1
+    assert spec_calls[0]["headers"].get("authorization") == "Bearer synthetic-token"
+    assert provider.refs == ["fake-ref", "fake-ref", "fake-ref"]
+    assert "synthetic-token" not in repr(client)
 
 
 def test_missing_template_is_guided_and_does_not_invent_chest_defaults():

@@ -424,9 +424,12 @@ class MeliClient:
             raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object size chart document", method="GET", endpoint="catalog/charts/{id}")
         return doc
 
-    def get_domain_technical_specs(self, domain_id: str) -> dict[str, Any]:
+    def get_domain_technical_specs(self, domain_id: str, *, credential_ref: str) -> dict[str, Any]:
         """Read the official domain input schema used to build size grids."""
-        doc = self._request_json("GET", f"/domains/{domain_id}/technical_specs")
+        doc = self._request_json(
+            "GET", f"/domains/{domain_id}/technical_specs",
+            auth_required=True, credential_ref=credential_ref,
+        )
         if not isinstance(doc, dict):
             raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "channel returned a non-object domain technical specification", method="GET", endpoint="domains/{id}/technical_specs")
         return doc

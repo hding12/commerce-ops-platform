@@ -8,7 +8,8 @@ import pytest
 from commerce_ops.application.channel.size_grid_management import SizeGridManagement
 from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
 from commerce_ops.application.contracts.errors import (
-    ConfigurationError, ConflictError, IdempotencyConflictError, NotFoundError, PermissionDeniedError,
+    ConfigurationError, ConflictError, IdempotencyConflictError, InvalidStateError,
+    NotFoundError, PermissionDeniedError,
 )
 from commerce_ops.application.system import MaintenanceWriteGate
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
@@ -16,6 +17,10 @@ from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
 from commerce_ops.infrastructure.system import SQLiteSystemStateAuditRepository, SQLiteSystemStateRepository
 from commerce_ops.application.channel.size_grid_management import _attribute_values_match, _rows_match
+from mercado_ops.adapters.v2 import ChannelError as MercadoChannelError
+from mercado_ops.adapters.v2 import ChannelFailureKind as MercadoChannelFailureKind
+from mercado_ops.adapters.v2 import UncertainTransportError as MercadoUncertainTransportError
+from mercado_ops.adapters.v2 import UncertainReasonKind as MercadoUncertainReasonKind
 
 
 @dataclass(frozen=True)
@@ -26,6 +31,15 @@ class Account:
 class Accounts:
     def get_account(self, key: str):
         return Account(key) if key in {"acct-a", "acct-b"} else None
+
+
+class AdapterFailure(Exception):
+    def __init__(self, document):
+        super().__init__("synthetic secret-bearing adapter message")
+        self.document = document
+
+    def to_public(self):
+        return self.document
 
 
 class Gate:
@@ -122,6 +136,26 @@ class FakeAdapter:
         return result
 
 
+class FailingSchemaAdapter(FakeAdapter):
+    def __init__(self, failure):
+        super().__init__()
+        self.failure = failure
+
+    def size_grid_schema(self, account, category_id, *, template_attributes):
+        raise self.failure
+
+
+class UncertainCreateAdapter(FakeAdapter):
+    def create_size_grid(self, account, preview):
+        self.create_calls += 1
+        raise MercadoUncertainTransportError(
+            MercadoUncertainReasonKind.TIMEOUT,
+            "synthetic response lost",
+            method="POST",
+            endpoint="catalog/charts",
+        )
+
+
 def setup(tmp_path, *, role=Role.PUBLISHER, adapter=None):
     database = SQLiteDatabase(tmp_path / "size-grid.sqlite")
     database.migrate()
@@ -141,6 +175,48 @@ def create_draft(service, context):
         name="Tallas tienda", template_attributes={"GENDER": "female"},
         rows=[{"SIZE": "S", "FILTRABLE_SIZE": ["size-s"], "CHEST_FROM": {"value": 82, "unit": "cm"}}],
         measure_type="BODY_MEASURE")
+
+
+@pytest.mark.parametrize(
+    ("document", "error_type", "reason", "http_status"),
+    [
+        ({"kind": "authentication", "message": "ignored", "details": {"http_status": 401}}, ConfigurationError, "credential_unavailable", 401),
+        ({"kind": "authentication", "message": "ignored", "details": {"http_status": 403}}, ConfigurationError, "credential_unavailable", 403),
+        ({"kind": "rate_limit", "message": "ignored", "details": {"http_status": 429}}, InvalidStateError, "rate_limited", 429),
+        ({"reason": "timeout", "message": "ignored"}, InvalidStateError, "channel_unavailable", None),
+    ],
+)
+def test_adapter_failures_become_safe_platform_errors(tmp_path, document, error_type, reason, http_status):
+    adapter = FailingSchemaAdapter(AdapterFailure(document))
+    _, _, _, _, service, context = setup(tmp_path, adapter=adapter)
+
+    with pytest.raises(error_type) as caught:
+        service.schema(context("schema-key"), "acct-a", "MLC158467")
+
+    assert caught.value.details["reason"] == reason
+    if http_status is not None:
+        assert caught.value.details["http_status"] == http_status
+    if reason == "credential_unavailable":
+        assert str(caught.value) == "无法使用渠道授权，请检查店铺连接后重试"
+    assert "synthetic secret-bearing" not in str(caught.value)
+    assert "message" not in caught.value.details
+
+
+def test_real_mercado_channel_error_is_converted_at_application_boundary(tmp_path):
+    failure = MercadoChannelError(
+        MercadoChannelFailureKind.AUTHENTICATION,
+        "safe adapter message",
+        code="credential_rejected",
+        details={"http_status": 401},
+    )
+    _, _, _, _, service, context = setup(tmp_path, adapter=FailingSchemaAdapter(failure))
+
+    with pytest.raises(ConfigurationError) as caught:
+        service.schema(context("actual-channel-error"), "acct-a", "MLC158467")
+
+    assert caught.value.details["http_status"] == 401
+    assert caught.value.details["reason"] == "credential_unavailable"
+    assert "safe adapter message" not in str(caught.value)
 
 
 def test_draft_preview_are_cas_idempotent_and_audited_in_same_database(tmp_path):
@@ -181,6 +257,22 @@ def test_publish_claim_is_one_shot_and_reconcile_requires_complete_account_scope
     reconciled = service.reconcile(context("reconcile-key"), operation["operation_id"],
                                    expected_version=operation["version"])
     assert reconciled["status"] == "succeeded", reconciled.get("error")
+
+
+def test_converted_transport_failure_stays_unknown_and_is_not_retried(tmp_path):
+    adapter = UncertainCreateAdapter()
+    _, _, _, _, service, context = setup(tmp_path, adapter=adapter)
+    draft = create_draft(service, context)
+    preview = service.preview(context("preview-key"), draft["draft_id"], expected_version=1)["preview"]
+
+    operation = service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                                preview_id=preview["preview_id"])
+    replay = service.publish(context("publish-key"), draft["draft_id"], expected_version=1,
+                             preview_id=preview["preview_id"])
+
+    assert operation["status"] == "unknown"
+    assert replay["operation_id"] == operation["operation_id"]
+    assert adapter.create_calls == 1
 
 
 def test_operation_idempotency_is_bound_to_actor_and_draft_and_replay_skips_remote_schema(tmp_path):

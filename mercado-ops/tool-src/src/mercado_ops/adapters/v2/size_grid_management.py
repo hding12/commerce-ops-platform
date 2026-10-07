@@ -158,7 +158,9 @@ class SizeGridManagement:
             active = self._client.get_active_size_chart_domains(credential_ref=account.credential_ref)
             active_domains = active.get("domains", [])
             enabled = isinstance(domain_id, str) and any(isinstance(item, Mapping) and item.get("domain_id") == domain_id for item in active_domains)
-            base = self._client.get_domain_technical_specs(domain_id) if domain_id else {}
+            base = self._client.get_domain_technical_specs(
+                domain_id, credential_ref=account.credential_ref
+            ) if domain_id else {}
             domain_fields = _attributes(base.get("input", base))
             templates = {aid: field for aid, field in domain_fields.items() if _tagged(field, "grid_template_required")}
             cat_by_id = {item.get("id"): item for item in category_attributes if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
