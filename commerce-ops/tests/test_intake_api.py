@@ -1667,6 +1667,25 @@ def test_review_edit_product_name_passthrough_exact_payload() -> None:
     assert command.context.actor == "bob"
 
 
+def test_review_batch_detail_media_action_passes_through_application_allowlist() -> None:
+    services = Services()
+    services.repo.create(_review_session())
+    app = _build(services)
+    with _client(app, "bob") as client:
+        response = _post_json(
+            client,
+            f"/api/v1/intake/sessions/{SID}/review/actions",
+            {"expected_version": 2, "action": "assign_detail_media_batch",
+             "params": {"media_id": "m-0001", "variant_ids": ["va-1"]}},
+            _write_headers(app, "bob", idem="rev-batch-detail"),
+        )
+    assert response.status_code == 200
+    assert response.json()["data"]["proposal"]["styles"][0]["variants"][0]["detail_media_ids"] == ["m-0001"]
+    command = services.review.calls[0]
+    assert command.action is ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH
+    assert command.params == {"media_id": "m-0001", "variant_ids": ["va-1"]}
+
+
 def test_review_rename_style_allows_existing_style_id_click_target() -> None:
     """非派生动作按 ReviewAction 白名单透传；现有对象 ID 作为点击目标可提交。"""
     services = Services()

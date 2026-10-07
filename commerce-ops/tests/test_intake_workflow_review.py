@@ -370,7 +370,7 @@ def test_action_whitelist_string_tokens_are_stable():
         "delete_style", "create_variant", "rename_variant", "delete_variant",
         "move_variant", "merge_variants", "split_variant",
         "edit_variant_color", "edit_variant_size",
-        "assign_media", "unassign_media", "reorder_media", "reorder_unused_media",
+        "assign_media", "assign_detail_media_batch", "unassign_media", "reorder_media", "reorder_unused_media",
         "switch_product_type", "refresh_validation", "recover_proposal",
         "create_manual_proposal", "auto_repair_fields", "resolve_field",
     }
@@ -775,6 +775,74 @@ def test_exactly_one_save_per_successful_action():
         session=repo.current("isn-0001")))
     assert updated.version == 4
     assert repo.save_count == 1
+
+
+def test_batch_detail_media_assigns_all_targets_in_one_cas_and_skips_existing():
+    repo = _FakeSessions(); repo.seed(review_session())
+    updated = _service(repo).execute(make_command(
+        action=ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH,
+        params={"media_id": "d_1", "variant_ids": ["va_1", "va_2"]},
+        session=repo.current("isn-0001")))
+    assert updated.version == 4
+    assert _variant_of(updated.proposal, "va_1").detail_media_ids == ("d_1",)
+    assert _variant_of(updated.proposal, "va_2").detail_media_ids == ("d_2", "d_1")
+    assert repo.save_count == 1
+
+
+@pytest.mark.parametrize(
+    "params,reason",
+    [
+        ({"media_id": "d_1", "variant_ids": []}, "empty"),
+        ({"media_id": "d_1", "variant_ids": ["va_1", "va_1"]}, "duplicate_variant"),
+    ],
+)
+def test_batch_detail_media_rejects_empty_or_duplicate_targets_without_save(params, reason):
+    repo = _FakeSessions(); repo.seed(review_session())
+    error = ConflictError if reason == "duplicate_variant" else InvalidArgumentError
+    with pytest.raises(error) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH,
+            params=params,
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == reason
+    assert repo.save_count == 0
+
+
+def test_batch_detail_media_resolves_every_target_before_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(NotFoundError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH,
+            params={"media_id": "d_1", "variant_ids": ["va_1", "forged"]},
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == "unknown_variant"
+    assert repo.save_count == 0
+
+
+def test_batch_detail_media_rejects_unknown_media_without_save():
+    repo = _FakeSessions(); repo.seed(review_session())
+    with pytest.raises(NotFoundError) as exc:
+        _service(repo).execute(make_command(
+            action=ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH,
+            params={"media_id": "forged-media", "variant_ids": ["va_1", "va_2"]},
+            session=repo.current("isn-0001")))
+    assert exc.value.details["reason"] == "unknown_media"
+    assert repo.save_count == 0
+
+
+def test_batch_detail_media_obeys_viewer_and_expected_version_gates():
+    repo = _FakeSessions(); repo.seed(review_session())
+    command_args = {
+        "action": ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH,
+        "params": {"media_id": "d_1", "variant_ids": ["va_1"]},
+        "session": repo.current("isn-0001"),
+    }
+    with pytest.raises(PermissionDeniedError):
+        _service(repo).execute(make_command(**command_args, context=_viewer_context()))
+    with pytest.raises(ConflictError) as exc:
+        _service(repo).execute(make_command(**command_args, expected_version=2))
+    assert exc.value.details["reason"] == "version_mismatch"
+    assert repo.save_count == 0
 
 
 # ---------------------------------------------------------------------------

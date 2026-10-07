@@ -122,6 +122,7 @@ from .contracts import (
     collapse_ai_singleton_styles,
 )
 from .sku_preflight import preflight_sku_allocation
+from . import review as intake_review
 
 # ---------------------------------------------------------------------------
 # 稳定 details.reason（追加须 Codex 审核；错误不回显输入正文）
@@ -847,6 +848,11 @@ def compile_intake_apply(
     product = _parse_product(product_doc)
     evidence = _build_media_evidence(proposal, product, facts)
     _validate_product(product, definition, evidence)
+    # Coverage is a V2 intake invariant even when a future Product Type definition
+    # relaxes its media schema. Use the same pure structural diagnosis as the UI.
+    if intake_review.diagnose_structure(proposal):
+        raise _invalid_state("proposal", _REASON_PROPOSAL_HAS_ERRORS,
+                             "the proposal still has unresolved errors")
 
     sku_request = _build_sku_request(
         proposal=proposal,
@@ -929,7 +935,14 @@ def _require_review_session(
                              _REASON_SOURCE_REVISION_NOT_ALLOWED,
                              "a first product apply for a new product must "
                              "not carry a source revision")
-    if proposal.errors:
+    # These two codes are derived from current bindings. Ignore an old persisted copy;
+    # ProductValidator and the shared structural diagnosis below still block any
+    # coverage that is currently missing.
+    persisted_errors = tuple(
+        code for code in proposal.errors
+        if code not in intake_review.MEDIA_COVERAGE_DIAGNOSTIC_CODES
+    )
+    if persisted_errors:
         raise _invalid_state("proposal", _REASON_PROPOSAL_HAS_ERRORS,
                              "the proposal still has unresolved errors")
     if proposal.warnings and not warnings_confirmed:

@@ -39,6 +39,7 @@ workspace / secrets / state / 媒体 / 网络 / 数据库。
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -121,6 +122,7 @@ from commerce_ops.application.intake.compile import (
     _REASON_SOURCE_REVISION_NOT_ALLOWED,
     _REASON_WARNINGS_NOT_CONFIRMED,
 )
+import commerce_ops.application.intake.compile as compile_module
 from commerce_ops.application.intake.sku_preflight import (
     SKU_PREFLIGHT_DUPLICATE_CODE,
 )
@@ -705,6 +707,36 @@ def test_compile_rejects_proposal_errors() -> None:
     request = compile_request(proposal=pproposal(errors=("structure_malformed",)))
     with pytest.raises(InvalidStateError) as exc:
         compile_ok(review=request.session)
+    assert exc.value.details["reason"] == _REASON_PROPOSAL_HAS_ERRORS
+
+
+def test_compile_ignores_stale_media_coverage_error_after_repair() -> None:
+    proposal = pproposal(errors=("variant_missing_detail_media",))
+    prepared = compile_ok(proposal=proposal)
+    assert prepared.product_key == "calzas-rojas"
+
+
+def test_compile_recomputes_media_coverage_and_blocks_current_missing_detail() -> None:
+    proposal = pproposal(
+        styles=(pstyle(variants=(pvariant(detail=()),)),),
+        errors=("variant_missing_detail_media",),
+    )
+    with pytest.raises(ValidationFailedError) as exc:
+        compile_ok(proposal=proposal, plan=single_identity())
+    assert "media_insufficient_details" in {
+        issue["code"] for issue in exc.value.details["fields"]
+    }
+
+
+def test_compile_keeps_media_coverage_gate_when_product_type_validator_relaxes_it(monkeypatch) -> None:
+    proposal = pproposal(styles=(pstyle(variants=(pvariant(detail=()),)),))
+    monkeypatch.setattr(
+        compile_module.ProductValidator,
+        "validate",
+        lambda self, product, definition, media_evidence: SimpleNamespace(ok=True, issues=()),
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        compile_ok(proposal=proposal, plan=single_identity())
     assert exc.value.details["reason"] == _REASON_PROPOSAL_HAS_ERRORS
 
 

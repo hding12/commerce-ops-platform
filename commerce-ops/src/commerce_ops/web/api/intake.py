@@ -183,10 +183,7 @@ _REASON_MISSING_PARAM = "missing_param"
 _REASON_UNKNOWN_PRODUCT_TYPE = "unknown_product_type"
 
 # 这些结构码由当前 Proposal 结构实时派生；公开投影不得继续显示已修复的旧码。
-_STRUCTURE_DIAGNOSTIC_CODES = frozenset({
-    "variant_missing_hero_media",
-    "variant_missing_detail_media",
-})
+_STRUCTURE_DIAGNOSTIC_CODES = intake_review.MEDIA_COVERAGE_DIAGNOSTIC_CODES
 _SKU_PREFLIGHT_DIAGNOSTIC_CODE = "sku_preflight_duplicate"
 
 

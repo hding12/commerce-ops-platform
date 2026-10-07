@@ -89,6 +89,10 @@ _ABANDONABLE_STATUSES = frozenset(
 )
 _MANUAL_PROPOSAL_STATUSES = frozenset({IntakeSessionStatus.DRAFT})
 _BINDABLE_ROLES = frozenset({MediaRole.HERO, MediaRole.DETAIL})
+MEDIA_COVERAGE_DIAGNOSTIC_CODES = frozenset({
+    "variant_missing_hero_media",
+    "variant_missing_detail_media",
+})
 
 
 def _invalid_state(message: str, *, reason: str) -> InvalidStateError:
@@ -963,6 +967,73 @@ def assign_media(
     return _rebuild(session, at=at, proposal=new_proposal)
 
 
+def assign_detail_media_batch(
+    session: IntakeSession,
+    *,
+    media_id: object,
+    variant_ids: object,
+    at: object = None,
+) -> IntakeSession:
+    """将一张详情图一次性绑定到多个 Variant。
+
+    所有 ID 和目标会在构造新 Proposal 前完整校验，避免部分更新。已存在于目标
+    Variant 的绑定保持原位；新绑定按传入 Variant 顺序追加。该动作始终形成一次
+    Session 变更，以便 UI 的确认操作具有单一 CAS/version 边界。
+    """
+    _require_editable(session)
+    proposal = _proposal_of(session)
+    media = _clean_id(media_id, "media_id")
+    if isinstance(variant_ids, (str, bytes)) or not isinstance(variant_ids, (list, tuple)):
+        raise InvalidArgumentError(
+            "variant_ids must be a non-empty sequence",
+            details={"field": "variant_ids", "reason": "invalid_type"},
+        )
+    if not variant_ids:
+        raise InvalidArgumentError(
+            "variant_ids must not be empty",
+            details={"field": "variant_ids", "reason": "empty"},
+        )
+    cleaned_ids: list[str] = []
+    seen: set[str] = set()
+    for item in variant_ids:
+        variant_token = _clean_id(item, "variant_id")
+        if variant_token in seen:
+            raise _conflict("variant_ids must not contain duplicates", reason="duplicate_variant")
+        seen.add(variant_token)
+        cleaned_ids.append(variant_token)
+
+    # Resolve every target before creating any replacement object.
+    target_indices: list[tuple[int, int]] = []
+    for variant_token in cleaned_ids:
+        style_index, variant_index, _style, _variant = _find_variant(proposal, variant_token)
+        target_indices.append((style_index, variant_index))
+
+    known_media = _bound_media_ids(proposal.styles) | set(proposal.unused_media_ids)
+    if media not in known_media:
+        raise _not_found("media is not part of this proposal", reason="unknown_media")
+
+    styles = list(proposal.styles)
+    for (style_index, variant_index), variant_token in zip(target_indices, cleaned_ids):
+        style = styles[style_index]
+        variant = style.variants[variant_index]
+        if media in variant.detail_media_ids:
+            continue
+        updated_variant = _copy_variant(
+            variant, detail_media_ids=variant.detail_media_ids + (media,)
+        )
+        styles[style_index] = _copy_style(
+            style,
+            variants=_replace_item(style.variants, variant_index, updated_variant),
+        )
+
+    new_proposal = _copy_proposal(
+        proposal,
+        styles=tuple(styles),
+        unused_media_ids=tuple(item for item in proposal.unused_media_ids if item != media),
+    )
+    return _rebuild(session, at=at, proposal=new_proposal)
+
+
 def append_media_to_variant(
     session: IntakeSession,
     *,
@@ -1567,6 +1638,7 @@ __all__ = [
     "merge_variants",
     "split_variant",
     "assign_media",
+    "assign_detail_media_batch",
     "append_media_to_variant",
     "unassign_media",
     "reorder_media",
@@ -1575,5 +1647,6 @@ __all__ = [
     "mark_applied",
     "abandon_session",
     "diagnose_structure",
+    "MEDIA_COVERAGE_DIAGNOSTIC_CODES",
     "StructureIssue",
 ]

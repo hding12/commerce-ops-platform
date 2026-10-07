@@ -36,7 +36,7 @@ Apply 不经过本模块，继续直接使用既有 ``IntakeApplyService``（S3-
   其中 ``current`` 只能是 ``null``（清空为不适用）或**恰含** ``code`` /
   ``label_es`` 的对象（解析为 ``ControlledValue``）；AI 原始建议 / 依据 /
   置信度 / 警告 / ``manually_edited`` 由 ``review`` 领域函数保留。
-- 媒体编辑：主图 / 详情图分配（assign）、解绑（unassign）、角色内排序
+- 媒体编辑：主图 / 详情图分配（assign，含详情图批量分配）、解绑（unassign）、角色内排序
   （reorder）、未采用素材排序（reorder_unused）。
 - ``switch_product_type``（进入 NEEDS_REGENERATION，禁止 Apply）与
   ``refresh_validation``（由确定性校验器刷新 Proposal 级问题码）。
@@ -164,6 +164,7 @@ class ReviewAction(StrEnum):
     EDIT_VARIANT_SIZE = "edit_variant_size"
     # 媒体编辑
     ASSIGN_MEDIA = "assign_media"
+    ASSIGN_DETAIL_MEDIA_BATCH = "assign_detail_media_batch"
     UNASSIGN_MEDIA = "unassign_media"
     REORDER_MEDIA = "reorder_media"
     REORDER_UNUSED_MEDIA = "reorder_unused_media"
@@ -250,6 +251,10 @@ _ACTION_SPECS: Mapping[ReviewAction, Mapping[str, tuple[bool, str]]] = {
         "media_id": (True, _STR),
         "variant_id": (True, _STR),
         "role": (True, _STR),
+    },
+    ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH: {
+        "media_id": (True, _STR),
+        "variant_ids": (True, _STR_LIST),
     },
     ReviewAction.UNASSIGN_MEDIA: {
         "media_id": (True, _STR),
@@ -461,6 +466,7 @@ _TRANSITIONS: Mapping[ReviewAction, Callable[..., IntakeSession]] = {
     ReviewAction.EDIT_VARIANT_COLOR: review.edit_variant_color,
     ReviewAction.EDIT_VARIANT_SIZE: review.edit_variant_size,
     ReviewAction.ASSIGN_MEDIA: review.assign_media,
+    ReviewAction.ASSIGN_DETAIL_MEDIA_BATCH: review.assign_detail_media_batch,
     ReviewAction.UNASSIGN_MEDIA: review.unassign_media,
     ReviewAction.REORDER_MEDIA: review.reorder_media,
     ReviewAction.REORDER_UNUSED_MEDIA: review.reorder_unused_media,
