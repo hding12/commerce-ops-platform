@@ -29,3 +29,12 @@
 ## 运营说明
 
 品牌字段为 Genérica 不等于获得品牌销售授权；平台若识别品牌限制，应核对商品实际品牌及授权，不能用改通用品牌绕过。类目错误须基于真实用途、结构及平台证据重新判断，不能仅以是否看见罩杯决定。创建时接受和后续审核通过是不同阶段，每次状态必须带观测时间。
+
+## 2026-10-08 验收记录
+
+- 运行源码 `d39cf6632173378e9265f025ce688dbbee8586f4`。`ed9d2f2` 的 Linux 集成 380 passed；后续仅补西语明确措辞与图片位置标签，Linux 前端定向 62 passed，退出码均 0。原有两条依赖弃用警告未涉及本次功能。
+- Linux 命令：`commerce-ops/.venv/bin/python -m pytest -q -p no:cacheprovider`，380 项路径为平台 `test_channel_read_services.py`、`test_product_channels.py`、`test_channel_api.py`、`test_channel_frontend_contracts.py`、`test_machine_channel_api.py`、`test_channel_composition.py` 与 Mercado `test_v2_adapter.py`、`test_v2_observed_fields.py`、`test_v2_moderations.py`；62 项为两个前端文件。全部使用显式临时数据/凭证根、自建合成数据；无生产渠道写测试。
+- 真实浏览器已验：进入自动查询、切换渠道隔离、原因/办法与命中位置展开、forbidden 文案、独立失败历史时间、刷新、空结果不表示通过、单链接详情、西语品牌摘要。最终构建 7 个变更源码/静态文件与源码哈希逐一相符。
+- 正式机器入口只读核对指定两商品的 15 条链接，审核请求均成功。真实商品与店铺细节只在任务受控业务证据中保存，不写入仓库。
+- 13 项绑定门禁通过，部署后 `write_enabled`；两个既有运营账号可写，系统检查 0 errors / 0 warnings，未认证 HTTP 仍返回 401。本次无商品、库存或渠道发布修改。
+- 服务器证据目录：`/tmp/channel-moderation-ed9d2f2`、`/tmp/channel-moderation-d39cf66`，持久门禁 bundle `/var/lib/commerce-ops-evidence/intake-material-d39cf66`（沿用既有部署脚本的目录前缀）。证据仅代表本提交和验收时点。
