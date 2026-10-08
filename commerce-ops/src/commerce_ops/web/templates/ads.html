@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}广告查询{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/ads.css" />{% endblock %}
+
+{% block content %}
+<section class="ads-page" data-ads-root>
+  <header class="page-header ads-header">
+    <div>
+      <p class="eyebrow">Mercado Libre</p>
+      <h1>广告查询</h1>
+      <p class="muted">当前支持查询与导出。广告指标可能存在平台统计延迟；页面展示本次查询时间与数据状态。</p>
+    </div>
+    <span class="badge badge-neutral">只读</span>
+  </header>
+
+  <form class="ads-filters panel" data-ads-filters>
+    <label>广告账号
+      <select name="account_key" data-account-select required>
+        <option value="">正在载入账号…</option>
+      </select>
+    </label>
+    <label>开始日期
+      <input name="date_from" type="date" data-date-from required />
+    </label>
+    <label>结束日期
+      <input name="date_to" type="date" data-date-to required />
+    </label>
+    <button class="button button-primary" type="submit" data-refresh>查询</button>
+  </form>
+
+  <p class="ads-status" data-status role="status" aria-live="polite">正在载入可访问的广告账号…</p>
+  <section class="ads-report" data-report hidden>
+    <div class="ads-report-meta panel" data-report-meta></div>
+    <div class="ads-columns">
+      <section class="panel ads-campaigns-panel">
+        <div class="section-heading">
+          <div><h2>广告活动</h2><p class="muted">选择活动查看广告组、商品和每日表现。</p></div>
+        </div>
+        <div class="table-scroll">
+          <table class="ads-table">
+          <thead><tr><th>活动</th><th>状态</th><th>预算</th><th>实际 ROAS</th><th>目标 ROAS</th><th>点击</th><th>花费</th></tr></thead>
+            <tbody data-campaigns></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel ads-detail-panel">
+        <div class="section-heading"><div><h2 data-selected-title>活动详情</h2><p class="muted" data-selected-hint>从左侧选择一个活动。</p></div></div>
+        <div class="ads-subsection"><h3>广告组</h3><div data-groups class="ads-record-list"></div></div>
+        <div class="ads-subsection"><h3>推广商品</h3><div data-items class="ads-items"></div></div>
+        <div class="ads-subsection"><h3>每日表现</h3><div class="table-scroll"><table class="ads-table ads-daily-table"><thead><tr><th>日期</th><th>展示</th><th>点击</th><th>花费</th><th>销售额</th><th>ROAS</th></tr></thead><tbody data-daily></tbody></table></div></div>
+      </section>
+    </div>
+    <section class="panel ads-export-panel">
+      <div><h2>导出当前筛选</h2><p class="muted">CSV 会使用当前账号、日期范围和所选广告活动。</p></div>
+      <div class="ads-export-actions" aria-label="导出报表">
+        <button class="button button-secondary" type="button" data-export="campaigns">广告活动 CSV</button>
+        <button class="button button-secondary" type="button" data-export="groups">广告组 CSV</button>
+        <button class="button button-secondary" type="button" data-export="items">商品 CSV</button>
+        <button class="button button-secondary" type="button" data-export="daily">每日数据 CSV</button>
+      </div>
+    </section>
+  </section>
+</section>
+{% endblock %}
+
+{% block scripts %}<script type="module" src="/static/js/ads.js"></script>{% endblock %}
