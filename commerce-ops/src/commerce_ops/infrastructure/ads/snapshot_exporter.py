@@ -12,10 +12,9 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
+from urllib.parse import parse_qsl, urlsplit
 
 from mercado_ops.core.ads_snapshot import AdsSnapshotRequest, build_ads_snapshot
 from mercado_ops.meli.ads_api import AdsApiClient
@@ -26,9 +25,26 @@ _API_ROOT = "https://api.mercadolibre.com"
 _SITE_ID = "MLC"
 _SITE_TIMEZONE = "America/Santiago"
 _NO_WORKSPACE = "__commerce_ops_no_workspace_io__"
-_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-_MAX_TOTAL_RESPONSE_BYTES = 256 * 1024 * 1024
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_TOTAL_RESPONSE_BYTES = 64 * 1024 * 1024
 _ACCOUNT_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_ADVERTISER_ID = re.compile(r"^[0-9]{1,32}$")
+_ENDPOINTS = (
+    (re.compile(r"/advertising/advertisers\Z"), "discovery"),
+    (re.compile(r"/advertising/MLC/advertisers/[0-9]{1,32}/product_ads/(?:campaigns|ad_groups)/search\Z"), "search"),
+    (re.compile(r"/advertising/MLC/product_ads/campaigns/[0-9]{1,32}\Z"), "campaign_detail"),
+    (re.compile(r"/advertising/MLC/product_ads/campaigns/[0-9]{1,32}/ad_groups/metrics\Z"), "group_daily"),
+    (re.compile(r"/advertising/MLC/product_ads/ad_groups/[0-9]{1,32}/ads\Z"), "group_ads"),
+)
+_QUERY_KEYS = frozenset({"date_from", "date_to", "metrics", "aggregation_type", "limit", "offset", "product_id", "channel"})
+_SAFE_METRICS = frozenset({
+    "clicks", "prints", "ctr", "cost", "cpc", "acos", "organic_units_quantity",
+    "organic_units_amount", "organic_items_quantity", "direct_items_quantity",
+    "indirect_items_quantity", "advertising_items_quantity", "cvr", "roas", "sov",
+    "direct_units_quantity", "indirect_units_quantity", "units_quantity", "direct_amount",
+    "indirect_amount", "total_amount", "impression_share", "top_impression_share",
+    "lost_impression_share_by_budget", "lost_impression_share_by_ad_rank", "acos_benchmark", "tacos",
+})
 
 _ARRAY_KEYS = (
     "advertiser_state_observations",
@@ -87,6 +103,22 @@ _METRIC_FIELDS = frozenset({
     "indirect_items_quantity", "advertising_items_quantity", "organic_units_quantity",
     "organic_units_amount", "organic_items_quantity", "acos", "tacos", "sov", "cvr", "roas",
 })
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _require_finite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise SnapshotExportError("non_finite_number", "广告数据包含无法安全导出的数值。")
+    if isinstance(value, dict):
+        for item in value.values():
+            _require_finite(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _require_finite(item)
+    return value
 
 
 class SnapshotExportError(Exception):
@@ -152,10 +184,24 @@ class MercadoAdsSnapshotExporter:
         status = getattr(getattr(account, "status", None), "value", getattr(account, "status", None))
         channel = getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None))
         site_id = profile.get("site_id", _SITE_ID) if isinstance(profile, Mapping) else None
+        advertiser_bindings = []
+        if isinstance(profile, Mapping):
+            advertiser_bindings = [profile[key] for key in ("advertiser_id", "ads_advertiser_id") if profile.get(key) is not None]
+        if any(isinstance(value, bool) or not _ADVERTISER_ID.fullmatch(str(value)) for value in advertiser_bindings):
+            raise SnapshotExportError("invalid_account", "广告账号绑定的广告主编号无效。")
+        if len({str(value) for value in advertiser_bindings}) > 1:
+            raise SnapshotExportError("invalid_account", "广告账号绑定的广告主编号不一致。")
+        advertiser_binding = advertiser_bindings[0] if advertiser_bindings else None
         if channel != "mercado_libre" or status != "enabled" or not isinstance(account_key, str) or not _ACCOUNT_KEY.fullmatch(account_key):
             raise SnapshotExportError("invalid_account", "广告账号无效或不可用。")
         if not isinstance(credential_ref, str) or not credential_ref or site_id != _SITE_ID:
             raise SnapshotExportError("unsupported_account", "当前广告导出仅支持已启用的智利 Mercado Libre 账号。")
+        try:
+            start_date, end_date = date.fromisoformat(date_from), date.fromisoformat(date_to)
+        except (TypeError, ValueError):
+            raise SnapshotExportError("invalid_period", "广告导出日期范围无效。") from None
+        if start_date.isoformat() != date_from or end_date.isoformat() != date_to or start_date > end_date:
+            raise SnapshotExportError("invalid_period", "广告导出日期范围无效。")
 
         started = self._monotonic()
         call_count = 0
@@ -193,15 +239,15 @@ class MercadoAdsSnapshotExporter:
                     # Keep only the current decoded body in memory; audit hashes remain.
                     client.raw_responses.clear()
                 split = urlsplit(path)
-                if (
-                    split.scheme or split.netloc or split.fragment
-                    or not split.path.startswith("/advertising/")
-                    or "/../" in split.path or "/./" in split.path
-                ):
+                endpoint = next((name for pattern, name in _ENDPOINTS if pattern.fullmatch(split.path)), None)
+                if split.scheme or split.netloc or split.fragment or endpoint is None:
                     raise _AbortCollection("unsupported_resource", "广告导出请求路径无效。")
                 version = headers.get("Api-Version")
                 if version not in {"1", "2"} or set(headers) != {"Api-Version"}:
                     raise _AbortCollection("invalid_request", "广告导出请求配置无效。")
+                if (endpoint == "discovery") != (version == "1"):
+                    raise _AbortCollection("invalid_request", "广告导出请求版本无效。")
+                self._validate_query(endpoint, parse_qsl(split.query, keep_blank_values=True))
                 call_count += 1
                 try:
                     exchange = self._transport.request(
@@ -223,11 +269,12 @@ class MercadoAdsSnapshotExporter:
                 if total_response_bytes > _MAX_TOTAL_RESPONSE_BYTES:
                     raise _AbortCollection("response_budget_exceeded", "导出达到安全数据量上限，未生成完整文件。")
                 try:
-                    body = json.loads(body_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    body = json.loads(body_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     raise _AbortCollection("invalid_upstream_response", "广告平台返回了无法读取的数据。") from None
                 discovered_advertiser_id = self._validate_response_scope(
-                    split.path, body, discovered_advertiser_id
+                    split.path, body, discovered_advertiser_id,
+                    expected_advertiser_id=str(advertiser_binding) if advertiser_binding is not None else None,
                 )
                 guard()
                 response = MeliApiResponse(status=200, body=body, headers=getattr(exchange, "headers", {}), retried=False)
@@ -259,6 +306,7 @@ class MercadoAdsSnapshotExporter:
             safe_snapshot = self._project_snapshot(snapshot)
             safe_snapshot["snapshot_metadata"].update({
                 "channel_account_key": account_key,
+                "store_key": account_key,
                 "display_name": self._safe_text(getattr(account, "display_name", "")),
                 "advertiser_id": snapshot["advertiser_state_observations"][0].get("advertiser_id") if snapshot["advertiser_state_observations"] else None,
                 "raw_response_bodies_included": False,
@@ -290,7 +338,44 @@ class MercadoAdsSnapshotExporter:
         return monotonic()
 
     @staticmethod
-    def _validate_response_scope(path: str, body: Any, advertiser_id: str | None) -> str | None:
+    def _validate_query(endpoint: str, pairs: list[tuple[str, str]]) -> None:
+        if len({key for key, _ in pairs}) != len(pairs) or any(key not in _QUERY_KEYS for key, _ in pairs):
+            raise _AbortCollection("invalid_query", "广告导出请求参数无效。")
+        query = dict(pairs)
+        allowed_by_endpoint = {
+            "discovery": {"product_id"},
+            "search": {"date_from", "date_to", "limit", "offset", "channel"},
+            "campaign_detail": {"date_from", "date_to", "metrics", "aggregation_type", "channel"},
+            "group_daily": {"date_from", "date_to", "metrics", "channel"},
+            "group_ads": {"date_from", "date_to", "metrics", "limit", "offset", "channel"},
+        }
+        if set(query) - allowed_by_endpoint[endpoint]:
+            raise _AbortCollection("invalid_query", "广告导出请求参数无效。")
+        if endpoint == "discovery" and query.get("product_id") != "PADS":
+            raise _AbortCollection("invalid_query", "广告导出请求参数无效。")
+        if endpoint != "discovery":
+            date_from, date_to = query.get("date_from"), query.get("date_to")
+            if not date_from or not date_to or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_from) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_to):
+                raise _AbortCollection("invalid_query", "广告导出日期参数无效。")
+        if "metrics" in query and any(metric not in _SAFE_METRICS for metric in query["metrics"].split(",")):
+            raise _AbortCollection("invalid_query", "广告导出指标参数无效。")
+        if endpoint == "campaign_detail" and query.get("aggregation_type") != "DAILY":
+            raise _AbortCollection("invalid_query", "广告导出聚合参数无效。")
+        if "limit" in query and (not query["limit"].isdigit() or not 1 <= int(query["limit"]) <= 100):
+            raise _AbortCollection("invalid_query", "广告导出分页参数无效。")
+        if "offset" in query and (not query["offset"].isdigit() or int(query["offset"]) > 10_000_000):
+            raise _AbortCollection("invalid_query", "广告导出分页参数无效。")
+        if "channel" in query and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", query["channel"]):
+            raise _AbortCollection("invalid_query", "广告导出渠道参数无效。")
+
+    @staticmethod
+    def _validate_response_scope(
+        path: str,
+        body: Any,
+        advertiser_id: str | None,
+        *,
+        expected_advertiser_id: str | None = None,
+    ) -> str | None:
         """Fail closed if a response crosses the discovered advertiser scope."""
         parts = [part for part in path.split("/") if part]
         if len(parts) == 2 and parts == ["advertising", "advertisers"]:
@@ -298,11 +383,15 @@ class MercadoAdsSnapshotExporter:
             matches = [
                 row for row in rows or ()
                 if isinstance(row, dict) and row.get("site_id") == _SITE_ID
-                and isinstance(row.get("advertiser_id", row.get("id")), (str, int))
+                and not isinstance(row.get("advertiser_id", row.get("id")), bool)
+                and _ADVERTISER_ID.fullmatch(str(row.get("advertiser_id", row.get("id")))) is not None
             ] if isinstance(rows, list) else []
             if len(matches) != 1:
                 raise _AbortCollection("advertiser_scope_invalid", "广告账号对应的广告主无法唯一确认。")
-            return str(matches[0].get("advertiser_id", matches[0].get("id")))
+            discovered_id = str(matches[0].get("advertiser_id", matches[0].get("id")))
+            if expected_advertiser_id is not None and discovered_id != expected_advertiser_id:
+                raise _AbortCollection("advertiser_scope_mismatch", "发现的广告主与账号配置不一致。")
+            return discovered_id
         if "advertisers" in parts:
             try:
                 index = parts.index("advertisers")
@@ -320,10 +409,12 @@ class MercadoAdsSnapshotExporter:
             row_site = row.get("site_id")
             if row_site is not None and row_site != _SITE_ID:
                 raise _AbortCollection("site_scope_mismatch", "广告平台返回了其他站点的数据。")
-            row_advertiser = row.get("advertiser_id")
-            if row_advertiser is not None and advertiser_id is not None and str(row_advertiser) != advertiser_id:
-                raise _AbortCollection("advertiser_scope_mismatch", "广告平台返回了其他广告账号的数据。")
+            for key in ("advertiser_id", "current_advertiser_id"):
+                row_advertiser = row.get(key)
+                if row_advertiser is not None and advertiser_id is not None and str(row_advertiser) != advertiser_id:
+                    raise _AbortCollection("advertiser_scope_mismatch", "广告平台返回了其他广告账号的数据。")
 
+        check_row(body)
         rows = body if isinstance(body, list) else body.get("results", [body])
         if isinstance(rows, list):
             for row in rows:
@@ -333,6 +424,15 @@ class MercadoAdsSnapshotExporter:
                         check_row(nested)
         elif isinstance(rows, dict):
             check_row(rows)
+        if parts[-2:] == ["campaigns", "search"] or parts[-2:] == ["ad_groups", "search"]:
+            id_key = "campaign_id" if parts[-2] == "campaigns" else "ad_group_id"
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    identity = row.get(id_key, row.get("id"))
+                    if identity is not None and _ADVERTISER_ID.fullmatch(str(identity)) is None:
+                        raise _AbortCollection("invalid_entity_id", "广告平台返回了无效的实体编号。")
         if len(parts) >= 5 and "campaigns" in parts and "ad_groups" not in parts:
             campaign_index = parts.index("campaigns")
             expected_campaign = parts[campaign_index + 1] if campaign_index + 1 < len(parts) else None
@@ -354,6 +454,7 @@ class MercadoAdsSnapshotExporter:
 
     @classmethod
     def _project_snapshot(cls, source: dict[str, Any]) -> dict[str, Any]:
+        _require_finite(source)
         metadata = source.get("snapshot_metadata")
         if not isinstance(metadata, dict):
             raise SnapshotExportError("invalid_collector_output", "广告数据结构无效，未生成导出文件。")
@@ -363,6 +464,7 @@ class MercadoAdsSnapshotExporter:
             "status": source.get("status"),
             "snapshot_metadata": {
                 "generated_at": metadata.get("generated_at"),
+                "store_key": metadata.get("store_key"),
                 "site_id": _SITE_ID,
                 "site_timezone": _SITE_TIMEZONE,
                 "period": metadata.get("period"),

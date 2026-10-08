@@ -21,14 +21,17 @@ class TokenProvider:
         return self.token
 
 
-def synthetic_account() -> ChannelAccount:
+def synthetic_account(advertiser_id=None) -> ChannelAccount:
+    profile = {"site_id": "MLC"}
+    if advertiser_id is not None:
+        profile["advertiser_id"] = advertiser_id
     return ChannelAccount(
         channel=Channel.MERCADO_LIBRE,
         channel_account_key="test-ads-account",
         display_name="Synthetic Ads Account",
         status=ChannelAccountStatus.ENABLED,
         credential_ref="credential-test-ref",
-        config_profile={"site_id": "MLC"},
+        config_profile=profile,
     )
 
 
@@ -45,7 +48,7 @@ class SnapshotTransport:
         elif path.endswith("/product_ads/campaigns/search"):
             body = {"results": [{"id": 10, "name": "Synthetic campaign", "status": "active", "campaign_id": 10, "advertiser_id": 71, "private_unapproved_field": "discard"}], "paging": {"offset": int(query["offset"][0]), "limit": int(query["limit"][0]), "total": 1}}
         elif path.endswith("/product_ads/ad_groups/search"):
-            body = {"results": [{"id": 20, "campaign_id": 10, "advertiser_id": 71, "title": "Synthetic group", "status": "active"}], "paging": {"offset": int(query["offset"][0]), "limit": int(query["limit"][0]), "total": 1}}
+            body = {"results": [{"id": 20, "campaign_id": 10, "advertiser_id": 71, "current_advertiser_id": 71, "original_advertiser_id": 72, "title": "Synthetic group", "status": "active"}], "paging": {"offset": int(query["offset"][0]), "limit": int(query["limit"][0]), "total": 1}}
         elif path.endswith("/product_ads/campaigns/10"):
             body = {"results": [{"date": "2026-09-01", "clicks": 2, "prints": 4, "impression_share": 0, "top_impression_share": 0.37, "lost_impression_share_by_budget": None, "lost_impression_share_by_ad_rank": 0.25, "acos_benchmark": 0.15, "unapproved_metric": "discard"}]}
         elif path.endswith("/campaigns/10/ad_groups/metrics"):
@@ -85,11 +88,13 @@ def test_snapshot_export_preserves_daily_attribution_raw_health_and_safe_audits(
     assert snapshot["schema_version"] == 2
     assert snapshot["status"] == "SUCCESS"
     assert snapshot["snapshot_metadata"]["channel_account_key"] == "test-ads-account"
+    assert snapshot["snapshot_metadata"]["store_key"] == "test-ads-account"
     assert snapshot["snapshot_metadata"]["advertiser_id"] == 71
     assert snapshot["snapshot_metadata"]["raw_response_bodies_included"] is False
     assert snapshot["raw_responses"] == []
     assert snapshot["collector_errors"] == []
     assert snapshot["campaign_daily_metric_observations"][0]["metric_date"] == "2026-09-01"
+    assert snapshot["ad_group_state_observations"][0]["original_advertiser_id"] == 72
     campaign = snapshot["campaign_daily_metric_observations"][0]
     assert campaign["impression_share_api_raw"] == 0
     assert campaign["top_impression_share_api_raw"] == 0.37
@@ -166,13 +171,87 @@ def test_cross_advertiser_rows_are_rejected_before_being_exported():
         def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
             if urlsplit(url).path.endswith("/product_ads/campaigns/search"):
                 self.calls.append((method, url, dict(headers), body_bytes))
-                body = {"results": [{"id": 10, "advertiser_id": 999}], "paging": {"offset": 0, "limit": 100, "total": 1}}
+                body = {"results": [{"id": 10, "current_advertiser_id": 999, "original_advertiser_id": 71}], "paging": {"offset": 0, "limit": 100, "total": 1}}
                 return HttpExchange(status=200, headers={}, body_bytes=json.dumps(body).encode())
             return super().request(method, url, headers=headers, body_bytes=body_bytes, timeout_seconds=timeout_seconds)
 
     with pytest.raises(SnapshotExportError) as exc:
         collect(exporter(WrongAdvertiserTransport()))
     assert exc.value.code == "advertiser_scope_mismatch"
+
+
+def test_discovery_must_match_account_advertiser_binding():
+    transport = SnapshotTransport()
+    progress = []
+    adapter = exporter(transport)
+    with pytest.raises(SnapshotExportError) as exc:
+        adapter.collect(
+            synthetic_account(advertiser_id="72"), date_from="2026-09-01", date_to="2026-09-01",
+            on_progress=progress.append, check_access=lambda: None, cancelled=lambda: False,
+        )
+    assert exc.value.code == "advertiser_scope_mismatch"
+    assert len(transport.calls) == 1
+
+
+def test_malicious_returned_campaign_id_is_rejected_before_it_becomes_a_request_path():
+    class MaliciousCampaignTransport(SnapshotTransport):
+        def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+            if urlsplit(url).path.endswith("/product_ads/campaigns/search"):
+                self.calls.append((method, url, dict(headers), body_bytes))
+                body = {"results": [{"id": "10?other=host", "name": "Synthetic", "advertiser_id": 71}], "paging": {"offset": 0, "limit": 100, "total": 1}}
+                return HttpExchange(status=200, headers={}, body_bytes=json.dumps(body).encode())
+            return super().request(method, url, headers=headers, body_bytes=body_bytes, timeout_seconds=timeout_seconds)
+
+    transport = MaliciousCampaignTransport()
+    with pytest.raises(SnapshotExportError) as exc:
+        collect(exporter(transport))
+    assert exc.value.code == "invalid_entity_id"
+    assert len(transport.calls) == 2
+
+
+def test_non_finite_json_number_is_rejected_without_exposing_payload():
+    class NonFiniteTransport:
+        def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+            return HttpExchange(
+                status=200, headers={},
+                body_bytes=b'{"advertisers":[{"advertiser_id":71,"site_id":"MLC"}],"value":NaN}',
+            )
+
+    with pytest.raises(SnapshotExportError) as exc:
+        collect(exporter(NonFiniteTransport()))
+    assert exc.value.code == "invalid_upstream_response"
+    assert "NaN" not in str(exc.value)
+
+
+def test_exponent_overflow_is_rejected_before_export_payload_is_returned():
+    class OverflowTransport(SnapshotTransport):
+        def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+            if urlsplit(url).path.endswith("/product_ads/campaigns/10"):
+                self.calls.append((method, url, dict(headers), body_bytes))
+                return HttpExchange(status=200, headers={}, body_bytes=b'{"results":[{"date":"2026-09-01","clicks":1e999}]}')
+            return super().request(method, url, headers=headers, body_bytes=body_bytes, timeout_seconds=timeout_seconds)
+
+    with pytest.raises(SnapshotExportError) as exc:
+        collect(exporter(OverflowTransport()))
+    assert exc.value.code == "non_finite_number"
+
+
+def test_arbitrary_campaign_path_and_query_are_rejected_before_transport(monkeypatch):
+    import commerce_ops.infrastructure.ads.snapshot_exporter as snapshot_module
+
+    transport = SnapshotTransport()
+
+    def malicious_collector(request, *, client, now):
+        return client.campaign_detail(
+            "MLC", "10/../../evil?other=host", date_from="2026-09-01", date_to="2026-09-01",
+            metrics="clicks", aggregation_type="DAILY",
+        )
+
+    monkeypatch.setattr(snapshot_module, "build_ads_snapshot", malicious_collector)
+    with pytest.raises(SnapshotExportError) as exc:
+        collect(exporter(transport))
+    assert exc.value.code == "unsupported_resource"
+    assert transport.calls == []
 
 
 def test_upstream_401_does_not_leak_body_token_or_workspace_details():
