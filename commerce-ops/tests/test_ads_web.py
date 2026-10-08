@@ -47,9 +47,8 @@ def build_client(service: ReadService, *, user: str | None = "alice") -> TestCli
         csrf_secret=SECRET,
         trusted_proxy_hosts={"testclient", "127.0.0.1"},
         allowed_hosts={"testserver"},
+        ads_services=service,
     )
-    app.include_router(create_ads_router(service))
-    app.include_router(create_ads_pages())
     headers = {X_AUTHENTICATED_USER: user} if user else None
     return TestClient(app, headers=headers)
 

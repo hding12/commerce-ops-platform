@@ -158,3 +158,25 @@ def test_account_credential_rebinding_does_not_reuse_previous_snapshot():
     service._gateway.error = RuntimeError("offline")
     report = service.report(_context(), "ml-one", **query)
     assert report["status"] == "error"
+
+
+def test_grant_revoked_during_upstream_query_does_not_return_or_cache_data():
+    service = _service()
+    original = service._gateway.fetch
+    def revoke_during_fetch(*args, **kwargs):
+        service._store.allowed.clear()
+        return original(*args, **kwargs)
+    service._gateway.fetch = revoke_during_fetch
+    with pytest.raises(PermissionDeniedError):
+        service.report(_context(), "ml-one", date_from="2026-10-01", date_to="2026-10-08")
+    assert not service._store.saved
+
+
+def test_upstream_permission_error_has_actionable_safe_message():
+    class Unavailable(Exception):
+        code = "upstream_http_error"
+        http_status = 403
+    service = _service(error=Unavailable("secret response must not escape"))
+    report = service.report(_context(), "ml-one", date_from="2026-10-01", date_to="2026-10-08")
+    assert "Publicidad" in report["message"]
+    assert "secret" not in report["message"]

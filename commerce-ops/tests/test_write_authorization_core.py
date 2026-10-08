@@ -1248,7 +1248,8 @@ def test_runtime_health_source_healthy_and_lock_detection(tmp_path) -> None:
     )
     health = health_source.snapshot()
     assert health.schema_current is True
-    assert health.database_version == 24 and health.registry_version == 24
+    from commerce_ops.infrastructure.sqlite.migrations import current_schema_version
+    assert health.database_version == current_schema_version() and health.registry_version == current_schema_version()
     assert health.layout_safe is True
     assert health.integrity_ok is True and health.foreign_keys_ok is True
     assert health.pending_journal_count == 0 and health.needs_review_journal_count == 0
@@ -1335,6 +1336,8 @@ def test_runtime_binding_probe_derives_deterministic_binding(tmp_path) -> None:
     )
     binding = probe.current_binding()
     from commerce_ops.application.acceptance import Binding
+    from commerce_ops.infrastructure.sqlite.migrations import get_migrations
+    head = get_migrations()[-1]
 
     expected = Binding.from_mapping(
         {
@@ -1347,8 +1350,8 @@ def test_runtime_binding_probe_derives_deterministic_binding(tmp_path) -> None:
             "data_root": {
                 "realpath_hash": data_root_realpath_hash(config.data_root),
                 "data_root_id": data_root_id_of(data_root_realpath_hash(config.data_root)),
-                "db_schema_version": "24",
-                "migration_head": "24:create-intake-deferred-reviews",
+                "db_schema_version": str(head.version),
+                "migration_head": f"{head.version}:{head.name}",
             },
         }
     )

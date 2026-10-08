@@ -912,6 +912,7 @@ class Runtime:
         media_services: Any | None = None,
         inventory_services: Any | None = None,
         channel_services: Any | None = None,
+        ads_services: Any | None = None,
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
         source_description: Any | None = None,
@@ -1080,6 +1081,9 @@ class Runtime:
                             "expected": expected.__name__,
                         },
                     )
+        if ads_services is None and require_all_groups:
+            from commerce_ops.cli.ads_composition import build_ads_read_service
+            ads_services = build_ads_read_service(self)
         if media_services is None:
             media_services = build_media_api_services(self)
         if inventory_services is None:
@@ -1112,6 +1116,7 @@ class Runtime:
             media_services=media_services,
             inventory_services=inventory_services,
             channel_services=channel_services,
+            ads_services=ads_services,
             product_catalog=product_catalog,
             product_structure=product_structure,
             source_description=source_description,
@@ -1156,6 +1161,7 @@ class WebDependencies:
     media_services: Any | None = None
     inventory_services: Any | None = None
     channel_services: Any | None = None
+    ads_services: Any | None = None
     # S7 商品库修复：商品目录页面组注入（production = ``Runtime.product_catalog_query``；
     # 确实注入时 ``create_app`` 同时注册列表页与 ``/products/{product_key}`` 落地页）。
     product_catalog: Any | None = None
@@ -1179,6 +1185,7 @@ class WebDependencies:
             "media_services": self.media_services,
             "inventory_services": self.inventory_services,
             "channel_services": self.channel_services,
+            "ads_services": self.ads_services,
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,
             "source_description": self.source_description,

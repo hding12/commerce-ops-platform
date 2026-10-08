@@ -37,6 +37,6 @@ def test_upgrade_preserves_old_schema_and_rows_and_backup_restores_v22(tmp_path,
     restored = SQLiteDatabase(tmp_path / 'backup.sqlite')
     assert restored.schema_version() == 22
     monkeypatch.setattr(migrations_module, 'MIGRATIONS', latest)
-    assert database.migrate() == (24,)
-    assert restored.migrate() == (23, 24)
-    assert restored.schema_version() == 24
+    assert database.migrate() == tuple(m.version for m in latest[23:])
+    assert restored.migrate() == tuple(m.version for m in latest[22:])
+    assert restored.schema_version() == latest[-1].version

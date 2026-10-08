@@ -200,7 +200,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - Admin：全部能力 + 用户管理、系统配置、凭证管理、危险维护操作（备份/恢复/迁移/Doctor/审计查看）。
 - Capability 基础集合（角色只是固定组合）：`read`、`product.write`、`pricing.write`、`ai.invoke`、`channel.sync`、`channel.publish`、`admin`。
 - 当前上架运营模块对所有角色可见、可查看全部 Channel Account，不做账号级数据隔离；需区分“可以进入模块”与“可以执行发布动作”。
-- 未来 Ads 模块单独定义模块权限并可限制到具体 Channel Account（本期不实现）。
+- Ads 模块按 2026-10-08 用户批准方案扩展：独立账号授权，首批只读查询/导出；Admin 显式授予账号读取范围，非 Admin 必须同时拥有 READ 与该账号 grant。机器凭证不扩权，远端写入等待官方合同且仅 Admin 确认。详见 `2026-10-08-ads-module-design.md` 与实施计划。
 
 ### 5.3 用户与角色管理
 
@@ -851,3 +851,5 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - 已核对章节完整性：版本范围与非目标、组件关系、模块边界、数据根与 Git 边界、认证授权、Application/Mutation/Revision、Product-Style-Variant-SKU 与语义 SKU、Product Type 字段系统、入库 AI Proposal/Review/Apply、媒体/Gallery/详情图/主图版本、库存与采购成本、Channel Account/Price/Listing Plan/Member/Submission/Observed Snapshot、发布冻结/幂等/UNKNOWN/取消/库存占用、Mercado/Paris 首版能力、页面信息架构、部署与数据路径、迁移门禁、AI/审计与安全、旧 Task 12/13/14 归并、明确延期项。
 - 关键术语与英文代码与既有决策原文一致；早期候选与最终结论冲突处一律采用最终结论。
 - 本文档仅整理已确认决策；未经 Codex 主代理严格验收，不得视为任务最终完成。
+
+2026-10-08 受控扩展：用户批准先交付独立广告查询与导出模块，并增加 Ads 专用账号授权及观测快照；仅查询现有美客多广告，沿用统一 SQLite/凭证根、Application 入口与维护门禁。原第 20 章 Ads 延期项的查询、导出及账号授权部分由本次方案替代，付费写入仍未开放。

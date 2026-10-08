@@ -87,11 +87,12 @@ class AdsReadService:
         query_key = _query_key(start, end, campaign_id, account)
         try:
             fetched = self._gateway.fetch(account, date_from=start, date_to=end, campaign_id=campaign_id)
+            require_ads_access(context, account_key, grants=self._store, action="read")
             normalized = _normalize_report(fetched)
             report = {"channel_account_key": account_key, "date_from": start, "date_to": end,
                       "campaign_id": campaign_id, "observed_at": observed_at.isoformat(),
                       "status": "partial" if normalized["warnings"] else "fresh",
-                      "message": "部分广告数据暂不可用，详情见 warnings。" if normalized["warnings"] else "",
+                      "message": "部分广告数据暂不可用，请查看下方说明。" if normalized["warnings"] else "",
                       **normalized}
             if report["status"] == "fresh":
                 try:
@@ -101,16 +102,18 @@ class AdsReadService:
             return report
         except (InvalidArgumentError, NotFoundError, PermissionDeniedError):
             raise
-        except Exception:
+        except Exception as exc:
+            require_ads_access(context, account_key, grants=self._store, action="read")
+            explanation = _read_failure_message(exc)
             cached = self._store.load_snapshot(account_key, query_key)
             if cached is not None:
                 stale = deepcopy(cached)
                 stale["status"] = "stale"
-                stale["message"] = "实时查询失败，当前显示该账号与筛选条件下最近一次完整快照。"
+                stale["message"] = explanation + " 当前显示该账号与筛选条件下最近一次完整快照。"
                 return stale
             return {"channel_account_key": account_key, "date_from": start, "date_to": end,
                     "campaign_id": campaign_id, "observed_at": observed_at.isoformat(), "status": "error",
-                    "message": "实时查询失败，且没有该筛选条件的完整快照。", "site_id": None,
+                    "message": explanation + " 没有该筛选条件的完整快照。", "site_id": None,
                     "currency_id": None, "advertiser_id": None, "campaigns": [], "groups": [],
                     "items": [], "daily": [], "warnings": []}
 
@@ -211,3 +214,18 @@ def _csv_cell(value: Any) -> str:
 
 
 __all__ = ["AdsReadService", "AdsAccounts", "AdsGateway", "AdsReadStore"]
+
+
+def _read_failure_message(error: Exception) -> str:
+    code = getattr(error, "code", None)
+    messages = {
+        "advertiser_not_found": "未找到此店铺的 Product Ads 广告账号，请确认店铺已开通广告且应用已获广告读取权限。",
+        "ambiguous_advertiser": "当前授权对应多个广告账号，需要管理员核对账号绑定后查询。",
+        "credential_unavailable": "此店铺的渠道授权暂不可用，请管理员检查凭证或续期。",
+        "unsupported_site": "当前广告模块只支持美客多智利站（MLC）。",
+    }
+    if code in messages:
+        return messages[code]
+    if getattr(error, "http_status", None) in (401, 403):
+        return "美客多拒绝读取，请管理员检查店铺授权及应用的 Publicidad 读取权限。"
+    return "广告查询暂时失败，请稍后重试。"

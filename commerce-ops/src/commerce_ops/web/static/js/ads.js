@@ -52,6 +52,12 @@ if (root) {
     const [year, month, day] = String(date || "").split("-");
     return year && month && day ? `${day}/${month}/${year}` : text(date);
   };
+  const observedTime = (value) => {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "未知" : new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium",
+    }).format(date) + "（北京时间）";
+  };
   const safeThumbnailUrl = (candidate) => {
     if (typeof candidate !== "string" || candidate.length > 2048) return null;
     try {
@@ -75,7 +81,7 @@ if (root) {
     if (!dateFrom.value || !dateTo.value || dateFrom.value > dateTo.value) throw new Error("请检查日期范围。");
   };
   const statusLabel = (value) => ({
-    fresh: "实时数据", stale: "历史快照（本次查询失败）", partial: "部分数据",
+    fresh: "本次查询成功", stale: "历史快照（本次查询失败）", partial: "部分数据",
     error: "查询失败",
   }[value] || "查询状态未知");
   const updateMeta = (report) => {
@@ -83,7 +89,7 @@ if (root) {
     heading.textContent = statusLabel(report.status);
     heading.className = `ads-state ads-state-${text(report.status, "unknown")}`;
     const details = document.createElement("span");
-    details.textContent = `${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${text(report.currency_id, "币种未知")} · 查询时间 ${text(report.observed_at, "未知")}`;
+    details.textContent = `${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${text(report.currency_id, "币种未知")} · 查询时间 ${observedTime(report.observed_at)}`;
     meta.replaceChildren(heading, details);
     if (report.message) {
       const message = document.createElement("p");
@@ -193,6 +199,9 @@ if (root) {
     if (!selectedCampaignId) campaignRows = Array.isArray(report.campaigns) ? report.campaigns : [];
     reportSection.hidden = false;
     updateMeta(report);
+    root.querySelectorAll("[data-export]").forEach((button) => {
+      button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId);
+    });
     renderCampaigns(campaignRows);
     const campaign = campaignRows.find((row) => String(row.id) === selectedCampaignId);
     selectedTitle.textContent = campaign ? text(campaign.name, `活动 ${text(campaign.id)}`) : "活动详情";
@@ -263,7 +272,7 @@ if (root) {
       anchor.download = `ads-${kind}.csv`;
       anchor.click();
       URL.revokeObjectURL(url);
-      setStatus(`已导出${kind} CSV。`, "success");
+      setStatus("CSV 已下载；完整性和数据时间请查看文件内的报表说明。", "success");
     } catch (error) {
       setStatus(error.message || "CSV 导出失败。", "error");
     }

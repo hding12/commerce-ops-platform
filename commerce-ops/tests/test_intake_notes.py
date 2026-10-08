@@ -180,14 +180,14 @@ def _setup(tmp_path, *, audit=None, entries: list[dict[str, object]] | None = No
 
 def test_migration_24_is_append_only_and_creates_separate_review_storage(tmp_path):
     migrations = get_migrations()
-    assert migrations[-2].version == 23
-    assert migrations[-2].name == "create-size-grid-management-state"
-    assert migrations[-1].version == 24
-    assert migrations[-1].name == "create-intake-deferred-reviews"
-    assert [item.version for item in migrations] == list(range(1, 25))
+    assert migrations[22].version == 23
+    assert migrations[22].name == "create-size-grid-management-state"
+    assert migrations[23].version == 24
+    assert migrations[23].name == "create-intake-deferred-reviews"
+    assert [item.version for item in migrations] == list(range(1, len(migrations) + 1))
     database = SQLiteDatabase(tmp_path / "schema.sqlite")
-    assert database.migrate() == tuple(range(1, 25))
-    assert database.schema_version() == 24
+    assert database.migrate() == tuple(item.version for item in migrations)
+    assert database.schema_version() == migrations[-1].version
     conn = database.connect()
     try:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}

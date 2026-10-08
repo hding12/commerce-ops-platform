@@ -9,7 +9,7 @@
     <div>
       <p class="eyebrow">Mercado Libre</p>
       <h1>广告查询</h1>
-      <p class="muted">当前支持查询与导出。广告指标可能存在平台统计延迟；页面展示本次查询时间与数据状态。</p>
+      <p class="muted">当前支持查询与导出。支持近 90 天查询，日期按智利站口径。广告指标可能存在平台统计延迟；页面展示本次查询时间与数据状态。</p>
     </div>
     <span class="badge badge-neutral">只读</span>
   </header>
@@ -39,7 +39,7 @@
         </div>
         <div class="table-scroll">
           <table class="ads-table">
-          <thead><tr><th>活动</th><th>状态</th><th>预算</th><th>实际 ROAS</th><th>目标 ROAS</th><th>点击</th><th>花费</th></tr></thead>
+          <thead><tr><th>活动</th><th>状态</th><th>日均预算</th><th>实际 ROAS</th><th>目标 ROAS</th><th>点击</th><th>花费</th></tr></thead>
             <tbody data-campaigns></tbody>
           </table>
         </div>
@@ -52,7 +52,7 @@
       </section>
     </div>
     <section class="panel ads-export-panel">
-      <div><h2>导出当前筛选</h2><p class="muted">CSV 会使用当前账号、日期范围和所选广告活动。</p></div>
+      <div><h2>导出当前筛选</h2><p class="muted">CSV 会使用当前账号、日期范围和所选广告活动；广告组、商品与每日数据需先选择活动。</p></div>
       <div class="ads-export-actions" aria-label="导出报表">
         <button class="button button-secondary" type="button" data-export="campaigns">广告活动 CSV</button>
         <button class="button button-secondary" type="button" data-export="groups">广告组 CSV</button>

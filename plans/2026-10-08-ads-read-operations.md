@@ -1,0 +1,35 @@
+# 广告查询与导出操作说明
+
+## 用户入口
+
+顶栏「广告」打开 `/ads`，自动读取当前用户可访问的美客多智利站账号，默认近 7 天。选择账号和日期后查询；点击活动查看广告组、实际推广商品（平台缩略图）及每日数据。支持近 90 天的保守查询范围，不承诺可取回更早未采集历史。
+
+导出包括活动、广告组、商品和每日数据四类 CSV；后三类需要先选择活动。文件的 `query_*` 列标注账号、日期、查询时间、fresh/stale/partial 与警告。缺值为空，零值保留；比率沿用 API 原值，不平均比率。日均预算不是单日消费硬上限；指标可能延迟更新，查询时间不代表统计实时性。
+
+查询失败只可使用同一账号绑定、日期和活动条件下的最近完整快照，并显示过期；部分查询不覆盖完整快照。导出失败不会生成伪装成功的空文件。无活动时允许导出含报表元信息的空结果。
+
+本版没有创建、启停、预算/目标、商品调整，也没有机器广告访问入口。所有真实广告请求仅 GET。
+
+## 账号授权
+
+Admin 可查询启用的美客多账号；其他用户必须 READ + 对应账号 grant。账号不存在、被禁用或未获授权时拒绝。默认不向已有用户或机器凭证增加权限。
+
+部署主机的获授权系统维护身份经 CLI 管理本地 grant（不修改美客多应用权限）。以下全部为无效占位示例，替换后执行：
+
+```sh
+commerce-ops ads access list --account-key EXAMPLE_ACCOUNT
+commerce-ops ads access grant --username EXAMPLE_USER --account-key EXAMPLE_ACCOUNT --expected-revision 0 --idempotency-key EXAMPLE_UNIQUE_REQUEST
+commerce-ops ads access revoke --username EXAMPLE_USER --account-key EXAMPLE_ACCOUNT --expected-revision 1 --idempotency-key EXAMPLE_NEW_REQUEST
+```
+
+初次 revision 为 0，后续以 list 查询值为准。过期 revision 拒绝，重放同一幂等请求不重复写。权限变更受维护门禁控制，grant/CAS/幂等记录和审计同事务提交；仅本地权限变化。
+
+无法找到广告账号时，分别检查卖家是否已开通 Product Ads、应用是否具有 Publicidad 读取权限，以及渠道凭证是否有效。不要将应用授权不足误认为没有广告。文档访问申请见 `2026-10-08-ads-api-contract.md`。
+
+## 部署条件
+
+新版本 schema 为 25，在既有统一 SQLite 追加账号授权、幂等与查询快照表；不修改商品、SKU、库存或渠道计划。构建服务时不读取凭证、不发网络请求。
+
+现有 `deploy update` 不负责升级 schema。部署必须有管理 shell，按既有受控流程先维护/一致备份，再升级 schema 24→25，验证旧表和迁移台账、integrity/FK，构建与部署医生检查通过后重新核对原写入授权。不能用受限 commerce-machine 隧道执行部署，也不能只换代码导致旧 schema 服务不可用。
+
+恢复时应先恢复与备份 schema 匹配的软件和数据；旧代码遇到 schema25 会拒绝运行，不能只回滚源码。当前本地验收不等于服务器已部署，实际部署版本以单独部署证据为准。

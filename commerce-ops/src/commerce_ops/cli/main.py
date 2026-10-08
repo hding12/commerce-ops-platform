@@ -357,6 +357,8 @@ def register_default_commands(
         from . import channel_accounts as _channel_accounts
 
         _channel_accounts.register(registrar, context=channel_context)
+        from . import ads as _ads
+        _ads.register(registrar)
     return registrar
 
 

@@ -148,3 +148,5 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 2026-10-07 用户批准入库非必填附加信息可明确延期处理及商品移除入口：成分与视觉纹理使用不同字段，关键 SKU/必填信息不得延期绕过。内部核对备注与原始提案分开持久化，经受控权限、维护门禁、CAS、幂等与原子审计写入，不作为正式属性进入 AI/渠道；正式商品移除采用既有生命周期归档而非物理删除。实施边界见 [方案](plans/2026-10-07-intake-material-and-product-management.md)。
 
 2026-10-08 用户批准错类目停用链接的受控替换：Admin CLI 预览与显式确认后，Worker 核验并删除指定 forbidden 链接；删除确认与旧占用释放同事务完成，新发布保留替代关系和历史。不得将 UNKNOWN/404 当删除成功，不扩展旧机器凭证，不开放通用删除透传。见 [方案](plans/2026-10-08-forbidden-listing-replacement.md)。
+
+2026-10-08 用户批准 Ads 模块先交付查询与 CSV 导出：所有入口经 Ads Application 账号授权；Admin 可查看，其他用户须 READ + 显式账号 grant，机器凭证不扩权。Admin 管理本地账号 grant 仍受维护门禁、CAS、幂等与原子审计约束。平台广告查询只调用 GET；创建、启停、预算/目标和商品调整等待本地站写合同。见 [方案](plans/2026-10-08-ads-module-design.md)。
