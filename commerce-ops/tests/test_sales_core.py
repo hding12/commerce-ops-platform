@@ -221,14 +221,24 @@ def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime)
     db, account, repo = runtime
     context, gate = _worker(), _Gate()
     now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
-    statuses = ("ready_to_ship", "handling", "picked_up", "authorized_by_carrier", "in_hub", "cross_docking", "not_delivered")
+    facts = (
+        ("ready_to_ship", "", "self_service"),
+        ("handling", "", "self_service"),
+        ("ready_to_ship", "picked_up", "cross_docking"),
+        ("ready_to_ship", "authorized_by_carrier", "cross_docking"),
+        ("ready_to_ship", "in_hub", "cross_docking"),
+        ("shipped", "", "self_service"),
+        ("not_delivered", "", "self_service"),
+        ("ready_to_ship", "", "fulfillment"),
+    )
     orders = [{**_order(str(index), shipment_id=f"B{index}"), "account_key": "acct-1"}
-              for index in range(1, len(statuses) + 1)]
+              for index in range(1, len(facts) + 1)]
     repo.upsert_orders("acct-1", orders, now, context=context, write_gate=gate)
-    for index, status in enumerate(statuses, start=1):
+    for index, (status, substatus, logistic_type) in enumerate(facts, start=1):
         expected = "2026-10-09T14:00:00Z" if index % 2 else "2026-10-09T10:00:00Z"
         repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": f"B{index}",
-                                         "status": status, "date_created": "2026-10-09T08:00:00Z",
+                                         "status": status, "substatus": substatus, "logistic_type": logistic_type,
+                                         "date_created": "2026-10-09T08:00:00Z",
                                          "last_updated": "2026-10-09T11:00:00Z",
                                          "expected_dispatch_date": expected, "history": []},
                              now, context=context, write_gate=gate)
@@ -242,7 +252,7 @@ def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime)
     assert ids("in_transit") == {"B3", "B4", "B5", "B6"}
     assert ids("due_soon") == {"B1"}
     assert ids("overdue") == {"B2"}
-    assert ids("all", workbench=True) == {f"B{i}" for i in range(1, 8)}
+    assert ids("all", workbench=True) == {f"B{i}" for i in range(1, 9)}
     assert ids("awaiting_shipment", workbench=True) == {"B1", "B2"}
     order_query = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
                                     search=None, page=1, page_size=20, bucket="awaiting_shipment", now=now)

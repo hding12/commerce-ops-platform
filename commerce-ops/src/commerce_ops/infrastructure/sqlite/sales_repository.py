@@ -668,10 +668,10 @@ __all__ = ["SQLiteSalesRepository"]
 
 _COMPLETED = "lower(status) IN ('delivered','cancelled','canceled','returned','closed')"
 _KNOWN_ORDERS = "lower(status) IN ('confirmed','payment_required','payment_in_process','paid','partially_paid','partially_refunded','cancelled','canceled','invalid','closed')"
-_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','picked_up','authorized_by_carrier','in_hub','cross_docking','delivered','cancelled','canceled','not_delivered','returned')"
+_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned')"
 _TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned')"
-_AWAITING_MERCHANT = "lower(status) IN ('ready_to_ship','handling')"
-_SHIPMENT_IN_TRANSIT = "lower(status) IN ('shipped','in_transit','out_for_delivery','delayed','picked_up','authorized_by_carrier','in_hub','cross_docking')"
+_AWAITING_MERCHANT = "(lower(status) IN ('ready_to_ship','handling') AND coalesce(lower(logistic_type),'')<>'fulfillment' AND coalesce(lower(substatus),'') NOT IN ('picked_up','authorized_by_carrier','in_hub'))"
+_SHIPMENT_IN_TRANSIT = "(lower(status) IN ('shipped','in_transit','out_for_delivery','delayed') OR (lower(status)='ready_to_ship' AND coalesce(lower(substatus),'') IN ('picked_up','authorized_by_carrier','in_hub')))"
 
 
 def _shipment_bucket_sql(bucket: str) -> str:
