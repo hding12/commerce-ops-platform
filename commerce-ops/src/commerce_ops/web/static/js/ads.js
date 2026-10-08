@@ -21,7 +21,30 @@ if (root) {
   let snapshotController = null;
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
-  const metric = (record, key) => text(record?.metrics?.[key]);
+  // Group digits without rounding or converting API decimal strings.
+  const numberText = (value) => text(value).replace(/^(-?)(\d+)(\.\d+)?$/, (_, sign, integer, fraction = "") => sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + fraction);
+  const metric = (record, key) => numberText(record?.metrics?.[key]);
+  const fact = (label, value) => {
+    const pair = document.createElement("span");
+    pair.className = "ads-fact";
+    const name = document.createElement("span");
+    name.className = "ads-fact-label";
+    name.textContent = label;
+    const content = document.createElement("span");
+    content.className = "ads-fact-value";
+    content.textContent = text(value);
+    pair.append(name, content);
+    return pair;
+  };
+  const stateBadge = (value) => {
+    const badge = document.createElement("span");
+    badge.className = "ads-status-badge";
+    const state = String(value || "").toLowerCase();
+    badge.textContent = ({active: "启用", paused: "暂停", inactive: "未启用", deleted: "已删除"})[state] || text(value);
+    badge.dataset.state = state === "active" ? "active" : "neutral";
+    badge.title = text(value);
+    return badge;
+  };
   const rawValue = (value) => value === null || value === undefined || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
   const apiMetricKeys = [
     "clicks", "prints", "cost", "cpc", "ctr", "direct_amount", "indirect_amount", "total_amount",
@@ -55,12 +78,14 @@ if (root) {
     summary.textContent = label;
     details.append(summary);
     const list = document.createElement("dl");
+    list.tabIndex = 0;
+    list.setAttribute("aria-label", "完整指标明细");
     for (const [key, value] of metricEntries(metrics)) {
       const term = document.createElement("dt");
       term.textContent = metricLabels[key] || key;
       term.title = key;
       const description = document.createElement("dd");
-      description.textContent = rawValue(value);
+      description.textContent = numberText(rawValue(value));
       list.append(term, description);
     }
     if (!list.children.length) {
@@ -139,9 +164,9 @@ if (root) {
     const heading = document.createElement("strong");
     heading.textContent = statusLabel(report.status);
     heading.className = `ads-state ads-state-${text(report.status, "unknown")}`;
-    const details = document.createElement("span");
-    details.textContent = `${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${text(report.currency_id, "币种未知")} · 查询时间 ${observedTime(report.observed_at)}`;
-    meta.replaceChildren(heading, details);
+    meta.replaceChildren(heading,
+      fact("统计日期", `${displayDate(report.date_from)} — ${displayDate(report.date_to)}`),
+      fact("币种", report.currency_id), fact("查询时间", observedTime(report.observed_at)));
     if (report.message) {
       const message = document.createElement("p");
       message.textContent = report.message;
@@ -186,17 +211,19 @@ if (root) {
       const identity = document.createElement("div");
       identity.className = "ads-campaign-identity";
       identity.append(button);
-      const subline = document.createElement("span");
-      subline.textContent = `${text(campaign.status)} · 创建 ${observedTime(campaign.date_created)} · 日预算 ${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${text(campaign.budget)}`;
-      identity.append(subline);
+      identity.append(stateBadge(campaign.status));
+      identity.append(fact("日预算", `${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${numberText(campaign.budget)}`));
+      const created = fact("创建时间", observedTime(campaign.date_created));
+      created.classList.add("ads-created-at");
+      identity.append(created);
       nameCell.append(identity);
       row.append(nameCell);
-      cell(row, campaign.metrics?.prints);
-      cell(row, campaign.metrics?.clicks);
-      cell(row, campaign.metrics?.cost);
-      cell(row, campaign.metrics?.total_amount);
-      cell(row, campaign.metrics?.roas);
-      cell(row, campaign.roas_target);
+      cell(row, numberText(campaign.metrics?.prints), "ads-number");
+      cell(row, numberText(campaign.metrics?.clicks), "ads-number");
+      cell(row, numberText(campaign.metrics?.cost), "ads-number");
+      cell(row, numberText(campaign.metrics?.total_amount), "ads-number");
+      cell(row, numberText(campaign.metrics?.roas), "ads-number");
+      cell(row, numberText(campaign.roas_target), "ads-number");
       const actionsCell = document.createElement("td");
       const view = document.createElement("button");
       view.type = "button";
@@ -228,7 +255,10 @@ if (root) {
         metricItem.append(term, value);
         healthList.append(metricItem);
       }
-      healthCell.append(healthList);
+      const healthHeading = document.createElement("span");
+      healthHeading.className = "ads-health-heading";
+      healthHeading.textContent = "健康指标";
+      healthCell.append(healthHeading, healthList);
       healthRow.append(healthCell);
       campaignsBody.append(healthRow);
     }
@@ -245,7 +275,9 @@ if (root) {
     for (const group of rows) {
       const line = document.createElement("p");
       line.className = "ads-record-line";
-      line.textContent = `${text(group.name, `广告组 ${text(group.id)}`)} · ${text(group.type)} · ${text(group.status)}`;
+      const name = document.createElement("strong");
+      name.textContent = text(group.name, `广告组 ${text(group.id)}`);
+      line.append(name, stateBadge(group.status), fact("类型", group.type));
       groups.append(line);
     }
   };
@@ -273,12 +305,13 @@ if (root) {
       copy.append(itemTitle);
       const itemInfo = document.createElement("span");
       itemInfo.className = "ads-item-info";
-      itemInfo.textContent = `${text(item.status)} · ${text(item.currency_id)} ${text(item.price)}`;
+      itemInfo.append(stateBadge(item.status), fact("售价", `${text(item.currency_id)} ${numberText(item.price)}`));
       copy.append(itemInfo);
       card.append(copy);
       for (const key of ["prints", "clicks", "cost", "total_amount", "roas"]) {
         const value = document.createElement("td");
         value.textContent = metric(item, key);
+        value.className = "ads-number";
         card.append(value);
       }
       const metricsCell = document.createElement("td");
@@ -356,7 +389,12 @@ if (root) {
       detailSection.setAttribute("aria-busy", "false");
       const detailMessages = [report.message || "已载入所选活动详情。", `数据时间 ${observedTime(report.observed_at)}`];
       for (const warning of Array.isArray(report.warnings) ? report.warnings : []) detailMessages.push(text(warning));
-      detailStatus.textContent = detailMessages.join(" · ");
+      detailStatus.replaceChildren(...detailMessages.map((message) => {
+        const line = document.createElement("span");
+        line.className = "ads-detail-note";
+        line.textContent = message;
+        return line;
+      }));
       if (report.status === "error") detailStatus.dataset.tone = "error";
       else if (report.status === "partial" || report.status === "stale") detailStatus.dataset.tone = report.status;
       else delete detailStatus.dataset.tone;
