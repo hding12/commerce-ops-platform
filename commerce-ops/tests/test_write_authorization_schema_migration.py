@@ -107,10 +107,10 @@ def _row(path: str) -> sqlite3.Row | None:
 
 def test_registry_preserves_version_17_write_authorization() -> None:
     registered = get_migrations()
-    assert registered[-2].version == 23
-    assert registered[-2].name == "create-size-grid-management-state"
-    assert registered[-1].version == 24
-    assert registered[-1].name == "create-intake-deferred-reviews"
+    assert registered[22].version == 23
+    assert registered[22].name == "create-size-grid-management-state"
+    assert registered[23].version == 24
+    assert registered[23].name == "create-intake-deferred-reviews"
     assert registered[19].version == 20
     assert registered[19].name == "create-catalog-taxonomy-classifications"
     assert registered[18].version == 19
