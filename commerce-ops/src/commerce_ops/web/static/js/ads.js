@@ -257,18 +257,18 @@ if (root) {
       card.className = "ads-item-card";
       const imageUrl = safeThumbnailUrl(item.thumbnail);
       const copy = document.createElement("td");
+      const itemTitle = document.createElement("span");
+      itemTitle.className = "ads-item-title";
       if (imageUrl) {
         const image = document.createElement("img");
         image.src = imageUrl;
         image.alt = "";
         image.loading = "lazy";
         image.referrerPolicy = "no-referrer";
-        copy.append(image);
+        itemTitle.append(image);
       }
       const title = document.createElement("strong");
       title.textContent = text(item.title, `商品 ${text(item.id)}`);
-      const itemTitle = document.createElement("span");
-      itemTitle.className = "ads-item-title";
       itemTitle.append(title);
       copy.append(itemTitle);
       const itemInfo = document.createElement("span");

@@ -49,7 +49,7 @@
 .ads-item-title { display: flex; align-items: center; gap: .65rem; }
 .ads-item-title img { width: 3rem; height: 3rem; flex: 0 0 auto; object-fit: contain; border-radius: .25rem; background: white; }
 .ads-item-title strong { overflow-wrap: anywhere; }
-.ads-item-info { display: block; margin: .25rem 0 0 3.65rem; color: var(--ink-muted, #59616d); font-size: .75rem; }
+.ads-item-info { display: block; margin: .25rem 0 0; color: var(--ink-muted, #59616d); font-size: .75rem; }
 .ads-metric-details { margin-top: .25rem; font-size: .78rem; }
 .ads-metric-details summary { color: var(--link, #205d9b); cursor: pointer; }
 .ads-metric-details dl { display: grid; grid-template-columns: minmax(9rem, 1fr) minmax(5rem, auto); gap: .2rem .7rem; margin: .5rem 0 0; }
