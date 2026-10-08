@@ -4,6 +4,8 @@ from decimal import Decimal
 import pytest
 import csv
 import io
+import hashlib
+import json
 
 from commerce_ops.application.ads.read_service import AdsReadService
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
@@ -98,9 +100,14 @@ def test_failed_query_without_snapshot_returns_error_and_csv_rejects_formulas():
     service = _service(response=_data(campaigns=[{"id": "1", "name": "=HYPERLINK(\"x\")", "status": "active",
         "budget": "100", "roas_target": "2", "strategy": "PROFITABILITY", "currency_id": "CLP",
         "metrics": {"prints": 0, "clicks": 0, "cost": Decimal("0"), "total_amount": None,
-                    "units_quantity": 0, "roas": None, "acos": None, "ctr": None, "cpc": None}}]))
+                    "units_quantity": 0, "roas": None, "acos": None, "ctr": None, "cpc": None},
+        "health": {"impression_share": 0.12, "top_impression_share": 0.23,
+                   "lost_impression_share_by_budget": 0.34, "lost_impression_share_by_ad_rank": 0.45,
+                   "acos_benchmark": 56}}]))
     csv = service.export_csv(_context(), "ml-one", **query)
     assert "'=HYPERLINK" in csv
+    assert "health.impression_share" in csv
+    assert "0.12" in csv and "health.acos_benchmark" in csv
 
 
 def test_csv_has_unique_prefixed_metadata_and_emits_row_for_empty_result():
@@ -158,6 +165,23 @@ def test_account_credential_rebinding_does_not_reuse_previous_snapshot():
     service._gateway.error = RuntimeError("offline")
     report = service.report(_context(), "ml-one", **query)
     assert report["status"] == "error"
+
+
+def test_legacy_snapshot_schema_is_not_reused_for_expanded_metrics_report():
+    account = _account()
+    service = _service(accounts=Accounts(account), error=RuntimeError("offline"))
+    profile = json.dumps(dict(account.config_profile or {}), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    account_scope = hashlib.sha256(f"{account.credential_ref}\0{profile}".encode()).hexdigest()
+    legacy_key = hashlib.sha256(json.dumps(
+        [account_scope, "2026-10-01", "2026-10-08", None],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode()).hexdigest()
+    service._store.snapshots[("ml-one", legacy_key)] = _data(campaigns=[{"id": "legacy"}])
+
+    report = service.report(_context(), "ml-one", date_from="2026-10-01", date_to="2026-10-08")
+
+    assert report["status"] == "error"
+    assert report["campaigns"] == []
 
 
 def test_grant_revoked_during_upstream_query_does_not_return_or_cache_data():

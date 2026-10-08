@@ -17,7 +17,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any, Mapping
@@ -61,10 +61,18 @@ _AD_GROUP_METRICS = (
     "organic_units_quantity,organic_units_amount,organic_items_quantity,"
     "acos,tacos,sov,cvr,roas"
 )
-_REPORT_METRICS = (
-    "prints", "clicks", "cost", "total_amount", "units_quantity",
-    "roas", "acos", "ctr", "cpc",
+_REPORT_METRICS = tuple(dict.fromkeys(
+    field.strip()
+    for field in (_CAMPAIGN_METRICS + "," + _AD_GROUP_METRICS).split(",")
+))
+_CAMPAIGN_HEALTH_FIELDS = (
+    "impression_share",
+    "top_impression_share",
+    "lost_impression_share_by_budget",
+    "lost_impression_share_by_ad_rank",
+    "acos_benchmark",
 )
+_DAILY_REPORT_METRICS = _REPORT_METRICS + _CAMPAIGN_HEALTH_FIELDS
 _IDENTITY = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _ITEM_ID = re.compile(r"^MLC[0-9]{1,24}$")
 
@@ -182,6 +190,11 @@ class MercadoAdsReader:
                 run.warnings.append("campaign_missing_id")
                 continue
             normalized_campaigns.append(normalized)
+        if selected_id is None:
+            normalized_campaigns = self._enrich_campaign_health(
+                run, normalized_campaigns, advertiser_id=advertiser_id, start=start, end=end
+            )
+        normalized_campaigns.sort(key=_campaign_sort_key)
         currency_ids = {row["currency_id"] for row in normalized_campaigns if row["currency_id"]}
         report: dict[str, Any] = {
             "site_id": _SITE_ID,
@@ -220,6 +233,8 @@ class MercadoAdsReader:
         if detail_advertiser is not None and detail_advertiser != advertiser_id:
             raise PermissionDeniedError("该广告活动不属于当前广告账号。")
         campaign_row = self._campaign_row(detail, run.warnings)
+        if any(campaign_row["health"][field] is None for field in _CAMPAIGN_HEALTH_FIELDS):
+            run.warnings.append("campaign_health_unavailable:missing_fields")
         report["campaign_id"] = selected_id
         report["campaigns"] = [campaign_row]
         report["currency_id"] = campaign_row["currency_id"]
@@ -345,7 +360,7 @@ class MercadoAdsReader:
                     {
                         "date": row["date"],
                         "campaign_id": selected_id,
-                        "metrics": _metrics(row, _REPORT_METRICS, run.warnings),
+                        "metrics": _metrics(row, _DAILY_REPORT_METRICS, run.warnings),
                     }
                 )
         else:
@@ -533,21 +548,78 @@ class MercadoAdsReader:
         if not item.get("permalink"):
             item["permalink"] = _mercado_url(detail.get("permalink"))
 
+    def _enrich_campaign_health(
+        self, run: _Run, campaigns: list[dict[str, Any]], *, advertiser_id: str,
+        start: date, end: date,
+    ) -> list[dict[str, Any]]:
+        enriched: list[dict[str, Any]] = []
+        for campaign in campaigns:
+            campaign_id = campaign["id"]
+            if campaign_id is None:
+                enriched.append(campaign)
+                continue
+            try:
+                detail = self._get_json(
+                    run,
+                    f"/advertising/{_SITE_ID}/product_ads/campaigns/{campaign_id}",
+                    {
+                        "date_from": start.isoformat(),
+                        "date_to": end.isoformat(),
+                        "metrics": _CAMPAIGN_DAILY_METRICS,
+                    },
+                )
+            except MercadoAdsReaderError as exc:
+                run.warnings.append(f"campaign_health_unavailable:{exc.code}")
+                enriched.append(campaign)
+                continue
+            if not isinstance(detail, dict) or _scalar_identity(detail.get("id")) != campaign_id:
+                run.warnings.append("campaign_health_unavailable:identity_mismatch")
+                enriched.append(campaign)
+                continue
+            detail_advertiser = _scalar_identity(detail.get("advertiser_id"))
+            if detail_advertiser is not None and detail_advertiser != advertiser_id:
+                raise PermissionDeniedError("该广告活动不属于当前广告账号。")
+            detail_row = self._campaign_row(detail, run.warnings)
+            merged = {
+                key: detail_row[key] if detail_row[key] is not None else campaign.get(key)
+                for key in campaign
+            }
+            merged["metrics"] = {
+                field: detail_row["metrics"][field]
+                if detail_row["metrics"][field] is not None
+                else campaign["metrics"][field]
+                for field in _REPORT_METRICS
+            }
+            merged["health"] = {
+                field: detail_row["health"][field]
+                if detail_row["health"][field] is not None
+                else campaign["health"][field]
+                for field in _CAMPAIGN_HEALTH_FIELDS
+            }
+            if any(merged["health"][field] is None for field in _CAMPAIGN_HEALTH_FIELDS):
+                run.warnings.append("campaign_health_unavailable:missing_fields")
+            enriched.append(merged)
+        return enriched
+
     @staticmethod
     def _campaign_row(row: Mapping[str, Any], warnings: list[str] | None = None) -> dict[str, Any]:
+        metric_values = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else row
         return {
             "id": _scalar_identity(row.get("id")),
             "name": _safe_text(row.get("name")),
             "status": _safe_text(row.get("status")),
+            "date_created": _safe_text(row.get("date_created")),
             "budget": _number_or_none(row.get("budget", row.get("daily_budget")), warnings),
             "roas_target": _number_or_none(row.get("roas_target"), warnings),
             "strategy": _safe_text(row.get("strategy")),
             "currency_id": _safe_text(row.get("currency_id")),
-            "metrics": _metrics(row.get("metrics"), _REPORT_METRICS, warnings),
+            "metrics": _metrics(metric_values, _REPORT_METRICS, warnings),
+            "health": _health(row, warnings),
         }
 
     @staticmethod
     def _group_row(row: Mapping[str, Any], campaign_id: str, warnings: list[str] | None = None) -> dict[str, Any]:
+        metric_values = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else row
         return {
             "id": _scalar_identity(row.get("id", row.get("ad_group_id"))),
             "campaign_id": campaign_id,
@@ -555,11 +627,12 @@ class MercadoAdsReader:
             "external_id": _safe_text(row.get("ad_group_external_id")),
             "name": _safe_text(row.get("title", row.get("name"))),
             "status": _safe_text(row.get("status")),
-            "metrics": _metrics(row.get("metrics"), _REPORT_METRICS, warnings),
+            "metrics": _metrics(metric_values, _REPORT_METRICS, warnings),
         }
 
     @staticmethod
     def _item_row(row: Mapping[str, Any], group_id: str, warnings: list[str] | None = None) -> dict[str, Any]:
+        metric_values = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else row
         return {
             "id": _scalar_identity(row.get("item_id")),
             "ad_group_id": group_id,
@@ -569,7 +642,7 @@ class MercadoAdsReader:
             "status": _safe_text(row.get("status")),
             "currency_id": _safe_text(row.get("currency_id")),
             "price": _number_or_none(row.get("price"), warnings),
-            "metrics": _metrics(row.get("metrics"), _REPORT_METRICS, warnings),
+            "metrics": _metrics(metric_values, _REPORT_METRICS, warnings),
         }
 
 
@@ -620,9 +693,26 @@ def _number_or_none(value: Any, warnings: list[str] | None = None) -> int | floa
 
 
 def _metrics(value: Any, fields: tuple[str, ...], warnings: list[str] | None = None) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
-        return {}
-    return {field: _number_or_none(value.get(field), warnings) for field in fields if field in value}
+    source = value if isinstance(value, Mapping) else {}
+    return {field: _number_or_none(source.get(field), warnings) for field in fields}
+
+
+def _health(row: Mapping[str, Any], warnings: list[str] | None = None) -> dict[str, Any]:
+    nested = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else row
+    return {field: _number_or_none(nested.get(field), warnings) for field in _CAMPAIGN_HEALTH_FIELDS}
+
+
+def _campaign_sort_key(campaign: Mapping[str, Any]) -> tuple[int, float, str]:
+    created = campaign.get("date_created")
+    try:
+        if not isinstance(created, str):
+            raise ValueError
+        parsed = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (0, -parsed.timestamp(), str(campaign.get("id") or ""))
+    except (ValueError, OverflowError):
+        return (1, 0.0, str(campaign.get("id") or ""))
 
 
 def _image_url(value: Any) -> str | None:
@@ -667,6 +757,7 @@ def _public_warnings(values: list[str]) -> list[str]:
         "malformed_campaign_row": "部分广告活动数据格式异常，已跳过。",
         "campaign_missing_id": "部分广告活动缺少编号，已跳过。",
         "campaign_detail_failed": "广告活动详情暂不可用，当前仅显示活动列表。",
+        "campaign_health_unavailable": "广告活动健康指标暂不可用或返回不完整，缺失值已留空。",
         "group_query_failed": "广告组暂不可用，当前结果不完整。",
         "group_list_incomplete": "广告组列表未完整读取。",
         "malformed_group_row": "部分广告组数据格式异常，已跳过。",

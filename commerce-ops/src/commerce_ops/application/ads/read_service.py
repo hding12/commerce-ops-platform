@@ -22,6 +22,7 @@ from .permissions import AdsAccountGrants, require_ads_access
 _COLLECTIONS = ("campaigns", "groups", "items", "daily")
 _ALLOWED_KINDS = frozenset(_COLLECTIONS)
 _CAMPAIGN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_REPORT_SCHEMA_VERSION = "ads-report-v2-metrics-health"
 
 
 class AdsAccounts(Protocol):
@@ -136,6 +137,10 @@ class AdsReadService:
                     for metric in row[key]:
                         if f"metrics.{metric}" not in columns and f"metrics.{metric}" not in fieldnames:
                             fieldnames.append(f"metrics.{metric}")
+                elif key == "health" and isinstance(row[key], dict):
+                    for metric in row[key]:
+                        if f"health.{metric}" not in columns and f"health.{metric}" not in fieldnames:
+                            fieldnames.append(f"health.{metric}")
                 elif key not in columns and key not in fieldnames:
                     fieldnames.append(key)
         columns.extend(fieldnames)
@@ -151,6 +156,8 @@ class AdsReadService:
             for key, value in source.items():
                 if key == "metrics" and isinstance(value, dict):
                     row.update({f"metrics.{name}": item for name, item in value.items()})
+                elif key == "health" and isinstance(value, dict):
+                    row.update({f"health.{name}": item for name, item in value.items()})
                 else:
                     row[key] = value
             writer.writerow({key: _csv_cell(value) for key, value in row.items()})
@@ -177,7 +184,7 @@ def _validate_query(date_from: object, date_to: object, campaign_id: object, *, 
 def _query_key(date_from: str, date_to: str, campaign_id: str | None, account: ChannelAccount) -> str:
     profile = json.dumps(dict(account.config_profile or {}), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     account_scope = hashlib.sha256(f"{account.credential_ref}\0{profile}".encode()).hexdigest()
-    canonical = json.dumps([account_scope, date_from, date_to, campaign_id], ensure_ascii=False, separators=(",", ":"))
+    canonical = json.dumps([_REPORT_SCHEMA_VERSION, account_scope, date_from, date_to, campaign_id], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
