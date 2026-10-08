@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
@@ -183,11 +184,13 @@ class SQLiteSalesRepository:
         clause = " AND ".join(where)
         conn = self._database.connect()
         try:
-            total = int(conn.execute(f"SELECT count(*) FROM sales_orders WHERE {clause}", params).fetchone()[0])
-            rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY {date_column} DESC,order_id LIMIT ? OFFSET ?",
-                                (*params, page_size, (page - 1) * page_size)).fetchall()
-            items = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
-            return {"items": items, "page": page, "page_size": page_size, "total": total}
+            # Count, page rows, and picture joins share a single read snapshot.
+            with _read_snapshot(conn):
+                total = int(conn.execute(f"SELECT count(*) FROM sales_orders WHERE {clause}", params).fetchone()[0])
+                rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY {date_column} DESC,order_id LIMIT ? OFFSET ?",
+                                    (*params, page_size, (page - 1) * page_size)).fetchall()
+                items = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
+                return {"items": items, "page": page, "page_size": page_size, "total": total}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         except (ValueError, TypeError) as exc:
@@ -204,12 +207,16 @@ class SQLiteSalesRepository:
         where, params = ["account_key=?"], [account]
         if date_field not in {"date_created", "date_closed"}:
             raise InvalidArgumentError("date_field is invalid", details={"field": "date_field", "reason": "invalid_value"})
+        order_date_terms = []
         if date_from:
-            where.append(f"EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND o.{date_field}>=?)")
+            order_date_terms.append(f"o.{date_field}>=?")
             params.append(_santiago_boundary(date_from, end=False))
         if date_to:
-            where.append(f"EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND o.{date_field}<?)")
+            order_date_terms.append(f"o.{date_field}<?")
             params.append(_santiago_boundary(date_to, end=True))
+        if order_date_terms:
+            where.append("EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key "
+                         "AND o.shipment_id=sales_shipments.shipment_id AND " + " AND ".join(order_date_terms) + ")")
         if statuses:
             where.append("status IN (" + ",".join("?" for _ in statuses) + ")"); params.extend(statuses)
         if workbench_only:
@@ -227,11 +234,13 @@ class SQLiteSalesRepository:
         clause = " AND ".join(where)
         conn = self._database.connect()
         try:
-            total = int(conn.execute(f"SELECT count(*) FROM sales_shipments WHERE {clause}", params).fetchone()[0])
-            rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY CASE lower(status) WHEN 'ready_to_ship' THEN 0 WHEN 'handling' THEN 1 WHEN 'shipped' THEN 2 ELSE 3 END,last_updated DESC,shipment_id LIMIT ? OFFSET ?",
-                                (*params, page_size, (page - 1) * page_size)).fetchall()
-            items = [self._with_shipment_orders(conn, self._decode_shipment(row)) for row in rows]
-            return {"items": items, "page": page, "page_size": page_size, "total": total}
+            # Export requests use one oversized page; keep count and rows on one snapshot.
+            with _read_snapshot(conn):
+                total = int(conn.execute(f"SELECT count(*) FROM sales_shipments WHERE {clause}", params).fetchone()[0])
+                rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY CASE lower(status) WHEN 'ready_to_ship' THEN 0 WHEN 'handling' THEN 1 WHEN 'shipped' THEN 2 ELSE 3 END,last_updated DESC,shipment_id LIMIT ? OFFSET ?",
+                                    (*params, page_size, (page - 1) * page_size)).fetchall()
+                items = [self._with_shipment_orders(conn, self._decode_shipment(row)) for row in rows]
+                return {"items": items, "page": page, "page_size": page_size, "total": total}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         except (ValueError, TypeError) as exc:
@@ -659,19 +668,21 @@ __all__ = ["SQLiteSalesRepository"]
 
 _COMPLETED = "lower(status) IN ('delivered','cancelled','canceled','returned','closed')"
 _KNOWN_ORDERS = "lower(status) IN ('confirmed','payment_required','payment_in_process','paid','partially_paid','partially_refunded','cancelled','canceled','invalid','closed')"
-_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned')"
+_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','picked_up','authorized_by_carrier','in_hub','cross_docking','delivered','cancelled','canceled','not_delivered','returned')"
 _TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned')"
+_AWAITING_MERCHANT = "lower(status) IN ('ready_to_ship','handling')"
+_SHIPMENT_IN_TRANSIT = "lower(status) IN ('shipped','in_transit','out_for_delivery','delayed','picked_up','authorized_by_carrier','in_hub','cross_docking')"
 
 
 def _shipment_bucket_sql(bucket: str) -> str:
     if bucket == "awaiting_shipment":
-        return "lower(status)='ready_to_ship'"
+        return _AWAITING_MERCHANT
     if bucket == "in_transit":
-        return "lower(status) IN ('shipped','in_transit','out_for_delivery')"
+        return _SHIPMENT_IN_TRANSIT
     if bucket == "due_soon":
-        return "expected_dispatch_date >= ? AND expected_dispatch_date < ? AND NOT " + _TERMINAL_SHIPMENT
+        return "expected_dispatch_date >= ? AND expected_dispatch_date < ? AND " + _AWAITING_MERCHANT
     if bucket == "overdue":
-        return "expected_dispatch_date < ? AND NOT " + _TERMINAL_SHIPMENT
+        return "expected_dispatch_date < ? AND " + _AWAITING_MERCHANT
     if bucket == "attention":
         return "(lower(status) IN ('failed','unknown','error','not_delivered') OR NOT " + _KNOWN_SHIPMENTS + ")"
     if bucket == "completed":
@@ -683,9 +694,9 @@ def _shipment_bucket_sql(bucket: str) -> str:
 
 def _order_bucket_sql(bucket: str) -> str:
     if bucket == "awaiting_shipment":
-        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND lower(b.status)='ready_to_ship')"
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _AWAITING_MERCHANT + ")"
     if bucket == "in_transit":
-        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND lower(b.status) IN ('shipped','in_transit','out_for_delivery'))"
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _SHIPMENT_IN_TRANSIT + ")"
     if bucket == "completed":
         return "lower(sales_orders.status) IN ('cancelled','canceled','closed') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
     if bucket == "attention":
@@ -710,3 +721,20 @@ def _santiago_boundary(value: str, *, end: bool) -> str:
         raise InvalidArgumentError("date filter is invalid", details={"field": "date", "reason": "invalid_value"}) from exc
     boundary_day = day + timedelta(days=1) if end else day
     return encode_datetime(datetime.combine(boundary_day, datetime_time.min, tzinfo=ZoneInfo("America/Santiago")))
+
+
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection):
+    """Keep a stable, deferred SQLite read view without reserving the writer lock."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    else:
+        conn.execute("COMMIT")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -7,9 +8,10 @@ import pytest
 
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
 from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
-from commerce_ops.application.contracts.errors import InvalidStateError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError
 from commerce_ops.application.sales import SalesService
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite._time import encode_datetime
 from commerce_ops.infrastructure.sqlite.sales_migration import create_sales_tables
 from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
 from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelAccountRepository
@@ -34,6 +36,16 @@ class _Accounts:
         return self.account if key == self.account.channel_account_key else None
 
 
+class _RevokingAccounts(_Accounts):
+    def __init__(self, account):
+        super().__init__(account)
+        self.lookups = 0
+
+    def get_account(self, key):
+        self.lookups += 1
+        return super().get_account(key) if self.lookups == 1 else None
+
+
 class _Gateway:
     def __init__(self, pages=()):
         self.pages = list(pages)
@@ -41,6 +53,8 @@ class _Gateway:
         self.shipment_calls = []
         self.picture_calls = []
         self.fail_second = False
+        self.label_error = None
+        self.label_calls = []
 
     def fetch_orders(self, account, *, date_from, date_to, offset=0, limit=50, updated_since=None):
         self.calls.append({"date_from": date_from, "date_to": date_to, "offset": offset, "limit": limit,
@@ -65,7 +79,27 @@ class _Gateway:
         return {"secure_url": "https://cdn.example.invalid/picture.jpg"}
 
     def download_labels(self, account, shipment_ids):
+        self.label_calls.append(tuple(shipment_ids))
+        if self.label_error is not None:
+            raise self.label_error
         return b"%PDF-test"
+
+
+class _LabelNotReady(Exception):
+    code = "label_not_ready"
+
+
+class _LabelsBlockedGate(_Gate):
+    def require_write_allowed(self, context, operation):
+        if operation == "sales.labels.download":
+            raise PermissionDeniedError("writes are disabled", details={"reason": "maintenance_read_only"})
+
+
+class _AuditBlockedGate(_Gate):
+    def require_write_allowed_in_transaction(self, context, operation, conn):
+        if operation == "sales.labels.download":
+            raise PermissionDeniedError("audit write is disabled", details={"reason": "maintenance_read_only"})
+        super().require_write_allowed_in_transaction(context, operation, conn)
 
 
 def _order(order_id: str, *, shipment_id: str | None = None, updated="2026-10-09T10:00:00Z", warnings=()):
@@ -183,6 +217,75 @@ def test_shipments_include_order_items_and_refresh_queue_advances_fairly(runtime
     assert shipment["item_rows"][0]["quantity"] == 2
 
 
+def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime):
+    db, account, repo = runtime
+    context, gate = _worker(), _Gate()
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    statuses = ("ready_to_ship", "handling", "picked_up", "authorized_by_carrier", "in_hub", "cross_docking", "not_delivered")
+    orders = [{**_order(str(index), shipment_id=f"B{index}"), "account_key": "acct-1"}
+              for index in range(1, len(statuses) + 1)]
+    repo.upsert_orders("acct-1", orders, now, context=context, write_gate=gate)
+    for index, status in enumerate(statuses, start=1):
+        expected = "2026-10-09T14:00:00Z" if index % 2 else "2026-10-09T10:00:00Z"
+        repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": f"B{index}",
+                                         "status": status, "date_created": "2026-10-09T08:00:00Z",
+                                         "last_updated": "2026-10-09T11:00:00Z",
+                                         "expected_dispatch_date": expected, "history": []},
+                             now, context=context, write_gate=gate)
+
+    def ids(bucket, *, workbench=False):
+        return {row["shipment_id"] for row in repo.query_shipments(
+            "acct-1", statuses=None, workbench_only=workbench, bucket=bucket,
+            search=None, page=1, page_size=20, now=now)["items"]}
+
+    assert ids("awaiting_shipment") == {"B1", "B2"}
+    assert ids("in_transit") == {"B3", "B4", "B5", "B6"}
+    assert ids("due_soon") == {"B1"}
+    assert ids("overdue") == {"B2"}
+    assert ids("all", workbench=True) == {f"B{i}" for i in range(1, 8)}
+    assert ids("awaiting_shipment", workbench=True) == {"B1", "B2"}
+    order_query = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
+                                    search=None, page=1, page_size=20, bucket="awaiting_shipment", now=now)
+    assert {row["shipment_id"] for row in order_query["items"]} == {"B1", "B2"}
+
+
+def test_shipment_date_range_requires_one_order_in_pack_to_match_both_bounds(runtime):
+    db, account, repo = runtime
+    context, gate = _worker(), _Gate()
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    pack_orders = [
+        {**_order("old", shipment_id="PACK"), "account_key": "acct-1", "date_created": "2020-01-01T08:00:00Z"},
+        {**_order("new", shipment_id="PACK"), "account_key": "acct-1", "date_created": "2026-10-09T08:00:00Z"},
+    ]
+    repo.upsert_orders("acct-1", pack_orders, now, context=context, write_gate=gate)
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "PACK", "status": "handling",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         now, context=context, write_gate=gate)
+    query = repo.query_shipments("acct-1", statuses=None, workbench_only=False,
+                                 date_from="2024-05-01", date_to="2024-05-02", search=None,
+                                 page=1, page_size=50, now=now)
+    assert query["total"] == 0
+    service = _service(account, repo, _Gateway(), clock=lambda: now)
+    older_local = service.orders(_editor(), "acct-1", date_from="2020-01-01", date_to="2020-01-01")
+    assert [row["order_id"] for row in older_local["items"]] == ["old"]
+
+
+def test_failed_oldest_shipment_refresh_does_not_block_later_backlog(runtime):
+    db, account, repo = runtime
+    context, gate = _worker(), _Gate()
+    attempted = datetime.now(timezone.utc)
+    fetched = attempted - timedelta(minutes=20)
+    orders = [{**_order("1", shipment_id="S1"), "account_key": "acct-1"},
+              {**_order("2", shipment_id="S2"), "account_key": "acct-1"}]
+    repo.upsert_orders("acct-1", orders, fetched, context=context, write_gate=gate)
+    repo.record_shipment_refresh_failure("acct-1", "S1", attempted, attempted + timedelta(minutes=15),
+                                         "timeout", context=context, write_gate=gate)
+    queued = repo.list_shipments_to_refresh("acct-1", limit=2,
+                                            stale_before=encode_datetime(attempted - timedelta(minutes=5)))
+    assert queued == ("S2",)
+    assert repo.shipment_refresh_remaining("acct-1", encode_datetime(attempted - timedelta(minutes=5)))
+
+
 def test_service_roles_machine_default_deny_and_admin_grant_revoke_idempotency(runtime):
     db, account, repo = runtime
     gateway = _Gateway()
@@ -218,12 +321,128 @@ def test_service_roles_machine_default_deny_and_admin_grant_revoke_idempotency(r
     assert len(repo.list_machine_account_grants("mc_abcdefghijklm")) == 1
 
 
+def test_csv_exports_use_one_filtered_snapshot_and_preserve_row_totals(runtime, monkeypatch):
+    db, account, repo = runtime
+    context, gate = _worker(), _Gate()
+    items = [
+        {"item_id": "MLC123", "seller_sku": "SKU-1", "title": "=1+1", "quantity": 2, "unit_price": "60"},
+        {"item_id": "MLC124", "seller_sku": "SKU-2", "title": "+cmd", "quantity": 1, "unit_price": "3.45"},
+    ]
+    orders = [{**_order(str(i)), "account_key": "acct-1", "item_rows": items}
+              for i in range(201)]
+    repo.upsert_orders("acct-1", orders, datetime(2026, 10, 9, 12, tzinfo=timezone.utc), context=context, write_gate=gate)
+    service = _service(account, repo, _Gateway())
+    original = repo.query_orders
+    page_sizes = []
+
+    def tracked(*args, **kwargs):
+        page_sizes.append(kwargs["page_size"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "query_orders", tracked)
+    orders_csv = service.export_csv(_editor(), "acct-1", kind="orders")
+    order_rows = list(csv.DictReader(orders_csv.splitlines()))
+    assert page_sizes == [10_001]
+    assert len(order_rows) == 201
+    assert len({row["order_id"] for row in order_rows}) == 201
+    assert all(row["total_amount"] == "123.45" for row in order_rows)
+
+    items_csv = service.export_csv(_editor(), "acct-1", kind="items")
+    item_rows = list(csv.DictReader(items_csv.splitlines()))
+    assert len(item_rows) == 402
+    assert "total_amount" not in item_rows[0]
+    assert {row["title"] for row in item_rows} == {"'=1+1", "'+cmd"}
+
+    shipment_order = {**_order("shipment-row", shipment_id="SCSV"), "account_key": "acct-1"}
+    repo.upsert_orders("acct-1", [shipment_order], datetime(2026, 10, 9, 12, tzinfo=timezone.utc), context=_worker(), write_gate=_Gate())
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "SCSV", "status": "picked_up",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         datetime(2026, 10, 9, 12, tzinfo=timezone.utc), context=_worker(), write_gate=_Gate())
+    original_shipments = repo.query_shipments
+    shipment_page_sizes = []
+
+    def tracked_shipments(*args, **kwargs):
+        shipment_page_sizes.append(kwargs["page_size"])
+        return original_shipments(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "query_shipments", tracked_shipments)
+    shipment_rows = list(csv.DictReader(service.export_csv(_editor(), "acct-1", kind="shipments").splitlines()))
+    assert shipment_page_sizes == [10_001]
+    assert len(shipment_rows) == 1 and shipment_rows[0]["shipment_id"] == "SCSV"
+
+    monkeypatch.setattr(repo, "query_orders", lambda *args, **kwargs: {"items": [], "total": 10_001})
+    with pytest.raises(InvalidArgumentError) as error:
+        service.export_csv(_editor(), "acct-1", kind="orders")
+    assert error.value.details["reason"] == "export_limit"
+
+
+def test_labels_require_write_gate_audit_failures_and_recheck_account(runtime):
+    db, account, repo = runtime
+    context, gate = _editor(), _Gate()
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "S1", "status": "ready_to_ship",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         now, context=_worker(), write_gate=gate)
+
+    blocked_gateway = _Gateway()
+    blocked_service = SalesService(accounts=_Accounts(account), store=repo, gateway=blocked_gateway,
+                                   write_gate=_LabelsBlockedGate(), clock=lambda: now)
+    with pytest.raises(InvalidArgumentError):
+        blocked_service.labels(context, "acct-1", [f"S{index}" for index in range(51)])
+    assert blocked_gateway.label_calls == []
+    with pytest.raises(PermissionDeniedError):
+        blocked_service.labels(context, "acct-1", ["S1"])
+    assert blocked_gateway.label_calls == []
+
+    failed_gateway = _Gateway()
+    failed_gateway.label_error = _LabelNotReady("upstream response text must not escape")
+    failed_service = _service(account, repo, failed_gateway, clock=lambda: now)
+    with pytest.raises(InvalidStateError) as error:
+        failed_service.labels(context, "acct-1", ["S1"])
+    assert error.value.details["reason"] == "label_not_ready"
+    conn = db.connect()
+    try:
+        audit = conn.execute("SELECT result,reason FROM audit_events WHERE action='sales.labels.download' ORDER BY occurred_at,event_id").fetchall()
+    finally:
+        conn.close()
+    assert len(audit) == 1 and tuple(audit[0]) == ("failure", "download_failed")
+
+    audit_blocked_gateway = _Gateway()
+    audit_blocked_gateway.label_error = _LabelNotReady("private upstream message")
+    audit_blocked_service = SalesService(accounts=_Accounts(account), store=repo, gateway=audit_blocked_gateway,
+                                         write_gate=_AuditBlockedGate(), clock=lambda: now)
+    with pytest.raises(InvalidStateError) as audit_error:
+        audit_blocked_service.labels(context, "acct-1", ["S1"])
+    assert audit_error.value.details["reason"] == "label_not_ready"
+    assert "private upstream message" not in str(audit_error.value)
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action='sales.labels.download'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    revoking_gateway = _Gateway()
+    revoking_accounts = _RevokingAccounts(account)
+    revoking_service = SalesService(accounts=revoking_accounts, store=repo, gateway=revoking_gateway,
+                                    write_gate=gate, clock=lambda: now)
+    with pytest.raises(NotFoundError):
+        revoking_service.labels(context, "acct-1", ["S1"])
+    assert revoking_gateway.label_calls == [("S1",)]
+    conn = db.connect()
+    try:
+        failures = conn.execute("SELECT count(*) FROM audit_events WHERE action='sales.labels.download' AND result='failure'").fetchone()[0]
+    finally:
+        conn.close()
+    assert failures == 2
+
+
 def test_sync_resumes_fixed_full_iso_window_and_commits_only_complete_watermark(runtime):
     db, account, repo = runtime
     first_page = {"orders": [{**_order("1", shipment_id="S1"), "order_id": "1"}], "paging": {"total": 2}}
     gateway = _Gateway([first_page])
     gateway.fail_second = True
-    service = _service(account, repo, gateway)
+    clock = [datetime(2026, 10, 9, 12, 0, tzinfo=timezone.utc)]
+    service = _service(account, repo, gateway, clock=lambda: clock[0])
     with pytest.raises(RuntimeError):
         service.sync_account(_worker(), "acct-1")
     failed_state = repo.get_sync_state("acct-1")
@@ -231,6 +450,7 @@ def test_sync_resumes_fixed_full_iso_window_and_commits_only_complete_watermark(
     assert failed_state["next_offset"] == 1
     assert failed_state["watermark"] is None
     fixed_end = failed_state["window_end"]
+    clock[0] = datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc)
     gateway.fail_second = False
     gateway.pages = [{"orders": [{**_order("2", shipment_id="S2"), "order_id": "2"}], "paging": {"total": 2}}]
     result = service.sync_account(_worker(), "acct-1")
@@ -238,7 +458,10 @@ def test_sync_resumes_fixed_full_iso_window_and_commits_only_complete_watermark(
     assert gateway.calls[-1]["offset"] == 1
     assert gateway.calls[-1]["date_to"] == fixed_end
     assert gateway.calls[-1]["date_from"].endswith("+00:00") and "T" in gateway.calls[-1]["date_from"]
-    assert repo.get_sync_state("acct-1")["watermark"] is not None
+    completed_state = repo.get_sync_state("acct-1")
+    assert completed_state["watermark"] == fixed_end
+    assert completed_state["coverage_end"] == fixed_end
+    assert completed_state["last_success_at"] == "2026-10-10T12:00:00.000000+00:00"
 
 
 def test_sync_fails_on_empty_page_before_reported_total(runtime):
@@ -249,3 +472,19 @@ def test_sync_fails_on_empty_page_before_reported_total(runtime):
         service.sync_account(_worker(), "acct-1")
     assert repo.get_sync_state("acct-1")["status"] == "failed"
     assert repo.get_sync_state("acct-1")["watermark"] is None
+
+
+def test_sync_services_shipments_while_order_backfill_remains(runtime):
+    db, account, repo = runtime
+    pages = []
+    for page in range(3):
+        orders = [{**_order(str(page * 50 + offset), shipment_id="BACKLOG" if page == 0 and offset == 0 else None),
+                   "order_id": str(page * 50 + offset)} for offset in range(50)]
+        pages.append({"orders": orders, "paging": {"total": 200}})
+    gateway = _Gateway(pages)
+    service = _service(account, repo, gateway)
+    result = service.sync_account(_worker(), "acct-1")
+    assert result["status"] == "in_progress" and result["next_offset"] == 150
+    assert gateway.shipment_calls == ["BACKLOG"]
+    assert len(gateway.picture_calls) == 1
+    assert result["coverage"]["shipment_refresh_complete"] is True

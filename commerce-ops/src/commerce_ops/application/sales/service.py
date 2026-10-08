@@ -177,26 +177,41 @@ class SalesService:
         account = self._require_account(context, account_key, "read")
         if kind not in {"orders", "items", "shipments"}:
             raise InvalidArgumentError("unsupported Sales export kind", details={"field": "kind", "reason": "invalid_value"})
-        page_size = _MAX_PAGE_SIZE
+        filters = dict(filters)
         filters.pop("page_size", None)
         filters.pop("page", None)
+        workbench_only = filters.pop("workbench_only", False) if kind == "shipments" else False
+        allowed_filters = {"date_from", "date_to", "date_field", "statuses", "payment_status",
+                           "logistic_type", "bucket", "search"}
         if kind == "shipments":
-            result = self.shipments(context, account_key, page=1, page_size=page_size, workbench_only=False, **filters)
+            allowed_filters.discard("payment_status")
+        if set(filters) - allowed_filters:
+            raise InvalidArgumentError("unsupported Sales export filter", details={"reason": "invalid_filter"})
+        start, end = _validate_dates(filters.get("date_from"), filters.get("date_to"),
+                                     self._now().astimezone(_SANTIAGO).date())
+        date_field = filters.get("date_field", "date_created")
+        _validate_date_field(date_field)
+        statuses, search = _validate_filters(filters.get("statuses"), filters.get("search"),
+                                             1, 50, filters.get("bucket"))
+        logistic_type = _optional_filter(filters.get("logistic_type"), "logistic_type")
+        if kind == "shipments":
+            if not isinstance(workbench_only, bool):
+                raise InvalidArgumentError("workbench_only must be boolean", details={"field": "workbench_only", "reason": "invalid_type"})
+            result = self._store.query_shipments(account.channel_account_key, statuses=statuses,
+                                                 workbench_only=workbench_only, date_from=start, date_to=end,
+                                                 date_field=date_field, logistic_type=logistic_type,
+                                                 bucket=filters.get("bucket"), search=search, page=1,
+                                                 page_size=_MAX_EXPORT_ROWS + 1, now=self._now())
         else:
-            result = self.orders(context, account_key, page=1, page_size=page_size, **filters)
+            payment_status = _optional_filter(filters.get("payment_status"), "payment_status")
+            result = self._store.query_orders(account.channel_account_key, date_from=start, date_to=end,
+                                              date_field=date_field, statuses=statuses,
+                                              payment_status=payment_status, logistic_type=logistic_type,
+                                              bucket=filters.get("bucket"), search=search, page=1,
+                                              page_size=_MAX_EXPORT_ROWS + 1, now=self._now())
         if result["total"] > _MAX_EXPORT_ROWS:
             raise InvalidArgumentError("CSV export exceeds 10,000 rows; narrow the filters", details={"reason": "export_limit"})
         items = list(result["items"])
-        page = 2
-        while len(items) < result["total"]:
-            if kind == "shipments":
-                next_page = self.shipments(context, account_key, page=page, page_size=page_size, workbench_only=False, **filters)
-            else:
-                next_page = self.orders(context, account_key, page=page, page_size=page_size, **filters)
-            if not next_page["items"]:
-                raise InvalidStateError("Sales export pagination changed while reading", details={"reason": "export_inconsistent"})
-            items.extend(next_page["items"])
-            page += 1
         if kind == "shipments":
             return self._shipments_csv(items)
         if kind == "items":
@@ -356,8 +371,8 @@ class SalesService:
                 self._cache_pictures(context, account, now, sync_started)
             if completed:
                 state = {**state, "status": "complete", "next_offset": 0, "window_end": None,
-                         "updated_since": None, "watermark": now_text, "last_success_at": now_text,
-                         "coverage_start": state.get("coverage_start", window_start), "coverage_end": now_text,
+                         "updated_since": None, "watermark": window_end, "last_success_at": now_text,
+                         "coverage_start": state.get("coverage_start", window_start), "coverage_end": window_end,
                          "initial": False, "last_error_code": None}
             else:
                 state = {**state, "status": "running", "next_offset": offset}
@@ -583,8 +598,8 @@ def _validate_dates(date_from: str | None, date_to: str | None, today: date) -> 
             parsed = date.fromisoformat(value)
         except ValueError as exc:
             raise InvalidArgumentError("dates must use ISO format", details={"field": field, "reason": "invalid_value"}) from exc
-        if parsed.isoformat() != value or parsed > today or parsed < today - timedelta(days=89):
-            raise InvalidArgumentError("dates must be within the last 90 days", details={"field": field, "reason": "outside_allowed_window"})
+        if parsed.isoformat() != value or parsed > today:
+            raise InvalidArgumentError("dates must be ISO dates that are not in the future", details={"field": field, "reason": "invalid_value"})
         values.append(value)
     start, end = values
     if start and end and start > end:
