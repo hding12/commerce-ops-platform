@@ -277,6 +277,7 @@ from commerce_ops.application.contracts.dto import utc_now
 from commerce_ops.application.contracts.errors import ConfigurationError
 
 from ._time import encode_datetime
+from .ads_read_migration import ADS_READ_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
 
@@ -4263,6 +4264,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             _INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_IMMUTABLE_DDL,
             _INTAKE_DEFERRED_REVIEW_IDEMPOTENCY_NO_DELETE_DDL,
         ),
+    ),
+    SchemaMigration(
+        version=25,
+        name="create-ads-read-snapshots-and-account-grants",
+        statements=ADS_READ_MIGRATION,
     ),
 )
 
