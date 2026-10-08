@@ -12,7 +12,6 @@ if (root) {
   const groups = root.querySelector("[data-groups]");
   const items = root.querySelector("[data-items]");
   const dailyBody = root.querySelector("[data-daily]");
-  const health = root.querySelector("[data-health]");
   const selectedTitle = root.querySelector("[data-selected-title]");
   const selectedHint = root.querySelector("[data-selected-hint]");
   let selectedCampaignId = "";
@@ -23,7 +22,7 @@ if (root) {
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
   const metric = (record, key) => text(record?.metrics?.[key]);
-  const rawValue = (value) => value === null || value === undefined ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
+  const rawValue = (value) => value === null || value === undefined || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
   const apiMetricKeys = [
     "clicks", "prints", "cost", "cpc", "ctr", "direct_amount", "indirect_amount", "total_amount",
     "direct_units_quantity", "indirect_units_quantity", "units_quantity", "direct_items_quantity",
@@ -41,8 +40,8 @@ if (root) {
   };
   const healthKeys = ["impression_share", "top_impression_share", "lost_impression_share_by_budget", "lost_impression_share_by_ad_rank", "acos_benchmark"];
   const healthLabels = {
-    impression_share: "展示份额", top_impression_share: "顶部展示份额",
-    lost_impression_share_by_budget: "预算导致的展示损失", lost_impression_share_by_ad_rank: "排名导致的展示损失",
+    impression_share: "曝光份额", top_impression_share: "顶部曝光份额",
+    lost_impression_share_by_budget: "预算损失", lost_impression_share_by_ad_rank: "排名损失",
     acos_benchmark: "ACOS 基准",
   };
   const metricEntries = (metrics) => {
@@ -70,25 +69,6 @@ if (root) {
       note.textContent = "暂无指标。";
       details.append(note);
     } else details.append(list);
-    parent.append(details);
-  };
-  const appendHealthDetails = (parent, campaign) => {
-    const details = document.createElement("details");
-    details.className = "ads-metric-details";
-    const summary = document.createElement("summary");
-    summary.textContent = "查看 Campaign 健康指标";
-    details.append(summary);
-    const list = document.createElement("dl");
-    for (const key of healthKeys) {
-      const term = document.createElement("dt");
-      term.textContent = healthLabels[key];
-      term.title = key;
-      const value = document.createElement("dd");
-      value.textContent = rawValue(campaign?.health?.[key]);
-      value.title = "API 原值";
-      list.append(term, value);
-    }
-    details.append(list);
     parent.append(details);
   };
   const setStatus = (message, tone = "info") => {
@@ -175,7 +155,7 @@ if (root) {
   };
   const renderCampaigns = (rows) => {
     campaignsBody.replaceChildren();
-    if (!rows.length) return emptyRow(campaignsBody, 9, "此日期范围内没有广告活动。");
+    if (!rows.length) return emptyRow(campaignsBody, 8, "此日期范围内没有广告活动。");
     const ordered = [...rows].sort((a, b) => {
       const left = Date.parse(a.date_created || "");
       const right = Date.parse(b.date_created || "");
@@ -194,27 +174,63 @@ if (root) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "ads-campaign-select";
+      button.dataset.campaignId = String(campaign.id ?? "");
       button.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
       button.addEventListener("click", () => {
         cancelSnapshot();
         selectedCampaignId = String(campaign.id ?? "");
         renderCampaigns(campaignRows);
-        void loadReport();
+        showDetail(campaign);
+        void loadDetail();
       });
-      nameCell.append(button);
+      const identity = document.createElement("div");
+      identity.className = "ads-campaign-identity";
+      identity.append(button);
+      const subline = document.createElement("span");
+      subline.textContent = `${text(campaign.status)} · 创建 ${observedTime(campaign.date_created)} · 日预算 ${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${text(campaign.budget)}`;
+      identity.append(subline);
+      nameCell.append(identity);
       row.append(nameCell);
-      cell(row, campaign.status);
-      cell(row, observedTime(campaign.date_created));
-      cell(row, `${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${text(campaign.budget)}`.trim());
-      cell(row, campaign.metrics?.roas);
-      cell(row, campaign.roas_target);
+      cell(row, campaign.metrics?.prints);
       cell(row, campaign.metrics?.clicks);
       cell(row, campaign.metrics?.cost);
-      const metricsCell = document.createElement("td");
+      cell(row, campaign.metrics?.total_amount);
+      cell(row, campaign.metrics?.roas);
+      cell(row, campaign.roas_target);
+      const actionsCell = document.createElement("td");
+      const view = document.createElement("button");
+      view.type = "button";
+      view.className = "button button-secondary ads-view-campaign";
+      view.textContent = "查看商品";
+      view.addEventListener("click", () => button.click());
+      const metricsCell = document.createElement("div");
       appendMetricDetails(metricsCell, campaign.metrics);
-      appendHealthDetails(metricsCell, campaign);
-      row.append(metricsCell);
+      actionsCell.append(view, metricsCell);
+      row.append(actionsCell);
       campaignsBody.append(row);
+
+      const healthRow = document.createElement("tr");
+      healthRow.className = "ads-health-row";
+      if (String(campaign.id) === selectedCampaignId) healthRow.classList.add("is-selected");
+      const healthCell = document.createElement("td");
+      healthCell.colSpan = 8;
+      const healthList = document.createElement("dl");
+      healthList.className = "ads-health-list";
+      for (const key of healthKeys) {
+        const metricItem = document.createElement("div");
+        metricItem.className = "ads-health-metric";
+        const term = document.createElement("dt");
+        term.textContent = healthLabels[key];
+        term.title = key;
+        const value = document.createElement("dd");
+        value.textContent = rawValue(campaign?.health?.[key]);
+        value.title = "API 原值；未换算或添加百分号。";
+        metricItem.append(term, value);
+        healthList.append(metricItem);
+      }
+      healthCell.append(healthList);
+      healthRow.append(healthCell);
+      campaignsBody.append(healthRow);
     }
   };
   const renderGroups = (rows) => {
@@ -235,58 +251,41 @@ if (root) {
   };
   const renderItems = (rows) => {
     items.replaceChildren();
-    if (!rows.length) {
-      const note = document.createElement("p");
-      note.className = "muted";
-      note.textContent = "没有商品数据。";
-      items.append(note);
-      return;
-    }
+    if (!rows.length) return emptyRow(items, 7, "没有商品数据。");
     for (const item of rows) {
-      const card = document.createElement("article");
+      const card = document.createElement("tr");
       card.className = "ads-item-card";
       const imageUrl = safeThumbnailUrl(item.thumbnail);
+      const copy = document.createElement("td");
       if (imageUrl) {
         const image = document.createElement("img");
         image.src = imageUrl;
         image.alt = "";
         image.loading = "lazy";
         image.referrerPolicy = "no-referrer";
-        card.append(image);
+        copy.append(image);
       }
-      const copy = document.createElement("div");
       const title = document.createElement("strong");
       title.textContent = text(item.title, `商品 ${text(item.id)}`);
-      const details = document.createElement("p");
-      details.textContent = `${text(item.status)} · ${text(item.currency_id)} ${text(item.price)}`;
-      copy.append(title, details);
-      const performance = document.createElement("p");
-      performance.className = "ads-item-performance";
-      performance.textContent = `曝光 ${metric(item, "prints")} · 点击 ${metric(item, "clicks")} · 花费 ${metric(item, "cost")} · 销售额 ${metric(item, "total_amount")} · ROAS ${metric(item, "roas")}`;
-      copy.append(performance);
-      appendMetricDetails(copy, item.metrics);
+      const itemTitle = document.createElement("span");
+      itemTitle.className = "ads-item-title";
+      itemTitle.append(title);
+      copy.append(itemTitle);
+      const itemInfo = document.createElement("span");
+      itemInfo.className = "ads-item-info";
+      itemInfo.textContent = `${text(item.status)} · ${text(item.currency_id)} ${text(item.price)}`;
+      copy.append(itemInfo);
       card.append(copy);
+      for (const key of ["prints", "clicks", "cost", "total_amount", "roas"]) {
+        const value = document.createElement("td");
+        value.textContent = metric(item, key);
+        card.append(value);
+      }
+      const metricsCell = document.createElement("td");
+      appendMetricDetails(metricsCell, item.metrics);
+      card.append(metricsCell);
       items.append(card);
     }
-  };
-  const renderHealth = (campaign) => {
-    health.replaceChildren();
-    const list = document.createElement("dl");
-    list.className = "ads-health-list";
-    for (const key of healthKeys) {
-      const term = document.createElement("dt");
-      term.textContent = healthLabels[key];
-      term.title = key;
-      const value = document.createElement("dd");
-      value.textContent = rawValue(campaign?.health?.[key]);
-      value.title = "API 原值";
-      list.append(term, value);
-    }
-    health.append(list);
-    const note = document.createElement("p");
-    note.className = "muted ads-api-value-note";
-    note.textContent = "API 原值；未换算或添加百分号。";
-    health.append(note);
   };
   const renderDaily = (rows) => {
     dailyBody.replaceChildren();
@@ -316,15 +315,61 @@ if (root) {
       button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId);
     });
     renderCampaigns(campaignRows);
-    const campaign = campaignRows.find((row) => String(row.id) === selectedCampaignId);
-    selectedTitle.textContent = campaign ? text(campaign.name, `活动 ${text(campaign.id)}`) : "活动详情";
-    selectedHint.textContent = campaign ? "当前数据来自所选活动。" : "从左侧选择一个活动。";
+    if (selectedCampaignId && detailSection.hidden === false) renderDetailData(report);
+    if (report.status === "error") setStatus("广告报表查询失败，请查看报表说明。", "error");
+    else setStatus("");
+  };
+  const renderDetailData = (report) => {
     renderGroups(Array.isArray(report.groups) ? report.groups : []);
-    renderHealth(campaign);
     renderItems(Array.isArray(report.items) ? report.items : []);
     renderDaily(Array.isArray(report.daily) ? report.daily : []);
-    setStatus(report.message || statusLabel(report.status), report.status === "error" ? "error" : report.status);
   };
+  const detailSection = root.querySelector("[data-detail]");
+  const detailStatus = root.querySelector("[data-detail-status]");
+  const showDetail = (campaign) => {
+    detailSection.hidden = false;
+    detailSection.setAttribute("aria-busy", "true");
+    selectedTitle.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
+    selectedHint.textContent = "正在载入所选活动数据…";
+    detailStatus.textContent = "正在载入活动详情…";
+    delete detailStatus.dataset.tone;
+    for (const panel of root.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== "items";
+    root.querySelectorAll("[data-detail-view]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.detailView === "items")));
+    items.replaceChildren();
+    dailyBody.replaceChildren();
+    groups.replaceChildren();
+    requestAnimationFrame(() => { selectedTitle.focus({ preventScroll: true }); detailSection.scrollIntoView({ behavior: "smooth", block: "start" }); });
+  };
+  async function loadDetail() {
+    const sequence = ++reportSequence;
+    try {
+      assertFilters();
+      const params = new URLSearchParams(currentFilters());
+      const response = await fetch(`/api/ads/report?${params}`, { headers: { Accept: "application/json" } });
+      if (sequence !== reportSequence) return;
+      if (!response.ok) throw new Error("活动详情暂时无法载入，请稍后重试。");
+      const payload = await response.json();
+      if (sequence !== reportSequence) return;
+      if (!payload || typeof payload.data !== "object" || !payload.data) throw new Error("活动详情返回格式无法识别。");
+      const report = payload.data;
+      renderDetailData(report);
+      detailSection.setAttribute("aria-busy", "false");
+      const detailMessages = [report.message || "已载入所选活动详情。", `数据时间 ${observedTime(report.observed_at)}`];
+      for (const warning of Array.isArray(report.warnings) ? report.warnings : []) detailMessages.push(text(warning));
+      detailStatus.textContent = detailMessages.join(" · ");
+      if (report.status === "error") detailStatus.dataset.tone = "error";
+      else if (report.status === "partial" || report.status === "stale") detailStatus.dataset.tone = report.status;
+      else delete detailStatus.dataset.tone;
+      selectedHint.textContent = `${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${statusLabel(report.status)}`;
+      root.querySelectorAll("[data-export]").forEach((button) => { button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId); });
+    } catch (error) {
+      if (sequence !== reportSequence) return;
+      detailSection.setAttribute("aria-busy", "false");
+      detailStatus.textContent = error.message || "活动详情查询失败。";
+      detailStatus.dataset.tone = "error";
+      selectedHint.textContent = "详情查询失败；活动概览仍可查看。";
+    }
+  }
   async function loadReport() {
     const sequence = ++reportSequence;
     try {
@@ -473,6 +518,14 @@ if (root) {
     cancelSnapshot();
     reportSequence += 1;
     currentReport = null;
+    selectedCampaignId = "";
+    detailSection.hidden = true;
+    detailSection.setAttribute("aria-busy", "false");
+    items.replaceChildren();
+    dailyBody.replaceChildren();
+    groups.replaceChildren();
+    detailStatus.textContent = "";
+    delete detailStatus.dataset.tone;
     reportSection.hidden = true;
   };
   form.addEventListener("submit", (event) => {
@@ -497,6 +550,27 @@ if (root) {
   root.querySelector("[data-cancel-snapshot]").addEventListener("click", () => {
     cancelSnapshot();
     setStatus("完整 JSON 导出已取消。", "info");
+  });
+  root.querySelectorAll("[data-detail-view]").forEach((button) => {
+    button.addEventListener("click", () => {
+      for (const panel of root.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== button.dataset.detailView;
+      root.querySelectorAll("[data-detail-view]").forEach((tab) => tab.setAttribute("aria-pressed", String(tab === button)));
+    });
+  });
+  root.querySelector("[data-return-campaign]").addEventListener("click", () => {
+    reportSequence += 1;
+    const focusId = selectedCampaignId;
+    selectedCampaignId = "";
+    detailSection.hidden = true;
+    renderCampaigns(campaignRows);
+    root.querySelectorAll("[data-export]").forEach((button) => {
+      button.disabled = currentReport?.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId);
+    });
+    const target = [...campaignsBody.querySelectorAll(".ads-campaign-select")].find((button) => button.dataset.campaignId === focusId);
+    if (target) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   });
   void loadAccounts();
 }

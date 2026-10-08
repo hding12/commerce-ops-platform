@@ -132,6 +132,10 @@ def test_ads_page_is_read_only_shell_with_navigation_link() -> None:
     assert "最近 14 个完整自然日" in page.text
     assert "完整 JSON" in page.text
     assert "活动健康指标" in page.text
+    assert "曝光" in page.text
+    assert 'data-detail-view="items"' in page.text
+    assert 'data-view-panel="daily" hidden' in page.text
+    assert "data-export-snapshot" in page.text
     assert "全部指标" in page.text
     assert "创建活动" not in page.text
     assert "启停" not in page.text
