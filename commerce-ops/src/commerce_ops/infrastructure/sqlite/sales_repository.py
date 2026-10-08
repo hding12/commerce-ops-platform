@@ -143,7 +143,11 @@ class SQLiteSalesRepository:
         conn = self._database.connect()
         try:
             row = conn.execute("SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE account_key=? AND order_id=?", (account, order)).fetchone()
-            return self._with_item_pictures(conn, self._decode_order(row)) if row is not None else None
+            if row is None:
+                return None
+            order_row = self._decode_order(row)
+            self._with_item_pictures(conn, order_row)
+            return self._with_shipment_summary(conn, order_row)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         except (ValueError, TypeError) as exc:
@@ -189,7 +193,11 @@ class SQLiteSalesRepository:
                 total = int(conn.execute(f"SELECT count(*) FROM sales_orders WHERE {clause}", params).fetchone()[0])
                 rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY {date_column} DESC,order_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()
-                items = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
+                items = []
+                for row in rows:
+                    order = self._decode_order(row)
+                    self._with_item_pictures(conn, order)
+                    items.append(self._with_shipment_summary(conn, order))
                 return {"items": items, "page": page, "page_size": page_size, "total": total}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -599,6 +607,18 @@ class SQLiteSalesRepository:
             picture = conn.execute("SELECT picture_url FROM sales_item_picture_cache WHERE account_key=? AND item_id=? AND variation_id=?",
                                   (order["account_key"], item["item_id"], item.get("variation_id") or "")).fetchone()
             item["picture_url"] = picture[0] if picture is not None else None
+        return order
+
+    @staticmethod
+    def _with_shipment_summary(conn: sqlite3.Connection, order: dict[str, Any]) -> dict[str, Any]:
+        order.update({"shipment_status": None, "shipment_substatus": None, "logistic_type": None})
+        shipment_id = order.get("shipment_id")
+        if shipment_id is None:
+            return order
+        row = conn.execute("SELECT status,substatus,logistic_type FROM sales_shipments WHERE account_key=? AND shipment_id=?",
+                           (order["account_key"], shipment_id)).fetchone()
+        if row is not None:
+            order["shipment_status"], order["shipment_substatus"], order["logistic_type"] = row[0], row[1], row[2]
         return order
 
     def _with_shipment_orders(self, conn: sqlite3.Connection, shipment: dict[str, Any]) -> dict[str, Any]:

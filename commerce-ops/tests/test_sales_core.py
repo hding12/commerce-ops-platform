@@ -167,6 +167,17 @@ def test_repository_whitelists_persistence_keeps_warnings_and_cached_pictures(ru
     encoded = json.dumps(saved, ensure_ascii=False)
     assert "buyer_email" not in encoded and "Synthetic Buyer" not in encoded
     assert saved["item_rows"][0]["variation_attributes"] == [{"name": "Color", "value_name": "Azul"}]
+    assert (saved["shipment_status"], saved["shipment_substatus"], saved["logistic_type"]) == (None, None, None)
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "500", "status": "ready_to_ship",
+                                     "substatus": "picked_up", "logistic_type": "cross_docking",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         datetime(2026, 10, 9, 12, tzinfo=timezone.utc), context=context, write_gate=gate)
+    detail = repo.get_order("acct-1", "100")
+    assert (detail["shipment_status"], detail["shipment_substatus"], detail["logistic_type"]) == (
+        "ready_to_ship", "picked_up", "cross_docking")
+    listed = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None, search=None,
+                               page=1, page_size=50)["items"][0]
+    assert listed["shipment_status"] == "ready_to_ship" and listed["logistic_type"] == "cross_docking"
     attempted = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
     assert repo.list_picture_candidate("acct-1", attempted) is None
     assert repo.list_picture_candidate("acct-1", attempted + timedelta(hours=25)) == ("MLC123", "7")
