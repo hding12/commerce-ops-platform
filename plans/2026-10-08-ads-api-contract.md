@@ -31,3 +31,17 @@
 - 本地读写受保护入口：https://developers.mercadolibre.com.ar/es_ar/publica-productos/product-ads-para-catalogo-y-user-products
 - 功能权限（页面标注 2026-03-04）：https://developers.mercadolibre.cl/es_ar/trabajar-con-reclamos/permisos-funcionales
 - 店铺刊登查询：https://developers.mercadolibre.com.ar/es_ar/usuarios-y-aplicaciones/items-y-busquedas
+
+## 文档申请交接
+
+2026-10-08 用户确认当前没有私有文档访问权，需要申请。公开资料未找到专用密码申请入口。官方 [Soporte para Integradores](https://developers.mercadolibre.cl/es_ar/introduccion-vehiculos/soporte-para-integradores) 面向 DPP 集成商；具备资格时可提交 Consulta，否则需先向开发者支持询问可用申请途径。未代用户提交任何工单。
+
+文档访问、应用 Publicidad 读写权限、卖家 Product Ads 开通是三个独立条件，不能相互替代。申请提供应用 ID/名称、目标站点 MLC、业务目的及受保护文档链接；不要附带 Client Secret 或 Access Token。
+
+建议西语工单：
+
+> Asunto: Acceso a documentación privada de Product Ads para MLC
+>
+> Estamos integrando Product Ads de Mercado Libre Chile en una plataforma interna. Necesitamos consultar campañas y métricas, crear campañas, modificar presupuesto y objetivo ROAS, pausar/activar campañas y gestionar sus productos, siempre con confirmación de un administrador. La documentación local de lectura y escritura solicita contraseña. ¿Cuál es el procedimiento para solicitar acceso? ¿Requiere pertenecer al DPP u otra habilitación? Solicitamos también confirmar los permisos de Publicidad necesarios y el contrato vigente para creación inicialmente pausada, elegibilidad y gestión de Ad Groups, límites de presupuesto, idempotencia y conciliación tras timeout. Aplicación: [ID y nombre]. Sitio: MLC.
+
+在取得可核验合同前，保留设计和本地基础代码；不开放创建、启停或商品调整，不使用 Global Selling 路径替代。
