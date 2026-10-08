@@ -81,6 +81,14 @@ def require_ads_access(
             "Ads user operations require a web or CLI context",
             details={"reason": "unsupported_source"},
         )
+    # MachineSecurityGate also creates Source.WEB contexts. Its actor namespace is the
+    # explicit marker available in ExecutionContext; Ads remains unavailable to machine
+    # identities even if a future machine credential receives a broad role or scopes.
+    if ctx.actor.startswith("machine:"):
+        raise PermissionDeniedError(
+            "Ads operations are not available to machine identities",
+            details={"reason": "machine_identity_forbidden"},
+        )
     if not isinstance(grants, AdsAccountGrants):
         raise InvalidArgumentError(
             "Ads account grants dependency is invalid",

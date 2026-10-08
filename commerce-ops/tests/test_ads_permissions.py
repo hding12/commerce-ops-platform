@@ -56,6 +56,31 @@ def test_grant_is_scoped_to_exact_actor_and_account() -> None:
         require_ads_access(context(Role.VIEWER), "mercado-main", grants=grants, action="read")
 
 
+def test_viewer_can_read_granted_account() -> None:
+    require_ads_access(
+        context(Role.VIEWER),
+        "mercado-main",
+        grants=Grants({("operator", "mercado-main")}),
+        action="read",
+    )
+
+
+@pytest.mark.parametrize("action", ["read", "draft"])
+def test_non_admin_without_grant_cannot_access_account(action: str) -> None:
+    with pytest.raises(PermissionDeniedError):
+        require_ads_access(context(Role.EDITOR), "mercado-main", grants=Grants(set()), action=action)
+
+
+def test_viewer_cannot_prepare_draft_even_with_account_grant() -> None:
+    with pytest.raises(PermissionDeniedError):
+        require_ads_access(
+            context(Role.VIEWER),
+            "mercado-main",
+            grants=Grants({("operator", "mercado-main")}),
+            action="draft",
+        )
+
+
 @pytest.mark.parametrize("source", [Source.WORKER])
 def test_ads_user_operations_reject_non_web_and_non_cli_sources(source: Source) -> None:
     with pytest.raises(PermissionDeniedError):
@@ -65,6 +90,50 @@ def test_ads_user_operations_reject_non_web_and_non_cli_sources(source: Source) 
             grants=Grants(set()),
             action="execute",
         )
+
+
+def test_machine_identity_is_rejected_even_when_source_is_web() -> None:
+    machine_admin = ExecutionContext(
+        actor="machine:automation",
+        source=Source.WEB,
+        capabilities=capabilities_for_role(Role.ADMIN),
+    )
+    with pytest.raises(PermissionDeniedError):
+        require_ads_access(
+            machine_admin,
+            "mercado-main",
+            grants=Grants(set()),
+            action="execute",
+        )
+
+
+def test_publisher_cannot_manage_ads_account_access() -> None:
+    with pytest.raises(PermissionDeniedError):
+        require_ads_access(
+            context(Role.PUBLISHER),
+            "mercado-main",
+            grants=Grants(set()),
+            action="manage_access",
+        )
+
+
+@pytest.mark.parametrize("source", [Source.WEB, Source.CLI])
+def test_admin_can_manage_ads_account_access(source: Source) -> None:
+    require_ads_access(
+        context(Role.ADMIN, source=source),
+        "mercado-main",
+        grants=Grants(set()),
+        action="manage_access",
+    )
+
+
+def test_cli_admin_can_execute_ads() -> None:
+    require_ads_access(
+        context(Role.ADMIN, source=Source.CLI),
+        "mercado-main",
+        grants=Grants(set()),
+        action="execute",
+    )
 
 
 def test_draft_requires_product_write_and_account_grant() -> None:

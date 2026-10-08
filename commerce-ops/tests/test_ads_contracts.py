@@ -109,6 +109,12 @@ def test_selection_fingerprint_ignores_member_and_group_order() -> None:
     assert canonical_selection_fingerprint((first,)) == canonical_selection_fingerprint((second,))
 
 
+def test_selection_fingerprint_ignores_group_order() -> None:
+    first = selection(external_id="group-a", item_ids=("MLC-1",))
+    second = selection(external_id="group-b", item_ids=("MLC-2",))
+    assert canonical_selection_fingerprint((first, second)) == canonical_selection_fingerprint((second, first))
+
+
 def test_selection_fingerprint_changes_when_members_drift() -> None:
     before = selection(item_ids=("MLC-1", "MLC-2"))
     after = selection(item_ids=("MLC-1", "MLC-3"))
@@ -122,6 +128,7 @@ def test_selection_fingerprint_changes_when_members_drift() -> None:
         (selection(), selection()),
         (selection(item_ids=("same-item",)), selection(external_id="group-2", item_ids=("same-item",))),
         (selection(eligibility="unknown"),),
+        (selection(eligibility="ineligible"),),
     ],
 )
 def test_selection_fingerprint_rejects_ambiguous_or_unconfirmable_groups(
