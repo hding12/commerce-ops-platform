@@ -290,3 +290,15 @@ def test_attachment_state_fields_are_retained_without_raw_bodies():
     assert projected["ad_group_state_observations"][0]["tags"]==["synthetic"]
     assert projected["ad_group_state_observations"][0]["permalink"]=="https://example.invalid/item"
     assert projected["ad_state_observations"][0]["metrics"]=={"clicks":0}
+
+
+def test_zero_current_advertiser_only_allowed_for_explicitly_scoped_group_search():
+    from commerce_ops.infrastructure.ads.snapshot_exporter import _AbortCollection
+    path="/advertising/MLC/advertisers/71/product_ads/ad_groups/search"
+    body={"results":[{"id":20,"advertiser_id":71,"current_advertiser_id":0}]}
+    assert MercadoAdsSnapshotExporter._validate_response_scope(path,body,"71")=="71"
+    for row in ({"id":20,"advertiser_id":99,"current_advertiser_id":0},
+                {"id":20,"current_advertiser_id":0},
+                {"id":20,"advertiser_id":71,"current_advertiser_id":99}):
+        with pytest.raises(_AbortCollection):
+            MercadoAdsSnapshotExporter._validate_response_scope(path,{"results":[row]},"71")

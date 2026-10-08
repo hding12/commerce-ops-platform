@@ -411,6 +411,12 @@ class MercadoAdsSnapshotExporter:
                 raise _AbortCollection("site_scope_mismatch", "广告平台返回了其他站点的数据。")
             for key in ("advertiser_id", "current_advertiser_id"):
                 row_advertiser = row.get(key)
+                # Account-scoped group search may return no current advertiser (0)
+                # while its authoritative advertiser_id still matches this account.
+                if (key == "current_advertiser_id" and not isinstance(row_advertiser, bool)
+                        and str(row_advertiser) == "0" and parts[-2:] == ["ad_groups", "search"]
+                        and advertiser_id is not None and str(row.get("advertiser_id")) == advertiser_id):
+                    continue
                 if row_advertiser is not None and advertiser_id is not None and str(row_advertiser) != advertiser_id:
                     raise _AbortCollection("advertiser_scope_mismatch", "广告平台返回了其他广告账号的数据。")
 
