@@ -300,8 +300,8 @@ def test_inventory_blocked_region_headers_and_entry_hidden() -> None:
     app = build_app()
     with client_for(app, "bob") as client:
         text = client.get(page_url()).text
-        # BLOCKED 修复提示区标题与操作说明（总库存/占用/剩余/需要/缺口词汇）
-        assert "被阻断的渠道计划（BLOCKED）" in text
+        # 渠道库存不足的修复提示区使用中文运营词汇。
+        assert "库存不足的渠道计划" in text
         for metric in ("总库存", "确认占用", "不确定占用", "剩余", "本计划需要", "缺口"):
             assert metric in text
         assert "增加库存" in text
@@ -317,8 +317,9 @@ def test_inventory_reallocation_static_copy() -> None:
     with client_for(app, "bob") as client:
         text = client.get(page_url()).text
         assert "渠道库存分配" in text
-        assert "只有明确确认后才会提交给 Worker" in text
-        assert "账号异常或数量未知的 SKU 会单独禁用分配" in text
+        assert "预览只保存本地方案" in text
+        assert "明确确认后才会进入后台执行" in text
+        assert "结果待核对或需要复核的方案" in text
         assert "不会自动重发" in text
 
 
@@ -337,7 +338,7 @@ def test_inventory_server_html_has_no_write_controls() -> None:
             assert token not in text, f"服务端页面不应出现 {token}"
         assert 'style="' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
-        assert text.count('<script type="module" src="/static/js/inventory.js?v=20261008-inventory-allocation"></script>') == 1
+        assert text.count('<script type="module" src="/static/js/inventory.js?v=20261008-inventory-allocation-2"></script>') == 1
         assert "<script>" not in text
         _no_external_resources(text)
 
@@ -823,7 +824,7 @@ def test_inventory_js_ui_strings_avoid_internal_vocab() -> None:
         assert "movement" not in lit, f"UI 字面量不应含内部词：{lit}"
     # 动作白名单 / 计划状态词汇使用业务中文
     for word in ("商品入库", "商品出库", "库存盘点", "先减", "后增",
-                 "BLOCKED", "只读", "缺成本", "状态未知", "需人工复核"):
+                 "库存不足", "只读", "缺成本", "状态未知", "需人工复核"):
         assert word in code
 
 
@@ -963,7 +964,7 @@ def test_js_api_error_zh_whitelist(facts: dict[str, Any]) -> None:
     assert "top secret" not in err["forbidden"]
     # details.reason 优先于 code 的中文映射
     assert "只读维护" in err["maintenance"]
-    assert "BLOCKED" in err["blockedReason"] or "库存不足" in err["blockedReason"]
+    assert "库存不足" in err["blockedReason"]
     assert "先减少渠道占用" in err["occupancyFloor"]
     assert "刷新工作区" in err["staleRevision"]
     assert err["unknownCode"] == "操作未完成，请稍后重试"
@@ -985,7 +986,7 @@ def test_js_plan_status_honest(facts: dict[str, Any]) -> None:
         "unknown": "状态未知",
         "failed": "失败（原占用保留）",
         "needsReview": "需人工复核",
-        "blocked": "BLOCKED · 库存不足",
+        "blocked": "库存不足",
     }
     for key, zh in expected.items():
         assert p[key] == zh, key
@@ -1100,7 +1101,9 @@ def test_js_stock_movement_workspace_entries_and_preview(facts: dict[str, Any]) 
     assert p["stkUp"]["delta"] == 3 and p["stkUp"]["projected"] == 13
     assert p["stkDown"]["delta"] == -3 and p["stkDown"]["projected"] == 7
     assert p["stkSame"]["delta"] == 0 and p["stkSame"]["projected"] == 10
-    assert p["stkZero"]["ok"] is True and p["stkZero"]["projected"] == 0
+    assert p["stkZero"]["ok"] is False and p["stkZero"]["projected"] == 0
+    assert p["stkZero"]["shortage"] == 5
+    assert "请先到渠道分配减少占用" in p["stkZero"]["message"]
     assert "差额 +3" in p["stkUp"]["message"]
     # 入库边界：合法正整数；0 / 空输入 / 超出可处理范围均不可提交
     assert p["recv"]["ok"] is True and p["recv"]["delta"] == 5

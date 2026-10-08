@@ -26,8 +26,9 @@ def _facts(tmp_path: Path) -> dict[str, Any]:
     driver.write_text(
         f'''import {{ bulkSkuStatus, bulkEditableSkus, buildBulkOperations,
   runBulkOperations, bulkReleaseAllowed, bulkResultMatches, normalizeChannelSnapshot,
-  channelStatusText, safeDistributable, buildDistributionPreviewBody,
-  canReconcileDistribution }} from {json.dumps(module.as_uri())};
+  normalizeSkuChannelRows, channelStatusText, channelReasonText, safeDistributable,
+  distributionChannelEditable, distributionSkuBlockReason, movementPreview,
+  buildDistributionPreviewBody, canReconcileDistribution }} from {json.dumps(module.as_uri())};
 const active = {{internal_sku:"A", balance:{{on_hand:4,revision:3}}, cost_current:null}};
 const archived = {{internal_sku:"B", status:"archived", balance:{{on_hand:9}}}};
 const unknown = {{internal_sku:"C", status:"retired", balance:{{on_hand:2}}}};
@@ -60,15 +61,31 @@ const channels=normalizeChannelSnapshot({{
   ]}},{{internal_sku:"B",channels:[
     {{channel_account_key:"ml-main",status:"error",quantity:null,confirmed_quantity:null,unknown_exposure_quantity:null,can_sync:false}},
     {{channel_account_key:"paris",status:"unsupported",quantity:null,confirmed_quantity:0,unknown_exposure_quantity:0,can_sync:false}},
-  ]}}],
+  ]}},{{internal_sku:"PENDING",pending_distribution:true,pending_distribution_id:"synthetic-plan"}}],
 }});
 const a=channels.skus.get("A"); const b=channels.skus.get("B");
 facts.channelStates=[channelStatusText(a.get("ml-main").status,a.get("ml-main").quantity),
   channelStatusText(a.get("paris").status,a.get("paris").quantity),
   channelStatusText(b.get("ml-main").status,b.get("ml-main").quantity),
-  channelStatusText(b.get("paris").status,b.get("paris").quantity)];
+  channelStatusText(b.get("paris").status,3)];
 facts.safe=[safeDistributable(8,[...a.values()]),safeDistributable(8,[...b.values()]),
   safeDistributable(8,[...a.values()].map(row=>({{...row,quantity:null}})))];
+const parisOnly={{key:"paris",status:"unsupported",quantity:3,confirmedQuantity:3,
+  unknownExposureQuantity:0,canSync:false}};
+const mlOnly={{key:"ml-main",status:"ok",quantity:2,confirmedQuantity:2,
+  unknownExposureQuantity:1,canSync:true}};
+const partial=normalizeSkuChannelRows(new Map([["paris",parisOnly]]),channels.accounts);
+facts.partial=partial.map(row=>({{status:row.status,quantity:row.quantity,
+  confirmed:row.confirmedQuantity,canSync:row.canSync}}));
+facts.unsupported=[distributionChannelEditable(parisOnly),
+  distributionChannelEditable(mlOnly),distributionSkuBlockReason([mlOnly,parisOnly])];
+facts.pending=channels.pendingSkus.has("PENDING");
+facts.pendingReason=distributionSkuBlockReason([mlOnly,parisOnly],true);
+facts.capacity=safeDistributable(20,[mlOnly,parisOnly]);
+facts.localAvailability=safeDistributable(20,[{{status:"error",confirmedQuantity:null,unknownExposureQuantity:null}}],
+  {{confirmed_allocated:15,unknown_exposure:2,remaining_publishable:3}});
+facts.reasons=[channelReasonText("unsupported"),channelReasonText("listing_not_found"),channelReasonText("opaque-backend-reason")];
+facts.stocktakeGuard=movementPreview("stocktake","14",{{on_hand:18}},{{confirmed_allocated:15,unknown_exposure:0}});
 facts.distribution=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[
   {{channel_account_key:"ml-main",quantity:3}},{{channel_account_key:"paris",quantity:0}}]}}]);
 facts.duplicate=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[{{channel_account_key:"ml-main",quantity:3}}]}},
@@ -124,8 +141,23 @@ def test_bulk_filter_permission_validation_and_zero_stocktake(tmp_path: Path) ->
 
 def test_channel_snapshot_keeps_unknown_states_distinct_and_builds_scoped_preview(tmp_path: Path) -> None:
     facts = _facts(tmp_path)
-    assert facts["channelStates"] == ["0", "未上架", "查询失败", "暂不支持"]
+    assert facts["channelStates"] == ["0", "未上架", "查询失败", "3 · 仅查询"]
     assert facts["safe"] == [5, None, 5]
+    assert facts["partial"] == [
+        {"status": "unpublished", "quantity": None, "confirmed": 0, "canSync": True},
+        {"status": "unsupported", "quantity": 3, "confirmed": 3, "canSync": False},
+    ]
+    assert facts["unsupported"] == [False, True, None]
+    assert facts["pending"] is True
+    assert facts["pendingReason"] == "此 SKU 有未完成的渠道分配，请先核对结果"
+    assert facts["capacity"] == 14
+    assert facts["localAvailability"] == 3
+    assert facts["reasons"] == [
+        "该渠道暂不支持库存同步", "未找到对应的上架记录", "渠道返回异常，请核对账号与上架状态"
+    ]
+    assert facts["stocktakeGuard"]["ok"] is False
+    assert facts["stocktakeGuard"]["shortage"] == 1
+    assert "当前至少需保留 15 件，本次少 1 件" in facts["stocktakeGuard"]["message"]
     assert facts["distribution"] == {
         "ok": True,
         "body": {

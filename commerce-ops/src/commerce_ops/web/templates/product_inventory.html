@@ -100,7 +100,7 @@
           {# ---- 概览 ---- #}
           <section class="inventory-overview" aria-labelledby="inventory-summary-title">
             <div class="overview-heading">
-              <div><p class="overview-eyebrow">WAREHOUSE SNAPSHOT</p><h3 id="inventory-summary-title">库存总览</h3></div>
+              <div><p class="overview-eyebrow">实物库存</p><h3 id="inventory-summary-title">库存总览</h3></div>
               <p class="overview-caption">只显示已确认事实；未查询、未上架和异常状态会分开标记。</p>
             </div>
             <ul id="summary-chips" class="chip-list" aria-label="库存概览统计">
@@ -111,14 +111,14 @@
             </ul>
           </section>
 
-          {# ---- BLOCKED 修复提示（动态；无计划缺口时明确空态） ---- #}
+          {# ---- 渠道库存不足提示（动态；无计划缺口时明确空态） ---- #}
           <details class="block secondary-disclosure" aria-labelledby="blocked-title">
-            <summary><span id="blocked-title" class="block-title block-title-risk">被阻断的渠道计划（BLOCKED）</span><span class="disclosure-hint">查看原因与修复建议</span></summary>
-            <p class="hint muted">当渠道发布占用超过总库存时，受影响计划进入 BLOCKED。逐计划给出
+            <summary><span id="blocked-title" class="block-title block-title-risk">库存不足的渠道计划</span><span class="disclosure-hint">查看原因与修复建议</span></summary>
+            <p class="hint muted">当渠道发布占用超过总库存时，会列出受影响计划。逐计划给出
               总库存、确认占用、不确定占用、剩余、本计划需要与缺口；可先为本 SKU 增加库存，
               或到渠道上架工具调整发布数量 / 取消计划后重新发布。以下状态实时来自服务端。</p>
             <ul id="blocked-list" class="blocked-list" aria-live="polite">
-              <li class="state-line muted">正在载入 BLOCKED 计划…</li>
+              <li class="state-line muted">正在载入渠道计划…</li>
             </ul>
           </details>
 
@@ -160,7 +160,7 @@
           {# ---- 库存变动工作区（入库 / 出库 / 盘点：切换式操作入口；表单由 JS 按角色与能力渲染） ---- #}
           <dialog id="inventory-editor" class="inventory-drawer" aria-labelledby="entry-title">
           <section id="entry-region" class="action-block" aria-labelledby="entry-title" hidden>
-            <header class="drawer-head"><div><p class="overview-eyebrow">LOCAL STOCK</p><h3 id="entry-title" class="block-title">盘点库存</h3></div></header>
+            <header class="drawer-head"><div><p class="overview-eyebrow">实物库存</p><h3 id="entry-title" class="block-title">盘点库存</h3></div></header>
             <p class="hint muted">库存变动工作区可切换操作类型：
               <span class="term">商品入库</span> 收货增加库存、
               <span class="term">商品出库</span> 发出减少库存、
@@ -172,7 +172,7 @@
 
           {# ---- 采购成本（独立于库存变动工作区；表单由 JS 按角色与能力渲染） ---- #}
           <section id="cost-region" class="action-block" aria-labelledby="cost-title" hidden>
-            <header class="drawer-head"><div><p class="overview-eyebrow">COST RECORD</p><h3 id="cost-title" class="block-title">采购成本</h3></div></header>
+            <header class="drawer-head"><div><p class="overview-eyebrow">采购成本</p><h3 id="cost-title" class="block-title">采购成本</h3></div></header>
             <p class="hint muted">采购成本独立于库存变动：追加一条采购成本记录（CLP 正整数），
               可选择设为当前成本。缺成本只作提示，不阻断库存操作；本区不改变库存数量。</p>
             <div id="cost-body"></div>
@@ -204,8 +204,8 @@
 
           {# ---- 渠道分配：目标预览与显式确认分别提交 ---- #}
           <section id="reallocation-region" class="block distribution-panel" aria-labelledby="realloc-title">
-            <div class="distribution-heading"><div><p class="overview-eyebrow">CHANNEL DISTRIBUTION</p><h3 id="realloc-title" class="block-title">渠道库存分配</h3></div><p class="hint muted">先保存仓库库存，再预览各账号目标数量。只有明确确认后才会提交给 Worker。</p></div>
-            <p class="hint muted">账号异常或数量未知的 SKU 会单独禁用分配，其他 SKU 可分别操作。UNKNOWN / 需复核状态只提供核对入口，不会自动重发。</p>
+            <div class="distribution-heading"><div><p class="overview-eyebrow">渠道分配</p><h3 id="realloc-title" class="block-title" tabindex="-1">渠道库存分配</h3></div><p class="hint muted">先盘点，再分配。预览只保存本地方案；明确确认后才会进入后台执行。</p></div>
+            <p class="hint muted">结果待核对或需要复核的方案只提供核对入口，不会自动重发。</p>
             <div id="realloc-host"></div>
             <div id="realloc-review"></div>
             <p id="realloc-result" class="entry-status" role="status" aria-live="polite"></p>
@@ -218,5 +218,5 @@
 {% block scripts %}
   {# S5-03B：库存与成本页经 base.html scripts block 引用随包本地 ES Module；无内联
      脚本、无外部资源。页面壳不含任何原生按钮/输入框，写控件由模块按角色与能力渲染。 #}
-  <script type="module" src="/static/js/inventory.js?v=20261008-inventory-allocation"></script>
+  <script type="module" src="/static/js/inventory.js?v=20261008-inventory-allocation-2"></script>
 {% endblock %}
