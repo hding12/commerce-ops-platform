@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+
+{% block title %}销售订单{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/sales.css?v=sales-v1" />{% endblock %}
+
+{% block content %}
+<section class="sales-page" data-sales-root>
+  <header class="page-header sales-header">
+    <div>
+      <p class="eyebrow">Mercado Libre · Chile</p>
+      <h1>销售订单</h1>
+      <p class="muted">查看订单、发货状态与更新时间。时间按智利圣地亚哥显示；商品图片仅显示渠道当前主图。</p>
+    </div>
+    <a class="button button-secondary" href="/sales" data-reset>重置视图</a>
+  </header>
+
+  <section class="sales-sync panel" aria-live="polite" data-sync aria-busy="true">
+    <span class="sales-sync-mark" aria-hidden="true"></span>
+    <div class="sales-sync-copy">
+      <strong data-sync-title>正在读取销售数据…</strong>
+      <p class="muted" data-sync-detail>稍后显示最近更新时间和覆盖范围。</p>
+    </div>
+    <button class="button button-secondary" type="button" data-retry hidden>重试读取</button>
+  </section>
+
+  <form class="sales-filters panel" data-filters>
+    <label class="sales-account-field">销售账号
+      <select name="account_key" data-account required aria-describedby="sales-account-help">
+        <option value="">正在载入账号…</option>
+      </select>
+      <span id="sales-account-help" class="sales-help">首版按单账号查看，金额不会跨币种合计。</span>
+    </label>
+    <label>日期范围
+      <span class="sales-date-range"><input name="date_from" type="date" data-date-from /><span aria-hidden="true">至</span><input name="date_to" type="date" data-date-to /></span>
+      <span class="sales-help">待处理默认不限日期；全部订单默认最近 90 天。智利圣地亚哥时间。</span>
+    </label>
+    <label>日期依据
+      <select name="date_field"><option value="date_created">下单时间</option><option value="date_closed">关闭时间</option></select>
+    </label>
+    <label class="sales-search-field">搜索订单 / 商品
+      <input name="q" type="search" maxlength="160" autocomplete="off" placeholder="订单号、SKU 或商品名称" />
+    </label>
+    <label>订单状态
+      <select name="statuses" data-status-filter><option value="">全部状态</option><option value="paid">已付款</option><option value="confirmed">已确认</option><option value="payment_in_process">付款处理中</option><option value="partially_refunded">部分退款</option><option value="cancelled">已取消</option><option value="delivered">已送达</option><option value="unknown">未知状态</option></select>
+    </label>
+    <label>付款状态
+      <select name="payment_status"><option value="">全部付款状态</option><option value="approved">已批准</option><option value="pending">待处理</option><option value="in_process">处理中</option><option value="rejected">已拒绝</option><option value="refunded">已退款</option></select>
+    </label>
+    <label>物流方式
+      <select name="logistic_type"><option value="">全部物流方式</option><option value="fulfillment">平台仓配</option><option value="drop_off">门店投递</option><option value="cross_docking">集运转运</option><option value="self_service">自助配送</option><option value="custom">自定义物流</option></select>
+    </label>
+    <button class="button button-primary" type="submit" data-apply>应用筛选</button>
+  </form>
+
+  <nav class="sales-tabs" aria-label="订单视图" role="tablist">
+    <button class="sales-tab" type="button" role="tab" id="sales-tab-pending" aria-controls="sales-panel-pending" aria-selected="true" tabindex="0" data-tab="pending">待处理 <span class="sales-tab-count" data-count-pending>—</span></button>
+    <button class="sales-tab" type="button" role="tab" id="sales-tab-all" aria-controls="sales-panel-all" aria-selected="false" tabindex="-1" data-tab="all">全部订单 <span class="sales-tab-count" data-count-all>—</span></button>
+    <span class="sales-tabs-spacer"></span>
+    <button class="button button-secondary" type="button" data-export="orders">订单 CSV</button>
+    <button class="button button-secondary" type="button" data-export="items">商品行 CSV</button>
+    <button class="button button-secondary" type="button" data-export="shipments">发货 CSV</button>
+  </nav>
+
+  <section class="sales-table-panel panel" id="sales-panel-pending" role="tabpanel" aria-labelledby="sales-tab-pending" data-panel="pending">
+    <div class="sales-section-head">
+      <div><h2>待处理发货</h2><p class="muted" data-pending-intro>按包裹汇总；默认不限日期，一个包裹可包含多笔订单。</p></div>
+      <button class="button button-secondary sales-label-action" type="button" data-print-labels disabled>下载已选择运单 <span data-label-count>0</span></button>
+    </div>
+    <div class="sales-buckets" data-buckets aria-label="发货进度">
+      <button type="button" class="sales-bucket is-active" data-bucket="awaiting_shipment" aria-pressed="true"><span>待发货</span><strong data-bucket-count="awaiting_shipment">—</strong></button>
+      <button type="button" class="sales-bucket" data-bucket="in_transit" aria-pressed="false"><span>运输中</span><strong data-bucket-count="in_transit">—</strong></button>
+      <button type="button" class="sales-bucket" data-bucket="due_soon" aria-pressed="false"><span>即将超时</span><strong data-bucket-count="due_soon">—</strong></button>
+      <button type="button" class="sales-bucket" data-bucket="overdue" aria-pressed="false"><span>已逾期</span><strong data-bucket-count="overdue">—</strong></button>
+      <button type="button" class="sales-bucket" data-bucket="attention" aria-pressed="false"><span>需处理</span><strong data-bucket-count="attention">—</strong></button>
+      <button type="button" class="sales-bucket" data-bucket="completed" aria-pressed="false"><span>已完成</span><strong data-bucket-count="completed">—</strong></button>
+      <button type="button" class="sales-bucket" data-bucket="unknown" aria-pressed="false"><span>未知状态</span><strong data-bucket-count="unknown">—</strong></button>
+    </div>
+    <div class="sales-table-scroll" tabindex="0" aria-label="可横向滚动的发货列表">
+      <table class="sales-table sales-shipments-table">
+        <thead><tr><th scope="col" class="sales-select-col"><span class="sr-only">选择运单</span></th><th scope="col" class="sales-arrow-col"><span class="sr-only">展开包裹详情</span></th><th scope="col">商品</th><th scope="col">订单 / 包裹</th><th scope="col">发货状态</th><th scope="col">物流</th><th scope="col">预计交寄</th></tr></thead>
+        <tbody data-shipments><tr><td colspan="7" class="sales-empty">正在读取发货列表…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="sales-pagination"><span data-pending-summary></span><button class="button button-secondary" type="button" data-pending-more hidden>加载更多</button></div>
+  </section>
+
+  <section class="sales-table-panel panel" id="sales-panel-all" role="tabpanel" aria-labelledby="sales-tab-all" data-panel="all" hidden>
+    <div class="sales-section-head"><div><h2>全部订单</h2><p class="muted">每行一笔订单；展开后按原顺序查看商品和状态时间线。</p></div></div>
+    <div class="sales-table-scroll" tabindex="0" aria-label="可横向滚动的订单列表">
+      <table class="sales-table sales-orders-table">
+        <thead><tr><th scope="col" class="sales-arrow-col"><span class="sr-only">展开订单详情</span></th><th scope="col">商品</th><th scope="col">订单</th><th scope="col">付款</th><th scope="col">订单状态</th><th scope="col">发货状态</th><th scope="col">物流</th><th scope="col">下单时间</th><th scope="col">金额</th></tr></thead>
+        <tbody data-orders><tr><td colspan="9" class="sales-empty">正在读取订单快照…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="sales-pagination"><span data-all-summary></span><button class="button button-secondary" type="button" data-all-more hidden>加载更多</button></div>
+  </section>
+
+  <section class="sales-label-dialog" data-label-dialog hidden role="dialog" aria-modal="true" aria-labelledby="sales-label-title">
+    <div class="sales-label-card panel">
+      <h2 id="sales-label-title">下载运单</h2>
+      <p data-label-message>将为当前账号所选包裹生成运单 PDF。</p>
+      <div class="sales-dialog-actions"><button type="button" class="button button-secondary" data-label-cancel>取消</button><button type="button" class="button button-primary" data-label-confirm>生成并下载 PDF</button></div>
+    </div>
+  </section>
+</section>
+{% endblock %}
+
+{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-v1"></script>{% endblock %}

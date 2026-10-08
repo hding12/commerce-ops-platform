@@ -1,0 +1,909 @@
+const root = document.querySelector("[data-sales-root]");
+
+if (root) {
+  const selectors = {
+    form: root.querySelector("[data-filters]"),
+    account: root.querySelector("[data-account]"),
+    dateFrom: root.querySelector("[data-date-from]"),
+    dateTo: root.querySelector("[data-date-to]"),
+    sync: root.querySelector("[data-sync]"),
+    syncTitle: root.querySelector("[data-sync-title]"),
+    syncDetail: root.querySelector("[data-sync-detail]"),
+    retry: root.querySelector("[data-retry]"),
+    shipments: root.querySelector("[data-shipments]"),
+    orders: root.querySelector("[data-orders]"),
+    pendingPanel: root.querySelector('[data-panel="pending"]'),
+    allPanel: root.querySelector('[data-panel="all"]'),
+    pendingSummary: root.querySelector("[data-pending-summary]"),
+    allSummary: root.querySelector("[data-all-summary]"),
+    pendingMore: root.querySelector("[data-pending-more]"),
+    allMore: root.querySelector("[data-all-more]"),
+    labelButton: root.querySelector("[data-print-labels]"),
+    labelCount: root.querySelector("[data-label-count]"),
+    dialog: root.querySelector("[data-label-dialog]"),
+    dialogMessage: root.querySelector("[data-label-message]"),
+    dialogConfirm: root.querySelector("[data-label-confirm]"),
+    dialogCancel: root.querySelector("[data-label-cancel]"),
+  };
+
+  const BUCKETS = ["awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"];
+  const BUCKET_LABELS = {
+    awaiting_shipment: "待发货", in_transit: "运输中", due_soon: "即将超时", overdue: "已逾期",
+    attention: "需处理", completed: "已完成", unknown: "未知状态", all: "全部",
+  };
+  const STATUS_LABELS = {
+    paid: "已付款", confirmed: "已确认", payment_in_process: "付款处理中", partially_refunded: "部分退款",
+    cancelled: "已取消", canceled: "已取消", ready_to_ship: "待发货", handling: "处理中",
+    shipped: "已发出", in_transit: "运输中", out_for_delivery: "派送中", delivered: "已送达",
+    not_delivered: "未送达", returned: "已退回", delayed: "运输延迟", unknown: "未知状态",
+    approved: "已批准", pending: "待处理", in_process: "处理中", rejected: "已拒绝", refunded: "已退款",
+  };
+  const state = {
+    accounts: [], accountKey: "", activeTab: "pending", bucket: "awaiting_shipment",
+    dateRangeExplicit: false,
+    pages: { pending: 1, all: 1 }, rows: { pending: [], all: [] }, totals: { pending: null, all: null },
+    controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), accountsController: null,
+    lastLabelFocus: null,
+  };
+
+  const fields = () => Object.fromEntries(new FormData(selectors.form).entries());
+  const accountName = (key = state.accountKey) => state.accounts.find((item) => item.channel_account_key === key)?.display_name || key;
+  const isMachine = document.querySelector('meta[name="app-role"]')?.dataset.machine === "1";
+  const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
+  const statusLabel = (value) => STATUS_LABELS[String(value || "").toLowerCase()] || text(value);
+  const dateInSantiago = (date) => {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
+  };
+  const defaultDates = () => {
+    const end = dateInSantiago(new Date());
+    const startDate = new Date(`${end}T12:00:00Z`);
+    startDate.setUTCDate(startDate.getUTCDate() - 89);
+    return { date_from: dateInSantiago(startDate), date_to: end };
+  };
+  const validDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || "");
+  const readUrl = () => new URL(window.location.href);
+  const setDefaultsFromUrl = () => {
+    const params = readUrl().searchParams;
+    const dates = defaultDates();
+    const tab = params.get("view");
+    if (tab === "all" || tab === "pending") state.activeTab = tab;
+    const unbounded = params.get("date_range") === "all";
+    state.dateRangeExplicit = unbounded || params.has("date_from") || params.has("date_to");
+    selectors.dateFrom.value = validDate(params.get("date_from")) ? params.get("date_from") : state.activeTab === "all" && !unbounded ? dates.date_from : "";
+    selectors.dateTo.value = validDate(params.get("date_to")) ? params.get("date_to") : state.activeTab === "all" && !unbounded ? dates.date_to : "";
+    for (const name of ["date_field", "statuses", "payment_status", "logistic_type", "search"]) {
+      const el = selectors.form.elements.namedItem(name);
+      if (el && params.has(name)) el.value = params.get(name) || "";
+    }
+    const bucket = params.get("bucket");
+    if (BUCKETS.includes(bucket)) state.bucket = bucket;
+    root.querySelectorAll("[data-bucket]").forEach((button) => {
+      const active = button.dataset.bucket === state.bucket;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  };
+  const writeUrl = () => {
+    const url = new URL(window.location.href);
+    const values = fields();
+    for (const key of ["account_key", "date_from", "date_to", "date_range", "date_field", "statuses", "payment_status", "logistic_type", "search", "view", "bucket"]) {
+      url.searchParams.delete(key);
+    }
+    if (state.accountKey) url.searchParams.set("account_key", state.accountKey);
+    if (state.activeTab === "all" || state.dateRangeExplicit) {
+      if (selectors.dateFrom.value) url.searchParams.set("date_from", selectors.dateFrom.value);
+      if (selectors.dateTo.value) url.searchParams.set("date_to", selectors.dateTo.value);
+      if (state.activeTab === "all" && !selectors.dateFrom.value && !selectors.dateTo.value) url.searchParams.set("date_range", "all");
+    }
+    url.searchParams.set("date_field", values.date_field || "date_created");
+    if (values.statuses) url.searchParams.set("statuses", values.statuses);
+    if (state.activeTab === "all" && values.payment_status) url.searchParams.set("payment_status", values.payment_status);
+    if (values.logistic_type) url.searchParams.set("logistic_type", values.logistic_type);
+    if (values.search) url.searchParams.set("search", values.search.trim());
+    url.searchParams.set("view", state.activeTab);
+    if (state.activeTab === "pending") url.searchParams.set("bucket", state.bucket);
+    history.replaceState(null, "", url);
+  };
+  const apiUrl = (path, params = {}) => {
+    const url = new URL(path, window.location.origin);
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== null && value !== undefined && value !== "") url.searchParams.set(key, String(value));
+    }
+    return url.toString();
+  };
+  const abort = (key) => {
+    state.controllers.get(key)?.abort();
+    const controller = new AbortController();
+    state.controllers.set(key, controller);
+    return controller;
+  };
+  const errorMessage = (payload, fallback = "读取失败，请稍后重试。") => {
+    const reason = payload?.error?.details?.reason;
+    const messages = {
+      account_grant_required: "当前账号尚未授权给你查看。",
+      sales_sync_incomplete: "本地快照仍在同步，稍后可重试。",
+      export_limit: "结果较多，请缩小日期范围或添加筛选后导出。",
+      shipment_not_found: "有已选包裹已不在当前快照中，请刷新列表后重试。",
+      write_disabled: "系统当前处于只读维护模式，暂不能下载运单。",
+      web_only: "运单仅可从浏览器操作。",
+    };
+    return messages[reason] || fallback;
+  };
+  async function requestJson(url, options = {}) {
+    const response = await fetch(url, { cache: "no-store", credentials: "same-origin", ...options });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      const error = new Error(errorMessage(payload, response.status === 403 ? "没有权限查看此账号。" : `请求失败（${response.status}）。`));
+      error.payload = payload;
+      error.status = response.status;
+      throw error;
+    }
+    return payload?.data;
+  }
+  function setSync(title, detail, tone = "loading", retry = false) {
+    selectors.sync.dataset.state = tone;
+    selectors.sync.setAttribute("aria-busy", tone === "loading" ? "true" : "false");
+    selectors.syncTitle.textContent = title;
+    selectors.syncDetail.textContent = detail;
+    selectors.retry.hidden = !retry;
+  }
+  const fmtDate = (value, includeTime = true) => {
+    if (!value) return "—";
+    if (!includeTime && /^\d{4}-\d{2}-\d{2}$/.test(String(value))) return String(value);
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.valueOf())) return text(value);
+    return new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit",
+      ...(includeTime ? { hour: "2-digit", minute: "2-digit", hour12: false } : {}),
+    }).format(parsed);
+  };
+  function renderCoverage(coverage) {
+    if (!coverage || !coverage.last_success_at) {
+      const failed = coverage?.status === "failed" || Boolean(coverage?.last_error_code);
+      setSync(failed ? "订单更新未完成" : "等待首次同步", failed ? "目前没有可确认的完整更新时间，请联系管理员检查同步任务。" : "该账号尚未完成首次同步；空列表不能据此判断为没有订单。", failed ? "error" : "partial");
+      return;
+    }
+    const succeededAt = new Date(coverage.last_success_at);
+    const stale = !Number.isNaN(succeededAt.valueOf()) && Date.now() - succeededAt.valueOf() > 15 * 60 * 1000;
+    const failed = coverage.status === "failed" || Boolean(coverage.last_error_code);
+    const shipmentFailed = Boolean(coverage.shipment_last_error_code);
+    const shipmentStale = coverage.shipment_refresh_at && Date.now() - new Date(coverage.shipment_refresh_at).valueOf() > 15 * 60 * 1000;
+    const shipmentPartial = coverage.shipment_refresh_complete === false || shipmentFailed || shipmentStale;
+    const stateName = failed || shipmentFailed ? "error" : stale || shipmentStale ? "stale" : coverage.status === "complete" && !shipmentPartial ? "fresh" : "partial";
+    const range = coverage.coverage_start && coverage.coverage_end
+      ? `已覆盖 ${coverage.coverage_start} 至 ${fmtDate(coverage.coverage_end, false)}`
+      : "覆盖范围正在由同步状态确认";
+    const status = failed ? "订单更新有错误，保留上次成功数据" : stale ? "订单数据超过 15 分钟未更新" : coverage.status === "complete" ? "订单数据已更新" : "订单数据正在补齐";
+    const shippingStatus = shipmentFailed ? "物流更新有错误" : shipmentStale ? "物流数据超过 15 分钟未更新" : coverage.shipment_refresh_complete === false ? "物流数据正在补齐" : coverage.shipment_refresh_at ? `物流更新 ${fmtDate(coverage.shipment_refresh_at)}` : "物流更新时间待同步";
+    setSync(`${status} · 最近成功 ${fmtDate(coverage.last_success_at)}`, `${range} · ${shippingStatus} · 智利圣地亚哥时间。`, stateName);
+  }
+  const cell = (row, value, className = "") => {
+    const td = document.createElement("td");
+    if (className) td.className = className;
+    td.textContent = text(value);
+    row.append(td);
+    return td;
+  };
+  function badge(value, type = "neutral") {
+    const span = document.createElement("span");
+    span.className = "sales-status";
+    span.dataset.tone = type;
+    span.textContent = statusLabel(value);
+    span.title = text(value);
+    return span;
+  }
+  function statusTone(value) {
+    const normalized = String(value || "").toLowerCase();
+    if (["delivered", "approved", "paid", "confirmed"].includes(normalized)) return "good";
+    if (["cancelled", "canceled", "rejected", "not_delivered", "returned", "delayed"].includes(normalized)) return "bad";
+    if (["ready_to_ship", "handling", "pending", "in_process", "shipped", "in_transit", "out_for_delivery"].includes(normalized)) return "warning";
+    return "neutral";
+  }
+  function addBadgeCell(row, value) {
+    const td = document.createElement("td");
+    td.append(badge(value, statusTone(value)));
+    row.append(td);
+    return td;
+  }
+  function previewItem(items) {
+    const item = Array.isArray(items) && items.length ? items[0] : null;
+    const td = document.createElement("td");
+    td.className = "sales-product-cell";
+    const lead = document.createElement("div");
+    lead.className = "sales-product-lead";
+    const image = document.createElement("span");
+    image.className = "sales-product-image";
+    image.setAttribute("aria-label", "商品图片不可用");
+    const source = item?.picture_url;
+    if (typeof source === "string") {
+      try {
+        const url = new URL(source, window.location.origin);
+        if (url.protocol === "https:") {
+          const img = document.createElement("img");
+          img.src = url.href;
+          img.alt = "";
+          img.loading = "lazy";
+          img.referrerPolicy = "no-referrer";
+          img.addEventListener("error", () => { img.remove(); image.textContent = "无可用图片"; }, { once: true });
+          image.append(img);
+        }
+      } catch { /* Show the explicit unavailable state below. */ }
+    }
+    if (!image.firstElementChild) image.textContent = "无可用图片";
+    const copy = document.createElement("span");
+    copy.className = "sales-product-copy";
+    const title = document.createElement("strong");
+    title.textContent = text(item?.title, "商品名称待同步");
+    const sku = document.createElement("span");
+    sku.textContent = item?.seller_sku ? `SKU ${item.seller_sku}` : item?.item_id ? `商品 ${item.item_id}` : "商品识别信息待同步";
+    copy.append(title, sku);
+    lead.append(image, copy);
+    td.append(lead);
+    if ((items?.length || 0) > 1) {
+      const more = document.createElement("span");
+      more.className = "sales-subline";
+      more.textContent = `另有 ${items.length - 1} 件商品行`;
+      td.append(more);
+    }
+    return td;
+  }
+  const itemSummary = (items) => (items || []).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+  function emptyRow(tbody, columnCount, title, detail) {
+    const row = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = columnCount;
+    td.className = "sales-empty";
+    const strong = document.createElement("strong");
+    strong.textContent = title;
+    const p = document.createElement("p");
+    p.textContent = detail;
+    td.append(strong, p);
+    row.append(td);
+    tbody.replaceChildren(row);
+  }
+  function renderItems(items, parent) {
+    const wrap = document.createElement("div");
+    wrap.className = "sales-items";
+    if (!items?.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "当前快照没有商品行明细。";
+      wrap.append(empty);
+    }
+    for (const item of items || []) {
+      const line = document.createElement("div");
+      line.className = "sales-item-line";
+      const name = document.createElement("span");
+      name.className = "sales-item-name";
+      name.textContent = text(item.title, item.item_id ? `商品 ${item.item_id}` : "商品名称待同步");
+      const sku = document.createElement("span");
+      sku.className = "sales-item-sku";
+      sku.textContent = item.seller_sku ? `SKU ${item.seller_sku}` : "SKU 待同步";
+      const quantity = document.createElement("span");
+      quantity.textContent = `数量 ${text(item.quantity, "—")}`;
+      const price = document.createElement("span");
+      price.className = "sales-item-price";
+      price.textContent = item.unit_price === null || item.unit_price === undefined ? "单价待同步" : `${text(item.currency_id)} ${item.unit_price}`;
+      line.append(name, sku, quantity, price);
+      wrap.append(line);
+    }
+    parent.append(wrap);
+  }
+  function renderTimeline(history, parent) {
+    if (!Array.isArray(history) || !history.length) return;
+    const list = document.createElement("ol");
+    list.className = "sales-timeline";
+    list.setAttribute("aria-label", "包裹状态时间线");
+    for (const event of history) {
+      const li = document.createElement("li");
+      const title = document.createElement("strong");
+      title.textContent = [statusLabel(event.status), event.substatus].filter(Boolean).join(" · ");
+      const time = document.createElement("time");
+      time.dateTime = text(event.date, "");
+      time.textContent = fmtDate(event.date);
+      li.append(title, time);
+      list.append(li);
+    }
+    parent.append(list);
+  }
+  function toggleButton(id, expanded, label) {
+    const td = document.createElement("td");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "sales-row-toggle";
+    button.dataset.expand = id;
+    button.setAttribute("aria-expanded", expanded ? "true" : "false");
+    button.setAttribute("aria-label", `${expanded ? "收起" : "展开"}${label}`);
+    button.setAttribute("aria-controls", `sales-detail-${id}`);
+    button.textContent = "›";
+    td.append(button);
+    return td;
+  }
+  function detailRow(key, colspan, id) {
+    const row = document.createElement("tr");
+    row.className = "sales-detail-row";
+    row.dataset.detail = key;
+    const td = document.createElement("td");
+    td.colSpan = colspan;
+    const content = document.createElement("div");
+    content.className = "sales-detail-content";
+    content.id = `sales-detail-${id}`;
+    content.setAttribute("aria-live", "polite");
+    content.textContent = "正在读取本地订单详情…";
+    td.append(content);
+    row.append(td);
+    return { row, content };
+  }
+  function renderShipmentRows(items, append = false) {
+    const tbody = selectors.shipments;
+    if (!append) tbody.replaceChildren();
+    for (const shipment of items || []) {
+      const id = String(shipment.shipment_id || "");
+      const key = `shipment:${id}`;
+      const row = document.createElement("tr");
+      row.dataset.shipmentId = id;
+      const checkboxCell = document.createElement("td");
+      checkboxCell.className = "sales-select-col";
+      const logistics = String(shipment.logistic_type || "").toLowerCase();
+      const substatus = String(shipment.substatus || "").toLowerCase();
+      const supportedLogistics = new Set(["drop_off", "xd_drop_off", "cross_docking", "self_service"]);
+      let labelReason = "";
+      if (String(shipment.status || "").toLowerCase() !== "ready_to_ship") labelReason = "状态不可下载";
+      else if (!["ready_to_print", "printed"].includes(substatus)) labelReason = "标签状态不可用";
+      else if (String(shipment.mode || "").toLowerCase() !== "me2" || !supportedLogistics.has(logistics) || logistics === "fulfillment") labelReason = "物流方式不支持";
+      const selectable = !labelReason && Boolean(id);
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = state.selectedShipments.has(id);
+      checkbox.disabled = !selectable;
+      if (selectable) {
+        checkbox.dataset.selectShipment = id;
+        checkbox.setAttribute("aria-label", `选择包裹 ${id} 的运单`);
+      } else {
+        checkbox.setAttribute("aria-label", `不能选择包裹 ${id}：${labelReason || "包裹编号缺失"}`);
+      }
+      checkboxCell.append(checkbox);
+      if (!selectable) {
+        const reason = document.createElement("span");
+        reason.className = "sales-select-reason";
+        reason.textContent = labelReason || "包裹编号缺失";
+        checkboxCell.append(reason);
+      }
+      row.append(checkboxCell);
+      row.append(toggleButton(id, state.expanded.has(key), `包裹 ${id}`));
+      row.append(previewItem(shipment.item_rows));
+      const idsCell = document.createElement("td");
+      const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
+      const idText = document.createElement("span");
+      idText.className = "sales-order-id";
+      idText.textContent = `包裹 ${id || "—"}`;
+      const sub = document.createElement("span");
+      sub.className = "sales-subline";
+      sub.textContent = `${orderIds.length} 笔订单 · ${itemSummary(shipment.item_rows)} 件商品`;
+      idsCell.append(idText, sub);
+      row.append(idsCell);
+      addBadgeCell(row, shipment.substatus || shipment.status);
+      cell(row, statusLabel(shipment.logistic_type), "");
+      const dispatch = document.createElement("td");
+      dispatch.className = "sales-time";
+      const dispatchTime = document.createElement("strong");
+      dispatchTime.textContent = fmtDate(shipment.expected_dispatch_date);
+      const sla = document.createElement("span");
+      sla.className = "sales-subline";
+      sla.textContent = shipment.sla_status ? statusLabel(shipment.sla_status) : "截止时间待同步";
+      dispatch.append(dispatchTime, sla);
+      row.append(dispatch);
+      tbody.append(row);
+      if (state.expanded.has(key)) {
+        const detail = detailRow(key, 7, id);
+        detail.content.replaceChildren();
+        const heading = document.createElement("strong");
+        heading.textContent = `包裹 ${id}`;
+        detail.content.append(heading);
+        if (orderIds.length) {
+          const orderLine = document.createElement("p");
+          orderLine.className = "muted";
+          orderLine.textContent = `关联订单：${orderIds.join("、")}`;
+          detail.content.append(orderLine);
+        }
+        renderItems(shipment.item_rows, detail.content);
+        renderTimeline(shipment.history, detail.content);
+        if (shipment.tracking_number) {
+          const tracking = document.createElement("p");
+          tracking.className = "muted";
+          tracking.textContent = `追踪编号：${shipment.tracking_number}`;
+          detail.content.append(tracking);
+        }
+        tbody.append(detail.row);
+      }
+    }
+  }
+  function renderOrderRows(items, append = false) {
+    const tbody = selectors.orders;
+    if (!append) tbody.replaceChildren();
+    for (const order of items || []) {
+      const id = String(order.order_id || "");
+      const key = `order:${id}`;
+      const row = document.createElement("tr");
+      row.dataset.orderId = id;
+      row.append(toggleButton(id, state.expanded.has(key), `订单 ${id}`));
+      row.append(previewItem(order.item_rows));
+      const identity = document.createElement("td");
+      const orderId = document.createElement("span");
+      orderId.className = "sales-order-id";
+      orderId.textContent = `订单 ${id}`;
+      const shipment = document.createElement("span");
+      shipment.className = "sales-subline";
+      const associationUnknown = Array.isArray(order.warnings) && order.warnings.includes("shipment_association_unavailable");
+      shipment.textContent = associationUnknown ? "物流关联查询未完成" : order.shipment_id ? `包裹 ${order.shipment_id}` : "尚无关联包裹";
+      identity.append(orderId, shipment);
+      row.append(identity);
+      const paymentStatuses = [...new Set((order.payments || []).map((payment) => payment.status).filter(Boolean))];
+      addBadgeCell(row, paymentStatuses.length ? paymentStatuses.join("、") : "付款状态待同步");
+      addBadgeCell(row, order.status);
+      const shipmentCell = document.createElement("td");
+      const shipmentState = associationUnknown ? "物流关联查询未完成" : order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹");
+      const shipmentBadge = badge(shipmentState, associationUnknown ? "warning" : statusTone(order.shipment_status));
+      shipmentCell.append(shipmentBadge);
+      row.append(shipmentCell);
+      cell(row, statusLabel(order.logistic_type), "");
+      cell(row, fmtDate(order.date_created), "sales-time");
+      cell(row, `${text(order.currency_id)} ${text(order.total_amount)}`, "sales-money");
+      tbody.append(row);
+      if (state.expanded.has(key)) {
+        const detail = detailRow(key, 9, id);
+        tbody.append(detail.row);
+        loadOrderDetail(order, detail.content);
+      }
+    }
+  }
+  async function loadOrderDetail(order, target) {
+    const controller = abort(`detail:${order.order_id}`);
+    target.textContent = "正在读取本地订单详情…";
+    try {
+      const detail = await requestJson(apiUrl(`/api/v1/sales/orders/${encodeURIComponent(order.order_id)}`, { account_key: state.accountKey }), { signal: controller.signal });
+      if (!state.expanded.has(`order:${order.order_id}`)) return;
+      target.replaceChildren();
+      renderItems(detail?.order?.item_rows || order.item_rows, target);
+      const shipment = detail?.shipment;
+      if (shipment) {
+        const section = document.createElement("div");
+        const label = document.createElement("strong");
+        label.textContent = `包裹 ${text(shipment.shipment_id)} · ${statusLabel(shipment.substatus || shipment.status)}`;
+        section.append(label);
+        renderTimeline(shipment.history, section);
+        if (shipment.tracking_number) {
+          const tracking = document.createElement("p");
+          tracking.className = "muted";
+          tracking.textContent = `追踪编号：${shipment.tracking_number}`;
+          section.append(tracking);
+        }
+        target.append(section);
+      }
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      target.textContent = error.message || "订单详情读取失败，可收起后重新展开。";
+    }
+  }
+  function renderPage(view, data, append = false) {
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const coverage = data?.coverage || accountCoverage();
+    state.rows[view] = append ? [...state.rows[view], ...items] : items;
+    state.totals[view] = Number.isFinite(data?.total) ? data.total : null;
+    if (view === "pending") {
+      renderShipmentRows(items, append);
+      selectors.pendingSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 包裹数量暂不可确认" : state.totals.pending === null
+        ? "包裹总数暂不可用"
+        : `共 ${state.totals.pending} 个包裹 · 已显示 ${state.rows.pending.length}`;
+      selectors.pendingMore.hidden = state.rows.pending.length >= (state.totals.pending || 0);
+      root.querySelector('[data-count-pending]').textContent = coverage?.last_success_at ? (state.totals.pending ?? "—") : "—";
+    } else {
+      renderOrderRows(items, append);
+      selectors.allSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 订单数量暂不可确认" : state.totals.all === null
+        ? "订单总数暂不可用"
+        : `共 ${state.totals.all} 笔订单 · 已显示 ${state.rows.all.length}`;
+      selectors.allMore.hidden = state.rows.all.length >= (state.totals.all || 0);
+      root.querySelector('[data-count-all]').textContent = coverage?.last_success_at ? (state.totals.all ?? "—") : "—";
+    }
+    renderCoverage(coverage);
+  }
+  const accountCoverage = () => state.accounts.find((item) => item.channel_account_key === state.accountKey)?.coverage;
+  function currentFilters() {
+    const values = fields();
+    return {
+      account_key: state.accountKey,
+      date_from: state.activeTab === "all" || state.dateRangeExplicit ? selectors.dateFrom.value : "",
+      date_to: state.activeTab === "all" || state.dateRangeExplicit ? selectors.dateTo.value : "",
+      date_field: values.date_field || "date_created",
+      statuses: values.statuses || "",
+      payment_status: values.payment_status || "",
+      logistic_type: values.logistic_type || "",
+      search: (values.search || "").trim(),
+      page: state.pages[state.activeTab],
+      page_size: 50,
+      ...(state.activeTab === "pending" ? { bucket: state.bucket } : {}),
+    };
+  }
+  async function loadCurrent({ append = false } = {}) {
+    if (!state.accountKey) return;
+    const view = state.activeTab;
+    const controller = abort(`list:${view}`);
+    const tbody = view === "pending" ? selectors.shipments : selectors.orders;
+    const columnCount = view === "pending" ? 7 : 9;
+    const requestedPage = append ? state.pages[view] + 1 : 1;
+    if (!append) {
+      state.pages[view] = 1;
+      state.rows[view] = [];
+      state.totals[view] = null;
+      emptyRow(tbody, columnCount, "正在读取销售数据…", "当前筛选仅显示服务已更新的记录。");
+    }
+    const params = currentFilters();
+    params.page = requestedPage;
+    if (view === "pending") delete params.payment_status;
+    try {
+      const data = await requestJson(apiUrl(`/api/v1/sales/${view === "pending" ? "shipments" : "orders"}`, params), { signal: controller.signal });
+      if (controller.signal.aborted || state.activeTab !== view) return;
+      renderPage(view, data, append);
+      state.pages[view] = requestedPage;
+      writeUrl();
+      if (!append && !data?.items?.length) {
+        const coverage = data?.coverage || accountCoverage();
+        const firstSync = !coverage?.last_success_at;
+        emptyRow(tbody, columnCount, firstSync ? "等待首次同步" : "没有符合条件的结果", firstSync
+          ? "还没有完整的本地快照，空列表不代表没有订单。"
+          : "调整日期或筛选条件后再查看；未匹配数据不会显示为真实的零值。回到列表即可保留当前筛选。");
+      }
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      emptyRow(tbody, columnCount, "销售数据读取失败", error.message || "请重试读取；筛选条件会保留。 ");
+      setSync("销售数据暂时无法读取", error.message || "请检查更新状态后重试。", "error", true);
+    }
+  }
+  async function loadBucketCounts(signal) {
+    if (!state.accountKey) return;
+    const filtersNow = currentFilters();
+    delete filtersNow.page;
+    delete filtersNow.page_size;
+    delete filtersNow.payment_status;
+    delete filtersNow.bucket;
+    const results = await Promise.allSettled(BUCKETS.map(async (bucket) => {
+      const data = await requestJson(apiUrl("/api/v1/sales/shipments", { ...filtersNow, bucket, page: 1, page_size: 1 }), { signal });
+      const count = root.querySelector(`[data-bucket-count="${bucket}"]`);
+      if (count) count.textContent = data?.coverage?.last_success_at && Number.isFinite(data?.total) ? String(data.total) : "—";
+      return data;
+    }));
+    const firstOk = results.find((item) => item.status === "fulfilled");
+    if (firstOk?.value?.coverage) renderCoverage(firstOk.value.coverage);
+  }
+  async function loadOrderCount(signal) {
+    if (!state.accountKey) return;
+    const params = currentFilters();
+    delete params.page;
+    delete params.page_size;
+    delete params.bucket;
+    params.page = 1;
+    params.page_size = 1;
+    const data = await requestJson(apiUrl("/api/v1/sales/orders", params), { signal });
+    if (!signal.aborted) root.querySelector('[data-count-all]').textContent = data?.coverage?.last_success_at && Number.isFinite(data?.total) ? String(data.total) : "—";
+  }
+  async function loadAccountViews() {
+    if (!state.accountKey) return;
+    const controller = abort("counts");
+    const pendingCount = root.querySelector('[data-count-pending]');
+    const orderCount = root.querySelector('[data-count-all]');
+    if (state.activeTab === "pending") {
+      orderCount.textContent = "—";
+      await loadBucketCounts(controller.signal);
+    } else {
+      BUCKETS.forEach((bucket) => {
+        const count = root.querySelector(`[data-bucket-count="${bucket}"]`);
+        if (count) count.textContent = "—";
+      });
+      pendingCount.textContent = "—";
+      await loadOrderCount(controller.signal);
+    }
+  }
+  function updateTabUi() {
+    const all = state.activeTab === "all";
+    for (const tab of root.querySelectorAll("[data-tab]")) {
+      const selected = tab.dataset.tab === state.activeTab;
+      tab.setAttribute("aria-selected", selected ? "true" : "false");
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    selectors.pendingPanel.hidden = all;
+    selectors.allPanel.hidden = !all;
+    const paymentFilter = selectors.form.elements.namedItem("payment_status");
+    const statusFilter = root.querySelector("[data-status-filter]");
+    if (statusFilter) {
+      const selected = statusFilter.value;
+      const options = all
+        ? [["paid", "已付款"], ["confirmed", "已确认"], ["payment_in_process", "付款处理中"], ["partially_refunded", "部分退款"], ["cancelled", "已取消"]]
+        : [["ready_to_ship", "待发货"], ["handling", "处理中"], ["shipped", "已发出"], ["in_transit", "运输中"], ["out_for_delivery", "派送中"], ["delivered", "已送达"], ["delayed", "运输延迟"], ["not_delivered", "未送达"], ["returned", "已退回"], ["cancelled", "已取消"]];
+      statusFilter.replaceChildren(new Option("全部状态", ""), ...options.map(([value, label]) => new Option(label, value)));
+      if (options.some(([value]) => value === selected)) statusFilter.value = selected;
+      else if (selected) {
+        statusFilter.value = "";
+        setSync("已更新筛选", "状态筛选按当前视图解释；之前视图中不适用的状态已清除。", "partial");
+      }
+    }
+    if (paymentFilter) {
+      const wasSet = Boolean(paymentFilter.value);
+      paymentFilter.disabled = !all;
+      paymentFilter.closest("label").hidden = !all;
+      if (!all && wasSet) {
+        paymentFilter.value = "";
+        root.querySelector("[data-sync-detail]").textContent = "付款状态只适用于全部订单视图，切换后已清除。页面按智利圣地亚哥时间显示本地快照。";
+      }
+    }
+    root.querySelector("[data-buckets]").hidden = all;
+    selectors.labelButton.closest(".sales-section-head").hidden = all;
+  }
+  function clearSelection() {
+    state.selectedShipments.clear();
+    root.querySelectorAll("[data-select-shipment]").forEach((checkbox) => { checkbox.checked = false; });
+    updateLabelButton();
+  }
+  function updateLabelButton() {
+    const count = state.selectedShipments.size;
+    selectors.labelCount.textContent = String(count);
+    selectors.labelButton.disabled = count === 0 || count > 50;
+    if (count > 50) selectors.labelButton.title = "一次最多选择 50 个包裹";
+    else selectors.labelButton.removeAttribute("title");
+  }
+  function setBucket(bucket) {
+    if (!BUCKETS.includes(bucket)) return;
+    state.bucket = bucket;
+    root.querySelectorAll("[data-bucket]").forEach((button) => {
+      const active = button.dataset.bucket === bucket;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    clearSelection();
+    state.expanded.clear();
+    writeUrl();
+    loadCurrent();
+  }
+  async function loadAccounts() {
+    state.accountsController?.abort();
+    const controller = new AbortController();
+    state.accountsController = controller;
+    selectors.account.replaceChildren(new Option("正在载入账号…", ""));
+    selectors.account.disabled = true;
+    selectors.retry.hidden = true;
+    setSync("正在读取销售数据…", "正在查找你可访问的店铺。", "loading");
+    try {
+      const data = await requestJson("/api/v1/sales/accounts", { signal: controller.signal });
+      state.accounts = Array.isArray(data) ? data : [];
+      selectors.account.replaceChildren();
+      const urlAccount = readUrl().searchParams.get("account_key");
+      for (const account of state.accounts) {
+        selectors.account.add(new Option(account.display_name || account.channel_account_key, account.channel_account_key));
+      }
+      if (!state.accounts.length) {
+        selectors.account.add(new Option("没有可访问的销售账号", ""));
+        selectors.account.disabled = true;
+        emptyRow(selectors.shipments, 7, "没有可访问的销售账号", "请联系管理员确认账号关联与授权；这里不会展示其他账号的数据。");
+        setSync("没有可访问的销售账号", "请联系管理员检查店铺是否已启用，以及你的查看权限。", "error");
+        return;
+      }
+      state.accountKey = state.accounts.some((account) => account.channel_account_key === urlAccount)
+        ? urlAccount
+        : state.accounts[0].channel_account_key;
+      selectors.account.value = state.accountKey;
+      selectors.account.disabled = false;
+      updateTabUi();
+      renderCoverage(accountCoverage());
+      writeUrl();
+      loadCurrent();
+      loadAccountViews();
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      selectors.account.replaceChildren(new Option("账号读取失败", ""));
+      selectors.account.disabled = true;
+      emptyRow(selectors.shipments, 7, "账号读取失败", error.message || "请检查网络或登录状态，再重试读取。");
+      setSync("销售账号暂时无法读取", error.message || "请检查登录状态，再重试。", "error", true);
+    }
+  }
+  async function downloadCsv(kind) {
+    const params = currentFilters();
+    params.kind = kind;
+    params.page = undefined;
+    params.page_size = undefined;
+    if (state.activeTab === "pending") params.payment_status = undefined;
+    const response = await fetch(apiUrl("/api/v1/sales/export", params), { cache: "no-store", credentials: "same-origin" });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      throw new Error(errorMessage(payload, response.status === 403 ? "没有权限导出此账号。" : "CSV 导出失败。"));
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = `sales-${kind}.csv`;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(objectUrl);
+  }
+  function openLabelDialog() {
+    const ids = [...state.selectedShipments];
+    if (!ids.length || ids.length > 50) return;
+    selectors.lastLabelFocus = document.activeElement;
+    selectors.dialogMessage.textContent = `将为账号“${accountName()}”中所选的 ${ids.length} 个待发货包裹请求运单 PDF。平台会在本次明确确认后返回文件。`;
+    selectors.dialog.hidden = false;
+    selectors.dialogConfirm.disabled = false;
+    selectors.dialogCancel.focus();
+  }
+  async function confirmLabels() {
+    const ids = [...state.selectedShipments];
+    if (!ids.length || ids.length > 50) return;
+    selectors.dialogConfirm.disabled = true;
+    selectors.dialogCancel.disabled = true;
+    selectors.dialogMessage.textContent = "正在请求所选包裹的运单；此操作只在你确认后执行。";
+    try {
+      const response = await fetch("/api/v1/sales/labels", {
+        method: "POST", cache: "no-store", credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || "",
+          "Idempotency-Key": `sales-label-${crypto.randomUUID()}`,
+        },
+        body: JSON.stringify({ account_key: state.accountKey, shipment_ids: ids }),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(errorMessage(payload, response.status === 403 ? "没有权限或系统当前处于只读模式。" : "运单下载失败；可以刷新后再试。"));
+      }
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = "sales-shipping-labels.pdf";
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(objectUrl);
+      selectors.dialog.hidden = true;
+      state.selectedShipments.clear();
+      renderShipmentRows(state.rows.pending);
+      updateLabelButton();
+      selectors.lastLabelFocus?.focus();
+    } catch (error) {
+      selectors.dialogMessage.textContent = error.message || "运单下载失败。刷新后可以重试；没有将失败报告成成功。";
+      selectors.dialogConfirm.disabled = false;
+      selectors.dialogCancel.disabled = false;
+      return;
+    }
+    selectors.dialogConfirm.disabled = false;
+    selectors.dialogCancel.disabled = false;
+  }
+
+  setDefaultsFromUrl();
+  updateTabUi();
+  selectors.form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (selectors.dateFrom.value > selectors.dateTo.value) {
+      selectors.dateTo.setCustomValidity("结束日期不能早于开始日期");
+      selectors.dateTo.reportValidity();
+      selectors.dateTo.setCustomValidity("");
+      return;
+    }
+    if (Boolean(selectors.dateFrom.value) !== Boolean(selectors.dateTo.value)) {
+      const missing = selectors.dateFrom.value ? selectors.dateTo : selectors.dateFrom;
+      missing.setCustomValidity("请同时填写开始日期和结束日期，或清空两个日期以不限范围");
+      missing.reportValidity();
+      missing.setCustomValidity("");
+      return;
+    }
+    state.dateRangeExplicit = state.activeTab === "all" || Boolean(selectors.dateFrom.value || selectors.dateTo.value);
+    for (const view of ["pending", "all"]) {
+      state.pages[view] = 1;
+      state.rows[view] = [];
+      state.expanded.clear();
+    }
+    clearSelection();
+    writeUrl();
+    loadCurrent();
+    loadAccountViews();
+  });
+  selectors.account.addEventListener("change", () => {
+    state.accountKey = selectors.account.value;
+    state.expanded.clear();
+    clearSelection();
+    writeUrl();
+    loadCurrent();
+    loadAccountViews();
+  });
+  root.addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-tab]");
+    if (tab) {
+      const previous = state.activeTab;
+      const next = tab.dataset.tab;
+      if (next === "all" && !selectors.dateFrom.value && !selectors.dateTo.value) {
+        const dates = defaultDates();
+        selectors.dateFrom.value = dates.date_from;
+        selectors.dateTo.value = dates.date_to;
+      } else if (next === "pending" && !state.dateRangeExplicit) {
+        selectors.dateFrom.value = "";
+        selectors.dateTo.value = "";
+      }
+      state.activeTab = next;
+      updateTabUi();
+      clearSelection();
+      writeUrl();
+      if (state.activeTab !== previous || !state.rows[state.activeTab].length) loadCurrent();
+      loadAccountViews();
+      return;
+    }
+    const bucket = event.target.closest("[data-bucket]");
+    if (bucket) { setBucket(bucket.dataset.bucket); return; }
+    const toggle = event.target.closest("[data-expand]");
+    if (toggle) {
+      const id = toggle.dataset.expand;
+      const key = `${state.activeTab === "pending" ? "shipment" : "order"}:${id}`;
+      const isOpen = state.expanded.has(key);
+      if (isOpen) {
+        state.expanded.delete(key);
+        state.controllers.get(`detail:${id}`)?.abort();
+      } else state.expanded.add(key);
+      // Re-render from the current local page in memory; filter results and page are not refetched.
+      if (state.activeTab === "pending") renderShipmentRows(state.rows.pending);
+      else renderOrderRows(state.rows.all);
+      return;
+    }
+    const exportButton = event.target.closest("[data-export]");
+    if (exportButton) {
+      exportButton.disabled = true;
+      downloadCsv(exportButton.dataset.export).catch((error) => setSync("CSV 导出失败", error.message || "请收窄筛选后重试。", "error"))
+        .finally(() => { exportButton.disabled = false; });
+    }
+  });
+  root.addEventListener("change", (event) => {
+    const checkbox = event.target.closest("[data-select-shipment]");
+    if (!checkbox) return;
+    if (checkbox.checked) state.selectedShipments.add(checkbox.dataset.selectShipment);
+    else state.selectedShipments.delete(checkbox.dataset.selectShipment);
+    updateLabelButton();
+  });
+  selectors.pendingMore.addEventListener("click", () => loadCurrent({ append: true }));
+  selectors.allMore.addEventListener("click", () => loadCurrent({ append: true }));
+  selectors.retry.addEventListener("click", loadAccounts);
+  selectors.labelButton.addEventListener("click", openLabelDialog);
+  selectors.dialogCancel.addEventListener("click", () => {
+    selectors.dialog.hidden = true;
+    selectors.dialogConfirm.disabled = false;
+    selectors.dialogCancel.disabled = false;
+    selectors.lastLabelFocus?.focus();
+  });
+  selectors.dialogConfirm.addEventListener("click", confirmLabels);
+  selectors.dialog.addEventListener("click", (event) => { if (event.target === selectors.dialog) selectors.dialogCancel.click(); });
+  selectors.dialog.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); selectors.dialogCancel.click(); }
+    if (event.key === "Tab") {
+      const actions = [selectors.dialogCancel, selectors.dialogConfirm].filter((button) => !button.disabled);
+      const first = actions[0];
+      const last = actions[actions.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    }
+  });
+  root.querySelector("[data-reset]").addEventListener("click", (event) => {
+    event.preventDefault();
+    window.location.assign("/sales");
+  });
+  root.querySelectorAll("[data-tab]").forEach((tab) => tab.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const tabs = [...root.querySelectorAll("[data-tab]")];
+    const index = tabs.indexOf(tab);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+      : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    tabs[next].focus();
+    tabs[next].click();
+  }));
+  if (!isMachine) loadAccounts();
+}
