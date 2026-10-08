@@ -91,6 +91,8 @@ def create_ads_router(service: AdsReadApiService) -> APIRouter:
             headers={"Content-Disposition": f'attachment; filename="ads-{kind}.csv"'},
         )
 
+    from .ads_snapshot import add_snapshot_route
+    add_snapshot_route(router, service)
     return router
 
 

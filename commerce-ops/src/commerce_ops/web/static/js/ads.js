@@ -441,7 +441,7 @@ if (root) {
       if (buffer.trim()) consume(buffer);
       if (streamError) throw new Error(streamError);
       if (!completedSnapshot || typeof completedSnapshot !== "object") throw new Error("导出未完整结束，未生成文件。");
-      if (completedSnapshot.status === "failed") throw new Error(text(completedSnapshot.message, "完整 JSON 导出失败，未生成文件。"));
+      if (String(completedSnapshot.status || "").toLowerCase() === "failed") throw new Error(text(completedSnapshot.message, "完整 JSON 导出失败，未生成文件。"));
       const blob = new Blob([JSON.stringify(completedSnapshot, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");

@@ -17,9 +17,18 @@ def build_ads_read_service(runtime, *, credential_resolver=None, transport=None,
         token_provider=MercadoStringTokenProvider(resolver),
         transport=transport if transport is not None else UrllibJsonTransport(),
     )
-    return AdsReadService(
+    store = SQLiteAdsReadRepository(runtime.database)
+    selected_clock = clock if clock is not None else lambda: datetime.now(timezone.utc)
+    read = AdsReadService(
         accounts=runtime.channel_store,
         gateway=gateway,
-        store=SQLiteAdsReadRepository(runtime.database),
-        clock=clock if clock is not None else lambda: datetime.now(timezone.utc),
+        store=store,
+        clock=selected_clock,
     )
+    from commerce_ops.application.ads.snapshot_service import AdsSnapshotService, AdsServices
+    from commerce_ops.infrastructure.ads.snapshot_exporter import MercadoAdsSnapshotExporter
+    snapshot = AdsSnapshotService(accounts=runtime.channel_store, grants=store,
+        exporter=MercadoAdsSnapshotExporter(token_provider=MercadoStringTokenProvider(resolver),
+            transport=transport if transport is not None else UrllibJsonTransport(), clock=selected_clock),
+        clock=selected_clock)
+    return AdsServices(read, snapshot)

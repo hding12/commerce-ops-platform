@@ -26,6 +26,10 @@ def test_production_composition_get_read_cache_and_export_end_to_end(tmp_path):
         response({'paging':{'offset':0,'limit':50,'total':1}, 'results':[
             {'id':1,'name':'=Untrusted title','status':'paused','currency_id':'CLP',
              'budget':1200,'metrics':{'clicks':0,'cost':0}}]}),
+        response({'id':1,'name':'=Untrusted title','status':'paused','currency_id':'CLP',
+                  'budget':1200,'metrics':{'clicks':0,'cost':0,'impression_share':0,
+                  'top_impression_share':0,'lost_impression_share_by_budget':0,
+                  'lost_impression_share_by_ad_rank':0,'acos_benchmark':0}}),
         response({'error':'synthetic outage'},status=503),
     ])
     now = datetime.now(timezone.utc)
@@ -50,5 +54,5 @@ def test_production_composition_get_read_cache_and_export_end_to_end(tmp_path):
         assert rows[0]['name']=="'=Untrusted title"
         assert client.get('/api/ads/report',params=query,headers={X_AUTHENTICATED_USER:'viewer'}).status_code==403
         assert client.get('/api/ads/accounts',headers={X_AUTHENTICATED_USER:'viewer'}).json()['data']==[]
-    assert len(transport.calls)==3
+    assert len(transport.calls)==4
     assert all(c['method']=='GET' and c['body'] is None for c in transport.calls)
