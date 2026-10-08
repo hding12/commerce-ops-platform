@@ -170,6 +170,7 @@ class ChannelAccountCommandContext:
     authorization: ChannelAccountAuthorization
     actor: Callable[[], str]
     descriptions: ChannelDescriptionPort | None = None
+    replacements: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, ChannelAccountQueryPort):
@@ -407,6 +408,8 @@ def configure_channel_parser(parser: argparse.ArgumentParser) -> None:
         title="渠道操作",
         description="account（渠道账户配置：list / upsert）。",
     )
+    from .channel_replacement import configure_parser as configure_replacement
+    configure_replacement(actions)
     account = actions.add_parser(
         "account",
         help="渠道账户配置（list / upsert）",
@@ -558,6 +561,9 @@ def _dispatch(
         handler = _HANDLERS.get(account_action)
     elif action == "description":
         handler = _HANDLERS.get(description_action)
+    elif action == "replacement":
+        from .channel_replacement import handle
+        handler = handle
     else:
         handler = None
     if handler is None:
@@ -651,6 +657,8 @@ def build_context(
     store: Any,
     write_gate: Any,
     audit_repository: Any = None,
+    write_lock: Any = None,
+    authorized_targets: tuple[tuple[str, str], ...] = (),
     authorization: Any,
     actor: Any,
 ) -> ChannelAccountCommandContext:
@@ -669,6 +677,13 @@ def build_context(
         ChannelQueryService,
     )
 
+    def replacement_service():
+        from commerce_ops.application.channel.replacements import ChannelReplacementService
+        return ChannelReplacementService(
+            store=store, write_gate=write_gate, audit_repository=audit_repository,
+            write_lock=write_lock, authorized_targets=authorized_targets,
+        )
+
     return ChannelAccountCommandContext(
         query=ChannelQueryService(store=store),
         management=ChannelAccountManagementService(
@@ -679,6 +694,7 @@ def build_context(
         authorization=authorization,
         actor=actor,
         descriptions=ChannelCommandService(store=store, write_gate=write_gate),
+        replacements=replacement_service,
     )
 
 
@@ -694,6 +710,7 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
     from commerce_ops.cli.bootstrap import open_runtime, resolve_config
     from commerce_ops.infrastructure.caddy import SystemOperatorAuthorization
 
+    from .channel_replacement_settings import resolve_replacement_targets
     runtime_config = config if config is not None else resolve_config()
     runtime = open_runtime(runtime_config)
     authorization = SystemOperatorAuthorization()
@@ -701,6 +718,8 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
         store=runtime.channel_store,
         write_gate=runtime.maintenance_gate,
         audit_repository=runtime.audit_repository,
+        write_lock=runtime.lock,
+        authorized_targets=resolve_replacement_targets(),
         authorization=authorization,
         actor=authorization.principal_username,
     )

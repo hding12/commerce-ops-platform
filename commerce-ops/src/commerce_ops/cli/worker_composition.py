@@ -127,6 +127,7 @@ def build_channel_adapters(
     resolver: object,
     *,
     mercado_transport: object | None = None,
+    forbidden_delete_targets: tuple[tuple[str, str], ...] = (),
 ) -> "dict[object, object]":
     """Mercado/Paris 双渠道真实 Adapter 注册表（惰性构造；可复用窄面）。
 
@@ -154,14 +155,15 @@ def build_channel_adapters(
 
     return {
         Channel.MERCADO_LIBRE: _build_mercado_bridge(
-            resolver, mercado_transport
+            resolver, mercado_transport, forbidden_delete_targets
         ),
         Channel.PARIS: _build_paris_router(resolver),
     }
 
 
 def _build_mercado_bridge(
-    resolver: object, mercado_transport: object | None
+    resolver: object, mercado_transport: object | None,
+    forbidden_delete_targets: tuple[tuple[str, str], ...] = (),
 ) -> object:
     """真实 Mercado Libre Adapter Bridge：统一 resolver → string TokenProvider →
     ``mercado_ops.adapters.v2.MercadoChannelAdapter`` → ``MercadoChannelAdapterBridge``。
@@ -181,9 +183,13 @@ def _build_mercado_bridge(
     from mercado_ops.adapters.v2 import MercadoChannelAdapter
 
     token_provider = MercadoStringTokenProvider(resolver)
+    options = {}
+    if forbidden_delete_targets:
+        options["forbidden_delete_targets"] = forbidden_delete_targets
     adapter = MercadoChannelAdapter(
         transport=mercado_transport,
         token_provider=token_provider,
+        **options,
     )
     return MercadoChannelAdapterBridge(adapter=adapter)
 
@@ -264,10 +270,15 @@ def build_channel_worker(
     )
     _require_credential_resolver_shape(resolver)
 
+    from .channel_replacement_settings import resolve_replacement_targets
+    approved_targets = resolve_replacement_targets()
+    adapter_options = {}
+    if approved_targets:
+        adapter_options["forbidden_delete_targets"] = approved_targets
     return ChannelWorker(
         store=bundle.channel_store,
         adapters=build_channel_adapters(
-            resolver, mercado_transport=mercado_transport
+            resolver, mercado_transport=mercado_transport, **adapter_options
         ),
         availability=_build_availability(bundle),
         write_gate=bundle.maintenance_gate,

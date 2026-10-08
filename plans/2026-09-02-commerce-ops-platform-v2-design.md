@@ -541,6 +541,14 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 - **有限独立后续写步骤（2026-09-14 Description 紧急修复补充）**：当渠道把某部分内容作为**独立资源**维护（当前仅 Mercado 描述资源 `/items/{id}/description`）时，发布确认可派生**有限**的独立后续步骤；每步骤是一条独立 Submission（以专用 payload schema 识别）与一条独立 Job，在 item 创建成功、外部 ID 与库存占用**落库的同一事务**内植入，或由显式补齐入口重建。
 - 后续步骤不得应用价格/库存 payload、不得产生或改变库存占用、不得重新创建 item；其文案只能来自确认计划已冻结内容，Worker 不得重读草稿。“每次人工确认只触发一次渠道写请求”对**每个** Submission 逐条成立：不得把 item 创建与描述写合并为同一次调用里的两次写后统一返回成败（那会丢失外部 ID）。
 
+### 12.5.1 停用链接受控替换（2026-10-08 用户批准）
+
+- Admin CLI 可为已审核的新草稿准备同账号、同商品、相同 SKU 集的 Mercado 错类目停用链接替代，首版仅每 SKU 独立链接；预览指纹、显式确认和原因必填，不扩展既有机器凭证权限。
+- 专用删除 Submission 复用 `UPDATE`，payload schema 为 `mercado.forbidden-delete.v1`；Worker 仅在实时核对准确外部 ID 为 `under_review/forbidden` 后执行一次删除写。已存在明确 deleted 标记可零写核验；通用 update 不开放删除。
+- 外部删除确认、旧 Listing 的 `external_deleted` 与可证明归属旧发布的确认占用释放在同一事务完成；新增删除释放效果只允许该专用已成功 Submission。UNKNOWN/404/错误 ID/读回异常不释放，不自动重发；显式只读对账成功后才终结。
+- 新 Listing 通过 `supersedes_listing_key` 追溯旧记录；删除确认前不能确认或发送替代发布。删除释放后，新发布按既有成功占用规则计算，实物库存、SKU、旧外部 ID 与审计历史保留。
+- 实施范围与验收见 [受控替换方案](2026-10-08-forbidden-listing-replacement.md)。
+
 ### 12.6 Observed Snapshot 与差异
 
 - 只覆盖保存每个 Listing 的“最近一次成功观测值 + 时间”，不保留逐次查询历史，不保存无关原始响应。
