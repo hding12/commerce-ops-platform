@@ -68,7 +68,7 @@ _FIELDS: dict[str, frozenset[str]] = {
         "ad_group_id", "advertiser_id", "campaign_id", "channel", "catalog_listing", "title",
         "ad_group_type", "domain_id", "official_store_id", "original_advertiser_id", "thumbnail",
         "date_created", "ad_group_external_id", "current_advertiser_id", "sll", "brand_value_id",
-        "status", "metrics",
+        "status", "metrics", "permalink", "tags",
     }),
     "ad_state_observations": frozenset({
         "item_id", "advertiser_id", "campaign_id", "ad_group_id", "price", "price_usd", "title",
@@ -76,7 +76,7 @@ _FIELDS: dict[str, frozenset[str]] = {
         "date_created", "buy_box_winner", "channel", "original_advertiser_id", "brand_value_id",
         "brand_value_name", "condition", "current_level", "deferred_stock", "thumbnail", "permalink",
         "recommended", "image_quality", "status_raw", "family_id", "family_name", "user_product_id",
-        "user_product_name",
+        "user_product_name", "metrics",
     }),
     "campaign_daily_metric_observations": frozenset({
         "campaign_id", "metric_date", "advertiser_id", "clicks", "prints", "cost", "cpc", "ctr",
@@ -94,7 +94,7 @@ _FIELDS: dict[str, frozenset[str]] = {
         "domain_id", "date_created", "buy_box_winner", "channel", "original_advertiser_id",
         "brand_value_id", "brand_value_name", "condition", "current_level", "deferred_stock",
         "thumbnail", "permalink", "recommended", "image_quality", "metrics", "status_raw", "family_id",
-        "family_name", "user_product_id", "user_product_name",
+        "family_name", "user_product_id", "user_product_name", "metrics",
     }),
 }
 _METRIC_FIELDS = frozenset({

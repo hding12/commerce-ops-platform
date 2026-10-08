@@ -278,3 +278,15 @@ def test_legacy_workspace_is_only_an_ignored_sentinel_and_never_a_request_target
     collect(exporter(transport))
     assert all(url.startswith("https://api.mercadolibre.com/advertising/") for _, url, _, _ in transport.calls)
     assert all("__commerce_ops_no_workspace_io__" not in url for _, url, _, _ in transport.calls)
+
+
+def test_attachment_state_fields_are_retained_without_raw_bodies():
+    source={"snapshot_metadata":{},"status":"SUCCESS"}
+    from commerce_ops.infrastructure.ads.snapshot_exporter import _ARRAY_KEYS
+    source.update({key:[] for key in _ARRAY_KEYS})
+    source["ad_group_state_observations"]=[{"ad_group_id":1,"permalink":"https://example.invalid/item","tags":["synthetic"]}]
+    source["ad_state_observations"]=[{"item_id":"MLC123","metrics":{"clicks":0,"private_field":"discard"}}]
+    projected=MercadoAdsSnapshotExporter._project_snapshot(source)
+    assert projected["ad_group_state_observations"][0]["tags"]==["synthetic"]
+    assert projected["ad_group_state_observations"][0]["permalink"]=="https://example.invalid/item"
+    assert projected["ad_state_observations"][0]["metrics"]=={"clicks":0}
