@@ -1,0 +1,712 @@
+"""SQLite persistence for the sanitized Sales order/shipment read index."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from commerce_ops.application.audit import AuditEvent
+from commerce_ops.application.contracts import ExecutionContext
+from commerce_ops.application.contracts.errors import (
+    ConfigurationError, ConflictError, IdempotencyConflictError, InvalidArgumentError,
+    InvalidStateError, NotFoundError,
+)
+from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+from commerce_ops.infrastructure.sqlite._time import encode_datetime
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+
+
+def _storage_error() -> ConfigurationError:
+    return ConfigurationError("Sales storage is unavailable", details={"reason": "storage_unavailable"})
+
+
+class SQLiteSalesRepository:
+    """Stores normalized sales facts and explicit machine account grants."""
+
+    def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise InvalidArgumentError("Sales repository requires SQLiteDatabase", details={"reason": "invalid_type"})
+        self._database = database
+        self._audit = audit_repository or SQLiteAuditEventRepository(database)
+
+    def can_access(self, actor: str, account_key: str) -> bool:
+        # Sales user access is role based. Only machine identities need per-account grants.
+        return True
+
+    def machine_can_access(self, actor: str, account_key: str) -> bool:
+        credential_id, account = self._credential_id(actor), self._token(account_key, "account_key")
+        conn = self._database.connect()
+        try:
+            row = conn.execute("SELECT 1 FROM sales_machine_account_grants g JOIN machine_credentials c ON c.credential_id=g.credential_id WHERE g.credential_id=? AND g.account_key=? AND g.active=1 AND c.revoked_at IS NULL AND c.expires_at>? AND c.role IN ('editor','publisher','admin') AND EXISTS (SELECT 1 FROM json_each(c.scopes_json) WHERE value IN ('sales.read','sales.export'))",
+                               (credential_id, account, time.time())).fetchone()
+            return row is not None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _credential_id(actor: object) -> str:
+        if not isinstance(actor, str) or not actor.startswith("machine:"):
+            raise InvalidArgumentError("actor must identify a machine credential", details={"field": "actor", "reason": "invalid_machine_actor"})
+        credential = actor[len("machine:"):]
+        if not credential.startswith("mc_") or not 16 <= len(credential) <= 64 or re.fullmatch(r"[A-Za-z0-9_-]+", credential) is None:
+            raise InvalidArgumentError("actor must identify a machine credential", details={"field": "actor", "reason": "invalid_machine_actor"})
+        return credential
+
+    def get_sync_state(self, account_key: str) -> dict[str, Any] | None:
+        account = self._token(account_key, "account_key")
+        conn = self._database.connect()
+        try:
+            row = conn.execute("SELECT status,coverage_start,coverage_end,watermark,window_start,window_end,next_offset,updated_since,initial_sync,last_attempt_at,last_success_at,last_error_code,shipment_refresh_at,shipment_refresh_complete,shipment_last_error_code FROM sales_sync_state WHERE account_key=?", (account,)).fetchone()
+            if row is None:
+                return None
+            keys = ("status", "coverage_start", "coverage_end", "watermark", "window_start", "window_end",
+                    "next_offset", "updated_since", "initial", "last_attempt_at", "last_success_at", "last_error_code",
+                    "shipment_refresh_at", "shipment_refresh_complete", "shipment_last_error_code")
+            result = dict(zip(keys, row))
+            result["initial"] = bool(result["initial"])
+            result["shipment_refresh_complete"] = bool(result["shipment_refresh_complete"])
+            result["next_offset"] = int(result["next_offset"])
+            return result
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def save_sync_state(self, account_key: str, state: Mapping[str, Any], *, context: ExecutionContext, write_gate: object) -> None:
+        account = self._token(account_key, "account_key")
+        allowed = {"status", "coverage_start", "coverage_end", "watermark", "window_start", "window_end",
+                   "next_offset", "updated_since", "initial", "last_attempt_at", "last_success_at", "last_error_code",
+                   "shipment_refresh_at", "shipment_refresh_complete", "shipment_last_error_code"}
+        if not isinstance(state, Mapping) or set(state) - allowed:
+            raise InvalidArgumentError("Sales sync state is invalid", details={"reason": "invalid_sync_state"})
+        status = state.get("status", "idle")
+        if status not in {"idle", "running", "failed", "complete"}:
+            raise InvalidArgumentError("Sales sync status is invalid", details={"reason": "invalid_sync_state"})
+        offset = state.get("next_offset", 0)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise InvalidArgumentError("Sales sync offset is invalid", details={"reason": "invalid_sync_state"})
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                conn.execute("""INSERT INTO sales_sync_state(account_key,status,coverage_start,coverage_end,watermark,window_start,window_end,next_offset,updated_since,initial_sync,last_attempt_at,last_success_at,last_error_code,shipment_refresh_at,shipment_refresh_complete,shipment_last_error_code)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_key) DO UPDATE SET status=excluded.status,coverage_start=excluded.coverage_start,coverage_end=excluded.coverage_end,watermark=excluded.watermark,window_start=excluded.window_start,window_end=excluded.window_end,next_offset=excluded.next_offset,updated_since=excluded.updated_since,initial_sync=excluded.initial_sync,last_attempt_at=excluded.last_attempt_at,last_success_at=excluded.last_success_at,last_error_code=excluded.last_error_code,shipment_refresh_at=excluded.shipment_refresh_at,shipment_refresh_complete=excluded.shipment_refresh_complete,shipment_last_error_code=excluded.shipment_last_error_code""",
+                    (account, status, state.get("coverage_start"), state.get("coverage_end"), state.get("watermark"),
+                     state.get("window_start"), state.get("window_end"), offset, state.get("updated_since"),
+                     int(bool(state.get("initial", False))), state.get("last_attempt_at"), state.get("last_success_at"),
+                     state.get("last_error_code"), state.get("shipment_refresh_at"),
+                     int(bool(state.get("shipment_refresh_complete", False))), state.get("shipment_last_error_code")))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def upsert_orders(self, account_key: str, orders: Sequence[Mapping[str, Any]], fetched_at: datetime, *,
+                      context: ExecutionContext, write_gate: object) -> None:
+        account = self._token(account_key, "account_key")
+        if not isinstance(fetched_at, datetime) or fetched_at.tzinfo is None:
+            raise InvalidArgumentError("fetched_at must be timezone-aware", details={"field": "fetched_at", "reason": "invalid_datetime"})
+        rows = [self._order_row(account, order, encode_datetime(fetched_at)) for order in orders]
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                for row in rows:
+                    conn.execute("""INSERT INTO sales_orders(account_key,order_id,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,shipment_id,pack_id,item_rows_json,payments_json,fetched_at,warnings_json)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_key,order_id) DO UPDATE SET
+                        status=excluded.status,date_created=excluded.date_created,date_closed=excluded.date_closed,date_last_updated=excluded.date_last_updated,total_amount=excluded.total_amount,paid_amount=excluded.paid_amount,currency_id=excluded.currency_id,shipment_id=excluded.shipment_id,pack_id=excluded.pack_id,item_rows_json=excluded.item_rows_json,payments_json=excluded.payments_json,fetched_at=excluded.fetched_at,warnings_json=excluded.warnings_json
+                        WHERE excluded.date_last_updated IS NOT NULL AND (sales_orders.date_last_updated IS NULL OR excluded.date_last_updated >= sales_orders.date_last_updated)""", row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_order(self, account_key: str, order_id: str) -> dict[str, Any] | None:
+        account, order = self._token(account_key, "account_key"), self._token(order_id, "order_id")
+        conn = self._database.connect()
+        try:
+            row = conn.execute("SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE account_key=? AND order_id=?", (account, order)).fetchone()
+            return self._with_item_pictures(conn, self._decode_order(row)) if row is not None else None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        except (ValueError, TypeError) as exc:
+            raise InvalidStateError("Stored Sales order is invalid", details={"reason": "corrupt_order"}) from exc
+        finally:
+            conn.close()
+
+    def query_orders(self, account_key: str, *, date_from: str | None, date_to: str | None, date_field: str = "date_created",
+                     statuses: Sequence[str] | None, payment_status: str | None = None,
+                     logistic_type: str | None = None, bucket: str | None = None,
+                     search: str | None, page: int, page_size: int,
+                     now: datetime | None = None) -> dict[str, Any]:
+        account = self._token(account_key, "account_key")
+        where, params = ["account_key=?"], [account]
+        if date_field not in {"date_created", "date_closed"}:
+            raise InvalidArgumentError("date_field is invalid", details={"field": "date_field", "reason": "invalid_value"})
+        date_column = date_field
+        if date_from:
+            where.append(f"{date_column} >= ?"); params.append(_santiago_boundary(date_from, end=False))
+        if date_to:
+            where.append(f"{date_column} < ?"); params.append(_santiago_boundary(date_to, end=True))
+        if statuses:
+            where.append("status IN (" + ",".join("?" for _ in statuses) + ")"); params.extend(statuses)
+        if payment_status:
+            where.append("EXISTS (SELECT 1 FROM json_each(sales_orders.payments_json) p WHERE json_extract(p.value,'$.status')=?)")
+            params.append(payment_status)
+        if logistic_type:
+            where.append("EXISTS (SELECT 1 FROM sales_shipments sh WHERE sh.account_key=sales_orders.account_key AND sh.shipment_id=sales_orders.shipment_id AND sh.logistic_type=?)")
+            params.append(logistic_type)
+        if bucket and bucket != "all":
+            if bucket not in {"awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
+                raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
+            bucket_now = now or datetime.now(timezone.utc)
+            where.append(_order_bucket_sql(bucket)); params.extend(_bucket_params(bucket, bucket_now))
+        if search:
+            where.append("(instr(lower(order_id),lower(?))>0 OR instr(lower(coalesce(item_rows_json,'')),lower(?))>0 OR instr(lower(coalesce(shipment_id,'')),lower(?))>0)")
+            params.extend((search, search, search))
+        clause = " AND ".join(where)
+        conn = self._database.connect()
+        try:
+            total = int(conn.execute(f"SELECT count(*) FROM sales_orders WHERE {clause}", params).fetchone()[0])
+            rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY {date_column} DESC,order_id LIMIT ? OFFSET ?",
+                                (*params, page_size, (page - 1) * page_size)).fetchall()
+            items = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
+            return {"items": items, "page": page, "page_size": page_size, "total": total}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        except (ValueError, TypeError) as exc:
+            raise InvalidStateError("Stored Sales order is invalid", details={"reason": "corrupt_order"}) from exc
+        finally:
+            conn.close()
+
+    def query_shipments(self, account_key: str, *, statuses: Sequence[str] | None, workbench_only: bool,
+                        date_from: str | None = None, date_to: str | None = None,
+                        date_field: str = "date_created", logistic_type: str | None = None,
+                        bucket: str | None = None, search: str | None, page: int, page_size: int,
+                        now: datetime | None = None) -> dict[str, Any]:
+        account = self._token(account_key, "account_key")
+        where, params = ["account_key=?"], [account]
+        if date_field not in {"date_created", "date_closed"}:
+            raise InvalidArgumentError("date_field is invalid", details={"field": "date_field", "reason": "invalid_value"})
+        if date_from:
+            where.append(f"EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND o.{date_field}>=?)")
+            params.append(_santiago_boundary(date_from, end=False))
+        if date_to:
+            where.append(f"EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND o.{date_field}<?)")
+            params.append(_santiago_boundary(date_to, end=True))
+        if statuses:
+            where.append("status IN (" + ",".join("?" for _ in statuses) + ")"); params.extend(statuses)
+        if workbench_only:
+            # Keep unknown statuses visible; only well-known terminal states leave the workbench.
+            where.append("lower(status) NOT IN ('delivered','cancelled','canceled','returned')")
+        if logistic_type:
+            where.append("logistic_type=?"); params.append(logistic_type)
+        if bucket and bucket != "all":
+            if bucket not in {"awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
+                raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
+            where.append(_shipment_bucket_sql(bucket)); params.extend(_bucket_params(bucket, now or datetime.now(timezone.utc)))
+        if search:
+            where.append("(instr(lower(shipment_id),lower(?))>0 OR instr(lower(coalesce(tracking_number,'')),lower(?))>0 OR instr(lower(coalesce(substatus,'')),lower(?))>0 OR EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND instr(lower(o.item_rows_json),lower(?))>0))")
+            params.extend((search, search, search, search))
+        clause = " AND ".join(where)
+        conn = self._database.connect()
+        try:
+            total = int(conn.execute(f"SELECT count(*) FROM sales_shipments WHERE {clause}", params).fetchone()[0])
+            rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY CASE lower(status) WHEN 'ready_to_ship' THEN 0 WHEN 'handling' THEN 1 WHEN 'shipped' THEN 2 ELSE 3 END,last_updated DESC,shipment_id LIMIT ? OFFSET ?",
+                                (*params, page_size, (page - 1) * page_size)).fetchall()
+            items = [self._with_shipment_orders(conn, self._decode_shipment(row)) for row in rows]
+            return {"items": items, "page": page, "page_size": page_size, "total": total}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        except (ValueError, TypeError) as exc:
+            raise InvalidStateError("Stored Sales shipment is invalid", details={"reason": "corrupt_shipment"}) from exc
+        finally:
+            conn.close()
+
+    def list_shipments_to_refresh(self, account_key: str, *, limit: int, stale_before: str) -> Sequence[str]:
+        account = self._token(account_key, "account_key")
+        if not 1 <= limit <= 1000:
+            raise InvalidArgumentError("limit is out of range", details={"field": "limit", "reason": "out_of_range"})
+        if not isinstance(stale_before, str):
+            raise InvalidArgumentError("stale_before is invalid", details={"field": "stale_before", "reason": "invalid_value"})
+        conn = self._database.connect()
+        try:
+            rows = conn.execute("""SELECT o.shipment_id,COALESCE(s.fetched_at,f.attempted_at,'') AS observed
+                FROM sales_orders o LEFT JOIN sales_shipments s ON s.account_key=o.account_key AND s.shipment_id=o.shipment_id
+                LEFT JOIN sales_shipment_refresh_failures f ON f.account_key=o.account_key AND f.shipment_id=o.shipment_id
+                WHERE o.account_key=? AND o.shipment_id IS NOT NULL
+                  AND (f.shipment_id IS NULL OR f.retry_at<=?)
+                  AND (s.shipment_id IS NULL OR (s.fetched_at<? AND lower(s.status) NOT IN ('delivered','cancelled','canceled','returned')))
+                GROUP BY o.shipment_id ORDER BY observed ASC,MIN(o.date_created) ASC,o.shipment_id ASC LIMIT ?""",
+                                (account, encode_datetime(datetime.now(timezone.utc)), stale_before, limit)).fetchall()
+            return tuple(str(row[0]) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def shipment_refresh_remaining(self, account_key: str, stale_before: str) -> bool:
+        account = self._token(account_key, "account_key")
+        conn = self._database.connect()
+        try:
+            row = conn.execute("""SELECT 1 FROM sales_orders o LEFT JOIN sales_shipments s
+                ON s.account_key=o.account_key AND s.shipment_id=o.shipment_id
+                WHERE o.account_key=? AND o.shipment_id IS NOT NULL
+                  AND (s.shipment_id IS NULL OR (s.fetched_at<? AND lower(s.status) NOT IN ('delivered','cancelled','canceled','returned')))
+                LIMIT 1""", (account, stale_before)).fetchone()
+            return row is not None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def record_shipment_refresh_failure(self, account_key: str, shipment_id: str, attempted_at: datetime,
+                                        retry_at: datetime, error_code: str, *, context: ExecutionContext,
+                                        write_gate: object) -> None:
+        account, shipment = self._token(account_key, "account_key"), self._token(shipment_id, "shipment_id")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", error_code):
+            error_code = "sync_failed"
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                conn.execute("INSERT INTO sales_shipment_refresh_failures(account_key,shipment_id,attempted_at,retry_at,error_code) VALUES(?,?,?,?,?) ON CONFLICT(account_key,shipment_id) DO UPDATE SET attempted_at=excluded.attempted_at,retry_at=excluded.retry_at,error_code=excluded.error_code",
+                             (account, shipment, encode_datetime(attempted_at), encode_datetime(retry_at), error_code))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_picture_candidate(self, account_key: str, now: datetime | None = None) -> tuple[str, str | None] | None:
+        account = self._token(account_key, "account_key")
+        moment = now or datetime.now(timezone.utc)
+        missing_before = encode_datetime(moment - timedelta(minutes=15))
+        success_before = encode_datetime(moment - timedelta(hours=24))
+        conn = self._database.connect()
+        try:
+            row = conn.execute("""SELECT json_extract(i.value,'$.item_id'),coalesce(json_extract(i.value,'$.variation_id'),'')
+                FROM sales_orders o,json_each(o.item_rows_json) i
+                LEFT JOIN sales_item_picture_cache p ON p.account_key=o.account_key
+                  AND p.item_id=json_extract(i.value,'$.item_id')
+                  AND p.variation_id=coalesce(json_extract(i.value,'$.variation_id'),'')
+                WHERE o.account_key=? AND (p.item_id IS NULL OR
+                    (p.picture_url IS NULL AND p.attempted_at<=?) OR
+                    (p.picture_url IS NOT NULL AND p.attempted_at<=?))
+                GROUP BY 1,2 ORDER BY 1,2 LIMIT 1""", (account, missing_before, success_before)).fetchone()
+            if row is None:
+                return None
+            return str(row[0]), (str(row[1]) or None)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def save_item_picture(self, account_key: str, item_id: str, variation_id: str | None,
+                          picture_url: str | None, attempted_at: datetime, *, context: ExecutionContext,
+                          write_gate: object) -> None:
+        account, item = self._token(account_key, "account_key"), self._token(item_id, "item_id")
+        variation = variation_id or ""
+        if picture_url is not None and (not isinstance(picture_url, str) or not picture_url.startswith("https://") or len(picture_url) > 2048):
+            raise InvalidArgumentError("picture_url is invalid", details={"field": "picture_url", "reason": "invalid_value"})
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                conn.execute("INSERT INTO sales_item_picture_cache(account_key,item_id,variation_id,picture_url,attempted_at) VALUES(?,?,?,?,?) ON CONFLICT(account_key,item_id,variation_id) DO UPDATE SET picture_url=excluded.picture_url,attempted_at=excluded.attempted_at",
+                             (account, item, variation, picture_url, encode_datetime(attempted_at)))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def upsert_shipment(self, account_key: str, shipment: Mapping[str, Any], fetched_at: datetime, *,
+                        context: ExecutionContext, write_gate: object) -> None:
+        account = self._token(account_key, "account_key")
+        if not isinstance(shipment, Mapping) or shipment.get("account_key") != account:
+            raise InvalidArgumentError("shipment account does not match", details={"reason": "account_mismatch"})
+        shipment_id = self._token(shipment.get("shipment_id"), "shipment_id")
+        history = shipment.get("history", [])
+        clean_history = [{"status": _safe_text(event.get("status"), 200),
+                          "substatus": _safe_text(event.get("substatus"), 200),
+                          "date": _db_timestamp(event.get("date"))}
+                         for event in history if isinstance(event, Mapping)] if isinstance(history, Sequence) else []
+        row = (account, shipment_id, _safe_text(shipment.get("status"), 200), _safe_text(shipment.get("substatus"), 200),
+               _safe_text(shipment.get("logistic_type"), 200), _safe_text(shipment.get("mode"), 200),
+               _safe_text(shipment.get("tracking_number"), 200), _safe_text(shipment.get("tracking_method"), 200),
+               _db_timestamp(shipment.get("date_created")), _db_timestamp(shipment.get("last_updated")),
+               _db_timestamp(shipment.get("expected_dispatch_date")),
+               _safe_text(shipment.get("sla_status"), 200), self._json(clean_history), encode_datetime(fetched_at))
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                conn.execute("""INSERT INTO sales_shipments(account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json,fetched_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_key,shipment_id) DO UPDATE SET
+                    status=excluded.status,substatus=excluded.substatus,logistic_type=excluded.logistic_type,mode=excluded.mode,tracking_number=excluded.tracking_number,tracking_method=excluded.tracking_method,date_created=excluded.date_created,last_updated=excluded.last_updated,expected_dispatch_date=excluded.expected_dispatch_date,sla_status=excluded.sla_status,history_json=excluded.history_json,fetched_at=excluded.fetched_at
+                    WHERE excluded.last_updated IS NOT NULL AND (sales_shipments.last_updated IS NULL OR excluded.last_updated >= sales_shipments.last_updated)""", row)
+                conn.execute("DELETE FROM sales_shipment_refresh_failures WHERE account_key=? AND shipment_id=?", (account, shipment_id))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def load_shipment(self, account_key: str, shipment_id: str) -> dict[str, Any] | None:
+        account, shipment = self._token(account_key, "account_key"), self._token(shipment_id, "shipment_id")
+        conn = self._database.connect()
+        try:
+            row = conn.execute("SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE account_key=? AND shipment_id=?", (account, shipment)).fetchone()
+            return self._decode_shipment(row) if row else None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        except (ValueError, TypeError) as exc:
+            raise InvalidStateError("Stored Sales shipment is invalid", details={"reason": "corrupt_shipment"}) from exc
+        finally:
+            conn.close()
+
+    def sync_coverage(self, account_key: str) -> dict[str, Any]:
+        account = self._token(account_key, "account_key")
+        conn = self._database.connect()
+        try:
+            state = conn.execute("SELECT status,coverage_start,coverage_end,watermark,last_success_at,last_error_code,next_offset,shipment_refresh_at,shipment_refresh_complete,shipment_last_error_code FROM sales_sync_state WHERE account_key=?", (account,)).fetchone()
+            counts = conn.execute("SELECT (SELECT count(*) FROM sales_orders WHERE account_key=?),(SELECT count(*) FROM sales_shipments WHERE account_key=?)", (account, account)).fetchone()
+            return {"status": str(state[0]) if state else "not_synced", "coverage_start": state[1] if state else None,
+                    "coverage_end": state[2] if state else None, "watermark": state[3] if state else None,
+                    "last_success_at": state[4] if state else None,
+                    "last_error_code": state[5] if state else None, "next_offset": int(state[6]) if state else 0,
+                    "shipment_refresh_at": state[7] if state else None,
+                    "shipment_refresh_complete": bool(state[8]) if state else False,
+                    "shipment_last_error_code": state[9] if state else None,
+                    "order_count": int(counts[0]), "shipment_count": int(counts[1])}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def sales_facets(self, account_key: str) -> dict[str, list[str]]:
+        account = self._token(account_key, "account_key")
+        conn = self._database.connect()
+        try:
+            order_statuses = [str(row[0]) for row in conn.execute("SELECT DISTINCT status FROM sales_orders WHERE account_key=? ORDER BY status", (account,)).fetchall()]
+            shipment_statuses = [str(row[0]) for row in conn.execute("SELECT DISTINCT status FROM sales_shipments WHERE account_key=? ORDER BY status", (account,)).fetchall()]
+            payment_statuses = [str(row[0]) for row in conn.execute("SELECT DISTINCT json_extract(p.value,'$.status') FROM sales_orders o,json_each(o.payments_json) p WHERE o.account_key=? AND json_extract(p.value,'$.status')<>'' ORDER BY 1", (account,)).fetchall()]
+            logistic_types = [str(row[0]) for row in conn.execute("SELECT DISTINCT logistic_type FROM sales_shipments WHERE account_key=? AND logistic_type<>'' ORDER BY logistic_type", (account,)).fetchall()]
+            return {"order_statuses": order_statuses, "shipment_statuses": shipment_statuses,
+                    "payment_statuses": payment_statuses, "logistic_types": logistic_types}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def record_label_event(self, context: ExecutionContext, account_key: str, shipment_ids: Sequence[str],
+                           success: bool, occurred_at: datetime, event: AuditEvent, *, write_gate: object) -> None:
+        if not isinstance(event, AuditEvent):
+            raise InvalidArgumentError("label audit event is required", details={"reason": "invalid_event"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+                if not callable(gate):
+                    raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+                gate(context, "sales.labels.download", conn)
+                self._audit.append_locked(conn, event)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_machine_account_grants(self, credential_id: str | None = None) -> list[dict[str, Any]]:
+        conn = self._database.connect()
+        try:
+            if credential_id is None:
+                rows = conn.execute("SELECT g.credential_id,g.account_key,g.active,g.revision,g.updated_by,g.updated_at FROM sales_machine_account_grants g ORDER BY g.credential_id,g.account_key").fetchall()
+            else:
+                credential = self._credential_id("machine:" + credential_id)
+                rows = conn.execute("SELECT g.credential_id,g.account_key,g.active,g.revision,g.updated_by,g.updated_at FROM sales_machine_account_grants g WHERE g.credential_id=? ORDER BY g.account_key", (credential,)).fetchall()
+            return [{"credential_id": str(row[0]), "actor": "machine:" + str(row[0]),
+                     "channel_account_key": str(row[1]), "active": bool(row[2]), "revision": int(row[3]),
+                     "updated_by": str(row[4]), "updated_at": str(row[5])} for row in rows]
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def set_machine_account_grant(self, *, context: ExecutionContext, actor: str, account_key: str,
+                                  enabled: bool, expected_revision: int, idempotency_key: str,
+                                  fingerprint: str, event: AuditEvent, occurred_at: datetime,
+                                  write_gate: object) -> dict[str, Any]:
+        credential_id = self._credential_id(actor)
+        machine = "machine:" + credential_id
+        account = self._token(account_key, "account_key")
+        idem = self._token(idempotency_key, "idempotency_key")
+        if not machine.startswith("machine:") or not isinstance(context, ExecutionContext) or not isinstance(event, AuditEvent):
+            raise InvalidArgumentError("machine grant request is invalid", details={"reason": "invalid_grant"})
+        if not isinstance(enabled, bool) or isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
+            raise InvalidArgumentError("machine grant version is invalid", details={"reason": "invalid_grant"})
+        if not isinstance(fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+            raise InvalidArgumentError("fingerprint is invalid", details={"reason": "invalid_digest"})
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.machine_access.manage", conn)
+                replay = conn.execute("SELECT fingerprint,credential_id,account_key,active,revision FROM sales_machine_grant_idempotency WHERE administrator=? AND idempotency_key=?", (context.actor, idem)).fetchone()
+                if replay is not None:
+                    if str(replay[0]) != fingerprint:
+                        raise IdempotencyConflictError("Sales machine grant idempotency key was reused", details={"reason": "fingerprint_conflict"})
+                    return {"actor": "machine:" + str(replay[1]), "channel_account_key": str(replay[2]), "active": bool(replay[3]), "revision": int(replay[4]), "replayed": True}
+                account_row = conn.execute("SELECT channel,status FROM channel_accounts WHERE channel_account_key=?", (account,)).fetchone()
+                if account_row is None or str(account_row[0]) != "mercado_libre" or (enabled and str(account_row[1]) != "enabled"):
+                    raise NotFoundError("Mercado Libre account was not found", details={"reason": "account_not_found"})
+                credential = conn.execute("SELECT role,scopes_json,expires_at,revoked_at FROM machine_credentials WHERE credential_id=?", (credential_id,)).fetchone()
+                if credential is None:
+                    raise NotFoundError("Machine credential was not found", details={"reason": "credential_not_found"})
+                if enabled:
+                    if credential[3] is not None or float(credential[2]) <= time.time():
+                        raise NotFoundError("Active machine credential was not found", details={"reason": "credential_not_found"})
+                    try:
+                        scopes = json.loads(str(credential[1]))
+                    except (TypeError, ValueError) as exc:
+                        raise InvalidStateError("Machine credential is invalid", details={"reason": "corrupt_credential"}) from exc
+                    if str(credential[0]) not in {"editor", "publisher", "admin"} or not isinstance(scopes, list) or not ({"sales.read", "sales.export"} & set(scopes)):
+                        raise InvalidArgumentError("Machine credential lacks a Sales role or scope", details={"reason": "scope_required"})
+                current = conn.execute("SELECT revision FROM sales_machine_account_grants WHERE credential_id=? AND account_key=?", (credential_id, account)).fetchone()
+                if not enabled and current is None:
+                    raise NotFoundError("Sales machine account grant was not found", details={"reason": "grant_not_found"})
+                revision = int(current[0]) if current else 0
+                if revision != expected_revision:
+                    raise ConflictError("Sales machine account grant changed; refresh and retry", details={"field": "expected_revision", "reason": "revision_conflict"})
+                new_revision = revision + 1
+                conn.execute("INSERT INTO sales_machine_account_grants(credential_id,account_key,active,revision,updated_by,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(credential_id,account_key) DO UPDATE SET active=excluded.active,revision=excluded.revision,updated_by=excluded.updated_by,updated_at=excluded.updated_at",
+                             (credential_id, account, int(enabled), new_revision, context.actor, encode_datetime(occurred_at)))
+                self._audit.append_locked(conn, event)
+                conn.execute("INSERT INTO sales_machine_grant_idempotency(administrator,idempotency_key,fingerprint,credential_id,account_key,active,revision,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                             (context.actor, idem, fingerprint, credential_id, account, int(enabled), new_revision, encode_datetime(occurred_at)))
+                return {"actor": machine, "channel_account_key": account, "active": enabled, "revision": new_revision, "replayed": False}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _order_row(account: str, order: Mapping[str, Any], fetched_at: str) -> tuple[Any, ...]:
+        if not isinstance(order, Mapping) or order.get("account_key") != account:
+            raise InvalidArgumentError("order account does not match", details={"reason": "account_mismatch"})
+        order_id = SQLiteSalesRepository._token(order.get("order_id"), "order_id")
+        # Service supplies only the whitelist shape; encode only the nested normalized substructures.
+        raw_items = order.get("item_rows", [])
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+            raise InvalidArgumentError("normalized item rows are invalid", details={"reason": "invalid_value"})
+        item_fields = ("item_id", "variation_id", "user_product_id", "seller_sku", "title", "quantity",
+                       "unit_price", "currency_id", "variation_attributes", "picture_url")
+        clean_items = []
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                raise InvalidArgumentError("normalized item row is invalid", details={"reason": "invalid_value"})
+            normalized = {key: item.get(key) for key in item_fields if key in item}
+            normalized["item_id"] = SQLiteSalesRepository._token(item.get("item_id"), "item_id")
+            for text_field in ("variation_id", "user_product_id"):
+                if normalized.get(text_field) is not None:
+                    normalized[text_field] = SQLiteSalesRepository._token(normalized[text_field], text_field)
+            for text_field in ("seller_sku", "title", "currency_id"):
+                normalized[text_field] = _safe_text(normalized.get(text_field), 1000)
+            quantity = normalized.get("quantity", 0)
+            if isinstance(quantity, bool) or not isinstance(quantity, int) or not 0 <= quantity <= 1_000_000:
+                raise InvalidArgumentError("normalized Sales quantity is invalid", details={"reason": "invalid_quantity"})
+            normalized["unit_price"] = _safe_money(normalized.get("unit_price"))
+            attrs = item.get("variation_attributes", ())
+            if not isinstance(attrs, Sequence) or isinstance(attrs, (str, bytes)):
+                raise InvalidArgumentError("normalized variation attributes are invalid", details={"reason": "invalid_value"})
+            normalized["variation_attributes"] = [{"name": _safe_text(attr.get("name"), 1000),
+                                                    "value_name": _safe_text(attr.get("value_name"), 1000)}
+                                                   for attr in attrs if isinstance(attr, Mapping)]
+            picture = normalized.get("picture_url")
+            if picture is not None and (not isinstance(picture, str) or not picture.startswith("https://") or len(picture) > 2048):
+                normalized["picture_url"] = None
+            clean_items.append(normalized)
+        payments = order.get("payments", [])
+        if not isinstance(payments, Sequence) or isinstance(payments, (str, bytes)):
+            raise InvalidArgumentError("normalized payments are invalid", details={"reason": "invalid_value"})
+        clean_payments = [{key: _safe_text(payment.get(key, ""), 200) for key in ("status", "status_detail")}
+                          for payment in payments if isinstance(payment, Mapping)]
+        warnings = order.get("warnings", [])
+        if not isinstance(warnings, Sequence) or isinstance(warnings, (str, bytes)):
+            raise InvalidArgumentError("normalized warnings are invalid", details={"reason": "invalid_value"})
+        safe_warnings = [warning for warning in warnings if warning == "shipment_association_unavailable"]
+        return (account, order_id, _safe_text(order.get("status"), 200), _db_timestamp(order.get("date_created")),
+                _db_timestamp(order.get("date_closed")), _db_timestamp(order.get("date_last_updated")),
+                _safe_money(order.get("total_amount")), _safe_money(order.get("paid_amount")),
+                _safe_text(order.get("currency_id"), 100),
+                None if order.get("shipment_id") is None else SQLiteSalesRepository._token(order.get("shipment_id"), "shipment_id"),
+                None if order.get("pack_id") is None else SQLiteSalesRepository._token(order.get("pack_id"), "pack_id"),
+                SQLiteSalesRepository._json(clean_items), SQLiteSalesRepository._json(clean_payments), fetched_at,
+                SQLiteSalesRepository._json(safe_warnings))
+
+    @staticmethod
+    def _decode_order(row: sqlite3.Row) -> dict[str, Any]:
+        return {"order_id": str(row[0]), "account_key": str(row[1]), "item_rows": json.loads(str(row[2])),
+                "status": str(row[3]), "date_created": row[4], "date_closed": row[5], "date_last_updated": row[6],
+                "total_amount": row[7], "paid_amount": row[8], "currency_id": str(row[9]),
+                "payments": json.loads(str(row[10])), "shipment_id": row[11], "pack_id": row[12],
+                "warnings": json.loads(str(row[13]))}
+
+    @staticmethod
+    def _decode_shipment(row: sqlite3.Row) -> dict[str, Any]:
+        return {"shipment_id": str(row[0]), "account_key": str(row[1]), "status": str(row[2]),
+                "substatus": str(row[3]), "logistic_type": str(row[4]), "mode": str(row[5]),
+                "tracking_number": str(row[6]), "tracking_method": str(row[7]), "date_created": row[8],
+                "last_updated": row[9], "expected_dispatch_date": row[10], "sla_status": str(row[11]),
+                "history": json.loads(str(row[12]))}
+
+    @staticmethod
+    def _with_item_pictures(conn: sqlite3.Connection, order: dict[str, Any]) -> dict[str, Any]:
+        for item in order["item_rows"]:
+            picture = conn.execute("SELECT picture_url FROM sales_item_picture_cache WHERE account_key=? AND item_id=? AND variation_id=?",
+                                  (order["account_key"], item["item_id"], item.get("variation_id") or "")).fetchone()
+            item["picture_url"] = picture[0] if picture is not None else None
+        return order
+
+    def _with_shipment_orders(self, conn: sqlite3.Connection, shipment: dict[str, Any]) -> dict[str, Any]:
+        rows = conn.execute("SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE account_key=? AND shipment_id=? ORDER BY date_created,order_id",
+                            (shipment["account_key"], shipment["shipment_id"])).fetchall()
+        orders = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
+        shipment["order_ids"] = [order["order_id"] for order in orders]
+        aggregate: list[dict[str, Any]] = []
+        for order in orders:
+            for source_item in order["item_rows"]:
+                item = dict(source_item)
+                item["order_id"] = order["order_id"]
+                aggregate.append(item)
+        shipment["item_rows"] = aggregate
+        return shipment
+
+    @staticmethod
+    def _json(value: object) -> str:
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgumentError("Sales normalized value is invalid", details={"reason": "invalid_value"}) from exc
+        if len(encoded) > 2_000_000:
+            raise InvalidArgumentError("Sales normalized value is too large", details={"reason": "value_too_large"})
+        return encoded
+
+    @staticmethod
+    def _token(value: object, field: str) -> str:
+        if not isinstance(value, str) or _TOKEN_RE.fullmatch(value.strip()) is None:
+            raise InvalidArgumentError(f"{field} is invalid", details={"field": field, "reason": "invalid_token"})
+        return value.strip()
+
+
+def _safe_text(value: object, limit: int) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        return ""
+    return str(value)[:limit]
+
+
+def _safe_money(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise InvalidArgumentError("normalized Sales amount is invalid", details={"reason": "invalid_amount"}) from exc
+    if not amount.is_finite() or abs(amount) > Decimal("999999999999999"):
+        raise InvalidArgumentError("normalized Sales amount is invalid", details={"reason": "invalid_amount"})
+    return format(amount, "f")
+
+
+def _db_timestamp(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+        if not isinstance(parsed, datetime) or parsed.tzinfo is None:
+            raise ValueError
+        return encode_datetime(parsed)
+    except (TypeError, ValueError) as exc:
+        raise InvalidArgumentError("normalized Sales timestamp is invalid", details={"reason": "invalid_timestamp"}) from exc
+
+__all__ = ["SQLiteSalesRepository"]
+
+
+_COMPLETED = "lower(status) IN ('delivered','cancelled','canceled','returned','closed')"
+_KNOWN_ORDERS = "lower(status) IN ('confirmed','payment_required','payment_in_process','paid','partially_paid','partially_refunded','cancelled','canceled','invalid','closed')"
+_KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned')"
+_TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned')"
+
+
+def _shipment_bucket_sql(bucket: str) -> str:
+    if bucket == "awaiting_shipment":
+        return "lower(status)='ready_to_ship'"
+    if bucket == "in_transit":
+        return "lower(status) IN ('shipped','in_transit','out_for_delivery')"
+    if bucket == "due_soon":
+        return "expected_dispatch_date >= ? AND expected_dispatch_date < ? AND NOT " + _TERMINAL_SHIPMENT
+    if bucket == "overdue":
+        return "expected_dispatch_date < ? AND NOT " + _TERMINAL_SHIPMENT
+    if bucket == "attention":
+        return "(lower(status) IN ('failed','unknown','error','not_delivered') OR NOT " + _KNOWN_SHIPMENTS + ")"
+    if bucket == "completed":
+        return _TERMINAL_SHIPMENT
+    if bucket == "unknown":
+        return "NOT " + _KNOWN_SHIPMENTS
+    raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
+
+
+def _order_bucket_sql(bucket: str) -> str:
+    if bucket == "awaiting_shipment":
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND lower(b.status)='ready_to_ship')"
+    if bucket == "in_transit":
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND lower(b.status) IN ('shipped','in_transit','out_for_delivery'))"
+    if bucket == "completed":
+        return "lower(sales_orders.status) IN ('cancelled','canceled','closed') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
+    if bucket == "attention":
+        return "EXISTS (SELECT 1 FROM json_each(sales_orders.warnings_json) w WHERE w.value='shipment_association_unavailable') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
+    if bucket in {"due_soon", "overdue", "unknown"}:
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
+    raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
+
+
+def _bucket_params(bucket: str, now: datetime) -> tuple[object, ...]:
+    if bucket == "due_soon":
+        return (encode_datetime(now), encode_datetime(now + timedelta(hours=24)))
+    if bucket == "overdue":
+        return (encode_datetime(now),)
+    return ()
+
+
+def _santiago_boundary(value: str, *, end: bool) -> str:
+    try:
+        day = date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise InvalidArgumentError("date filter is invalid", details={"field": "date", "reason": "invalid_value"}) from exc
+    boundary_day = day + timedelta(days=1) if end else day
+    return encode_datetime(datetime.combine(boundary_day, datetime_time.min, tzinfo=ZoneInfo("America/Santiago")))

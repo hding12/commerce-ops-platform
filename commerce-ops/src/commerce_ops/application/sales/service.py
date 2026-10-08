@@ -1,0 +1,737 @@
+"""Authorized order/shipment query, synchronization, labels, and CSV export."""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import uuid
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from commerce_ops.application.audit import AuditEvent, AuditResult
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
+from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+from commerce_ops.application.contracts.dto import ensure_aware_datetime, utc_now
+from commerce_ops.application.contracts.errors import (
+    ConflictError, InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError,
+)
+
+_SANTIAGO = ZoneInfo("America/Santiago")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+_ITEM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_MAX_PAGE_SIZE = 200
+_MAX_SYNC_PAGES = 3
+_SYNC_PAGE_SIZE = 50
+_MAX_LABELS = 50
+_MAX_SHIPMENT_REFRESH = 50
+_MAX_PICTURE_REFRESH = 20
+_SYNC_BUDGET_SECONDS = 180.0
+_MAX_EXPORT_ROWS = 10_000
+_UNFINISHED = frozenset({"ready_to_ship", "handling", "shipped", "in_transit", "out_for_delivery", "delayed"})
+_TERMINAL = frozenset({"delivered", "cancelled", "canceled", "returned"})
+_ORDER_COLUMNS = (
+    "order_id", "account_key", "item_rows", "status", "date_created", "date_closed",
+    "date_last_updated", "total_amount", "paid_amount", "currency_id", "payments",
+    "shipment_id", "pack_id",
+)
+
+
+class SalesAccounts(Protocol):
+    def list_accounts(self) -> Sequence[ChannelAccount]: ...
+    def get_account(self, channel_account_key: str) -> ChannelAccount | None: ...
+
+
+class SalesGateway(Protocol):
+    def fetch_orders(self, account: ChannelAccount, *, date_from: str, date_to: str, offset: int = 0,
+                     limit: int = 50, updated_since: str | None = None) -> Mapping[str, Any]: ...
+    def get_order(self, account: ChannelAccount, order_id: str) -> Mapping[str, Any]: ...
+    def fetch_shipment(self, account: ChannelAccount, shipment_id: str) -> Mapping[str, Any]: ...
+    def fetch_item_picture(self, account: ChannelAccount, item_id: str,
+                           variation_id: str | None = None) -> Mapping[str, Any] | None: ...
+    def download_labels(self, account: ChannelAccount, shipment_ids: Sequence[str]) -> bytes: ...
+
+
+class SalesStore(Protocol):
+    def can_access(self, actor: str, account_key: str) -> bool: ...
+    def machine_can_access(self, actor: str, account_key: str) -> bool: ...
+    def get_sync_state(self, account_key: str) -> dict[str, Any] | None: ...
+    def save_sync_state(self, account_key: str, state: Mapping[str, Any], *, context: ExecutionContext, write_gate: object) -> None: ...
+    def upsert_orders(self, account_key: str, orders: Sequence[Mapping[str, Any]], fetched_at: datetime, *, context: ExecutionContext, write_gate: object) -> None: ...
+    def get_order(self, account_key: str, order_id: str) -> dict[str, Any] | None: ...
+    def query_orders(self, account_key: str, *, date_from: str | None, date_to: str | None,
+                     date_field: str, statuses: Sequence[str] | None, payment_status: str | None,
+                     logistic_type: str | None, bucket: str | None, search: str | None,
+                     page: int, page_size: int, now: datetime) -> dict[str, Any]: ...
+    def query_shipments(self, account_key: str, *, statuses: Sequence[str] | None, workbench_only: bool,
+                        date_from: str | None, date_to: str | None, date_field: str,
+                        logistic_type: str | None, bucket: str | None,
+                        search: str | None, page: int, page_size: int, now: datetime) -> dict[str, Any]: ...
+    def list_shipments_to_refresh(self, account_key: str, *, limit: int, stale_before: str) -> Sequence[str]: ...
+    def shipment_refresh_remaining(self, account_key: str, stale_before: str) -> bool: ...
+    def record_shipment_refresh_failure(self, account_key: str, shipment_id: str, attempted_at: datetime,
+                                       retry_at: datetime, error_code: str, *, context: ExecutionContext,
+                                       write_gate: object) -> None: ...
+    def list_picture_candidate(self, account_key: str, now: datetime | None = None) -> tuple[str, str | None] | None: ...
+    def save_item_picture(self, account_key: str, item_id: str, variation_id: str | None,
+                          picture_url: str | None, attempted_at: datetime, *, context: ExecutionContext,
+                          write_gate: object) -> None: ...
+    def upsert_shipment(self, account_key: str, shipment: Mapping[str, Any], fetched_at: datetime, *, context: ExecutionContext, write_gate: object) -> None: ...
+    def load_shipment(self, account_key: str, shipment_id: str) -> dict[str, Any] | None: ...
+    def sync_coverage(self, account_key: str) -> dict[str, Any]: ...
+    def sales_facets(self, account_key: str) -> dict[str, list[str]]: ...
+    def record_label_event(self, context: ExecutionContext, account_key: str, shipment_ids: Sequence[str],
+                           success: bool, occurred_at: datetime, event: AuditEvent, *, write_gate: object) -> None: ...
+    def set_machine_account_grant(self, **kwargs: Any) -> dict[str, Any]: ...
+    def list_machine_account_grants(self, credential_id: str | None = None) -> list[dict[str, Any]]: ...
+
+
+class SalesService:
+    """Sales read Application service; all remote payloads pass a strict normalizer."""
+
+    __slots__ = ("_accounts", "_store", "_gateway", "_write_gate", "_clock", "_authorize", "_event_id_factory")
+
+    def __init__(self, *, accounts: SalesAccounts, store: SalesStore, gateway: SalesGateway,
+                 write_gate: object, clock: Callable[[], datetime] = utc_now,
+                 authorize: Callable[[ExecutionContext, str, str], None] | None = None,
+                 event_id_factory: Callable[[], str] = lambda: str(uuid.uuid4())) -> None:
+        for dep, methods in ((accounts, ("list_accounts", "get_account")),
+                             (store, ("can_access", "machine_can_access", "get_sync_state", "save_sync_state",
+                                      "upsert_orders", "get_order", "query_orders", "query_shipments",
+                                      "list_shipments_to_refresh", "shipment_refresh_remaining",
+                                      "record_shipment_refresh_failure", "list_picture_candidate", "save_item_picture",
+                                      "upsert_shipment", "load_shipment", "list_machine_account_grants",
+                                      "sync_coverage", "sales_facets", "record_label_event")),
+                             (gateway, ("fetch_orders", "get_order", "fetch_shipment", "fetch_item_picture", "download_labels")),
+                             (write_gate, ("require_write_allowed",))):
+            if any(not callable(getattr(dep, name, None)) for name in methods):
+                raise InvalidArgumentError("Sales dependency is invalid", details={"reason": "dependency_invalid"})
+        if not callable(clock) or (authorize is not None and not callable(authorize)) or not callable(event_id_factory):
+            raise InvalidArgumentError("Sales factory is invalid", details={"reason": "dependency_invalid"})
+        self._accounts, self._store, self._gateway = accounts, store, gateway
+        self._write_gate, self._clock, self._authorize, self._event_id_factory = write_gate, clock, authorize, event_id_factory
+
+    def accounts(self, context: ExecutionContext) -> list[dict[str, Any]]:
+        self._require_identity(context, "read", account_key=None)
+        visible: list[dict[str, Any]] = []
+        for account in self._accounts.list_accounts():
+            if not self._enabled(account):
+                continue
+            if self._authorized(context, account.channel_account_key, "read"):
+                visible.append({"channel_account_key": account.channel_account_key,
+                                "display_name": account.display_name,
+                                "coverage": self._store.sync_coverage(account.channel_account_key),
+                                "facets": self._store.sales_facets(account.channel_account_key)})
+        return visible
+
+    def orders(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
+               date_to: str | None = None, date_field: str = "date_created", statuses: Sequence[str] | None = None,
+               payment_status: str | None = None, logistic_type: str | None = None, bucket: str | None = None,
+               search: str | None = None, page: int = 1, page_size: int = 50) -> dict[str, Any]:
+        account = self._require_account(context, account_key, "read")
+        start, end = _validate_dates(date_from, date_to, self._now().astimezone(_SANTIAGO).date())
+        _validate_date_field(date_field)
+        status_list, query = _validate_filters(statuses, search, page, page_size, bucket)
+        payment = _optional_filter(payment_status, "payment_status")
+        logistic = _optional_filter(logistic_type, "logistic_type")
+        result = self._store.query_orders(account.channel_account_key, date_from=start, date_to=end, date_field=date_field,
+                                          statuses=status_list, payment_status=payment, logistic_type=logistic,
+                                          bucket=bucket, search=query, page=page, page_size=page_size, now=self._now())
+        return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
+
+    def shipments(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
+                  date_to: str | None = None, date_field: str = "date_created", statuses: Sequence[str] | None = None,
+                  logistic_type: str | None = None, bucket: str | None = None,
+                  workbench_only: bool = False, search: str | None = None,
+                  page: int = 1, page_size: int = 50) -> dict[str, Any]:
+        account = self._require_account(context, account_key, "read")
+        start, end = _validate_dates(date_from, date_to, self._now().astimezone(_SANTIAGO).date())
+        _validate_date_field(date_field)
+        status_list, query = _validate_filters(statuses, search, page, page_size, bucket)
+        logistic = _optional_filter(logistic_type, "logistic_type")
+        if not isinstance(workbench_only, bool):
+            raise InvalidArgumentError("workbench_only must be boolean", details={"field": "workbench_only", "reason": "invalid_type"})
+        result = self._store.query_shipments(account.channel_account_key, statuses=status_list,
+                                             workbench_only=workbench_only, date_from=start, date_to=end,
+                                             date_field=date_field, logistic_type=logistic, bucket=bucket,
+                                             search=query, page=page, page_size=page_size, now=self._now())
+        return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
+
+    def detail(self, context: ExecutionContext, account_key: str, order_id: str) -> dict[str, Any]:
+        account = self._require_account(context, account_key, "read")
+        order_key = _clean_token(order_id, "order_id")
+        order = self._store.get_order(account.channel_account_key, order_key)
+        if order is None:
+            raise NotFoundError("Sales order was not found", details={"reason": "order_not_found"})
+        shipment_id = order.get("shipment_id")
+        shipment = self._store.load_shipment(account.channel_account_key, shipment_id) if shipment_id else None
+        pictures = [{"item_id": item["item_id"], "variation_id": item.get("variation_id"),
+                     "url": item["picture_url"]} for item in order["item_rows"] if item.get("picture_url")]
+        return {"order": order, "shipment": shipment, "pictures": pictures}
+
+    def export_csv(self, context: ExecutionContext, account_key: str, *, kind: str = "orders", **filters: Any) -> str:
+        account = self._require_account(context, account_key, "read")
+        if kind not in {"orders", "items", "shipments"}:
+            raise InvalidArgumentError("unsupported Sales export kind", details={"field": "kind", "reason": "invalid_value"})
+        page_size = _MAX_PAGE_SIZE
+        filters.pop("page_size", None)
+        filters.pop("page", None)
+        if kind == "shipments":
+            result = self.shipments(context, account_key, page=1, page_size=page_size, workbench_only=False, **filters)
+        else:
+            result = self.orders(context, account_key, page=1, page_size=page_size, **filters)
+        if result["total"] > _MAX_EXPORT_ROWS:
+            raise InvalidArgumentError("CSV export exceeds 10,000 rows; narrow the filters", details={"reason": "export_limit"})
+        items = list(result["items"])
+        page = 2
+        while len(items) < result["total"]:
+            if kind == "shipments":
+                next_page = self.shipments(context, account_key, page=page, page_size=page_size, workbench_only=False, **filters)
+            else:
+                next_page = self.orders(context, account_key, page=page, page_size=page_size, **filters)
+            if not next_page["items"]:
+                raise InvalidStateError("Sales export pagination changed while reading", details={"reason": "export_inconsistent"})
+            items.extend(next_page["items"])
+            page += 1
+        if kind == "shipments":
+            return self._shipments_csv(items)
+        if kind == "items":
+            return self._items_csv(items)
+        output = io.StringIO(newline="")
+        columns = ("order_id", "status", "date_created", "date_closed", "date_last_updated", "shipment_id",
+                   "pack_id", "total_amount", "paid_amount", "currency_id", "payment_status", "item_count", "total_quantity")
+        writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
+        writer.writeheader()
+        for order in items:
+            payments = order.get("payments") or [{}]
+            payment_status = ";".join(str(p.get("status", "")) for p in payments if isinstance(p, Mapping))
+            row = {**order, "payment_status": payment_status, "item_count": len(order.get("item_rows", ())),
+                   "total_quantity": sum(item.get("quantity", 0) for item in order.get("item_rows", ()))}
+            writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
+        return output.getvalue()
+
+    @staticmethod
+    def _items_csv(orders: Sequence[Mapping[str, Any]]) -> str:
+        output = io.StringIO(newline="")
+        columns = ("order_id", "status", "date_created", "shipment_id", "item_id", "variation_id",
+                   "user_product_id", "seller_sku", "title", "quantity", "unit_price", "currency_id", "picture_url")
+        writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
+        writer.writeheader()
+        for order in orders:
+            for item in order.get("item_rows", ()):
+                writer.writerow({key: _csv_cell(({**order, **item}).get(key)) for key in columns})
+        return output.getvalue()
+
+    @staticmethod
+    def _shipments_csv(shipments: Sequence[Mapping[str, Any]]) -> str:
+        output = io.StringIO(newline="")
+        columns = ("shipment_id", "status", "substatus", "logistic_type", "mode", "tracking_number",
+                   "tracking_method", "date_created", "last_updated", "expected_dispatch_date", "sla_status", "order_ids", "item_count")
+        writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
+        writer.writeheader()
+        for shipment in shipments:
+            row = {**shipment, "order_ids": ";".join(shipment.get("order_ids", ())),
+                   "item_count": sum(item.get("quantity", 0) for item in shipment.get("item_rows", ()))}
+            writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
+        return output.getvalue()
+
+    def labels(self, context: ExecutionContext, account_key: str, shipment_ids: Sequence[str]) -> bytes:
+        account = self._require_account(context, account_key, "labels")
+        if context.source is not Source.WEB:
+            raise PermissionDeniedError("Shipment labels can only be downloaded from the web interface", details={"reason": "web_only"})
+        if context.actor.startswith("machine:"):
+            raise PermissionDeniedError("Machine credentials cannot download shipment labels", details={"reason": "machine_identity_forbidden"})
+        if isinstance(shipment_ids, (str, bytes)) or not isinstance(shipment_ids, Sequence):
+            raise InvalidArgumentError("shipment_ids must be a list", details={"field": "shipment_ids", "reason": "invalid_type"})
+        ids = tuple(dict.fromkeys(_clean_token(value, "shipment_id") for value in shipment_ids))
+        if not ids or len(ids) > _MAX_LABELS:
+            raise InvalidArgumentError("Select between 1 and 50 shipments", details={"field": "shipment_ids", "reason": "invalid_count"})
+        for shipment_id in ids:
+            if self._store.load_shipment(account.channel_account_key, shipment_id) is None:
+                raise NotFoundError("Shipment was not found for this account", details={"reason": "shipment_not_found"})
+        now = self._now()
+        self._write_gate.require_write_allowed(context, "sales.labels.download")
+        try:
+            payload = self._gateway.download_labels(account, ids)
+            if not isinstance(payload, bytes) or not payload.startswith(b"%PDF-"):
+                raise InvalidStateError("Shipment label response is invalid", details={"reason": "invalid_label_response"})
+            current_account = self._accounts.get_account(account_key)
+            if not self._enabled(current_account):
+                raise NotFoundError("Sales account was not found", details={"reason": "account_not_found"})
+            self._require_identity(context, "labels", account_key)
+        except Exception as exc:
+            event = self._label_event(context, account_key, ids, False, now)
+            try:
+                self._store.record_label_event(context, account_key, ids, False, now, event, write_gate=self._write_gate)
+            except Exception:
+                pass
+            if isinstance(exc, (InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError)):
+                raise
+            code = _safe_gateway_code(exc)
+            raise InvalidStateError("Shipment labels could not be downloaded", details={"reason": code}) from exc
+        event = self._label_event(context, account_key, ids, True, now)
+        self._store.record_label_event(context, account_key, ids, True, now, event, write_gate=self._write_gate)
+        return payload
+
+    def sync_account(self, context: ExecutionContext, account_key: str) -> dict[str, Any]:
+        account = self._require_account(context, account_key, "sync")
+        self._write_gate.require_write_allowed(context, "sales.sync")
+        now = self._now()
+        state = self._store.get_sync_state(account_key) or {}
+        now_text = _utc_text(now)
+        if state.get("window_end") and state.get("status") in {"running", "failed"}:
+            window_start, window_end = str(state["window_start"]), str(state["window_end"])
+            offset = int(state.get("next_offset", 0))
+            updated_since = state.get("updated_since")
+            initial = bool(state.get("initial", False))
+            state = {**state, "status": "running", "last_attempt_at": now_text}
+        else:
+            coverage_start = state.get("coverage_start") or (now.astimezone(_SANTIAGO).date() - timedelta(days=89)).isoformat()
+            floor = date.fromisoformat(str(coverage_start))
+            window_start = _utc_text(datetime.combine(floor, datetime_time.min, tzinfo=_SANTIAGO))
+            window_end = now_text
+            offset = 0
+            initial = not bool(state.get("last_success_at"))
+            watermark = state.get("watermark")
+            updated_since = _overlap_timestamp(watermark) if watermark else None
+            state = {**state, "window_start": window_start, "window_end": window_end, "next_offset": 0,
+                     "updated_since": updated_since, "initial": initial, "status": "running", "last_attempt_at": now_text,
+                     "coverage_start": str(coverage_start)}
+            self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
+        if state.get("status") != "running":
+            state = {**state, "status": "running", "last_attempt_at": now_text}
+            self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
+
+        completed = False
+        fetched_count = 0
+        pages = 0
+        sync_started = time.monotonic()
+        try:
+            while pages < _MAX_SYNC_PAGES:
+                self._require_account(context, account_key, "sync")
+                response = self._gateway.fetch_orders(account, date_from=window_start, date_to=window_end,
+                                                      offset=offset, limit=_SYNC_PAGE_SIZE,
+                                                      updated_since=None if initial else updated_since)
+                orders, paging = _normalize_page(response, account_key)
+                if not orders and isinstance(paging.get("total"), int) and offset < paging["total"]:
+                    raise InvalidStateError("Sales sync returned an empty page before the reported end", details={"reason": "incomplete_page"})
+                self._store.upsert_orders(account_key, orders, now, context=context, write_gate=self._write_gate)
+                fetched_count += len(orders)
+                pages += 1
+                total = paging.get("total")
+                has_more = (offset + len(orders) < total) if isinstance(total, int) and not isinstance(total, bool) else len(orders) >= _SYNC_PAGE_SIZE
+                offset += len(orders)
+                state = {**state, "next_offset": offset, "status": "running", "last_attempt_at": now_text,
+                         "last_error_code": None}
+                if not has_more:
+                    completed = True
+                    break
+                self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
+            # Shipment work runs on every scheduler turn, including during a large resumable order backfill.
+            stale_before = _utc_text(now - timedelta(minutes=5))
+            shipment_ids = self._store.list_shipments_to_refresh(account_key, limit=_MAX_SHIPMENT_REFRESH, stale_before=stale_before)
+            shipment_error_code = None
+            shipment_attempted = False
+            for shipment_id in shipment_ids:
+                if self._budget_exhausted(sync_started):
+                    break
+                self._require_account(context, account_key, "sync")
+                shipment_attempted = True
+                try:
+                    raw_shipment = self._gateway.fetch_shipment(account, shipment_id)
+                    shipment = _normalize_shipment(raw_shipment, account_key, shipment_id)
+                except Exception as shipment_error:
+                    shipment_error_code = _safe_error_code(shipment_error)
+                    self._store.record_shipment_refresh_failure(
+                        account_key, shipment_id, now, now + timedelta(minutes=15), shipment_error_code,
+                        context=context, write_gate=self._write_gate)
+                else:
+                    self._store.upsert_shipment(account_key, shipment, now, context=context, write_gate=self._write_gate)
+            remaining_shipments = self._store.shipment_refresh_remaining(account_key, stale_before)
+            if not self._budget_exhausted(sync_started):
+                self._cache_pictures(context, account, now, sync_started)
+            if completed:
+                state = {**state, "status": "complete", "next_offset": 0, "window_end": None,
+                         "updated_since": None, "watermark": now_text, "last_success_at": now_text,
+                         "coverage_start": state.get("coverage_start", window_start), "coverage_end": now_text,
+                         "initial": False, "last_error_code": None}
+            else:
+                state = {**state, "status": "running", "next_offset": offset}
+            state = {**state, "shipment_refresh_at": now_text if shipment_attempted else state.get("shipment_refresh_at"),
+                     "shipment_refresh_complete": not remaining_shipments,
+                     "shipment_last_error_code": (shipment_error_code or state.get("shipment_last_error_code")) if remaining_shipments else None}
+            self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
+        except Exception as exc:
+            state = {**state, "status": "failed", "next_offset": offset,
+                     "last_attempt_at": now_text, "last_error_code": _safe_error_code(exc)}
+            self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
+            raise
+        return {"channel_account_key": account_key, "status": "complete" if completed else "in_progress",
+                "pages": pages, "orders_seen": fetched_count, "next_offset": 0 if completed else offset,
+                "coverage": self._store.sync_coverage(account_key)}
+
+    def grant_machine_account(self, context: ExecutionContext, actor: str, account_key: str, enabled: bool, *,
+                              expected_revision: int, idempotency_key: str) -> dict[str, Any]:
+        self._require_admin(context)
+        self._write_gate.require_write_allowed(context, "sales.machine_access.manage")
+        actor_key = _clean_token(actor, "actor")
+        if re.fullmatch(r"machine:mc_[A-Za-z0-9_-]{13,61}", actor_key) is None:
+            raise InvalidArgumentError("actor must use a machine credential id", details={"field": "actor", "reason": "invalid_machine_actor"})
+        if not isinstance(enabled, bool):
+            raise InvalidArgumentError("enabled must be boolean", details={"field": "enabled", "reason": "invalid_type"})
+        revision = _validate_int(expected_revision, "expected_revision", 0, 2**31 - 1)
+        idem = _clean_token(idempotency_key, "idempotency_key")
+        now = self._now()
+        from hashlib import sha256
+        import json
+        request = {"actor": actor_key, "account_key": account_key, "enabled": enabled, "expected_revision": revision}
+        fingerprint = sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        event = AuditEvent.from_context(context, event_id=self._event_id_factory(),
+                                        action="sales.machine_access.grant" if enabled else "sales.machine_access.revoke",
+                                        object_type="sales.machine_account_grant", object_id=f"{actor_key}:{account_key}",
+                                        result=AuditResult.SUCCESS,
+                                        change_summary={"active": enabled, "revision": revision + 1}, occurred_at=now)
+        return self._store.set_machine_account_grant(context=context, actor=actor_key, account_key=account_key,
+                                                     enabled=enabled, expected_revision=revision,
+                                                     idempotency_key=idem, fingerprint=fingerprint,
+                                                     event=event, occurred_at=now, write_gate=self._write_gate)
+
+    def list_machine_account_grants(self, context: ExecutionContext, credential_id: str | None = None) -> list[dict[str, Any]]:
+        self._require_admin(context)
+        if credential_id is not None and re.fullmatch(r"mc_[A-Za-z0-9_-]{13,61}", credential_id) is None:
+            raise InvalidArgumentError("credential_id is invalid", details={"field": "credential_id", "reason": "invalid_value"})
+        return self._store.list_machine_account_grants(credential_id)
+
+    def _now(self) -> datetime:
+        return ensure_aware_datetime(self._clock(), field="clock")
+
+    def _label_event(self, context: ExecutionContext, account_key: str, shipment_ids: Sequence[str],
+                     success: bool, occurred_at: datetime) -> AuditEvent:
+        return AuditEvent.from_context(context, event_id=self._event_id_factory(),
+                                       action="sales.labels.download", object_type="sales.shipment_labels",
+                                       object_id=account_key, result=AuditResult.SUCCESS if success else AuditResult.FAILURE,
+                                       change_summary={"shipment_count": len(shipment_ids)},
+                                       reason=None if success else "download_failed", occurred_at=occurred_at)
+
+    def _cache_pictures(self, context: ExecutionContext, account: ChannelAccount, now: datetime,
+                        sync_started: float) -> None:
+        for _ in range(_MAX_PICTURE_REFRESH):
+            if self._budget_exhausted(sync_started):
+                return
+            candidate = self._store.list_picture_candidate(account.channel_account_key, now)
+            if candidate is None:
+                return
+            item_id, variation_id = candidate
+            url = None
+            try:
+                image = self._gateway.fetch_item_picture(account, item_id, variation_id)
+                if isinstance(image, Mapping):
+                    raw_url = image.get("secure_url") or image.get("url")
+                    if isinstance(raw_url, str) and raw_url.startswith("https://") and len(raw_url) <= 2048:
+                        url = raw_url
+            except Exception:
+                pass
+            self._store.save_item_picture(account.channel_account_key, item_id, variation_id, url, now,
+                                          context=context, write_gate=self._write_gate)
+
+    @staticmethod
+    def _budget_exhausted(started: float) -> bool:
+        return time.monotonic() - started >= _SYNC_BUDGET_SECONDS
+
+    def _require_account(self, context: ExecutionContext, account_key: str, action: str) -> ChannelAccount:
+        self._require_identity(context, action, account_key)
+        account = self._accounts.get_account(account_key)
+        if not self._enabled(account):
+            raise NotFoundError("Sales account was not found", details={"reason": "account_not_found"})
+        return account
+
+    def _require_identity(self, context: ExecutionContext, action: str, account_key: str | None) -> None:
+        if not isinstance(context, ExecutionContext):
+            raise InvalidArgumentError("context must be an ExecutionContext", details={"field": "context", "reason": "invalid_type"})
+        if context.source is Source.WORKER:
+            if action == "sync" and context.actor == "system:sales_sync":
+                return
+            raise PermissionDeniedError("Sales worker context is limited to scheduled sync", details={"reason": "unsupported_source"})
+        if context.source not in (Source.WEB, Source.CLI) or context.source is Source.CLI and action == "labels":
+            raise PermissionDeniedError("Sales user operations require an interactive web or CLI context", details={"reason": "unsupported_source"})
+        if action == "labels" and context.source is not Source.WEB:
+            raise PermissionDeniedError("Shipment labels are web only", details={"reason": "web_only"})
+        if context.actor.startswith("machine:"):
+            if action != "read":
+                raise PermissionDeniedError("Machine credentials cannot perform this Sales action", details={"reason": "machine_action_forbidden"})
+            if action == "labels":
+                raise PermissionDeniedError("Machine credentials cannot download shipment labels", details={"reason": "machine_identity_forbidden"})
+            if not context.has_capability(Capability.READ) or not context.has_capability(Capability.PRODUCT_WRITE):
+                raise PermissionDeniedError("Sales machine access requires Editor or higher", details={"reason": "insufficient_capability"})
+            if account_key is None:
+                return
+            if not self._store.machine_can_access(context.actor, account_key):
+                raise PermissionDeniedError("Machine credential has no Sales account grant", details={"reason": "account_access_denied"})
+            return
+        if action == "manage_access":
+            self._require_admin(context)
+            return
+        if not (context.has_capability(Capability.ADMIN) or (
+            context.has_capability(Capability.READ) and context.has_capability(Capability.PRODUCT_WRITE)
+        )):
+            raise PermissionDeniedError("Sales access requires Editor, Publisher, or Admin", details={"reason": "insufficient_capability"})
+        if self._authorize is not None:
+            self._authorize(context, account_key or "", action)
+
+    @staticmethod
+    def _enabled(account: object) -> bool:
+        return isinstance(account, ChannelAccount) and account.channel is Channel.MERCADO_LIBRE and account.status is ChannelAccountStatus.ENABLED
+
+    @staticmethod
+    def _require_admin(context: ExecutionContext) -> None:
+        if not isinstance(context, ExecutionContext) or context.source is not Source.CLI or not context.has_capability(Capability.ADMIN):
+            raise PermissionDeniedError("Sales account access management requires CLI Admin", details={"reason": "admin_required"})
+
+    def _authorized(self, context: ExecutionContext, account_key: str, action: str) -> bool:
+        try:
+            self._require_identity(context, action, account_key)
+            return True
+        except PermissionDeniedError:
+            return False
+
+
+def _normalize_page(value: object, account_key: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if not isinstance(value, Mapping) or not isinstance(value.get("orders"), Sequence) or isinstance(value.get("orders"), (str, bytes)):
+        raise InvalidStateError("Sales response is invalid", details={"reason": "invalid_response"})
+    paging = value.get("paging", {})
+    if not isinstance(paging, Mapping):
+        raise InvalidStateError("Sales pagination is invalid", details={"reason": "invalid_paging"})
+    total = paging.get("total")
+    if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
+        raise InvalidStateError("Sales pagination is invalid", details={"reason": "invalid_paging"})
+    return [_normalize_order(row, account_key) for row in value["orders"]], {"total": total}
+
+
+def _normalize_order(value: object, account_key: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise InvalidStateError("Sales order is invalid", details={"reason": "invalid_order"})
+    order_id = _clean_token(value.get("order_id"), "order_id")
+    raw_items = value.get("item_rows", ())
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        raise InvalidStateError("Sales order items are invalid", details={"reason": "invalid_order"})
+    items = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            raise InvalidStateError("Sales order item is invalid", details={"reason": "invalid_order"})
+        item_id = _clean_item_id(item.get("item_id"), "item_id")
+        attrs = item.get("variation_attributes", ()) or ()
+        if not isinstance(attrs, Sequence) or isinstance(attrs, (str, bytes)):
+            raise InvalidStateError("Sales variation attributes are invalid", details={"reason": "invalid_order"})
+        clean_attrs = [{"name": _safe_text(attr.get("name")), "value_name": _safe_text(attr.get("value_name"))}
+                       for attr in attrs if isinstance(attr, Mapping)]
+        items.append({"item_id": item_id, "variation_id": _optional_token(item.get("variation_id"), "variation_id"),
+                      "user_product_id": _optional_token(item.get("user_product_id"), "user_product_id"),
+                      "seller_sku": _safe_text(item.get("seller_sku")), "title": _safe_text(item.get("title")),
+                      "quantity": _quantity(item.get("quantity", 0)), "unit_price": _money(item.get("unit_price")),
+                      "currency_id": _safe_text(item.get("currency_id")), "variation_attributes": clean_attrs})
+    payments_raw = value.get("payments", ()) or ()
+    if not isinstance(payments_raw, Sequence) or isinstance(payments_raw, (str, bytes)):
+        raise InvalidStateError("Sales payments are invalid", details={"reason": "invalid_order"})
+    payments = [{"status": _safe_text(p.get("status")), "status_detail": _safe_text(p.get("status_detail"))}
+                for p in payments_raw if isinstance(p, Mapping)]
+    raw_warnings = value.get("warnings", ()) or ()
+    if not isinstance(raw_warnings, Sequence) or isinstance(raw_warnings, (str, bytes)):
+        raise InvalidStateError("Sales order warnings are invalid", details={"reason": "invalid_order"})
+    warnings = [warning for warning in raw_warnings if warning == "shipment_association_unavailable"]
+    return {"order_id": order_id, "account_key": account_key, "item_rows": items, "warnings": warnings,
+            "status": _safe_text(value.get("status")), "date_created": _timestamp(value.get("date_created")),
+            "date_closed": _timestamp(value.get("date_closed")), "date_last_updated": _timestamp(value.get("date_last_updated")),
+            "total_amount": _money(value.get("total_amount")), "paid_amount": _money(value.get("paid_amount")),
+            "currency_id": _safe_text(value.get("currency_id")), "payments": payments,
+            "shipment_id": _optional_token(value.get("shipment_id"), "shipment_id"),
+            "pack_id": _optional_token(value.get("pack_id"), "pack_id")}
+
+
+def _normalize_shipment(value: object, account_key: str, shipment_id: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise InvalidStateError("Shipment response is invalid", details={"reason": "invalid_shipment"})
+    history = value.get("history", ()) or ()
+    if not isinstance(history, Sequence) or isinstance(history, (str, bytes)):
+        raise InvalidStateError("Shipment history is invalid", details={"reason": "invalid_shipment"})
+    clean_history = []
+    for event in history:
+        if isinstance(event, Mapping):
+            clean_history.append({"status": _safe_text(event.get("status")), "substatus": _safe_text(event.get("substatus")),
+                                  "date": _timestamp(event.get("date"))})
+    return {"shipment_id": shipment_id, "account_key": account_key,
+            "status": _safe_text(value.get("status")), "substatus": _safe_text(value.get("substatus")),
+            "logistic_type": _safe_text(value.get("logistic_type")), "mode": _safe_text(value.get("mode")),
+            "tracking_number": _safe_text(value.get("tracking_number")), "tracking_method": _safe_text(value.get("tracking_method")),
+            "date_created": _timestamp(value.get("date_created")), "last_updated": _timestamp(value.get("last_updated")),
+            "expected_dispatch_date": _timestamp(value.get("expected_dispatch_date")),
+            "sla_status": _safe_text(value.get("sla_status")), "history": clean_history}
+
+
+def _validate_dates(date_from: str | None, date_to: str | None, today: date) -> tuple[str | None, str | None]:
+    values = []
+    for field, value in (("date_from", date_from), ("date_to", date_to)):
+        if value is None:
+            values.append(None)
+            continue
+        if not isinstance(value, str):
+            raise InvalidArgumentError("dates must use ISO format", details={"field": field, "reason": "invalid_type"})
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError as exc:
+            raise InvalidArgumentError("dates must use ISO format", details={"field": field, "reason": "invalid_value"}) from exc
+        if parsed.isoformat() != value or parsed > today or parsed < today - timedelta(days=89):
+            raise InvalidArgumentError("dates must be within the last 90 days", details={"field": field, "reason": "outside_allowed_window"})
+        values.append(value)
+    start, end = values
+    if start and end and start > end:
+        raise InvalidArgumentError("date range is invalid", details={"field": "date", "reason": "invalid_range"})
+    return start, end
+
+
+def _validate_filters(statuses: Sequence[str] | None, search: str | None, page: int, page_size: int,
+                      bucket: str | None = None) -> tuple[list[str] | None, str | None]:
+    if statuses is None:
+        clean_statuses = None
+    elif isinstance(statuses, (str, bytes)) or not isinstance(statuses, Sequence) or len(statuses) > 30:
+        raise InvalidArgumentError("statuses must be a bounded list", details={"field": "statuses", "reason": "invalid_type"})
+    else:
+        clean_statuses = list(dict.fromkeys(_clean_token(item, "statuses") for item in statuses))
+    if search is not None and (not isinstance(search, str) or len(search.strip()) > 128):
+        raise InvalidArgumentError("search must be at most 128 characters", details={"field": "search", "reason": "invalid_value"})
+    query = search.strip() if search and search.strip() else None
+    if bucket is not None and bucket not in {"all", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
+        raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
+    _validate_int(page, "page", 1, 100_000)
+    _validate_int(page_size, "page_size", 1, _MAX_PAGE_SIZE)
+    return clean_statuses, query
+
+
+def _validate_date_field(value: object) -> None:
+    if value not in {"date_created", "date_closed"}:
+        raise InvalidArgumentError("date_field must be date_created or date_closed", details={"field": "date_field", "reason": "invalid_value"})
+
+
+def _optional_filter(value: object, field: str) -> str | None:
+    if value is None or value == "" or value == "all":
+        return None
+    if not isinstance(value, str) or len(value) > 100:
+        raise InvalidArgumentError(f"{field} is invalid", details={"field": field, "reason": "invalid_value"})
+    return value.strip()
+
+
+def _validate_int(value: object, field: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise InvalidArgumentError(f"{field} is out of range", details={"field": field, "reason": "out_of_range"})
+    return value
+
+
+def _clean_token(value: object, field: str) -> str:
+    if not isinstance(value, str) or _TOKEN_RE.fullmatch(value.strip()) is None:
+        raise InvalidArgumentError(f"{field} is invalid", details={"field": field, "reason": "invalid_token"})
+    return value.strip()
+
+
+def _clean_item_id(value: object, field: str) -> str:
+    if not isinstance(value, str) or _ITEM_ID_RE.fullmatch(value.strip()) is None:
+        raise InvalidArgumentError(f"{field} is invalid", details={"field": field, "reason": "invalid_token"})
+    return value.strip()
+
+
+def _optional_token(value: object, field: str) -> str | None:
+    return None if value is None or value == "" else _clean_token(value, field)
+
+
+def _safe_text(value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
+        return ""
+    return str(value)[:1000]
+
+
+def _money(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise InvalidStateError("Sales amount is invalid", details={"reason": "invalid_amount"})
+    if not amount.is_finite() or abs(amount) > Decimal("999999999999999"):
+        raise InvalidStateError("Sales amount is invalid", details={"reason": "invalid_amount"})
+    return format(amount, "f")
+
+
+def _quantity(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        raise InvalidStateError("Sales quantity is invalid", details={"reason": "invalid_quantity"})
+    try:
+        parsed = Decimal(str(value))
+        if not parsed.is_finite() or parsed != parsed.to_integral_value():
+            raise InvalidOperation
+        quantity = int(parsed)
+    except (InvalidOperation, ValueError, TypeError):
+        raise InvalidStateError("Sales quantity is invalid", details={"reason": "invalid_quantity"})
+    if quantity < 0 or quantity > 1_000_000:
+        raise InvalidStateError("Sales quantity is invalid", details={"reason": "invalid_quantity"})
+    return quantity
+
+
+def _timestamp(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return _utc_text(parsed)
+
+
+def _overlap_timestamp(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return _utc_text(parsed - timedelta(minutes=5))
+
+
+def _utc_text(value: datetime) -> str:
+    aware = ensure_aware_datetime(value, field="timestamp")
+    return aware.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+
+def _safe_error_code(error: Exception) -> str:
+    code = getattr(error, "code", None)
+    return code if isinstance(code, str) and _TOKEN_RE.fullmatch(code) else "sync_failed"
+
+
+def _safe_gateway_code(error: Exception) -> str:
+    allowed = {"label_not_ready", "upstream_forbidden", "timeout", "ownership_denied"}
+    code = getattr(error, "code", None)
+    if code is None and isinstance(getattr(error, "details", None), Mapping):
+        code = error.details.get("reason") or error.details.get("code")
+    return code if isinstance(code, str) and code in allowed else "label_download_failed"
+
+
+__all__ = ["SalesService", "SalesAccounts", "SalesGateway", "SalesStore"]
