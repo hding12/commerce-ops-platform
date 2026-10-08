@@ -62,7 +62,7 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
-from commerce_ops.application.audit import AuditEvent
+from commerce_ops.application.audit import AuditEvent, AuditResult
 
 from commerce_ops.application.channel import (
     HTTP_HEADER_ALLOWLIST,
@@ -73,6 +73,7 @@ from commerce_ops.application.channel import (
     ChannelAccount,
     ChannelError,
     ChannelListing,
+    ListingLifecycleStatus,
     ChannelPriceRecord,
     FrozenPayload,
     Job,
@@ -107,10 +108,12 @@ from commerce_ops.application.channel import (
     parse_uncertain_reason,
     plan_can_transition,
 )
+from commerce_ops.application.channel.descriptions import is_description_payload
 from commerce_ops.application.channel.exchange import parse_body_snapshot_kind
 from commerce_ops.application.channel.services import (
     OccupancyEffectKind,
     SkuOccupancyEffect,
+    JOB_TYPE_UPDATE,
     _members_for_submission_listing,
 )
 from commerce_ops.application.contracts.errors import (
@@ -119,6 +122,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
 )
+from commerce_ops.application.contracts import Source
 from commerce_ops.application.inventory.allocation import (
     ChannelAllocation,
     ChannelMutationOutcome,
@@ -126,6 +130,7 @@ from commerce_ops.application.inventory.allocation import (
     OccupancyChangeStatus,
     apply_outcome,
     reconcile_change,
+    validate_release_quantity,
 )
 
 from ._time import decode_datetime, encode_datetime
@@ -3473,6 +3478,78 @@ def _store_expected_occupancy_effects_locked(
     Plan 快照 ``UNIQUE (plan_id, snapshot_seq, internal_sku)`` 保证，重复/缺失/多
     SKU/错 kind 都会与期望元组不等而漂移冲突）。
     """
+    if submission.payload.payload_schema_version == "mercado.forbidden-delete.v1":
+        if (submission.operation is not SubmissionOperation.UPDATE or submission.plan_id is None
+                or submission.payload.payload_bytes != b'{"deleted":"true"}'):
+            raise _invalid_state("forbidden_delete_submission_invalid")
+        if submission.status not in (SubmissionStatus.SUCCEEDED,):
+            return ()
+        if not submission.attempts or submission.attempts[-1].kind not in (
+            AttemptKind.SEND, AttemptKind.RECONCILE
+        ):
+            raise _invalid_state("forbidden_delete_success_requires_evidence")
+        replacement_plan = _load_latest_plan_snapshot(conn, submission.plan_id)
+        old_listing = _load_listing(conn, submission.channel_account_key, submission.listing_key)
+        if replacement_plan is None or old_listing is None:
+            raise _invalid_state("forbidden_delete_binding_invalid")
+        original_plan = _load_latest_plan_snapshot(conn, old_listing.created_from_plan_id)
+        if (replacement_plan.status not in (ListingPlanStatus.DRAFT, ListingPlanStatus.CONFIRMED)
+                or replacement_plan.listing_mode.value != "one_listing_per_sku"
+                or replacement_plan.channel is not old_listing.channel
+                or replacement_plan.channel_account_key != old_listing.channel_account_key
+                or replacement_plan.product_key != old_listing.product_key
+                or original_plan is None):
+            raise _invalid_state("forbidden_delete_binding_invalid")
+        source_rows = conn.execute(
+            _SUBMISSION_SELECT + " WHERE channel_account_key = ? AND listing_key = ?"
+            " ORDER BY created_at, submission_id",
+            (old_listing.channel_account_key, old_listing.listing_key),
+        ).fetchall()
+        sources = tuple(_decode_submission_row(conn, row) for row in source_rows)
+        source_list = [item for item in sources if item.operation is SubmissionOperation.PUBLISH
+                       and item.status is SubmissionStatus.SUCCEEDED
+                       and item.plan_id == old_listing.created_from_plan_id]
+        completed_descriptions = tuple(
+            item for item in sources if item.submission_id != submission.submission_id
+            and item not in source_list and is_description_payload(item.payload)
+            and item.status is SubmissionStatus.SUCCEEDED and item.attempts
+            and item.attempts[-1].outcome is AttemptOutcome.SUCCEEDED
+        )
+        if len(source_list) != 1 or len(sources) != 2 + len(completed_descriptions):
+            raise _invalid_state("forbidden_delete_source_submission_invalid")
+        for description in completed_descriptions:
+            jobs = conn.execute(
+                "SELECT status FROM channel_jobs WHERE submission_id = ?",
+                (description.submission_id,),
+            ).fetchall()
+            if not jobs or any(str(row["status"]) != JobStatus.SUCCEEDED.value for row in jobs):
+                raise _invalid_state("forbidden_delete_description_step_unsettled")
+        source = source_list[0]
+        source_jobs = conn.execute(
+            "SELECT status FROM channel_jobs WHERE submission_id = ?",
+            (source.submission_id,),
+        ).fetchall()
+        if (not source.attempts or source.attempts[-1].kind is not AttemptKind.SEND
+                or source.attempts[-1].outcome is not AttemptOutcome.SUCCEEDED
+                or not source_jobs
+                or any(str(row["status"]) != JobStatus.SUCCEEDED.value for row in source_jobs)):
+            raise _invalid_state("forbidden_delete_source_not_settled")
+        member = old_listing.members[0] if len(old_listing.members) == 1 else None
+        if member is None:
+            raise _invalid_state("forbidden_delete_listing_not_per_sku")
+        replacement_member = next((row for row in replacement_plan.members
+                                   if row.internal_sku == member.internal_sku), None)
+        original_member = next((row for row in original_plan.members
+                                if row.internal_sku == member.internal_sku), None)
+        if (replacement_member is None or original_member is None
+                or replacement_member.required_base_units != original_member.required_base_units):
+            raise _invalid_state("forbidden_delete_quantity_mismatch")
+        return (SkuOccupancyEffect(
+            internal_sku=member.internal_sku,
+            channel_account_key=old_listing.channel_account_key,
+            base_units=original_member.required_base_units,
+            kind=OccupancyEffectKind.RELEASE_CONFIRMED_DELETE,
+        ),)
     if submission.operation is not SubmissionOperation.PUBLISH:
         return ()
     if submission.plan_id is None:
@@ -3831,6 +3908,366 @@ class SQLiteChannelStore:
                 (cleaned,),
             ).fetchall()
             return tuple(_decode_listing_row(conn, row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def _replacement_state_locked(
+        self, conn: sqlite3.Connection, plan_id: str, listing_keys: tuple[str, ...]
+    ) -> dict[str, object]:
+        """Read and validate a complete replacement set under the caller's DB snapshot."""
+        plan = _load_latest_plan_snapshot(conn, plan_id)
+        if plan is None:
+            raise _not_found("plan_id", "plan_not_found")
+        if plan.status is not ListingPlanStatus.DRAFT or plan.listing_mode.value != "one_listing_per_sku":
+            raise _conflict("replacement_plan_not_draft_per_sku")
+        if len(listing_keys) != len(plan.members) or not listing_keys or len(listing_keys) > 10:
+            raise _conflict("replacement_listing_set_mismatch")
+        quantities: dict[str, int] = {}
+        targets: list[tuple[str, str]] = []
+        warnings: list[str] = []
+        source_snapshots: dict[str, object] = {}
+        for listing_key in listing_keys:
+            old = _load_listing(conn, plan.channel_account_key, listing_key)
+            if old is None:
+                raise _not_found("listing_key", "listing_not_found")
+            if (old.channel is not plan.channel or old.product_key != plan.product_key
+                    or old.lifecycle_status is not ListingLifecycleStatus.ACTIVE
+                    or old.listing_mode != "one_listing_per_sku" or len(old.members) != 1
+                    or old.external_listing_id is None):
+                raise _conflict("replacement_source_listing_mismatch")
+            old_member = old.members[0]
+            member = next((m for m in plan.members if m.internal_sku == old_member.internal_sku), None)
+            if member is None or member.variant_key != old_member.variant_key:
+                raise _conflict("replacement_sku_membership_mismatch")
+            if old_member.internal_sku in quantities:
+                raise _conflict("replacement_sku_duplicate")
+            rows = conn.execute(
+                _SUBMISSION_SELECT + " WHERE channel_account_key = ? AND listing_key = ?"
+                " ORDER BY created_at, submission_id", (old.channel_account_key, old.listing_key)
+            ).fetchall()
+            submissions = tuple(_decode_submission_row(conn, row) for row in rows)
+            published = [s for s in submissions if s.operation is SubmissionOperation.PUBLISH
+                         and s.status is SubmissionStatus.SUCCEEDED and s.plan_id == old.created_from_plan_id]
+            completed_descriptions = tuple(
+                item for item in submissions if item not in published
+                and is_description_payload(item.payload)
+                and item.status is SubmissionStatus.SUCCEEDED and item.attempts
+                and item.attempts[-1].outcome is AttemptOutcome.SUCCEEDED
+            )
+            if len(published) != 1 or len(submissions) != 1 + len(completed_descriptions):
+                raise _conflict("replacement_submission_history_mismatch")
+            for description in completed_descriptions:
+                jobs = conn.execute(
+                    "SELECT status FROM channel_jobs WHERE submission_id = ?",
+                    (description.submission_id,),
+                ).fetchall()
+                if not jobs or any(str(row["status"]) != JobStatus.SUCCEEDED.value for row in jobs):
+                    raise _conflict("replacement_description_step_unsettled")
+            source = published[0]
+            source_plan = _load_latest_plan_snapshot(conn, source.plan_id or "")
+            if (source_plan is None or source_plan.product_key != plan.product_key
+                    or source_plan.channel_account_key != plan.channel_account_key
+                    or source_plan.listing_mode.value != "one_listing_per_sku"):
+                raise _conflict("replacement_source_plan_mismatch")
+            source_member = next((m for m in source_plan.members if m.internal_sku == old_member.internal_sku), None)
+            if source_member is None or source_member.required_base_units != member.required_base_units:
+                raise _conflict("replacement_quantity_mismatch")
+            change_id, _ = _store_occupancy_change_id(source.submission_id, old_member.internal_sku,
+                                                      old.channel_account_key)
+            hist = conn.execute(
+                "SELECT status, quantity_delta FROM occupancy_change_history WHERE change_id = ?"
+                " ORDER BY rowid DESC LIMIT 1", (change_id,)
+            ).fetchone()
+            allocation = _read_allocation_row(conn, old_member.internal_sku, old.channel_account_key)
+            writer = conn.execute(
+                "SELECT writer_type, writer_id, writer_state FROM channel_allocations"
+                " WHERE internal_sku = ? AND channel_account_key = ?",
+                (old_member.internal_sku, old.channel_account_key),
+            ).fetchone()
+            source_jobs = conn.execute(
+                "SELECT status FROM channel_jobs WHERE submission_id = ? ORDER BY created_at, job_id",
+                (source.submission_id,),
+            ).fetchall()
+            if (hist is None or str(hist["status"]) != "succeeded"
+                    or int(hist["quantity_delta"]) != member.required_base_units
+                    or allocation is None or allocation.confirmed_quantity != member.required_base_units
+                    or allocation.unknown_exposure_quantity != 0 or writer is None
+                    or str(writer["writer_type"]) != "change" or str(writer["writer_id"]) != change_id
+                    or str(writer["writer_state"]) != "succeeded"
+                    or not source_jobs
+                    or any(str(job["status"]) != JobStatus.SUCCEEDED.value for job in source_jobs)
+                    or not source.attempts or source.attempts[-1].kind is not AttemptKind.SEND
+                    or source.attempts[-1].outcome is not AttemptOutcome.SUCCEEDED):
+                raise _conflict("replacement_occupancy_source_mismatch")
+            source_snapshots[old_member.internal_sku] = {
+                "submission_id": source.submission_id,
+                "payload_sha256": source.payload.payload_sha256,
+                "attempt": source.attempts[-1].to_public(),
+                "jobs": [str(job["status"]) for job in source_jobs],
+                "change_id": change_id,
+                "allocation": {
+                    "confirmed": allocation.confirmed_quantity,
+                    "unknown": allocation.unknown_exposure_quantity,
+                    "writer_type": str(writer["writer_type"]),
+                    "writer_id": str(writer["writer_id"]),
+                    "writer_state": str(writer["writer_state"]),
+                    "change_status": str(hist["status"]),
+                    "quantity_delta": int(hist["quantity_delta"]),
+                },
+            }
+            siblings = conn.execute(
+                _LISTING_SELECT + " WHERE channel_account_key = ? ORDER BY created_at, listing_key",
+                (old.channel_account_key,),
+            ).fetchall()
+            for sibling_row in siblings:
+                sibling = _decode_listing_row(conn, sibling_row)
+                if (sibling.listing_key != old.listing_key
+                        and sibling.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED
+                        and old_member.internal_sku in sibling.member_skus):
+                    raise _conflict("replacement_has_other_active_listing")
+            quantities[old_member.internal_sku] = member.required_base_units
+            targets.append((old.channel_account_key, old.external_listing_id))
+        if set(quantities) != {member.internal_sku for member in plan.members}:
+            raise _conflict("replacement_listing_set_mismatch")
+        return {"plan": plan.to_public(), "sku_quantities": quantities,
+                "authorized_targets": targets, "source_snapshots": source_snapshots,
+                "warnings": warnings}
+
+    def preview_replacement_state(self, plan_id: str, listing_keys: tuple[str, ...]) -> Mapping[str, object]:
+        cleaned_plan = _clean_key(plan_id, field="plan_id")
+        keys = tuple(_clean_key(key, field="listing_key") for key in listing_keys)
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            _require_allocation_schema(conn)
+            with self._database.transaction(conn):
+                return self._replacement_state_locked(conn, cleaned_plan, keys)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def validate_replacement_delete_before_send(self, plan_id: str, listing_key: str) -> None:
+        """Recheck one prepared delete against live source and allocation state before IO."""
+        plan_id = _clean_key(plan_id, field="plan_id")
+        listing_key = _clean_key(listing_key, field="listing_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            _require_allocation_schema(conn)
+            with self._database.transaction(conn):
+                new_plan = _load_latest_plan_snapshot(conn, plan_id)
+                # The account is found only through the immutable plan; never infer it
+                # from listing_key or accept a caller-supplied account identity.
+                if new_plan is None:
+                    raise _not_found("plan_id", "plan_not_found")
+                old = _load_listing(conn, new_plan.channel_account_key, listing_key)
+                if (old is None or new_plan.status is not ListingPlanStatus.DRAFT
+                        or new_plan.listing_mode.value != "one_listing_per_sku"
+                        or old.lifecycle_status is not ListingLifecycleStatus.ACTIVE
+                        or old.external_listing_id is None or len(old.members) != 1
+                        or old.channel is not new_plan.channel
+                        or old.channel_account_key != new_plan.channel_account_key
+                        or old.product_key != new_plan.product_key):
+                    raise _conflict("replacement_delete_binding_changed")
+                old_member = old.members[0]
+                replacement_member = next((m for m in new_plan.members
+                                           if m.internal_sku == old_member.internal_sku), None)
+                original_plan = _load_latest_plan_snapshot(conn, old.created_from_plan_id)
+                if (replacement_member is None or original_plan is None
+                        or original_plan.listing_mode.value != "one_listing_per_sku"):
+                    raise _conflict("replacement_delete_binding_changed")
+                source_member = next((m for m in original_plan.members
+                                      if m.internal_sku == old_member.internal_sku), None)
+                if (source_member is None
+                        or source_member.required_base_units != replacement_member.required_base_units):
+                    raise _conflict("replacement_delete_quantity_changed")
+                rows = conn.execute(
+                    _SUBMISSION_SELECT + " WHERE channel_account_key = ? AND listing_key = ?"
+                    " ORDER BY created_at, submission_id", (old.channel_account_key, listing_key)
+                ).fetchall()
+                submissions = tuple(_decode_submission_row(conn, row) for row in rows)
+                source = [s for s in submissions if s.operation is SubmissionOperation.PUBLISH
+                          and s.status is SubmissionStatus.SUCCEEDED
+                          and s.plan_id == old.created_from_plan_id]
+                deletes = [s for s in submissions if s.payload.payload_schema_version == "mercado.forbidden-delete.v1"
+                           and s.plan_id == plan_id and s.listing_key == listing_key]
+                descriptions = [s for s in submissions if is_description_payload(s.payload)
+                                and s.status is SubmissionStatus.SUCCEEDED and s.attempts
+                                and s.attempts[-1].outcome is AttemptOutcome.SUCCEEDED]
+                if len(source) != 1 or len(deletes) != 1 or len(submissions) != 2 + len(descriptions):
+                    raise _conflict("replacement_delete_history_changed")
+                source_submission = source[0]
+                source_jobs = conn.execute(
+                    "SELECT status FROM channel_jobs WHERE submission_id = ?",
+                    (source_submission.submission_id,),
+                ).fetchall()
+                if (not source_submission.attempts
+                        or source_submission.attempts[-1].kind is not AttemptKind.SEND
+                        or source_submission.attempts[-1].outcome is not AttemptOutcome.SUCCEEDED
+                        or not source_jobs
+                        or any(str(row["status"]) != JobStatus.SUCCEEDED.value for row in source_jobs)):
+                    raise _conflict("replacement_delete_source_unsettled")
+                source_change_id, _ = _store_occupancy_change_id(
+                    source_submission.submission_id, old_member.internal_sku, old.channel_account_key
+                )
+                allocation = _read_allocation_row(conn, old_member.internal_sku, old.channel_account_key)
+                writer = conn.execute(
+                    "SELECT writer_type, writer_id, writer_state FROM channel_allocations"
+                    " WHERE internal_sku = ? AND channel_account_key = ?",
+                    (old_member.internal_sku, old.channel_account_key),
+                ).fetchone()
+                if (allocation is None
+                        or allocation.confirmed_quantity != source_member.required_base_units
+                        or allocation.unknown_exposure_quantity != 0 or writer is None
+                        or str(writer["writer_type"]) != "change"
+                        or str(writer["writer_id"]) != source_change_id
+                        or str(writer["writer_state"]) != "succeeded"):
+                    raise _conflict("replacement_delete_occupancy_changed")
+                sibling_rows = conn.execute(
+                    _LISTING_SELECT + " WHERE channel_account_key = ? ORDER BY created_at, listing_key",
+                    (old.channel_account_key,),
+                ).fetchall()
+                if any(
+                    item.listing_key != old.listing_key
+                    and item.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED
+                    and old_member.internal_sku in item.member_skus
+                    for item in (_decode_listing_row(conn, row) for row in sibling_rows)
+                ):
+                    raise _conflict("replacement_delete_other_listing_active")
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_replacement_replay(
+        self, *, plan_id: str, listing_keys: tuple[str, ...], fingerprint: str,
+        audit_event_id: str,
+    ) -> Mapping[str, object] | None:
+        """Return exact prepared jobs when the same fingerprint/audit identity is replayed."""
+        cleaned_plan = _clean_key(plan_id, field="plan_id")
+        keys = tuple(_clean_key(key, field="listing_key") for key in listing_keys)
+        if not isinstance(fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+            return None
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                audit = conn.execute(
+                    "SELECT 1 FROM audit_events WHERE event_id = ? LIMIT 1", (audit_event_id,)
+                ).fetchone()
+                if audit is None:
+                    return None
+                submissions: list[dict[str, str]] = []
+                jobs: list[dict[str, str]] = []
+                targets: list[tuple[str, str]] = []
+                for key in keys:
+                    digest = hashlib.sha256(
+                        f"forbidden-replacement\n{cleaned_plan}\n{key}\n{fingerprint}".encode()
+                    ).hexdigest()
+                    submission_id = f"forbidden-delete-{digest}"
+                    job_id = f"forbidden-delete-job-{digest}"
+                    existing = _load_submission(conn, submission_id)
+                    existing_job = _load_job(conn, job_id)
+                    if (existing is None or existing_job is None or existing.plan_id != cleaned_plan
+                            or existing.listing_key != key
+                            or existing.payload.payload_schema_version != "mercado.forbidden-delete.v1"
+                            or existing.payload.payload_bytes != b'{"deleted":"true"}'):
+                        return None
+                    old = _load_listing(conn, existing.channel_account_key, key)
+                    if old is None or old.external_listing_id is None:
+                        return None
+                    submissions.append({"submission_id": submission_id, "listing_key": key,
+                                        "status": existing.status.value})
+                    jobs.append({"job_id": job_id, "job_type": existing_job.job_type,
+                                 "status": existing_job.status.value})
+                    targets.append((old.channel_account_key, old.external_listing_id))
+                return {"plan_id": cleaned_plan, "submissions": submissions,
+                        "jobs": jobs, "authorized_targets": targets}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def prepare_replacement(
+        self, *, plan_id: str, listing_keys: tuple[str, ...], fingerprint: str,
+        actor: str, reason: str, audit_event: AuditEvent,
+    ) -> Mapping[str, object]:
+        """Atomically create dedicated forbidden-delete UPDATE jobs and audit event."""
+        from commerce_ops.application.channel.payload import freeze_payload
+
+        cleaned_plan = _clean_key(plan_id, field="plan_id")
+        actor_key = _clean_key(actor, field="actor")
+        keys = tuple(_clean_key(key, field="listing_key") for key in listing_keys)
+        if not isinstance(audit_event, AuditEvent):
+            raise TypeError("audit_event must be an AuditEvent")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            _require_allocation_schema(conn)
+            with self._database.transaction(conn):
+                state = self._replacement_state_locked(conn, cleaned_plan, keys)
+                canonical = json.dumps({"plan_id": cleaned_plan, "previous_listing_keys": keys,
+                                        "state": state}, ensure_ascii=False, sort_keys=True,
+                                       separators=(",", ":"), default=str).encode("utf-8")
+                actual = hashlib.sha256(canonical).hexdigest()
+                if actual != fingerprint:
+                    raise _conflict("content_drift")
+                plan = _load_latest_plan_snapshot(conn, cleaned_plan)
+                if plan is None:
+                    raise _not_found("plan_id", "plan_not_found")
+                submissions: list[dict[str, str]] = []
+                jobs: list[dict[str, str]] = []
+                created_any = False
+                for key in keys:
+                    old = _load_listing(conn, plan.channel_account_key, key)
+                    if old is None:
+                        raise _not_found("listing_key", "listing_not_found")
+                    digest = hashlib.sha256(
+                        f"forbidden-replacement\n{cleaned_plan}\n{key}\n{actual}".encode()
+                    ).hexdigest()
+                    submission_id = f"forbidden-delete-{digest}"
+                    job_id = f"forbidden-delete-job-{digest}"
+                    existing = _load_submission(conn, submission_id)
+                    existing_job = _load_job(conn, job_id)
+                    if existing is not None or existing_job is not None:
+                        if (existing is None or existing_job is None or existing.listing_key != key
+                                or existing.plan_id != cleaned_plan
+                                or existing.payload.payload_schema_version != "mercado.forbidden-delete.v1"):
+                            raise _conflict("replacement_identity_drift")
+                        submissions.append({"submission_id": submission_id, "listing_key": key,
+                                            "status": existing.status.value})
+                        jobs.append({"job_id": job_id, "job_type": JOB_TYPE_UPDATE,
+                                     "status": existing_job.status.value})
+                        continue
+                    now = audit_event.occurred_at
+                    payload = freeze_payload({"deleted": "true"},
+                                              payload_schema_version="mercado.forbidden-delete.v1",
+                                              frozen_at=now)
+                    submission = Submission(
+                        submission_id=submission_id, channel=old.channel,
+                        channel_account_key=old.channel_account_key,
+                        operation=SubmissionOperation.UPDATE, listing_key=key,
+                        payload=payload, created_by=actor_key, created_at=now,
+                        status=SubmissionStatus.QUEUED, plan_id=cleaned_plan,
+                        source_revision_id=plan.source_revision_id,
+                        idempotency_key=f"replacement:{digest}", queued_at=now,
+                    )
+                    job = Job(job_id=job_id, job_type=JOB_TYPE_UPDATE,
+                              submission_id=submission_id, created_by=actor_key,
+                              created_at=now, status=JobStatus.PENDING)
+                    _require_listing(conn, submission.channel_account_key, submission.listing_key)
+                    _insert_submission_row(conn, submission)
+                    _insert_job_row(conn, job)
+                    created_any = True
+                    submissions.append({"submission_id": submission_id, "listing_key": key,
+                                        "status": submission.status.value})
+                    jobs.append({"job_id": job_id, "job_type": job.job_type, "status": job.status.value})
+                if created_any:
+                    _append_audit_event_locked(self._database, conn, audit_event)
+                return {"plan_id": cleaned_plan, "submissions": submissions, "jobs": jobs}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -4544,6 +4981,55 @@ class SQLiteChannelStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _append_confirmed_forbidden_delete_audit_locked(
+        database: SQLiteDatabase,
+        conn: sqlite3.Connection,
+        submission: Submission,
+        job: Job,
+        listing: ChannelListing | None,
+        effects: tuple[SkuOccupancyEffect, ...],
+    ) -> None:
+        """Audit a confirmed external delete in the same transaction as release."""
+        if submission.payload.payload_schema_version != "mercado.forbidden-delete.v1":
+            return
+        if (submission.status is not SubmissionStatus.SUCCEEDED or listing is None
+                or listing.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED
+                or len(effects) != 1
+                or effects[0].kind is not OccupancyEffectKind.RELEASE_CONFIRMED_DELETE
+                or not submission.attempts):
+            return
+        attempt = submission.attempts[-1]
+        if attempt.outcome is not AttemptOutcome.SUCCEEDED:
+            raise _invalid_state("forbidden_delete_audit_requires_success_evidence")
+        event_id = "channel-replacement-delete-" + hashlib.sha256(
+            f"{submission.submission_id}\n{attempt.attempt_id}".encode("utf-8")
+        ).hexdigest()
+        event = AuditEvent(
+            event_id=event_id,
+            actor=f"system:{JOB_TYPE_UPDATE}",
+            source=Source.WORKER,
+            action="channel.replacement.delete.confirm",
+            object_type="channel.listing",
+            object_id=listing.listing_key,
+            result=AuditResult.SUCCESS,
+            triggered_by=job.created_by,
+            change_summary={
+                "submission_id": submission.submission_id,
+                "listing_key": listing.listing_key,
+                "external_listing_id": listing.external_listing_id,
+                "internal_sku": effects[0].internal_sku,
+                "released_units": effects[0].base_units,
+            },
+            reason="external listing deletion confirmed",
+            occurred_at=attempt.finished_at,
+        )
+        exists = conn.execute(
+            "SELECT 1 FROM audit_events WHERE event_id = ? LIMIT 1", (event_id,)
+        ).fetchone()
+        if exists is None:
+            _append_audit_event_locked(database, conn, event)
+
     def _finalize_execution_locked(
         self,
         conn: sqlite3.Connection,
@@ -4579,6 +5065,11 @@ class SQLiteChannelStore:
         expected_effects = _store_expected_occupancy_effects_locked(conn, submission)
         if tuple(effects) != expected_effects:
             raise _conflict("occupancy_effects_drift")
+        if any(effect.kind is OccupancyEffectKind.RELEASE_CONFIRMED_DELETE for effect in effects):
+            if (listing is None or listing.listing_key != submission.listing_key
+                    or listing.channel_account_key != submission.channel_account_key
+                    or listing.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED):
+                raise _conflict("forbidden_delete_listing_transition_required")
         exact_replay = stored_job == job and stored_sub == submission
         if exact_replay:
             if plan is not None:
@@ -4597,6 +5088,9 @@ class SQLiteChannelStore:
                     raise _conflict("content_drift")
             # 占用批次以相同 (change_id, status) 同指纹重放 → 幂等 no-op；漂移冲突。
             self._apply_occupancy_effects_locked(conn, submission, effects)
+            self._append_confirmed_forbidden_delete_audit_locked(
+                self._database, conn, submission, job, listing, effects
+            )
             return
         if stored_job.status is not JobStatus.RUNNING:
             raise _conflict("job_not_running")
@@ -4634,6 +5128,9 @@ class SQLiteChannelStore:
         # 占用批次：全量效果经 migration 12 conn 级 CAS 提交（任何失败回滚本事务
         # 内已写入的实体行，零部分占用）。测试经此叶方法注入事务中途失败。
         self._apply_occupancy_effects_locked(conn, submission, effects)
+        self._append_confirmed_forbidden_delete_audit_locked(
+            self._database, conn, submission, job, listing, effects
+        )
 
     def _apply_occupancy_effects_locked(
         self,
@@ -4645,6 +5142,68 @@ class SQLiteChannelStore:
         for effect in effects:
             _require_assigned(conn, effect.internal_sku)
             _require_account(conn, effect.channel_account_key)
+            if effect.kind is OccupancyEffectKind.RELEASE_CONFIRMED_DELETE:
+                if (submission.payload.payload_schema_version != "mercado.forbidden-delete.v1"
+                        or submission.status is not SubmissionStatus.SUCCEEDED
+                        or submission.operation is not SubmissionOperation.UPDATE):
+                    raise _conflict("forbidden_delete_release_binding_invalid")
+                digest = hashlib.sha256(
+                    f"channel-store-forbidden-delete\nsubmission={submission.submission_id}\n"
+                    f"sku={effect.internal_sku}\naccount={effect.channel_account_key}".encode("utf-8")
+                ).hexdigest()
+                change_id = f"occ-{digest}"
+                operation_id = f"forbidden-delete:{digest}"
+                prior_release = conn.execute(
+                    "SELECT status FROM occupancy_change_history WHERE change_id = ?"
+                    " AND status = 'succeeded' LIMIT 1", (change_id,),
+                ).fetchone()
+                if prior_release is None:
+                    base = _read_allocation_row(conn, effect.internal_sku,
+                                                effect.channel_account_key)
+                    old_listing = _load_listing(
+                        conn, submission.channel_account_key, submission.listing_key
+                    )
+                    if base is None or old_listing is None:
+                        raise _invalid_state("forbidden_delete_allocation_missing")
+                    source_plan = _load_latest_plan_snapshot(conn, old_listing.created_from_plan_id)
+                    source_rows = conn.execute(
+                        _SUBMISSION_SELECT + " WHERE channel_account_key = ? AND listing_key = ?",
+                        (old_listing.channel_account_key, old_listing.listing_key),
+                    ).fetchall()
+                    source_submissions = tuple(_decode_submission_row(conn, row) for row in source_rows)
+                    source = next((row for row in source_submissions
+                                   if row.operation is SubmissionOperation.PUBLISH
+                                   and row.status is SubmissionStatus.SUCCEEDED
+                                   and row.plan_id == old_listing.created_from_plan_id), None)
+                    if source is None or source_plan is None:
+                        raise _invalid_state("forbidden_delete_allocation_source_missing")
+                    source_change_id, _ = _store_occupancy_change_id(
+                        source.submission_id, effect.internal_sku, effect.channel_account_key
+                    )
+                    writer = conn.execute(
+                        "SELECT writer_type, writer_id, writer_state FROM channel_allocations"
+                        " WHERE internal_sku = ? AND channel_account_key = ?",
+                        (effect.internal_sku, effect.channel_account_key),
+                    ).fetchone()
+                    source_member = next((member for member in source_plan.members
+                                          if member.internal_sku == effect.internal_sku), None)
+                    if (source_member is None
+                            or source_member.required_base_units != effect.base_units
+                            or base.confirmed_quantity != effect.base_units
+                            or base.unknown_exposure_quantity != 0 or writer is None
+                            or str(writer["writer_type"]) != "change"
+                            or str(writer["writer_id"]) != source_change_id
+                            or str(writer["writer_state"]) != "succeeded"):
+                        raise _conflict("forbidden_delete_allocation_changed")
+                    validate_release_quantity(base, effect.base_units)
+                change, resulting = _store_occupancy_result_locked(
+                    conn, change_id=change_id, operation_id=operation_id,
+                    internal_sku=effect.internal_sku,
+                    channel_account_key=effect.channel_account_key,
+                    delta=-effect.base_units, kind=OccupancyEffectKind.CONFIRM,
+                )
+                self._allocations._commit_change_locked(conn, change, resulting)
+                continue
             change_id, operation_id = _store_occupancy_change_id(
                 submission.submission_id,
                 effect.internal_sku,

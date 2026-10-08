@@ -99,6 +99,7 @@ from commerce_ops.application.channel.services import (
     JOB_TYPE_PUBLISH,
     JOB_TYPE_RECONCILE,
     JOB_TYPE_UPDATE,
+    FORBIDDEN_DELETE_PAYLOAD_SCHEMA,
     ChannelStore,
     ChannelWriteGate,
     OccupancyEffectKind,
@@ -110,6 +111,7 @@ from commerce_ops.application.channel.submissions import (
     SubmissionOperation,
     SubmissionStatus,
 )
+from commerce_ops.application.channel.listings import ListingLifecycleStatus
 
 __all__ = [
     "ChannelWorker",
@@ -334,6 +336,23 @@ def submission_matches_plan_freeze(
     if document is _MISSING_ENTRY:
         return False
     return _payload_doc_equals(document, plan, submission)
+
+
+def _is_forbidden_delete_submission(submission: Submission) -> bool:
+    """Recognize only the exact dedicated deletion schema and payload bytes."""
+    return (
+        submission.operation is SubmissionOperation.UPDATE
+        and submission.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA
+        and submission.payload.payload_bytes == b'{"deleted":"true"}'
+    )
+
+
+def _payload_has_deleted_field(submission: Submission) -> bool:
+    try:
+        document = json.loads(submission.payload.payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(document, dict) and "deleted" in document
 
 
 def evaluate_send_gate(
@@ -880,6 +899,13 @@ class ChannelWorker:
             canceled = job.cancel(by=ctx.actor, at=at)
             self._store.save_job(canceled, expected_status=JobStatus.PENDING)
             return
+        if (submission.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA
+                and not _is_forbidden_delete_submission(submission)):
+            self._block_before_send(
+                job, ctx, submission, None, self._store.get_account(submission.channel_account_key),
+                _block(SendBlockReason.PAYLOAD_HASH_MISMATCH), at=at,
+            )
+            return
         account = self._store.get_account(submission.channel_account_key)
         listing = self._store.get_listing(
             submission.channel_account_key, submission.listing_key
@@ -890,6 +916,14 @@ class ChannelWorker:
                 details={"field": "listing_key", "reason": "store_invalid"},
             )
         plan = self._load_send_plan(submission)
+        if _is_forbidden_delete_submission(submission) and not self._forbidden_delete_binding_ok(
+            submission, listing, plan
+        ):
+            self._block_before_send(
+                job, ctx, submission, plan, account,
+                _block(SendBlockReason.PAYLOAD_HASH_MISMATCH), at=at,
+            )
+            return
         # 只读门禁（任何发送/领取前）：
         gate_block = self._evaluate_gate(account, submission, listing, plan, at=at)
         if gate_block is not None:
@@ -903,6 +937,105 @@ class ChannelWorker:
         except ConflictError:
             return  # 并发领取冲突：什么都不做（另一执行者/取消已生效）
         self._run_send(running, sending, account, listing, plan, ctx, at=at)
+
+    def _forbidden_delete_binding_ok(
+        self, submission: Submission, listing: ChannelListing, plan: ListingPlan | None
+    ) -> bool:
+        """Repeat the exact old/new product, SKU, quantity, and history binding before send."""
+        if (plan is None or submission.plan_id != plan.plan_id
+                or plan.status is not ListingPlanStatus.DRAFT
+                or plan.listing_mode is not ListingMode.ONE_LISTING_PER_SKU
+                or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE
+                or listing.external_listing_id is None
+                or listing.channel is not plan.channel
+                or listing.channel_account_key != plan.channel_account_key
+                or listing.product_key != plan.product_key
+                or listing.listing_mode != ListingMode.ONE_LISTING_PER_SKU.value
+                or len(listing.members) != 1):
+            return False
+        old_member = listing.members[0]
+        replacement_member = next(
+            (item for item in plan.members if item.internal_sku == old_member.internal_sku), None
+        )
+        if replacement_member is None:
+            return False
+        original_plan = self._store.get_plan(listing.created_from_plan_id)
+        if (original_plan is None or original_plan.product_key != plan.product_key
+                or original_plan.channel_account_key != plan.channel_account_key
+                or original_plan.listing_mode is not ListingMode.ONE_LISTING_PER_SKU):
+            return False
+        source_member = next(
+            (item for item in original_plan.members if item.internal_sku == old_member.internal_sku), None
+        )
+        if source_member is None or source_member.required_base_units != replacement_member.required_base_units:
+            return False
+        rows = tuple(self._store.list_submissions_for_listing(
+            submission.channel_account_key, submission.listing_key
+        ))
+        completed_descriptions = tuple(
+            row for row in rows if is_description_payload(row.payload)
+            and row.status is SubmissionStatus.SUCCEEDED and row.attempts
+            and row.attempts[-1].outcome is AttemptOutcome.SUCCEEDED
+            and all(job.status is JobStatus.SUCCEEDED
+                    for job in self._store.list_jobs_for_submission(row.submission_id))
+        )
+        locally_valid = (
+            len(rows) == 2 + len(completed_descriptions)
+            and sum(1 for row in rows if row.operation is SubmissionOperation.PUBLISH
+                    and row.status is SubmissionStatus.SUCCEEDED
+                    and row.plan_id == listing.created_from_plan_id) == 1
+            and sum(1 for row in rows if row.submission_id == submission.submission_id) == 1
+        )
+        if not locally_valid:
+            return False
+        source_guard = getattr(self._store, "validate_replacement_delete_before_send", None)
+        if not callable(source_guard):
+            return False
+        try:
+            source_guard(plan.plan_id, listing.listing_key)
+        except Exception:  # noqa: BLE001 — stale source is a closed send gate
+            return False
+        return True
+
+    @staticmethod
+    def _deletion_result_confirmed(result: object, listing: ChannelListing) -> bool:
+        """Require explicit deletion evidence bound to the exact old external ID."""
+        status = getattr(result, "status", None) or getattr(result, "platform_status", None)
+        external_id = getattr(result, "external_listing_id", None)
+        return (
+            status == "deleted"
+            and listing.external_listing_id is not None
+            and external_id == listing.external_listing_id
+        )
+
+    @staticmethod
+    def _forbidden_delete_effects(
+        submission: Submission, listing: ChannelListing, plan: ListingPlan | None
+    ) -> tuple[SkuOccupancyEffect, ...]:
+        if plan is None or len(listing.members) != 1:
+            raise InvalidStateError(
+                "forbidden deletion has no replacement SKU binding",
+                details={"field": "plan_id", "reason": "forbidden_delete_binding_invalid"},
+            )
+        old_member = listing.members[0]
+        replacement_member = next(
+            (item for item in plan.members if item.internal_sku == old_member.internal_sku), None
+        )
+        original_plan = None
+        # The deletion Submission is bound to the new plan. The old Listing retains
+        # its immutable original plan id, which remains the release source of record.
+        # Worker checks quantity equality before sending; SQLite repeats it in finalize.
+        if replacement_member is None:
+            raise InvalidStateError(
+                "forbidden deletion SKU does not belong to replacement plan",
+                details={"field": "listing_key", "reason": "forbidden_delete_binding_invalid"},
+            )
+        return (SkuOccupancyEffect(
+            internal_sku=old_member.internal_sku,
+            channel_account_key=listing.channel_account_key,
+            base_units=replacement_member.required_base_units,
+            kind=OccupancyEffectKind.RELEASE_CONFIRMED_DELETE,
+        ),)
 
     def _load_send_plan(self, submission: Submission) -> ListingPlan | None:
         if submission.plan_id is None:
@@ -1066,9 +1199,22 @@ class ChannelWorker:
         try:
             if is_description_payload(submission.payload):
                 result = self._write_description(adapter, account, listing, submission)
+            elif _is_forbidden_delete_submission(submission):
+                delete_method = getattr(adapter, "delete_forbidden_listing", None)
+                if not callable(delete_method):
+                    raise InvalidStateError(
+                        "the channel adapter does not support controlled forbidden deletion",
+                        details={"field": "adapter", "reason": "forbidden_delete_unsupported"},
+                    )
+                result = delete_method(account, listing, submission.payload)
             elif submission.operation is SubmissionOperation.PUBLISH:
                 result = adapter.publish(account, listing, submission.payload)
             elif submission.operation is SubmissionOperation.UPDATE:
+                if _payload_has_deleted_field(submission):
+                    raise InvalidStateError(
+                        "ordinary listing updates cannot carry deletion fields",
+                        details={"field": "payload", "reason": "forbidden_delete_requires_admin_workflow"},
+                    )
                 result = adapter.update(account, listing, submission.payload)
             else:
                 raise InvalidStateError(
@@ -1083,6 +1229,25 @@ class ChannelWorker:
             )
             return
         # 成功结果：校验 Adapter 返回形态（契约违约 = 不确定）。
+        if _is_forbidden_delete_submission(submission):
+            if not isinstance(result, ListingUpdateResult) or not self._deletion_result_confirmed(result, listing):
+                decision = ExecutionDecision(
+                    outcome=AttemptOutcome.UNKNOWN,
+                    uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+                    note="adapter did not confirm the forbidden deletion",
+                )
+                self._finalize_send_decision(
+                    submission, job, listing, plan, ctx,
+                    started_at=started_at, finished_at=at, decision=decision,
+                )
+                return
+            self._finalize_send_decision(
+                submission, job,
+                listing.with_lifecycle_status(ListingLifecycleStatus.EXTERNAL_DELETED),
+                plan, ctx, started_at=started_at, finished_at=at,
+                decision=ExecutionDecision(outcome=AttemptOutcome.SUCCEEDED),
+            )
+            return
         if is_description_payload(submission.payload):
             if not isinstance(result, DescriptionWriteResult):
                 decision = ExecutionDecision(
@@ -1158,10 +1323,14 @@ class ChannelWorker:
             )
             final_submission = submission.succeed(attempt)
             final_job = job.succeed(at=finished_at)
-            effects = build_occupancy_effects(
-                submission, plan, OccupancyEffectKind.CONFIRM, listing
-            )
-            listing_after = listing if submission.operation is SubmissionOperation.PUBLISH else None
+            if _is_forbidden_delete_submission(submission):
+                effects = self._forbidden_delete_effects(submission, listing, plan)
+                listing_after = listing
+            else:
+                effects = build_occupancy_effects(
+                    submission, plan, OccupancyEffectKind.CONFIRM, listing
+                )
+                listing_after = listing if submission.operation is SubmissionOperation.PUBLISH else None
             # Item 创建成功：在同一原子事务内生成**独立**描述步骤（若已确认描述
             # 非空且渠道 Adapter 支持描述写）。描述步骤不改变 Item/价格/库存；
             # 生成失败绝不回滚 item 创建与外部 ID 落库（等价可靠小方案），
@@ -1274,6 +1443,9 @@ class ChannelWorker:
             # 描述步骤对账：只读描述资源（GET），不重发写请求。
             self._reconcile_description(submission, job, account, listing, adapter, at=at)
             return
+        if _is_forbidden_delete_submission(submission):
+            self._reconcile_forbidden_delete(submission, job, account, listing, adapter, at=at)
+            return
         try:
             result = adapter.sync_status(account, listing)
         except Exception as exc:  # noqa: BLE001
@@ -1346,6 +1518,64 @@ class ChannelWorker:
             occupancy_effects=effects,
             description_submission=description_submission,
             description_job=description_job,
+        )
+
+    def _reconcile_forbidden_delete(
+        self, submission: Submission, job: Job, account: ChannelAccount,
+        listing: ChannelListing, adapter: ChannelAdapter, *, at: datetime,
+    ) -> None:
+        """Read-only deletion reconciliation; only explicit deleted evidence releases stock."""
+        plan = self._store.get_plan(submission.plan_id) if submission.plan_id else None
+        if not self._forbidden_delete_binding_ok(submission, listing, plan):
+            self._finalize_reconcile_unknown(
+                submission, job, at=at, note="forbidden deletion binding changed before reconciliation"
+            )
+            return
+        read_method = getattr(adapter, "read_listing_deletion", None)
+        if not callable(read_method):
+            self._finalize_reconcile_unknown(
+                submission, job, at=at, note="channel adapter does not support deletion reconciliation"
+            )
+            return
+        try:
+            result = read_method(account, listing)
+        except Exception as exc:  # noqa: BLE001 — an unreadable status is never deletion evidence
+            self._finalize_reconcile_failure(submission, job, at=at, exc=exc)
+            return
+        if self._deletion_result_confirmed(result, listing):
+            attempt = _build_attempt(
+                submission, AttemptKind.RECONCILE, AttemptOutcome.SUCCEEDED,
+                started_at=job.started_at if job.started_at is not None else at,
+                finished_at=at,
+            )
+            final_submission = submission.reconcile_succeeded(attempt)
+            final_job = job.succeed(at=at)
+            listing_after = listing.with_lifecycle_status(ListingLifecycleStatus.EXTERNAL_DELETED)
+            effects = self._forbidden_delete_effects(submission, listing, plan)
+            self._store.finalize_execution(
+                submission=final_submission, job=final_job, listing=listing_after,
+                occupancy_effects=effects,
+            )
+            return
+        status = getattr(result, "status", None) or getattr(result, "platform_status", None)
+        if status in ("not_deleted", "active", "under_review", "forbidden"):
+            error = ChannelError(
+                kind=ChannelFailureKind.LISTING,
+                message=_reconcile_target_missing_message(),
+                occurred_at=at,
+            )
+            attempt = _build_attempt(
+                submission, AttemptKind.RECONCILE, AttemptOutcome.FAILED,
+                started_at=job.started_at if job.started_at is not None else at,
+                finished_at=at, error=error,
+            )
+            self._store.finalize_execution(
+                submission=submission.reconcile_failed(attempt), job=job.fail(at=at)
+            )
+            return
+        # 404/malformed/unavailable is not success and does not release occupancy.
+        self._finalize_reconcile_unknown(
+            submission, job, at=at, note="deletion status could not be confirmed"
         )
 
     def _reconcile_description(

@@ -76,7 +76,11 @@ from commerce_ops.application.channel.descriptions import (
     normalize_description_plain_text,
 )
 from commerce_ops.application.channel.jobs import Job, JobStatus
-from commerce_ops.application.channel.listings import ChannelListing, ListingMember
+from commerce_ops.application.channel.listings import (
+    ChannelListing,
+    ListingLifecycleStatus,
+    ListingMember,
+)
 from commerce_ops.application.channel.operations import (
     cancel_listing_plan,
     cancel_submission,
@@ -155,6 +159,8 @@ JOB_TYPE_PUBLISH: Final[str] = "channel.publish"
 JOB_TYPE_UPDATE: Final[str] = "channel.update"
 #: 只读对账 Job type（UNKNOWN → Worker 执行只读渠道查询确认）。
 JOB_TYPE_RECONCILE: Final[str] = "channel.reconcile"
+JOB_TYPE_FORBIDDEN_DELETE: Final[str] = JOB_TYPE_UPDATE
+FORBIDDEN_DELETE_PAYLOAD_SCHEMA: Final[str] = "mercado.forbidden-delete.v1"
 
 
 def job_type_for_operation(operation: object) -> str:
@@ -568,6 +574,7 @@ class OccupancyEffectKind(StrEnum):
     CONFIRM = "confirm"
     MARK_UNKNOWN = "mark_unknown"
     CONFIRM_UNKNOWN = "confirm_unknown"
+    RELEASE_CONFIRMED_DELETE = "release_confirmed_delete"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1732,8 +1739,15 @@ class ChannelCommandService:
         derived_keys = frozenset(listing_key for listing_key, _member in derived)
         at_aware = _resolve_at(at)
         plan_submissions = tuple(self._store.list_submissions_for_plan(plan.plan_id))
+        replacement_deletes = tuple(
+            row for row in plan_submissions
+            if row.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA
+        )
+        if replacement_deletes:
+            self._validate_replacement_deletes(plan, derived, replacement_deletes)
         for row in plan_submissions:
-            if row.listing_key not in derived_keys:
+            if (row.payload.payload_schema_version != FORBIDDEN_DELETE_PAYLOAD_SCHEMA
+                    and row.listing_key not in derived_keys):
                 raise _state(
                     "submission",
                     _REASON_SUBMISSION_NOT_DERIVED,
@@ -1747,7 +1761,10 @@ class ChannelCommandService:
                     _REASON_LISTING_NOT_DERIVED,
                     "a plan listing does not match the derived listing set",
                 )
-        by_listing = {row.listing_key: row for row in plan_submissions}
+        by_listing = {
+            row.listing_key: row for row in plan_submissions
+            if row.payload.payload_schema_version != FORBIDDEN_DELETE_PAYLOAD_SCHEMA
+        }
         frozen_own: list[FrozenPayload] = []
         for (listing_key, _member), entry in zip(derived, entries):
             # 每个 Submission 独立冻结自己的子文档（同一 schema 版本；内容确定性）。
@@ -1769,6 +1786,11 @@ class ChannelCommandService:
                     _REASON_LISTING_NOT_DERIVED,
                     "an existing listing identity does not belong to this plan",
                 )
+            expected_old_key = self._replacement_old_listing_key(plan, _member)
+            if (existing_listing is not None and expected_old_key is not None
+                    and existing_listing.supersedes_listing_key != expected_old_key):
+                raise _state("listing", "replacement_supersedes_drift",
+                             "replacement listing does not preserve its source relationship")
             submission = by_listing.get(listing_key)
             if (
                 submission is not None
@@ -1780,6 +1802,57 @@ class ChannelCommandService:
                     "an existing submission does not carry this listing's frozen payload",
                 )
         return derived, tuple(frozen_own)
+
+    def _validate_replacement_deletes(
+        self, plan: ListingPlan,
+        derived: Sequence[tuple[str, PlanMember | None]],
+        delete_rows: Sequence[Submission],
+    ) -> None:
+        """Bind every replacement member to exactly one confirmed external deletion."""
+        if len(delete_rows) != len(derived):
+            raise _state("submission", "replacement_delete_set_mismatch",
+                         "replacement plan must have one completed deletion per SKU")
+        covered: set[str] = set()
+        for row in delete_rows:
+            if (row.operation is not SubmissionOperation.UPDATE
+                    or row.plan_id != plan.plan_id
+                    or row.payload.payload_bytes != b'{"deleted":"true"}'
+                    or row.status is not SubmissionStatus.SUCCEEDED):
+                raise _state("submission", "replacement_delete_not_complete",
+                             "replacement listing deletion has not been confirmed")
+            old = self._store.get_listing(row.channel_account_key, row.listing_key)
+            if (old is None or old.lifecycle_status is not ListingLifecycleStatus.EXTERNAL_DELETED
+                    or old.channel is not plan.channel
+                    or old.channel_account_key != plan.channel_account_key
+                    or old.product_key != plan.product_key or len(old.members) != 1):
+                raise _state("listing", "replacement_delete_binding_invalid",
+                             "replacement deletion does not match the new plan")
+            if old.listing_key in {key for key, _member in derived}:
+                raise _state("listing", "replacement_listing_identity_collision",
+                             "replacement source and target listing identities must differ")
+            sku = old.members[0].internal_sku
+            if sku in covered or not any(
+                member is not None and member.internal_sku == sku
+                for _listing_key, member in derived
+            ):
+                raise _state("listing", "replacement_delete_binding_invalid",
+                             "replacement deletion SKU does not match the new plan")
+            covered.add(sku)
+        expected = {member.internal_sku for _key, member in derived if member is not None}
+        if covered != expected:
+            raise _state("listing", "replacement_delete_set_mismatch",
+                         "replacement plan must cover each deleted SKU exactly once")
+
+    def _replacement_old_listing_key(self, plan: ListingPlan, member: PlanMember | None) -> str | None:
+        if member is None:
+            return None
+        for row in self._store.list_submissions_for_plan(plan.plan_id):
+            if row.payload.payload_schema_version != FORBIDDEN_DELETE_PAYLOAD_SCHEMA:
+                continue
+            old = self._store.get_listing(row.channel_account_key, row.listing_key)
+            if old is not None and member.internal_sku in old.member_skus:
+                return old.listing_key
+        return None
 
     def _persist_confirm_publish(
         self,
@@ -1805,6 +1878,7 @@ class ChannelCommandService:
         existing = {
             row.listing_key: row
             for row in self._store.list_submissions_for_plan(plan.plan_id)
+            if row.payload.payload_schema_version != FORBIDDEN_DELETE_PAYLOAD_SCHEMA
         }
         submissions: list[Submission] = []
         jobs: list[Job] = []
@@ -1886,6 +1960,7 @@ class ChannelCommandService:
             created_from_plan_id=plan.plan_id,
             created_by=context.actor,
             created_at=_resolve_at(at),
+            supersedes_listing_key=self._replacement_old_listing_key(plan, members[0] if len(members) == 1 else None),
         )
 
     def _build_job(
@@ -2041,6 +2116,9 @@ class ChannelCommandService:
                 "the submission does not exist",
                 details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
             )
+        if submission.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA:
+            raise _state("submission", "forbidden_delete_requires_admin_workflow",
+                         "forbidden deletion cannot use generic requeue")
         if submission.status is SubmissionStatus.BLOCKED:
             requeued = submission.requeue(at=at)
             self._store.save_submission(requeued, expected_status=SubmissionStatus.BLOCKED)
@@ -2096,6 +2174,9 @@ class ChannelCommandService:
                 "the submission does not exist",
                 details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
             )
+        if original.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA:
+            raise _state("submission", "forbidden_delete_requires_admin_workflow",
+                         "forbidden deletion cannot use generic resubmit")
         if original.status not in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW):
             raise _state("submission", _REASON_SUBMISSION_NOT_RESUBMITTABLE,
                          "resubmit requires a terminal failed or needs_review submission")
