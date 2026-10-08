@@ -38,16 +38,17 @@
         </div>
         <div class="table-scroll">
           <table class="ads-table ads-campaigns-table">
-          <thead><tr><th scope="col">活动</th><th scope="col">曝光</th><th scope="col">点击</th><th scope="col">花费</th><th scope="col">销售额</th><th scope="col">ROAS</th><th scope="col">目标 ROAS</th><th scope="col">详情</th></tr></thead>
+          <thead><tr><th scope="col" aria-label="展开详情"></th><th scope="col">活动</th><th scope="col">状态</th><th scope="col">日预算</th><th scope="col">曝光</th><th scope="col">点击</th><th scope="col">花费</th><th scope="col">销售额</th><th scope="col">ROAS</th><th scope="col">目标 ROAS</th><th scope="col">曝光份额</th><th scope="col">顶部曝光份额</th><th scope="col">预算损失</th><th scope="col">排名损失</th><th scope="col">ACOS 基准</th></tr></thead>
             <tbody data-campaigns></tbody>
           </table>
         </div>
     </section>
-    <section class="panel ads-detail-panel" data-detail hidden aria-busy="false">
+    <template data-detail-template>
+    <section class="ads-detail-panel" data-detail aria-busy="false">
       <div class="section-heading ads-detail-heading">
-        <div><h2 data-selected-title tabindex="-1">活动详情</h2><p class="muted" data-selected-hint></p></div>
-        <button class="button button-secondary" type="button" data-return-campaign>返回活动</button>
+        <div><h3 data-selected-title>活动详情</h3><p class="muted" data-selected-hint></p></div>
       </div>
+      <section class="ads-campaign-metrics" data-campaign-metrics aria-label="活动全部指标"></section>
       <p class="ads-detail-status" data-detail-status role="status" aria-live="polite"></p>
       <nav class="ads-detail-tabs" aria-label="活动详情视图">
         <button class="button button-secondary" type="button" data-detail-view="items" aria-pressed="true">商品</button>
@@ -58,6 +59,7 @@
       <div class="ads-detail-view" data-view-panel="daily" hidden><div class="table-scroll"><table class="ads-table ads-daily-table"><thead><tr><th scope="col">日期</th><th scope="col">曝光</th><th scope="col">点击</th><th scope="col">花费</th><th scope="col">销售额</th><th scope="col">ROAS</th><th scope="col">全部指标</th></tr></thead><tbody data-daily></tbody></table></div></div>
       <div class="ads-detail-view" data-view-panel="groups" hidden><div data-groups class="ads-record-list"></div></div>
     </section>
+    </template>
     <section class="panel ads-export-panel">
       <details class="ads-export-details">
         <summary>导出报表</summary>

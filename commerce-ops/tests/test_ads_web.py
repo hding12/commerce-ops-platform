@@ -137,7 +137,8 @@ def test_ads_page_is_read_only_shell_with_navigation_link() -> None:
     assert 'data-view-panel="daily" hidden' in page.text
     assert "data-export-snapshot" in page.text
     assert "全部指标" in page.text
-    assert page.text.count('scope="col"') == 22
+    assert page.text.count('scope="col"') == 29
+    assert "ads-campaign-expanded-row" in page.text or 'data-detail-template' in page.text
     assert "创建活动" not in page.text
     assert "启停" not in page.text
     assert 'href="/ads"' in page.text

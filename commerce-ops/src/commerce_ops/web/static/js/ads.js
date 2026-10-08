@@ -20,7 +20,7 @@ if (root) {
   const headerTables = () => [...root.querySelectorAll(".table-scroll > .ads-table")];
   const refreshHeaderMirror = () => {
     headerFrame = 0;
-    const sources = headerTables().filter((table) => table.getClientRects().length && !table.closest("[hidden]"));
+    const sources = headerTables().reverse().filter((table) => table.getClientRects().length && !table.closest("[hidden]"));
     const source = sources.find((table) => {
       const header = table.tHead;
       const scroller = table.closest(".table-scroll");
@@ -56,6 +56,15 @@ if (root) {
       cell.style.width = `${width}px`;
       cell.style.minWidth = `${width}px`;
       cell.style.maxWidth = `${width}px`;
+      if (source.matches(".ads-campaigns-table") && index < 2) {
+        cell.style.position = "relative";
+        cell.style.left = "auto";
+        cell.style.zIndex = index === 0 ? "7" : "6";
+        cell.style.background = "#fff";
+        cell.style.transform = `translateX(${scroller.scrollLeft}px)`;
+      } else {
+        cell.style.transform = "";
+      }
     });
     const headerHeight = header.getBoundingClientRect().height;
     headerMirror.style.left = `${scrollRect.left + scroller.clientLeft}px`;
@@ -71,7 +80,10 @@ if (root) {
   window.addEventListener("scroll", scheduleHeaderRefresh, { passive: true });
   window.addEventListener("resize", scheduleHeaderRefresh, { passive: true });
   root.addEventListener("scroll", scheduleHeaderRefresh, true);
-  const headerResizeObserver = new ResizeObserver(scheduleHeaderRefresh);
+  const headerResizeObserver = new ResizeObserver(() => {
+    scheduleHeaderRefresh();
+    syncExpandedPanelWidth();
+  });
   headerTables().forEach((table) => {
     headerResizeObserver.observe(table);
     headerResizeObserver.observe(table.closest(".table-scroll"));
@@ -87,16 +99,30 @@ if (root) {
   const reportSection = root.querySelector("[data-report]");
   const meta = root.querySelector("[data-report-meta]");
   const campaignsBody = root.querySelector("[data-campaigns]");
-  const groups = root.querySelector("[data-groups]");
-  const items = root.querySelector("[data-items]");
-  const dailyBody = root.querySelector("[data-daily]");
-  const selectedTitle = root.querySelector("[data-selected-title]");
-  const selectedHint = root.querySelector("[data-selected-hint]");
+  const detailTemplate = root.querySelector("[data-detail-template]");
+  let groups = null;
+  let items = null;
+  let dailyBody = null;
+  let detailSection = null;
+  let selectedTitle = null;
+  let selectedHint = null;
+  let detailStatus = null;
+  let campaignMetrics = null;
   let selectedCampaignId = "";
   let currentReport = null;
   let campaignRows = [];
   let reportSequence = 0;
   let snapshotController = null;
+
+  function syncExpandedPanelWidth() {
+    const panel = campaignsBody.querySelector(".ads-campaign-expanded-row:not([hidden]) .ads-detail-panel");
+    const scroller = campaignsBody.closest(".table-scroll");
+    if (!panel || !scroller) return;
+    const width = `${scroller.clientWidth}px`;
+    panel.style.boxSizing = "border-box";
+    panel.style.width = width;
+    panel.style.maxWidth = width;
+  }
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
   // Group digits without rounding or converting API decimal strings.
@@ -140,11 +166,6 @@ if (root) {
     acos: "ACOS", tacos: "TACOS", sov: "SOV", cvr: "转化率", roas: "ROAS",
   };
   const healthKeys = ["impression_share", "top_impression_share", "lost_impression_share_by_budget", "lost_impression_share_by_ad_rank", "acos_benchmark"];
-  const healthLabels = {
-    impression_share: "曝光份额", top_impression_share: "顶部曝光份额",
-    lost_impression_share_by_budget: "预算损失", lost_impression_share_by_ad_rank: "排名损失",
-    acos_benchmark: "ACOS 基准",
-  };
   const metricEntries = (metrics) => {
     const source = metrics && typeof metrics === "object" ? metrics : {};
     return [...apiMetricKeys.map((key) => [key, source[key]]), ...Object.entries(source).filter(([key]) => !apiMetricKeys.includes(key))];
@@ -173,6 +194,26 @@ if (root) {
       details.append(note);
     } else details.append(list);
     parent.append(details);
+  };
+  const renderCampaignMetrics = (campaign) => {
+    campaignMetrics.replaceChildren();
+    for (const [key, value] of metricEntries(campaign.metrics)) {
+      const metricItem = document.createElement("div");
+      metricItem.className = "ads-campaign-metric";
+      const term = document.createElement("span");
+      term.textContent = metricLabels[key] || key;
+      term.title = key;
+      const content = document.createElement("strong");
+      content.textContent = numberText(rawValue(value));
+      metricItem.append(term, content);
+      campaignMetrics.append(metricItem);
+    }
+    if (!campaignMetrics.children.length) {
+      const note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = "暂无活动指标。";
+      campaignMetrics.append(note);
+    }
   };
   const setStatus = (message, tone = "info") => {
     status.textContent = message;
@@ -258,7 +299,8 @@ if (root) {
   };
   const renderCampaigns = (rows) => {
     campaignsBody.replaceChildren();
-    if (!rows.length) return emptyRow(campaignsBody, 8, "此日期范围内没有广告活动。");
+    detailSection = selectedTitle = selectedHint = detailStatus = campaignMetrics = groups = items = dailyBody = null;
+    if (!rows.length) return emptyRow(campaignsBody, 15, "此日期范围内没有广告活动。");
     const ordered = [...rows].sort((a, b) => {
       const left = Date.parse(a.date_created || "");
       const right = Date.parse(b.date_created || "");
@@ -270,75 +312,95 @@ if (root) {
       const rightId = String(b.id ?? "");
       return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
     });
-    for (const campaign of ordered) {
+    for (const [campaignIndex, campaign] of ordered.entries()) {
       const row = document.createElement("tr");
-      if (String(campaign.id) === selectedCampaignId) row.classList.add("is-selected");
-      const nameCell = document.createElement("td");
+      const campaignId = String(campaign.id ?? "");
+      const expanded = campaignId === selectedCampaignId;
+      if (expanded) row.classList.add("is-selected");
+      const toggleCell = document.createElement("td");
       const button = document.createElement("button");
       button.type = "button";
       button.className = "ads-campaign-select";
-      button.dataset.campaignId = String(campaign.id ?? "");
-      button.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
+      button.dataset.campaignId = campaignId;
+      const detailId = `ads-campaign-detail-${campaignIndex}`;
+      button.setAttribute("aria-expanded", String(expanded));
+      button.setAttribute("aria-controls", detailId);
+      button.setAttribute("aria-label", `${expanded ? "收起" : "展开"}活动详情：${text(campaign.name, `活动 ${text(campaign.id)}`)}`);
+      button.textContent = expanded ? "▾" : "▸";
+      toggleCell.append(button);
+      row.append(toggleCell);
       button.addEventListener("click", () => {
         cancelSnapshot();
-        selectedCampaignId = String(campaign.id ?? "");
+        if (campaignId === selectedCampaignId) {
+          reportSequence += 1;
+          selectedCampaignId = "";
+          const collapsedDetail = button.closest("tr")?.nextElementSibling;
+          if (collapsedDetail) {
+            collapsedDetail.hidden = true;
+            collapsedDetail.firstElementChild?.replaceChildren();
+          }
+          button.setAttribute("aria-expanded", "false");
+          button.setAttribute("aria-label", `展开活动详情：${text(campaign.name, `活动 ${text(campaign.id)}`)}`);
+          button.textContent = "▸";
+          row.classList.remove("is-selected");
+          detailSection = selectedTitle = selectedHint = detailStatus = campaignMetrics = groups = items = dailyBody = null;
+          root.querySelectorAll("[data-export]").forEach((exportButton) => {
+            exportButton.disabled = currentReport?.status === "error" || exportButton.dataset.export !== "campaigns";
+          });
+          return;
+        }
+        reportSequence += 1;
+        selectedCampaignId = campaignId;
         renderCampaigns(campaignRows);
+        const selectedButton = [...campaignsBody.querySelectorAll(".ads-campaign-select")].find((candidate) => candidate.dataset.campaignId === campaignId);
+        selectedButton?.focus({ preventScroll: true });
         showDetail(campaign);
         void loadDetail();
       });
+      const nameCell = document.createElement("td");
       const identity = document.createElement("div");
       identity.className = "ads-campaign-identity";
-      identity.append(button);
-      identity.append(stateBadge(campaign.status));
-      identity.append(fact("日预算", `${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${numberText(campaign.budget)}`));
-      const created = fact("创建时间", observedTime(campaign.date_created));
-      created.classList.add("ads-created-at");
-      identity.append(created);
+      const name = document.createElement("strong");
+      name.className = "ads-campaign-name";
+      name.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
+      name.title = `创建时间：${observedTime(campaign.date_created)}`;
+      identity.append(name);
       nameCell.append(identity);
       row.append(nameCell);
+      row.append(Object.assign(document.createElement("td"), { className: "ads-status-cell" }));
+      row.lastElementChild.append(stateBadge(campaign.status));
+      cell(row, `${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${numberText(campaign.budget)}`, "ads-number");
       cell(row, numberText(campaign.metrics?.prints), "ads-number");
       cell(row, numberText(campaign.metrics?.clicks), "ads-number");
       cell(row, numberText(campaign.metrics?.cost), "ads-number");
       cell(row, numberText(campaign.metrics?.total_amount), "ads-number");
       cell(row, numberText(campaign.metrics?.roas), "ads-number");
       cell(row, numberText(campaign.roas_target), "ads-number");
-      const actionsCell = document.createElement("td");
-      const view = document.createElement("button");
-      view.type = "button";
-      view.className = "button button-secondary ads-view-campaign";
-      view.textContent = "查看商品";
-      view.addEventListener("click", () => button.click());
-      const metricsCell = document.createElement("div");
-      appendMetricDetails(metricsCell, campaign.metrics);
-      actionsCell.append(view, metricsCell);
-      row.append(actionsCell);
+      for (const key of healthKeys) cell(row, rawValue(campaign?.health?.[key]), "ads-number ads-health-number");
       campaignsBody.append(row);
 
-      const healthRow = document.createElement("tr");
-      healthRow.className = "ads-health-row";
-      if (String(campaign.id) === selectedCampaignId) healthRow.classList.add("is-selected");
-      const healthCell = document.createElement("td");
-      healthCell.colSpan = 8;
-      const healthList = document.createElement("dl");
-      healthList.className = "ads-health-list";
-      for (const key of healthKeys) {
-        const metricItem = document.createElement("div");
-        metricItem.className = "ads-health-metric";
-        const term = document.createElement("dt");
-        term.textContent = healthLabels[key];
-        term.title = key;
-        const value = document.createElement("dd");
-        value.textContent = rawValue(campaign?.health?.[key]);
-        value.title = "API 原值；未换算或添加百分号。";
-        metricItem.append(term, value);
-        healthList.append(metricItem);
+      const detailRow = document.createElement("tr");
+      detailRow.className = "ads-campaign-expanded-row";
+      detailRow.id = detailId;
+      detailRow.hidden = !expanded;
+      const detailCell = document.createElement("td");
+      detailCell.colSpan = 15;
+      if (expanded) {
+        const fragment = detailTemplate.content.cloneNode(true);
+        detailSection = fragment.querySelector("[data-detail]");
+        selectedTitle = detailSection.querySelector("[data-selected-title]");
+        selectedHint = detailSection.querySelector("[data-selected-hint]");
+        detailStatus = detailSection.querySelector("[data-detail-status]");
+        campaignMetrics = detailSection.querySelector("[data-campaign-metrics]");
+        groups = detailSection.querySelector("[data-groups]");
+        items = detailSection.querySelector("[data-items]");
+        dailyBody = detailSection.querySelector("[data-daily]");
+        detailCell.append(fragment);
+        renderCampaignMetrics(campaign);
       }
-      const healthHeading = document.createElement("span");
-      healthHeading.className = "ads-health-heading";
-      healthHeading.textContent = "健康指标";
-      healthCell.append(healthHeading, healthList);
-      healthRow.append(healthCell);
-      campaignsBody.append(healthRow);
+      detailRow.append(detailCell);
+      campaignsBody.append(detailRow);
+      if (expanded) requestAnimationFrame(syncExpandedPanelWidth);
     }
   };
   const renderGroups = (rows) => {
@@ -426,7 +488,7 @@ if (root) {
       button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId);
     });
     renderCampaigns(campaignRows);
-    if (selectedCampaignId && detailSection.hidden === false) renderDetailData(report);
+    if (selectedCampaignId && detailSection) renderDetailData(report);
     if (report.status === "error") setStatus("广告报表查询失败，请查看报表说明。", "error");
     else setStatus("");
   };
@@ -435,22 +497,17 @@ if (root) {
     renderItems(Array.isArray(report.items) ? report.items : []);
     renderDaily(Array.isArray(report.daily) ? report.daily : []);
   };
-  const detailSection = root.querySelector("[data-detail]");
-  const detailStatus = root.querySelector("[data-detail-status]");
   const showDetail = (campaign) => {
-    clearHeaderMirror();
-    detailSection.hidden = false;
     detailSection.setAttribute("aria-busy", "true");
     selectedTitle.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
-    selectedHint.textContent = "正在载入所选活动数据…";
+    selectedHint.textContent = `创建时间 ${observedTime(campaign.date_created)} · 正在载入所选活动数据…`;
     detailStatus.textContent = "正在载入活动详情…";
     delete detailStatus.dataset.tone;
-    for (const panel of root.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== "items";
-    root.querySelectorAll("[data-detail-view]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.detailView === "items")));
+    for (const panel of detailSection.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== "items";
+    detailSection.querySelectorAll("[data-detail-view]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.detailView === "items")));
     items.replaceChildren();
     dailyBody.replaceChildren();
     groups.replaceChildren();
-    requestAnimationFrame(() => { selectedTitle.focus({ preventScroll: true }); detailSection.scrollIntoView({ behavior: "smooth", block: "start" }); });
   };
   async function loadDetail() {
     const sequence = ++reportSequence;
@@ -465,6 +522,10 @@ if (root) {
       if (!payload || typeof payload.data !== "object" || !payload.data) throw new Error("活动详情返回格式无法识别。");
       const report = payload.data;
       renderDetailData(report);
+      const refreshedCampaign = Array.isArray(report.campaigns)
+        ? report.campaigns.find((candidate) => String(candidate.id) === selectedCampaignId)
+        : null;
+      if (refreshedCampaign) renderCampaignMetrics(refreshedCampaign);
       detailSection.setAttribute("aria-busy", "false");
       const detailMessages = [report.message || "已载入所选活动详情。", `数据时间 ${observedTime(report.observed_at)}`];
       for (const warning of Array.isArray(report.warnings) ? report.warnings : []) detailMessages.push(text(warning));
@@ -477,7 +538,8 @@ if (root) {
       if (report.status === "error") detailStatus.dataset.tone = "error";
       else if (report.status === "partial" || report.status === "stale") detailStatus.dataset.tone = report.status;
       else delete detailStatus.dataset.tone;
-      selectedHint.textContent = `${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${statusLabel(report.status)}`;
+      const created = campaignRows.find((candidate) => String(candidate.id) === selectedCampaignId)?.date_created;
+      selectedHint.textContent = `创建时间 ${observedTime(created)} · ${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${statusLabel(report.status)}`;
       root.querySelectorAll("[data-export]").forEach((button) => { button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId); });
     } catch (error) {
       if (sequence !== reportSequence) return;
@@ -637,13 +699,8 @@ if (root) {
     reportSequence += 1;
     currentReport = null;
     selectedCampaignId = "";
-    detailSection.hidden = true;
-    detailSection.setAttribute("aria-busy", "false");
-    items.replaceChildren();
-    dailyBody.replaceChildren();
-    groups.replaceChildren();
-    detailStatus.textContent = "";
-    delete detailStatus.dataset.tone;
+    campaignsBody.replaceChildren();
+    detailSection = selectedTitle = selectedHint = detailStatus = campaignMetrics = groups = items = dailyBody = null;
     reportSection.hidden = true;
   };
   form.addEventListener("submit", (event) => {
@@ -669,28 +726,14 @@ if (root) {
     cancelSnapshot();
     setStatus("完整 JSON 导出已取消。", "info");
   });
-  root.querySelectorAll("[data-detail-view]").forEach((button) => {
-    button.addEventListener("click", () => {
-      clearHeaderMirror();
-      for (const panel of root.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== button.dataset.detailView;
-      root.querySelectorAll("[data-detail-view]").forEach((tab) => tab.setAttribute("aria-pressed", String(tab === button)));
-    });
-  });
-  root.querySelector("[data-return-campaign]").addEventListener("click", () => {
+  campaignsBody.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-detail-view]");
+    if (!button) return;
+    const detail = button.closest("[data-detail]");
+    if (!detail) return;
     clearHeaderMirror();
-    reportSequence += 1;
-    const focusId = selectedCampaignId;
-    selectedCampaignId = "";
-    detailSection.hidden = true;
-    renderCampaigns(campaignRows);
-    root.querySelectorAll("[data-export]").forEach((button) => {
-      button.disabled = currentReport?.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId);
-    });
-    const target = [...campaignsBody.querySelectorAll(".ads-campaign-select")].find((button) => button.dataset.campaignId === focusId);
-    if (target) {
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    for (const panel of detail.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== button.dataset.detailView;
+    detail.querySelectorAll("[data-detail-view]").forEach((tab) => tab.setAttribute("aria-pressed", String(tab === button)));
   });
   void loadAccounts();
 }
