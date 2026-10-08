@@ -25,7 +25,9 @@ def _facts(tmp_path: Path) -> dict[str, Any]:
     module.write_text(_JS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     driver.write_text(
         f'''import {{ bulkSkuStatus, bulkEditableSkus, buildBulkOperations,
-  runBulkOperations, bulkReleaseAllowed, bulkResultMatches }} from {json.dumps(module.as_uri())};
+  runBulkOperations, bulkReleaseAllowed, bulkResultMatches, normalizeChannelSnapshot,
+  channelStatusText, safeDistributable, buildDistributionPreviewBody,
+  canReconcileDistribution }} from {json.dumps(module.as_uri())};
 const active = {{internal_sku:"A", balance:{{on_hand:4,revision:3}}, cost_current:null}};
 const archived = {{internal_sku:"B", status:"archived", balance:{{on_hand:9}}}};
 const unknown = {{internal_sku:"C", status:"retired", balance:{{on_hand:2}}}};
@@ -48,6 +50,32 @@ const facts = {{
   invalid:buildBulkOperations([active], "receive", "0", "入库", ()=>"k2").ok,
   costs:buildBulkOperations([active], "record_cost", "120", "成本调整", ()=>"k3").items[0],
 }};
+const channels=normalizeChannelSnapshot({{
+  accounts:[{{channel_account_key:"ml-main",account_label:"ML 主店",channel:"mercado_libre"}},
+    {{channel_account_key:"paris",account_label:"Paris",channel:"paris"}}],
+  capabilities:{{preview:true,confirm:false}},
+  skus:[{{internal_sku:"A",channels:[
+    {{channel_account_key:"ml-main",status:"ok",quantity:0,confirmed_quantity:2,unknown_exposure_quantity:1,can_sync:true}},
+    {{channel_account_key:"paris",status:"unpublished",quantity:null,confirmed_quantity:0,unknown_exposure_quantity:0,can_sync:true}},
+  ]}},{{internal_sku:"B",channels:[
+    {{channel_account_key:"ml-main",status:"error",quantity:null,confirmed_quantity:null,unknown_exposure_quantity:null,can_sync:false}},
+    {{channel_account_key:"paris",status:"unsupported",quantity:null,confirmed_quantity:0,unknown_exposure_quantity:0,can_sync:false}},
+  ]}}],
+}});
+const a=channels.skus.get("A"); const b=channels.skus.get("B");
+facts.channelStates=[channelStatusText(a.get("ml-main").status,a.get("ml-main").quantity),
+  channelStatusText(a.get("paris").status,a.get("paris").quantity),
+  channelStatusText(b.get("ml-main").status,b.get("ml-main").quantity),
+  channelStatusText(b.get("paris").status,b.get("paris").quantity)];
+facts.safe=[safeDistributable(8,[...a.values()]),safeDistributable(8,[...b.values()]),
+  safeDistributable(8,[...a.values()].map(row=>({{...row,quantity:null}})))];
+facts.distribution=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[
+  {{channel_account_key:"ml-main",quantity:3}},{{channel_account_key:"paris",quantity:0}}]}}]);
+facts.duplicate=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[{{channel_account_key:"ml-main",quantity:3}}]}},
+  {{internal_sku:"A",targets:[{{channel_account_key:"paris",quantity:0}}]}}]).ok;
+facts.badTarget=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[
+  {{channel_account_key:"ml-main",quantity:-1}}]}}]).ok;
+facts.reconcile=["UNKNOWN","NEEDS_REVIEW","FAILED","SUCCEEDED"].map(canReconcileDistribution);
 const sent=[];
 let keyNumber=0;
 const nextKey=()=>"key-"+(++keyNumber);
@@ -92,6 +120,25 @@ def test_bulk_filter_permission_validation_and_zero_stocktake(tmp_path: Path) ->
         "action": "record_cost", "internal_sku": "A", "amount": 120,
         "currency": "CLP", "reason": "成本调整", "set_as_current": True
     }
+
+
+def test_channel_snapshot_keeps_unknown_states_distinct_and_builds_scoped_preview(tmp_path: Path) -> None:
+    facts = _facts(tmp_path)
+    assert facts["channelStates"] == ["0", "未上架", "查询失败", "暂不支持"]
+    assert facts["safe"] == [5, None, 5]
+    assert facts["distribution"] == {
+        "ok": True,
+        "body": {
+            "reason": "库存调整",
+            "rows": [{"internal_sku": "A", "targets": [
+                {"channel_account_key": "ml-main", "quantity": 3},
+                {"channel_account_key": "paris", "quantity": 0},
+            ]}],
+        },
+    }
+    assert facts["duplicate"] is False
+    assert facts["badTarget"] is False
+    assert facts["reconcile"] == [True, True, False, False]
 
 
 def test_bulk_stops_on_unknown_and_retry_skips_success_with_same_key_body(tmp_path: Path) -> None:

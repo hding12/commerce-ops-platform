@@ -19,9 +19,13 @@
  * 并在组合验收中复核）：
  *
  *   GET  /api/v1/products/{key}/inventory-workspace      → 工作区视图（见下）
+ *   GET  /api/v1/products/{key}/inventory/channels        → 账号库存单次快照（进入时查询；滚动不刷新）
  *   GET  /api/v1/products/{key}/inventory/skus/{sku}/movements → {data:[流水]}
  *   POST /api/v1/products/{key}/inventory/actions        → {data:结果}
- *   POST /api/v1/products/{key}/inventory/reallocations  → {data:计划状态}
+ *   POST /api/v1/products/{key}/inventory/distributions/preview → {data:本地预览计划，不写渠道}
+ *   POST /api/v1/products/{key}/inventory/distributions/{id}/confirm → 显式确认后进入 Worker
+ *   GET  /api/v1/products/{key}/inventory/distributions/{id} → 当前计划状态
+ *   POST /api/v1/products/{key}/inventory/distributions/{id}/reconcile → 仅 UNKNOWN / NEEDS_REVIEW
  *   GET  /api/v1/products/{key}/gallery/{sha256}         → 受控缩略图读取（复用既有
  *                                                          商品媒体读取，<img> 直连）
  *
@@ -55,9 +59,9 @@
  *   stocktake  { action:"stocktake",  internal_sku, actual_quantity:int>=0, reason }
  *   record_cost{ action:"record_cost",internal_sku, amount:int>0, currency:"CLP",
  *                reason, set_as_current:bool, receipt_reference?:string }
- * 重分配（先减后增，一次确认）：
- *   { action:"create", internal_sku, reason,
- *     targets:[{ channel_account_key, quantity:int>=0 }] }
+ * 渠道库存分配预览（仅本地持久化草稿；confirm capability 才能显式确认）：
+ *   { reason, rows:[{ internal_sku,
+ *     targets:[{ channel_account_key, quantity:int>=0 }] }] }
  * 冻结 token（与 Application 序列化 enum.value 精确一致，均为 lowercase）：
  *   - 流水类型：initial / receipt / manual_adjustment / stocktake_adjustment /
  *     sku_reclassify_out / sku_reclassify_in；本页商品出库产生的就是**负**
@@ -141,6 +145,16 @@ const API = Object.freeze({
     `/api/v1/products/${encodeURIComponent(key)}/inventory/actions`,
   reallocate: (key) =>
     `/api/v1/products/${encodeURIComponent(key)}/inventory/reallocations`,
+  channels: (key) =>
+    `/api/v1/products/${encodeURIComponent(key)}/inventory/channels`,
+  distributionPreview: (key) =>
+    `/api/v1/products/${encodeURIComponent(key)}/inventory/distributions/preview`,
+  distribution: (key, id) =>
+    `/api/v1/products/${encodeURIComponent(key)}/inventory/distributions/${encodeURIComponent(id)}`,
+  distributionConfirm: (key, id) =>
+    `/api/v1/products/${encodeURIComponent(key)}/inventory/distributions/${encodeURIComponent(id)}/confirm`,
+  distributionReconcile: (key, id) =>
+    `/api/v1/products/${encodeURIComponent(key)}/inventory/distributions/${encodeURIComponent(id)}/reconcile`,
   mediaRead: (key, sha256) =>
     `/api/v1/products/${encodeURIComponent(key)}/gallery/${encodeURIComponent(sha256)}`,
 });
@@ -201,6 +215,144 @@ export function bulkEditableSkus(skus, canWrite, flags, action) {
   if (flags && typeof flags === "object" && flags[action] === false) return [];
   return skus.filter((sku) => bulkSkuStatus(sku) === "active"
     && isSkuToken(sku && sku.internal_sku));
+}
+
+const CHANNEL_STATUSES = new Set(["ok", "unpublished", "error", "unsupported", "blocked"]);
+const DISTRIBUTION_STATES = new Set([
+  "PREVIEW", "QUEUED", "RUNNING", "UNKNOWN", "SUCCEEDED", "FAILED", "NEEDS_REVIEW",
+]);
+
+//: 将渠道查询合同集中规整；字段缺失保持未知，不能将 null 或坏值显示成 0。
+export function normalizeChannelSnapshot(data) {
+  const source = data && typeof data === "object" ? data : {};
+  const accounts = Array.isArray(source.accounts) ? source.accounts
+    .filter((account) => account && typeof account.channel_account_key === "string"
+      && account.channel_account_key.trim() !== "")
+    .map((account) => ({
+      key: account.channel_account_key,
+      label: typeof account.account_label === "string" && account.account_label.trim()
+        ? account.account_label.trim() : account.channel_account_key,
+      channel: typeof account.channel === "string" ? account.channel : "",
+    })) : [];
+  const skus = new Map();
+  if (Array.isArray(source.skus)) {
+    for (const row of source.skus) {
+      if (!row || !isSkuToken(row.internal_sku) || !Array.isArray(row.channels)) continue;
+      const channels = new Map();
+      for (const channel of row.channels) {
+        const key = channel && channel.channel_account_key;
+        if (typeof key !== "string" || key.trim() === "") continue;
+        const rawStatus = channel.status;
+        const status = CHANNEL_STATUSES.has(rawStatus) ? rawStatus : "error";
+        const integer = (value) => Number.isInteger(value) && value >= 0 ? value : null;
+        channels.set(key, {
+          key,
+          quantity: integer(channel.quantity),
+          status,
+          queriedAt: typeof channel.queried_at === "string" ? channel.queried_at : null,
+          confirmedQuantity: integer(channel.confirmed_quantity),
+          unknownExposureQuantity: integer(channel.unknown_exposure_quantity),
+          canSync: channel.can_sync === true,
+          reason: typeof channel.reason === "string" ? channel.reason : "",
+          listingKey: typeof channel.listing_key === "string" ? channel.listing_key : null,
+        });
+      }
+      skus.set(row.internal_sku, channels);
+    }
+  }
+  const capabilities = source.capabilities && typeof source.capabilities === "object"
+    ? { preview: source.capabilities.preview === true, confirm: source.capabilities.confirm === true }
+    : { preview: false, confirm: false };
+  const distributions = Array.isArray(source.distributions) ? source.distributions
+    .filter((item) => item && typeof item.distribution_id === "string")
+    .map((item) => ({
+      id: item.distribution_id,
+      status: DISTRIBUTION_STATES.has(item.status) ? item.status : "UNKNOWN",
+      reason: typeof item.reason === "string" ? item.reason : "",
+      createdAt: typeof item.created_at === "string" ? item.created_at : null,
+    })) : [];
+  return { accounts, skus, capabilities, distributions };
+}
+
+export function channelStatusText(status, quantity) {
+  if (status === "ok") return Number.isInteger(quantity) && quantity >= 0
+    ? String(quantity) : "数量未知";
+  if (status === "unpublished") return "未上架";
+  if (status === "error") return "查询失败";
+  if (status === "unsupported") return "暂不支持";
+  if (status === "blocked") return "已阻断";
+  return "状态未知";
+}
+
+//: 只有每个账号都返回明确占用时才计算可再分配数；异常 SKU 不连带影响其它行。
+export function safeDistributable(onHand, channelRows) {
+  if (!Number.isInteger(onHand) || onHand < 0 || !Array.isArray(channelRows)
+      || channelRows.length === 0) return null;
+  let occupied = 0;
+  for (const row of channelRows) {
+    if (!row || !["ok", "unpublished"].includes(row.status)
+        || !Number.isInteger(row.confirmedQuantity)
+        || !Number.isInteger(row.unknownExposureQuantity)) return null;
+    occupied += row.confirmedQuantity + row.unknownExposureQuantity;
+  }
+  return Math.max(0, onHand - occupied);
+}
+
+export function buildDistributionPreviewBody(reason, rows) {
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  const reasonProblem = reasonError(cleanReason);
+  if (reasonProblem) return { ok: false, message: reasonProblem, body: null };
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { ok: false, message: "请至少选择一个可分配 SKU", body: null };
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const row of rows) {
+    if (!row || !isSkuToken(row.internal_sku) || seen.has(row.internal_sku)
+        || !Array.isArray(row.targets) || row.targets.length === 0) {
+      return { ok: false, message: "SKU 或账号目标不完整，请检查后重试", body: null };
+    }
+    seen.add(row.internal_sku);
+    const targets = [];
+    const accountKeys = new Set();
+    for (const target of row.targets) {
+      if (!target || typeof target.channel_account_key !== "string"
+          || !target.channel_account_key.trim() || accountKeys.has(target.channel_account_key)) {
+        return { ok: false, message: "渠道账号信息不完整，请刷新后重试", body: null };
+      }
+      const quantity = target.quantity;
+      if (!Number.isInteger(quantity) || quantity < 0 || quantity > INT_MAX) {
+        return { ok: false, message: "目标数量必须是大于等于 0 的整数", body: null };
+      }
+      accountKeys.add(target.channel_account_key);
+      targets.push({ channel_account_key: target.channel_account_key, quantity });
+    }
+    normalized.push({ internal_sku: row.internal_sku, targets });
+  }
+  return { ok: true, body: { reason: cleanReason, rows: normalized } };
+}
+
+export function distributionStatusText(status) {
+  const normalized = typeof status === "string" ? status.toUpperCase() : "";
+  const labels = {
+    PREVIEW: "待确认", QUEUED: "等待执行", RUNNING: "执行中", UNKNOWN: "状态未知",
+    SUCCEEDED: "已完成", FAILED: "失败", NEEDS_REVIEW: "需人工复核",
+  };
+  return labels[normalized] || "状态未知";
+}
+
+export function canReconcileDistribution(status) {
+  const normalized = typeof status === "string" ? status.toUpperCase() : "";
+  return normalized === "UNKNOWN" || normalized === "NEEDS_REVIEW";
+}
+
+function executionStatusText(status) {
+  const normalized = typeof status === "string" ? status.toLowerCase() : "";
+  const labels = {
+    queued: "等待执行", pending: "等待执行", running: "执行中", in_flight: "执行中",
+    succeeded: "已完成", failed: "失败", unknown: "状态未知", needs_review: "需人工复核",
+  };
+  return labels[normalized] || "状态未知";
 }
 
 //: 先整批校验，再生成逐行固定请求体 / 幂等键；失败时不返回任何请求。
@@ -899,6 +1051,21 @@ async function loadWorkspace() {
   return requireObject(payload, "工作区数据");
 }
 
+async function loadChannelSnapshot() {
+  try {
+    const payload = await apiFetch(API.channels(state.key));
+    state.channelSnapshot = normalizeChannelSnapshot(requireData(payload, "渠道库存查询"));
+    state.channelSnapshotStatus = "ready";
+    state.channelSnapshotError = "";
+    return true;
+  } catch (err) {
+    state.channelSnapshot = normalizeChannelSnapshot(null);
+    state.channelSnapshotStatus = "failed";
+    state.channelSnapshotError = err && err.message ? err.message : "查询失败，请稍后重试";
+    return false;
+  }
+}
+
 async function loadMovements(sku) {
   if (state.movements[sku]) return state.movements[sku];
   const payload = await apiFetch(API.skuMovements(state.key, sku));
@@ -948,8 +1115,10 @@ function renderAll(keepEntry) {
   renderSummary();
   renderBlocked();
   renderSkuTable();
+  renderSkuFilters();
+  renderChannelsStatus();
   renderHistory();
-  renderReallocation();
+  renderDistributionWorkspace();
   renderBulkPanel();
   if (!keepEntry) {
     closeStockEntry();
@@ -1039,61 +1208,64 @@ function renderCover() {
 function renderSummary() {
   const node = byId("summary-chips");
   if (!node) return;
-  const skus = Array.isArray(state.data.skus) ? state.data.skus : [];
-  let activeStock = 0;
-  let archivedStock = 0;
-  let activeConfirmed = 0;
-  let activeUnknown = 0;
-  let activeRemaining = 0;
-  let activeMissingCost = 0;
-  let activeCount = 0;
-  let archivedCount = 0;
-  let statusReviewCount = 0;
-  for (const s of skus) {
-    const status = bulkSkuStatus(s);
-    if (status === "active") {
-      activeCount += 1;
-      activeStock += balanceOnHand(s);
-      if (pick(s, "cost_current") == null) activeMissingCost += 1;
-    } else if (status === "archived") {
-      archivedCount += 1;
-      archivedStock += balanceOnHand(s);
-    } else {
-      statusReviewCount += 1;
-    }
-    const avail = availabilityOf(s);
-    if (status === "active" && avail) {
-      activeConfirmed += Number.isInteger(avail.confirmed_allocated)
-        ? avail.confirmed_allocated : 0;
-      activeUnknown += Number.isInteger(avail.unknown_exposure)
-        ? avail.unknown_exposure : 0;
-      activeRemaining += Number.isInteger(avail.remaining_publishable)
-        ? avail.remaining_publishable : 0;
-    }
+  const skus = (Array.isArray(state.data.skus) ? state.data.skus : [])
+    .filter((sku) => bulkSkuStatus(sku) === "active");
+  const stock = skus.every((sku) => Number.isInteger(pick(sku, "balance.on_hand")))
+    ? skus.reduce((sum, sku) => sum + balanceOnHand(sku), 0) : null;
+  let distributable = 0;
+  let distributableKnown = state.channelSnapshotStatus === "ready";
+  let pending = 0;
+  for (const sku of skus) {
+    if (skuHasPendingChannel(sku)) pending += 1;
+    const value = safeDistributable(balanceOnHand(sku), channelRowsForSku(sku));
+    if (value == null) distributableKnown = false;
+    else distributable += value;
   }
   const chips = node.querySelectorAll(".chip-value");
-  const values = [
-    activeCount,
-    fmtInt(activeStock),
-    fmtInt(activeConfirmed + activeUnknown),
-    fmtInt(activeRemaining),
-    fmtInt(activeMissingCost),
-    archivedCount,
-    fmtInt(archivedStock),
-    statusReviewCount,
-  ];
+  const values = [skus.length, stock == null ? "—" : fmtInt(stock),
+    distributableKnown ? fmtInt(distributable) : "—", pending];
   values.forEach((v, i) => {
     if (chips[i]) chips[i].textContent = String(v);
   });
-  if (chips[4]) {
-    chips[4].className = "chip-value" + (activeMissingCost > 0 ? " is-warn" : "");
-    chips[4].title = activeMissingCost > 0
-      ? "活动 SKU 中存在无采购成本记录的 SKU；缺成本仅提示，不阻断库存操作"
-      : "全部 SKU 已有采购成本";
+  if (chips[3]) chips[3].className = "chip-value" + (pending > 0 ? " is-warn" : "");
+}
+
+function channelRowsForSku(sku) {
+  const snapshot = state && state.channelSnapshot;
+  if (!snapshot || state.channelSnapshotStatus !== "ready") return [];
+  const map = snapshot.skus.get(sku.internal_sku);
+  return snapshot.accounts.map((account) => map && map.get(account.key) || null);
+}
+
+function skuHasPendingChannel(sku) {
+  if (state.channelSnapshotStatus !== "ready") return true;
+  const rows = channelRowsForSku(sku);
+  return rows.some((row) => !row || !["ok", "unpublished"].includes(row.status)
+    || (row.status === "ok" && row.quantity == null));
+}
+
+function renderChannelsStatus() {
+  const host = byId("channels-status");
+  if (!host || !state) return;
+  clearNode(host);
+  host.className = "channels-status";
+  if (state.channelSnapshotStatus === "ready") {
+    host.append(el("span", { text: `已查询 ${state.channelSnapshot.accounts.length} 个渠道账号；查询结果是最近快照，不会因滚动自动刷新。` }));
+  } else if (state.channelSnapshotStatus === "loading") {
+    host.append(el("span", { text: "正在查询渠道账号实际库存…" }));
+  } else {
+    host.classList.add("is-error");
+    host.append(el("span", { text: `渠道库存暂不可用：${state.channelSnapshotError || "查询失败"}。账号数量保持未知。` }));
   }
-  if (chips[2]) chips[2].title = "仅活动 SKU：确认占用 + 不确定占用（渠道发布）";
-  if (chips[6]) chips[6].title = "归档 SKU 保留历史库存；不计入活动库存";
-  if (chips[7]) chips[7].className = "chip-value" + (statusReviewCount > 0 ? " is-warn" : "");
+  const retry = el("button", { class: "inv-btn inv-btn-small", type: "button", text: "重新查询渠道库存" });
+  retry.disabled = state.channelSnapshotStatus === "loading";
+  retry.addEventListener("click", async () => {
+    state.channelSnapshotStatus = "loading";
+    renderChannelsStatus();
+    await loadChannelSnapshot();
+    renderAll(true);
+  });
+  host.append(retry);
 }
 
 function renderBlocked() {
@@ -1182,7 +1354,7 @@ function blockedCard(b, sku) {
 }
 
 function thumbnailCell(sku) {
-  const wrap = el("td", { class: "sku-thumb" });
+  const wrap = el("span", { class: "sku-thumb" });
   const sha = pick(sku, "thumbnail_sha256");
   const alt = skuLabel(sku);
   if (typeof sha === "string" && sha !== "") {
@@ -1666,60 +1838,85 @@ function ensureBulkControls() {
   apply.addEventListener("click", () => prepareBulkBatch());
 }
 
-function initBulkControls() {
-  const switchHost = byId("sku-view-switch");
-  let view = byId("show-archived-skus");
-  if (!view && switchHost) {
-    view = el("button", { id: "show-archived-skus", class: "inv-btn",
-      type: "button", text: "查看归档 SKU", "aria-pressed": "false" });
-    switchHost.append(view);
+function initBulkControls() {}
+
+function renderSkuFilters() {
+  const host = byId("sku-filter-controls");
+  if (!host || !state) return;
+  clearNode(host);
+  const accountSelect = el("select", { id: "channel-account-filter",
+    "aria-label": "筛选渠道账号" });
+  accountSelect.append(el("option", { value: "all", text: "全部渠道账号" }));
+  for (const account of state.channelSnapshot.accounts) {
+    accountSelect.append(el("option", { value: account.key, text: account.label }));
   }
-  if (view) view.addEventListener("click", () => {
+  accountSelect.value = state.accountFilter || "all";
+  accountSelect.disabled = state.channelSnapshotStatus !== "ready"
+    || state.channelSnapshot.accounts.length < 2;
+  accountSelect.addEventListener("change", () => {
+    state.accountFilter = accountSelect.value;
+    renderSkuTable();
+  });
+  host.append(el("label", { class: "filter-label", for: "channel-account-filter",
+    text: "账号" }), accountSelect);
+  const pending = el("input", { id: "pending-only-filter", type: "checkbox",
+    checked: state.pendingOnly, "aria-label": "仅看待处理 SKU" });
+  pending.addEventListener("change", () => {
+    state.pendingOnly = pending.checked;
+    renderSkuTable();
+  });
+  host.append(el("label", { class: "filter-check" }, [pending, "仅看待处理"]));
+  const archived = el("button", { id: "show-archived-skus", class: "inv-btn",
+    type: "button", text: state.skuView === "active" ? "查看归档 SKU" : "查看活动 SKU",
+    "aria-pressed": state.skuView === "archived" ? "true" : "false" });
+  archived.addEventListener("click", () => {
     if (isBusy() || state.bulkDraft) return;
     state.skuView = state.skuView === "active" ? "archived" : "active";
     state.selectedBulkSkus = [];
+    archived.textContent = state.skuView === "active" ? "查看归档 SKU" : "查看活动 SKU";
+    archived.setAttribute("aria-pressed", state.skuView === "archived" ? "true" : "false");
     renderSkuTable();
     renderBulkPanel();
   });
+  host.append(archived);
 }
 
 function renderSkuTable() {
   const tbody = byId("sku-rows");
   if (!tbody) return;
   clearNode(tbody);
-  const allSkus = Array.isArray(state.data.skus) ? state.data.skus : [];
-  const skus = allSkus.filter((sku) => state.skuView === "active"
-    ? bulkSkuStatus(sku) === "active" : bulkSkuStatus(sku) !== "active");
-  const head = byId("bulk-select-header");
-  if (head) {
-    clearNode(head);
-    head.append("选择 ");
+  const headRow = byId("sku-columns");
+  if (headRow) {
+    clearNode(headRow);
+    const selectHead = el("th", { id: "bulk-select-header", scope: "col", text: "选择" });
     if (state.canWrite && state.skuView === "active" && !state.bulkDraft) {
       const selectAll = el("input", { id: "bulk-select-all", class: "bulk-checkbox",
         type: "checkbox", "aria-label": "全选当前活动 SKU" });
       selectAll.addEventListener("change", () => {
+        const candidates = visibleSkus().filter((sku) => skuSelectable(sku));
         state.selectedBulkSkus = selectAll.checked
-          ? allSkus.filter((sku) => bulkSkuStatus(sku) === "active" && skuSelectable(sku))
-            .map((sku) => sku.internal_sku) : [];
+          ? candidates.map((sku) => sku.internal_sku) : [];
         updateBulkSelection();
         renderSkuTable();
       });
-      head.append(selectAll);
+      selectHead.append(" ", selectAll);
     }
+    headRow.append(selectHead,
+      el("th", { scope: "col", text: "商品 SKU" }),
+      el("th", { scope: "col", class: "num", text: "仓库实物" }));
+    for (const account of visibleAccounts()) {
+      headRow.append(el("th", { scope: "col", class: "num channel-heading",
+        text: account.label, title: account.channel || account.label }));
+    }
+    headRow.append(el("th", { scope: "col", class: "num", text: "可再分配" }),
+      el("th", { scope: "col", text: "操作" }));
   }
-  const viewButton = byId("show-archived-skus");
-  if (viewButton) {
-    const hasUnknown = allSkus.some((sku) => bulkSkuStatus(sku) === "unknown");
-    viewButton.textContent = hasUnknown ? "查看归档与状态异常 SKU" : "查看归档 SKU";
-    viewButton.setAttribute("aria-pressed", state.skuView === "archived" ? "true" : "false");
-    viewButton.disabled = isBusy() || Boolean(state.bulkDraft);
-  }
-  const viewLabel = byId("sku-view-label");
-  if (viewLabel) viewLabel.textContent = state.skuView === "active"
-    ? "当前显示活动 SKU" : "当前显示归档与需复核 SKU";
+  const allSkus = Array.isArray(state.data.skus) ? state.data.skus : [];
+  const skus = visibleSkus();
   if (skus.length === 0) {
+    const colspan = 5 + visibleAccounts().length;
     tbody.append(el("tr", {}, [el("td", {
-      colspan: "9", class: "state-line muted",
+      colspan: String(colspan), class: "state-line muted",
       text: state.skuView === "active" ? "当前没有活动 SKU。" : "当前没有归档或状态异常 SKU。",
     })]));
     renderBulkPanel();
@@ -1731,18 +1928,33 @@ function renderSkuTable() {
   updateSelectAll();
 }
 
+function visibleSkus() {
+  const all = Array.isArray(state.data.skus) ? state.data.skus : [];
+  return all.filter((sku) => (state.skuView === "active"
+    ? bulkSkuStatus(sku) === "active" : bulkSkuStatus(sku) !== "active")
+    && (!state.pendingOnly || skuHasPendingChannel(sku)));
+}
+
+function visibleAccounts() {
+  const accounts = state.channelSnapshot.accounts;
+  if (state.accountFilter && state.accountFilter !== "all") {
+    return accounts.filter((account) => account.key === state.accountFilter);
+  }
+  return accounts;
+}
+
 function skuRow(sku) {
   const code = String(sku.internal_sku);
   const onHand = balanceOnHand(sku);
   const balance = pick(sku, "balance");
-  const avail = availabilityOf(sku);
-  const cost = pick(sku, "cost_current");
+  const channelRows = channelRowsForSku(sku);
   const status = bulkSkuStatus(sku);
   const actions = status === "unknown" ? []
     : allowedSkuActions(state.canWrite, pick(state.data, "capabilities"));
 
   const tr = el("tr", {
-    class: "sku-row" + (state.selectedSku === code ? " is-selected" : ""),
+    class: "sku-row" + (state.selectedSku === code ? " is-selected" : "")
+      + (skuHasPendingChannel(sku) ? " is-pending" : ""),
     "data-sku": code,
   });
   const selectTd = el("td", { class: "sku-select" });
@@ -1751,6 +1963,7 @@ function skuRow(sku) {
     const checkbox = el("input", { type: "checkbox", class: "bulk-checkbox",
       "data-bulk-sku": code, "aria-label": `选择活动 SKU ${code} 批量编辑` });
     checkbox.checked = state.selectedBulkSkus.includes(code);
+    checkbox.addEventListener("click", (event) => event.stopPropagation());
     checkbox.addEventListener("click", (event) => event.stopPropagation());
     checkbox.addEventListener("change", () => {
       if (checkbox.checked && !state.selectedBulkSkus.includes(code)) state.selectedBulkSkus.push(code);
@@ -1763,48 +1976,52 @@ function skuRow(sku) {
     selectTd.append(el("span", { class: "sku-status-label",
       text: status === "archived" ? "归档" : "状态需复核" }));
   }
-  const thumbTd = thumbnailCell(sku);
-  const titleTd = el("td", {}, [
+  const skuTd = el("td", { class: "sku-identity-cell" });
+  const thumb = thumbnailCell(sku);
+  skuTd.append(thumb);
+  const currentCost = pick(sku, "cost_current");
+  skuTd.append(el("div", {}, [
     el("p", { class: "sku-title" }, [
       el("span", { class: "sku-variant", text: skuLabel(sku) }),
       el("span", { class: "sku-code", text: code }),
     ]),
-  ]);
+    el("span", { class: currentCost == null ? "sku-sub cost-none" : "sku-sub",
+      text: currentCost == null ? "未记录采购成本" : `成本 ${clpText(pick(currentCost, "amount"))}` }),
+    status !== "active" ? el("span", { class: "sku-sub", text: status === "archived" ? "已归档" : "状态需复核" }) : null,
+  ]));
   const stockTd = el("td", {
     class: "num",
-    title: balance == null ? "账本未开启，按 0 库存计（入库 / 盘点后自动开启）" : "",
-    text: fmtInt(onHand),
+    title: balance == null ? "尚无已确认的库存余额" : "",
+    text: balance == null ? "—" : fmtInt(onHand),
   });
-  const confirmedTd = el("td", { class: "num", text: cellNumber(avail, "confirmed_allocated") });
-  const unknownTd = el("td", { class: "num", text: cellNumber(avail, "unknown_exposure") });
-  const remainingTd = el("td", {
-    class: "num",
-    text: cellNumber(avail, "remaining_publishable"),
-    title: avail == null ? "暂无渠道占用快照" : "",
-  });
-  const costTd = el("td", { class: "num" });
-  if (cost != null) {
-    costTd.append(document.createTextNode(clpText(pick(cost, "amount"))));
-  } else {
-    costTd.append(el("span", {
-      class: "cost-none", text: "！缺成本",
-      title: "尚无采购成本记录；缺成本仅提示，不阻断库存操作",
-    }));
+  const channelMap = state.channelSnapshot.skus.get(code);
+  const channelCells = [];
+  for (const account of visibleAccounts()) {
+    const channel = channelMap && channelMap.get(account.key);
+    const statusText = state.channelSnapshotStatus === "ready"
+      ? channelStatusText(channel && channel.status, channel && channel.quantity) : "查询失败";
+    const tone = !channel || !["ok", "unpublished"].includes(channel.status) ? " is-channel-risk"
+      : channel.status === "unpublished" ? " is-channel-muted" : "";
+    const cell = el("td", { class: `num channel-value${tone}`,
+      text: statusText, title: channel && channel.reason ? channel.reason : account.label });
+    channelCells.push(cell);
   }
+  const distributable = safeDistributable(onHand, channelRows);
+  const remainingTd = el("td", { class: "num distributable-value",
+    text: distributable == null ? "—" : fmtInt(distributable),
+    title: distributable == null ? "渠道占用或查询状态不完整，不能安全计算" : "仓库库存减去确认占用与不确定占用" });
   const actTd = el("td", { class: "sku-actions" });
   const histBtn = el("button", {
     class: "inv-btn", type: "button", text: actions.length > 0 ? "历史" : "查看历史",
     "aria-label": `查看 SKU ${code} 的库存与成本历史`,
   });
-  histBtn.addEventListener("click", () => selectSku(code, true));
+  histBtn.addEventListener("click", (event) => { event.stopPropagation(); selectSku(code, true); });
   if (actions.length > 0) {
-    const labels = {
-      receive: "商品入库", issue: "商品出库",
-      stocktake: "库存盘点", record_cost: "录入成本",
-    };
-    for (const act of actions) {
-      actTd.append(rowActionButton(labels[act], act, code));
+    if (actions.includes("stocktake")) actTd.append(rowActionButton("盘点库存", "stocktake", code));
+    else if (actions.includes("receive") || actions.includes("issue")) {
+      actTd.append(rowActionButton("调整库存", actions.includes("receive") ? "receive" : "issue", code));
     }
+    if (actions.includes("record_cost")) actTd.append(rowActionButton("成本", "record_cost", code));
     actTd.append(histBtn);
   } else if (!state.canWrite) {
     actTd.append(histBtn);
@@ -1813,7 +2030,7 @@ function skuRow(sku) {
     actTd.append(histBtn);
     actTd.append(el("span", { class: "hint", text: "当前无可执行操作" }));
   }
-  tr.append(selectTd, thumbTd, titleTd, stockTd, confirmedTd, unknownTd, remainingTd, costTd, actTd);
+  tr.append(selectTd, skuTd, stockTd, ...channelCells, remainingTd, actTd);
   tr.addEventListener("click", () => selectSku(code, false));
   return tr;
 }
@@ -1829,10 +2046,11 @@ function rowActionButton(label, act, code) {
     class: "inv-btn", type: "button", text: label,
     "aria-label": `${label}：SKU ${code}`,
   });
-  b.addEventListener("click", () => {
+  b.addEventListener("click", (event) => {
+    event.stopPropagation();
     if (isBusy() || state.bulkDraft) { alertError("批量操作尚未完成，请先处理当前批次"); return; }
     if (act === "record_cost") openCostEntry(code);
-    else openStockEntry(act, code);
+    else openStockEntry(act === "stocktake" ? "stocktake" : act, code);
   });
   return b;
 }
@@ -1854,6 +2072,8 @@ function selectSku(code, scroll) {
 function scrollToHistory() {
   const host = byId("panel-inventory");
   const title = byId("history-title");
+  const disclosure = title && title.closest("details");
+  if (disclosure) disclosure.open = true;
   if (title && title.scrollIntoView) {
     title.scrollIntoView({ behavior: "smooth", block: "center" });
     title.focus({ preventScroll: true });
@@ -2040,7 +2260,8 @@ function allowedStockOps() {
 }
 
 function focusRegion(region) {
-  const first = region.querySelector("input, textarea, button");
+  const first = region.querySelector("#inv-qty, #cost-amount")
+    || region.querySelector("input, textarea, button");
   if (!first) return;
   if (region.scrollIntoView) {
     region.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -2063,10 +2284,22 @@ function openStockEntry(op, code, { focus = true, resetStatus = true } = {}) {
   closeCostEntry();
   const title = byId("entry-title");
   if (title) title.textContent = `库存变动工作区 — ${skuLabel(sku)}`;
+  const drawer = byId("inventory-editor");
+  if (drawer) drawer.setAttribute("aria-labelledby", "entry-title");
+  const close = el("button", { class: "inv-btn drawer-close", type: "button",
+    text: "关闭", "aria-label": "关闭库存编辑侧栏" });
+  close.addEventListener("click", closeInventoryEditor);
+  const drawerHead = region.querySelector(".drawer-head");
+  if (drawerHead) {
+    const prior = drawerHead.querySelector(".drawer-close");
+    if (prior) prior.remove();
+    drawerHead.append(close);
+  }
   clearNode(body);
   if (resetStatus) setStatus("", "");
   body.append(stockEntryPanel(sku, op));
   region.hidden = false;
+  if (drawer && !drawer.open) drawer.showModal();
   if (focus) focusRegion(region);
 }
 
@@ -2076,6 +2309,7 @@ function closeStockEntry() {
   region.hidden = true;
   clearNode(byId("entry-body"));
   setStatus("", "");
+  closeDrawerIfEmpty();
 }
 
 //: 打开采购成本入口（独立于库存变动工作区）。
@@ -2093,8 +2327,20 @@ function openCostEntry(code, { focus = true, resetStatus = true } = {}) {
   closeStockEntry();
   clearNode(body);
   if (resetStatus) setCostStatus("", "");
+  const drawer = byId("inventory-editor");
+  if (drawer) drawer.setAttribute("aria-labelledby", "cost-title");
+  const close = el("button", { class: "inv-btn drawer-close", type: "button",
+    text: "关闭", "aria-label": "关闭成本编辑侧栏" });
+  close.addEventListener("click", closeInventoryEditor);
+  const drawerHead = region.querySelector(".drawer-head");
+  if (drawerHead) {
+    const prior = drawerHead.querySelector(".drawer-close");
+    if (prior) prior.remove();
+    drawerHead.append(close);
+  }
   body.append(costEntryForm(sku));
   region.hidden = false;
+  if (drawer && !drawer.open) drawer.showModal();
   if (focus) focusRegion(region);
 }
 
@@ -2104,6 +2350,23 @@ function closeCostEntry() {
   region.hidden = true;
   clearNode(byId("cost-body"));
   setCostStatus("", "");
+  closeDrawerIfEmpty();
+}
+
+function closeDrawerIfEmpty() {
+  const dialog = byId("inventory-editor");
+  if (dialog && dialog.open && byId("entry-region")?.hidden && byId("cost-region")?.hidden) {
+    dialog.close();
+  }
+}
+
+function closeInventoryEditor() {
+  const entry = byId("entry-region");
+  const cost = byId("cost-region");
+  if (entry) { entry.hidden = true; clearNode(byId("entry-body")); setStatus("", ""); }
+  if (cost) { cost.hidden = true; clearNode(byId("cost-body")); setCostStatus("", ""); }
+  const dialog = byId("inventory-editor");
+  if (dialog && dialog.open) dialog.close();
 }
 
 function numberInput(attrs) {
@@ -2212,22 +2475,47 @@ function stockEntryForm(sku, op) {
     const hasValue = raw.trim() !== "" && parsed.ok;
     err.textContent = hasValue || raw.trim() === "" ? "" : parsed.message;
     renderPreview(preview, previewData, hasValue, raw.trim() !== "");
+    const snapshot = `${input.value}\n${reasonInput.value.trim()}`;
+    if (submit && submit.dataset.reviewed !== snapshot) {
+      delete submit.dataset.reviewed;
+      submit.textContent = "预览本次库存变动";
+    }
   };
   input.addEventListener("input", sync);
-  sync();
+  reasonInput.addEventListener("input", sync);
 
   const buttons = el("div", { class: "form-buttons" });
   const submit = el("button", {
-    class: "inv-btn inv-btn-primary", type: "button", text: `提交${meta.title}`,
-    "aria-label": `提交${meta.title}（SKU ${code}）`,
+    class: "inv-btn inv-btn-primary", type: "button", text: "预览本次库存变动",
+    "aria-label": `预览并确认${meta.title}（SKU ${code}）`,
   });
+  sync();
   const cancel = el("button", {
     class: "inv-btn", type: "button", text: "关闭工作区",
   });
   cancel.addEventListener("click", () => closeStockEntry());
   submit.addEventListener("click", () => {
     if (isBusy() || state.bulkDraft) { setStatus("批量操作尚未完成，请先处理当前批次", "warn"); return; }
-    commitStockEntry(op, code, { input, reasonInput }, submit);
+    const parsed = op === "stocktake" ? parseActualText(input.value) : parseQuantityText(input.value);
+    if (!parsed.ok) { setStatus(parsed.message, "error"); input.focus(); return; }
+    const reasonProblem = reasonError(reasonInput.value);
+    if (reasonProblem) { setStatus(reasonProblem, "error"); reasonInput.focus(); return; }
+    const current = skuOf(code);
+    if (!current) { setStatus("未找到对应 SKU，请刷新后重试", "error"); return; }
+    const checked = movementPreview(op, input.value, pick(current, "balance"), availabilityOf(current));
+    if (!checked.ok) { setStatus(checked.message, "error"); input.focus(); return; }
+    const snapshot = `${input.value}\n${reasonInput.value.trim()}`;
+    if (submit.dataset.reviewed === snapshot) {
+      commitStockEntry(op, code, { input, reasonInput }, submit);
+      return;
+    }
+    submit.dataset.reviewed = snapshot;
+    submit.textContent = "确认保存库存";
+    clearNode(preview);
+    renderPreview(preview, checked, true, true);
+    preview.append(el("p", { class: "entry-confirm-note",
+      text: `原因：${reasonInput.value.trim()}。请核对系统数、变化量与调整后预计，再确认保存。` }));
+    setStatus("已生成本次库存预览；再次确认后才会保存。", "ok");
   });
   buttons.append(submit, cancel);
   form.append(buttons);
@@ -2370,6 +2658,7 @@ function commitStockEntry(op, code, controls, submitBtn) {
     availabilityOf(sku));
   if (!preview.ok) { setStatus(preview.message, "error"); return; }
   const reason = reasonInput.value.trim();
+  submitBtn.disabled = true;
   enqueueWrite(meta.title, async () => {
     submitBtn.disabled = true;
     submitBtn.textContent = "提交中…";
@@ -2407,6 +2696,7 @@ function commitCostEntry(code, controls, submitBtn) {
   const reasonErr = reasonError(reasonInput.value);
   if (reasonErr) { setCostStatus(reasonErr, "error"); reasonInput.focus(); return; }
   const reference = refInput.value.trim();
+  submitBtn.disabled = true;
   enqueueWrite(meta.title, async () => {
     submitBtn.disabled = true;
     submitBtn.textContent = "提交中…";
@@ -2437,6 +2727,390 @@ function commitCostEntry(code, controls, submitBtn) {
 /* ---------------------------------------------------------------------------
  * 渠道发布重分配（先减后增；审核 + 一次确认）
  * ------------------------------------------------------------------------- */
+
+function renderDistributionWorkspace() {
+  const host = byId("realloc-host");
+  if (!host || !state || !state.data) return;
+  clearNode(host);
+  clearNode(byId("realloc-review"));
+  setResult("", "");
+  const resultHost = byId("realloc-result");
+  if (resultHost) resultHost.replaceChildren();
+
+  const capabilities = state.channelSnapshot.capabilities;
+  if (state.channelSnapshotStatus !== "ready") {
+    host.append(el("p", { class: "hint muted",
+      text: "渠道库存查询失败，暂不能安全准备分配。请先重新查询；本地库存操作仍可单独使用。" }));
+    return;
+  }
+  if (!capabilities.preview) {
+    host.append(el("p", { class: "hint muted", text: state.canWrite
+      ? "当前账号没有渠道分配预览权限。"
+      : "只读查看：当前账号不能准备渠道分配。" }));
+    renderRecentDistributions(host);
+    return;
+  }
+  if (state.distributionPlan) {
+    renderDistributionPlan(host, state.distributionPlan);
+    renderRecentDistributions(host);
+    return;
+  }
+
+  const accounts = state.channelSnapshot.accounts;
+  const active = (Array.isArray(state.data.skus) ? state.data.skus : [])
+    .filter((sku) => bulkSkuStatus(sku) === "active");
+  if (accounts.length === 0 || active.length === 0) {
+    host.append(el("p", { class: "hint muted", text: accounts.length === 0
+      ? "没有可用的渠道账号查询结果。"
+      : "当前没有活动 SKU 可分配。" }));
+    renderRecentDistributions(host);
+    return;
+  }
+
+  const builder = el("div", { class: "distribution-builder" });
+  const intro = el("p", { class: "distribution-intro",
+    text: "勾选要调整的 SKU，逐个填写各账号目标数量。异常 SKU 会停用该行，其他 SKU 仍可单独预览。" });
+  builder.append(intro);
+  const cards = el("div", { class: "distribution-sku-list" });
+  for (const sku of active) cards.append(distributionSkuCard(sku, accounts));
+  builder.append(cards);
+  const reasonInput = el("textarea", { id: "distribution-reason", rows: "2",
+    maxlength: "500", "aria-label": "渠道分配原因（必填）",
+    placeholder: "说明本次渠道分配的业务原因（必填）…" });
+  const reasonField = el("div", { class: "field" }, [
+    el("label", { class: "field-label", for: "distribution-reason", text: "分配原因（必填）" }),
+    reasonInput,
+  ]);
+  builder.append(reasonField);
+  const preview = el("button", { id: "distribution-preview", class: "inv-btn inv-btn-primary",
+    type: "button", text: "预览所选 SKU 的渠道分配" });
+  preview.addEventListener("click", () => previewDistribution(cards, reasonInput, preview));
+  builder.append(el("div", { class: "form-buttons" }, [preview]));
+  host.append(builder);
+  renderRecentDistributions(host);
+}
+
+function distributionSkuCard(sku, accounts) {
+  const code = String(sku.internal_sku);
+  const rows = channelRowsForSku(sku);
+  const onHandValue = pick(sku, "balance.on_hand");
+  const onHand = Number.isInteger(onHandValue) && onHandValue >= 0 ? onHandValue : null;
+  const safe = safeDistributable(onHand, rows);
+  const canEdit = state.canWrite && safe != null && rows.length === accounts.length
+    && rows.every((row) => row && ["ok", "unpublished"].includes(row.status)
+      && (row.status === "unpublished" || row.quantity != null)
+      && row.confirmedQuantity != null && row.unknownExposureQuantity != null && row.canSync);
+  const fieldset = el("fieldset", { class: `distribution-sku-card${canEdit ? "" : " is-disabled"}`,
+    disabled: !canEdit, "data-dist-sku-card": code });
+  const legend = el("legend", { class: "distribution-sku-legend" });
+  const selected = el("input", { type: "checkbox", class: "distribution-select",
+    "data-dist-select": code, "aria-label": `选择 SKU ${code} 渠道分配` });
+  legend.append(selected, el("span", { class: "sku-variant", text: skuLabel(sku) }),
+    el("span", { class: "sku-code", text: code }));
+  fieldset.append(legend);
+  const meta = el("div", { class: "distribution-stock-facts" });
+  meta.append(el("span", { text: `仓库实物 ${onHand == null ? "—" : fmtInt(onHand)}` }),
+    el("strong", { text: `安全可用 ${safe == null ? "—" : fmtInt(safe)}` }));
+  if (!canEdit) {
+    const warning = state.canWrite ? "渠道状态、占用或写入能力不完整；该 SKU 暂不可分配。"
+      : "只读查看：不能准备渠道分配。";
+    meta.append(el("span", { class: "distribution-row-warning", text: warning }));
+  }
+  fieldset.append(meta);
+  const accountList = el("div", { class: "distribution-account-list" });
+  accounts.forEach((account, index) => {
+    const row = rows[index];
+    const accountRow = el("div", { class: "distribution-account-row" });
+    const details = el("div", { class: "distribution-account-copy" }, [
+      el("strong", { text: account.label }),
+      el("span", { text: `${row ? channelStatusText(row.status, row.quantity) : "状态未知"} · 当前确认 ${row && row.confirmedQuantity != null ? fmtInt(row.confirmedQuantity) : "—"}` }),
+    ]);
+    const input = el("input", { type: "number", min: "0", step: "1",
+      value: row && row.confirmedQuantity != null ? String(row.confirmedQuantity) : "",
+      "data-dist-sku": code, "data-dist-account": account.key,
+      "aria-label": `${skuLabel(sku)} ${account.label}目标数量` });
+    const delta = el("span", { class: "distribution-delta", text: "不变" });
+    const sync = () => {
+      const parsed = parseActualText(input.value);
+      if (!parsed.ok || !row || row.confirmedQuantity == null) {
+        delta.textContent = "请填写整数";
+        delta.className = "distribution-delta is-risk";
+        return;
+      }
+      const difference = rowDelta(row.confirmedQuantity, parsed.value);
+      delta.textContent = difference.kind === "same" ? "不变"
+        : `${difference.kind === "increase" ? "增加" : "减少"} ${fmtInt(difference.delta)}`;
+      delta.className = `distribution-delta${difference.kind === "increase" ? " is-up"
+        : difference.kind === "decrease" ? " is-down" : ""}`;
+    };
+    input.addEventListener("input", sync);
+    sync();
+    accountRow.append(details, input, delta);
+    accountList.append(accountRow);
+  });
+  fieldset.append(accountList);
+  return fieldset;
+}
+
+function previewDistribution(cards, reasonInput, button) {
+  if (isBusy() || !state.channelSnapshot.capabilities.preview) return;
+  const selected = [];
+  for (const card of cards.querySelectorAll("[data-dist-sku-card]")) {
+    const checkbox = card.querySelector("[data-dist-select]");
+    if (!checkbox || !checkbox.checked) continue;
+    const code = card.dataset.distSkuCard;
+    const sku = skuOf(code);
+    if (!sku || card.disabled) {
+      setResult(`SKU ${code} 的渠道状态或权限已变化，请刷新并重新检查。`, "error");
+      return;
+    }
+    const targets = [];
+    const snapshotRows = channelRowsForSku(sku);
+    let targetSum = 0;
+    let unknownSum = 0;
+    const inputs = card.querySelectorAll("input[data-dist-account]");
+    for (const input of inputs) {
+      const parsed = parseActualText(input.value);
+      if (!parsed.ok) {
+        setResult(`${skuLabel(sku)}：${parsed.message}`, "error");
+        input.focus();
+        return;
+      }
+      const channel = snapshotRows.find((row) => row && row.key === input.dataset.distAccount);
+      if (!channel || !channel.canSync || !["ok", "unpublished"].includes(channel.status)
+          || (channel.status === "ok" && channel.quantity == null)
+          || channel.confirmedQuantity == null
+          || channel.unknownExposureQuantity == null) {
+        setResult(`${skuLabel(sku)}：渠道账号状态不完整，不能预览。`, "error");
+        input.focus();
+        return;
+      }
+      targetSum += parsed.value;
+      unknownSum += channel.unknownExposureQuantity;
+      targets.push({ channel_account_key: channel.key, quantity: parsed.value });
+    }
+    const stock = pick(sku, "balance.on_hand");
+    if (!Number.isInteger(stock) || targetSum + unknownSum > stock) {
+      setResult(`${skuLabel(sku)}：目标数量加不确定占用超过仓库实物库存，不能提交预览。`, "error");
+      return;
+    }
+    selected.push({ internal_sku: code, targets });
+  }
+  const built = buildDistributionPreviewBody(reasonInput.value, selected);
+  if (!built.ok) {
+    setResult(built.message, "error");
+    if (!selected.length) cards.querySelector("[data-dist-select]:not(:disabled)")?.focus();
+    else reasonInput.focus();
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "正在准备预览…";
+  enqueueWrite("渠道分配预览", async () => {
+    try {
+      const payload = await apiFetch(API.distributionPreview(state.key), {
+        method: "POST", body: JSON.stringify(built.body),
+      });
+      const data = requireData(payload, "渠道分配预览");
+      if (!data || typeof data.distribution_id !== "string"
+          || !DISTRIBUTION_STATES.has(data.status)) {
+        throw new Error("预览响应不完整；没有渠道写入，刷新后核对");
+      }
+      state.distributionPlan = data;
+      renderDistributionWorkspace();
+      setResult("预览已生成；平台渠道尚未写入。请核对 SKU、账号数量与影响后再确认。", "ok");
+    } catch (err) {
+      setResult(err && err.message ? err.message : ERROR_FALLBACK_TEXT, "error");
+    }
+  }).finally(() => {
+    button.disabled = false;
+    button.textContent = "预览所选 SKU 的渠道分配";
+  });
+}
+
+function renderDistributionPlan(host, plan) {
+  const status = DISTRIBUTION_STATES.has(plan.status) ? plan.status : "UNKNOWN";
+  const card = el("div", { class: "distribution-plan-card" });
+  const head = el("div", { class: "distribution-plan-head" });
+  head.append(el("strong", { text: `分配预览 · ${plan.distribution_id}` }),
+    chip(distributionStatusText(status), status === "SUCCEEDED" ? "ok"
+      : ["FAILED", "UNKNOWN", "NEEDS_REVIEW"].includes(status) ? "risk"
+        : status === "PREVIEW" ? "neutral" : "warn", toneGlyph(status === "SUCCEEDED" ? "ok" : "warn")));
+  card.append(head);
+  if (plan.reason) card.append(el("p", { class: "distribution-reason", text: `原因：${plan.reason}` }));
+  const items = Array.isArray(plan.items) ? plan.items : [];
+  const list = el("ul", { class: "distribution-plan-items" });
+  for (const item of items) {
+    const row = el("li", { class: "distribution-plan-item" });
+    row.append(el("strong", { text: item.internal_sku || "SKU 未知" }));
+    const links = Array.isArray(item.links) ? item.links : (Array.isArray(item.steps)
+      ? item.steps.map((step) => ({
+        channel_account_key: step.channel_account_key,
+        listing_key: step.listing_key,
+        observed_quantity: Number.isInteger(step.observed_quantity) ? step.observed_quantity
+          : (Number.isInteger(step.observed_before) ? step.observed_before : null),
+        target_quantity: Number.isInteger(step.target_quantity) ? step.target_quantity
+          : (Number.isInteger(step.observed_quantity) && Number.isInteger(step.delta)
+            ? step.observed_quantity + step.delta : null),
+        delta: Number.isInteger(step.delta) ? step.delta : null,
+      })) : []);
+    const linkList = el("ul", { class: "distribution-plan-links" });
+    for (const link of links) {
+      const account = state.channelSnapshot.accounts.find((entry) => entry.key === link.channel_account_key);
+      const observed = Number.isInteger(link.observed_quantity) ? fmtInt(link.observed_quantity) : "—";
+      const target = Number.isInteger(link.target_quantity) ? fmtInt(link.target_quantity) : "—";
+      const delta = Number.isInteger(link.delta) ? fmtSigned(link.delta) : "—";
+      linkList.append(el("li", { text: `${account ? account.label : "渠道账号"}：当前 ${observed} → 目标 ${target}（${delta}）` }));
+    }
+    row.append(linkList);
+    if (item.status) row.append(chip(executionStatusText(item.status), "neutral", "·"));
+    const steps = Array.isArray(item.steps) ? item.steps : [];
+    if (steps.length) {
+      const stepList = el("ul", { class: "distribution-step-list" });
+      for (const step of steps) {
+        const account = state.channelSnapshot.accounts.find((entry) => entry.key === step.channel_account_key);
+        const reason = typeof step.reason === "string" && step.reason ? ` · ${step.reason}` : "";
+        stepList.append(el("li", { text: `${step.index ?? ""} ${account ? account.label : "渠道账号"}：${step.delta == null ? "数量未知" : fmtSigned(step.delta)} · ${executionStatusText(step.status)}${reason}` }));
+      }
+      row.append(stepList);
+    }
+    list.append(row);
+  }
+  card.append(list);
+  if (status === "PREVIEW") {
+    if (state.channelSnapshot.capabilities.confirm) {
+      const confirm = el("button", { class: "inv-btn inv-btn-primary", type: "button",
+        text: "确认提交给 Worker" });
+      confirm.addEventListener("click", () => confirmDistribution(plan, confirm));
+      card.append(el("p", { class: "hint muted", text: "确认后才会进入渠道执行队列；请先核对目标数量与原因。" }), confirm);
+    } else {
+      card.append(el("p", { class: "hint muted", text: "预览已保存，当前账号没有确认权限；请由 Publisher 或 Admin 核对并确认。" }));
+    }
+    const discard = el("button", { class: "inv-btn", type: "button", text: "返回修改目标" });
+    discard.addEventListener("click", () => { state.distributionPlan = null; renderDistributionWorkspace(); });
+    card.append(discard);
+  } else if (["UNKNOWN", "NEEDS_REVIEW"].includes(status)) {
+    card.append(el("p", { class: "distribution-row-warning",
+      text: "该结果不视为成功；本页不会自动重发。请先核对平台状态。" }));
+    const reconcile = el("button", { class: "inv-btn", type: "button", text: "只读核对当前状态" });
+    reconcile.addEventListener("click", () => reconcileDistribution(plan, reconcile));
+    card.append(reconcile);
+  } else if (status === "FAILED") {
+    card.append(el("p", { class: "distribution-row-warning",
+      text: "该分配已明确失败；原计划不会重试。检查逐 SKU 结果后，可返回修改目标并生成新预览。" }));
+    const edit = el("button", { class: "inv-btn", type: "button", text: "返回编辑分配目标" });
+    edit.addEventListener("click", () => { state.distributionPlan = null; renderDistributionWorkspace(); });
+    card.append(edit);
+  }
+  host.append(card);
+  if (["QUEUED", "RUNNING"].includes(status)) scheduleDistributionPoll(plan.distribution_id);
+  else clearDistributionPoll();
+}
+
+function renderRecentDistributions(host) {
+  const recent = state.channelSnapshot.distributions;
+  if (!recent.length) return;
+  const section = el("section", { class: "distribution-recent", "aria-label": "最近渠道分配" });
+  section.append(el("h4", { text: "最近分配记录" }));
+  const list = el("ul");
+  for (const item of recent) {
+    const button = el("button", { class: "inv-btn", type: "button",
+      text: `${item.id} · ${distributionStatusText(item.status)}` });
+    button.addEventListener("click", () => loadDistributionState(item.id, button));
+    list.append(el("li", {}, [button]));
+  }
+  section.append(list);
+  host.append(section);
+}
+
+async function loadDistributionState(id, button) {
+  if (button) { button.disabled = true; button.textContent = "正在读取状态…"; }
+  try {
+    const data = requireData(await apiFetch(API.distribution(state.key, id)), "渠道分配状态");
+    if (!data || typeof data.distribution_id !== "string" || !DISTRIBUTION_STATES.has(data.status)) {
+      throw new Error("分配状态响应不完整");
+    }
+    state.distributionPlan = data;
+    renderDistributionWorkspace();
+  } catch (err) {
+    setResult(err && err.message ? err.message : ERROR_FALLBACK_TEXT, "error");
+  } finally {
+    if (button) { button.disabled = false; button.textContent = `${id} · 查看状态`; }
+  }
+}
+
+function confirmDistribution(plan, button) {
+  if (!state.channelSnapshot.capabilities.confirm || isBusy()) return;
+  button.disabled = true;
+  enqueueWrite("确认渠道分配", async () => {
+    try {
+      const data = requireData(await apiFetch(API.distributionConfirm(state.key, plan.distribution_id), {
+        method: "POST", body: JSON.stringify({}),
+      }), "渠道分配确认");
+      if (!data || data.distribution_id !== plan.distribution_id
+          || !DISTRIBUTION_STATES.has(data.status)) {
+        throw new Error("确认结果不完整；请刷新核对状态，不要重新提交");
+      }
+      state.distributionPlan = data;
+      renderDistributionWorkspace();
+      if (["QUEUED", "RUNNING"].includes(data.status)) scheduleDistributionPoll(data.distribution_id);
+    } catch (err) {
+      setResult(err && err.message ? err.message : ERROR_FALLBACK_TEXT, "error");
+      if (err && err.unknown) {
+        state.distributionPlan = { ...plan, status: "UNKNOWN" };
+        renderDistributionWorkspace();
+      } else {
+        button.disabled = false;
+      }
+    }
+  });
+}
+
+function reconcileDistribution(plan, button) {
+  if (isBusy() || !canReconcileDistribution(plan && plan.status)) return;
+  button.disabled = true;
+  enqueueWrite("只读核对渠道分配", async () => {
+    try {
+      const data = requireData(await apiFetch(API.distributionReconcile(state.key, plan.distribution_id), {
+        method: "POST", body: JSON.stringify({}),
+      }), "渠道状态核对");
+      if (!data || data.distribution_id !== plan.distribution_id
+          || !DISTRIBUTION_STATES.has(data.status)) {
+        throw new Error("核对结果不完整；请刷新后查看最新状态");
+      }
+      state.distributionPlan = data;
+      renderDistributionWorkspace();
+    } catch (err) {
+      setResult(err && err.message ? err.message : ERROR_FALLBACK_TEXT, "error");
+      button.disabled = false;
+    }
+  });
+}
+
+function clearDistributionPoll() {
+  if (state && state.distributionPolling) window.clearTimeout(state.distributionPolling);
+  if (state) state.distributionPolling = null;
+}
+
+function scheduleDistributionPoll(id) {
+  if (state.distributionPolling || document.hidden) return;
+  state.distributionPolling = window.setTimeout(async () => {
+    state.distributionPolling = null;
+    if (!state.distributionPlan || state.distributionPlan.distribution_id !== id
+        || !["QUEUED", "RUNNING"].includes(state.distributionPlan.status)) return;
+    try {
+      const data = requireData(await apiFetch(API.distribution(state.key, id)), "渠道分配状态");
+      if (!data || data.distribution_id !== id || !DISTRIBUTION_STATES.has(data.status)) {
+        throw new Error("分配状态响应不完整");
+      }
+      state.distributionPlan = data;
+      renderDistributionWorkspace();
+    } catch (err) {
+      state.distributionPlan.status = "UNKNOWN";
+      state.distributionPlan.poll_error = err && err.message ? err.message : "状态未知";
+      renderDistributionWorkspace();
+    }
+  }, 4000);
+}
 
 function reallocationAllowed() {
   if (!state.canWrite) return false;
@@ -2735,17 +3409,40 @@ function initInventoryPage() {
     selectedBulkSkus: [],
     bulkOverrides: {},
     bulkDraft: null,
+    channelSnapshot: normalizeChannelSnapshot(null),
+    channelSnapshotStatus: "loading",
+    channelSnapshotError: "",
+    accountFilter: "all",
+    pendingOnly: false,
+    distributionRows: {},
+    distributionPlan: null,
+    distributionPolling: null,
   };
   state.bulkDraft = loadBulkDraft();
   initBulkControls();
+  const editor = byId("inventory-editor");
+  if (editor) editor.addEventListener("close", () => {
+    const entry = byId("entry-region");
+    const cost = byId("cost-region");
+    if (entry) { entry.hidden = true; clearNode(byId("entry-body")); }
+    if (cost) { cost.hidden = true; clearNode(byId("cost-body")); }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.distributionPlan
+        && ["QUEUED", "RUNNING"].includes(state.distributionPlan.status)) {
+      scheduleDistributionPoll(state.distributionPlan.distribution_id);
+    }
+  });
   liveStatus("加载中…");
   const rootEls = [byId("sku-rows"), byId("blocked-list"), byId("summary-chips"),
+    byId("channels-status"),
     byId("stock-history"), byId("cost-history"), byId("realloc-host")];
   for (const node of rootEls) {
     if (node) node.setAttribute("aria-busy", "true");
   }
-  refreshAll()
+  Promise.all([refreshAll(), loadChannelSnapshot()])
     .then(() => {
+      renderAll();
       liveStatus("已就绪");
       for (const node of rootEls) {
         if (node) node.removeAttribute("aria-busy");

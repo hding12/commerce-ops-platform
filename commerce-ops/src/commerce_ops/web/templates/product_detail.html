@@ -140,7 +140,7 @@
           <div class="side-group">
             <h2 class="side-group-title">运营</h2>
             <ul class="side-list">
-              <li><a class="side-link" href="{{ detail.inventory_url }}">库存与成本</a></li>
+              <li><a class="side-link" href="{{ detail.inventory_url }}">库存与分配</a></li>
             </ul>
           </div>
           {% endif %}
@@ -312,7 +312,7 @@
                 <div>
                   <p class="profile-eyebrow">运营入口</p>
                   <h3 id="profile-actions-title">下一步操作</h3>
-                  <p class="profile-actions-desc muted">从商品资料进入图片素材和库存成本管理。</p>
+                  <p class="profile-actions-desc muted">从商品资料进入图片素材和库存分配管理。</p>
                 </div>
               </div>
               <div class="management-actions">
@@ -320,7 +320,7 @@
                   <a class="button button-primary" href="{{ detail.media_url }}">管理图片（素材库）</a>
                 {% endif %}
                 {% if detail.inventory_url %}
-                  <a class="button button-primary" href="{{ detail.inventory_url }}">库存与成本</a>
+                  <a class="button button-primary" href="{{ detail.inventory_url }}">库存与分配</a>
                 {% endif %}
                 {% if not detail.media_url and not detail.inventory_url %}
                   <p class="hint muted">当前部署未启用图片与库存管理模块，请联系管理员。</p>

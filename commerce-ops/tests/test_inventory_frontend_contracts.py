@@ -78,7 +78,8 @@ CONTRACT_IDS = (
     # BLOCKED
     "blocked-title", "blocked-list",
     # SKU 明细表
-    "sku-title", "sku-table", "sku-rows",
+    "sku-title", "sku-table", "sku-columns", "sku-rows", "sku-filter-controls",
+    "channels-status", "inventory-editor",
     # 库存变动工作区（入库 / 出库 / 盘点）与独立采购成本入口
     "entry-region", "entry-title", "entry-body", "entry-status",
     "cost-region", "cost-title", "cost-body", "cost-status",
@@ -90,8 +91,7 @@ CONTRACT_IDS = (
     "realloc-review", "realloc-result",
 )
 
-SKU_COLUMNS = ("选择", "缩略图", "Variant · SKU", "总库存", "确认占用",
-               "不确定占用", "剩余可发布", "当前采购成本", "操作")
+SKU_COLUMNS = ("选择", "商品 SKU", "仓库实物", "渠道账号实际库存", "可再分配", "操作")
 
 
 def _resolver() -> FixedUserAccessResolver:
@@ -214,9 +214,9 @@ def test_inventory_zh_ia_groups_real_links_and_no_placeholders() -> None:
         nav = nav_of(text)
         for group in ("商品", "图片", "运营", "记录"):
             assert group in nav
-        # 库存与成本为本页真实入口（aria-current）
+        # 库存与分配为本页真实入口（aria-current）
         assert nav.count(f'href="/products/{KEY}/inventory"') == 1
-        assert nav.count("库存与成本") == 1
+        assert nav.count("库存与分配") == 1
         # 既有媒体任务区为真实跨链接（同商品 key）
         for section in ("gallery", "detail", "hero", "diagnostics"):
             assert nav.count(f'href="/products/{KEY}/media/{section}"') == 1
@@ -276,8 +276,9 @@ def test_inventory_identity_skeleton_and_panel_copy() -> None:
         assert "采购成本" in text
         # 三个语义不得合并成一个通用按钮
         assert "更改库存" not in text
-        # 渠道售价不进入本页（说明与字段都不应出现金额/售价输入）
-        assert "本页不显示" in text and "渠道售价" in text
+        # 采购成本保留独立入口；渠道售价不进入本页
+        assert "采购成本" in text
+        assert "渠道售价" not in text
         # 历史分区明确分开，且流水词汇区分入库 / 出库 / 盘点
         assert "库存历史" in text and "成本历史" in text
         assert "商品入库 / 商品出库 / 库存盘点" in text
@@ -290,9 +291,9 @@ def test_inventory_sku_table_column_contract() -> None:
         head = text[text.index('<thead>'):text.index('</thead>')]
         for col in SKU_COLUMNS:
             assert f"<th scope=\"col\"" in head
-        # 九个列头按固定顺序出现
+        # 主表固定列与渠道账号列占位按用户扫描顺序出现
         flat = re.sub(r"<[^>]+>", "", head)
-        assert "".join(flat.split()) == "选择缩略图Variant·SKU总库存确认占用不确定占用剩余可发布当前采购成本操作"
+        assert "".join(flat.split()) == "选择商品SKU仓库实物渠道账号实际库存可再分配操作"
 
 
 def test_inventory_blocked_region_headers_and_entry_hidden() -> None:
@@ -305,9 +306,9 @@ def test_inventory_blocked_region_headers_and_entry_hidden() -> None:
             assert metric in text
         assert "增加库存" in text
         # 库存变动工作区初始隐藏（JS 打开后才可见），不预渲染写表单
-        assert 'id="entry-region" class="block action-block" aria-labelledby="entry-title" hidden' in text
+        assert 'id="entry-region" class="action-block" aria-labelledby="entry-title" hidden' in text
         # 采购成本为独立入口，同样初始隐藏
-        assert 'id="cost-region" class="block action-block" aria-labelledby="cost-title" hidden' in text
+        assert 'id="cost-region" class="action-block" aria-labelledby="cost-title" hidden' in text
         assert "库存变动工作区" in text
 
 
@@ -315,12 +316,10 @@ def test_inventory_reallocation_static_copy() -> None:
     app = build_app()
     with client_for(app, "bob") as client:
         text = client.get(page_url()).text
-        assert "渠道发布重分配" in text
-        assert "先减后增" in text
-        assert "确认前必须勾选并核对下方" in text
-        assert "一次确认" in text or "一次" in text
-        # 不把未知状态伪装成成功（静态说明）
-        assert "不把未知\n              状态当作成功" in text or "当作成功" in text
+        assert "渠道库存分配" in text
+        assert "只有明确确认后才会提交给 Worker" in text
+        assert "账号异常或数量未知的 SKU 会单独禁用分配" in text
+        assert "不会自动重发" in text
 
 
 # ---------------------------------------------------------------------------
@@ -338,7 +337,7 @@ def test_inventory_server_html_has_no_write_controls() -> None:
             assert token not in text, f"服务端页面不应出现 {token}"
         assert 'style="' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
-        assert text.count('<script type="module" src="/static/js/inventory.js?v=20260922-inventory-bulk"></script>') == 1
+        assert text.count('<script type="module" src="/static/js/inventory.js?v=20261008-inventory-allocation"></script>') == 1
         assert "<script>" not in text
         _no_external_resources(text)
 
