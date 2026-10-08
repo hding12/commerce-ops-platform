@@ -1,6 +1,84 @@
 const root = document.querySelector("[data-ads-root]");
 
 if (root) {
+  const headerMirror = document.createElement("div");
+  headerMirror.className = "ads-sticky-header-mirror";
+  headerMirror.setAttribute("aria-hidden", "true");
+  headerMirror.hidden = true;
+  const mirrorTable = document.createElement("table");
+  mirrorTable.className = "ads-table ads-sticky-header-table";
+  headerMirror.append(mirrorTable);
+  document.body.append(headerMirror);
+  let headerFrame = 0;
+  let activeHeaderSource = null;
+  const clearHeaderMirror = () => {
+    headerMirror.hidden = true;
+    activeHeaderSource = null;
+    if (headerFrame) cancelAnimationFrame(headerFrame);
+    headerFrame = 0;
+  };
+  const headerTables = () => [...root.querySelectorAll(".table-scroll > .ads-table")];
+  const refreshHeaderMirror = () => {
+    headerFrame = 0;
+    const sources = headerTables().filter((table) => table.getClientRects().length && !table.closest("[hidden]"));
+    const source = sources.find((table) => {
+      const header = table.tHead;
+      const scroller = table.closest(".table-scroll");
+      if (!header || !scroller) return false;
+      const headerRect = header.getBoundingClientRect();
+      const tableRect = table.getBoundingClientRect();
+      const scrollRect = scroller.getBoundingClientRect();
+      return headerRect.top < 0 && tableRect.bottom > 0 && scrollRect.bottom > 0 && scrollRect.top < window.innerHeight;
+    });
+    if (!source) {
+      clearHeaderMirror();
+      return;
+    }
+
+    const scroller = source.closest(".table-scroll");
+    const header = source.tHead;
+    const scrollRect = scroller.getBoundingClientRect();
+    const sourceRect = source.getBoundingClientRect();
+    const sourceCells = [...header.rows[0].cells];
+    const widths = sourceCells.map((cell) => cell.getBoundingClientRect().width);
+    if (activeHeaderSource !== source) {
+      mirrorTable.className = `${source.className} ads-sticky-header-table`;
+      mirrorTable.replaceChildren(header.cloneNode(true));
+      activeHeaderSource = source;
+    }
+    const mirrorCells = [...mirrorTable.rows[0].cells];
+    mirrorTable.style.width = `${sourceRect.width}px`;
+    mirrorTable.style.minWidth = `${sourceRect.width}px`;
+    mirrorTable.style.maxWidth = `${sourceRect.width}px`;
+    mirrorCells.forEach((cell, index) => {
+      const width = widths[index] || 0;
+      cell.style.boxSizing = "border-box";
+      cell.style.width = `${width}px`;
+      cell.style.minWidth = `${width}px`;
+      cell.style.maxWidth = `${width}px`;
+    });
+    const headerHeight = header.getBoundingClientRect().height;
+    headerMirror.style.left = `${scrollRect.left + scroller.clientLeft}px`;
+    headerMirror.style.top = `${Math.min(0, sourceRect.bottom - headerHeight)}px`;
+    headerMirror.style.width = `${scroller.clientWidth}px`;
+    headerMirror.style.height = `${headerHeight}px`;
+    mirrorTable.style.transform = `translateX(${-scroller.scrollLeft}px)`;
+    headerMirror.hidden = false;
+  };
+  const scheduleHeaderRefresh = () => {
+    if (!headerFrame) headerFrame = requestAnimationFrame(refreshHeaderMirror);
+  };
+  window.addEventListener("scroll", scheduleHeaderRefresh, { passive: true });
+  window.addEventListener("resize", scheduleHeaderRefresh, { passive: true });
+  root.addEventListener("scroll", scheduleHeaderRefresh, true);
+  const headerResizeObserver = new ResizeObserver(scheduleHeaderRefresh);
+  headerTables().forEach((table) => {
+    headerResizeObserver.observe(table);
+    headerResizeObserver.observe(table.closest(".table-scroll"));
+  });
+  const headerMutationObserver = new MutationObserver(scheduleHeaderRefresh);
+  headerMutationObserver.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "open"] });
+
   const form = root.querySelector("[data-ads-filters]");
   const accountSelect = root.querySelector("[data-account-select]");
   const dateFrom = root.querySelector("[data-date-from]");
@@ -360,6 +438,7 @@ if (root) {
   const detailSection = root.querySelector("[data-detail]");
   const detailStatus = root.querySelector("[data-detail-status]");
   const showDetail = (campaign) => {
+    clearHeaderMirror();
     detailSection.hidden = false;
     detailSection.setAttribute("aria-busy", "true");
     selectedTitle.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
@@ -553,6 +632,7 @@ if (root) {
   dateTo.value = yesterday;
   dateFrom.value = shiftDate(yesterday, -13);
   const invalidateSnapshot = () => {
+    clearHeaderMirror();
     cancelSnapshot();
     reportSequence += 1;
     currentReport = null;
@@ -591,11 +671,13 @@ if (root) {
   });
   root.querySelectorAll("[data-detail-view]").forEach((button) => {
     button.addEventListener("click", () => {
+      clearHeaderMirror();
       for (const panel of root.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== button.dataset.detailView;
       root.querySelectorAll("[data-detail-view]").forEach((tab) => tab.setAttribute("aria-pressed", String(tab === button)));
     });
   });
   root.querySelector("[data-return-campaign]").addEventListener("click", () => {
+    clearHeaderMirror();
     reportSequence += 1;
     const focusId = selectedCampaignId;
     selectedCampaignId = "";
