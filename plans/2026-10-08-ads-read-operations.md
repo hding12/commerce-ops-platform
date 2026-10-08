@@ -32,4 +32,6 @@ commerce-ops ads access revoke --username EXAMPLE_USER --account-key EXAMPLE_ACC
 
 现有 `deploy update` 不负责升级 schema。部署必须有管理 shell，按既有受控流程先维护/一致备份，再升级 schema 24→25，验证旧表和迁移台账、integrity/FK，构建与部署医生检查通过后重新核对原写入授权。不能用受限 commerce-machine 隧道执行部署，也不能只换代码导致旧 schema 服务不可用。
 
+Linux 构建使用 `UV_PYTHON_PREFERENCE=only-system UV_NO_CACHE=1 bash deploy/commerce-ops/build-release.sh <release-dir>`：避免 venv 指向服务账号不可遍历的管理用户目录，以及路径包旧 wheel 缓存。部署前用服务账号执行 `--version`，并逐文件核对安装包与 Git 源码；不能只看构建退出码。
+
 恢复时应先恢复与备份 schema 匹配的软件和数据；旧代码遇到 schema25 会拒绝运行，不能只回滚源码。当前本地验收不等于服务器已部署，实际部署版本以单独部署证据为准。

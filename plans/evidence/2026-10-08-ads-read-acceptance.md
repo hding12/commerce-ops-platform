@@ -30,10 +30,19 @@
 
 浏览器验证页面交互；实际 Application/SQLite/transport 全链路由生产组合集成测试补齐，未把合成界面数据当作真实店铺验收。
 
-## 上线待办
+## 生产部署补充（2026-10-08）
 
-尚缺管理 shell 连接入口（已向用户询问）。目前仅定位到无 shell 的受限机机访问隧道。生产部署需先备份，再按受控 schema24→25 升级流程验证旧表/台账/integrity/FK，执行 Linux 构建测试及部署/写授权复核；现有deploy update本身不迁移数据库。不能只替换代码。
+用户要求回查历史后，从此前实际部署记录恢复管理 SSH；不再把受限机器隧道当作唯一入口。最终运行版本 `8f6a0245658ac4d671c8a6a55d7de5d554c3e88e`，release `ads-read-8f6a024`，schema25。
 
-账号授权默认不扩展：上线后Admin可查询，非Admin须明确指定账号grant。实际店铺 Product Ads 是否开通、应用读取权限及实际返回数据尚未在生产验证。
+- 远端 Linux：最终明确范围 314 passed，退出0。证据 `/var/lib/commerce-ops-evidence/ads-read-8f6a024/artifacts/tests.json` 与 `tests.log`。历史迁移测试固定 v23/v24 的位置检查，避免追加版本破坏历史不变性断言。
+- 受控维护后备份旧 release、配置与 SQLite，schema24→25；旧表完整内容指纹和历史迁移台账一致，integrity/FK通过。回滚材料目录 `/var/lib/commerce-ops-evidence/ads-read-rollback-9da41f9`（仅服务器受限保存，不复制到仓库）。
+- 首次部署因 uv 管理 Python 位于服务账号不可遍历的 home 目录失败，部署器自动回退；改用 `UV_PYTHON_PREFERENCE=only-system` 后服务账号执行验证通过。每日指标补丁构建时，逐文件校验拦截旧 wheel 缓存，使用 `UV_NO_CACHE=1` 重建。最终21个安装文件与源码一致。
+- 真实只读 API 发现 DAILY 响应使用 `{results: [...]}`，新增合成失败用例并修复兼容；旧数组响应仍支持。该补丁本地15项测试通过，已包含于最终Linux314项。
+- 部署医生及13项门禁通过，Admin正式 `system enable-writes` 恢复写入。未执行真实广告写入、未改变商品/库存/渠道链接。
+- 本轮按用户授权使用既有凭证解析器查询真实广告数据；未输出凭证正文。仅查看部署相关服务错误日志。生产数据仅留在受限运行态；文档不保存真实店铺或业务数据。
+- 最终真实列表及抽查详情均为 fresh，无警告，每日指标与 CSV 生成正常；`system status` 4项检查零错误零警告，web/worker/caddy均active。
+- 线上浏览器复验受客户端 TLS/访问阻断，未伪称已完成线上浏览器登录；本地真实浏览器交互证据仍适用。受管HTTP入口未登录返回401，保留认证。
+
+账号授权默认不扩展：Admin可查询，非Admin须明确指定账号grant。广告创建/启停等写能力仍等待官方合同。
 
 本轮3个边界任务并行（Application/SQLite、适配器、Web），审查发现并修正权限与报表边界；测试有旧断言修复与定向复查。没有可靠token/费用或对照耗时数据，不报告节省比例。
