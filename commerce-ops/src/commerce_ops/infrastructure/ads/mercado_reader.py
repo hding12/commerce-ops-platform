@@ -326,6 +326,8 @@ class MercadoAdsReader:
         except MercadoAdsReaderError as exc:
             run.warnings.append(f"daily_metrics_failed:{exc.code}")
             daily = None
+        if isinstance(daily, dict):
+            daily = daily.get("results")
         if isinstance(daily, list):
             for row in daily:
                 if not isinstance(row, dict) or not isinstance(row.get("date"), str):

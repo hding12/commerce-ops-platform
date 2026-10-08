@@ -87,7 +87,9 @@ def test_campaign_list_is_paged_and_returns_only_normalized_fields() -> None:
     assert [query.get("offset") for query in queries[1:3]] == [["0"], ["1"]]
 
 
-def test_campaign_detail_is_verified_then_groups_members_and_daily_are_returned() -> None:
+@pytest.mark.parametrize("wrapped_daily", [False, True])
+def test_campaign_detail_is_verified_then_groups_members_and_daily_are_returned(wrapped_daily: bool) -> None:
+    daily_rows = [{"date": "2026-10-08", "clicks": 0, "cost": None, "roas": 0, "acos": None}]
     reader_, _, transport = reader(
         [
             response({"advertisers": [{"advertiser_id": 7, "site_id": "MLC"}]}),
@@ -96,7 +98,7 @@ def test_campaign_detail_is_verified_then_groups_members_and_daily_are_returned(
             response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [{"id": 21, "campaign_id": 11, "advertiser_id": 7, "ad_group_type": "FAMILY", "ad_group_external_id": "family-1", "title": "Family", "status": "ACTIVE", "metrics": {"prints": 2}}]}),
             response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [{"item_id": "MLC100", "campaign_id": 11, "ad_group_id": 21, "title": "Item", "status": "active", "price": 0, "currency_id": "CLP", "metrics": {"clicks": 0}}]}),
             response({"id": "MLC100", "secure_thumbnail": "https://http2.mlstatic.com/image-I.jpg", "thumbnail": "http://http2.mlstatic.com/image-I.jpg", "permalink": "https://articulo.mercadolibre.cl/MLC-100"}),
-            response([{"date": "2026-10-08", "clicks": 0, "cost": None, "roas": 0, "acos": None}]),
+            response({"results": daily_rows} if wrapped_daily else daily_rows),
         ]
     )
 
