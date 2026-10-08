@@ -15,7 +15,8 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from commerce_ops.application.channel.adapter import PreflightResult
+from commerce_ops.application.channel.adapter import ListingUpdateResult, PreflightResult
+from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from mercado_ops.adapters.v2 import (
     ChannelError as _MercadoChannelError,
@@ -24,7 +25,14 @@ from mercado_ops.adapters.v2 import (
 
 from commerce_ops.application.channel.accounts import Channel
 
-from .bridge import ChannelAdapterBridge
+from .bridge import (
+    ChannelAdapterBridge,
+    ChannelBridgeError,
+    ChannelBridgeTransportError,
+    _channel_error_from_doc,
+    _doc,
+    _uncertain_reason_from_doc,
+)
 
 _MERCADO_FAILURE_TYPES: tuple[type[BaseException], ...] = (_MercadoChannelError,)
 _MERCADO_TRANSPORT_TYPES: tuple[type[BaseException], ...] = (_MercadoUncertainTransportError,)
@@ -91,3 +99,35 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
                 item = replace(item, check="category_schema")
             items.append(item)
         return replace(result, items=tuple(items))
+
+    def delete_forbidden_listing(self, account, listing, payload) -> ListingUpdateResult:
+        """执行受限 forbidden 删除，并重新构造平台冻结结果 DTO。"""
+        return self._run_delete_operation("delete_forbidden_listing", account, listing, payload)
+
+    def read_listing_deletion(self, account, listing) -> ListingUpdateResult:
+        """只读核验受限 listing 的删除状态。"""
+        return self._run_delete_operation("read_listing_deletion", account, listing)
+
+    def _run_delete_operation(self, method_name: str, *args) -> ListingUpdateResult:
+        method = getattr(self._adapter, method_name, None)
+        if not callable(method):
+            raise InvalidArgumentError(
+                "channel adapter lacks the forbidden deletion operation",
+                details={"field": "adapter", "reason": "missing_method"},
+            )
+        try:
+            result = method(*args)
+        except self._failure_types as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except self._transport_types as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        doc = _doc(result)
+        if not isinstance(doc, dict):
+            raise InvalidArgumentError(
+                "channel deletion operation returned an invalid result",
+                details={"field": "result", "reason": "invalid_result"},
+            )
+        return ListingUpdateResult(
+            external_listing_id=doc["external_listing_id"],
+            platform_status=doc.get("platform_status"),
+        )

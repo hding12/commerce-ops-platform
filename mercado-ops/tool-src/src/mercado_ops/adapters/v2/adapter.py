@@ -86,6 +86,8 @@ from .transport import (
 _MERCADO_LIBRE = "mercado_libre"
 _OPERATION_CREATE = "create"
 _OPERATION_UPDATE = "update"
+_FORBIDDEN_DELETE_SCHEMA = "mercado.forbidden-delete.v1"
+_MELI_ITEM_ID_RE = re.compile(r"^MLC[0-9]+$")
 
 
 def _stable_uncertain_message(reason: UncertainReasonKind) -> str:
@@ -111,8 +113,25 @@ class MercadoChannelAdapter:
         token_provider: TokenProvider | None = None,
         api_base_url: str = DEFAULT_API_BASE_URL,
         site_id: str = DEFAULT_SITE_ID,
+        forbidden_delete_targets: tuple[tuple[str, str], ...] = (),
     ) -> None:
+        if not isinstance(forbidden_delete_targets, tuple) or len(forbidden_delete_targets) > 10:
+            raise ValueError("forbidden_delete_targets must be a tuple of at most 10 targets")
+        normalized_targets: set[tuple[str, str]] = set()
+        for target in forbidden_delete_targets:
+            if (
+                not isinstance(target, tuple)
+                or len(target) != 2
+                or not all(isinstance(value, str) and value and value == value.strip() for value in target)
+                or any(ch.isspace() or ch in "*?[]" for ch in target[0])
+                or not _MELI_ITEM_ID_RE.fullmatch(target[1])
+            ):
+                raise ValueError("forbidden_delete_targets contains an invalid exact target")
+            normalized_targets.add((target[0], target[1]))
+        if len(normalized_targets) != len(forbidden_delete_targets):
+            raise ValueError("forbidden_delete_targets must not contain duplicates")
         self._site_id = site_id
+        self._forbidden_delete_targets = frozenset(normalized_targets)
         self._token_provider = token_provider
         self._client = MeliClient(
             transport=transport,
@@ -621,7 +640,19 @@ class MercadoChannelAdapter:
                 code="account_disabled",
             )
         external_id = self._listing_external_id(listing)
+        if getattr(payload, "payload_schema_version", None) == _FORBIDDEN_DELETE_SCHEMA:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "forbidden deletion payload is only accepted by the dedicated operation",
+                code="forbidden_delete_requires_dedicated_operation",
+            )
         payload_doc = self._decode_payload(payload)
+        if self._contains_deleted_key(payload_doc):
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "generic listing updates cannot change deletion state",
+                code="deleted_field_forbidden",
+            )
         self._raise_on_guard_failures(payload_doc, operation=_OPERATION_UPDATE)
         self._validate_member_variation_counts(listing, payload_doc)
         try:
@@ -646,6 +677,146 @@ class MercadoChannelAdapter:
         return ListingUpdateResult(
             external_listing_id=external_id,
             platform_status=platform_status if isinstance(platform_status, str) else None,
+        )
+
+    def delete_forbidden_listing(
+        self,
+        account: ChannelAccountView,
+        listing: ChannelListingView,
+        payload: FrozenPayloadView,
+    ) -> ListingUpdateResult:
+        """只删除构造时显式授权的、处于 forbidden review 的精确 listing。"""
+        self._require_mercado_account(account)
+        if not self._account_enabled(account):
+            raise ChannelError(ChannelFailureKind.ACCOUNT, "account is disabled locally", code="account_disabled")
+        external_id = self._listing_external_id(listing)
+        self._require_delete_target(account, listing, external_id)
+        payload_doc = self._decode_payload(payload)
+        if getattr(payload, "payload_schema_version", None) != _FORBIDDEN_DELETE_SCHEMA or payload_doc != {"deleted": "true"}:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "forbidden deletion requires its exact frozen schema and payload",
+                code="forbidden_delete_payload_invalid",
+            )
+
+        try:
+            current = self._client.get_item(external_id, credential_ref=account.credential_ref)
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except HttpFailure as exc:
+            raise self._channel_error_from_http(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        self._require_exact_listing_id(current, external_id, phase="before_delete")
+        status = current.get("status")
+        sub_status = current.get("sub_status")
+        if status == "deleted" or (isinstance(sub_status, list) and "deleted" in sub_status):
+            return ListingUpdateResult(external_listing_id=external_id, platform_status="deleted")
+        if status != "under_review" or not isinstance(sub_status, list) or "forbidden" not in sub_status:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "listing is not under forbidden review and cannot be deleted by this operation",
+                code="forbidden_delete_state_rejected",
+            )
+
+        try:
+            self._client.put_item(external_id, {"deleted": "true"}, credential_ref=account.credential_ref)
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except HttpFailure as exc:
+            raise self._channel_error_from_http(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+
+        try:
+            final = self._client.get_item(external_id, credential_ref=account.credential_ref)
+        except (CredentialFailure, HttpFailure, TransportFailure) as exc:
+            raise self._deletion_outcome_unknown("listing deletion read-back failed") from exc
+        final_sub_status = final.get("sub_status")
+        if (
+            final.get("id") != external_id
+            or not isinstance(final_sub_status, list)
+            or "deleted" not in final_sub_status
+        ):
+            raise self._deletion_outcome_unknown("listing deletion could not be verified")
+        return ListingUpdateResult(external_listing_id=external_id, platform_status="deleted")
+
+    def read_listing_deletion(
+        self, account: ChannelAccountView, listing: ChannelListingView
+    ) -> ListingUpdateResult:
+        """精确白名单 listing 的只读删除对账；平台 404 不代表已删除。"""
+        self._require_mercado_account(account)
+        external_id = self._listing_external_id(listing)
+        self._require_delete_target(account, listing, external_id)
+        try:
+            item = self._client.get_item(external_id, credential_ref=account.credential_ref)
+        except CredentialFailure as exc:
+            raise self._channel_error_from_credential(exc) from exc
+        except HttpFailure as exc:
+            raise self._channel_error_from_http(exc) from exc
+        except TransportFailure as exc:
+            raise self._uncertain_from_transport(exc) from exc
+        self._require_exact_listing_id(item, external_id, phase="deletion_read")
+        status = item.get("status")
+        sub_status = item.get("sub_status")
+        normalized_status = (
+            "deleted"
+            if status == "deleted" or (isinstance(sub_status, list) and "deleted" in sub_status)
+            else status if isinstance(status, str) else None
+        )
+        return ListingUpdateResult(
+            external_listing_id=external_id,
+            platform_status=normalized_status,
+        )
+
+    def _require_delete_target(
+        self, account: ChannelAccountView, listing: ChannelListingView, external_id: str
+    ) -> None:
+        account_key = getattr(account, "channel_account_key", None)
+        listing_account_key = getattr(listing, "channel_account_key", None)
+        if listing_account_key != account_key:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "listing does not belong to the selected channel account",
+                code="listing_account_mismatch",
+            )
+        target = (account_key, external_id)
+        if target not in self._forbidden_delete_targets:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "listing is outside the explicit forbidden deletion allowlist",
+                code="forbidden_delete_target_not_allowed",
+            )
+
+    @staticmethod
+    def _contains_deleted_key(value: Any) -> bool:
+        if isinstance(value, Mapping):
+            return any(
+                (isinstance(key, str) and key.casefold() == "deleted")
+                or MercadoChannelAdapter._contains_deleted_key(child)
+                for key, child in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(MercadoChannelAdapter._contains_deleted_key(child) for child in value)
+        return False
+
+    @staticmethod
+    def _require_exact_listing_id(item: Mapping[str, Any], external_id: str, *, phase: str) -> None:
+        if item.get("id") != external_id:
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "channel returned a different listing identity",
+                code="listing_identity_mismatch",
+                details={"phase": phase},
+            )
+
+    @staticmethod
+    def _deletion_outcome_unknown(message: str) -> UncertainTransportError:
+        return UncertainTransportError(
+            UncertainReasonKind.RESPONSE_LOST,
+            message,
+            method="PUT",
+            endpoint="items/{id}",
         )
 
     # ------------------------------------------------------------------
