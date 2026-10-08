@@ -1,0 +1,495 @@
+"""Bounded GET-only Mercado Libre sales gateway.
+
+Only explicitly selected order, shipment, item and label fields leave this
+module. Responses are treated as untrusted input and buyer/contact data is
+never copied to public results or safe exceptions.
+"""
+from __future__ import annotations
+
+import json
+import re
+import socket
+import ssl
+from collections.abc import Mapping
+from time import monotonic
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from mercado_ops.adapters.v2.transport import HttpFailure, TransportFailure
+
+_ROOT = "https://api.mercadolibre.com"
+_MAX_PAGE = 50
+_MAX_CALLS = 160
+_MAX_SECONDS = 45.0
+_MAX_REQUEST_SECONDS = 10.0
+_MAX_JSON_BYTES = 8 * 1024 * 1024
+_MAX_PDF_BYTES = 12 * 1024 * 1024
+_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class MercadoSalesReaderError(Exception):
+    """Stable safe error; never includes tokens, response bodies, or PII."""
+
+    def __init__(self, code: str, *, http_status: int | None = None) -> None:
+        self.code = code
+        self.http_status = http_status
+        super().__init__(code.replace("_", " "))
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+class _BoundedPdfTransport:
+    """Fixed-host PDF GET with redirects disabled and a hard response cap."""
+
+    def request(self, method: str, url: str, *, headers: Mapping[str, str], body_bytes: bytes | None,
+                timeout_seconds: float | None = None):
+        parsed = urlsplit(url)
+        if method != "GET" or body_bytes is not None or parsed.scheme != "https" or parsed.netloc != "api.mercadolibre.com":
+            raise MercadoSalesReaderError("invalid_label_request")
+        request = Request(url, method="GET", headers=dict(headers))
+        opener = build_opener(_NoRedirect())
+        try:
+            with opener.open(request, timeout=timeout_seconds or _MAX_REQUEST_SECONDS) as response:
+                status = int(response.status)
+                body = response.read(_MAX_PDF_BYTES + 1)
+                if len(body) > _MAX_PDF_BYTES:
+                    raise MercadoSalesReaderError("label_response_too_large")
+                response_headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
+                return _BinaryExchange(status, response_headers, body)
+        except HTTPError as exc:
+            raise HttpFailure(int(exc.code), b"", method=method, endpoint="shipment_labels") from None
+        except (TimeoutError, socket.timeout) as exc:
+            raise TransportFailure("timeout", "request timed out", method=method, endpoint="shipment_labels") from exc
+        except (ssl.SSLError, URLError, OSError) as exc:
+            raise TransportFailure("disconnect", "request failed", method=method, endpoint="shipment_labels") from exc
+
+
+class _BinaryExchange:
+    def __init__(self, status: int, headers: Mapping[str, str], body_bytes: bytes) -> None:
+        self.status, self.headers, self.body_bytes = status, headers, body_bytes
+
+
+class MercadoSalesReader:
+    """Seller-scoped order, shipment, item-picture and label reader."""
+
+    def __init__(self, token_provider: object, transport: object, *, label_transport: object | None = None) -> None:
+        if not callable(getattr(token_provider, "token_for", None)):
+            raise TypeError("token_provider must provide token_for(ref)")
+        if not callable(getattr(transport, "request", None)):
+            raise TypeError("transport must provide request(method, url, ...)")
+        if label_transport is not None and not callable(getattr(label_transport, "request", None)):
+            raise TypeError("label_transport must provide request(method, url, ...)")
+        self._tokens = token_provider
+        self._transport = transport
+        self._label_transport = label_transport or _BoundedPdfTransport()
+
+    def fetch_orders(self, account: object, *, date_from: str, date_to: str, offset: int = 0,
+                     limit: int = 50, updated_since: str | None = None) -> dict[str, Any]:
+        self._validate_account(account)
+        self._validate_dates(date_from, date_to, updated_since)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise MercadoSalesReaderError("invalid_paging")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_PAGE:
+            raise MercadoSalesReaderError("invalid_paging")
+        run = self._run(account)
+        seller = self._seller(run)
+        params: dict[str, Any] = {
+            "seller": seller, "order.date_created.from": date_from,
+            "order.date_created.to": date_to, "offset": offset, "limit": limit,
+        }
+        if updated_since is not None:
+            params["order.date_last_updated.from"] = updated_since
+            params["order.date_last_updated.to"] = date_to
+        result = self._get_json(run, "/orders/search", params)
+        if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+            raise MercadoSalesReaderError("invalid_order_search_response")
+        paging = result.get("paging") if isinstance(result.get("paging"), dict) else {}
+        response_offset = _int_or_none(paging.get("offset"))
+        total = _int_or_none(paging.get("total"))
+        if response_offset != offset or total is None or len(result["results"]) > limit:
+            raise MercadoSalesReaderError("invalid_order_paging")
+        orders = []
+        for raw in result["results"]:
+            if not isinstance(raw, dict):
+                raise MercadoSalesReaderError("invalid_order_row")
+            self._assert_order_owner(raw, seller)
+            if _scalar_id(raw.get("id")) is None:
+                raise MercadoSalesReaderError("invalid_order_row")
+            row = self._order_row(raw, account.channel_account_key)
+            if row["shipment_id"] is None:
+                row["shipment_id"] = self._resolve_order_shipment(run, row["order_id"], row)
+            orders.append(row)
+        return {"orders": orders, "paging": {"total": total, "offset": offset, "limit": limit}}
+
+    def get_order(self, account: object, order_id: object) -> dict[str, Any]:
+        self._validate_account(account)
+        order_id = _safe_numeric_id(order_id)
+        run = self._run(account)
+        seller = self._seller(run)
+        raw = self._get_json(run, f"/orders/{order_id}")
+        if not isinstance(raw, dict) or _scalar_id(raw.get("id")) != order_id:
+            raise MercadoSalesReaderError("invalid_order_response")
+        self._assert_order_owner(raw, seller)
+        row = self._order_row(raw, account.channel_account_key)
+        if row["shipment_id"] is None:
+            row["shipment_id"] = self._resolve_order_shipment(run, row["order_id"], row)
+        return row
+
+    def fetch_shipment(self, account: object, shipment_id: object) -> dict[str, Any]:
+        self._validate_account(account)
+        shipment_id = _safe_numeric_id(shipment_id)
+        run = self._run(account)
+        seller = self._seller(run)
+        raw = self._get_json(run, f"/shipments/{shipment_id}")
+        if not isinstance(raw, dict) or _scalar_id(raw.get("id")) != shipment_id:
+            raise MercadoSalesReaderError("invalid_shipment_response")
+        owner = _shipment_owner(raw)
+        if owner != seller:
+            raise MercadoSalesReaderError("shipment_not_owned")
+        warnings: list[str] = []
+        history: list[dict[str, Any]] = []
+        try:
+            history_raw = self._get_json(run, f"/shipments/{shipment_id}/history")
+            if isinstance(history_raw, list):
+                for event in history_raw:
+                    if isinstance(event, dict):
+                        history.append({"status": _text(event.get("status")), "substatus": _text(event.get("substatus")),
+                                        "date": _text(event.get("date"))})
+            else:
+                warnings.append("history_unavailable")
+        except MercadoSalesReaderError:
+            warnings.append("history_unavailable")
+        if not history:
+            for event in raw.get("substatus_history", []) if isinstance(raw.get("substatus_history"), list) else []:
+                if isinstance(event, dict):
+                    history.append({"status": _text(event.get("status")), "substatus": _text(event.get("substatus")),
+                                    "date": _text(event.get("date"))})
+        status_history = raw.get("status_history") if isinstance(raw.get("status_history"), dict) else {}
+        for key, event_date in status_history.items():
+            if isinstance(key, str) and key.startswith("date_") and _text(event_date):
+                history.append({"status": key[5:], "substatus": None, "date": _text(event_date)})
+        if not history:
+            warnings.append("history_unavailable")
+        logistic = raw.get("logistic") if isinstance(raw.get("logistic"), dict) else {}
+        sla: dict[str, Any] = {}
+        if raw.get("status") != "cancelled" and logistic.get("type") != "fulfillment":
+            try:
+                sla_response = self._get_json(run, f"/shipments/{shipment_id}/sla")
+                if isinstance(sla_response, dict):
+                    sla = sla_response
+                else:
+                    warnings.append("sla_unavailable")
+            except MercadoSalesReaderError:
+                warnings.append("sla_unavailable")
+        result = {
+            "shipment_id": shipment_id, "status": _text(raw.get("status")),
+            "substatus": _text(raw.get("substatus")), "logistic_type": _text(logistic.get("type")),
+            "mode": _text(logistic.get("mode")), "tracking_number": _text(raw.get("tracking_number")),
+            "tracking_method": _text(raw.get("tracking_method")), "date_created": _text(raw.get("date_created")),
+            "last_updated": _text(raw.get("last_updated")),
+            "expected_dispatch_date": _text(sla.get("expected_date")),
+            "sla_status": _text(sla.get("status")), "history": history,
+        }
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def fetch_item_picture(self, account: object, item_id: object, variation_id: object | None = None) -> dict[str, Any]:
+        self._validate_account(account)
+        item_id = _safe_id(item_id)
+        variation_id = _safe_id(variation_id) if variation_id is not None else None
+        run = self._run(account)
+        seller = self._seller(run)
+        raw = self._get_json(run, f"/items/{item_id}")
+        if not isinstance(raw, dict) or _scalar_id(raw.get("id")) != item_id:
+            raise MercadoSalesReaderError("invalid_item_response")
+        if _scalar_id(raw.get("seller_id")) != seller:
+            raise MercadoSalesReaderError("item_not_owned")
+        pictures = raw.get("pictures") if isinstance(raw.get("pictures"), list) else []
+        selected_ids: list[str] | None = None
+        if variation_id is not None:
+            variations = raw.get("variations") if isinstance(raw.get("variations"), list) else []
+            variation = next((v for v in variations if isinstance(v, dict) and _scalar_id(v.get("id")) == variation_id), None)
+            if variation is None:
+                return {"url": None, "source": "current_channel", "reason": "variation_not_found"}
+            ids = variation.get("picture_ids") if isinstance(variation.get("picture_ids"), list) else []
+            selected_ids = list(dict.fromkeys(str(v) for v in ids if _scalar_id(v) is not None))
+            if not selected_ids:
+                return {"url": None, "source": "current_channel", "reason": "variation_picture_unavailable"}
+        if selected_ids is None:
+            candidates = (picture for picture in pictures if isinstance(picture, dict))
+        else:
+            by_id = {_scalar_id(picture.get("id")): picture for picture in pictures
+                     if isinstance(picture, dict) and _scalar_id(picture.get("id")) is not None}
+            candidates = (by_id[picture_id] for picture_id in selected_ids if picture_id in by_id)
+        for picture in candidates:
+            url = _safe_picture_url(picture.get("secure_url") or picture.get("url"))
+            if url:
+                return {"url": url, "source": "current_channel", "reason": None}
+        return {"url": None, "source": "current_channel", "reason": "picture_unavailable"}
+
+    def download_labels(self, account: object, shipment_ids: object) -> bytes:
+        self._validate_account(account)
+        if not isinstance(shipment_ids, (list, tuple)) or not 1 <= len(shipment_ids) <= _MAX_PAGE:
+            raise MercadoSalesReaderError("invalid_shipment_ids")
+        ids = [_safe_numeric_id(v) for v in shipment_ids]
+        if len(set(ids)) != len(ids):
+            raise MercadoSalesReaderError("duplicate_shipment_ids")
+        run = self._run(account)
+        seller = self._seller(run)
+        for sid in ids:
+            shipment = self._get_json(run, f"/shipments/{sid}")
+            if (not isinstance(shipment, dict) or _scalar_id(shipment.get("id")) != sid
+                    or _shipment_owner(shipment) != seller):
+                raise MercadoSalesReaderError("shipment_not_owned")
+            if shipment.get("status") != "ready_to_ship" or shipment.get("substatus") not in {"ready_to_print", "printed"}:
+                raise MercadoSalesReaderError("label_not_ready")
+            logistics = shipment.get("logistic") if isinstance(shipment.get("logistic"), dict) else {}
+            if logistics.get("type") not in {"drop_off", "xd_drop_off", "cross_docking", "self_service"} or logistics.get("mode") != "me2":
+                raise MercadoSalesReaderError("label_logistics_unsupported")
+        url = f"{_ROOT}/shipment_labels?" + urlencode({"shipment_ids": ",".join(ids), "response_type": "pdf"})
+        try:
+            response = self._request(self._label_transport, run, url, label=True)
+        except HttpFailure as exc:
+            raise MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status) from None
+        body = getattr(response, "body_bytes", None)
+        content_type = next((str(value).split(";", 1)[0].strip().lower()
+                             for key, value in getattr(response, "headers", {}).items()
+                             if str(key).lower() == "content-type"), "")
+        if isinstance(body, bytes) and len(body) > _MAX_PDF_BYTES:
+            raise MercadoSalesReaderError("label_response_too_large")
+        if not isinstance(body, bytes):
+            raise MercadoSalesReaderError("invalid_label_pdf")
+        if getattr(response, "status", 0) != 200 or content_type != "application/pdf" or not body.startswith(b"%PDF-") or b"%%EOF" not in body[-2048:]:
+            raise MercadoSalesReaderError("invalid_label_pdf", http_status=getattr(response, "status", None))
+        return body
+
+    def _run(self, account: object) -> dict[str, Any]:
+        try:
+            token = self._tokens.token_for(account.credential_ref)
+        except Exception:
+            raise MercadoSalesReaderError("credential_unavailable") from None
+        if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
+            raise MercadoSalesReaderError("credential_unavailable")
+        return {"token": token, "deadline": monotonic() + _MAX_SECONDS, "calls": 0, "seller": None}
+
+    def _seller(self, run: dict[str, Any]) -> str:
+        if run["seller"] is None:
+            me = self._get_json(run, "/users/me")
+            if not isinstance(me, dict) or _scalar_id(me.get("id")) is None:
+                raise MercadoSalesReaderError("seller_identity_unavailable")
+            run["seller"] = _scalar_id(me.get("id"))
+        return run["seller"]
+
+    def _resolve_order_shipment(self, run: dict[str, Any], order_id: str, row: dict[str, Any]) -> str | None:
+        """Resolve the current forward shipment from the current hosted view."""
+        try:
+            result = self._get_json(run, f"/orders/{_safe_numeric_id(order_id)}/shipments", {"hosted": "true"})
+        except MercadoSalesReaderError:
+            row.setdefault("warnings", []).append("shipment_association_unavailable")
+            return None
+        if result is None:
+            return None
+        candidates = result if isinstance(result, list) else [result] if isinstance(result, dict) else None
+        if candidates is None or any(not isinstance(entry, dict) or _scalar_id(entry.get("id")) is None
+                                     or not isinstance(entry.get("type"), str) for entry in candidates):
+            row.setdefault("warnings", []).append("shipment_association_unavailable")
+            return None
+        forward = [_scalar_id(entry.get("id")) for entry in candidates if entry.get("type") == "forward"]
+        if not forward:
+            return None
+        if any(shipment_id is None for shipment_id in forward) or len(forward) != 1:
+            row.setdefault("warnings", []).append("shipment_association_unavailable")
+            return None
+        return forward[0]
+
+    def _get_json(self, run: dict[str, Any], path: str, params: Mapping[str, Any] | None = None) -> Any:
+        url = _ROOT + path + ("?" + urlencode(params) if params else "")
+        response = self._request(self._transport, run, url)
+        if getattr(response, "status", None) == 204 and path.endswith("/shipments"):
+            return None
+        if getattr(response, "status", None) not in (200, 206):
+            raise MercadoSalesReaderError("upstream_error", http_status=getattr(response, "status", None))
+        body = getattr(response, "body_bytes", b"")
+        if not isinstance(body, bytes) or len(body) > _MAX_JSON_BYTES:
+            raise MercadoSalesReaderError("response_too_large")
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MercadoSalesReaderError("invalid_json_response") from None
+
+    def _request(self, transport: object, run: dict[str, Any], url: str, *, label: bool = False):
+        run["calls"] += 1
+        remaining = run["deadline"] - monotonic()
+        if run["calls"] > _MAX_CALLS or remaining <= 0:
+            raise MercadoSalesReaderError("request_budget_exceeded")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc != "api.mercadolibre.com":
+            raise MercadoSalesReaderError("invalid_api_url")
+        headers = {"Authorization": f"Bearer {run['token']}", "Accept": "application/pdf" if label else "application/json"}
+        if parsed.path.startswith("/shipments/"):
+            headers["x-format-new"] = "true"
+        if re.fullmatch(r"/orders/[0-9]+/shipments", parsed.path):
+            headers["X-New-Domain"] = "true"
+        try:
+            response = transport.request("GET", url, headers=headers, body_bytes=None,
+                                         timeout_seconds=min(_MAX_REQUEST_SECONDS, remaining))
+            status = getattr(response, "status", None)
+            if status not in (200, 206, 204):
+                raise MercadoSalesReaderError(_http_code(status) if isinstance(status, int) else "upstream_error",
+                                              http_status=status if isinstance(status, int) else None)
+            if status == 204 and not parsed.path.endswith("/shipments"):
+                raise MercadoSalesReaderError("upstream_error", http_status=204)
+            if label and status != 200:
+                raise MercadoSalesReaderError("invalid_label_pdf", http_status=status)
+            return response
+        except HttpFailure as exc:
+            raise MercadoSalesReaderError(_http_code(exc.status), http_status=exc.status) from None
+        except (TransportFailure, TimeoutError, OSError):
+            raise MercadoSalesReaderError("upstream_unavailable") from None
+
+    @staticmethod
+    def _validate_account(account: object) -> None:
+        if getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None)) != "mercado_libre":
+            raise MercadoSalesReaderError("unsupported_channel")
+        if getattr(getattr(account, "status", None), "value", getattr(account, "status", None)) != "enabled":
+            raise MercadoSalesReaderError("account_disabled")
+        profile = getattr(account, "config_profile", None) or {}
+        if not isinstance(profile, Mapping) or profile.get("site_id", "MLC") != "MLC":
+            raise MercadoSalesReaderError("unsupported_site")
+        if not isinstance(getattr(account, "credential_ref", None), str) or not account.credential_ref:
+            raise MercadoSalesReaderError("credential_unavailable")
+
+    @staticmethod
+    def _validate_dates(date_from: object, date_to: object, updated_since: object) -> None:
+        from datetime import datetime
+        try:
+            for value in (date_from, date_to):
+                if not isinstance(value, str) or datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is None:
+                    raise ValueError
+            if datetime.fromisoformat(date_from.replace("Z", "+00:00")) > datetime.fromisoformat(date_to.replace("Z", "+00:00")):
+                raise ValueError
+            if updated_since is not None and (not isinstance(updated_since, str) or datetime.fromisoformat(updated_since.replace("Z", "+00:00")).tzinfo is None):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise MercadoSalesReaderError("invalid_date_window") from None
+
+    @staticmethod
+    def _assert_order_owner(order: Mapping[str, Any], seller: str) -> None:
+        owner = _scalar_id(order.get("seller_id"))
+        if owner is None and isinstance(order.get("seller"), dict):
+            owner = _scalar_id(order["seller"].get("id"))
+        if owner != seller:
+            raise MercadoSalesReaderError("order_not_owned")
+
+    @staticmethod
+    def _order_row(order: Mapping[str, Any], account_key: str) -> dict[str, Any]:
+        rows = []
+        for item in order.get("order_items", []) if isinstance(order.get("order_items"), list) else []:
+            if not isinstance(item, dict):
+                raise MercadoSalesReaderError("invalid_order_item")
+            detail = item.get("item") if isinstance(item.get("item"), dict) else {}
+            if _scalar_id(detail.get("id")) is None or _int_or_none(item.get("quantity")) is None:
+                raise MercadoSalesReaderError("invalid_order_item")
+            attrs = detail.get("variation_attributes") if isinstance(detail.get("variation_attributes"), list) else []
+            safe_attrs = [{"name": _text(a.get("name")), "value_name": _text(a.get("value_name"))}
+                          for a in attrs if isinstance(a, dict) and _text(a.get("name")) and _text(a.get("value_name"))]
+            rows.append({"item_id": _scalar_id(detail.get("id")), "variation_id": _scalar_id(detail.get("variation_id")),
+                         "user_product_id": _scalar_id(detail.get("user_product_id")),
+                         "seller_sku": _text(detail.get("seller_sku")) or _text(item.get("seller_sku")),
+                         "title": _text(detail.get("title")), "quantity": _int_or_none(item.get("quantity")),
+                         "unit_price": _number_or_none(item.get("unit_price")),
+                         "currency_id": _text(item.get("currency_id")) or _text(order.get("currency_id")),
+                         "variation_attributes": safe_attrs})
+        payments = order.get("payments") if isinstance(order.get("payments"), list) else []
+        shipping = order.get("shipping") if isinstance(order.get("shipping"), dict) else {}
+        return {"order_id": _scalar_id(order.get("id")), "account_key": account_key, "item_rows": rows,
+                "status": _text(order.get("status")), "date_created": _text(order.get("date_created")),
+                "date_closed": _text(order.get("date_closed")), "date_last_updated": _text(order.get("date_last_updated")),
+                "total_amount": _number_or_none(order.get("total_amount")), "paid_amount": _number_or_none(order.get("paid_amount")),
+                "currency_id": _text(order.get("currency_id")),
+                "payments": [{"status": _text(p.get("status")), "status_detail": _text(p.get("status_detail"))}
+                             for p in payments if isinstance(p, dict)],
+                "shipment_id": _scalar_id(shipping.get("id")), "pack_id": _scalar_id(order.get("pack_id"))}
+
+
+def _safe_id(value: object) -> str:
+    if isinstance(value, bool) or not (isinstance(value, (str, int))):
+        raise MercadoSalesReaderError("invalid_identifier")
+    result = str(value)
+    if not _ID.fullmatch(result):
+        raise MercadoSalesReaderError("invalid_identifier")
+    return result
+
+
+def _safe_numeric_id(value: object) -> str:
+    result = _safe_id(value)
+    if not result.isdigit() or result == "0":
+        raise MercadoSalesReaderError("invalid_identifier")
+    return result
+
+
+def _scalar_id(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    value = str(value)
+    return value if _ID.fullmatch(value) else None
+
+
+def _text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value[:500] if value else None
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        if isinstance(value, str) and not value.isdigit():
+            return None
+        parsed = int(value)
+        return parsed if parsed >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _number_or_none(value: object) -> float | int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if abs(value) < 1e15 else None
+
+
+def _safe_picture_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if len(value) > 2048:
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if (parsed.scheme != "https" or parsed.username or parsed.password or port not in (None, 443)
+            or not (hostname == "mlstatic.com" or hostname.endswith(".mlstatic.com"))
+            or parsed.fragment or any(ord(ch) < 32 for ch in value)):
+        return None
+    return value
+
+
+def _shipment_owner(shipment: Mapping[str, Any]) -> str | None:
+    origin = shipment.get("origin") if isinstance(shipment.get("origin"), dict) else {}
+    sender = shipment.get("sender") if isinstance(shipment.get("sender"), dict) else {}
+    return (_scalar_id(origin.get("sender_id")) or _scalar_id(shipment.get("sender_id"))
+            or _scalar_id(sender.get("id")))
+
+
+def _http_code(status: int) -> str:
+    return {403: "upstream_forbidden", 404: "upstream_not_found", 429: "upstream_rate_limited"}.get(status, "upstream_error")
