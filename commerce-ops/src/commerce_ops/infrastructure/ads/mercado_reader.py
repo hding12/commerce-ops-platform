@@ -65,6 +65,7 @@ _REPORT_METRICS = tuple(dict.fromkeys(
     field.strip()
     for field in (_CAMPAIGN_METRICS + "," + _AD_GROUP_METRICS).split(",")
 ))
+_CAMPAIGN_REPORT_METRICS = tuple(_CAMPAIGN_METRICS.split(","))
 _CAMPAIGN_HEALTH_FIELDS = (
     "impression_share",
     "top_impression_share",
@@ -72,7 +73,7 @@ _CAMPAIGN_HEALTH_FIELDS = (
     "lost_impression_share_by_ad_rank",
     "acos_benchmark",
 )
-_DAILY_REPORT_METRICS = _REPORT_METRICS + _CAMPAIGN_HEALTH_FIELDS
+_DAILY_REPORT_METRICS = _CAMPAIGN_REPORT_METRICS + _CAMPAIGN_HEALTH_FIELDS
 _IDENTITY = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _ITEM_ID = re.compile(r"^MLC[0-9]{1,24}$")
 
