@@ -56,3 +56,25 @@ def test_production_composition_get_read_cache_and_export_end_to_end(tmp_path):
         assert client.get('/api/ads/accounts',headers={X_AUTHENTICATED_USER:'viewer'}).json()['data']==[]
     assert len(transport.calls)==4
     assert all(c['method']=='GET' and c['body'] is None for c in transport.calls)
+
+
+def test_production_snapshot_stream_uses_scoped_transport_without_legacy_io(tmp_path):
+    from test_ads_snapshot_exporter import SnapshotTransport
+    db=SQLiteDatabase(tmp_path/'snapshot.db');db.migrate();_seed(db)
+    resolver=Resolver();transport=SnapshotTransport()
+    service=build_ads_read_service(SimpleNamespace(database=db,channel_store=Accounts(_account())),
+        credential_resolver=resolver,transport=transport,
+        clock=lambda:datetime(2026,9,2,12,tzinfo=timezone.utc))
+    assert not transport.calls and not resolver.refs
+    app=create_app(resolve_user_role=FixedUserAccessResolver({'admin':Role.ADMIN}),
+        csrf_secret='synthetic-integration-secret-123456789',trusted_proxy_hosts={'testclient'},
+        allowed_hosts={'testserver'},ads_services=service)
+    with TestClient(app,headers={X_AUTHENTICATED_USER:'admin'}) as client:
+        response=client.get('/api/ads/export-snapshot',params={'account_key':'ml-one','date_from':'2026-09-01','date_to':'2026-09-01'})
+    assert response.status_code==200
+    events=[json.loads(line) for line in response.text.splitlines()]
+    assert events[-1]['type']=='complete'
+    snapshot=events[-1]['snapshot']
+    assert snapshot['status']=='SUCCESS' and snapshot['raw_responses']==[]
+    assert snapshot['ad_daily_metric_observations'][0]['metric_date']=='2026-09-01'
+    assert resolver.refs==[_account().credential_ref]
