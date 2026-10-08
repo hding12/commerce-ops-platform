@@ -221,7 +221,7 @@ class MercadoAdsReader:
             detail = self._get_json(
                 run,
                 f"/advertising/{_SITE_ID}/product_ads/campaigns/{selected_id}",
-                {"date_from": start.isoformat(), "date_to": end.isoformat(), "metrics": _CAMPAIGN_METRICS},
+                {"date_from": start.isoformat(), "date_to": end.isoformat(), "metrics": _CAMPAIGN_DAILY_METRICS},
             )
         except MercadoAdsReaderError as exc:
             run.warnings.append(f"campaign_detail_failed:{exc.code}")
@@ -700,7 +700,12 @@ def _metrics(value: Any, fields: tuple[str, ...], warnings: list[str] | None = N
 
 def _health(row: Mapping[str, Any], warnings: list[str] | None = None) -> dict[str, Any]:
     nested = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else row
-    return {field: _number_or_none(nested.get(field), warnings) for field in _CAMPAIGN_HEALTH_FIELDS}
+    return {
+        field: _number_or_none(
+            nested[field] if field in nested else row.get(field), warnings
+        )
+        for field in _CAMPAIGN_HEALTH_FIELDS
+    }
 
 
 def _campaign_sort_key(campaign: Mapping[str, Any]) -> tuple[int, float, str]:

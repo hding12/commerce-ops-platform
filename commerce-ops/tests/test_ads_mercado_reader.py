@@ -167,7 +167,10 @@ def test_campaign_detail_is_verified_then_groups_members_and_daily_are_returned(
         [
             response({"advertisers": [{"advertiser_id": 7, "site_id": "MLC"}]}),
             response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [{"id": 11, "name": "Campaign"}]}),
-            response({"id": 11, "name": "Campaign", "status": "active", "budget": 0, "currency_id": "CLP", "metrics": {"clicks": 0}}),
+            response({"id": 11, "name": "Campaign", "status": "active", "budget": 0, "currency_id": "CLP",
+                      "metrics": {"clicks": 0}, "impression_share": 0.12, "top_impression_share": 0.23,
+                      "lost_impression_share_by_budget": 0.34, "lost_impression_share_by_ad_rank": 0.45,
+                      "acos_benchmark": 56}),
             response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [{"id": 21, "campaign_id": 11, "advertiser_id": 7, "ad_group_type": "FAMILY", "ad_group_external_id": "family-1", "title": "Family", "status": "ACTIVE", "metrics": {"prints": 2}}]}),
             response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [{"item_id": "MLC100", "campaign_id": 11, "ad_group_id": 21, "title": "Item", "status": "active", "price": 0, "currency_id": "CLP", "metrics": item_metrics}]}),
             response({"id": "MLC100", "secure_thumbnail": "https://http2.mlstatic.com/image-I.jpg", "thumbnail": "http://http2.mlstatic.com/image-I.jpg", "permalink": "https://articulo.mercadolibre.cl/MLC-100"}),
@@ -181,7 +184,11 @@ def test_campaign_detail_is_verified_then_groups_members_and_daily_are_returned(
     assert report["currency_id"] == "CLP"
     assert report["campaigns"][0]["metrics"]["clicks"] == 0
     assert report["campaigns"][0]["metrics"]["prints"] is None
-    assert report["campaigns"][0]["health"]["acos_benchmark"] is None
+    assert report["campaigns"][0]["health"] == {
+        "impression_share": 0.12, "top_impression_share": 0.23,
+        "lost_impression_share_by_budget": 0.34, "lost_impression_share_by_ad_rank": 0.45,
+        "acos_benchmark": 56,
+    }
     assert report["groups"][0]["metrics"]["prints"] == 2
     assert report["groups"][0]["metrics"]["tacos"] is None
     assert report["items"][0]["id"] == "MLC100"
@@ -194,6 +201,11 @@ def test_campaign_detail_is_verified_then_groups_members_and_daily_are_returned(
     assert report["daily"][0]["metrics"]["impression_share"] is None
     assert all(call["method"] == "GET" for call in transport.calls)
     assert urlsplit(transport.calls[2]["url"]).path.endswith("/campaigns/11")
+    detail_metrics = parse_qs(urlsplit(transport.calls[2]["url"]).query)["metrics"][0].split(",")
+    assert set(detail_metrics) >= {
+        "impression_share", "top_impression_share", "lost_impression_share_by_budget",
+        "lost_impression_share_by_ad_rank", "acos_benchmark",
+    }
     assert urlsplit(transport.calls[-1]["url"]).path.endswith("/campaigns/11")
     member_query = parse_qs(urlsplit(transport.calls[4]["url"]).query)
     assert member_query["date_from"] == ["2026-10-01"]
