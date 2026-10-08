@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 from io import BytesIO
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -9,7 +11,11 @@ from urllib.error import HTTPError
 
 import pytest
 
+import commerce_ops.infrastructure as _commerce_infrastructure
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
+_reader_infrastructure = str(Path(__file__).resolve().parents[1] / "src" / "commerce_ops" / "infrastructure")
+if _reader_infrastructure not in _commerce_infrastructure.__path__:
+    _commerce_infrastructure.__path__.append(_reader_infrastructure)
 from commerce_ops.infrastructure.sales.mercado_reader import (
     MercadoSalesReader, MercadoSalesReaderError, MercadoSalesTransport,
 )
@@ -362,3 +368,135 @@ def test_default_transport_maps_redirect_response_without_reading_error_body(mon
                                          headers={"Authorization": "Bearer fake"}, body_bytes=None)
     assert exc.value.status == 302
     assert exc.value.body_bytes == b""
+
+
+class _IntegrationAccounts:
+    def __init__(self, account_):
+        self._account = account_
+
+    def list_accounts(self):
+        return (self._account,)
+
+    def get_account(self, account_key):
+        return self._account if account_key == self._account.channel_account_key else None
+
+
+class _IntegrationGate:
+    def require_write_allowed(self, context, operation):
+        assert context is not None and operation.startswith("sales.")
+
+    def require_write_allowed_in_transaction(self, context, operation, conn):
+        assert context is not None and operation.startswith("sales.") and conn.in_transaction
+
+
+def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_picture(tmp_path):
+    """Exercise actual core/application/storage against the real reader and a fake API."""
+    import importlib
+
+    core_src = os.environ.get("SALES_CORE_SOURCE")
+    if core_src:
+        core_package = Path(core_src) / "commerce_ops"
+        import commerce_ops.application as application_package
+        import commerce_ops.infrastructure.sqlite as sqlite_package
+        for package, extra in ((application_package, core_package / "application"),
+                               (sqlite_package, core_package / "infrastructure" / "sqlite")):
+            if str(extra) not in package.__path__:
+                package.__path__.append(str(extra))
+    try:
+        SalesService = importlib.import_module("commerce_ops.application.sales").SalesService
+        SQLiteDatabase = importlib.import_module("commerce_ops.infrastructure.sqlite.database").SQLiteDatabase
+        SQLiteSalesRepository = importlib.import_module("commerce_ops.infrastructure.sqlite.sales_repository").SQLiteSalesRepository
+        SQLiteChannelAccountRepository = importlib.import_module("commerce_ops.infrastructure.sqlite.channel_repository").SQLiteChannelAccountRepository
+        sales_migration = importlib.import_module("commerce_ops.infrastructure.sqlite.sales_migration")
+        contracts = importlib.import_module("commerce_ops.application.contracts")
+    except ModuleNotFoundError as exc:
+        pytest.skip(f"integrated Sales core is unavailable in this source tree: {exc.name}")
+
+    database = SQLiteDatabase(tmp_path / "sales-integration.sqlite")
+    database.migrate()
+    conn = database.connect()
+    try:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_orders'").fetchone()
+        if exists is None:
+            with database.transaction(conn):
+                sales_migration.create_sales_tables(conn)
+    finally:
+        conn.close()
+    repo = SQLiteSalesRepository(database)
+    synthetic_account = ChannelAccount(
+        Channel.MERCADO_LIBRE, "synthetic-shop", "Synthetic shop", "synthetic-ref",
+        config_profile={"site_id": "MLC"}, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    account_store = SQLiteChannelAccountRepository(database)
+    account_store.create(synthetic_account)
+    api_order = {
+        "id": "9007199254740993", "seller": {"id": 7}, "status": "paid",
+        "date_created": "2026-10-09T08:00:00Z", "date_closed": "2026-10-09T08:10:00Z",
+        "date_last_updated": "2026-10-09T08:15:00Z", "total_amount": 100, "paid_amount": 100,
+        "currency_id": "CLP", "shipping": {"id": 500},
+        "payments": [{"status": "approved", "status_detail": "accredited", "buyer_email": "must-not-persist"}],
+        "buyer": {"email": "must-not-persist"},
+        "order_items": [{"item": {"id": "MLC123", "variation_id": 7, "user_product_id": "UP-1",
+                                    "seller_sku": "SKU-1", "title": "Synthetic shoe",
+                                    "variation_attributes": [{"name": "Color", "value_name": "Azul", "value_id": "private"}]},
+                          "quantity": 2, "unit_price": 50, "currency_id": "CLP"}],
+    }
+    api_shipment = {
+        "id": 500, "origin": {"sender_id": 7, "address": {"street": "must-not-persist"}},
+        "status": "ready_to_ship", "substatus": "ready_to_print",
+        "date_created": "2026-10-09T08:00:00Z", "last_updated": "2026-10-09T08:20:00Z",
+        "tracking_number": "SYNTHETIC-TRACKING", "tracking_method": "Synthetic carrier",
+        "logistic": {"mode": "me2", "type": "self_service"},
+        "substatus_history": [{"status": "ready_to_ship", "substatus": "ready_to_print", "date": "2026-10-09T08:20:00Z"}],
+    }
+    api_item = {
+        "id": "MLC123", "seller_id": 7,
+        "pictures": [{"id": "p-first", "secure_url": "https://http2.mlstatic.com/first.jpg"},
+                     {"id": "p-variant", "secure_url": "https://http2.mlstatic.com/variant.jpg"}],
+        "variations": [{"id": 7, "picture_ids": ["p-variant", "p-first"]}],
+    }
+    transport = FakeHttpTransport(responses=[
+        response({"id": 7}),
+        response({"paging": {"total": 1, "offset": 0}, "results": [api_order]}),
+        response({"id": 7}),
+        response(api_shipment),
+        response([{"status": "ready_to_ship", "substatus": "ready_to_print", "date": "2026-10-09T08:20:00Z"}]),
+        response({"expected_date": "2026-10-09T16:00:00Z", "status": "on_time"}),
+        response({"id": 7}),
+        response(api_item),
+    ])
+    reader_ = MercadoSalesReader(Tokens(), transport)
+    now = datetime(2026, 10, 9, 12, 0, tzinfo=timezone.utc)
+    service = SalesService(accounts=_IntegrationAccounts(synthetic_account), store=repo, gateway=reader_,
+                           write_gate=_IntegrationGate(), clock=lambda: now)
+    worker = contracts.ExecutionContext("system:sales_sync", contracts.Source.WORKER,
+                                        frozenset({contracts.Capability.READ}), triggered_by="scheduler")
+    sync_result = service.sync_account(worker, "synthetic-shop")
+    assert sync_result["status"] == "complete" and sync_result["orders_seen"] == 1
+    assert all(call["method"] == "GET" and call["body"] is None for call in transport.calls)
+    assert transport.calls[3]["headers"]["x-format-new"] == "true"
+    assert transport.calls[4]["url"].endswith("/shipments/500/history")
+    assert transport.calls[5]["url"].endswith("/shipments/500/sla")
+    assert transport.calls[7]["url"].endswith("/items/MLC123")
+
+    editor = contracts.ExecutionContext("editor", contracts.Source.WEB,
+                                        contracts.capabilities_for_role(contracts.Role.EDITOR))
+    order_page = service.orders(editor, "synthetic-shop", date_from="2026-10-09", date_to="2026-10-09")
+    assert order_page["total"] == 1
+    order = order_page["items"][0]
+    assert order["order_id"] == "9007199254740993" and order["shipment_id"] == "500"
+    assert order["item_rows"][0]["variation_attributes"] == [{"name": "Color", "value_name": "Azul"}]
+    assert order["item_rows"][0]["picture_url"].endswith("variant.jpg")
+    assert "must-not-persist" not in json.dumps(order)
+
+    shipment_page = service.shipments(editor, "synthetic-shop", date_from="2026-10-09", date_to="2026-10-09",
+                                      workbench_only=True)
+    assert shipment_page["total"] == 1
+    shipment = shipment_page["items"][0]
+    assert shipment["shipment_id"] == "500" and shipment["logistic_type"] == "self_service"
+    assert shipment["mode"] == "me2" and shipment["expected_dispatch_date"] == "2026-10-09T16:00:00.000000+00:00"
+    assert shipment["history"][0]["substatus"] == "ready_to_print"
+    detail = service.detail(editor, "synthetic-shop", "9007199254740993")
+    assert detail["shipment"]["shipment_id"] == "500"
+    assert detail["pictures"] == [{"item_id": "MLC123", "variation_id": "7",
+                                    "url": "https://http2.mlstatic.com/variant.jpg"}]
