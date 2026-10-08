@@ -123,7 +123,13 @@ def test_already_deleted_is_success_without_put() -> None:
 
 @pytest.mark.parametrize(
     "snapshot",
-    [item("active", ["forbidden"]), item("under_review", ["other"]), item("under_review", "forbidden")],
+    [
+        item("active", ["forbidden"]),
+        item("under_review", ["other"]),
+        item("under_review", "forbidden"),
+        item("deleted", []),
+        {"id": ITEM_ID, "status": "deleted"},
+    ],
 )
 def test_non_forbidden_state_is_rejected_without_put(snapshot: dict[str, Any]) -> None:
     transport = FakeHttpTransport(responses=[(200, {}, snapshot)])
@@ -173,6 +179,12 @@ def test_read_listing_deletion_reports_status_and_does_not_treat_404_as_deleted(
 
     deleted = FakeHttpTransport(responses=[(200, {}, item("closed", ["deleted"]))])
     assert adapter(deleted).read_listing_deletion(Account(), Listing()).platform_status == "deleted"
+
+    for missing_sub_status in (item("deleted", []), {"id": ITEM_ID, "status": "deleted"}):
+        unverified = FakeHttpTransport(responses=[(200, {}, missing_sub_status)])
+        with pytest.raises(ChannelError) as exc:
+            adapter(unverified).read_listing_deletion(Account(), Listing())
+        assert exc.value.code == "listing_deletion_unverified"
 
     missing = OrderedTransport([HttpFailure(404, b"", method="GET", endpoint="items/{id}")])
     with pytest.raises(ChannelError) as exc:

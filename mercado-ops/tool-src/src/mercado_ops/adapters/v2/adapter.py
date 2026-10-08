@@ -710,7 +710,7 @@ class MercadoChannelAdapter:
         self._require_exact_listing_id(current, external_id, phase="before_delete")
         status = current.get("status")
         sub_status = current.get("sub_status")
-        if status == "deleted" or (isinstance(sub_status, list) and "deleted" in sub_status):
+        if isinstance(sub_status, list) and "deleted" in sub_status:
             return ListingUpdateResult(external_listing_id=external_id, platform_status="deleted")
         if status != "under_review" or not isinstance(sub_status, list) or "forbidden" not in sub_status:
             raise ChannelError(
@@ -759,11 +759,13 @@ class MercadoChannelAdapter:
         self._require_exact_listing_id(item, external_id, phase="deletion_read")
         status = item.get("status")
         sub_status = item.get("sub_status")
-        normalized_status = (
-            "deleted"
-            if status == "deleted" or (isinstance(sub_status, list) and "deleted" in sub_status)
-            else status if isinstance(status, str) else None
-        )
+        if status == "deleted" and not (isinstance(sub_status, list) and "deleted" in sub_status):
+            raise ChannelError(
+                ChannelFailureKind.LISTING,
+                "listing deletion status lacks the required deleted sub-status marker",
+                code="listing_deletion_unverified",
+            )
+        normalized_status = "deleted" if isinstance(sub_status, list) and "deleted" in sub_status else status if isinstance(status, str) else None
         return ListingUpdateResult(
             external_listing_id=external_id,
             platform_status=normalized_status,
