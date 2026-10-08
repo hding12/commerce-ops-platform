@@ -4,9 +4,10 @@ import pytest
 
 from commerce_ops.application.ads.access_service import AdsAccessService
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
-from commerce_ops.application.contracts.errors import ConfigurationError, ConflictError, IdempotencyConflictError, InvalidArgumentError, NotFoundError
+from commerce_ops.application.contracts.errors import ConfigurationError, ConflictError, IdempotencyConflictError, InvalidArgumentError, NotFoundError, PermissionDeniedError
 from commerce_ops.infrastructure.sqlite.ads_read_repository import SQLiteAdsReadRepository
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite import migrations as migration_module
 
 
 class Gate:
@@ -58,6 +59,17 @@ def test_ads_migration_25_and_snapshot_cache_are_idempotent(tmp_path):
         conn.close()
     with pytest.raises(ConfigurationError):
         repo.load_snapshot("ml-one", key)
+
+
+def test_existing_schema_24_upgrades_only_migration_25(tmp_path, monkeypatch):
+    db = SQLiteDatabase(tmp_path / "upgrade.db")
+    complete_registry = migration_module.get_migrations()
+    monkeypatch.setattr(migration_module, "get_migrations", lambda: complete_registry[:-1])
+    assert db.migrate() == tuple(range(1, 25))
+    assert db.schema_version() == 24
+    monkeypatch.setattr(migration_module, "get_migrations", lambda: complete_registry)
+    assert db.migrate() == (25,)
+    assert db.schema_version() == 25
 
 
 def test_admin_grant_cas_audit_and_idempotent_replay(tmp_path):
@@ -123,3 +135,29 @@ def test_revoke_remains_possible_after_user_and_account_are_disabled(tmp_path):
         conn.close()
     result = service.revoke(admin, "reader", "ml-one", expected_revision=1, idempotency_key="revoke")
     assert result["active"] is False and result["revision"] == 2
+
+
+def test_transactional_maintenance_recheck_rolls_back_grant_and_audit(tmp_path):
+    class FlipGate(Gate):
+        def require_write_allowed_in_transaction(self, context, operation, conn):
+            assert conn.in_transaction
+            self.checks += 1
+            raise PermissionDeniedError("maintenance was enabled before commit")
+
+    db = SQLiteDatabase(tmp_path / "ads.db")
+    db.migrate()
+    _seed(db)
+    repo, gate = SQLiteAdsReadRepository(db), FlipGate()
+    service = AdsAccessService(store=repo, write_gate=gate, event_id_factory=lambda: "never-committed")
+    admin = ExecutionContext("operator", Source.CLI, frozenset({Capability.ADMIN}))
+    with pytest.raises(PermissionDeniedError):
+        service.grant(admin, "reader", "ml-one", expected_revision=0, idempotency_key="blocked")
+    assert gate.checks == 2
+    assert repo.can_access("reader", "ml-one") is False
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM ads_account_grants").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM audit_events").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM ads_access_idempotency").fetchone()[0] == 0
+    finally:
+        conn.close()

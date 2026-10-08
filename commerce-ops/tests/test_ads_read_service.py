@@ -116,6 +116,14 @@ def test_csv_has_unique_prefixed_metadata_and_emits_row_for_empty_result():
     assert len(empty_rows) == 1 and empty_rows[0]["query_account_key"] == "ml-one"
 
 
+def test_non_campaign_exports_require_selected_campaign():
+    service = _service()
+    with pytest.raises(InvalidArgumentError) as error:
+        service.export_csv(_context(), "ml-one", date_from="2026-10-01", date_to="2026-10-08", kind="items")
+    assert error.value.details["reason"] == "required_for_export_kind"
+    assert service._gateway.calls == 0
+
+
 def test_query_window_campaign_id_and_gateway_authorization_errors_fail_closed():
     service = _service()
     with pytest.raises(InvalidArgumentError):

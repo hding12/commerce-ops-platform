@@ -118,6 +118,8 @@ class AdsReadService:
                    date_to: str, campaign_id: str | None = None, kind: str = "campaigns") -> str:
         if kind not in _ALLOWED_KINDS:
             raise InvalidArgumentError("unsupported Ads export kind", details={"field": "kind", "reason": "invalid_value"})
+        if kind in {"groups", "items", "daily"} and campaign_id is None:
+            raise InvalidArgumentError("导出广告组、商品或每日数据前必须先选择广告活动。", details={"field": "campaign_id", "reason": "required_for_export_kind"})
         report = self.report(context, account_key, date_from=date_from, date_to=date_to, campaign_id=campaign_id)
         if report["status"] == "error":
             raise InvalidStateError("Ads export is unavailable", details={"reason": "report_unavailable"})
