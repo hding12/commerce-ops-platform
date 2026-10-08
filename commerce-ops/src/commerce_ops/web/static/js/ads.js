@@ -196,7 +196,9 @@ if (root) {
   };
   const renderReport = (report) => {
     currentReport = report;
-    if (!selectedCampaignId) campaignRows = Array.isArray(report.campaigns) ? report.campaigns : [];
+    const incomingCampaigns = Array.isArray(report.campaigns) ? report.campaigns : [];
+    if (!selectedCampaignId) campaignRows = incomingCampaigns;
+    else campaignRows = campaignRows.map((row) => incomingCampaigns.find((incoming) => String(incoming.id) === String(row.id)) || row);
     reportSection.hidden = false;
     updateMeta(report);
     root.querySelectorAll("[data-export]").forEach((button) => {
