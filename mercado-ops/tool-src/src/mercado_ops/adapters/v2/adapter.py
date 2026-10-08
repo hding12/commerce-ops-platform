@@ -626,6 +626,14 @@ class MercadoChannelAdapter:
             platform_status=platform_status if isinstance(platform_status, str) else None,
         )
 
+    def read_inventory_quantity(self, account, listing, internal_sku):
+        from .inventory import read_quantity
+        return read_quantity(self, account, listing, internal_sku)
+
+    def write_inventory_quantity(self, account, listing, internal_sku, quantity, *, expected_quantity=None):
+        from .inventory import write_quantity
+        return write_quantity(self, account, listing, internal_sku, quantity, expected_quantity=expected_quantity)
+
     def update(
         self,
         account: ChannelAccountView,

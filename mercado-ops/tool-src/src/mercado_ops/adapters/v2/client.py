@@ -509,6 +509,26 @@ class MeliClient:
             )
         return doc
 
+    def get_inventory_user_product_items(self, seller_id: int, user_product_id: str, *, credential_ref: str) -> dict[str, Any]:
+        """Read only the links sharing this UP; callers require complete singleton evidence."""
+        import re
+        if type(seller_id) is not int or seller_id <= 0 or not isinstance(user_product_id, str) or not re.fullmatch(r"ML[A-Z]U[0-9]+", user_product_id):
+            raise ValueError("invalid inventory identity")
+        doc = self._request_json("GET", f"/users/{seller_id}/items/search?user_product_id={user_product_id}",
+                                 auth_required=True, credential_ref=credential_ref)
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "inventory links response invalid", method="GET", endpoint="inventory")
+        return doc
+
+    def get_inventory_user_product_stock(self, user_product_id: str, *, credential_ref: str) -> dict[str, Any]:
+        import re
+        if not isinstance(user_product_id, str) or not re.fullmatch(r"ML[A-Z]U[0-9]+", user_product_id):
+            raise ValueError("invalid inventory identity")
+        doc = self._request_json("GET", f"/user-products/{user_product_id}/stock", auth_required=True, credential_ref=credential_ref)
+        if not isinstance(doc, dict):
+            raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "inventory stock response invalid", method="GET", endpoint="inventory")
+        return doc
+
     def get_last_moderation(self, item_id: str, *, credential_ref: str) -> list[Any]:
         """读取单个 listing 最近审核记录；官方路径要求外部 ID 带 ``-ITM``。"""
         doc = self._request_json(
