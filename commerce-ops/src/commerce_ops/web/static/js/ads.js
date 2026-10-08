@@ -12,15 +12,85 @@ if (root) {
   const groups = root.querySelector("[data-groups]");
   const items = root.querySelector("[data-items]");
   const dailyBody = root.querySelector("[data-daily]");
+  const health = root.querySelector("[data-health]");
   const selectedTitle = root.querySelector("[data-selected-title]");
   const selectedHint = root.querySelector("[data-selected-hint]");
   let selectedCampaignId = "";
   let currentReport = null;
   let campaignRows = [];
   let reportSequence = 0;
+  let snapshotController = null;
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
   const metric = (record, key) => text(record?.metrics?.[key]);
+  const rawValue = (value) => value === null || value === undefined ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
+  const apiMetricKeys = [
+    "clicks", "prints", "cost", "cpc", "ctr", "direct_amount", "indirect_amount", "total_amount",
+    "direct_units_quantity", "indirect_units_quantity", "units_quantity", "direct_items_quantity",
+    "indirect_items_quantity", "advertising_items_quantity", "organic_units_quantity", "organic_units_amount",
+    "organic_items_quantity", "acos", "tacos", "sov", "cvr", "roas",
+  ];
+  const metricLabels = {
+    clicks: "点击", prints: "曝光", cost: "花费", cpc: "单次点击成本", ctr: "点击率",
+    direct_amount: "直接销售额", indirect_amount: "间接销售额", total_amount: "总销售额",
+    direct_units_quantity: "直接 units 数量", indirect_units_quantity: "间接 units 数量", units_quantity: "总 units 数量",
+    direct_items_quantity: "直接 items 数量", indirect_items_quantity: "间接 items 数量",
+    advertising_items_quantity: "广告 items 数量", organic_units_quantity: "自然 units 数量",
+    organic_units_amount: "自然 units 金额", organic_items_quantity: "自然 items 数量",
+    acos: "ACOS", tacos: "TACOS", sov: "SOV", cvr: "转化率", roas: "ROAS",
+  };
+  const healthKeys = ["impression_share", "top_impression_share", "lost_impression_share_by_budget", "lost_impression_share_by_ad_rank", "acos_benchmark"];
+  const healthLabels = {
+    impression_share: "展示份额", top_impression_share: "顶部展示份额",
+    lost_impression_share_by_budget: "预算导致的展示损失", lost_impression_share_by_ad_rank: "排名导致的展示损失",
+    acos_benchmark: "ACOS 基准",
+  };
+  const metricEntries = (metrics) => {
+    const source = metrics && typeof metrics === "object" ? metrics : {};
+    return [...apiMetricKeys.map((key) => [key, source[key]]), ...Object.entries(source).filter(([key]) => !apiMetricKeys.includes(key))];
+  };
+  const appendMetricDetails = (parent, metrics, label = "查看全部指标") => {
+    const details = document.createElement("details");
+    details.className = "ads-metric-details";
+    const summary = document.createElement("summary");
+    summary.textContent = label;
+    details.append(summary);
+    const list = document.createElement("dl");
+    for (const [key, value] of metricEntries(metrics)) {
+      const term = document.createElement("dt");
+      term.textContent = metricLabels[key] || key;
+      term.title = key;
+      const description = document.createElement("dd");
+      description.textContent = rawValue(value);
+      list.append(term, description);
+    }
+    if (!list.children.length) {
+      const note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = "暂无指标。";
+      details.append(note);
+    } else details.append(list);
+    parent.append(details);
+  };
+  const appendHealthDetails = (parent, campaign) => {
+    const details = document.createElement("details");
+    details.className = "ads-metric-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "查看 Campaign 健康指标";
+    details.append(summary);
+    const list = document.createElement("dl");
+    for (const key of healthKeys) {
+      const term = document.createElement("dt");
+      term.textContent = healthLabels[key];
+      term.title = key;
+      const value = document.createElement("dd");
+      value.textContent = rawValue(campaign?.health?.[key]);
+      value.title = "API 原值";
+      list.append(term, value);
+    }
+    details.append(list);
+    parent.append(details);
+  };
   const setStatus = (message, tone = "info") => {
     status.textContent = message;
     status.dataset.tone = tone;
@@ -53,6 +123,7 @@ if (root) {
     return year && month && day ? `${day}/${month}/${year}` : text(date);
   };
   const observedTime = (value) => {
+    if (value === null || value === undefined || value === "") return "未知";
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? "未知" : new Intl.DateTimeFormat("zh-CN", {
       timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium",
@@ -104,8 +175,19 @@ if (root) {
   };
   const renderCampaigns = (rows) => {
     campaignsBody.replaceChildren();
-    if (!rows.length) return emptyRow(campaignsBody, 7, "此日期范围内没有广告活动。");
-    for (const campaign of rows) {
+    if (!rows.length) return emptyRow(campaignsBody, 9, "此日期范围内没有广告活动。");
+    const ordered = [...rows].sort((a, b) => {
+      const left = Date.parse(a.date_created || "");
+      const right = Date.parse(b.date_created || "");
+      const validLeft = Number.isFinite(left);
+      const validRight = Number.isFinite(right);
+      if (validLeft !== validRight) return validLeft ? -1 : 1;
+      if (validLeft && left !== right) return right - left;
+      const leftId = String(a.id ?? "");
+      const rightId = String(b.id ?? "");
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+    });
+    for (const campaign of ordered) {
       const row = document.createElement("tr");
       if (String(campaign.id) === selectedCampaignId) row.classList.add("is-selected");
       const nameCell = document.createElement("td");
@@ -114,6 +196,7 @@ if (root) {
       button.className = "ads-campaign-select";
       button.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
       button.addEventListener("click", () => {
+        cancelSnapshot();
         selectedCampaignId = String(campaign.id ?? "");
         renderCampaigns(campaignRows);
         void loadReport();
@@ -121,11 +204,16 @@ if (root) {
       nameCell.append(button);
       row.append(nameCell);
       cell(row, campaign.status);
+      cell(row, observedTime(campaign.date_created));
       cell(row, `${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${text(campaign.budget)}`.trim());
       cell(row, campaign.metrics?.roas);
       cell(row, campaign.roas_target);
       cell(row, campaign.metrics?.clicks);
       cell(row, campaign.metrics?.cost);
+      const metricsCell = document.createElement("td");
+      appendMetricDetails(metricsCell, campaign.metrics);
+      appendHealthDetails(metricsCell, campaign);
+      row.append(metricsCell);
       campaignsBody.append(row);
     }
   };
@@ -176,13 +264,33 @@ if (root) {
       performance.className = "ads-item-performance";
       performance.textContent = `曝光 ${metric(item, "prints")} · 点击 ${metric(item, "clicks")} · 花费 ${metric(item, "cost")} · 销售额 ${metric(item, "total_amount")} · ROAS ${metric(item, "roas")}`;
       copy.append(performance);
+      appendMetricDetails(copy, item.metrics);
       card.append(copy);
       items.append(card);
     }
   };
+  const renderHealth = (campaign) => {
+    health.replaceChildren();
+    const list = document.createElement("dl");
+    list.className = "ads-health-list";
+    for (const key of healthKeys) {
+      const term = document.createElement("dt");
+      term.textContent = healthLabels[key];
+      term.title = key;
+      const value = document.createElement("dd");
+      value.textContent = rawValue(campaign?.health?.[key]);
+      value.title = "API 原值";
+      list.append(term, value);
+    }
+    health.append(list);
+    const note = document.createElement("p");
+    note.className = "muted ads-api-value-note";
+    note.textContent = "API 原值；未换算或添加百分号。";
+    health.append(note);
+  };
   const renderDaily = (rows) => {
     dailyBody.replaceChildren();
-    if (!rows.length) return emptyRow(dailyBody, 6, "没有每日数据。");
+    if (!rows.length) return emptyRow(dailyBody, 7, "没有每日数据。");
     for (const point of rows) {
       const row = document.createElement("tr");
       cell(row, displayDate(point.date));
@@ -191,6 +299,9 @@ if (root) {
       cell(row, metric(point, "cost"));
       cell(row, metric(point, "total_amount"));
       cell(row, metric(point, "roas"));
+      const metricsCell = document.createElement("td");
+      appendMetricDetails(metricsCell, point.metrics);
+      row.append(metricsCell);
       dailyBody.append(row);
     }
   };
@@ -209,6 +320,7 @@ if (root) {
     selectedTitle.textContent = campaign ? text(campaign.name, `活动 ${text(campaign.id)}`) : "活动详情";
     selectedHint.textContent = campaign ? "当前数据来自所选活动。" : "从左侧选择一个活动。";
     renderGroups(Array.isArray(report.groups) ? report.groups : []);
+    renderHealth(campaign);
     renderItems(Array.isArray(report.items) ? report.items : []);
     renderDaily(Array.isArray(report.daily) ? report.daily : []);
     setStatus(report.message || statusLabel(report.status), report.status === "error" ? "error" : report.status);
@@ -280,23 +392,111 @@ if (root) {
     }
   }
 
-  const today = new Date();
-  const start = new Date(today.getTime() - 6 * 24 * 60 * 60 * 1000);
-  dateTo.value = localDate(today);
-  dateFrom.value = localDate(start);
+  const cancelSnapshot = () => {
+    if (snapshotController) snapshotController.abort();
+    snapshotController = null;
+    const cancelButton = root.querySelector("[data-cancel-snapshot]");
+    const exportButton = root.querySelector("[data-export-snapshot]");
+    if (cancelButton) cancelButton.hidden = true;
+    if (exportButton) exportButton.disabled = false;
+  };
+  async function exportSnapshot() {
+    cancelSnapshot();
+    const controller = new AbortController();
+    snapshotController = controller;
+    const exportButton = root.querySelector("[data-export-snapshot]");
+    const cancelButton = root.querySelector("[data-cancel-snapshot]");
+    exportButton.disabled = true;
+    cancelButton.hidden = false;
+    try {
+      assertFilters();
+      const params = new URLSearchParams({ account_key: accountSelect.value, date_from: dateFrom.value, date_to: dateTo.value });
+      const response = await fetch(`/api/ads/export-snapshot?${params}`, { headers: { Accept: "application/x-ndjson" }, signal: controller.signal });
+      if (!response.ok || !response.body) throw new Error("完整 JSON 导出暂时无法开始，请稍后重试。");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let completedSnapshot = null;
+      let streamError = "";
+      const consume = (line) => {
+        if (!line.trim()) return;
+        let event;
+        try { event = JSON.parse(line); } catch { throw new Error("导出响应格式无法识别，未生成文件。"); }
+        if (event.type === "progress") {
+          const message = text(event.message, "正在导出");
+          setStatus(`${message} · 已发起 ${text(event.requests, "…")} 个请求…`);
+        }
+        else if (event.type === "complete") completedSnapshot = event.snapshot;
+        else if (event.type === "error") streamError = text(event.message, "导出失败。");
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) consume(line);
+        if (done) break;
+      }
+      if (buffer.trim()) consume(buffer);
+      if (streamError) throw new Error(streamError);
+      if (!completedSnapshot || typeof completedSnapshot !== "object") throw new Error("导出未完整结束，未生成文件。");
+      if (completedSnapshot.status === "failed") throw new Error(text(completedSnapshot.message, "完整 JSON 导出失败，未生成文件。"));
+      const blob = new Blob([JSON.stringify(completedSnapshot, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `ads-snapshot-${dateFrom.value}-${dateTo.value}.json`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+      const partial = /^partial(?:_|-|$)/i.test(String(completedSnapshot.status || "")) || (Array.isArray(completedSnapshot.warnings) && completedSnapshot.warnings.length > 0);
+      setStatus(partial ? "完整 JSON 已下载，但数据包含部分结果；请查看文件中的警告。" : "完整 JSON 已下载。", partial ? "partial" : "success");
+    } catch (error) {
+      if (snapshotController === controller) {
+        if (error.name === "AbortError") setStatus("完整 JSON 导出已取消。", "info");
+        else setStatus(error.message || "完整 JSON 导出失败，未生成文件。", "error");
+      }
+    } finally {
+      if (snapshotController === controller) cancelSnapshot();
+    }
+  }
+
+  const shiftDate = (date, days) => {
+    const [year, month, day] = date.split("-").map(Number);
+    const shifted = new Date(Date.UTC(year, month - 1, day + days));
+    return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
+  };
+  const yesterday = shiftDate(localDate(new Date()), -1);
+  dateTo.value = yesterday;
+  dateFrom.value = shiftDate(yesterday, -13);
+  const invalidateSnapshot = () => {
+    cancelSnapshot();
+    reportSequence += 1;
+    currentReport = null;
+    reportSection.hidden = true;
+  };
   form.addEventListener("submit", (event) => {
     event.preventDefault();
+    invalidateSnapshot();
     selectedCampaignId = "";
     campaignRows = [];
     void loadReport();
   });
   accountSelect.addEventListener("change", () => {
+    invalidateSnapshot();
     selectedCampaignId = "";
     campaignRows = [];
     void loadReport();
   });
   root.querySelectorAll("[data-export]").forEach((button) => {
     button.addEventListener("click", () => void exportReport(button.dataset.export));
+  });
+  dateFrom.addEventListener("input", invalidateSnapshot);
+  dateTo.addEventListener("input", invalidateSnapshot);
+  root.querySelector("[data-export-snapshot]").addEventListener("click", () => void exportSnapshot());
+  root.querySelector("[data-cancel-snapshot]").addEventListener("click", () => {
+    cancelSnapshot();
+    setStatus("完整 JSON 导出已取消。", "info");
   });
   void loadAccounts();
 }

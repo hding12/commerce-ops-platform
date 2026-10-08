@@ -21,9 +21,11 @@
 .ads-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
 .ads-table th, .ads-table td { padding: .65rem .55rem; border-bottom: 1px solid var(--line, #e3e7ec); text-align: left; vertical-align: top; }
 .ads-table th { color: var(--ink-muted, #59616d); font-size: .78rem; font-weight: 600; white-space: nowrap; }
+.ads-table td { font-variant-numeric: tabular-nums; }
 .ads-table tbody tr.is-selected { background: #f0f5fb; }
 .ads-campaign-select { padding: 0; border: 0; background: none; color: var(--link, #205d9b); font: inherit; font-weight: 650; text-align: left; cursor: pointer; }
 .ads-campaign-select:hover { text-decoration: underline; }
+.ads-campaign-select:focus-visible, .ads-metric-details summary:focus-visible, .ads-export-actions button:focus-visible { outline: 3px solid #3178b8; outline-offset: 2px; border-radius: .2rem; }
 .ads-empty-cell { padding: 1.1rem !important; color: var(--ink-muted, #59616d); text-align: center !important; }
 .table-scroll { overflow-x: auto; }
 .ads-subsection { margin-top: 1.15rem; }
@@ -36,8 +38,16 @@
 .ads-item-card strong { display: block; overflow-wrap: anywhere; font-size: .86rem; }
 .ads-item-card p { margin: .2rem 0 0; color: var(--ink-muted, #59616d); font-size: .8rem; }
 .ads-item-card .ads-item-performance { line-height: 1.5; }
-.ads-daily-table { min-width: 32rem; }
+.ads-metric-details { margin-top: .25rem; font-size: .78rem; }
+.ads-metric-details summary { color: var(--link, #205d9b); cursor: pointer; }
+.ads-metric-details dl, .ads-health-list { display: grid; grid-template-columns: minmax(9rem, 1fr) minmax(5rem, auto); gap: .2rem .7rem; margin: .5rem 0 0; }
+.ads-metric-details dt, .ads-health-list dt { color: var(--ink-muted, #59616d); overflow-wrap: anywhere; }
+.ads-metric-details dd, .ads-health-list dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ads-health-list { grid-template-columns: minmax(13rem, 1fr) minmax(5rem, auto); }
+.ads-api-value-note { margin: .45rem 0 0; }
+.ads-daily-table { min-width: 40rem; }
 .ads-export-panel { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; align-items: center; }
 .ads-export-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+button:disabled { cursor: wait; opacity: .65; }
 @media (max-width: 900px) { .ads-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ads-columns { grid-template-columns: 1fr; } }
 @media (max-width: 520px) { .ads-filters { grid-template-columns: 1fr; } .ads-export-panel { align-items: flex-start; } }

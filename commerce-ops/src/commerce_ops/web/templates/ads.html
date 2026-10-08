@@ -9,7 +9,7 @@
     <div>
       <p class="eyebrow">Mercado Libre</p>
       <h1>广告查询</h1>
-      <p class="muted">当前支持查询与导出。支持近 90 天查询，日期按智利站口径。广告指标可能存在平台统计延迟；页面展示本次查询时间与数据状态。</p>
+      <p class="muted">默认展示智利站最近 14 个完整自然日（截至昨天）。广告指标可能存在平台统计延迟；页面展示本次查询时间与数据状态。</p>
     </div>
     <span class="badge badge-neutral">只读</span>
   </header>
@@ -39,7 +39,7 @@
         </div>
         <div class="table-scroll">
           <table class="ads-table">
-          <thead><tr><th>活动</th><th>状态</th><th>日均预算</th><th>实际 ROAS</th><th>目标 ROAS</th><th>点击</th><th>花费</th></tr></thead>
+          <thead><tr><th>活动</th><th>状态</th><th>创建时间</th><th>日均预算</th><th>实际 ROAS</th><th>目标 ROAS</th><th>点击</th><th>花费</th><th>全部指标</th></tr></thead>
             <tbody data-campaigns></tbody>
           </table>
         </div>
@@ -47,13 +47,16 @@
       <section class="panel ads-detail-panel">
         <div class="section-heading"><div><h2 data-selected-title>活动详情</h2><p class="muted" data-selected-hint>从左侧选择一个活动。</p></div></div>
         <div class="ads-subsection"><h3>广告组</h3><div data-groups class="ads-record-list"></div></div>
+        <div class="ads-subsection"><h3>活动健康指标</h3><div data-health class="ads-health"></div></div>
         <div class="ads-subsection"><h3>推广商品</h3><div data-items class="ads-items"></div></div>
-        <div class="ads-subsection"><h3>每日表现</h3><div class="table-scroll"><table class="ads-table ads-daily-table"><thead><tr><th>日期</th><th>展示</th><th>点击</th><th>花费</th><th>销售额</th><th>ROAS</th></tr></thead><tbody data-daily></tbody></table></div></div>
+        <div class="ads-subsection"><h3>每日表现</h3><div class="table-scroll"><table class="ads-table ads-daily-table"><thead><tr><th>日期</th><th>展示</th><th>点击</th><th>花费</th><th>销售额</th><th>ROAS</th><th>全部指标</th></tr></thead><tbody data-daily></tbody></table></div></div>
       </section>
     </div>
     <section class="panel ads-export-panel">
-      <div><h2>导出当前筛选</h2><p class="muted">CSV 会使用当前账号、日期范围和所选广告活动；广告组、商品与每日数据需先选择活动。</p></div>
+      <div><h2>导出报表</h2><p class="muted">CSV 支持按所选活动导出；完整 JSON 包含当前账号和日期范围内的全部活动，不受所选活动影响。</p></div>
       <div class="ads-export-actions" aria-label="导出报表">
+        <button class="button button-primary" type="button" data-export-snapshot>完整 JSON</button>
+        <button class="button button-secondary" type="button" data-cancel-snapshot hidden>取消 JSON 导出</button>
         <button class="button button-secondary" type="button" data-export="campaigns">广告活动 CSV</button>
         <button class="button button-secondary" type="button" data-export="groups">广告组 CSV</button>
         <button class="button button-secondary" type="button" data-export="items">商品 CSV</button>
