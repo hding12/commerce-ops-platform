@@ -43,30 +43,39 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-class _BoundedPdfTransport:
-    """Fixed-host PDF GET with redirects disabled and a hard response cap."""
+class MercadoSalesTransport:
+    """Fixed-host GET transport for sales JSON and PDFs.
+
+    It never follows redirects, forwards credentials to another origin, sends a
+    body, or reads more than the response-type-specific byte limit.
+    """
 
     def request(self, method: str, url: str, *, headers: Mapping[str, str], body_bytes: bytes | None,
                 timeout_seconds: float | None = None):
         parsed = urlsplit(url)
-        if method != "GET" or body_bytes is not None or parsed.scheme != "https" or parsed.netloc != "api.mercadolibre.com":
-            raise MercadoSalesReaderError("invalid_label_request")
+        if (method != "GET" or body_bytes is not None or parsed.scheme != "https"
+                or parsed.netloc != "api.mercadolibre.com" or parsed.fragment):
+            raise MercadoSalesReaderError("invalid_sales_request")
+        accept = next((str(value).lower() for key, value in headers.items() if str(key).lower() == "accept"), "")
+        is_pdf = "application/pdf" in accept
+        max_bytes = _MAX_PDF_BYTES if is_pdf else _MAX_JSON_BYTES
+        endpoint = parsed.path.rsplit("/", 1)[-1][:64] or "root"
         request = Request(url, method="GET", headers=dict(headers))
         opener = build_opener(_NoRedirect())
         try:
             with opener.open(request, timeout=timeout_seconds or _MAX_REQUEST_SECONDS) as response:
                 status = int(response.status)
-                body = response.read(_MAX_PDF_BYTES + 1)
-                if len(body) > _MAX_PDF_BYTES:
-                    raise MercadoSalesReaderError("label_response_too_large")
+                body = response.read(max_bytes + 1)
+                if len(body) > max_bytes:
+                    raise MercadoSalesReaderError("label_response_too_large" if is_pdf else "response_too_large")
                 response_headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
                 return _BinaryExchange(status, response_headers, body)
         except HTTPError as exc:
-            raise HttpFailure(int(exc.code), b"", method=method, endpoint="shipment_labels") from None
+            raise HttpFailure(int(exc.code), b"", method=method, endpoint=endpoint) from None
         except (TimeoutError, socket.timeout) as exc:
-            raise TransportFailure("timeout", "request timed out", method=method, endpoint="shipment_labels") from exc
+            raise TransportFailure("timeout", "request timed out", method=method, endpoint=endpoint) from exc
         except (ssl.SSLError, URLError, OSError) as exc:
-            raise TransportFailure("disconnect", "request failed", method=method, endpoint="shipment_labels") from exc
+            raise TransportFailure("disconnect", "request failed", method=method, endpoint=endpoint) from exc
 
 
 class _BinaryExchange:
@@ -86,7 +95,7 @@ class MercadoSalesReader:
             raise TypeError("label_transport must provide request(method, url, ...)")
         self._tokens = token_provider
         self._transport = transport
-        self._label_transport = label_transport or _BoundedPdfTransport()
+        self._label_transport = label_transport or MercadoSalesTransport()
 
     def fetch_orders(self, account: object, *, date_from: str, date_to: str, offset: int = 0,
                      limit: int = 50, updated_since: str | None = None) -> dict[str, Any]:

@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from io import BytesIO
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError
 
 import pytest
 
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
-from commerce_ops.infrastructure.sales.mercado_reader import MercadoSalesReader, MercadoSalesReaderError
-from mercado_ops.adapters.v2.transport import FakeHttpTransport
+from commerce_ops.infrastructure.sales.mercado_reader import (
+    MercadoSalesReader, MercadoSalesReaderError, MercadoSalesTransport,
+)
+from mercado_ops.adapters.v2.transport import FakeHttpTransport, HttpFailure
 
 
 class Tokens:
@@ -275,3 +279,86 @@ def test_item_identity_must_match_requested_item_id():
     with pytest.raises(MercadoSalesReaderError) as exc:
         reader_.fetch_item_picture(account(), "MLC123")
     assert exc.value.code == "invalid_item_response"
+
+
+class _FakeUrlResponse:
+    status = 200
+    headers = {"Content-Type": "application/json"}
+
+    def __init__(self, payload=b"{}"):
+        self.payload = payload
+        self.read_limit = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, limit):
+        self.read_limit = limit
+        return self.payload
+
+
+class _FakeOpener:
+    def __init__(self, response=None, error=None):
+        self.response, self.error = response, error
+        self.calls = []
+
+    def open(self, request, timeout):
+        self.calls.append((request, timeout))
+        if self.error:
+            raise self.error
+        return self.response
+
+
+def test_default_transport_is_bounded_fixed_host_and_redirect_free(monkeypatch):
+    import commerce_ops.infrastructure.sales.mercado_reader as module
+
+    response_ = _FakeUrlResponse()
+    opener = _FakeOpener(response=response_)
+    captured_handlers = []
+    monkeypatch.setattr(module, "build_opener", lambda *handlers: captured_handlers.extend(handlers) or opener)
+    transport = MercadoSalesTransport()
+    exchange = transport.request("GET", "https://api.mercadolibre.com/orders/search",
+                                 headers={"Authorization": "Bearer fake-token", "Accept": "application/json"},
+                                 body_bytes=None, timeout_seconds=3.5)
+    assert exchange.body_bytes == b"{}"
+    assert response_.read_limit == 8 * 1024 * 1024 + 1
+    request, timeout = opener.calls[0]
+    assert request.get_method() == "GET" and timeout == 3.5
+    assert len(captured_handlers) == 1
+    assert captured_handlers[0].redirect_request(request, None, 302, "redirect", {}, "https://attacker.invalid/") is None
+
+    with pytest.raises(MercadoSalesReaderError, match="invalid sales request"):
+        transport.request("GET", "https://api.mercadolibre.com.evil.invalid/orders", headers={}, body_bytes=None)
+    with pytest.raises(MercadoSalesReaderError, match="invalid sales request"):
+        transport.request("POST", "https://api.mercadolibre.com/orders", headers={}, body_bytes=b"x")
+
+
+@pytest.mark.parametrize("accept,limit,code", [
+    ("application/json", 8 * 1024 * 1024 + 1, "response_too_large"),
+    ("application/pdf", 12 * 1024 * 1024 + 1, "label_response_too_large"),
+])
+def test_default_transport_enforces_response_byte_limits(monkeypatch, accept, limit, code):
+    import commerce_ops.infrastructure.sales.mercado_reader as module
+
+    response_ = _FakeUrlResponse(b"x" * limit)
+    monkeypatch.setattr(module, "build_opener", lambda *_handlers: _FakeOpener(response=response_))
+    with pytest.raises(MercadoSalesReaderError) as exc:
+        MercadoSalesTransport().request("GET", "https://api.mercadolibre.com/labels",
+                                         headers={"Accept": accept}, body_bytes=None)
+    assert exc.value.code == code
+    assert response_.read_limit == limit
+
+
+def test_default_transport_maps_redirect_response_without_reading_error_body(monkeypatch):
+    import commerce_ops.infrastructure.sales.mercado_reader as module
+
+    error = HTTPError("https://api.mercadolibre.com/orders", 302, "redirect", {}, BytesIO(b"secret response"))
+    monkeypatch.setattr(module, "build_opener", lambda *_handlers: _FakeOpener(error=error))
+    with pytest.raises(HttpFailure) as exc:
+        MercadoSalesTransport().request("GET", "https://api.mercadolibre.com/orders",
+                                         headers={"Authorization": "Bearer fake"}, body_bytes=None)
+    assert exc.value.status == 302
+    assert exc.value.body_bytes == b""
