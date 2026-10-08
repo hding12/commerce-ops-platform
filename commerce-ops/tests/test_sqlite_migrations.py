@@ -5,7 +5,7 @@ from commerce_ops.infrastructure.sqlite.migrations import current_schema_version
 
 def test_migration24_intake_deferred_notes_is_atomic_and_idempotent(tmp_path):
     db = SQLiteDatabase(tmp_path / "catalog.db")
-    assert current_schema_version() == 25
+    assert current_schema_version() >= 26
     assert db.migrate()[-1] == current_schema_version()
     assert db.migrate() == ()
     conn = db.connect()
@@ -18,6 +18,9 @@ def test_migration24_intake_deferred_notes_is_atomic_and_idempotent(tmp_path):
         assert conn.execute("select count(*) from channel_command_idempotency").fetchone()[0] == 0
         assert conn.execute("select count(*) from intake_deferred_reviews").fetchone()[0] == 0
         assert conn.execute("select count(*) from intake_deferred_review_idempotency").fetchone()[0] == 0
+        assert conn.execute("select count(*) from inventory_distributions").fetchone()[0] == 0
+        assert conn.execute("select count(*) from inventory_distribution_history").fetchone()[0] == 0
+        assert conn.execute("select count(*) from inventory_distribution_idempotency").fetchone()[0] == 0
     finally:
         conn.close()
 

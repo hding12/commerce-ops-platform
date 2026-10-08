@@ -42,3 +42,7 @@ class ParisV2AdapterBridge(ChannelAdapterBridge):
             failure_types=_PARIS_FAILURE_TYPES,
             transport_types=_PARIS_TRANSPORT_TYPES,
         )
+
+    def read_inventory_quantity(self, account, listing, internal_sku):
+        # Source converts safe adapter failures to a read error; no write path exists.
+        return self._adapter.read_inventory_quantity(account, listing, internal_sku)

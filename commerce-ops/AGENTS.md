@@ -35,3 +35,5 @@
 2026-10-08 用户批准错类目停用链接的受控替换：Admin CLI 预览与显式确认后，Worker 核验并删除指定 forbidden 链接；删除确认与旧占用释放同事务完成，新发布保留替代关系和历史。不得将 UNKNOWN/404 当删除成功，不扩展旧机器凭证，不开放通用删除透传。见 [方案](../plans/2026-10-08-forbidden-listing-replacement.md)。
 
 2026-10-08 用户批准 Ads 模块先交付查询与 CSV 导出：所有入口经 Ads Application 账号授权；Admin 可查看，其他用户须 READ + 显式账号 grant，机器凭证不扩权。Admin 管理本地账号 grant 仍受维护门禁、CAS、幂等与原子审计约束。平台广告查询只调用 GET；创建、启停、预算/目标和商品调整等待本地站写合同。见 [方案](../plans/2026-10-08-ads-module-design.md)。
+
+2026-10-08 用户批准商品「库存与分配」：Editor 盘点/拟定、Publisher/Admin 明确确认后由单 Worker 同步已关联渠道库存，先减后增并回读；新 `inventory.sync` scope 须显式签发，旧凭证不扩权。保留占用下限、CAS、UNKNOWN 与写入门禁；界面/机器合同见 [方案](../plans/2026-10-08-inventory-distribution.md)。

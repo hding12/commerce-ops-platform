@@ -2630,6 +2630,8 @@ def _load_job(conn: sqlite3.Connection, job_id: str) -> Job | None:
 
 def _insert_job_row(conn: sqlite3.Connection, job: Job) -> None:
     """写入一条 PENDING Job 行（status/started/finished/lease 由后续 CAS 迁移）。"""
+    if _inventory_distribution_blocks_skus(conn, _job_submission_skus(conn, job.submission_id)):
+        raise _conflict("inventory_distribution_pending_for_sku")
     conn.execute(
         "INSERT INTO channel_jobs"
         " (job_id, job_type, submission_id, created_by, created_at,"
@@ -3615,6 +3617,30 @@ def _store_job_claim_same_sku_blocked(
     return blocker is not None
 
 
+def _inventory_distribution_blocks_skus(
+    conn: sqlite3.Connection, skus: Sequence[str]
+) -> bool:
+    """Channel publisher and inventory worker share a per-SKU pending lock."""
+    wanted = set(skus)
+    if not wanted:
+        return False
+    rows = conn.execute(
+        "SELECT document_json FROM inventory_distributions "
+        "WHERE status IN ('QUEUED','RUNNING','UNKNOWN')"
+    ).fetchall()
+    for row in rows:
+        try:
+            document = json.loads(row[0])
+            for item in document.get("items", ()):
+                if (item.get("internal_sku") in wanted and
+                        item.get("status") in ("QUEUED", "RUNNING", "UNKNOWN")):
+                    return True
+        except (TypeError, ValueError):
+            # Corrupt persisted work must fail closed against another writer.
+            return True
+    return False
+
+
 class SQLiteChannelStore:
     """``ChannelStore`` Port（S6-04B services/worker 依赖）的 SQLite 实现。
 
@@ -4331,6 +4357,25 @@ class SQLiteChannelStore:
                 (cleaned,),
             ).fetchall()
             return tuple(_decode_job_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def has_pending_job_for_sku(self, internal_sku: str) -> bool:
+        """只读探测是否有会触及 SKU 的未决 publisher job。"""
+        sku = _clean_key(internal_sku, field="internal_sku")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            return conn.execute(
+                "SELECT 1 FROM channel_jobs j "
+                "JOIN submissions s ON s.submission_id=j.submission_id "
+                "JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key "
+                "AND m.listing_key=s.listing_key "
+                "WHERE m.internal_sku=? AND j.status IN ('pending','running','unknown') LIMIT 1",
+                (sku,),
+            ).fetchone() is not None
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

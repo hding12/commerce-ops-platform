@@ -78,7 +78,9 @@ const partial=normalizeSkuChannelRows(new Map([["paris",parisOnly]]),channels.ac
 facts.partial=partial.map(row=>({{status:row.status,quantity:row.quantity,
   confirmed:row.confirmedQuantity,canSync:row.canSync}}));
 facts.unsupported=[distributionChannelEditable(parisOnly),
-  distributionChannelEditable(mlOnly),distributionSkuBlockReason([mlOnly,parisOnly])];
+  distributionChannelEditable(mlOnly),distributionSkuBlockReason([mlOnly,parisOnly]),
+  distributionSkuBlockReason([{{...mlOnly,unknownExposureQuantity:0}},parisOnly])];
+facts.unpublishedEditable=distributionChannelEditable(a.get("paris"));
 facts.pending=channels.pendingSkus.has("PENDING");
 facts.pendingReason=distributionSkuBlockReason([mlOnly,parisOnly],true);
 facts.capacity=safeDistributable(20,[mlOnly,parisOnly]);
@@ -144,10 +146,11 @@ def test_channel_snapshot_keeps_unknown_states_distinct_and_builds_scoped_previe
     assert facts["channelStates"] == ["0", "未上架", "查询失败", "3 · 仅查询"]
     assert facts["safe"] == [5, None, 5]
     assert facts["partial"] == [
-        {"status": "unpublished", "quantity": None, "confirmed": 0, "canSync": True},
+        {"status": "unpublished", "quantity": None, "confirmed": 0, "canSync": False},
         {"status": "unsupported", "quantity": 3, "confirmed": 3, "canSync": False},
     ]
-    assert facts["unsupported"] == [False, True, None]
+    assert facts["unsupported"] == [False, False, "此 SKU 有结果待核对的占用，请先核对原操作", None]
+    assert facts["unpublishedEditable"] is False
     assert facts["pending"] is True
     assert facts["pendingReason"] == "此 SKU 有未完成的渠道分配，请先核对结果"
     assert facts["capacity"] == 14
@@ -170,7 +173,7 @@ def test_channel_snapshot_keeps_unknown_states_distinct_and_builds_scoped_previe
     }
     assert facts["duplicate"] is False
     assert facts["badTarget"] is False
-    assert facts["reconcile"] == [True, True, False, False]
+    assert facts["reconcile"] == [True, False, False, False]
 
 
 def test_bulk_stops_on_unknown_and_retry_skips_success_with_same_key_body(tmp_path: Path) -> None:

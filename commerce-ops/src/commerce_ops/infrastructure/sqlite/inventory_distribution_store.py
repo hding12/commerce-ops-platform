@@ -1,0 +1,607 @@
+"""SQLite 持久化：渠道库存分配同步与原子占用/审计。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import replace
+from datetime import datetime
+from typing import Sequence
+
+from commerce_ops.application.audit import AuditEvent
+from commerce_ops.application.contracts.errors import ConfigurationError, ConflictError, InvalidArgumentError, InvalidStateError
+from commerce_ops.application.inventory.allocation import ChannelAllocation, ChannelMutationOutcome, OccupancyChange, OccupancyChangeStatus, apply_outcome
+from commerce_ops.application.inventory.distribution import (
+    DistributionItem, DistributionLink, DistributionStatus, DistributionStep,
+    DistributionStepStatus, InventoryDistribution,
+)
+from commerce_ops.infrastructure.audit.sqlite_repository import SQLiteAuditEventRepository
+
+from .allocation_repository import (
+    _assert_no_over_allocation, _change_fingerprint, _clean_key, _insert_change_history,
+    _read_allocation_row, _read_strict_balance, _require_assigned, _require_schema,
+    _storage_error, _write_allocation_row, _WRITER_CHANGE,
+)
+from .database import SQLiteDatabase
+from ._time import encode_datetime
+
+
+def _document(plan: InventoryDistribution) -> str:
+    return json.dumps({
+        "distribution_id": plan.distribution_id, "operation_id": plan.operation_id,
+        "product_key": plan.product_key, "actor_id": plan.actor_id,
+        "idempotency_key": plan.idempotency_key, "reason": plan.reason,
+        "created_at": plan.created_at.isoformat(), "status": plan.status.value,
+        "balance_revisions": dict(plan.balance_revisions),
+        "allocation_fingerprints": dict(plan.allocation_fingerprints),
+        "allocation_snapshots": {
+            sku: [{"channel_account_key": row.channel_account_key,
+                   "confirmed_quantity": row.confirmed_quantity,
+                   "unknown_exposure_quantity": row.unknown_exposure_quantity}
+                  for row in rows]
+            for sku, rows in plan.allocation_snapshots.items()
+        },
+        "items": [{
+            "internal_sku": item.internal_sku, "status": item.status.value, "reason": item.reason,
+            "steps": [{
+                "step_index": step.step_index,
+                "link": {"internal_sku": step.link.internal_sku,
+                         "channel_account_key": step.link.channel_account_key,
+                         "listing_key": step.link.listing_key,
+                         "external_listing_id": step.link.external_listing_id,
+                         "external_member_id": step.link.external_member_id,
+                         "variant_id": step.link.variant_id,
+                         "observed_quantity": step.link.observed_quantity,
+                         "queried_at": step.link.queried_at.isoformat()},
+                "target_quantity": step.target_quantity, "quantity_delta": step.quantity_delta,
+                "status": step.status.value, "observed_after": step.observed_after,
+                "reason": step.reason, "reconcile_only": step.reconcile_only,
+            } for step in item.steps],
+        } for item in plan.items],
+    }, sort_keys=True, separators=(",", ":"))
+
+
+def _decode(raw: str) -> InventoryDistribution:
+    try:
+        doc = json.loads(raw)
+        items = []
+        for item in doc["items"]:
+            steps = []
+            for step in item["steps"]:
+                link = step["link"]
+                steps.append(DistributionStep(
+                    step_index=step["step_index"],
+                    link=DistributionLink(
+                        internal_sku=link["internal_sku"], channel_account_key=link["channel_account_key"],
+                        listing_key=link["listing_key"], external_listing_id=link["external_listing_id"],
+                        external_member_id=link["external_member_id"], observed_quantity=link["observed_quantity"],
+                        variant_id=link["variant_id"],
+                        queried_at=datetime.fromisoformat(link["queried_at"]),
+                    ), target_quantity=step["target_quantity"], quantity_delta=step["quantity_delta"],
+                    status=DistributionStepStatus(step["status"]), observed_after=step["observed_after"],
+                    reason=step["reason"], reconcile_only=bool(step.get("reconcile_only", False)),
+                ))
+            items.append(DistributionItem(item["internal_sku"], DistributionStatus(item["status"]), tuple(steps), item["reason"]))
+        return InventoryDistribution(
+            distribution_id=doc["distribution_id"], operation_id=doc["operation_id"], product_key=doc["product_key"],
+            actor_id=doc["actor_id"], idempotency_key=doc["idempotency_key"], reason=doc["reason"],
+            created_at=datetime.fromisoformat(doc["created_at"]), status=DistributionStatus(doc["status"]),
+            balance_revisions=doc["balance_revisions"], allocation_fingerprints=doc["allocation_fingerprints"],
+            allocation_snapshots={sku: tuple(ChannelAllocation(
+                sku, row["channel_account_key"], row["confirmed_quantity"],
+                row["unknown_exposure_quantity"]
+            ) for row in rows) for sku, rows in doc["allocation_snapshots"].items()},
+            items=tuple(items),
+        )
+    except Exception as exc:  # noqa: BLE001 - persisted row corruption is one safe failure
+        raise ConfigurationError("a stored inventory distribution is corrupt", details={"reason": "corrupt_distribution"}) from exc
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _same_request(left: InventoryDistribution, right: InventoryDistribution) -> bool:
+    """幂等重放比较请求语义，忽略重试时变化的远端观测时间戳。"""
+    if (left.distribution_id, left.operation_id, left.product_key, left.actor_id,
+            left.idempotency_key, left.reason) != (
+            right.distribution_id, right.operation_id, right.product_key, right.actor_id,
+            right.idempotency_key, right.reason):
+        return False
+    def targets(plan: InventoryDistribution) -> dict[str, dict[str, int]]:
+        return {item.internal_sku: {step.link.channel_account_key: step.target_quantity
+                                    for step in item.steps} for item in plan.items}
+    return targets(left) == targets(right)
+
+
+class SQLiteInventoryDistributionStore:
+    """分配同步 Store；计划、步骤、占用历史和 audit_events 共用一个 SQLite 事务。"""
+
+    def __init__(self, database: SQLiteDatabase) -> None:
+        if not isinstance(database, SQLiteDatabase):
+            raise TypeError("database must be a SQLiteDatabase")
+        self._database = database
+        self._audit = SQLiteAuditEventRepository(database)
+
+    def create(self, distribution: InventoryDistribution, event: AuditEvent) -> None:
+        if not isinstance(distribution, InventoryDistribution) or not isinstance(event, AuditEvent):
+            raise TypeError("create requires an InventoryDistribution and AuditEvent")
+        document = _document(distribution)
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                existing = conn.execute("SELECT document_json FROM inventory_distributions WHERE distribution_id=?", (distribution.distribution_id,)).fetchone()
+                if existing is not None:
+                    prior = _decode(existing[0])
+                    if not _same_request(prior, distribution):
+                        raise ConflictError("the distribution identity already has different content", details={"reason": "content_conflict"})
+                    return
+                conn.execute("INSERT INTO inventory_distributions VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                    distribution.distribution_id, distribution.operation_id, distribution.product_key,
+                    distribution.actor_id, distribution.idempotency_key, distribution.reason,
+                    distribution.status.value, document, encode_datetime(distribution.created_at),
+                    encode_datetime(distribution.created_at),
+                ))
+                conn.execute("INSERT INTO inventory_distribution_history VALUES (?,?,?,?,?)", (
+                    distribution.distribution_id, 1, distribution.status.value, _sha256(document),
+                    encode_datetime(distribution.created_at),
+                ))
+                self._audit.append_locked(conn, event)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get(self, distribution_id: str) -> InventoryDistribution | None:
+        key = _clean_key(distribution_id, field="distribution_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute("SELECT document_json FROM inventory_distributions WHERE distribution_id=?", (key,)).fetchone()
+            return _decode(row[0]) if row else None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_recent(self, product_key: str, limit: int = 20) -> Sequence[InventoryDistribution]:
+        key = _clean_key(product_key, field="product_key")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise InvalidArgumentError("invalid distribution query", details={"field": "limit", "reason": "invalid_limit"})
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute("SELECT document_json FROM inventory_distributions WHERE product_key=? ORDER BY created_at DESC, distribution_id DESC LIMIT ?", (key, limit)).fetchall()
+            return tuple(_decode(row[0]) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_pending(self, product_key: str) -> Sequence[InventoryDistribution]:
+        """返回所有仍需执行/核对的计划，不按近期历史分页截断。"""
+        key = _clean_key(product_key, field="product_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                "SELECT document_json FROM inventory_distributions "
+                "WHERE product_key=? AND status IN ('QUEUED','RUNNING','UNKNOWN') "
+                "ORDER BY created_at DESC, distribution_id DESC", (key,),
+            ).fetchall()
+            plans = tuple(_decode(row[0]) for row in rows)
+            return tuple(plan for plan in plans if any(
+                item.status in (DistributionStatus.QUEUED, DistributionStatus.RUNNING,
+                                DistributionStatus.UNKNOWN)
+                for item in plan.items
+            ))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def peek_next(self) -> InventoryDistribution | None:
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute("SELECT document_json FROM inventory_distributions WHERE status IN ('QUEUED','RUNNING','UNKNOWN') ORDER BY created_at,distribution_id").fetchall()
+            for row in rows:
+                plan = _decode(row[0])
+                if any(item.status in (DistributionStatus.QUEUED, DistributionStatus.RUNNING)
+                       and any(step.status is DistributionStepStatus.QUEUED for step in item.steps)
+                       for item in plan.items):
+                    return plan
+            return None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def confirm(self, distribution: InventoryDistribution, *, expected_status: DistributionStatus,
+                actor_id: str, idempotency_key: str, event: AuditEvent) -> None:
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                if self._is_idempotent_replay(conn, actor_id, "confirm", idempotency_key,
+                                              distribution.distribution_id):
+                    return
+                row = conn.execute("SELECT document_json,status FROM inventory_distributions WHERE distribution_id=?", (distribution.distribution_id,)).fetchone()
+                if row is None:
+                    raise InvalidStateError("the distribution was not found", details={"reason": "distribution_not_found"})
+                current = _decode(row[0])
+                if current.status is not expected_status or current != distribution:
+                    raise ConflictError("the distribution changed before confirmation", details={"reason": "stale_distribution"})
+                self._assert_snapshot_locked(conn, current)
+                # A preview is non-blocking; confirmation serializes same-SKU
+                # plans and existing publisher jobs under this SQLite write tx.
+                for item in current.items:
+                    active = conn.execute(
+                        "SELECT document_json FROM inventory_distributions "
+                        "WHERE product_key=? AND status IN ('QUEUED','RUNNING','UNKNOWN') "
+                        "AND distribution_id<>?",
+                        (current.product_key, current.distribution_id),
+                    ).fetchall()
+                    for active_row in active:
+                        other = _decode(active_row[0])
+                        if any(other_item.internal_sku == item.internal_sku and
+                               other_item.status in (DistributionStatus.QUEUED, DistributionStatus.RUNNING, DistributionStatus.UNKNOWN)
+                               for other_item in other.items):
+                            raise ConflictError("another distribution is unresolved for this sku",
+                                                details={"field": "internal_sku", "reason": "distribution_pending"})
+                    for step in item.steps:
+                        blocker = conn.execute(
+                            "SELECT 1 FROM channel_jobs j "
+                            "JOIN submissions s ON s.submission_id=j.submission_id "
+                            "JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key "
+                            "AND m.listing_key=s.listing_key "
+                            "WHERE m.internal_sku=? AND j.status IN ('pending','running','unknown') LIMIT 1",
+                            (item.internal_sku,),
+                        ).fetchone()
+                        if blocker is not None:
+                            raise ConflictError("an existing channel job is unresolved for this sku",
+                                                details={"field": "internal_sku", "reason": "channel_job_pending"})
+                queued_items = tuple(
+                    replace(item, status=DistributionStatus.QUEUED)
+                    if item.status is DistributionStatus.PREVIEW else item
+                    for item in current.items
+                )
+                queued = replace(current, status=DistributionStatus.QUEUED, items=queued_items)
+                self._persist_locked(conn, queued, event)
+                self._record_idempotency(conn, actor_id, "confirm", idempotency_key,
+                                         distribution.distribution_id)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def _assert_snapshot_locked(self, conn: sqlite3.Connection, plan: InventoryDistribution) -> None:
+        for sku, expected_revision in plan.balance_revisions.items():
+            _require_assigned(conn, sku)
+            balance = _read_strict_balance(conn, sku)
+            actual = balance.revision if balance is not None else 0
+            if actual != expected_revision:
+                raise ConflictError("the inventory changed after preview", details={"field": "internal_sku", "reason": "balance_revision_conflict"})
+            rows = conn.execute("SELECT channel_account_key,confirmed_quantity,unknown_exposure_quantity FROM channel_allocations WHERE internal_sku=? ORDER BY channel_account_key", (sku,)).fetchall()
+            body = [{"account": str(r[0]), "confirmed": int(r[1]), "unknown": int(r[2])} for r in rows]
+            if _sha256(json.dumps(body, sort_keys=True, separators=(",", ":"))) != plan.allocation_fingerprints[sku]:
+                raise ConflictError("the allocation changed after preview", details={"field": "internal_sku", "reason": "allocation_revision_conflict"})
+
+    def claim_next(self, *, event_factory: object) -> tuple[InventoryDistribution, DistributionItem, DistributionStep] | None:
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                candidates = conn.execute("SELECT distribution_id,document_json FROM inventory_distributions WHERE status IN ('QUEUED','RUNNING','UNKNOWN') ORDER BY created_at,distribution_id").fetchall()
+                for candidate in candidates:
+                    plan = _decode(candidate[1])
+                    found = None
+                    for item_index, item in enumerate(plan.items):
+                        if item.status not in (DistributionStatus.QUEUED, DistributionStatus.RUNNING):
+                            continue
+                        step = next((s for s in item.steps if s.status is DistributionStepStatus.QUEUED), None)
+                        if step is not None:
+                            found = (item_index, item, step)
+                            break
+                    if found is None:
+                        continue
+                    item_index, item, step = found
+                    balance = _read_strict_balance(conn, step.link.internal_sku)
+                    actual_revision = balance.revision if balance is not None else 0
+                    expected_revision = plan.balance_revisions[step.link.internal_sku]
+                    allocation_matches = self._allocation_matches_plan(conn, plan, item)
+                    revision_changed = actual_revision != expected_revision
+                    if step.reconcile_only and not allocation_matches:
+                        self._mark_item_unknown(conn, plan, item_index, item, event_factory,
+                                                "allocation_changed_during_reconciliation")
+                        continue
+                    if (revision_changed and not step.reconcile_only) or not allocation_matches:
+                        self._mark_item_needs_review(conn, plan, item_index, item, event_factory,
+                                                     "inventory_or_allocation_changed")
+                        continue
+                    base = _read_allocation_row(conn, step.link.internal_sku, step.link.channel_account_key)
+                    base = base or ChannelAllocation(step.link.internal_sku, step.link.channel_account_key, 0, 0)
+                    if step.quantity_delta < 0 and base.confirmed_quantity < abs(step.quantity_delta):
+                        self._mark_item_needs_review(conn, plan, item_index, item, event_factory,
+                                                     "allocation_revision_conflict")
+                        continue
+                    resulting = base
+                    status = OccupancyChangeStatus.QUEUED
+                    if step.quantity_delta > 0 and not step.reconcile_only:
+                        resulting = ChannelAllocation(base.internal_sku, base.channel_account_key, base.confirmed_quantity, base.unknown_exposure_quantity + step.quantity_delta)
+                        try:
+                            _assert_no_over_allocation(conn, internal_sku=base.internal_sku, affected_channel=base.channel_account_key, base=base, resulting=resulting)
+                        except ConflictError:
+                            self._mark_item_needs_review(conn, plan, item_index, item, event_factory,
+                                                         "would_over_allocate")
+                            continue
+                        status = OccupancyChangeStatus.UNKNOWN  # reserved safety exposure before the external write
+                        change = self._change(plan, item_index, step, status)
+                        _insert_change_history(conn, change=change, resulting=resulting, fingerprint=_change_fingerprint(change, resulting))
+                        _write_allocation_row(conn, allocation=resulting, writer_type=_WRITER_CHANGE, writer_id=change.change_id, writer_state=status.value)
+                    running_step = replace(step, status=DistributionStepStatus.RUNNING)
+                    running_item = replace(item, status=DistributionStatus.RUNNING, steps=tuple(running_step if s.step_index == step.step_index else s for s in item.steps))
+                    items = tuple(running_item if idx == item_index else other for idx, other in enumerate(plan.items))
+                    running_plan = replace(plan, status=DistributionStatus.RUNNING, items=items)
+                    self._persist_locked(conn, running_plan, event_factory(running_plan, running_item, running_step))
+                    return running_plan, running_item, running_step
+                return None
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _allocation_matches_plan(conn: sqlite3.Connection, plan: InventoryDistribution,
+                                 item: DistributionItem) -> bool:
+        expected = {row.channel_account_key: [row.confirmed_quantity, row.unknown_exposure_quantity]
+                    for row in plan.allocation_snapshots[item.internal_sku]}
+        for step in item.steps:
+            if step.status is not DistributionStepStatus.SUCCEEDED:
+                if step.reconcile_only and step.quantity_delta > 0:
+                    row = expected.setdefault(step.link.channel_account_key, [0, 0])
+                    row[1] += step.quantity_delta
+                continue
+            row = expected.setdefault(step.link.channel_account_key, [0, 0])
+            if step.quantity_delta > 0:
+                row[0] += step.quantity_delta
+            else:
+                row[0] += step.quantity_delta
+        rows = conn.execute("SELECT channel_account_key,confirmed_quantity,unknown_exposure_quantity "
+                            "FROM channel_allocations WHERE internal_sku=?",
+                            (item.internal_sku,)).fetchall()
+        actual = {str(row[0]): [int(row[1]), int(row[2])] for row in rows}
+        expected = {key: value for key, value in expected.items() if value != [0, 0]}
+        actual = {key: value for key, value in actual.items() if value != [0, 0]}
+        return actual == expected
+
+    def _mark_item_needs_review(self, conn: sqlite3.Connection, plan: InventoryDistribution,
+                                item_index: int, item: DistributionItem, event_factory: object,
+                                reason: str) -> None:
+        steps = tuple(replace(step, status=DistributionStepStatus.NEEDS_REVIEW, reason=reason)
+                      if step.status in (DistributionStepStatus.QUEUED, DistributionStepStatus.RUNNING)
+                      else step for step in item.steps)
+        failed_item = replace(item, status=DistributionStatus.NEEDS_REVIEW, steps=steps, reason=reason)
+        items = tuple(failed_item if index == item_index else other
+                      for index, other in enumerate(plan.items))
+        overall = self._overall_status(items)
+        updated = replace(plan, status=overall, items=items)
+        event_step = next((step for step in steps if step.status is DistributionStepStatus.NEEDS_REVIEW), item.steps[0])
+        self._persist_locked(conn, updated, event_factory(updated, failed_item, event_step))
+
+    def _mark_item_unknown(self, conn: sqlite3.Connection, plan: InventoryDistribution,
+                           item_index: int, item: DistributionItem, event_factory: object,
+                           reason: str) -> None:
+        steps = tuple(
+            replace(step, status=DistributionStepStatus.UNKNOWN, reason=reason)
+            if step.status is DistributionStepStatus.UNKNOWN
+            or step.status is DistributionStepStatus.RUNNING
+            or (step.status is DistributionStepStatus.QUEUED and step.reconcile_only)
+            else replace(step, status=DistributionStepStatus.NEEDS_REVIEW,
+                         reason="prior_step_incomplete")
+            if step.status is DistributionStepStatus.QUEUED
+            else step
+            for step in item.steps
+        )
+        unknown_item = replace(item, status=DistributionStatus.UNKNOWN, steps=steps, reason=reason)
+        items = tuple(unknown_item if index == item_index else other
+                      for index, other in enumerate(plan.items))
+        updated = replace(plan, status=self._overall_status(items), items=items)
+        event_step = next((step for step in steps if step.status is DistributionStepStatus.UNKNOWN), item.steps[0])
+        self._persist_locked(conn, updated, event_factory(updated, unknown_item, event_step))
+
+    @staticmethod
+    def _overall_status(items: Sequence[DistributionItem]) -> DistributionStatus:
+        if any(item.status in (DistributionStatus.QUEUED, DistributionStatus.RUNNING) for item in items):
+            return DistributionStatus.RUNNING
+        if any(item.status is DistributionStatus.UNKNOWN for item in items):
+            return DistributionStatus.UNKNOWN
+        if any(item.status in (DistributionStatus.FAILED, DistributionStatus.NEEDS_REVIEW) for item in items):
+            return DistributionStatus.FAILED
+        return DistributionStatus.SUCCEEDED
+
+    @staticmethod
+    def _item_status_from_steps(steps: Sequence[DistributionStep]) -> DistributionStatus:
+        statuses = {step.status for step in steps}
+        if statuses & {DistributionStepStatus.QUEUED, DistributionStepStatus.RUNNING}:
+            return DistributionStatus.RUNNING
+        if DistributionStepStatus.UNKNOWN in statuses:
+            return DistributionStatus.UNKNOWN
+        if DistributionStepStatus.NEEDS_REVIEW in statuses:
+            return DistributionStatus.NEEDS_REVIEW
+        if DistributionStepStatus.FAILED in statuses:
+            return DistributionStatus.FAILED
+        return DistributionStatus.SUCCEEDED
+
+    def settle_step(self, distribution: InventoryDistribution, item: DistributionItem, step: DistributionStep, allocation: ChannelAllocation, *, expected_balance_revision: int, outcome: str, reason: str | None, event: AuditEvent) -> None:
+        if outcome not in {"succeeded", "failed", "unknown", "needs_review"}:
+            raise InvalidArgumentError("invalid distribution outcome", details={"field": "outcome", "reason": "invalid_outcome"})
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                row = conn.execute("SELECT document_json FROM inventory_distributions WHERE distribution_id=?", (distribution.distribution_id,)).fetchone()
+                if row is None:
+                    raise InvalidStateError("the distribution was not found", details={"reason": "distribution_not_found"})
+                stored = _decode(row[0])
+                stored_item = next((x for x in stored.items if x.internal_sku == item.internal_sku), None)
+                stored_step = next((x for x in stored_item.steps if x.step_index == step.step_index), None) if stored_item else None
+                if stored_step is None or stored_step.status not in (DistributionStepStatus.RUNNING, DistributionStepStatus.UNKNOWN) or stored_step != step:
+                    raise ConflictError("the distribution step changed concurrently", details={"reason": "stale_step"})
+                current = _read_allocation_row(conn, step.link.internal_sku, step.link.channel_account_key)
+                current = current or ChannelAllocation(step.link.internal_sku, step.link.channel_account_key, 0, 0)
+                resulting = current
+                terminal = DistributionStepStatus(outcome.upper())
+                if outcome == "succeeded":
+                    if step.quantity_delta > 0:
+                        if current.unknown_exposure_quantity < step.quantity_delta:
+                            raise InvalidStateError("the pending exposure is missing", details={"reason": "allocation_state_invalid"})
+                        resulting = ChannelAllocation(current.internal_sku, current.channel_account_key, current.confirmed_quantity + step.quantity_delta, current.unknown_exposure_quantity - step.quantity_delta)
+                    else:
+                        if current.confirmed_quantity < abs(step.quantity_delta):
+                            raise ConflictError("the allocation changed before confirmation", details={"reason": "allocation_revision_conflict"})
+                        resulting = ChannelAllocation(current.internal_sku, current.channel_account_key, current.confirmed_quantity + step.quantity_delta, current.unknown_exposure_quantity)
+                    _assert_no_over_allocation(conn, internal_sku=current.internal_sku, affected_channel=current.channel_account_key, base=current, resulting=resulting)
+                elif outcome == "failed" and step.quantity_delta > 0 and current.unknown_exposure_quantity >= step.quantity_delta:
+                    resulting = ChannelAllocation(current.internal_sku, current.channel_account_key, current.confirmed_quantity, current.unknown_exposure_quantity - step.quantity_delta)
+                if resulting != current:
+                    status = OccupancyChangeStatus.SUCCEEDED if outcome == "succeeded" else OccupancyChangeStatus.FAILED
+                    change = self._change(stored, stored.items.index(stored_item), stored_step, status)
+                    _insert_change_history(conn, change=change, resulting=resulting, fingerprint=_change_fingerprint(change, resulting))
+                    _write_allocation_row(conn, allocation=resulting, writer_type=_WRITER_CHANGE, writer_id=change.change_id, writer_state=status.value)
+                next_step = replace(stored_step, status=terminal, observed_after=allocation.confirmed_quantity if outcome == "succeeded" else allocation.confirmed_quantity if outcome in ("unknown", "needs_review") else stored_step.observed_after, reason=None if outcome == "succeeded" else reason or outcome)
+                next_steps = tuple(next_step if s.step_index == stored_step.step_index else s for s in stored_item.steps)
+                # A failed or uncertain step blocks later steps for this SKU, while other SKUs continue.
+                if outcome in ("failed", "unknown", "needs_review"):
+                    next_steps = tuple(s if s.step_index <= stored_step.step_index or s.status is not DistributionStepStatus.QUEUED else replace(s, status=DistributionStepStatus.NEEDS_REVIEW, reason="prior_step_incomplete") for s in next_steps)
+                item_status = self._item_status_from_steps(next_steps)
+                item_after = replace(stored_item, status=item_status, steps=next_steps,
+                                     reason=None if item_status is DistributionStatus.SUCCEEDED else reason or stored_item.reason)
+                items = tuple(item_after if i.internal_sku == stored_item.internal_sku else i for i in stored.items)
+                overall = self._overall_status(items)
+                final = replace(stored, status=overall, items=items)
+                self._persist_locked(conn, final, event)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def queue_reconcile(self, distribution: InventoryDistribution, *, actor_id: str,
+                        idempotency_key: str, event: AuditEvent) -> None:
+        if not idempotency_key:
+            raise InvalidArgumentError("an idempotency key is required", details={"field": "idempotency_key", "reason": "required"})
+        # Reconciliation is a durable read-only job. The worker will retain UNKNOWN unless exact frozen link and quantity evidence exists.
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                if self._is_idempotent_replay(conn, actor_id, "reconcile", idempotency_key,
+                                              distribution.distribution_id):
+                    return
+                current_row = conn.execute("SELECT document_json FROM inventory_distributions WHERE distribution_id=?", (distribution.distribution_id,)).fetchone()
+                if current_row is None:
+                    raise InvalidStateError("the distribution was not found", details={"reason": "distribution_not_found"})
+                current = _decode(current_row[0])
+                if current.status is not DistributionStatus.UNKNOWN:
+                    raise ConflictError("only an unknown distribution may be reconciled", details={"reason": "distribution_not_unknown"})
+                queued_items = tuple(replace(i, status=DistributionStatus.QUEUED) if i.status is DistributionStatus.UNKNOWN else i for i in current.items)
+                queued_steps = tuple(replace(s, status=DistributionStepStatus.QUEUED, reconcile_only=True) if s.status is DistributionStepStatus.UNKNOWN else s for i in queued_items for s in i.steps)
+                rebuilt = []
+                cursor = 0
+                for i in queued_items:
+                    n = len(i.steps)
+                    rebuilt.append(replace(i, steps=queued_steps[cursor:cursor+n]))
+                    cursor += n
+                queued = replace(current, status=DistributionStatus.QUEUED, items=tuple(rebuilt))
+                self._persist_locked(conn, queued, event)
+                self._record_idempotency(conn, actor_id, "reconcile", idempotency_key,
+                                         distribution.distribution_id)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def recover_running(self, *, event_factory: object) -> int:
+        conn = self._database.connect()
+        recovered = 0
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                rows = conn.execute("SELECT document_json FROM inventory_distributions WHERE status='RUNNING' ORDER BY created_at,distribution_id").fetchall()
+                for row in rows:
+                    plan = _decode(row[0])
+                    items = []
+                    changed = False
+                    for item in plan.items:
+                        running_indices = [step.step_index for step in item.steps
+                                           if step.status is DistributionStepStatus.RUNNING]
+                        interrupted_at = min(running_indices) if running_indices else None
+                        steps = tuple(
+                            replace(step, status=DistributionStepStatus.UNKNOWN, reason="worker_interrupted")
+                            if step.status is DistributionStepStatus.RUNNING
+                            else replace(step, status=DistributionStepStatus.NEEDS_REVIEW,
+                                         reason="prior_step_interrupted")
+                            if interrupted_at is not None and step.step_index > interrupted_at
+                            and step.status is DistributionStepStatus.QUEUED
+                            else step for step in item.steps
+                        )
+                        if steps != item.steps:
+                            changed = True
+                            item = replace(item, status=self._item_status_from_steps(steps),
+                                           steps=steps, reason="worker_interrupted")
+                        items.append(item)
+                    if changed:
+                        final_items = tuple(items)
+                        final = replace(plan, status=self._overall_status(final_items), items=final_items)
+                        self._persist_locked(conn, final, event_factory(final))
+                        recovered += 1
+            return recovered
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _change(plan: InventoryDistribution, item_index: int, step: DistributionStep, status: OccupancyChangeStatus) -> OccupancyChange:
+        change_id = _sha256(f"inventory-distribution-step\n{plan.distribution_id}\n{item_index}\n{step.step_index}")
+        return OccupancyChange(change_id, plan.operation_id, step.link.internal_sku, step.link.channel_account_key, step.quantity_delta, status=status)
+
+    def _persist_locked(self, conn: sqlite3.Connection, plan: InventoryDistribution, event: AuditEvent) -> None:
+        document = _document(plan)
+        row = conn.execute("SELECT status,document_json FROM inventory_distributions WHERE distribution_id=?", (plan.distribution_id,)).fetchone()
+        sequence = 1
+        if row is not None:
+            sequence = int(conn.execute("SELECT coalesce(max(sequence),0)+1 FROM inventory_distribution_history WHERE distribution_id=?", (plan.distribution_id,)).fetchone()[0])
+            conn.execute("UPDATE inventory_distributions SET status=?,document_json=?,updated_at=? WHERE distribution_id=? AND status=?", (plan.status.value, document, encode_datetime(event.occurred_at), plan.distribution_id, row[0]))
+            if conn.execute("SELECT changes()").fetchone()[0] != 1:
+                raise ConflictError("the distribution changed concurrently", details={"reason": "stale_distribution"})
+        else:
+            raise InvalidStateError("the distribution was not found", details={"reason": "distribution_not_found"})
+        conn.execute("INSERT INTO inventory_distribution_history VALUES (?,?,?,?,?)", (plan.distribution_id, sequence, plan.status.value, _sha256(document), encode_datetime(event.occurred_at)))
+        self._audit.append_locked(conn, event)
+
+    @staticmethod
+    def _is_idempotent_replay(conn: sqlite3.Connection, actor_id: str, operation: str,
+                              idempotency_key: str, distribution_id: str) -> bool:
+        row = conn.execute(
+            "SELECT distribution_id FROM inventory_distribution_idempotency "
+            "WHERE actor_id=? AND operation=? AND idempotency_key=?",
+            (actor_id, operation, idempotency_key),
+        ).fetchone()
+        if row is None:
+            return False
+        if row[0] != distribution_id:
+            raise ConflictError("the idempotency key was already used for another distribution",
+                                details={"reason": "idempotency_conflict"})
+        return True
+
+    @staticmethod
+    def _record_idempotency(conn: sqlite3.Connection, actor_id: str, operation: str,
+                            idempotency_key: str, distribution_id: str) -> None:
+        conn.execute(
+            "INSERT INTO inventory_distribution_idempotency "
+            "(actor_id,operation,idempotency_key,distribution_id) VALUES (?,?,?,?)",
+            (actor_id, operation, idempotency_key, distribution_id),
+        )

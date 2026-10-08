@@ -375,6 +375,8 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
     )
 
     # ---- 组装 bundle 并逐字段窄校验（Router runtime Protocol 词表） ----------
+    from .inventory_distribution_composition import build_inventory_distribution_service
+
     bundle = InventoryApiServices(
         inventory_query=inventory_query,
         inventory_commands=inventory_commands,
@@ -382,6 +384,7 @@ def build_inventory_api_services(runtime: "Runtime") -> "InventoryApiServices":
         allocation_commands=allocation_commands,
         product_workspace_query=workspace_query,
         clock=clock,
+        distributions=build_inventory_distribution_service(runtime),
     )
     _validate_bundle(bundle)
     return bundle

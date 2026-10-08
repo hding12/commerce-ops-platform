@@ -1,0 +1,82 @@
+"""桥接本地活动 Listing 与专用渠道库存 Adapter。"""
+
+from __future__ import annotations
+
+from typing import Mapping
+
+from commerce_ops.application.channel.inventory_adapter import (
+    InventoryChannelAdapter, InventoryChannelRead, InventoryChannelWrite,
+)
+from commerce_ops.application.channel.listings import ListingLifecycleStatus
+
+
+class ChannelInventorySource:
+    __slots__ = ("_store", "_adapters", "_clock")
+
+    def __init__(self, *, store: object, adapters: Mapping[object, object], clock: object) -> None:
+        if not callable(getattr(store, "list_accounts", None)) or not callable(getattr(store, "list_listings_for_account", None)):
+            raise TypeError("channel inventory source requires a ChannelStore")
+        self._store, self._adapters, self._clock = store, dict(adapters), clock
+
+    def list_links(self, product_key: str, internal_sku: str):
+        rows = []
+        for account in self._store.list_accounts():
+            for listing in self._store.list_listings_for_account(account.channel_account_key):
+                if listing.product_key != product_key or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
+                    continue
+                for member in listing.members:
+                    if member.internal_sku == internal_sku:
+                        rows.append((account, listing, member))
+        return tuple(sorted(rows, key=lambda row: (row[0].channel_account_key, row[1].listing_key)))
+
+    def list_links_for_product(self, product_key: str, internal_skus):
+        """Single pass over the active listings for a product, indexed by SKU."""
+        wanted = set(internal_skus)
+        result = {sku: [] for sku in wanted}
+        if not wanted:
+            return result
+        for account in self._store.list_accounts():
+            for listing in self._store.list_listings_for_account(account.channel_account_key):
+                if listing.product_key != product_key or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
+                    continue
+                for member in listing.members:
+                    if member.internal_sku in wanted:
+                        result[member.internal_sku].append((account, listing, member))
+        return {sku: tuple(sorted(rows, key=lambda row: (row[0].channel_account_key, row[1].listing_key)))
+                for sku, rows in result.items()}
+
+    def list_accounts(self):
+        return tuple(sorted(self._store.list_accounts(), key=lambda account: account.channel_account_key))
+
+    def has_pending_job_for_sku(self, internal_sku: str) -> bool:
+        method = getattr(self._store, "has_pending_job_for_sku", None)
+        return bool(method(internal_sku)) if callable(method) else False
+
+    def read(self, account: object, listing: object, internal_sku: str) -> InventoryChannelRead:
+        now = self._clock.now()
+        adapter = self._adapters.get(account.channel)
+        method = getattr(adapter, "read_inventory_quantity", None)
+        if not callable(method):
+            return InventoryChannelRead("unsupported", None, listing.external_listing_id, None, now, "inventory_sync_unsupported")
+        try:
+            result = method(account, listing, internal_sku)
+        except Exception:  # noqa: BLE001 - keep public status safe and fail closed
+            return InventoryChannelRead("error", None, listing.external_listing_id, None, now, "channel_read_failed")
+        if not isinstance(result, InventoryChannelRead):
+            return InventoryChannelRead("error", None, listing.external_listing_id, None, now, "channel_read_invalid")
+        member = next((item for item in listing.members if item.internal_sku == internal_sku), None)
+        if (result.status == "ok" and (result.external_listing_id != listing.external_listing_id
+                or result.external_member_id != (member.external_variant_id if member else None))):
+            return InventoryChannelRead("blocked", result.quantity, listing.external_listing_id,
+                                        result.external_member_id, result.observed_at, "listing_link_changed")
+        return result
+
+    def write(self, account: object, listing: object, internal_sku: str, quantity: int, *, expected_quantity: int) -> InventoryChannelWrite:
+        adapter = self._adapters.get(account.channel)
+        method = getattr(adapter, "write_inventory_quantity", None)
+        if not callable(method):
+            return InventoryChannelWrite("unsupported", listing.external_listing_id, None, "inventory_sync_unsupported")
+        return method(account, listing, internal_sku, quantity, expected_quantity=expected_quantity)
+
+
+__all__ = ["ChannelInventorySource"]

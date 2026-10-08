@@ -13,9 +13,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 
 from commerce_ops.application.channel.adapter import ListingUpdateResult, PreflightResult
+from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead, InventoryChannelWrite
+from commerce_ops.application.contracts.dto import utc_now
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 
 from mercado_ops.adapters.v2 import (
@@ -31,6 +34,7 @@ from .bridge import (
     ChannelBridgeTransportError,
     _channel_error_from_doc,
     _doc,
+    _iso_to_aware,
     _uncertain_reason_from_doc,
 )
 
@@ -107,6 +111,45 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
     def read_listing_deletion(self, account, listing) -> ListingUpdateResult:
         """只读核验受限 listing 的删除状态。"""
         return self._run_delete_operation("read_listing_deletion", account, listing)
+
+    def read_inventory_quantity(self, account, listing, internal_sku):
+        """专用库存只读适配；通用 listing.update 仍不承担库存写。"""
+        method = getattr(self._adapter, "read_inventory_quantity", None)
+        if not callable(method):
+            return InventoryChannelRead("unsupported", None, listing.external_listing_id, None,
+                                        utc_now(), "inventory_sync_unsupported")
+        try:
+            doc = method(account, listing, internal_sku)
+        except self._failure_types as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except self._transport_types as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        if not isinstance(doc, Mapping):
+            raise InvalidArgumentError("channel inventory read returned an invalid result", details={"field": "inventory", "reason": "invalid_result"})
+        return InventoryChannelRead(
+            status=doc.get("status", "error"), quantity=doc.get("quantity"),
+            external_listing_id=doc.get("external_listing_id"),
+            external_member_id=doc.get("external_member_id"),
+            observed_at=_iso_to_aware(doc.get("observed_at")) or utc_now(),
+            reason=doc.get("reason"),
+        )
+
+    def write_inventory_quantity(self, account, listing, internal_sku, quantity, *, expected_quantity):
+        """专用绝对库存写入 DTO；返回值只表示 accepted/rejected/unknown，随后必须 GET 核实。"""
+        method = getattr(self._adapter, "write_inventory_quantity", None)
+        if not callable(method):
+            return InventoryChannelWrite("unsupported", listing.external_listing_id, None,
+                                         "inventory_sync_unsupported")
+        try:
+            doc = method(account, listing, internal_sku, quantity, expected_quantity=expected_quantity)
+        except self._failure_types as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except self._transport_types as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        if not isinstance(doc, Mapping):
+            raise InvalidArgumentError("channel inventory write returned an invalid result", details={"field": "inventory", "reason": "invalid_result"})
+        token = {"accepted": "accepted", "definitely_rejected": "rejected", "rejected": "rejected", "unknown": "unknown", "unsupported": "unsupported"}.get(doc.get("status"), "unknown")
+        return InventoryChannelWrite(token, doc.get("external_listing_id"), doc.get("external_member_id"), doc.get("reason"))
 
     def _run_delete_operation(self, method_name: str, *args) -> ListingUpdateResult:
         method = getattr(self._adapter, method_name, None)

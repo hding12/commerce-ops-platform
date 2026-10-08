@@ -715,6 +715,7 @@ class ChannelWorker:
         "_availability",
         "_write_gate",
         "_clock",
+        "_inventory_distribution_worker",
     )
 
     def __init__(
@@ -725,6 +726,7 @@ class ChannelWorker:
         availability: InventoryAvailabilityPort,
         write_gate: ChannelWriteGate,
         clock: Callable[[], datetime] | None = None,
+        inventory_distribution_worker: object | None = None,
     ) -> None:
         if not isinstance(store, ChannelStore):
             raise TypeError("worker requires a conforming ChannelStore")
@@ -748,6 +750,12 @@ class ChannelWorker:
         self._availability = availability
         self._write_gate = write_gate
         self._clock = clock if clock is not None else utc_now
+        if inventory_distribution_worker is not None and not all(
+            callable(getattr(inventory_distribution_worker, name, None))
+            for name in ("recover", "run_once")
+        ):
+            raise TypeError("inventory_distribution_worker must expose recover() and run_once()")
+        self._inventory_distribution_worker = inventory_distribution_worker
 
     # ------------------------------------------------------------ 时间/上下文
 
@@ -785,6 +793,8 @@ class ChannelWorker:
                 continue
             self._recover_job(job, at=at_time)
             recovered += 1
+        if self._inventory_distribution_worker is not None:
+            recovered += self._inventory_distribution_worker.recover()
         return recovered
 
     def _recover_job(self, job: Job, *, at: datetime) -> None:
@@ -849,7 +859,11 @@ class ChannelWorker:
         at_time = self._now(at)
         job = self._store.next_pending_job()
         if job is None or not isinstance(job, Job):
-            return False
+            return (
+                self._inventory_distribution_worker.run_once()
+                if self._inventory_distribution_worker is not None
+                else False
+            )
         if job.status is not JobStatus.PENDING:
             return False
         ctx = self._system_context(job)

@@ -64,6 +64,9 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         "channel.size_grid_managed_set_enabled": ("_SizeGridManagedEnabledBody",),
         "channel.size_grid_rename": ("_SizeGridRenameBody",),
         "inventory.reallocations": ("_REALLOC_ADAPTER",),
+        "inventory.distribution_preview": ("_DistributionPreviewBody",),
+        "inventory.distribution_confirm": ("_DistributionEmptyBody",),
+        "inventory.distribution_reconcile": ("_DistributionEmptyBody",),
     }
     selected = adapters.get(operation.name)
     if selected:

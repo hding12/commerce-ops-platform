@@ -526,10 +526,10 @@ def test_schema21_backup_upgrade_preserves_channel_plan_and_price_rows(tmp_path,
     shutil.copy2(path, backup)
 
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
-    assert database.migrate() == (22, 23)
+    assert database.migrate() == tuple(migration.version for migration in real[21:])
     assert plans.history("legacy-plan") == (original_plan,)
     assert price_repo.list("acct-1", "SKU-1") == (original_price,)
-    assert database.schema_version() == 23
+    assert database.schema_version() == real[-1].version
     assert database.integrity_check()[0].detail == "ok"
 
     # Restoring the pre-migration backup retains the same business rows and old schema.
@@ -1540,6 +1540,29 @@ def test_job_create_claim_finish_cycle(database) -> None:
     # 错误 worker 或过期 previous → 冲突。
     with pytest.raises(ConflictError):
         repo.finish(claimed, done, worker_id="worker-2")
+
+
+@pytest.mark.parametrize("entry", ["repository", "store"])
+def test_channel_job_insert_rejects_sku_with_pending_inventory_distribution(database, entry) -> None:
+    _seed_queued_submission(database)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            conn.execute(
+                "INSERT INTO inventory_distributions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("synthetic-dist", "synthetic-op", "synthetic-product", "tester", "synthetic-key",
+                 "synthetic pending lock", "UNKNOWN",
+                 json.dumps({"items": [{"internal_sku": "SKU-1", "status": "UNKNOWN"}]}),
+                 t(22).isoformat(), t(22).isoformat()),
+            )
+        with pytest.raises(ConflictError):
+            if entry == "repository":
+                SQLiteChannelJobRepository(database).create(make_job())
+            else:
+                SQLiteChannelStore(database).create_job(make_job())
+        assert conn.execute("SELECT count(*) FROM channel_jobs").fetchone()[0] == 0
+    finally:
+        conn.close()
 
 
 def test_job_concurrent_claim_single_winner(database) -> None:

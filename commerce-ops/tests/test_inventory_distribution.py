@@ -1,0 +1,617 @@
+"""真实 SQLite + Application + Worker 渠道库存分配主链路。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import sqlite3
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount
+from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead, InventoryChannelWrite
+from commerce_ops.application.channel.listings import ChannelListing, ListingMember
+from commerce_ops.application.channel.plans import ListingMode
+from commerce_ops.application.contracts import Capability, ConflictError, ExecutionContext, PermissionDeniedError, Source
+from commerce_ops.application.inventory.allocation_service import AllocationQueryService
+from commerce_ops.application.inventory.contracts import StocktakeLine, StocktakeRequest
+from commerce_ops.application.inventory.distribution import DistributionStatus, InventoryDistributionService
+from commerce_ops.application.product.sku import SkuAllocationRequest, SkuGenerationBasis, SkuVariantRequest
+from commerce_ops.config import RuntimeConfig
+from commerce_ops.cli import bootstrap
+from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteReconciliationRepository
+from commerce_ops.infrastructure.sqlite.inventory_distribution_store import SQLiteInventoryDistributionStore
+from commerce_ops.infrastructure.sqlite.channel_repository import _inventory_distribution_blocks_skus
+from commerce_ops.infrastructure.sqlite.reallocation_store import SQLiteReallocationStore
+from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
+from commerce_ops.worker.inventory_distribution import InventoryDistributionWorker
+
+NOW = datetime(2026, 10, 8, tzinfo=timezone.utc)
+PRODUCT = "product-distribution-test"
+
+
+class AllowGate:
+    def require_write_allowed(self, context, operation):
+        return None
+
+
+class RejectGate:
+    def require_write_allowed(self, context, operation):
+        raise ConflictError("writes are disabled")
+
+
+class Clock:
+    def now(self):
+        return NOW
+
+
+class FakeInventoryAdapter:
+    def __init__(self, *, events=None, account_key="account-1"):
+        self.quantities = {("account-1", "sku-1"): 0, ("account-2", "sku-1"): 0,
+                           ("account-3", "sku-2"): 0}
+        self.writes = []
+        self.write_mode = "accepted"
+        self.events = events if events is not None else []
+        self.account_key = account_key
+        self.focus_sku = "sku-1"
+        self.reject_keys = set()
+        self.unsupported_keys = set()
+
+    def read_inventory_quantity(self, account, listing, internal_sku):
+        key = (account.channel_account_key, internal_sku)
+        status = "unsupported" if key in self.unsupported_keys else "ok"
+        return InventoryChannelRead(status, self.quantities.get(key, 0), listing.external_listing_id,
+                                    None, NOW, "read_only_channel" if status == "unsupported" else None)
+
+    def write_inventory_quantity(self, account, listing, internal_sku, quantity, *, expected_quantity):
+        self.writes.append((quantity, expected_quantity))
+        self.events.append((account.channel_account_key, quantity))
+        current = self.quantities.get((account.channel_account_key, internal_sku), 0)
+        if current != expected_quantity:
+            return InventoryChannelWrite("rejected", listing.external_listing_id, None,
+                                         "inventory_remote_changed")
+        if self.write_mode == "unknown":
+            return InventoryChannelWrite("unknown", listing.external_listing_id, None,
+                                         "channel_write_uncertain")
+        if (account.channel_account_key, internal_sku) in self.reject_keys:
+            return InventoryChannelWrite("rejected", listing.external_listing_id, None,
+                                         "synthetic_rejection")
+        self.quantities[(account.channel_account_key, internal_sku)] = quantity
+        return InventoryChannelWrite("accepted", listing.external_listing_id, None)
+
+    @property
+    def quantity(self):
+        return self.quantities.get(("account-1", self.focus_sku), 0)
+
+    @quantity.setter
+    def quantity(self, value):
+        self.quantities[("account-1", self.focus_sku)] = value
+
+
+class LinkStore:
+    def __init__(self, account, listing, additional=()):
+        self.account, self.listing = account, listing
+        self.additional = tuple(additional)
+
+    def list_accounts(self):
+        return (self.account, *(account for account, _listing in self.additional))
+
+    def list_listings_for_account(self, account_key):
+        if account_key == self.account.channel_account_key:
+            return (self.listing,)
+        return tuple(listing for account, listing in self.additional
+                     if account.channel_account_key == account_key)
+
+
+class ProductSource:
+    def __init__(self):
+        self.variant_status = "active"
+
+    def get_latest_product(self, product_key):
+        return SimpleNamespace(product_key=product_key, status="active", styles=(
+            SimpleNamespace(status="active", variants=(
+            SimpleNamespace(variant_id="variant-1", status=self.variant_status),
+            SimpleNamespace(variant_id="variant-2", status="active"),
+            )),
+        ))
+
+
+def _context(actor, capabilities, key):
+    return ExecutionContext(actor=actor, source=Source.WEB,
+                            capabilities=frozenset(capabilities), idempotency_key=key)
+
+
+def test_channel_publisher_pending_lock_is_per_sku_and_fails_closed_on_corruption():
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE inventory_distributions(status TEXT, document_json TEXT)")
+    connection.execute("INSERT INTO inventory_distributions VALUES (?,?)", (
+        "RUNNING", json.dumps({"items": [
+            {"internal_sku": "SKU-A", "status": "SUCCEEDED"},
+            {"internal_sku": "SKU-B", "status": "UNKNOWN"},
+        ]}),
+    ))
+    assert not _inventory_distribution_blocks_skus(connection, ["SKU-A"])
+    assert _inventory_distribution_blocks_skus(connection, ["SKU-B"])
+    connection.execute("INSERT INTO inventory_distributions VALUES (?,?)", ("QUEUED", "not-json"))
+    assert _inventory_distribution_blocks_skus(connection, ["SKU-OTHER"])
+    connection.close()
+
+
+def test_needs_review_status_preserves_other_sku_unknown():
+    from commerce_ops.infrastructure.sqlite.inventory_distribution_store import SQLiteInventoryDistributionStore
+
+    items = (
+        SimpleNamespace(status=DistributionStatus.NEEDS_REVIEW),
+        SimpleNamespace(status=DistributionStatus.UNKNOWN),
+    )
+    assert SQLiteInventoryDistributionStore._overall_status(items) is DistributionStatus.UNKNOWN
+    with_running = items + (SimpleNamespace(status=DistributionStatus.RUNNING),)
+    assert SQLiteInventoryDistributionStore._overall_status(with_running) is DistributionStatus.RUNNING
+
+
+def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(tmp_path):
+    config = RuntimeConfig(data_root=str(tmp_path / "data"),
+                           secrets_root=str(tmp_path / "secrets"))
+    bootstrap.initialize_runtime(config)
+    runtime = bootstrap.open_runtime(config)
+    clock = Clock()
+    gate = AllowGate()
+    skus = SQLiteSkuRegistryRepository(runtime.database, clock=clock.now, write_guard=lambda: None)
+    allocated = skus.allocate_batch(SkuAllocationRequest(
+        product_id="product-id-distribution-test", product_key=PRODUCT,
+        product_type_key="apparel", category_code="APP",
+        variants=(SkuVariantRequest("variant-1", "variant-1", SkuGenerationBasis("default")),
+                  SkuVariantRequest("variant-2", "variant-2", SkuGenerationBasis("default", color="Blue", color_code="BLU"))),
+    ))
+    sku = allocated.assignments[0].internal_sku
+    sku2 = allocated.assignments[1].internal_sku
+    runtime.inventory_ledger.commit_stocktake(StocktakeRequest(
+        operation_id="stocktake-distribution-1", actor_id="tester",
+        reason="synthetic inventory", idempotency_key="stocktake-key-1", occurred_at=NOW,
+        lines=(StocktakeLine(sku, 8), StocktakeLine(sku2, 4)),
+    ))
+
+    account = ChannelAccount(Channel.MERCADO_LIBRE, "account-1", "Synthetic account",
+                             "credential-ref", created_at=NOW)
+    listing = ChannelListing(
+        listing_key="listing-1", channel=Channel.MERCADO_LIBRE,
+        channel_account_key=account.channel_account_key,
+        listing_mode=ListingMode.ONE_LISTING_PER_SKU,
+        members=(ListingMember("member-1", PRODUCT, "variant-1", sku),),
+        product_key=PRODUCT, source_revision_id="revision-1",
+        created_from_plan_id="source-plan-1", created_by="tester", created_at=NOW,
+        external_listing_id="MLA123456",
+    )
+    link_store = LinkStore(account, listing)
+    account2 = ChannelAccount(Channel.MERCADO_LIBRE, "account-2", "Synthetic account 2",
+                              "credential-ref-2", created_at=NOW)
+    listing2 = ChannelListing(
+        listing_key="listing-2", channel=Channel.MERCADO_LIBRE,
+        channel_account_key=account2.channel_account_key,
+        listing_mode=ListingMode.ONE_LISTING_PER_SKU,
+        members=(ListingMember("member-2", PRODUCT, "variant-1", sku),),
+        product_key=PRODUCT, source_revision_id="revision-1",
+        created_from_plan_id="source-plan-2", created_by="tester", created_at=NOW,
+        external_listing_id="MLA654321",
+    )
+    account3 = ChannelAccount(Channel.MERCADO_LIBRE, "account-3", "Synthetic account 3",
+                              "credential-ref-3", created_at=NOW)
+    listing3 = ChannelListing(
+        listing_key="listing-3", channel=Channel.MERCADO_LIBRE,
+        channel_account_key=account3.channel_account_key,
+        listing_mode=ListingMode.ONE_LISTING_PER_SKU,
+        members=(ListingMember("member-3", PRODUCT, "variant-2", sku2),),
+        product_key=PRODUCT, source_revision_id="revision-1",
+        created_from_plan_id="source-plan-3", created_by="tester", created_at=NOW,
+        external_listing_id="MLA789012",
+    )
+    account4 = ChannelAccount(Channel.MERCADO_LIBRE, "account-4", "Synthetic read-only account",
+                              "credential-ref-4", created_at=NOW)
+    listing4 = ChannelListing(
+        listing_key="listing-4", channel=Channel.MERCADO_LIBRE,
+        channel_account_key=account4.channel_account_key,
+        listing_mode=ListingMode.ONE_LISTING_PER_SKU,
+        members=(ListingMember("member-4", PRODUCT, "variant-1", sku),),
+        product_key=PRODUCT, source_revision_id="revision-1",
+        created_from_plan_id="source-plan-4", created_by="tester", created_at=NOW,
+        external_listing_id="MLA345678",
+    )
+    link_store.additional = ((account2, listing2), (account3, listing3), (account4, listing4))
+    events = []
+    adapter = FakeInventoryAdapter(events=events)
+    adapter.focus_sku = sku
+    adapter.unsupported_keys.add(("account-4", sku))
+    from commerce_ops.adapters.channel.inventory_source import ChannelInventorySource
+    source = ChannelInventorySource(store=link_store,
+                                    adapters={Channel.MERCADO_LIBRE: adapter}, clock=clock)
+    allocations = AllocationQueryService(
+        skus=skus, ledger=runtime.inventory_ledger,
+        store=SQLiteReallocationStore(runtime.database),
+        reconciliations=SQLiteReconciliationRepository(runtime.database),
+    )
+    store = SQLiteInventoryDistributionStore(runtime.database)
+    product_source = ProductSource()
+    service = InventoryDistributionService(
+        store=store, source=source, products=product_source, skus=skus, ledger=runtime.inventory_ledger,
+        allocation=allocations, maintenance_gate=gate, clock=clock,
+    )
+    channels = service.channels(_context("viewer", {Capability.READ}, "channels-typed"), PRODUCT)
+    assert channels["accounts"] == [
+        {"channel_account_key": "account-1", "account_label": "Synthetic account", "channel": "mercado_libre"},
+        {"channel_account_key": "account-2", "account_label": "Synthetic account 2", "channel": "mercado_libre"},
+        {"channel_account_key": "account-3", "account_label": "Synthetic account 3", "channel": "mercado_libre"},
+        {"channel_account_key": "account-4", "account_label": "Synthetic read-only account", "channel": "mercado_libre"},
+    ]
+    assert channels["skus"][0]["channels"][0]["queried_at"] == NOW.isoformat()
+    preview_context = _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-key-1")
+    payload = {"reason": "Synthetic allocation", "rows": [
+        {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 3}]},
+    ]}
+    adapter.quantities[("account-4", sku)] = 1
+    with pytest.raises(ConflictError) as readonly_drift:
+        service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-readonly-drift"),
+                        PRODUCT, payload)
+    assert readonly_drift.value.details["internal_sku"] == sku
+    assert readonly_drift.value.details["channel_account_key"] == "account-4"
+    adapter.quantities[("account-4", sku)] = 0
+    preview = service.preview(preview_context, PRODUCT, payload)
+    # A retry returns the persisted frozen preview despite changed time or remote reads.
+    assert service.preview(preview_context, PRODUCT, payload) == preview
+    with pytest.raises(PermissionDeniedError):
+        service.confirm(preview_context, PRODUCT, preview["distribution_id"])
+    maintenance_service = InventoryDistributionService(
+        store=store, source=source, products=product_source, skus=skus,
+        ledger=runtime.inventory_ledger, allocation=allocations,
+        maintenance_gate=RejectGate(), clock=clock,
+    )
+    with pytest.raises(ConflictError):
+        maintenance_service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-maintenance"),
+                                    PRODUCT, preview["distribution_id"])
+    with pytest.raises(ConflictError):
+        maintenance_service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-maintenance"),
+                                    PRODUCT, payload)
+    duplicate = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-duplicate"),
+                                PRODUCT, {"reason": "Concurrent preview", "rows": [
+                                    {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 4}]},
+                                ]})
+    publisher = _context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-key-1")
+    assert service.confirm(publisher, PRODUCT, preview["distribution_id"])["status"] == "QUEUED"
+    assert service.get(_context("viewer", {Capability.READ}, "read-key-1"), PRODUCT,
+                       preview["distribution_id"])["status"] == "QUEUED"
+    with pytest.raises(ConflictError):
+        service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-duplicate"),
+                        PRODUCT, duplicate["distribution_id"])
+
+    worker = InventoryDistributionWorker(
+        store=store, source=source, channel_store=link_store,
+        products=product_source, write_gate=gate, clock=clock,
+    )
+    assert worker.run_once() is True
+    result = service.get(_context("viewer", {Capability.READ}, "read-key-2"), PRODUCT,
+                         preview["distribution_id"])
+    assert result["status"] == "SUCCEEDED"
+    assert service.confirm(publisher, PRODUCT, preview["distribution_id"])["status"] == "SUCCEEDED"
+    assert adapter.quantity == 3 and adapter.writes == [(3, 0)]
+    row = allocations.get_sku_availability(PRODUCT, sku,
+                                            _context("viewer", {Capability.READ}, "read-key-3"))
+    assert row.accounts[0].confirmed_quantity == 3
+    assert row.accounts[0].unknown_exposure_quantity == 0
+
+    # A two-account rebalance executes every decrease before any increase.
+    transfer = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-transfer"),
+                               PRODUCT, {"reason": "Decrease before increase", "rows": [
+                                   {"internal_sku": sku, "targets": [
+                                       {"channel_account_key": "account-1", "quantity": 1},
+                                       {"channel_account_key": "account-2", "quantity": 2},
+                                   ]},
+                               ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-transfer"),
+                    PRODUCT, transfer["distribution_id"])
+    transfer_event_start = len(events)
+    assert worker.run_once() is True
+    assert events[transfer_event_start:] == [("account-1", 1)]
+    assert worker.run_once() is True
+    assert events[transfer_event_start:] == [("account-1", 1), ("account-2", 2)]
+    reverse = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-transfer-reverse"),
+                              PRODUCT, {"reason": "Restore original allocation", "rows": [
+                                  {"internal_sku": sku, "targets": [
+                                      {"channel_account_key": "account-1", "quantity": 3},
+                                      {"channel_account_key": "account-2", "quantity": 0},
+                                  ]},
+                              ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-transfer-reverse"),
+                    PRODUCT, reverse["distribution_id"])
+    reverse_event_start = len(events)
+    assert worker.run_once() is True
+    assert events[reverse_event_start:] == [("account-2", 0)]
+    assert worker.run_once() is True
+    assert events[reverse_event_start:] == [("account-2", 0), ("account-1", 3)]
+
+    # An uncertain decrease stops the later increase. Explicit read-only
+    # reconciliation can settle only that decrease; it must not resume the
+    # untouched increase or leave the plan RUNNING.
+    adapter.write_mode = "unknown"
+    shift_unknown = service.preview(
+        _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-shift-unknown"),
+        PRODUCT, {"reason": "Unknown decrease before increase", "rows": [
+            {"internal_sku": sku, "targets": [
+                {"channel_account_key": "account-1", "quantity": 1},
+                {"channel_account_key": "account-2", "quantity": 2},
+            ]},
+        ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-shift-unknown"),
+                    PRODUCT, shift_unknown["distribution_id"])
+    shift_events = len(events)
+    assert store.claim_next(event_factory=worker._claim_event) is not None
+    assert worker.recover() == 1
+    assert len(events) == shift_events
+    after_unknown_decrease = service.get(_context("viewer", {Capability.READ}, "read-shift-unknown"), PRODUCT,
+                                         shift_unknown["distribution_id"])
+    assert after_unknown_decrease["status"] == "UNKNOWN"
+    assert [step["status"] for step in after_unknown_decrease["items"][0]["steps"]] == ["UNKNOWN", "NEEDS_REVIEW"]
+    adapter.quantity = 1
+    assert service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "reconcile-shift-unknown"),
+                             PRODUCT, shift_unknown["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is True
+    after_reconcile = service.get(_context("viewer", {Capability.READ}, "read-shift-reconciled"), PRODUCT,
+                                  shift_unknown["distribution_id"])
+    assert after_reconcile["status"] == "FAILED"
+    assert after_reconcile["items"][0]["status"] == "NEEDS_REVIEW"
+    assert [step["status"] for step in after_reconcile["items"][0]["steps"]] == ["SUCCEEDED", "NEEDS_REVIEW"]
+    assert adapter.quantities[("account-2", sku)] == 0
+    assert all(account_key != "account-2" for account_key, _quantity in events[shift_events:])
+
+    adapter.write_mode = "accepted"
+    restore_shift = service.preview(
+        _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-shift-restore"),
+        PRODUCT, {"reason": "Restore account one", "rows": [
+            {"internal_sku": sku, "targets": [
+                {"channel_account_key": "account-1", "quantity": 3},
+                {"channel_account_key": "account-2", "quantity": 0},
+            ]},
+        ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-shift-restore"),
+                    PRODUCT, restore_shift["distribution_id"])
+    assert worker.run_once() is True
+
+    sku2_plan = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-sku2-seed"),
+                                PRODUCT, {"reason": "Seed independent SKU", "rows": [
+                                    {"internal_sku": sku2, "targets": [{"channel_account_key": "account-3", "quantity": 1}]},
+                                ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-sku2-seed"),
+                    PRODUCT, sku2_plan["distribution_id"])
+    assert worker.run_once() is True
+    product_source.variant_status = "archived"
+    with pytest.raises(ConflictError):
+        service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-archived"),
+                        PRODUCT, {"reason": "Archived SKU increase", "rows": [
+                            {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 4}]},
+                        ]})
+    product_source.variant_status = "active"
+
+    # Archiving after publisher confirmation still prevents the increase before PUT.
+    archived_after_confirm = service.preview(
+        _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-archived-after-confirm"),
+        PRODUCT, {"reason": "Archive after confirm", "rows": [
+            {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 4}]},
+        ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-archived-after"),
+                    PRODUCT, archived_after_confirm["distribution_id"])
+    product_source.variant_status = "archived"
+    assert worker.run_once() is True
+    assert service.get(_context("viewer", {Capability.READ}, "read-archived-after"), PRODUCT,
+                       archived_after_confirm["distribution_id"])["status"] == "FAILED"
+    product_source.variant_status = "active"
+
+    # A post-preview stocktake invalidates the inventory revision at confirm.
+    cas_preview = service.preview(
+        _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-stocktake-cas"),
+        PRODUCT, {"reason": "Stocktake CAS", "rows": [
+            {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 2}]},
+        ]})
+    runtime.inventory_ledger.commit_stocktake(StocktakeRequest(
+        operation_id="stocktake-distribution-cas", actor_id="tester", reason="synthetic revision change",
+        idempotency_key="stocktake-key-cas", occurred_at=NOW,
+        lines=(StocktakeLine(sku, 7),),
+    ))
+    with pytest.raises(ConflictError):
+        service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-stocktake-cas"),
+                        PRODUCT, cas_preview["distribution_id"])
+
+    with pytest.raises(ConflictError):
+        service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-overallocate"),
+                        PRODUCT, {"reason": "Overallocate", "rows": [
+                            {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 8}]},
+                        ]})
+
+    # A stocktake after confirmation is caught by the atomic pre-write claim CAS.
+    post_confirm_cas = service.preview(
+        _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-post-confirm-cas"),
+        PRODUCT, {"reason": "Post-confirm stocktake CAS", "rows": [
+            {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 2}]},
+        ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-post-confirm-cas"),
+                    PRODUCT, post_confirm_cas["distribution_id"])
+    writes_before_stocktake = len(adapter.writes)
+    runtime.inventory_ledger.commit_stocktake(StocktakeRequest(
+        operation_id="stocktake-distribution-after-confirm", actor_id="tester",
+        reason="synthetic post-confirm revision", idempotency_key="stocktake-key-after-confirm", occurred_at=NOW,
+        lines=(StocktakeLine(sku, 7),),
+    ))
+    assert worker.run_once() is False
+    assert len(adapter.writes) == writes_before_stocktake
+    post_confirm_status = service.get(_context("viewer", {Capability.READ}, "read-post-confirm-cas"), PRODUCT,
+                                     post_confirm_cas["distribution_id"])
+    assert post_confirm_status["items"][0]["status"] == "NEEDS_REVIEW"
+
+    # Crash after atomic claim but before a response: recovery must never call PUT
+    # again. An exact readback of the frozen target may then settle the hold.
+    preview2 = service.preview(
+        _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-key-2"),
+        PRODUCT, {"reason": "Synthetic crash recovery", "rows": [
+            {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 5}]},
+        ]},
+    )
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-key-2"),
+                    PRODUCT, preview2["distribution_id"])
+    write_count = len(adapter.writes)
+    claim = store.claim_next(event_factory=worker._claim_event)
+    assert claim is not None
+    assert worker.recover() == 1
+    assert len(adapter.writes) == write_count
+    held = allocations.get_sku_availability(PRODUCT, sku,
+                                            _context("viewer", {Capability.READ}, "read-key-4"))
+    assert held.accounts[0].unknown_exposure_quantity == 2
+    # A later legitimate stocktake changes the balance revision but does not
+    # invalidate this read-only reconciliation claim.
+    runtime.inventory_ledger.commit_stocktake(StocktakeRequest(
+        operation_id="stocktake-distribution-before-reconcile", actor_id="tester",
+        reason="synthetic receipt", idempotency_key="stocktake-key-before-reconcile", occurred_at=NOW,
+        lines=(StocktakeLine(sku, 7),),
+    ))
+    adapter.quantity = 5  # synthetic proof the remote write reached the exact target
+    reconcile_context = _context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "reconcile-key-1")
+    assert service.reconcile(reconcile_context, PRODUCT, preview2["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is True
+    reconciled = allocations.get_sku_availability(PRODUCT, sku,
+                                                  _context("viewer", {Capability.READ}, "read-key-5"))
+    assert reconciled.accounts[0].confirmed_quantity == 5
+    assert reconciled.accounts[0].unknown_exposure_quantity == 0
+    assert len(adapter.writes) == write_count
+    assert service.reconcile(reconcile_context, PRODUCT, preview2["distribution_id"])["status"] == "SUCCEEDED"
+
+    # A second step has an ambiguous write. Returning to the frozen old quantity
+    # during explicit read-only reconciliation must leave unknown exposure reserved.
+    adapter.write_mode = "unknown"
+    preview_context3 = _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-key-3")
+    preview3 = service.preview(preview_context3, PRODUCT, {"reason": "Synthetic uncertain allocation", "rows": [
+        {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 7}]},
+    ]})
+    with pytest.raises(ConflictError):
+        service.confirm(publisher, PRODUCT, preview3["distribution_id"])
+    assert service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-key-3"),
+                           PRODUCT, preview3["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is True
+    assert service.get(_context("viewer", {Capability.READ}, "read-key-4"), PRODUCT,
+                       preview3["distribution_id"])["status"] == "UNKNOWN"
+    assert service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "reconcile-key-2"),
+                             PRODUCT, preview3["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is True
+    unresolved = allocations.get_sku_availability(PRODUCT, sku,
+                                                  _context("viewer", {Capability.READ}, "read-key-5"))
+    assert unresolved.accounts[0].confirmed_quantity == 5
+    assert unresolved.accounts[0].unknown_exposure_quantity == 2
+    assert service.get(_context("viewer", {Capability.READ}, "read-key-6"), PRODUCT,
+                       preview3["distribution_id"])["status"] == "UNKNOWN"
+    with pytest.raises(ConflictError):
+        service.reconcile(reconcile_context, PRODUCT, preview3["distribution_id"])
+
+    # A long tail of newer PREVIEW plans must not hide an older unresolved
+    # plan from the inventory page's per-SKU lock or its resumable summaries.
+    for index in range(101):
+        service.preview(
+            _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, f"preview-after-unknown-{index}"),
+            PRODUCT, {"reason": "Synthetic newer preview", "rows": [
+                {"internal_sku": sku2, "targets": [{"channel_account_key": "account-3", "quantity": 2}]},
+            ]},
+        )
+    channels_after_many_previews = service.channels(
+        _context("viewer", {Capability.READ}, "channels-after-many-previews"), PRODUCT,
+    )
+    locked_sku = next(row for row in channels_after_many_previews["skus"]
+                      if row["internal_sku"] == sku)
+    assert locked_sku["pending_distribution"] is True
+    assert locked_sku["pending_distribution_id"] == preview3["distribution_id"]
+    assert any(row["distribution_id"] == preview3["distribution_id"]
+               for row in channels_after_many_previews["distributions"])
+
+    # Reconciliation must retain the UNKNOWN lock if frozen listing identity
+    # no longer resolves, and if the persisted allocation evidence diverges.
+    link_store.listing = replace(listing, external_listing_id="MLA000000")
+    writes_before_identity_check = len(adapter.writes)
+    assert service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "reconcile-link-changed"),
+                             PRODUCT, preview3["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is True
+    assert len(adapter.writes) == writes_before_identity_check
+    assert service.get(_context("viewer", {Capability.READ}, "read-link-changed"), PRODUCT,
+                       preview3["distribution_id"])["status"] == "UNKNOWN"
+    link_store.listing = listing
+
+    conn = runtime.database.connect()
+    try:
+        conn.execute("UPDATE channel_allocations SET unknown_exposure_quantity=1 "
+                     "WHERE internal_sku=? AND channel_account_key=?", (sku, "account-1"))
+    finally:
+        conn.close()
+    assert service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "reconcile-allocation-changed"),
+                             PRODUCT, preview3["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is False
+    allocation_mismatch = service.get(_context("viewer", {Capability.READ}, "read-allocation-changed"), PRODUCT,
+                                      preview3["distribution_id"])
+    assert allocation_mismatch["status"] == "UNKNOWN"
+    assert allocation_mismatch["items"][0]["status"] == "UNKNOWN"
+    conn = runtime.database.connect()
+    try:
+        conn.execute("UPDATE channel_allocations SET unknown_exposure_quantity=2 "
+                     "WHERE internal_sku=? AND channel_account_key=?", (sku, "account-1"))
+    finally:
+        conn.close()
+    channels_after_mismatch = service.channels(_context("viewer", {Capability.READ}, "channels-mismatch"), PRODUCT)
+    row_after_mismatch = next(row for row in channels_after_mismatch["skus"] if row["internal_sku"] == sku)
+    assert row_after_mismatch["pending_distribution"] is True
+
+    # Exact target evidence resolves the prior increase; a later decrease with
+    # an ambiguous response must retain the previously confirmed occupancy.
+    adapter.quantity = 7
+    assert service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "reconcile-key-resolve"),
+                             PRODUCT, preview3["distribution_id"])["status"] == "QUEUED"
+    assert worker.run_once() is True
+    adapter.write_mode = "accepted"
+    adapter.quantity = 7
+    changed = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-remote-changed"),
+                              PRODUCT, {"reason": "Remote quantity changed", "rows": [
+                                  {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 6}]},
+                              ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-remote-changed"),
+                    PRODUCT, changed["distribution_id"])
+    writes_before_remote_change = len(adapter.writes)
+    adapter.quantity = 8  # remote value changes after preview: no PUT is sent
+    assert worker.run_once() is True
+    assert len(adapter.writes) == writes_before_remote_change
+    assert service.get(_context("viewer", {Capability.READ}, "read-remote-changed"), PRODUCT,
+                       changed["distribution_id"])["status"] == "FAILED"
+    adapter.quantity = 7
+
+    # A definite failure for one SKU does not stop the next SKU in the plan.
+    adapter.reject_keys.add(("account-1", sku))
+    partial = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-partial-skus"),
+                              PRODUCT, {"reason": "Partial per SKU", "rows": [
+                                  {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 6}]},
+                                  {"internal_sku": sku2, "targets": [{"channel_account_key": "account-3", "quantity": 0}]},
+                              ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-partial-skus"),
+                    PRODUCT, partial["distribution_id"])
+    assert worker.run_once() is True
+    assert worker.run_once() is True
+    partial_status = service.get(_context("viewer", {Capability.READ}, "read-partial-skus"), PRODUCT,
+                                 partial["distribution_id"])
+    assert [item["status"] for item in partial_status["items"]] == ["FAILED", "SUCCEEDED"]
+    adapter.reject_keys.clear()
+
+    adapter.quantity = 7
+    adapter.write_mode = "unknown"
+    decrease = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-unknown-decrease"),
+                               PRODUCT, {"reason": "Uncertain decrease", "rows": [
+                                   {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 6}]},
+                               ]})
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "confirm-unknown-decrease"),
+                    PRODUCT, decrease["distribution_id"])
+    assert worker.run_once() is True
+    retained = allocations.get_sku_availability(PRODUCT, sku,
+                                                _context("viewer", {Capability.READ}, "read-unknown-decrease"))
+    assert retained.accounts[0].confirmed_quantity == 7
+    assert retained.accounts[0].unknown_exposure_quantity == 0
+    assert service.get(_context("viewer", {Capability.READ}, "read-decrease-status"), PRODUCT,
+                       decrease["distribution_id"])["status"] == "UNKNOWN"

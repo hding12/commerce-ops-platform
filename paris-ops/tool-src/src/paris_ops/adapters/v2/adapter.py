@@ -1081,6 +1081,33 @@ class ParisV2Adapter:
         """
         return self._observe_listing(account, listing, detail=False)
 
+    def read_inventory_quantity(self, account, listing, internal_sku):
+        """只读精确 SKU 库存；尚未开放平台库存写入。"""
+        import re
+        from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
+        now = utc_now()
+        external = getattr(listing, "external_listing_id", None)
+        members = [m for m in listing.members if m.internal_sku == internal_sku]
+        def unavailable(reason, status="error", quantity=None):
+            return InventoryChannelRead(status, quantity, external, None, now, reason)
+        if listing.channel_account_key != account.channel_account_key or len(members) != 1:
+            return unavailable("inventory_mapping_unavailable", "blocked")
+        self._require_account_enabled(account)
+        sku = self._effective_seller_sku(members[0])
+        if not isinstance(sku, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", sku):
+            return unavailable("inventory_mapping_unavailable", "blocked")
+        result = self._call(lambda: self._public().get_stock_by_sku(sku), method="GET", path="/v2/stock/sku/{sku}")
+        self._channel_failure(result, member_skus=(sku,), not_found_allowed=True)
+        if not result.ok:
+            return unavailable("inventory_quantity_unavailable")
+        data = result.data
+        entries = data.get("data") if isinstance(data, dict) and "data" in data else data
+        entries = entries if isinstance(entries, list) else [entries]
+        matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("sku") == sku]
+        if len(matches) != 1 or type(matches[0].get("quantity")) is not int or matches[0]["quantity"] < 0:
+            return unavailable("inventory_quantity_unavailable")
+        return unavailable("inventory_sync_unsupported", "unsupported", matches[0]["quantity"])
+
     def read_listing(
         self, account: ChannelAccount, listing: ChannelListing
     ) -> ListingStatusResult:

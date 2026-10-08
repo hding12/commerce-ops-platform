@@ -48,3 +48,7 @@
 ### 2026-10-08 停用链接替换边界
 
 受控替换暂仅提供真实 OS 身份授权的 Admin CLI：预览、明确确认、创建 Worker 删除任务、确认删除后释放旧占用，再复用现有发布。界面与机器的普通发布、对账权限不因此增加；旧凭证不能调用替换或通用删除。未来开放界面/机器替换须单独补入口、scope 与交互验收。见 [受控替换方案](../2026-10-08-forbidden-listing-replacement.md)。
+
+## 2026-10-08 库存与分配扩展
+
+新增实时库存对照、分配预览、Publisher 确认与 Worker 回读/显式核对，详见[合同](../2026-10-08-inventory-distribution.md)。原 `inventory.reallocations` 仅创建本地草稿，不等于渠道同步。新同步权限 `inventory.sync` 不自动授予旧凭证。

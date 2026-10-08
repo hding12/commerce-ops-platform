@@ -275,11 +275,22 @@ def build_channel_worker(
     adapter_options = {}
     if approved_targets:
         adapter_options["forbidden_delete_targets"] = approved_targets
+    adapters = build_channel_adapters(
+        resolver, mercado_transport=mercado_transport, **adapter_options
+    )
+    from commerce_ops.cli.bootstrap import SystemClock
+    clock = SystemClock()
+    from commerce_ops.cli.inventory_distribution_composition import (
+        build_inventory_distribution_worker,
+    )
+    inventory_worker = build_inventory_distribution_worker(
+        bundle, adapters=adapters, clock=clock
+    )
     return ChannelWorker(
         store=bundle.channel_store,
-        adapters=build_channel_adapters(
-            resolver, mercado_transport=mercado_transport, **adapter_options
-        ),
+        adapters=adapters,
         availability=_build_availability(bundle),
         write_gate=bundle.maintenance_gate,
+        clock=clock.now,
+        inventory_distribution_worker=inventory_worker,
     )

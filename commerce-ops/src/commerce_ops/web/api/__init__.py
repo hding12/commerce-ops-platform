@@ -178,6 +178,7 @@ class InventoryApiServices:
     allocation_commands: AllocationCommandProtocol
     product_workspace_query: ProductWorkspaceQueryProtocol
     clock: InventoryClockProtocol | None = None
+    distributions: object | None = None
 
 
 __all__ = [

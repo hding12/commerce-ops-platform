@@ -1518,3 +1518,21 @@ def test_mirror_sanitized_exchange_matches_platform_contract():
     assert mirror.response_body.kind is BodySnapshotKind.NOT_SAVED
     # 已保存字节逐字节一致（同一 canonical 脱敏规则）。
     assert mirror.request_body.stored_bytes == platform.request_body.stored_bytes
+
+
+@pytest.mark.parametrize("quantity", [0, 12])
+def test_inventory_read_exact_sku_is_readonly(quantity):
+    public = FakePublic()
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-2", quantity))
+    adapter = make_adapter(public)
+    result = adapter.read_inventory_quantity(make_account(), make_listing("product-external"), "internal-sku-2")
+    assert result.status == "unsupported" and result.reason == "inventory_sync_unsupported"
+    assert result.quantity == quantity
+    assert len(public.calls_named("get_stock_by_sku")) == 1
+
+
+def test_inventory_read_does_not_return_another_skus_quantity():
+    public = FakePublic()
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 20))
+    result = make_adapter(public).read_inventory_quantity(make_account(), make_listing("product-external"), "internal-sku-2")
+    assert result.status == "error" and result.quantity is None

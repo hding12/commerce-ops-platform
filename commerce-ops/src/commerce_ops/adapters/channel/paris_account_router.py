@@ -115,6 +115,7 @@ _OWNED_ARG: Mapping[str, tuple[int, str]] = {
     "update": (0, "listing"),
     "sync_status": (0, "listing"),
     "read_listing": (0, "listing"),
+    "read_inventory_quantity": (0, "listing"),
 }
 
 #: 与平台 ``application.channel._common.SENSITIVE_KEY_PATTERNS`` **完全一致**的
@@ -384,6 +385,9 @@ class ParisAccountRouter:
 
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ListingStatusResult:
         return self._execute("read_listing", account, listing)
+
+    def read_inventory_quantity(self, account, listing, internal_sku):
+        return self._execute("read_inventory_quantity", account, listing, internal_sku)
 
     # -- 内部执行 -----------------------------------------------------------
 

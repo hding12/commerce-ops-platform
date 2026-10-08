@@ -3891,6 +3891,77 @@ BEFORE DELETE ON intake_deferred_review_idempotency
 BEGIN SELECT RAISE(ABORT, 'intake deferred review idempotency is immutable'); END
 """
 
+# 版本 26：发布后库存分配同步计划。当前记录仅保留可恢复的安全投影；每次状态
+# 推进另追加 history，真实审计事件仍写标准 audit_events 并与状态/占用同事务。
+_INVENTORY_DISTRIBUTIONS_DDL = """
+CREATE TABLE inventory_distributions (
+    distribution_id TEXT PRIMARY KEY NOT NULL CHECK (distribution_id <> ''),
+    operation_id TEXT NOT NULL UNIQUE CHECK (operation_id <> ''),
+    product_key TEXT NOT NULL CHECK (product_key <> ''),
+    actor_id TEXT NOT NULL CHECK (actor_id <> ''),
+    idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+    reason TEXT NOT NULL CHECK (reason <> ''),
+    status TEXT NOT NULL CHECK (status IN ('PREVIEW','QUEUED','RUNNING','UNKNOWN','SUCCEEDED','FAILED','NEEDS_REVIEW')),
+    document_json TEXT NOT NULL CHECK (json_valid(document_json)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (actor_id, idempotency_key)
+) STRICT
+"""
+_INVENTORY_DISTRIBUTIONS_IDENTITY_IMMUTABLE_DDL = """
+CREATE TRIGGER inventory_distributions_identity_immutable
+BEFORE UPDATE ON inventory_distributions
+WHEN NEW.distribution_id <> OLD.distribution_id OR NEW.operation_id <> OLD.operation_id
+  OR NEW.product_key <> OLD.product_key OR NEW.actor_id <> OLD.actor_id
+  OR NEW.idempotency_key <> OLD.idempotency_key OR NEW.reason <> OLD.reason
+  OR NEW.created_at <> OLD.created_at
+BEGIN SELECT RAISE(ABORT, 'inventory distribution identity is immutable'); END
+"""
+_INVENTORY_DISTRIBUTIONS_NO_DELETE_DDL = """
+CREATE TRIGGER inventory_distributions_no_delete
+BEFORE DELETE ON inventory_distributions
+BEGIN SELECT RAISE(ABORT, 'inventory distributions are permanent'); END
+"""
+_INVENTORY_DISTRIBUTION_HISTORY_DDL = """
+CREATE TABLE inventory_distribution_history (
+    distribution_id TEXT NOT NULL REFERENCES inventory_distributions(distribution_id),
+    sequence INTEGER NOT NULL CHECK (sequence >= 1),
+    status TEXT NOT NULL CHECK (status IN ('PREVIEW','QUEUED','RUNNING','UNKNOWN','SUCCEEDED','FAILED','NEEDS_REVIEW')),
+    document_sha256 TEXT NOT NULL CHECK (length(document_sha256)=64 AND document_sha256 NOT GLOB '*[^0-9a-f]*'),
+    occurred_at TEXT NOT NULL,
+    PRIMARY KEY (distribution_id, sequence)
+) STRICT
+"""
+_INVENTORY_DISTRIBUTION_HISTORY_NO_UPDATE_DDL = """
+CREATE TRIGGER inventory_distribution_history_no_update
+BEFORE UPDATE ON inventory_distribution_history
+BEGIN SELECT RAISE(ABORT, 'inventory distribution history is append-only'); END
+"""
+_INVENTORY_DISTRIBUTION_HISTORY_NO_DELETE_DDL = """
+CREATE TRIGGER inventory_distribution_history_no_delete
+BEFORE DELETE ON inventory_distribution_history
+BEGIN SELECT RAISE(ABORT, 'inventory distribution history is append-only'); END
+"""
+_INVENTORY_DISTRIBUTION_IDEMPOTENCY_DDL = """
+CREATE TABLE inventory_distribution_idempotency (
+    actor_id TEXT NOT NULL CHECK (actor_id <> ''),
+    operation TEXT NOT NULL CHECK (operation IN ('confirm','reconcile')),
+    idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+    distribution_id TEXT NOT NULL REFERENCES inventory_distributions(distribution_id),
+    PRIMARY KEY(actor_id,operation,idempotency_key)
+) STRICT
+"""
+_INVENTORY_DISTRIBUTION_IDEMPOTENCY_IMMUTABLE_DDL = """
+CREATE TRIGGER inventory_distribution_idempotency_no_update
+BEFORE UPDATE ON inventory_distribution_idempotency
+BEGIN SELECT RAISE(ABORT, 'inventory distribution idempotency is immutable'); END
+"""
+_INVENTORY_DISTRIBUTION_IDEMPOTENCY_NO_DELETE_DDL = """
+CREATE TRIGGER inventory_distribution_idempotency_no_delete
+BEFORE DELETE ON inventory_distribution_idempotency
+BEGIN SELECT RAISE(ABORT, 'inventory distribution idempotency is immutable'); END
+"""
+
 
 # ---------------------------------------------------------------- 注册表
 
@@ -4269,6 +4340,23 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=25,
         name="create-ads-read-snapshots-and-account-grants",
         statements=ADS_READ_MIGRATION,
+    ),
+    SchemaMigration(
+        version=26,
+        name="create-inventory-distribution-sync",
+        statements=(
+            _INVENTORY_DISTRIBUTIONS_DDL,
+            _INVENTORY_DISTRIBUTIONS_IDENTITY_IMMUTABLE_DDL,
+            _INVENTORY_DISTRIBUTIONS_NO_DELETE_DDL,
+            _INVENTORY_DISTRIBUTION_HISTORY_DDL,
+            _INVENTORY_DISTRIBUTION_HISTORY_NO_UPDATE_DDL,
+            _INVENTORY_DISTRIBUTION_HISTORY_NO_DELETE_DDL,
+            _INVENTORY_DISTRIBUTION_IDEMPOTENCY_DDL,
+            _INVENTORY_DISTRIBUTION_IDEMPOTENCY_IMMUTABLE_DDL,
+            _INVENTORY_DISTRIBUTION_IDEMPOTENCY_NO_DELETE_DDL,
+            "CREATE INDEX inventory_distributions_product_recent ON inventory_distributions(product_key, created_at DESC, distribution_id DESC)",
+            "CREATE INDEX inventory_distributions_queue ON inventory_distributions(status, created_at, distribution_id)",
+        ),
     ),
 )
 

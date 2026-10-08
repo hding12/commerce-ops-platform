@@ -361,7 +361,7 @@
 .inv-chip-neutral { background: var(--bg); color: var(--muted); border-color: var(--border); }
 
 /* ---------- SKU 明细表 ---------- */
-.table-scroll { overflow-x: auto; }
+.table-scroll { overflow: auto; max-height: 65vh; max-height: 65dvh; overscroll-behavior: contain; }
 .sku-table {
   width: 100%;
   border-collapse: collapse;
@@ -736,9 +736,9 @@ select { width: auto; min-width: 200px; }
 .sku-table { min-width: 720px; border-collapse: separate; border-spacing: 0; }
 .sku-table thead th { position: sticky; top: 0; z-index: 2; background: #f1f2ed; border-bottom: 1px solid #d8ddd7; }
 .sku-table th, .sku-table td { padding: 10px 12px; vertical-align: middle; }
-.sku-table th:first-child, .sku-table td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); }
-.sku-table thead th:first-child { z-index: 3; background: #f1f2ed; }
-.sku-table th:nth-child(2), .sku-table td:nth-child(2) { position: sticky; left: 48px; z-index: 1; background: var(--surface); min-width: 250px; box-shadow: 5px 0 8px -8px rgba(0,0,0,.5); }
+.sku-table th:first-child, .sku-table td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); width: 52px; min-width: 52px; max-width: 52px; box-sizing: border-box; }
+.sku-table thead th:first-child { z-index: 3; background: #f1f2ed; padding: 6px; white-space: normal; text-align: center; }
+.sku-table th:nth-child(2), .sku-table td:nth-child(2) { position: sticky; left: 52px; z-index: 1; background: var(--surface); min-width: 250px; box-shadow: 5px 0 8px -8px rgba(0,0,0,.5); }
 .sku-table thead th:nth-child(2) { z-index: 3; background: #f1f2ed; }
 .sku-identity-cell { display: flex; align-items: center; gap: 10px; min-width: 250px; }
 .sku-identity-cell .sku-thumb img, .sku-identity-cell .thumb-slot { width: 44px; height: 44px; flex: 0 0 44px; }
@@ -825,6 +825,11 @@ select { width: auto; min-width: 200px; }
   .sku-view-controls { justify-content: start; }
 }
 @media (max-width: 620px) {
+  .sku-table th:first-child, .sku-table td:first-child { min-width: 32px; max-width: 32px; width: 32px; padding: 6px; }
+  .sku-table th:nth-child(2), .sku-table td:nth-child(2) { left: 32px; }
+  .sku-table th:nth-child(2), .sku-table td:nth-child(2), .sku-identity-cell { min-width: 120px; max-width: 120px; }
+  .sku-identity-cell .sku-thumb img, .sku-identity-cell .thumb-slot { width: 28px; height: 28px; flex-basis: 28px; }
+  .sku-identity-cell { gap: 6px; font-size: .82em; }
   .inventory-overview { padding: 14px; }
   .inventory-overview .chip { flex: 1 1 calc(50% - 8px); min-width: 120px; }
   .channels-status { align-items: start; flex-direction: column; }

@@ -25,7 +25,7 @@
  *   POST /api/v1/products/{key}/inventory/distributions/preview → {data:本地预览计划，不写渠道}
  *   POST /api/v1/products/{key}/inventory/distributions/{id}/confirm → 显式确认后进入 Worker
  *   GET  /api/v1/products/{key}/inventory/distributions/{id} → 当前计划状态
- *   POST /api/v1/products/{key}/inventory/distributions/{id}/reconcile → 仅 UNKNOWN / NEEDS_REVIEW
+ *   POST /api/v1/products/{key}/inventory/distributions/{id}/reconcile → 仅 UNKNOWN，只读核对
  *   GET  /api/v1/products/{key}/gallery/{sha256}         → 受控缩略图读取（复用既有
  *                                                          商品媒体读取，<img> 直连）
  *
@@ -282,7 +282,7 @@ export function normalizeSkuChannelRows(channels, accounts) {
   return (Array.isArray(accounts) ? accounts : []).map((account) =>
     map.get(account.key) || {
       key: account.key, quantity: null, status: "unpublished", queriedAt: null,
-      confirmedQuantity: 0, unknownExposureQuantity: 0, canSync: true,
+      confirmedQuantity: 0, unknownExposureQuantity: 0, canSync: false,
       reason: "unpublished", listingKey: null,
     });
 }
@@ -320,9 +320,9 @@ export function safeDistributable(onHand, channelRows, availability = null) {
 
 //: 渠道账号只控制自己是否可编辑；只读账号的确认占用仍计入总量。
 export function distributionChannelEditable(row) {
-  if (!row || row.canSync !== true || !["ok", "unpublished"].includes(row.status)
+  if (!row || row.canSync !== true || row.status !== "ok"
       || !Number.isInteger(row.confirmedQuantity) || row.confirmedQuantity < 0
-      || !Number.isInteger(row.unknownExposureQuantity) || row.unknownExposureQuantity < 0) {
+      || !Number.isInteger(row.unknownExposureQuantity) || row.unknownExposureQuantity !== 0) {
     return false;
   }
   return !(row.status === "ok" && row.quantity != null
@@ -335,9 +335,10 @@ export function distributionSkuBlockReason(rows, unresolved = false) {
   for (const row of rows) {
     if (!row || !Number.isInteger(row.confirmedQuantity)
         || !Number.isInteger(row.unknownExposureQuantity)) return "渠道占用信息不完整";
+    if (row.unknownExposureQuantity > 0) return "此 SKU 有结果待核对的占用，请先核对原操作";
     if (["error", "blocked"].includes(row.status)) return "渠道状态异常，暂不能调整此 SKU";
     if (row.status === "ok" && row.quantity == null) return "渠道数量未知，暂不能调整此 SKU";
-    if (row.status === "ok" && row.quantity !== row.confirmedQuantity) {
+    if (row.quantity != null && row.quantity !== row.confirmedQuantity) {
       return "渠道数量与已确认占用不一致，请先核对";
     }
     if (!["ok", "unpublished", "unsupported"].includes(row.status)) {
@@ -392,7 +393,7 @@ export function distributionStatusText(status) {
 
 export function canReconcileDistribution(status) {
   const normalized = typeof status === "string" ? status.toUpperCase() : "";
-  return normalized === "UNKNOWN" || normalized === "NEEDS_REVIEW";
+  return normalized === "UNKNOWN";
 }
 
 function executionStatusText(status) {
@@ -404,7 +405,7 @@ function executionStatusText(status) {
   return labels[normalized] || "状态未知";
 }
 
-export function channelReasonText(reason) {
+export function channelReasonText(reason, fallback = "渠道返回异常，请核对账号与上架状态") {
   const value = typeof reason === "string" ? reason.trim().toLowerCase() : "";
   const labels = {
     unsupported: "该渠道暂不支持库存同步",
@@ -414,9 +415,53 @@ export function channelReasonText(reason) {
     listing_not_found: "未找到对应的上架记录",
     account_unavailable: "渠道账号暂不可用",
     permission_denied: "当前账号无权同步此渠道",
+    inventory_sync_unsupported: "该渠道目前仅支持查询，暂不能同步库存",
+    no_active_listing: "此账号尚未上架，可从渠道发布入口创建链接",
+    unknown_exposure: "有结果待核对的占用，请先核对原操作",
+    pending_distribution: "此 SKU 有正在执行或待核对的分配，请先查看原操作",
+    product_or_variant_archived: "商品或规格已归档，不能增加渠道库存",
+    ambiguous_listing_link: "同一账号关联了多个链接，请先核对 SKU 映射",
+    listing_link_changed: "链接映射已变化，请刷新并核对后重新预览",
+    channel_quantity_changed: "平台库存已变化，请刷新并核对后重新预览",
+    balance_revision_conflict: "实物库存已变化，请刷新后重新预览",
+    allocation_revision_conflict: "渠道占用已变化，请刷新后重新预览",
+    inventory_or_allocation_changed: "实物库存或渠道占用已变化，本项未执行，请刷新后重新预览",
+    would_over_allocate: "分配将超过实物库存，请降低目标数量后重新预览",
+    distribution_pending: "此 SKU 有未完成分配，请先查看原操作结果",
+    channel_job_pending: "此 SKU 有渠道操作尚未完成，请先查看渠道状态",
+    inventory_distribution_pending_for_sku: "此 SKU 正在分配库存，请先完成或核对原操作",
+    worker_interrupted: "后台执行曾中断，结果尚未确认，请核对原操作",
+    no_change: "没有数量变化，请修改目标后重新预览",
+    channel_read_unverified: "未能确认平台数量，请重新查询",
+    channel_read_failed: "平台查询失败，请检查账号连接后重试",
+    channel_write_uncertain: "无法确定平台是否收到修改，请核对原操作，不要重复提交",
+    readback_not_confirmed: "修改后未能确认平台结果，请点击核对结果",
+    target_not_confirmed: "平台数量尚未与目标一致，安全占用继续保留，请核对",
+    prior_step_incomplete: "前一步未完成，本项尚未执行；处理前一步后重新预览",
+    account_disabled: "渠道账号已停用，请先检查账号状态",
+    inventory_credentials_unavailable: "渠道授权不可用，请检查账号连接",
+    inventory_mapping_unavailable: "无法确定该 SKU 的平台链接，请核对映射",
+    inventory_identity_mismatch: "平台链接身份与本地记录不符，请核对映射",
+    inventory_seller_mismatch: "平台链接不属于此账号，请核对账号和映射",
+    inventory_sku_mismatch: "平台 SKU 与本地记录不符，请核对映射",
+    inventory_sku_unavailable: "平台缺少可核实的 SKU 标识，请先核对链接",
+    inventory_listing_not_active: "平台链接状态暂不支持修改，请先查看渠道链接状态",
+    inventory_bundle_read_only: "组合商品暂仅支持查询，请在平台管理库存",
+    inventory_full_read_only: "平台仓库存暂仅支持查询，请在平台管理库存",
+    inventory_multiwarehouse_read_only: "多仓库存暂仅支持查询，请在平台管理库存",
+    inventory_distributed_stock_read_only: "分布式库存暂仅支持查询，请在平台管理库存",
+    inventory_shared_user_product_read_only: "多个链接共享库存，暂仅支持查询，请在平台管理库存",
+    inventory_variations_read_only: "多变体链接暂仅支持查询，请在平台管理库存",
+    inventory_model_unavailable: "平台库存模式尚未确认，暂仅支持查询",
+    inventory_quantity_unavailable: "平台未返回可核实的数量，请重新查询",
+    inventory_query_failed: "平台查询失败，请检查账号连接后重试",
+    inventory_remote_changed: "平台库存已变化，请刷新并核对后重新预览",
+    inventory_stock_views_differ: "平台返回的库存记录不一致，请先在平台核对",
+    inventory_write_rejected: "平台拒绝了修改，请检查链接状态后重新预览",
+    inventory_write_uncertain: "修改结果待核对，请核对原操作，不要重复提交",
   };
   if (!value) return "";
-  return labels[value] || "渠道返回异常，请核对账号与上架状态";
+  return labels[value] || fallback;
 }
 
 //: 先整批校验，再生成逐行固定请求体 / 幂等键；失败时不返回任何请求。
@@ -583,6 +628,11 @@ export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
   const reason = errorReason(payload);
   if (reason && Object.prototype.hasOwnProperty.call(ERROR_REASON_ZH, reason)) {
     return ERROR_REASON_ZH[reason];
+  }
+  const distributionReason = channelReasonText(reason, "");
+  if (distributionReason) {
+    const sku = payload.error.details && payload.error.details.internal_sku;
+    return `${isSkuToken(sku) ? `SKU ${sku}：` : ""}${distributionReason}`;
   }
   const code = payload.error.code;
   if (typeof code === "string"
@@ -1318,10 +1368,14 @@ function channelRowsForSku(sku) {
 function skuHasPendingChannel(sku) {
   if (state.channelSnapshotStatus !== "ready") return true;
   if (state.channelSnapshot.pendingSkus.has(sku.internal_sku)) return true;
+  const available = availabilityOf(sku);
+  if (available && (available.unknown_exposure > 0
+      || available.confirmed_allocated + available.unknown_exposure > pick(sku, "balance.on_hand"))) return true;
   const rows = channelRowsForSku(sku);
   return rows.some((row) => !row || ["error", "blocked"].includes(row.status)
-    || (row.status === "ok" && (row.quantity == null
-      || row.quantity !== row.confirmedQuantity))
+    || (row.status === "ok" && row.quantity == null)
+    || (row.quantity != null && row.quantity !== row.confirmedQuantity)
+    || row.unknownExposureQuantity > 0
     || row.confirmedQuantity == null || row.unknownExposureQuantity == null);
 }
 
@@ -1331,7 +1385,13 @@ function renderChannelsStatus() {
   clearNode(host);
   host.className = "channels-status";
   if (state.channelSnapshotStatus === "ready") {
-    host.append(el("span", { text: `已查询 ${state.channelSnapshot.accounts.length} 个渠道账号；查询结果是最近快照，不会因滚动自动刷新。` }));
+    const queried = Array.from(state.channelSnapshot.skus.values())
+      .flatMap((channels) => Array.from(channels.values()))
+      .map((channel) => channel.queriedAt)
+      .filter((value) => value && Number.isFinite(Date.parse(value)))
+      .sort((a, b) => Date.parse(a) - Date.parse(b));
+    const time = queried.length ? `最近查询：${fmtClock(queried[queried.length - 1])}。` : "尚无平台查询时间。";
+    host.append(el("span", { text: `已查询 ${state.channelSnapshot.accounts.length} 个渠道账号；${time}滚动不会自动刷新。` }));
   } else if (state.channelSnapshotStatus === "loading") {
     host.append(el("span", { text: "正在查询渠道账号实际库存…" }));
   } else {
@@ -2580,11 +2640,7 @@ function stockEntryForm(sku, op, initial = {}) {
         text: "前往渠道分配，先减少占用" });
       locate.addEventListener("click", () => {
         closeStockEntry();
-        const target = byId("realloc-title");
-        if (target) {
-          target.scrollIntoView({ behavior: "smooth", block: "center" });
-          target.focus({ preventScroll: true });
-        }
+        includeDistributionSkus([code], { focusCode: code });
       });
       preview.append(locate);
     }
@@ -2926,6 +2982,12 @@ function renderDistributionWorkspace() {
     host.append(el("p", { class: "hint muted", text: accounts.length === 0
       ? "没有可用的渠道账号查询结果。"
       : "当前没有活动 SKU 可分配。" }));
+    if (accounts.length === 0 && active.length > 0) {
+      host.append(el("a", {
+        href: `/channel/plans/new?product_key=${encodeURIComponent(state.key)}`,
+        class: "inv-btn", text: "前往渠道发布",
+      }));
+    }
     renderRecentDistributions(host);
     return;
   }
@@ -3051,6 +3113,12 @@ function distributionSkuCard(sku, accounts) {
       el("strong", { text: account.label }),
       el("span", { text: `${statusText} · 当前确认 ${currentText}${reason ? ` · ${reason}` : ""}` }),
     ]);
+    if (row?.status === "unpublished") {
+      details.append(el("a", {
+        href: `/channel/plans/new?product_key=${encodeURIComponent(state.key)}&channel_account_key=${encodeURIComponent(account.key)}`,
+        text: "前往渠道发布",
+      }));
+    }
     const input = el("input", { type: "number", min: "0", step: "1",
       value: editable && row.confirmedQuantity != null ? String(row.confirmedQuantity) : "",
       disabled: !state.canWrite || !editable,
@@ -3121,19 +3189,21 @@ function previewDistribution(cards, reasonInput, button) {
       }
       targetSum += parsed.value;
       unknownSum += channel.unknownExposureQuantity;
-      targets.push({ channel_account_key: channel.key, quantity: parsed.value });
+      if (parsed.value !== channel.confirmedQuantity) {
+        targets.push({ channel_account_key: channel.key, quantity: parsed.value });
+      }
     }
     const stock = pick(sku, "balance.on_hand");
     if (!Number.isInteger(stock) || targetSum + unknownSum > stock) {
       setResult(`${skuLabel(sku)}：目标数量加不确定占用超过仓库实物库存，不能提交预览。`, "error");
       return;
     }
-    selected.push({ internal_sku: code, targets });
+    if (targets.length) selected.push({ internal_sku: code, targets });
   }
   if (selected.length === 0) {
     setResult(excluded.length
       ? "所选 SKU 均有待核对的渠道状态，暂不能生成预览。"
-      : "请先从上方 SKU 表选择要分配的商品。", "error");
+      : "没有数量变化，请先修改所选 SKU 的目标可售数量。", "error");
     const first = cards.querySelector("[data-dist-sku-card]");
     first?.scrollIntoView({ behavior: "smooth", block: "center" });
     first?.querySelector("input[data-dist-account]:not(:disabled)")?.focus({ preventScroll: true });
@@ -3187,10 +3257,17 @@ function renderDistributionPlan(host, plan) {
   card.append(head);
   if (plan.reason) card.append(el("p", { class: "distribution-reason", text: `原因：${plan.reason}` }));
   const items = Array.isArray(plan.items) ? plan.items : [];
+  const changes = items.flatMap((item) => Array.isArray(item.steps) ? item.steps : []);
+  const totalIncrease = changes.reduce((sum, step) => sum + Math.max(0, Number.isInteger(step.delta) ? step.delta : 0), 0);
+  const totalDecrease = changes.reduce((sum, step) => sum + Math.max(0, Number.isInteger(step.delta) ? -step.delta : 0), 0);
+  card.append(el("p", { class: "distribution-stock-facts",
+    text: `${items.length} 个 SKU · 合计减少 ${fmtInt(totalDecrease)} 件、增加 ${fmtInt(totalIncrease)} 件。按 SKU 先减后增。` }));
   const list = el("ul", { class: "distribution-plan-items" });
   for (const item of items) {
     const row = el("li", { class: "distribution-plan-item" });
-    row.append(el("strong", { text: item.internal_sku || "SKU 未知" }));
+    const sku = skuOf(item.internal_sku);
+    row.append(el("strong", { text: sku ? skuLabel(sku) : item.internal_sku || "SKU 未知" }));
+    if (sku) row.append(el("span", { class: "sku-code", text: item.internal_sku }));
     const links = Array.isArray(item.links) ? item.links : (Array.isArray(item.steps)
       ? item.steps.map((step) => ({
         channel_account_key: step.channel_account_key,
@@ -3211,15 +3288,15 @@ function renderDistributionPlan(host, plan) {
       linkList.append(el("li", { text: `${account ? account.label : "渠道账号"}：当前 ${observed} → 目标 ${target}（${delta}）` }));
     }
     row.append(linkList);
-    if (item.status) row.append(chip(executionStatusText(item.status), "neutral", "·"));
+    if (item.status && status !== "PREVIEW") row.append(chip(distributionStatusText(item.status), "neutral", "·"));
     const steps = Array.isArray(item.steps) ? item.steps : [];
-    if (steps.length) {
+    if (steps.length && status !== "PREVIEW") {
       const stepList = el("ul", { class: "distribution-step-list" });
       for (const step of steps) {
         const account = state.channelSnapshot.accounts.find((entry) => entry.key === step.channel_account_key);
         const reason = typeof step.reason === "string" && step.reason
           ? ` · ${channelReasonText(step.reason)}` : "";
-        stepList.append(el("li", { text: `${step.index ?? ""} ${account ? account.label : "渠道账号"}：${step.delta == null ? "数量未知" : fmtSigned(step.delta)} · ${executionStatusText(step.status)}${reason}` }));
+        stepList.append(el("li", { text: `${Number.isInteger(step.index) ? step.index + 1 : ""} ${account ? account.label : "渠道账号"}：${step.delta == null ? "数量未知" : fmtSigned(step.delta)} · ${executionStatusText(step.status)}${reason}` }));
       }
       row.append(stepList);
     }
@@ -3233,20 +3310,22 @@ function renderDistributionPlan(host, plan) {
       confirm.addEventListener("click", () => confirmDistribution(plan, confirm));
       card.append(el("p", { class: "hint muted", text: "确认后才会进入渠道执行队列；请先核对目标数量与原因。" }), confirm);
     } else {
-      card.append(el("p", { class: "hint muted", text: "预览已保存，当前账号没有确认权限；请由 Publisher 或 Admin 核对并确认。" }));
+      card.append(el("p", { class: "hint muted", text: "预览已保存，当前账号没有确认权限；请由发布者或管理员核对并确认。" }));
     }
     const discard = el("button", { class: "inv-btn", type: "button", text: "返回修改目标" });
     discard.addEventListener("click", () => { state.distributionPlan = null; renderDistributionWorkspace(); });
     card.append(discard);
-  } else if (["UNKNOWN", "NEEDS_REVIEW"].includes(status)) {
+  } else if (status === "UNKNOWN") {
     card.append(el("p", { class: "distribution-row-warning",
       text: "该结果不视为成功；本页不会自动重发。请先核对平台状态。" }));
-    const reconcile = el("button", { class: "inv-btn", type: "button", text: "只读核对当前状态" });
-    reconcile.addEventListener("click", () => reconcileDistribution(plan, reconcile));
-    card.append(reconcile);
-  } else if (status === "FAILED") {
+    if (state.channelSnapshot.capabilities.confirm) {
+      const reconcile = el("button", { class: "inv-btn", type: "button", text: "只读核对当前状态" });
+      reconcile.addEventListener("click", () => reconcileDistribution(plan, reconcile));
+      card.append(reconcile);
+    }
+  } else if (["FAILED", "NEEDS_REVIEW"].includes(status)) {
     card.append(el("p", { class: "distribution-row-warning",
-      text: "该分配已明确失败；原计划不会重试。检查逐 SKU 结果后，可返回修改目标并生成新预览。" }));
+      text: "本次分配有未完成项目，原计划不会重试。已完成结果保留；请核对逐 SKU 原因，处理后重新预览剩余变更。" }));
     const edit = el("button", { class: "inv-btn", type: "button", text: "返回编辑分配目标" });
     edit.addEventListener("click", () => { state.distributionPlan = null; renderDistributionWorkspace(); });
     card.append(edit);

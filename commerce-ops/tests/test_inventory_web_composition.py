@@ -348,9 +348,10 @@ def test_inventory_page_splits_stock_workspace_and_cost_entry() -> None:
         for label in ("状态", "类型", "当前 Revision", "款式", "变体", "在库 SKU"):
             assert label in text
         # 两个区域均初始隐藏；不预渲染写控件
-        assert ('id="entry-region" class="block action-block" '
+        assert '<dialog id="inventory-editor" class="inventory-drawer"' in text
+        assert ('id="entry-region" class="action-block" '
                 'aria-labelledby="entry-title" hidden') in text
-        assert ('id="cost-region" class="block action-block" '
+        assert ('id="cost-region" class="action-block" '
                 'aria-labelledby="cost-title" hidden') in text
         assert "库存变动工作区" in text and "采购成本" in text
         assert "更改库存" not in text
@@ -358,7 +359,7 @@ def test_inventory_page_splits_stock_workspace_and_cost_entry() -> None:
             assert f'<span class="term">{term}</span>' in text
         # 历史明确区分三种业务流水
         assert "商品入库 / 商品出库 / 库存盘点" in text
-        for token in ("<button", "<input", "<select", "<textarea"):
+        for token in ("<input", "<select", "<textarea"):
             assert token not in text
 
 

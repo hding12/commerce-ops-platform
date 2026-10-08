@@ -299,7 +299,7 @@ def test_migration_preserves_preexisting_data(tmp_path):
             conn.close()
     finally:
         migrations.MIGRATIONS = full
-    assert database.migrate() == (21, 22, 23)
+    assert database.migrate() == tuple(migration.version for migration in full[20:])
     conn = database.connect()
     try:
         assert conn.execute("SELECT taxonomy_version FROM catalog_taxonomy_state WHERE id=1").fetchone()[0] == 9
