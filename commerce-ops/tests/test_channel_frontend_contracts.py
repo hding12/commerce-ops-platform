@@ -992,7 +992,52 @@ def test_listing_snapshot_moderation_is_rendered_as_readable_text() -> None:
     assert "官方办法" in src
     assert "查看平台命中位置" in src
     assert "这不表示商品已通过审核" in src
+    assert "当前链接在线；平台未提供可查询的审核原因记录。" in src
+    assert 'moderation["moderation.error_code"] === "not_found"' in src
+    assert "审核信息查询时间" in src
+    assert "审核信息错误代码" in src
     assert 'code === "domain"' in src
+
+
+def test_channel_listing_not_found_moderation_dom_contract(tmp_path: Path) -> None:
+    """活动链接审核 not_found 用中性提示，历史原因仍清楚标为历史。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用，跳过 channel.js DOM 合同（真实浏览器验收由 Codex 执行）")
+    module = tmp_path / "channel.mjs"
+    module.write_text(_JS_PATH.read_text(encoding="utf-8") + "\nexport { renderSnapshot };\n", encoding="utf-8")
+    driver = r'''
+import assert from "node:assert/strict";
+class N {
+  constructor(tag="div", text="") { this.tagName=tag.toUpperCase(); this.children=[]; this.attrs={}; this._text=text; this.nodeType=1; }
+  append(...nodes) { for(const node of nodes) { node.parentNode=this; this.children.push(node); } }
+  replaceChildren(...nodes) { this.children=[]; this._text=""; this.append(...nodes); }
+  set textContent(value) { this._text=String(value); this.children=[]; }
+  get textContent() { return this._text+this.children.map(n=>n.textContent).join(""); }
+  set className(value) { this.attrs.class=String(value); }
+  setAttribute(key,value) { this.attrs[key]=String(value); }
+  matches(selector) { return selector.startsWith(".") && (this.attrs.class||"").split(/\s+/).includes(selector.slice(1)); }
+  descendants() { return this.children.flatMap(n=>[n,...n.descendants()]); }
+  querySelector(selector) { return this.descendants().find(n=>n.matches(selector))||null; }
+}
+globalThis.document={createElement:tag=>new N(tag),createTextNode:value=>{const n=new N("text",String(value));n.nodeType=3;return n;},addEventListener(){}};
+const {renderSnapshot}=await import("./channel.mjs");
+const host=new N(); renderSnapshot(host,{values:{channel_status:"active","moderation.query_status":"failed","moderation.error_code":"not_found","moderation.count":0,"moderation.queried_at":"2026-10-09T02:00:00Z"}});
+assert.match(host.textContent,/当前链接在线；平台未提供可查询的审核原因记录/); assert.match(host.textContent,/审核信息查询时间/); assert.doesNotMatch(host.textContent,/通过审核/);
+const technical=host.querySelector(".snapshot-moderation-tech"); assert.ok(technical); assert.match(technical.textContent,/not_found/);
+const history=new N(); renderSnapshot(history,{stale:true,values:{channel_status:"active","moderation.query_status":"failed","moderation.error_code":"not_found","moderation.count":1,"moderation.is_stale":1,"moderation.queried_at":"2026-10-09T02:00:00Z","moderation.observed_at":"2026-10-08T02:00:00Z","moderation.0.reason":"Synthetic historical reason"}});
+assert.match(history.textContent,/审核原因查询失败；以下为历史原因/); assert.match(history.textContent,/历史原因记录时间/); assert.match(history.textContent,/Synthetic historical reason/);
+const paused=new N(); renderSnapshot(paused,{values:{status:"paused",channel_status:"active","moderation.query_status":"failed","moderation.error_code":"not_found","moderation.count":0}});
+assert.doesNotMatch(paused.textContent,/当前链接在线/);
+const forbidden=new N(); renderSnapshot(forbidden,{values:{status:"active",channel_status:"active",sub_status:"forbidden","moderation.query_status":"failed","moderation.error_code":"not_found","moderation.count":0}});
+assert.doesNotMatch(forbidden.textContent,/当前链接在线/);
+console.log("channel moderation not_found DOM ok");
+'''
+    driver_path = tmp_path / "driver.mjs"
+    driver_path.write_text(driver, encoding="utf-8")
+    proc = subprocess.run([node, str(driver_path)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"channel.js moderation DOM contract failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "channel moderation not_found DOM ok" in proc.stdout
 
 
 def test_channel_js_api_and_media_paths_controlled() -> None:

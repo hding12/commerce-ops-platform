@@ -2087,17 +2087,35 @@ function renderSnapshot(host, snapshot, { stale = false } = {}) {
     const count = Number.isInteger(moderation["moderation.count"])
       ? Math.max(0, Math.min(5, moderation["moderation.count"])) : 0;
     const historical = stale || moderation["moderation.is_stale"] === 1 || moderation["moderation.is_stale"] === "1";
+    const listingStatus = moderation.status ?? moderation.channel_status ?? moderation.item_status;
+    const activeListing = listingStatus === "active";
+    const subStatuses = String(moderation.sub_status || "").split(",").map((part) => part.trim());
+    const statusDisallowsOnlineLabel = ["paused", "closed", "stopped", "deleted", "inactive"]
+      .includes(listingStatus) || subStatuses.some((value) => ["deleted", "forbidden", "paused_by_seller"].includes(value));
+    const unavailableForActive = status === "failed" && moderation["moderation.error_code"] === "not_found"
+      && activeListing && !historical && !statusDisallowsOnlineLabel;
     const box = el("section", { class: "snapshot-cell", "aria-label": "平台审核信息" });
     box.append(el("strong", { text: "平台审核信息" }));
-    const message = status === "failed"
+    const message = unavailableForActive
+      ? "当前链接在线；平台未提供可查询的审核原因记录。"
+      : status === "failed"
       ? (historical && count ? "审核原因查询失败；以下为历史原因，商品状态可能已变化。" : "审核原因查询失败，暂时无法取得官方原因。")
       : historical ? "以下审核原因来自历史记录，商品状态可能已变化。"
         : count ? "官方审核原因" : "本次未返回具体审核原因；这不表示商品已通过审核。";
-    box.append(el("p", { class: status === "failed" ? "state-line error" : "state-line muted", text: message }));
+    box.append(el("p", { class: status === "failed" && !unavailableForActive ? "state-line error" : "state-line muted", text: message }));
     const observed = moderation["moderation.observed_at"];
     if (observed) box.append(el("p", { class: "state-line muted", text: `${historical ? "历史原因记录时间" : "审核原因更新时间"}：${String(observed)}` }));
     if (status === "failed" && moderation["moderation.queried_at"]) {
-      box.append(el("p", { class: "state-line muted", text: `本次查询失败时间：${String(moderation["moderation.queried_at"])}` }));
+      box.append(el("p", { class: "state-line muted", text: `${moderation["moderation.error_code"] === "not_found" ? "审核信息查询时间" : "本次查询失败时间"}：${String(moderation["moderation.queried_at"])}` }));
+    }
+    if (moderation["moderation.error_code"]) {
+      box.append(el("details", { class: "snapshot-moderation-tech" }, [
+        el("summary", { text: "技术详情" }),
+        el("dl", {}, [
+          el("dt", { text: "审核信息错误代码" }),
+          el("dd", { text: String(moderation["moderation.error_code"]) }),
+        ]),
+      ]));
     }
     const start = 0;
     for (let i = 0; i < count; i++) {

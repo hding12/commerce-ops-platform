@@ -21,7 +21,7 @@
 .product-channel-fact { min-width: 0; }
 .product-channel-fact dt { color: var(--muted); font-size: .76em; }
 .product-channel-fact dd { margin: 2px 0 0; overflow-wrap: anywhere; }
-.product-channel-listing > a { display: inline-block; margin-bottom: var(--space-1); }
+.product-channel-listing-content > a { display: inline-block; margin-bottom: var(--space-1); }
 .product-channel-members { list-style: none; margin: 8px 0 0; padding: 0; }
 .product-channel-member { display: grid; grid-template-columns: minmax(100px, 1.2fr) minmax(150px, 1.8fr) minmax(180px, 2fr); gap: 8px; align-items: center; border-top: 1px dashed var(--border); padding: 8px 0; min-width: 0; }
 .product-channel-member-identity { font-size: .88em; overflow-wrap: anywhere; }
@@ -50,6 +50,23 @@
 /* 头部状态与行末详情共享空间，避免每个 SKU 重复占据多行。 */
 .product-channel-listing-head { justify-content: flex-start; gap: 6px 12px; }
 .product-channel-listing-head > a { margin-left: auto; }
+.product-channel-listing-summary, .product-channel-history > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; cursor: pointer; list-style: none; min-width: 0; }
+.product-channel-listing-summary::-webkit-details-marker, .product-channel-history > summary::-webkit-details-marker { display: none; }
+.product-channel-listing-summary::before, .product-channel-history > summary::before { content: ""; flex: 0 0 auto; width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent; border-left: 6px solid currentColor; transition: transform .12s ease; }
+.product-channel-listing[open] > .product-channel-listing-summary::before, .product-channel-history[open] > summary::before { transform: rotate(90deg); }
+.product-channel-listing-summary:focus-visible, .product-channel-history > summary:focus-visible { outline: 3px solid rgba(15, 118, 110, .28); outline-offset: 3px; border-radius: 4px; }
+.product-channel-listing-summary > strong { overflow-wrap: anywhere; }
+.product-channel-listing-identity, .product-channel-disclosure-local, .product-channel-disclosure-facts { color: var(--muted); font-size: .84em; overflow-wrap: anywhere; }
+.product-channel-disclosure-status { border-radius: 999px; padding: 2px 8px; font-size: .78em; font-weight: 700; background: rgba(100, 116, 139, .12); color: #475569; }
+.product-channel-disclosure-status.is-active { color: #166534; background: rgba(22, 101, 52, .10); }
+.product-channel-disclosure-status.is-paused { color: #92400e; background: rgba(180, 83, 9, .12); }
+.product-channel-disclosure-status.is-disabled { color: #991b1b; background: rgba(153, 27, 27, .10); }
+.product-channel-disclosure-status.is-deleted { color: #7f1d1d; background: rgba(153, 27, 27, .10); }
+.product-channel-disclosure-time { display: block; font-size: .9em; }
+.product-channel-listing-content { padding-top: 8px; }
+.product-channel-history { border: 1px solid var(--border); border-radius: var(--radius); margin-top: var(--space-2); padding: var(--space-1) var(--space-2); background: rgba(100, 116, 139, .035); }
+.product-channel-history > summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.product-channel-history[open] > summary { margin-bottom: 4px; }
 .product-channel-remote-status { font-size: .84em; font-weight: 600; }
 .product-channel-query { font-size: .78em; margin: 4px 0; }
 .product-channel-member-identity { display: grid; gap: 2px; }
@@ -63,6 +80,7 @@
 .product-channel-moderation-state, .product-channel-moderation-time, .product-channel-moderation-reason p { margin: 4px 0; }
 .product-channel-moderation-state { font-weight: 600; }
 .product-channel-moderation-state.is-failure { color: var(--err); }
+.product-channel-moderation.is-unavailable { border-left-color: var(--muted); background: rgba(100, 116, 139, .045); }
 .product-channel-moderation-time, .product-channel-moderation-suggestion { color: var(--muted); }
 .product-channel-moderation-reason { padding-top: 6px; margin-top: 6px; border-top: 1px solid var(--border); }
 .product-channel-moderation-original, .product-channel-moderation-remedy { overflow-wrap: anywhere; }

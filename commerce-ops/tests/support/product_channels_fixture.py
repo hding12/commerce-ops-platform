@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,77 @@ def _patch_paused_zero_listing(composition: Any, moderation_scenario: str = "suc
     composition.synthetic_paused_listing_key = listing.listing_key
 
 
+def _patch_disclosure_scenario(composition: Any) -> None:
+    """提供合成的删除历史、在线审核 not_found 与暂停状态供浏览器验收。"""
+    from commerce_ops.application.channel import ObservedSnapshot
+
+    ml = composition.adapters[channel_fixture.Channel.MERCADO_LIBRE]
+    deleted = composition.store.get_listing(
+        channel_fixture.ACCOUNT_ML, f"lst-{channel_fixture.PLAN_ML_OK}"
+    )
+    online = composition.store.get_listing(
+        channel_fixture.ACCOUNT_ML, f"lst-{channel_fixture.PLAN_ML_LIVEFAIL}"
+    )
+    paris_listing = composition.store.get_listing(
+        channel_fixture.ACCOUNT_PARIS, f"lst-{channel_fixture.PLAN_PARIS_OK}"
+    )
+    if not deleted or not deleted.external_listing_id or not online or not online.external_listing_id or not paris_listing or not paris_listing.external_listing_id:
+        raise RuntimeError("synthetic disclosure listings are missing")
+
+    composition.store.save_listing(replace(
+        deleted, lifecycle_status=channel_fixture.ListingLifecycleStatus.EXTERNAL_DELETED
+    ))
+    composition.snapshot_repo.put(ObservedSnapshot(
+        listing_key=deleted.listing_key,
+        channel=deleted.channel,
+        channel_account_key=deleted.channel_account_key,
+        observed_at=channel_fixture.t(300),
+        external_listing_id=deleted.external_listing_id,
+        values={"channel_status": "active", "available_units": 10},
+    ))
+    ml.read_behavior[str(deleted.external_listing_id)] = "classified"
+
+    ml.read_behavior[str(online.external_listing_id)] = "ok"
+    original_ml_read = ml.read_listing
+
+    def read_active_not_found(account: Any, listing: Any) -> Any:
+        result = original_ml_read(account, listing)
+        if listing.listing_key != online.listing_key:
+            return result
+        doc = result.to_public()
+        values = dict(doc.get("values") or {})
+        values.update({
+            "channel_status": "active",
+            "moderation.query_status": "failed",
+            "moderation.error_code": "not_found",
+            "moderation.count": 0,
+            "moderation.is_stale": 0,
+            "moderation.queried_at": channel_fixture.t(3601).isoformat(),
+        })
+        doc["values"] = values
+        return channel_fixture.ChannelResult(doc)
+
+    ml.read_listing = read_active_not_found
+
+    paris = composition.adapters[channel_fixture.Channel.PARIS]
+    original_paris_read = paris.read_listing
+
+    def read_paused(account: Any, listing: Any) -> Any:
+        result = original_paris_read(account, listing)
+        if listing.listing_key != paris_listing.listing_key:
+            return result
+        doc = result.to_public()
+        values = dict(doc.get("values") or {})
+        values.update({"channel_status": "paused", "sub_status": "paused_by_seller"})
+        doc["values"] = values
+        return channel_fixture.ChannelResult(doc)
+
+    paris.read_listing = read_paused
+    composition.synthetic_deleted_listing_key = deleted.listing_key
+    composition.synthetic_online_not_found_listing_key = online.listing_key
+    composition.synthetic_paused_listing_key = paris_listing.listing_key
+
+
 def _patch_read_logging(composition: Any) -> None:
     """输出每次真实实时读取，便于浏览器验证选中渠道隔离。"""
     for channel, adapter in composition.adapters.items():
@@ -144,7 +216,10 @@ def fixture_query_counts(composition: Any) -> dict[str, int]:
 def build_fixture(*, port: int = 8891, actor: str = "alice", moderation_scenario: str = "success") -> tuple[Any, Any]:
     """构造真实组合与商品详情 Web App；所有数据来自合成临时 SQLite。"""
     composition = channel_fixture.build_fixture_composition()
-    _patch_paused_zero_listing(composition, moderation_scenario)
+    if moderation_scenario == "disclosure":
+        _patch_disclosure_scenario(composition)
+    else:
+        _patch_paused_zero_listing(composition, moderation_scenario)
     _patch_read_logging(composition)
     app = channel_fixture.build_fixture_app(
         composition,
@@ -164,7 +239,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8891)
     parser.add_argument("--actor", choices=tuple(channel_fixture.DEMO_USERS), default="alice")
-    parser.add_argument("--moderation-scenario", choices=("success", "stale", "empty"), default="success")
+    parser.add_argument("--moderation-scenario", choices=("success", "stale", "empty", "disclosure"), default="success")
     return parser.parse_args(argv)
 
 

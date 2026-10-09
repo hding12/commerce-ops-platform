@@ -215,3 +215,62 @@ console.log("product channels behavior ok");
     result = subprocess.run([node, str(tmp_path / "driver.mjs")], capture_output=True, text=True)
     assert result.returncode == 0, f"Node 行为合同失败：\n{result.stdout}\n{result.stderr}"
     assert "product channels behavior ok" in result.stdout
+
+
+def test_product_channel_listing_disclosure_and_not_found_moderation(tmp_path: Path) -> None:
+    """历史链接分组、逐链接折叠和审核 not_found 文案保持状态准确。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    (tmp_path / "product_channels.mjs").write_text((ROOT / "static/js/product_channels.js").read_text())
+    driver = r'''
+import assert from "node:assert/strict";
+class N {
+  constructor(tag="div", attrs={}) { this.tagName=tag.toUpperCase(); this.attrs={...attrs}; this.children=[]; this.parentNode=null; this.listeners={}; this._text=""; this.dataset={}; this.open=false; for (const [k,v] of Object.entries(attrs)) if(k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=v; }
+  append(...nodes) { for(const node of nodes) { if(node==null) continue; node.parentNode=this; this.children.push(node); } }
+  replaceChildren(...nodes) { this.children=[]; this._text=""; this.append(...nodes); }
+  set textContent(value) { this._text=String(value); this.children=[]; }
+  get textContent() { return this._text+this.children.map(node=>node.textContent).join(""); }
+  set className(value) { this.attrs.class=String(value); }
+  get className() { return this.attrs.class; }
+  setAttribute(k,v) { this.attrs[k]=String(v); if(k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=String(v); }
+  addEventListener(type,fn) { (this.listeners[type] ||= []).push(fn); }
+  dispatch(type,event={}) { for(const fn of this.listeners[type]||[]) fn(event); }
+  matches(selector) { if(selector.startsWith(".")) return (this.attrs.class||"").split(/\s+/).includes(selector.slice(1)); if(/^[a-z]+$/i.test(selector)) return this.tagName===selector.toUpperCase(); const m=/^\[([^=\]]+)(?:=["']?([^\]"']+)["']?)?\]$/.exec(selector); return Boolean(m && this.attrs[m[1]]!==undefined && (m[2]===undefined || this.attrs[m[1]]===m[2])); }
+  descendants() { return this.children.flatMap(child=>[child,...child.descendants()]); }
+  querySelector(selector) { return this.descendants().find(node=>node.matches(selector))||null; }
+  querySelectorAll(selector) { return this.descendants().filter(node=>node.matches(selector)); }
+}
+const root=new N("section",{"data-product-channels":""}), detail=new N("div",{"data-product-detail":"","data-product-key":"p"});
+const tabs=new N("div",{"data-channel-tabs":""}), status=new N("div",{"data-channel-status":""}), results=new N("div",{"data-channel-results":""}); root.append(tabs,status,results);
+globalThis.document={querySelector:s=>s==="[data-product-channels]"?root:detail,createElement:t=>new N(t),createTextNode:v=>{const n=new N("text");n._text=String(v);return n;}};
+globalThis.CSS={escape:v=>v}; globalThis.window={location:{hash:""},listeners:{},addEventListener(t,f){(this.listeners[t] ||= []).push(f);}};
+const rows=[
+ {listing_key:"local-deleted",external_listing_id:"EXT-OLD-LOCAL",lifecycle_status:"external_deleted"},
+     {listing_key:"remote-deleted",external_listing_id:"EXT-OLD-REMOTE",lifecycle_status:"active"},
+     {listing_key:"online",external_listing_id:"EXT-ONLINE",lifecycle_status:"active"},
+     {listing_key:"paused",external_listing_id:"EXT-PAUSED",lifecycle_status:"active"},
+     {listing_key:"unlinked",external_listing_id:undefined,lifecycle_status:"active"},
+].map(row=>({channel:"mercado_libre",channel_account_key:"acct",product_key:"p",members:[{internal_sku:`SKU-${row.listing_key}`}],...row}));
+let calls=0;
+globalThis.fetch=async url=>{calls++;if(url.includes("/products/"))return{ok:true,json:async()=>({data:{product_key:"p",listings:rows,accounts:[{channel_account_key:"acct",channel:"mercado_libre",display_name:"演示店",status:"enabled"}]}})};const row=rows.find(item=>url.includes(item.listing_key));let values={channel_status:row.listing_key==="paused"?"paused":"active",price:15990,currency_id:"CLP",available_quantity:2};if(row.listing_key==="remote-deleted") values.sub_status="deleted";if(["online","paused"].includes(row.listing_key)) Object.assign(values,{"moderation.query_status":"failed","moderation.error_code":"not_found","moderation.count":0,"moderation.queried_at":"2026-10-09T02:00:00Z"});return{ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-10-09T02:01:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-10-09T02:01:00Z",values}}}})}};
+await import("./product_channels.mjs"); await new Promise(r=>setTimeout(r,5));
+const history=results.querySelector(".product-channel-history");
+assert.ok(history,"deleted links must be grouped in a disclosure"); assert.equal(history.open,false); assert.match(history.querySelector("summary").textContent,/已删除链接（2）/);
+assert.equal(history.querySelectorAll(".product-channel-listing").length,2);
+const cards=results.querySelectorAll(".product-channel-listing"); assert.ok(cards.every(card=>card.open===false));
+const online=cards.find(card=>card.textContent.includes("EXT-ONLINE")); assert.ok(online); assert.match(online.querySelector("summary").textContent,/SKU-online/); assert.match(online.querySelector("summary").textContent,/在线/);
+const moderation=online.querySelector(".product-channel-moderation"); assert.match(moderation.textContent,/当前链接在线/); assert.match(moderation.textContent,/平台未提供可查询的审核原因记录/); assert.match(moderation.textContent,/审核信息查询时间/); assert.doesNotMatch(moderation.textContent,/审核原因查询失败|通过审核/); assert.doesNotMatch(moderation.className,/failure/);
+assert.match(online.querySelector(".product-channel-facts").textContent,/not_found/);
+const paused=cards.find(card=>card.textContent.includes("EXT-PAUSED")); assert.ok(paused); assert.match(paused.querySelector("summary").textContent,/暂停/); assert.doesNotMatch(paused.querySelector(".product-channel-moderation").textContent,/当前链接在线/); assert.doesNotMatch(history.textContent,/EXT-PAUSED/);
+const unlinked=cards.find(card=>card.textContent.includes("unlinked")); assert.ok(unlinked); assert.match(unlinked.querySelector("summary").textContent,/尚未发布\/未关联外部 ID/); assert.doesNotMatch(unlinked.querySelector("summary").textContent,/本地已发布|渠道状态未知/);
+const beforeToggle=calls; online.open=true; online.dispatch("toggle"); history.open=true; history.dispatch("toggle"); assert.equal(calls,beforeToggle,"disclosures must not trigger queries");
+for(const fn of window.listeners.pageshow||[]) await fn({persisted:true}); await new Promise(r=>setTimeout(r,5));
+const after=results.querySelectorAll(".product-channel-listing").find(card=>card.textContent.includes("EXT-ONLINE"));
+assert.equal(after.open,true,"listing disclosure should retain state in this session"); assert.equal(results.querySelector(".product-channel-history").open,true,"history group should retain state in this session");
+console.log("product channel disclosure behavior ok");
+'''
+    (tmp_path / "driver.mjs").write_text(driver)
+    result = subprocess.run([node, str(tmp_path / "driver.mjs")], capture_output=True, text=True)
+    assert result.returncode == 0, f"Node disclosure contract failed:\n{result.stdout}\n{result.stderr}"
+    assert "product channel disclosure behavior ok" in result.stdout
