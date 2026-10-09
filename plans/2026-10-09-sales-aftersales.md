@@ -40,3 +40,13 @@ https://developers.mercadolibre.com.ar/es_ar/gestionar-devoluciones
 - 计数含义是当前账号已同步记录的待处理个数：配货按包裹、订单按订单、售后按售后单。一个退货可关联多个售后单，导出保留关联引用，不能直接将引用数量相加作为实物退货数。
 
 最终追加持久化反例：`test_sales_aftersales.py` 单文件 17 passed（含新增 3 项），退出码 0。验证事务门禁拒绝无落库、快照失败回滚投影、重复响应不重复 case/内容版本但保留每次观察。此后无后端实现改动，复用前述 133 项销售回归证据。
+
+## 上线与真实接口兼容修复（2026-10-09）
+
+用户批准部署。首次发布 `0f9224f` 完成 schema31→32 备份迁移，76 张既有表签名一致；Linux 247 passed、1 skipped（机器代理测试端口8081被正式服务占用，未停用正式代理），安全49 passed。首次真实GET发现仅卖家+角色查询返回400 `atLeastOneFilterProvided`，加入固定MLC站点条件后成功；退货数量进一步确认为 `"1.0"`、`"6.0"`，最终兼容整数小数格式并拒绝真正分数、负数及NaN，沿用数量上下界校验。兼容修复提交 `4f04dc0`、`9c91962`、`67fd355`；最终本地定向42 passed。前两次Linux定向37/38 passed，最终Linux验收另记。未缩窄售后状态，不以404推断无退货。
+
+官方字段依据：https://developers.mercadolibre.com.ar/es_ar/que-es-un-reclamo/ 。实际站点对筛选条件的行为以上述真实GET验证为准。原始错误正文只定向提取错误信息，诊断输出不含token或买家数据。
+
+最终发布源码 `67fd35573b0cacf2a0ef7cf93001e13daaf9a312`，release `sales-aftersales-67fd355`。Linux定向42项及安全49项通过，13维门禁全通过后Admin显式恢复 `write_enabled`；Web、Worker、Caddy、sales-sync.timer均active。mingyue/dzk页面及售后账号/列表API均HTTP200，当前可见7条售后记录；6个claim中5个完整、1个退货接口404仍标partial待核对，不以404作为无退货依据。订单仍99笔且重复键0，既有表迁移/更新前后签名一致。未执行退款、取消、回库或渠道写入。
+
+最终证据 `/var/lib/commerce-ops-evidence/sales-67fd355/`，发布后API证据 `/tmp/sales-aftersales-quantity-rollout/evidence/api-smoke.json`，最终替换前数据库与release备份 `/var/lib/commerce-ops-evidence/sales-aftersales-rollback-67fd355/`。写入恢复后不得直接回滚数据库；须先维护并评估新数据。所有状态和数量仅代表本次核验时点。
