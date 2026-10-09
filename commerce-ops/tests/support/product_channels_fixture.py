@@ -141,7 +141,11 @@ def _patch_disclosure_scenario(composition: Any) -> None:
         channel_account_key=deleted.channel_account_key,
         observed_at=channel_fixture.t(300),
         external_listing_id=deleted.external_listing_id,
-        values={"channel_status": "active", "available_units": 10},
+        values={
+            "channel_status": "active",
+            "available_units": 10,
+            "family_id": "FAMILY-SYNTHETIC-MIXED-001",
+        },
     ))
     ml.read_behavior[str(deleted.external_listing_id)] = "classified"
 
@@ -156,6 +160,7 @@ def _patch_disclosure_scenario(composition: Any) -> None:
         values = dict(doc.get("values") or {})
         values.update({
             "channel_status": "active",
+            "family_id": "FAMILY-SYNTHETIC-MIXED-001",
             "moderation.query_status": "failed",
             "moderation.error_code": "not_found",
             "moderation.count": 0,

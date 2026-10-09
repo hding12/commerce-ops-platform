@@ -24,3 +24,11 @@
 - 只读生产诊断针对用户指定商品，确认10个当前在线链接及10个明确删除旧链接。未执行任何渠道写操作，未修改库存、SKU或发布数据。
 - 一致备份 `pre-channel-status-20261009` 已自动验证；schema仍为28。部署13维门禁全部通过，证据目录 `/var/lib/commerce-ops-evidence/sales-6e9d37b`（沿用部署脚本历史前缀）。
 - 上线后运营账号页面均HTTP200，服务返回的JS/CSS与验收源码hash一致，20条历史/当前链接保留。Web、Worker、Caddy与销售timer均active，write_enabled已恢复。
+
+## Family 聚合补充
+
+用户反馈单条折叠仍无法对应平台同款商品。上一版按账号再按独立Listing渲染，缺少Family分组。只读核验发现指定商品的新10条链接同属一个Family，旧10条删除链接属于另一个Family，不能强行视为一个远端Listing或同一Family。
+
+按渠道账号内的真实 `snapshot.values.family_id` 聚合为默认折叠的商品组；摘要显示Family及当前/已删除链接计数、准确在线/暂停/未知数量。全删除Family置于账号默认关闭历史组；混合Family内部再区分当前和删除链接。保留各Listing及SKU详情，纯展示聚合不改主数据。缺失Family单独列出不猜测，历史快照用于分组时明确标注，不把陈旧状态计入实时在线数量；不同账号/Family不合并。折叠不触发新请求，同页保留用户展开状态。
+
+验证同Family多链接、不同Family、全删除Family、混合新旧Family、缺Family、陈旧快照及账号隔离，真实浏览器检查默认一组一行、展开下钻和窄屏。

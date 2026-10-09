@@ -50,13 +50,14 @@
 /* 头部状态与行末详情共享空间，避免每个 SKU 重复占据多行。 */
 .product-channel-listing-head { justify-content: flex-start; gap: 6px 12px; }
 .product-channel-listing-head > a { margin-left: auto; }
-.product-channel-listing-summary, .product-channel-history > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; cursor: pointer; list-style: none; min-width: 0; }
-.product-channel-listing-summary::-webkit-details-marker, .product-channel-history > summary::-webkit-details-marker { display: none; }
-.product-channel-listing-summary::before, .product-channel-history > summary::before { content: ""; flex: 0 0 auto; width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent; border-left: 6px solid currentColor; transition: transform .12s ease; }
-.product-channel-listing[open] > .product-channel-listing-summary::before, .product-channel-history[open] > summary::before { transform: rotate(90deg); }
-.product-channel-listing-summary:focus-visible, .product-channel-history > summary:focus-visible { outline: 3px solid rgba(15, 118, 110, .28); outline-offset: 3px; border-radius: 4px; }
+.product-channel-listing-summary, .product-channel-history > summary, .product-channel-family > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; cursor: pointer; list-style: none; min-width: 0; }
+.product-channel-listing-summary::-webkit-details-marker, .product-channel-history > summary::-webkit-details-marker, .product-channel-family > summary::-webkit-details-marker { display: none; }
+.product-channel-listing-summary::before, .product-channel-history > summary::before, .product-channel-family > summary::before { content: ""; flex: 0 0 auto; width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent; border-left: 6px solid currentColor; transition: transform .12s ease; }
+.product-channel-listing[open] > .product-channel-listing-summary::before, .product-channel-history[open] > summary::before, .product-channel-family[open] > summary::before { transform: rotate(90deg); }
+.product-channel-listing-summary:focus-visible, .product-channel-history > summary:focus-visible, .product-channel-family > summary:focus-visible { outline: 3px solid rgba(15, 118, 110, .28); outline-offset: 3px; border-radius: 4px; }
 .product-channel-listing-summary > strong { overflow-wrap: anywhere; }
 .product-channel-listing-identity, .product-channel-disclosure-local, .product-channel-disclosure-facts { color: var(--muted); font-size: .84em; overflow-wrap: anywhere; }
+.product-channel-family-unavailable { color: var(--muted); font-size: .78em; }
 .product-channel-disclosure-status { border-radius: 999px; padding: 2px 8px; font-size: .78em; font-weight: 700; background: rgba(100, 116, 139, .12); color: #475569; }
 .product-channel-disclosure-status.is-active { color: #166534; background: rgba(22, 101, 52, .10); }
 .product-channel-disclosure-status.is-paused { color: #92400e; background: rgba(180, 83, 9, .12); }
@@ -67,6 +68,13 @@
 .product-channel-history { border: 1px solid var(--border); border-radius: var(--radius); margin-top: var(--space-2); padding: var(--space-1) var(--space-2); background: rgba(100, 116, 139, .035); }
 .product-channel-history > summary { cursor: pointer; color: var(--muted); font-weight: 600; }
 .product-channel-history[open] > summary { margin-bottom: 4px; }
+.product-channel-family { border: 1px solid var(--border); border-radius: var(--radius); margin: 8px 0; padding: 8px 10px; min-width: 0; }
+.product-channel-family > summary { justify-content: space-between; }
+.product-channel-family-title { font-weight: 700; overflow-wrap: anywhere; }
+.product-channel-family-statuses { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.product-channel-family-id { color: var(--muted); font-size: .82em; overflow-wrap: anywhere; }
+.product-channel-family-content { padding-top: 4px; min-width: 0; }
+.product-channel-family-history { margin-left: 8px; }
 .product-channel-remote-status { font-size: .84em; font-weight: 600; }
 .product-channel-query { font-size: .78em; margin: 4px 0; }
 .product-channel-member-identity { display: grid; gap: 2px; }

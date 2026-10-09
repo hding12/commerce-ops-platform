@@ -200,6 +200,27 @@ if (root) {
     return valueOf(values, ["status", "channel_status", "item_status"]) === "deleted"
       || subStatuses.includes("deleted");
   };
+  const familyIdOf = (payload) => {
+    const value = snapshotValues(payload?.query)["family_id"];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    return null;
+  };
+  const familyStatusCounts = (entries) => {
+    const counts = { online: 0, paused: 0, other: 0, unknown: 0 };
+    for (const [listing, payload] of entries) {
+      if (isDeletedListing(listing, payload)) continue;
+      if (!isFreshListingSnapshot(listing, payload)) { counts.unknown++; continue; }
+      const values = snapshotValues(payload.query);
+      const status = valueOf(values, ["status", "channel_status", "item_status"]);
+      const subStatuses = String(valueOf(values, ["sub_status"]) || "").split(",").map((part) => part.trim());
+      if (status === "paused" || subStatuses.includes("paused_by_seller")) counts.paused++;
+      else if (status === "active" && !subStatuses.some((value) => ["deleted", "forbidden"].includes(value))) counts.online++;
+      else if (status) counts.other++;
+      else counts.unknown++;
+    }
+    return counts;
+  };
   const memberValue = (values, member, listing, field, fallbackNames) => {
     if (member.external_variant_id) {
       const key = `variation.${member.external_variant_id}.${field}`;
@@ -325,6 +346,11 @@ if (root) {
     const identity = document.createElement("span"); identity.className = "product-channel-listing-identity";
     identity.textContent = skuNames.length ? `${skuNames.slice(0, 2).join("、")}${skuNames.length > 2 ? ` 等 ${skuNames.length} 个 SKU` : ""}` : "未关联 SKU";
     disclosure.append(identity);
+    if (!familyIdOf(payload)) {
+      const noFamily = document.createElement("span"); noFamily.className = "product-channel-family-unavailable";
+      noFamily.textContent = query?.snapshot ? "快照未返回 Family ID" : "未取得 Family ID";
+      disclosure.append(noFamily);
+    }
     const localDeleted = listing.lifecycle_status === "external_deleted";
     const isFresh = isFreshListingSnapshot(listing, payload);
     const values = snapshotValues(query);
@@ -404,6 +430,58 @@ if (root) {
     if (!(listing.members || []).length) members.append(renderMember({ internal_sku: listing.external_listing_id, variant_key: "", external_variant_id: null }, query, { ...listing, members: [null] }, Boolean(payload?.error || query?.snapshot_is_stale)));
     content.append(members, tools); card.append(content); return card;
   };
+  const renderFamilyDisclosure = (accountKey, familyId, entries, { historyOnly = false } = {}) => {
+    const family = document.createElement("details"); family.className = "product-channel-family";
+    family.setAttribute("data-family-id", familyId);
+    retainDisclosureState(family, `family:${selectedChannel}/${accountKey}/${familyId}`);
+    const current = entries.filter(([listing, payload]) => !isDeletedListing(listing, payload));
+    const deleted = entries.filter(([listing, payload]) => isDeletedListing(listing, payload));
+    const staleEvidence = entries.some(([listing, payload]) => !isFreshListingSnapshot(listing, payload));
+    const freshEvidence = entries.some(([listing, payload]) => isFreshListingSnapshot(listing, payload));
+    const familyHistoryLabel = staleEvidence && !freshEvidence ? "历史快照" : staleEvidence ? "含历史归组" : "";
+    const label = document.createElement("summary");
+    const mainLabel = document.createElement("span"); mainLabel.className = "product-channel-family-title";
+    const statusLabels = document.createElement("span"); statusLabels.className = "product-channel-family-statuses";
+    const familyIdLabel = document.createElement("small"); familyIdLabel.className = "product-channel-family-id";
+    const appendStatus = (name, count, tone = "") => {
+      if (!count) return;
+      const badge = document.createElement("span");
+      badge.className = `product-channel-disclosure-status${tone ? ` ${tone}` : ""}`;
+      badge.textContent = `${name} ${count}`; statusLabels.append(badge);
+    };
+    if (historyOnly) {
+      mainLabel.textContent = "已删除 Family 组";
+      appendStatus("已删除", deleted.length, "is-deleted");
+    } else {
+      const counts = familyStatusCounts(current);
+      mainLabel.textContent = `商品组 · 当前 ${current.length} 条链接`;
+      appendStatus("在线", counts.online, "is-active");
+      appendStatus("暂停", counts.paused, "is-paused");
+      appendStatus("其他状态", counts.other, "is-disabled");
+      appendStatus("状态未知", counts.unknown);
+      appendStatus("已删除", deleted.length, "is-deleted");
+    }
+    familyIdLabel.textContent = `Family ID ${familyId}${familyHistoryLabel ? ` · ${familyHistoryLabel}` : ""}`;
+    label.append(mainLabel);
+    if (statusLabels.children.length) label.append(statusLabels);
+    label.append(familyIdLabel); family.append(label);
+    const content = document.createElement("div"); content.className = "product-channel-family-content";
+    if (historyOnly) {
+      for (const [listing, payload] of deleted) content.append(renderListing(listing, payload));
+    } else {
+      for (const [listing, payload] of current) content.append(renderListing(listing, payload));
+      if (deleted.length) {
+        const history = document.createElement("details"); history.className = "product-channel-history product-channel-family-history";
+        retainDisclosureState(history, `history:${selectedChannel}/${accountKey}/${familyId}`);
+        const historyLabel = document.createElement("summary"); historyLabel.textContent = `此 Family 的已删除链接（${deleted.length}）`;
+        history.append(historyLabel);
+        for (const [listing, payload] of deleted) history.append(renderListing(listing, payload));
+        content.append(history);
+      }
+    }
+    family.append(content);
+    return family;
+  };
   const renderSelected = async () => {
     closeActiveGallery?.();
     if (controller) controller.abort();
@@ -446,15 +524,34 @@ if (root) {
       const group = document.createElement("section"); group.className = "product-channel-account";
       const heading = document.createElement("h3"); heading.textContent = account ? `${account.display_name} · ${accountKey}` : accountKey; group.append(heading);
       if (account?.status === "disabled") { const note = document.createElement("p"); note.className = "muted"; note.textContent = "账号已停用，未发起渠道请求。"; group.append(note); }
-      const currentItems = items.filter(([listing, payload]) => !isDeletedListing(listing, payload));
-      const deletedItems = items.filter(([listing, payload]) => isDeletedListing(listing, payload));
-      for (const [listing, payload] of currentItems) group.append(renderListing(listing, payload));
-      if (deletedItems.length) {
-        const history = document.createElement("details"); history.className = "product-channel-history";
+      const families = new Map(); const ungroupedCurrent = []; const ungroupedDeleted = [];
+      for (const entry of items) {
+        const familyId = familyIdOf(entry[1]);
+        if (!familyId) {
+          (isDeletedListing(entry[0], entry[1]) ? ungroupedDeleted : ungroupedCurrent).push(entry);
+          continue;
+        }
+        if (!families.has(familyId)) families.set(familyId, []);
+        families.get(familyId).push(entry);
+      }
+      const deletedFamilies = [];
+      for (const [familyId, entries] of families) {
+        if (entries.some(([listing, payload]) => !isDeletedListing(listing, payload))) {
+          group.append(renderFamilyDisclosure(accountKey, familyId, entries));
+        } else {
+          deletedFamilies.push(renderFamilyDisclosure(accountKey, familyId, entries, { historyOnly: true }));
+        }
+      }
+      for (const [listing, payload] of ungroupedCurrent) group.append(renderListing(listing, payload));
+      const fullyDeletedEntries = [...families.values()].filter((entries) => entries.every(([listing, payload]) => isDeletedListing(listing, payload)));
+      const deletedCount = fullyDeletedEntries.reduce((count, entries) => count + entries.length, 0) + ungroupedDeleted.length;
+      if (deletedCount) {
+        const history = document.createElement("details"); history.className = "product-channel-history product-channel-account-history";
         retainDisclosureState(history, `history:${selectedChannel}/${accountKey}`);
-        const historyLabel = document.createElement("summary"); historyLabel.textContent = `已删除链接（${deletedItems.length}）`;
+        const historyLabel = document.createElement("summary"); historyLabel.textContent = `已删除商品 / Family ${deletedFamilies.length} 组 · ${deletedCount} 条链接${ungroupedDeleted.length ? ` · 未归组 ${ungroupedDeleted.length}` : ""}`;
         history.append(historyLabel);
-        for (const [listing, payload] of deletedItems) history.append(renderListing(listing, payload));
+        for (const family of deletedFamilies) history.append(family);
+        for (const [listing, payload] of ungroupedDeleted) history.append(renderListing(listing, payload));
         group.append(history);
       }
       results.append(group);
