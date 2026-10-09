@@ -37,6 +37,8 @@ def listing(**extra):
     return {"id": "MLC123456", "seller_id": 42, "site_id": "MLC", "title": "Synthetic item",
             "status": "active", "sub_status": [], "price": 12.5, "currency_id": "CLP",
             "available_quantity": 3, "sold_quantity": 8, "permalink": "https://www.mercadolibre.cl/item/MLC123456",
+            "category_id": "MLC1234", "thumbnail": "https://http2.mlstatic.com/thumb.jpg",
+            "condition": "new", "listing_type_id": "gold_special",
             "pictures": [{"id": "P1", "url": "https://http2.mlstatic.com/p.jpg"}],
             "attributes": [{"id": "BRAND", "name": "Marca", "value_name": "Marca falsa"}],
             "variations": [{"id": 7, "attribute_combinations": [{"id": "SIZE", "name": "Talla", "value_name": "40"}],
@@ -52,6 +54,9 @@ def test_fetch_verifies_owner_and_preserves_listing_fields_without_unallowlisted
     assert result["variations"][0]["attributes"][0]["id"] == "SELLER_SKU"
     assert result["variations"][0]["picture_ids"] == ["P1"]
     assert result["pictures"][0]["id"] == "P1"
+    assert result["observed_values"]["category_id"] == "MLC1234"
+    assert result["observed_values"]["thumbnail"] == "https://http2.mlstatic.com/thumb.jpg"
+    assert result["observed_values"]["variation.7.picture_ids"] == "P1"
     assert "seller_address" not in result
     assert len(transport.calls) == 2
     assert [c["method"] for c in transport.calls] == ["GET", "GET"]

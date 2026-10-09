@@ -6,7 +6,7 @@ import re
 from typing import Any
 from urllib.parse import quote
 
-from commerce_ops.infrastructure.sales.mercado_reader import MercadoSalesReaderError
+from mercado_ops.adapters.v2.rules import observed_item_values
 
 _ROOT = "https://api.mercadolibre.com"
 _LISTING_ID = re.compile(r"^MLC[0-9]+$")
@@ -15,6 +15,7 @@ _ITEM_FIELDS = (
     "id", "seller_id", "site_id", "title", "status", "sub_status", "price",
     "currency_id", "available_quantity", "sold_quantity", "permalink",
     "pictures", "attributes", "variations", "user_product_id", "family_id",
+    "category_id", "thumbnail", "condition", "listing_type_id",
 )
 
 
@@ -69,6 +70,9 @@ class MercadoExternalListingReader:
         result["id"] = external_listing_id
         result["seller_id"] = seller_id
         result["owner_id"] = owner_id
+        # Use the channel adapter's established scalar observer over this allowlisted
+        # item projection. The verified owner identity stays outside the observation map.
+        result["observed_values"] = observed_item_values(result)
         return result
 
     def _get_json(self, path: str, token: str) -> Any:
