@@ -317,29 +317,92 @@ def test_sales_order_and_shipment_recent_order_sort_is_independent_of_date_filte
          "date_created": "2026-10-01T08:00:00Z", "date_closed": "2026-10-09T09:00:00Z"},
         {**_order("new", shipment_id="PACK-B"), "account_key": "acct-1",
          "date_created": "2026-10-08T08:00:00Z", "date_closed": "2026-10-01T09:00:00Z"},
+        {**_order("tie", shipment_id="PACK-B"), "account_key": "acct-1",
+         "date_created": "2026-10-08T08:00:00Z", "date_closed": "2026-10-01T09:00:00Z"},
         {**_order("pack-old", shipment_id="PACK-C"), "account_key": "acct-1",
          "date_created": "2026-10-02T08:00:00Z"},
         {**_order("pack-new", shipment_id="PACK-C"), "account_key": "acct-1",
          "date_created": "2026-10-09T08:00:00Z"},
+        {**_order("pack-tied", shipment_id="PACK-D"), "account_key": "acct-1",
+         "date_created": "2026-10-09T08:00:00Z"},
         {**_order("no-date", shipment_id=None), "account_key": "acct-1", "date_created": None},
     ]
     repo.upsert_orders("acct-1", orders, now, context=_worker(), write_gate=_Gate())
-    for shipment_id in ("PACK-A", "PACK-B", "PACK-C", "NO-ORDER"):
+    for shipment_id in ("PACK-A", "PACK-B", "PACK-C", "PACK-D", "NO-ORDER"):
         repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": shipment_id,
                                          "status": "shipped", "last_updated": "2026-10-09T11:00:00Z", "history": []},
                              now, context=_worker(), write_gate=_Gate())
     result = repo.query_orders("acct-1", date_from=None, date_to=None, date_field="date_closed",
                                statuses=None, payment_status=None, logistic_type=None, bucket=None,
                                search=None, page=1, page_size=20, now=now)
-    assert [row["order_id"] for row in result["items"]] == ["pack-new", "new", "pack-old", "old", "no-date"]
+    assert [row["order_id"] for row in result["items"]] == [
+        "pack-new", "pack-tied", "new", "tie", "pack-old", "old", "no-date",
+    ]
+    first_order_page = repo.query_orders("acct-1", date_from=None, date_to=None, date_field="date_closed",
+                                         statuses=None, payment_status=None, logistic_type=None, bucket=None,
+                                         search=None, page=1, page_size=1, now=now)
+    second_order_page = repo.query_orders("acct-1", date_from=None, date_to=None, date_field="date_closed",
+                                          statuses=None, payment_status=None, logistic_type=None, bucket=None,
+                                          search=None, page=2, page_size=1, now=now)
+    third_order_page = repo.query_orders("acct-1", date_from=None, date_to=None, date_field="date_closed",
+                                         statuses=None, payment_status=None, logistic_type=None, bucket=None,
+                                         search=None, page=3, page_size=1, now=now)
+    fourth_order_page = repo.query_orders("acct-1", date_from=None, date_to=None, date_field="date_closed",
+                                          statuses=None, payment_status=None, logistic_type=None, bucket=None,
+                                          search=None, page=4, page_size=1, now=now)
+    assert [page["items"][0]["order_id"] for page in (first_order_page, second_order_page, third_order_page)] == [
+        "pack-new", "pack-tied", "new",
+    ]
+    assert fourth_order_page["items"][0]["order_id"] == "tie"
     shipment_result = repo.query_shipments("acct-1", statuses=None, workbench_only=False,
                                            date_from=None, date_to=None, date_field="date_closed",
                                            logistic_type=None, bucket=None, search=None, page=1,
                                            page_size=20, now=now)
-    assert [row["shipment_id"] for row in shipment_result["items"]] == ["PACK-C", "PACK-B", "PACK-A", "NO-ORDER"]
+    assert [row["shipment_id"] for row in shipment_result["items"]] == ["PACK-C", "PACK-D", "PACK-B", "PACK-A", "NO-ORDER"]
+    first_shipment_page = repo.query_shipments("acct-1", statuses=None, workbench_only=False,
+                                               date_from=None, date_to=None, date_field="date_closed",
+                                               logistic_type=None, bucket=None, search=None, page=1,
+                                               page_size=1, now=now)
+    second_shipment_page = repo.query_shipments("acct-1", statuses=None, workbench_only=False,
+                                                date_from=None, date_to=None, date_field="date_closed",
+                                                logistic_type=None, bucket=None, search=None, page=2,
+                                                page_size=1, now=now)
+    assert [first_shipment_page["items"][0]["shipment_id"], second_shipment_page["items"][0]["shipment_id"]] == [
+        "PACK-C", "PACK-D",
+    ]
     searched = repo.query_shipments("acct-1", statuses=None, workbench_only=False, search="pack-new",
                                     page=1, page_size=20, now=now)
     assert [row["shipment_id"] for row in searched["items"]] == ["PACK-C"]
+
+
+def test_contents_sync_failure_marks_unavailable_but_retains_last_manifest(runtime):
+    db, account, repo = runtime
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    repo.upsert_orders("acct-1", [{**_order("301", shipment_id="FAIL-PACK"), "account_key": "acct-1"}],
+                       now, context=_worker(), write_gate=_Gate())
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "FAIL-PACK", "status": "shipped",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         now - timedelta(minutes=6), context=_worker(), write_gate=_Gate())
+    repo.record_shipment_contents("acct-1", "FAIL-PACK", manifest=[
+        {"item_id": "MLC123", "variation_id": "7", "quantity": 2},
+    ], outcome="available", observed_at=now - timedelta(minutes=6), attempted_at=now - timedelta(minutes=6),
+       context=_worker(), write_gate=_Gate())
+
+    gateway = _Gateway()
+    gateway.contents_error = RuntimeError("synthetic contents transport failure")
+    service = _service(account, repo, gateway, clock=lambda: now)
+    service.sync_account(_worker(), "acct-1")
+    assert gateway.contents_calls == ["FAIL-PACK"]
+    conn = db.connect()
+    try:
+        stored = conn.execute("SELECT manifest_json,observed_at,last_outcome FROM sales_shipment_contents WHERE account_key=? AND shipment_id=?",
+                              ("acct-1", "FAIL-PACK")).fetchone()
+    finally:
+        conn.close()
+    assert json.loads(stored[0]) == [{"item_id": "MLC123", "quantity": 2, "variation_id": "7"}]
+    assert stored[1] == "2026-10-09T11:54:00.000000+00:00" and stored[2] == "unavailable"
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "unavailable" and "contents_unavailable" in check["issues"]
 
 
 def test_schema_28_is_additive_and_preserves_schema_27_sales_rows(tmp_path, monkeypatch):
