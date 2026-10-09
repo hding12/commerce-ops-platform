@@ -40,6 +40,7 @@ HTTP 传输经注入 ``HttpTransport`` 提供，测试使用 fake transport（�
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import urllib.error
@@ -342,18 +343,20 @@ def _vision_data_url(media: AiRunMedia) -> str:
     本函数只做内存计算，绝不修改 ``media``（``content`` / ``mime_type`` /
     ``sha256`` / ``media_id`` 全部原样）；不读取或写入任何路径/文件。
     """
+    prepared = prepare_vision_media(media)
+    return _raw_data_url(prepared.mime_type, prepared.content)
+
+
+def prepare_vision_media(media: AiRunMedia) -> AiRunMedia:
+    """返回可传输的媒体副本；小图原样返回，超限图在内存中压缩。"""
+    if not isinstance(media, AiRunMedia):
+        raise TypeError("prepare_vision_media requires AiRunMedia")
     if len(media.content) < MAX_VISION_IMAGE_BYTES:
-        return _raw_data_url(media.mime_type, media.content)
-    return _compressed_data_url(media)
-
-
-def _compressed_data_url(media: AiRunMedia) -> str:
-    """生成超限媒体的内存压缩副本 data URL；失败 → ``ProviderTransportError``。"""
+        return media
     primary_format = _MIME_TO_IMAGE_FORMAT.get(media.mime_type, "JPEG")
     try:
         with warnings.catch_warnings():
-            # 解压炸弹警告升级为异常：极端像素内容按“无法在预算内编码”fail-closed，
-            # 不进行可能耗尽内存的整图解码（与 media.image_probe 同一保守方向）。
+            # 解压炸弹警告升级为异常：极端像素内容按“无法在预算内编码”fail-closed。
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(media.content)) as image:
                 image.load()
@@ -361,8 +364,13 @@ def _compressed_data_url(media: AiRunMedia) -> str:
                     frame = _scaled_frame(image, scale)
                     encoding = _first_fitting_encoding(frame, primary_format=primary_format)
                     if encoding is not None:
-                        encoded, mime_type = encoding
-                        return _raw_data_url(mime_type, encoded)
+                        content, mime_type = encoding
+                        return AiRunMedia(
+                            media_id=media.media_id,
+                            mime_type=mime_type,
+                            sha256=hashlib.sha256(content).hexdigest(),
+                            content=content,
+                        )
     except Exception:
         raise ProviderTransportError(_COMPRESSION_ERROR_MESSAGE) from None
     raise ProviderTransportError(_COMPRESSION_ERROR_MESSAGE) from None
@@ -481,4 +489,5 @@ __all__ = [
     "OpenAICompatibleProvider",
     "TransportResponse",
     "UrllibHttpTransport",
+    "prepare_vision_media",
 ]
