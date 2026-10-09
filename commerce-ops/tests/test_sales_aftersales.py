@@ -201,6 +201,7 @@ def test_claim_search_and_single_return_object_are_seller_scoped_and_normalized(
     search_params = parse_qs(urlsplit(transport.calls[1]["url"]).query)
     assert search_params["players.user_id"] == ["7"]
     assert search_params["players.role"] == ["respondent"]
+    assert search_params["site_id"] == ["MLC"]  # Live claims search requires a concrete filter beyond players.
     assert all(call["method"] == "GET" and call["body"] is None for call in transport.calls)
 
 

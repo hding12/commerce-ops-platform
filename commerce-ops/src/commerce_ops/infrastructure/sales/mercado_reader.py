@@ -129,7 +129,7 @@ class MercadoSalesReader:
             raise MercadoSalesReaderError("invalid_paging")
         run = self._run(account, deadline=deadline)
         seller = self._seller(run)
-        params = {"players.user_id": seller, "players.role": "respondent", "sort": "last_updated:desc",
+        params = {"players.user_id": seller, "players.role": "respondent", "site_id": "MLC", "sort": "last_updated:desc",
                   "offset": offset, "limit": limit}
         raw, status = self._get_json_with_status(run, "/post-purchase/v1/claims/search", params)
         if not isinstance(raw, Mapping) or not isinstance(raw.get("data"), list):
