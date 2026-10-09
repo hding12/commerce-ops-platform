@@ -1,5 +1,19 @@
 const assert = require("node:assert/strict");
-const { makeIdempotencyKey, scheduleObjectUrlRelease } = require("../src/commerce_ops/web/static/js/sales.js");
+const {
+  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText,
+} = require("../src/commerce_ops/web/static/js/sales.js");
+
+const twoVariations = [
+  { item_id: "ITEM-A", variation_id: "RED-S", seller_sku: "SKU-1", quantity: 1, variation_attributes: [{ name: "Color", value_name: "Red" }] },
+  { item_id: "ITEM-A", variation_id: "BLUE-M", seller_sku: "SKU-1", quantity: 2, variation_attributes: [{ name: "Color", value_name: "Blue" }] },
+];
+assert.equal(salesDistinctSpecCount(twoVariations), 2, "same SKU rows with different variations stay distinct");
+assert.equal(salesUnitCount(twoVariations), 3, "sales units sum row quantities without set inference");
+assert.equal(salesDistinctSpecCount([{ title: "unknown", quantity: 1 }]), null, "unidentified rows do not collapse into a guessed spec");
+assert.equal(salesContentsStatus(undefined), "unverified", "missing content check never appears complete");
+assert.equal(salesContentsStatus({ status: "complete" }), "complete");
+assert.equal(salesContentsStatus({ status: "unexpected" }), "unverified", "unknown status fails closed");
+assert.equal(salesVariantText({ attributes: { Color: "Blue", Size: "M" } }), "Color：Blue · Size：M");
 
 const originalCrypto = globalThis.crypto;
 try {

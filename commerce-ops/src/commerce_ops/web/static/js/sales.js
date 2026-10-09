@@ -13,6 +13,40 @@ function scheduleObjectUrlRelease(objectUrl) {
   globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(objectUrl), 1000);
 }
 
+function salesContentsStatus(check) {
+  return ["complete", "mismatch", "unavailable", "unverified", "stale"].includes(check?.status)
+    ? check.status : "unverified";
+}
+
+function salesUnitCount(items) {
+  return (Array.isArray(items) ? items : []).reduce((sum, item) => sum + (Number.isFinite(Number(item?.quantity)) ? Number(item.quantity) : 0), 0);
+}
+
+function salesDistinctSpecCount(items) {
+  const rows = Array.isArray(items) ? items : [];
+  const keys = rows.map((item) => {
+    if (item?.variation_id) return `variation:${item.item_id || ""}:${item.variation_id}`;
+    if (item?.item_id) return `item:${item.item_id}`;
+    if (item?.seller_sku) return `sku:${item.seller_sku}`;
+    return null;
+  });
+  return keys.some((key) => !key) ? null : new Set(keys).size;
+}
+
+function salesVariantText(item) {
+  const raw = item?.variation_attributes || item?.attributes || item?.variation_attribute_values || [];
+  if (Array.isArray(raw)) {
+    return raw.map((entry) => {
+      if (typeof entry === "string") return entry;
+      const name = entry?.name || entry?.attribute_name || entry?.id;
+      const value = entry?.value_name || entry?.value || entry?.value_label;
+      return name && value ? `${name}：${value}` : value || name || "";
+    }).filter(Boolean).join(" · ");
+  }
+  if (raw && typeof raw === "object") return Object.entries(raw).map(([name, value]) => `${name}：${value}`).join(" · ");
+  return "";
+}
+
 const root = globalThis.document?.querySelector("[data-sales-root]");
 
 if (root) {
@@ -35,11 +69,26 @@ if (root) {
     allMore: root.querySelector("[data-all-more]"),
     labelButton: root.querySelector("[data-print-labels]"),
     labelCount: root.querySelector("[data-label-count]"),
+    pickingButton: root.querySelector("[data-print-picking]"),
+    pickingCount: root.querySelector("[data-picking-count]"),
+    picking: root.querySelector("[data-picking]"),
+    shipmentTable: root.querySelector("[data-shipment-table]"),
+    printRoot: root.querySelector("[data-print-root]"),
+    imageDialog: root.querySelector("[data-image-dialog]"),
+    imageTitle: root.querySelector("[data-image-title]"),
+    imageLarge: root.querySelector("[data-image-large]"),
+    imageClose: root.querySelector("[data-image-close]"),
+    printDialog: root.querySelector("[data-print-dialog]"),
+    printMessage: root.querySelector("[data-print-message]"),
+    printConfirm: root.querySelector("[data-print-confirm]"),
+    printCancel: root.querySelector("[data-print-cancel]"),
     dialog: root.querySelector("[data-label-dialog]"),
     dialogMessage: root.querySelector("[data-label-message]"),
     dialogConfirm: root.querySelector("[data-label-confirm]"),
     dialogCancel: root.querySelector("[data-label-cancel]"),
   };
+  // Keep print output outside app layout containers so printing selected cards cannot preserve the page's long screen layout.
+  document.body.append(selectors.printRoot);
 
   const BUCKETS = ["awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"];
   const BUCKET_LABELS = {
@@ -57,11 +106,12 @@ if (root) {
     approved: "已批准", pending: "待处理", in_process: "处理中", rejected: "已拒绝", refunded: "已退款",
   };
   const state = {
-    accounts: [], accountKey: "", activeTab: "pending", bucket: "awaiting_shipment",
+    accounts: [], accountKey: "", activeTab: "pending", bucket: "awaiting_shipment", layout: "picking",
     dateRangeExplicit: false,
     pages: { pending: 1, all: 1 }, rows: { pending: [], all: [] }, totals: { pending: null, all: null },
-    controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), accountsController: null,
-    lastLabelFocus: null, labelRequestIds: [], labelRequestIsBatch: false,
+    controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), selectedPicking: new Set(), accountsController: null,
+    lastLabelFocus: null, lastImageFocus: null, lastPrintFocus: null, printCleanupHandler: null,
+    labelRequestIds: [], labelRequestIsBatch: false,
   };
 
   const fields = () => Object.fromEntries(new FormData(selectors.form).entries());
@@ -89,6 +139,7 @@ if (root) {
     const dates = defaultDates();
     const tab = params.get("view");
     if (tab === "all" || tab === "pending") state.activeTab = tab;
+    if (params.get("layout") === "table" || params.get("layout") === "picking") state.layout = params.get("layout");
     const unbounded = params.get("date_range") === "all";
     state.dateRangeExplicit = unbounded || params.has("date_from") || params.has("date_to");
     selectors.dateFrom.value = validDate(params.get("date_from")) ? params.get("date_from") : state.activeTab === "all" && !unbounded ? dates.date_from : "";
@@ -108,7 +159,7 @@ if (root) {
   const writeUrl = () => {
     const url = new URL(window.location.href);
     const values = fields();
-    for (const key of ["account_key", "date_from", "date_to", "date_range", "date_field", "statuses", "payment_status", "logistic_type", "search", "view", "bucket"]) {
+    for (const key of ["account_key", "date_from", "date_to", "date_range", "date_field", "statuses", "payment_status", "logistic_type", "search", "view", "bucket", "layout"]) {
       url.searchParams.delete(key);
     }
     if (state.accountKey) url.searchParams.set("account_key", state.accountKey);
@@ -124,6 +175,7 @@ if (root) {
     if (values.search) url.searchParams.set("search", values.search.trim());
     url.searchParams.set("view", state.activeTab);
     if (state.activeTab === "pending") url.searchParams.set("bucket", state.bucket);
+    url.searchParams.set("layout", state.layout);
     history.replaceState(null, "", url);
   };
   const apiUrl = (path, params = {}) => {
@@ -283,7 +335,7 @@ if (root) {
     }
     return td;
   }
-  const itemSummary = (items) => (items || []).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+  const itemSummary = salesUnitCount;
   function emptyRow(tbody, columnCount, title, detail) {
     const row = document.createElement("tr");
     const td = document.createElement("td");
@@ -297,6 +349,46 @@ if (root) {
     row.append(td);
     tbody.replaceChildren(row);
   }
+  function safePictureUrl(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    try {
+      const url = new URL(value, window.location.origin);
+      return url.protocol === "https:" ? url.href : "";
+    } catch { return ""; }
+  }
+  function imageButton(item, { large = false } = {}) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = large ? "sales-item-image-button sales-item-image-large" : "sales-item-image-button";
+    const title = text(item?.title, "商品名称待同步");
+    const imgUrl = safePictureUrl(item?.picture_url);
+    const placeholder = document.createElement("span");
+    placeholder.className = "sales-image-placeholder";
+    placeholder.textContent = imgUrl ? "图片载入中" : "无可用图片";
+    placeholder.setAttribute("aria-hidden", "true");
+    button.append(placeholder);
+    if (imgUrl) {
+      const image = document.createElement("img");
+      image.src = imgUrl;
+      image.alt = `${title}商品图片`;
+      image.loading = large ? "eager" : "lazy";
+      image.referrerPolicy = "no-referrer";
+      image.addEventListener("load", () => { placeholder.hidden = true; }, { once: true });
+      image.addEventListener("error", () => {
+        placeholder.hidden = false;
+        placeholder.textContent = "图片加载失败";
+        button.dataset.imageFailed = "true";
+      }, { once: true });
+      button.append(image);
+      button.dataset.pictureUrl = imgUrl;
+      button.dataset.imageTitle = title;
+      button.setAttribute("aria-label", `查看${title}图片`);
+    } else {
+      button.disabled = true;
+      button.setAttribute("aria-label", `${title}：无可用图片`);
+    }
+    return button;
+  }
   function renderItems(items, parent) {
     const wrap = document.createElement("div");
     wrap.className = "sales-items";
@@ -308,22 +400,187 @@ if (root) {
     }
     for (const item of items || []) {
       const line = document.createElement("div");
-      line.className = "sales-item-line";
-      const name = document.createElement("span");
+      line.className = "sales-item-line sales-item-line-full";
+      line.append(imageButton(item));
+      const name = document.createElement("strong");
       name.className = "sales-item-name";
       name.textContent = text(item.title, item.item_id ? `商品 ${item.item_id}` : "商品名称待同步");
       const sku = document.createElement("span");
       sku.className = "sales-item-sku";
-      sku.textContent = item.seller_sku ? `SKU ${item.seller_sku}` : "SKU 待同步";
+      sku.textContent = item.seller_sku ? `SKU ${item.seller_sku}` : item.item_id ? `商品 ${item.item_id}` : "SKU 待同步";
+      const variant = document.createElement("span");
+      variant.className = "sales-item-variant";
+      variant.textContent = salesVariantText(item) || (item.variation_id ? `规格 ${item.variation_id}` : "规格信息待同步");
       const quantity = document.createElement("span");
+      quantity.className = "sales-item-quantity";
       quantity.textContent = `数量 ${text(item.quantity, "—")}`;
       const price = document.createElement("span");
       price.className = "sales-item-price";
       price.textContent = item.unit_price === null || item.unit_price === undefined ? "单价待同步" : `${text(item.currency_id)} ${item.unit_price}`;
-      line.append(name, sku, quantity, price);
+      line.append(name, variant, sku, quantity, price);
       wrap.append(line);
     }
     parent.append(wrap);
+  }
+  const CONTENT_CHECK_LABELS = {
+    complete: "平台与本地商品数量一致",
+    mismatch: "商品清单有差异",
+    unavailable: "暂时无法核对平台清单",
+    unverified: "尚未核对平台清单",
+    stale: "核对结果已过期",
+  };
+  const CONTENT_ISSUE_LABELS = {
+    account_mismatch: "包裹账号不一致",
+    item_missing: "平台清单缺少本地商品行",
+    item_extra: "平台清单有额外商品行",
+    quantity_mismatch: "商品数量不一致",
+    variation_mismatch: "商品规格不一致",
+    invalid_quantity: "商品数量无法核对",
+    invalid_line: "存在无法识别的商品行",
+    stale_manifest: "平台清单已过期",
+  };
+  function contentsIssueSummary(issues) {
+    const labels = [...new Set((Array.isArray(issues) ? issues : []).map((code) => CONTENT_ISSUE_LABELS[code]).filter(Boolean))];
+    return labels.length ? labels.join("；") : "请对照平台包裹清单复核商品和数量";
+  }
+  function contentsCheck(shipment) {
+    const check = shipment?.contents_check;
+    const status = salesContentsStatus(check);
+    return { ...check, status, label: CONTENT_CHECK_LABELS[status] };
+  }
+  function updatePickingButton() {
+    const count = state.selectedPicking.size;
+    selectors.pickingCount.textContent = String(count);
+    selectors.pickingButton.disabled = count === 0;
+  }
+  function clearPickingSelection() {
+    state.selectedPicking.clear();
+    selectors.picking.querySelectorAll("[data-select-picking]").forEach((checkbox) => { checkbox.checked = false; });
+    updatePickingButton();
+  }
+  function renderPickingRows(items) {
+    const list = selectors.picking;
+    list.replaceChildren();
+    for (const shipment of items || []) {
+      const id = String(shipment.shipment_id || "");
+      const card = document.createElement("article");
+      card.className = "sales-picking-card";
+      card.dataset.pickingShipment = id;
+      const head = document.createElement("header");
+      head.className = "sales-picking-card-head";
+      const identity = document.createElement("div");
+      const heading = document.createElement("h3");
+      heading.textContent = `包裹 ${id || "编号待同步"}`;
+      const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
+      const relatedOrders = Array.isArray(shipment.orders) ? shipment.orders : orderIds.map((orderId) => ({ order_id: orderId }));
+      const account = document.createElement("p");
+      account.className = "sales-subline";
+      account.textContent = `账号：${accountName()} · ${orderIds.length} 笔订单`;
+      const orderNumbers = document.createElement("p");
+      orderNumbers.className = "sales-subline";
+      orderNumbers.textContent = orderIds.length ? `订单：${orderIds.join("、")}` : "订单号待同步";
+      const latest = shipment.order_time_range?.latest || relatedOrders.map((order) => order.date_created).filter(Boolean).sort().at(-1);
+      const ordered = document.createElement("p");
+      ordered.className = "sales-subline sales-order-time";
+      ordered.textContent = `最近下单 ${fmtDate(latest)}`;
+      identity.append(heading, account, orderNumbers, ordered);
+      const check = contentsCheck(shipment);
+      const checkBadge = document.createElement("span");
+      checkBadge.className = "sales-check-status";
+      checkBadge.dataset.status = check.status;
+      checkBadge.textContent = check.label;
+      checkBadge.setAttribute("aria-label", `商品清单核对：${check.label}`);
+      const selection = document.createElement("label");
+      selection.className = "sales-picking-select";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = state.selectedPicking.has(id);
+      checkbox.disabled = !id;
+      if (id) checkbox.dataset.selectPicking = id;
+      const selectText = document.createElement("span");
+      selectText.textContent = "选择配货打印";
+      selection.append(checkbox, selectText);
+      const labelReason = labelDownloadReason(shipment);
+      const labelSelection = document.createElement("label");
+      labelSelection.className = "sales-picking-select sales-label-select";
+      const labelCheckbox = document.createElement("input");
+      labelCheckbox.type = "checkbox";
+      labelCheckbox.checked = state.selectedShipments.has(id);
+      labelCheckbox.disabled = !id || Boolean(labelReason);
+      if (id && !labelReason) labelCheckbox.dataset.selectShipment = id;
+      const labelSelectText = document.createElement("span");
+      labelSelectText.textContent = labelReason ? `不可下载：${labelReason}` : "选择运单";
+      labelSelection.append(labelCheckbox, labelSelectText);
+      head.append(identity, checkBadge, selection, labelSelection);
+      card.append(head);
+      const checkDetail = document.createElement("p");
+      checkDetail.className = "sales-check-detail";
+      const countDetails = Number.isInteger(check.platform_line_count) && Number.isInteger(check.local_line_count)
+        ? `平台 ${check.platform_line_count} 行 · 本地 ${check.local_line_count} 行` : "行数信息未提供";
+      checkDetail.textContent = `核对详情：${countDetails}${check.checked_at ? ` · 核对于 ${fmtDate(check.checked_at)}` : ""}`;
+      card.append(checkDetail);
+      const summary = document.createElement("div");
+      summary.className = "sales-picking-summary";
+      const lines = Array.isArray(shipment.item_rows) ? shipment.item_rows : [];
+      const specs = salesDistinctSpecCount(lines);
+      for (const [label, value] of [["不同规格", specs === null ? "待核对" : specs], ["商品行", lines.length], ["销售单位", itemSummary(lines)]]) {
+        const metric = document.createElement("div");
+        metric.className = "sales-picking-metric";
+        const number = document.createElement("strong");
+        number.textContent = String(value);
+        const caption = document.createElement("span");
+        caption.textContent = label;
+        metric.append(number, caption);
+        summary.append(metric);
+      }
+      card.append(summary);
+      const metadata = document.createElement("div");
+      metadata.className = "sales-picking-meta";
+      const status = document.createElement("span");
+      status.append(badge(shipment.substatus || shipment.status, statusTone(shipment.status)));
+      const dispatch = document.createElement("span");
+      dispatch.className = "sales-dispatch-deadline";
+      dispatch.textContent = `交寄截止：${fmtDate(shipment.expected_dispatch_date)}`;
+      const sla = document.createElement("span");
+      sla.textContent = shipment.sla_status ? statusLabel(shipment.sla_status) : shipment.expected_dispatch_date ? "平台未提供时效状态" : "截止时间待同步";
+      const singleLabel = document.createElement("button");
+      singleLabel.type = "button";
+      singleLabel.className = "sales-inline-label button button-secondary";
+      singleLabel.textContent = "下载此包裹面单";
+      singleLabel.disabled = Boolean(labelReason) || !id;
+      if (labelReason) singleLabel.title = labelReason;
+      singleLabel.setAttribute("aria-label", `为包裹 ${id} 下载面单`);
+      singleLabel.addEventListener("click", () => openLabelDialog([id], { batch: false }));
+      metadata.append(status, dispatch, sla, singleLabel);
+      if (labelReason) {
+        const labelUnavailable = document.createElement("span");
+        labelUnavailable.className = "sales-subline";
+        labelUnavailable.textContent = labelReason;
+        metadata.append(labelUnavailable);
+      }
+      card.append(metadata);
+      if (check.status !== "complete") {
+        const warning = document.createElement("p");
+        warning.className = "sales-picking-warning";
+        warning.textContent = check.status === "mismatch"
+          ? `${check.label}；${contentsIssueSummary(check.issues)}。`
+          : `${check.label}。打印内容不会代表已核对或已配齐。`;
+        card.append(warning);
+      }
+      const linesHeading = document.createElement("h4");
+      linesHeading.className = "sales-picking-lines-heading";
+      linesHeading.textContent = "包裹内全部商品";
+      card.append(linesHeading);
+      renderItems(lines, card);
+      list.append(card);
+    }
+    if (!items?.length) {
+      const empty = document.createElement("p");
+      empty.className = "sales-empty";
+      empty.textContent = "当前没有包裹。";
+      list.append(empty);
+    }
+    updatePickingButton();
   }
   function renderTimeline(history, parent) {
     if (!Array.isArray(history) || !history.length) return;
@@ -569,6 +826,7 @@ if (root) {
     state.totals[view] = Number.isFinite(data?.total) ? data.total : null;
     if (view === "pending") {
       renderShipmentRows(items, append);
+      renderPickingRows(state.rows.pending);
       selectors.pendingSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 包裹数量暂不可确认" : state.totals.pending === null
         ? "包裹总数暂不可用"
         : `共 ${state.totals.pending} 个包裹 · 已显示 ${state.rows.pending.length}`;
@@ -612,6 +870,7 @@ if (root) {
       state.pages[view] = 1;
       state.rows[view] = [];
       state.totals[view] = null;
+      if (view === "pending") selectors.picking.replaceChildren();
       emptyRow(tbody, columnCount, "正在读取销售数据…", "当前筛选仅显示服务已更新的记录。");
     }
     const params = currentFilters();
@@ -677,6 +936,14 @@ if (root) {
     }
     selectors.pendingPanel.hidden = all;
     selectors.allPanel.hidden = !all;
+    const pickingMode = state.layout === "picking";
+    selectors.picking.hidden = !pickingMode;
+    selectors.shipmentTable.hidden = pickingMode;
+    root.querySelectorAll("[data-layout]").forEach((button) => {
+      const selected = button.dataset.layout === state.layout;
+      button.classList.toggle("is-active", selected);
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
     const paymentFilter = selectors.form.elements.namedItem("payment_status");
     const statusFilter = root.querySelector("[data-status-filter]");
     if (statusFilter) {
@@ -715,6 +982,142 @@ if (root) {
     if (count > 50) selectors.labelButton.title = "一次最多选择 50 个包裹";
     else selectors.labelButton.removeAttribute("title");
   }
+  function selectedPickingShipments() {
+    if (!state.accountKey || !state.selectedPicking.size) return [];
+    return state.rows.pending.filter((shipment) => state.selectedPicking.has(String(shipment.shipment_id || "")));
+  }
+  function openPickingPrintDialog() {
+    const selected = selectedPickingShipments();
+    if (!selected.length) return;
+    const unverified = selected.filter((shipment) => contentsCheck(shipment).status !== "complete").length;
+    const units = selected.reduce((sum, shipment) => sum + itemSummary(shipment.item_rows), 0);
+    const exceptions = selected.filter((shipment) => contentsCheck(shipment).status !== "complete")
+      .map((shipment) => String(shipment.shipment_id || "编号待同步")).join("、");
+    state.lastPrintFocus = document.activeElement;
+    selectors.printMessage.textContent = `已选择 ${selected.length} 个包裹，共 ${units} 个销售单位。${unverified} 个包裹未通过完整核对${exceptions ? `：${exceptions}` : ""}。打印的是本地配货清单，不是平台面单；未核对的包裹会在每页醒目标记。继续只会打开浏览器打印，不会更改订单、库存或履约状态。`;
+    selectors.printDialog.hidden = false;
+    selectors.printConfirm.disabled = false;
+    selectors.printCancel.focus();
+  }
+  function makePrintImage(item) {
+    const wrap = document.createElement("div");
+    wrap.className = "sales-print-image-wrap";
+    const source = safePictureUrl(item?.picture_url);
+    const placeholder = document.createElement("span");
+    placeholder.className = "sales-print-image-fallback";
+    placeholder.textContent = source ? "图片载入中" : "无可用图片";
+    wrap.append(placeholder);
+    if (source) {
+      const image = document.createElement("img");
+      image.src = source;
+      image.alt = `${text(item?.title, "商品名称待同步")}商品图片`;
+      image.loading = "eager";
+      image.referrerPolicy = "no-referrer";
+      image.addEventListener("load", () => { placeholder.hidden = true; }, { once: true });
+      image.addEventListener("error", () => { placeholder.textContent = "图片加载失败，请按商品信息核对"; }, { once: true });
+      wrap.append(image);
+    }
+    return wrap;
+  }
+  function buildPrintPage(shipment) {
+    const page = document.createElement("article");
+    page.className = "sales-print-package";
+    const check = contentsCheck(shipment);
+    if (check.status !== "complete") page.dataset.unverified = "true";
+    const title = document.createElement("h2");
+    title.textContent = `配货单 · 包裹 ${text(shipment.shipment_id, "编号待同步")}`;
+    page.append(title);
+    if (check.status !== "complete") {
+      const warning = document.createElement("p");
+      warning.className = "sales-print-warning";
+      warning.textContent = `待核对：${check.label}。${check.status === "mismatch" ? contentsIssueSummary(check.issues) : "请核对平台包裹清单"}。此打印单不表示商品已配齐。`;
+      page.append(warning);
+    }
+    const orders = Array.isArray(shipment.orders) ? shipment.orders : [];
+    const latest = shipment.order_time_range?.latest || orders.map((order) => order.date_created).filter(Boolean).sort().at(-1);
+    const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : orders.map((order) => order.order_id).filter(Boolean);
+    const meta = document.createElement("p");
+    meta.className = "sales-print-meta";
+    meta.textContent = `账号：${accountName()}　订单：${orderIds.join("、") || "待同步"}　最近下单：${fmtDate(latest)}　交寄截止：${fmtDate(shipment.expected_dispatch_date)}　核对时间：${fmtDate(check.checked_at)}　生成时间：${fmtDate(new Date().toISOString())}　清单状态：${check.label}`;
+    page.append(meta);
+    const lines = document.createElement("div");
+    lines.className = "sales-print-lines";
+    const itemRows = Array.isArray(shipment.item_rows) ? shipment.item_rows : [];
+    for (const item of itemRows) {
+      const line = document.createElement("section");
+      line.className = "sales-print-line";
+      line.append(makePrintImage(item));
+      const details = document.createElement("div");
+      details.className = "sales-print-line-copy";
+      const name = document.createElement("strong");
+      name.textContent = text(item.title, item.item_id ? `商品 ${item.item_id}` : "商品名称待同步");
+      const variant = document.createElement("span");
+      variant.textContent = salesVariantText(item) || (item.variation_id ? `规格 ${item.variation_id}` : "规格信息待同步");
+      const sku = document.createElement("span");
+      sku.textContent = item.seller_sku ? `SKU ${item.seller_sku}` : item.item_id ? `商品 ${item.item_id}` : "SKU 待同步";
+      details.append(name, variant, sku);
+      const quantity = document.createElement("strong");
+      quantity.className = "sales-print-quantity";
+      quantity.textContent = `× ${text(item.quantity, "—")}`;
+      line.append(details, quantity);
+      lines.append(line);
+    }
+    if (!itemRows.length) {
+      const empty = document.createElement("p");
+      empty.className = "sales-print-warning";
+      empty.textContent = "本地快照没有商品行；请先核对平台包裹内容。";
+      lines.append(empty);
+    }
+    page.append(lines);
+    const footer = document.createElement("p");
+    footer.className = "sales-print-note";
+    footer.textContent = "商品图片为当前渠道图片，不一定是成交时的图片。请按规格和 SKU 核对；本配货单不执行库存或发货操作。";
+    page.append(footer);
+    return page;
+  }
+  async function confirmPickingPrint() {
+    const selected = selectedPickingShipments();
+    if (!selected.length) {
+      selectors.printDialog.hidden = true;
+      return;
+    }
+    selectors.printConfirm.disabled = true;
+    selectors.printCancel.disabled = true;
+    selectors.printMessage.textContent = "正在准备所有包裹图片；每个商品行都会保留，无法载入的图片会以提示标出。";
+    selectors.printRoot.replaceChildren(...selected.map(buildPrintPage));
+    const images = [...selectors.printRoot.querySelectorAll("img")];
+    await Promise.all(images.map((image) => new Promise((resolve) => {
+      if (image.complete) { resolve(); return; }
+      let done = false;
+      let timer = null;
+      const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve(); };
+      image.addEventListener("load", finish, { once: true });
+      image.addEventListener("error", finish, { once: true });
+      timer = setTimeout(() => {
+        if (!image.complete) {
+          image.dispatchEvent(new Event("error"));
+          image.parentElement.querySelector(".sales-print-image-fallback").textContent = "图片载入超时，请按商品信息核对";
+        }
+        finish();
+      }, 10000);
+    })));
+    const failed = images.filter((image) => !image.complete || image.naturalWidth === 0).length;
+    selectors.printDialog.hidden = true;
+    window.setTimeout(() => window.print(), 0);
+    if (state.printCleanupHandler) window.removeEventListener("afterprint", state.printCleanupHandler);
+    const cleanup = () => {
+      if (state.printCleanupHandler !== cleanup) return;
+      state.printCleanupHandler = null;
+      selectors.printRoot.replaceChildren();
+      selectors.printConfirm.disabled = false;
+      selectors.printCancel.disabled = false;
+      selectors.lastPrintFocus?.focus();
+      window.removeEventListener("afterprint", cleanup);
+    };
+    state.printCleanupHandler = cleanup;
+    window.addEventListener("afterprint", cleanup, { once: true });
+    if (failed) setSync("配货单已准备", `${failed} 张图片未成功加载，打印页已保留对应行并标明图片问题。`, "partial");
+  }
   function setBucket(bucket) {
     if (!BUCKETS.includes(bucket)) return;
     state.bucket = bucket;
@@ -724,6 +1127,7 @@ if (root) {
       button.setAttribute("aria-pressed", active ? "true" : "false");
     });
     clearSelection();
+    clearPickingSelection();
     state.expanded.clear();
     writeUrl();
     loadCurrent();
@@ -802,6 +1206,22 @@ if (root) {
     selectors.dialogConfirm.disabled = false;
     selectors.dialogCancel.focus();
   }
+  function openImageDialog(button) {
+    const source = safePictureUrl(button?.dataset.pictureUrl);
+    if (!source) return;
+    state.lastImageFocus = button;
+    selectors.imageTitle.textContent = button.dataset.imageTitle || "商品图片";
+    selectors.imageLarge.alt = `${selectors.imageTitle.textContent}商品图片`;
+    selectors.imageLarge.src = source;
+    selectors.imageLarge.referrerPolicy = "no-referrer";
+    selectors.imageDialog.hidden = false;
+    selectors.imageClose.focus();
+  }
+  function closeImageDialog() {
+    selectors.imageDialog.hidden = true;
+    selectors.imageLarge.removeAttribute("src");
+    state.lastImageFocus?.focus();
+  }
   async function confirmLabels() {
     const ids = [...state.labelRequestIds];
     if (!ids.length || ids.length > 50) return;
@@ -872,6 +1292,7 @@ if (root) {
       state.expanded.clear();
     }
     clearSelection();
+    clearPickingSelection();
     writeUrl();
     loadCurrent();
     loadAccountViews();
@@ -880,11 +1301,21 @@ if (root) {
     state.accountKey = selectors.account.value;
     state.expanded.clear();
     clearSelection();
+    clearPickingSelection();
     writeUrl();
     loadCurrent();
     loadAccountViews();
   });
   root.addEventListener("click", (event) => {
+    const imageButton = event.target.closest("[data-picture-url]");
+    if (imageButton) { openImageDialog(imageButton); return; }
+    const layoutButton = event.target.closest("[data-layout]");
+    if (layoutButton) {
+      state.layout = layoutButton.dataset.layout === "table" ? "table" : "picking";
+      updateTabUi();
+      writeUrl();
+      return;
+    }
     const tab = event.target.closest("[data-tab]");
     if (tab) {
       const previous = state.activeTab;
@@ -900,6 +1331,7 @@ if (root) {
       state.activeTab = next;
       updateTabUi();
       clearSelection();
+      clearPickingSelection();
       writeUrl();
       if (state.activeTab !== previous || !state.rows[state.activeTab].length) loadCurrent();
       loadAccountViews();
@@ -929,6 +1361,13 @@ if (root) {
     }
   });
   root.addEventListener("change", (event) => {
+    const pickingCheckbox = event.target.closest("[data-select-picking]");
+    if (pickingCheckbox) {
+      if (pickingCheckbox.checked) state.selectedPicking.add(pickingCheckbox.dataset.selectPicking);
+      else state.selectedPicking.delete(pickingCheckbox.dataset.selectPicking);
+      updatePickingButton();
+      return;
+    }
     const checkbox = event.target.closest("[data-select-shipment]");
     if (!checkbox) return;
     if (checkbox.checked) state.selectedShipments.add(checkbox.dataset.selectShipment);
@@ -939,6 +1378,29 @@ if (root) {
   selectors.allMore.addEventListener("click", () => loadCurrent({ append: true }));
   selectors.retry.addEventListener("click", loadAccounts);
   selectors.labelButton.addEventListener("click", openLabelDialog);
+  selectors.pickingButton.addEventListener("click", openPickingPrintDialog);
+  selectors.printConfirm.addEventListener("click", confirmPickingPrint);
+  selectors.printCancel.addEventListener("click", () => {
+    selectors.printDialog.hidden = true;
+    selectors.printConfirm.disabled = false;
+    selectors.printCancel.disabled = false;
+    state.lastPrintFocus?.focus();
+  });
+  selectors.printDialog.addEventListener("click", (event) => { if (event.target === selectors.printDialog) selectors.printCancel.click(); });
+  selectors.printDialog.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); selectors.printCancel.click(); }
+    if (event.key === "Tab") {
+      const actions = [selectors.printCancel, selectors.printConfirm].filter((button) => !button.disabled);
+      if (event.shiftKey && document.activeElement === actions[0]) { event.preventDefault(); actions.at(-1).focus(); }
+      else if (!event.shiftKey && document.activeElement === actions.at(-1)) { event.preventDefault(); actions[0].focus(); }
+    }
+  });
+  selectors.imageClose.addEventListener("click", closeImageDialog);
+  selectors.imageDialog.addEventListener("click", (event) => { if (event.target === selectors.imageDialog) closeImageDialog(); });
+  selectors.imageDialog.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); closeImageDialog(); }
+    if (event.key === "Tab") { event.preventDefault(); selectors.imageClose.focus(); }
+  });
   selectors.dialogCancel.addEventListener("click", () => {
     selectors.dialog.hidden = true;
     state.labelRequestIds = [];
@@ -976,4 +1438,6 @@ if (root) {
   if (!isMachine) loadAccounts();
 }
 
-if (typeof module !== "undefined" && module.exports) module.exports = { makeIdempotencyKey, scheduleObjectUrlRelease };
+if (typeof module !== "undefined" && module.exports) module.exports = {
+  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText,
+};

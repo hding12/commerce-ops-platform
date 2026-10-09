@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}销售订单{% endblock %}
-{% block styles %}<link rel="stylesheet" href="/static/css/sales.css?v=sales-v1-5" />{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/sales.css?v=sales-picking-v1" />{% endblock %}
 
 {% block content %}
 <section class="sales-page" data-sales-root>
@@ -64,7 +64,15 @@
   <section class="sales-table-panel panel" id="sales-panel-pending" role="tabpanel" aria-labelledby="sales-tab-pending" data-panel="pending">
     <div class="sales-section-head">
       <div><h2>待处理发货</h2><p class="muted" data-pending-intro>按包裹汇总；默认不限日期，一个包裹可包含多笔订单。</p></div>
-      <button class="button button-secondary sales-label-action" type="button" data-print-labels disabled>下载已选择运单 <span data-label-count>0</span></button>
+      <div class="sales-actions">
+        <button class="button button-secondary" type="button" data-print-picking disabled>打印配货单 <span data-picking-count>0</span></button>
+        <button class="button button-secondary sales-label-action" type="button" data-print-labels disabled>下载已选择运单 <span data-label-count>0</span></button>
+      </div>
+    </div>
+    <div class="sales-layout-switch" role="group" aria-label="待处理显示方式">
+      <span>显示方式</span>
+      <button type="button" class="is-active" data-layout="picking" aria-pressed="true">配货视图</button>
+      <button type="button" data-layout="table" aria-pressed="false">表格视图</button>
     </div>
     <div class="sales-buckets" data-buckets aria-label="发货进度">
       <button type="button" class="sales-bucket is-active" data-bucket="awaiting_shipment" aria-pressed="true"><span>待发货</span><strong data-bucket-count="awaiting_shipment">—</strong></button>
@@ -75,7 +83,8 @@
       <button type="button" class="sales-bucket" data-bucket="completed" aria-pressed="false"><span>已完成</span><strong data-bucket-count="completed">—</strong></button>
       <button type="button" class="sales-bucket" data-bucket="unknown" aria-pressed="false"><span>未知状态</span><strong data-bucket-count="unknown">—</strong></button>
     </div>
-    <div class="sales-table-scroll" tabindex="0" aria-label="可横向滚动的发货列表">
+    <div class="sales-picking-list" data-picking aria-label="按包裹配货列表"></div>
+    <div class="sales-table-scroll" data-shipment-table tabindex="0" aria-label="可横向滚动的发货列表" hidden>
       <table class="sales-table sales-shipments-table">
         <thead><tr><th scope="col" class="sales-select-col"><span class="sr-only">选择运单</span></th><th scope="col" class="sales-arrow-col"><span class="sr-only">展开包裹详情</span></th><th scope="col">商品</th><th scope="col">订单 / 包裹</th><th scope="col">发货状态</th><th scope="col">物流</th><th scope="col">预计交寄</th></tr></thead>
         <tbody data-shipments><tr><td colspan="7" class="sales-empty">正在读取发货列表…</td></tr></tbody>
@@ -102,7 +111,22 @@
       <div class="sales-dialog-actions"><button type="button" class="button button-secondary" data-label-cancel>取消</button><button type="button" class="button button-primary" data-label-confirm>生成并下载 PDF</button></div>
     </div>
   </section>
+  <section class="sales-image-dialog" data-image-dialog hidden role="dialog" aria-modal="true" aria-labelledby="sales-image-title">
+    <div class="sales-image-card">
+      <button type="button" class="sales-image-close" data-image-close aria-label="关闭图片">×</button>
+      <h2 id="sales-image-title" data-image-title>商品图片</h2>
+      <img data-image-large alt="" />
+    </div>
+  </section>
+  <section class="sales-print-dialog" data-print-dialog hidden role="dialog" aria-modal="true" aria-labelledby="sales-print-title">
+    <div class="sales-print-card panel">
+      <h2 id="sales-print-title">打印配货单</h2>
+      <p data-print-message></p>
+      <div class="sales-dialog-actions"><button type="button" class="button button-secondary" data-print-cancel>取消</button><button type="button" class="button button-primary" data-print-confirm>准备打印</button></div>
+    </div>
+  </section>
+  <section class="sales-print-root" data-print-root aria-label="配货单打印内容"></section>
 </section>
 {% endblock %}
 
-{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-v1-5"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-picking-v1"></script>{% endblock %}
