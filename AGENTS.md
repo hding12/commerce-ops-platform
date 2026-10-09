@@ -1,5 +1,7 @@
 # 多项目工作区代理协作规则（Commerce Ops Platform）
 
+2026-10-09 用户批准已有渠道商品的查询预览与确认关联：Admin 使用独立 `channel.link.read` / `channel.link.write` scope，旧凭证不扩权；验证账号归属、逐 SKU 映射、重复关联、Revision 与远端关键指纹，事务保存来源证据、幂等结果与审计。界面统一展示渠道链接；后台保留真实来源，不伪造发布记录，不修改渠道商品。库存接管及历史补扣须另经用户确认，本次关联不触发。见 [合同](plans/machine-access/2026-10-09-existing-listing-link.md)。
+
 ## 定位说明
 
 本仓库将收敛为 **commerce-ops-platform** 私有 monorepo（GitHub 私有仓库名 `commerce-ops-platform`）；本地目录名暂仍为 `mercado-ops`，重命名推迟到 Git 基线、路径解耦与正式运行态迁移完成后。

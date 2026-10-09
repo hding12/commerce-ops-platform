@@ -1,5 +1,7 @@
 # Commerce Ops Platform V2 组合根协作说明
 
+2026-10-09 用户批准已有渠道商品的查询预览与确认关联：独立 `channel.link.read` / `channel.link.write` scope 首版仅 Admin，旧凭证不扩权；共用 Application 权限、门禁、CAS、幂等与审计。界面统一展示，后台保留真实来源，不伪造发布记录、不修改渠道商品；库存及历史补扣另经用户确认。见 [合同](../plans/machine-access/2026-10-09-existing-listing-link.md)。
+
 先遵循根 [AGENTS.md](../AGENTS.md)；本文件只补充平台包约束。根文件的隔离、安全、代理分工、分层测试和最终验收规则同样适用，不在此重复。已加载且未变化的指令不重复全文读取。
 
 ## 职责与不变量
