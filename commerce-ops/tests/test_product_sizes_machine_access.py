@@ -167,7 +167,7 @@ def test_real_machine_configure_sizes_replays_once_and_browser_reads_options(tmp
         }
         mounted = {operation.name: operation for operation in app.state.machine_operations}
         assert {name for name in mounted if name.startswith("products.")} == {
-            "products.structure_options", "products.configure_sizes", "products.structure_create",
+            "products.structure_options", "products.configure_sizes", "products.structure_create", "products.facts",
         }
         route_contexts = []
         for registered in app.routes:
