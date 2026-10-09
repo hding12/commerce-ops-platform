@@ -114,14 +114,17 @@ def _route_schema(operation_name, source_module):
 def test_new_product_operation_scopes_are_admin_only_and_old_grants_stay_narrow():
     new_scopes = {
         "intake.read", "intake.write", "product.structure.write", "product.media.write",
-        "product.source.read", "product.archive", "inventory.cost.write",
+        "product.source.read", "product.archive", "inventory.cost.write", "product.facts.read",
     }
     assert new_scopes <= MACHINE_SCOPES
     assert validate_scopes(new_scopes, Role.ADMIN) == new_scopes
     for role in (Role.VIEWER, Role.EDITOR, Role.PUBLISHER):
         with pytest.raises(Exception):
             validate_scopes({"intake.write"}, role)
+        with pytest.raises(Exception):
+            validate_scopes({"product.facts.read"}, role)
     assert validate_scopes({"inventory.write"}, Role.EDITOR) == {"inventory.write"}
+    assert "product.facts.read" not in validate_scopes({"product.structure.read"}, Role.VIEWER)
 
 
 def test_alias_registry_is_limited_to_manual_workflow_and_existing_product_handlers():
@@ -139,6 +142,7 @@ def test_alias_registry_is_limited_to_manual_workflow_and_existing_product_handl
         ("POST", "/machine/v1/products/{product_key}/structure"): ("products.structure_create", "product.structure.write"),
         ("POST", "/machine/v1/products/{product_key}/gallery"): ("media.gallery_upload", "product.media.write"),
         ("POST", "/machine/v1/products/{product_key}/hero-versions/actions"): ("media.hero_actions", "product.media.write"),
+        ("GET", "/machine/v1/products/{product_key}/structure/facts"): ("products.facts", "product.facts.read"),
         ("GET", "/machine/v1/products/{product_key}/source-description"): ("products.source_description", "product.source.read"),
         ("GET", "/machine/v1/products/{product_key}/management"): ("products.management_get", "product.archive"),
         ("POST", "/machine/v1/products/{product_key}/management"): ("products.management_archive", "product.archive"),

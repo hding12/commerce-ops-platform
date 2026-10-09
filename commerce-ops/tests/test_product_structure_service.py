@@ -25,6 +25,22 @@ def context(key):
     return ExecutionContext(actor="bob",source=Source.WEB,capabilities=frozenset({Capability.READ,Capability.PRODUCT_WRITE}),idempotency_key=key)
 
 
+def test_facts_route_is_optional_for_legacy_structure_service_protocol():
+    from commerce_ops.web.api.product_structure import create_product_structure_router
+
+    class LegacyStructureService:
+        def options(self, product_key, context): return {}
+        def create(self, command, context): return {}
+        def expand_sizes(self, command, context): return {}
+        def configure_sizes(self, command, context): return {}
+        def archive_variant(self, command, context): return {}
+
+    router = create_product_structure_router(LegacyStructureService())
+    names = {route.name for route in router.routes}
+    assert "product-structure:options" in names
+    assert "product-structure:facts" not in names
+
+
 def test_real_add_variant_style_and_idempotent_replay(tmp_path,monkeypatch):
     runtime,app,service=fixture(tmp_path,monkeypatch)
     key="calzas-rojas"
@@ -138,6 +154,31 @@ def test_api_permissions_gate_and_safe_validation(tmp_path,monkeypatch):
     with TestClient(app) as client:
         url=f'/api/v1/products/{key}/structure'
         assert client.get(url+'/options',headers=headers('bob')).status_code==200
+        response = client.get(url+'/facts',headers=headers('bob'))
+        assert response.status_code == 200
+        facts = response.json()['data']
+        assert facts['revision_id'] == before.revision_id
+        assert facts['product']['product_key'] == key
+        from commerce_ops.application.contracts.dto import as_public
+        product = service._reader.get(key, before.revision_id)
+        assert facts['product']['fields'] == {key: as_public(value) for key, value in product.fields.items()}
+        assert set(facts['product']) == {
+            'product_id', 'product_key', 'name', 'status', 'product_type_key',
+            'adapter_version', 'fields',
+        }
+        assert facts['styles']
+        for style in facts['styles']:
+            assert {'style_id', 'style_key', 'name', 'status', 'fields', 'variants'} == set(style)
+            domain_style = next(item for item in product.styles if item.style_id == style['style_id'])
+            assert style['fields'] == {key: as_public(value) for key, value in domain_style.fields.items()}
+            for variant in style['variants']:
+                assert {'variant_id', 'variant_key', 'name', 'status', 'dimensions', 'fields'} == set(variant)
+                assert set(variant['dimensions']) == {'color', 'size'}
+                domain_variant = next(item for item in domain_style.variants if item.variant_id == variant['variant_id'])
+                assert variant['fields'] == {key: as_public(value) for key, value in domain_variant.fields.items()}
+        assert 'source_description' not in response.text
+        assert 'supplementary_facts' not in response.text
+        assert '/private/' not in response.text
         assert client.post(url,json=body,headers=headers('alice')).status_code==403
         assert client.post(url,content='{',headers=headers('bob')).status_code==400
         class Blocked:

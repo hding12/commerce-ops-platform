@@ -17,6 +17,7 @@ from ..contracts import (
     Capability, ExecutionContext, InvalidArgumentError, InvalidStateError, PermissionDeniedError, ConflictError,
     NotFoundError, RevisionMetadata, RevisionMetadataRepository, RevisionSnapshotRepository,
 )
+from ..contracts.dto import as_public
 from ..contracts._tokens import clean_free_text, clean_required_token
 from ..mutation.contracts import MutationRequest, MutationResult
 from ..mutation.executor import MutationExecutor
@@ -398,6 +399,59 @@ class ProductStructureService:
                     "hint":"留空沿用上一级资料。" if FieldState.INHERIT in policy.allowed_states else item.explanation_zh})
         return {"revision_id": metadata.revision_id, "styles": styles,
                 "dimensions": dimensions, "fields": fields}
+
+    def facts(self, product_key: str, context: ExecutionContext) -> dict[str, Any]:
+        """读取当前正式 Product/Style/Variant 事实；不公开来源备注或历史。"""
+        self._require_read(context)
+        key = clean_required_token(product_key, field="product_key")
+        metadata = self._metadata.latest(key)
+        if metadata is None:
+            raise NotFoundError("the requested product does not exist", details={"reason": "product_missing"})
+        product = self._reader.get(key, metadata.revision_id)
+        if not isinstance(product, Product):
+            raise InvalidStateError("the product revision is unavailable", details={"reason": "revision_missing"})
+
+        def field_values(fields: Any) -> dict[str, Any]:
+            # FieldValue is the canonical public contract. Serialize each value
+            # explicitly rather than exposing the Product model wholesale.
+            return {field_key: as_public(value) for field_key, value in fields.items()}
+
+        return {
+            "revision_id": metadata.revision_id,
+            "product": {
+                "product_id": product.product_id,
+                "product_key": product.product_key,
+                "name": product.name.value,
+                "status": product.status.value,
+                "product_type_key": product.product_type_key,
+                "adapter_version": product.adapter_version,
+                "fields": field_values(product.fields),
+            },
+            "styles": [
+                {
+                    "style_id": style.style_id,
+                    "style_key": style.style_key,
+                    "name": style.name.value,
+                    "status": style.status.value,
+                    "fields": field_values(style.fields),
+                    "variants": [
+                        {
+                            "variant_id": variant.variant_id,
+                            "variant_key": variant.variant_key,
+                            "name": variant.name.value if variant.name is not None else None,
+                            "status": variant.status.value,
+                            "dimensions": {
+                                "color": variant.dimensions.color,
+                                "size": variant.dimensions.size,
+                            },
+                            "fields": field_values(variant.fields),
+                        }
+                        for variant in style.variants
+                    ],
+                }
+                for style in product.styles
+            ],
+        }
 
     def create(self, command: StructureCreateCommand, context: ExecutionContext) -> StructureCreateResult:
         from core.v2.errors import InvalidArgumentError as CoreInvalid, ValidationFailedError as CoreValidation

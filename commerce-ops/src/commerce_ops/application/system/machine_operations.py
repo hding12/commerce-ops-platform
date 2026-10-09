@@ -337,6 +337,7 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
     _op("media.hero_list", "GET", "/products/{product_key}/hero-versions", "hero:list", "channel.read", Capability.READ),
     _op("media.hero_get", "GET", "/products/{product_key}/hero-versions/{hero_version_id}", "hero:get", "channel.read", Capability.READ),
     _op("products.structure_options", "GET", "/products/{product_key}/structure/options", "product-structure:options", "product.structure.read", Capability.READ),
+    _op("products.facts", "GET", "/products/{product_key}/structure/facts", "product-structure:facts", "product.facts.read", Capability.READ),
     _op("products.configure_sizes", "POST", "/products/{product_key}/structure/configure-sizes", "product-structure:configure_sizes", "product.sizes.write", Capability.PRODUCT_WRITE,
         effect="business_write"),
     _op("products.structure_create", "POST", "/products/{product_key}/structure", "product-structure:create", "product.structure.write", Capability.PRODUCT_WRITE,

@@ -30,6 +30,7 @@ MACHINE_SCOPES = frozenset({
     "inventory.write", "inventory.allocate", "size_grid.read",
     "size_grid.draft", "size_grid.publish", "product.structure.read",
     "product.sizes.write", "inventory.sync", "sales.read", "sales.export",
+    "product.facts.read",
     "intake.read", "intake.write", "product.structure.write", "product.media.write",
     "product.source.read", "product.archive", "inventory.cost.write",
 })
