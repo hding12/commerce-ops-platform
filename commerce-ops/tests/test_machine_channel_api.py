@@ -199,7 +199,16 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
         channel_services=services, machine_identity=Identity(),
     )
     mounted = tuple(app.state.machine_operations)
-    expected_channel = {item.name for item in MACHINE_OPERATIONS if item.name.startswith("channel.")}
+    optional_association_operations = {
+        "channel.external_listing_association_preview",
+        "channel.external_listing_association_confirm",
+    }
+    expected_channel = {
+        item.name for item in MACHINE_OPERATIONS
+        if item.name.startswith("channel.")
+        and (services.external_listing_associations is not None
+             or item.name not in optional_association_operations)
+    }
     assert {item.name for item in mounted if item.name.startswith("channel.")} == expected_channel
 
     contexts = []
