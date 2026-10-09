@@ -10,16 +10,18 @@ def _db(tmp_path):
     return db
 
 
-def test_worker_regular_lock_is_allowed(tmp_path):
+@pytest.mark.parametrize('lock_name', ['worker-process.lock', 'sales-sync.lock'])
+def test_worker_regular_lock_is_allowed(tmp_path, lock_name):
     db = _db(tmp_path)
-    (tmp_path / 'worker-process.lock').write_bytes(b'')
+    (tmp_path / lock_name).write_bytes(b'')
     _check_source_db_directory(str(db))
 
 
+@pytest.mark.parametrize('lock_name', ['worker-process.lock', 'sales-sync.lock'])
 @pytest.mark.parametrize('kind', ['symlink', 'directory'])
-def test_worker_lock_rejects_non_regular_paths(tmp_path, kind):
+def test_worker_lock_rejects_non_regular_paths(tmp_path, lock_name, kind):
     db = _db(tmp_path)
-    lock = tmp_path / 'worker-process.lock'
+    lock = tmp_path / lock_name
     if kind == 'symlink':
         lock.symlink_to(db)
     else:
