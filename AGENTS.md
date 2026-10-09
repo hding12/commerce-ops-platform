@@ -154,3 +154,5 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 2026-10-08 用户批准商品「库存与分配」：Editor 盘点/拟定、Publisher/Admin 明确确认后由单 Worker 同步已关联渠道库存，先减后增并回读；新 `inventory.sync` scope 须显式签发，旧凭证不扩权。保留占用下限、CAS、UNKNOWN 与写入门禁；界面/机器合同见 [方案](plans/2026-10-08-inventory-distribution.md)。
 
 2026-10-09 用户批准销售模块只读范围：Editor 及以上可查询订单/物流、脱敏导出和显式下载 PDF 面单；Viewer 不访问订单。订单最小投影保存于统一 SQLite，不含买家资料、不进入 AI；不联动库存或退款/取消。机器仅 sales.read / sales.export，并须 Admin 另授账号范围，旧凭证不扩权，机器不下载面单。同步每 5 分钟、初次 90 天，落库遵循维护门禁。见 [销售合同](plans/2026-10-09-sales-v1.md)。
+
+2026-10-09 用户批准开放商品维护所需独立原子机器接口，由调用方组合完成商品整理，不新增合并专用接口。手工入库、正式字段读取、结构追加、Gallery/Hero、内部原始描述读取、归档及成本录入使用独立新 scope，首版仅 Admin 凭证显式授予，旧凭证不扩权；复用界面 Application 校验和门禁，不开放 AI、物理删除或通用透传。跨商品没有整体原子性；目标验收后才逐条归档来源，库存与渠道不随整理自动迁移。见 [能力合同与界面对照](plans/machine-access/2026-10-09-product-operations-v1.md)。

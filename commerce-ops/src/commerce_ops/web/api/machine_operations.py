@@ -90,8 +90,8 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
             })
         return {"oneOf": variants}
     # Product structure handlers read JSON through Request, so FastAPI has no
-    # body_field to introspect. Only the explicitly registered configure-sizes
-    # operation receives its strict request contract here.
+    # body_field to introspect. Explicitly registered structure operations
+    # receive their existing strict request contracts here.
     if operation.name in {"products.configure_sizes", "products.structure_create"}:
         adapter = module_globals.get("_SizeConfigurationBody" if operation.name == "products.configure_sizes" else "_StructureBody")
         schema = getattr(adapter, "model_json_schema", None)
