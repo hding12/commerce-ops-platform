@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import io
+import inspect
+import json
 import re
 import uuid
 import time
@@ -72,11 +74,12 @@ class SalesStore(Protocol):
     def query_orders(self, account_key: str, *, date_from: str | None, date_to: str | None,
                      date_field: str, statuses: Sequence[str] | None, payment_status: str | None,
                      logistic_type: str | None, bucket: str | None, search: str | None,
-                     page: int, page_size: int, now: datetime) -> dict[str, Any]: ...
+                     page: int, page_size: int, now: datetime, needs_attention: bool = False) -> dict[str, Any]: ...
     def query_shipments(self, account_key: str, *, statuses: Sequence[str] | None, workbench_only: bool,
                         date_from: str | None, date_to: str | None, date_field: str,
                         logistic_type: str | None, bucket: str | None,
-                        search: str | None, page: int, page_size: int, now: datetime) -> dict[str, Any]: ...
+                        search: str | None, page: int, page_size: int, now: datetime,
+                        needs_attention: bool = False) -> dict[str, Any]: ...
     def list_shipments_to_refresh(self, account_key: str, *, limit: int, stale_before: str) -> Sequence[str]: ...
     def shipment_refresh_remaining(self, account_key: str, stale_before: str) -> bool: ...
     def record_shipment_refresh_failure(self, account_key: str, shipment_id: str, attempted_at: datetime,
@@ -93,6 +96,10 @@ class SalesStore(Protocol):
     def load_shipment(self, account_key: str, shipment_id: str) -> dict[str, Any] | None: ...
     def sync_coverage(self, account_key: str) -> dict[str, Any]: ...
     def sales_facets(self, account_key: str) -> dict[str, list[str]]: ...
+    def get_aftersales_sync_state(self, account_key: str) -> dict[str, Any] | None: ...
+    def save_aftersales_sync_state(self, account_key: str, state: Mapping[str, Any], *, context: ExecutionContext, write_gate: object) -> None: ...
+    def upsert_aftersales_cases(self, account_key: str, cases: Sequence[Mapping[str, Any]], observed_at: datetime, *, context: ExecutionContext, write_gate: object) -> None: ...
+    def query_aftersales(self, account_key: str, **filters: Any) -> dict[str, Any]: ...
     def record_label_event(self, context: ExecutionContext, account_key: str, shipment_ids: Sequence[str],
                            success: bool, occurred_at: datetime, event: AuditEvent, *, write_gate: object) -> None: ...
     def set_machine_account_grant(self, **kwargs: Any) -> dict[str, Any]: ...
@@ -141,23 +148,28 @@ class SalesService:
     def orders(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
                date_to: str | None = None, date_field: str = "date_created", statuses: Sequence[str] | None = None,
                payment_status: str | None = None, logistic_type: str | None = None, bucket: str | None = None,
-               search: str | None = None, page: int = 1, page_size: int = 50) -> dict[str, Any]:
+               search: str | None = None, page: int = 1, page_size: int = 50,
+               needs_attention: bool = False) -> dict[str, Any]:
         account = self._require_account(context, account_key, "read")
         start, end = _validate_dates(date_from, date_to, self._now().astimezone(_SANTIAGO).date())
         _validate_date_field(date_field)
         status_list, query = _validate_filters(statuses, search, page, page_size, bucket)
         payment = _optional_filter(payment_status, "payment_status")
         logistic = _optional_filter(logistic_type, "logistic_type")
+        if not isinstance(needs_attention, bool):
+            raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
+        attention_filter = {"needs_attention": True} if needs_attention else {}
         result = self._store.query_orders(account.channel_account_key, date_from=start, date_to=end, date_field=date_field,
                                           statuses=status_list, payment_status=payment, logistic_type=logistic,
-                                          bucket=bucket, search=query, page=page, page_size=page_size, now=self._now())
+                                          bucket=bucket, search=query, page=page, page_size=page_size, now=self._now(),
+                                          **attention_filter)
         return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
 
     def shipments(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
                   date_to: str | None = None, date_field: str = "date_created", statuses: Sequence[str] | None = None,
                   logistic_type: str | None = None, bucket: str | None = None,
                   workbench_only: bool = False, search: str | None = None,
-                  page: int = 1, page_size: int = 50) -> dict[str, Any]:
+                  page: int = 1, page_size: int = 50, needs_attention: bool = False) -> dict[str, Any]:
         account = self._require_account(context, account_key, "read")
         start, end = _validate_dates(date_from, date_to, self._now().astimezone(_SANTIAGO).date())
         _validate_date_field(date_field)
@@ -165,10 +177,14 @@ class SalesService:
         logistic = _optional_filter(logistic_type, "logistic_type")
         if not isinstance(workbench_only, bool):
             raise InvalidArgumentError("workbench_only must be boolean", details={"field": "workbench_only", "reason": "invalid_type"})
+        if not isinstance(needs_attention, bool):
+            raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
+        attention_filter = {"needs_attention": True} if needs_attention else {}
         result = self._store.query_shipments(account.channel_account_key, statuses=status_list,
                                              workbench_only=workbench_only, date_from=start, date_to=end,
                                              date_field=date_field, logistic_type=logistic, bucket=bucket,
-                                             search=query, page=page, page_size=page_size, now=self._now())
+                                             search=query, page=page, page_size=page_size, now=self._now(),
+                                             **attention_filter)
         result = self._with_contents_checks(result, self._now())
         return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
 
@@ -188,16 +204,162 @@ class SalesService:
                      "url": item["picture_url"]} for item in order["item_rows"] if item.get("picture_url")]
         return {"order": order, "shipment": shipment, "pictures": pictures}
 
+    def aftersales(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
+                   date_to: str | None = None, statuses: Sequence[str] | None = None,
+                   search: str | None = None, needs_attention: bool = False,
+                   page: int = 1, page_size: int = 50) -> dict[str, Any]:
+        """Return the safe latest claim projection; private snapshots never cross this boundary."""
+        if context.actor.startswith("machine:"):
+            raise PermissionDeniedError("Machine credentials cannot read aftersales", details={"reason": "machine_action_forbidden"})
+        account = self._require_account(context, account_key, "read")
+        if not callable(getattr(self._store, "query_aftersales", None)):
+            raise InvalidStateError("Sales aftersales is not configured", details={"reason": "aftersales_not_configured"})
+        start, end = _validate_dates(date_from, date_to, self._now().astimezone(_SANTIAGO).date())
+        status_list, query = _validate_filters(statuses, search, page, page_size, None)
+        if not isinstance(needs_attention, bool):
+            raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
+        result = self._store.query_aftersales(account.channel_account_key, date_from=start, date_to=end,
+                                              statuses=status_list, search=query,
+                                              needs_attention=needs_attention, page=page,
+                                              page_size=page_size, now=self._now())
+        state = self._store.get_aftersales_sync_state(account.channel_account_key)
+        coverage = {"status": state.get("status", "pending") if state else "pending",
+                    "last_attempt_at": state.get("last_attempt_at") if state else None,
+                    "last_success_at": state.get("last_success_at") if state else None,
+                    "last_error_code": state.get("last_error_code") if state else None}
+        return {**result, "coverage": coverage}
+
+    def sync_aftersales_account(self, context: ExecutionContext, account_key: str, *,
+                                page_size: int = 5, detail_limit: int = 5,
+                                budget_seconds: float = 20.0) -> dict[str, Any]:
+        """Process one bounded claim page; a later run restarts at zero after completion."""
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 20:
+            raise InvalidArgumentError("Aftersales page size is invalid", details={"reason": "invalid_paging"})
+        if isinstance(detail_limit, bool) or not isinstance(detail_limit, int) or not 0 <= detail_limit <= page_size:
+            raise InvalidArgumentError("Aftersales detail limit is invalid", details={"reason": "invalid_paging"})
+        if isinstance(budget_seconds, bool) or not isinstance(budget_seconds, (int, float)) or not 1 <= budget_seconds <= 60:
+            raise InvalidArgumentError("Aftersales sync budget is invalid", details={"reason": "invalid_budget"})
+        account = self._require_account(context, account_key, "sync")
+        self._write_gate.require_write_allowed(context, "sales.sync")
+        fetch_page = getattr(self._gateway, "search_aftersales", None)
+        fetch_detail = getattr(self._gateway, "get_aftersales_detail", None)
+        fetch_returns = getattr(self._gateway, "fetch_aftersales_returns", None)
+        required = ("get_aftersales_sync_state", "save_aftersales_sync_state", "upsert_aftersales_cases")
+        if not all(callable(getattr(self._store, name, None)) for name in required) or not callable(fetch_page):
+            return {"status": "unknown", "last_error_code": "aftersales_not_configured"}
+        now = self._now()
+        cursor = self._store.get_aftersales_sync_state(account.channel_account_key) or {}
+        offset = int(cursor.get("next_offset", 0)) if cursor.get("status") in {"running", "failed"} else 0
+        is_new_window = not cursor.get("window_started_at")
+        state = {**cursor, "status": "running", "window_started_at": cursor.get("window_started_at") or _utc_text(now),
+                 "next_offset": offset, "last_attempt_at": _utc_text(now), "last_error_code": None}
+        if is_new_window:
+            state["window_complete"] = True
+        self._store.save_aftersales_sync_state(account.channel_account_key, state, context=context, write_gate=self._write_gate)
+        self._require_account(context, account_key, "sync")
+        deadline = time.monotonic() + float(budget_seconds)
+        try:
+            response = _call_aftersales_gateway(fetch_page, account, deadline=deadline,
+                                                offset=offset, limit=page_size)
+            claims, total, response_complete = _normalize_aftersales_page(response, account.channel_account_key, offset, page_size)
+            if offset < total and not claims:
+                raise InvalidStateError("Aftersales sync returned an empty page before the reported end", details={"reason": "incomplete_page"})
+            hydrated = []
+            for index, case in enumerate(claims):
+                if time.monotonic() >= deadline:
+                    break
+                if index < detail_limit and callable(fetch_detail):
+                    try:
+                        detail = _call_aftersales_gateway(fetch_detail, account, case["claim_id"], deadline=deadline)
+                        case = _merge_aftersales_detail(case, detail)
+                    except PermissionDeniedError:
+                        raise
+                    except Exception as detail_error:
+                        case["fetch_status"] = "failed"
+                        case["last_error_code"] = _safe_error_code(detail_error)
+                if index < detail_limit and callable(fetch_returns):
+                    if time.monotonic() >= deadline:
+                        case["fetch_status"] = "partial"
+                        case["last_error_code"] = "sync_budget_exhausted"
+                        projection = case["projection"]
+                        case["needs_attention"] = True
+                        hydrated.append(case)
+                        break
+                    try:
+                        return_data = _call_aftersales_gateway(fetch_returns, account, case["claim_id"], deadline=deadline)
+                        case = _merge_aftersales_returns(case, return_data)
+                    except PermissionDeniedError:
+                        raise
+                    except Exception as return_error:
+                        case["fetch_status"] = "partial"
+                        case["last_error_code"] = _safe_error_code(return_error)
+                projection = case["projection"]
+                action = str(projection.get("action_responsible") or "").lower()
+                return_attention = any(str(ret.get("status", "")).lower() in {"pending", "in_process", "unknown"}
+                                       for ret in projection.get("returns", ()) if isinstance(ret, Mapping))
+                case["needs_attention"] = (case.get("fetch_status") in {"failed", "partial"}
+                                            and bool(case.get("last_error_code"))) or action == "seller" or return_attention
+                hydrated.append(case)
+            self._store.upsert_aftersales_cases(account.channel_account_key, hydrated, now,
+                                                context=context, write_gate=self._write_gate)
+            next_offset = offset + len(hydrated)
+            all_claims_processed = len(hydrated) == len(claims)
+            page_complete = state.get("window_complete", True) is True and response_complete
+            round_finished = next_offset >= total
+            complete = round_finished and page_complete and all_claims_processed
+            state = {**state, "status": "complete" if complete else "failed" if round_finished else "running",
+                     "next_offset": 0 if complete else next_offset,
+                     "window_complete": page_complete,
+                     "window_total": total, "last_success_at": _utc_text(now) if complete else cursor.get("last_success_at"),
+                     "last_error_code": None if complete or not round_finished else "incomplete_search_response"}
+            if round_finished:
+                # Every completed pass starts at page zero next time; absence never deletes a stored row.
+                state["window_started_at"] = None
+                state["next_offset"] = 0
+            self._store.save_aftersales_sync_state(account.channel_account_key, state,
+                                                   context=context, write_gate=self._write_gate)
+            return {"status": state["status"], "claims_seen": len(hydrated), "next_offset": state["next_offset"],
+                    "budget_exhausted": not all_claims_processed}
+        except PermissionDeniedError:
+            raise
+        except Exception as exc:
+            state = {**state, "status": "failed", "next_offset": offset,
+                     "last_attempt_at": _utc_text(now), "last_error_code": _safe_error_code(exc)}
+            self._store.save_aftersales_sync_state(account.channel_account_key, state,
+                                                   context=context, write_gate=self._write_gate)
+            return {"status": "failed", "last_error_code": state["last_error_code"]}
+
     def export_csv(self, context: ExecutionContext, account_key: str, *, kind: str = "orders", **filters: Any) -> str:
         account = self._require_account(context, account_key, "read")
-        if kind not in {"orders", "items", "shipments"}:
+        if kind not in {"orders", "items", "shipments", "aftersales"}:
             raise InvalidArgumentError("unsupported Sales export kind", details={"field": "kind", "reason": "invalid_value"})
         filters = dict(filters)
         filters.pop("page_size", None)
         filters.pop("page", None)
         workbench_only = filters.pop("workbench_only", False) if kind == "shipments" else False
         allowed_filters = {"date_from", "date_to", "date_field", "statuses", "payment_status",
-                           "logistic_type", "bucket", "search"}
+                           "logistic_type", "bucket", "search", "needs_attention"}
+        if kind == "aftersales":
+            if context.actor.startswith("machine:"):
+                raise PermissionDeniedError("Machine credentials cannot export aftersales", details={"reason": "machine_action_forbidden"})
+            allowed_filters = {"date_from", "date_to", "statuses", "search", "needs_attention"}
+            if set(filters) - allowed_filters:
+                raise InvalidArgumentError("unsupported Sales export filter", details={"reason": "invalid_filter"})
+            if not callable(getattr(self._store, "query_aftersales", None)):
+                raise InvalidStateError("Sales aftersales is not configured", details={"reason": "aftersales_not_configured"})
+            start, end = _validate_dates(filters.get("date_from"), filters.get("date_to"),
+                                         self._now().astimezone(_SANTIAGO).date())
+            statuses, search = _validate_filters(filters.get("statuses"), filters.get("search"), 1, 50)
+            needs_attention = filters.get("needs_attention", False)
+            if not isinstance(needs_attention, bool):
+                raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
+            result = self._store.query_aftersales(account.channel_account_key, date_from=start, date_to=end,
+                                                  statuses=statuses, search=search,
+                                                  needs_attention=needs_attention, page=1,
+                                                  page_size=_MAX_EXPORT_ROWS + 1, now=self._now())
+            if result["total"] > _MAX_EXPORT_ROWS:
+                raise InvalidArgumentError("CSV export exceeds 10,000 rows; narrow the filters", details={"reason": "export_limit"})
+            return self._aftersales_csv(result["items"])
         if kind == "shipments":
             allowed_filters.discard("payment_status")
         if set(filters) - allowed_filters:
@@ -209,6 +371,10 @@ class SalesService:
         statuses, search = _validate_filters(filters.get("statuses"), filters.get("search"),
                                              1, 50, filters.get("bucket"))
         logistic_type = _optional_filter(filters.get("logistic_type"), "logistic_type")
+        needs_attention = filters.get("needs_attention", False)
+        if not isinstance(needs_attention, bool):
+            raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
+        attention_filter = {"needs_attention": True} if needs_attention else {}
         if kind == "shipments":
             if not isinstance(workbench_only, bool):
                 raise InvalidArgumentError("workbench_only must be boolean", details={"field": "workbench_only", "reason": "invalid_type"})
@@ -216,14 +382,16 @@ class SalesService:
                                                  workbench_only=workbench_only, date_from=start, date_to=end,
                                                  date_field=date_field, logistic_type=logistic_type,
                                                  bucket=filters.get("bucket"), search=search, page=1,
-                                                 page_size=_MAX_EXPORT_ROWS + 1, now=self._now())
+                                                 page_size=_MAX_EXPORT_ROWS + 1, now=self._now(),
+                                                 **attention_filter)
         else:
             payment_status = _optional_filter(filters.get("payment_status"), "payment_status")
             result = self._store.query_orders(account.channel_account_key, date_from=start, date_to=end,
                                               date_field=date_field, statuses=statuses,
                                               payment_status=payment_status, logistic_type=logistic_type,
                                               bucket=filters.get("bucket"), search=search, page=1,
-                                              page_size=_MAX_EXPORT_ROWS + 1, now=self._now())
+                                              page_size=_MAX_EXPORT_ROWS + 1, now=self._now(),
+                                              **attention_filter)
         if result["total"] > _MAX_EXPORT_ROWS:
             raise InvalidArgumentError("CSV export exceeds 10,000 rows; narrow the filters", details={"reason": "export_limit"})
         items = list(result["items"])
@@ -243,6 +411,32 @@ class SalesService:
             payment_status = ";".join(str(p.get("status", "")) for p in payments if isinstance(p, Mapping))
             row = {**order, "payment_status": payment_status, "item_count": len(order.get("item_rows", ())),
                    "total_quantity": sum(item.get("quantity", 0) for item in order.get("item_rows", ()))}
+            writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
+        return output.getvalue()
+
+    @staticmethod
+    def _aftersales_csv(cases: Sequence[Mapping[str, Any]]) -> str:
+        output = io.StringIO(newline="")
+        columns = ("case_id", "claim_id", "type", "stage", "status", "reason_id", "title",
+                   "problem", "date_created", "last_updated", "due_date", "action_responsible",
+                   "order_ids", "claim_linked_returns_json", "fetch_status", "last_error_code")
+        writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
+        writer.writeheader()
+        for case in cases:
+            returns = case.get("returns", ())
+            if not isinstance(returns, Sequence) or isinstance(returns, (str, bytes)):
+                returns = ()
+            row = dict(case)
+            order_ids = case.get("order_ids", ())
+            if not isinstance(order_ids, Sequence) or isinstance(order_ids, (str, bytes)):
+                order_ids = [item.get("order_id") for item in case.get("orders", ())
+                             if isinstance(item, Mapping) and item.get("order_id")]
+            row["order_ids"] = ";".join(str(order_id) for order_id in order_ids if order_id is not None)
+            # These are claim-linked references; the same return can appear on multiple claims.
+            row["claim_linked_returns_json"] = json.dumps([
+                {key: item.get(key) for key in ("return_id", "status", "status_money", "shipments", "orders")}
+                for item in returns if isinstance(item, Mapping)
+            ], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
             writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
@@ -455,9 +649,15 @@ class SalesService:
                      "last_attempt_at": now_text, "last_error_code": _safe_error_code(exc)}
             self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
             raise
-        return {"channel_account_key": account_key, "status": "complete" if completed else "in_progress",
-                "pages": pages, "orders_seen": fetched_count, "next_offset": 0 if completed else offset,
-                "coverage": self._store.sync_coverage(account_key)}
+        result = {"channel_account_key": account_key, "status": "complete" if completed else "in_progress",
+                  "pages": pages, "orders_seen": fetched_count, "next_offset": 0 if completed else offset,
+                  "coverage": self._store.sync_coverage(account_key)}
+        if callable(getattr(self._gateway, "search_aftersales", None)):
+            # Keep aftersales failure isolated from the already completed order/shipment sync.
+            result["aftersales"] = self.sync_aftersales_account(context, account_key)
+        else:
+            result["aftersales"] = {"status": "unknown", "last_error_code": "aftersales_not_configured"}
+        return result
 
     def refresh_order(self, context: ExecutionContext, account_key: str, order_id: str) -> dict[str, Any]:
         """Refresh one seller-owned detail before internal inventory reconciliation."""
@@ -707,6 +907,150 @@ def _normalize_page(value: object, account_key: str) -> tuple[list[dict[str, Any
     if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
         raise InvalidStateError("Sales pagination is invalid", details={"reason": "invalid_paging"})
     return [_normalize_order(row, account_key) for row in value["orders"]], {"total": total}
+
+
+def _normalize_aftersales_page(value: object, account_key: str, offset: int,
+                               limit: int) -> tuple[list[dict[str, Any]], int, bool]:
+    if not isinstance(value, Mapping) or not isinstance(value.get("items"), Sequence) or isinstance(value.get("items"), (str, bytes)):
+        raise InvalidStateError("Aftersales search response is invalid", details={"reason": "invalid_aftersales_response"})
+    paging = value.get("paging")
+    if not isinstance(paging, Mapping):
+        raise InvalidStateError("Aftersales paging is invalid", details={"reason": "invalid_aftersales_paging"})
+    total, response_offset = paging.get("total"), paging.get("offset")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0 or response_offset != offset or len(value["items"]) > limit:
+        raise InvalidStateError("Aftersales paging is invalid", details={"reason": "invalid_aftersales_paging"})
+    claims, seen = [], set()
+    for item in value["items"]:
+        if not isinstance(item, Mapping) or item.get("account_key") != account_key:
+            raise InvalidStateError("Aftersales row is invalid", details={"reason": "invalid_aftersales_row"})
+        claim_id = _clean_token(item.get("claim_id"), "claim_id")
+        if claim_id in seen:
+            raise InvalidStateError("Aftersales page contains a duplicate claim", details={"reason": "duplicate_claim"})
+        seen.add(claim_id)
+        projection = item.get("projection")
+        if not isinstance(projection, Mapping) or projection.get("claim_id") != claim_id:
+            raise InvalidStateError("Aftersales projection is invalid", details={"reason": "invalid_aftersales_row"})
+        clean = {key: _safe_text(projection.get(key)) for key in
+                 ("resource", "resource_id", "type", "stage", "status", "title", "description", "problem")}
+        if not clean["resource"] or not clean["resource_id"]:
+            raise InvalidStateError("Aftersales resource is invalid", details={"reason": "invalid_aftersales_row"})
+        clean.update({"claim_id": claim_id, "reason_id": _optional_token(projection.get("reason_id"), "reason_id"),
+                      "date_created": _timestamp(projection.get("date_created")),
+                      "last_updated": _timestamp(projection.get("last_updated")),
+                      "due_date": _timestamp(projection.get("due_date")),
+                      "action_responsible": _safe_text(projection.get("action_responsible")) or None,
+                      "urgent": projection.get("urgent") is True, "returns": [], "orders": []})
+        order_ids = projection.get("order_ids", ())
+        if not isinstance(order_ids, Sequence) or isinstance(order_ids, (str, bytes)):
+            raise InvalidStateError("Aftersales order links are invalid", details={"reason": "invalid_aftersales_row"})
+        clean_order_ids = list(dict.fromkeys(_clean_token(value, "order_id") for value in order_ids))
+        private = item.get("_aftersales_snapshots", ())
+        if not isinstance(private, Sequence) or isinstance(private, (str, bytes)):
+            raise InvalidStateError("Aftersales snapshot is invalid", details={"reason": "invalid_aftersales_row"})
+        case = {"account_key": account_key, "claim_id": claim_id,
+                "resource": clean["resource"], "resource_id": clean["resource_id"],
+                "type": _safe_text(item.get("type")) or clean["type"],
+                "status": clean["status"], "date_created": clean["date_created"],
+                "last_updated": clean["last_updated"], "needs_attention": False,
+                "fetch_status": "partial", "last_error_code": None,
+                "projection": {**clean, "order_ids": clean_order_ids},
+                "_aftersales_snapshots": list(private)}
+        claims.append(case)
+    return claims, total, value.get("complete") is True
+
+
+def _call_aftersales_gateway(function: Callable[..., Any], *args: Any,
+                             deadline: float, **kwargs: Any) -> Any:
+    """Pass the shared wall-clock deadline when supported, preserving older fakes."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+        supports_deadline = any(parameter.name == "deadline" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                                for parameter in parameters)
+    except (TypeError, ValueError):
+        supports_deadline = False
+    if supports_deadline:
+        kwargs["deadline"] = deadline
+    return function(*args, **kwargs)
+
+
+def _merge_aftersales_detail(case: dict[str, Any], value: object) -> dict[str, Any]:
+    if not isinstance(value, Mapping) or value.get("claim_id") != case["claim_id"] or not isinstance(value.get("fields"), Mapping):
+        raise InvalidStateError("Aftersales detail is invalid", details={"reason": "invalid_aftersales_detail"})
+    projection = case["projection"]
+    fields = value["fields"]
+    for key in ("action_responsible", "title", "description", "problem"):
+        if key in fields:
+            projection[key] = _safe_text(fields.get(key)) or None
+    for key in ("due_date", "last_updated"):
+        if key in fields:
+            projection[key] = _timestamp(fields.get(key))
+    for key in ("status", "stage"):
+        if key in fields and fields.get(key) is not None:
+            projection[key] = _safe_text(fields.get(key))
+    if "reason_id" in fields:
+        projection["reason_id"] = _optional_token(fields.get("reason_id"), "reason_id")
+    snapshot = value.get("snapshot")
+    if not isinstance(snapshot, Mapping):
+        raise InvalidStateError("Aftersales detail snapshot is invalid", details={"reason": "invalid_aftersales_detail"})
+    case["_aftersales_snapshots"].append(snapshot)
+    case["status"] = projection.get("status", case["status"])
+    case["last_updated"] = projection.get("last_updated", case["last_updated"])
+    if value.get("complete") is True and snapshot.get("complete") is True:
+        case["fetch_status"] = "complete"
+        case["last_error_code"] = None
+    else:
+        case["fetch_status"] = "partial"
+        case["last_error_code"] = "incomplete_detail_response"
+    return case
+
+
+def _merge_aftersales_returns(case: dict[str, Any], value: object) -> dict[str, Any]:
+    if not isinstance(value, Mapping) or not isinstance(value.get("returns"), Sequence) or isinstance(value.get("returns"), (str, bytes)):
+        raise InvalidStateError("Aftersales returns are invalid", details={"reason": "invalid_aftersales_returns"})
+    snapshots = value.get("snapshots")
+    if not isinstance(snapshots, Sequence) or isinstance(snapshots, (str, bytes)) or any(not isinstance(item, Mapping) for item in snapshots):
+        raise InvalidStateError("Aftersales returns snapshot is invalid", details={"reason": "invalid_aftersales_returns"})
+    returns, order_ids, seen_returns = [], list(case["projection"].get("order_ids", ())), set()
+    for entry in value["returns"]:
+        if not isinstance(entry, Mapping):
+            raise InvalidStateError("Aftersales return is invalid", details={"reason": "invalid_aftersales_returns"})
+        return_id = _clean_token(entry.get("return_id"), "return_id")
+        if return_id in seen_returns:
+            continue
+        seen_returns.add(return_id)
+        orders = entry.get("orders", ())
+        if not isinstance(orders, Sequence) or isinstance(orders, (str, bytes)):
+            raise InvalidStateError("Aftersales return orders are invalid", details={"reason": "invalid_aftersales_returns"})
+        clean_orders = []
+        for order in orders:
+            if not isinstance(order, Mapping):
+                raise InvalidStateError("Aftersales return order is invalid", details={"reason": "invalid_aftersales_returns"})
+            order_id = _clean_token(order.get("order_id"), "order_id")
+            order_ids.append(order_id)
+            clean_orders.append({"order_id": order_id, "item_id": _clean_token(order.get("item_id"), "item_id"),
+                                 "variation_id": _optional_token(order.get("variation_id"), "variation_id"),
+                                 "total_quantity": _validate_int(order.get("total_quantity"), "total_quantity", 0, 1_000_000),
+                                 "return_quantity": _validate_int(order.get("return_quantity"), "return_quantity", 0, 1_000_000),
+                                 "context_type": _safe_text(order.get("context_type")) or None})
+        shipments = entry.get("shipments", ())
+        if not isinstance(shipments, Sequence) or isinstance(shipments, (str, bytes)):
+            raise InvalidStateError("Aftersales return shipments are invalid", details={"reason": "invalid_aftersales_returns"})
+        clean_shipments = [{"id": _clean_token(item.get("id"), "shipment_id"), "status": _safe_text(item.get("status"))}
+                           for item in shipments if isinstance(item, Mapping) and item.get("id") is not None]
+        returns.append({"return_id": return_id, "status": _safe_text(entry.get("status")),
+                        "status_money": _safe_text(entry.get("status_money")) or None,
+                        "shipments": clean_shipments, "orders": clean_orders})
+    case["projection"]["returns"] = returns
+    case["projection"]["order_ids"] = list(dict.fromkeys(order_ids))
+    case["_aftersales_snapshots"].extend(snapshots)
+    if value.get("complete") is not True or any(item.get("complete") is not True for item in snapshots):
+        case["fetch_status"] = "partial"
+        case["last_error_code"] = "incomplete_returns_response"
+    elif case.get("fetch_status") == "complete":
+        case["fetch_status"] = "complete"
+    else:
+        case["fetch_status"] = "partial"
+    return case
 
 
 def _normalize_order(value: object, account_key: str) -> dict[str, Any]:

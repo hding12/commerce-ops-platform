@@ -33,6 +33,11 @@ class FakeSalesService:
         return {"items": [], "page": filters["page"], "page_size": filters["page_size"], "total": 0,
                 "coverage": {"status": "complete"}}
 
+    def aftersales(self, context: object, account_key: str, **filters: object) -> dict[str, object]:
+        self.calls.append(("aftersales", (context, account_key), filters))
+        return {"items": [], "page": filters["page"], "page_size": filters["page_size"], "total": 0,
+                "coverage": {"status": "complete"}}
+
     def detail(self, context: object, account_key: str, order_id: str) -> dict[str, object]:
         self.calls.append(("detail", (context, account_key, order_id), {}))
         return {"order": {"order_id": order_id, "item_rows": []}, "shipment": None, "pictures": []}
@@ -97,6 +102,23 @@ def test_sales_read_routes_forward_frozen_filters_and_disable_cache() -> None:
     assert "payment_status" not in shipment_call[2]
     assert shipment_call[2]["bucket"] == "due_soon"
     assert all(call[1][0].actor == "admin" for call in service.calls)
+
+
+def test_attention_filter_and_aftersales_export_forward_without_machine_schema_change() -> None:
+    service = FakeSalesService()
+    with build_client(service)[0] as client:
+        order = client.get("/api/v1/sales/orders", params={"account_key": "ml-cl-synthetic", "needs_attention": "true"})
+        shipment = client.get("/api/v1/sales/shipments", params={"account_key": "ml-cl-synthetic", "needs_attention": "true"})
+        aftersales = client.get("/api/v1/sales/aftersales", params={"account_key": "ml-cl-synthetic", "needs_attention": "true"})
+        exported = client.get("/api/v1/sales/export", params={
+            "account_key": "ml-cl-synthetic", "kind": "aftersales", "needs_attention": "true",
+        })
+    assert order.status_code == shipment.status_code == aftersales.status_code == exported.status_code == 200
+    assert next(call for call in service.calls if call[0] == "orders")[2]["needs_attention"] is True
+    assert next(call for call in service.calls if call[0] == "shipments")[2]["needs_attention"] is True
+    assert next(call for call in service.calls if call[0] == "aftersales")[2]["needs_attention"] is True
+    export_call = next(call for call in service.calls if call[0] == "export_csv")
+    assert export_call[2]["kind"] == "aftersales" and export_call[2]["needs_attention"] is True
 
 
 def test_sales_page_requires_editor_and_uses_local_page_shell_only() -> None:

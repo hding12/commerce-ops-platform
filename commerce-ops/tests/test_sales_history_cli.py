@@ -61,6 +61,22 @@ def test_history_list_does_not_write_or_require_lock(capsys):
     assert json.loads(capsys.readouterr().out) == []
 
 
+def test_aftersales_export_uses_application_service_and_writes_csv(capsys):
+    class ExportService:
+        def export_csv(self, context, account, **filters):
+            assert context.source is Source.CLI and context.has_capability(Capability.ADMIN)
+            assert account == "synthetic-shop"
+            assert filters == {"kind": "aftersales", "date_from": "2026-10-01", "date_to": None,
+                              "statuses": ["open", "closed"], "search": "claim-42", "needs_attention": True}
+            return "case_id,status\r\nclaim:42,open\r\n"
+
+    args = Namespace(sales_action="export", kind="aftersales", account_key="synthetic-shop",
+                     date_from="2026-10-01", date_to=None, statuses=["open", "closed"],
+                     search="claim-42", needs_attention=True)
+    assert sales.dispatch(args, service=ExportService(), authorization=Authorization()) == 0
+    assert capsys.readouterr().out == "case_id,status\r\nclaim:42,open\r\n"
+
+
 def test_sync_resumes_history_then_refreshes_each_inventory_candidate(monkeypatch, capsys):
     events = []
 

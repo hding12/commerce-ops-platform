@@ -36,6 +36,10 @@ class Service:
         self.calls.append(ctx)
         return "order_id\n123\n"
 
+    def aftersales(self, ctx, key, **filters):
+        self.calls.append(ctx)
+        return {"items": [], "total": 0}
+
     def labels(self, ctx, key, ids):
         raise AssertionError("machine must never request labels")
 
@@ -65,6 +69,8 @@ def test_machine_sales_mounts_with_exact_contract_and_credential_identity():
         assert response.status_code == 200, response.text
         assert service.calls[-1].actor == "machine:mc_syntheticcredential123"
         assert c.get("/machine/v1/sales/export", params={"account_key": "synthetic-shop"}).status_code == 403
+        assert c.get("/machine/v1/sales/export", params={"account_key": "synthetic-shop", "kind": "aftersales"}).status_code == 403
+        assert c.get("/machine/v1/sales/aftersales", params={"account_key": "synthetic-shop"}).status_code == 403
         assert c.post("/machine/v1/sales/labels", json={"account_key": "synthetic-shop", "shipment_ids": ["123"]}).status_code in (403, 404)
 
 

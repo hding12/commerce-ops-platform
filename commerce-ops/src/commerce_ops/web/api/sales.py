@@ -40,7 +40,7 @@ class ShipmentLabelsRequest(BaseModel):
 
 _DateField = Literal["date_created", "date_closed"]
 _Bucket = Literal["all", "awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"]
-_ExportKind = Literal["orders", "items", "shipments"]
+_ExportKind = Literal["orders", "items", "shipments", "aftersales"]
 _MACHINE_CREDENTIAL_RE = re.compile(r"^mc_[A-Za-z0-9_-]+$")
 
 
@@ -86,8 +86,9 @@ def create_sales_router(service: SalesWebService) -> APIRouter:
         search: str | None,
         page: int,
         page_size: int,
+        needs_attention: bool = False,
     ) -> dict[str, object]:
-        return {
+        result = {
             "date_from": date_from,
             "date_to": date_to,
             "date_field": date_field,
@@ -99,6 +100,17 @@ def create_sales_router(service: SalesWebService) -> APIRouter:
             "page": page,
             "page_size": page_size,
         }
+        if needs_attention:
+            result["needs_attention"] = True
+        return result
+
+    def request_bool(request: Request, name: str) -> bool:
+        value = request.query_params.get(name)
+        if value is None or value.lower() in {"false", "0"}:
+            return False
+        if value.lower() in {"true", "1"}:
+            return True
+        raise HTTPException(status_code=422, detail=f"{name} must be boolean")
 
     @router.get("/orders", name="sales_orders")
     def sales_orders(
@@ -114,13 +126,15 @@ def create_sales_router(service: SalesWebService) -> APIRouter:
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=200),
         context: ExecutionContext = Depends(sales_execution_context),
+        request: Request = None,
     ) -> JSONResponse:
         result = service.orders(
             context,
             account_key,
             **filters(date_from=date_from, date_to=date_to, date_field=date_field,
                       statuses=statuses, payment_status=payment_status, logistic_type=logistic_type,
-                      bucket=bucket, search=search, page=page, page_size=page_size),
+                      bucket=bucket, search=search, page=page, page_size=page_size,
+                      needs_attention=request_bool(request, "needs_attention")),
         )
         return _cacheless(result)
 
@@ -137,10 +151,12 @@ def create_sales_router(service: SalesWebService) -> APIRouter:
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=200),
         context: ExecutionContext = Depends(sales_execution_context),
+        request: Request = None,
     ) -> JSONResponse:
         query_filters = filters(date_from=date_from, date_to=date_to, date_field=date_field,
                                 statuses=statuses, payment_status=None, logistic_type=logistic_type,
-                                bucket=bucket, search=search, page=page, page_size=page_size)
+                                bucket=bucket, search=search, page=page, page_size=page_size,
+                                needs_attention=request_bool(request, "needs_attention"))
         query_filters.pop("payment_status")
         result = service.shipments(
             context,
@@ -172,10 +188,18 @@ def create_sales_router(service: SalesWebService) -> APIRouter:
         bucket: _Bucket = Query(default="all"),
         search: str | None = Query(default=None, max_length=128),
         context: ExecutionContext = Depends(sales_execution_context),
+        request: Request = None,
     ) -> Response:
+        needs_attention = request_bool(request, "needs_attention")
         query_filters = filters(date_from=date_from, date_to=date_to, date_field=date_field,
                                 statuses=statuses, payment_status=payment_status, logistic_type=logistic_type,
-                                bucket=bucket, search=search, page=1, page_size=200)
+                                bucket=bucket, search=search, page=1, page_size=200,
+                                needs_attention=needs_attention)
+        if kind == "aftersales" and request is not None and getattr(request.state, "machine_scopes", None) is not None:
+            raise HTTPException(status_code=403)
+        if kind == "aftersales":
+            query_filters = {"date_from": date_from, "date_to": date_to, "statuses": statuses,
+                             "search": search, "needs_attention": needs_attention, "page": 1, "page_size": 200}
         if kind == "shipments":
             query_filters.pop("payment_status")
         csv_text = service.export_csv(
@@ -192,6 +216,28 @@ def create_sales_router(service: SalesWebService) -> APIRouter:
                 "Content-Disposition": f'attachment; filename="sales-{kind}.csv"',
             },
         )
+
+    @router.get("/aftersales", name="sales_aftersales")
+    def sales_aftersales(
+        account_key: str = Query(..., min_length=1, max_length=256),
+        date_from: str | None = Query(default=None),
+        date_to: str | None = Query(default=None),
+        statuses: list[str] | None = Query(default=None),
+        search: str | None = Query(default=None, max_length=128),
+        needs_attention: bool = Query(default=False),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=50, ge=1, le=200),
+        context: ExecutionContext = Depends(sales_execution_context),
+        request: Request = None,
+    ) -> JSONResponse:
+        if request is not None and getattr(request.state, "machine_scopes", None) is not None:
+            raise HTTPException(status_code=403)
+        method = getattr(service, "aftersales", None)
+        if not callable(method):
+            raise HTTPException(status_code=503, detail="Sales aftersales is not configured")
+        return _cacheless(method(context, account_key, date_from=date_from, date_to=date_to,
+                                 statuses=statuses, search=search, needs_attention=needs_attention,
+                                 page=page, page_size=page_size))
 
     @router.post("/labels", name="sales_labels")
     def sales_labels(

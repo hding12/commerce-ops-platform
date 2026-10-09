@@ -282,6 +282,7 @@ from .sales_migration import SALES_MIGRATION
 from .sales_archive_migration import SALES_ARCHIVE_MIGRATION
 from .sales_inventory_migration import SALES_INVENTORY_MIGRATION
 from .sales_history_migration import SALES_HISTORY_MIGRATION
+from .sales_aftersales_migration import SALES_AFTERSALES_MIGRATION
 from .sales_picking_migration import SALES_PICKING_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
@@ -4368,6 +4369,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=29, name="create-sales-resource-snapshots", statements=SALES_ARCHIVE_MIGRATION),
     SchemaMigration(version=30, name="create-sales-inventory-ledger", statements=SALES_INVENTORY_MIGRATION),
     SchemaMigration(version=31, name="create-sales-history-tasks", statements=SALES_HISTORY_MIGRATION),
+    SchemaMigration(version=32, name="create-sales-aftersales-archive", statements=SALES_AFTERSALES_MIGRATION),
 )
 
 

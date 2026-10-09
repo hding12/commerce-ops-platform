@@ -16,6 +16,14 @@ def configure(parser):
     sync.add_argument("--account-key", help="省略时遍历已启用美客多账号")
     sync.add_argument("--include-history", action="store_true", help="续跑已经创建的历史补查任务")
     sync.add_argument("--reconcile-inventory", action="store_true", help="刷新详情后安全核对并扣除销售库存")
+    export = actions.add_parser("export", help="导出售后查询投影 CSV")
+    export.add_argument("--kind", choices=("aftersales",), default="aftersales")
+    export.add_argument("--account-key", required=True)
+    export.add_argument("--date-from", help="起始日期 YYYY-MM-DD")
+    export.add_argument("--date-to", help="结束日期 YYYY-MM-DD")
+    export.add_argument("--status", dest="statuses", action="append", help="可重复指定售后状态")
+    export.add_argument("--search", help="按售后编号、订单号或标题筛选")
+    export.add_argument("--needs-attention", action="store_true")
     for action in ("history-start", "history-run", "history-list"):
         history = actions.add_parser(action, help="创建、续跑或查询独立历史订单补查任务")
         history.add_argument("--account-key", required=True)
@@ -86,6 +94,13 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None,
             order_refresh_service = build_sales_service(runtime)
     ctx = ExecutionContext(authorization.principal_username(), Source.CLI,
                            frozenset({Capability.ADMIN, Capability.READ, Capability.PRODUCT_WRITE}))
+    if args.sales_action == "export":
+        csv_text = service.export_csv(
+            ctx, args.account_key, kind=args.kind, date_from=args.date_from, date_to=args.date_to,
+            statuses=args.statuses, search=args.search, needs_attention=args.needs_attention,
+        )
+        print(csv_text, end="")
+        return 0
     if args.sales_action.startswith("inventory-"):
         from dataclasses import asdict
         if args.sales_action == "inventory-status":

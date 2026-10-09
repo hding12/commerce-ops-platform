@@ -108,7 +108,7 @@ class _PrivateSalesSnapshot(Mapping[str, Any]):
 
 
 class MercadoSalesReader:
-    """Seller-scoped order, shipment, item-picture and label reader."""
+    """Seller-scoped order, shipment, aftersales, item-picture and label reader."""
 
     def __init__(self, token_provider: object, transport: object, *, label_transport: object | None = None) -> None:
         if not callable(getattr(token_provider, "token_for", None)):
@@ -120,6 +120,167 @@ class MercadoSalesReader:
         self._tokens = token_provider
         self._transport = transport
         self._label_transport = label_transport or MercadoSalesTransport()
+
+    def search_aftersales(self, account: object, *, offset: int = 0, limit: int = 50,
+                          deadline: float | None = None) -> dict[str, Any]:
+        """Read seller-respondent claims and retain raw payload only in a private snapshot."""
+        self._validate_account(account)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_PAGE:
+            raise MercadoSalesReaderError("invalid_paging")
+        run = self._run(account, deadline=deadline)
+        seller = self._seller(run)
+        params = {"players.user_id": seller, "players.role": "respondent", "sort": "last_updated:desc",
+                  "offset": offset, "limit": limit}
+        raw, status = self._get_json_with_status(run, "/post-purchase/v1/claims/search", params)
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("data"), list):
+            raise MercadoSalesReaderError("invalid_aftersales_search_response")
+        paging = raw.get("paging") if isinstance(raw.get("paging"), Mapping) else {}
+        total, response_offset = _int_or_none(paging.get("total")), _int_or_none(paging.get("offset"))
+        if total is None or response_offset != offset or len(raw["data"]) > limit:
+            raise MercadoSalesReaderError("invalid_aftersales_paging")
+        claims = []
+        for entry in raw["data"]:
+            if not isinstance(entry, Mapping):
+                raise MercadoSalesReaderError("invalid_aftersales_row")
+            self._assert_claim_owner(entry, seller)
+            claim_id = _scalar_id(entry.get("id"))
+            resource = _text(entry.get("resource"))
+            resource_id = _scalar_id(entry.get("resource_id"))
+            if claim_id is None or not resource or resource_id is None:
+                raise MercadoSalesReaderError("invalid_aftersales_row")
+            order_ids = [resource_id] if resource.lower() == "order" else []
+            snapshot = {"account_key": account.channel_account_key, "resource_kind": "claim",
+                        "resource_id": claim_id, "payload": dict(entry),
+                        "upstream_updated_at": _text(entry.get("last_updated")) or None,
+                        "source": "claims_search", "complete": status == 200}
+            claims.append({"account_key": account.channel_account_key, "claim_id": claim_id,
+                           "resource": resource, "resource_id": resource_id,
+                           "projection": {"claim_id": claim_id, "resource": resource, "resource_id": resource_id,
+                               "order_ids": order_ids, "type": _text(entry.get("type")),
+                               "stage": _text(entry.get("stage")), "status": _text(entry.get("status")),
+                               "reason_id": _scalar_id(entry.get("reason_id")), "title": _text(entry.get("title")),
+                               "description": _text(entry.get("description")), "problem": _text(entry.get("problem")),
+                               "date_created": _text(entry.get("date_created")) or None,
+                               "last_updated": _text(entry.get("last_updated")) or None,
+                               "due_date": None, "action_responsible": None, "urgent": entry.get("urgent") is True,
+                               "returns": [], "orders": []},
+                           "status": _text(entry.get("status")),
+                           "date_created": _text(entry.get("date_created")) or None,
+                           "last_updated": _text(entry.get("last_updated")) or None,
+                           "needs_attention": False, "fetch_status": "partial", "last_error_code": None,
+                           "_aftersales_snapshots": [snapshot]})
+        return {"items": claims, "paging": {"total": total, "offset": offset, "limit": limit},
+                "complete": status == 200}
+
+    def get_aftersales_detail(self, account: object, claim_id: object, *, deadline: float | None = None) -> dict[str, Any]:
+        """Read both supported claim detail resources, requiring seller respondent ownership."""
+        self._validate_account(account)
+        key = _safe_numeric_id(claim_id)
+        run = self._run(account, deadline=deadline)
+        seller = self._seller(run)
+        base, base_status = self._get_json_with_status(run, f"/post-purchase/v1/claims/{key}")
+        if not isinstance(base, Mapping) or _scalar_id(base.get("id")) != key:
+            raise MercadoSalesReaderError("invalid_aftersales_detail_response")
+        self._assert_claim_owner(base, seller)
+        detail, detail_status = self._get_json_with_status(run, f"/post-purchase/v1/claims/{key}/detail")
+        if not isinstance(detail, Mapping):
+            raise MercadoSalesReaderError("invalid_aftersales_detail_response")
+        raw_detail = dict(detail)
+        raw_detail.setdefault("id", key)
+        raw_detail["players"] = base.get("players", [])
+        snapshot_base = {"account_key": account.channel_account_key, "resource_kind": "claim_detail",
+                         "resource_id": key, "payload": {"claim": dict(base), "detail": dict(detail)},
+                         "upstream_updated_at": _text(base.get("last_updated")) or None,
+                         "source": "claim_detail", "complete": base_status == 200 and detail_status == 200}
+        fields = {name: _text(detail.get(name)) or None for name in
+                  ("action_responsible", "due_date", "title", "description", "problem")}
+        fields.update({"status": _text(base.get("status")), "stage": _text(base.get("stage")),
+                       "reason_id": _scalar_id(base.get("reason_id")),
+                       "last_updated": _text(base.get("last_updated")) or None})
+        return {"claim_id": key, "fields": fields, "snapshot": snapshot_base,
+                "complete": base_status == 200 and detail_status == 200}
+
+    def fetch_aftersales_returns(self, account: object, claim_id: object, *, deadline: float | None = None) -> dict[str, Any]:
+        """Read the seller's claim return facts; never expose the raw response as a projection."""
+        self._validate_account(account)
+        key = _safe_numeric_id(claim_id)
+        run = self._run(account, deadline=deadline)
+        seller = self._seller(run)
+        claim = self._get_json(run, f"/post-purchase/v1/claims/{key}")
+        if not isinstance(claim, Mapping) or _scalar_id(claim.get("id")) != key:
+            raise MercadoSalesReaderError("invalid_aftersales_detail_response")
+        self._assert_claim_owner(claim, seller)
+        raw, status = self._get_json_with_status(run, f"/post-purchase/v2/claims/{key}/returns")
+        if isinstance(raw, Mapping) and _scalar_id(raw.get("id")) is not None:
+            source = [raw]
+        elif isinstance(raw, Mapping) and isinstance(raw.get("returns"), list):
+            source = raw["returns"]
+        elif isinstance(raw, Mapping) and isinstance(raw.get("data"), list):
+            source = raw["data"]
+        elif isinstance(raw, list):
+            source = raw
+        else:
+            raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+        if not isinstance(source, list):
+            raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+        returns = []
+        for entry in source:
+            if not isinstance(entry, Mapping):
+                raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+            return_id = _scalar_id(entry.get("id"))
+            if return_id is None:
+                raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+            order_lines = []
+            orders_raw = entry.get("orders") if isinstance(entry.get("orders"), list) else []
+            for order in orders_raw:
+                if not isinstance(order, Mapping):
+                    raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+                order_id = _scalar_id(order.get("order_id"))
+                item_id = _scalar_id(order.get("item_id"))
+                total_quantity, return_quantity = _int_or_none(order.get("total_quantity")), _int_or_none(order.get("return_quantity"))
+                if order_id is None or item_id is None or total_quantity is None or return_quantity is None or min(total_quantity, return_quantity) < 0 or return_quantity > total_quantity:
+                    raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+                order_lines.append({"order_id": order_id, "item_id": item_id,
+                                    "variation_id": _scalar_id(order.get("variation_id")),
+                                    "total_quantity": total_quantity, "return_quantity": return_quantity,
+                                    "context_type": _text(order.get("context_type")) or None})
+            shipments_raw = entry.get("shipments") if isinstance(entry.get("shipments"), list) else []
+            shipments = []
+            for item in shipments_raw:
+                if not isinstance(item, Mapping):
+                    raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+                shipment_id = _scalar_id(item.get("id") or item.get("shipment_id"))
+                if shipment_id is None:
+                    raise MercadoSalesReaderError("invalid_aftersales_returns_response")
+                shipments.append({"id": shipment_id, "status": _text(item.get("status"))})
+            returns.append({"return_id": return_id, "status": _text(entry.get("status")),
+                            "status_money": _text(entry.get("status_money")) or None,
+                            "shipments": shipments, "orders": order_lines})
+        snapshots = [{"account_key": account.channel_account_key, "resource_kind": "claim_returns_response",
+                      "resource_id": key,
+                      "payload": {"source_claim_id": key, "response": raw},
+                      "upstream_updated_at": None, "source": "claim_returns_response", "complete": status == 200}]
+        snapshots.extend({"account_key": account.channel_account_key, "resource_kind": "claim_returns",
+                      "resource_id": ret["return_id"],
+                      "payload": {"source_claim_id": key, "return": source_row},
+                      "upstream_updated_at": _text(source_row.get("last_updated")) or None,
+                      "source": "claim_returns", "complete": status == 200}
+                     for ret, source_row in zip(returns, source))
+        return {"returns": returns, "snapshots": snapshots, "complete": status == 200}
+
+    @staticmethod
+    def _assert_claim_owner(claim: Mapping[str, Any], seller: str) -> None:
+        players = claim.get("players")
+        if not isinstance(players, list):
+            raise MercadoSalesReaderError("claim_not_owned")
+        for player in players:
+            if not isinstance(player, Mapping):
+                continue
+            user_id = _scalar_id(player.get("user_id"))
+            role = _text(player.get("role")).lower()
+            if user_id == seller and role == "respondent":
+                return
+        raise MercadoSalesReaderError("claim_not_owned")
 
     def fetch_orders(self, account: object, *, date_from: str, date_to: str, offset: int = 0,
                      limit: int = 50, updated_since: str | None = None) -> dict[str, Any]:
@@ -375,14 +536,16 @@ class MercadoSalesReader:
             raise MercadoSalesReaderError("invalid_label_pdf", http_status=getattr(response, "status", None))
         return body
 
-    def _run(self, account: object) -> dict[str, Any]:
+    def _run(self, account: object, *, deadline: float | None = None) -> dict[str, Any]:
         try:
             token = self._tokens.token_for(account.credential_ref)
         except Exception:
             raise MercadoSalesReaderError("credential_unavailable") from None
         if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
             raise MercadoSalesReaderError("credential_unavailable")
-        return {"token": token, "deadline": monotonic() + _MAX_SECONDS, "calls": 0, "seller": None}
+        now = monotonic()
+        return {"token": token, "deadline": min(now + _MAX_SECONDS, deadline) if deadline is not None else now + _MAX_SECONDS,
+                "calls": 0, "seller": None}
 
     def _seller(self, run: dict[str, Any]) -> str:
         if run["seller"] is None:

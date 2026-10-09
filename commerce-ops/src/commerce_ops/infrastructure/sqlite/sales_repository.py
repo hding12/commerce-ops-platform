@@ -355,7 +355,7 @@ class SQLiteSalesRepository:
                      statuses: Sequence[str] | None, payment_status: str | None = None,
                      logistic_type: str | None = None, bucket: str | None = None,
                      search: str | None, page: int, page_size: int,
-                     now: datetime | None = None) -> dict[str, Any]:
+                     now: datetime | None = None, needs_attention: bool = False) -> dict[str, Any]:
         account = self._token(account_key, "account_key")
         where, params = ["account_key=?"], [account]
         if date_field not in {"date_created", "date_closed"}:
@@ -381,11 +381,26 @@ class SQLiteSalesRepository:
         if search:
             where.append("(instr(lower(order_id),lower(?))>0 OR instr(lower(coalesce(item_rows_json,'')),lower(?))>0 OR instr(lower(coalesce(shipment_id,'')),lower(?))>0)")
             params.extend((search, search, search))
-        clause = " AND ".join(where)
+        if not isinstance(needs_attention, bool):
+            raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
         conn = self._database.connect()
         try:
             # Count, page rows, and picture joins share a single read snapshot.
             with _read_snapshot(conn):
+                if needs_attention:
+                    conditions = []
+                    if self._sales_archive_tables_available(conn):
+                        conditions.append("(EXISTS (SELECT 1 FROM sales_order_archive_refresh ar WHERE ar.account_key=sales_orders.account_key AND ar.order_id=sales_orders.order_id AND ar.last_error_code='projection_conflict') OR NOT EXISTS (SELECT 1 FROM (SELECT ax.is_complete,ax.upstream_updated_at FROM sales_resource_observations ao JOIN sales_resource_snapshots ax ON ax.account_key=ao.account_key AND ax.resource_kind=ao.resource_kind AND ax.resource_id=ao.resource_id AND ax.version=ao.snapshot_version WHERE ao.account_key=sales_orders.account_key AND ao.resource_kind='order' AND ao.resource_id=sales_orders.order_id AND ax.source='order_detail' ORDER BY ao.observation_id DESC LIMIT 1) latest WHERE latest.is_complete=1 AND (sales_orders.date_last_updated IS NULL OR (latest.upstream_updated_at IS NOT NULL AND julianday(latest.upstream_updated_at)>=julianday(sales_orders.date_last_updated)))))")
+                    else:
+                        # An older schema cannot prove that the private archive is complete.
+                        conditions.append("1=1")
+                    if self._sales_inventory_tables_available(conn):
+                        conditions.append("(EXISTS (SELECT 1 FROM sales_inventory_orders ai WHERE ai.account_key=sales_orders.account_key AND ai.order_id=sales_orders.order_id AND ai.status IN ('pending','needs_review')) OR (lower(sales_orders.status) IN ('paid','shipped','delivered') AND NOT EXISTS (SELECT 1 FROM sales_inventory_orders ai WHERE ai.account_key=sales_orders.account_key AND ai.order_id=sales_orders.order_id)))")
+                    else:
+                        # Within the approved stock deduction scope, missing ledger evidence is unknown.
+                        conditions.append("lower(sales_orders.status) IN ('paid','shipped','delivered')")
+                    where.append("(" + " OR ".join(conditions) + ")")
+                clause = " AND ".join(where)
                 total = int(conn.execute(f"SELECT count(*) FROM sales_orders WHERE {clause}", params).fetchone()[0])
                 rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY date_created DESC,order_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()
@@ -444,7 +459,7 @@ class SQLiteSalesRepository:
                         date_from: str | None = None, date_to: str | None = None,
                         date_field: str = "date_created", logistic_type: str | None = None,
                         bucket: str | None = None, search: str | None, page: int, page_size: int,
-                        now: datetime | None = None) -> dict[str, Any]:
+                        now: datetime | None = None, needs_attention: bool = False) -> dict[str, Any]:
         account = self._token(account_key, "account_key")
         where, params = ["account_key=?"], [account]
         if date_field not in {"date_created", "date_closed"}:
@@ -473,11 +488,20 @@ class SQLiteSalesRepository:
         if search:
             where.append("(instr(lower(shipment_id),lower(?))>0 OR instr(lower(coalesce(tracking_number,'')),lower(?))>0 OR instr(lower(coalesce(substatus,'')),lower(?))>0 OR EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND (instr(lower(o.order_id),lower(?))>0 OR instr(lower(o.item_rows_json),lower(?))>0)))")
             params.extend((search, search, search, search, search))
-        clause = " AND ".join(where)
+        if not isinstance(needs_attention, bool):
+            raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
         conn = self._database.connect()
         try:
             # Export requests use one oversized page; keep count and rows on one snapshot.
             with _read_snapshot(conn):
+                if needs_attention:
+                    attention = "(" + _AWAITING_MERCHANT + " OR lower(status)='delayed' OR " + _shipment_bucket_sql("attention") + ")"
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_shipment_contents'").fetchone():
+                        attention = "(" + attention + " OR (lower(status) NOT IN ('delivered','cancelled','canceled','returned') AND EXISTS (SELECT 1 FROM sales_shipment_contents ac WHERE ac.account_key=sales_shipments.account_key AND ac.shipment_id=sales_shipments.shipment_id AND (ac.last_outcome<>'available' OR ac.observed_at IS NULL OR julianday(ac.observed_at)<julianday(?)))))"
+                        attention_now = now or datetime.now(timezone.utc)
+                        params.append(encode_datetime(attention_now - timedelta(minutes=15)))
+                    where.append(attention)
+                clause = " AND ".join(where)
                 total = int(conn.execute(f"SELECT count(*) FROM sales_shipments WHERE {clause}", params).fetchone()[0])
                 rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY (SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) IS NULL,(SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,shipment_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()

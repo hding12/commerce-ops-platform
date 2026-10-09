@@ -26,3 +26,17 @@
 官方依据（2026-10-09检索）：
 https://developers.mercadolibre.com.ar/es_ar/que-es-un-reclamo/
 https://developers.mercadolibre.com.ar/es_ar/gestionar-devoluciones
+
+补充：无投诉单但订单/付款明确退款的记录纳入售后；case_id以claim:<id>或order:<id>:refund稳定标识。已有关联投诉时不额外生成退款fallback行。cancelled不等于退款或退货，未知金额不猜测。
+
+## 本地验收与运行边界（2026-10-09）
+
+- 销售定向回归：`pytest -q -p no:cacheprovider $(rg --files commerce-ops/tests -g 'test_sales*.py')`，133 passed，退出码 0；使用显式临时数据根、合成凭证和 fake transport。新增安全反例另见后续验收记录。
+- `test_machine_identity.py` / `test_machine_proxy.py`：18 passed、1 skipped（本机无 Caddy 二进制），退出码 0；未改代理配置。安全扫描 49 passed；JS 语法、下载 helper 和 `git diff --check` 通过。
+- 真实浏览器合成数据：默认配货；售后 62 条按 50 条分页并加载更多；角标保持列表 total；切账号不串数据；失败显示未知而非 0；展开展示两条商品及部分退货 1/2、资金状态和退货物流；390px 窄屏与桌面、长表滚动固定表头已验证。CSV 实际下载并核对文件内容，不以点击代替下载成功。
+- 浏览器证据为临时本地文件 `/private/tmp/sales-aftersales-browser/aftersales-desktop.jpg`；测试日志同目录。所有商品/订单均为合成 fixture，图片占位不代表正式店铺图片。
+- schema 32 仅新增售后表与索引，升级/备份恢复使用合成 schema 31 数据验证。渠道只调用 GET；不扣/回库存、不退款、不取消、不发送消息。
+- 本轮未部署，未读取正式订单、凭证或生产日志，未做真实美客多账号验收。上线仍需备份后升级 schema 32，并核验真实账号售后接口权限、返回形状与首次同步结果；接口失败必须保持未知提示，不能宣称没有售后。
+- 计数含义是当前账号已同步记录的待处理个数：配货按包裹、订单按订单、售后按售后单。一个退货可关联多个售后单，导出保留关联引用，不能直接将引用数量相加作为实物退货数。
+
+最终追加持久化反例：`test_sales_aftersales.py` 单文件 17 passed（含新增 3 项），退出码 0。验证事务门禁拒绝无落库、快照失败回滚投影、重复响应不重复 case/内容版本但保留每次观察。此后无后端实现改动，复用前述 133 项销售回归证据。

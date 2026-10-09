@@ -141,7 +141,7 @@ if (root) {
     drop_off: "门店投递", xd_drop_off: "投递后转运", cross_docking: "集运转运", self_service: "自助配送", fulfillment: "平台仓配", custom: "自定义物流", on_time: "时效正常",
     approved: "已批准", pending: "待处理", in_process: "处理中", rejected: "已拒绝", refunded: "已退款",
   };
-  const AFTERSALES_TYPE_LABELS = { claim: "售后申请", return: "退货申请", refund: "退款事实" };
+  const AFTERSALES_TYPE_LABELS = { claim: "售后申请", return: "退货申请", returns: "退货申请", mediations: "投诉/争议", ml_case: "平台案件", refund: "退款记录" };
   const AFTERSALES_STAGE_LABELS = {
     opened: "已开启", open: "处理中", closed: "已关闭", in_progress: "处理中",
     awaiting_seller_response: "等待卖家回复", awaiting_buyer_response: "等待买家回复",
@@ -152,7 +152,7 @@ if (root) {
     resolved: "已解决", refunded: "已退款", partially_refunded: "部分退款", refund_in_process: "退款处理中",
     cancelled: "已取消", canceled: "已取消",
   };
-  const AFTERSALES_RESPONSIBLE_LABELS = { seller: "卖家", buyer: "买家", mercadolibre: "平台", marketplace: "平台" };
+  const AFTERSALES_RESPONSIBLE_LABELS = { seller: "卖家", buyer: "买家", mercadolibre: "平台", marketplace: "平台", mediator: "平台调解方" };
   const aftersalesLabel = (value, labels, fallback = "未取得") => {
     if (value === null || value === undefined || value === "") return fallback;
     const raw = String(value);
@@ -961,7 +961,11 @@ if (root) {
         : `共 ${state.totals.all} 笔订单 · 已显示 ${state.rows.all.length}`;
       selectors.allMore.hidden = items.length === 0 || state.rows.all.length >= (state.totals.all || 0);
     }
-    renderCoverage(coverage);
+    if (view === "aftersales") {
+      const updated = coverage?.last_success_at ? `最近成功 ${fmtDate(coverage.last_success_at)}` : "尚未完成首次同步";
+      setSync(`售后${coverage?.status === "failed" ? "同步失败" : coverage?.status === "running" ? "同步中" : "查询结果"} · ${updated}`,
+        "仅展示已同步售后；退款、退货物流与实物回库状态分别核对。查询失败不代表没有售后。", coverage?.status === "complete" ? "good" : "partial");
+    } else renderCoverage(coverage);
   }
   const accountCoverage = () => state.accounts.find((item) => item.channel_account_key === state.accountKey)?.coverage;
   function detailText(value, fallback = "—") {
@@ -992,7 +996,7 @@ if (root) {
       const productSummary = document.createElement("span");
       productSummary.className = "sales-subline";
       const quantityKnown = allItemRows.length > 0 && allItemRows.every((line) => line.quantity !== null && line.quantity !== undefined && line.quantity !== "" && Number.isFinite(Number(line.quantity)));
-      const quantityText = quantityKnown ? `共 ${allItemRows.reduce((sum, line) => sum + Number(line.quantity), 0)} 件` : allItemRows.length ? "商品数量未完整取得" : "商品行未取得";
+      const quantityText = quantityKnown ? `原订单共 ${allItemRows.reduce((sum, line) => sum + Number(line.quantity), 0)} 件` : allItemRows.length ? "商品数量未完整取得" : "商品行未取得";
       const variant = firstItem ? salesVariantText(firstItem) : "";
       productSummary.textContent = `${allItemRows.length ? `${allItemRows.length} 个商品行 · ` : ""}${quantityText}${variant ? ` · ${variant}` : ""}`;
       identity.append(productSummary);
@@ -1022,6 +1026,12 @@ if (root) {
         attention.className = "sales-subline";
         attention.textContent = item.urgent ? "紧急，需处理" : "需处理";
         statusCell.append(attention);
+      }
+      if (item.fetch_status && item.fetch_status !== "complete") {
+        const incomplete = document.createElement("span");
+        incomplete.className = "sales-subline sales-status-attention";
+        incomplete.textContent = "资料未完整取得；请稍后刷新，处理前到美客多核对";
+        statusCell.append(incomplete);
       }
       row.append(statusCell);
       const reason = document.createElement("td");
@@ -1082,19 +1092,19 @@ if (root) {
             const section = document.createElement("section");
             section.className = "sales-aftersales-return";
             const title = document.createElement("strong");
-            title.textContent = `退货 ${text(returned.return_id)} · 状态 ${text(returned.status, "未取得")}`;
+            title.textContent = `退货 ${text(returned.return_id)} · 状态 ${aftersalesLabel(returned.status, STATUS_LABELS)}`;
             section.append(title);
             const money = document.createElement("p");
-            money.textContent = `退款金额状态：${detailText(returned.status_money, "金额未取得")}`;
+            money.textContent = `资金状态：${aftersalesLabel(returned.status_money, {retained: "资金暂扣", refunded: "已退款", available: "资金可用"}, "未取得")}`;
             section.append(money);
             for (const returnOrder of (returned.orders || [])) {
               const line = document.createElement("p");
-              line.textContent = `订单 ${text(returnOrder.order_id)} · 商品 ${text(returnOrder.item_id)} · 变体 ${text(returnOrder.variation_id)} · 退货数量 ${text(returnOrder.return_quantity, "未取得")} / ${text(returnOrder.total_quantity, "未取得")} · ${text(returnOrder.context_type, "类型未取得")}`;
+              line.textContent = `订单 ${text(returnOrder.order_id)} · 商品 ${text(returnOrder.item_id)} · 变体 ${text(returnOrder.variation_id)} · 退货数量 ${text(returnOrder.return_quantity, "未取得")} / ${text(returnOrder.total_quantity, "未取得")} · ${aftersalesLabel(returnOrder.context_type, {partial: "部分退货", total: "全部退货", incomplete: "有商品未收到"}, "类型未取得")}`;
               section.append(line);
             }
             for (const shipment of (returned.shipments || [])) {
               const line = document.createElement("p");
-              line.textContent = `退货物流 ${text(shipment.id)} · ${text(shipment.status, "状态未取得")}`;
+              line.textContent = `退货物流 ${text(shipment.shipment_id || shipment.id)} · ${aftersalesLabel(shipment.status, STATUS_LABELS, "状态未取得")}`;
               section.append(line);
             }
             content.append(section);
@@ -1129,8 +1139,10 @@ if (root) {
     state.loadingViews.add(view);
     const tbody = view === "pending" ? selectors.shipments : view === "aftersales" ? selectors.aftersales : selectors.orders;
     const columnCount = view === "pending" || view === "aftersales" ? 7 : 9;
+    const summary = view === "pending" ? selectors.pendingSummary : view === "aftersales" ? selectors.aftersalesSummary : selectors.allSummary;
     const requestedPage = append ? state.pages[view] + 1 : refresh ? state.pages[view] : 1;
     if (!append) {
+      if (summary) summary.textContent = "正在读取，数量暂不可确认";
       if (!refresh) state.pages[view] = 1;
       state.rows[view] = [];
       state.totals[view] = null;
@@ -1157,6 +1169,7 @@ if (root) {
       }
     } catch (error) {
       if (error.name === "AbortError") return;
+      if (summary) summary.textContent = "读取失败，数量暂不可确认";
       emptyRow(tbody, columnCount, "销售数据读取失败", error.message || "请重试读取；筛选条件会保留。 ");
       setSync("销售数据暂时无法读取", error.message || "请检查更新状态后重试。", "error", true);
     } finally {
@@ -1189,13 +1202,14 @@ if (root) {
       if (!badge) continue;
       const cached = state.attentionCounts.get(`${account}:${view}`);
       badge.textContent = cached ?? "—";
+      if (cached === undefined) badge.classList.remove("sales-status-urgent");
       badge.classList.toggle("has-attention", Number(badge.textContent) > 0);
       badge.classList.toggle("is-stale", cached !== undefined);
       badge.title = cached === undefined ? "正在读取当前账号待处理数" : "当前账号上次待处理数；正在刷新";
     }
     const endpoints = [["pending", "shipments"], ["all", "orders"], ["aftersales", "aftersales"]];
     const results = await Promise.allSettled(endpoints.map(async ([view, endpoint]) => {
-      const data = await requestJson(apiUrl(`/api/v1/sales/${endpoint}`, { account_key: account, page: 1, page_size: 1, needs_attention: true }), { signal: controller.signal });
+      const data = await requestJson(apiUrl(`/api/v1/sales/${endpoint}`, { account_key: account, page: 1, page_size: 1, needs_attention: true, ...(view === "pending" ? { bucket: "all" } : {}) }), { signal: controller.signal });
       if (account !== state.accountKey || controller.signal.aborted) return;
       const countValue = salesAttentionCount(data, view === "aftersales");
       const count = countValue === null ? null : String(countValue);
@@ -1206,9 +1220,10 @@ if (root) {
         badge.textContent = count;
         badge.classList.toggle("has-attention", Number(count) > 0);
         badge.classList.remove("is-stale");
-        const syncing = coverage?.status !== "complete";
+        badge.classList.toggle("sales-status-urgent", countValue > 0 && (data.items || []).some((item) => item.urgent === true));
+        const syncing = data?.coverage?.status !== "complete";
         badge.classList.toggle("is-stale", syncing);
-        badge.title = syncing ? `同步进行中，显示最近成功快照待处理数：${count}` : `当前账号全历史需处理数：${count}`;
+        badge.title = syncing ? `同步进行中，当前已同步记录的待处理数：${count}` : `当前账号全历史需处理数：${count}`;
       } else {
         const cached = state.attentionCounts.get(`${account}:${view}`);
         badge.textContent = cached ?? "—";
@@ -1243,6 +1258,7 @@ if (root) {
     selectors.pendingPanel.hidden = all || aftersales;
     selectors.allPanel.hidden = !all;
     selectors.aftersalesPanel.hidden = !aftersales;
+    root.querySelectorAll("[data-export]").forEach((button) => { button.hidden = aftersales ? button.dataset.export !== "aftersales" : button.dataset.export === "aftersales"; });
     const pickingMode = state.layout === "picking";
     selectors.picking.hidden = !pickingMode;
     selectors.shipmentTable.hidden = pickingMode;
@@ -1256,7 +1272,7 @@ if (root) {
     if (statusFilter) {
       const selected = statusFilter.value;
       const options = aftersales
-        ? [...new Set([...state.rows.aftersales.map((item) => item.status).filter(Boolean), statusFilter.value].filter(Boolean))].map((value) => [String(value), String(value)])
+        ? [...new Set([...state.rows.aftersales.map((item) => item.status).filter(Boolean), statusFilter.value].filter(Boolean))].map((value) => [String(value), aftersalesLabel(value, AFTERSALES_STATUS_LABELS)])
         : all
         ? [["paid", "已付款"], ["confirmed", "已确认"], ["payment_in_process", "付款处理中"], ["partially_refunded", "部分退款"], ["cancelled", "已取消"]]
         : [["ready_to_ship", "待发货"], ["handling", "处理中"], ["shipped", "已发出"], ["in_transit", "运输中"], ["out_for_delivery", "派送中"], ["delivered", "已送达"], ["delayed", "运输延迟"], ["not_delivered", "未送达"], ["returned", "已退回"], ["cancelled", "已取消"]];
