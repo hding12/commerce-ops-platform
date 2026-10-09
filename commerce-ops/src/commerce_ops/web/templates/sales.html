@@ -52,9 +52,13 @@
     <button class="button button-primary" type="submit" data-apply>应用筛选</button>
   </form>
 
-  <nav class="sales-tabs" aria-label="订单视图" role="tablist">
-    <button class="sales-tab" type="button" role="tab" id="sales-tab-pending" aria-controls="sales-panel-pending" aria-selected="true" tabindex="0" data-tab="pending">待处理 <span class="sales-tab-count" data-count-pending>—</span></button>
-    <button class="sales-tab" type="button" role="tab" id="sales-tab-all" aria-controls="sales-panel-all" aria-selected="false" tabindex="-1" data-tab="all">全部订单 <span class="sales-tab-count" data-count-all>—</span></button>
+  <nav class="sales-tabs" aria-label="销售子模块">
+    <button class="sales-tab" type="button" role="tab" id="sales-tab-pending" aria-controls="sales-panel-pending" aria-selected="true" tabindex="0" data-tab="pending">配货与物流</button>
+    <button class="sales-tab-count" type="button" data-count-pending aria-label="筛选需处理的配货与物流" title="筛选需处理的配货与物流">—</button>
+    <button class="sales-tab" type="button" role="tab" id="sales-tab-all" aria-controls="sales-panel-all" aria-selected="false" tabindex="-1" data-tab="all">全部订单</button>
+    <button class="sales-tab-count" type="button" data-count-all aria-label="筛选需处理的订单" title="筛选需处理的订单">—</button>
+    <button class="sales-tab" type="button" role="tab" id="sales-tab-aftersales" aria-controls="sales-panel-aftersales" aria-selected="false" tabindex="-1" data-tab="aftersales">售后</button>
+    <button class="sales-tab-count" type="button" data-count-aftersales aria-label="筛选需处理的售后" title="筛选需处理的售后">—</button>
     <span class="sales-tabs-spacer"></span>
     <button class="button button-secondary" type="button" data-export="orders">订单 CSV</button>
     <button class="button button-secondary" type="button" data-export="items">商品行 CSV</button>
@@ -69,6 +73,7 @@
         <button class="button button-secondary sales-label-action" type="button" data-print-labels disabled>下载已选择运单 <span data-label-count>0</span></button>
       </div>
     </div>
+    <p class="sales-attention-filter" data-attention-filter="pending" hidden>当前仅显示需处理包裹 <button class="button button-secondary" type="button" data-clear-attention>清除筛选</button></p>
     <div class="sales-layout-switch" role="group" aria-label="待处理显示方式">
       <span>显示方式</span>
       <button type="button" class="is-active" data-layout="picking" aria-pressed="true">配货视图</button>
@@ -95,6 +100,7 @@
 
   <section class="sales-table-panel panel" id="sales-panel-all" role="tabpanel" aria-labelledby="sales-tab-all" data-panel="all" hidden>
     <div class="sales-section-head"><div><h2>全部订单</h2><p class="muted">每行一笔订单；展开后按原顺序查看商品和状态时间线。</p></div></div>
+    <p class="sales-attention-filter" data-attention-filter="all" hidden>当前仅显示需处理订单 <button class="button button-secondary" type="button" data-clear-attention>清除筛选</button></p>
     <div class="sales-table-scroll" tabindex="0" aria-label="可横向滚动的订单列表">
       <table class="sales-table sales-orders-table">
         <thead><tr><th scope="col" class="sales-arrow-col"><span class="sr-only">展开订单详情</span></th><th scope="col">商品</th><th scope="col">订单</th><th scope="col">付款</th><th scope="col">订单状态</th><th scope="col">发货状态</th><th scope="col">物流</th><th scope="col">下单时间</th><th scope="col">金额</th></tr></thead>
@@ -102,6 +108,21 @@
       </table>
     </div>
     <div class="sales-pagination"><span data-all-summary></span><button class="button button-secondary" type="button" data-all-more hidden>加载更多</button></div>
+  </section>
+
+  <section class="sales-table-panel panel" id="sales-panel-aftersales" role="tabpanel" aria-labelledby="sales-tab-aftersales" data-panel="aftersales" hidden>
+    <div class="sales-section-head">
+      <div><h2>售后记录</h2><p class="muted">查看平台返回的售后、退货与退款事实。待处理角标按当前账号全历史计算，日期筛选只影响列表。</p></div>
+      <button class="button button-secondary" type="button" data-export="aftersales">售后 CSV</button>
+    </div>
+    <p class="sales-attention-filter" data-attention-filter="aftersales" hidden>当前仅显示需处理记录 <button class="button button-secondary" type="button" data-clear-attention>清除筛选</button></p>
+    <div class="sales-table-scroll" tabindex="0" aria-label="可横向滚动的售后列表">
+      <table class="sales-table sales-aftersales-table">
+        <thead><tr><th scope="col" class="sales-arrow-col"><span class="sr-only">展开售后详情</span></th><th scope="col">售后编号 / 订单</th><th scope="col">类型 / 阶段</th><th scope="col">状态</th><th scope="col">原因</th><th scope="col">发生时间</th><th scope="col">处理期限</th></tr></thead>
+        <tbody data-aftersales><tr><td colspan="7" class="sales-empty">正在读取售后记录…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="sales-pagination"><span data-aftersales-summary></span><button class="button button-secondary" type="button" data-aftersales-more hidden>加载更多</button></div>
   </section>
 
   <section class="sales-label-dialog" data-label-dialog hidden role="dialog" aria-modal="true" aria-labelledby="sales-label-title">
@@ -135,4 +156,4 @@
 </section>
 {% endblock %}
 
-{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-picking-v1"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-aftersales-v1"></script>{% endblock %}

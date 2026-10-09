@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
+  salesAftersalesKey, salesAttentionCount,
 } = require("../src/commerce_ops/web/static/js/sales.js");
 
 const twoVariations = [
@@ -64,3 +65,14 @@ assert.equal(merged.length, 2, "overlapping pagination must not duplicate orders
 assert.equal(merged[0].total_amount, "50", "older page must not replace a newer order");
 assert.equal(salesMergeRows([oldOrder], [{...oldOrder, account_key:"B"}], "order_id").length, 2, "same order id across accounts stays distinct");
 assert.equal(salesMergeRows([{shipment_id:"S"}], [{shipment_id:"S"}], "shipment_id").length, 1, "a pack is shown only once");
+
+assert.equal(salesAftersalesKey({case_id: "claim:42", claim_id: "42"}), "claim:42", "the backend case id is the stable key");
+assert.equal(salesAftersalesKey({claim_id: "42"}), "claim:42", "older claim-only rows have a stable fallback key");
+const claimPage = [{case_id: "claim:42", last_updated: "2026-10-09T12:00:00Z", status: "open"}];
+const refundPage = [{case_id: "order:100:refund", type: "refund", claim_id: null}];
+const aftersalesMerged = salesMergeRows(claimPage, [...claimPage, ...refundPage], "case_id");
+assert.equal(aftersalesMerged.length, 2, "overlapping aftersales pages deduplicate by case id and preserve refund-only cases");
+assert.equal(salesAttentionCount({total: 3, coverage: {last_success_at: "2026-10-09T12:00:00Z"}}), 3);
+assert.equal(salesAttentionCount({total: 3, coverage: {status: "running"}}, true), null, "first incomplete aftersales sync leaves its count unknown");
+assert.equal(salesAttentionCount({total: 3, coverage: {status: "running", last_success_at: "2026-10-09T12:00:00Z"}}, true), 3, "a running refresh keeps the last successful snapshot count visible");
+assert.equal(salesAttentionCount({total: -1, coverage: {status: "complete"}}, true), null, "invalid totals are never shown as counts");

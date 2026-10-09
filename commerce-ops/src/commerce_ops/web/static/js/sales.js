@@ -55,7 +55,7 @@ function salesMergeRows(previous, incoming, idField) {
   const rows = new Map();
   let unknown = 0;
   for (const row of [...previous, ...incoming]) {
-    const id = row?.[idField];
+    const id = idField === "case_id" ? salesAftersalesKey(row) : row?.[idField];
     const key = id ? JSON.stringify([row.account_key || "", String(id)]) : `unknown:${unknown++}`;
     const prior = rows.get(key);
     const priorTime = Date.parse(prior?.date_last_updated || prior?.last_updated || "");
@@ -63,6 +63,16 @@ function salesMergeRows(previous, incoming, idField) {
     if (!prior || !Number.isFinite(priorTime) || !Number.isFinite(nextTime) || nextTime >= priorTime) rows.set(key, row);
   }
   return [...rows.values()];
+}
+
+function salesAftersalesKey(item) {
+  return item?.case_id ? String(item.case_id) : item?.claim_id ? `claim:${item.claim_id}` : `unknown:${item?.account_key || ""}:${item?.resource_id || ""}`;
+}
+
+function salesAttentionCount(response, requireComplete = false) {
+  const coverage = response?.coverage;
+  const complete = requireComplete ? coverage?.status === "complete" || Boolean(coverage?.last_success_at) : Boolean(coverage?.last_success_at);
+  return complete && Number.isInteger(response?.total) && response.total >= 0 ? response.total : null;
 }
 
 const root = globalThis.document?.querySelector("[data-sales-root]");
@@ -79,12 +89,16 @@ if (root) {
     retry: root.querySelector("[data-retry]"),
     shipments: root.querySelector("[data-shipments]"),
     orders: root.querySelector("[data-orders]"),
+    aftersales: root.querySelector("[data-aftersales]"),
     pendingPanel: root.querySelector('[data-panel="pending"]'),
     allPanel: root.querySelector('[data-panel="all"]'),
+    aftersalesPanel: root.querySelector('[data-panel="aftersales"]'),
     pendingSummary: root.querySelector("[data-pending-summary]"),
     allSummary: root.querySelector("[data-all-summary]"),
     pendingMore: root.querySelector("[data-pending-more]"),
     allMore: root.querySelector("[data-all-more]"),
+    aftersalesSummary: root.querySelector("[data-aftersales-summary]"),
+    aftersalesMore: root.querySelector("[data-aftersales-more]"),
     labelButton: root.querySelector("[data-print-labels]"),
     labelCount: root.querySelector("[data-label-count]"),
     pickingButton: root.querySelector("[data-print-picking]"),
@@ -127,10 +141,29 @@ if (root) {
     drop_off: "门店投递", xd_drop_off: "投递后转运", cross_docking: "集运转运", self_service: "自助配送", fulfillment: "平台仓配", custom: "自定义物流", on_time: "时效正常",
     approved: "已批准", pending: "待处理", in_process: "处理中", rejected: "已拒绝", refunded: "已退款",
   };
+  const AFTERSALES_TYPE_LABELS = { claim: "售后申请", return: "退货申请", refund: "退款事实" };
+  const AFTERSALES_STAGE_LABELS = {
+    opened: "已开启", open: "处理中", closed: "已关闭", in_progress: "处理中",
+    awaiting_seller_response: "等待卖家回复", awaiting_buyer_response: "等待买家回复",
+    claim: "售后申请", dispute: "争议处理中", mediation: "平台调解", resolution: "解决方案",
+  };
+  const AFTERSALES_STATUS_LABELS = {
+    opened: "已开启", open: "处理中", pending: "待处理", in_progress: "处理中", closed: "已关闭",
+    resolved: "已解决", refunded: "已退款", partially_refunded: "部分退款", refund_in_process: "退款处理中",
+    cancelled: "已取消", canceled: "已取消",
+  };
+  const AFTERSALES_RESPONSIBLE_LABELS = { seller: "卖家", buyer: "买家", mercadolibre: "平台", marketplace: "平台" };
+  const aftersalesLabel = (value, labels, fallback = "未取得") => {
+    if (value === null || value === undefined || value === "") return fallback;
+    const raw = String(value);
+    return labels[raw.toLowerCase()] || raw;
+  };
   const state = {
-    accounts: [], accountKey: "", activeTab: "pending", bucket: "awaiting_shipment", layout: "picking",
+    accounts: [], accountKey: "", activeTab: "pending", bucket: "awaiting_shipment", layout: "picking", needsAttention: false,
     dateRangeExplicit: false,
-    pages: { pending: 1, all: 1 }, rows: { pending: [], all: [] }, totals: { pending: null, all: null },
+    pages: { pending: 1, all: 1, aftersales: 1 }, rows: { pending: [], all: [], aftersales: [] }, totals: { pending: null, all: null, aftersales: null },
+    attentionCounts: new Map(), attentionTimer: null,
+    loadingViews: new Set(), countsLoading: false,
     controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), selectedPicking: new Set(), accountsController: null,
     lastLabelFocus: null, lastImageFocus: null, lastPrintFocus: null,
     labelRequestIds: [], labelRequestIsBatch: false,
@@ -153,7 +186,7 @@ if (root) {
   const setDefaultsFromUrl = () => {
     const params = readUrl().searchParams;
     const tab = params.get("view");
-    if (tab === "all" || tab === "pending") state.activeTab = tab;
+    if (["all", "pending", "aftersales"].includes(tab)) state.activeTab = tab;
     if (params.get("layout") === "table" || params.get("layout") === "picking") state.layout = params.get("layout");
     const unbounded = params.get("date_range") === "all";
     state.dateRangeExplicit = unbounded || params.has("date_from") || params.has("date_to");
@@ -161,10 +194,15 @@ if (root) {
     selectors.dateTo.value = validDate(params.get("date_to")) ? params.get("date_to") : "";
     for (const name of ["date_field", "statuses", "payment_status", "logistic_type", "search"]) {
       const el = selectors.form.elements.namedItem(name);
-      if (el && params.has(name)) el.value = params.get(name) || "";
+      if (el && params.has(name)) {
+        const value = params.get(name) || "";
+        if (name === "statuses" && tab === "aftersales" && value && ![...el.options].some((option) => option.value === value)) el.add(new Option(value, value));
+        el.value = value;
+      }
     }
     const bucket = params.get("bucket");
     if (BUCKETS.includes(bucket)) state.bucket = bucket;
+    state.needsAttention = params.get("needs_attention") === "true";
     root.querySelectorAll("[data-bucket]").forEach((button) => {
       const active = button.dataset.bucket === state.bucket;
       button.classList.toggle("is-active", active);
@@ -174,11 +212,11 @@ if (root) {
   const writeUrl = () => {
     const url = new URL(window.location.href);
     const values = fields();
-    for (const key of ["account_key", "date_from", "date_to", "date_range", "date_field", "statuses", "payment_status", "logistic_type", "search", "view", "bucket", "layout"]) {
+    for (const key of ["account_key", "date_from", "date_to", "date_range", "date_field", "statuses", "payment_status", "logistic_type", "search", "view", "bucket", "layout", "needs_attention"]) {
       url.searchParams.delete(key);
     }
     if (state.accountKey) url.searchParams.set("account_key", state.accountKey);
-    if (state.activeTab === "all" || state.dateRangeExplicit) {
+    if (state.activeTab === "all" || state.activeTab === "aftersales" || state.dateRangeExplicit) {
       if (selectors.dateFrom.value) url.searchParams.set("date_from", selectors.dateFrom.value);
       if (selectors.dateTo.value) url.searchParams.set("date_to", selectors.dateTo.value);
       if (state.activeTab === "all" && !selectors.dateFrom.value && !selectors.dateTo.value) url.searchParams.set("date_range", "all");
@@ -190,6 +228,7 @@ if (root) {
     if (values.search) url.searchParams.set("search", values.search.trim());
     url.searchParams.set("view", state.activeTab);
     if (state.activeTab === "pending") url.searchParams.set("bucket", state.bucket);
+    if (state.needsAttention) url.searchParams.set("needs_attention", "true");
     url.searchParams.set("layout", state.layout);
     history.replaceState(null, "", url);
   };
@@ -890,52 +929,209 @@ if (root) {
   function renderPage(view, data, append = false) {
     const items = Array.isArray(data?.items) ? data.items : [];
     const coverage = data?.coverage || accountCoverage();
-    state.rows[view] = salesMergeRows(append ? state.rows[view] : [], items, view === "pending" ? "shipment_id" : "order_id");
+    state.rows[view] = view === "aftersales"
+      ? salesMergeRows(append ? state.rows[view] : [], items, "case_id")
+      : salesMergeRows(append ? state.rows[view] : [], items, view === "pending" ? "shipment_id" : "order_id");
+    if (view === "aftersales") {
+      // Case IDs are the stable business key; tolerate older claim-only DTOs.
+      const unique = new Map();
+      for (const item of state.rows[view]) unique.set(salesAftersalesKey(item), item);
+      state.rows[view] = [...unique.values()];
+    }
     state.totals[view] = Number.isFinite(data?.total) ? data.total : null;
-    if (view === "pending") {
+    if (view === "aftersales") {
+      renderAftersalesRows(state.rows.aftersales);
+      updateTabUi();
+      const complete = coverage?.status === "complete" || Boolean(coverage?.last_success_at);
+      selectors.aftersalesSummary.textContent = !complete ? "售后同步未完整完成 · 数量暂不可确认" : state.totals.aftersales === null
+        ? "售后总数暂不可用"
+        : `共 ${state.totals.aftersales} 条售后记录 · 已显示 ${state.rows.aftersales.length}`;
+      selectors.aftersalesMore.hidden = items.length === 0 || state.rows.aftersales.length >= (state.totals.aftersales || 0);
+    } else if (view === "pending") {
       renderShipmentRows(state.rows.pending, false);
       renderPickingRows(state.rows.pending);
       selectors.pendingSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 包裹数量暂不可确认" : state.totals.pending === null
         ? "包裹总数暂不可用"
         : `共 ${state.totals.pending} 个包裹 · 已显示 ${state.rows.pending.length}`;
       selectors.pendingMore.hidden = items.length === 0 || state.rows.pending.length >= (state.totals.pending || 0);
-      root.querySelector('[data-count-pending]').textContent = coverage?.last_success_at ? (state.totals.pending ?? "—") : "—";
     } else {
       renderOrderRows(state.rows.all, false);
       selectors.allSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 订单数量暂不可确认" : state.totals.all === null
         ? "订单总数暂不可用"
         : `共 ${state.totals.all} 笔订单 · 已显示 ${state.rows.all.length}`;
       selectors.allMore.hidden = items.length === 0 || state.rows.all.length >= (state.totals.all || 0);
-      root.querySelector('[data-count-all]').textContent = coverage?.last_success_at ? (state.totals.all ?? "—") : "—";
     }
     renderCoverage(coverage);
   }
   const accountCoverage = () => state.accounts.find((item) => item.channel_account_key === state.accountKey)?.coverage;
+  function detailText(value, fallback = "—") {
+    if (value === null || value === undefined || value === "") return fallback;
+    if (typeof value === "object") return Object.entries(value).map(([key, item]) => `${key}: ${text(item)}`).join(" · ") || fallback;
+    return String(value);
+  }
+  function renderAftersalesRows(items) {
+    selectors.aftersales.replaceChildren();
+    for (const item of items || []) {
+      const key = salesAftersalesKey(item);
+      const expanded = state.expanded.has(`aftersales:${key}`);
+      const row = document.createElement("tr");
+      row.append(toggleButton(key, expanded, `售后 ${item.case_id || item.claim_id || item.resource_id || "记录"}`));
+      const identity = document.createElement("td");
+      const id = document.createElement("span");
+      id.className = "sales-order-id";
+      id.textContent = item.claim_id ? `售后 ${item.claim_id}` : item.type === "refund" ? "平台退款记录" : `售后 ${text(item.resource_id)}`;
+      identity.append(id);
+      const orderIds = Array.isArray(item.order_ids) ? item.order_ids : [];
+      const orders = Array.isArray(item.orders) ? item.orders : [];
+      const allItemRows = orders.flatMap((order) => Array.isArray(order.item_rows) ? order.item_rows : []);
+      const firstItem = allItemRows[0];
+      if (firstItem) {
+        const productPreview = previewItem([firstItem]);
+        if (productPreview.firstElementChild) identity.append(productPreview.firstElementChild);
+      }
+      const productSummary = document.createElement("span");
+      productSummary.className = "sales-subline";
+      const quantityKnown = allItemRows.length > 0 && allItemRows.every((line) => line.quantity !== null && line.quantity !== undefined && line.quantity !== "" && Number.isFinite(Number(line.quantity)));
+      const quantityText = quantityKnown ? `共 ${allItemRows.reduce((sum, line) => sum + Number(line.quantity), 0)} 件` : allItemRows.length ? "商品数量未完整取得" : "商品行未取得";
+      const variant = firstItem ? salesVariantText(firstItem) : "";
+      productSummary.textContent = `${allItemRows.length ? `${allItemRows.length} 个商品行 · ` : ""}${quantityText}${variant ? ` · ${variant}` : ""}`;
+      identity.append(productSummary);
+      const orderLine = document.createElement("span");
+      orderLine.className = "sales-subline";
+      orderLine.textContent = orderIds.length ? `关联订单 ${orderIds.join("、")}` : "订单关联信息未取得";
+      identity.append(orderLine);
+      row.append(identity);
+      const typeCell = document.createElement("td");
+      const type = document.createElement("span");
+      type.className = "sales-status";
+      type.textContent = aftersalesLabel(item.type, AFTERSALES_TYPE_LABELS, "类型未取得");
+      typeCell.append(type);
+      const stage = document.createElement("span");
+      stage.className = "sales-subline";
+      stage.textContent = `阶段 ${aftersalesLabel(item.stage, AFTERSALES_STAGE_LABELS)}`;
+      typeCell.append(stage);
+      row.append(typeCell);
+      const statusCell = document.createElement("td");
+      const status = document.createElement("span");
+      status.className = `sales-status${item.urgent ? " sales-status-urgent" : item.needs_attention ? " sales-status-attention" : ""}`;
+      status.textContent = aftersalesLabel(item.status, AFTERSALES_STATUS_LABELS, "状态未取得");
+      if (item.urgent || item.needs_attention) status.setAttribute("aria-label", `${item.urgent ? "紧急；" : ""}需处理：${status.textContent}`);
+      statusCell.append(status);
+      if (item.needs_attention) {
+        const attention = document.createElement("span");
+        attention.className = "sales-subline";
+        attention.textContent = item.urgent ? "紧急，需处理" : "需处理";
+        statusCell.append(attention);
+      }
+      row.append(statusCell);
+      const reason = document.createElement("td");
+      const reasonTitle = document.createElement("strong");
+      reasonTitle.textContent = text(item.title || item.reason_id, "原因未取得");
+      reason.append(reasonTitle);
+      if (item.description || item.problem) {
+        const description = document.createElement("span");
+        description.className = "sales-subline";
+        description.textContent = text(item.description || item.problem);
+        reason.append(description);
+      }
+      row.append(reason);
+      cell(row, fmtDate(item.date_created || item.last_updated), "sales-time");
+      cell(row, fmtDate(item.due_date), "sales-time");
+      selectors.aftersales.append(row);
+      if (expanded) {
+        const detail = document.createElement("tr");
+        detail.className = "sales-detail-row";
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        const content = document.createElement("div");
+        content.className = "sales-detail-content sales-aftersales-detail";
+        if (item.description || item.problem) {
+          const description = document.createElement("p");
+          description.textContent = text(item.description || item.problem);
+          content.append(description);
+        }
+        const responsible = document.createElement("p");
+        responsible.className = "muted";
+        responsible.textContent = `处理方：${aftersalesLabel(item.action_responsible, AFTERSALES_RESPONSIBLE_LABELS)}`;
+        content.append(responsible);
+        if (orders.length) {
+          const heading = document.createElement("h3");
+          heading.textContent = `关联订单与商品（${orders.length}）`;
+          content.append(heading);
+          for (const order of orders) {
+            const section = document.createElement("section");
+            section.className = "sales-aftersales-order";
+            const title = document.createElement("strong");
+            title.textContent = `订单 ${text(order.order_id)}`;
+            section.append(title);
+            renderItems(order.item_rows, section);
+            content.append(section);
+          }
+        } else {
+          const missing = document.createElement("p");
+          missing.className = "muted";
+          missing.textContent = "关联订单详情未取得";
+          content.append(missing);
+        }
+        const returns = Array.isArray(item.returns) ? item.returns : [];
+        if (returns.length) {
+          const heading = document.createElement("h3");
+          heading.textContent = `退货记录（${returns.length}）`;
+          content.append(heading);
+          for (const returned of returns) {
+            const section = document.createElement("section");
+            section.className = "sales-aftersales-return";
+            const title = document.createElement("strong");
+            title.textContent = `退货 ${text(returned.return_id)} · 状态 ${text(returned.status, "未取得")}`;
+            section.append(title);
+            const money = document.createElement("p");
+            money.textContent = `退款金额状态：${detailText(returned.status_money, "金额未取得")}`;
+            section.append(money);
+            for (const returnOrder of (returned.orders || [])) {
+              const line = document.createElement("p");
+              line.textContent = `订单 ${text(returnOrder.order_id)} · 商品 ${text(returnOrder.item_id)} · 变体 ${text(returnOrder.variation_id)} · 退货数量 ${text(returnOrder.return_quantity, "未取得")} / ${text(returnOrder.total_quantity, "未取得")} · ${text(returnOrder.context_type, "类型未取得")}`;
+              section.append(line);
+            }
+            for (const shipment of (returned.shipments || [])) {
+              const line = document.createElement("p");
+              line.textContent = `退货物流 ${text(shipment.id)} · ${text(shipment.status, "状态未取得")}`;
+              section.append(line);
+            }
+            content.append(section);
+          }
+        }
+        td.append(content);
+        detail.append(td);
+        selectors.aftersales.append(detail);
+      }
+    }
+    if (!items?.length) emptyRow(selectors.aftersales, 7, "没有符合条件的售后记录", "空列表只代表当前同步快照与筛选条件下没有匹配记录；同步未完整时请稍后重试。");
+  }
   function currentFilters() {
     const values = fields();
-    return {
+    const common = {
       account_key: state.accountKey,
-      date_from: state.activeTab === "all" || state.dateRangeExplicit ? selectors.dateFrom.value : "",
-      date_to: state.activeTab === "all" || state.dateRangeExplicit ? selectors.dateTo.value : "",
-      date_field: values.date_field || "date_created",
+      date_from: state.activeTab === "all" || state.activeTab === "aftersales" || state.dateRangeExplicit ? selectors.dateFrom.value : "",
+      date_to: state.activeTab === "all" || state.activeTab === "aftersales" || state.dateRangeExplicit ? selectors.dateTo.value : "",
       statuses: values.statuses || "",
-      payment_status: values.payment_status || "",
-      logistic_type: values.logistic_type || "",
       search: (values.search || "").trim(),
       page: state.pages[state.activeTab],
       page_size: 50,
-      ...(state.activeTab === "pending" ? { bucket: state.bucket } : {}),
+      ...(state.needsAttention ? { needs_attention: true } : {}),
     };
+    if (state.activeTab === "aftersales") return common;
+    return { ...common, date_field: values.date_field || "date_created", payment_status: values.payment_status || "", logistic_type: values.logistic_type || "", ...(state.activeTab === "pending" && !state.needsAttention ? { bucket: state.bucket } : {}) };
   }
-  async function loadCurrent({ append = false } = {}) {
+  async function loadCurrent({ append = false, refresh = false } = {}) {
     if (!state.accountKey) return;
     const view = state.activeTab;
     const controller = abort(`list:${view}`);
-    const tbody = view === "pending" ? selectors.shipments : selectors.orders;
-    const columnCount = view === "pending" ? 7 : 9;
-    const requestedPage = append ? state.pages[view] + 1 : 1;
+    state.loadingViews.add(view);
+    const tbody = view === "pending" ? selectors.shipments : view === "aftersales" ? selectors.aftersales : selectors.orders;
+    const columnCount = view === "pending" || view === "aftersales" ? 7 : 9;
+    const requestedPage = append ? state.pages[view] + 1 : refresh ? state.pages[view] : 1;
     if (!append) {
-      state.pages[view] = 1;
+      if (!refresh) state.pages[view] = 1;
       state.rows[view] = [];
       state.totals[view] = null;
       if (view === "pending") selectors.picking.replaceChildren();
@@ -943,16 +1139,18 @@ if (root) {
     }
     const params = currentFilters();
     params.page = requestedPage;
-    if (view === "pending") delete params.payment_status;
+    if (view !== "all") delete params.payment_status;
+    if (view === "pending") delete params.logistic_type;
     try {
-      const data = await requestJson(apiUrl(`/api/v1/sales/${view === "pending" ? "shipments" : "orders"}`, params), { signal: controller.signal });
+      const endpoint = view === "pending" ? "shipments" : view === "aftersales" ? "aftersales" : "orders";
+      const data = await requestJson(apiUrl(`/api/v1/sales/${endpoint}`, params), { signal: controller.signal });
       if (controller.signal.aborted || state.activeTab !== view) return;
       renderPage(view, data, append);
       state.pages[view] = requestedPage;
       writeUrl();
       if (!append && !data?.items?.length) {
         const coverage = data?.coverage || accountCoverage();
-        const firstSync = !coverage?.last_success_at;
+        const firstSync = view === "aftersales" ? coverage?.status !== "complete" : !coverage?.last_success_at;
         emptyRow(tbody, columnCount, firstSync ? "等待首次同步" : "没有符合条件的结果", firstSync
           ? "还没有完整的本地快照，空列表不代表没有订单。"
           : "调整日期或筛选条件后再查看；未匹配数据不会显示为真实的零值。回到列表即可保留当前筛选。");
@@ -961,6 +1159,8 @@ if (root) {
       if (error.name === "AbortError") return;
       emptyRow(tbody, columnCount, "销售数据读取失败", error.message || "请重试读取；筛选条件会保留。 ");
       setSync("销售数据暂时无法读取", error.message || "请检查更新状态后重试。", "error", true);
+    } finally {
+      if (state.controllers.get(`list:${view}`) === controller) state.loadingViews.delete(view);
     }
   }
   async function loadBucketCounts(signal) {
@@ -982,28 +1182,67 @@ if (root) {
   async function loadAccountViews() {
     if (!state.accountKey) return;
     const controller = abort("counts");
-    const pendingCount = root.querySelector('[data-count-pending]');
-    const orderCount = root.querySelector('[data-count-all]');
-    if (state.activeTab === "pending") {
-      orderCount.textContent = "—";
-      await loadBucketCounts(controller.signal);
-    } else {
-      BUCKETS.forEach((bucket) => {
-        const count = root.querySelector(`[data-bucket-count="${bucket}"]`);
-        if (count) count.textContent = "—";
-      });
-      pendingCount.textContent = "—";
+    state.countsLoading = true;
+    const account = state.accountKey;
+    for (const [view] of [["pending"], ["all"], ["aftersales"]]) {
+      const badge = root.querySelector(`[data-count-${view}]`);
+      if (!badge) continue;
+      const cached = state.attentionCounts.get(`${account}:${view}`);
+      badge.textContent = cached ?? "—";
+      badge.classList.toggle("has-attention", Number(badge.textContent) > 0);
+      badge.classList.toggle("is-stale", cached !== undefined);
+      badge.title = cached === undefined ? "正在读取当前账号待处理数" : "当前账号上次待处理数；正在刷新";
     }
+    const endpoints = [["pending", "shipments"], ["all", "orders"], ["aftersales", "aftersales"]];
+    const results = await Promise.allSettled(endpoints.map(async ([view, endpoint]) => {
+      const data = await requestJson(apiUrl(`/api/v1/sales/${endpoint}`, { account_key: account, page: 1, page_size: 1, needs_attention: true }), { signal: controller.signal });
+      if (account !== state.accountKey || controller.signal.aborted) return;
+      const countValue = salesAttentionCount(data, view === "aftersales");
+      const count = countValue === null ? null : String(countValue);
+      const badge = root.querySelector(`[data-count-${view}]`);
+      if (!badge) return;
+      if (count !== null) {
+        state.attentionCounts.set(`${account}:${view}`, count);
+        badge.textContent = count;
+        badge.classList.toggle("has-attention", Number(count) > 0);
+        badge.classList.remove("is-stale");
+        const syncing = coverage?.status !== "complete";
+        badge.classList.toggle("is-stale", syncing);
+        badge.title = syncing ? `同步进行中，显示最近成功快照待处理数：${count}` : `当前账号全历史需处理数：${count}`;
+      } else {
+        const cached = state.attentionCounts.get(`${account}:${view}`);
+        badge.textContent = cached ?? "—";
+        badge.classList.toggle("has-attention", Number(badge.textContent) > 0);
+        badge.classList.toggle("is-stale", cached !== undefined);
+        badge.title = cached === undefined ? "完整同步完成前数量未知" : "同步未完成，显示同账号上次结果；数量可能已过期";
+      }
+    }));
+    if (account !== state.accountKey) return;
+    results.forEach((result, index) => {
+      if (result.status !== "rejected" || result.reason?.name === "AbortError") return;
+      const view = endpoints[index][0];
+      const badge = root.querySelector(`[data-count-${view}]`);
+      if (!badge) return;
+      const cached = state.attentionCounts.get(`${account}:${view}`);
+      badge.textContent = cached ?? "—";
+      badge.classList.toggle("has-attention", Number(badge.textContent) > 0);
+      badge.classList.toggle("is-stale", cached !== undefined);
+      badge.title = cached === undefined ? "读取失败，数量未知" : "读取失败，显示同账号上次结果；数量可能已过期";
+    });
+    if (state.activeTab === "pending") await loadBucketCounts(controller.signal);
+    if (state.controllers.get("counts") === controller) state.countsLoading = false;
   }
   function updateTabUi() {
     const all = state.activeTab === "all";
+    const aftersales = state.activeTab === "aftersales";
     for (const tab of root.querySelectorAll("[data-tab]")) {
       const selected = tab.dataset.tab === state.activeTab;
       tab.setAttribute("aria-selected", selected ? "true" : "false");
       tab.tabIndex = selected ? 0 : -1;
     }
-    selectors.pendingPanel.hidden = all;
+    selectors.pendingPanel.hidden = all || aftersales;
     selectors.allPanel.hidden = !all;
+    selectors.aftersalesPanel.hidden = !aftersales;
     const pickingMode = state.layout === "picking";
     selectors.picking.hidden = !pickingMode;
     selectors.shipmentTable.hidden = pickingMode;
@@ -1016,10 +1255,12 @@ if (root) {
     const statusFilter = root.querySelector("[data-status-filter]");
     if (statusFilter) {
       const selected = statusFilter.value;
-      const options = all
+      const options = aftersales
+        ? [...new Set([...state.rows.aftersales.map((item) => item.status).filter(Boolean), statusFilter.value].filter(Boolean))].map((value) => [String(value), String(value)])
+        : all
         ? [["paid", "已付款"], ["confirmed", "已确认"], ["payment_in_process", "付款处理中"], ["partially_refunded", "部分退款"], ["cancelled", "已取消"]]
         : [["ready_to_ship", "待发货"], ["handling", "处理中"], ["shipped", "已发出"], ["in_transit", "运输中"], ["out_for_delivery", "派送中"], ["delivered", "已送达"], ["delayed", "运输延迟"], ["not_delivered", "未送达"], ["returned", "已退回"], ["cancelled", "已取消"]];
-      statusFilter.replaceChildren(new Option("全部状态", ""), ...options.map(([value, label]) => new Option(label, value)));
+      statusFilter.replaceChildren(new Option(aftersales ? "全部售后状态" : "全部状态", ""), ...options.map(([value, label]) => new Option(label, value)));
       if (options.some(([value]) => value === selected)) statusFilter.value = selected;
       else if (selected) {
         statusFilter.value = "";
@@ -1035,6 +1276,13 @@ if (root) {
         root.querySelector("[data-sync-detail]").textContent = "付款状态只适用于全部订单视图，切换后已清除。页面按智利圣地亚哥时间显示本地快照。";
       }
     }
+    const dateField = selectors.form.elements.namedItem("date_field");
+    const logistics = selectors.form.elements.namedItem("logistic_type");
+    if (dateField) dateField.closest("label").hidden = aftersales;
+    if (logistics) logistics.closest("label").hidden = aftersales;
+    root.querySelectorAll("[data-attention-filter]").forEach((filter) => {
+      filter.hidden = filter.dataset.attentionFilter !== state.activeTab || !state.needsAttention;
+    });
     root.querySelector("[data-buckets]").hidden = all;
     selectors.labelButton.closest(".sales-section-head").hidden = all;
   }
@@ -1353,7 +1601,7 @@ if (root) {
       return;
     }
     state.dateRangeExplicit = state.activeTab === "all" || Boolean(selectors.dateFrom.value || selectors.dateTo.value);
-    for (const view of ["pending", "all"]) {
+    for (const view of ["pending", "all", "aftersales"]) {
       state.pages[view] = 1;
       state.rows[view] = [];
       state.expanded.clear();
@@ -1383,6 +1631,28 @@ if (root) {
       writeUrl();
       return;
     }
+    const attentionBadge = event.target.closest("[data-count-pending], [data-count-all], [data-count-aftersales]");
+    if (attentionBadge) {
+      const view = attentionBadge.hasAttribute("data-count-pending") ? "pending" : attentionBadge.hasAttribute("data-count-all") ? "all" : "aftersales";
+      state.activeTab = view;
+      state.needsAttention = true;
+      state.dateRangeExplicit = false;
+      selectors.dateFrom.value = "";
+      selectors.dateTo.value = "";
+      selectors.form.elements.namedItem("search").value = "";
+      selectors.form.elements.namedItem("statuses").value = "";
+      selectors.form.elements.namedItem("logistic_type").value = "";
+      selectors.form.elements.namedItem("payment_status").value = "";
+      updateTabUi();
+      state.expanded.clear();
+      clearSelection();
+      clearPickingSelection();
+      writeUrl();
+      loadCurrent();
+      loadAccountViews();
+      root.querySelector(`[data-tab="${view}"]`).focus();
+      return;
+    }
     const tab = event.target.closest("[data-tab]");
     if (tab) {
       const previous = state.activeTab;
@@ -1396,12 +1666,22 @@ if (root) {
       loadAccountViews();
       return;
     }
+    if (event.target.closest("[data-clear-attention]")) {
+      state.needsAttention = false;
+      state.pages[state.activeTab] = 1;
+      state.rows[state.activeTab] = [];
+      state.expanded.clear();
+      updateTabUi();
+      writeUrl();
+      loadCurrent();
+      return;
+    }
     const bucket = event.target.closest("[data-bucket]");
     if (bucket) { setBucket(bucket.dataset.bucket); return; }
     const toggle = event.target.closest("[data-expand]");
     if (toggle) {
       const id = toggle.dataset.expand;
-      const key = `${state.activeTab === "pending" ? "shipment" : "order"}:${id}`;
+      const key = state.activeTab === "aftersales" ? `aftersales:${id}` : `${state.activeTab === "pending" ? "shipment" : "order"}:${id}`;
       const isOpen = state.expanded.has(key);
       if (isOpen) {
         state.expanded.delete(key);
@@ -1409,6 +1689,7 @@ if (root) {
       } else state.expanded.add(key);
       // Re-render from the current local page in memory; filter results and page are not refetched.
       if (state.activeTab === "pending") renderShipmentRows(state.rows.pending);
+      else if (state.activeTab === "aftersales") renderAftersalesRows(state.rows.aftersales);
       else renderOrderRows(state.rows.all);
       return;
     }
@@ -1435,6 +1716,7 @@ if (root) {
   });
   selectors.pendingMore.addEventListener("click", () => loadCurrent({ append: true }));
   selectors.allMore.addEventListener("click", () => loadCurrent({ append: true }));
+  selectors.aftersalesMore.addEventListener("click", () => loadCurrent({ append: true }));
   selectors.retry.addEventListener("click", loadAccounts);
   selectors.labelButton.addEventListener("click", openLabelDialog);
   selectors.pickingButton.addEventListener("click", openPickingPrintDialog);
@@ -1496,9 +1778,15 @@ if (root) {
     tabs[next].focus();
     tabs[next].click();
   }));
+  let autoRefreshInFlight = false;
+  window.setInterval(() => {
+    if (document.hidden || !state.accountKey || autoRefreshInFlight || state.loadingViews.size || state.countsLoading) return;
+    autoRefreshInFlight = true;
+    Promise.allSettled([loadCurrent({ refresh: true }), loadAccountViews()]).finally(() => { autoRefreshInFlight = false; });
+  }, 60_000);
   if (!isMachine) loadAccounts();
 }
 
 if (typeof module !== "undefined" && module.exports) module.exports = {
-  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
+  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
 };
