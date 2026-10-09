@@ -238,6 +238,7 @@ def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime)
         ("ready_to_ship", "picked_up", "cross_docking"),
         ("ready_to_ship", "authorized_by_carrier", "cross_docking"),
         ("ready_to_ship", "in_hub", "cross_docking"),
+        ("ready_to_ship", "dropped_off", "xd_drop_off"),
         ("shipped", "", "self_service"),
         ("not_delivered", "", "self_service"),
         ("ready_to_ship", "", "fulfillment"),
@@ -260,10 +261,11 @@ def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime)
             search=None, page=1, page_size=20, now=now)["items"]}
 
     assert ids("awaiting_shipment") == {"B1", "B2"}
-    assert ids("in_transit") == {"B3", "B4", "B5", "B6"}
+    assert ids("in_transit") == {"B3", "B4", "B5", "B6", "B7"}
+    assert "B6" not in ids("awaiting_shipment")
     assert ids("due_soon") == {"B1"}
     assert ids("overdue") == {"B2"}
-    assert ids("all", workbench=True) == {f"B{i}" for i in range(1, 9)}
+    assert ids("all", workbench=True) == {f"B{i}" for i in range(1, 10)}
     assert ids("awaiting_shipment", workbench=True) == {"B1", "B2"}
     order_query = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
                                     search=None, page=1, page_size=20, bucket="awaiting_shipment", now=now)
@@ -280,8 +282,20 @@ def test_shipment_date_range_requires_one_order_in_pack_to_match_both_bounds(run
     ]
     repo.upsert_orders("acct-1", pack_orders, now, context=context, write_gate=gate)
     repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "PACK", "status": "handling",
+                                     "date_created": "2019-12-31T00:00:00Z",
                                      "last_updated": "2026-10-09T11:00:00Z", "history": []},
                          now, context=context, write_gate=gate)
+    projected = repo.query_shipments("acct-1", statuses=None, workbench_only=False, search=None,
+                                     page=1, page_size=50, now=now)["items"][0]
+    assert projected["order_time_range"] == {
+        "earliest": "2020-01-01T08:00:00.000000+00:00",
+        "latest": "2026-10-09T08:00:00.000000+00:00",
+    }
+    assert projected["orders"] == [
+        {"order_id": "old", "date_created": "2020-01-01T08:00:00.000000+00:00"},
+        {"order_id": "new", "date_created": "2026-10-09T08:00:00.000000+00:00"},
+    ]
+    assert projected["order_time_range"]["earliest"] != projected["date_created"]
     query = repo.query_shipments("acct-1", statuses=None, workbench_only=False,
                                  date_from="2024-05-01", date_to="2024-05-02", search=None,
                                  page=1, page_size=50, now=now)
@@ -289,6 +303,23 @@ def test_shipment_date_range_requires_one_order_in_pack_to_match_both_bounds(run
     service = _service(account, repo, _Gateway(), clock=lambda: now)
     older_local = service.orders(_editor(), "acct-1", date_from="2020-01-01", date_to="2020-01-01")
     assert [row["order_id"] for row in older_local["items"]] == ["old"]
+
+
+def test_single_shipment_projects_its_associated_order_time(runtime):
+    _, _, repo = runtime
+    context, gate = _worker(), _Gate()
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    order = {**_order("one", shipment_id="ONE"), "account_key": "acct-1",
+             "date_created": "2026-10-08T23:45:00Z"}
+    repo.upsert_orders("acct-1", [order], now, context=context, write_gate=gate)
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "ONE", "status": "handling",
+                                     "date_created": "2020-01-01T00:00:00Z", "history": []},
+                         now, context=context, write_gate=gate)
+    projected = repo.query_shipments("acct-1", statuses=None, workbench_only=False, search=None,
+                                     page=1, page_size=50, now=now)["items"][0]
+    order_time = "2026-10-08T23:45:00.000000+00:00"
+    assert projected["orders"] == [{"order_id": "one", "date_created": order_time}]
+    assert projected["order_time_range"] == {"earliest": order_time, "latest": order_time}
 
 
 def test_failed_oldest_shipment_refresh_does_not_block_later_backlog(runtime):

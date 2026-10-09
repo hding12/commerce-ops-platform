@@ -626,6 +626,11 @@ class SQLiteSalesRepository:
                             (shipment["account_key"], shipment["shipment_id"])).fetchall()
         orders = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
         shipment["order_ids"] = [order["order_id"] for order in orders]
+        order_times = [order["date_created"] for order in orders if order.get("date_created")]
+        shipment["orders"] = [{"order_id": order["order_id"], "date_created": order["date_created"]}
+                               for order in orders]
+        shipment["order_time_range"] = {"earliest": min(order_times) if order_times else None,
+                                        "latest": max(order_times) if order_times else None}
         aggregate: list[dict[str, Any]] = []
         for order in orders:
             for source_item in order["item_rows"]:
@@ -690,8 +695,8 @@ _COMPLETED = "lower(status) IN ('delivered','cancelled','canceled','returned','c
 _KNOWN_ORDERS = "lower(status) IN ('confirmed','payment_required','payment_in_process','paid','partially_paid','partially_refunded','cancelled','canceled','invalid','closed')"
 _KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned')"
 _TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned')"
-_AWAITING_MERCHANT = "(lower(status) IN ('ready_to_ship','handling') AND coalesce(lower(logistic_type),'')<>'fulfillment' AND coalesce(lower(substatus),'') NOT IN ('picked_up','authorized_by_carrier','in_hub'))"
-_SHIPMENT_IN_TRANSIT = "(lower(status) IN ('shipped','in_transit','out_for_delivery','delayed') OR (lower(status)='ready_to_ship' AND coalesce(lower(substatus),'') IN ('picked_up','authorized_by_carrier','in_hub')))"
+_AWAITING_MERCHANT = "(lower(status) IN ('ready_to_ship','handling') AND coalesce(lower(logistic_type),'')<>'fulfillment' AND coalesce(lower(substatus),'') NOT IN ('picked_up','authorized_by_carrier','in_hub','dropped_off'))"
+_SHIPMENT_IN_TRANSIT = "(lower(status) IN ('shipped','in_transit','out_for_delivery','delayed') OR (lower(status)='ready_to_ship' AND coalesce(lower(substatus),'') IN ('picked_up','authorized_by_carrier','in_hub','dropped_off')))"
 
 
 def _shipment_bucket_sql(bucket: str) -> str:

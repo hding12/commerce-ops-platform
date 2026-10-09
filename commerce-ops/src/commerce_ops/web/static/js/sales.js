@@ -1,4 +1,19 @@
-const root = document.querySelector("[data-sales-root]");
+function makeIdempotencyKey() {
+  const cryptoApi = globalThis.crypto;
+  if (typeof cryptoApi?.randomUUID === "function") return `sales-label-${cryptoApi.randomUUID()}`;
+  if (typeof cryptoApi?.getRandomValues !== "function") throw new Error("当前浏览器无法安全生成请求编号，请刷新页面或更换浏览器。");
+  const bytes = cryptoApi.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("");
+  return `sales-label-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function scheduleObjectUrlRelease(objectUrl) {
+  globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(objectUrl), 1000);
+}
+
+const root = globalThis.document?.querySelector("[data-sales-root]");
 
 if (root) {
   const selectors = {
@@ -37,6 +52,7 @@ if (root) {
     shipped: "已发出", in_transit: "运输中", out_for_delivery: "派送中", delivered: "已送达",
     not_delivered: "未送达", returned: "已退回", delayed: "运输延迟", unknown: "未知状态",
     ready_to_print: "待打印面单", printed: "面单已生成", picked_up: "承运商已揽收", authorized_by_carrier: "承运商已接收", in_hub: "已到分拨中心",
+    dropped_off: "已投递至网点",
     drop_off: "门店投递", xd_drop_off: "投递后转运", cross_docking: "集运转运", self_service: "自助配送", fulfillment: "平台仓配", custom: "自定义物流", on_time: "时效正常",
     approved: "已批准", pending: "待处理", in_process: "处理中", rejected: "已拒绝", refunded: "已退款",
   };
@@ -45,7 +61,7 @@ if (root) {
     dateRangeExplicit: false,
     pages: { pending: 1, all: 1 }, rows: { pending: [], all: [] }, totals: { pending: null, all: null },
     controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), accountsController: null,
-    lastLabelFocus: null,
+    lastLabelFocus: null, labelRequestIds: [], labelRequestIsBatch: false,
   };
 
   const fields = () => Object.fromEntries(new FormData(selectors.form).entries());
@@ -130,6 +146,7 @@ if (root) {
       sales_sync_incomplete: "本地快照仍在同步，稍后可重试。",
       export_limit: "结果较多，请缩小日期范围或添加筛选后导出。",
       shipment_not_found: "有已选包裹已不在当前快照中，请刷新列表后重试。",
+      label_not_ready: "包裹状态已变化，当前不能下载面单；刷新后查看最新状态。",
       write_disabled: "系统当前处于只读维护模式，暂不能下载运单。",
       web_only: "运单仅可从浏览器操作。",
       csrf_expired: "页面已停留较久，请刷新页面后重新选择包裹下载。",
@@ -206,6 +223,17 @@ if (root) {
     if (["cancelled", "canceled", "rejected", "not_delivered", "returned", "delayed"].includes(normalized)) return "bad";
     if (["ready_to_ship", "handling", "pending", "in_process", "shipped", "in_transit", "out_for_delivery"].includes(normalized)) return "warning";
     return "neutral";
+  }
+  function labelDownloadReason(shipment) {
+    const status = String(shipment?.status || "").toLowerCase();
+    const substatus = String(shipment?.substatus || "").toLowerCase();
+    const logistics = String(shipment?.logistic_type || "").toLowerCase();
+    const supportedLogistics = new Set(["drop_off", "xd_drop_off", "cross_docking", "self_service"]);
+    if (substatus === "dropped_off") return "已投递至网点，无法下载面单";
+    if (status !== "ready_to_ship") return `${statusLabel(status)}，当前不能下载面单`;
+    if (!["ready_to_print", "printed"].includes(substatus)) return "面单尚未准备好";
+    if (String(shipment?.mode || "").toLowerCase() !== "me2" || !supportedLogistics.has(logistics) || logistics === "fulfillment") return "物流方式不支持下载面单";
+    return "";
   }
   function addBadgeCell(row, value) {
     const td = document.createElement("td");
@@ -354,11 +382,7 @@ if (root) {
       checkboxCell.className = "sales-select-col";
       const logistics = String(shipment.logistic_type || "").toLowerCase();
       const substatus = String(shipment.substatus || "").toLowerCase();
-      const supportedLogistics = new Set(["drop_off", "xd_drop_off", "cross_docking", "self_service"]);
-      let labelReason = "";
-      if (String(shipment.status || "").toLowerCase() !== "ready_to_ship") labelReason = "状态不可下载";
-      else if (!["ready_to_print", "printed"].includes(substatus)) labelReason = "标签状态不可用";
-      else if (String(shipment.mode || "").toLowerCase() !== "me2" || !supportedLogistics.has(logistics) || logistics === "fulfillment") labelReason = "物流方式不支持";
+      const labelReason = labelDownloadReason(shipment);
       const selectable = !labelReason && Boolean(id);
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
@@ -387,8 +411,31 @@ if (root) {
       idText.textContent = `包裹 ${id || "—"}`;
       const sub = document.createElement("span");
       sub.className = "sales-subline";
-      sub.textContent = `${orderIds.length} 笔订单 · ${itemSummary(shipment.item_rows)} 件商品`;
+      sub.textContent = orderIds.length === 1
+        ? `订单 ${orderIds[0]} · ${itemSummary(shipment.item_rows)} 件商品`
+        : `${orderIds.length} 笔订单（${orderIds.join("、")}）· ${itemSummary(shipment.item_rows)} 件商品`;
       idsCell.append(idText, sub);
+      const relatedOrders = Array.isArray(shipment.orders) ? shipment.orders : orderIds.map((orderId) => ({ order_id: orderId }));
+      const orderTime = document.createElement("span");
+      orderTime.className = "sales-subline sales-order-time";
+      if (relatedOrders.length === 1) {
+        orderTime.textContent = `下单时间 ${fmtDate(relatedOrders[0].date_created)}`;
+      } else if (relatedOrders.length > 1) {
+        const range = shipment.order_time_range || {};
+        orderTime.textContent = range.earliest && range.latest
+          ? `下单时间 ${fmtDate(range.earliest)} — ${fmtDate(range.latest)}`
+          : "订单下单时间待同步";
+      } else orderTime.textContent = "订单下单时间待同步";
+      idsCell.append(orderTime);
+      const singleDownload = document.createElement("button");
+      singleDownload.type = "button";
+      singleDownload.className = "sales-inline-label button button-secondary";
+      singleDownload.textContent = "下载面单";
+      singleDownload.disabled = Boolean(labelReason) || !id;
+      if (labelReason || !id) singleDownload.title = labelReason || "包裹编号缺失";
+      singleDownload.setAttribute("aria-label", `为包裹 ${id} 下载面单`);
+      singleDownload.addEventListener("click", () => openLabelDialog([id], { batch: false }));
+      idsCell.append(singleDownload);
       row.append(idsCell);
       addBadgeCell(row, shipment.substatus || shipment.status);
       cell(row, statusLabel(shipment.logistic_type), "");
@@ -413,6 +460,12 @@ if (root) {
           orderLine.className = "muted";
           orderLine.textContent = `关联订单：${orderIds.join("、")}`;
           detail.content.append(orderLine);
+        }
+        for (const order of relatedOrders) {
+          const orderTimeLine = document.createElement("p");
+          orderTimeLine.className = "muted sales-order-time-detail";
+          orderTimeLine.textContent = `订单 ${order.order_id} · 下单时间：${fmtDate(order.date_created)}`;
+          detail.content.append(orderTimeLine);
         }
         renderItems(shipment.item_rows, detail.content);
         renderTimeline(shipment.history, detail.content);
@@ -440,11 +493,14 @@ if (root) {
       const orderId = document.createElement("span");
       orderId.className = "sales-order-id";
       orderId.textContent = `订单 ${id}`;
+      const orderCreatedAt = document.createElement("span");
+      orderCreatedAt.className = "sales-subline sales-order-time";
+      orderCreatedAt.textContent = `下单时间 ${fmtDate(order.date_created)}`;
       const shipment = document.createElement("span");
       shipment.className = "sales-subline";
       const associationUnknown = Array.isArray(order.warnings) && order.warnings.includes("shipment_association_unavailable");
       shipment.textContent = associationUnknown ? "物流关联查询未完成" : order.shipment_id ? `包裹 ${order.shipment_id}` : "尚无关联包裹";
-      identity.append(orderId, shipment);
+      identity.append(orderId, orderCreatedAt, shipment);
       row.append(identity);
       const paymentStatuses = [...new Set((order.payments || []).map((payment) => payment.status).filter(Boolean))];
       addBadgeCell(row, paymentStatuses.length ? paymentStatuses.join("、") : "付款状态待同步");
@@ -479,6 +535,15 @@ if (root) {
         const label = document.createElement("strong");
         label.textContent = `包裹 ${text(shipment.shipment_id)} · ${statusLabel(shipment.substatus || shipment.status)}`;
         section.append(label);
+        const downloadReason = labelDownloadReason(shipment);
+        const labelDownload = document.createElement("button");
+        labelDownload.type = "button";
+        labelDownload.className = "sales-inline-label button button-secondary";
+        labelDownload.textContent = "下载面单";
+        labelDownload.disabled = Boolean(downloadReason) || !shipment.shipment_id;
+        if (downloadReason) labelDownload.title = downloadReason;
+        labelDownload.addEventListener("click", () => openLabelDialog([String(shipment.shipment_id)], { batch: false }));
+        section.append(labelDownload);
         renderTimeline(shipment.history, section);
         if (shipment.tracking_number) {
           const tracking = document.createElement("p");
@@ -719,19 +784,22 @@ if (root) {
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    URL.revokeObjectURL(objectUrl);
+    scheduleObjectUrlRelease(objectUrl);
   }
-  function openLabelDialog() {
-    const ids = [...state.selectedShipments];
+  function openLabelDialog(ids = [...state.selectedShipments], { batch = true } = {}) {
+    if (!Array.isArray(ids)) ids = [...state.selectedShipments];
+    ids = [...new Set(ids.map(String).filter(Boolean))];
     if (!ids.length || ids.length > 50) return;
+    state.labelRequestIds = ids;
+    state.labelRequestIsBatch = batch;
     selectors.lastLabelFocus = document.activeElement;
-    selectors.dialogMessage.textContent = `将为账号“${accountName()}”中所选的 ${ids.length} 个待发货包裹请求运单 PDF。平台会在本次明确确认后返回文件。`;
+    selectors.dialogMessage.textContent = `将为账号“${accountName()}”中的 ${ids.length} 个包裹请求运单 PDF。仅在本次明确确认后请求：${ids.join("、")}。`;
     selectors.dialog.hidden = false;
     selectors.dialogConfirm.disabled = false;
     selectors.dialogCancel.focus();
   }
   async function confirmLabels() {
-    const ids = [...state.selectedShipments];
+    const ids = [...state.labelRequestIds];
     if (!ids.length || ids.length > 50) return;
     selectors.dialogConfirm.disabled = true;
     selectors.dialogCancel.disabled = true;
@@ -742,7 +810,7 @@ if (root) {
         headers: {
           "Content-Type": "application/json",
           "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || "",
-          "Idempotency-Key": `sales-label-${crypto.randomUUID()}`,
+          "Idempotency-Key": makeIdempotencyKey(),
         },
         body: JSON.stringify({ account_key: state.accountKey, shipment_ids: ids }),
       });
@@ -758,9 +826,11 @@ if (root) {
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      URL.revokeObjectURL(objectUrl);
+      scheduleObjectUrlRelease(objectUrl);
       selectors.dialog.hidden = true;
-      state.selectedShipments.clear();
+      if (state.labelRequestIsBatch) state.selectedShipments.clear();
+      state.labelRequestIds = [];
+      state.labelRequestIsBatch = false;
       renderShipmentRows(state.rows.pending);
       updateLabelButton();
       selectors.lastLabelFocus?.focus();
@@ -867,6 +937,8 @@ if (root) {
   selectors.labelButton.addEventListener("click", openLabelDialog);
   selectors.dialogCancel.addEventListener("click", () => {
     selectors.dialog.hidden = true;
+    state.labelRequestIds = [];
+    state.labelRequestIsBatch = false;
     selectors.dialogConfirm.disabled = false;
     selectors.dialogCancel.disabled = false;
     selectors.lastLabelFocus?.focus();
@@ -899,3 +971,5 @@ if (root) {
   }));
   if (!isMachine) loadAccounts();
 }
+
+if (typeof module !== "undefined" && module.exports) module.exports = { makeIdempotencyKey, scheduleObjectUrlRelease };
