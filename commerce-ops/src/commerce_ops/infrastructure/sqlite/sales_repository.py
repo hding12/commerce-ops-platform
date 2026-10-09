@@ -191,7 +191,7 @@ class SQLiteSalesRepository:
             # Count, page rows, and picture joins share a single read snapshot.
             with _read_snapshot(conn):
                 total = int(conn.execute(f"SELECT count(*) FROM sales_orders WHERE {clause}", params).fetchone()[0])
-                rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY {date_column} DESC,order_id LIMIT ? OFFSET ?",
+                rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY date_created DESC,order_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()
                 items = []
                 for row in rows:
@@ -237,15 +237,15 @@ class SQLiteSalesRepository:
                 raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
             where.append(_shipment_bucket_sql(bucket)); params.extend(_bucket_params(bucket, now or datetime.now(timezone.utc)))
         if search:
-            where.append("(instr(lower(shipment_id),lower(?))>0 OR instr(lower(coalesce(tracking_number,'')),lower(?))>0 OR instr(lower(coalesce(substatus,'')),lower(?))>0 OR EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND instr(lower(o.item_rows_json),lower(?))>0))")
-            params.extend((search, search, search, search))
+            where.append("(instr(lower(shipment_id),lower(?))>0 OR instr(lower(coalesce(tracking_number,'')),lower(?))>0 OR instr(lower(coalesce(substatus,'')),lower(?))>0 OR EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND (instr(lower(o.order_id),lower(?))>0 OR instr(lower(o.item_rows_json),lower(?))>0)))")
+            params.extend((search, search, search, search, search))
         clause = " AND ".join(where)
         conn = self._database.connect()
         try:
             # Export requests use one oversized page; keep count and rows on one snapshot.
             with _read_snapshot(conn):
                 total = int(conn.execute(f"SELECT count(*) FROM sales_shipments WHERE {clause}", params).fetchone()[0])
-                rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY CASE lower(status) WHEN 'ready_to_ship' THEN 0 WHEN 'handling' THEN 1 WHEN 'shipped' THEN 2 ELSE 3 END,last_updated DESC,shipment_id LIMIT ? OFFSET ?",
+                rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY (SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) IS NULL,(SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,shipment_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()
                 items = [self._with_shipment_orders(conn, self._decode_shipment(row)) for row in rows]
                 return {"items": items, "page": page, "page_size": page_size, "total": total}
@@ -392,12 +392,62 @@ class SQLiteSalesRepository:
         finally:
             conn.close()
 
+    def record_shipment_contents(self, account_key: str, shipment_id: str, *,
+                                 manifest: Sequence[Mapping[str, Any]] | None, outcome: str,
+                                 observed_at: datetime | None, attempted_at: datetime,
+                                 context: ExecutionContext, write_gate: object) -> None:
+        account = self._token(account_key, "account_key")
+        shipment = self._token(shipment_id, "shipment_id")
+        if outcome not in {"available", "unavailable", "invalid"}:
+            raise InvalidArgumentError("contents outcome is invalid", details={"reason": "invalid_outcome"})
+        if outcome == "available" and (manifest is None or observed_at is None):
+            raise InvalidArgumentError("available contents require an observation", details={"reason": "invalid_contents"})
+        if outcome != "available" and manifest is not None:
+            raise InvalidArgumentError("failed contents cannot replace the manifest", details={"reason": "invalid_contents"})
+        clean_manifest = None
+        if manifest is not None:
+            if isinstance(manifest, (str, bytes)) or not isinstance(manifest, Sequence):
+                raise InvalidArgumentError("manifest is invalid", details={"reason": "invalid_contents"})
+            clean_manifest = []
+            for line in manifest:
+                if not isinstance(line, Mapping):
+                    raise InvalidArgumentError("manifest line is invalid", details={"reason": "invalid_contents"})
+                item = self._token(line.get("item_id"), "item_id")
+                variation_value = line.get("variation_id")
+                variation = None if variation_value is None else self._token(variation_value, "variation_id")
+                quantity = line.get("quantity")
+                if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+                    raise InvalidArgumentError("manifest quantity is invalid", details={"reason": "invalid_quantity"})
+                clean_manifest.append({"item_id": item, "variation_id": variation, "quantity": quantity})
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                exists = conn.execute("SELECT 1 FROM sales_shipments WHERE account_key=? AND shipment_id=?",
+                                      (account, shipment)).fetchone()
+                if exists is None:
+                    raise NotFoundError("Sales shipment was not found", details={"reason": "shipment_not_found"})
+                if outcome == "available":
+                    conn.execute("INSERT INTO sales_shipment_contents(account_key,shipment_id,manifest_json,observed_at,last_attempt_at,last_outcome) VALUES(?,?,?,?,?,'available') ON CONFLICT(account_key,shipment_id) DO UPDATE SET manifest_json=excluded.manifest_json,observed_at=excluded.observed_at,last_attempt_at=excluded.last_attempt_at,last_outcome='available'",
+                                 (account, shipment, self._json(clean_manifest), encode_datetime(observed_at), encode_datetime(attempted_at)))
+                else:
+                    conn.execute("INSERT INTO sales_shipment_contents(account_key,shipment_id,manifest_json,observed_at,last_attempt_at,last_outcome) VALUES(?,?,NULL,NULL,?,?) ON CONFLICT(account_key,shipment_id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_outcome=excluded.last_outcome",
+                                 (account, shipment, encode_datetime(attempted_at), outcome))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def load_shipment(self, account_key: str, shipment_id: str) -> dict[str, Any] | None:
         account, shipment = self._token(account_key, "account_key"), self._token(shipment_id, "shipment_id")
         conn = self._database.connect()
         try:
-            row = conn.execute("SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE account_key=? AND shipment_id=?", (account, shipment)).fetchone()
-            return self._decode_shipment(row) if row else None
+            with _read_snapshot(conn):
+                row = conn.execute("SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE account_key=? AND shipment_id=?", (account, shipment)).fetchone()
+                return self._with_shipment_orders(conn, self._decode_shipment(row)) if row else None
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         except (ValueError, TypeError) as exc:
@@ -629,6 +679,8 @@ class SQLiteSalesRepository:
         order_times = [order["date_created"] for order in orders if order.get("date_created")]
         shipment["orders"] = [{"order_id": order["order_id"], "date_created": order["date_created"]}
                                for order in orders]
+        shipment["_contents_orders"] = [{"order_id": order["order_id"], "status": order["status"],
+                                         "payments": order["payments"]} for order in orders]
         shipment["order_time_range"] = {"earliest": min(order_times) if order_times else None,
                                         "latest": max(order_times) if order_times else None}
         aggregate: list[dict[str, Any]] = []
@@ -638,6 +690,13 @@ class SQLiteSalesRepository:
                 item["order_id"] = order["order_id"]
                 aggregate.append(item)
         shipment["item_rows"] = aggregate
+        row = conn.execute("SELECT manifest_json,observed_at,last_attempt_at,last_outcome FROM sales_shipment_contents WHERE account_key=? AND shipment_id=?",
+                           (shipment["account_key"], shipment["shipment_id"])).fetchone()
+        if row is not None:
+            shipment["_contents_observation"] = {
+                "manifest": json.loads(str(row[0])) if row[0] is not None else None,
+                "observed_at": row[1], "last_attempt_at": row[2], "last_outcome": str(row[3]),
+            }
         return shipment
 
     @staticmethod

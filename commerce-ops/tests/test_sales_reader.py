@@ -106,6 +106,40 @@ def test_order_and_shipment_reject_other_seller_and_history_is_sanitized():
     assert exc.value.code == "shipment_not_owned"
 
 
+def test_shipment_contents_requires_complete_owned_response_and_normalizes_minimal_lines():
+    parent = {"id": 88, "origin": {"sender_id": 7}, "sender": {"id": 7}}
+    rows = [{"item_id": "MLC-1", "variation_id": 12, "quantity": 2, "title": "private"},
+            {"item_id": "MLC-1", "variation_id": None, "quantity": 1, "sender_id": 7}]
+    reader_, transport, _ = reader([response({"id": 7}), response(parent), response(rows)])
+    normalized = reader_.fetch_shipment_items(account(), "88")
+    assert normalized == [
+        {"item_id": "MLC-1", "variation_id": "12", "quantity": 2},
+        {"item_id": "MLC-1", "variation_id": None, "quantity": 1},
+    ]
+    assert "private" not in repr(normalized)
+    assert transport.calls[-1]["url"].endswith("/shipments/88/items")
+    assert all(call["method"] == "GET" and call["body"] is None for call in transport.calls)
+
+    reader_, _, _ = reader([response({"id": 7}), response(parent), response(rows, status=206)])
+    with pytest.raises(MercadoSalesReaderError):
+        reader_.fetch_shipment_items(account(), "88")
+
+    reader_, _, _ = reader([response({"id": 7}), response(parent),
+                            response({"items": rows, "paging": {"total": 9, "offset": 0, "limit": 2}})])
+    with pytest.raises(MercadoSalesReaderError):
+        reader_.fetch_shipment_items(account(), "88")
+
+    reader_, _, _ = reader([response({"id": 7}), response({"id": 88, "origin": {"sender_id": 7}}),
+                            response([{**rows[0], "sender_id": 8}])])
+    with pytest.raises(MercadoSalesReaderError):
+        reader_.fetch_shipment_items(account(), "88")
+
+    reader_, _, _ = reader([response({"id": 7}), response(parent),
+                            response([{**rows[0], "quantity": True}])])
+    with pytest.raises(MercadoSalesReaderError):
+        reader_.fetch_shipment_items(account(), "88")
+
+
 def test_item_picture_uses_only_exact_variation_picture_ids():
     body = {"id": "MLC123", "seller_id": 7, "pictures": [
         {"id": "wrong", "secure_url": "https://http2.mlstatic.com/wrong.jpg"},
@@ -443,6 +477,9 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
         response([{"status": "ready_to_ship", "substatus": "ready_to_print", "date": "2026-10-09T08:20:00Z"}]),
         response({"expected_date": "2026-10-09T16:00:00Z", "status": "on_time"}),
         response({"id": 7}),
+        response(api_shipment),
+        response([{"item_id": "MLC123", "variation_id": 7, "quantity": 2}]),
+        response({"id": 7}),
         response(api_item),
     ])
     reader_ = MercadoSalesReader(Tokens(), transport)
@@ -457,7 +494,7 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert transport.calls[3]["headers"]["x-format-new"] == "true"
     assert transport.calls[4]["url"].endswith("/shipments/500/history")
     assert transport.calls[5]["url"].endswith("/shipments/500/sla")
-    assert transport.calls[7]["url"].endswith("/items/MLC123")
+    assert transport.calls[10]["url"].endswith("/items/MLC123")
 
     editor = contracts.ExecutionContext("editor", contracts.Source.WEB,
                                         contracts.capabilities_for_role(contracts.Role.EDITOR))
@@ -476,6 +513,9 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert shipment["shipment_id"] == "500" and shipment["logistic_type"] == "self_service"
     assert shipment["mode"] == "me2" and shipment["expected_dispatch_date"] == "2026-10-09T16:00:00.000000+00:00"
     assert shipment["history"][0]["substatus"] == "ready_to_print"
+    assert shipment["contents_check"]["status"] == "complete"
+    assert shipment["contents_check"]["platform_line_count"] == 1
+    assert transport.calls[8]["url"].endswith("/shipments/500/items")
     detail = service.detail(editor, "synthetic-shop", "9007199254740993")
     assert detail["shipment"]["shipment_id"] == "500"
     assert detail["pictures"] == [{"item_id": "MLC123", "variation_id": "7",

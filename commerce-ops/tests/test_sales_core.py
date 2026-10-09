@@ -51,6 +51,9 @@ class _Gateway:
         self.pages = list(pages)
         self.calls = []
         self.shipment_calls = []
+        self.contents_calls = []
+        self.contents = []
+        self.contents_error = None
         self.picture_calls = []
         self.fail_second = False
         self.label_error = None
@@ -73,6 +76,12 @@ class _Gateway:
         return {"status": "ready_to_ship", "date_created": "2026-10-09T08:00:00Z",
                 "last_updated": "2026-10-09T08:00:00Z", "expected_dispatch_date": "2026-10-09T12:00:00Z",
                 "logistic_type": "self_service", "history": []}
+
+    def fetch_shipment_items(self, account, shipment_id):
+        self.contents_calls.append(shipment_id)
+        if self.contents_error is not None:
+            raise self.contents_error
+        return list(self.contents)
 
     def fetch_item_picture(self, account, item_id, variation_id=None):
         self.picture_calls.append((item_id, variation_id))
@@ -226,6 +235,146 @@ def test_shipments_include_order_items_and_refresh_queue_advances_fairly(runtime
     assert shipment["order_ids"] == ["1"]
     assert shipment["item_rows"][0]["order_id"] == "1"
     assert shipment["item_rows"][0]["quantity"] == 2
+
+
+def test_shipment_contents_check_recomputes_against_current_orders_and_expires(runtime):
+    db, account, repo = runtime
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    first = {**_order("101", shipment_id="PACK"), "account_key": "acct-1"}
+    second = {**_order("102", shipment_id="PACK"), "account_key": "acct-1",
+              "item_rows": [
+                  {**_order("x")["item_rows"][0], "variation_id": "7", "quantity": 3},
+                  {**_order("x")["item_rows"][0], "variation_id": "8", "quantity": 1},
+              ]}
+    repo.upsert_orders("acct-1", [first, second], now, context=_worker(), write_gate=_Gate())
+    repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": "PACK", "status": "shipped",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         now, context=_worker(), write_gate=_Gate())
+    repo.record_shipment_contents("acct-1", "PACK", manifest=[
+        {"item_id": "MLC123", "variation_id": "7", "quantity": 5},
+        {"item_id": "MLC123", "variation_id": "8", "quantity": 1},
+    ], outcome="available", observed_at=now, attempted_at=now, context=_worker(), write_gate=_Gate())
+    service = _service(account, repo, _Gateway(), clock=lambda: now)
+    other_account = ChannelAccount(Channel.MERCADO_LIBRE, "acct-2", "Synthetic other", "fake-ref-2")
+    SQLiteChannelAccountRepository(db).create(other_account)
+    other_order = {**_order("201", shipment_id="PACK"), "account_key": "acct-2"}
+    repo.upsert_orders("acct-2", [other_order], now, context=_worker(), write_gate=_Gate())
+    repo.upsert_shipment("acct-2", {"account_key": "acct-2", "shipment_id": "PACK", "status": "shipped",
+                                     "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                         now, context=_worker(), write_gate=_Gate())
+    repo.record_shipment_contents("acct-2", "PACK", manifest=[
+        {"item_id": "MLC123", "variation_id": "7", "quantity": 200},
+    ], outcome="available", observed_at=now, attempted_at=now, context=_worker(), write_gate=_Gate())
+    before_check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert before_check["status"] == "complete"
+    assert before_check["platform_line_count"] == 2 and before_check["local_line_count"] == 3
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check == {"status": "complete", "checked_at": "2026-10-09T12:00:00.000000+00:00",
+                     "platform_line_count": 2, "local_line_count": 3, "issues": []}
+
+    changed = {**second, "status": "cancelled", "date_last_updated": "2026-10-09T11:30:00Z",
+               "item_rows": [{**second["item_rows"][0], "quantity": 4}, second["item_rows"][1]]}
+    repo.upsert_orders("acct-1", [changed], now + timedelta(minutes=1), context=_worker(), write_gate=_Gate())
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "mismatch"
+    assert set(check["issues"]) == {"quantity_mismatch", "order_cancelled", "order_not_paid"}
+    assert check["checked_at"] == "2026-10-09T12:00:00.000000+00:00"
+
+    refunded = {**changed, "status": "paid", "date_last_updated": "2026-10-09T11:45:00Z",
+                "payments": [{"status": "partially_refunded"}]}
+    repo.upsert_orders("acct-1", [refunded], now + timedelta(minutes=2), context=_worker(), write_gate=_Gate())
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "mismatch" and "order_not_paid" in check["issues"]
+
+    stale_service = _service(account, repo, _Gateway(), clock=lambda: now + timedelta(minutes=16))
+    check = stale_service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "stale" and "contents_stale" in check["issues"]
+
+    repo.record_shipment_contents("acct-1", "PACK", manifest=None, outcome="unavailable", observed_at=None,
+                                  attempted_at=now + timedelta(minutes=17), context=_worker(), write_gate=_Gate())
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "unavailable" and "contents_unavailable" in check["issues"]
+
+    repo.record_shipment_contents("acct-1", "PACK", manifest=None, outcome="invalid", observed_at=None,
+                                  attempted_at=now + timedelta(minutes=17), context=_worker(), write_gate=_Gate())
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "unavailable" and "contents_invalid" in check["issues"]
+
+    repo.record_shipment_contents("acct-1", "PACK", manifest=[
+        {"item_id": "MLC123", "variation_id": "7", "quantity": 5},
+        {"item_id": "MLC123", "variation_id": "8", "quantity": 1},
+    ], outcome="available", observed_at=now + timedelta(seconds=1), attempted_at=now,
+       context=_worker(), write_gate=_Gate())
+    check = service.shipments(_editor(), "acct-1")["items"][0]["contents_check"]
+    assert check["status"] == "stale" and "contents_stale" in check["issues"]
+
+
+def test_sales_order_and_shipment_recent_order_sort_is_independent_of_date_filter_field(runtime):
+    db, account, repo = runtime
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    orders = [
+        {**_order("old", shipment_id="PACK-A"), "account_key": "acct-1",
+         "date_created": "2026-10-01T08:00:00Z", "date_closed": "2026-10-09T09:00:00Z"},
+        {**_order("new", shipment_id="PACK-B"), "account_key": "acct-1",
+         "date_created": "2026-10-08T08:00:00Z", "date_closed": "2026-10-01T09:00:00Z"},
+        {**_order("pack-old", shipment_id="PACK-C"), "account_key": "acct-1",
+         "date_created": "2026-10-02T08:00:00Z"},
+        {**_order("pack-new", shipment_id="PACK-C"), "account_key": "acct-1",
+         "date_created": "2026-10-09T08:00:00Z"},
+        {**_order("no-date", shipment_id=None), "account_key": "acct-1", "date_created": None},
+    ]
+    repo.upsert_orders("acct-1", orders, now, context=_worker(), write_gate=_Gate())
+    for shipment_id in ("PACK-A", "PACK-B", "PACK-C", "NO-ORDER"):
+        repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": shipment_id,
+                                         "status": "shipped", "last_updated": "2026-10-09T11:00:00Z", "history": []},
+                             now, context=_worker(), write_gate=_Gate())
+    result = repo.query_orders("acct-1", date_from=None, date_to=None, date_field="date_closed",
+                               statuses=None, payment_status=None, logistic_type=None, bucket=None,
+                               search=None, page=1, page_size=20, now=now)
+    assert [row["order_id"] for row in result["items"]] == ["pack-new", "new", "pack-old", "old", "no-date"]
+    shipment_result = repo.query_shipments("acct-1", statuses=None, workbench_only=False,
+                                           date_from=None, date_to=None, date_field="date_closed",
+                                           logistic_type=None, bucket=None, search=None, page=1,
+                                           page_size=20, now=now)
+    assert [row["shipment_id"] for row in shipment_result["items"]] == ["PACK-C", "PACK-B", "PACK-A", "NO-ORDER"]
+    searched = repo.query_shipments("acct-1", statuses=None, workbench_only=False, search="pack-new",
+                                    page=1, page_size=20, now=now)
+    assert [row["shipment_id"] for row in searched["items"]] == ["PACK-C"]
+
+
+def test_schema_28_is_additive_and_preserves_schema_27_sales_rows(tmp_path, monkeypatch):
+    from commerce_ops.infrastructure.sqlite import migrations as migrations_module
+
+    database = SQLiteDatabase(tmp_path / "schema-28.sqlite")
+    registered = migrations_module.get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registered[:27])
+    assert database.migrate()[-1] == 27
+    account = ChannelAccount(Channel.MERCADO_LIBRE, "acct-old", "Synthetic", "fake-ref")
+    SQLiteChannelAccountRepository(database).create(account)
+    repo = SQLiteSalesRepository(database)
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    repo.upsert_orders("acct-old", [{**_order("legacy", shipment_id="OLD"), "account_key": "acct-old"}],
+                       now, context=_worker(), write_gate=_Gate())
+    before = repo.get_order("acct-old", "legacy")
+    conn = database.connect()
+    try:
+        migration_27_before = tuple(conn.execute("SELECT name,checksum FROM schema_migrations WHERE version=27").fetchone())
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registered)
+    assert database.migrate()[-1] == 28
+    after = repo.get_order("acct-old", "legacy")
+    conn = database.connect()
+    try:
+        migration_27_after = tuple(conn.execute("SELECT name,checksum FROM schema_migrations WHERE version=27").fetchone())
+        contents_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_shipment_contents'").fetchone()
+        contents_rows = conn.execute("SELECT count(*) FROM sales_shipment_contents").fetchone()[0]
+    finally:
+        conn.close()
+    assert after == before
+    assert migration_27_after == migration_27_before
+    assert contents_table is not None and contents_rows == 0
 
 
 def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime):

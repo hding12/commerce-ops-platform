@@ -21,6 +21,7 @@ from mercado_ops.adapters.v2.transport import HttpFailure, TransportFailure
 
 _ROOT = "https://api.mercadolibre.com"
 _MAX_PAGE = 50
+_MAX_SHIPMENT_ITEMS = 1000
 _MAX_CALLS = 160
 _MAX_SECONDS = 45.0
 _MAX_REQUEST_SECONDS = 10.0
@@ -208,6 +209,60 @@ class MercadoSalesReader:
             result["warnings"] = warnings
         return result
 
+    def fetch_shipment_items(self, account: object, shipment_id: object) -> list[dict[str, Any]]:
+        """Read a complete, seller-scoped shipment manifest with no upstream payload leakage."""
+        self._validate_account(account)
+        shipment_id = _safe_numeric_id(shipment_id)
+        run = self._run(account)
+        seller = self._seller(run)
+        parent = self._get_complete_json(run, f"/shipments/{shipment_id}")
+        if not isinstance(parent, Mapping) or _scalar_id(parent.get("id")) != shipment_id:
+            raise MercadoSalesReaderError("invalid_shipment_response")
+        if _shipment_owner(parent) != seller or _sender_mismatch(parent, seller):
+            raise MercadoSalesReaderError("shipment_not_owned")
+
+        raw = self._get_complete_json(run, f"/shipments/{shipment_id}/items")
+        if isinstance(raw, list):
+            rows = raw
+        elif isinstance(raw, Mapping):
+            rows = raw.get("items", raw.get("shipment_items"))
+            paging = raw.get("paging")
+            if paging is not None:
+                if not isinstance(paging, Mapping):
+                    raise MercadoSalesReaderError("invalid_contents_response")
+                total, offset, limit = paging.get("total"), paging.get("offset", 0), paging.get("limit")
+                limit_invalid = (limit is not None and
+                                 (isinstance(limit, bool) or not isinstance(limit, int)
+                                  or not isinstance(rows, list) or limit < len(rows)))
+                if (isinstance(total, bool) or not isinstance(total, int) or total < 0
+                        or isinstance(offset, bool) or not isinstance(offset, int) or offset != 0
+                        or limit_invalid
+                        or paging.get("next") not in (None, "")
+                        or total != len(rows)):
+                    raise MercadoSalesReaderError("incomplete_contents_response")
+            if raw.get("next") not in (None, "") or ("has_more" in raw and raw.get("has_more") is not False):
+                raise MercadoSalesReaderError("incomplete_contents_response")
+        else:
+            rows = None
+        if not isinstance(rows, list):
+            raise MercadoSalesReaderError("invalid_contents_response")
+        if len(rows) > _MAX_SHIPMENT_ITEMS:
+            raise MercadoSalesReaderError("incomplete_contents_response")
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping) or _sender_mismatch(row, seller):
+                raise MercadoSalesReaderError("invalid_contents_response")
+            item = row.get("item") if isinstance(row.get("item"), Mapping) else {}
+            raw_item_id = row.get("item_id", item.get("id"))
+            raw_variation = row.get("variation_id", item.get("variation_id"))
+            item_id = _safe_id(raw_item_id)
+            variation_id = _safe_id(raw_variation) if raw_variation is not None else None
+            quantity = row.get("quantity")
+            if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+                raise MercadoSalesReaderError("invalid_contents_response")
+            result.append({"item_id": item_id, "variation_id": variation_id, "quantity": quantity})
+        return result
+
     def fetch_item_picture(self, account: object, item_id: object, variation_id: object | None = None) -> dict[str, Any]:
         self._validate_account(account)
         item_id = _safe_id(item_id)
@@ -331,6 +386,18 @@ class MercadoSalesReader:
             return json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise MercadoSalesReaderError("invalid_json_response") from None
+
+    def _get_complete_json(self, run: dict[str, Any], path: str) -> Any:
+        response = self._request(self._transport, run, _ROOT + path)
+        if getattr(response, "status", None) != 200:
+            raise MercadoSalesReaderError("incomplete_contents_response", http_status=getattr(response, "status", None))
+        body = getattr(response, "body_bytes", b"")
+        if not isinstance(body, bytes) or len(body) > _MAX_JSON_BYTES:
+            raise MercadoSalesReaderError("invalid_contents_response")
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise MercadoSalesReaderError("invalid_contents_response") from None
 
     def _request(self, transport: object, run: dict[str, Any], url: str, *, label: bool = False):
         run["calls"] += 1
@@ -498,6 +565,22 @@ def _shipment_owner(shipment: Mapping[str, Any]) -> str | None:
     sender = shipment.get("sender") if isinstance(shipment.get("sender"), dict) else {}
     return (_scalar_id(origin.get("sender_id")) or _scalar_id(shipment.get("sender_id"))
             or _scalar_id(sender.get("id")))
+
+
+def _sender_mismatch(value: Mapping[str, Any], seller_id: str) -> bool:
+    """An absent sender is allowed only after the parent shipment was verified."""
+    candidates: list[object] = []
+    if "sender_id" in value:
+        candidates.append(value.get("sender_id"))
+    if "sender" in value:
+        sender = value.get("sender")
+        if not isinstance(sender, Mapping) or "id" not in sender:
+            return True
+        candidates.append(sender.get("id"))
+    for candidate in candidates:
+        if _scalar_id(candidate) != seller_id:
+            return True
+    return False
 
 
 def _http_code(status: int) -> str:

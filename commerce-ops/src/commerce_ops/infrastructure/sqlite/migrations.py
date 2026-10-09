@@ -279,6 +279,7 @@ from commerce_ops.application.contracts.errors import ConfigurationError
 from ._time import encode_datetime
 from .ads_read_migration import ADS_READ_MIGRATION
 from .sales_migration import SALES_MIGRATION
+from .sales_picking_migration import SALES_PICKING_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
 
@@ -4360,6 +4361,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         ),
     ),
     SchemaMigration(version=27, name="create-sales-read-index", statements=SALES_MIGRATION),
+    SchemaMigration(version=28, name="create-sales-shipment-contents", statements=SALES_PICKING_MIGRATION),
 )
 
 

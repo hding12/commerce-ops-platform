@@ -31,6 +31,7 @@ _MAX_LABELS = 50
 _MAX_SHIPMENT_REFRESH = 50
 _MAX_PICTURE_REFRESH = 20
 _SYNC_BUDGET_SECONDS = 180.0
+_CONTENTS_STALE_AFTER = timedelta(minutes=15)
 _MAX_EXPORT_ROWS = 10_000
 _UNFINISHED = frozenset({"ready_to_ship", "handling", "shipped", "in_transit", "out_for_delivery", "delayed"})
 _TERMINAL = frozenset({"delivered", "cancelled", "canceled", "returned"})
@@ -51,6 +52,7 @@ class SalesGateway(Protocol):
                      limit: int = 50, updated_since: str | None = None) -> Mapping[str, Any]: ...
     def get_order(self, account: ChannelAccount, order_id: str) -> Mapping[str, Any]: ...
     def fetch_shipment(self, account: ChannelAccount, shipment_id: str) -> Mapping[str, Any]: ...
+    def fetch_shipment_items(self, account: ChannelAccount, shipment_id: str) -> Sequence[Mapping[str, Any]]: ...
     def fetch_item_picture(self, account: ChannelAccount, item_id: str,
                            variation_id: str | None = None) -> Mapping[str, Any] | None: ...
     def download_labels(self, account: ChannelAccount, shipment_ids: Sequence[str]) -> bytes: ...
@@ -81,6 +83,9 @@ class SalesStore(Protocol):
                           picture_url: str | None, attempted_at: datetime, *, context: ExecutionContext,
                           write_gate: object) -> None: ...
     def upsert_shipment(self, account_key: str, shipment: Mapping[str, Any], fetched_at: datetime, *, context: ExecutionContext, write_gate: object) -> None: ...
+    def record_shipment_contents(self, account_key: str, shipment_id: str, *, manifest: Sequence[Mapping[str, Any]] | None,
+                                 outcome: str, observed_at: datetime | None, attempted_at: datetime,
+                                 context: ExecutionContext, write_gate: object) -> None: ...
     def load_shipment(self, account_key: str, shipment_id: str) -> dict[str, Any] | None: ...
     def sync_coverage(self, account_key: str) -> dict[str, Any]: ...
     def sales_facets(self, account_key: str) -> dict[str, list[str]]: ...
@@ -104,9 +109,9 @@ class SalesService:
                                       "upsert_orders", "get_order", "query_orders", "query_shipments",
                                       "list_shipments_to_refresh", "shipment_refresh_remaining",
                                       "record_shipment_refresh_failure", "list_picture_candidate", "save_item_picture",
-                                      "upsert_shipment", "load_shipment", "list_machine_account_grants",
+                                      "upsert_shipment", "record_shipment_contents", "load_shipment", "list_machine_account_grants",
                                       "sync_coverage", "sales_facets", "record_label_event")),
-                             (gateway, ("fetch_orders", "get_order", "fetch_shipment", "fetch_item_picture", "download_labels")),
+                             (gateway, ("fetch_orders", "get_order", "fetch_shipment", "fetch_shipment_items", "fetch_item_picture", "download_labels")),
                              (write_gate, ("require_write_allowed",))):
             if any(not callable(getattr(dep, name, None)) for name in methods):
                 raise InvalidArgumentError("Sales dependency is invalid", details={"reason": "dependency_invalid"})
@@ -159,6 +164,7 @@ class SalesService:
                                              workbench_only=workbench_only, date_from=start, date_to=end,
                                              date_field=date_field, logistic_type=logistic, bucket=bucket,
                                              search=query, page=page, page_size=page_size, now=self._now())
+        result = self._with_contents_checks(result, self._now())
         return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
 
     def detail(self, context: ExecutionContext, account_key: str, order_id: str) -> dict[str, Any]:
@@ -169,6 +175,10 @@ class SalesService:
             raise NotFoundError("Sales order was not found", details={"reason": "order_not_found"})
         shipment_id = order.get("shipment_id")
         shipment = self._store.load_shipment(account.channel_account_key, shipment_id) if shipment_id else None
+        if shipment is not None:
+            shipment = self._with_contents_check(shipment, self._now())
+            for internal_key in ("order_ids", "orders", "order_time_range", "item_rows"):
+                shipment.pop(internal_key, None)
         pictures = [{"item_id": item["item_id"], "variation_id": item.get("variation_id"),
                      "url": item["picture_url"]} for item in order["item_rows"] if item.get("picture_url")]
         return {"order": order, "shipment": shipment, "pictures": pictures}
@@ -213,6 +223,8 @@ class SalesService:
             raise InvalidArgumentError("CSV export exceeds 10,000 rows; narrow the filters", details={"reason": "export_limit"})
         items = list(result["items"])
         if kind == "shipments":
+            result = self._with_contents_checks(result, self._now())
+            items = list(result["items"])
             return self._shipments_csv(items)
         if kind == "items":
             return self._items_csv(items)
@@ -245,12 +257,16 @@ class SalesService:
     def _shipments_csv(shipments: Sequence[Mapping[str, Any]]) -> str:
         output = io.StringIO(newline="")
         columns = ("shipment_id", "status", "substatus", "logistic_type", "mode", "tracking_number",
-                   "tracking_method", "date_created", "last_updated", "expected_dispatch_date", "sla_status", "order_ids", "item_count")
+                   "tracking_method", "date_created", "last_updated", "expected_dispatch_date", "sla_status", "order_ids", "item_count",
+                   "contents_status", "contents_checked_at", "contents_issues")
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
         writer.writeheader()
         for shipment in shipments:
             row = {**shipment, "order_ids": ";".join(shipment.get("order_ids", ())),
-                   "item_count": sum(item.get("quantity", 0) for item in shipment.get("item_rows", ()))}
+                   "item_count": sum(item.get("quantity", 0) for item in shipment.get("item_rows", ())),
+                   "contents_status": shipment.get("contents_check", {}).get("status", "unverified"),
+                   "contents_checked_at": shipment.get("contents_check", {}).get("checked_at"),
+                   "contents_issues": ";".join(shipment.get("contents_check", {}).get("issues", ()))}
             writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
@@ -366,6 +382,25 @@ class SalesService:
                         context=context, write_gate=self._write_gate)
                 else:
                     self._store.upsert_shipment(account_key, shipment, now, context=context, write_gate=self._write_gate)
+                    try:
+                        raw_manifest = self._gateway.fetch_shipment_items(account, shipment_id)
+                        manifest = _normalize_shipment_contents(raw_manifest)
+                    except Exception as contents_error:
+                        code = _safe_error_code(contents_error)
+                        details = getattr(contents_error, "details", {})
+                        reason = details.get("reason") if isinstance(details, Mapping) else None
+                        outcome = "invalid" if code in {
+                            "invalid_contents_response", "incomplete_contents_response", "invalid_contents",
+                            "invalid_identifier", "shipment_not_owned", "invalid_item_id", "invalid_variation_id",
+                            "invalid_quantity", "invalid_value",
+                        } or reason == "invalid_contents" else "unavailable"
+                        self._store.record_shipment_contents(
+                            account_key, shipment_id, manifest=None, outcome=outcome, observed_at=None,
+                            attempted_at=now, context=context, write_gate=self._write_gate)
+                    else:
+                        self._store.record_shipment_contents(
+                            account_key, shipment_id, manifest=manifest, outcome="available", observed_at=self._now(),
+                            attempted_at=now, context=context, write_gate=self._write_gate)
             remaining_shipments = self._store.shipment_refresh_remaining(account_key, stale_before)
             if not self._budget_exhausted(sync_started):
                 self._cache_pictures(context, account, now, sync_started)
@@ -431,6 +466,68 @@ class SalesService:
                                        object_id=account_key, result=AuditResult.SUCCESS if success else AuditResult.FAILURE,
                                        change_summary={"shipment_count": len(shipment_ids)},
                                        reason=None if success else "download_failed", occurred_at=occurred_at)
+
+    @staticmethod
+    def _with_contents_checks(result: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+        projected = dict(result)
+        projected["items"] = [SalesService._with_contents_check(item, now) for item in result.get("items", ())]
+        return projected
+
+    @staticmethod
+    def _with_contents_check(shipment: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+        projected = dict(shipment)
+        observation = projected.pop("_contents_observation", None)
+        contents_orders = projected.pop("_contents_orders", projected.get("orders", ()))
+        local_item_rows = projected.get("item_rows", ())
+        local_lines = _aggregate_contents(local_item_rows)
+        local_count = len(local_item_rows) if isinstance(local_item_rows, Sequence) else 0
+        checked_at = None
+        platform_count = None
+        issues: set[str] = set()
+        if not isinstance(observation, Mapping):
+            status = "unverified"
+        else:
+            checked_at = observation.get("observed_at")
+            outcome = observation.get("last_outcome")
+            manifest = observation.get("manifest")
+            if outcome != "available" or not isinstance(manifest, list):
+                status = "unavailable"
+                issues.add("contents_invalid" if outcome == "invalid" else "contents_unavailable")
+            else:
+                platform_lines = _aggregate_contents(manifest)
+                platform_count = len(manifest)
+                if not local_lines:
+                    issues.add("local_items_missing")
+                if set(local_lines) != set(platform_lines):
+                    issues.add("item_mismatch")
+                if any(local_lines.get(key) != platform_lines.get(key)
+                       for key in local_lines.keys() & platform_lines.keys()):
+                    issues.add("quantity_mismatch")
+                for order in contents_orders:
+                    order_status = str(order.get("status", "")).lower()
+                    if order_status in {"cancelled", "canceled"}:
+                        issues.add("order_cancelled")
+                    payments = order.get("payments", ())
+                    payment_statuses = [str(payment.get("status", "")).lower()
+                                        for payment in payments if isinstance(payment, Mapping)]
+                    paid = order_status == "paid" and (
+                        not payment_statuses or all(value in {"approved", "accredited"} for value in payment_statuses)
+                    )
+                    if not paid:
+                        issues.add("order_not_paid")
+                observed = _parse_aware_timestamp(checked_at)
+                if observed is None or observed > now or now - observed > _CONTENTS_STALE_AFTER:
+                    issues.add("contents_stale")
+                    status = "stale"
+                else:
+                    status = "mismatch" if issues else "complete"
+        issue_order = ("contents_unavailable", "contents_invalid", "item_mismatch", "quantity_mismatch",
+                       "local_items_missing", "order_not_paid", "order_cancelled", "contents_stale")
+        projected["contents_check"] = {
+            "status": status, "checked_at": checked_at, "platform_line_count": platform_count,
+            "local_line_count": local_count, "issues": [code for code in issue_order if code in issues],
+        }
+        return projected
 
     def _cache_pictures(self, context: ExecutionContext, account: ChannelAccount, now: datetime,
                         sync_started: float) -> None:
@@ -584,6 +681,52 @@ def _normalize_shipment(value: object, account_key: str, shipment_id: str) -> di
             "date_created": _timestamp(value.get("date_created")), "last_updated": _timestamp(value.get("last_updated")),
             "expected_dispatch_date": _timestamp(value.get("expected_dispatch_date")),
             "sla_status": _safe_text(value.get("sla_status")), "history": clean_history}
+
+
+def _normalize_shipment_contents(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) > 1000:
+        raise InvalidStateError("Shipment contents are invalid", details={"reason": "invalid_contents"})
+    lines = []
+    for row in value:
+        if not isinstance(row, Mapping):
+            raise InvalidStateError("Shipment contents are invalid", details={"reason": "invalid_contents"})
+        item_id = _clean_item_id(row.get("item_id"), "item_id")
+        variation_id = _optional_token(row.get("variation_id"), "variation_id")
+        quantity = row.get("quantity")
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            raise InvalidStateError("Shipment contents are invalid", details={"reason": "invalid_contents"})
+        lines.append({"item_id": item_id, "variation_id": variation_id, "quantity": quantity})
+    return sorted(lines, key=lambda line: (line["item_id"], line["variation_id"] or ""))
+
+
+def _aggregate_contents(rows: object, *, require_positive: bool = False) -> dict[tuple[str, str | None], int]:
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        raise InvalidStateError("Stored shipment contents are invalid", details={"reason": "invalid_contents"})
+    aggregate: dict[tuple[str, str | None], int] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise InvalidStateError("Stored shipment contents are invalid", details={"reason": "invalid_contents"})
+        item_id = row.get("item_id")
+        variation_id = row.get("variation_id")
+        quantity = row.get("quantity")
+        if (not isinstance(item_id, str) or _ITEM_ID_RE.fullmatch(item_id) is None
+                or (variation_id is not None and (not isinstance(variation_id, str) or _TOKEN_RE.fullmatch(variation_id) is None))
+                or isinstance(quantity, bool) or not isinstance(quantity, int)
+                or quantity < (1 if require_positive else 0)):
+            raise InvalidStateError("Stored shipment contents are invalid", details={"reason": "invalid_contents"})
+        key = (item_id, variation_id)
+        aggregate[key] = aggregate.get(key, 0) + quantity
+    return aggregate
+
+
+def _parse_aware_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
 
 
 def _validate_dates(date_from: str | None, date_to: str | None, today: date) -> tuple[str | None, str | None]:
