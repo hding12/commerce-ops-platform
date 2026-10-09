@@ -13,7 +13,11 @@ function scheduleObjectUrlRelease(objectUrl) {
   globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(objectUrl), 1000);
 }
 
-function salesContentsStatus(check) {
+function salesContentsStatus(check, now = Date.now()) {
+  if (check?.status === "complete") {
+    const checkedAt = Date.parse(check.checked_at);
+    if (!Number.isFinite(checkedAt) || checkedAt > now || now - checkedAt > 15 * 60 * 1000) return "stale";
+  }
   return ["complete", "mismatch", "unavailable", "unverified", "stale"].includes(check?.status)
     ? check.status : "unverified";
 }
@@ -1111,7 +1115,7 @@ if (root) {
       selectors.printRoot.replaceChildren();
       selectors.printConfirm.disabled = false;
       selectors.printCancel.disabled = false;
-      selectors.lastPrintFocus?.focus();
+      state.lastPrintFocus?.focus();
       window.removeEventListener("afterprint", cleanup);
     };
     state.printCleanupHandler = cleanup;

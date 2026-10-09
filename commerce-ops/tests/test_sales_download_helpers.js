@@ -11,7 +11,11 @@ assert.equal(salesDistinctSpecCount(twoVariations), 2, "same SKU rows with diffe
 assert.equal(salesUnitCount(twoVariations), 3, "sales units sum row quantities without set inference");
 assert.equal(salesDistinctSpecCount([{ title: "unknown", quantity: 1 }]), null, "unidentified rows do not collapse into a guessed spec");
 assert.equal(salesContentsStatus(undefined), "unverified", "missing content check never appears complete");
-assert.equal(salesContentsStatus({ status: "complete" }), "complete");
+const checkedAt = "2026-10-09T12:00:00Z";
+const checkTime = Date.parse(checkedAt);
+assert.equal(salesContentsStatus({ status: "complete", checked_at: checkedAt }, checkTime), "complete");
+assert.equal(salesContentsStatus({ status: "complete", checked_at: checkedAt }, checkTime + 16 * 60 * 1000), "stale", "printing an old open page must not claim fresh verification");
+assert.equal(salesContentsStatus({ status: "complete" }, checkTime), "stale");
 assert.equal(salesContentsStatus({ status: "unexpected" }), "unverified", "unknown status fails closed");
 assert.equal(salesVariantText({ attributes: { Color: "Blue", Size: "M" } }), "Color：Blue · Size：M");
 
