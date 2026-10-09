@@ -16,3 +16,11 @@
 ## 验收
 
 合成数据覆盖新鲜active+not_found、权限/网络失败、旧原因+失败、external_deleted与陈旧active、暂停、明确远端deleted；DOM测试与真实浏览器验证折叠/展开、历史组、状态颜色文字、渠道切换后状态、图片查看、窄屏与查询次数。部署前Linux定向回归、备份及既有运行绑定门禁，完成后恢复写入并核对服务。
+
+## 验收与上线记录
+
+- 运行提交 `6e9d37b046ae2bac2086a3913e78e2d99f03998d`，本地定向 64 passed；Linux 170 passed（2项既有依赖弃用警告）、安全49 passed，部署包3个界面文件逐字一致。
+- 真实IAB合成场景验证：在线not_found中性提示、删除历史默认收起、明确删除优先陈旧active、Paris暂停、切换渠道保留展开状态、刷新恢复默认、Enter键展开、390px窄屏无横向溢出；展开与滚动未触发额外读取。原有图片渲染逻辑保持，相关DOM测试通过。
+- 只读生产诊断针对用户指定商品，确认10个当前在线链接及10个明确删除旧链接。未执行任何渠道写操作，未修改库存、SKU或发布数据。
+- 一致备份 `pre-channel-status-20261009` 已自动验证；schema仍为28。部署13维门禁全部通过，证据目录 `/var/lib/commerce-ops-evidence/sales-6e9d37b`（沿用部署脚本历史前缀）。
+- 上线后运营账号页面均HTTP200，服务返回的JS/CSS与验收源码hash一致，20条历史/当前链接保留。Web、Worker、Caddy与销售timer均active，write_enabled已恢复。
