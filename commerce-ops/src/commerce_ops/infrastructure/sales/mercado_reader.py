@@ -237,7 +237,12 @@ class MercadoSalesReader:
                     raise MercadoSalesReaderError("invalid_aftersales_returns_response")
                 order_id = _scalar_id(order.get("order_id"))
                 item_id = _scalar_id(order.get("item_id"))
-                total_quantity, return_quantity = _int_or_none(order.get("total_quantity")), _int_or_none(order.get("return_quantity"))
+                # Returns v2 also encodes whole-unit quantities as decimal strings.
+                def return_quantity_value(value):
+                    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 7:
+                        return int(value)
+                    return _int_or_none(value)
+                total_quantity, return_quantity = return_quantity_value(order.get("total_quantity")), return_quantity_value(order.get("return_quantity"))
                 if order_id is None or item_id is None or total_quantity is None or return_quantity is None or min(total_quantity, return_quantity) < 0 or return_quantity > total_quantity:
                     raise MercadoSalesReaderError("invalid_aftersales_returns_response")
                 order_lines.append({"order_id": order_id, "item_id": item_id,

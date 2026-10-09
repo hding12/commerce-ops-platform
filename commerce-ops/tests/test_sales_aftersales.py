@@ -171,14 +171,15 @@ def test_refunded_order_is_projected_as_aftersales_but_cancelled_is_not(repo):
     assert result["items"][0]["needs_attention"] is True  # no inventory ledger is not proof of processing
 
 
-def test_claim_search_and_single_return_object_are_seller_scoped_and_normalized():
+@pytest.mark.parametrize("quantities", [(2, 1), ("2", "1")])
+def test_claim_search_and_single_return_object_are_seller_scoped_and_normalized(quantities):
     claim = {"id": "91001", "resource": "order", "resource_id": "9001", "status": "opened",
              "date_created": "2026-10-09T10:00:00-03:00", "last_updated": "2026-10-09T11:00:00Z",
              "players": [{"user_id": 7, "role": "respondent"}], "buyer": {"email": "private@example.invalid"}}
     return_raw = {"id": "88001", "last_updated": "2026-10-09T11:30:00Z", "status": "opened",
                   "status_money": "refunded", "shipments": [{"shipment_id": 88, "status": "in_transit"}],
                   "orders": [{"order_id": 9001, "item_id": "MLC-1", "variation_id": 2,
-                              "total_quantity": 2, "return_quantity": 1, "context_type": "buyer_return"}],
+                              "total_quantity": quantities[0], "return_quantity": quantities[1], "context_type": "buyer_return"}],
                   "receiver_address": {"street": "private"}}
     reader, transport = _reader([_response({"id": 7}), _response({"paging": {"total": 1, "offset": 0}, "data": [claim]}),
                                  _response({"id": 7}), _response(claim), _response(return_raw)])
