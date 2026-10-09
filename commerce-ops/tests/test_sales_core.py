@@ -425,7 +425,7 @@ def test_schema_28_is_additive_and_preserves_schema_27_sales_rows(tmp_path, monk
     finally:
         conn.close()
 
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", registered)
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registered[:28])
     assert database.migrate()[-1] == 28
     after = repo.get_order("acct-old", "legacy")
     conn = database.connect()

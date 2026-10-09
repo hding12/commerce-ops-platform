@@ -1,8 +1,10 @@
 """Bounded GET-only Mercado Libre sales gateway.
 
-Only explicitly selected order, shipment, item and label fields leave this
-module. Responses are treated as untrusted input and buyer/contact data is
-never copied to public results or safe exceptions.
+Public Sales results contain only explicitly selected order, shipment, item and
+label fields. For the separately authorized archive path, owner-checked order
+and shipment responses also carry a private snapshot envelope to the
+Application sync service; it is stripped before any public result. Safe errors
+never contain response bodies or buyer/contact data.
 """
 from __future__ import annotations
 
@@ -84,6 +86,27 @@ class _BinaryExchange:
         self.status, self.headers, self.body_bytes = status, headers, body_bytes
 
 
+class _PrivateSalesSnapshot(Mapping[str, Any]):
+    """Internal mapping whose representation cannot accidentally print PII."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, values: Mapping[str, Any]) -> None:
+        self._values = dict(values)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __repr__(self) -> str:
+        return "<redacted sales archive snapshot>"
+
+
 class MercadoSalesReader:
     """Seller-scoped order, shipment, item-picture and label reader."""
 
@@ -115,7 +138,7 @@ class MercadoSalesReader:
         if updated_since is not None:
             params["order.date_last_updated.from"] = updated_since
             params["order.date_last_updated.to"] = date_to
-        result = self._get_json(run, "/orders/search", params)
+        result, search_status = self._get_json_with_status(run, "/orders/search", params)
         if not isinstance(result, dict) or not isinstance(result.get("results"), list):
             raise MercadoSalesReaderError("invalid_order_search_response")
         paging = result.get("paging") if isinstance(result.get("paging"), dict) else {}
@@ -131,6 +154,11 @@ class MercadoSalesReader:
             if _scalar_id(raw.get("id")) is None:
                 raise MercadoSalesReaderError("invalid_order_row")
             row = self._order_row(raw, account.channel_account_key)
+            row["_sales_raw_snapshot"] = _raw_snapshot(
+                "order", row["order_id"], account.channel_account_key, raw,
+                raw.get("date_last_updated") or raw.get("last_updated"), source="orders_search",
+                complete=False,
+            )
             if row["shipment_id"] is None:
                 row["shipment_id"] = self._resolve_order_shipment(run, row["order_id"], row)
             orders.append(row)
@@ -141,11 +169,16 @@ class MercadoSalesReader:
         order_id = _safe_numeric_id(order_id)
         run = self._run(account)
         seller = self._seller(run)
-        raw = self._get_json(run, f"/orders/{order_id}")
+        raw, status = self._get_json_with_status(run, f"/orders/{order_id}")
         if not isinstance(raw, dict) or _scalar_id(raw.get("id")) != order_id:
             raise MercadoSalesReaderError("invalid_order_response")
         self._assert_order_owner(raw, seller)
         row = self._order_row(raw, account.channel_account_key)
+        row["_sales_raw_snapshot"] = _raw_snapshot(
+            "order", row["order_id"], account.channel_account_key, raw,
+            raw.get("date_last_updated") or raw.get("last_updated"), source="order_detail",
+            complete=status == 200,
+        )
         if row["shipment_id"] is None:
             row["shipment_id"] = self._resolve_order_shipment(run, row["order_id"], row)
         return row
@@ -155,7 +188,7 @@ class MercadoSalesReader:
         shipment_id = _safe_numeric_id(shipment_id)
         run = self._run(account)
         seller = self._seller(run)
-        raw = self._get_json(run, f"/shipments/{shipment_id}")
+        raw, status = self._get_json_with_status(run, f"/shipments/{shipment_id}")
         if not isinstance(raw, dict) or _scalar_id(raw.get("id")) != shipment_id:
             raise MercadoSalesReaderError("invalid_shipment_response")
         owner = _shipment_owner(raw)
@@ -163,8 +196,11 @@ class MercadoSalesReader:
             raise MercadoSalesReaderError("shipment_not_owned")
         warnings: list[str] = []
         history: list[dict[str, Any]] = []
+        auxiliary_responses: dict[str, Any] = {}
         try:
-            history_raw = self._get_json(run, f"/shipments/{shipment_id}/history")
+            history_raw, history_status = self._get_json_with_status(run, f"/shipments/{shipment_id}/history")
+            auxiliary_responses["history"] = {"payload": history_raw, "status": history_status,
+                                                "complete": history_status == 200}
             if isinstance(history_raw, list):
                 for event in history_raw:
                     if isinstance(event, dict):
@@ -189,13 +225,18 @@ class MercadoSalesReader:
         sla: dict[str, Any] = {}
         if raw.get("status") != "cancelled" and logistic.get("type") != "fulfillment":
             try:
-                sla_response = self._get_json(run, f"/shipments/{shipment_id}/sla")
+                sla_response, sla_status = self._get_json_with_status(run, f"/shipments/{shipment_id}/sla")
+                auxiliary_responses["sla"] = {"payload": sla_response, "status": sla_status,
+                                               "complete": sla_status == 200}
                 if isinstance(sla_response, dict):
                     sla = sla_response
                 else:
                     warnings.append("sla_unavailable")
             except MercadoSalesReaderError:
                 warnings.append("sla_unavailable")
+        raw_snapshot = _raw_snapshot("shipment", shipment_id, account.channel_account_key, raw,
+                                     raw.get("last_updated"), source="shipment_detail", complete=status == 200,
+                                     auxiliary_responses=auxiliary_responses)
         result = {
             "shipment_id": shipment_id, "status": _text(raw.get("status")),
             "substatus": _text(raw.get("substatus")), "logistic_type": _text(logistic.get("type")),
@@ -204,6 +245,7 @@ class MercadoSalesReader:
             "last_updated": _text(raw.get("last_updated")),
             "expected_dispatch_date": _text(sla.get("expected_date")),
             "sla_status": _text(sla.get("status")), "history": history,
+            "_sales_raw_snapshot": raw_snapshot,
         }
         if warnings:
             result["warnings"] = warnings
@@ -373,17 +415,21 @@ class MercadoSalesReader:
         return forward[0]
 
     def _get_json(self, run: dict[str, Any], path: str, params: Mapping[str, Any] | None = None) -> Any:
+        return self._get_json_with_status(run, path, params)[0]
+
+    def _get_json_with_status(self, run: dict[str, Any], path: str,
+                              params: Mapping[str, Any] | None = None) -> tuple[Any, int]:
         url = _ROOT + path + ("?" + urlencode(params) if params else "")
         response = self._request(self._transport, run, url)
         if getattr(response, "status", None) == 204 and path.endswith("/shipments"):
-            return None
+            return None, 204
         if getattr(response, "status", None) not in (200, 206):
             raise MercadoSalesReaderError("upstream_error", http_status=getattr(response, "status", None))
         body = getattr(response, "body_bytes", b"")
         if not isinstance(body, bytes) or len(body) > _MAX_JSON_BYTES:
             raise MercadoSalesReaderError("response_too_large")
         try:
-            return json.loads(body.decode("utf-8"))
+            return json.loads(body.decode("utf-8")), int(response.status)
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise MercadoSalesReaderError("invalid_json_response") from None
 
@@ -581,6 +627,22 @@ def _sender_mismatch(value: Mapping[str, Any], seller_id: str) -> bool:
         if _scalar_id(candidate) != seller_id:
             return True
     return False
+
+
+def _raw_snapshot(kind: str, resource_id: str, account_key: str, payload: Mapping[str, Any],
+                  upstream_updated_at: object, *, source: str, complete: bool,
+                  auxiliary_responses: Mapping[str, Any] | None = None) -> _PrivateSalesSnapshot:
+    """Build the internal-only archive envelope after the caller checked ownership."""
+    return _PrivateSalesSnapshot({
+        "account_key": account_key,
+        "resource_kind": kind,
+        "resource_id": resource_id,
+        "payload": dict(payload),
+        "upstream_updated_at": upstream_updated_at if isinstance(upstream_updated_at, str) else None,
+        "source": source,
+        "complete": complete,
+        "auxiliary_responses": dict(auxiliary_responses or {}),
+    })
 
 
 def _http_code(status: int) -> str:

@@ -20,3 +20,34 @@ def build_sales_service(runtime, *, credential_resolver=None, transport=None,
     return SalesService(accounts=runtime.channel_store,
                         store=SQLiteSalesRepository(runtime.database),
                         gateway=gateway, write_gate=runtime.maintenance_gate, **kwargs)
+
+
+def build_sales_history_service(runtime, *, credential_resolver=None, transport=None, clock=None):
+    """历史补查使用独立水位，复用正常销售响应校验与落库。"""
+    from commerce_ops.application.sales.history import SalesHistoryService
+    from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
+    from commerce_ops.infrastructure.sqlite.sales_history_repository import SQLiteSalesHistoryRepository
+    from commerce_ops.infrastructure.sales import MercadoSalesReader, MercadoSalesTransport
+    from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
+    from .channel_composition import _default_credential_resolver
+
+    resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
+    gateway = MercadoSalesReader(token_provider=MercadoStringTokenProvider(resolver),
+                                 transport=transport if transport is not None else MercadoSalesTransport())
+    kwargs = {} if clock is None else {"clock": clock}
+    return SalesHistoryService(accounts=runtime.channel_store, gateway=gateway,
+                               orders_store=SQLiteSalesRepository(runtime.database),
+                               history_store=SQLiteSalesHistoryRepository(runtime.database),
+                               write_gate=runtime.maintenance_gate, **kwargs)
+
+
+def build_sales_inventory_service(runtime, *, clock=None):
+    """构建独立销售记账服务；不在构造时扣库或访问远端。"""
+    import uuid
+    from commerce_ops.application.contracts.dto import utc_now
+    from commerce_ops.application.sales.inventory import SalesInventoryService
+    from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
+
+    return SalesInventoryService(repository=SQLiteSalesInventoryRepository(runtime.database),
+                                 write_gate=runtime.maintenance_gate, clock=clock or utc_now,
+                                 event_id_factory=lambda: str(uuid.uuid4()))

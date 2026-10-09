@@ -1,0 +1,104 @@
+"""History CLI wiring uses the authorized Application service and shared process lock."""
+from argparse import Namespace
+from contextlib import contextmanager
+import json
+
+from commerce_ops.cli import sales
+from commerce_ops.application.contracts import Capability, Source
+
+
+class Authorization:
+    def require_system_operator(self):
+        pass
+
+    def principal_username(self):
+        return "synthetic-admin"
+
+
+class Service:
+    def __init__(self):
+        self.calls = []
+
+    def start(self, context, account, **kwargs):
+        self.calls.append((context, account, kwargs))
+        return {"task_id": "synthetic-task", "status": "running"}
+
+    def run(self, context, account, task):
+        self.calls.append((context, account, task))
+        return {"status": "failed", "error_code": "upstream_unavailable"}
+
+    def list(self, context, account):
+        self.calls.append((context, account))
+        return []
+
+
+def test_history_start_and_run_use_shared_lock(monkeypatch, capsys):
+    locks = []
+
+    @contextmanager
+    def lock(paths):
+        locks.append(paths)
+        yield
+
+    monkeypatch.setattr(sales, "sync_lock", lock)
+    service = Service()
+    args = Namespace(sales_action="history-start", account_key="synthetic-shop",
+                     date_from="2026-01-01", date_to="2026-10-09")
+    assert sales.dispatch(args, service=service, authorization=Authorization(), data_paths="fake") == 0
+    ctx, account, dates = service.calls[-1]
+    assert ctx.source is Source.CLI and ctx.has_capability(Capability.ADMIN)
+    assert dates == {"date_from": "2026-01-01", "date_to": "2026-10-09"}
+    assert json.loads(capsys.readouterr().out)["task_id"] == "synthetic-task"
+    assert sales.dispatch(Namespace(sales_action="history-run", account_key=account, task_id="synthetic-task"),
+                          service=service, authorization=Authorization(), data_paths="fake") == 1
+    assert locks == ["fake", "fake"]
+    assert json.loads(capsys.readouterr().out)["error_code"] == "upstream_unavailable"
+
+
+def test_history_list_does_not_write_or_require_lock(capsys):
+    assert sales.dispatch(Namespace(sales_action="history-list", account_key="synthetic-shop"),
+                          service=Service(), authorization=Authorization()) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_sync_resumes_history_then_refreshes_each_inventory_candidate(monkeypatch, capsys):
+    events = []
+
+    @contextmanager
+    def lock(paths):
+        events.append('lock')
+        yield
+        events.append('unlock')
+
+    class Sync:
+        def accounts(self, ctx):
+            return [{'channel_account_key': 'synthetic-shop'}]
+        def sync_account(self, ctx, key):
+            events.append('sync')
+            return {'status': 'complete'}
+        def refresh_order(self, ctx, key, order):
+            events.append(('refresh', key, order))
+
+    class History:
+        def list(self, ctx, key):
+            return [{'task_id': 'history-1', 'status': 'running'}]
+        def run(self, ctx, key, task_id, **kwargs):
+            assert kwargs == {'max_pages': 1, 'budget_seconds': 60}
+            events.append('history')
+            return {'status': 'running'}
+
+    class Inventory:
+        def process_pending(self, ctx, key, *, limit, refresh_order):
+            assert limit == 5
+            refresh_order(ctx, key, 'order-1')
+            events.append('inventory')
+            return ()
+
+    monkeypatch.setattr(sales, 'sync_lock', lock)
+    args = Namespace(sales_action='sync', account_key=None, include_history=True, reconcile_inventory=True)
+    assert sales.dispatch(args, service=Sync(), history_service=History(), inventory_service=Inventory(),
+                          authorization=Authorization(), data_paths='fake') == 0
+    assert events == ['lock', 'sync', 'history', ('refresh', 'synthetic-shop', 'order-1'), 'inventory', 'unlock']
+    result = json.loads(capsys.readouterr().out)
+    assert result['accounts'][0]['history_status'] == 'running'
+    assert result['accounts'][0]['inventory'] == []

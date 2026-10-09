@@ -51,6 +51,20 @@ function salesVariantText(item) {
   return "";
 }
 
+function salesMergeRows(previous, incoming, idField) {
+  const rows = new Map();
+  let unknown = 0;
+  for (const row of [...previous, ...incoming]) {
+    const id = row?.[idField];
+    const key = id ? JSON.stringify([row.account_key || "", String(id)]) : `unknown:${unknown++}`;
+    const prior = rows.get(key);
+    const priorTime = Date.parse(prior?.date_last_updated || prior?.last_updated || "");
+    const nextTime = Date.parse(row?.date_last_updated || row?.last_updated || "");
+    if (!prior || !Number.isFinite(priorTime) || !Number.isFinite(nextTime) || nextTime >= priorTime) rows.set(key, row);
+  }
+  return [...rows.values()];
+}
+
 const root = globalThis.document?.querySelector("[data-sales-root]");
 
 if (root) {
@@ -134,24 +148,17 @@ if (root) {
     const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
     return `${values.year}-${values.month}-${values.day}`;
   };
-  const defaultDates = () => {
-    const end = dateInSantiago(new Date());
-    const startDate = new Date(`${end}T12:00:00Z`);
-    startDate.setUTCDate(startDate.getUTCDate() - 89);
-    return { date_from: dateInSantiago(startDate), date_to: end };
-  };
   const validDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || "");
   const readUrl = () => new URL(window.location.href);
   const setDefaultsFromUrl = () => {
     const params = readUrl().searchParams;
-    const dates = defaultDates();
     const tab = params.get("view");
     if (tab === "all" || tab === "pending") state.activeTab = tab;
     if (params.get("layout") === "table" || params.get("layout") === "picking") state.layout = params.get("layout");
     const unbounded = params.get("date_range") === "all";
     state.dateRangeExplicit = unbounded || params.has("date_from") || params.has("date_to");
-    selectors.dateFrom.value = validDate(params.get("date_from")) ? params.get("date_from") : state.activeTab === "all" && !unbounded ? dates.date_from : "";
-    selectors.dateTo.value = validDate(params.get("date_to")) ? params.get("date_to") : state.activeTab === "all" && !unbounded ? dates.date_to : "";
+    selectors.dateFrom.value = validDate(params.get("date_from")) ? params.get("date_from") : "";
+    selectors.dateTo.value = validDate(params.get("date_to")) ? params.get("date_to") : "";
     for (const name of ["date_field", "statuses", "payment_status", "logistic_type", "search"]) {
       const el = selectors.form.elements.namedItem(name);
       if (el && params.has(name)) el.value = params.get(name) || "";
@@ -256,11 +263,17 @@ if (root) {
     const shipmentPartial = coverage.shipment_refresh_complete === false || shipmentFailed || shipmentStale;
     const stateName = failed || shipmentFailed ? "error" : stale || shipmentStale ? "stale" : coverage.status === "complete" && !shipmentPartial ? "fresh" : "partial";
     const range = coverage.coverage_start && coverage.coverage_end
-      ? `已覆盖 ${coverage.coverage_start} 至 ${fmtDate(coverage.coverage_end, false)}`
+      ? `增量查询范围 ${coverage.coverage_start} 至 ${fmtDate(coverage.coverage_end, false)}`
       : "覆盖范围正在由同步状态确认";
     const status = failed ? "订单更新有错误，保留上次成功数据" : stale ? "订单数据超过 15 分钟未更新" : coverage.status === "complete" ? "订单数据已更新" : "订单数据正在补齐";
     const shippingStatus = shipmentFailed ? "物流更新有错误" : shipmentStale ? "物流数据超过 15 分钟未更新" : coverage.shipment_refresh_complete === false ? "物流数据正在补齐" : coverage.shipment_refresh_at ? `物流更新 ${fmtDate(coverage.shipment_refresh_at)}` : "物流更新时间待同步";
-    setSync(`${status} · 最近成功 ${fmtDate(coverage.last_success_at)}`, `${range} · ${shippingStatus} · 智利圣地亚哥时间。`, stateName);
+    const counts = coverage.archive_counts;
+    const local = Number.isInteger(coverage.unique_order_count) ? `本地已保存 ${coverage.unique_order_count} 单` : "";
+    const completeness = counts ? `详情齐全 ${counts.complete} · 待补齐 ${counts.pending} · 待核对 ${counts.conflict}` : "";
+    const history = coverage.history_task_progress;
+    const historyText = history ? `历史补查 ${history.date_from} 至 ${history.date_to}：${({complete: "搜索完成，详情仍单独核验", running: "进行中", pending: "待执行", failed: "失败，等待恢复"})[history.status] || "待核对"}` : "历史补查尚未启动";
+    const archivePartial = counts && (counts.pending > 0 || counts.conflict > 0);
+    setSync(`${status} · 最近成功 ${fmtDate(coverage.last_success_at)}`, [local, completeness, historyText, range, shippingStatus, "智利圣地亚哥时间。"].filter(Boolean).join(" · "), archivePartial && stateName === "fresh" ? "partial" : stateName);
   }
   const cell = (row, value, className = "") => {
     const td = document.createElement("td");
@@ -764,6 +777,53 @@ if (root) {
       const associationUnknown = Array.isArray(order.warnings) && order.warnings.includes("shipment_association_unavailable");
       shipment.textContent = associationUnknown ? "物流关联查询未完成" : order.shipment_id ? `包裹 ${order.shipment_id}` : "尚无关联包裹";
       identity.append(orderId, orderCreatedAt, shipment);
+      if (order.archive_status === "conflict") {
+        identity.append(badge("平台数据有差异，正在重新核对", "warning"));
+      } else if (order.archive_status === "pending") {
+        identity.append(badge("订单详情正在补齐", "warning"));
+      }
+      const inventory = order.inventory_status;
+      if (inventory) {
+        const statusLabel = ({applied: "销售库存已扣", pending: "销售库存待处理", needs_review: "销售库存需复核"})[inventory.status] || "销售库存待核对";
+        identity.append(badge(statusLabel, inventory.status === "applied" ? "success" : "warning"));
+        const progress = document.createElement("span");
+        progress.className = "sales-subline";
+        progress.textContent = `已扣 ${inventory.applied_items} 项 · 待处理 ${inventory.pending_items} 项 · 需复核 ${inventory.review_items} 项`;
+        identity.append(progress);
+        if (inventory.issues?.length) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = "查看库存待处理原因";
+          details.append(summary);
+          const hints = {
+            insufficient_stock: "实物库存不足，请先核对盘点数量",
+            inventory_not_initialized: "尚未录入实物库存，请先盘点",
+            occupancy_floor: "扣库后将低于渠道占用，请先核对库存与分配",
+            listing_unmapped: "渠道商品尚未匹配本地 SKU",
+            member_unmapped: "渠道变体尚未匹配本地 SKU",
+            listing_ambiguous: "渠道商品匹配不唯一，请核对关联",
+            member_ambiguous: "渠道变体匹配不唯一，请核对关联",
+            cancel_refund_or_return_signal: "有取消、退款或退货信息，请核对实物去向，不自动回库",
+            source_changed: "订单商品信息发生变化，请核对原扣库记录",
+            full_warehouse_excluded: "平台仓配订单，需要核对仓库归属",
+            payment_not_approved: "等待付款确认",
+            inventory_sync_unresolved: "库存同步结果尚未明确，请先核对渠道结果",
+            unknown_channel_occupancy: "渠道占用尚未明确，请先核对渠道结果",
+            channel_job_unresolved: "渠道任务尚未完成，请等待结果",
+          };
+          for (const issue of inventory.issues) {
+            const line = document.createElement("p");
+            line.className = "sales-subline";
+            const code = issue.reason_code || "";
+            const hint = hints[code] || (code.includes("proof") || code.includes("projection_mismatch") ? "订单或物流详情待重新核验" : "请联系管理员核对该商品的销售库存记录");
+            line.textContent = `${issue.internal_sku || issue.item_id}：${hint}`;
+            details.append(line);
+          }
+          identity.append(details);
+        }
+      } else {
+        identity.append(badge("尚未核对销售扣库", "neutral"));
+      }
       row.append(identity);
       const paymentStatuses = [...new Set((order.payments || []).map((payment) => payment.status).filter(Boolean))];
       addBadgeCell(row, paymentStatuses.length ? paymentStatuses.join("、") : "付款状态待同步");
@@ -830,22 +890,22 @@ if (root) {
   function renderPage(view, data, append = false) {
     const items = Array.isArray(data?.items) ? data.items : [];
     const coverage = data?.coverage || accountCoverage();
-    state.rows[view] = append ? [...state.rows[view], ...items] : items;
+    state.rows[view] = salesMergeRows(append ? state.rows[view] : [], items, view === "pending" ? "shipment_id" : "order_id");
     state.totals[view] = Number.isFinite(data?.total) ? data.total : null;
     if (view === "pending") {
-      renderShipmentRows(items, append);
+      renderShipmentRows(state.rows.pending, false);
       renderPickingRows(state.rows.pending);
       selectors.pendingSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 包裹数量暂不可确认" : state.totals.pending === null
         ? "包裹总数暂不可用"
         : `共 ${state.totals.pending} 个包裹 · 已显示 ${state.rows.pending.length}`;
-      selectors.pendingMore.hidden = state.rows.pending.length >= (state.totals.pending || 0);
+      selectors.pendingMore.hidden = items.length === 0 || state.rows.pending.length >= (state.totals.pending || 0);
       root.querySelector('[data-count-pending]').textContent = coverage?.last_success_at ? (state.totals.pending ?? "—") : "—";
     } else {
-      renderOrderRows(items, append);
+      renderOrderRows(state.rows.all, false);
       selectors.allSummary.textContent = !coverage?.last_success_at ? "等待首次同步 · 订单数量暂不可确认" : state.totals.all === null
         ? "订单总数暂不可用"
         : `共 ${state.totals.all} 笔订单 · 已显示 ${state.rows.all.length}`;
-      selectors.allMore.hidden = state.rows.all.length >= (state.totals.all || 0);
+      selectors.allMore.hidden = items.length === 0 || state.rows.all.length >= (state.totals.all || 0);
       root.querySelector('[data-count-all]').textContent = coverage?.last_success_at ? (state.totals.all ?? "—") : "—";
     }
     renderCoverage(coverage);
@@ -1327,14 +1387,6 @@ if (root) {
     if (tab) {
       const previous = state.activeTab;
       const next = tab.dataset.tab;
-      if (next === "all" && !selectors.dateFrom.value && !selectors.dateTo.value) {
-        const dates = defaultDates();
-        selectors.dateFrom.value = dates.date_from;
-        selectors.dateTo.value = dates.date_to;
-      } else if (next === "pending" && !state.dateRangeExplicit) {
-        selectors.dateFrom.value = "";
-        selectors.dateTo.value = "";
-      }
       state.activeTab = next;
       updateTabUi();
       clearSelection();
@@ -1448,5 +1500,5 @@ if (root) {
 }
 
 if (typeof module !== "undefined" && module.exports) module.exports = {
-  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText,
+  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
 };

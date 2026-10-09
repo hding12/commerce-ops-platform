@@ -59,6 +59,10 @@ def test_orders_are_paginated_filtered_seller_scoped_and_normalized_without_pii(
     assert order["shipment_id"] == "88" and order["pack_id"] == "99"
     assert order["item_rows"][0]["variation_attributes"] == [{"name": "Talle", "value_name": "40"}]
     assert result["paging"] == {"total": 51, "offset": 50, "limit": 1}
+    archive = order["_sales_raw_snapshot"]
+    assert archive["source"] == "orders_search" and archive["complete"] is False
+    assert archive["payload"]["buyer"]["nickname"] == "private-buyer"
+    assert archive["payload"]["payments"][0]["card"] == "secret"
     assert "private-buyer" not in repr(result) and "private-street" not in repr(result)
     assert "card" not in repr(result)
     query = parse_qs(urlsplit(transport.calls[1]["url"]).query)
@@ -87,6 +91,11 @@ def test_order_and_shipment_reject_other_seller_and_history_is_sanitized():
     assert shipment["history"][0] == {"status": "ready_to_ship", "substatus": "printed", "date": "2026-10-08"}
     assert shipment["expected_dispatch_date"] == "2026-10-09T00:00:00Z"
     assert "private" not in repr(shipment)
+    archive = shipment["_sales_raw_snapshot"]
+    assert archive["source"] == "shipment_detail" and archive["complete"] is True
+    assert archive["payload"]["buyer"] == "private"
+    assert archive["auxiliary_responses"]["history"]["payload"][0]["date"] == "2026-10-08"
+    assert archive["auxiliary_responses"]["sla"]["payload"]["status"] == "on_time"
     assert transport.calls[1]["headers"]["x-format-new"] == "true"
     assert transport.calls[2]["url"].endswith("/shipments/88/history")
     assert transport.calls[3]["url"].endswith("/shipments/88/sla")
@@ -286,6 +295,17 @@ def test_modern_order_shipment_association_filters_forward_and_marks_unavailable
     assert order["warnings"] == ["shipment_association_unavailable"]
 
 
+def test_order_detail_206_is_archived_as_incomplete_and_supports_last_updated_alias():
+    raw = {"id": 123, "seller_id": 7, "last_updated": "2026-10-08T10:00:00Z",
+           "shipping": {"id": 88}, "order_items": [], "payments": [], "buyer": {"nickname": "synthetic"}}
+    reader_, _, _ = reader([response({"id": 7}), response(raw, status=206)])
+    order = reader_.get_order(account(), "123")
+    archive = order["_sales_raw_snapshot"]
+    assert archive["source"] == "order_detail" and archive["complete"] is False
+    assert archive["upstream_updated_at"] == "2026-10-08T10:00:00Z"
+    assert archive["payload"]["last_updated"] == archive["upstream_updated_at"]
+
+
 @pytest.mark.parametrize("status,logistic_type", [("cancelled", "cross_docking"), ("ready_to_ship", "fulfillment")])
 def test_cancelled_and_fulfillment_shipments_do_not_invent_sla(status, logistic_type):
     raw = {"id": 88, "origin": {"sender_id": 7}, "status": status,
@@ -473,6 +493,8 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
         response({"id": 7}),
         response({"paging": {"total": 1, "offset": 0}, "results": [api_order]}),
         response({"id": 7}),
+        response(api_order),
+        response({"id": 7}),
         response(api_shipment),
         response([{"status": "ready_to_ship", "substatus": "ready_to_print", "date": "2026-10-09T08:20:00Z"}]),
         response({"expected_date": "2026-10-09T16:00:00Z", "status": "on_time"}),
@@ -491,10 +513,10 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     sync_result = service.sync_account(worker, "synthetic-shop")
     assert sync_result["status"] == "complete" and sync_result["orders_seen"] == 1
     assert all(call["method"] == "GET" and call["body"] is None for call in transport.calls)
-    assert transport.calls[3]["headers"]["x-format-new"] == "true"
-    assert transport.calls[4]["url"].endswith("/shipments/500/history")
-    assert transport.calls[5]["url"].endswith("/shipments/500/sla")
-    assert transport.calls[10]["url"].endswith("/items/MLC123")
+    assert transport.calls[5]["headers"]["x-format-new"] == "true"
+    assert transport.calls[6]["url"].endswith("/shipments/500/history")
+    assert transport.calls[7]["url"].endswith("/shipments/500/sla")
+    assert transport.calls[12]["url"].endswith("/items/MLC123")
 
     editor = contracts.ExecutionContext("editor", contracts.Source.WEB,
                                         contracts.capabilities_for_role(contracts.Role.EDITOR))
@@ -515,7 +537,7 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert shipment["history"][0]["substatus"] == "ready_to_print"
     assert shipment["contents_check"]["status"] == "complete"
     assert shipment["contents_check"]["platform_line_count"] == 1
-    assert transport.calls[8]["url"].endswith("/shipments/500/items")
+    assert transport.calls[10]["url"].endswith("/shipments/500/items")
     detail = service.detail(editor, "synthetic-shop", "9007199254740993")
     assert detail["shipment"]["shipment_id"] == "500"
     assert detail["pictures"] == [{"item_id": "MLC123", "variation_id": "7",

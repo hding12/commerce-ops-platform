@@ -1,0 +1,876 @@
+"""Atomic SQLite implementation of the internal Sales inventory fulfilment port."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import uuid
+from collections import Counter
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from commerce_ops.application.audit import AuditEvent
+from commerce_ops.application.contracts import (
+    ConfigurationError,
+    ConflictError,
+    IdempotencyConflictError,
+    InvalidArgumentError,
+    InvalidStateError,
+    NotFoundError,
+    PermissionDeniedError,
+)
+from commerce_ops.application.contracts import ExecutionContext
+from commerce_ops.application.inventory.contracts import (
+    InventoryAdjustmentLine,
+    InventoryAdjustmentRequest,
+    MovementType,
+)
+from commerce_ops.application.sales.inventory import (
+    SalesInventoryResult,
+    SalesInventoryService,
+    SalesInventoryWriteGate,
+)
+from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+from commerce_ops.infrastructure.sqlite._time import decode_datetime, encode_datetime
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.inventory_repository import (
+    _KIND_ADJUSTMENT,
+    _derive_balance_movement,
+    _insert_movement,
+    _insert_operation,
+    _operation_fingerprint,
+    _read_strict_balance,
+    _require_schema as _require_inventory_schema,
+    _upsert_balance,
+    SQLiteInventoryLedgerRepository,
+)
+from commerce_ops.infrastructure.sqlite.allocation_repository import _allocation_rows_for_sku
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+_REFUND_SIGNAL_RE = re.compile(r"refund|charge.?back|return|reclaim|cancel|canceled|cancelled", re.I)
+_ALLOWED_LOGISTICS = frozenset({"self_service", "cross_docking", "drop_off", "xd_drop_off"})
+
+
+def _storage_error() -> ConfigurationError:
+    return ConfigurationError("Sales inventory storage is unavailable", details={"reason": "storage_unavailable"})
+
+
+def _token(value: object, field: str) -> str:
+    if not isinstance(value, str) or _TOKEN_RE.fullmatch(value.strip()) is None:
+        raise InvalidArgumentError("Sales inventory identity is invalid", details={"field": field, "reason": "invalid_token"})
+    return value.strip()
+
+
+def _hash_doc(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _strict_json(value: object) -> object:
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError("duplicate stored key")
+            result[key] = item
+        return result
+
+    if not isinstance(value, str):
+        raise ValueError("stored JSON must be text")
+    return json.loads(value, object_pairs_hook=reject_duplicates, parse_constant=lambda _x: (_ for _ in ()).throw(ValueError("non-finite JSON")))
+
+
+def _parse_items(value: object) -> tuple[dict[str, Any], ...]:
+    decoded = _strict_json(value)
+    if not isinstance(decoded, list):
+        raise ValueError("stored items must be an array")
+    items: list[dict[str, Any]] = []
+    for item in decoded:
+        if not isinstance(item, dict):
+            raise ValueError("stored item must be an object")
+        item_id = _token(item.get("item_id"), "item_id")
+        variation = item.get("variation_id")
+        variation_id = "" if variation is None else _token(variation, "variation_id")
+        quantity = item.get("quantity")
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 0:
+            raise ValueError("stored quantity is invalid")
+        items.append({"item_id": item_id, "variation_id": variation_id, "quantity": quantity})
+    return tuple(items)
+
+
+def _parse_payments(value: object) -> tuple[dict[str, str], ...]:
+    decoded = _strict_json(value)
+    if not isinstance(decoded, list):
+        raise ValueError("stored payments must be an array")
+    result: list[dict[str, str]] = []
+    for item in decoded:
+        if not isinstance(item, dict):
+            raise ValueError("stored payment must be an object")
+        result.append({"status": str(item.get("status", "")).strip().lower(),
+                       "status_detail": str(item.get("status_detail", "")).strip().lower()})
+    return tuple(result)
+
+
+def _source_order_fingerprint(items: tuple[dict[str, Any], ...]) -> tuple[str, bool]:
+    facts = sorted((item["item_id"], item["variation_id"], item["quantity"]) for item in items)
+    identities = [(item, variation) for item, variation, _quantity in facts]
+    duplicate = any(count > 1 for count in Counter(identities).values())
+    return _hash_doc(facts), duplicate
+
+
+def _item_fact_fingerprint(*, account: str, order: str, item: str, variation: str,
+                           quantity: int, sku: str, units_per_sale: int) -> str:
+    return _hash_doc([account, order, item, variation, quantity, sku, units_per_sale])
+
+
+class SQLiteSalesInventoryRepository:
+    """Commits stock movement, fulfilment ledger, and audit in one IMMEDIATE tx."""
+
+    def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None):
+        if not isinstance(database, SQLiteDatabase):
+            raise InvalidArgumentError("Sales inventory repository requires SQLiteDatabase", details={"reason": "invalid_type"})
+        self._database = database
+        self._audit = audit_repository or SQLiteAuditEventRepository(database)
+        self._ledger_identity = SQLiteInventoryLedgerRepository(database)
+
+    def process_order(
+        self,
+        context: ExecutionContext,
+        account_key: str,
+        order_id: str,
+        *,
+        write_gate: SalesInventoryWriteGate,
+        clock: Callable[[], datetime],
+        audit_event_factory: Callable[[str, Mapping[str, Any], datetime], AuditEvent],
+    ) -> SalesInventoryResult:
+        account = _token(account_key, "account_key")
+        order = _token(order_id, "order_id")
+        if not callable(getattr(write_gate, "require_write_allowed_in_transaction", None)):
+            raise InvalidArgumentError("transactional write gate is invalid", details={"reason": "dependency_invalid"})
+        if not callable(clock) or not callable(audit_event_factory):
+            raise InvalidArgumentError("Sales inventory factory is invalid", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                _require_inventory_schema(conn)
+                _require_sales_inventory_schema(conn)
+                write_gate.require_write_allowed_in_transaction(context, "sales.inventory.process", conn)
+                account_row = conn.execute(
+                    "SELECT channel,status FROM channel_accounts WHERE channel_account_key=?", (account,)
+                ).fetchone()
+                if account_row is None:
+                    raise NotFoundError("Sales account does not exist", details={"field": "account_key", "reason": "not_found"})
+                if account_row[0] != "mercado_libre" or account_row[1] != "enabled":
+                    raise PermissionDeniedError("Sales inventory requires an enabled Mercado Libre account", details={"reason": "account_not_enabled"})
+                order_row = conn.execute(
+                    "SELECT status,date_created,date_last_updated,shipment_id,item_rows_json,payments_json"
+                    " FROM sales_orders WHERE account_key=? AND order_id=?", (account, order)
+                ).fetchone()
+                if order_row is None:
+                    raise NotFoundError("Sales order does not exist", details={"field": "order_id", "reason": "not_found"})
+                try:
+                    items = _parse_items(order_row["item_rows_json"])
+                    payments = _parse_payments(order_row["payments_json"])
+                except (ValueError, TypeError, InvalidArgumentError) as exc:
+                    raise InvalidStateError("Stored Sales order cannot be safely evaluated", details={"reason": "corrupt_sales_order"}) from exc
+                source_fingerprint, duplicate_identity = _source_order_fingerprint(items)
+                now = clock()
+                updated_at = encode_datetime(now)
+                order_hash = _hash_doc([account, order])
+                prior_order = conn.execute(
+                    "SELECT source_fingerprint,status FROM sales_inventory_orders WHERE account_key=? AND order_id=?",
+                    (account, order),
+                ).fetchone()
+                if prior_order is not None and prior_order[0] != source_fingerprint:
+                    last_observation_id = _latest_order_observation_id(conn, account, order)
+                    conn.execute(
+                        "UPDATE sales_inventory_orders SET status='needs_review',reason_code='source_changed',last_observation_id=?,updated_at=?"
+                        " WHERE account_key=? AND order_id=?", (last_observation_id, updated_at, account, order)
+                    )
+                    conn.execute(
+                        "UPDATE sales_inventory_order_items SET status='needs_review',reason_code='source_changed',updated_at=?"
+                        " WHERE account_key=? AND order_id=?", (updated_at, account, order)
+                    )
+                    result = self._result(conn, account, order, "needs_review")
+                    self._append_audit(conn, audit_event_factory, order_hash, result, now)
+                    return result
+                if prior_order is None:
+                    conn.execute(
+                        "INSERT INTO sales_inventory_orders(account_key,order_id,source_fingerprint,status,reason_code,created_at,updated_at)"
+                        " VALUES(?,?,?,'pending','evaluation_pending',?,?)",
+                        (account, order, source_fingerprint, updated_at, updated_at),
+                    )
+
+                shipment = None
+                shipment_id = order_row["shipment_id"]
+                if shipment_id:
+                    shipment = conn.execute(
+                        "SELECT status,substatus,logistic_type,mode,last_updated FROM sales_shipments WHERE account_key=? AND shipment_id=?",
+                        (account, shipment_id),
+                    ).fetchone()
+                proof_reason, raw_order = _recent_order_detail_proof(
+                    conn, account=account, order=order,
+                    current_status=order_row["status"],
+                    current_updated_at=order_row["date_last_updated"],
+                    current_items=items, current_payments=payments, now=now,
+                )
+                shipment_proof_reason = None
+                if shipment is not None and shipment_id:
+                    shipment_proof_reason = _recent_shipment_detail_proof(
+                        conn, account=account, shipment_id=str(shipment_id),
+                        current_shipment=shipment, now=now,
+                    )
+                order_eligibility = _order_eligibility(
+                    order_row["status"], payments, shipment, raw_order=raw_order
+                )
+                if proof_reason is not None and order_eligibility[0] != "needs_review":
+                    order_eligibility = ("pending", proof_reason)
+                elif shipment_proof_reason is not None and order_eligibility[0] != "needs_review":
+                    order_eligibility = ("pending", shipment_proof_reason)
+                if duplicate_identity:
+                    order_eligibility = ("pending", "duplicate_item_identity")
+
+                before = self._state_signature(conn, account, order)
+                for item in items:
+                    identity = (account, order, item["item_id"], item["variation_id"])
+                    occurrences = sum(1 for other in items
+                                      if other["item_id"] == item["item_id"]
+                                      and other["variation_id"] == item["variation_id"])
+                    prior_item = conn.execute(
+                        "SELECT source_fingerprint,internal_sku,units_per_sale,source_quantity,status,operation_id"
+                        " FROM sales_inventory_order_items WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
+                        identity,
+                    ).fetchone()
+                    if (prior_item is not None and prior_item[5] is not None
+                            and order_eligibility[0] == "needs_review"):
+                        self._set_item_state(conn, identity, "needs_review", order_eligibility[1], updated_at)
+                        continue
+                    mapping, mapping_reason = _map_listing_member(
+                        conn, account=account, item_id=item["item_id"],
+                        variation_id=item["variation_id"],
+                    )
+                    if mapping is None:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             None, None, None,
+                                             ("pending", mapping_reason or "listing_unmapped"), updated_at)
+                        continue
+                    sku, units_per_sale, _listing_key = mapping
+                    fact = _item_fact_fingerprint(account=account, order=order,
+                                                  item=item["item_id"], variation=item["variation_id"],
+                                                  quantity=item["quantity"], sku=sku,
+                                                  units_per_sale=units_per_sale)
+                    if prior_item is not None and prior_item[0] is not None and prior_item[0] != fact:
+                        self._set_item_state(conn, identity, "needs_review", "source_changed", updated_at)
+                        continue
+                    if prior_item is not None and prior_item[5] is not None:
+                        if order_eligibility[0] == "needs_review":
+                            self._set_item_state(conn, identity, "needs_review", order_eligibility[1], updated_at)
+                        continue
+                    if occurrences != 1:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale,
+                                             ("pending", "duplicate_item_identity"), updated_at)
+                        continue
+                    if order_eligibility[0] != "eligible":
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale, order_eligibility, updated_at)
+                        continue
+                    if item["quantity"] <= 0:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale,
+                                             ("pending", "invalid_quantity"), updated_at)
+                        continue
+                    blocker = _inventory_sync_blocker(conn, sku)
+                    if blocker:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale,
+                                             ("pending", blocker), updated_at)
+                        continue
+                    balance = _read_strict_balance(conn, sku)
+                    if balance is None:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale,
+                                             ("pending", "inventory_not_initialized"), updated_at)
+                        continue
+                    issue_quantity = item["quantity"] * units_per_sale
+                    if issue_quantity > balance.on_hand:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale,
+                                             ("pending", "insufficient_stock"), updated_at)
+                        continue
+                    occupied = sum(row.total_exposure_quantity for row in _allocation_rows_for_sku(conn, sku))
+                    resulting_on_hand = balance.on_hand - issue_quantity
+                    if resulting_on_hand < occupied:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             fact, sku, units_per_sale,
+                                             ("pending", "occupancy_floor"), updated_at)
+                        continue
+                    self._apply_item_movement(
+                        conn, context=context, account=account, order=order,
+                        item_id=item["item_id"], variation_id=item["variation_id"],
+                        quantity=item["quantity"], sku=sku, units_per_sale=units_per_sale,
+                        occurred_at=now,
+                        expected_revision=balance.revision,
+                    )
+                    self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                         fact, sku, units_per_sale,
+                                         ("applied", "deducted"), updated_at,
+                                         issue_quantity=issue_quantity,
+                                         operation_id=f"sales_sale_{_hash_doc(list(identity))}",
+                                         applied_at=updated_at)
+
+                counts = self._state_counts(conn, account, order)
+                order_status = _overall_status(counts)
+                order_reason = _overall_reason(counts)
+                last_observation_id = _latest_order_observation_id(conn, account, order)
+                conn.execute(
+                    "UPDATE sales_inventory_orders SET status=?,reason_code=?,last_observation_id=?,updated_at=? WHERE account_key=? AND order_id=?",
+                    (order_status, order_reason, last_observation_id, updated_at, account, order),
+                )
+                result = SalesInventoryResult(account, order, order_status,
+                                              counts["applied"], counts["pending"], counts["needs_review"])
+                if before != self._state_signature(conn, account, order) or prior_order is None:
+                    self._append_audit(conn, audit_event_factory, order_hash, result, now)
+                return result
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_order_result(self, context: ExecutionContext, account_key: str,
+                         order_id: str) -> SalesInventoryResult | None:
+        # Keep direct repository access under the same narrow principal boundary
+        # as the Application service; this query is not a public read port.
+        SalesInventoryService._require_internal_admin(context)
+        account = _token(account_key, "account_key")
+        order = _token(order_id, "order_id")
+        conn = self._database.connect()
+        try:
+            _require_sales_inventory_schema(conn)
+            row = conn.execute(
+                "SELECT status FROM sales_inventory_orders WHERE account_key=? AND order_id=?",
+                (account, order),
+            ).fetchone()
+            return None if row is None else self._result(conn, account, order, str(row[0]))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_candidate_order_ids(self, account_key: str, limit: int, *, now: datetime) -> tuple[str, ...]:
+        account = _token(account_key, "account_key")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise InvalidArgumentError("limit is invalid", details={"field": "limit", "reason": "out_of_range"})
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise InvalidArgumentError("now must be timezone-aware", details={"field": "now", "reason": "invalid_datetime"})
+        conn = self._database.connect()
+        try:
+            _require_sales_inventory_schema(conn)
+            now_text = encode_datetime(now)
+            rows = conn.execute(
+                "SELECT o.order_id FROM sales_orders o "
+                "LEFT JOIN sales_inventory_orders l ON l.account_key=o.account_key AND l.order_id=o.order_id "
+                "LEFT JOIN sales_order_archive_refresh r ON r.account_key=o.account_key AND r.order_id=o.order_id "
+                "WHERE o.account_key=? AND (r.order_id IS NULL OR coalesce(r.last_error_code,'')='' "
+                "OR coalesce(r.next_attempt_at,'')<=?) AND (l.order_id IS NULL OR l.status='pending' OR "
+                "(l.status='applied' AND COALESCE((SELECT max(observation_id) FROM sales_resource_observations x "
+                "WHERE x.account_key=o.account_key AND x.resource_kind='order' AND x.resource_id=o.order_id),0) "
+                "> COALESCE(l.last_observation_id,0))) "
+                "ORDER BY CASE WHEN l.updated_at IS NULL AND r.last_attempt_at IS NULL THEN 0 ELSE 1 END, "
+                "CASE WHEN l.updated_at IS NULL THEN r.last_attempt_at "
+                "WHEN r.last_attempt_at IS NULL THEN l.updated_at "
+                "WHEN l.updated_at >= r.last_attempt_at THEN l.updated_at ELSE r.last_attempt_at END ASC, "
+                "o.date_created ASC, o.order_id ASC LIMIT ?",
+                (account, now_text, limit),
+            ).fetchall()
+            return tuple(str(row[0]) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def _apply_item_movement(self, conn: sqlite3.Connection, *, context: ExecutionContext,
+                             account: str, order: str, item_id: str, variation_id: str,
+                             quantity: int, sku: str, units_per_sale: int,
+                             occurred_at: datetime, expected_revision: int) -> None:
+        digest = _hash_doc([account, order, item_id, variation_id])
+        operation_id = f"sales_sale_{digest}"
+        idempotency_key = f"sales_sale_{digest}"
+        reference_id = digest
+        request = InventoryAdjustmentRequest(
+            operation_id=operation_id,
+            actor_id="system:sales_inventory",
+            reason="销售订单扣库",
+            idempotency_key=idempotency_key,
+            occurred_at=occurred_at,
+            lines=(InventoryAdjustmentLine(
+                internal_sku=sku,
+                movement_type=MovementType.MANUAL_ADJUSTMENT,
+                quantity_delta=-(quantity * units_per_sale),
+                reference_type="sales_order_item",
+                reference_id=reference_id,
+                expected_balance_revision=expected_revision,
+            ),),
+        )
+        fingerprint = _operation_fingerprint(_KIND_ADJUSTMENT, request)
+        prior = self._ledger_identity._resolve_operation_identity(
+            conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint
+        )
+        if prior is not None:
+            raise ConfigurationError("Sales inventory ledger is inconsistent", details={"reason": "orphan_inventory_operation"})
+        line = request.lines[0]
+        balance = _read_strict_balance(conn, sku)
+        if balance is None:
+            raise InvalidStateError("Inventory balance is unavailable", details={"reason": "inventory_not_initialized"})
+        movement = _derive_balance_movement(
+            conn, line=line, request=request, prior=balance, movement_id=uuid.uuid4().hex
+        )
+        _insert_operation(conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint)
+        _insert_movement(conn, movement)
+        _upsert_balance(conn, balance, movement)
+
+    @staticmethod
+    def _upsert_pending(conn: sqlite3.Connection, identity: tuple[str, str, str, str],
+                        prior: sqlite3.Row | None, quantity: int,
+                        fact: str | None, sku: str | None, units: int | None,
+                        outcome: tuple[str, str], updated_at: str,
+                        issue_quantity: int | None = None,
+                        operation_id: str | None = None,
+                        applied_at: str | None = None) -> None:
+        status, reason = outcome
+        if prior is not None:
+            if prior[5] is not None:
+                return
+            if prior[0] is not None and fact is not None and prior[0] != fact:
+                status, reason = "needs_review", "source_changed"
+                fact, sku, units = prior[0], prior[1], prior[2]
+            elif prior[0] is not None and fact is None:
+                fact, sku, units = prior[0], prior[1], prior[2]
+            conn.execute(
+                "UPDATE sales_inventory_order_items SET source_fingerprint=?,internal_sku=?,units_per_sale=?,"
+                "issue_quantity=coalesce(?,issue_quantity),operation_id=coalesce(?,operation_id),"
+                "idempotency_key=coalesce(?,idempotency_key),applied_at=coalesce(?,applied_at),"
+                "status=?,reason_code=?,updated_at=? WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
+                (fact, sku, units, issue_quantity, operation_id, operation_id, applied_at,
+                 status, reason, updated_at, *identity),
+            )
+            return
+        digest = _hash_doc(list(identity))
+        conn.execute(
+            "INSERT INTO sales_inventory_order_items(account_key,order_id,item_id,variation_id,source_fingerprint,"
+            "internal_sku,units_per_sale,source_quantity,issue_quantity,status,reason_code,operation_id,idempotency_key,applied_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*identity, fact, sku, units, quantity, issue_quantity, status, reason,
+             f"sales_sale_{digest}" if status == "applied" else None,
+             f"sales_sale_{digest}" if status == "applied" else None,
+             updated_at if status == "applied" else None, updated_at),
+        )
+
+    @staticmethod
+    def _set_item_state(conn: sqlite3.Connection, identity: tuple[str, str, str, str],
+                        status: str, reason: str, updated_at: str) -> None:
+        conn.execute(
+            "UPDATE sales_inventory_order_items SET status=?,reason_code=?,updated_at=?"
+            " WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
+            (status, reason, updated_at, *identity),
+        )
+
+    @staticmethod
+    def _state_counts(conn: sqlite3.Connection, account: str, order: str) -> dict[str, int]:
+        counts = {"applied": 0, "pending": 0, "needs_review": 0}
+        for row in conn.execute(
+            "SELECT status,operation_id,count(*) FROM sales_inventory_order_items WHERE account_key=? AND order_id=? GROUP BY status,operation_id",
+            (account, order),
+        ):
+            status, operation_id, count = str(row[0]), row[1], int(row[2])
+            if operation_id is not None:
+                counts["applied"] += count
+            if status in {"pending", "needs_review"}:
+                counts[status] += count
+        return counts
+
+    @staticmethod
+    def _state_signature(conn: sqlite3.Connection, account: str, order: str) -> tuple[tuple[object, ...], ...]:
+        return tuple(tuple(row) for row in conn.execute(
+            "SELECT item_id,variation_id,status,reason_code,operation_id "
+            "FROM sales_inventory_order_items WHERE account_key=? AND order_id=? "
+            "ORDER BY item_id,variation_id", (account, order),
+        ).fetchall())
+
+    @staticmethod
+    def _result(conn: sqlite3.Connection, account: str, order: str, status: str) -> SalesInventoryResult:
+        counts = SQLiteSalesInventoryRepository._state_counts(conn, account, order)
+        return SalesInventoryResult(account, order, status, counts["applied"], counts["pending"], counts["needs_review"])
+
+    def _append_audit(self, conn: sqlite3.Connection,
+                      factory: Callable[[str, Mapping[str, Any], datetime], AuditEvent],
+                      order_hash: str, result: SalesInventoryResult, now: datetime) -> None:
+        event = factory(order_hash, {"status": result.status,
+                                     "applied_items": result.applied_items,
+                                     "pending_items": result.pending_items,
+                                     "review_items": result.review_items}, now)
+        self._audit.append_locked(conn, event)
+
+
+def _require_sales_inventory_schema(conn: sqlite3.Connection) -> None:
+    names = ("sales_inventory_orders", "sales_inventory_order_items")
+    rows = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)", names
+    ).fetchone()
+    if int(rows[0]) != len(names):
+        raise ConfigurationError("Sales inventory schema is not installed", details={"reason": "schema_not_initialized"})
+
+
+def _order_created_at(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise InvalidStateError("Sales order date is unavailable", details={"reason": "missing_order_time"})
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise InvalidStateError("Sales order date is invalid", details={"reason": "invalid_order_time"}) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise InvalidStateError("Sales order date is invalid", details={"reason": "invalid_order_time"})
+    return parsed.astimezone(timezone.utc)
+
+
+def _timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _latest_order_observation_id(conn: sqlite3.Connection, account: str, order: str) -> int | None:
+    try:
+        row = conn.execute(
+            "SELECT max(observation_id) FROM sales_resource_observations "
+            "WHERE account_key=? AND resource_kind='order' AND resource_id=?", (account, order)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def _recent_order_detail_proof(
+    conn: sqlite3.Connection, *, account: str, order: str, current_status: object,
+    current_updated_at: object, current_items: tuple[dict[str, Any], ...],
+    current_payments: tuple[dict[str, str], ...], now: datetime,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Require the latest archived observation to prove the current projection.
+
+    An incomplete or stale latest row is a blocker; older complete versions are
+    deliberately never considered as a fallback.
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_resource_snapshots'"
+    ).fetchone()
+    if exists is None:
+        return "order_detail_proof_missing", None
+    try:
+        row = conn.execute(
+            "SELECT s.payload_sha256,s.version,s.payload_json,o.observed_at,s.upstream_updated_at,s.source,s.is_complete "
+            "FROM sales_resource_observations o JOIN sales_resource_snapshots s "
+            "ON s.account_key=o.account_key AND s.resource_kind=o.resource_kind "
+            "AND s.resource_id=o.resource_id AND s.version=o.snapshot_version "
+            "WHERE o.account_key=? AND o.resource_kind='order' AND o.resource_id=? "
+            "AND s.source='order_detail' "
+            "ORDER BY o.observation_id DESC LIMIT 1", (account, order),
+        ).fetchone()
+    except sqlite3.Error:
+        return "order_detail_proof_missing", None
+    if row is None:
+        return "order_detail_proof_missing", None
+    if not isinstance(row[0], str) or hashlib.sha256(str(row[2]).encode("utf-8")).hexdigest() != row[0]:
+        return "order_detail_proof_corrupt", None
+    observed = _timestamp(row[3])
+    current_time = now.astimezone(timezone.utc) if now.tzinfo is not None else None
+    if (row[5] != "order_detail" or row[6] != 1 or observed is None or current_time is None
+            or observed > current_time or (current_time - observed).total_seconds() > 900):
+        return "order_detail_proof_stale_or_incomplete", None
+    try:
+        envelope = _strict_json(row[2])
+        if not isinstance(envelope, dict) or envelope.get("complete") is not True or envelope.get("source") != "order_detail":
+            return "order_detail_proof_stale_or_incomplete", None
+        raw = envelope.get("resource")
+        if not isinstance(raw, dict) or str(raw.get("id", "")) != order:
+            return "order_detail_projection_mismatch", None
+        raw_status = str(raw.get("status", "")).strip().lower()
+        projection_status = str(current_status or "").strip().lower()
+        raw_updated = _timestamp(raw.get("date_last_updated") or raw.get("last_updated"))
+        projection_updated = _timestamp(current_updated_at)
+        upstream_updated = _timestamp(row[4])
+        if (raw_status != projection_status or raw_updated is None or projection_updated is None
+                or raw_updated != projection_updated or upstream_updated != raw_updated):
+            return "order_detail_projection_mismatch", None
+        raw_rows = raw.get("order_items")
+        if not isinstance(raw_rows, list):
+            return "order_detail_projection_mismatch", None
+        normalized_raw: list[tuple[str, str, int]] = []
+        for raw_row in raw_rows:
+            if not isinstance(raw_row, dict) or not isinstance(raw_row.get("item"), dict):
+                return "order_detail_projection_mismatch", None
+            external_id = _token(raw_row["item"].get("id"), "item_id")
+            raw_variation = raw_row["item"].get("variation_id")
+            if raw_variation is None:
+                variation = ""
+            elif isinstance(raw_variation, bool) or not isinstance(raw_variation, (str, int)):
+                return "order_detail_projection_mismatch", None
+            else:
+                variation = _token(str(raw_variation), "variation_id")
+            quantity = raw_row.get("quantity")
+            if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 0:
+                return "order_detail_projection_mismatch", None
+            normalized_raw.append((external_id, variation, quantity))
+        normalized_current = [(item["item_id"], item["variation_id"], item["quantity"]) for item in current_items]
+        if sorted(normalized_raw) != sorted(normalized_current):
+            return "order_detail_projection_mismatch", None
+        raw_payments = raw.get("payments")
+        if not isinstance(raw_payments, list):
+            return "order_detail_projection_mismatch", None
+        payment_facts = []
+        for payment in raw_payments:
+            if not isinstance(payment, dict):
+                return "order_detail_projection_mismatch", None
+            payment_facts.append({
+                "status": str(payment.get("status", "")).strip().lower(),
+                "status_detail": str(payment.get("status_detail", "")).strip().lower(),
+            })
+        if sorted(payment_facts, key=lambda x: (x["status"], x["status_detail"])) != sorted(
+                current_payments, key=lambda x: (x["status"], x["status_detail"])):
+            return "order_detail_projection_mismatch", None
+    except (ValueError, TypeError, InvalidArgumentError):
+        return "order_detail_projection_mismatch", None
+    return None, raw
+
+
+def _recent_shipment_detail_proof(
+    conn: sqlite3.Connection, *, account: str, shipment_id: str,
+    current_shipment: sqlite3.Row, now: datetime,
+) -> str | None:
+    """Require recent, complete, hash-verified shipment detail matching projection."""
+    try:
+        row = conn.execute(
+            "SELECT s.payload_sha256,s.payload_json,o.observed_at,s.upstream_updated_at,s.source,s.is_complete "
+            "FROM sales_resource_observations o JOIN sales_resource_snapshots s "
+            "ON s.account_key=o.account_key AND s.resource_kind=o.resource_kind "
+            "AND s.resource_id=o.resource_id AND s.version=o.snapshot_version "
+            "WHERE o.account_key=? AND o.resource_kind='shipment' AND o.resource_id=? "
+            "AND s.source='shipment_detail' ORDER BY o.observation_id DESC LIMIT 1",
+            (account, shipment_id),
+        ).fetchone()
+    except sqlite3.Error:
+        return "shipment_detail_proof_missing"
+    if row is None:
+        return "shipment_detail_proof_missing"
+    if not isinstance(row[0], str) or hashlib.sha256(str(row[1]).encode("utf-8")).hexdigest() != row[0]:
+        return "shipment_detail_proof_corrupt"
+    observed = _timestamp(row[2])
+    current_time = now.astimezone(timezone.utc) if now.tzinfo is not None else None
+    if (row[4] != "shipment_detail" or row[5] != 1 or observed is None or current_time is None
+            or observed > current_time or (current_time - observed).total_seconds() > 900):
+        return "shipment_detail_proof_stale_or_incomplete"
+    try:
+        envelope = _strict_json(row[1])
+        if (not isinstance(envelope, dict) or envelope.get("complete") is not True
+                or envelope.get("source") != "shipment_detail"):
+            return "shipment_detail_proof_stale_or_incomplete"
+        raw = envelope.get("resource")
+        if not isinstance(raw, dict) or str(raw.get("id", "")) != shipment_id:
+            return "shipment_detail_projection_mismatch"
+        logistic = raw.get("logistic")
+        if not isinstance(logistic, dict):
+            return "shipment_detail_projection_mismatch"
+        raw_updated = _timestamp(raw.get("last_updated"))
+        projected_updated = _timestamp(current_shipment["last_updated"])
+        upstream_updated = _timestamp(row[3])
+        if raw_updated is None or projected_updated is None or upstream_updated != raw_updated or projected_updated != raw_updated:
+            return "shipment_detail_projection_mismatch"
+        projected = {
+            "status": str(current_shipment["status"] or "").strip().lower(),
+            "substatus": str(current_shipment["substatus"] or "").strip().lower(),
+            "logistic_type": str(current_shipment["logistic_type"] or "").strip().lower(),
+            "mode": str(current_shipment["mode"] or "").strip().lower(),
+        }
+        raw_values = {
+            "status": str(raw.get("status") or "").strip().lower(),
+            "substatus": str(raw.get("substatus") or "").strip().lower(),
+            "logistic_type": str(logistic.get("type") or "").strip().lower(),
+            "mode": str(logistic.get("mode") or "").strip().lower(),
+        }
+        if raw_values != projected:
+            return "shipment_detail_projection_mismatch"
+        if _REFUND_SIGNAL_RE.search(" ".join((raw_values["status"], raw_values["substatus"]))):
+            # Eligibility reads the same verified projection; keep this explicit
+            # reason even if future projection enums are expanded.
+            return None
+    except (ValueError, TypeError):
+        return "shipment_detail_projection_mismatch"
+    return None
+
+
+def _nonempty_signal(value: object) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, dict, set)):
+        return bool(value)
+    return value != 0
+
+
+def _positive_refund_amounts(raw_order: Mapping[str, Any]) -> bool:
+    known_fields = ("transaction_amount_refunded", "amount_refunded", "refunded_amount")
+    containers: list[Mapping[str, Any]] = [raw_order]
+    payments = raw_order.get("payments")
+    if isinstance(payments, list):
+        containers.extend(payment for payment in payments if isinstance(payment, Mapping))
+    for container in containers:
+        for field in known_fields:
+            value = container.get(field)
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                return True
+            try:
+                if Decimal(str(value)) > 0:
+                    return True
+            except (InvalidOperation, ValueError):
+                # A populated, explicitly monetary refund field that cannot be
+                # interpreted is ambiguous; retain stock and send for review.
+                if _nonempty_signal(value):
+                    return True
+    return False
+
+
+def _order_has_after_sale_signal(raw_order: Mapping[str, Any]) -> bool:
+    if any(_nonempty_signal(raw_order.get(field)) for field in ("mediations", "returns")):
+        return True
+    return _positive_refund_amounts(raw_order)
+
+
+def _order_eligibility(status: object, payments: tuple[dict[str, str], ...], shipment: sqlite3.Row | None,
+                       *, raw_order: Mapping[str, Any] | None = None) -> tuple[str, str]:
+    if raw_order is not None and _order_has_after_sale_signal(raw_order):
+        return "needs_review", "cancel_refund_or_return_signal"
+    order_status = str(status or "").strip().lower()
+    payment_statuses = [payment["status"] for payment in payments]
+    signal_text = " ".join((order_status, *(p["status"] for p in payments),
+                            *(p["status_detail"] for p in payments)))
+    if _REFUND_SIGNAL_RE.search(signal_text):
+        return "needs_review", "cancel_refund_or_return_signal"
+    if not payments or any(value != "approved" for value in payment_statuses):
+        return "pending", "payment_not_approved"
+    if order_status not in {"paid", "shipped", "delivered"}:
+        return "pending", "order_status_unconfirmed"
+    if shipment is None:
+        return "pending", "shipment_unavailable"
+    shipment_signal = " ".join(str(shipment[key] or "").lower() for key in ("status", "substatus"))
+    if _REFUND_SIGNAL_RE.search(shipment_signal):
+        return "needs_review", "cancel_refund_or_return_signal"
+    logistics = str(shipment["logistic_type"] or "").strip().lower()
+    mode = str(shipment["mode"] or "").strip().lower()
+    if logistics == "fulfillment" or mode in {"fulfillment", "full"}:
+        return "pending", "full_warehouse_excluded"
+    if logistics not in _ALLOWED_LOGISTICS or not mode:
+        return "pending", "unknown_logistics"
+    return "eligible", "eligible"
+
+
+def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
+                        variation_id: str) -> tuple[tuple[str, int, str] | None, str | None]:
+    listings = conn.execute(
+        "SELECT listing_key,listing_mode,created_from_plan_id FROM channel_listings "
+        "WHERE channel_account_key=? AND external_listing_id=? ORDER BY listing_key",
+        (account, item_id),
+    ).fetchall()
+    if not listings:
+        return None, "listing_unmapped"
+    if len(listings) != 1:
+        return None, "listing_ambiguous"
+    listing_key, listing_mode, plan_id = str(listings[0][0]), str(listings[0][1]), str(listings[0][2])
+    members = conn.execute(
+        "SELECT member_key,variant_key,internal_sku,external_variant_id FROM channel_listing_members "
+        "WHERE channel_account_key=? AND listing_key=? ORDER BY member_key", (account, listing_key)
+    ).fetchall()
+    if variation_id:
+        matched = [row for row in members if row[3] == variation_id]
+    else:
+        matched = members if len(members) == 1 else []
+    if len(matched) != 1:
+        return None, "member_unmapped" if not matched else "member_ambiguous"
+    member = matched[0]
+    snapshots = conn.execute(
+        "SELECT DISTINCT pm.units_per_sale FROM listing_plan_members pm "
+        "JOIN listing_plan_snapshots ps ON ps.plan_id=pm.plan_id AND ps.snapshot_seq=pm.snapshot_seq "
+        "WHERE pm.plan_id=? AND pm.internal_sku=? AND pm.variant_key=? "
+        "AND ps.confirmed_at IS NOT NULL AND ps.frozen_payload_bytes IS NOT NULL",
+        (plan_id, member[2], member[1]),
+    ).fetchall()
+    if len(snapshots) != 1:
+        return None, "published_snapshot_unavailable" if not snapshots else "published_snapshot_ambiguous"
+    units = snapshots[0][0]
+    if isinstance(units, bool) or not isinstance(units, int) or units < 1:
+        return None, "published_snapshot_invalid"
+    return (str(member[2]), units, listing_key), None
+
+
+def _inventory_sync_blocker(conn: sqlite3.Connection, sku: str) -> str | None:
+    try:
+        rows = conn.execute(
+            "SELECT document_json FROM inventory_distributions WHERE status IN ('QUEUED','RUNNING','UNKNOWN')"
+        ).fetchall()
+        for row in rows:
+            document = _strict_json(row[0])
+            if not isinstance(document, dict) or not isinstance(document.get("items"), list):
+                return "inventory_sync_unresolved"
+            for item in document["items"]:
+                if not isinstance(item, dict):
+                    return "inventory_sync_unresolved"
+                if item.get("internal_sku") == sku and item.get("status") in {"QUEUED", "RUNNING", "UNKNOWN"}:
+                    return "inventory_sync_unresolved"
+    except (sqlite3.Error, ValueError, TypeError):
+        return "inventory_sync_unresolved"
+    try:
+        unresolved_job = conn.execute(
+            "SELECT 1 FROM channel_jobs j JOIN submissions s ON s.submission_id=j.submission_id "
+            "JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key "
+            "AND m.listing_key=s.listing_key WHERE m.internal_sku=? "
+            "AND j.status IN ('pending','running','unknown') LIMIT 1", (sku,)
+        ).fetchone()
+    except sqlite3.Error:
+        return "channel_job_unresolved"
+    if unresolved_job is not None:
+        return "channel_job_unresolved"
+    if any(row.unknown_exposure_quantity for row in _allocation_rows_for_sku(conn, sku)):
+        return "unknown_channel_occupancy"
+    return None
+
+
+def _overall_status(counts: Mapping[str, int]) -> str:
+    if counts["needs_review"]:
+        return "needs_review"
+    if counts["pending"]:
+        return "pending"
+    if not counts["applied"]:
+        return "pending"
+    return "applied"
+
+
+def _overall_reason(counts: Mapping[str, int]) -> str:
+    if counts["needs_review"]:
+        return "item_needs_review"
+    if counts["pending"]:
+        return "item_pending"
+    return "deducted"
+
+
+__all__ = ["SQLiteSalesInventoryRepository"]

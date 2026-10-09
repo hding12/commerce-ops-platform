@@ -28,6 +28,7 @@ _MAX_PAGE_SIZE = 200
 _MAX_SYNC_PAGES = 3
 _SYNC_PAGE_SIZE = 50
 _MAX_LABELS = 50
+_MAX_ORDER_DETAIL_REFRESH = 10
 _MAX_SHIPMENT_REFRESH = 50
 _MAX_PICTURE_REFRESH = 20
 _SYNC_BUDGET_SECONDS = 180.0
@@ -64,6 +65,9 @@ class SalesStore(Protocol):
     def get_sync_state(self, account_key: str) -> dict[str, Any] | None: ...
     def save_sync_state(self, account_key: str, state: Mapping[str, Any], *, context: ExecutionContext, write_gate: object) -> None: ...
     def upsert_orders(self, account_key: str, orders: Sequence[Mapping[str, Any]], fetched_at: datetime, *, context: ExecutionContext, write_gate: object) -> None: ...
+    def list_orders_requiring_detail(self, account_key: str, *, now: datetime, limit: int) -> Sequence[str]: ...
+    def record_order_archive_refresh_failure(self, account_key: str, order_id: str, attempted_at: datetime,
+                                             error_code: str, *, context: ExecutionContext, write_gate: object) -> None: ...
     def get_order(self, account_key: str, order_id: str) -> dict[str, Any] | None: ...
     def query_orders(self, account_key: str, *, date_from: str | None, date_to: str | None,
                      date_field: str, statuses: Sequence[str] | None, payment_status: str | None,
@@ -106,7 +110,8 @@ class SalesService:
                  event_id_factory: Callable[[], str] = lambda: str(uuid.uuid4())) -> None:
         for dep, methods in ((accounts, ("list_accounts", "get_account")),
                              (store, ("can_access", "machine_can_access", "get_sync_state", "save_sync_state",
-                                      "upsert_orders", "get_order", "query_orders", "query_shipments",
+                                      "upsert_orders", "list_orders_requiring_detail", "record_order_archive_refresh_failure",
+                                      "get_order", "query_orders", "query_shipments",
                                       "list_shipments_to_refresh", "shipment_refresh_remaining",
                                       "record_shipment_refresh_failure", "list_picture_candidate", "save_item_picture",
                                       "upsert_shipment", "record_shipment_contents", "load_shipment", "list_machine_account_grants",
@@ -362,6 +367,36 @@ class SalesService:
                     completed = True
                     break
                 self._store.save_sync_state(account_key, state, context=context, write_gate=self._write_gate)
+            # Search results can omit personal/forwarding fields; bounded detail
+            # refresh fills the private archive independently of public reads.
+            for order_id in self._store.list_orders_requiring_detail(
+                    account_key, now=now, limit=_MAX_ORDER_DETAIL_REFRESH):
+                if self._budget_exhausted(sync_started):
+                    break
+                self._require_account(context, account_key, "sync")
+                try:
+                    detail_response = self._gateway.get_order(account, order_id)
+                except Exception as detail_error:
+                    self._store.record_order_archive_refresh_failure(
+                        account_key, order_id, self._now(), _safe_error_code(detail_error),
+                        context=context, write_gate=self._write_gate)
+                    continue
+                try:
+                    detailed_order = _normalize_order(detail_response, account_key)
+                except Exception as detail_error:
+                    self._store.record_order_archive_refresh_failure(
+                        account_key, order_id, self._now(), _safe_error_code(detail_error),
+                        context=context, write_gate=self._write_gate)
+                    continue
+                snapshot = detailed_order.get("_sales_raw_snapshot")
+                if (detailed_order.get("order_id") != order_id or not isinstance(snapshot, Mapping)
+                        or snapshot.get("source") != "order_detail"):
+                    self._store.record_order_archive_refresh_failure(
+                        account_key, order_id, self._now(), "invalid_detail_response",
+                        context=context, write_gate=self._write_gate)
+                    continue
+                self._store.upsert_orders(account_key, [detailed_order], self._now(),
+                                          context=context, write_gate=self._write_gate)
             # Shipment work runs on every scheduler turn, including during a large resumable order backfill.
             stale_before = _utc_text(now - timedelta(minutes=5))
             shipment_ids = self._store.list_shipments_to_refresh(account_key, limit=_MAX_SHIPMENT_REFRESH, stale_before=stale_before)
@@ -423,6 +458,57 @@ class SalesService:
         return {"channel_account_key": account_key, "status": "complete" if completed else "in_progress",
                 "pages": pages, "orders_seen": fetched_count, "next_offset": 0 if completed else offset,
                 "coverage": self._store.sync_coverage(account_key)}
+
+    def refresh_order(self, context: ExecutionContext, account_key: str, order_id: str) -> dict[str, Any]:
+        """Refresh one seller-owned detail before internal inventory reconciliation."""
+        self._require_admin(context)
+        account = self._require_account(context, account_key, "sync")
+        order = _clean_token(order_id, "order_id")
+        self._write_gate.require_write_allowed(context, "sales.sync")
+        try:
+            response = self._gateway.get_order(account, order)
+            normalized = _normalize_order(response, account.channel_account_key)
+            snapshot = normalized.get("_sales_raw_snapshot")
+            if (normalized["order_id"] != order or not isinstance(snapshot, Mapping)
+                    or snapshot.get("source") != "order_detail"):
+                raise InvalidStateError("Order detail could not be verified", details={"reason": "invalid_detail_response"})
+        except Exception:
+            self._record_order_refresh_failure(context, account.channel_account_key, order,
+                                               "order_refresh_failed")
+            raise
+        self._store.upsert_orders(account.channel_account_key, [normalized], self._now(),
+                                  context=context, write_gate=self._write_gate)
+        shipment_complete = False
+        if normalized.get("shipment_id"):
+            shipment_id = normalized["shipment_id"]
+            try:
+                response = self._gateway.fetch_shipment(account, shipment_id)
+                shipment = _normalize_shipment(response, account.channel_account_key, shipment_id)
+                shipment_snapshot = shipment.get("_sales_raw_snapshot")
+                if not isinstance(shipment_snapshot, Mapping) or shipment_snapshot.get("source") != "shipment_detail":
+                    raise InvalidStateError("Shipment detail could not be verified", details={"reason": "invalid_detail_response"})
+            except Exception:
+                self._record_order_refresh_failure(context, account.channel_account_key, order,
+                                                   "shipment_refresh_failed")
+                raise
+            self._store.upsert_shipment(account.channel_account_key, shipment, self._now(),
+                                        context=context, write_gate=self._write_gate)
+            shipment_complete = shipment_snapshot.get("complete") is True
+        return {"order_id": order, "archive_complete": snapshot.get("complete") is True,
+                "shipment_complete": shipment_complete}
+
+    def _record_order_refresh_failure(self, context: ExecutionContext, account_key: str,
+                                      order_id: str, error_code: str) -> None:
+        """Best-effort retry metadata without replacing the original upstream/validation error."""
+        try:
+            if self._store.get_order(account_key, order_id) is None:
+                return
+            self._store.record_order_archive_refresh_failure(
+                account_key, order_id, self._now(), error_code,
+                context=context, write_gate=self._write_gate)
+        except Exception:
+            # Missing rows and failed gates must never mask the original refresh failure.
+            return
 
     def grant_machine_account(self, context: ExecutionContext, actor: str, account_key: str, enabled: bool, *,
                               expected_revision: int, idempotency_key: str) -> dict[str, Any]:
@@ -654,13 +740,18 @@ def _normalize_order(value: object, account_key: str) -> dict[str, Any]:
     if not isinstance(raw_warnings, Sequence) or isinstance(raw_warnings, (str, bytes)):
         raise InvalidStateError("Sales order warnings are invalid", details={"reason": "invalid_order"})
     warnings = [warning for warning in raw_warnings if warning == "shipment_association_unavailable"]
-    return {"order_id": order_id, "account_key": account_key, "item_rows": items, "warnings": warnings,
+    normalized = {"order_id": order_id, "account_key": account_key, "item_rows": items, "warnings": warnings,
             "status": _safe_text(value.get("status")), "date_created": _timestamp(value.get("date_created")),
             "date_closed": _timestamp(value.get("date_closed")), "date_last_updated": _timestamp(value.get("date_last_updated")),
             "total_amount": _money(value.get("total_amount")), "paid_amount": _money(value.get("paid_amount")),
             "currency_id": _safe_text(value.get("currency_id")), "payments": payments,
             "shipment_id": _optional_token(value.get("shipment_id"), "shipment_id"),
             "pack_id": _optional_token(value.get("pack_id"), "pack_id")}
+    snapshot = _normalize_raw_snapshot(value.get("_sales_raw_snapshot"), "order", account_key, order_id,
+                                       "date_last_updated")
+    if snapshot is not None:
+        normalized["_sales_raw_snapshot"] = snapshot
+    return normalized
 
 
 def _normalize_shipment(value: object, account_key: str, shipment_id: str) -> dict[str, Any]:
@@ -674,13 +765,54 @@ def _normalize_shipment(value: object, account_key: str, shipment_id: str) -> di
         if isinstance(event, Mapping):
             clean_history.append({"status": _safe_text(event.get("status")), "substatus": _safe_text(event.get("substatus")),
                                   "date": _timestamp(event.get("date"))})
-    return {"shipment_id": shipment_id, "account_key": account_key,
+    normalized = {"shipment_id": shipment_id, "account_key": account_key,
             "status": _safe_text(value.get("status")), "substatus": _safe_text(value.get("substatus")),
             "logistic_type": _safe_text(value.get("logistic_type")), "mode": _safe_text(value.get("mode")),
             "tracking_number": _safe_text(value.get("tracking_number")), "tracking_method": _safe_text(value.get("tracking_method")),
             "date_created": _timestamp(value.get("date_created")), "last_updated": _timestamp(value.get("last_updated")),
             "expected_dispatch_date": _timestamp(value.get("expected_dispatch_date")),
             "sla_status": _safe_text(value.get("sla_status")), "history": clean_history}
+    snapshot = _normalize_raw_snapshot(value.get("_sales_raw_snapshot"), "shipment", account_key, shipment_id,
+                                       "last_updated")
+    if snapshot is not None:
+        normalized["_sales_raw_snapshot"] = snapshot
+    return normalized
+
+
+def _normalize_raw_snapshot(value: object, resource_kind: str, account_key: str, resource_id: str,
+                            upstream_updated_field: str) -> dict[str, Any] | None:
+    """Validate the private gateway-to-store envelope without exposing it in projections."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {
+            "account_key", "resource_kind", "resource_id", "payload", "upstream_updated_at",
+            "auxiliary_responses", "source", "complete"}:
+        raise InvalidStateError("Sales archive snapshot is invalid", details={"reason": "invalid_archive_snapshot"})
+    payload = value.get("payload")
+    upstream = value.get("upstream_updated_at")
+    auxiliary = value.get("auxiliary_responses")
+    source = value.get("source")
+    complete = value.get("complete")
+    payload_id = payload.get("id") if isinstance(payload, Mapping) else None
+    if isinstance(payload_id, int) and not isinstance(payload_id, bool):
+        payload_id = str(payload_id)
+    expected_sources = {"order": {"orders_search", "order_detail"}, "shipment": {"shipment_detail"}}
+    expected_upstream = payload.get(upstream_updated_field) if isinstance(payload, Mapping) else None
+    if resource_kind == "order" and expected_upstream is None and isinstance(payload, Mapping):
+        expected_upstream = payload.get("last_updated")
+    if (value.get("account_key") != account_key or value.get("resource_kind") != resource_kind
+            or value.get("resource_id") != resource_id or not isinstance(payload, Mapping)
+            or not isinstance(auxiliary, Mapping)
+            or set(auxiliary) - ({"history", "sla"} if resource_kind == "shipment" else set())
+            or source not in expected_sources[resource_kind] or not isinstance(complete, bool)
+            or (resource_kind == "order" and source == "orders_search" and complete)
+            or payload_id != resource_id
+            or (upstream is not None and not isinstance(upstream, str))
+            or upstream != expected_upstream):
+        raise InvalidStateError("Sales archive snapshot is invalid", details={"reason": "invalid_archive_snapshot"})
+    return {"account_key": account_key, "resource_kind": resource_kind, "resource_id": resource_id,
+            "payload": payload, "upstream_updated_at": upstream,
+            "auxiliary_responses": dict(auxiliary), "source": source, "complete": complete}
 
 
 def _normalize_shipment_contents(value: object) -> list[dict[str, Any]]:

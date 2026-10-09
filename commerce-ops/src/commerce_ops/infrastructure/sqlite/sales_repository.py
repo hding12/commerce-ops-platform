@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import time
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -120,7 +122,8 @@ class SQLiteSalesRepository:
         account = self._token(account_key, "account_key")
         if not isinstance(fetched_at, datetime) or fetched_at.tzinfo is None:
             raise InvalidArgumentError("fetched_at must be timezone-aware", details={"field": "fetched_at", "reason": "invalid_datetime"})
-        rows = [self._order_row(account, order, encode_datetime(fetched_at)) for order in orders]
+        rows = [(self._order_row(account, order, encode_datetime(fetched_at)), order.get("_sales_raw_snapshot"))
+                for order in orders]
         gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
         if not callable(gate):
             raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
@@ -128,15 +131,208 @@ class SQLiteSalesRepository:
         try:
             with self._database.transaction(conn):
                 gate(context, "sales.sync", conn)
-                for row in rows:
-                    conn.execute("""INSERT INTO sales_orders(account_key,order_id,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,shipment_id,pack_id,item_rows_json,payments_json,fetched_at,warnings_json)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_key,order_id) DO UPDATE SET
-                        status=excluded.status,date_created=excluded.date_created,date_closed=excluded.date_closed,date_last_updated=excluded.date_last_updated,total_amount=excluded.total_amount,paid_amount=excluded.paid_amount,currency_id=excluded.currency_id,shipment_id=excluded.shipment_id,pack_id=excluded.pack_id,item_rows_json=excluded.item_rows_json,payments_json=excluded.payments_json,fetched_at=excluded.fetched_at,warnings_json=excluded.warnings_json
-                        WHERE excluded.date_last_updated IS NOT NULL AND (sales_orders.date_last_updated IS NULL OR excluded.date_last_updated >= sales_orders.date_last_updated)""", row)
+                for row, snapshot in rows:
+                    preserve_detail = False
+                    projection_conflict = False
+                    if (snapshot is not None and snapshot.get("resource_kind") == "order"
+                            and (snapshot.get("source") == "orders_search" or snapshot.get("complete") is not True)):
+                        current = conn.execute("""SELECT status,total_amount,paid_amount,currency_id,shipment_id,
+                            item_rows_json,date_last_updated FROM sales_orders
+                            WHERE account_key=? AND order_id=?""", (account, row[1])).fetchone()
+                        latest_detail = conn.execute("""SELECT s.upstream_updated_at
+                            FROM sales_resource_observations obs
+                            JOIN sales_resource_snapshots s ON s.account_key=obs.account_key
+                              AND s.resource_kind=obs.resource_kind AND s.resource_id=obs.resource_id
+                              AND s.version=obs.snapshot_version
+                            WHERE obs.account_key=? AND obs.resource_kind='order' AND obs.resource_id=?
+                              AND s.source='order_detail' AND s.is_complete=1
+                            ORDER BY obs.observation_id DESC LIMIT 1""", (account, row[1])).fetchone()
+                        incoming_update = row[5]
+                        if (current is not None and latest_detail is not None
+                                and latest_detail[0] is not None
+                                and str(latest_detail[0]) == str(incoming_update)
+                                and str(current[6]) == str(incoming_update)):
+                            preserve_detail = True
+                            projection_conflict = self._has_order_projection_conflict(current, row)
+                    if not preserve_detail:
+                        conn.execute("""INSERT INTO sales_orders(account_key,order_id,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,shipment_id,pack_id,item_rows_json,payments_json,fetched_at,warnings_json)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_key,order_id) DO UPDATE SET
+                            status=excluded.status,date_created=excluded.date_created,date_closed=excluded.date_closed,date_last_updated=excluded.date_last_updated,total_amount=excluded.total_amount,paid_amount=excluded.paid_amount,currency_id=excluded.currency_id,shipment_id=excluded.shipment_id,pack_id=excluded.pack_id,item_rows_json=excluded.item_rows_json,payments_json=excluded.payments_json,fetched_at=excluded.fetched_at,warnings_json=excluded.warnings_json
+                            WHERE excluded.date_last_updated IS NOT NULL AND (sales_orders.date_last_updated IS NULL OR excluded.date_last_updated >= sales_orders.date_last_updated)""", row)
+                    if snapshot is not None:
+                        self._append_snapshot(conn, account, "order", row[1], snapshot, fetched_at,
+                                              upstream_updated_field="date_last_updated")
+                        if projection_conflict:
+                            prior = conn.execute("SELECT last_error_code FROM sales_order_archive_refresh WHERE account_key=? AND order_id=?",
+                                                 (account, row[1])).fetchone()
+                            if prior is None or prior[0] != "projection_conflict":
+                                self._record_order_archive_refresh_locked(
+                                    conn, account, row[1], fetched_at, "projection_conflict")
+                        elif snapshot.get("source") == "order_detail":
+                            if snapshot.get("complete") is True:
+                                current = conn.execute("SELECT date_last_updated FROM sales_orders WHERE account_key=? AND order_id=?",
+                                                       (account, row[1])).fetchone()
+                                try:
+                                    detail_update = _db_timestamp(snapshot.get("upstream_updated_at"))
+                                except InvalidArgumentError:
+                                    detail_update = None
+                                if current is None or current[0] is None or (
+                                        detail_update is not None and detail_update >= str(current[0])):
+                                    conn.execute("DELETE FROM sales_order_archive_refresh WHERE account_key=? AND order_id=?",
+                                                 (account, row[1]))
+                                else:
+                                    self._record_order_archive_refresh_locked(
+                                        conn, account, row[1], fetched_at, "stale_detail_response")
+                            else:
+                                self._record_order_archive_refresh_locked(
+                                    conn, account, row[1], fetched_at, "incomplete_detail_response")
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    def list_orders_requiring_detail(self, account_key: str, *, now: datetime, limit: int) -> Sequence[str]:
+        account = self._token(account_key, "account_key")
+        if not isinstance(now, datetime) or now.tzinfo is None:
+            raise InvalidArgumentError("now must be timezone-aware", details={"field": "now", "reason": "invalid_datetime"})
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise InvalidArgumentError("limit is out of range", details={"field": "limit", "reason": "out_of_range"})
+        now_text = encode_datetime(now)
+        conn = self._database.connect()
+        try:
+            rows = conn.execute("""SELECT o.order_id FROM sales_orders o
+                LEFT JOIN sales_order_archive_refresh r ON r.account_key=o.account_key AND r.order_id=o.order_id
+                WHERE o.account_key=? AND (r.order_id IS NULL OR r.next_attempt_at<=?)
+                  AND (r.last_error_code='projection_conflict' OR NOT COALESCE((
+                    SELECT CASE WHEN s.is_complete=1 AND (o.date_last_updated IS NULL OR
+                         (s.upstream_updated_at IS NOT NULL AND s.upstream_updated_at>=o.date_last_updated))
+                      THEN 1 ELSE 0 END
+                    FROM sales_resource_observations obs
+                    JOIN sales_resource_snapshots s ON s.account_key=obs.account_key
+                      AND s.resource_kind=obs.resource_kind AND s.resource_id=obs.resource_id
+                      AND s.version=obs.snapshot_version
+                    WHERE obs.account_key=o.account_key AND obs.resource_kind='order'
+                      AND obs.resource_id=o.order_id AND s.source='order_detail'
+                    ORDER BY obs.observation_id DESC LIMIT 1
+                  ),0))
+                ORDER BY CASE WHEN r.order_id IS NULL THEN 0 ELSE 1 END,
+                         coalesce(r.next_attempt_at,''),coalesce(r.last_attempt_at,''),
+                         coalesce(o.date_created,''),o.order_id LIMIT ?""",
+                                (account, now_text, limit)).fetchall()
+            return tuple(str(row[0]) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def record_order_archive_refresh_failure(self, account_key: str, order_id: str, attempted_at: datetime,
+                                             error_code: str, *, context: ExecutionContext,
+                                             write_gate: object) -> None:
+        account = self._token(account_key, "account_key")
+        order = self._token(order_id, "order_id")
+        if not isinstance(attempted_at, datetime) or attempted_at.tzinfo is None:
+            raise InvalidArgumentError("attempted_at must be timezone-aware",
+                                       details={"field": "attempted_at", "reason": "invalid_datetime"})
+        code = error_code if isinstance(error_code, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", error_code) else "detail_fetch_failed"
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                self._record_order_archive_refresh_locked(conn, account, order, attempted_at, code)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _record_order_archive_refresh_locked(conn: sqlite3.Connection, account: str, order_id: str,
+                                             attempted_at: datetime, error_code: str) -> None:
+        existing = conn.execute("SELECT attempt_count FROM sales_order_archive_refresh WHERE account_key=? AND order_id=?",
+                                (account, order_id)).fetchone()
+        attempts = int(existing[0]) + 1 if existing is not None else 1
+        delay_minutes = min(60, 5 * (2 ** min(attempts - 1, 4)))
+        attempted_text = encode_datetime(attempted_at)
+        retry_text = encode_datetime(attempted_at + timedelta(minutes=delay_minutes))
+        conn.execute("""INSERT INTO sales_order_archive_refresh(account_key,order_id,attempt_count,last_attempt_at,next_attempt_at,last_error_code)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,order_id) DO UPDATE SET
+            attempt_count=excluded.attempt_count,last_attempt_at=excluded.last_attempt_at,
+            next_attempt_at=excluded.next_attempt_at,last_error_code=excluded.last_error_code""",
+                     (account, order_id, attempts, attempted_text, retry_text, error_code))
+
+    @staticmethod
+    def _order_archive_status(conn: sqlite3.Connection, account: str, order_id: str,
+                              projected_updated_at: str | None) -> str:
+        refresh = conn.execute("SELECT last_error_code FROM sales_order_archive_refresh WHERE account_key=? AND order_id=?",
+                               (account, order_id)).fetchone()
+        if refresh is not None and refresh[0] == "projection_conflict":
+            return "conflict"
+        latest = conn.execute("""SELECT s.is_complete,s.upstream_updated_at
+            FROM sales_resource_observations obs
+            JOIN sales_resource_snapshots s ON s.account_key=obs.account_key
+              AND s.resource_kind=obs.resource_kind AND s.resource_id=obs.resource_id
+              AND s.version=obs.snapshot_version
+            WHERE obs.account_key=? AND obs.resource_kind='order' AND obs.resource_id=?
+              AND s.source='order_detail'
+            ORDER BY obs.observation_id DESC LIMIT 1""", (account, order_id)).fetchone()
+        if latest is None or not latest[0]:
+            return "pending"
+        if projected_updated_at is not None and (
+                latest[1] is None or str(latest[1]) < str(projected_updated_at)):
+            return "pending"
+        return "complete"
+
+    @staticmethod
+    def _has_order_projection_conflict(current: sqlite3.Row, incoming: tuple[Any, ...]) -> bool:
+        for current_index, incoming_index in ((0, 2), (3, 8), (4, 9)):
+            incoming_value, current_value = incoming[incoming_index], current[current_index]
+            if incoming_value not in (None, "") and current_value not in (None, "") and str(incoming_value) != str(current_value):
+                return True
+        for current_index, incoming_index in ((1, 6), (2, 7)):
+            incoming_value, current_value = incoming[incoming_index], current[current_index]
+            if (incoming_value is not None and current_value is not None
+                    and not _same_money(incoming_value, current_value)):
+                return True
+        try:
+            existing_items = json.loads(str(current[5]))
+            incoming_items = json.loads(str(incoming[11]))
+        except (TypeError, ValueError):
+            return True
+        if not isinstance(existing_items, list) or not isinstance(incoming_items, list):
+            return True
+        existing_quantities: dict[tuple[Any, Any], Counter[int]] = defaultdict(Counter)
+        incoming_quantities: dict[tuple[Any, Any], Counter[int]] = defaultdict(Counter)
+        existing_prices: dict[tuple[Any, Any], set[str]] = defaultdict(set)
+        incoming_prices: dict[tuple[Any, Any], set[str]] = defaultdict(set)
+        for item in existing_items:
+            if not isinstance(item, Mapping):
+                continue
+            key = (item.get("item_id"), item.get("variation_id"))
+            quantity = item.get("quantity")
+            if isinstance(quantity, int) and not isinstance(quantity, bool) and quantity > 0:
+                existing_quantities[key][quantity] += 1
+            if item.get("unit_price") is not None:
+                existing_prices[key].add(str(item["unit_price"]))
+        for item in incoming_items:
+            if not isinstance(item, Mapping):
+                continue
+            key = (item.get("item_id"), item.get("variation_id"))
+            quantity = item.get("quantity")
+            if isinstance(quantity, int) and not isinstance(quantity, bool) and quantity > 0:
+                incoming_quantities[key][quantity] += 1
+            unit_price = item.get("unit_price")
+            if unit_price is not None:
+                incoming_prices[key].add(str(unit_price))
+        for key in existing_quantities.keys() & incoming_quantities.keys():
+            if existing_quantities[key] != incoming_quantities[key]:
+                return True
+        for key in existing_prices.keys() & incoming_prices.keys():
+            if len(existing_prices[key]) == len(incoming_prices[key]) == 1 and not _same_money(
+                    next(iter(existing_prices[key])), next(iter(incoming_prices[key]))):
+                return True
+        return False
 
     def get_order(self, account_key: str, order_id: str) -> dict[str, Any] | None:
         account, order = self._token(account_key, "account_key"), self._token(order_id, "order_id")
@@ -194,8 +390,14 @@ class SQLiteSalesRepository:
                 rows = conn.execute(f"SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE {clause} ORDER BY date_created DESC,order_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()
                 items = []
+                archive_tables = self._sales_archive_tables_available(conn)
+                inventory_tables = self._sales_inventory_tables_available(conn)
                 for row in rows:
                     order = self._decode_order(row)
+                    order["archive_status"] = (self._order_archive_status(
+                        conn, account, order["order_id"], row[6]) if archive_tables else "pending")
+                    order["inventory_status"] = (self._sales_inventory_status(conn, account, order["order_id"])
+                                                  if inventory_tables else None)
                     self._with_item_pictures(conn, order)
                     items.append(self._with_shipment_summary(conn, order))
                 return {"items": items, "page": page, "page_size": page_size, "total": total}
@@ -205,6 +407,38 @@ class SQLiteSalesRepository:
             raise InvalidStateError("Stored Sales order is invalid", details={"reason": "corrupt_order"}) from exc
         finally:
             conn.close()
+
+    @staticmethod
+    def _sales_inventory_tables_available(conn: sqlite3.Connection) -> bool:
+        row = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)",
+                           ("sales_inventory_orders", "sales_inventory_order_items")).fetchone()
+        return int(row[0]) == 2
+
+    @staticmethod
+    def _sales_archive_tables_available(conn: sqlite3.Connection) -> bool:
+        required = ("sales_resource_snapshots", "sales_resource_observations", "sales_order_archive_refresh")
+        row = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (?,?,?)",
+                           required).fetchone()
+        return int(row[0]) == len(required)
+
+    @staticmethod
+    def _sales_inventory_status(conn: sqlite3.Connection, account: str, order_id: str) -> dict[str, Any] | None:
+        row = conn.execute("""SELECT l.status,l.reason_code,
+            coalesce(sum(CASE WHEN i.applied_at IS NOT NULL THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN i.status='pending' THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN i.status='needs_review' THEN 1 ELSE 0 END),0)
+            FROM sales_inventory_orders l
+            LEFT JOIN sales_inventory_order_items i ON i.account_key=l.account_key AND i.order_id=l.order_id
+            WHERE l.account_key=? AND l.order_id=? GROUP BY l.account_key,l.order_id,l.status""",
+                            (account, order_id)).fetchone()
+        if row is None:
+            return None
+        issues = [{"item_id": str(item[0]), "variation_id": str(item[1]),
+                   "internal_sku": item[2], "reason_code": str(item[3])}
+                  for item in conn.execute("SELECT item_id,variation_id,internal_sku,reason_code FROM sales_inventory_order_items WHERE account_key=? AND order_id=? AND status<>'applied' ORDER BY item_id,variation_id", (account, order_id))]
+        return {"status": str(row[0]), "reason_code": str(row[1]),
+                "applied_items": int(row[2]), "pending_items": int(row[3]), "review_items": int(row[4]),
+                "issues": issues}
 
     def query_shipments(self, account_key: str, *, statuses: Sequence[str] | None, workbench_only: bool,
                         date_from: str | None = None, date_to: str | None = None,
@@ -386,6 +620,10 @@ class SQLiteSalesRepository:
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_key,shipment_id) DO UPDATE SET
                     status=excluded.status,substatus=excluded.substatus,logistic_type=excluded.logistic_type,mode=excluded.mode,tracking_number=excluded.tracking_number,tracking_method=excluded.tracking_method,date_created=excluded.date_created,last_updated=excluded.last_updated,expected_dispatch_date=excluded.expected_dispatch_date,sla_status=excluded.sla_status,history_json=excluded.history_json,fetched_at=excluded.fetched_at
                     WHERE excluded.last_updated IS NOT NULL AND (sales_shipments.last_updated IS NULL OR excluded.last_updated >= sales_shipments.last_updated)""", row)
+                snapshot = shipment.get("_sales_raw_snapshot")
+                if snapshot is not None:
+                    self._append_snapshot(conn, account, "shipment", shipment_id, snapshot, fetched_at,
+                                          upstream_updated_field="last_updated")
                 conn.execute("DELETE FROM sales_shipment_refresh_failures WHERE account_key=? AND shipment_id=?", (account, shipment_id))
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -459,20 +697,74 @@ class SQLiteSalesRepository:
         account = self._token(account_key, "account_key")
         conn = self._database.connect()
         try:
-            state = conn.execute("SELECT status,coverage_start,coverage_end,watermark,last_success_at,last_error_code,next_offset,shipment_refresh_at,shipment_refresh_complete,shipment_last_error_code FROM sales_sync_state WHERE account_key=?", (account,)).fetchone()
-            counts = conn.execute("SELECT (SELECT count(*) FROM sales_orders WHERE account_key=?),(SELECT count(*) FROM sales_shipments WHERE account_key=?)", (account, account)).fetchone()
-            return {"status": str(state[0]) if state else "not_synced", "coverage_start": state[1] if state else None,
-                    "coverage_end": state[2] if state else None, "watermark": state[3] if state else None,
-                    "last_success_at": state[4] if state else None,
-                    "last_error_code": state[5] if state else None, "next_offset": int(state[6]) if state else 0,
-                    "shipment_refresh_at": state[7] if state else None,
-                    "shipment_refresh_complete": bool(state[8]) if state else False,
-                    "shipment_last_error_code": state[9] if state else None,
-                    "order_count": int(counts[0]), "shipment_count": int(counts[1])}
+            with _read_snapshot(conn):
+                state = conn.execute("SELECT status,coverage_start,coverage_end,watermark,last_success_at,last_error_code,next_offset,shipment_refresh_at,shipment_refresh_complete,shipment_last_error_code FROM sales_sync_state WHERE account_key=?", (account,)).fetchone()
+                counts = conn.execute("""SELECT count(DISTINCT order_id),min(date_created),max(date_created),
+                    (SELECT count(*) FROM sales_shipments WHERE account_key=?)
+                    FROM sales_orders WHERE account_key=?""", (account, account)).fetchone()
+                unique_order_count = int(counts[0])
+                archive_counts = self._sales_archive_counts(conn, account, unique_order_count)
+                history_progress = self._recent_history_progress(conn, account)
+                return {"status": str(state[0]) if state else "not_synced", "coverage_start": state[1] if state else None,
+                        "coverage_end": state[2] if state else None, "watermark": state[3] if state else None,
+                        "last_success_at": state[4] if state else None,
+                        "last_error_code": state[5] if state else None, "next_offset": int(state[6]) if state else 0,
+                        "shipment_refresh_at": state[7] if state else None,
+                        "shipment_refresh_complete": bool(state[8]) if state else False,
+                        "shipment_last_error_code": state[9] if state else None,
+                        "order_count": unique_order_count, "shipment_count": int(counts[3]),
+                        "unique_order_count": unique_order_count,
+                        "first_order_created_at": counts[1], "last_order_created_at": counts[2],
+                        "archive_counts": archive_counts, "history_task_progress": history_progress}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    @staticmethod
+    def _sales_archive_counts(conn: sqlite3.Connection, account: str, order_count: int) -> dict[str, int]:
+        if not SQLiteSalesRepository._sales_archive_tables_available(conn):
+            # Older schema: absence of archived details is not proof of completion.
+            return {"complete": 0, "pending": order_count, "conflict": 0}
+        row = conn.execute("""SELECT
+            coalesce(sum(CASE WHEN r.last_error_code='projection_conflict' THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN coalesce(r.last_error_code,'')<>'projection_conflict' OR r.order_id IS NULL
+                THEN CASE WHEN s.is_complete=1 AND (o.date_last_updated IS NULL OR
+                    (s.upstream_updated_at IS NOT NULL AND s.upstream_updated_at>=o.date_last_updated))
+                    THEN 1 ELSE 0 END ELSE 0 END),0),
+            count(*)
+            FROM sales_orders o
+            LEFT JOIN sales_order_archive_refresh r ON r.account_key=o.account_key AND r.order_id=o.order_id
+            LEFT JOIN sales_resource_observations obs ON obs.observation_id=(
+                SELECT obs2.observation_id FROM sales_resource_observations obs2
+                JOIN sales_resource_snapshots s2 ON s2.account_key=obs2.account_key
+                  AND s2.resource_kind=obs2.resource_kind AND s2.resource_id=obs2.resource_id
+                  AND s2.version=obs2.snapshot_version
+                WHERE obs2.account_key=o.account_key AND obs2.resource_kind='order'
+                  AND obs2.resource_id=o.order_id AND s2.source='order_detail'
+                ORDER BY obs2.observation_id DESC LIMIT 1)
+            LEFT JOIN sales_resource_snapshots s ON s.account_key=obs.account_key
+              AND s.resource_kind=obs.resource_kind AND s.resource_id=obs.resource_id
+              AND s.version=obs.snapshot_version
+            WHERE o.account_key=?""", (account,)).fetchone()
+        conflicts, complete, total = (int(value or 0) for value in row)
+        return {"complete": complete, "pending": max(0, total - complete - conflicts), "conflict": conflicts}
+
+    @staticmethod
+    def _recent_history_progress(conn: sqlite3.Connection, account: str) -> dict[str, Any] | None:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_history_tasks'").fetchone()
+        if exists is None:
+            return None
+        row = conn.execute("""SELECT task_id,status,date_from,date_to,window_start,window_end,
+            next_offset,window_total,last_error_code,last_attempt_at,completed_at
+            FROM sales_history_tasks WHERE account_key=?
+            ORDER BY created_at DESC,task_id DESC LIMIT 1""", (account,)).fetchone()
+        if row is None:
+            return None
+        return {"task_id": str(row[0]), "status": str(row[1]), "date_from": str(row[2]),
+                "date_to": str(row[3]), "window_start": str(row[4]), "window_end": str(row[5]),
+                "next_offset": int(row[6]), "window_total": None if row[7] is None else int(row[7]),
+                "last_error_code": row[8], "last_attempt_at": row[9], "completed_at": row[10]}
 
     def sales_facets(self, account_key: str) -> dict[str, list[str]]:
         account = self._token(account_key, "account_key")
@@ -710,6 +1002,78 @@ class SQLiteSalesRepository:
         return encoded
 
     @staticmethod
+    def _append_snapshot(conn: sqlite3.Connection, account: str, resource_kind: str, resource_id: str,
+                         snapshot: object, observed_at: datetime, *, upstream_updated_field: str) -> int:
+        """Append changed same-source payloads and record each successful observation."""
+        if (not isinstance(snapshot, Mapping)
+                or set(snapshot) != {"account_key", "resource_kind", "resource_id", "payload", "upstream_updated_at",
+                                    "auxiliary_responses", "source", "complete"}
+                or snapshot.get("account_key") != account
+                or snapshot.get("resource_kind") != resource_kind
+                or snapshot.get("resource_id") != resource_id):
+            raise InvalidArgumentError("Sales archive snapshot does not match its projection",
+                                       details={"reason": "account_mismatch"})
+        payload = snapshot.get("payload")
+        upstream_updated_at = snapshot.get("upstream_updated_at")
+        auxiliary_responses = snapshot.get("auxiliary_responses")
+        source = snapshot.get("source")
+        complete = snapshot.get("complete")
+        payload_id = payload.get("id") if isinstance(payload, Mapping) else None
+        if isinstance(payload_id, int) and not isinstance(payload_id, bool):
+            payload_id = str(payload_id)
+        if (not isinstance(payload, Mapping) or not isinstance(auxiliary_responses, Mapping)
+                or set(auxiliary_responses) - ({"history", "sla"} if resource_kind == "shipment" else set())
+                or payload_id != resource_id
+                or source not in ({"orders_search", "order_detail"} if resource_kind == "order"
+                                  else {"shipment_detail"})
+                or not isinstance(complete, bool)
+                or (resource_kind == "order" and source == "orders_search" and complete)
+                or (upstream_updated_at is not None and
+                    (not isinstance(upstream_updated_at, str) or len(upstream_updated_at) > 200))
+                or upstream_updated_at != (payload.get(upstream_updated_field)
+                    if payload.get(upstream_updated_field) is not None
+                    else payload.get("last_updated") if resource_kind == "order" else None)):
+            raise InvalidArgumentError("Sales archive snapshot is invalid", details={"reason": "invalid_archive_snapshot"})
+        try:
+            snapshot_document = {"source": source, "complete": complete, "resource": payload,
+                                "auxiliary_responses": dict(auxiliary_responses)}
+            payload_json = json.dumps(snapshot_document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            payload_bytes = payload_json.encode("utf-8")
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise InvalidArgumentError("Sales archive snapshot is invalid", details={"reason": "invalid_archive_snapshot"}) from exc
+        if len(payload_bytes) > 8 * 1024 * 1024:
+            raise InvalidArgumentError("Sales archive snapshot is too large", details={"reason": "value_too_large"})
+        payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+        latest_same_source = conn.execute("SELECT version,payload_sha256 FROM sales_resource_snapshots WHERE account_key=? AND resource_kind=? AND resource_id=? AND source=? AND is_complete=? ORDER BY version DESC LIMIT 1",
+                                          (account, resource_kind, resource_id, source, int(complete))).fetchone()
+        if latest_same_source is not None and str(latest_same_source[1]) == payload_sha256:
+            version = int(latest_same_source[0])
+            SQLiteSalesRepository._record_snapshot_observation(conn, account, resource_kind, resource_id,
+                                                               version, observed_at)
+            return version
+        latest_version = conn.execute("SELECT max(version) FROM sales_resource_snapshots WHERE account_key=? AND resource_kind=? AND resource_id=?",
+                                      (account, resource_kind, resource_id)).fetchone()[0]
+        version = int(latest_version) + 1 if latest_version is not None else 1
+        try:
+            upstream_db = _db_timestamp(upstream_updated_at)
+        except InvalidArgumentError:
+            # Keep the exact original value in the immutable resource JSON; the
+            # query column remains NULL when it is not a usable timestamp.
+            upstream_db = None
+        conn.execute("INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,source,is_complete,version,payload_sha256,payload_json,observed_at,upstream_updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (account, resource_kind, resource_id, source, int(complete), version, payload_sha256, payload_json,
+                      encode_datetime(observed_at), upstream_db))
+        SQLiteSalesRepository._record_snapshot_observation(conn, account, resource_kind, resource_id,
+                                                           version, observed_at)
+        return version
+
+    @staticmethod
+    def _record_snapshot_observation(conn: sqlite3.Connection, account: str, resource_kind: str,
+                                     resource_id: str, version: int, observed_at: datetime) -> None:
+        conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES(?,?,?,?,?)",
+                     (account, resource_kind, resource_id, version, encode_datetime(observed_at)))
+
+    @staticmethod
     def _token(value: object, field: str) -> str:
         if not isinstance(value, str) or _TOKEN_RE.fullmatch(value.strip()) is None:
             raise InvalidArgumentError(f"{field} is invalid", details={"field": field, "reason": "invalid_token"})
@@ -746,6 +1110,13 @@ def _db_timestamp(value: object) -> str | None:
         return encode_datetime(parsed)
     except (TypeError, ValueError) as exc:
         raise InvalidArgumentError("normalized Sales timestamp is invalid", details={"reason": "invalid_timestamp"}) from exc
+
+
+def _same_money(left: object, right: object) -> bool:
+    try:
+        return Decimal(str(left)) == Decimal(str(right))
+    except (InvalidOperation, ValueError):
+        return str(left) == str(right)
 
 __all__ = ["SQLiteSalesRepository"]
 

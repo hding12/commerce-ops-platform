@@ -12,8 +12,22 @@ from commerce_ops.application.contracts.errors import CommerceOpsError, Configur
 
 def configure(parser):
     actions = parser.add_subparsers(dest="sales_action")
-    sync = actions.add_parser("sync", help="同步启用账号的订单与物流最小投影")
+    sync = actions.add_parser("sync", help="同步启用账号的订单与物流归档")
     sync.add_argument("--account-key", help="省略时遍历已启用美客多账号")
+    sync.add_argument("--include-history", action="store_true", help="续跑已经创建的历史补查任务")
+    sync.add_argument("--reconcile-inventory", action="store_true", help="刷新详情后安全核对并扣除销售库存")
+    for action in ("history-start", "history-run", "history-list"):
+        history = actions.add_parser(action, help="创建、续跑或查询独立历史订单补查任务")
+        history.add_argument("--account-key", required=True)
+        if action == "history-start":
+            history.add_argument("--date-from", required=True, help="起始日期 YYYY-MM-DD（智利时间，包含当天）")
+            history.add_argument("--date-to", required=True, help="结束日期 YYYY-MM-DD（智利时间，包含当天）")
+        if action == "history-run":
+            history.add_argument("--task-id", required=True)
+    for action in ("inventory-reconcile", "inventory-status"):
+        inventory = actions.add_parser(action, help="核对销售扣库或查看永久扣库记录")
+        inventory.add_argument("--account-key", required=True)
+        inventory.add_argument("--order-id", required=True)
     listing = actions.add_parser("access-list", help="查看销售机器账号授权与版本")
     listing.add_argument("--credential-id")
     for action in ("grant", "revoke"):
@@ -47,7 +61,8 @@ def sync_lock(paths):
         os.close(descriptor)
 
 
-def dispatch(args, *, service=None, authorization=None, data_paths=None):
+def dispatch(args, *, service=None, authorization=None, data_paths=None,
+             history_service=None, inventory_service=None, order_refresh_service=None):
     if not args.sales_action:
         return 0
     if authorization is None:
@@ -56,12 +71,47 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None):
     authorization.require_system_operator()
     if service is None:
         from .bootstrap import open_runtime, resolve_config
-        from .sales_composition import build_sales_service
+        from .sales_composition import build_sales_service, build_sales_history_service, build_sales_inventory_service
         runtime = open_runtime(resolve_config())
-        service = build_sales_service(runtime)
+        service = (build_sales_history_service(runtime) if args.sales_action.startswith("history-")
+                   else build_sales_inventory_service(runtime) if args.sales_action.startswith("inventory-")
+                   else build_sales_service(runtime))
         data_paths = runtime.data_paths
+        if args.sales_action == "sync":
+            if getattr(args, "include_history", False):
+                history_service = build_sales_history_service(runtime)
+            if getattr(args, "reconcile_inventory", False):
+                inventory_service = build_sales_inventory_service(runtime)
+        if args.sales_action == "inventory-reconcile":
+            order_refresh_service = build_sales_service(runtime)
     ctx = ExecutionContext(authorization.principal_username(), Source.CLI,
                            frozenset({Capability.ADMIN, Capability.READ, Capability.PRODUCT_WRITE}))
+    if args.sales_action.startswith("inventory-"):
+        from dataclasses import asdict
+        if args.sales_action == "inventory-status":
+            result = service.get_order_result(ctx, args.account_key, args.order_id)
+        else:
+            if data_paths is None:
+                raise ConfigurationError("销售同步数据根未配置", details={"reason": "missing_data_root"})
+            with sync_lock(data_paths):
+                if order_refresh_service is not None:
+                    order_refresh_service.refresh_order(ctx, args.account_key, args.order_id)
+                result = service.process_order(ctx, args.account_key, args.order_id)
+        print(json.dumps(None if result is None else asdict(result), ensure_ascii=False, default=str))
+        return 0
+    if args.sales_action.startswith("history-"):
+        if args.sales_action == "history-list":
+            result = service.list(ctx, args.account_key)
+        else:
+            if data_paths is None:
+                raise ConfigurationError("销售同步数据根未配置", details={"reason": "missing_data_root"})
+            with sync_lock(data_paths):
+                if args.sales_action == "history-start":
+                    result = service.start(ctx, args.account_key, date_from=args.date_from, date_to=args.date_to)
+                else:
+                    result = service.run(ctx, args.account_key, args.task_id)
+        print(json.dumps(result, ensure_ascii=False, default=str))
+        return 1 if isinstance(result, dict) and result.get("status") == "failed" else 0
     if args.sales_action == "access-list":
         print(json.dumps(service.list_machine_account_grants(ctx, args.credential_id), ensure_ascii=False, default=str))
         return 0
@@ -82,7 +132,25 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None):
         for key in keys:
             try:
                 result = service.sync_account(ctx, key)
-                results.append({"account_key": key, "status": result.get("status", "unknown")})
+                summary = {"account_key": key, "status": result.get("status", "unknown")}
+                if getattr(args, "include_history", False):
+                    if history_service is None:
+                        raise ConfigurationError("历史同步服务未配置", details={"reason": "missing_history_service"})
+                    tasks = history_service.list(ctx, key)
+                    active = next((task for task in tasks if task.get("status") in {"pending", "running"}), None)
+                    if active:
+                        history = history_service.run(ctx, key, active["task_id"], max_pages=1, budget_seconds=60)
+                        summary["history_status"] = history.get("status")
+                if getattr(args, "reconcile_inventory", False):
+                    if inventory_service is None:
+                        raise ConfigurationError("库存核对服务未配置", details={"reason": "missing_inventory_service"})
+                    from dataclasses import asdict
+                    refresh = order_refresh_service or service
+                    outcomes = inventory_service.process_pending(
+                        ctx, key, limit=5,
+                        refresh_order=refresh.refresh_order)
+                    summary["inventory"] = [asdict(outcome) for outcome in outcomes]
+                results.append(summary)
             except CommerceOpsError as exc:
                 results.append({"account_key": key, "status": "failed", "reason": exc.details.get("reason", "sync_failed")})
             except Exception:
@@ -94,6 +162,6 @@ def dispatch(args, *, service=None, authorization=None, data_paths=None):
 def register(registrar):
     from .main import Command
     registrar.register(Command(name="sales", help="销售查询同步与机器账号授权",
-                               description="只同步销售最小投影；不修改正式订单或库存。",
+                               description="同步销售归档与查询投影；历史补查不修改正式订单或库存。",
                                handler=dispatch, configure=configure))
     return registrar

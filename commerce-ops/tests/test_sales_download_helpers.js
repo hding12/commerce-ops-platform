@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const {
-  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText,
+  makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
 } = require("../src/commerce_ops/web/static/js/sales.js");
 
 const twoVariations = [
@@ -57,3 +57,10 @@ try {
   globalThis.setTimeout = originalSetTimeout;
   globalThis.URL = originalUrl;
 }
+
+const oldOrder = {account_key: "A", order_id: "1", date_last_updated: "2026-10-09T12:00:00Z", total_amount: "50"};
+const merged = salesMergeRows([oldOrder], [{...oldOrder, total_amount: "10", date_last_updated: "2026-10-09T11:00:00Z"}, {order_id: "2"}], "order_id");
+assert.equal(merged.length, 2, "overlapping pagination must not duplicate orders");
+assert.equal(merged[0].total_amount, "50", "older page must not replace a newer order");
+assert.equal(salesMergeRows([oldOrder], [{...oldOrder, account_key:"B"}], "order_id").length, 2, "same order id across accounts stays distinct");
+assert.equal(salesMergeRows([{shipment_id:"S"}], [{shipment_id:"S"}], "shipment_id").length, 1, "a pack is shown only once");

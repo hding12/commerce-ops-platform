@@ -1,0 +1,608 @@
+"""Synthetic-only tests for the internal Sales inventory ledger."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import sqlite3
+import threading
+
+import pytest
+
+from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
+from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError
+from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
+from commerce_ops.application.sales.inventory import SalesInventoryService
+from commerce_ops.infrastructure.sqlite import SQLiteDatabase, SQLiteInventoryLedgerRepository
+from commerce_ops.infrastructure.sqlite.sales_inventory_migration import create_sales_inventory_tables
+from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
+
+NOW = dt.datetime(2026, 10, 9, 12, 0, tzinfo=dt.timezone.utc)
+TS = NOW.isoformat(timespec="microseconds")
+HEX = "a" * 64
+
+
+class AllowGate:
+    def require_write_allowed_in_transaction(self, context, operation, connection):
+        return None
+
+
+class DenyGate:
+    def require_write_allowed_in_transaction(self, context, operation, connection):
+        raise PermissionDeniedError("maintenance", details={"reason": "writes_disabled"})
+
+
+class BrokenAudit:
+    def append_locked(self, connection, event):
+        raise RuntimeError("synthetic audit failure")
+
+
+def _raw(path):
+    return sqlite3.connect(path, autocommit=True)
+
+
+def _archive_json(payload):
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _seed(path, *, items=None, units=2, on_hand=20, occupancy=0, detail=True, unresolved_job=False,
+          shipment_detail=True, shipment_age_seconds=0, shipment_substatus="",
+          mediations=None, returns=None, refund_amount=None, buyer_note=None):
+    db = SQLiteDatabase(path)
+    db.migrate()
+    conn = _raw(path)
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO mutation_journal(mutation_id,operation,status,idempotency_key,payload_ref,created_at,updated_at,completed_at,needs_review_reason) "
+                "VALUES('mut-1','product.apply','completed','idem-mut',NULL,?,?,?,NULL)", (TS, TS, TS))
+            conn.execute("INSERT INTO sku_product_allocations VALUES('p1','pkey-1','type-1','CHA',1,0,?)", (TS,))
+            conn.execute(
+                "INSERT INTO product_revisions VALUES('rev-1','pkey-1',1,NULL,?,?,'mut-1','admin',NULL,NULL,?)",
+                (HEX, HEX, TS))
+            conn.execute("INSERT INTO sku_assignments VALUES('SKU-1','p1','var-1','vkey-1',0,'{}',?)", (TS,))
+            conn.execute(
+                "INSERT INTO channel_accounts(channel_account_key,channel,display_name,status,credential_ref,config_profile,created_at) "
+                "VALUES('acct-1','mercado_libre','synthetic','enabled','fake-ref','{}',?)", (TS,))
+            for n in (1, 2):
+                plan = f'plan-{n}'
+                listing = f'listing-key-{n}'
+                external = f'EXT-{n}'
+                conn.execute(
+                    "INSERT INTO listing_plans(plan_id,channel,channel_account_key,product_key,source_revision_id,listing_mode,adapter_version,rules_version,schema_version,created_by,created_at) "
+                    "VALUES(?,'mercado_libre','acct-1','pkey-1','rev-1','one_listing_per_sku','adapter-v1','rules-v1','schema-v1','admin',?)",
+                    (plan, TS))
+                conn.execute(
+                    "INSERT INTO listing_plan_snapshots(plan_id,snapshot_seq,status,stale,stale_reasons_json,content_json,account_config_json,hero_version_refs_json,validation_json,updated_at,frozen_payload_bytes,frozen_payload_sha256,payload_schema_version,payload_frozen_at,confirmed_by,confirmed_at) "
+                    "VALUES(?,1,'confirmed',0,'[]','{}','{}','[]','[]',?,X'7B7D',?,'schema-v1',?,'admin',?)",
+                    (plan, TS, HEX, TS, TS))
+                conn.execute(
+                    "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale) VALUES(?,1,1,'SKU-1','vkey-1',100,10,?)",
+                    (plan, units))
+                conn.execute(
+                    "INSERT INTO channel_listings(channel_account_key,listing_key,channel,listing_mode,product_key,source_revision_id,created_from_plan_id,created_by,created_at,lifecycle_status,external_listing_id) "
+                    "VALUES('acct-1',?,'mercado_libre','one_listing_per_sku','pkey-1','rev-1',?,'admin',?,'active',?)",
+                    (listing, plan, TS, external))
+                conn.execute(
+                    "INSERT INTO channel_listing_members(channel_account_key,listing_key,member_key,product_key,variant_key,internal_sku,external_variant_id) "
+                    "VALUES('acct-1',?,'member-1','pkey-1','vkey-1','SKU-1',NULL)", (listing,))
+            if unresolved_job:
+                conn.execute(
+                    "INSERT INTO submissions(submission_id,channel,channel_account_key,operation,listing_key,source_revision_id,payload_bytes,payload_sha256,payload_schema,payload_frozen_at,created_by,created_at,status,updated_at) "
+                    "VALUES('sub-pending','mercado_libre','acct-1','publish','listing-key-1','rev-1',X'7B7D',?,'schema-v1',?,'admin',?,'queued',?)",
+                    (HEX, TS, TS, TS))
+                conn.execute("INSERT INTO channel_jobs(job_id,job_type,submission_id,created_by,created_at,status,updated_at) VALUES('job-pending','publish','sub-pending','admin',?,'unknown',?)", (TS, TS))
+            conn.execute(
+                "INSERT INTO sales_orders(account_key,order_id,status,date_created,date_last_updated,total_amount,paid_amount,currency_id,shipment_id,item_rows_json,payments_json,fetched_at,warnings_json) "
+                "VALUES('acct-1','order-1','paid',?,?, '999','999','CLP','ship-1',?,?,?,'[]')",
+                (TS, TS, json.dumps(items or [
+                    {"item_id": "EXT-1", "variation_id": None, "quantity": 1},
+                    {"item_id": "EXT-2", "variation_id": None, "quantity": 1},
+                ]), '[{"status":"approved","status_detail":"accredited"}]', TS))
+            conn.execute(
+                "INSERT INTO sales_shipments(account_key,shipment_id,status,substatus,logistic_type,mode,tracking_number,tracking_method,last_updated,sla_status,history_json,fetched_at) "
+                "VALUES('acct-1','ship-1','in_transit',?,'self_service','me2','','',?,'on_time','[]',?)", (shipment_substatus, TS, TS))
+            if occupancy:
+                conn.execute(
+                    "INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) "
+                    "VALUES('occ-1','succeeded','occ-op','SKU-1','acct-1',?,?,0,?)", (occupancy, occupancy, HEX))
+                conn.execute("INSERT INTO channel_allocations VALUES('SKU-1','acct-1',?,0,'change','occ-1','succeeded')", (occupancy,))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_orders'").fetchone() is None:
+                create_sales_inventory_tables(conn)
+            conn.execute("""CREATE TABLE IF NOT EXISTS sales_resource_snapshots(
+                account_key TEXT NOT NULL, resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL,
+                version INTEGER NOT NULL, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL,
+                observed_at TEXT NOT NULL, upstream_updated_at TEXT, source TEXT NOT NULL,
+                is_complete INTEGER NOT NULL, PRIMARY KEY(account_key,resource_kind,resource_id,version)) STRICT""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS sales_resource_observations(
+                observation_id INTEGER PRIMARY KEY, account_key TEXT NOT NULL,
+                resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL,
+                snapshot_version INTEGER NOT NULL, observed_at TEXT NOT NULL) STRICT""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS sales_order_archive_refresh(
+                account_key TEXT NOT NULL, order_id TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0, last_attempt_at TEXT NOT NULL,
+                next_attempt_at TEXT NOT NULL, last_error_code TEXT NOT NULL,
+                PRIMARY KEY(account_key,order_id)) STRICT""")
+            if detail:
+                raw = {"id": "order-1", "status": "paid", "date_last_updated": TS,
+                       "order_items": [{"item": {"id": i["item_id"], "variation_id": i.get("variation_id")}, "quantity": i["quantity"]}
+                                       for i in (items or [{"item_id": "EXT-1", "quantity": 1}, {"item_id": "EXT-2", "quantity": 1}])],
+                       "payments": [{"status": "approved", "status_detail": "accredited"}]}
+                if mediations is not None:
+                    raw["mediations"] = mediations
+                if returns is not None:
+                    raw["returns"] = returns
+                if refund_amount is not None:
+                    raw["payments"][0]["transaction_amount_refunded"] = refund_amount
+                if buyer_note is not None:
+                    raw["buyer_note"] = buyer_note
+                payload = {"resource": raw, "auxiliary_responses": {}, "source": "order_detail", "complete": True}
+                payload_json = _archive_json(payload)
+                conn.execute(
+                    "INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) "
+                    "VALUES('acct-1','order','order-1',1,?,?,?,?,'order_detail',1)",
+                    (hashlib.sha256(payload_json.encode()).hexdigest(), payload_json, TS, TS))
+                conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order','order-1',1,?)", (TS,))
+            if shipment_detail:
+                observed_at = (NOW - dt.timedelta(seconds=shipment_age_seconds)).isoformat(timespec="microseconds")
+                shipment_payload = _archive_json({
+                    "resource": {"id": "ship-1", "status": "in_transit", "substatus": shipment_substatus,
+                                 "last_updated": TS, "logistic": {"type": "self_service", "mode": "me2"}},
+                    "auxiliary_responses": {}, "source": "shipment_detail", "complete": True,
+                })
+                conn.execute(
+                    "INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) "
+                    "VALUES('acct-1','shipment','ship-1',1,?,?,?,?,'shipment_detail',1)",
+                    (hashlib.sha256(shipment_payload.encode()).hexdigest(), shipment_payload, observed_at, TS))
+                conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','shipment','ship-1',1,?)", (observed_at,))
+    finally:
+        conn.close()
+    # Seed an authoritative opening receipt using the existing inventory ledger API.
+    ledger = SQLiteInventoryLedgerRepository(db)
+    if on_hand:
+        ledger.commit_adjustment(InventoryAdjustmentRequest(
+            operation_id="seed-receipt", actor_id="test", reason="synthetic seed",
+            idempotency_key="seed-receipt-key", occurred_at=NOW,
+            lines=(InventoryAdjustmentLine(internal_sku="SKU-1", movement_type=MovementType.RECEIPT,
+                                           quantity_delta=on_hand, expected_balance_revision=1),)))
+    return db
+
+
+def _context(*, source=Source.CLI, actor="operator"):
+    if source is Source.WORKER:
+        return ExecutionContext(actor=actor, source=source, capabilities=capabilities_for_role(Role.ADMIN), triggered_by="test")
+    return ExecutionContext(actor=actor, source=source, capabilities=capabilities_for_role(Role.ADMIN))
+
+
+def _service(db, gate=None, clock=lambda: NOW):
+    counter = iter(range(1, 1000))
+    return SalesInventoryService(repository=SQLiteSalesInventoryRepository(db), write_gate=gate or AllowGate(),
+                                 clock=clock, event_id_factory=lambda: f"event-{next(counter)}")
+
+
+def _add_order(db, order_id):
+    conn = db.connect()
+    try:
+        with conn:
+            source = conn.execute("SELECT status,date_created,date_last_updated,shipment_id,item_rows_json,payments_json FROM sales_orders WHERE order_id='order-1'").fetchone()
+            conn.execute(
+                "INSERT INTO sales_orders(account_key,order_id,status,date_created,date_last_updated, total_amount,paid_amount,currency_id,shipment_id,item_rows_json,payments_json,fetched_at,warnings_json) "
+                "VALUES('acct-1',?,?,?,?,'999','999','CLP',?,?,?,?,'[]')",
+                (order_id, source[0], source[1], source[2], source[3], source[4], source[5], TS))
+            row = conn.execute("SELECT payload_json FROM sales_resource_snapshots WHERE account_key='acct-1' AND resource_kind='order' AND resource_id='order-1' AND version=1").fetchone()
+            envelope = json.loads(row[0])
+            envelope["resource"]["id"] = order_id
+            payload = _archive_json(envelope)
+            conn.execute(
+                "INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) "
+                "VALUES('acct-1','order',?,1,?,?,?,?,'order_detail',1)",
+                (order_id, hashlib.sha256(payload.encode()).hexdigest(), payload, TS, TS))
+            conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order',?,1,?)", (order_id, TS))
+    finally:
+        conn.close()
+
+
+def _add_second_order(db):
+    _add_order(db, "order-2")
+
+
+def test_two_distinct_listings_same_sku_deduct_multiples_and_replay_is_idempotent(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units=2)
+    service = _service(db)
+    first = service.process_order(_context(), "acct-1", "order-1")
+    second = service.process_order(_context(), "acct-1", "order-1")
+    assert (first.status, first.applied_items, first.pending_items) == ("applied", 2, 0)
+    assert second == first
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action='sales.inventory.process'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_concurrent_replays_commit_one_deduction_per_item(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    service = _service(db)
+    results = []
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def run():
+        try:
+            barrier.wait(timeout=5)
+            results.append(service.process_order(_context(), "acct-1", "order-1"))
+        except BaseException as exc:  # surfaced in main test thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert len(results) == 2 and all(result.applied_items == 2 for result in results)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+
+
+def test_missing_fresh_detail_blocks_and_occupancy_is_never_released(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), detail=False, occupancy=18)
+    service = _service(db)
+    result = service.process_order(_context(), "acct-1", "order-1")
+    assert result.status == "pending"
+    assert result.pending_items == 2
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+
+
+@pytest.mark.parametrize("age,expected_reason", [(901, "shipment_detail_proof_stale_or_incomplete"), (None, "shipment_detail_proof_missing")])
+def test_old_or_missing_shipment_detail_blocks_deduction(tmp_path, age, expected_reason):
+    kwargs = {"shipment_detail": False} if age is None else {"shipment_age_seconds": age}
+    db = _seed(str(tmp_path / "sales.sqlite"), **kwargs)
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.pending_items == 2
+    conn = db.connect()
+    try:
+        assert {row[0] for row in conn.execute("SELECT reason_code FROM sales_inventory_order_items")} == {expected_reason}
+    finally:
+        conn.close()
+
+
+def test_fresh_returned_shipment_is_reviewed_without_deduction(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), shipment_substatus="returned")
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert (result.status, result.review_items) == ("needs_review", 2)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+
+
+@pytest.mark.parametrize("signal", ["mediation", "return", "refund_amount"])
+def test_raw_order_mediation_return_or_positive_refund_amount_requires_review(tmp_path, signal):
+    extra = {
+        "mediation": {"mediations": [{"id": 17}]},
+        "return": {"returns": [{"id": 23}]},
+        "refund_amount": {"refund_amount": "0.01"},
+    }[signal]
+    db = _seed(str(tmp_path / "sales.sqlite"), **extra)
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert (result.status, result.review_items) == ("needs_review", 2)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+
+
+def test_unrelated_order_text_is_not_scanned_for_refund_keywords(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), buyer_note="buyer wrote returned yesterday")
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.status == "applied"
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+
+
+def test_fresh_detail_but_occupancy_floor_blocks_without_movement(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), occupancy=18)
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert (result.applied_items, result.pending_items) == (1, 1)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 18
+
+
+def test_pending_item_retries_after_stock_is_replenished(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), occupancy=18)
+    service = _service(db)
+    first = service.process_order(_context(), "acct-1", "order-1")
+    assert (first.applied_items, first.pending_items) == (1, 1)
+    ledger = SQLiteInventoryLedgerRepository(db)
+    ledger.commit_adjustment(InventoryAdjustmentRequest(
+        operation_id="seed-receipt-retry", actor_id="test", reason="synthetic replenish",
+        idempotency_key="seed-receipt-retry-key", occurred_at=NOW,
+        lines=(InventoryAdjustmentLine(internal_sku="SKU-1", movement_type=MovementType.RECEIPT,
+                                       quantity_delta=2, expected_balance_revision=3),)))
+    second = service.process_order(_context(), "acct-1", "order-1")
+    assert (second.status, second.applied_items, second.pending_items) == ("applied", 2, 0)
+    assert ledger.get_balance("SKU-1").on_hand == 18
+
+
+def test_unknown_channel_job_blocks_deduction_for_affected_sku(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), unresolved_job=True)
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.pending_items == 2
+    conn = db.connect()
+    try:
+        reasons = {row[0] for row in conn.execute("SELECT reason_code FROM sales_inventory_order_items")}
+        assert reasons == {"channel_job_unresolved"}
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_latest_incomplete_detail_cannot_fall_back_but_search_observation_does_not_expire_detail(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT payload_json FROM sales_resource_snapshots WHERE version=1").fetchone()
+        good_payload = json.loads(row[0])
+        search_payload = {"resource": good_payload["resource"], "auxiliary_responses": {},
+                          "source": "orders_search", "complete": True}
+        search_json = _archive_json(search_payload)
+        conn.execute("INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) VALUES('acct-1','order','order-1',2,?,?,?,?,'orders_search',1)",
+                     (hashlib.sha256(search_json.encode()).hexdigest(), search_json, TS, TS))
+        conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order','order-1',2,?)", (TS,))
+    finally:
+        conn.close()
+    # We select the latest order_detail observation rather than allowing an
+    # unrelated search snapshot to eclipse a current full-detail proof.
+    assert _service(db).process_order(_context(), "acct-1", "order-1").applied_items == 2
+
+
+def test_newer_incomplete_order_detail_blocks_older_complete_proof(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    conn = db.connect()
+    try:
+        payload = _archive_json({"resource": {}, "auxiliary_responses": {}, "source": "order_detail", "complete": False})
+        later = (NOW + dt.timedelta(seconds=1)).isoformat(timespec="microseconds")
+        conn.execute("INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) VALUES('acct-1','order','order-1',2,?,?,?,?,'order_detail',0)",
+                     (hashlib.sha256(payload.encode()).hexdigest(), payload, later, TS))
+        conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order','order-1',2,?)", (later,))
+    finally:
+        conn.close()
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.pending_items == 2
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+
+
+def test_gate_rejection_and_machine_actor_do_not_write(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    with pytest.raises(PermissionDeniedError):
+        _service(db, DenyGate()).process_order(_context(), "acct-1", "order-1")
+    with pytest.raises(PermissionDeniedError):
+        _service(db).process_order(_context(actor="machine:old-token"), "acct-1", "order-1")
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM sales_inventory_orders").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_exact_worker_and_admin_status_read_are_available(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), detail=False)
+    service = _service(db)
+    result = service.process_order(_context(source=Source.WORKER, actor="system:sales_inventory"), "acct-1", "order-1")
+    assert service.get_order_result(_context(), "acct-1", "order-1") == result
+    with pytest.raises(PermissionDeniedError):
+        service.get_order_result(_context(source=Source.WORKER, actor="system:other_job"), "acct-1", "order-1")
+
+
+def test_bounded_pending_worker_returns_pii_free_per_order_outcomes(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), detail=False)
+    service = _service(db)
+    outcomes = service.process_pending(_context(source=Source.WORKER, actor="system:sales_inventory"), "acct-1", 20)
+    assert len(outcomes) == 1
+    assert outcomes[0].order_id == "order-1"
+    assert outcomes[0].result is not None and outcomes[0].result.status == "pending"
+    assert outcomes[0].error_code is None
+    with pytest.raises(InvalidArgumentError):
+        service.process_pending(_context(), "acct-1", True)
+
+
+def test_batch_refresh_runs_before_each_deduction_and_failure_skips_only_that_order(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    _add_second_order(db)
+    service = _service(db)
+    calls = []
+
+    def refresh(context, account, order):
+        conn = db.connect()
+        try:
+            on_hand = conn.execute("SELECT on_hand FROM inventory_balances WHERE internal_sku='SKU-1'").fetchone()[0]
+        finally:
+            conn.close()
+        calls.append((account, order, on_hand))
+        if order == "order-1":
+            raise RuntimeError("synthetic sensitive detail must not leak")
+
+    outcomes = service.process_pending(
+        _context(source=Source.WORKER, actor="system:sales_inventory"),
+        "acct-1", 20, refresh_order=refresh,
+    )
+    assert [item.order_id for item in outcomes] == ["order-1", "order-2"]
+    assert outcomes[0].result is None and outcomes[0].error_code == "order_refresh_failed"
+    assert "sensitive" not in outcomes[0].error_code
+    assert outcomes[1].result is not None and outcomes[1].result.status == "applied"
+    assert calls == [("acct-1", "order-1", 20), ("acct-1", "order-2", 20)]
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM sales_inventory_orders WHERE order_id='order-1'").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM sales_inventory_orders WHERE order_id='order-2'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_refresh_permission_failure_stops_batch_before_any_deduction(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    _add_second_order(db)
+    service = _service(db)
+    called = []
+
+    def refresh(context, account, order):
+        called.append(order)
+        raise PermissionDeniedError("denied", details={"reason": "maintenance_read_only"})
+
+    with pytest.raises(PermissionDeniedError):
+        service.process_pending(_context(source=Source.WORKER, actor="system:sales_inventory"),
+                                "acct-1", 20, refresh_order=refresh)
+    assert called == ["order-1"]
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+
+
+def test_batch_authorization_and_limit_validation_precede_refresh_callback(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    service = _service(db)
+    called = []
+    callback = lambda *_args: called.append(True)
+    with pytest.raises(PermissionDeniedError):
+        service.process_pending(_context(source=Source.WORKER, actor="system:other_job"),
+                                "acct-1", 20, refresh_order=callback)
+    with pytest.raises(InvalidArgumentError):
+        service.process_pending(_context(), "acct-1", 101, refresh_order=callback)
+    assert called == []
+
+
+def test_five_refresh_failures_do_not_starve_later_orders_and_backoff_expiry_retries(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    for index in range(2, 8):
+        _add_order(db, f"order-{index}")
+    now = [NOW]
+    service = _service(db, clock=lambda: now[0])
+    retry_at = (NOW + dt.timedelta(hours=1)).isoformat(timespec="microseconds")
+    failed_attempts = []
+
+    def failing_refresh(context, account, order):
+        failed_attempts.append(order)
+        conn = db.connect()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO sales_order_archive_refresh(account_key,order_id,attempt_count,last_attempt_at,next_attempt_at,last_error_code) "
+                    "VALUES(?,?,1,?,?,?) ON CONFLICT(account_key,order_id) DO UPDATE SET "
+                    "attempt_count=sales_order_archive_refresh.attempt_count+1,last_attempt_at=excluded.last_attempt_at,"
+                    "next_attempt_at=excluded.next_attempt_at,last_error_code=excluded.last_error_code",
+                    (account, order, now[0].isoformat(timespec="microseconds"), retry_at, "synthetic_refresh_error"),
+                )
+        finally:
+            conn.close()
+        raise RuntimeError("synthetic refresh failure")
+
+    first = service.process_pending(_context(source=Source.WORKER, actor="system:sales_inventory"),
+                                    "acct-1", 5, refresh_order=failing_refresh)
+    assert [item.order_id for item in first] == [f"order-{i}" for i in range(1, 6)]
+    assert all(item.error_code == "order_refresh_failed" for item in first)
+    assert failed_attempts == [f"order-{i}" for i in range(1, 6)]
+
+    subsequent_calls = []
+    subsequent = service.process_pending(
+        _context(source=Source.WORKER, actor="system:sales_inventory"), "acct-1", 5,
+        refresh_order=lambda _context, _account, order: subsequent_calls.append(order),
+    )
+    assert subsequent_calls == ["order-6", "order-7"]
+    assert [item.order_id for item in subsequent] == ["order-6", "order-7"]
+    assert all(item.result is not None and item.result.status == "applied" for item in subsequent)
+
+    now[0] = NOW + dt.timedelta(hours=1)
+    due = service.process_pending(_context(source=Source.WORKER, actor="system:sales_inventory"),
+                                 "acct-1", 1, refresh_order=failing_refresh)
+    assert [item.order_id for item in due] == ["order-1"]
+    assert failed_attempts[-1] == "order-1"
+
+
+def test_audit_failure_rolls_back_all_inventory_and_sales_rows(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    counter = iter(range(1, 20))
+    repo = SQLiteSalesInventoryRepository(db, audit_repository=BrokenAudit())
+    service = SalesInventoryService(repository=repo, write_gate=AllowGate(), clock=lambda: NOW,
+                                    event_id_factory=lambda: f"event-{next(counter)}")
+    with pytest.raises(RuntimeError):
+        service.process_order(_context(), "acct-1", "order-1")
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM sales_inventory_order_items").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_immutable_applied_facts_cannot_be_nulled(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    _service(db).process_order(_context(), "acct-1", "order-1")
+    conn = db.connect()
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE sales_inventory_order_items SET operation_id=NULL WHERE order_id='order-1'")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE sales_inventory_order_items SET issue_quantity=NULL WHERE order_id='order-1'")
+    finally:
+        conn.close()
+
+
+def test_applied_quantity_drift_requires_review_without_rekeying_deduction(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    service = _service(db)
+    first = service.process_order(_context(), "acct-1", "order-1")
+    assert first.applied_items == 2
+    conn = db.connect()
+    try:
+        changed = [
+            {"item_id": "EXT-1", "variation_id": None, "quantity": 2},
+            {"item_id": "EXT-2", "variation_id": None, "quantity": 1},
+        ]
+        conn.execute("UPDATE sales_orders SET item_rows_json=? WHERE account_key='acct-1' AND order_id='order-1'",
+                     (json.dumps(changed),))
+    finally:
+        conn.close()
+
+
+def test_applied_order_refund_becomes_review_without_automatic_return(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    service = _service(db)
+    assert service.process_order(_context(), "acct-1", "order-1").applied_items == 2
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE sales_orders SET status='cancelled' WHERE account_key='acct-1' AND order_id='order-1'")
+        old = json.loads(conn.execute("SELECT payload_json FROM sales_resource_snapshots WHERE version=1").fetchone()[0])
+        old["resource"]["status"] = "cancelled"
+        payload = _archive_json(old)
+        conn.execute("INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) VALUES('acct-1','order','order-1',2,?,?,?,?,'order_detail',1)",
+                     (hashlib.sha256(payload.encode()).hexdigest(), payload, TS, TS))
+        conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order','order-1',2,?)", (TS,))
+    finally:
+        conn.close()
+    result = service.process_order(_context(), "acct-1", "order-1")
+    assert (result.status, result.applied_items, result.review_items) == ("needs_review", 2, 2)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+    finally:
+        conn.close()
+    result = service.process_order(_context(), "acct-1", "order-1")
+    assert result.status == "needs_review"
+    assert result.applied_items == 2
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+
+def test_official_integer_variation_id_is_normalized_for_detail_proof(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), items=[{"item_id": "EXT-1", "variation_id": "123", "quantity": 1}])
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.pending_items == 1
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT reason_code FROM sales_inventory_order_items WHERE order_id='order-1'").fetchone()
+        # It reaches exact mapping and stops there; the integer raw variation did
+        # not fail fresh-detail/projection validation.
+        assert row[0] == "member_unmapped"
+    finally:
+        conn.close()
