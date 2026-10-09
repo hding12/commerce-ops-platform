@@ -1,10 +1,114 @@
 from __future__ import annotations
 
 import pytest
+import re
+from types import SimpleNamespace
+from fastapi.testclient import TestClient
 
 from commerce_ops.application.contracts import Capability, Role
 from commerce_ops.application.system.machine_identity import MACHINE_SCOPES, validate_scopes
-from commerce_ops.application.system.machine_operations import MACHINE_OPERATIONS, get_machine_operation
+from commerce_ops.application.system.machine_operations import (
+    MACHINE_OPERATIONS, get_machine_operation, with_route_contract,
+)
+from commerce_ops.web.api.machine_operations import _input_schema
+
+
+def _resolve_ref(root, reference):
+    assert isinstance(reference, str) and reference.startswith("#/")
+    value = root
+    for segment in reference[2:].split("/"):
+        segment = segment.replace("~1", "/").replace("~0", "~")
+        value = value[segment]
+    return value
+
+
+def _check_schema_definition(schema, root, refs=frozenset()):
+    if isinstance(schema, list):
+        for item in schema:
+            _check_schema_definition(item, root, refs)
+        return
+    if not isinstance(schema, dict):
+        return
+    reference = schema.get("$ref")
+    if reference is not None:
+        assert reference not in refs, f"cyclic ref without recursive instance guard: {reference}"
+        _check_schema_definition(_resolve_ref(root, reference), root, refs | {reference})
+    discriminator = schema.get("discriminator", {})
+    mapping = discriminator.get("mapping", {}) if isinstance(discriminator, dict) else {}
+    if isinstance(mapping, dict):
+        for reference in mapping.values():
+            _resolve_ref(root, reference)
+    assert schema.get("type") in (None, "object", "array", "string", "integer", "number", "boolean", "null")
+    properties = schema.get("properties", {})
+    if "required" in schema:
+        assert isinstance(schema["required"], list)
+        assert set(schema["required"]) <= set(properties)
+    for key in ("properties", "$defs", "definitions"):
+        values = schema.get(key, {})
+        if isinstance(values, dict):
+            for value in values.values():
+                _check_schema_definition(value, root, refs)
+    for key in ("oneOf", "anyOf", "allOf", "items", "additionalProperties", "not"):
+        if key in schema:
+            _check_schema_definition(schema[key], root, refs)
+
+
+def _matches_schema(schema, instance, root=None):
+    root = schema if root is None else root
+    if not isinstance(schema, dict):
+        return True
+    if "$ref" in schema:
+        return _matches_schema(_resolve_ref(root, schema["$ref"]), instance, root)
+    if "const" in schema and instance != schema["const"]:
+        return False
+    if "enum" in schema and instance not in schema["enum"]:
+        return False
+    if "oneOf" in schema and sum(_matches_schema(item, instance, root) for item in schema["oneOf"]) != 1:
+        return False
+    if "anyOf" in schema and not any(_matches_schema(item, instance, root) for item in schema["anyOf"]):
+        return False
+    if "allOf" in schema and not all(_matches_schema(item, instance, root) for item in schema["allOf"]):
+        return False
+    kind = schema.get("type")
+    if kind == "null" and instance is not None:
+        return False
+    if kind == "object":
+        if not isinstance(instance, dict) or not set(schema.get("required", ())) <= set(instance):
+            return False
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False and set(instance) - set(props):
+            return False
+        if any(not _matches_schema(props[key], value, root)
+               for key, value in instance.items() if key in props):
+            return False
+    elif kind == "array":
+        if not isinstance(instance, list) or len(instance) < schema.get("minItems", 0):
+            return False
+        if "items" in schema and not all(_matches_schema(schema["items"], item, root) for item in instance):
+            return False
+    elif kind == "string":
+        if not isinstance(instance, str):
+            return False
+        if len(instance) < schema.get("minLength", 0):
+            return False
+        if "pattern" in schema and re.fullmatch(schema["pattern"], instance) is None:
+            return False
+    elif kind == "integer" and (isinstance(instance, bool) or not isinstance(instance, int)):
+        return False
+    elif kind == "number" and (isinstance(instance, bool) or not isinstance(instance, (int, float))):
+        return False
+    elif kind == "boolean" and not isinstance(instance, bool):
+        return False
+    return True
+
+
+def _route_schema(operation_name, source_module):
+    operation = next(item for item in MACHINE_OPERATIONS if item.name == operation_name)
+    route = SimpleNamespace(
+        endpoint=SimpleNamespace(__globals__=vars(source_module)),
+        body_field=object(),
+    )
+    return _input_schema(operation, route)
 
 
 def test_new_product_operation_scopes_are_admin_only_and_old_grants_stay_narrow():
@@ -77,3 +181,246 @@ def test_manual_actions_cost_and_public_action_schemas_are_narrow():
     assert hero.to_public(available_scopes=frozenset({"product.media.write"}))["body_actions"][0]["values"] == [
         "create_draft", "set_binding", "promote",
     ]
+
+
+def test_action_schemas_resolve_refs_and_accept_only_representative_allowed_instances():
+    from commerce_ops.web.api import channel, inventory as inventory_api, media_hero_actions
+
+    hero = get_machine_operation("POST", "/machine/v1/products/{product_key}/hero-versions/actions")
+    hero_schema = _route_schema("media.hero_actions", media_hero_actions)
+    hero = with_route_contract(hero, allowed_query_fields=(), input_schema=hero_schema)
+    hero_public = hero.to_public(
+        available_scopes=frozenset({"product.media.write"}),
+        capabilities=frozenset({Capability.PRODUCT_WRITE}),
+    )["input_schema"]
+    review = get_machine_operation("POST", "/machine/v1/intake/sessions/{session_id}/review/actions")
+    # Intake review has a handwritten per-action schema, independent of route globals.
+    review_schema = _route_schema("intake.review", channel)
+    review = with_route_contract(review, allowed_query_fields=(), input_schema=review_schema)
+    review_schema = review.to_public(available_scopes=frozenset({"intake.write"}))["input_schema"]
+    inventory = get_machine_operation("POST", "/machine/v1/products/{product_key}/inventory/actions")
+    inventory_schema = _route_schema("inventory.actions", inventory_api)
+    inventory = with_route_contract(inventory, allowed_query_fields=(), input_schema=inventory_schema)
+    old_inventory_schema = inventory.to_public(
+        available_scopes=frozenset({"inventory.write"}),
+        capabilities=frozenset({Capability.PRODUCT_WRITE}),
+    )["input_schema"]
+    new_inventory_schema = inventory.to_public(
+        available_scopes=frozenset({"inventory.write", "inventory.cost.write"}),
+        capabilities=frozenset({Capability.PRODUCT_WRITE, Capability.PRICING_WRITE}),
+    )["input_schema"]
+    submissions = get_machine_operation("POST", "/machine/v1/channel/submissions/{submission_id}/actions")
+    submission_schema = _route_schema("channel.submission_actions", channel)
+    submissions = with_route_contract(submissions, allowed_query_fields=(), input_schema=submission_schema)
+    viewer_submission_schema = submissions.to_public(
+        available_scopes=frozenset({"channel.sync"}),
+        capabilities=frozenset({Capability.CHANNEL_SYNC}),
+    )["input_schema"]
+
+    for schema in (hero_schema, hero_public, review_schema, inventory_schema,
+                   old_inventory_schema, new_inventory_schema, submission_schema,
+                   viewer_submission_schema):
+        _check_schema_definition(schema, schema)
+
+    assert "discriminator" in hero_schema
+    assert "delete_draft" in hero_schema["discriminator"]["mapping"]
+    assert "delete_draft" not in hero_public["discriminator"]["mapping"]
+    # Nested Hero schema references remain reachable after action variants are filtered.
+    assert set(hero_public["$defs"]) >= {"_CreateDraftBody", "_SetBindingBody", "_PromoteBody"}
+    assert _matches_schema(hero_public, {"action": "create_draft", "version_name": "合并整理"})
+    assert not _matches_schema(hero_public, {"action": "delete_draft", "hero_version_id": "h1"})
+
+    manual_example = {
+        "expected_version": 0, "action": "create_manual_proposal",
+        "params": {"name_es": "Lamina", "product_key_candidate": "lamina",
+                    "style_name": "Unico", "variant_name": "Unica", "product_type_key": "ai-unclassified"},
+    }
+    assert _matches_schema(review_schema, manual_example)
+    assert not _matches_schema(review_schema, {**manual_example, "action": "start_ai_run"})
+    color_variant = next(item for item in review_schema["oneOf"]
+                         if item["properties"]["action"]["const"] == "edit_variant_color")
+    current_schema = color_variant["properties"]["params"]["properties"]["current"]
+    assert _matches_schema(current_schema, {"code": "red", "label_es": "Rojo"})
+    assert not _matches_schema(current_schema, {"code": "red"})
+    assert not _matches_schema(current_schema, {"code": "red", "label_es": "Rojo", "not_applicable": True})
+
+    receive = {"action": "receive", "internal_sku": "sku-1", "quantity": 2,
+               "expected_balance_revision": 0, "reason": "merge audit"}
+    cost = {"action": "record_cost", "internal_sku": "sku-1", "amount": 800,
+            "currency": "CLP", "reason": "copy current cost", "set_as_current": True}
+    assert _matches_schema(old_inventory_schema, receive)
+    assert not _matches_schema(old_inventory_schema, cost)
+    assert _matches_schema(new_inventory_schema, cost)
+    assert viewer_submission_schema["properties"]["action"]["enum"] == ["reconcile"]
+    assert "oneOf" not in viewer_submission_schema
+    assert "discriminator" not in viewer_submission_schema
+    assert _matches_schema(viewer_submission_schema, {"action": "reconcile"})
+    assert not _matches_schema(viewer_submission_schema, {"action": "resubmit"})
+
+
+def test_machine_intake_multipart_manual_validate_apply_and_cas(tmp_path):
+    from types import SimpleNamespace
+
+    from commerce_ops.cli import intake_settings
+    from commerce_ops.cli.intake_composition import build_default_intake_api_services
+    from commerce_ops.web import FixedUserAccessResolver, create_app
+    from commerce_ops.web.security.machine import MACHINE_HOST, TRANSPORT_HEADER, TRANSPORT_VALUE
+    from test_intake_production_composition import HOST, SECRET, Stack, _png, assert_single_durable_apply
+
+    stack = Stack(tmp_path, enable_writes=True)
+    settings = intake_settings.resolve_intake_production_settings({
+        "INTAKE_AI_BASE_URL": "https://models.example.invalid/v1",
+        "INTAKE_AI_MODEL": "machine-manual-test-model",
+        "INTAKE_AI_CREDENTIAL_REF": "machine-manual-test-credential",
+    })
+    class Identity:
+        scopes = frozenset({"catalog.read"})
+
+        def authenticate(self, token):
+            return SimpleNamespace(actor="machine:manual-intake", role=Role.ADMIN, scopes=self.scopes)
+
+    identity = Identity()
+
+    def build_machine_app(runtime, transport):
+        services = build_default_intake_api_services(runtime, settings=settings, transport=transport)
+        return create_app(
+            resolve_user_role=FixedUserAccessResolver({"bob": Role.EDITOR}),
+            csrf_secret=SECRET,
+            trusted_proxy_hosts={HOST, "testclient", "127.0.0.1"},
+            allowed_hosts={HOST, MACHINE_HOST},
+            intake_services=services,
+            product_catalog=runtime.product_catalog_query,
+            machine_identity=identity,
+        )
+
+    app = build_machine_app(stack.runtime, stack.transport)
+    machine_headers = {
+        "Host": MACHINE_HOST,
+        TRANSPORT_HEADER: TRANSPORT_VALUE,
+        "Authorization": "Bearer synthetic-machine-token-0123456789abcdef",
+    }
+    url = "/machine/v1/intake/sessions"
+
+    with TestClient(app) as client:
+        denied = client.post(
+            url, headers={**machine_headers, "Idempotency-Key": "intake-scope-denied-01"},
+            data={"description": "Synthetic producto"},
+            files=[("files", ("hero.png", _png(), "image/png"))],
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"]["details"]["reason"] == "machine_scope_denied"
+
+        identity.scopes = frozenset({"intake.read", "intake.write"})
+        created = client.post(
+            url, headers={**machine_headers, "Idempotency-Key": "intake-manual-create-01"},
+            data={"description": "Lamina decorativa de prueba"},
+            files=[("files", ("hero.png", _png(), "image/png"))],
+        )
+        assert created.status_code == 200, created.text
+        session_id = created.json()["data"]["session_id"]
+        session_url = f"/machine/v1/intake/sessions/{session_id}"
+        draft_response = client.get(session_url, headers=machine_headers)
+        assert draft_response.status_code == 200, draft_response.text
+        draft = draft_response.json()["data"]
+        media_id = draft["media"]["assets"][0]["media_id"]
+        review_url = f"{session_url}/review/actions"
+        manual_body = {
+            "expected_version": draft["version"],
+            "action": "create_manual_proposal",
+            "params": {
+                "name_es": "Lamina decorativa", "product_key_candidate": "lamina-machine-manual",
+                "style_name": "Unico", "variant_name": "Unica", "product_type_key": "ai-unclassified",
+            },
+        }
+        stale = client.post(
+            review_url, headers={**machine_headers, "Idempotency-Key": "intake-stale-review-01"},
+            json={**manual_body, "expected_version": draft["version"] + 9},
+        )
+        assert stale.status_code == 409
+        assert stale.json()["error"]["details"]["reason"] == "version_mismatch"
+        manual_response = client.post(
+            review_url, headers={**machine_headers, "Idempotency-Key": "intake-manual-proposal-01"},
+            json=manual_body,
+        )
+        assert manual_response.status_code == 200, manual_response.text
+        manual = manual_response.json()["data"]
+        assert manual["proposal_source"] == "manual"
+        assert manual["ai"]["status"] == "manual"
+
+        version = manual["version"]
+        for role, idem in (("hero", "intake-assign-hero-01"), ("detail", "intake-assign-detail-01")):
+            assigned = client.post(
+                review_url, headers={**machine_headers, "Idempotency-Key": idem},
+                json={"expected_version": version, "action": "assign_media",
+                      "params": {"media_id": media_id, "variant_id": "manual-variant", "role": role}},
+            )
+            assert assigned.status_code == 200, assigned.text
+            version = assigned.json()["data"]["version"]
+
+        validated = client.post(
+            f"{session_url}/validate",
+            headers={**machine_headers, "Idempotency-Key": "intake-validate-01"},
+            json={"expected_version": version},
+        )
+        assert validated.status_code == 200, validated.text
+        validation = validated.json()["data"]
+        assert validation["diagnostics"]["errors"] == []
+        applied = client.post(
+            f"{session_url}/apply",
+            headers={**machine_headers, "Idempotency-Key": "intake-apply-01"},
+            json={"expected_version": validation["version"], "warnings_confirmed": True},
+        )
+        assert applied.status_code == 200, applied.text
+        assert applied.json()["data"]["status"] == "applied"
+        assert applied.json()["data"]["product_key"] == "lamina-machine-manual"
+
+    assert stack.transport.calls == []
+    assert_single_durable_apply(stack.runtime.database)
+
+    maintenance_root = tmp_path / "maintenance"
+    maintenance_root.mkdir()
+    maintenance_stack = Stack(maintenance_root, enable_writes=False)
+    identity.scopes = frozenset({"intake.read", "intake.write"})
+    maintenance_app = build_machine_app(maintenance_stack.runtime, maintenance_stack.transport)
+    with TestClient(maintenance_app) as client:
+        created = client.post(
+            url, headers={**machine_headers, "Idempotency-Key": "intake-maintenance-01"},
+            data={"description": "Synthetic producto"},
+            files=[("files", ("hero.png", _png(), "image/png"))],
+        )
+        assert created.status_code == 200, created.text
+        blocked_session = created.json()["data"]["session_id"]
+        blocked_url = f"/machine/v1/intake/sessions/{blocked_session}"
+        blocked_draft = client.get(blocked_url, headers=machine_headers).json()["data"]
+        blocked_media_id = blocked_draft["media"]["assets"][0]["media_id"]
+        blocked_review_url = f"{blocked_url}/review/actions"
+        blocked_manual = client.post(
+            blocked_review_url,
+            headers={**machine_headers, "Idempotency-Key": "maintenance-manual-01"},
+            json={"expected_version": blocked_draft["version"], "action": "create_manual_proposal",
+                  "params": {"name_es": "Lamina", "product_key_candidate": "maintenance-lamina",
+                             "style_name": "Unico", "variant_name": "Unica",
+                             "product_type_key": "ai-unclassified"}},
+        )
+        assert blocked_manual.status_code == 200, blocked_manual.text
+        blocked_version = blocked_manual.json()["data"]["version"]
+        for role, idem in (("hero", "maintenance-hero-01"), ("detail", "maintenance-detail-01")):
+            assigned = client.post(
+                blocked_review_url, headers={**machine_headers, "Idempotency-Key": idem},
+                json={"expected_version": blocked_version, "action": "assign_media",
+                      "params": {"media_id": blocked_media_id, "variant_id": "manual-variant", "role": role}},
+            )
+            assert assigned.status_code == 200, assigned.text
+            blocked_version = assigned.json()["data"]["version"]
+        blocked_validation = client.post(
+            f"{blocked_url}/validate", headers={**machine_headers, "Idempotency-Key": "maintenance-validate-01"},
+            json={"expected_version": blocked_version},
+        )
+        assert blocked_validation.status_code == 200, blocked_validation.text
+        denied = client.post(
+            f"{blocked_url}/apply", headers={**machine_headers, "Idempotency-Key": "maintenance-apply-01"},
+            json={"expected_version": blocked_validation.json()["data"]["version"],
+                  "warnings_confirmed": True},
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"]["details"]["reason"] == "maintenance_read_only"

@@ -13,6 +13,110 @@ _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def _resolve_schema_ref(schema: dict[str, Any], reference: object) -> Any:
+    if not isinstance(reference, str) or not reference.startswith("#/"):
+        return None
+    value: Any = schema
+    for segment in reference[2:].split("/"):
+        segment = segment.replace("~1", "/").replace("~0", "~")
+        if not isinstance(value, dict) or segment not in value:
+            return None
+        value = value[segment]
+    return value
+
+
+def _action_values(schema: dict[str, Any], node: Any, seen: frozenset[str] = frozenset()) -> set[str] | None:
+    if not isinstance(node, dict):
+        return None
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        if ref in seen:
+            return None
+        resolved = _resolve_schema_ref(schema, ref)
+        return _action_values(schema, resolved, seen | {ref})
+    properties = node.get("properties")
+    action = properties.get("action") if isinstance(properties, dict) else None
+    if isinstance(action, dict):
+        if isinstance(action.get("const"), str):
+            return {action["const"]}
+        if isinstance(action.get("enum"), list) and all(isinstance(item, str) for item in action["enum"]):
+            return set(action["enum"])
+    found: set[str] = set()
+    for keyword in ("allOf", "oneOf", "anyOf"):
+        variants = node.get(keyword)
+        if isinstance(variants, list):
+            for variant in variants:
+                values = _action_values(schema, variant, seen)
+                if values is not None:
+                    found.update(values)
+    return found or None
+
+
+def _schema_refs(node: Any) -> set[str]:
+    refs: set[str] = set()
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            refs.add(ref)
+        for value in node.values():
+            refs.update(_schema_refs(value))
+    elif isinstance(node, list):
+        for value in node:
+            refs.update(_schema_refs(value))
+    return refs
+
+
+def _filter_action_schema(schema: dict[str, Any], allowed_values: set[str]) -> dict[str, Any]:
+    result = deepcopy(schema)
+    properties = result.get("properties", {})
+    action = properties.get("action") if isinstance(properties, dict) else None
+    recognized = False
+    if isinstance(action, dict):
+        if isinstance(action.get("enum"), list):
+            action["enum"] = [value for value in action["enum"] if value in allowed_values]
+            recognized = True
+        elif action.get("type") == "string":
+            action["enum"] = sorted(allowed_values)
+            recognized = True
+
+    discriminator = result.get("discriminator")
+    mapping = discriminator.get("mapping") if isinstance(discriminator, dict) else None
+    if isinstance(mapping, dict):
+        discriminator["mapping"] = {key: value for key, value in mapping.items() if key in allowed_values}
+        recognized = True
+
+    for keyword in ("oneOf", "anyOf"):
+        variants = result.get(keyword)
+        if not isinstance(variants, list):
+            continue
+        action_variants = [variant for variant in variants if _action_values(result, variant) is not None]
+        if not action_variants:
+            continue
+        recognized = True
+        result[keyword] = [
+            variant for variant in variants
+            if (_action_values(result, variant) is None
+                or bool(_action_values(result, variant) & allowed_values))
+        ]
+
+    if recognized and isinstance(result.get("$defs"), dict):
+        definitions = result["$defs"]
+        pending = list(_schema_refs({key: value for key, value in result.items() if key != "$defs"}))
+        retained: set[str] = set()
+        while pending:
+            reference = pending.pop()
+            prefix = "#/$defs/"
+            if not reference.startswith(prefix):
+                continue
+            name = reference[len(prefix):].split("/", 1)[0].replace("~1", "/").replace("~0", "~")
+            if name not in definitions or name in retained:
+                continue
+            retained.add(name)
+            pending.extend(_schema_refs(definitions[name]))
+        result["$defs"] = {name: value for name, value in definitions.items() if name in retained}
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class BodyActionRule:
     field: str
@@ -121,42 +225,7 @@ class MachineOperation:
                 public_schema["$defs"] = {key: value for key, value in definitions.items()
                                            if "ClonePlanBody" not in key}
         elif public_schema is not None and self.body_actions:
-            public_schema = deepcopy(public_schema)
-            action_schema = public_schema.get("properties", {}).get("action", {})
-            if isinstance(action_schema, dict) and isinstance(action_schema.get("enum"), list):
-                action_schema["enum"] = [value for value in action_schema["enum"] if value in available_action_values]
-            elif isinstance(action_schema, dict) and action_schema.get("type") == "string":
-                action_schema["enum"] = sorted(available_action_values)
-            discriminator = public_schema.get("discriminator", {})
-            mapping = discriminator.get("mapping", {}) if isinstance(discriminator, dict) else {}
-            if isinstance(mapping, dict):
-                public_schema["discriminator"] = {
-                    **discriminator,
-                    "mapping": {key: value for key, value in mapping.items()
-                                if key in available_action_values},
-                }
-            definitions = public_schema.get("$defs", {})
-            variants = public_schema.get("oneOf", [])
-            if isinstance(definitions, dict) and isinstance(variants, list):
-                filtered = []
-                for variant in variants:
-                    ref = variant.get("$ref") if isinstance(variant, dict) else None
-                    key = ref.rsplit("/", 1)[-1] if isinstance(ref, str) else None
-                    definition = definitions.get(key, {}) if key else {}
-                    action = definition.get("properties", {}).get("action", {}) if isinstance(definition, dict) else {}
-                    value = action.get("const") if isinstance(action, dict) else None
-                    if value is None or value in available_action_values:
-                        filtered.append(variant)
-                public_schema["oneOf"] = filtered
-                used_definitions = {
-                    variant["$ref"].rsplit("/", 1)[-1]
-                    for variant in filtered
-                    if isinstance(variant, dict) and isinstance(variant.get("$ref"), str)
-                }
-                public_schema["$defs"] = {
-                    key: value for key, value in definitions.items()
-                    if key in used_definitions
-                }
+            public_schema = _filter_action_schema(public_schema, available_action_values)
         return {
             "name": self.name,
             "method": self.method,

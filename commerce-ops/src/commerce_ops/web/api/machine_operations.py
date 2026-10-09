@@ -65,11 +65,11 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
             }, ["field_key", "value_json", "scope"]),
             "edit_variant_color": ({"variant_id": string, "current": {"anyOf": [
                 {"type": "null"}, {"type": "object", "additionalProperties": False,
-                 "properties": {"code": string, "label_es": string, "not_applicable": {"type": "boolean"}}},
+                 "properties": {"code": string, "label_es": string}, "required": ["code", "label_es"]},
             ]}}, ["variant_id", "current"]),
             "edit_variant_size": ({"variant_id": string, "current": {"anyOf": [
                 {"type": "null"}, {"type": "object", "additionalProperties": False,
-                 "properties": {"code": string, "label_es": string, "not_applicable": {"type": "boolean"}}},
+                 "properties": {"code": string, "label_es": string}, "required": ["code", "label_es"]},
             ]}}, ["variant_id", "current"]),
             "assign_media": ({"media_id": string, "variant_id": string, "role": string},
                              ["media_id", "variant_id", "role"]),
