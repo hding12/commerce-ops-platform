@@ -239,8 +239,8 @@ class MercadoSalesReader:
                 item_id = _scalar_id(order.get("item_id"))
                 # Returns v2 also encodes whole-unit quantities as decimal strings.
                 def return_quantity_value(value):
-                    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 7:
-                        return int(value)
+                    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,7}(?:\.0{1,6})?", value):
+                        return int(value.split(".", 1)[0])
                     return _int_or_none(value)
                 total_quantity, return_quantity = return_quantity_value(order.get("total_quantity")), return_quantity_value(order.get("return_quantity"))
                 if order_id is None or item_id is None or total_quantity is None or return_quantity is None or min(total_quantity, return_quantity) < 0 or return_quantity > total_quantity:

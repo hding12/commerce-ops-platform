@@ -171,7 +171,7 @@ def test_refunded_order_is_projected_as_aftersales_but_cancelled_is_not(repo):
     assert result["items"][0]["needs_attention"] is True  # no inventory ledger is not proof of processing
 
 
-@pytest.mark.parametrize("quantities", [(2, 1), ("2", "1")])
+@pytest.mark.parametrize("quantities", [(2, 1), ("2", "1"), ("2.0", "1.0")])
 def test_claim_search_and_single_return_object_are_seller_scoped_and_normalized(quantities):
     claim = {"id": "91001", "resource": "order", "resource_id": "9001", "status": "opened",
              "date_created": "2026-10-09T10:00:00-03:00", "last_updated": "2026-10-09T11:00:00Z",
@@ -498,3 +498,12 @@ def test_empty_returns_response_is_still_archived_with_wrapper_fields(repo):
     finally:
         conn.close()
     assert json.loads(payload)["resource"]["response"] == raw
+
+
+@pytest.mark.parametrize("quantity", ["1.5", "-1.0", "NaN"])
+def test_return_fractional_or_invalid_quantity_is_rejected(quantity):
+    claim = {"id": "91", "players": [{"user_id": 7, "role": "respondent"}]}
+    raw = {"id": "88", "orders": [{"order_id": 9, "item_id": "MLC1", "total_quantity": "2.0", "return_quantity": quantity}]}
+    reader, _ = _reader([_response({"id": 7}), _response(claim), _response(raw)])
+    with pytest.raises(MercadoSalesReaderError, match="invalid aftersales returns response"):
+        reader.fetch_aftersales_returns(_account(), "91")
