@@ -39,7 +39,7 @@ def create_source_description_router(service: SourceDescriptionApiService) -> AP
     router = APIRouter(prefix="/api/v1/products/{product_key}/source-description",
                        tags=["product-source-description"])
 
-    @router.get("")
+    @router.get("", name="product-source-description:get")
     async def get_source_description(
         product_key: str,
         context: ExecutionContext = Depends(web_execution_context),

@@ -64,7 +64,7 @@ def create_product_management_router(service: ProductManagementApiService) -> AP
         tags=["product-management"],
     )
 
-    @router.get("")
+    @router.get("", name="product-management:get")
     async def get_management(
         product_key: str,
         context: ExecutionContext = Depends(web_execution_context),
@@ -73,7 +73,7 @@ def create_product_management_router(service: ProductManagementApiService) -> AP
         public = result.to_public() if hasattr(result, "to_public") else result
         return {"data": public}
 
-    @router.post("")
+    @router.post("", name="product-management:update")
     async def update_management(
         product_key: str,
         request: Request,

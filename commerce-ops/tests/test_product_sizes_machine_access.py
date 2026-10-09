@@ -77,7 +77,7 @@ def test_structure_size_scope_allowlist_role_grants_and_legacy_credentials():
     assert denied is None and error is not None and error.reason == "machine_scope_denied"
 
 
-def test_registry_exposes_only_structure_read_and_size_configuration():
+def test_registry_exposes_structure_create_and_size_configuration_with_separate_scopes():
     options = get_machine_operation("GET", "/machine/v1/products/{product_key}/structure/options")
     configure = get_machine_operation("POST", "/machine/v1/products/{product_key}/structure/configure-sizes")
     assert options is not None and options.name == "products.structure_options"
@@ -86,12 +86,18 @@ def test_registry_exposes_only_structure_read_and_size_configuration():
     assert configure is not None and configure.name == "products.configure_sizes"
     assert configure.source_route_name == "product-structure:configure_sizes"
     assert configure.required_scopes == frozenset({"product.sizes.write"})
+    create = get_machine_operation("POST", "/machine/v1/products/{product_key}/structure")
+    assert create is not None and create.name == "products.structure_create"
+    assert create.required_scopes == frozenset({"product.structure.write"})
     for method, path in (
         ("POST", "/machine/v1/products/p/structure"),
         ("POST", "/machine/v1/products/p/structure/size-variants"),
         ("POST", "/machine/v1/products/p/structure/archive-variant"),
     ):
-        assert get_machine_operation(method, path) is None
+        if path.endswith("/structure"):
+            assert get_machine_operation(method, path).name == "products.structure_create"
+        else:
+            assert get_machine_operation(method, path) is None
 
 
 def _synthetic_machine_app(tmp_path, monkeypatch, identity: _Identity):
@@ -161,7 +167,7 @@ def test_real_machine_configure_sizes_replays_once_and_browser_reads_options(tmp
         }
         mounted = {operation.name: operation for operation in app.state.machine_operations}
         assert {name for name in mounted if name.startswith("products.")} == {
-            "products.structure_options", "products.configure_sizes",
+            "products.structure_options", "products.configure_sizes", "products.structure_create",
         }
         route_contexts = []
         for registered in app.routes:
@@ -171,6 +177,12 @@ def test_real_machine_configure_sizes_replays_once_and_browser_reads_options(tmp
             elif hasattr(registered, "endpoint"):
                 route_contexts.append(registered)
         route_by_name = {route.name: route for route in route_contexts if getattr(route, "name", None)}
+        structure_create = mounted["products.structure_create"]
+        assert structure_create.input_schema["additionalProperties"] is False
+        assert set(structure_create.input_schema["required"]) == {"expected_revision_id", "kind"}
+        assert route_by_name["machine.products.structure_create"].endpoint is route_by_name[
+            "product-structure:create"
+        ].endpoint
         assert route_by_name["machine.products.configure_sizes"].endpoint is route_by_name[
             "product-structure:configure_sizes"
         ].endpoint
@@ -230,7 +242,9 @@ def test_machine_size_scope_does_not_authorize_other_structure_or_inventory_rout
         for path in forbidden:
             response = client.post(path, headers={**MACHINE_HEADERS, "Idempotency-Key": "not-allowed-1"}, json={})
             assert response.status_code == 403
-            assert response.json()["error"]["details"]["reason"] == "machine_operation_not_allowed"
+            assert response.json()["error"]["details"]["reason"] == (
+                "machine_scope_denied" if path.endswith("/structure") else "machine_operation_not_allowed"
+            )
 
         options = client.get(
             "/machine/v1/products/calzas-rojas/structure/options", headers=MACHINE_HEADERS,

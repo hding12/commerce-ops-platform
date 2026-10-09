@@ -38,6 +38,7 @@ class MachineOperation:
     effect: str = "local_read"
     response_kind: str = "json"
     content_types: tuple[str, ...] = ()
+    request_content_types: tuple[str, ...] = ()
 
     @property
     def scope(self) -> str:
@@ -82,12 +83,10 @@ class MachineOperation:
         base_available = allowed(self.required_scopes, base_caps)
         action_items = []
         available_action_values: set[str] = set()
-        all_action_contracts_visible = True
         for rule in self.body_actions:
             action_scopes = self.required_scopes | rule.extra_scopes
             action_caps = base_caps | rule.extra_capabilities
             action_available = allowed(action_scopes, action_caps)
-            all_action_contracts_visible &= action_available
             if action_available:
                 available_action_values.update(rule.allowed_values)
             action_items.append({
@@ -121,14 +120,43 @@ class MachineOperation:
             if isinstance(definitions, dict):
                 public_schema["$defs"] = {key: value for key, value in definitions.items()
                                            if "ClonePlanBody" not in key}
-        elif public_schema is not None and self.name == "channel.submission_actions":
+        elif public_schema is not None and self.body_actions:
             public_schema = deepcopy(public_schema)
             action_schema = public_schema.get("properties", {}).get("action", {})
             if isinstance(action_schema, dict) and isinstance(action_schema.get("enum"), list):
-                action_schema["enum"] = [value for value in action_schema["enum"]
-                                          if value in available_action_values]
-        elif self.body_actions and not all_action_contracts_visible:
-            public_schema = None
+                action_schema["enum"] = [value for value in action_schema["enum"] if value in available_action_values]
+            elif isinstance(action_schema, dict) and action_schema.get("type") == "string":
+                action_schema["enum"] = sorted(available_action_values)
+            discriminator = public_schema.get("discriminator", {})
+            mapping = discriminator.get("mapping", {}) if isinstance(discriminator, dict) else {}
+            if isinstance(mapping, dict):
+                public_schema["discriminator"] = {
+                    **discriminator,
+                    "mapping": {key: value for key, value in mapping.items()
+                                if key in available_action_values},
+                }
+            definitions = public_schema.get("$defs", {})
+            variants = public_schema.get("oneOf", [])
+            if isinstance(definitions, dict) and isinstance(variants, list):
+                filtered = []
+                for variant in variants:
+                    ref = variant.get("$ref") if isinstance(variant, dict) else None
+                    key = ref.rsplit("/", 1)[-1] if isinstance(ref, str) else None
+                    definition = definitions.get(key, {}) if key else {}
+                    action = definition.get("properties", {}).get("action", {}) if isinstance(definition, dict) else {}
+                    value = action.get("const") if isinstance(action, dict) else None
+                    if value is None or value in available_action_values:
+                        filtered.append(variant)
+                public_schema["oneOf"] = filtered
+                used_definitions = {
+                    variant["$ref"].rsplit("/", 1)[-1]
+                    for variant in filtered
+                    if isinstance(variant, dict) and isinstance(variant.get("$ref"), str)
+                }
+                public_schema["$defs"] = {
+                    key: value for key, value in definitions.items()
+                    if key in used_definitions
+                }
         return {
             "name": self.name,
             "method": self.method,
@@ -143,6 +171,7 @@ class MachineOperation:
             "effect": self.effect,
             "response_kind": self.response_kind,
             "content_types": list(self.content_types),
+            "request_content_types": list(self.request_content_types),
             "body_actions": action_items,
         }
 
@@ -151,11 +180,13 @@ def _op(name: str, method: str, path: str, source: str, scope: str,
         capability: Capability, *, actions: tuple[BodyActionRule, ...] = (),
         effect: str = "local_read", response_kind: str = "json",
         content_types: tuple[str, ...] = (),
+        request_content_types: tuple[str, ...] = (),
         query_fields: tuple[str, ...] = ()) -> MachineOperation:
     return MachineOperation(name, method, MACHINE_PREFIX + path, source, frozenset({scope}),
                             capability, tuple(_PARAM.findall(path)), allowed_query_fields=query_fields,
                             body_actions=actions, effect=effect,
-                            response_kind=response_kind, content_types=content_types)
+                            response_kind=response_kind, content_types=content_types,
+                            request_content_types=request_content_types)
 
 
 MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
@@ -214,7 +245,9 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
     _op("inventory.workspace", "GET", "/products/{product_key}/inventory-workspace", "inventory:workspace", "inventory.read", Capability.READ),
     _op("inventory.sku_movements", "GET", "/products/{product_key}/inventory/skus/{internal_sku}/movements", "inventory:sku_movements", "inventory.read", Capability.READ, query_fields=("limit",)),
     _op("inventory.actions", "POST", "/products/{product_key}/inventory/actions", "inventory:actions", "inventory.write", Capability.PRODUCT_WRITE,
-        actions=(BodyActionRule("action", ("receive", "issue", "stocktake")),), effect="inventory_write"),
+        actions=(BodyActionRule("action", ("receive", "issue", "stocktake")),
+                 BodyActionRule("action", ("record_cost",), frozenset({"inventory.cost.write"}),
+                                frozenset({Capability.PRICING_WRITE})),), effect="inventory_write"),
     _op("inventory.reallocations", "POST", "/products/{product_key}/inventory/reallocations", "inventory:reallocations", "inventory.allocate", Capability.PRODUCT_WRITE, effect="allocation_write"),
     MachineOperation("inventory.channels", "GET", "/machine/v1/products/{product_key}/inventory/channels", "inventory:channels",
                      frozenset({"inventory.read", "channel.read", "channel.sync"}), Capability.READ, ("product_key",), effect="external_read"),
@@ -230,11 +263,31 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
     _op("media.gallery_list", "GET", "/products/{product_key}/gallery", "gallery:list", "channel.read", Capability.READ),
     _op("media.gallery_read", "GET", "/products/{product_key}/gallery/{sha256}", "gallery:read", "channel.read", Capability.READ,
         response_kind="binary", content_types=("image/jpeg", "image/png", "image/webp")),
+    _op("media.gallery_upload", "POST", "/products/{product_key}/gallery", "gallery:upload", "product.media.write", Capability.PRODUCT_WRITE,
+        effect="local_write", request_content_types=("multipart/form-data",)),
     _op("media.hero_list", "GET", "/products/{product_key}/hero-versions", "hero:list", "channel.read", Capability.READ),
     _op("media.hero_get", "GET", "/products/{product_key}/hero-versions/{hero_version_id}", "hero:get", "channel.read", Capability.READ),
     _op("products.structure_options", "GET", "/products/{product_key}/structure/options", "product-structure:options", "product.structure.read", Capability.READ),
     _op("products.configure_sizes", "POST", "/products/{product_key}/structure/configure-sizes", "product-structure:configure_sizes", "product.sizes.write", Capability.PRODUCT_WRITE,
         effect="business_write"),
+    _op("products.structure_create", "POST", "/products/{product_key}/structure", "product-structure:create", "product.structure.write", Capability.PRODUCT_WRITE,
+        effect="business_write"),
+    _op("products.source_description", "GET", "/products/{product_key}/source-description", "product-source-description:get", "product.source.read", Capability.READ),
+    _op("products.management_get", "GET", "/products/{product_key}/management", "product-management:get", "product.archive", Capability.READ),
+    _op("products.management_archive", "POST", "/products/{product_key}/management", "product-management:update", "product.archive", Capability.PRODUCT_WRITE,
+        actions=(BodyActionRule("action", ("archive",)),), effect="business_write"),
+    _op("media.hero_actions", "POST", "/products/{product_key}/hero-versions/actions", "hero_mutation:actions", "product.media.write", Capability.PRODUCT_WRITE,
+        actions=(BodyActionRule("action", ("create_draft", "set_binding", "promote")),), effect="business_write"),
+    _op("intake.create", "POST", "/intake/sessions", "intake:create_session", "intake.write", Capability.PRODUCT_WRITE,
+        effect="local_write", request_content_types=("multipart/form-data",)),
+    _op("intake.get", "GET", "/intake/sessions/{session_id}", "intake:get_session", "intake.read", Capability.READ),
+    _op("intake.media_read", "GET", "/intake/sessions/{session_id}/media/{media_id}", "intake:media", "intake.read", Capability.READ,
+        response_kind="binary", content_types=("image/jpeg", "image/png", "image/webp")),
+    _op("intake.review", "POST", "/intake/sessions/{session_id}/review/actions", "intake:review_action", "intake.write", Capability.PRODUCT_WRITE,
+        actions=(BodyActionRule("action", ("create_manual_proposal", "edit_field", "edit_variant_color", "edit_variant_size",
+                                            "assign_media", "assign_detail_media_batch")),), effect="local_write"),
+    _op("intake.validate", "POST", "/intake/sessions/{session_id}/validate", "intake:validate", "intake.write", Capability.PRODUCT_WRITE, effect="local_write"),
+    _op("intake.apply", "POST", "/intake/sessions/{session_id}/apply", "intake:apply", "intake.write", Capability.PRODUCT_WRITE, effect="business_write"),
     _op("products.catalog", "GET", "/products/catalog", "catalog_list", "channel.read", Capability.READ),
 )
 

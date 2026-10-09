@@ -136,7 +136,7 @@ def create_product_structure_router(service: ProductStructureApiService) -> APIR
     async def options(product_key: str, ctx: ExecutionContext = Depends(web_execution_context)) -> dict[str, Any]:
         return {"data": await run_in_threadpool(service.options, product_key, ctx)}
 
-    @router.post("")
+    @router.post("", name="product-structure:create")
     async def create(
         product_key: str,
         request: Request,

@@ -36,11 +36,64 @@ def _merge_schemas(*schemas: dict[str, Any]) -> dict[str, Any]:
 
 def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | None:
     module_globals = route.endpoint.__globals__
+    if operation.name == "intake.create":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "description": {"type": "string"},
+            "files": {"type": "array", "items": {"type": "string", "format": "binary"}},
+        }, "required": [], "x-form-validation": "description or at least one file"}
+    if operation.name == "media.gallery_upload":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "file": {"type": "string", "format": "binary"},
+        }, "required": ["file"], "x-form-validation": "exactly one file; no other fields"}
+    if operation.name == "products.management_archive":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "expected_revision_id": {"type": "string", "minLength": 1},
+            "action": {"type": "string", "const": "archive"},
+            "change_reason": {"type": "string", "minLength": 1},
+        }, "required": ["expected_revision_id", "action", "change_reason"]}
+    if operation.name == "intake.review":
+        string = {"type": "string"}
+        action_specs = {
+            "create_manual_proposal": ({
+                "name_es": string, "product_key_candidate": string, "style_name": string,
+                "variant_name": string, "product_type_key": string,
+            }, ["name_es", "product_key_candidate", "style_name", "variant_name", "product_type_key"]),
+            "edit_field": ({
+                "field_key": string, "value_json": string,
+                "scope": {"type": "string", "enum": ["product", "style", "variant"]},
+                "style_id": string, "variant_id": string,
+            }, ["field_key", "value_json", "scope"]),
+            "edit_variant_color": ({"variant_id": string, "current": {"anyOf": [
+                {"type": "null"}, {"type": "object", "additionalProperties": False,
+                 "properties": {"code": string, "label_es": string, "not_applicable": {"type": "boolean"}}},
+            ]}}, ["variant_id", "current"]),
+            "edit_variant_size": ({"variant_id": string, "current": {"anyOf": [
+                {"type": "null"}, {"type": "object", "additionalProperties": False,
+                 "properties": {"code": string, "label_es": string, "not_applicable": {"type": "boolean"}}},
+            ]}}, ["variant_id", "current"]),
+            "assign_media": ({"media_id": string, "variant_id": string, "role": string},
+                             ["media_id", "variant_id", "role"]),
+            "assign_detail_media_batch": ({"media_id": string, "variant_ids": {
+                "type": "array", "minItems": 1, "items": string,
+            }}, ["media_id", "variant_ids"]),
+        }
+        variants = []
+        for action, (properties, required) in action_specs.items():
+            variants.append({
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "expected_version": {"type": "integer", "minimum": 0},
+                    "action": {"type": "string", "const": action},
+                    "params": {"type": "object", "additionalProperties": False,
+                               "properties": properties, "required": required},
+                }, "required": ["expected_version", "action", "params"],
+            })
+        return {"oneOf": variants}
     # Product structure handlers read JSON through Request, so FastAPI has no
     # body_field to introspect. Only the explicitly registered configure-sizes
     # operation receives its strict request contract here.
-    if operation.name == "products.configure_sizes":
-        adapter = module_globals.get("_SizeConfigurationBody")
+    if operation.name in {"products.configure_sizes", "products.structure_create"}:
+        adapter = module_globals.get("_SizeConfigurationBody" if operation.name == "products.configure_sizes" else "_StructureBody")
         schema = getattr(adapter, "model_json_schema", None)
         return schema() if callable(schema) else None
     if route.body_field is None:
@@ -67,6 +120,10 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
         "inventory.distribution_preview": ("_DistributionPreviewBody",),
         "inventory.distribution_confirm": ("_DistributionEmptyBody",),
         "inventory.distribution_reconcile": ("_DistributionEmptyBody",),
+        "intake.review": ("_ReviewBody",),
+        "intake.validate": ("_ExpectedVersionBody",),
+        "intake.apply": ("_ApplyBody",),
+        "media.hero_actions": ("_ACTION_ADAPTER",),
     }
     selected = adapters.get(operation.name)
     if selected:
@@ -87,13 +144,18 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
                 return None
         return _merge_schemas(*schemas)
     if operation.name == "inventory.actions":
-        # record_cost is intentionally excluded from the machine contract.
         try:
             return TypeAdapter(Annotated[
-                Union[module_globals["_ReceiveBody"], module_globals["_IssueBody"], module_globals["_StocktakeBody"]],
+                Union[module_globals["_ReceiveBody"], module_globals["_IssueBody"], module_globals["_StocktakeBody"],
+                      module_globals["_RecordCostBody"]],
                 Field(discriminator="action"),
             ]).json_schema()
         except (KeyError, TypeError, ValueError):
+            return None
+    if route.body_field is not None:
+        try:
+            return TypeAdapter(route.body_field.type_).json_schema()
+        except (TypeError, ValueError):
             return None
     return None
 

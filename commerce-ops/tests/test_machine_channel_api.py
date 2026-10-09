@@ -46,15 +46,19 @@ def test_role_scope_grants_keep_legacy_and_apply_machine_scope_caps() -> None:
     assert validate_scopes({"channel.publish"}, Role.PUBLISHER) == frozenset({"channel.publish"})
 
 
-def test_registry_has_exact_alias_routes_and_excludes_inventory_cost_write() -> None:
+def test_registry_has_exact_alias_routes_and_gates_inventory_cost_write() -> None:
     operation = get_machine_operation("POST", "/machine/v1/channel/plans/{plan_id}/media/actions")
     assert operation.name == "channel.media_actions"
     assert operation.source_route_name == "channel:media_actions"
     assert operation.required_scopes == frozenset({"channel.publish"})
     assert operation.path_params == ("plan_id",)
     assert get_machine_operation("POST", "/machine/v1/products/{product_key}/inventory/actions").name == "inventory.actions"
-    assert not any(item.source_route_name == "inventory:actions" and "record_cost" in item.body_actions
-                   for item in MACHINE_OPERATIONS)
+    inventory = get_machine_operation("POST", "/machine/v1/products/{product_key}/inventory/actions")
+    assert inventory.scope_for_body({"action": "record_cost"}) == (
+        frozenset({"inventory.write", "inventory.cost.write"}),
+        frozenset({Capability.PRODUCT_WRITE, Capability.PRICING_WRITE}),
+    )
+    assert inventory.scope_for_body({"action": "unknown"}) is None
     assert get_machine_operation("GET", "/machine/v1/products/catalog").source_route_name == "catalog_list"
     assert get_machine_operation("GET", "/machine/v1/channel/categories/search").allowed_query_fields == (
         "channel_account_key", "q",
@@ -113,7 +117,7 @@ def test_body_action_scope_resolves_mixed_submission_and_plan_routes() -> None:
     )
 
 
-def test_gate_applies_action_scopes_and_never_exposes_cost_write() -> None:
+def test_gate_applies_action_scopes_and_gates_cost_write() -> None:
     viewer = MachineSecurityGate(_Identity(Role.VIEWER, frozenset({"channel.sync"})), frozenset({"testclient"}))
     viewer.register_operations(MACHINE_OPERATIONS)
     allowed, error = viewer.inspect(
@@ -133,7 +137,7 @@ def test_gate_applies_action_scopes_and_never_exposes_cost_write() -> None:
         _scope("POST", "/machine/v1/products/p1/inventory/actions", key="inventory-key"),
         body={"action": "record_cost"},
     )
-    assert denied is None and error is not None and error.reason == "machine_action_not_allowed"
+    assert denied is None and error is not None and error.reason == "machine_scope_denied"
 
 
 def test_gate_accepts_only_registered_query_fields() -> None:
@@ -286,7 +290,10 @@ def test_inventory_aliases_reuse_only_registered_inventory_handlers(tmp_path) ->
         "inventory.workspace", "inventory.sku_movements", "inventory.actions", "inventory.reallocations",
     }
     assert mounted["inventory.sku_movements"].allowed_query_fields == ("limit",)
-    action_schema = mounted["inventory.actions"].input_schema
+    action_schema = mounted["inventory.actions"].to_public(
+        available_scopes=frozenset({"inventory.write"}),
+        capabilities=frozenset({Capability.PRODUCT_WRITE}),
+    )["input_schema"]
     assert action_schema is not None and "record_cost" not in str(action_schema)
     for operation in mounted.values():
         source_route = next(route for route in app.routes if getattr(route, "name", None) == f"machine.{operation.name}")
@@ -470,7 +477,7 @@ def test_machine_inventory_alias_uses_sqlite_revision_floor_and_idempotency(tmp_
     assert len(after_maintenance.json()["data"]) == 2
 
 
-def test_media_machine_aliases_are_read_only_and_binary_gallery_is_declared() -> None:
+def test_media_machine_aliases_include_scoped_gallery_upload_and_binary_read() -> None:
     tests_dir = Path(__file__).parent
     sys.path.insert(0, str(tests_dir))
     try:
@@ -480,14 +487,38 @@ def test_media_machine_aliases_are_read_only_and_binary_gallery_is_declared() ->
 
     class Identity:
         def authenticate(self, token: str):
-            return SimpleNamespace(actor="machine:synthetic", role=Role.VIEWER, scopes=frozenset({"channel.read"}))
+            return SimpleNamespace(actor="machine:synthetic", role=Role.ADMIN, scopes=frozenset({
+                "channel.read", "product.media.write",
+            }))
 
     app = media_tests.build_app(media=media_tests.Services().bundle(), machine_identity=Identity())
     mounted = {item.name: item for item in app.state.machine_operations if item.name.startswith("media.")}
     assert set(mounted) == {
-        "media.workspace", "media.gallery_list", "media.gallery_read", "media.hero_list", "media.hero_get",
+        "media.workspace", "media.gallery_list", "media.gallery_read", "media.gallery_upload", "media.hero_list", "media.hero_get", "media.hero_actions",
     }
-    assert not any("upload" in item.name or item.method != "GET" for item in mounted.values())
+    upload = mounted["media.gallery_upload"]
+    assert upload.required_scopes == frozenset({"product.media.write"})
+    assert upload.request_content_types == ("multipart/form-data",)
+    assert upload.input_schema["required"] == ["file"]
+    route_contexts = []
+    for registered in app.routes:
+        factory = getattr(registered, "effective_route_contexts", None)
+        route_contexts.extend(factory() if callable(factory) else (registered,))
+    by_name = {getattr(route, "name", None): route for route in route_contexts}
+    assert by_name["machine.media.gallery_upload"].endpoint is by_name["gallery:upload"].endpoint
+    assert mounted["media.hero_actions"].body_actions[0].allowed_values == (
+        "create_draft", "set_binding", "promote",
+    )
+    with TestClient(app) as client:
+        rejected = client.post(
+            "/machine/v1/products/synthetic-product/gallery",
+            headers={"Host": MACHINE_HOST, TRANSPORT_HEADER: TRANSPORT_VALUE,
+                     "Authorization": f"Bearer {MACHINE_TOKEN}",
+                     "Idempotency-Key": "machine-gallery-shape-01"},
+            files={"other": ("payload.png", b"synthetic", "image/png")},
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["error"]["details"]["reason"] == "unknown_field"
     binary = mounted["media.gallery_read"]
     assert binary.response_kind == "binary"
     assert binary.content_types == ("image/jpeg", "image/png", "image/webp")
