@@ -1,6 +1,6 @@
 # 显式渲染/安装；初次启用前须完成 schema 升级。
 [Unit]
-Description=Commerce Ops sales read synchronization
+Description=Commerce Ops sales archive and inventory reconciliation
 After=network.target
 
 [Service]
@@ -8,7 +8,7 @@ Type=oneshot
 User=commerce-ops
 Group=commerce-ops
 EnvironmentFile=__ENV_FILE__
-ExecStart=__CLI_BIN__ sales sync
+ExecStart=__CLI_BIN__ sales sync --include-history --reconcile-inventory
 TimeoutStartSec=15min
 NoNewPrivileges=true
 ProtectHome=true

@@ -144,7 +144,7 @@ def test_sales_timer_templates_render_with_existing_deployment_contract():
     text = (root / "deploy/commerce-ops/units/commerce-ops-sales-sync.service").read_text()
     rendered = render_unit_template(text, unit_render_values(roots=DeployRoots.production()))
     assert "__" not in rendered
-    assert "User=commerce-ops" in rendered and "sales sync" in rendered
+    assert "User=commerce-ops" in rendered and "sales sync --include-history --reconcile-inventory" in rendered
     timer = (root / "deploy/commerce-ops/units/commerce-ops-sales-sync.timer").read_text()
     assert "OnUnitActiveSec=5min" in timer
 
