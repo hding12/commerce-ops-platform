@@ -522,6 +522,7 @@ def create_app(
     inventory_services: InventoryApiServices | None = None,
     channel_services: ChannelApiServices | None = None,
     ads_services: Any | None = None,
+    sales_services: Any | None = None,
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
@@ -612,6 +613,12 @@ def create_app(
     _validate_media_composition(media_services)
     _validate_inventory_composition(inventory_services)
     _validate_channel_composition(channel_services)
+    if sales_services is not None and not all(
+        callable(getattr(sales_services, method, None))
+        for method in ("accounts", "orders", "shipments", "detail", "export_csv", "labels")
+    ):
+        raise ConfigurationError("sales service is not configured",
+                                 details={"field": "sales_services", "reason": "dependency_invalid"})
     if ads_services is not None and not all(
         callable(getattr(ads_services, method, None))
         for method in ("accounts", "report", "export_csv")
@@ -663,6 +670,7 @@ def create_app(
     app.state.intake_pages_enabled = intake_services is not None
     app.state.channel_pages_enabled = channel_services is not None
     app.state.ads_pages_enabled = ads_services is not None
+    app.state.sales_pages_enabled = sales_services is not None
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
     app.state.source_description = source_description
@@ -768,6 +776,11 @@ def create_app(
         )
         if channel_services.size_grid_management is not None:
             app.include_router(create_size_grids_router(channel_services.size_grid_management))
+    if sales_services is not None:
+        from .api.sales import create_sales_router
+        from .pages.sales import create_sales_pages
+        app.include_router(create_sales_router(sales_services))
+        app.include_router(create_sales_pages())
     if ads_services is not None:
         from .api.ads import create_ads_router
         from .pages.ads import create_ads_pages

@@ -152,3 +152,5 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 2026-10-08 用户批准 Ads 模块先交付查询与 CSV 导出：所有入口经 Ads Application 账号授权；Admin 可查看，其他用户须 READ + 显式账号 grant，机器凭证不扩权。Admin 管理本地账号 grant 仍受维护门禁、CAS、幂等与原子审计约束。平台广告查询只调用 GET；创建、启停、预算/目标和商品调整等待本地站写合同。见 [方案](plans/2026-10-08-ads-module-design.md)。
 
 2026-10-08 用户批准商品「库存与分配」：Editor 盘点/拟定、Publisher/Admin 明确确认后由单 Worker 同步已关联渠道库存，先减后增并回读；新 `inventory.sync` scope 须显式签发，旧凭证不扩权。保留占用下限、CAS、UNKNOWN 与写入门禁；界面/机器合同见 [方案](plans/2026-10-08-inventory-distribution.md)。
+
+2026-10-09 用户批准销售模块只读范围：Editor 及以上可查询订单/物流、脱敏导出和显式下载 PDF 面单；Viewer 不访问订单。订单最小投影保存于统一 SQLite，不含买家资料、不进入 AI；不联动库存或退款/取消。机器仅 sales.read / sales.export，并须 Admin 另授账号范围，旧凭证不扩权，机器不下载面单。同步每 5 分钟、初次 90 天，落库遵循维护门禁。见 [销售合同](plans/2026-10-09-sales-v1.md)。

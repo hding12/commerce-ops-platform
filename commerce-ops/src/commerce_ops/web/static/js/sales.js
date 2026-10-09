@@ -36,6 +36,8 @@ if (root) {
     cancelled: "已取消", canceled: "已取消", ready_to_ship: "待发货", handling: "处理中",
     shipped: "已发出", in_transit: "运输中", out_for_delivery: "派送中", delivered: "已送达",
     not_delivered: "未送达", returned: "已退回", delayed: "运输延迟", unknown: "未知状态",
+    ready_to_print: "待打印面单", printed: "面单已生成", picked_up: "承运商已揽收", authorized_by_carrier: "承运商已接收", in_hub: "已到分拨中心",
+    drop_off: "门店投递", xd_drop_off: "投递后转运", cross_docking: "集运转运", self_service: "自助配送", fulfillment: "平台仓配", custom: "自定义物流", on_time: "时效正常",
     approved: "已批准", pending: "待处理", in_process: "处理中", rejected: "已拒绝", refunded: "已退款",
   };
   const state = {
@@ -130,6 +132,8 @@ if (root) {
       shipment_not_found: "有已选包裹已不在当前快照中，请刷新列表后重试。",
       write_disabled: "系统当前处于只读维护模式，暂不能下载运单。",
       web_only: "运单仅可从浏览器操作。",
+      csrf_expired: "页面已停留较久，请刷新页面后重新选择包裹下载。",
+      csrf_invalid: "页面校验已失效，请刷新页面后重试。",
     };
     return messages[reason] || fallback;
   };
@@ -394,7 +398,7 @@ if (root) {
       dispatchTime.textContent = fmtDate(shipment.expected_dispatch_date);
       const sla = document.createElement("span");
       sla.className = "sales-subline";
-      sla.textContent = shipment.sla_status ? statusLabel(shipment.sla_status) : "截止时间待同步";
+      sla.textContent = shipment.sla_status ? statusLabel(shipment.sla_status) : shipment.expected_dispatch_date ? "平台未提供时效状态" : "截止时间待同步";
       dispatch.append(dispatchTime, sla);
       row.append(dispatch);
       tbody.append(row);
@@ -446,7 +450,7 @@ if (root) {
       addBadgeCell(row, paymentStatuses.length ? paymentStatuses.join("、") : "付款状态待同步");
       addBadgeCell(row, order.status);
       const shipmentCell = document.createElement("td");
-      const shipmentState = associationUnknown ? "物流关联查询未完成" : order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹");
+      const shipmentState = associationUnknown ? "物流关联查询未完成" : order.shipment_substatus || order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹");
       const shipmentBadge = badge(shipmentState, associationUnknown ? "warning" : statusTone(order.shipment_status));
       shipmentCell.append(shipmentBadge);
       row.append(shipmentCell);
@@ -579,17 +583,6 @@ if (root) {
     const firstOk = results.find((item) => item.status === "fulfilled");
     if (firstOk?.value?.coverage) renderCoverage(firstOk.value.coverage);
   }
-  async function loadOrderCount(signal) {
-    if (!state.accountKey) return;
-    const params = currentFilters();
-    delete params.page;
-    delete params.page_size;
-    delete params.bucket;
-    params.page = 1;
-    params.page_size = 1;
-    const data = await requestJson(apiUrl("/api/v1/sales/orders", params), { signal });
-    if (!signal.aborted) root.querySelector('[data-count-all]').textContent = data?.coverage?.last_success_at && Number.isFinite(data?.total) ? String(data.total) : "—";
-  }
   async function loadAccountViews() {
     if (!state.accountKey) return;
     const controller = abort("counts");
@@ -604,7 +597,6 @@ if (root) {
         if (count) count.textContent = "—";
       });
       pendingCount.textContent = "—";
-      await loadOrderCount(controller.signal);
     }
   }
   function updateTabUi() {

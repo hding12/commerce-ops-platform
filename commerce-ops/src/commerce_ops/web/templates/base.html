@@ -24,6 +24,7 @@
           <a class="nav-link" href="/products">商品库</a>
           <a class="nav-link" href="/intake">商品入库</a>
           <a class="nav-link" href="/channel">渠道</a>
+          {% if request.app.state.sales_pages_enabled|default(false) and role_label != "查看者" %}<a class="nav-link" href="/sales">销售</a>{% endif %}
           {% if request.app.state.ads_pages_enabled|default(false) %}<a class="nav-link" href="/ads">广告</a>{% endif %}
         </nav>
         <div class="account" aria-label="当前用户">

@@ -278,6 +278,7 @@ from commerce_ops.application.contracts.errors import ConfigurationError
 
 from ._time import encode_datetime
 from .ads_read_migration import ADS_READ_MIGRATION
+from .sales_migration import SALES_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
 
@@ -4358,6 +4359,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             "CREATE INDEX inventory_distributions_queue ON inventory_distributions(status, created_at, distribution_id)",
         ),
     ),
+    SchemaMigration(version=27, name="create-sales-read-index", statements=SALES_MIGRATION),
 )
 
 

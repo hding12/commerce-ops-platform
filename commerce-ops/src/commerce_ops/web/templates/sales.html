@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}销售订单{% endblock %}
-{% block styles %}<link rel="stylesheet" href="/static/css/sales.css?v=sales-v1" />{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/sales.css?v=sales-v1-4" />{% endblock %}
 
 {% block content %}
 <section class="sales-page" data-sales-root>
@@ -38,7 +38,7 @@
       <select name="date_field"><option value="date_created">下单时间</option><option value="date_closed">关闭时间</option></select>
     </label>
     <label class="sales-search-field">搜索订单 / 商品
-      <input name="q" type="search" maxlength="160" autocomplete="off" placeholder="订单号、SKU 或商品名称" />
+      <input name="search" type="search" maxlength="160" autocomplete="off" placeholder="订单号、SKU 或商品名称" />
     </label>
     <label>订单状态
       <select name="statuses" data-status-filter><option value="">全部状态</option><option value="paid">已付款</option><option value="confirmed">已确认</option><option value="payment_in_process">付款处理中</option><option value="partially_refunded">部分退款</option><option value="cancelled">已取消</option><option value="delivered">已送达</option><option value="unknown">未知状态</option></select>
@@ -105,4 +105,4 @@
 </section>
 {% endblock %}
 
-{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-v1"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-v1-4"></script>{% endblock %}

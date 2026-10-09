@@ -39,6 +39,8 @@ def web_execution_context(request: Request) -> ExecutionContext:
     if machine_scopes is not None:
         allowed = {Capability.READ}
         scope_capabilities = {
+            "sales.read": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
+            "sales.export": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
             "catalog.classify": frozenset({Capability.PRODUCT_WRITE}),
             "catalog.manage": frozenset({Capability.ADMIN}),
             "channel.sync": frozenset({Capability.CHANNEL_SYNC}),

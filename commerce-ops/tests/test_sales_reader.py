@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
-from pathlib import Path
 from io import BytesIO
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -11,11 +9,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-import commerce_ops.infrastructure as _commerce_infrastructure
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
-_reader_infrastructure = str(Path(__file__).resolve().parents[1] / "src" / "commerce_ops" / "infrastructure")
-if _reader_infrastructure not in _commerce_infrastructure.__path__:
-    _commerce_infrastructure.__path__.append(_reader_infrastructure)
 from commerce_ops.infrastructure.sales.mercado_reader import (
     MercadoSalesReader, MercadoSalesReaderError, MercadoSalesTransport,
 )
@@ -391,26 +385,12 @@ class _IntegrationGate:
 
 def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_picture(tmp_path):
     """Exercise actual core/application/storage against the real reader and a fake API."""
-    import importlib
-
-    core_src = os.environ.get("SALES_CORE_SOURCE")
-    if core_src:
-        core_package = Path(core_src) / "commerce_ops"
-        import commerce_ops.application as application_package
-        import commerce_ops.infrastructure.sqlite as sqlite_package
-        for package, extra in ((application_package, core_package / "application"),
-                               (sqlite_package, core_package / "infrastructure" / "sqlite")):
-            if str(extra) not in package.__path__:
-                package.__path__.append(str(extra))
-    try:
-        SalesService = importlib.import_module("commerce_ops.application.sales").SalesService
-        SQLiteDatabase = importlib.import_module("commerce_ops.infrastructure.sqlite.database").SQLiteDatabase
-        SQLiteSalesRepository = importlib.import_module("commerce_ops.infrastructure.sqlite.sales_repository").SQLiteSalesRepository
-        SQLiteChannelAccountRepository = importlib.import_module("commerce_ops.infrastructure.sqlite.channel_repository").SQLiteChannelAccountRepository
-        sales_migration = importlib.import_module("commerce_ops.infrastructure.sqlite.sales_migration")
-        contracts = importlib.import_module("commerce_ops.application.contracts")
-    except ModuleNotFoundError as exc:
-        pytest.skip(f"integrated Sales core is unavailable in this source tree: {exc.name}")
+    from commerce_ops.application.sales import SalesService
+    from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+    from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
+    from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelAccountRepository
+    from commerce_ops.infrastructure.sqlite import sales_migration
+    from commerce_ops.application import contracts
 
     database = SQLiteDatabase(tmp_path / "sales-integration.sqlite")
     database.migrate()

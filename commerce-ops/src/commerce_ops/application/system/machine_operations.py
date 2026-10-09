@@ -159,6 +159,16 @@ def _op(name: str, method: str, path: str, source: str, scope: str,
 
 
 MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
+    _op("sales.accounts", "GET", "/sales/accounts", "sales_accounts", "sales.read", Capability.PRODUCT_WRITE),
+    _op("sales.orders", "GET", "/sales/orders", "sales_orders", "sales.read", Capability.PRODUCT_WRITE,
+        query_fields=("account_key", "date_from", "date_to", "date_field", "statuses", "payment_status", "logistic_type", "bucket", "search", "page", "page_size")),
+    _op("sales.shipments", "GET", "/sales/shipments", "sales_shipments", "sales.read", Capability.PRODUCT_WRITE,
+        query_fields=("account_key", "date_from", "date_to", "date_field", "statuses", "logistic_type", "bucket", "search", "page", "page_size")),
+    _op("sales.order_detail", "GET", "/sales/orders/{order_id}", "sales_order_detail", "sales.read", Capability.PRODUCT_WRITE,
+        query_fields=("account_key",)),
+    _op("sales.export", "GET", "/sales/export", "sales_export", "sales.export", Capability.PRODUCT_WRITE,
+        query_fields=("account_key", "kind", "date_from", "date_to", "date_field", "statuses", "payment_status", "logistic_type", "bucket", "search"),
+        response_kind="binary", content_types=("text/csv",)),
     _op("channel.overview", "GET", "/channel/overview", "channel:overview", "channel.sync", Capability.CHANNEL_SYNC),
     _op("channel.account", "GET", "/channel/accounts/{channel_account_key}", "channel:account", "channel.read", Capability.READ),
     _op("channel.listing", "GET", "/channel/listings/{channel_account_key}/{listing_key}", "channel:listing", "channel.sync", Capability.CHANNEL_SYNC, effect="external_read"),

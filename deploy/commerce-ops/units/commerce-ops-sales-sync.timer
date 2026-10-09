@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh sales every five minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=10s
+Unit=commerce-ops-sales-sync.service
+
+[Install]
+WantedBy=timers.target
