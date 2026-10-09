@@ -662,6 +662,8 @@ def build_channel_api_services(
             ChannelCommandService,
             ChannelQueryService,
         )
+        from commerce_ops.application.channel.external_listing_association import ExternalListingAssociationService
+        from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
         from commerce_ops.adapters.channel.production_validation import MercadoProductionPayloadValidator
         from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
         from commerce_ops.application.contracts import InvalidStateError
@@ -669,6 +671,25 @@ def build_channel_api_services(
 
         query = ChannelQueryService(store=runtime.channel_store)
         product_reader = ProductCoreRevisionAdapter(runtime.revision_files)
+
+        def current_product_revision(product_key: str) -> str:
+            metadata = runtime.revision_metadata_repository.latest(product_key)
+            if metadata is None:
+                raise InvalidStateError("product is unavailable for external listing association", details={"reason": "product_missing"})
+            product = product_reader.get(product_key, metadata.revision_id)
+            if product is None or product.status.value != "active":
+                raise InvalidStateError("product is unavailable for external listing association", details={"reason": "product_missing"})
+            return metadata.revision_id
+
+        def active_product_variant_keys(product_key: str) -> frozenset[str]:
+            metadata = runtime.revision_metadata_repository.latest(product_key)
+            if metadata is None:
+                return frozenset()
+            product = product_reader.get(product_key, metadata.revision_id)
+            if product is None:
+                return frozenset()
+            return frozenset(variant.variant_key for style in product.styles if style.status.value == "active"
+                             for variant in style.variants if variant.status.value == "active")
 
         def require_publishable_product(product_key: str) -> None:
             metadata = runtime.revision_metadata_repository.latest(product_key)
@@ -776,6 +797,35 @@ def build_channel_api_services(
             ) else None
         )
 
+        # 外部既有商品认领：窄的 GET reader + 独立 provenance repository；确认不创建
+        # ChannelListing/Submission，也不触碰 inventory allocations / ledger。
+        from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
+        from commerce_ops.adapters.channel.external_listing_reader import (
+            MercadoExternalListingReader, MercadoExternalListingReaderError,
+        )
+        from commerce_ops.infrastructure.sales import MercadoSalesTransport
+        external_listing_reader = MercadoExternalListingReader(
+            token_provider=MercadoStringTokenProvider(resolver),
+            transport=mercado_transport if mercado_transport is not None else MercadoSalesTransport(),
+        )
+
+        class _SafeExternalListingGateway:
+            def fetch(self, account: object, external_listing_id: str) -> object:
+                try:
+                    return external_listing_reader.fetch(account, external_listing_id)
+                except MercadoExternalListingReaderError as exc:
+                    raise InvalidStateError("external listing could not be verified", details={
+                        "field": "external_listing_id", "reason": str(exc.code),
+                    }) from None
+
+        external_listing_associations = ExternalListingAssociationService(
+            query=query, gateway=_SafeExternalListingGateway(),
+            store=SQLiteExternalListingAssociationRepository(runtime.database),
+            current_revision=current_product_revision, active_variant_keys=active_product_variant_keys,
+            write_gate=runtime.maintenance_gate, write_lock=runtime.lock, now=clock_now,
+            id_factory=lambda: "assoc-" + uuid4().hex,
+        )
+
         # ---- 组装 bundle 并逐字段窄校验（web.api.channel Router 词表） ------
         bundle = ChannelApiServices(
             query=query,
@@ -788,6 +838,7 @@ def build_channel_api_services(
             ai=ai,
             media_preparation=media_preparation,
             optional_attributes=optional_attributes,
+            external_listing_associations=external_listing_associations,
             size_grid_management=size_grid_management,
             clock=resolved_clock,
         )

@@ -4370,6 +4370,51 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=30, name="create-sales-inventory-ledger", statements=SALES_INVENTORY_MIGRATION),
     SchemaMigration(version=31, name="create-sales-history-tasks", statements=SALES_HISTORY_MIGRATION),
     SchemaMigration(version=32, name="create-sales-aftersales-archive", statements=SALES_AFTERSALES_MIGRATION),
+    SchemaMigration(
+        version=33,
+        name="create-external-listing-associations",
+        statements=(
+            """CREATE TABLE external_listing_associations (
+                association_id TEXT PRIMARY KEY NOT NULL CHECK(association_id <> ''),
+                channel_account_key TEXT NOT NULL REFERENCES channel_accounts(channel_account_key),
+                external_listing_id TEXT NOT NULL CHECK(external_listing_id <> ''),
+                product_key TEXT NOT NULL REFERENCES sku_product_allocations(product_key),
+                source_revision_id TEXT NOT NULL,
+                mapping_json TEXT NOT NULL CHECK(json_valid(mapping_json) AND json_type(mapping_json)='array'),
+                evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json) AND json_type(evidence_json)='object'),
+                remote_fingerprint TEXT NOT NULL CHECK(length(remote_fingerprint)=64),
+                created_by TEXT NOT NULL CHECK(created_by <> ''),
+                created_at TEXT NOT NULL,
+                UNIQUE(channel_account_key, external_listing_id),
+                FOREIGN KEY(product_key, source_revision_id) REFERENCES product_revisions(product_key, revision_id)
+            ) STRICT""",
+            "CREATE INDEX idx_external_listing_associations_product ON external_listing_associations(product_key, created_at, association_id)",
+            """CREATE TABLE external_listing_association_idempotency (
+                actor TEXT NOT NULL CHECK(actor <> ''),
+                idempotency_key TEXT NOT NULL CHECK(idempotency_key <> ''),
+                request_fingerprint TEXT NOT NULL CHECK(length(request_fingerprint)=64),
+                association_id TEXT NOT NULL REFERENCES external_listing_associations(association_id),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(actor, idempotency_key)
+            ) STRICT""",
+            """CREATE TRIGGER external_association_listing_no_duplicate
+            BEFORE INSERT ON external_listing_associations
+            WHEN EXISTS (SELECT 1 FROM channel_listings l WHERE l.channel_account_key=NEW.channel_account_key AND l.external_listing_id=NEW.external_listing_id)
+            BEGIN SELECT RAISE(ABORT, 'external listing already belongs to native listing'); END""",
+            """CREATE TRIGGER channel_listing_no_association_duplicate
+            BEFORE INSERT ON channel_listings
+            WHEN NEW.external_listing_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM external_listing_associations a
+                WHERE a.channel_account_key=NEW.channel_account_key AND a.external_listing_id=NEW.external_listing_id)
+            BEGIN SELECT RAISE(ABORT, 'external listing already belongs to association'); END""",
+            """CREATE TRIGGER channel_listing_no_association_duplicate_update
+            BEFORE UPDATE OF channel_account_key, external_listing_id ON channel_listings
+            WHEN NEW.external_listing_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM external_listing_associations a
+                WHERE a.channel_account_key=NEW.channel_account_key AND a.external_listing_id=NEW.external_listing_id)
+            BEGIN SELECT RAISE(ABORT, 'external listing already belongs to association'); END""",
+        ),
+    ),
 )
 
 

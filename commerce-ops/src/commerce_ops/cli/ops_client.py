@@ -161,9 +161,15 @@ def _operation_request(operation: Any, params: dict[str, object], query: dict[st
         raise _ClientError("机器操作注册表 path 定义无效。", 3)
     for name in operation.path_params:
         value = params[name]
-        if not isinstance(value, str) or not _PATH_TOKEN.fullmatch(value):
+        external_association_listing = (
+            operation.name == "channel.listing"
+            and name == "listing_key"
+            and isinstance(value, str)
+            and re.fullmatch(r"external:[A-Za-z0-9][A-Za-z0-9._-]{0,199}", value) is not None
+        )
+        if not isinstance(value, str) or (not _PATH_TOKEN.fullmatch(value) and not external_association_listing):
             raise _ClientError("path 参数必须是单个 ASCII 标识符 token。", 2)
-        path = path.replace("{" + name + "}", urllib.parse.quote(value, safe=""))
+        path = path.replace("{" + name + "}", urllib.parse.quote(value, safe=":" if external_association_listing else ""))
     if "{" in path or "}" in path:
         raise _ClientError("操作注册表中的 path 参数定义无效。", 3)
 

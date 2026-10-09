@@ -3922,6 +3922,18 @@ class SQLiteChannelStore:
     ) -> Sequence[ChannelListing]:
         return self._listings.list_by_account(channel_account_key)
 
+    def list_external_listing_associations_for_product(self, product_key: str) -> Sequence[dict[str, Any]]:
+        """Read association provenance separately; never decode it as ChannelListing."""
+        from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
+        return SQLiteExternalListingAssociationRepository(self._database).list_for_product(product_key)
+
+    def get_external_listing_association(self, channel_account_key: str,
+                                        association_id: str) -> dict[str, Any] | None:
+        from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
+        return SQLiteExternalListingAssociationRepository(self._database).get(
+            channel_account_key=channel_account_key, association_id=association_id,
+        )
+
     def list_listings_for_plan(self, plan_id: str) -> Sequence[ChannelListing]:
         cleaned = _clean_key(plan_id, field="plan_id")
         conn = self._database.connect()

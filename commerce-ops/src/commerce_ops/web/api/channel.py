@@ -408,6 +408,11 @@ def _require_account_key(value: object) -> str:
 
 
 def _require_listing_key(value: object) -> str:
+    if isinstance(value, str) and value.startswith("external:"):
+        association_id = value.removeprefix("external:")
+        if re.fullmatch(_OPAQUE_PATTERN, association_id):
+            return value
+        raise _not_found("listing_key", _MSG_LISTING_NOT_FOUND)
     return _require_token(value, field="listing_key", message=_MSG_LISTING_NOT_FOUND)
 
 
@@ -1563,6 +1568,7 @@ def _execute_product_listings(
     *,
     product_key: str,
     ctx: ExecutionContext,
+    association_service: object | None = None,
 ) -> Response:
     """商品级本地渠道聚合：只返回关联 Listing 与账号安全摘要。
 
@@ -1574,11 +1580,23 @@ def _execute_product_listings(
     method = getattr(query_service, "list_listings_for_product", None)
     if not callable(method):
         raise _invalid_state()
-    listings = _checked_rows(method(ctx, product_key), ChannelListing, "listing")
+    native_listings = _checked_rows(method(ctx, product_key), ChannelListing, "listing")
+    listings = [_project_listing(listing) | {"origin": "native_publish", "inventory_management_status": "managed"}
+                for listing in native_listings]
+    external_rows: tuple[dict[str, Any], ...] = ()
+    if association_service is not None:
+        read_associations = getattr(association_service, "list_for_product", None)
+        if not callable(read_associations):
+            raise _invalid_state()
+        result = read_associations(ctx, product_key)
+        if not isinstance(result, (tuple, list)) or any(not isinstance(row, dict) for row in result):
+            raise _invalid_state()
+        external_rows = tuple(result)
+        listings.extend(external_rows)
     accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
     account_by_key = {account.channel_account_key: account for account in accounts}
     associated: dict[str, ChannelAccount] = {}
-    for listing in listings:
+    for listing in native_listings:
         if listing.product_key != product_key:
             raise _invalid_state()
         account = account_by_key.get(listing.channel_account_key)
@@ -1587,13 +1605,23 @@ def _execute_product_listings(
         if listing.channel is not account.channel:
             raise _invalid_state()
         associated[account.channel_account_key] = account
+    for listing in external_rows:
+        account = account_by_key.get(listing.get("channel_account_key"))
+        if (listing.get("product_key") != product_key or account is None
+                or account.channel.value != "mercado_libre"
+                or listing.get("channel") != "mercado_libre"
+                or listing.get("origin") != "external_association"
+                or listing.get("created_from_plan_id") is not None
+                or listing.get("inventory_management_status") != "unreconciled"):
+            raise _invalid_state()
+        associated[account.channel_account_key] = account
     ordered_accounts = [
         account for account in accounts if account.channel_account_key in associated
     ]
     return _json_data(
         {
             "product_key": product_key,
-            "listings": [_project_listing(listing) for listing in listings],
+            "listings": listings,
             "accounts": [_account_public(account) for account in ordered_accounts],
         }
     )
@@ -1738,6 +1766,7 @@ def _execute_listing_detail(
     listing_key: str,
     ctx: ExecutionContext,
     clock: ChannelClock,
+    association_service: object | None = None,
 ) -> Response:
     """Listing 详情：本地身份/来源计划/提交历史 + 本次请求**至多一次**实时 read/sync。
 
@@ -1747,6 +1776,31 @@ def _execute_listing_detail(
     实时服务零调用并返回 failed/unavailable 语义（snapshot 恒 None）。
     """
     _require_read(ctx)
+    if listing_key.startswith("external:") and association_service is not None:
+        _require_sync(ctx)
+        method = getattr(association_service, "read_association", None)
+        if not callable(method):
+            raise _invalid_state()
+        association = method(ctx, channel_account_key=channel_account_key,
+                             association_id=listing_key.removeprefix("external:"))
+        if not isinstance(association, dict) or association.get("listing_key") != listing_key:
+            raise _not_found("listing_key", _MSG_LISTING_NOT_FOUND)
+        succeeded = association.get("live_status") in {"current", "changed"}
+        values = association.get("observed_values") if succeeded else association.get("historical_observed_values")
+        snapshot = ({"listing_key": listing_key, "channel": "mercado_libre",
+                     "channel_account_key": channel_account_key,
+                     "external_listing_id": association.get("external_listing_id"),
+                     "observed_at": association.get("queried_at") if succeeded else association.get("created_at"),
+                     "values": values or {}}
+                    if succeeded or values is not None else None)
+        return _json_data({"listing": association, "plan": None,
+                           "query": {"query_status": "succeeded" if succeeded else "failed",
+                                     "queried_at": association.get("queried_at"),
+                                     "is_current": succeeded, "snapshot_is_stale": not succeeded and snapshot is not None,
+                                     "snapshot": snapshot,
+                                     "mapping_needs_review": association.get("mapping_needs_review", False),
+                                     "inventory_management_status": "unreconciled"},
+                           "submissions": []})
     _require_sync(ctx)
     account = _require_account_row(query_service, ctx, channel_account_key)
     listing = query_service.get_listing(ctx, channel_account_key, listing_key)
@@ -2355,6 +2409,7 @@ def create_channel_router(
     media_preparation: object,
     optional_attributes: object | None = None,
     size_grid_management: object | None = None,
+    external_listing_associations: object | None = None,
     clock: object | None = None,
 ) -> APIRouter:
     """构造 S6 渠道运营 JSON API router（显式注入；构造期 fail-closed 校验）。
@@ -2467,6 +2522,7 @@ def create_channel_router(
             listing_key=_require_listing_key(listing_key),
             ctx=ctx,
             clock=clock_provider,
+            association_service=external_listing_associations,
         )
 
     # ------------------------------------------------------- 商品级本地渠道关联
@@ -2480,6 +2536,7 @@ def create_channel_router(
             query_service,
             product_key=_require_product_key(product_key),
             ctx=ctx,
+            association_service=external_listing_associations,
         )
 
     @router.get(CATALOG_PUBLICATIONS_PATH, name="channel:catalog_publications")

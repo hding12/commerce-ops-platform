@@ -308,6 +308,37 @@ def test_invoke_uses_registered_operation_and_quotes_one_segment(
     )
 
 
+def test_channel_listing_client_allows_only_external_association_key(
+    service: _Server, token_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_registry(monkeypatch, _operation(
+        "channel.listing", "GET", "/machine/v1/channel/listings/{channel_account_key}/{listing_key}",
+        path_params=("channel_account_key", "listing_key"),
+    ))
+    params = tmp_path / "params.json"
+    params.write_text('{"channel_account_key":"store-1","listing_key":"external:assoc-123"}', encoding="utf-8")
+    code, _, stderr = _run(service, token_file, "invoke", "channel.listing", "--params", str(params))
+    assert code == 0, stderr
+    assert service.requests[-1][0:2] == (
+        "GET", "/machine/v1/channel/listings/store-1/external:assoc-123"
+    )
+
+
+def test_ops_client_does_not_allow_external_prefix_for_other_path_tokens(
+    service: _Server, token_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_registry(monkeypatch, _operation(
+        "channel.account", "GET", "/machine/v1/channel/accounts/{channel_account_key}",
+        path_params=("channel_account_key",),
+    ))
+    params = tmp_path / "params.json"
+    params.write_text('{"channel_account_key":"external:assoc-123"}', encoding="utf-8")
+    code, _, stderr = _run(service, token_file, "invoke", "channel.account", "--params", str(params))
+    assert code == 2
+    assert "ASCII 标识符 token" in stderr
+    assert service.requests == []
+
+
 def test_real_registry_category_search_and_size_grids_allow_only_declared_queries(
     service: _Server, token_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

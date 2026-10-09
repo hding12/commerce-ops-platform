@@ -11,6 +11,9 @@ from commerce_ops.application.contracts import Capability
 MACHINE_PREFIX = "/machine/v1"
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 _PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_EXTERNAL_LISTING_DETAIL = re.compile(
+    r"/machine/v1/channel/listings/([A-Za-z0-9][A-Za-z0-9._-]{0,199})/external:([A-Za-z0-9][A-Za-z0-9._-]{0,199})\Z"
+)
 
 
 def _resolve_schema_ref(schema: dict[str, Any], reference: object) -> Any:
@@ -273,6 +276,8 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
     _op("channel.account", "GET", "/channel/accounts/{channel_account_key}", "channel:account", "channel.read", Capability.READ),
     _op("channel.listing", "GET", "/channel/listings/{channel_account_key}/{listing_key}", "channel:listing", "channel.sync", Capability.CHANNEL_SYNC, effect="external_read"),
     _op("channel.product_listings", "GET", "/channel/products/{product_key}/listings", "channel:product_listings", "channel.read", Capability.READ),
+    _op("channel.external_listing_association_preview", "POST", "/channel/products/{product_key}/external-listing-associations/preview", "channel:external_listing_association_preview", "channel.link.read", Capability.ADMIN, effect="external_read"),
+    _op("channel.external_listing_association_confirm", "POST", "/channel/products/{product_key}/external-listing-associations/confirm", "channel:external_listing_association_confirm", "channel.link.write", Capability.ADMIN, effect="business_write"),
     _op("channel.catalog_publications", "GET", "/channel/catalog-publications", "channel:catalog_publications", "channel.read", Capability.READ),
     _op("channel.prices", "POST", "/channel/prices", "channel:prices", "channel.price", Capability.PRICING_WRITE, effect="business_write"),
     _op("channel.category_search", "GET", "/channel/categories/search", "channel:category_search", "channel.sync", Capability.CHANNEL_SYNC, effect="external_read", query_fields=("channel_account_key", "q")),
@@ -381,7 +386,14 @@ def match_machine_operation(
 ) -> MachineOperation | None:
     method = method.upper()
     for operation in operations:
-        if operation.method == method and (operation.path == path or _matches(operation.path, path)):
+        external_association_detail = (
+            operation.name == "channel.listing"
+            and method == "GET"
+            and _EXTERNAL_LISTING_DETAIL.fullmatch(path) is not None
+        )
+        if operation.method == method and (
+            operation.path == path or _matches(operation.path, path) or external_association_detail
+        ):
             return operation
     return None
 

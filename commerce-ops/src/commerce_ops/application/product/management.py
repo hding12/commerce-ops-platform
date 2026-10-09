@@ -410,6 +410,15 @@ class ProductManagementService:
                 if getattr(listing, "product_key", None) == product.product_key:
                     blockers.append({"code": "channel_listing_exists", "message": "暂不支持移除有关联渠道历史的商品"})
                     break
+        association_reader = getattr(self._references, "list_external_listing_associations_for_product", None)
+        if callable(association_reader):
+            associations = association_reader(product.product_key)
+            if isinstance(associations, (str, bytes)) or not isinstance(associations, Sequence):
+                raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
+            if any(not isinstance(row, dict) or row.get("product_key") != product.product_key for row in associations):
+                raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
+            if associations:
+                blockers.append({"code": "channel_listing_exists", "message": "暂不支持移除有关联渠道历史的商品"})
         allocation = self._sku_allocations.get_product_allocation(product.product_key)
         if (
             allocation is None

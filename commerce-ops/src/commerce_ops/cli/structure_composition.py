@@ -167,6 +167,12 @@ class _RuntimeStructureArchiveGuard:
                             if job.status.value not in {"succeeded", "failed", "canceled"}:
                                 raise InvalidStateError("a variant has an in-flight channel job", details={"reason": "channel_job_active"})
 
+        # External associations are provenance records rather than ChannelListing
+        # rows, so include their member SKU mappings in the same archive blocker.
+        for association in self._runtime.channel_store.list_external_listing_associations_for_product(product_key):
+            if any(member.get("internal_sku") in skus for member in association.get("members", ())):
+                raise InvalidStateError("a variant has an external channel association", details={"reason": "channel_listing_active"})
+
 
 
 def build_product_structure_service(runtime, product_types):

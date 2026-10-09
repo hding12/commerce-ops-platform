@@ -33,6 +33,7 @@ MACHINE_SCOPES = frozenset({
     "product.facts.read",
     "intake.read", "intake.write", "product.structure.write", "product.media.write",
     "product.source.read", "product.archive", "inventory.cost.write",
+    "channel.link.read", "channel.link.write",
 })
 MAX_CREDENTIAL_LIFETIME_SECONDS = 30 * 24 * 60 * 60
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")

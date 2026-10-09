@@ -14,7 +14,7 @@ _MAX_JSON_BYTES = 8 * 1024 * 1024
 _ITEM_FIELDS = (
     "id", "seller_id", "site_id", "title", "status", "sub_status", "price",
     "currency_id", "available_quantity", "sold_quantity", "permalink",
-    "pictures", "attributes", "variations", "user_product_id", "family_id",
+    "pictures", "attributes", "variations", "seller_custom_field", "user_product_id", "family_id",
     "category_id", "thumbnail", "condition", "listing_type_id",
 )
 

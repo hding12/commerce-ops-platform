@@ -771,9 +771,13 @@ def create_app(
                 media_preparation=channel_services.media_preparation,
                 optional_attributes=channel_services.optional_attributes,
                 size_grid_management=channel_services.size_grid_management,
+                external_listing_associations=channel_services.external_listing_associations,
                 clock=channel_services.clock,
             )
         )
+        if channel_services.external_listing_associations is not None:
+            from .api.external_listing_association import attach_external_listing_associations
+            attach_external_listing_associations(app, channel_services.external_listing_associations)
         if channel_services.size_grid_management is not None:
             app.include_router(create_size_grids_router(channel_services.size_grid_management))
     if sales_services is not None:
