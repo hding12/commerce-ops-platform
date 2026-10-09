@@ -24,10 +24,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import random
 from datetime import datetime, timezone
 
 import pytest
+from PIL import Image
 
 from product_ingest.contracts import (
     MANIFEST_KIND,
@@ -36,7 +39,13 @@ from product_ingest.contracts import (
 )
 from product_ingest.manifest import ManifestDocument
 
-from commerce_ops.application.ai.contracts import AiRunMedia
+from commerce_ops.application.ai.contracts import (
+    AiCapability,
+    AiRunMedia,
+    AiRunRequest,
+    ProfileSnapshot,
+    ProviderKind,
+)
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ErrorCode,
@@ -53,6 +62,7 @@ from commerce_ops.infrastructure.intake.ai_input import (
     REASON_MEDIA_HASH_MISMATCH,
     REASON_MEDIA_INVALID,
     REASON_MEDIA_MISSING,
+    REASON_MEDIA_COMPRESSION_FAILURE,
     REASON_SESSION_NOT_FOUND,
     REASON_STORAGE_FAILURE,
 )
@@ -391,6 +401,72 @@ def test_multi_media_loads_all_in_manifest_order_each_exactly_once() -> None:
     }
     # 恰按 manifest 顺序各读一次，无重复
     assert storage.calls == [(SID, "m_b"), (SID, "m_a"), (SID, "m_c")]
+
+
+def test_thirty_large_images_are_compressed_before_ai_request_total_limit() -> None:
+    """30 张有效 PNG 原始总量超过 64 MiB，经 Intake 预压缩后可构造 run。"""
+    rng = random.Random(17)
+    image = Image.frombytes("RGB", (950, 950), rng.randbytes(950 * 950 * 3))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    original = buffer.getvalue()
+    assert len(original) * 30 > 64 * 1024 * 1024
+    media_ids = [f"m_{index:02d}" for index in range(30)]
+    manifest = manifest_bytes(media=[
+        entry(media_id, original, index=index, width=950, height=950)
+        for index, media_id in enumerate(media_ids)
+    ])
+    storage = _FakeStorage({(SID, media_id): original for media_id in media_ids})
+    result = make_adapter(_FakeRepo(make_session(manifest)), storage).load(session_id=SID)
+
+    assert [media.media_id for media in result.media] == media_ids
+    assert [item["media_id"] for item in result.context["media"]] == media_ids
+    assert all(item["sha256"] == sha256_hex(original) for item in result.context["media"])
+    assert all(media.content != original for media in result.media)
+    assert all(media.sha256 == sha256_hex(media.content) for media in result.media)
+    assert all(media.sha256 != sha256_hex(original) for media in result.media)
+    assert all(len(media.content) < 150_000 for media in result.media)
+    profile = ProfileSnapshot(
+        profile_key="intake_vision", task_type="intake",
+        provider_kind=ProviderKind.OPENAI_COMPATIBLE,
+        base_url="https://api.example.com/v1", model="gpt-4o",
+        prompt_version="v1", schema_version="v1",
+        capabilities=(AiCapability.TEXT, AiCapability.VISION),
+        parameters={}, credential_ref=None,
+    )
+    request = AiRunRequest(
+        run_id="run-intake", profile=profile, prompt="Describe.",
+        context=result.context, schema={"type": "object", "properties": {}},
+        media=result.media,
+    )
+    assert len(request.media) == 30
+    assert storage.calls == [(SID, media_id) for media_id in media_ids]
+
+
+def test_oversized_unreadable_media_compression_failure_is_sanitized() -> None:
+    invalid = b"x" * 150_000
+    manifest = manifest_bytes(media=[entry("m_bad", invalid)])
+    storage = _FakeStorage({(SID, "m_bad"): invalid})
+    adapter = make_adapter(_FakeRepo(make_session(manifest)), storage)
+    with pytest.raises(InvalidStateError) as info:
+        adapter.load(session_id=SID)
+    assert info.value.details == {"reason": REASON_MEDIA_COMPRESSION_FAILURE}
+    assert "m_bad" not in info.value.message
+    assert storage.calls == [(SID, "m_bad")]
+
+
+def test_too_many_media_are_rejected_before_storage_reads() -> None:
+    blob = media_bytes("a")
+    media_ids = [f"m_{index:02d}" for index in range(65)]
+    manifest = manifest_bytes(media=[
+        entry(media_id, blob, index=index) for index, media_id in enumerate(media_ids)
+    ])
+    storage = _FakeStorage({(SID, media_id): blob for media_id in media_ids})
+    adapter = make_adapter(_FakeRepo(make_session(manifest)), storage)
+    with pytest.raises(InvalidArgumentError) as info:
+        adapter.load(session_id=SID)
+    assert info.value.details == {"field": "media", "reason": "too_many"}
+    assert storage.calls == []
 
 
 def test_media_session_without_text_omits_input_text_key() -> None:

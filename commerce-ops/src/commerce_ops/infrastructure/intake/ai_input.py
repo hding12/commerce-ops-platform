@@ -63,7 +63,7 @@ from product_ingest.contracts import (
     MANIFEST_SCHEMA_VERSION,
 )
 
-from commerce_ops.application.ai.contracts import AiRunMedia
+from commerce_ops.application.ai.contracts import AiRunMedia, MAX_MEDIA_COUNT, ProviderTransportError
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
     ErrorCode,
@@ -74,6 +74,7 @@ from commerce_ops.application.contracts.errors import (
 from commerce_ops.application.intake.apply import IntakeTemporaryStorage
 from commerce_ops.application.intake.contracts import IntakeSession, IntakeSessionRepository
 from commerce_ops.application.intake.workflow_generation import IntakeAiInput
+from commerce_ops.infrastructure.ai.openai_compatible import prepare_vision_media
 
 __all__ = ["IntakeAiInputAdapter"]
 
@@ -94,6 +95,8 @@ REASON_MEDIA_INVALID = "intake_media_invalid"
 REASON_MEDIA_HASH_MISMATCH = "intake_media_hash_mismatch"
 #: read_media 抛未知异常（不透传）。
 REASON_STORAGE_FAILURE = "storage_failure"
+#: 超限媒体无法安全压缩为 AI 输入副本。
+REASON_MEDIA_COMPRESSION_FAILURE = "intake_media_compression_failed"
 
 #: product-ingest intake v1 canonical manifest 顶层精确键集合。
 _MANIFEST_TOP_KEYS = frozenset({
@@ -369,6 +372,11 @@ class IntakeAiInputAdapter:
         """
         media_items: list[AiRunMedia] = []
         metadata: list[dict[str, object]] = []
+        if len(descriptors) > MAX_MEDIA_COUNT:
+            raise InvalidArgumentError(
+                "too many media items",
+                details={"field": "media", "reason": "too_many"},
+            )
         for descriptor in descriptors:
             loaded = self._load_one(session, descriptor)
             media_items.append(loaded.media)
@@ -409,6 +417,13 @@ class IntakeAiInputAdapter:
             sha256=descriptor.sha256,
             content=content,
         )
+        try:
+            media = prepare_vision_media(media)
+        except ProviderTransportError as exc:
+            raise InvalidStateError(
+                "图片无法安全压缩，请重新导出或更换该图片后重试",
+                details={"reason": REASON_MEDIA_COMPRESSION_FAILURE},
+            ) from exc
         return _LoadedMedia(
             media=media,
             metadata={
