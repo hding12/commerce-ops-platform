@@ -1002,7 +1002,7 @@ if (root) {
     const exceptions = selected.filter((shipment) => contentsCheck(shipment).status !== "complete")
       .map((shipment) => String(shipment.shipment_id || "编号待同步")).join("、");
     state.lastPrintFocus = document.activeElement;
-    selectors.printMessage.textContent = `已选择 ${selected.length} 个包裹，共 ${units} 个销售单位。${unverified} 个包裹未通过完整核对${exceptions ? `：${exceptions}` : ""}。打印的是本地配货清单，不是平台面单；未核对的包裹会在每页醒目标记。继续只会打开浏览器打印，不会更改订单、库存或履约状态。`;
+    selectors.printMessage.textContent = `已选择 ${selected.length} 个包裹，共 ${units} 个销售单位。${unverified} 个包裹未通过完整核对${exceptions ? `：${exceptions}` : ""}。打印的是本地配货清单，不是平台面单；未核对的包裹会在每页醒目标记。继续将生成配货单预览，核对后可打印或另存 PDF；不会更改订单、库存或履约状态。`;
     selectors.printDialog.hidden = false;
     selectors.printConfirm.disabled = false;
     selectors.printCancel.focus();
