@@ -380,8 +380,6 @@ if (root) {
       row.dataset.shipmentId = id;
       const checkboxCell = document.createElement("td");
       checkboxCell.className = "sales-select-col";
-      const logistics = String(shipment.logistic_type || "").toLowerCase();
-      const substatus = String(shipment.substatus || "").toLowerCase();
       const labelReason = labelDownloadReason(shipment);
       const selectable = !labelReason && Boolean(id);
       const checkbox = document.createElement("input");
@@ -544,6 +542,12 @@ if (root) {
         if (downloadReason) labelDownload.title = downloadReason;
         labelDownload.addEventListener("click", () => openLabelDialog([String(shipment.shipment_id)], { batch: false }));
         section.append(labelDownload);
+        if (labelDownload.disabled) {
+          const reason = document.createElement("span");
+          reason.className = "sales-subline";
+          reason.textContent = downloadReason || "包裹编号缺失";
+          section.append(reason);
+        }
         renderTimeline(shipment.history, section);
         if (shipment.tracking_number) {
           const tracking = document.createElement("p");
