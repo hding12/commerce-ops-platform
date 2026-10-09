@@ -125,7 +125,13 @@
       <div class="sales-dialog-actions"><button type="button" class="button button-secondary" data-print-cancel>取消</button><button type="button" class="button button-primary" data-print-confirm>准备打印</button></div>
     </div>
   </section>
-  <section class="sales-print-root" data-print-root aria-label="配货单打印内容"></section>
+  <section class="sales-print-root" data-print-root aria-label="配货单预览">
+    <div class="sales-print-controls" data-print-controls hidden>
+      <button type="button" class="button button-primary" data-print-now>打印 / 另存为 PDF</button>
+      <button type="button" class="button button-secondary" data-print-return>返回销售</button>
+    </div>
+    <div class="sales-print-packages" data-print-packages></div>
+  </section>
 </section>
 {% endblock %}
 

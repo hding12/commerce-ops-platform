@@ -78,6 +78,10 @@ if (root) {
     picking: root.querySelector("[data-picking]"),
     shipmentTable: root.querySelector("[data-shipment-table]"),
     printRoot: root.querySelector("[data-print-root]"),
+    printControls: root.querySelector("[data-print-controls]"),
+    printPackages: root.querySelector("[data-print-packages]"),
+    printNow: root.querySelector("[data-print-now]"),
+    printReturn: root.querySelector("[data-print-return]"),
     imageDialog: root.querySelector("[data-image-dialog]"),
     imageTitle: root.querySelector("[data-image-title]"),
     imageLarge: root.querySelector("[data-image-large]"),
@@ -114,7 +118,7 @@ if (root) {
     dateRangeExplicit: false,
     pages: { pending: 1, all: 1 }, rows: { pending: [], all: [] }, totals: { pending: null, all: null },
     controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), selectedPicking: new Set(), accountsController: null,
-    lastLabelFocus: null, lastImageFocus: null, lastPrintFocus: null, printCleanupHandler: null,
+    lastLabelFocus: null, lastImageFocus: null, lastPrintFocus: null,
     labelRequestIds: [], labelRequestIsBatch: false,
   };
 
@@ -1088,8 +1092,8 @@ if (root) {
     selectors.printConfirm.disabled = true;
     selectors.printCancel.disabled = true;
     selectors.printMessage.textContent = "正在准备所有包裹图片；每个商品行都会保留，无法载入的图片会以提示标出。";
-    selectors.printRoot.replaceChildren(...selected.map(buildPrintPage));
-    const images = [...selectors.printRoot.querySelectorAll("img")];
+    selectors.printPackages.replaceChildren(...selected.map(buildPrintPage));
+    const images = [...selectors.printPackages.querySelectorAll("img")];
     await Promise.all(images.map((image) => new Promise((resolve) => {
       if (image.complete) { resolve(); return; }
       let done = false;
@@ -1107,20 +1111,19 @@ if (root) {
     })));
     const failed = images.filter((image) => !image.complete || image.naturalWidth === 0).length;
     selectors.printDialog.hidden = true;
-    window.setTimeout(() => window.print(), 0);
-    if (state.printCleanupHandler) window.removeEventListener("afterprint", state.printCleanupHandler);
-    const cleanup = () => {
-      if (state.printCleanupHandler !== cleanup) return;
-      state.printCleanupHandler = null;
-      selectors.printRoot.replaceChildren();
-      selectors.printConfirm.disabled = false;
-      selectors.printCancel.disabled = false;
-      state.lastPrintFocus?.focus();
-      window.removeEventListener("afterprint", cleanup);
-    };
-    state.printCleanupHandler = cleanup;
-    window.addEventListener("afterprint", cleanup, { once: true });
-    if (failed) setSync("配货单已准备", `${failed} 张图片未成功加载，打印页已保留对应行并标明图片问题。`, "partial");
+    selectors.printConfirm.disabled = false;
+    selectors.printCancel.disabled = false;
+    selectors.printControls.hidden = false;
+    selectors.printRoot.classList.add("is-preview");
+    selectors.printNow.focus();
+    if (failed) setSync("配货单预览已准备", `${failed} 张图片未成功加载，预览和打印页已保留对应行并标明图片问题。`, "partial");
+  }
+  function returnFromPrintPreview() {
+    selectors.printRoot.classList.remove("is-preview");
+    selectors.printControls.hidden = true;
+    selectors.printPackages.replaceChildren();
+    selectors.printRoot.scrollTop = 0;
+    state.lastPrintFocus?.focus();
   }
   function setBucket(bucket) {
     if (!BUCKETS.includes(bucket)) return;
@@ -1384,6 +1387,8 @@ if (root) {
   selectors.labelButton.addEventListener("click", openLabelDialog);
   selectors.pickingButton.addEventListener("click", openPickingPrintDialog);
   selectors.printConfirm.addEventListener("click", confirmPickingPrint);
+  selectors.printNow.addEventListener("click", () => window.print());
+  selectors.printReturn.addEventListener("click", returnFromPrintPreview);
   selectors.printCancel.addEventListener("click", () => {
     selectors.printDialog.hidden = true;
     selectors.printConfirm.disabled = false;
