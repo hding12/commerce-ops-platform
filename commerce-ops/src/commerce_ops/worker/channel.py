@@ -414,6 +414,18 @@ def evaluate_send_gate(
                 return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
         prices = price_latest or {}
         for member in members:
+            if member.packaging_kind == "fixed_bundle":
+                # Manual bundle price belongs to this confirmed, immutable plan;
+                # there is no scalar physical-SKU price record for a bundle.
+                if type(member.price_clp) is not int or member.price_clp <= 0:
+                    return _block(SendBlockReason.PRICE_MISSING)
+                try:
+                    document = json.loads(submission.payload.payload_bytes)
+                except (ValueError, TypeError):
+                    return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
+                if document.get("price") != member.price_clp:
+                    return _block(SendBlockReason.PRICE_CHANGED)
+                continue
             record = prices.get(member.internal_sku)
             if record is None:
                 return _block(SendBlockReason.PRICE_MISSING)
@@ -1095,6 +1107,8 @@ class ChannelWorker:
             if members is None:
                 return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
             for member in members:
+                if member.packaging_kind == "fixed_bundle":
+                    continue
                 if plan.packaging_id is None:
                     records = tuple(self._store.list_price_records(
                         submission.channel_account_key, member.internal_sku
