@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import dataclasses
 import importlib
 import json
 import sys
@@ -34,6 +35,7 @@ from collections.abc import Mapping
 import pytest
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.adapters.channel.mercado_payload import (
     MERCADO_PUBLISH_SCHEMA_VERSION,
     MercadoCombinationValue,
@@ -274,6 +276,56 @@ def test_packaging_canonicalizes_supported_attributes_and_buyer_facing_title() -
     conflict_payload = compose(conflicting_input)
     conflict_attrs = {item["id"]: item["value_name"] for item in doc_of(conflict_payload)["attributes"]}
     assert conflict_attrs["SALE_FORMAT"] == "Pack"
+
+
+def test_fixed_bundle_uses_sale_identity_and_manual_price_without_exposing_components() -> None:
+    hero_sha, detail_sha = "a" * 64, "b" * 64
+    bundle = ch.PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        price_clp=27990,
+        publish_quantity=2,
+        sale_identity="bundle-config-v3",
+        components=(
+            BundleComponent("sku-red-s", 1),
+            BundleComponent("sku-blue-m", 2),
+        ),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto",
+        hero_sha256=hero_sha,
+        detail_sha256s=(detail_sha,),
+    )
+    plan = make_plan(
+        "unused",
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(bundle,),
+        packaging_id="bundle-config",
+        packaging_version=3,
+        hero_version_refs=(),
+        content=make_content(variation_attributes={"bundle-config-v3": {"COLOR": "Mixto"}}),
+    )
+    pictures = ch.ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku={bundle.sale_key: ("PIC-HERO", "PIC-DETAIL")},
+    )
+    payload = compose(plan, picture_mapping=pictures)
+    document = doc_of(payload)
+    assert document["price"] == 27990
+    assert document["title"] == plan.content.title
+    attributes = {row["id"]: row["value_name"] for row in document["attributes"]}
+    assert "SELLER_SKU" not in attributes
+    assert attributes["COLOR"] == "Mixto"
+    assert document["pictures"] == [{"id": "PIC-HERO"}, {"id": "PIC-DETAIL"}]
+    assert "components" not in document and "packaging_id" not in document
+    assert "sku-red-s" not in json.dumps(document) and "sku-blue-m" not in json.dumps(document)
+
+    explicit_seller_sku = dataclasses.replace(bundle, seller_sku="bundle-local-code")
+    explicit_plan = dataclasses.replace(plan, members=(explicit_seller_sku,))
+    explicit_document = doc_of(compose(explicit_plan, picture_mapping=pictures))
+    explicit_attributes = {row["id"]: row["value_name"] for row in explicit_document["attributes"]}
+    assert explicit_attributes["SELLER_SKU"] == "bundle-local-code"
 
 
 def test_packaging_unsupported_attributes_are_omitted_but_quantity_is_labeled() -> None:

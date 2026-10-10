@@ -70,6 +70,7 @@ from commerce_ops.application.channel.media_preparation import (
     build_media_selection,
 )
 from commerce_ops.application.channel.plans import ListingPlan
+from commerce_ops.application.channel.fixed_bundle import PACKAGING_KIND_FIXED_BUNDLE
 from commerce_ops.application.contracts import (
     CommerceOpsError,
     InvalidArgumentError,
@@ -318,6 +319,32 @@ class ProductCorePlanMediaSelectionResolver:
         构造统一校验。
         """
         refs = plan.hero_version_refs
+        if plan.members[0].packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+            if len(plan.members) != 1:
+                raise _state("members", "bundle_member_count", "a fixed bundle must have one plan member")
+            member = plan.members[0]
+            if member.hero_sha256 is None or not member.detail_sha256s:
+                raise _state("media", "fixed_bundle_media_incomplete", "a fixed bundle requires a hero and detail media")
+            assets = [PlanMediaAssetRef(
+                internal_sku=None,
+                sale_key=member.sale_key,
+                media_id=member.hero_sha256,
+                sha256=member.hero_sha256,
+                role=MediaRole.HERO,
+                ordinal=0,
+            )]
+            assets.extend(
+                PlanMediaAssetRef(
+                    internal_sku=None,
+                    sale_key=member.sale_key,
+                    media_id=sha,
+                    sha256=sha,
+                    role=MediaRole.DETAIL,
+                    ordinal=ordinal,
+                )
+                for ordinal, sha in enumerate(member.detail_sha256s)
+            )
+            return tuple(assets)
         if not refs:
             raise _state("hero_version_refs", _REASON_HERO_REFS_EMPTY,
                          _MSG_HERO_REFS_EMPTY)

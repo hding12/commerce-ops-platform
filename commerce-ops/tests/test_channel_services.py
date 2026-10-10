@@ -40,6 +40,7 @@ from collections.abc import Sequence
 import pytest
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel import services as svc_mod
 from commerce_ops.application.channel.services import (
     CHANNEL_WRITE_OPERATION,
@@ -1116,6 +1117,102 @@ def test_packaging_plan_persists_deterministic_buyer_facing_copy() -> None:
             hero_version_refs=("hero-v1",), content=draft.content, at=t(2),
         )
     assert clear_error.value.details["reason"] == "packaging_label_not_cleared"
+
+
+def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None:
+    hero_sha, detail_sha = "a" * 64, "b" * 64
+    components = (BundleComponent("sku-blue-m", 2), BundleComponent("sku-red-s", 1))
+
+    class SalesPackaging:
+        def list(self, product_key: str, context: object) -> object:
+            assert product_key == "prod-1"
+            return {
+                "items": [{
+                    "packaging_id": "bundle-7", "kind": "fixed_bundle", "name": "Pack mixto",
+                    "product_key": "prod-1", "active": True, "version": 4,
+                    "unit_basis_revision_id": "rev-9", "units_per_sale": 3,
+                    "components": [component.to_public() for component in components],
+                    "hero_sha256": hero_sha, "detail_sha256s": [detail_sha],
+                    "publish_readiness": {"ready": True, "issues": []},
+                }],
+                "current_product_revision_id": "rev-9",
+                "unit_basis_blocked_reason": "unit_basis_unknown",
+                "unit_basis_confirmation_required": True,
+            }
+
+    command = ChannelCommandService(
+        store=make_store_with_account(), write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
+    )
+    client_member = ch.PlanMember(
+        internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,
+        units_per_sale=3, sale_identity="bundle-7-v4", components=components,
+        packaging_kind="fixed_bundle", packaging_name="Pack mixto",
+    )
+    editor = ctx_for(Role.EDITOR)
+    draft = command.create_plan_draft(
+        editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
+        product_key="prod-1", source_revision_id="rev-9",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(client_member,),
+        content=make_content(), adapter_version="a", rules_version="r",
+        schema_version="mercado.publish.v1", hero_version_refs=(),
+        packaging_id="bundle-7", packaging_version=4, created_at=t(1),
+    )
+    member = draft.members[0]
+    assert member.internal_sku is None and member.variant_key is None
+    assert member.sale_key == "bundle-7-v4"
+    assert member.components == components
+    assert member.price_clp == 27990 and member.publish_quantity == 2
+    assert member.hero_sha256 == hero_sha and member.detail_sha256s == (detail_sha,)
+    assert draft.to_public()["members"][0]["price_clp"] == 27990
+    assert command.create_plan_draft(
+        editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
+        product_key="prod-1", source_revision_id="rev-9",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(client_member,),
+        content=make_content(), adapter_version="a", rules_version="r",
+        schema_version="mercado.publish.v1", hero_version_refs=(),
+        packaging_id="bundle-7", packaging_version=4, created_at=t(1),
+    ) == draft
+
+
+def test_fixed_bundle_plan_rejects_client_composition_drift() -> None:
+    class SalesPackaging:
+        def list(self, product_key: str, context: object) -> object:
+            return {
+                "items": [{
+                    "packaging_id": "bundle-7", "kind": "fixed_bundle", "name": "Pack mixto",
+                    "product_key": "prod-1", "active": True, "version": 4,
+                    "unit_basis_revision_id": "rev-9", "units_per_sale": 3,
+                    "components": [
+                        {"internal_sku": "sku-blue-m", "quantity": 2},
+                        {"internal_sku": "sku-red-s", "quantity": 1},
+                    ],
+                    "hero_sha256": "a" * 64, "detail_sha256s": ["b" * 64],
+                    "publish_readiness": {"ready": True, "issues": []},
+                }],
+                "current_product_revision_id": "rev-9",
+                "unit_basis_blocked_reason": "unit_basis_unknown",
+                "unit_basis_confirmation_required": True,
+            }
+
+    command = ChannelCommandService(
+        store=make_store_with_account(), write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
+    )
+    member = ch.PlanMember(
+        internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,
+        units_per_sale=3, sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-red-s", 2), BundleComponent("sku-blue-m", 1)),
+        packaging_kind="fixed_bundle", packaging_name="Pack mixto",
+    )
+    with pytest.raises(InvalidArgumentError) as error:
+        command.create_plan_draft(
+            ctx_for(Role.EDITOR), plan_id="plan-fixed-bundle-drift", channel_account_key="ml-main-01",
+            product_key="prod-1", source_revision_id="rev-9",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(member,),
+            content=make_content(), adapter_version="a", rules_version="r",
+            schema_version="mercado.publish.v1", hero_version_refs=(),
+            packaging_id="bundle-7", packaging_version=4, created_at=t(1),
+        )
+    assert error.value.details["reason"] == "fixed_bundle_selection_mismatch"
 
 
 def test_update_draft_only_allows_drafts() -> None:

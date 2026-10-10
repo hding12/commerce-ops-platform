@@ -39,6 +39,7 @@ from typing import Any
 import pytest
 
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel.adapter import PreflightItemResult, PreflightResult
 from commerce_ops.application.channel.attempts import UncertainReason
 from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
@@ -201,6 +202,62 @@ def test_packaging_preflight_label_requires_title_budget_and_rejects_single_unit
     with pytest.raises(InvalidStateError) as description_error:
         _adapter_plan(single_unit)
     assert description_error.value.details["reason"] == "packaging_text_conflict"
+
+
+def test_fixed_bundle_checks_manual_price_frozen_media_and_each_component_inventory() -> None:
+    member = PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        price_clp=27990,
+        publish_quantity=2,
+        units_per_sale=3,
+        sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-red-s", 1), BundleComponent("sku-blue-m", 2)),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto",
+        hero_sha256="a" * 64,
+        detail_sha256s=("b" * 64,),
+    )
+    plan = default_plan(
+        members=(member,), hero_version_refs=(), packaging_id="bundle-7", packaging_version=4,
+    )
+    harness = _Harness()
+    harness.inventory_port.set("sku-red-s", 2)
+    harness.inventory_port.set("sku-blue-m", 4)
+
+    validation = harness.build().run(plan)
+
+    assert_standard_rows(validation, (True, True, True, True))
+    assert harness.price_port.calls == []  # use explicit frozen plan price
+    assert harness.hero_port.calls == 0  # use package's frozen Gallery SHA refs
+    assert harness.inventory_port.calls == ["sku-blue-m", "sku-red-s"]
+    assert _adapter_plan(plan).content.title == plan.content.title
+    assert _adapter_plan(plan).content.description == plan.content.description
+
+
+def test_fixed_bundle_check_blocks_when_any_component_inventory_is_short() -> None:
+    member = PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        price_clp=27990,
+        publish_quantity=2,
+        units_per_sale=3,
+        sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-red-s", 1), BundleComponent("sku-blue-m", 2)),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto",
+        hero_sha256="a" * 64,
+        detail_sha256s=("b" * 64,),
+    )
+    plan = default_plan(members=(member,), hero_version_refs=(), packaging_id="bundle-7", packaging_version=4)
+    harness = _Harness()
+    harness.inventory_port.set("sku-red-s", 2)
+    harness.inventory_port.set("sku-blue-m", 3)
+
+    validation = harness.build().run(plan)
+
+    assert_standard_rows(validation, (True, True, True, False))
+    assert validation.checks[-1].message == "库存不足：sku-blue-m"
 
 
 def confirmed_plan() -> ListingPlan:

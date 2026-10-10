@@ -448,8 +448,8 @@ class ChannelMediaPreparationService:
                 "selection_account_mismatch",
                 "the media selection belongs to another channel account",
             )
-        plan_skus = {member.internal_sku for member in plan.members}
-        asset_skus = set(selection.skus)
+        plan_skus = {member.sale_key for member in plan.members}
+        asset_skus = set(selection.sale_keys)
         unknown = asset_skus - plan_skus
         if unknown:
             raise _state(

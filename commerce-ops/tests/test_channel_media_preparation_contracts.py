@@ -36,6 +36,7 @@ import pytest
 
 import commerce_ops.application.contracts as contracts
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
 )
@@ -120,17 +121,19 @@ def asset(
     role: ch.MediaRole = ch.MediaRole.HERO,
     ordinal: int = 0,
     sha256: str | None = None,
+    sale_key: str | None = None,
 ) -> ch.PlanMediaAssetRef:
     """单个素材引用（media/sha 未给时按 sku/role/ordinal 派生）。"""
     if media_id is None:
         role_token = role.value if isinstance(role, ch.MediaRole) else str(role)
         media_id = f"m-{sku}-{role_token}-{ordinal}"
     return ch.PlanMediaAssetRef(
-        internal_sku=sku,
+        internal_sku=None if sale_key is not None else sku,
         media_id=media_id,
         sha256=sha256 or sha_of(media_id),
         role=role,
         ordinal=ordinal,
+        sale_key=sale_key,
     )
 
 
@@ -857,6 +860,36 @@ def test_compile_hero_first_then_detail_ordinal_mapping() -> None:
     assert mapping.plan_id == "plan-1"
     assert mapping.channel_account_key == ACCOUNT
     assert mapping.source_revision_id == SOURCE_REVISION
+
+
+def test_fixed_bundle_media_selection_and_mapping_use_sale_key_without_component_sku() -> None:
+    member = ch.PlanMember(
+        internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,
+        units_per_sale=3, sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-blue-m", 2), BundleComponent("sku-red-s", 1)),
+        packaging_kind="fixed_bundle", packaging_name="Pack mixto",
+        hero_sha256="a" * 64, detail_sha256s=("b" * 64,),
+    )
+    plan = make_plan(
+        members=(member,), listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        hero_version_refs=(), packaging_id="bundle-7", packaging_version=4,
+    )
+    assets = [
+        asset(media_id="bundle-hero", role=ch.MediaRole.HERO, sale_key=member.sale_key),
+        asset(media_id="bundle-detail", role=ch.MediaRole.DETAIL, sale_key=member.sale_key),
+    ]
+
+    selection = ch.build_media_selection(plan=plan, assets=assets)
+    mapping = ch.compile_external_picture_mapping(
+        plan=plan, selection=selection, upload_records=ready_records_for(assets),
+    )
+
+    assert selection.sale_keys == ("bundle-7-v4",)
+    assert selection.skus == ()
+    assert mapping.pictures_for_sale_key("bundle-7-v4") == (
+        "PIC-bundle-hero", "PIC-bundle-detail",
+    )
+    assert all(asset.internal_sku is None for asset in selection.assets)
 
 
 def test_compile_respects_detail_ordinal_order_even_when_given_shuffled() -> None:

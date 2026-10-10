@@ -214,7 +214,7 @@ def _normalize_variation_combinations(
             "combos_invalid_value",
             "variation_combinations must be a mapping by internal_sku",
         )
-    plan_skus = {member.internal_sku for member in plan.members}
+    plan_skus = {member.sale_key for member in plan.members}
     result: dict[str, tuple[MercadoCombinationValue, ...]] = {}
     for raw_sku, values in combinations.items():
         sku = _clean_identity_token(raw_sku, field="variation_combinations")
@@ -301,7 +301,7 @@ def _normalize_variation_size_grid_rows(
             "size_grid_rows_invalid_value",
             "variation_size_grid_rows must be a mapping by internal_sku",
         )
-    plan_skus = {member.internal_sku for member in plan.members}
+    plan_skus = {member.sale_key for member in plan.members}
     result: dict[str, str] = {}
     for raw_sku, raw_row in rows.items():
         sku = _clean_identity_token(raw_sku, field="variation_size_grid_rows")
@@ -363,7 +363,7 @@ def _normalize_variation_size_grid_rows(
 
 def _member_by_sku(plan: ListingPlan, internal_sku: str) -> PlanMember | None:
     for member in plan.members:
-        if member.internal_sku == internal_sku:
+        if member.sale_key == internal_sku:
             return member
     return None
 
@@ -426,7 +426,7 @@ def _plan_member_gates(plan: ListingPlan) -> None:
                 "member_invalid",
                 "units_per_sale must be a positive integer",
             )
-        effective = member.seller_sku or member.internal_sku
+        effective = member.effective_seller_sku
         try:
             _clean_identity_token(effective, field="seller_sku")
         except InvalidArgumentError:
@@ -755,7 +755,7 @@ def _compose_mercado_document_core(
             "mapping_account_mismatch",
             "the picture mapping belongs to another channel account",
         )
-    plan_skus = {member.internal_sku for member in plan.members}
+    plan_skus = {member.sale_key for member in plan.members}
     mapping_skus = set(picture_mapping.pictures_by_sku)
     unknown = mapping_skus - plan_skus
     if unknown:
@@ -803,7 +803,7 @@ def _compose_mercado_document_core(
                     "per_sku_requires_internal_sku",
                     "multi-member per-sku plans require an explicit internal_sku selection",
                 )
-            selected_sku = plan.members[0].internal_sku
+            selected_sku = plan.members[0].sale_key
         else:
             try:
                 selected_sku = _clean_identity_token(internal_sku, field="internal_sku")
@@ -940,15 +940,23 @@ def _compose_variation_item(
 ) -> dict[str, Any]:
     """multi-variation：一个 item 承载计划全部 member（顺序 = plan.members）。"""
     attributes = _attribute_entries(plan.content.attributes)
-    attributes = _build_seller_sku_attributes(attributes, seller_sku_value=plan.product_key)
+    if plan.members[0].packaging_kind != "fixed_bundle":
+        attributes = _build_seller_sku_attributes(
+            attributes, seller_sku_value=plan.product_key
+        )
+    elif plan.members[0].seller_sku is not None:
+        attributes = _build_seller_sku_attributes(
+            attributes, seller_sku_value=plan.members[0].seller_sku
+        )
     item_pictures: list[dict[str, str]] = []
     item_picture_ids: set[str] = set()
     variations: list[dict[str, Any]] = []
     for member in plan.members:
-        pictures = _pictures_for_sku(picture_mapping, member.internal_sku)
+        sale_key = member.sale_key
+        pictures = _pictures_for_sku(picture_mapping, sale_key)
         if plan.packaging_id is not None and any(
             combo.attribute_id in {"SALE_FORMAT", "UNITS_PER_PACK"}
-            for combo in combinations[member.internal_sku]
+            for combo in combinations[sale_key]
         ):
             raise _invalid_state(
                 "variation_combinations", "packaging_attribute_conflict",
@@ -963,13 +971,13 @@ def _compose_variation_item(
         variation: dict[str, Any] = {
             "attribute_combinations": [
                 {"id": combo.attribute_id, "value_name": combo.value_name}
-                for combo in combinations[member.internal_sku]
+                for combo in combinations[sale_key]
             ],
             "price": member.price_clp,
             "available_quantity": member.publish_quantity,
             "picture_ids": list(pictures),
         }
-        row_id = size_grid_rows.get(member.internal_sku)
+        row_id = size_grid_rows.get(sale_key)
         if row_id is not None:
             variation["attributes"] = [
                 {"id": _SIZE_GRID_ROW_ID_ATTRIBUTE_ID, "value_name": row_id}
@@ -1001,19 +1009,24 @@ def _compose_single_item(
             "internal_sku_unknown",
             "internal_sku does not belong to the plan members",
         )
-    pictures = _pictures_for_sku(picture_mapping, internal_sku)
+    pictures = _pictures_for_sku(picture_mapping, member.sale_key)
     attributes = _attribute_entries(plan.content.attributes)
     user_product = plan.account_config_snapshot.get("publishing_model") == "user_product"
-    if user_product:
-        variant_values = plan.content.variation_attributes.get(internal_sku, {})
+    if user_product or member.packaging_kind == "fixed_bundle":
+        variant_values = plan.content.variation_attributes.get(member.sale_key, {})
         merged: dict[str, str] = {entry["id"]: entry["value_name"] for entry in attributes}
         for attr_id, value in variant_values.items():
             merged[attr_id] = value
         attributes = [{"id": key, "value_name": value} for key, value in sorted(merged.items())]
     attributes = _packaging_attributes(plan, attributes)
-    attributes = _build_seller_sku_attributes(
-        attributes, seller_sku_value=member.seller_sku or member.internal_sku
-    )
+    if member.packaging_kind != "fixed_bundle":
+        attributes = _build_seller_sku_attributes(
+            attributes, seller_sku_value=member.effective_seller_sku
+        )
+    elif member.seller_sku is not None:
+        attributes = _build_seller_sku_attributes(
+            attributes, seller_sku_value=member.seller_sku
+        )
     document = {
         "category_id": plan.content.category_id,
         "listing_type_id": _require_listing_type(plan),
@@ -1063,7 +1076,7 @@ def _packaging_attributes(
 
 
 def _plan_title(plan: ListingPlan) -> str:
-    if plan.packaging_id is None:
+    if plan.packaging_id is None or plan.members[0].packaging_kind == "fixed_bundle":
         return plan.content.title
     return packaging_title(plan.content.title, plan.members[0].units_per_sale)
 

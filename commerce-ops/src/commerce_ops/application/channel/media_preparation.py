@@ -196,7 +196,7 @@ def parse_upload_failure_kind(token: Any) -> UploadFailureKind:
 
 @dataclass(frozen=True, slots=True)
 class PlanMediaAssetRef:
-    """一个 SKU 的本地不可变媒体引用（严格不可变；构造即校验）。
+    """一个销售身份的本地不可变媒体引用（严格不可变；构造即校验）。
 
     ``internal_sku``/``media_id`` 为清洗后身份 token；``sha256`` 为小写 64 位
     hex（内容寻址，构造时归一）；``role`` 只允许 hero/detail；``ordinal`` 为
@@ -204,16 +204,22 @@ class PlanMediaAssetRef:
     本 DTO 不读取路径/bytes，不承载渠道返回的任何原始内容。
     """
 
-    internal_sku: str
+    internal_sku: str | None
     media_id: str
     sha256: str
     role: MediaRole
     ordinal: int
+    sale_key: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "internal_sku", clean_identity_token(self.internal_sku, field="internal_sku")
-        )
+        if self.internal_sku is None:
+            if self.sale_key is None:
+                raise _invalid("sale_key", "missing", "media assets require a sale identity")
+            object.__setattr__(self, "sale_key", clean_identity_token(self.sale_key, field="sale_key"))
+        else:
+            object.__setattr__(self, "internal_sku", clean_identity_token(self.internal_sku, field="internal_sku"))
+            if self.sale_key is not None:
+                raise _invalid("sale_key", "ambiguous", "media assets must carry either an SKU or a sale identity")
         object.__setattr__(self, "media_id", clean_identity_token(self.media_id, field="media_id"))
         sha = clean_identity_token(self.sha256, field="sha256").lower()
         if _SHA256_RE.fullmatch(sha) is None:
@@ -223,6 +229,10 @@ class PlanMediaAssetRef:
         object.__setattr__(
             self, "ordinal", validate_nonnegative_int(self.ordinal, field="ordinal")
         )
+
+    @property
+    def identity_key(self) -> str:
+        return self.sale_key if self.sale_key is not None else self.internal_sku  # type: ignore[return-value]
 
 
 _ROLE_ORDER: Final[dict[MediaRole, int]] = {MediaRole.HERO: 0, MediaRole.DETAIL: 1}
@@ -248,7 +258,7 @@ def _canonical_assets(value: Any) -> tuple[PlanMediaAssetRef, ...]:
     detail_ordinals: dict[str, set[int]] = {}
     for asset in assets:
         table = hero_ordinals if asset.role is MediaRole.HERO else detail_ordinals
-        ordinal_set = table.setdefault(asset.internal_sku, set())
+        ordinal_set = table.setdefault(asset.identity_key, set())
         if asset.ordinal in ordinal_set:
             raise _invalid(
                 "assets",
@@ -279,7 +289,7 @@ def _canonical_assets(value: Any) -> tuple[PlanMediaAssetRef, ...]:
             )
     canonical = sorted(
         assets,
-        key=lambda a: (a.internal_sku, _ROLE_ORDER[a.role], a.ordinal),
+        key=lambda a: (a.identity_key, _ROLE_ORDER[a.role], a.ordinal),
     )
     return tuple(canonical)
 
@@ -319,8 +329,17 @@ class PlanMediaSelection:
         """本选择覆盖的 SKU（canonical：按 assets 首次出现顺序去重，即 sku 升序）。"""
         seen: list[str] = []
         for asset in self.assets:
-            if asset.internal_sku not in seen:
+            if asset.internal_sku is not None and asset.internal_sku not in seen:
                 seen.append(asset.internal_sku)
+        return tuple(seen)
+
+    @property
+    def sale_keys(self) -> tuple[str, ...]:
+        """Media identity keys in canonical order; uniform identities remain their SKU."""
+        seen: list[str] = []
+        for asset in self.assets:
+            if asset.identity_key not in seen:
+                seen.append(asset.identity_key)
         return tuple(seen)
 
 
@@ -343,21 +362,21 @@ def build_media_selection(
         channel_account_key=plan.channel_account_key,
         assets=tuple(assets),
     )
-    plan_skus = {member.internal_sku for member in plan.members}
-    asset_skus = set(selection.skus)
+    plan_skus = {member.sale_key for member in plan.members}
+    asset_skus = set(selection.sale_keys)
     unknown = asset_skus - plan_skus
     if unknown:
         raise _invalid(
             "assets",
             "unknown_sku",
-            "media assets must not reference skus outside the plan members",
+            "media assets must not reference sale identities outside the plan members",
         )
     missing = plan_skus - asset_skus
     if missing:
         raise _invalid(
             "assets",
             "missing_sku_media",
-            "every plan member sku requires one hero and at least one detail media asset",
+            "every plan member requires one hero and at least one detail media asset",
         )
     return selection
 
@@ -837,7 +856,7 @@ class ExternalPictureMapping:
         object.__setattr__(self, "pictures_by_sku", MappingProxyType(normalized))
 
     def pictures_for(self, internal_sku: str) -> tuple[str, ...]:
-        """读取单个 SKU 的外部 picture id 序列（不存在抛 ``NotFoundError``）。"""
+        """读取旧调用方按 SKU 查询的外部 picture id 序列。"""
         sku = clean_identity_token(internal_sku, field="internal_sku")
         try:
             return self.pictures_by_sku[sku]
@@ -845,6 +864,17 @@ class ExternalPictureMapping:
             raise NotFoundError(
                 "the picture mapping does not cover this sku",
                 details={"field": "internal_sku", "reason": "sku_not_covered"},
+            ) from exc
+
+    def pictures_for_sale_key(self, sale_key: str) -> tuple[str, ...]:
+        """读取一个销售身份的外部 picture id 序列（不存在抛 ``NotFoundError``）。"""
+        sku = clean_identity_token(sale_key, field="sale_key")
+        try:
+            return self.pictures_by_sku[sku]
+        except KeyError as exc:
+            raise NotFoundError(
+                "the picture mapping does not cover this sku",
+                details={"field": "sale_key", "reason": "sale_key_not_covered"},
             ) from exc
 
 
@@ -903,28 +933,26 @@ def compile_external_picture_mapping(
             "selection_account_mismatch",
             "the media selection belongs to another channel account",
         )
-    plan_skus = {member.internal_sku for member in plan.members}
-    asset_skus = set(selection.skus)
+    plan_skus = {member.sale_key for member in plan.members}
+    asset_skus = set(selection.sale_keys)
     unknown = asset_skus - plan_skus
     if unknown:
         raise _compile_state(
             "assets",
             "selection_unknown_sku",
-            "the media selection references skus outside the plan members",
+            "the media selection references identities outside the plan members",
         )
     missing = plan_skus - asset_skus
     if missing:
         raise _compile_state(
             "assets",
             "selection_missing_sku",
-            "the media selection does not cover every plan member sku",
+            "the media selection does not cover every plan member identity",
         )
 
     pictures_by_sku: dict[str, list[str]] = {}
     for member in plan.members:
-        sku_assets = [
-            asset for asset in selection.assets if asset.internal_sku == member.internal_sku
-        ]
+        sku_assets = [asset for asset in selection.assets if asset.identity_key == member.sale_key]
         sku_pictures: list[str] = []
         for asset in sku_assets:
             record = upload_records.get(asset.sha256)
@@ -965,7 +993,7 @@ def compile_external_picture_mapping(
                     "a READY upload record must carry an external picture id",
                 )
             sku_pictures.append(record.external_picture_id)
-        pictures_by_sku[member.internal_sku] = sku_pictures
+        pictures_by_sku[member.sale_key] = sku_pictures
 
     return ExternalPictureMapping(
         plan_id=plan.plan_id,

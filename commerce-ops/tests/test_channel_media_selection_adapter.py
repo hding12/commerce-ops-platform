@@ -46,6 +46,7 @@ from core.v2 import (
 )
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.adapters.product_core.channel_media_selection import (
     HeroVersionReader,
     ProductCorePlanMediaSelectionResolver,
@@ -291,6 +292,8 @@ def plan(
     product_key: str = PRODUCT,
     mode: ch.ListingMode = ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
     hero_refs: tuple[str, ...] = ("h-main",),
+    packaging_id: str | None = None,
+    packaging_version: int | None = None,
 ) -> ch.ListingPlan:
     return ch.ListingPlan(
         plan_id=plan_id,
@@ -304,6 +307,8 @@ def plan(
             category_id="MLU465187", title="Poleron Azul", description="Desc",
             attributes={"color": "azul"}),
         hero_version_refs=hero_refs,
+        packaging_id=packaging_id,
+        packaging_version=packaging_version,
         account_config_snapshot={"listing_type_id": "gold_pro"},
         adapter_version="mercado.adapter.v1",
         rules_version="rules.v3",
@@ -491,6 +496,42 @@ def test_single_ref_per_sku_mode_is_shared_across_members() -> None:
     assert rows["ML-4001-AZUL"][0] == ("hero", 0, sha_of("hero-shared"),
                                        sha_of("hero-shared"))
     assert hero_reader.calls == ["h-shared"]
+
+
+def test_fixed_bundle_media_uses_frozen_gallery_hashes_without_hero_versions() -> None:
+    resolver, product_reader, hero_reader = resolver_with()
+    hero_sha, detail_sha = sha_of("bundle-hero"), sha_of("bundle-detail")
+    bundle = ch.PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        price_clp=19990,
+        sale_identity="bundle-v2",
+        components=(
+            BundleComponent("ML-4001-ROJA", 1),
+            BundleComponent("ML-4001-AZUL", 1),
+        ),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto",
+        hero_sha256=hero_sha,
+        detail_sha256s=(detail_sha,),
+    )
+    fixed = plan(
+        bundle,
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        hero_refs=(),
+        packaging_id="bundle-config",
+        packaging_version=2,
+    )
+    selection = resolver.resolve_media_selection(fixed)
+    assert selection.skus == ()
+    assert selection.sale_keys == ("bundle-v2",)
+    assert tuple((asset.sale_key, asset.internal_sku, asset.sha256, asset.role.value)
+                 for asset in selection.assets) == (
+        ("bundle-v2", None, hero_sha, "hero"),
+        ("bundle-v2", None, detail_sha, "detail"),
+    )
+    assert product_reader.calls == [(PRODUCT, REVISION)]
+    assert hero_reader.calls == []
 
 
 def test_archived_hero_version_is_resolvable() -> None:

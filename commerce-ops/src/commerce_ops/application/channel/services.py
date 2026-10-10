@@ -39,6 +39,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from contextlib import contextmanager
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -76,6 +77,7 @@ from commerce_ops.application.channel.descriptions import (
     normalize_description_plain_text,
     plan_description_plain_text,
 )
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel.jobs import Job, JobStatus
 from commerce_ops.application.channel.listings import (
     ChannelListing,
@@ -307,6 +309,9 @@ def _derive_listing_keys(plan: ListingPlan) -> tuple[tuple[str, PlanMember | Non
     if not isinstance(plan, ListingPlan):
         raise _invalid("plan", "invalid_plan", "plan must be a ListingPlan")
     plan_token = clean_identity_token(plan.plan_id, field="plan_id")
+    if plan.members[0].packaging_kind == "fixed_bundle":
+        member = plan.members[0]
+        return ((_derive_listing_token(f"lst-{plan_token}-{member.sale_key}"), member),)
     mode = parse_listing_mode(plan.listing_mode)
     if mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
         return ((_derive_listing_token(f"lst-{plan_token}"), None),)
@@ -349,6 +354,20 @@ def _members_for_submission_listing(
         or listing.created_from_plan_id != plan.plan_id
     ):
         return None
+    if plan.members[0].packaging_kind == "fixed_bundle":
+        if len(listing.members) != 1:
+            return None
+        selected = plan.members[0]
+        persisted = listing.members[0]
+        if (
+            persisted.sale_key != selected.sale_key
+            or persisted.components != selected.components
+            or persisted.packaging_name != selected.packaging_name
+            or persisted.packaging_kind != selected.packaging_kind
+            or persisted.effective_seller_sku != selected.effective_seller_sku
+        ):
+            return None
+        return (selected,)
     if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
         expected = plan.members
     else:
@@ -472,6 +491,59 @@ def _packaging_selection(
             details={"field": "packaging_id", "reason": "packaging_not_found"},
         )
     package = matches[0]
+    if members and all(member.packaging_kind == "fixed_bundle" for member in members):
+        component_rows = package.get("components")
+        hero_sha = package.get("hero_sha256")
+        raw_details = package.get("detail_sha256s", ())
+        readiness = package.get("publish_readiness")
+        if (
+            package.get("kind") != "fixed_bundle"
+            or package.get("product_key") != product_key
+            or package.get("active") is not True
+            or type(package.get("version")) is not int or package.get("version") != packaging_version
+            or package.get("unit_basis_revision_id") != source_revision_id
+            or type(package.get("units_per_sale")) is not int
+            or package.get("units_per_sale") != members[0].units_per_sale
+            or not isinstance(component_rows, Sequence)
+            or isinstance(component_rows, (str, bytes))
+            or not isinstance(raw_details, Sequence)
+            or isinstance(raw_details, (str, bytes))
+            or (hero_sha is not None and (not isinstance(hero_sha, str) or re.fullmatch(r"[0-9a-f]{64}", hero_sha) is None))
+            or any(not isinstance(item, str) or re.fullmatch(r"[0-9a-f]{64}", item) is None for item in raw_details)
+            or not isinstance(readiness, Mapping)
+            or type(readiness.get("ready")) is not bool
+            or not isinstance(readiness.get("issues"), Sequence)
+            or isinstance(readiness.get("issues"), (str, bytes))
+            or bool(hero_version_refs)
+        ):
+            raise InvalidStateError(
+                "the selected fixed bundle does not match this plan",
+                details={"field": "packaging_id", "reason": "fixed_bundle_configuration_stale"},
+            )
+        expected_components = tuple(
+            {"internal_sku": item.internal_sku, "quantity": item.quantity}
+            for item in members[0].components
+        )
+        configured_components = tuple(dict(item) for item in component_rows if isinstance(item, Mapping))
+        issues = readiness.get("issues", ())
+        blocking_issues = [
+            item for item in issues
+            if not isinstance(item, Mapping)
+            or item.get("reason") not in {"missing_hero", "missing_detail"}
+        ] if isinstance(issues, Sequence) and not isinstance(issues, (str, bytes)) else [None]
+        if (
+            configured_components != expected_components
+            or members[0].packaging_name != package.get("name")
+            or (members[0].hero_sha256 is not None and members[0].hero_sha256 != hero_sha)
+            or (members[0].detail_sha256s and members[0].detail_sha256s != tuple(raw_details))
+            or readiness.get("ready") != (not issues)
+            or blocking_issues
+        ):
+            raise InvalidArgumentError(
+                "the fixed bundle selection does not match its saved configuration",
+                details={"field": "members", "reason": "fixed_bundle_selection_mismatch"},
+            )
+        return package
     version, units = package.get("version"), package.get("units_per_sale")
     sku_values = package.get("internal_skus")
     hero_version_id = package.get("hero_version_id")
@@ -517,6 +589,34 @@ def _packaging_selection(
     return package
 
 
+def _members_for_fixed_bundle(
+    members: Sequence[PlanMember], packaging_id: str, packaging_version: int,
+    package: Mapping[str, object],
+) -> tuple[PlanMember, ...]:
+    """Bind user-entered price/quantity to trusted fixed-bundle identity and media."""
+    if len(members) != 1 or members[0].packaging_kind != "fixed_bundle":
+        raise InvalidArgumentError(
+            "a fixed bundle plan must contain exactly one fixed bundle member",
+            details={"field": "members", "reason": "fixed_bundle_member_count"},
+        )
+    member = members[0]
+    identity = f"{packaging_id}-v{packaging_version}"
+    if member.sale_identity not in (None, identity):
+        raise InvalidArgumentError(
+            "the fixed bundle sale identity is assigned by its configuration",
+            details={"field": "sale_identity", "reason": "fixed_bundle_identity_mismatch"},
+        )
+    return (replace(
+        member,
+        sale_identity=identity,
+        components=tuple(BundleComponent(row["internal_sku"], row["quantity"])
+                         for row in package["components"]),
+        packaging_name=package["name"],
+        hero_sha256=package.get("hero_sha256"),
+        detail_sha256s=tuple(package.get("detail_sha256s", ())),
+    ),)
+
+
 def _packaging_seller_sku(internal_sku: str, packaging_id: str) -> str:
     digest = hashlib.sha256(f"{internal_sku}\0{packaging_id}".encode("utf-8")).hexdigest()[:12].upper()
     return f"{internal_sku[:40]}-PKG{digest}"
@@ -555,6 +655,14 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
         )
     units = plan.members[0].units_per_sale
     expected = {"SALE_FORMAT": "Pack", "UNITS_PER_PACK": str(units)}
+    fixed_bundle = plan.members[0].packaging_kind == "fixed_bundle"
+    if fixed_bundle and (
+        plan.members[0].hero_sha256 is None or not plan.members[0].detail_sha256s
+    ):
+        raise InvalidArgumentError(
+            "fixed bundle publishing requires one hero and at least one detail image",
+            details={"field": "media", "reason": "fixed_bundle_media_incomplete"},
+        )
     category_check = next(
         (check for check in reversed(plan.validation.checks)
          if check.check == "category_schema"), None,
@@ -565,10 +673,15 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
             details={"field": "validation", "reason": "checks_failed"},
         )
     supported = set(category_check.supported_packaging_attributes)
+    if fixed_bundle and not set(expected).issubset(supported):
+        raise InvalidArgumentError(
+            "the selected category does not support fixed bundle attributes",
+            details={"field": "validation", "reason": "fixed_bundle_attributes_unsupported"},
+        )
     # Description is sent through its separate resource; its immutable plan copy
     # must carry the same presentation as the actual create-item title/family.
-    expected_title = packaging_title(plan.content.title, units)
-    expected_description = packaging_description(plan.content.description, units, max_length=20000)
+    expected_title = plan.content.title if fixed_bundle else packaging_title(plan.content.title, units)
+    expected_description = plan.content.description if fixed_bundle else packaging_description(plan.content.description, units, max_length=20000)
     if expected_title != plan.content.title or expected_description != plan.content.description:
         raise InvalidArgumentError(
             "packaging text must match the selected package",
@@ -650,6 +763,14 @@ def _resolve_confirm_entries(
             "payloads", "invalid_type", "payloads must be a ComposedPlanPayloads"
         )
     items = payloads.items
+    if plan.members[0].packaging_kind == "fixed_bundle":
+        if len(items) != 1 or items[0].internal_sku is not None:
+            raise _invalid(
+                "payloads",
+                _REASON_PAYLOAD_SKU_MISMATCH,
+                "a fixed bundle requires one un-attributed listing payload",
+            )
+        return items
     mode = parse_listing_mode(plan.listing_mode)
     if mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
         if len(items) != 1:
@@ -1445,6 +1566,16 @@ class ChannelCommandService:
             members=plan.members,
             hero_version_refs=plan.hero_version_refs,
         )
+        if plan.members[0].packaging_kind == "fixed_bundle":
+            expected_member = _members_for_fixed_bundle(
+                plan.members, plan.packaging_id, plan.packaging_version, package
+            )[0]
+            if expected_member != plan.members[0]:
+                raise InvalidStateError(
+                    "the fixed bundle snapshot does not match its selected configuration",
+                    details={"field": "members", "reason": "fixed_bundle_snapshot_stale"},
+                )
+            return
         expected = {
             member.internal_sku: _packaging_seller_sku(member.internal_sku, plan.packaging_id)
             for member in plan.members
@@ -1526,6 +1657,11 @@ class ChannelCommandService:
             )
         package_key = clean_identity_token(packaging_id, field="packaging_id") if packaging_id is not None else None
         if package_key is not None:
+            if not normalized_members:
+                raise InvalidArgumentError(
+                    "a packaging plan requires at least one member",
+                    details={"field": "members", "reason": "empty"},
+                )
             if account.channel.value != "mercado_libre":
                 raise InvalidArgumentError(
                     "sales packaging is not supported for this channel",
@@ -1615,9 +1751,14 @@ class ChannelCommandService:
         }
         if packaging_id is not None or packaging_version is not None:
             create_fingerprint.update({"packaging_id": packaging_id, "packaging_version": packaging_version})
+        normalized_input_members = tuple(members) if isinstance(members, Sequence) else ()
+        fixed_bundle_request = bool(
+            normalized_input_members
+            and all(member.packaging_kind == "fixed_bundle" for member in normalized_input_members)
+        )
         fingerprint = _command_fingerprint(create_fingerprint) if idem_key is not None else ""
         receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
-        if receipt_store is not None:
+        if receipt_store is not None and not fixed_bundle_request:
             prior = receipt_store.get_plan_command_replay(
                 context.actor, "plan.create", idem_key, fingerprint
             )
@@ -1662,6 +1803,15 @@ class ChannelCommandService:
         package_version = packaging_version
         if package_key is None and package_version is not None:
             raise InvalidArgumentError("packaging_version requires packaging_id", details={"field": "packaging_version", "reason": "missing_packaging"})
+        fixed_members = [member for member in normalized_members if member.packaging_kind == "fixed_bundle"]
+        if fixed_members and (
+            len(fixed_members) != 1 or len(normalized_members) != 1
+            or package_key is None or package_version is None
+        ):
+            raise InvalidArgumentError(
+                "a fixed bundle requires exactly one configured package selection",
+                details={"field": "packaging_id", "reason": "fixed_bundle_configuration_required"},
+            )
         if package_key is not None:
             if account.channel.value != "mercado_libre":
                 raise InvalidArgumentError(
@@ -1669,14 +1819,28 @@ class ChannelCommandService:
                     details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
                 )
             # Validate package selection before assigning its deterministic seller identity.
-            _packaging_selection(
+            selected_package = _packaging_selection(
                 self._sales_packaging, product_key=clean_identity_token(product_key, field="product_key"),
                 source_revision_id=clean_identity_token(source_revision_id, field="source_revision_id"),
                 context=context, packaging_id=package_key, packaging_version=package_version,
                 members=normalized_members, hero_version_refs=normalized_hero_refs,
             )
-            normalized_members = _members_for_packaging(normalized_members, package_key)
-            content = _content_for_packaging(content, normalized_members[0].units_per_sale)
+            if normalized_members[0].packaging_kind == "fixed_bundle":
+                normalized_members = _members_for_fixed_bundle(
+                    normalized_members, package_key, package_version, selected_package
+                )
+                if idem_key is not None:
+                    create_fingerprint["members"] = normalized_members
+                    fingerprint = _command_fingerprint(create_fingerprint)
+                if receipt_store is not None:
+                    prior = receipt_store.get_plan_command_replay(
+                        context.actor, "plan.create", idem_key, fingerprint
+                    )
+                    if prior is not None:
+                        return prior
+            else:
+                normalized_members = _members_for_packaging(normalized_members, package_key)
+                content = _content_for_packaging(content, normalized_members[0].units_per_sale)
         draft = create_plan_draft(
             context,
             plan_id=plan_id,
@@ -1768,14 +1932,34 @@ class ChannelCommandService:
         target_packaging_version = plan.packaging_version if packaging_version is ... else packaging_version
         effective_members = plan.members if members is None else tuple(members)
         effective_hero_refs = plan.hero_version_refs if hero_version_refs is None else tuple(hero_version_refs)
+        fixed_members = [member for member in effective_members if member.packaging_kind == "fixed_bundle"]
+        if fixed_members and (
+            len(fixed_members) != 1 or len(effective_members) != 1
+            or target_packaging_id is None or target_packaging_version is None
+        ):
+            raise InvalidArgumentError(
+                "a fixed bundle requires exactly one configured package selection",
+                details={"field": "packaging_id", "reason": "fixed_bundle_configuration_required"},
+            )
         if target_packaging_id is not None:
-            _packaging_selection(
+            if not effective_members:
+                raise InvalidArgumentError(
+                    "a packaging plan requires at least one member",
+                    details={"field": "members", "reason": "empty"},
+                )
+            selected_package = _packaging_selection(
                 self._sales_packaging, product_key=plan.product_key,
                 source_revision_id=plan.source_revision_id, context=context,
                 packaging_id=target_packaging_id, packaging_version=target_packaging_version,
                 members=effective_members, hero_version_refs=effective_hero_refs,
             )
-            effective_members = _members_for_packaging(effective_members, target_packaging_id)
+            if effective_members[0].packaging_kind == "fixed_bundle":
+                effective_members = _members_for_fixed_bundle(
+                    effective_members, target_packaging_id, target_packaging_version,
+                    selected_package,
+                )
+            else:
+                effective_members = _members_for_packaging(effective_members, target_packaging_id)
         elif plan.packaging_id is not None and (
             members is None or hero_version_refs is None or content is None
         ):
@@ -1783,7 +1967,7 @@ class ChannelCommandService:
                 "clearing a sales packaging requires explicit member, hero and content confirmation",
                 details={"field": "content", "reason": "single_unit_reconfirmation_required"},
             )
-        if target_packaging_id is not None:
+        if target_packaging_id is not None and effective_members[0].packaging_kind != "fixed_bundle":
             effective_content = plan.content if content is None else content
             content = _content_for_packaging(
                 effective_content, effective_members[0].units_per_sale
@@ -2306,11 +2490,15 @@ class ChannelCommandService:
                 raise _invalid("members", "invalid_member", "members must be PlanMember")
             listing_members.append(
                 ListingMember(
-                    member_key=f"{listing_key}-{member.internal_sku}",
+                    member_key=f"{listing_key}-{member.sale_key}",
                     product_key=plan.product_key,
                     variant_key=member.variant_key,
                     internal_sku=member.internal_sku,
                     seller_sku=member.seller_sku,
+                    sale_identity=member.sale_identity,
+                    components=member.components,
+                    packaging_kind=member.packaging_kind,
+                    packaging_name=member.packaging_name,
                 )
             )
         return ChannelListing(

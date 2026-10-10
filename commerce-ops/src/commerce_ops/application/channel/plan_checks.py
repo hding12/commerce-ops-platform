@@ -226,13 +226,18 @@ def _adapter_plan(plan: ListingPlan) -> ListingPlan:
         attributes["SALE_FORMAT"] = "Pack"
         attributes["UNITS_PER_PACK"] = str(units)
         changed = True
-        content = replace(
-            plan.content,
-            title=packaging_title(plan.content.title, units),
-            description=packaging_description(
-                plan.content.description, units, max_length=20_000
-            ),
-        )
+        if plan.members[0].packaging_kind == "fixed_bundle":
+            # The combination is not a uniform pack of one representative SKU;
+            # preserve reviewed title/description verbatim.
+            content = plan.content
+        else:
+            content = replace(
+                plan.content,
+                title=packaging_title(plan.content.title, units),
+                description=packaging_description(
+                    plan.content.description, units, max_length=20_000
+                ),
+            )
     else:
         content = plan.content
     if not changed and content is plan.content:
@@ -698,6 +703,13 @@ class ChannelPlanChecksService:
         missing: list[str] = []
         changed: list[str] = []
         for member in plan.members:
+            # A fixed bundle has no scalar internal SKU and its price is entered
+            # directly on the plan.  It must never query price history by one of
+            # its component SKUs or pretend that component is the sale identity.
+            if member.packaging_kind == "fixed_bundle":
+                if type(member.price_clp) is not int or member.price_clp <= 0:
+                    missing.append(member.sale_key)
+                continue
             if plan.packaging_id is None:
                 record = self._prices.current_price(plan.channel_account_key, member.internal_sku)
             else:
@@ -745,6 +757,19 @@ class ChannelPlanChecksService:
         ``HeroSelectionPort.check_members`` **恰调用一次**。返回结果类型/归属漂移
         （未知 SKU、ok=True 仍带缺失等矛盾结果）→ 稳定 ``InvalidStateError``。
         """
+        if plan.members[0].packaging_kind == "fixed_bundle":
+            if (
+                len(plan.members) == 1
+                and plan.members[0].hero_sha256 is not None
+                and bool(plan.members[0].detail_sha256s)
+            ):
+                return PlanCheck(check=CHECK_HERO_SELECTED, ok=True, checked_at=checked_at)
+            return PlanCheck(
+                check=CHECK_HERO_SELECTED,
+                ok=False,
+                checked_at=checked_at,
+                message="固定组合需要冻结一张主图和至少一张详情图。",
+            )
         if not plan.hero_version_refs:
             return PlanCheck(
                 check=CHECK_HERO_SELECTED,
@@ -790,13 +815,19 @@ class ChannelPlanChecksService:
         """
         short: list[str] = []
         for member in plan.members:
-            availability = self._inventory.check_available_units(member.internal_sku)
-            if not isinstance(availability, InventoryAvailability):
-                raise _drift("inventory")
-            if availability.internal_sku != member.internal_sku:
-                raise _drift("inventory")  # 返回身份与请求 SKU 漂移
-            if not availability_has_enough(availability, member.required_base_units):
-                short.append(member.internal_sku)
+            requirements = (
+                member.required_inventory()
+                if member.packaging_kind == "fixed_bundle"
+                else {member.internal_sku: member.required_base_units}
+            )
+            for internal_sku, required_units in requirements.items():
+                availability = self._inventory.check_available_units(internal_sku)
+                if not isinstance(availability, InventoryAvailability):
+                    raise _drift("inventory")
+                if availability.internal_sku != internal_sku:
+                    raise _drift("inventory")  # 返回身份与请求 SKU 漂移
+                if not availability_has_enough(availability, required_units):
+                    short.append(internal_sku)
         channel_message: str | None = None
         if preflight is None:
             channel_message = _MSG_PREFLIGHT_UNAVAILABLE
