@@ -4,10 +4,10 @@ Channel Listing 是平台上**一个独立发布、审核、上下架和同步�
 内部业务身份：唯一范围 = ``channel + channel_account_key + listing_key``；
 ``listing_key`` 一经创建不可复用、不可覆盖。
 
-- ``ListingMember`` 统一指向 ``internal_sku``，并保存 ``product_key``、
-  ``variant_key``、``seller_sku``、``external_variant_id``；``member_key`` 是该
-  Listing 内成员的唯一稳定身份。一个 Listing 只属于一个 Product（全部 member 的
-  ``product_key`` 一致），member 的 ``internal_sku`` 不允许重复。
+- ``ListingMember`` 以普通 ``internal_sku`` 或固定组合 ``sale_identity`` 为销售身份，
+  并保存 ``product_key``、渠道身份和外部变体 ID；固定组合同时冻结真实 SKU 组件清单，
+  不创建虚拟库存 SKU。``member_key`` 是 Listing 内唯一稳定身份。一个 Listing 只
+  属于一个 Product，固定组合 Listing 恰有一个 sale member。
 - **外部商品删除后重新发布必须创建新 ``listing_key``**：旧记录进入终态保留（不被
   覆盖、不删除）；新 Listing 经 ``supersedes_listing_key`` 建立替代关系，旧外部 ID
   保留在旧记录上，不写入新记录。
@@ -37,6 +37,20 @@ from ._common import (
     clean_identity_token,
     clean_optional_identity_token,
     clean_optional_free_text,
+    clean_required_free_text,
+    validate_nonnegative_int,
+    validate_positive_int,
+)
+from .fixed_bundle import (
+    BundleComponent,
+    PACKAGING_KIND_FIXED_BUNDLE,
+    PACKAGING_KIND_UNIFORM,
+    bundle_required_inventory,
+    bundle_units_per_sale,
+    components_from_public,
+    components_to_public,
+    normalize_bundle_components,
+    normalize_packaging_kind,
 )
 from .accounts import Channel, parse_channel
 
@@ -82,8 +96,8 @@ class ListingMember:
     """Channel Listing 的一个成员（不可变；V2 12.4）。
 
     - ``member_key``：本 Listing 内成员的稳定内部身份（不可复用）。
-    - ``product_key``/``variant_key``/``internal_sku``：本地权威身份（Product 追溯
-      链）。``product_key`` 必须是成员所属 Listing 的 Product。
+    - 普通成员以 ``internal_sku``/``variant_key`` 为身份；固定组合用独立
+      ``sale_identity`` 与不可变 components，避免制造虚拟库存 SKU。
     - ``seller_sku``：渠道 seller SKU（未覆盖时 None；有效值默认等于
       ``internal_sku``，见 ``effective_seller_sku``）。
     - ``external_variant_id``：渠道侧变体 ID（发布成功后回填）。
@@ -91,18 +105,38 @@ class ListingMember:
 
     member_key: str
     product_key: str
-    variant_key: str
-    internal_sku: str
+    variant_key: str | None
+    internal_sku: str | None
     seller_sku: str | None = None
     external_variant_id: str | None = None
+    sale_identity: str | None = None
+    components: tuple[BundleComponent, ...] = ()
+    packaging_kind: str = PACKAGING_KIND_UNIFORM
+    packaging_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "member_key", clean_identity_token(self.member_key, field="member_key"))
         object.__setattr__(self, "product_key", clean_identity_token(self.product_key, field="product_key"))
-        object.__setattr__(self, "variant_key", clean_identity_token(self.variant_key, field="variant_key"))
-        object.__setattr__(
-            self, "internal_sku", clean_identity_token(self.internal_sku, field="internal_sku")
-        )
+        kind = normalize_packaging_kind(self.packaging_kind)
+        components = normalize_bundle_components(self.components)
+        if components and kind == PACKAGING_KIND_UNIFORM:
+            raise _invalid("packaging_kind", "kind_components_mismatch", "components require packaging_kind=fixed_bundle")
+        if kind == PACKAGING_KIND_FIXED_BUNDLE:
+            if self.internal_sku is not None or self.variant_key is not None:
+                raise _invalid("internal_sku", "bundle_has_no_single_sku", "fixed bundles must not carry a scalar SKU or variant")
+            sale_identity = clean_identity_token(self.sale_identity, field="sale_identity")
+            if not components or bundle_units_per_sale(components) < 2:
+                raise _invalid("components", "bundle_requires_multiple_units", "fixed bundles require components totaling at least two units")
+            packaging_name = clean_required_free_text(self.packaging_name, field="packaging_name")
+        else:
+            if components or self.sale_identity is not None or self.packaging_name is not None:
+                raise _invalid("components", "uniform_bundle_fields", "uniform members must not carry fixed bundle identity or components")
+            if self.variant_key is None or self.internal_sku is None:
+                raise _invalid("internal_sku", "missing", "uniform members require an SKU and variant")
+            sale_identity = None
+            packaging_name = None
+            object.__setattr__(self, "variant_key", clean_identity_token(self.variant_key, field="variant_key"))
+            object.__setattr__(self, "internal_sku", clean_identity_token(self.internal_sku, field="internal_sku"))
         object.__setattr__(
             self, "seller_sku", clean_optional_identity_token(self.seller_sku, field="seller_sku")
         )
@@ -111,15 +145,82 @@ class ListingMember:
             "external_variant_id",
             clean_optional_identity_token(self.external_variant_id, field="external_variant_id"),
         )
+        object.__setattr__(self, "sale_identity", sale_identity)
+        object.__setattr__(self, "components", components)
+        object.__setattr__(self, "packaging_kind", kind)
+        object.__setattr__(self, "packaging_name", packaging_name)
+
+    @property
+    def sale_key(self) -> str:
+        value = self.sale_identity if self.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE else self.internal_sku
+        if value is None:  # guarded by __post_init__
+            raise _invalid("sale_identity", "missing", "sale identity is required")
+        return value
+
+    def required_inventory(self, sale_quantity: int = 1) -> dict[str, int]:
+        """Return physical-SKU requirements; a Listing member represents one sale."""
+        if self.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+            return bundle_required_inventory(self.components, sale_quantity)
+        quantity = validate_nonnegative_int(sale_quantity, field="sale_quantity")
+        if self.internal_sku is None:  # guarded by __post_init__
+            raise _invalid("internal_sku", "missing", "uniform members require an SKU")
+        return {self.internal_sku: quantity}
 
     @property
     def effective_seller_sku(self) -> str:
         """实际使用的 seller SKU：未覆盖时等于 ``internal_sku``（V2 7.5）。"""
-        return self.seller_sku or self.internal_sku
+        value = self.seller_sku or self.sale_identity or self.internal_sku
+        if value is None:  # guarded by __post_init__
+            raise _invalid("seller_sku", "missing", "a channel seller identity is required")
+        return value
+
+    def to_public(self) -> dict[str, Any]:
+        document = {
+            "member_key": self.member_key,
+            "product_key": self.product_key,
+            "variant_key": self.variant_key,
+            "internal_sku": self.internal_sku,
+            "seller_sku": self.effective_seller_sku,
+            "external_variant_id": self.external_variant_id,
+        }
+        if self.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+            document.update({
+                "sale_identity": self.sale_identity,
+                "components": components_to_public(self.components),
+                "packaging_kind": self.packaging_kind,
+                "packaging_name": self.packaging_name,
+            })
+        return document
+
+    @classmethod
+    def from_public(cls, value: Mapping[str, Any]) -> ListingMember:
+        """Load both legacy Listing member documents and bundle documents."""
+        if not isinstance(value, Mapping):
+            raise _invalid("member", "invalid_type", "member must be an object")
+        components = components_from_public(value.get("components"))
+        if components and value.get("packaging_kind") != PACKAGING_KIND_FIXED_BUNDLE:
+            raise _invalid("packaging_kind", "kind_components_mismatch", "bundle documents must explicitly declare packaging_kind=fixed_bundle")
+        sale_identity = value.get("sale_identity")
+        internal_sku = value.get("internal_sku")
+        seller_sku = value.get("seller_sku")
+        if seller_sku == (sale_identity or internal_sku):
+            seller_sku = None
+        return cls(
+            member_key=value.get("member_key"),
+            product_key=value.get("product_key"),
+            variant_key=value.get("variant_key"),
+            internal_sku=internal_sku,
+            seller_sku=seller_sku,
+            external_variant_id=value.get("external_variant_id"),
+            sale_identity=sale_identity,
+            components=components,
+            packaging_kind=value.get("packaging_kind", PACKAGING_KIND_UNIFORM),
+            packaging_name=value.get("packaging_name"),
+        )
 
 
 def _normalize_members(value: Any) -> tuple[ListingMember, ...]:
-    """校验 members：非空、不可变 tuple、product 单一、internal_sku 唯一。"""
+    """校验 members：非空、不可变 tuple、product 单一、sale_key 唯一。"""
     if isinstance(value, str) or not isinstance(value, Sequence):
         raise _invalid("members", "invalid_type", "members must be a non-empty sequence")
     frozen = tuple(value)
@@ -127,15 +228,17 @@ def _normalize_members(value: Any) -> tuple[ListingMember, ...]:
         raise _invalid("members", "empty", "members must not be empty")
     members: list[ListingMember] = []
     product_keys: set[str] = set()
-    skus: set[str] = set()
+    sale_keys: set[str] = set()
     member_keys: set[str] = set()
     for item in frozen:
         if not isinstance(item, ListingMember):
             raise _invalid("members", "invalid_member", "members must be ListingMember")
         if item.member_key in member_keys:
             raise _invalid("members", "duplicate_member", "member_key must be unique per listing")
-        if item.internal_sku in skus:
-            raise _invalid("members", "duplicate_sku", "internal_sku must be unique per listing")
+        if item.sale_key in sale_keys:
+            if item.packaging_kind == PACKAGING_KIND_UNIFORM:
+                raise _invalid("members", "duplicate_sku", "internal_sku must be unique per listing")
+            raise _invalid("members", "duplicate_sale_identity", "sale identity must be unique per listing")
         if not product_keys or item.product_key in product_keys:
             product_keys.add(item.product_key)
         else:
@@ -143,8 +246,11 @@ def _normalize_members(value: Any) -> tuple[ListingMember, ...]:
                 "members", "multiple_products", "a listing must belong to a single product"
             )
         member_keys.add(item.member_key)
-        skus.add(item.internal_sku)
+        sale_keys.add(item.sale_key)
         members.append(item)
+    bundles = [member for member in members if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE]
+    if bundles and (len(bundles) != 1 or len(members) != 1):
+        raise _invalid("members", "bundle_mixed_members", "a fixed bundle listing must contain exactly one member")
     return tuple(members)
 
 
@@ -230,8 +336,21 @@ class ChannelListing:
 
     @property
     def member_skus(self) -> tuple[str, ...]:
-        """本 Listing 的 member 内部 SKU 列表（成员顺序稳定）。"""
-        return tuple(member.internal_sku for member in self.members)
+        """Listing 实际占用的物理 SKU（固定组合按组件展开并去重排序）。"""
+        skus = {
+            member.internal_sku for member in self.members if member.internal_sku is not None
+        }
+        skus.update(
+            component.internal_sku
+            for member in self.members
+            for component in member.components
+        )
+        return tuple(sorted(skus))
+
+    @property
+    def sale_keys(self) -> tuple[str, ...]:
+        """Listing 销售身份，与物理库存 SKU 集合分开。"""
+        return tuple(member.sale_key for member in self.members)
 
     def record_external_ids(
         self,
@@ -365,15 +484,7 @@ class ChannelListing:
             "external_listing_id": self.external_listing_id,
             "supersedes_listing_key": self.supersedes_listing_key,
             "members": [
-                {
-                    "member_key": member.member_key,
-                    "product_key": member.product_key,
-                    "variant_key": member.variant_key,
-                    "internal_sku": member.internal_sku,
-                    "seller_sku": member.effective_seller_sku,
-                    "external_variant_id": member.external_variant_id,
-                }
-                for member in self.members
+                member.to_public() for member in self.members
             ],
             "created_by": self.created_by,
             "created_at": to_iso8601(self.created_at),

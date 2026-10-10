@@ -58,6 +58,17 @@ from ._common import (
 )
 from .accounts import Channel, parse_channel
 from .payload import FrozenPayload
+from .fixed_bundle import (
+    BundleComponent,
+    PACKAGING_KIND_FIXED_BUNDLE,
+    PACKAGING_KIND_UNIFORM,
+    bundle_required_inventory,
+    bundle_units_per_sale,
+    components_from_public,
+    components_to_public,
+    normalize_bundle_components,
+    normalize_packaging_kind,
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -148,7 +159,7 @@ def parse_listing_plan_status(token: Any) -> ListingPlanStatus:
 
 @dataclass(frozen=True, slots=True)
 class PlanMember:
-    """Plan 内一个 SKU 的执行配置（不可变；V2 12.3）。
+    """Plan 内一个销售身份的执行配置（不可变；V2 12.3）。
 
     数值纪律：``price_clp``/``publish_quantity``/``units_per_sale`` 均为**严格 CLP
     正整数**（拒绝 float/字符串/bool/0）；数值只来自确定性正式数据与用户操作，
@@ -156,44 +167,138 @@ class PlanMember:
     V2 7.5；首版为空表示默认）。
     """
 
-    internal_sku: str
-    variant_key: str
+    internal_sku: str | None
+    variant_key: str | None
     price_clp: int
     publish_quantity: int = 1
     units_per_sale: int = 1
     seller_sku: str | None = None
+    sale_identity: str | None = None
+    components: tuple[BundleComponent, ...] = ()
+    packaging_kind: str = PACKAGING_KIND_UNIFORM
+    packaging_name: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "internal_sku", clean_identity_token(self.internal_sku, field="internal_sku")
-        )
-        object.__setattr__(
-            self, "variant_key", clean_identity_token(self.variant_key, field="variant_key")
-        )
+        kind = normalize_packaging_kind(self.packaging_kind)
+        components = normalize_bundle_components(self.components)
+        if components and kind == PACKAGING_KIND_UNIFORM:
+            raise _invalid("packaging_kind", "kind_components_mismatch", "components require packaging_kind=fixed_bundle")
+        if kind == PACKAGING_KIND_FIXED_BUNDLE:
+            if self.internal_sku is not None or self.variant_key is not None:
+                raise _invalid("internal_sku", "bundle_has_no_single_sku", "fixed bundles must not carry a scalar SKU or variant")
+            sale_identity = clean_identity_token(self.sale_identity, field="sale_identity")
+            if not components:
+                raise _invalid("components", "missing", "fixed bundles require components")
+            units = bundle_units_per_sale(components)
+            if units < 2:
+                raise _invalid("components", "bundle_requires_multiple_units", "fixed bundles require at least two physical units")
+            configured_units = validate_positive_int(self.units_per_sale, field="units_per_sale")
+            if configured_units not in (1, units):
+                raise _invalid("units_per_sale", "component_total_mismatch", "units_per_sale must equal the bundle component total")
+            packaging_name = clean_required_free_text(self.packaging_name, field="packaging_name")
+        else:
+            if components or self.sale_identity is not None or self.packaging_name is not None:
+                raise _invalid("components", "uniform_bundle_fields", "uniform members must not carry fixed bundle identity or components")
+            sale_identity = None
+            packaging_name = None
+            units = validate_positive_int(self.units_per_sale, field="units_per_sale")
+            if self.internal_sku is None or self.variant_key is None:
+                raise _invalid("internal_sku", "missing", "uniform members require an SKU and variant")
+            object.__setattr__(self, "internal_sku", clean_identity_token(self.internal_sku, field="internal_sku"))
+            object.__setattr__(self, "variant_key", clean_identity_token(self.variant_key, field="variant_key"))
         object.__setattr__(self, "price_clp", validate_positive_int(self.price_clp, field="price_clp"))
         object.__setattr__(
             self,
             "publish_quantity",
             validate_positive_int(self.publish_quantity, field="publish_quantity"),
         )
-        object.__setattr__(
-            self,
-            "units_per_sale",
-            validate_positive_int(self.units_per_sale, field="units_per_sale"),
-        )
+        if kind == PACKAGING_KIND_FIXED_BUNDLE:
+            # Validate the frozen publication multiplication at DTO creation,
+            # not later when a reservation or worker consumes the DTO.
+            bundle_required_inventory(components, self.publish_quantity)
+        object.__setattr__(self, "units_per_sale", units)
         object.__setattr__(
             self, "seller_sku", clean_optional_identity_token(self.seller_sku, field="seller_sku")
         )
+        object.__setattr__(self, "sale_identity", sale_identity)
+        object.__setattr__(self, "components", components)
+        object.__setattr__(self, "packaging_kind", kind)
+        object.__setattr__(self, "packaging_name", packaging_name)
+
+    @property
+    def sale_key(self) -> str:
+        value = self.sale_identity if self.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE else self.internal_sku
+        if value is None:  # guarded by __post_init__
+            raise _invalid("sale_identity", "missing", "sale identity is required")
+        return value
 
     @property
     def required_base_units(self) -> int:
-        """本次发布占用的基础库存件数 = ``publish_quantity × units_per_sale``。"""
+        """兼容汇总值；bundle 扣库必须使用 ``required_inventory``。"""
         return self.publish_quantity * self.units_per_sale
+
+    def required_inventory(self) -> dict[str, int]:
+        """按真实库存 SKU 返回本次发布需求，固定组合逐组件计算。"""
+        if self.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+            return bundle_required_inventory(self.components, self.publish_quantity)
+        if self.internal_sku is None:  # guarded by __post_init__
+            raise _invalid("internal_sku", "missing", "uniform members require an SKU")
+        return {self.internal_sku: self.required_base_units}
 
     @property
     def effective_seller_sku(self) -> str:
-        """实际使用的 seller SKU（未覆盖时等于 ``internal_sku``，V2 7.5）。"""
-        return self.seller_sku or self.internal_sku
+        """实际渠道身份；bundle 默认使用其独立 sale_identity。"""
+        value = self.seller_sku or self.sale_identity or self.internal_sku
+        if value is None:  # guarded by __post_init__
+            raise _invalid("seller_sku", "missing", "a channel seller identity is required")
+        return value
+
+    def to_public(self) -> dict[str, Any]:
+        document = {
+            "internal_sku": self.internal_sku,
+            "variant_key": self.variant_key,
+            "price_clp": self.price_clp,
+            "publish_quantity": self.publish_quantity,
+            "units_per_sale": self.units_per_sale,
+            "seller_sku": self.effective_seller_sku,
+        }
+        if self.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+            document.update({
+                "sale_identity": self.sale_identity,
+                "components": components_to_public(self.components),
+                "packaging_kind": self.packaging_kind,
+                "packaging_name": self.packaging_name,
+            })
+        return document
+
+    @classmethod
+    def from_public(cls, value: Mapping[str, Any]) -> PlanMember:
+        """Load both legacy member documents and the current bundle document."""
+        if not isinstance(value, Mapping):
+            raise _invalid("member", "invalid_type", "member must be an object")
+        components = components_from_public(value.get("components"))
+        if components and value.get("packaging_kind") != PACKAGING_KIND_FIXED_BUNDLE:
+            raise _invalid("packaging_kind", "kind_components_mismatch", "bundle documents must explicitly declare packaging_kind=fixed_bundle")
+        if value.get("packaging_kind") == PACKAGING_KIND_FIXED_BUNDLE:
+            if value.get("units_per_sale") != bundle_units_per_sale(components):
+                raise _invalid("units_per_sale", "component_total_mismatch", "frozen units_per_sale must equal the bundle component total")
+        sale_identity = value.get("sale_identity")
+        internal_sku = value.get("internal_sku")
+        seller_sku = value.get("seller_sku")
+        if seller_sku == (sale_identity or internal_sku):
+            seller_sku = None
+        return cls(
+            internal_sku=internal_sku,
+            variant_key=value.get("variant_key"),
+            price_clp=value.get("price_clp"),
+            publish_quantity=value.get("publish_quantity", 1),
+            units_per_sale=value.get("units_per_sale", 1),
+            seller_sku=seller_sku,
+            sale_identity=sale_identity,
+            components=components,
+            packaging_kind=value.get("packaging_kind", PACKAGING_KIND_UNIFORM),
+            packaging_name=value.get("packaging_name"),
+        )
 
 
 def _normalize_plan_members(value: Any) -> tuple[PlanMember, ...]:
@@ -202,15 +307,20 @@ def _normalize_plan_members(value: Any) -> tuple[PlanMember, ...]:
     frozen = tuple(value)
     if not frozen:
         raise _invalid("members", "empty", "members must not be empty")
-    skus: set[str] = set()
+    sale_keys: set[str] = set()
     members: list[PlanMember] = []
     for item in frozen:
         if not isinstance(item, PlanMember):
             raise _invalid("members", "invalid_member", "members must be PlanMember")
-        if item.internal_sku in skus:
-            raise _invalid("members", "duplicate_sku", "internal_sku must be unique in a plan")
-        skus.add(item.internal_sku)
+        if item.sale_key in sale_keys:
+            if item.packaging_kind == PACKAGING_KIND_UNIFORM:
+                raise _invalid("members", "duplicate_sku", "internal_sku must be unique in a plan")
+            raise _invalid("members", "duplicate_sale_identity", "sale identity must be unique in a plan")
+        sale_keys.add(item.sale_key)
         members.append(item)
+    bundles = [member for member in members if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE]
+    if bundles and (len(bundles) != 1 or len(members) != 1):
+        raise _invalid("members", "bundle_mixed_members", "a fixed bundle plan must contain exactly one member")
     return tuple(members)
 
 
@@ -572,13 +682,17 @@ class ListingPlan:
         members = _normalize_plan_members(self.members)
         if not isinstance(self.content, ListingContent):
             raise _invalid("content", "invalid_content", "content must be a ListingContent")
-        member_skus = frozenset(member.internal_sku for member in members)
-        for sku in self.content.variation_attributes:
-            if sku not in member_skus:
+        member_sale_keys = frozenset(member.sale_key for member in members)
+        for sale_key in self.content.variation_attributes:
+            if sale_key not in member_sale_keys:
+                is_bundle = any(
+                    member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE
+                    for member in members
+                )
                 raise _invalid(
                     "variation_attributes",
-                    "unknown_internal_sku",
-                    "variation_attributes may only reference plan member internal_skus",
+                    "unknown_sale_identity" if is_bundle else "unknown_internal_sku",
+                    "variation_attributes may only reference plan member sale identities",
                 )
         config = normalize_scalar_mapping(
             self.account_config_snapshot or {}, field="account_config_snapshot"
@@ -635,13 +749,18 @@ class ListingPlan:
         )
         packaging_id = clean_optional_identity_token(self.packaging_id, field="packaging_id")
         packaging_version = self.packaging_version
+        fixed_bundles = [member for member in members if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE]
         if packaging_id is None:
             if packaging_version is not None:
                 raise _invalid("packaging_version", "missing_packaging", "packaging version requires a packaging id")
+            if fixed_bundles:
+                raise _invalid("packaging_id", "missing", "fixed bundles require a packaging identity and version")
         else:
             if (isinstance(packaging_version, bool) or not isinstance(packaging_version, int)
                     or packaging_version < 1 or packaging_version > 2_147_483_647):
                 raise _invalid("packaging_version", "invalid_version", "packaging version must be a positive 32-bit integer")
+            if fixed_bundles and len(members) != 1:
+                raise _invalid("members", "bundle_mixed_members", "a fixed bundle plan must contain exactly one member")
             units = {member.units_per_sale for member in members}
             if len(units) != 1 or next(iter(units)) < 2:
                 raise _invalid("members", "packaging_units_mismatch", "packaging members must share one sales unit count greater than one")
@@ -1017,15 +1136,7 @@ class ListingPlan:
             "rules_version": self.rules_version,
             "schema_version": self.schema_version,
             "members": [
-                {
-                    "internal_sku": member.internal_sku,
-                    "variant_key": member.variant_key,
-                    "seller_sku": member.effective_seller_sku,
-                    "price_clp": member.price_clp,
-                    "publish_quantity": member.publish_quantity,
-                    "units_per_sale": member.units_per_sale,
-                }
-                for member in self.members
+                member.to_public() for member in self.members
             ],
             "validation": self.validation.to_public(),
             "frozen_payload": (

@@ -26,6 +26,7 @@ import pytest
 import commerce_ops.application as application
 import commerce_ops.application.contracts as contracts
 import commerce_ops.application.channel as ch
+from core.sales_packaging import BundleComponent
 from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
 from commerce_ops.application.contracts.errors import (
@@ -528,6 +529,109 @@ def test_plan_member_positive_ints_and_units_per_sale() -> None:
     assert member.required_base_units == 6
 
 
+def test_fixed_bundle_plan_member_identity_inventory_and_public_round_trip() -> None:
+    member = ch.PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        price_clp=15990,
+        publish_quantity=3,
+        sale_identity="bundle-red-mixed-3",
+        components=(BundleComponent("sku-a", 1), BundleComponent("sku-b", 2)),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack rojo surtido",
+    )
+    assert member.packaging_kind == "fixed_bundle"
+    assert member.sale_key == "bundle-red-mixed-3"
+    assert member.units_per_sale == 3
+    assert member.required_base_units == 9  # 汇总兼容值，不是每 SKU 扣库量
+    assert member.required_inventory() == {"sku-a": 3, "sku-b": 6}
+    assert ch.PlanMember.from_public(member.to_public()) == member
+
+    plan = validated_plan(
+        members=(member,), packaging_id="bundle-config-1", packaging_version=1
+    )
+    public_member = plan.to_public()["members"][0]
+    assert public_member["sale_identity"] == "bundle-red-mixed-3"
+    assert public_member["packaging_name"] == "Pack rojo surtido"
+    assert public_member["components"] == [
+        {"internal_sku": "sku-a", "quantity": 1},
+        {"internal_sku": "sku-b", "quantity": 2},
+    ]
+
+
+def test_plan_member_reads_legacy_public_document() -> None:
+    assert set(make_member().to_public()) == {
+        "internal_sku", "variant_key", "price_clp", "publish_quantity",
+        "units_per_sale", "seller_sku",
+    }
+    member = ch.PlanMember.from_public({
+        "internal_sku": "sku-a",
+        "variant_key": "var-a",
+        "price_clp": 15990,
+        "publish_quantity": 2,
+        "units_per_sale": 1,
+        "seller_sku": "sku-a",
+    })
+    assert member.packaging_kind == "uniform"
+    assert member.sale_identity is None
+    assert member.components == ()
+    assert member.sale_key == "sku-a"
+    assert member.required_inventory() == {"sku-a": 2}
+
+
+def test_fixed_bundle_plan_rejects_invalid_identity_components_and_mixing() -> None:
+    components = (BundleComponent("sku-a", 1), BundleComponent("sku-b", 1))
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, components=components, packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", packaging_kind="fixed_bundle",
+                      packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity=" ", components=components,
+                      packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", components=components)
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember("sku-a", "var-a", 15990, sale_identity="bundle", components=components,
+                      packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", components=(
+            BundleComponent("sku-a", 1), BundleComponent("sku-a", 1)),
+            packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle",
+                      components=({"internal_sku": "sku-a", "quantity": 0},
+                                  {"internal_sku": "sku-b", "quantity": 1}),
+                      packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", components=components,
+                      packaging_name="Pack", units_per_sale=4)
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", components=components,
+                      packaging_kind="uniform", packaging_name="Pack")
+    bundle = ch.PlanMember(None, None, 15990, sale_identity="bundle", components=components,
+                           packaging_kind="fixed_bundle",
+                           packaging_name="Pack")
+    with pytest.raises(InvalidArgumentError):
+        validated_plan(members=(bundle, make_member("sku-c")),
+                       packaging_id="bundle-config-1", packaging_version=1)
+    with pytest.raises(InvalidArgumentError):
+        validated_plan(members=(bundle,))
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember.from_public({**bundle.to_public(), "units_per_sale": 1})
+    invalid_kind_doc = bundle.to_public()
+    invalid_kind_doc.pop("packaging_kind")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember.from_public(invalid_kind_doc)
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(
+            None, None, 15990, publish_quantity=1_073_741_824,
+            sale_identity="bundle-overflow",
+            components=(BundleComponent("sku-a", 2),),
+            packaging_kind="fixed_bundle", packaging_name="Pack",
+        )
+
+
 def test_plan_stale_blocks_confirm_and_reasons() -> None:
     plan = validated_plan()
     stale = plan.mark_stale(reason="source_revision_changed", at=t(5))
@@ -785,6 +889,30 @@ def test_plan_requires_variation_attributes_reference_own_members() -> None:
     assert plan.content.variation_attributes["sku-2"]["COLOR"] == "Negro"
     # 不强行要求每个渠道/模式都非空：空组合 + 单 SKU 也合法（完整性由渠道判断）。
     assert validated_plan().content.variation_attributes == {}
+    with pytest.raises(InvalidArgumentError) as exc:
+        validated_plan(members=(make_member("sku-1"), make_member("sku-1")))
+    assert exc.value.details["reason"] == "duplicate_sku"
+
+
+def test_fixed_bundle_variation_attributes_bind_to_sale_identity() -> None:
+    bundle = ch.PlanMember(
+        None, None, 15990, sale_identity="bundle-sale", components=(
+            BundleComponent("sku-a", 1), BundleComponent("sku-b", 1),
+        ), packaging_kind="fixed_bundle", packaging_name="Pack",
+    )
+    plan = validated_plan(
+        members=(bundle,), packaging_id="bundle-config", packaging_version=1,
+        content=variation_content({"bundle-sale": {"COLOR": "Rojo"}}, skus=("bundle-sale",)),
+    )
+    assert plan.content.variation_attributes["bundle-sale"]["COLOR"] == "Rojo"
+    with pytest.raises(InvalidArgumentError) as exc:
+        validated_plan(
+            members=(bundle,), packaging_id="bundle-config", packaging_version=1,
+            content=variation_content({"sku-a": {"COLOR": "Rojo"}}, skus=("sku-a",)),
+        )
+    assert exc.value.details == {
+        "field": "variation_attributes", "reason": "unknown_sale_identity"
+    }
 
 
 def test_plan_variation_attributes_preserved_across_edits_clone_and_freeze() -> None:
@@ -858,13 +986,61 @@ def make_listing(
 
 
 def test_listing_requires_unique_members_single_product() -> None:
-    with pytest.raises(InvalidArgumentError):
+    with pytest.raises(InvalidArgumentError) as exc:
         make_listing(members=(listing_member("m1"), listing_member("m2", sku="sku-1")))
+    assert exc.value.details["reason"] == "duplicate_sku"
     other_product = ch.ListingMember(
         member_key="m3", product_key="prod-2", variant_key="v3", internal_sku="sku-3"
     )
     with pytest.raises(InvalidArgumentError):
         make_listing(members=(listing_member(), other_product))
+
+
+def test_fixed_bundle_listing_member_public_round_trip_and_member_uniqueness() -> None:
+    assert set(listing_member().to_public()) == {
+        "member_key", "product_key", "variant_key", "internal_sku",
+        "seller_sku", "external_variant_id",
+    }
+    bundle = ch.ListingMember(
+        member_key="bundle-member",
+        product_key="prod-1",
+        variant_key=None,
+        internal_sku=None,
+        sale_identity="bundle-red-mixed-3",
+        components=(BundleComponent("sku-a", 1), BundleComponent("sku-b", 2)),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack rojo surtido",
+    )
+    assert bundle.sale_key == "bundle-red-mixed-3"
+    assert bundle.effective_seller_sku == "bundle-red-mixed-3"
+    assert bundle.required_inventory(2) == {"sku-a": 2, "sku-b": 4}
+    assert bundle.required_inventory(0) == {"sku-a": 0, "sku-b": 0}
+    assert listing_member().required_inventory(0) == {"sku-1": 0}
+    assert ch.ListingMember.from_public(bundle.to_public()) == bundle
+
+    listing = make_listing(members=(bundle,))
+    assert listing.member_skus == ("sku-a", "sku-b")
+    assert listing.sale_keys == ("bundle-red-mixed-3",)
+    assert listing.to_public()["members"][0]["components"] == [
+        {"internal_sku": "sku-a", "quantity": 1},
+        {"internal_sku": "sku-b", "quantity": 2},
+    ]
+    with pytest.raises(InvalidArgumentError):
+        make_listing(members=(bundle, listing_member("regular", "sku-c")))
+    legacy_member = ch.ListingMember.from_public({
+        "member_key": "legacy",
+        "product_key": "prod-1",
+        "variant_key": "var-a",
+        "internal_sku": "sku-a",
+        "seller_sku": "sku-a",
+    })
+    assert legacy_member.packaging_kind == "uniform"
+    assert legacy_member.components == ()
+    assert legacy_member.sale_key == "sku-a"
+    with pytest.raises(InvalidArgumentError):
+        ch.ListingMember.from_public({
+            **bundle.to_public(), "packaging_kind": "uniform"
+        })
 
 
 def test_external_ids_recorded_once_and_never_overwritten() -> None:
