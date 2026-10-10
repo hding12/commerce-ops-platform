@@ -90,6 +90,28 @@ facts.reasons=[channelReasonText("unsupported"),channelReasonText("listing_not_f
 facts.stocktakeGuard=movementPreview("stocktake","14",{{on_hand:18}},{{confirmed_allocated:15,unknown_exposure:0}});
 facts.distribution=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[
   {{channel_account_key:"ml-main",quantity:3}},{{channel_account_key:"paris",quantity:0}}]}}]);
+const multi=normalizeChannelSnapshot({{
+  accounts:[{{channel_account_key:"ml-main",account_label:"ML 主店"}}],
+  skus:[{{internal_sku:"PACK",channels:[
+    {{channel_account_key:"ml-main",status:"ok",quantity:2,confirmed_quantity:10,unknown_exposure_quantity:0,
+      listing_key:"listing-a",member_key:"member-a",packaging_id:"pkg-5",snapshot_seq:7,units_per_sale:5,
+      confirmed_base_units:10,unknown_base_units:0,external_member_id:"external-a",can_sync:true}},
+    {{channel_account_key:"ml-main",status:"ok",quantity:1,confirmed_quantity:10,unknown_exposure_quantity:0,
+      listing_key:"listing-b",member_key:"member-b",packaging_id:"pkg-5",snapshot_seq:8,units_per_sale:5,
+      confirmed_base_units:5,unknown_base_units:0,external_member_id:"external-b",can_sync:true}},
+  ]}}],
+}});
+const multiRows=normalizeSkuChannelRows(multi.skus.get("PACK"),multi.accounts);
+facts.multiLinks={{count:multiRows.length,physical:multiRows.map(row=>row.confirmedQuantity),sale:multiRows.map(row=>row.quantity),
+  editable:multiRows.map(distributionChannelEditable),safe:safeDistributable(20,multiRows),
+  summary:multi.skus.get("PACK").get("ml-main").length}};
+facts.multiTarget=buildDistributionPreviewBody("包装库存调整",[{{internal_sku:"PACK",targets:[
+  {{channel_account_key:"ml-main",listing_key:"listing-a",member_key:"member-a",quantity:3}},
+  {{channel_account_key:"ml-main",listing_key:"listing-b",member_key:"member-b",quantity:0}},
+]}}]);
+facts.partialLink=buildDistributionPreviewBody("包装库存调整",[{{internal_sku:"PACK",targets:[
+  {{channel_account_key:"ml-main",listing_key:"listing-a",quantity:1}},
+]}}]).ok;
 facts.duplicate=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[{{channel_account_key:"ml-main",quantity:3}}]}},
   {{internal_sku:"A",targets:[{{channel_account_key:"paris",quantity:0}}]}}]).ok;
 facts.badTarget=buildDistributionPreviewBody("库存调整",[{{internal_sku:"A",targets:[
@@ -171,6 +193,15 @@ def test_channel_snapshot_keeps_unknown_states_distinct_and_builds_scoped_previe
             ]}],
         },
     }
+    assert facts["multiLinks"] == {
+        "count": 2, "physical": [10, 5], "sale": [2, 1],
+        "editable": [True, True], "safe": 5, "summary": 2,
+    }
+    assert facts["multiTarget"]["body"]["rows"][0]["targets"] == [
+        {"channel_account_key": "ml-main", "listing_key": "listing-a", "member_key": "member-a", "quantity": 3},
+        {"channel_account_key": "ml-main", "listing_key": "listing-b", "member_key": "member-b", "quantity": 0},
+    ]
+    assert facts["partialLink"] is False
     assert facts["duplicate"] is False
     assert facts["badTarget"] is False
     assert facts["reconcile"] == [True, False, False, False]

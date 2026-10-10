@@ -482,6 +482,35 @@ if (root) {
     }
     parent.append(wrap);
   }
+  function renderInventoryPackLines(items, orderItems, parent) {
+    const rows = Array.isArray(items) ? items : [];
+    const packaged = rows.filter((item) => Number.isInteger(item?.units_per_sale) && item.units_per_sale > 1);
+    if (!packaged.length) return;
+    const section = document.createElement("section");
+    section.className = "sales-packaging-issues";
+    const heading = document.createElement("h4");
+    heading.textContent = "包装配货与成本（实物件数）";
+    section.append(heading);
+    for (const item of packaged) {
+      const source = (Array.isArray(orderItems) ? orderItems : []).find((row) =>
+        (item.item_id && row.item_id === item.item_id && (!item.variation_id || row.variation_id === item.variation_id))
+        || (item.internal_sku && row.seller_sku === item.internal_sku));
+      const line = document.createElement("p");
+      line.className = "sales-subline";
+      const units = item.units_per_sale;
+      const sold = Number.isInteger(source?.quantity) && source.quantity >= 0 ? source.quantity : null;
+      const issued = Number.isInteger(item.issue_quantity) && item.issue_quantity >= 0 ? item.issue_quantity : null;
+      const packageText = sold != null ? `购买 ${sold} 套 × 每套 ${units} 件` : `每套 ${units} 件 · 购买套数未知`;
+      const physicalText = issued != null ? `实际配货 ${issued} 件` : "实际配货件数未知";
+      const unitCost = item.unit_cost_amount ?? item.single_piece_cost_amount;
+      const cost = item.cost_status === "unknown" || unitCost == null || item.line_cost_amount == null
+        ? "成本未知" : `单件成本 ${text(unitCost)} · 行成本 ${text(item.line_cost_amount)}`;
+      const identity = item.internal_sku ? `SKU ${item.internal_sku}` : item.item_id ? `商品 ${item.item_id}` : "商品行";
+      line.textContent = `${identity}：${packageText} = ${physicalText} · ${cost}`;
+      section.append(line);
+    }
+    parent.append(section);
+  }
   const CONTENT_CHECK_LABELS = {
     complete: "平台与本地商品数量一致",
     mismatch: "商品清单有差异",
@@ -890,7 +919,9 @@ if (root) {
       const detail = await requestJson(apiUrl(`/api/v1/sales/orders/${encodeURIComponent(order.order_id)}`, { account_key: state.accountKey }), { signal: controller.signal });
       if (!state.expanded.has(`order:${order.order_id}`)) return;
       target.replaceChildren();
-      renderItems(detail?.order?.item_rows || order.item_rows, target);
+      const orderDetail = detail?.order || order;
+      renderItems(orderDetail.item_rows, target);
+      renderInventoryPackLines(orderDetail.inventory_status?.items, orderDetail.item_rows, target);
       const shipment = detail?.shipment;
       if (shipment) {
         const section = document.createElement("div");

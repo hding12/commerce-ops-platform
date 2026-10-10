@@ -248,17 +248,30 @@ export function normalizeChannelSnapshot(data) {
         const rawStatus = channel.status;
         const status = CHANNEL_STATUSES.has(rawStatus) ? rawStatus : "error";
         const integer = (value) => Number.isInteger(value) && value >= 0 ? value : null;
-        channels.set(key, {
+        const linkRow = {
           key,
           quantity: integer(channel.quantity),
           status,
           queriedAt: typeof channel.queried_at === "string" ? channel.queried_at : null,
-          confirmedQuantity: integer(channel.confirmed_quantity),
-          unknownExposureQuantity: integer(channel.unknown_exposure_quantity),
+          confirmedQuantity: Object.hasOwn(channel, "confirmed_base_units")
+            ? integer(channel.confirmed_base_units) : integer(channel.confirmed_quantity),
+          unknownExposureQuantity: Object.hasOwn(channel, "unknown_base_units")
+            ? integer(channel.unknown_base_units) : integer(channel.unknown_exposure_quantity),
+          accountConfirmedQuantity: integer(channel.confirmed_quantity),
+          accountUnknownExposureQuantity: integer(channel.unknown_exposure_quantity),
           canSync: channel.can_sync === true,
           reason: typeof channel.reason === "string" ? channel.reason : "",
           listingKey: typeof channel.listing_key === "string" ? channel.listing_key : null,
-        });
+          memberKey: typeof channel.member_key === "string" ? channel.member_key : null,
+          externalMemberId: typeof channel.external_member_id === "string" ? channel.external_member_id : null,
+          packagingId: typeof channel.packaging_id === "string" ? channel.packaging_id : null,
+          snapshotSeq: integer(channel.snapshot_seq),
+          unitsPerSale: Number.isInteger(channel.units_per_sale) && channel.units_per_sale >= 1 ? channel.units_per_sale : 1,
+          linkDetailKnown: typeof channel.listing_key === "string" && typeof channel.member_key === "string"
+            && Number.isInteger(channel.confirmed_base_units) && Number.isInteger(channel.unknown_base_units),
+        };
+        const existing = channels.get(key);
+        channels.set(key, existing ? [...(Array.isArray(existing) ? existing : [existing]), linkRow] : linkRow);
       }
       skus.set(row.internal_sku, channels);
     }
@@ -279,12 +292,15 @@ export function normalizeChannelSnapshot(data) {
 
 export function normalizeSkuChannelRows(channels, accounts) {
   const map = channels instanceof Map ? channels : new Map();
-  return (Array.isArray(accounts) ? accounts : []).map((account) =>
-    map.get(account.key) || {
-      key: account.key, quantity: null, status: "unpublished", queriedAt: null,
+  return (Array.isArray(accounts) ? accounts : []).flatMap((account) => {
+    const value = map.get(account.key);
+    const rows = Array.isArray(value) ? value : value ? [value] : [];
+    return rows.length ? rows.map((row) => ({ ...row, accountLabel: account.label })) : [{
+      key: account.key, accountLabel: account.label, quantity: null, status: "unpublished", queriedAt: null,
       confirmedQuantity: 0, unknownExposureQuantity: 0, canSync: false,
-      reason: "unpublished", listingKey: null,
-    });
+      reason: "unpublished", listingKey: null, memberKey: null, unitsPerSale: 1, linkDetailKnown: true,
+    }];
+  });
 }
 
 export function channelStatusText(status, quantity) {
@@ -326,7 +342,7 @@ export function distributionChannelEditable(row) {
     return false;
   }
   return !(row.status === "ok" && row.quantity != null
-    && row.quantity !== row.confirmedQuantity);
+    && row.quantity * (row.unitsPerSale || 1) !== row.confirmedQuantity);
 }
 
 export function distributionSkuBlockReason(rows, unresolved = false) {
@@ -336,9 +352,10 @@ export function distributionSkuBlockReason(rows, unresolved = false) {
     if (!row || !Number.isInteger(row.confirmedQuantity)
         || !Number.isInteger(row.unknownExposureQuantity)) return "渠道占用信息不完整";
     if (row.unknownExposureQuantity > 0) return "此 SKU 有结果待核对的占用，请先核对原操作";
+    if ((row.unitsPerSale || 1) > 1 && !row.linkDetailKnown) return "包装链接身份不完整，刷新并核对渠道链接后再分配";
     if (["error", "blocked"].includes(row.status)) return "渠道状态异常，暂不能调整此 SKU";
     if (row.status === "ok" && row.quantity == null) return "渠道数量未知，暂不能调整此 SKU";
-    if (row.quantity != null && row.quantity !== row.confirmedQuantity) {
+    if (row.quantity != null && row.quantity * (row.unitsPerSale || 1) !== row.confirmedQuantity) {
       return "渠道数量与已确认占用不一致，请先核对";
     }
     if (!["ok", "unpublished", "unsupported"].includes(row.status)) {
@@ -366,16 +383,24 @@ export function buildDistributionPreviewBody(reason, rows) {
     const targets = [];
     const accountKeys = new Set();
     for (const target of row.targets) {
+      const identity = `${target?.channel_account_key || ""}\u0000${target?.listing_key || ""}\u0000${target?.member_key || ""}`;
       if (!target || typeof target.channel_account_key !== "string"
-          || !target.channel_account_key.trim() || accountKeys.has(target.channel_account_key)) {
+          || !target.channel_account_key.trim() || accountKeys.has(identity)) {
         return { ok: false, message: "渠道账号信息不完整，请刷新后重试", body: null };
+      }
+      const hasListing = target.listing_key !== undefined && target.listing_key !== null;
+      const hasMember = target.member_key !== undefined && target.member_key !== null;
+      if (hasListing !== hasMember || (hasListing && (typeof target.listing_key !== "string"
+          || !target.listing_key.trim() || typeof target.member_key !== "string" || !target.member_key.trim()))) {
+        return { ok: false, message: "多链接目标必须同时指定 listing_key 与 member_key", body: null };
       }
       const quantity = target.quantity;
       if (!Number.isInteger(quantity) || quantity < 0 || quantity > INT_MAX) {
         return { ok: false, message: "目标数量必须是大于等于 0 的整数", body: null };
       }
-      accountKeys.add(target.channel_account_key);
-      targets.push({ channel_account_key: target.channel_account_key, quantity });
+      accountKeys.add(identity);
+      targets.push({ channel_account_key: target.channel_account_key,
+        ...(hasListing ? { listing_key: target.listing_key, member_key: target.member_key } : {}), quantity });
     }
     normalized.push({ internal_sku: row.internal_sku, targets });
   }
@@ -1374,7 +1399,7 @@ function skuHasPendingChannel(sku) {
   const rows = channelRowsForSku(sku);
   return rows.some((row) => !row || ["error", "blocked"].includes(row.status)
     || (row.status === "ok" && row.quantity == null)
-    || (row.quantity != null && row.quantity !== row.confirmedQuantity)
+    || (row.quantity != null && row.quantity * (row.unitsPerSale || 1) !== row.confirmedQuantity)
     || row.unknownExposureQuantity > 0
     || row.confirmedQuantity == null || row.unknownExposureQuantity == null);
 }
@@ -1386,7 +1411,7 @@ function renderChannelsStatus() {
   host.className = "channels-status";
   if (state.channelSnapshotStatus === "ready") {
     const queried = Array.from(state.channelSnapshot.skus.values())
-      .flatMap((channels) => Array.from(channels.values()))
+      .flatMap((channels) => Array.from(channels.values()).flatMap((value) => Array.isArray(value) ? value : [value]))
       .map((channel) => channel.queriedAt)
       .filter((value) => value && Number.isFinite(Date.parse(value)))
       .sort((a, b) => Date.parse(a) - Date.parse(b));
@@ -2139,14 +2164,25 @@ function skuRow(sku) {
   const channelMap = state.channelSnapshot.skus.get(code);
   const channelCells = [];
   for (const account of visibleAccounts()) {
-    const channel = channelMap && channelMap.get(account.key);
+    const linkRowsValue = channelMap && channelMap.get(account.key);
+    const linkRows = Array.isArray(linkRowsValue) ? linkRowsValue : linkRowsValue ? [linkRowsValue] : [];
+    const channel = linkRows[0];
     const statusText = state.channelSnapshotStatus === "ready"
       ? channelStatusText(channel ? channel.status : "unpublished", channel && channel.quantity) : "查询失败";
     const cellStatus = channel ? channel.status : "unpublished";
     const tone = !["ok", "unpublished"].includes(cellStatus) ? " is-channel-risk"
       : cellStatus === "unpublished" ? " is-channel-muted" : "";
+    const accountRows = linkRows;
+    const linkSummary = (item) => `${item.listingKey || "链接未知"}/${item.memberKey || "成员未知"} · 销售 ${channelStatusText(item.status, item.quantity)} 套 × ${item.unitsPerSale || 1} 件 · 基础占用 ${item.confirmedQuantity == null ? "未知" : fmtInt(item.confirmedQuantity)} 件 · 未知占用 ${item.unknownExposureQuantity == null ? "未知" : fmtInt(item.unknownExposureQuantity)} 件`;
+    const accountSummary = accountRows.length > 1
+      ? `账号合计基础占用 ${accountRows[0].accountConfirmedQuantity == null ? "未知" : fmtInt(accountRows[0].accountConfirmedQuantity)} 件 · 未知占用 ${accountRows[0].accountUnknownExposureQuantity == null ? "未知" : fmtInt(accountRows[0].accountUnknownExposureQuantity)} 件`
+      : "";
+    const displayText = accountRows.length > 1 ? `${accountRows.map(linkSummary).join("；")}；${accountSummary}`
+      : channel?.unitsPerSale > 1
+        ? `${statusText} 套 × ${channel.unitsPerSale} 件 · 基础占用 ${channel.confirmedQuantity == null ? "未知" : fmtInt(channel.confirmedQuantity)} 件 · 未知占用 ${channel.unknownExposureQuantity == null ? "未知" : fmtInt(channel.unknownExposureQuantity)} 件`
+        : statusText;
     const cell = el("td", { class: `num channel-value${tone}`,
-      text: statusText, title: channel && channel.reason ? channelReasonText(channel.reason) : account.label });
+      text: displayText, title: channel && channel.reason ? channelReasonText(channel.reason) : account.label });
     channelCells.push(cell);
   }
   const distributable = safeDistributable(onHand, channelRows, availabilityOf(sku));
@@ -2994,7 +3030,7 @@ function renderDistributionWorkspace() {
 
   const builder = el("div", { class: "distribution-builder" });
   const intro = el("p", { class: "distribution-intro",
-    text: "从上方 SKU 表选择要调整的商品；每个账号可单独设置目标数量。异常 SKU 会单独停用，不影响其他商品。" });
+    text: "从上方 SKU 表选择商品；逐条渠道链接填写销售套数，系统按链接快照中的每套件数换算基础件占用。异常 SKU 会单独停用，不影响其他商品。" });
   builder.append(intro);
   if (state.selectedBulkSkus.length) {
     const addSelected = el("button", { class: "inv-btn", type: "button",
@@ -3011,10 +3047,10 @@ function renderDistributionWorkspace() {
     return;
   }
   const defaults = el("div", { class: "distribution-bulk-defaults" });
-  defaults.append(el("strong", { text: `统一填写已选 ${selected.length} 个 SKU 的账号目标` }));
+  defaults.append(el("strong", { text: `统一填写已选 ${selected.length} 个 SKU 的各链接销售套数目标` }));
   const defaultControls = el("div", { class: "distribution-default-controls" });
   accounts.forEach((account) => {
-    const label = el("label", { text: `${account.label}目标数量` });
+    const label = el("label", { text: `${account.label}目标销售套数` });
     const input = el("input", { type: "number", min: "0", step: "1",
       inputmode: "numeric", "data-dist-default-account": account.key,
       "aria-label": `${account.label}统一目标数量` });
@@ -3029,8 +3065,8 @@ function renderDistributionWorkspace() {
     for (const card of host.querySelectorAll("[data-dist-sku-card][data-dist-eligible='true']")) {
       let changed = false;
       for (const input of defaultControls.querySelectorAll("input[data-dist-default-account]")) {
-        const target = card.querySelector(`input[data-dist-account="${CSS.escape(input.dataset.distDefaultAccount)}"]`);
-        if (target && !target.disabled && parseActualText(input.value).ok) {
+        const targets = card.querySelectorAll(`input[data-dist-account="${CSS.escape(input.dataset.distDefaultAccount)}"]`);
+        for (const target of targets) if (!target.disabled && parseActualText(input.value).ok) {
           target.value = input.value;
           target.dispatchEvent(new Event("input", { bubbles: true }));
           changed = true;
@@ -3101,17 +3137,17 @@ function distributionSkuCard(sku, accounts) {
   }
   fieldset.append(meta);
   const accountList = el("div", { class: "distribution-account-list" });
-  accounts.forEach((account, index) => {
-    const row = rows[index];
+  rows.forEach((row, index) => {
+    const account = { key: row.key, label: row.accountLabel || row.key };
     const editable = distributionChannelEditable(row);
     const accountRow = el("div", { class: "distribution-account-row" });
-    const currentText = row && Number.isInteger(row.confirmedQuantity)
-      ? fmtInt(row.confirmedQuantity) : "—";
+    const currentText = row && Number.isInteger(row.quantity) ? fmtInt(row.quantity) : "—";
+    const baseText = row && Number.isInteger(row.confirmedQuantity) ? fmtInt(row.confirmedQuantity) : "—";
     const statusText = row ? channelStatusText(row.status, row.quantity) : "未上架";
     const reason = row && row.reason ? channelReasonText(row.reason) : "";
     const details = el("div", { class: "distribution-account-copy" }, [
       el("strong", { text: account.label }),
-      el("span", { text: `${statusText} · 当前确认 ${currentText}${reason ? ` · ${reason}` : ""}` }),
+      el("span", { text: `${statusText} · 销售套数 ${currentText} · 基础件占用 ${baseText}${row?.unitsPerSale > 1 ? `（每套 ${row.unitsPerSale} 件）` : ""}${row?.listingKey ? ` · Listing ${row.listingKey}` : ""}${row?.externalMemberId ? ` · 渠道规格 ${row.externalMemberId}` : ""}${reason ? ` · ${reason}` : ""}` }),
     ]);
     if (row?.status === "unpublished") {
       details.append(el("a", {
@@ -3120,10 +3156,10 @@ function distributionSkuCard(sku, accounts) {
       }));
     }
     const input = el("input", { type: "number", min: "0", step: "1",
-      value: editable && row.confirmedQuantity != null ? String(row.confirmedQuantity) : "",
+      value: editable && row.quantity != null ? String(row.quantity) : "",
       disabled: !state.canWrite || !editable,
-      "data-dist-sku": code, "data-dist-account": account.key,
-      "aria-label": `${skuLabel(sku)} ${account.label}目标数量` });
+      "data-dist-sku": code, "data-dist-account": account.key, "data-dist-index": String(index),
+      "aria-label": `${skuLabel(sku)} ${account.label} ${row.listingKey || ""}销售套数目标` });
     const delta = el("span", { class: "distribution-delta",
       text: editable ? "不变" : `仅查询，保持 ${currentText}` });
     const sync = () => {
@@ -3133,7 +3169,7 @@ function distributionSkuCard(sku, accounts) {
         delta.className = "distribution-delta is-risk";
         return;
       }
-      const difference = rowDelta(row.confirmedQuantity, parsed.value);
+      const difference = rowDelta(row.quantity, parsed.value);
       delta.textContent = difference.kind === "same" ? "不变"
         : `${difference.kind === "increase" ? "增加" : "减少"} ${fmtInt(difference.delta)}`;
       delta.className = `distribution-delta${difference.kind === "increase" ? " is-up"
@@ -3165,7 +3201,7 @@ function previewDistribution(cards, reasonInput, button) {
     let unknownSum = 0;
     const inputs = card.querySelectorAll("input[data-dist-account]");
     for (const input of inputs) {
-      const channel = snapshotRows.find((row) => row && row.key === input.dataset.distAccount);
+      const channel = snapshotRows[Number(input.dataset.distIndex)];
       if (input.disabled) {
         if (!channel || !Number.isInteger(channel.confirmedQuantity)
             || !Number.isInteger(channel.unknownExposureQuantity)) {
@@ -3187,10 +3223,12 @@ function previewDistribution(cards, reasonInput, button) {
         input.focus();
         return;
       }
-      targetSum += parsed.value;
+      targetSum += parsed.value * (channel.unitsPerSale || 1);
       unknownSum += channel.unknownExposureQuantity;
-      if (parsed.value !== channel.confirmedQuantity) {
-        targets.push({ channel_account_key: channel.key, quantity: parsed.value });
+      if (parsed.value !== channel.quantity) {
+        targets.push({ channel_account_key: channel.key,
+          ...(channel.listingKey && channel.memberKey ? { listing_key: channel.listingKey, member_key: channel.memberKey } : {}),
+          quantity: parsed.value });
       }
     }
     const stock = pick(sku, "balance.on_hand");
@@ -3261,7 +3299,7 @@ function renderDistributionPlan(host, plan) {
   const totalIncrease = changes.reduce((sum, step) => sum + Math.max(0, Number.isInteger(step.delta) ? step.delta : 0), 0);
   const totalDecrease = changes.reduce((sum, step) => sum + Math.max(0, Number.isInteger(step.delta) ? -step.delta : 0), 0);
   card.append(el("p", { class: "distribution-stock-facts",
-    text: `${items.length} 个 SKU · 合计减少 ${fmtInt(totalDecrease)} 件、增加 ${fmtInt(totalIncrease)} 件。按 SKU 先减后增。` }));
+    text: `${items.length} 个 SKU · 基础件占用合计减少 ${fmtInt(totalDecrease)} 件、增加 ${fmtInt(totalIncrease)} 件。按 SKU 先减后增。` }));
   const list = el("ul", { class: "distribution-plan-items" });
   for (const item of items) {
     const row = el("li", { class: "distribution-plan-item" });
@@ -3285,7 +3323,11 @@ function renderDistributionPlan(host, plan) {
       const observed = Number.isInteger(link.observed_quantity) ? fmtInt(link.observed_quantity) : "—";
       const target = Number.isInteger(link.target_quantity) ? fmtInt(link.target_quantity) : "—";
       const delta = Number.isInteger(link.delta) ? fmtSigned(link.delta) : "—";
-      linkList.append(el("li", { text: `${account ? account.label : "渠道账号"}：当前 ${observed} → 目标 ${target}（${delta}）` }));
+      const n = Number.isInteger(link.units_per_sale) && link.units_per_sale > 1 ? link.units_per_sale : 1;
+      const unitDelta = Number.isInteger(link.delta_base_units) ? ` · 基础件变化 ${fmtSigned(link.delta_base_units)}` : "";
+      const saleDelta = Number.isInteger(link.delta_sale_units) ? ` · 套数变化 ${fmtSigned(link.delta_sale_units)}` : "";
+      const identity = [link.listing_key, link.member_key].filter(Boolean).join(" / ");
+      linkList.append(el("li", { text: `${account ? account.label : "渠道账号"}${identity ? ` · ${identity}` : ""}：销售 ${observed} → ${target} 套 · 每套 ${n} 件（${delta}）${unitDelta}${saleDelta}` }));
     }
     row.append(linkList);
     if (item.status && status !== "PREVIEW") row.append(chip(distributionStatusText(item.status), "neutral", "·"));
@@ -3296,7 +3338,10 @@ function renderDistributionPlan(host, plan) {
         const account = state.channelSnapshot.accounts.find((entry) => entry.key === step.channel_account_key);
         const reason = typeof step.reason === "string" && step.reason
           ? ` · ${channelReasonText(step.reason)}` : "";
-        stepList.append(el("li", { text: `${Number.isInteger(step.index) ? step.index + 1 : ""} ${account ? account.label : "渠道账号"}：${step.delta == null ? "数量未知" : fmtSigned(step.delta)} · ${executionStatusText(step.status)}${reason}` }));
+        const saleDelta = Number.isInteger(step.delta_sale_units) ? ` · 套数 ${fmtSigned(step.delta_sale_units)}` : "";
+        const baseDelta = Number.isInteger(step.delta_base_units) ? ` · 基础件 ${fmtSigned(step.delta_base_units)}` : "";
+        const n = Number.isInteger(step.units_per_sale) && step.units_per_sale > 1 ? ` · 每套 ${step.units_per_sale} 件` : "";
+        stepList.append(el("li", { text: `${Number.isInteger(step.index) ? step.index + 1 : ""} ${account ? account.label : "渠道账号"}：${saleDelta}${baseDelta}${n} · ${executionStatusText(step.status)}${reason}` }));
       }
       row.append(stepList);
     }

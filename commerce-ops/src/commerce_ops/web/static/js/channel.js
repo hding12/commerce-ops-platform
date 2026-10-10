@@ -160,6 +160,7 @@ export const CHANNEL_API = {
   listing: (accountKey, listingKey) =>
     `/api/v1/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(listingKey)}`,
   setPrice: () => `/api/v1/channel/prices`,
+  salesPackagings: (productKey) => `/api/v1/products/${encodeURIComponent(productKey)}/sales-packagings`,
   categorySearch: (accountKey, q) =>
     `/api/v1/channel/categories/search?channel_account_key=${encodeURIComponent(accountKey)}&q=${encodeURIComponent(q)}`,
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
@@ -628,12 +629,15 @@ export function aiSuggestionBody(kind, { channel_account_key, current } = {}) {
 }
 
 /** 售价写请求体：只携带用户显式输入（CLP 正整数；无内部推导）。 */
-export function priceSetBody({ channel_account_key, internal_sku, amount, note } = {}) {
+export function priceSetBody({ channel_account_key, internal_sku, amount, note, product_key = "", packaging_id = "" } = {}) {
   if (!isOpaqueToken(channel_account_key)) {
     throw new Error("invalid channel_account_key");
   }
   if (!isOpaqueToken(internal_sku)) {
     throw new Error("invalid internal_sku");
+  }
+  if (packaging_id && (!isOpaqueToken(packaging_id) || !isOpaqueToken(product_key))) {
+    throw new Error("包装售价必须绑定商品与销售包装");
   }
   const parsed = parsePositiveInt(amount);
   if (!parsed.ok) throw new Error(parsed.message);
@@ -642,6 +646,7 @@ export function priceSetBody({ channel_account_key, internal_sku, amount, note }
     internal_sku,
     amount: parsed.value,
   };
+  if (packaging_id) { body.product_key = product_key; body.packaging_id = packaging_id; }
   if (typeof note === "string" && note.trim().length > 0) {
     body.note = note.trim().slice(0, 500);
   }
@@ -658,6 +663,7 @@ export function priceSetBody({ channel_account_key, internal_sku, amount, note }
 export function planDraftBody({
   channel_account_key, product_key, source_revision_id,
   listing_mode, members, content, hero_version_refs, publishing_model = null,
+  packaging_id = null, packaging_version = null,
 }) {
   if (!isOpaqueToken(channel_account_key)) throw new Error("invalid account");
   if (!isOpaqueToken(product_key)) throw new Error("invalid product");
@@ -725,6 +731,17 @@ export function planDraftBody({
     },
     hero_version_refs: heroRefs,
   };
+  if (packaging_id !== null && packaging_id !== undefined && packaging_id !== "") {
+    if (!isOpaqueToken(packaging_id) || !Number.isInteger(packaging_version) || packaging_version < 1) {
+      throw new Error("销售包装版本无效，请刷新包装后重试");
+    }
+    if (memberRows.some((member) => member.units_per_sale < 2)
+        || memberRows.some((member) => member.units_per_sale !== memberRows[0].units_per_sale)) {
+      throw new Error("包装计划中的每个 SKU 必须使用相同的每套件数");
+    }
+    body.packaging_id = packaging_id;
+    body.packaging_version = packaging_version;
+  }
   return body;
 }
 
@@ -1723,6 +1740,7 @@ export function planReviewSummary(plan) {
   rows.push({ label: "账号", value: `${channelZh(plan.channel)} · ${plan.channel_account_key}` });
   rows.push({ label: "商品", value: plan.product_key });
   rows.push({ label: "组合方式", value: planModeZh(plan) });
+  if (plan.packaging_id) rows.push({ label: "销售包装", value: `${plan.packaging_id} · 每套 ${plan.units_per_sale || "—"} 件` });
   rows.push({ label: "状态", value: planStatusZh(plan.status) });
   rows.push({ label: "SKU 数", value: String((plan.members || []).length) });
   if (plan.content) {
@@ -1734,7 +1752,7 @@ export function planReviewSummary(plan) {
   }
   const requiredUnits = (plan.members || []).reduce(
     (sum, m) => sum + (m.publish_quantity || 0) * (m.units_per_sale || 0), 0);
-  rows.push({ label: "占用基础件数", value: String(requiredUnits) });
+  rows.push({ label: plan.packaging_id ? "实际占用基础件数（销售套数 × 每套件数）" : "占用基础件数", value: String(requiredUnits) });
   if (plan.frozen_payload) {
     rows.push({
       label: "冻结 payload",
@@ -3092,6 +3110,12 @@ async function initPlanPage() {
     catalogItems: [],          // 全局商品目录选项（新建计划商品下拉来源）
     workspace: null,           // S4 media-workspace
     heroes: [],                // S4 hero-versions
+    packagings: [],             // 当前商品的活动销售包装配置
+    packagingId: null,
+    packagingVersion: null,
+    packagingUnits: null,
+    packagingOriginalAttributes: null,
+    packagingUnavailable: false,
     options: [],               // skuOptionsOf(workspace)
     selected: [],              // {internal_sku, variant_key, variant_id, price, qty, units}
     modeValue: "one_listing_with_variations",
@@ -3358,6 +3382,107 @@ async function initPlanPage() {
     return catalogProductOptions(data.items);
   }
 
+  async function loadPackagings(productKey) {
+    const payload = await apiFetch(CHANNEL_API.salesPackagings(productKey));
+    const data = requireObject(payload, "销售包装");
+    return (Array.isArray(data.items) ? data.items : []).filter((item) => item
+      && item.active === true && isOpaqueToken(item.packaging_id)
+      && Number.isInteger(item.units_per_sale) && item.units_per_sale >= 2
+      && Number.isInteger(item.version) && item.version > 0
+      && Array.isArray(item.internal_skus));
+  }
+
+  function paintPackagingSelector() {
+    const select = $("plan-packaging-select");
+    if (!select) return;
+    select.replaceChildren(el("option", { value: "", text: "单件销售" }));
+    for (const item of state.packagings) {
+      if (item.packaging_id === state.packagingId && state.packagingVersion
+          && item.version !== state.packagingVersion) continue;
+      select.append(el("option", { value: item.packaging_id,
+        text: `${item.units_per_sale} 件装 · ${item.internal_skus.length} 个规格` }));
+    }
+    select.value = state.packagingId || "";
+    const savedPackage = state.packagings.find((item) => item.packaging_id === state.packagingId);
+    if (state.packagingId && (!savedPackage || (state.packagingVersion && savedPackage.version !== state.packagingVersion))) {
+      select.append(el("option", { value: state.packagingId, text: savedPackage ? "当前包装配置已更新，需重新选择" : "当前包装已不可用" }));
+      select.value = state.packagingId;
+    }
+    select.disabled = Boolean(state.planView && state.planView.status !== "draft");
+    const hint = $("plan-packaging-hint");
+    if (hint) hint.textContent = state.packagingUnavailable
+      ? "销售包装暂时无法读取；当前只能按单件销售继续。"
+      : state.packagingId && state.packagings.some((item) => item.packaging_id === state.packagingId && item.version !== state.packagingVersion)
+        ? "此草稿引用的包装版本已更新。请切换到单件或其他包装，再按当前配置重新选择；原售价与图片预览会清空。"
+        : state.packagingId
+        ? `${state.packagingUnits} 件装已锁定每套件数；选择发布数量时请同时核对实际占用件数。切换将清空本页售价和图片预览。`
+        : "每个计划只选一种销售方式。包装件数固定；切换销售方式会清空本页售价与图片预览。";
+  }
+
+  function setPackagingAttributes(packaging) {
+    if (packaging && !state.packagingOriginalAttributes) {
+      state.packagingOriginalAttributes = {
+        values: Object.fromEntries(["SALE_FORMAT", "UNITS_PER_PACK"].map((id) => [id, state.attributes[id]])),
+        sources: Object.fromEntries(["SALE_FORMAT", "UNITS_PER_PACK"].map((id) => [id, state.attributeSources[id]])),
+      };
+    }
+    if (packaging) {
+      state.attributes.SALE_FORMAT = "Pack";
+      state.attributes.UNITS_PER_PACK = String(packaging.units_per_sale);
+      state.attributeSources.SALE_FORMAT = "packaging";
+      state.attributeSources.UNITS_PER_PACK = "packaging";
+      state.autoAttributes.delete("SALE_FORMAT"); state.autoAttributes.delete("UNITS_PER_PACK");
+    } else if (state.packagingOriginalAttributes) {
+      for (const id of ["SALE_FORMAT", "UNITS_PER_PACK"]) {
+        const value = state.packagingOriginalAttributes.values[id];
+        const source = state.packagingOriginalAttributes.sources[id];
+        if (value === undefined) delete state.attributes[id]; else state.attributes[id] = value;
+        if (source === undefined) delete state.attributeSources[id]; else state.attributeSources[id] = source;
+      }
+      state.packagingOriginalAttributes = null;
+    }
+  }
+
+  function applyPackagingSelection(packaging, { resetValues = true } = {}) {
+    state.packagingId = packaging?.packaging_id || null;
+    state.packagingVersion = packaging?.version ?? null;
+    state.packagingUnits = packaging?.units_per_sale ?? null;
+    setPackagingAttributes(packaging || null);
+    if (state.workspace) state.options = skuOptionsOf(state.workspace);
+    const allowed = packaging ? new Set(packaging.internal_skus) : null;
+    if (packaging) state.options = state.options.filter((option) => allowed.has(option.internal_sku));
+    if (resetValues) {
+      state.selected = state.options.map((option) => ({
+        internal_sku: option.internal_sku, variant_key: option.variant_key, variant_id: option.variant_id,
+        price: "", qty: "1", units: String(packaging?.units_per_sale || 1),
+      }));
+      memberSelectionInitialized = state.selected.length > 0;
+      state.heroRef = packaging?.hero_version_id || "";
+      state.mediaPrep = null;
+    } else if (packaging) {
+      for (const member of state.selected) member.units = String(packaging.units_per_sale);
+      state.heroRef = packaging.hero_version_id || state.heroRef;
+    }
+    paintPackagingSelector();
+    if (state.step === 2) paintCategoryAttributes($("category-attributes"));
+    paintContent();
+    if (state.step >= 3) syncStep3Rows();
+    if (state.step === 4) paintStep4();
+    paintSteps();
+  }
+
+  function onPackagingChanged(packagingId) {
+    if (state.inFlight || state.confirmed) return;
+    syncSelectionsFromContent();
+    const packaging = state.packagings.find((item) => item.packaging_id === packagingId) || null;
+    if (packagingId && !packaging) { setNotice("所选销售包装已停用或更新，请刷新页面后重选。", "editor"); return; }
+    if ((packaging?.packaging_id || null) === state.packagingId) return;
+    applyPackagingSelection(packaging);
+    setNotice(packaging
+      ? `已切换为 ${packaging.units_per_sale} 件装：售价和预览已清空，请重新选择 SKU、主图并手工填写包装售价与销售套数。`
+      : "已切换为单件销售：原包装售价和预览已清空，请重新核对 SKU、主图、售价与数量。", "editor");
+  }
+
   async function onAccountSelected(accountKey) {
     invalidateOptionalAi();
     state.selected = [];
@@ -3371,6 +3496,8 @@ async function initPlanPage() {
     sizeGridRequest++;
     state.accountData = null;
     state.catalogItems = [];
+    state.packagings = []; state.packagingId = null; state.packagingVersion = null;
+    state.packagingUnits = null; state.packagingOriginalAttributes = null; state.packagingUnavailable = false;
     state.workspace = null;
     state.options = [];
     state.targetAccount = null;
@@ -3380,6 +3507,7 @@ async function initPlanPage() {
     state.productLoaded = false;
     const productSelect = $("plan-product-select");
     productSelect.value = "";
+    paintPackagingSelector();
     if (!accountKey) {
       populateProductSelect([]);
       return;
@@ -3545,17 +3673,25 @@ async function initPlanPage() {
     if (descNode) descNode.value = "";
     paintProductPreview(catalogItem);
     state.productLoaded = false;
+    state.packagings = []; state.packagingId = null; state.packagingVersion = null;
+    state.packagingUnits = null; state.packagingOriginalAttributes = null; state.packagingUnavailable = false;
+    paintPackagingSelector();
     liveStatus(live, "正在载入商品结构与主图版本…");
     try {
-      const [ws, heroes] = await Promise.all([
+      const [ws, heroes, packageResult] = await Promise.all([
         apiFetch(MEDIA_API.workspace(productKey)).then((p) => requireObject(p, "商品工作区")),
         apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => requireHeroVersions(p)),
+        loadPackagings(productKey).then((items) => ({ items, unavailable: false }))
+          .catch(() => ({ items: [], unavailable: true })),
       ]);
       // 用户快速连续切换商品时，较早请求可能较晚返回；旧响应不得覆盖当前商品。
       if (state.targetProductKey !== productKey) return;
       state.workspace = ws;
       state.heroes = heroes;
       state.options = skuOptionsOf(ws);
+      state.packagings = packageResult.items;
+      state.packagingUnavailable = packageResult.unavailable;
+      paintPackagingSelector();
       //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
       //: 目录未带时回退媒体工作区活动 Revision。
       state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
@@ -3836,6 +3972,25 @@ async function initPlanPage() {
   function paintHeroSelect() {
     const select = $("plan-hero-select");
     clearNode(select);
+    const selectedPackaging = state.packagings.find((item) => item.packaging_id === state.packagingId
+      && (!state.packagingVersion || item.version === state.packagingVersion));
+    if (state.packagingId) {
+      const heroId = selectedPackaging?.hero_version_id || "";
+      const hero = state.heroes.find((item) => item.hero_version_id === heroId && item.status === "ready");
+      const requiredIds = state.options.filter(option => !state.selected.length || state.selected.some(member => member.internal_sku === option.internal_sku)).map(option => option.variant_id);
+      const covers = hero && requiredIds.every(id => (hero.bindings || []).some(binding => binding.variant_id === id));
+      select.append(el("option", { value: heroId, text: hero ? (hero.version_name || heroId) : "包装未配置可用主图" }));
+      select.value = heroId;
+      select.disabled = true;
+      state.heroRef = hero && covers ? heroId : "";
+      const hint = $("plan-hero-hint");
+      if (hint) hint.textContent = !hero || !covers
+        ? "包装未配置覆盖全部成员 SKU 的就绪主图，请先到商品「销售包装」补图或更新绑定版本。"
+        : "主图来自所选销售包装，发布时会使用此绑定版本。";
+      return;
+    }
+    const hint = $("plan-hero-hint");
+    if (hint) hint.textContent = "主图必须覆盖所有已选 SKU。";
     const ready = state.heroes.filter((h) => h.status === "ready");
     if (ready.length === 0) {
       state.heroRef = "";
@@ -3872,6 +4027,9 @@ async function initPlanPage() {
     const issues = [];
     if (state.selected.length === 0) issues.push("请至少选择一个成员 SKU");
     if (!state.heroRef) issues.push("请选择一个就绪主图版本");
+    if (state.packagingId && !state.packagings.some((item) => item.packaging_id === state.packagingId && item.hero_version_id === state.heroRef)) {
+      issues.push("销售包装未绑定有效主图，请先到商品销售包装补图");
+    }
     if (!state.category) issues.push("请从官方候选中选择类目");
     const missingAttrs = requiredAttributeIssues();
     if (missingAttrs.length > 0) issues.push(`请填写必填属性：${missingAttrs.join("、")}`);
@@ -4013,7 +4171,7 @@ async function initPlanPage() {
             variant_id: o.variant_id,
             price: prev ? prev.price : defaultPriceFor(o.internal_sku),
             qty: prev ? prev.qty : "1",
-            units: prev ? prev.units : "1",
+            units: prev ? prev.units : String(state.packagingUnits || 1),
           };
         });
     }
@@ -4038,7 +4196,8 @@ async function initPlanPage() {
       ? state.accountData.prices : [];
     let found = null;
     for (const record of records) {
-      if (record.internal_sku === internalSku) found = record;
+      if (record.internal_sku === internalSku
+          && (record.packaging_id || null) === (state.packagingId || null)) found = record;
     }
     return found ? String(found.amount) : "";
   }
@@ -4087,6 +4246,8 @@ async function initPlanPage() {
       if (!state.selected.length) throw new Error("请先选择成员 SKU。");
       bodies = state.selected.map(member => priceSetBody({
         channel_account_key: state.targetAccountKey || (state.planView && state.planView.channel_account_key),
+        product_key: state.targetProductKey || (state.planView && state.planView.product_key),
+        packaging_id: state.packagingId || undefined,
         internal_sku: member.internal_sku, amount: member.price,
         note: "发布页显式保存渠道售价",
       }));
@@ -4176,15 +4337,21 @@ async function initPlanPage() {
         text: "请先在第 2 步选择至少一个成员 SKU。" })]));
       return;
     }
+    const packageMode = Boolean(state.packagingId);
+    const headers = body.closest("table")?.querySelectorAll("thead th") || [];
+    if (headers[3]) headers[3].textContent = packageMode ? "销售套数 Q" : "发布数量";
+    if (headers[4]) headers[4].textContent = packageMode ? "每套实物件数 N" : "每件组数";
+    if (headers[5]) headers[5].textContent = packageMode ? "实际占用件数 Q × N" : "占用基础件数";
     for (const member of state.selected) {
+      if (packageMode) member.units = String(state.packagingUnits);
       const option = state.options.find((o) => o.internal_sku === member.internal_sku) || {};
       const required = unitsFor(member) > 0 ? String(unitsFor(member)) : "—";
       const row = el("tr", { "data-sku": member.internal_sku }, [
         el("td", { class: "mono", text: member.internal_sku }),
         el("td", { class: "muted", text: skuLabelText(option) || option.variant_key || member.variant_key }),
         numericCell("price", member, "售价（CLP）"),
-        numericCell("qty", member, "发布数量"),
-        numericCell("units", member, "每件组数"),
+        numericCell("qty", member, packageMode ? "销售套数" : "发布数量"),
+        numericCell("units", member, packageMode ? "每套实物件数（固定）" : "每件组数", packageMode),
         el("td", { text: required }),
       ]);
       body.append(row);
@@ -4192,11 +4359,11 @@ async function initPlanPage() {
     recalcStep3Note();
   }
 
-  function numericCell(field, member, labelText) {
+  function numericCell(field, member, labelText, readOnly = false) {
     const cell = el("div", { class: "numeric-cell" }, [
       el("label", { class: "field-label", for: `member-${field}-${member.internal_sku}`, text: labelText }),
       el("input", { type: "number", min: "1", step: "1", inputmode: "numeric",
-        id: `member-${field}-${member.internal_sku}`, value: member[field],
+        id: `member-${field}-${member.internal_sku}`, value: member[field], readonly: readOnly,
         "data-field": field, "data-sku": member.internal_sku, autocomplete: "off" }),
     ]);
     const wrap = el("td", {}, [cell]);
@@ -4228,6 +4395,8 @@ async function initPlanPage() {
       source_revision_id: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
       publishing_model: isUserProduct() ? "user_product" : null,
       listing_mode: state.modeValue || (state.planView && state.planView.listing_mode) || "",
+      packaging_id: state.packagingId || undefined,
+      packaging_version: state.packagingVersion || undefined,
       members: state.selected.map((m) => ({
         internal_sku: m.internal_sku,
         variant_key: m.variant_key,
@@ -4239,7 +4408,8 @@ async function initPlanPage() {
         category_id: state.category ? state.category.category_id : "",
         title: ($("plan-title-input").value || "").trim(),
         description: ($("plan-description-input").value || "").trim(),
-        attributes: writableChannelAttributes(modelAttributesForDraft(), state.categorySchema),
+        attributes: Object.fromEntries(Object.entries(writableChannelAttributes(modelAttributesForDraft(), state.categorySchema))
+          .filter(([id]) => !state.packagingId || !["SALE_FORMAT", "UNITS_PER_PACK"].includes(id))),
         // 每 SKU 变体属性值（内容模型第六键；只含非空值；归一/完整性由
         // planDraftBody 校验，严禁从 variant_key/规格名猜测值或自动选择维度）。
         variation_attributes: Object.fromEntries(Object.entries(state.variationAttributes).map(([sku, values]) =>
@@ -4267,6 +4437,7 @@ async function initPlanPage() {
       ["来源 Revision", body.source_revision_id],
       ["组合方式", isUserProduct() ? "同一商品系列 · 变体平铺" : listingModeZh(body.listing_mode)],
       ["成员 SKU", String(body.members.length)],
+      ...(body.packaging_id ? [["销售包装", `${body.packaging_id} · 每套 ${body.members[0]?.units_per_sale || "—"} 件`]] : []),
       ["类目 ID", body.content.category_id],
       ["标题", body.content.title],
     ];
@@ -4279,7 +4450,9 @@ async function initPlanPage() {
     for (const member of body.members) {
       const item = el("li", { text: "" }, [
         el("span", { class: "mono", text: member.internal_sku }),
-        el("span", { class: "muted", text: ` 售价 ${formatClp(member.price_clp)} · 数量 ${member.publish_quantity} × ${member.units_per_sale}/组` }),
+        el("span", { class: "muted", text: body.packaging_id
+          ? ` 包装售价 ${formatClp(member.price_clp)} · ${member.publish_quantity} 套 × 每套 ${member.units_per_sale} 件 = ${member.publish_quantity * member.units_per_sale} 件`
+          : ` 售价 ${formatClp(member.price_clp)} · 数量 ${member.publish_quantity} × ${member.units_per_sale}/组` }),
       ]);
       // 确认冻结前的最终 MODEL 预览：逐 Listing 显示将写入渠道的型号值及其来源。
       const modelValue = modelPlan.bySku[member.internal_sku] || "";
@@ -5125,6 +5298,10 @@ async function initPlanPage() {
     }
     const source = el("p", { class: "attr-source" + (state.attributeSources[id] === "manual" ? " attr-source-manual" : ""),
       id: `attr-source-${id}`, text: attributeSourceText(id) });
+    if (state.packagingId && ["SALE_FORMAT", "UNITS_PER_PACK"].includes(id)) {
+      input.disabled = true;
+      input.setAttribute("aria-label", `${attributeLabelText(attr)}：包装固定值 ${current}`);
+    }
     const unfilled = optionalUnfilledReason(id);
     if (unfilled) input.setAttribute("aria-describedby", `attr-unfilled-${id}`);
     const unfilledNode = el("p", { class: "attr-unfilled", id: `attr-unfilled-${id}`, text: unfilled });
@@ -5200,6 +5377,9 @@ async function initPlanPage() {
     }
     host.append(aiStatus);
     paintAttributeEvidence(host);
+    if (state.packagingId) {
+      host.append(el("p", { class: "hint", text: `销售包装固定发布属性：SALE_FORMAT = Pack，UNITS_PER_PACK = ${state.packagingUnits}。发布时由系统按实时类目 schema 校验允许值。` }));
+    }
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "该类目无额外属性要求。" }));
     } else {
@@ -6220,6 +6400,9 @@ async function initPlanPage() {
     state.targetAccountKey = plan.channel_account_key;
     state.targetProductKey = plan.product_key;
     state.targetRevision = plan.source_revision_id;
+    state.packagingId = plan.packaging_id || null;
+    state.packagingVersion = plan.packaging_version ?? null;
+    state.packagingUnits = plan.units_per_sale ?? null;
     state.modeValue = plan.listing_mode;
     state.selected = (plan.members || []).map((m) => ({
       internal_sku: m.internal_sku,
@@ -6325,7 +6508,22 @@ async function initPlanPage() {
       ]);
       state.workspace = ws;
       state.heroes = heroes;
+      try {
+        state.packagings = await loadPackagings(plan.product_key);
+      } catch {
+        state.packagings = [];
+        state.packagingUnavailable = true;
+      }
+      const selectedPackaging = state.packagings.find((item) => item.packaging_id === state.packagingId);
+      if (selectedPackaging && (!state.packagingVersion || selectedPackaging.version === state.packagingVersion)) {
+        state.packagingUnits = selectedPackaging.units_per_sale;
+      }
+      const currentPackaging = selectedPackaging && (!state.packagingVersion || selectedPackaging.version === state.packagingVersion)
+        ? selectedPackaging : null;
+      setPackagingAttributes(currentPackaging);
       state.options = skuOptionsOf(ws);
+      if (currentPackaging) state.options = state.options.filter((option) => currentPackaging.internal_skus.includes(option.internal_sku));
+      paintPackagingSelector();
       // 勾选与草稿成员一致的 SKU；找不到的 SKU 保留在 selected（服务器仍权威）
       const known = new Set(state.options.map((o) => o.internal_sku));
       for (const member of state.selected) {
@@ -6529,6 +6727,7 @@ async function initPlanPage() {
       if (!productKey) return;
       await onProductSelected(productKey);
     });
+    $("plan-packaging-select")?.addEventListener("change", (event) => onPackagingChanged(event.currentTarget.value));
     // 预选（从账号页进入）：触发一次 change 完成目标载入
     if (preselectAccount && isOpaqueToken(preselectAccount)
         && state.accounts.some((a) => a.channel_account_key === preselectAccount)) {

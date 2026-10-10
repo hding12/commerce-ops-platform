@@ -94,7 +94,12 @@ function initialize(root) {
     renderSkus();
     return workspace?.revision_id;
   }
-  function setUnitCheck(data) {
+  function hasCurrentConfirmation(item, revision = expectedRevisionId) {
+    const evidence = item?.basis_evidence;
+    return item?.unit_basis_revision_id === revision && evidence?.source === "user_confirmation"
+      && evidence?.product_revision_id === revision;
+  }
+  function setUnitCheck(data, item = null) {
     const stale = data.items?.some((item) => item.unit_basis_revision_id && item.unit_basis_revision_id !== revisionId);
     const revisionChanged = Boolean(data.current_product_revision_id && data.current_product_revision_id !== revisionId);
     if (data.current_product_revision_id) expectedRevisionId = data.current_product_revision_id;
@@ -103,7 +108,8 @@ function initialize(root) {
     basisBlocked = blocked;
     const newButton = root.querySelector("[data-packaging-new]");
     if (newButton) newButton.disabled = blocked;
-    const needed = Boolean(data.unit_basis_confirmation_required || stale || revisionChanged);
+    const needed = Boolean((data.unit_basis_confirmation_required || stale || revisionChanged)
+      && !hasCurrentConfirmation(item, expectedRevisionId));
     unitCheck.hidden = !needed && !blocked;
     unitConfirmed.checked = false;
     root.querySelector("[data-unit-confirm-row]").hidden = blocked || !needed;
@@ -168,12 +174,14 @@ function initialize(root) {
   }
   function beginNew() {
     editing = null; form.reset(); units.value = "2"; units.disabled = false;
+    if (current) setUnitCheck(current);
     formTitle.textContent = "新建销售包装"; error.hidden = true; form.hidden = false;
     renderSkus();
     form.scrollIntoView({ behavior: "smooth", block: "nearest" }); units.focus();
   }
   function beginEdit(item) {
     editing = item; units.value = String(item.units_per_sale); units.disabled = true;
+    if (current) setUnitCheck(current, item);
     formTitle.textContent = `编辑 ${item.units_per_sale} 件装`; hero.value = item.hero_version_id || "";
     const included = new Set(item.internal_skus || []);
     renderSkus(included);
@@ -181,6 +189,15 @@ function initialize(root) {
     root.querySelector("[data-packaging-new]")?.focus();
   }
   async function toggleActive(item) {
+    if (!item.active && current) {
+      setUnitCheck(current, item);
+      if (unitConfirmed.required && !unitConfirmed.checked) {
+        status.textContent = "请核对基础单位并勾选确认后，再次点击恢复。";
+        unitCheck.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        unitConfirmed.focus();
+        return;
+      }
+    }
     status.textContent = "正在保存…";
     try {
       await request(`${base}/${encodeURIComponent(item.packaging_id)}/active`, { method: "PATCH", body: {
@@ -202,7 +219,7 @@ function initialize(root) {
     const count = Number(units.value);
     const skus = selectedSkus();
     if (basisBlocked) { error.textContent = unitReason.textContent; error.hidden = false; return; }
-    if (!Number.isSafeInteger(count) || count < 2) { error.textContent = "每套件数必须是 2 或以上的整数。"; error.hidden = false; units.focus(); return; }
+    if (!Number.isSafeInteger(count) || count < 2 || count > 2147483647) { error.textContent = "每套件数必须是 2 至 2,147,483,647 的整数。"; error.hidden = false; units.focus(); return; }
     if (!skus.length) { error.textContent = "至少选择一个适用 SKU。"; error.hidden = false; root.querySelector("[data-packaging-sku]")?.focus(); return; }
     if (unitConfirmed.required && !unitConfirmed.checked) { error.textContent = "请先确认商品的基础库存单位。"; error.hidden = false; unitConfirmed.focus(); return; }
     const body = {

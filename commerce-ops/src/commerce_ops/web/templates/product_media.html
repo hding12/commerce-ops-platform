@@ -81,6 +81,7 @@
         <div class="side-group">
           <h2 class="side-group-title">运营</h2>
           <ul class="side-list">
+            {% if nav_sales_packaging_url %}<li><a class="side-link" href="{{ nav_sales_packaging_url }}">销售包装</a></li>{% endif %}
             <li><a class="side-link" href="{{ nav_inventory_url }}">库存与分配</a></li>
           </ul>
         </div>

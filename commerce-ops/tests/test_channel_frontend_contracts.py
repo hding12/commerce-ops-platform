@@ -594,6 +594,7 @@ out.check = {
 
 // ---- 写请求体：只含用户决定字段 ----
 out.priceBody = m.priceSetBody({ channel_account_key: "acct-1", internal_sku: "SKU-1", amount: "15990", note: "note" });
+out.packagePriceBody = m.priceSetBody({ channel_account_key: "acct-1", internal_sku: "SKU-1", amount: "23990", product_key: "prod-1", packaging_id: "pkg-5" });
 out.priceThrows = (() => {
   const r = {};
   try { m.priceSetBody({ channel_account_key: "bad key", internal_sku: "SKU-1", amount: "1" }); r.badAccount = false; } catch { r.badAccount = true; }
@@ -618,6 +619,17 @@ out.draft = {
   keys: Object.keys(m.planDraftBody(goodDraft)).sort().join(","),
   member: m.planDraftBody(goodDraft).members[0],
 };
+out.packagedDraft = m.planDraftBody(Object.assign({}, goodDraft, {
+  packaging_id: "pkg-5", packaging_version: 2,
+  members: [{ internal_sku: "SKU-1", variant_key: "azul", price_clp: "23990", publish_quantity: "3", units_per_sale: "5" }],
+}));
+out.packageDraftThrows = (() => {
+  const r = {};
+  const base = { packaging_id: "pkg-5", packaging_version: 2 };
+  try { m.planDraftBody(Object.assign({}, goodDraft, base, { packaging_version: null })); r.missingVersion = false; } catch { r.missingVersion = true; }
+  try { m.planDraftBody(Object.assign({}, goodDraft, base, { members: [Object.assign({}, goodDraft.members[0], { units_per_sale: "1" })] })); r.singleUnit = false; } catch { r.singleUnit = true; }
+  return r;
+})();
 // 写路径必须把数值字段归一化为 JSON number（后端严格整数合同），且拒绝非法值。
 out.draftWire = (() => {
   const body = m.planDraftBody(goodDraft);
@@ -1444,6 +1456,14 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     assert facts["draftThrows"]["badMode"] is True
     assert facts["aiSuggestNotInDraft"]["hasNoAi"] is True
     assert facts["aiSuggestNotInDraft"]["hasNoSecret"] is True
+    assert facts["packagedDraft"]["packaging_id"] == "pkg-5"
+    assert facts["packagedDraft"]["packaging_version"] == 2
+    assert facts["packagedDraft"]["members"][0]["units_per_sale"] == 5
+    assert facts["packageDraftThrows"] == {"missingVersion": True, "singleUnit": True}
+    assert facts["packagePriceBody"] == {
+        "channel_account_key": "acct-1", "internal_sku": "SKU-1", "amount": 23990,
+        "product_key": "prod-1", "packaging_id": "pkg-5",
+    }
 
 
 def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
