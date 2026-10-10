@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import copy
 
 import pytest
 
@@ -31,9 +32,18 @@ class FakeClient:
         self.drift_title_after_description_for = None
         self.raise_item_failure = None
         self.item_put_attempts = 0
+        self.family = {"family_id": "70001", "user_id": 7, "domain_id": "MLC-BELT",
+            "family_name": "Cinturón Hombre Cuero Sintético",
+            "attributes": [{"id": "MATERIAL", "values": [{"name": "Piel sintética"}]},
+                {"id": "COLOR", "values": [{"name": "Negro"}]}]}
+        self.family_puts = []
+        self.raise_family_after_apply = False
+        self.extra_family_member = False
+        self.propagate_family_to_items = True
 
     def add(self, item_id, up_id, material, family, title, description):
         self.items[item_id] = {"id": item_id, "seller_id": 7, "user_product_id": up_id,
+            "family_id": "70001",
             "status": "active", "title": title, "family_name": family,
             "attributes": [{"id": "MATERIAL", "value_name": material}, {"id": "COLOR", "value_name": "Negro"}],
             "price": 100, "currency_id": "CLP", "available_quantity": 2,
@@ -89,6 +99,35 @@ class FakeClient:
         if self.drift_title_after_description_for == item_id:
             self.items[item_id]["title"] += " altered"
         return {"item_id": item_id}
+
+    def get_family(self, family_id, *, credential_ref):
+        assert str(family_id) == self.family["family_id"]
+        return copy.deepcopy(self.family)
+
+    def get_family_user_products(self, family_id, *, credential_ref):
+        ids = [item["user_product_id"] for item in self.items.values() if item["family_id"] == str(family_id)]
+        if self.extra_family_member:
+            ids.append("UP-UNAUTHORIZED")
+        return {"user_products_ids": ids}
+
+    def put_family(self, family_id, payload_doc, *, credential_ref):
+        self.family_puts.append((family_id, copy.deepcopy(payload_doc)))
+        assert set(payload_doc) == {"family_name", "attributes"}
+        assert payload_doc["attributes"] == [{"id": "MATERIAL", "values": [{"name": "Poliéster"}]}]
+        self.family["family_name"] = payload_doc["family_name"]
+        for attr in self.family["attributes"]:
+            if attr["id"] == "MATERIAL":
+                attr["values"] = payload_doc["attributes"][0]["values"]
+        for item in self.items.values():
+            if self.propagate_family_to_items and item["family_id"] == str(family_id):
+                item["family_name"] = payload_doc["family_name"]
+                item["title"] = payload_doc["family_name"] + " Negro Único"
+                material = next(attr for attr in item["attributes"] if attr["id"] == "MATERIAL")
+                material["value_name"] = "Poliéster"
+        if self.raise_family_after_apply:
+            self.raise_family_after_apply = False
+            raise TimeoutError("synthetic family response loss")
+        return {"family_id": str(family_id)}
 
 
 class Gate:
@@ -288,15 +327,18 @@ def test_unknown_http_failure_keeps_safe_codes_without_raw_response_body():
     app, client, spec = setup_app()
     manifest = app.preview(spec)
     secret_marker = "RAW_PRIVATE_RESPONSE_MARKER"
-    body = ('{"error":"item_update_denied","message":"' + secret_marker
+    body = ('{"error":"item_update_denied","message":"MATERIAL value rejected; Authorization: Bearer ' + secret_marker
             + '","cause":[{"code":"material_not_allowed","message":"' + secret_marker + '"}]}').encode()
-    client.raise_item_failure = HttpFailure(422, body, method="PUT", endpoint="/items/MLC1")
+    client.raise_item_failure = HttpFailure(400, body, method="PUT", endpoint="/items/MLC1")
     with pytest.raises(Exception, match="unknown; no resend"):
         app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
     step = app.journal.document["steps"]["item:UP1"]
     assert step["status"] == "unknown"
-    assert step["error"] == {"type": "HttpFailure", "status": 422,
-                              "error": "item_update_denied", "cause_codes": ["material_not_allowed"]}
+    assert step["error"]["type"] == "HttpFailure" and step["error"]["status"] == 400
+    assert step["error"]["error"] == "item_update_denied"
+    assert step["error"]["cause_codes"] == ["material_not_allowed"]
+    assert step["error"]["message"] == "MATERIAL value rejected; Authorization: [REDACTED]"
+    assert step["error"]["body_format"] == "json" and step["error"]["body_length"] == len(body)
     assert secret_marker not in str(app.journal.document)
     assert secret_marker not in str([event.evidence for event in app.audit.events.values()])
     assert client.item_put_attempts == 1
@@ -316,3 +358,81 @@ def test_unknown_transport_failure_keeps_only_reason_token():
     assert secret_marker not in str(app.journal.document)
     assert secret_marker not in str([event.evidence for event in app.audit.events.values()])
     assert client.item_put_attempts == 1
+
+
+def test_family_preview_and_apply_use_one_narrow_family_put_then_two_descriptions():
+    app, client, spec = setup_app()
+    manifest = app.family_preview(spec)
+    assert manifest["operation"] == "channel.meli-family-material-correction"
+    assert manifest["family"]["family_id"] == "70001"
+    assert set(manifest["family"]["user_product_ids"]) == {"UP1", "UP2"}
+    result = app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert result["status"] == "completed"
+    assert result["family"]["family_id"] == "70001"
+    assert set(result["family"]["user_product_ids"]) == {"UP1", "UP2"}
+    assert len(client.family_puts) == 1
+    assert len([row for row in client.puts if row[0] == "description"]) == 2
+    assert not [row for row in client.puts if row[0] == "item"]
+    assert client.family_puts[0][1] == {
+        "family_name": "Cinturón Hombre Poliéster",
+        "attributes": [{"id": "MATERIAL", "values": [{"name": "Poliéster"}]}]}
+
+
+def test_family_membership_and_gate_block_before_family_put():
+    app, client, spec = setup_app()
+    client.extra_family_member = True
+    with pytest.raises(Exception, match="membership differs"):
+        app.family_preview(spec)
+    client.extra_family_member = False
+    manifest = app.family_preview(spec)
+    client.family["user_id"] = 8
+    with pytest.raises(Exception, match="owner"):
+        app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert not client.family_puts
+
+    app, client, spec = setup_app(Gate(allowed=False))
+    manifest = app.family_preview(spec)
+    with pytest.raises(RuntimeError, match="gate denied"):
+        app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert not client.family_puts
+
+
+def test_family_timeout_reconciles_by_get_without_second_put():
+    app, client, spec = setup_app()
+    manifest = app.family_preview(spec)
+    client.raise_family_after_apply = True
+    result = app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert result["status"] == "completed"
+    assert len(client.family_puts) == 1
+    assert app.journal.document["steps"]["family:70001"]["status"] == "reconciled"
+
+
+def test_family_async_item_mismatch_stays_unknown_without_completed_record():
+    app, client, spec = setup_app()
+    manifest = app.family_preview(spec)
+    client.propagate_family_to_items = False
+    with pytest.raises(Exception, match="not yet consistent"):
+        app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert len(client.family_puts) == 1
+    assert app.journal.document["steps"]["family:70001"]["status"] == "unknown"
+    assert not [row for row in client.puts if row[0] == "description"]
+    assert not any(event.action.endswith("finalized") and event.result == "completed"
+                   for event in app.audit.events.values())
+
+
+def test_family_flow_uses_real_audit_contract():
+    from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+    client = FakeClient()
+    client.add("MLC1", "UP1", "Piel sintética", "Cinturón Hombre Cuero Sintético", "Cinturón Hombre Cuero Sintético Negro Único", "Cinturón de cuero sintético")
+    client.add("MLC2", "UP2", "Piel sintética", "Cinturón Hombre Cuero Sintético", "Cinturón Hombre Cuero Sintético Negro Único", "Cinturón de cuero sintético")
+    audit, journal = Audit(), Journal()
+    context = ExecutionContext(actor="synthetic-admin", source=Source.CLI,
+        capabilities=frozenset({Capability.ADMIN}), request_id="family-audit-test")
+    app = MaterialCorrectionApplication(local=Local(), client=client, gate=Gate(),
+        audit=audit, journal=journal, context=context)
+    _, _, spec = setup_app()
+    manifest = app.family_preview(spec)
+    app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert audit.events
+    family_events = [event for event in audit.events.values() if ":family:" in event.event_id]
+    assert family_events

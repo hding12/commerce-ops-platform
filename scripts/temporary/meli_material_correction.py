@@ -27,6 +27,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 SCHEMA_VERSION = 1
 OPERATION = "channel.meli-material-correction"
+FAMILY_OPERATION = "channel.meli-family-material-correction"
 OLD_PHRASES = (
     ("Cuero Sintético", "Poliéster"),
     ("Piel sintética", "poliéster"),
@@ -189,7 +190,23 @@ def _safe_failure_details(exc: Exception) -> dict[str, Any]:
     from mercado_ops.adapters.v2.transport import HttpFailure, TransportFailure
     if isinstance(exc, HttpFailure):
         details["status"] = int(exc.status)
+        details["body_length"] = len(exc.body_bytes)
+        details["body_sha256"] = hashlib.sha256(exc.body_bytes).hexdigest()
         from mercado_ops.adapters.v2.client import extract_error_cause_codes, extract_error_identifier
+        try:
+            parsed = json.loads(exc.body_bytes.decode("utf-8")) if exc.body_bytes else None
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            details["body_format"] = "json"
+            message = parsed.get("message")
+            if isinstance(message, str):
+                safe_message = _sanitize_error_message(message)
+                if safe_message:
+                    details["message"] = safe_message
+        else:
+            body_text = exc.body_bytes.lstrip().lower()
+            details["body_format"] = "empty" if not body_text else "html" if body_text.startswith((b"<html", b"<!doctype html")) else "text"
         identifier = extract_error_identifier(exc.body_bytes)
         if isinstance(identifier, str) and len(identifier) <= 96:
             details["error"] = identifier
@@ -201,6 +218,68 @@ def _safe_failure_details(exc: Exception) -> dict[str, Any]:
         if reason in {"timeout", "disconnect", "response_lost", "malformed_response"}:
             details["reason"] = reason
     return details
+
+
+def _sanitize_error_message(message: str) -> str:
+    """Bound and redact common credentials/headers from an API error message."""
+    value = re.sub(r"(?i)\b(authorization|cookie|set-cookie|x-auth-token)\s*:\s*[^\r\n]*",
+                   r"\1: [REDACTED]", message)
+    value = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [REDACTED]", value)
+    value = re.sub(r"(?i)\b(access[_-]?token|refresh[_-]?token|client[_-]?secret|token)\b\s*[:=]\s*[^\s,;]+",
+                   r"\1=[REDACTED]", value)
+    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value)
+    value = " ".join(value.split())
+    return value[:300]
+
+
+def _family_id(value: object) -> str:
+    if type(value) is int and value > 0:
+        return str(value)
+    return _identity(value, field="family id")
+
+
+def _family_snapshot(document: Mapping[str, Any]) -> dict[str, Any]:
+    family_id = _family_id(document.get("family_id"))
+    user_id = document.get("user_id")
+    if type(user_id) is not int or user_id <= 0:
+        raise CorrectionError("family owner is unavailable")
+    domain_id = _identity(document.get("domain_id"), field="family domain id")
+    family_name = _text(document.get("family_name"), field="family name")
+    attributes = document.get("attributes")
+    if not isinstance(attributes, list) or any(not isinstance(row, dict) for row in attributes):
+        raise CorrectionError("family attributes are unavailable")
+    matches = [row for row in attributes if row.get("id") == "MATERIAL"]
+    if len(matches) != 1:
+        raise CorrectionError("family must have exactly one MATERIAL attribute")
+    values = matches[0].get("values")
+    if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict):
+        raise CorrectionError("family MATERIAL must have exactly one value")
+    material = _text(values[0].get("name"), field="family MATERIAL")
+    return {"family_id": family_id, "user_id": user_id, "domain_id": domain_id,
+            "family_name": family_name, "material": material, "attributes": attributes}
+
+
+def _desired_family(snapshot: Mapping[str, Any]) -> dict[str, str]:
+    family_name = _replace_material_phrase(snapshot["family_name"])
+    material = _replace_material_phrase(snapshot["material"])
+    if material == snapshot["material"] and "poliéster" not in material.casefold():
+        raise CorrectionError("family MATERIAL does not contain an approved replacement phrase")
+    if family_name == snapshot["family_name"] and material == snapshot["material"]:
+        raise CorrectionError("family has no approved material correction")
+    return {"family_name": family_name, "material": "Poliéster"}
+
+
+def _family_other_attributes(snapshot: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [row for row in snapshot["attributes"] if row.get("id") != "MATERIAL"]
+
+
+def _id_list(values: object) -> list[str]:
+    if not isinstance(values, list) or not values:
+        raise CorrectionError("family User Product membership is unavailable")
+    result = [_family_id(value) for value in values]
+    if len(set(result)) != len(result):
+        raise CorrectionError("family User Product membership contains duplicates")
+    return result
 
 
 def load_private_json(path: str | Path, *, maximum: int) -> dict[str, Any]:
@@ -255,6 +334,44 @@ class MeliClientPort(Protocol):
     def get_inventory_user_product_items(self, seller_id: int, user_product_id: str, *, credential_ref: str) -> dict[str, Any]: ...
     def put_item(self, item_id: str, payload_doc: Any, *, credential_ref: str) -> dict[str, Any]: ...
     def put_item_description(self, item_id: str, payload_doc: Any, *, credential_ref: str) -> dict[str, Any]: ...
+    def get_family(self, family_id: str, *, credential_ref: str) -> dict[str, Any]: ...
+    def get_family_user_products(self, family_id: str, *, credential_ref: str) -> dict[str, Any]: ...
+    def put_family(self, family_id: str, payload_doc: Any, *, credential_ref: str) -> dict[str, Any]: ...
+
+
+class MeliFamilyClient:
+    """Narrow family endpoint adapter over the configured MeliClient transport."""
+    def __init__(self, client: object) -> None:
+        self.client = client
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.client, name)
+
+    @staticmethod
+    def _family_id(value: str) -> str:
+        return _identity(value, field="family id")
+
+    def _request(self, method: str, family_id: str, *, credential_ref: str,
+                 suffix: str = "", body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        from urllib.parse import quote
+        family_id = self._family_id(family_id)
+        path = f"/user-products-families/{quote(family_id, safe='')}" + suffix
+        doc = self.client._request_json(method, path, auth_required=True,
+            credential_ref=credential_ref, body_doc=dict(body) if body is not None else None)
+        if not isinstance(doc, dict):
+            raise CorrectionError("family API returned an invalid response")
+        return doc
+
+    def get_family(self, family_id: str, *, credential_ref: str) -> dict[str, Any]:
+        return self._request("GET", family_id, credential_ref=credential_ref)
+
+    def get_family_user_products(self, family_id: str, *, credential_ref: str) -> dict[str, Any]:
+        return self._request("GET", family_id, credential_ref=credential_ref, suffix="/user-products")
+
+    def put_family(self, family_id: str, payload_doc: Any, *, credential_ref: str) -> dict[str, Any]:
+        if not isinstance(payload_doc, dict) or set(payload_doc) != {"family_name", "attributes"}:
+            raise CorrectionError("family update payload is outside the allowlist")
+        return self._request("PUT", family_id, credential_ref=credential_ref, body=payload_doc)
 
 
 class AuditPort(Protocol):
@@ -378,6 +495,162 @@ class MaterialCorrectionApplication:
         manifest["fingerprint"] = _manifest_fingerprint(manifest)
         return manifest
 
+    def family_preview(self, spec_document: object) -> dict[str, Any]:
+        targets = parse_spec(spec_document)
+        rows, snapshots, accounts, family_ids, up_ids = [], [], [], [], []
+        for target in targets:
+            local, snapshot, changes = self._read_target(target)
+            if not snapshot["user_product_id"]:
+                raise CorrectionError("family correction requires User Product listings")
+            raw_item = self.client.get_item(target.item_id,
+                credential_ref=local["account"].credential_ref)
+            family_ids.append(_family_id(raw_item.get("family_id")))
+            up_ids.append(_family_id(snapshot["user_product_id"]))
+            rows.append({"target": target.to_json(), "before": snapshot, "desired": changes})
+            snapshots.append(snapshot)
+            accounts.append(local["account"])
+        if len(set(family_ids)) != 1 or len(set(up_ids)) != 2:
+            raise CorrectionError("both targets must be distinct User Products in one family")
+        self._user_product_links(targets, snapshots, accounts)
+        family_id = family_ids[0]
+        family = self.client.get_family(family_id, credential_ref=accounts[0].credential_ref)
+        before = _family_snapshot(family)
+        if before["family_id"] != family_id or before["user_id"] != snapshots[0]["seller_id"]:
+            raise CorrectionError("family identity or owner mismatch")
+        for snapshot in snapshots:
+            if snapshot["seller_id"] != before["user_id"]:
+                raise CorrectionError("family owner differs from target owner")
+        membership = self.client.get_family_user_products(family_id,
+            credential_ref=accounts[0].credential_ref)
+        actual_up_ids = _id_list(membership.get("user_products_ids"))
+        if set(actual_up_ids) != set(up_ids) or len(actual_up_ids) != 2:
+            raise CorrectionError("family membership differs from the two authorized User Products")
+        manifest: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION, "operation": FAMILY_OPERATION,
+            "family": {"family_id": family_id, "user_product_ids": sorted(up_ids),
+                       "before": before, "desired": _desired_family(before)},
+            "targets": rows, "created_at": self.now().isoformat(),
+        }
+        manifest["fingerprint"] = _manifest_fingerprint(manifest)
+        return manifest
+
+    def _read_family_state(self, family: Mapping[str, Any], targets: Sequence[Target],
+                           rows: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+        first_local = self.local.read_target(targets[0].to_json())
+        credential_ref = first_local["account"].credential_ref
+        document = self.client.get_family(family["family_id"], credential_ref=credential_ref)
+        current = _family_snapshot(document)
+        membership = self.client.get_family_user_products(family["family_id"], credential_ref=credential_ref)
+        up_ids = _id_list(membership.get("user_products_ids"))
+        expected = sorted(_family_id(rows[i]["before"]["user_product_id"]) for i in range(len(rows)))
+        if sorted(up_ids) != expected or len(up_ids) != 2:
+            raise CorrectionError("family membership changed after preview")
+        if current["family_id"] != family["family_id"] or current["user_id"] != family["before"]["user_id"]:
+            raise CorrectionError("family identity or owner changed after preview")
+        return current, up_ids
+
+    @staticmethod
+    def _family_matches(current: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+        return (current["family_id"] == expected["family_id"]
+                and current["user_id"] == expected["user_id"]
+                and current["domain_id"] == expected["domain_id"]
+                and current["family_name"] == expected["family_name"]
+                and current["material"] == expected["material"])
+
+    def _family_items_match(self, targets: Sequence[Target], rows: Sequence[Mapping[str, Any]],
+                            *, family_id: str, after: bool) -> bool:
+        checker = self._item_matches_after if after else self._item_matches_before
+        for target, row in zip(targets, rows):
+            local, _snapshot, _ = self._read_target(target)
+            item = self.client.get_item(target.item_id, credential_ref=local["account"].credential_ref)
+            try:
+                actual_family_id = _family_id(item.get("family_id"))
+            except CorrectionError:
+                return False
+            if actual_family_id != family_id or not checker(target, row):
+                return False
+        return True
+
+    def _apply_family_step(self, operation_id: str, fingerprint: str,
+                           journal: dict[str, Any], family: Mapping[str, Any],
+                           targets: Sequence[Target], rows: Sequence[Mapping[str, Any]],
+                           item_ids: Sequence[str]) -> None:
+        from commerce_ops.application.channel.services import CHANNEL_WRITE_OPERATION
+        family_id = family["family_id"]
+        key = f"family:{family_id}"
+        step = journal["steps"].get(key, {})
+        current, _membership = self._read_family_state(family, targets, rows)
+        before, desired = family["before"], family["desired"]
+        desired_snapshot = {**before, **desired}
+        family_after = self._family_matches(current, desired_snapshot)
+        family_before = self._family_matches(current, before)
+        items_after = self._family_items_match(targets, rows, family_id=family_id, after=True)
+        items_before = self._family_items_match(targets, rows, family_id=family_id, after=False)
+
+        if step.get("status") in {"started", "unknown"}:
+            if family_after and items_after:
+                step["status"] = "reconciled"
+                journal["steps"][key] = step
+                self._record(operation_id, journal, action="channel.material-correction.outcome",
+                    status="reconciled", item_ids=item_ids, step_key=key)
+                return
+            raise CorrectionError("family update outcome remains unresolved; no resend was attempted")
+        if step.get("status") in {"succeeded", "reconciled"}:
+            if family_after and items_after:
+                return
+            raise CorrectionError("family or linked items drifted after a recorded update")
+        if family_after and items_after:
+            journal["steps"][key] = {"status": "reconciled", "payload_hash": sha256_json({})}
+            self._record(operation_id, journal, action="channel.material-correction.outcome",
+                status="reconciled", item_ids=item_ids, step_key=key)
+            return
+        if not family_before or not items_before:
+            raise CorrectionError("family or linked items drifted from preview")
+
+        # Re-read the exact family membership and targets immediately before its one PUT.
+        current, _membership = self._read_family_state(family, targets, rows)
+        if not self._family_matches(current, before) or not self._family_items_match(targets, rows, family_id=family_id, after=False):
+            raise CorrectionError("family or linked items drifted immediately before send")
+        first_local = self.local.read_target(targets[0].to_json())
+        self.gate.require_write_allowed(self.context, CHANNEL_WRITE_OPERATION)
+        payload = {"family_name": desired["family_name"],
+                   "attributes": [{"id": "MATERIAL", "values": [{"name": desired["material"]}]}]}
+        step = {"status": "started", "payload_hash": sha256_json(payload)}
+        journal["steps"][key] = step
+        self._record(operation_id, journal, action="channel.material-correction.send-started",
+            status="started", item_ids=item_ids, step_key=key,
+            evidence={"fingerprint": fingerprint, "targets": [{"before": before, "desired": desired}]})
+        try:
+            self.client.put_family(family_id, payload,
+                credential_ref=first_local["account"].credential_ref)
+        except Exception as exc:
+            step["status"] = "unknown"
+            step["error"] = _safe_failure_details(exc)
+            journal["steps"][key] = step
+            self._record(operation_id, journal, action="channel.material-correction.outcome",
+                status="unknown", item_ids=item_ids, step_key=key,
+                evidence={"fingerprint": fingerprint, "step_error": step["error"]})
+            current, _membership = self._read_family_state(family, targets, rows)
+            if self._family_matches(current, desired_snapshot) and self._family_items_match(targets, rows, family_id=family_id, after=True):
+                step["status"] = "reconciled"
+                journal["steps"][key] = step
+                self._record(operation_id, journal, action="channel.material-correction.outcome",
+                    status="reconciled", item_ids=item_ids, step_key=key)
+                return
+            raise CorrectionError("family update outcome is unknown; no resend was attempted") from None
+
+        current, _membership = self._read_family_state(family, targets, rows)
+        if not self._family_matches(current, desired_snapshot) or not self._family_items_match(targets, rows, family_id=family_id, after=True):
+            step["status"] = "unknown"
+            journal["steps"][key] = step
+            self._record(operation_id, journal, action="channel.material-correction.outcome",
+                status="unknown", item_ids=item_ids, step_key=key)
+            raise CorrectionError("family propagation is not yet consistent; no resend was attempted")
+        step["status"] = "succeeded"
+        journal["steps"][key] = step
+        self._record(operation_id, journal, action="channel.material-correction.outcome",
+            status="succeeded", item_ids=item_ids, step_key=key)
+
     def _audit_event(self, *, event_id: str, action: str, operation_id: str,
                      status: str, target_ids: Sequence[str], evidence: Mapping[str, Any]) -> object:
         from commerce_ops.application.audit.contracts import AuditEvent, AuditResult
@@ -389,6 +662,8 @@ class MaterialCorrectionApplication:
             change_summary={"status": status, "item_ids": list(target_ids),
                             "manifest_fingerprint": evidence.get("fingerprint"),
                             "evidence": evidence.get("targets", []),
+                            "family": evidence.get("family"),
+                            "protected_changes": evidence.get("protected_changes", []),
                             "step_error": evidence.get("step_error")},
             occurred_at=self.now(),
         )
@@ -423,7 +698,9 @@ class MaterialCorrectionApplication:
 
     def _apply_locked(self, manifest: Mapping[str, Any], *, confirmed_fingerprint: str) -> dict[str, Any]:
         unsigned = dict(manifest)
-        if unsigned.get("operation") != OPERATION or unsigned.get("schema_version") != SCHEMA_VERSION:
+        operation = unsigned.get("operation")
+        is_family = operation == FAMILY_OPERATION
+        if operation not in {OPERATION, FAMILY_OPERATION} or unsigned.get("schema_version") != SCHEMA_VERSION:
             raise CorrectionError("unsupported preview manifest")
         fingerprint = unsigned.get("fingerprint")
         if not isinstance(fingerprint, str) or fingerprint != _manifest_fingerprint(unsigned) or fingerprint != confirmed_fingerprint:
@@ -447,6 +724,15 @@ class MaterialCorrectionApplication:
                 raise CorrectionError("preview target identity is invalid")
             if row["desired"] != _desired(row["before"]):
                 raise CorrectionError("preview desired fields do not match the frozen before snapshot")
+        family = None
+        if is_family:
+            family = unsigned.get("family")
+            if (not isinstance(family, dict) or set(family) != {"family_id", "user_product_ids", "before", "desired"}
+                    or not isinstance(family.get("before"), dict)
+                    or family.get("desired") != _desired_family(family["before"])):
+                raise CorrectionError("family preview data is invalid")
+            if family["family_id"] != family["before"].get("family_id"):
+                raise CorrectionError("family preview identity mismatch")
         operation_id = fingerprint
         from commerce_ops.application.channel.services import CHANNEL_WRITE_OPERATION
         self.gate.require_write_allowed(self.context, CHANNEL_WRITE_OPERATION)
@@ -454,10 +740,10 @@ class MaterialCorrectionApplication:
         journal = self.journal.get(operation_id)
         is_new = journal is None
         journal = journal or {
-            "schema_version": SCHEMA_VERSION, "operation": OPERATION,
+            "schema_version": SCHEMA_VERSION, "operation": operation,
             "fingerprint": fingerprint, "steps": {}, "status": "prepared",
         }
-        if journal.get("fingerprint") != fingerprint or journal.get("operation") != OPERATION:
+        if journal.get("fingerprint") != fingerprint or journal.get("operation") != operation:
             raise CorrectionError("journal does not match this preview")
         self._record(operation_id, journal, action="channel.material-correction.prepared",
                      status="prepared", item_ids=item_ids)
@@ -465,16 +751,21 @@ class MaterialCorrectionApplication:
         # A new operation compares every read to the frozen preview before sending.
         # A resumed operation reconciles each durable step and never repeats a SEND.
         if is_new:
-            current = self.preview({"schema_version": SCHEMA_VERSION, "targets": [t.to_json() for t in targets]})
-            if current["targets"] != rows:
+            spec = {"schema_version": SCHEMA_VERSION, "targets": [t.to_json() for t in targets]}
+            current = self.family_preview(spec) if is_family else self.preview(spec)
+            if current["targets"] != rows or (is_family and current.get("family") != family):
                 raise CorrectionError("remote or local state changed after preview")
+
+        if is_family:
+            self._apply_family_step(operation_id, fingerprint, journal, family, targets, rows, item_ids)
 
         # Only mutate the two allowlisted item fields, once per User Product.
         groups: dict[str, list[int]] = {}
-        for index, row in enumerate(rows):
-            before = row["before"]
-            group = before["user_product_id"] or f"item:{targets[index].item_id}"
-            groups.setdefault(group, []).append(index)
+        if not is_family:
+            for index, row in enumerate(rows):
+                before = row["before"]
+                group = before["user_product_id"] or f"item:{targets[index].item_id}"
+                groups.setdefault(group, []).append(index)
         for group, indices in groups.items():
             index = indices[0]
             target, row = targets[index], rows[index]
@@ -640,14 +931,39 @@ class MaterialCorrectionApplication:
                 "description": description["plain_text"],
                 "protected_projection": protected_after,
                 "protected_projection_changed": protected_before != protected_after})
+        family_observed = None
+        if is_family:
+            family_observed, family_members = self._read_family_state(family, targets, rows)
+            if not self._family_matches(family_observed, {**family["before"], **family["desired"]}):
+                raise CorrectionError("final family verification failed")
+            if not self._family_items_match(targets, rows, family_id=family["family_id"], after=True):
+                raise CorrectionError("final family propagation verification failed")
+            before_other = _family_other_attributes(family["before"])
+            observed_other = _family_other_attributes(family_observed)
+            if before_other != observed_other:
+                protected_changes.append({"family_id": family["family_id"],
+                    "family_other_attributes_before": before_other,
+                    "family_other_attributes_observed": observed_other})
         status = "needs_review" if protected_changes else "completed"
         journal["status"] = status
         self._record(operation_id, journal, action="channel.material-correction.finalized",
                      status=status, item_ids=item_ids,
-                     evidence={"fingerprint": fingerprint, "targets": observed})
+                     evidence={"fingerprint": fingerprint, "targets": observed,
+                               "protected_changes": protected_changes,
+                               "family": ({"family_id": family["family_id"],
+                                           "user_product_ids": family_members,
+                                           "family_name": family_observed["family_name"],
+                                           "material": family_observed["material"],
+                                           "other_attributes": _family_other_attributes(family_observed)}
+                                          if is_family else None)})
         return {"operation_id": operation_id, "status": status, "item_ids": item_ids,
                 "manifest_fingerprint": fingerprint, "observed": observed,
-                "protected_changes": protected_changes}
+                "protected_changes": protected_changes,
+                **({"family": {"family_id": family["family_id"],
+                                "user_product_ids": family_members,
+                                "family_name": family_observed["family_name"],
+                                "material": family_observed["material"],
+                                "other_attributes": _family_other_attributes(family_observed)}} if is_family else {})}
 
     @staticmethod
     def _identity_matches(observed: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
@@ -781,7 +1097,7 @@ def _build_application(*, require_write: bool, manifest_path: str | Path | None 
     runtime = open_runtime(config)
     from commerce_ops.cli.channel_composition import _default_credential_resolver
     resolver = _default_credential_resolver(runtime)
-    client = MeliClient(token_provider=MercadoStringTokenProvider(resolver))
+    client = MeliFamilyClient(MeliClient(token_provider=MercadoStringTokenProvider(resolver)))
     from commerce_ops.application.channel.services import CHANNEL_WRITE_OPERATION
     context = ExecutionContext(actor=actor, source=Source.CLI,
         capabilities=capabilities_for_role(Role.ADMIN), request_id="meli-material-correction")
@@ -804,15 +1120,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     preview = sub.add_parser("preview", help="只读读取两个指定 listing 并生成私有确认清单")
     preview.add_argument("--spec", required=True)
     preview.add_argument("--manifest-out", required=True)
+    family_preview = sub.add_parser("family-preview", help="只读预览两条 listing 所属家族的一次材质修正")
+    family_preview.add_argument("--spec", required=True)
+    family_preview.add_argument("--manifest-out", required=True)
     apply = sub.add_parser("apply", help="使用冻结预览清单执行一次更新并 GET 回读")
     apply.add_argument("--manifest", required=True)
     apply.add_argument("--confirm-fingerprint", required=True)
+    family_apply = sub.add_parser("family-apply", help="应用 family-preview 生成的冻结家族清单")
+    family_apply.add_argument("--manifest", required=True)
+    family_apply.add_argument("--confirm-fingerprint", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "preview":
+        if args.command in {"preview", "family-preview"}:
             app, auth = _build_application(require_write=False)
             auth.require_system_operator()
-            manifest = app.preview(load_private_json(args.spec, maximum=MAX_SPEC_BYTES))
+            spec = load_private_json(args.spec, maximum=MAX_SPEC_BYTES)
+            manifest = app.family_preview(spec) if args.command == "family-preview" else app.preview(spec)
             write_private_json(args.manifest_out, manifest)
             print(json.dumps({"preview": True, "fingerprint": manifest["fingerprint"],
                 "targets": manifest["targets"]}, ensure_ascii=False, sort_keys=True))
@@ -820,6 +1143,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         app, auth = _build_application(require_write=True, manifest_path=args.manifest)
         auth.require_system_operator()
         manifest = load_private_json(args.manifest, maximum=MAX_MANIFEST_BYTES)
+        if args.command == "family-apply" and manifest.get("operation") != FAMILY_OPERATION:
+            raise CorrectionError("family-apply requires a family-preview manifest")
+        if args.command == "apply" and manifest.get("operation") == FAMILY_OPERATION:
+            raise CorrectionError("use family-apply for a family-preview manifest")
         result = app.apply(manifest, confirmed_fingerprint=args.confirm_fingerprint)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
