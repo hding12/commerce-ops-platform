@@ -37,6 +37,87 @@ def validate_internal_skus(values: object) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
+class BundleComponent:
+    """One concrete SKU and its per-sale quantity in a fixed bundle."""
+
+    internal_sku: str
+    quantity: int
+
+    def __post_init__(self) -> None:
+        # Reuse the established SKU token rules without introducing a second grammar.
+        validate_internal_skus((self.internal_sku,))
+        if type(self.quantity) is not int or not 1 <= self.quantity <= MAX_UNITS_PER_SALE:
+            raise ValueError("bundle component quantity must be a positive supported integer")
+
+    def to_public(self) -> dict[str, object]:
+        return {"internal_sku": self.internal_sku, "quantity": self.quantity}
+
+
+def validate_bundle_components(values: object) -> tuple[BundleComponent, ...]:
+    """Validate a non-empty, unique-SKU component sequence and return SKU-sorted values."""
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
+        raise ValueError("bundle components must be a non-empty sequence")
+    components: list[BundleComponent] = []
+    seen: set[str] = set()
+    total = 0
+    for value in values:
+        if isinstance(value, BundleComponent):
+            component = value
+        elif isinstance(value, dict) and set(value) == {"internal_sku", "quantity"}:
+            component = BundleComponent(value["internal_sku"], value["quantity"])
+        else:
+            raise ValueError("bundle component must contain internal_sku and quantity")
+        if component.internal_sku in seen:
+            raise ValueError("bundle component SKUs must be unique")
+        seen.add(component.internal_sku)
+        total += component.quantity
+        if total > MAX_UNITS_PER_SALE:
+            raise ValueError("bundle quantity is outside the supported range")
+        components.append(component)
+    if total < MIN_UNITS_PER_SALE:
+        raise ValueError("bundle total quantity must be at least two")
+    return tuple(sorted(components, key=lambda item: item.internal_sku))
+
+
+@dataclass(frozen=True, slots=True)
+class FixedBundleComposition:
+    """Immutable fixed composition for a sale spanning one or more concrete SKUs."""
+
+    components: tuple[BundleComponent, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "components", validate_bundle_components(self.components))
+
+    @property
+    def units_per_sale(self) -> int:
+        return sum(component.quantity for component in self.components)
+
+    def to_public(self) -> list[dict[str, object]]:
+        return [component.to_public() for component in self.components]
+
+    def required_base_units(self, sale_quantity: object) -> dict[str, int]:
+        return required_base_units(self.components, sale_quantity)
+
+
+def required_base_units(components: object, sale_quantity: object) -> dict[str, int]:
+    """Calculate per-SKU base units, rejecting quantities beyond the supported bound."""
+    if type(sale_quantity) is not int or sale_quantity < 0:
+        raise ValueError("sale quantity must be a non-negative integer")
+    composition = validate_bundle_components(components)
+    result: dict[str, int] = {}
+    total = 0
+    for component in composition:
+        units = component.quantity * sale_quantity
+        if units > MAX_UNITS_PER_SALE:
+            raise ValueError("required base units are outside the supported range")
+        total += units
+        if total > MAX_UNITS_PER_SALE:
+            raise ValueError("required base units are outside the supported range")
+        result[component.internal_sku] = units
+    return result
+
+
+@dataclass(frozen=True, slots=True)
 class SalesPackaging:
     packaging_id: str
     product_key: str
@@ -72,4 +153,14 @@ class SalesPackaging:
         }
 
 
-__all__ = ["MAX_UNITS_PER_SALE", "MIN_UNITS_PER_SALE", "SalesPackaging", "validate_internal_skus", "validate_units_per_sale"]
+__all__ = [
+    "MAX_UNITS_PER_SALE",
+    "MIN_UNITS_PER_SALE",
+    "BundleComponent",
+    "FixedBundleComposition",
+    "SalesPackaging",
+    "required_base_units",
+    "validate_bundle_components",
+    "validate_internal_skus",
+    "validate_units_per_sale",
+]
