@@ -62,6 +62,8 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
+from core.sales_packaging import BundleComponent
+
 from commerce_ops.application.audit import AuditEvent, AuditResult
 
 from commerce_ops.application.channel import (
@@ -109,6 +111,7 @@ from commerce_ops.application.channel import (
     plan_can_transition,
 )
 from commerce_ops.application.channel.descriptions import is_description_payload
+from commerce_ops.application.channel.fixed_bundle import components_from_public, components_to_public
 from commerce_ops.application.channel.exchange import parse_body_snapshot_kind
 from commerce_ops.application.channel.services import (
     OccupancyEffectKind,
@@ -224,6 +227,24 @@ def _require_schema(conn: sqlite3.Connection) -> None:
         (*_CHANNEL_TABLES, "schema_migrations"),
     ).fetchone()
     if int(row[0]) != len(_CHANNEL_TABLES) + 1:
+        raise _schema_not_initialized()
+
+
+_FIXED_BUNDLE_TABLES = ("fixed_bundle_plan_members", "fixed_bundle_listing_members")
+
+
+def _has_fixed_bundle_schema(conn: sqlite3.Connection) -> bool:
+    placeholders = ", ".join("?" for _ in _FIXED_BUNDLE_TABLES)
+    count = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+        f" AND name IN ({placeholders})",
+        _FIXED_BUNDLE_TABLES,
+    ).fetchone()
+    return int(count[0]) == len(_FIXED_BUNDLE_TABLES)
+
+
+def _require_fixed_bundle_schema(conn: sqlite3.Connection) -> None:
+    if not _has_fixed_bundle_schema(conn):
         raise _schema_not_initialized()
 
 
@@ -1046,6 +1067,14 @@ _PLAN_MEMBER_SELECT = (
     " FROM listing_plan_members"
 )
 
+_FIXED_BUNDLE_PLAN_MEMBER_SELECT = (
+    "SELECT plan_id, snapshot_seq, member_ordinal, sale_identity, product_key,"
+    " internal_sku, variant_key, price_clp, publish_quantity, units_per_sale,"
+    " seller_sku, packaging_id, packaging_version, packaging_name, components_json,"
+    " hero_sha256, detail_sha256s_json"
+    " FROM fixed_bundle_plan_members"
+)
+
 
 # content_json 文档键：必填五键（category_id/title/description/attributes/
 # catalog_snapshot_hash）；``variation_attributes`` 为 S7-01t 新增第六键。字段属于
@@ -1213,22 +1242,138 @@ def _decode_plan_member_row(row: sqlite3.Row) -> PlanMember:
 
 
 def _load_plan_members(
-    conn: sqlite3.Connection, plan_id: str, snapshot_seq: int
+    conn: sqlite3.Connection, plan_id: str, snapshot_seq: int, product_key: str
 ) -> tuple[PlanMember, ...]:
-    rows = conn.execute(
+    scalar_rows = conn.execute(
         _PLAN_MEMBER_SELECT
         + " WHERE plan_id = ? AND snapshot_seq = ? ORDER BY member_ordinal",
         (plan_id, snapshot_seq),
     ).fetchall()
+    bundle_rows = (
+        conn.execute(
+            _FIXED_BUNDLE_PLAN_MEMBER_SELECT
+            + " WHERE plan_id = ? AND snapshot_seq = ? ORDER BY member_ordinal",
+            (plan_id, snapshot_seq),
+        ).fetchall()
+        if _has_fixed_bundle_schema(conn) else ()
+    )
+    if scalar_rows and bundle_rows:
+        raise _corrupt_record()
+    if bundle_rows:
+        if len(bundle_rows) != 1 or _int_column(bundle_rows[0], "member_ordinal") != 1:
+            raise _corrupt_record()
+        row = bundle_rows[0]
+        if _canonical_token(row, "product_key") != product_key:
+            raise _corrupt_record()
+        components_doc = _doc_column(row, "components_json")
+        if not isinstance(components_doc, list):
+            raise _corrupt_record()
+        try:
+            components = components_from_public(components_doc)
+        except (ValueError, TypeError, InvalidArgumentError):
+            raise _corrupt_record() from None
+        normalized_doc = components_to_public(components)
+        if normalized_doc != components_doc:
+            raise _corrupt_record()
+        try:
+            _require_bundle_components_product(conn, product_key, components)
+        except ConflictError:
+            raise _corrupt_record() from None
+        try:
+            member = PlanMember(
+                internal_sku=_optional_token(row, "internal_sku"),
+                variant_key=_optional_token(row, "variant_key"),
+                price_clp=_int_column(row, "price_clp"),
+                publish_quantity=_int_column(row, "publish_quantity"),
+                units_per_sale=_int_column(row, "units_per_sale"),
+                seller_sku=_optional_token(row, "seller_sku"),
+                sale_identity=_canonical_token(row, "sale_identity"),
+                components=components,
+                packaging_kind="fixed_bundle",
+                packaging_name=_canonical_text(row, "packaging_name"),
+                hero_sha256=_optional_text(row, "hero_sha256"),
+                detail_sha256s=tuple(_decode_string_list_doc(
+                    _doc_column(row, "detail_sha256s_json"), field="detail_sha256s"
+                )),
+            )
+        except (ValueError, TypeError, InvalidArgumentError):
+            raise _corrupt_record() from None
+        config = conn.execute(
+            "SELECT product_key, name, components_json, units_per_sale, hero_sha256, detail_sha256s_json"
+            " FROM fixed_bundle_versions WHERE bundle_id = ? AND version = ?",
+            (_canonical_token(row, "packaging_id"), _int_column(row, "packaging_version")),
+        ).fetchone()
+        if config is None:
+            raise _corrupt_record()
+        try:
+            config_components = components_from_public(_parse_strict_json(config["components_json"]))
+            config_details = _parse_strict_json(config["detail_sha256s_json"])
+            if not isinstance(config_details, list):
+                raise ValueError("invalid detail refs")
+        except (ValueError, TypeError, InvalidArgumentError):
+            raise _corrupt_record() from None
+        if (
+            str(config["product_key"]) != product_key
+            or str(config["name"]) != member.packaging_name
+            or config_components != components
+            or int(config["units_per_sale"]) != member.units_per_sale
+            or config["hero_sha256"] != member.hero_sha256
+            or config_details != list(member.detail_sha256s)
+        ):
+            raise _corrupt_record()
+        _require_bundle_media_product(
+            conn, product_key, member.hero_sha256, member.detail_sha256s, corrupt=True
+        )
+        return (member,)
+
     members: list[PlanMember] = []
     seen: set[str] = set()
-    for row in rows:
+    ordinals: list[int] = []
+    for row in scalar_rows:
         member = _decode_plan_member_row(row)
         if member.internal_sku in seen:
             raise _corrupt_record()
         seen.add(member.internal_sku)
+        ordinals.append(_int_column(row, "member_ordinal"))
         members.append(member)
+    if ordinals != list(range(1, len(ordinals) + 1)):
+        raise _corrupt_record()
     return tuple(members)
+
+
+def _require_bundle_components_product(
+    conn: sqlite3.Connection, product_key: str, components: Sequence[BundleComponent]
+) -> None:
+    for component in components:
+        row = conn.execute(
+            "SELECT 1 FROM sku_assignments s"
+            " JOIN sku_product_allocations p ON p.product_id = s.product_id"
+            " WHERE s.internal_sku = ? AND p.product_key = ? LIMIT 1",
+            (component.internal_sku, product_key),
+        ).fetchone()
+        if row is None:
+            raise _conflict("bundle_component_product_mismatch")
+
+
+def _require_bundle_media_product(
+    conn: sqlite3.Connection,
+    product_key: str,
+    hero_sha256: str | None,
+    detail_sha256s: Sequence[str],
+    *,
+    corrupt: bool = False,
+) -> None:
+    for digest in ([hero_sha256] if hero_sha256 is not None else []) + list(detail_sha256s):
+        row = conn.execute(
+            "SELECT 1 FROM product_gallery_assets g"
+            " JOIN media_asset_facts f ON f.sha256 = g.sha256"
+            " WHERE g.product_key = ? AND g.sha256 = ? LIMIT 1",
+            (product_key, digest),
+        ).fetchone()
+        if row is None:
+            if corrupt:
+                raise _corrupt_record()
+            raise _conflict("fixed_bundle_media_product_mismatch")
 
 
 def _decode_plan_snapshot(
@@ -1251,6 +1396,27 @@ def _decode_plan_snapshot(
         )
         plan_id = _canonical_token(identity, "plan_id")
         snapshot_seq = _int_column(snapshot, "snapshot_seq")
+        product_key = _canonical_token(identity, "product_key")
+        members = _load_plan_members(conn, plan_id, snapshot_seq, product_key)
+        packaging_id = _optional_token(snapshot, "packaging_id")
+        packaging_version = (
+            _int_column(snapshot, "packaging_version")
+            if snapshot["packaging_version"] is not None else None
+        )
+        if not members:
+            raise _corrupt_record()
+        if members[0].packaging_kind == "fixed_bundle":
+            bundle_row = conn.execute(
+                "SELECT packaging_id, packaging_version FROM fixed_bundle_plan_members"
+                " WHERE plan_id = ? AND snapshot_seq = ?",
+                (plan_id, snapshot_seq),
+            ).fetchone()
+            if (
+                bundle_row is None
+                or _canonical_token(bundle_row, "packaging_id") != packaging_id
+                or _int_column(bundle_row, "packaging_version") != packaging_version
+            ):
+                raise _corrupt_record()
         return ListingPlan(
             plan_id=plan_id,
             channel=parse_channel(_canonical_text(identity, "channel")),
@@ -1258,7 +1424,7 @@ def _decode_plan_snapshot(
             product_key=_canonical_token(identity, "product_key"),
             source_revision_id=_canonical_token(identity, "source_revision_id"),
             listing_mode=parse_listing_mode(_canonical_text(identity, "listing_mode")),
-            members=_load_plan_members(conn, plan_id, snapshot_seq),
+            members=members,
             content=_decode_content_doc(_doc_column(snapshot, "content_json")),
             account_config_snapshot=_doc_mapping(
                 _doc_column(snapshot, "account_config_json"), field="account_config_snapshot"
@@ -1280,11 +1446,8 @@ def _decode_plan_snapshot(
             canceled_reason=_optional_free_text(snapshot, "canceled_reason"),
             canceled_by=_optional_token(snapshot, "canceled_by"),
             canceled_at=_optional_ts(snapshot, "canceled_at"),
-            packaging_id=_optional_token(snapshot, "packaging_id"),
-            packaging_version=(
-                _int_column(snapshot, "packaging_version")
-                if snapshot["packaging_version"] is not None else None
-            ),
+            packaging_id=packaging_id,
+            packaging_version=packaging_version,
         )
     except _DecodeFailure:
         raise _corrupt_record() from None
@@ -1351,6 +1514,37 @@ _PLAN_CANCEL_FIELDS = frozenset(
 )
 
 
+def _validate_fixed_bundle_plan_member(
+    conn: sqlite3.Connection, plan: ListingPlan, member: PlanMember
+) -> None:
+    if plan.packaging_id is None or plan.packaging_version is None:
+        raise _invalid_state("fixed_bundle_packaging_identity_missing")
+    row = conn.execute(
+        "SELECT product_key, name, components_json, units_per_sale, hero_sha256, detail_sha256s_json"
+        " FROM fixed_bundle_versions WHERE bundle_id = ? AND version = ?",
+        (plan.packaging_id, plan.packaging_version),
+    ).fetchone()
+    if row is None:
+        raise _not_found("packaging_id", "fixed_bundle_version_not_found")
+    try:
+        configured = components_from_public(_parse_strict_json(row["components_json"]))
+    except (ValueError, TypeError, InvalidArgumentError):
+        raise _corrupt_record() from None
+    if (
+        str(row["product_key"]) != plan.product_key
+        or str(row["name"]) != member.packaging_name
+        or configured != member.components
+        or int(row["units_per_sale"]) != member.units_per_sale
+        or row["hero_sha256"] != member.hero_sha256
+        or _parse_strict_json(row["detail_sha256s_json"]) != list(member.detail_sha256s)
+    ):
+        raise _conflict("fixed_bundle_plan_snapshot_mismatch")
+    _require_bundle_components_product(conn, plan.product_key, member.components)
+    _require_bundle_media_product(
+        conn, plan.product_key, member.hero_sha256, member.detail_sha256s
+    )
+
+
 class SQLiteListingPlanRepository:
     """Listing Plan 持久化：身份行 + **追加式不可变快照** + 每快照成员行。
 
@@ -1399,7 +1593,11 @@ class SQLiteListingPlanRepository:
         _require_product(conn, plan.product_key)
         _require_revision(conn, plan.product_key, plan.source_revision_id)
         for member in plan.members:
-            _require_assigned(conn, member.internal_sku)
+            if member.packaging_kind == "fixed_bundle":
+                _require_fixed_bundle_schema(conn)
+                _validate_fixed_bundle_plan_member(conn, plan, member)
+            else:
+                _require_assigned(conn, member.internal_sku)
         if plan.status is not ListingPlanStatus.DRAFT:
             raise _invalid_state("plan_first_snapshot_not_draft")
         conn.execute(
@@ -1427,6 +1625,10 @@ class SQLiteListingPlanRepository:
     def _insert_snapshot(
         self, conn: sqlite3.Connection, plan: ListingPlan, *, snapshot_seq: int
     ) -> None:
+        for member in plan.members:
+            if member.packaging_kind == "fixed_bundle":
+                _require_fixed_bundle_schema(conn)
+                _validate_fixed_bundle_plan_member(conn, plan, member)
         payload = plan.frozen_payload
         conn.execute(
             "INSERT INTO listing_plan_snapshots"
@@ -1464,23 +1666,42 @@ class SQLiteListingPlanRepository:
             ),
         )
         for ordinal, member in enumerate(plan.members, start=1):
-            conn.execute(
-                "INSERT INTO listing_plan_members"
-                " (plan_id, snapshot_seq, member_ordinal, internal_sku, variant_key,"
-                "  price_clp, publish_quantity, units_per_sale, seller_sku)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    plan.plan_id,
-                    snapshot_seq,
-                    ordinal,
-                    member.internal_sku,
-                    member.variant_key,
-                    member.price_clp,
-                    member.publish_quantity,
-                    member.units_per_sale,
-                    member.seller_sku,
-                ),
-            )
+            if member.packaging_kind == "fixed_bundle":
+                if plan.packaging_id is None or plan.packaging_version is None:
+                    raise _invalid_state("fixed_bundle_packaging_identity_missing")
+                conn.execute(
+                    "INSERT INTO fixed_bundle_plan_members"
+                    " (plan_id, snapshot_seq, member_ordinal, sale_identity, product_key,"
+                    "  internal_sku, variant_key, price_clp, publish_quantity, units_per_sale,"
+                    "  seller_sku, packaging_id, packaging_version, packaging_name, components_json,"
+                    "  hero_sha256, detail_sha256s_json)"
+                    " VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        plan.plan_id, snapshot_seq, ordinal, member.sale_identity, plan.product_key,
+                        member.price_clp, member.publish_quantity, member.units_per_sale,
+                        member.seller_sku, plan.packaging_id, plan.packaging_version,
+                        member.packaging_name, _doc_text(components_to_public(member.components)),
+                        member.hero_sha256, _doc_text(list(member.detail_sha256s)),
+                    ),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO listing_plan_members"
+                    " (plan_id, snapshot_seq, member_ordinal, internal_sku, variant_key,"
+                    "  price_clp, publish_quantity, units_per_sale, seller_sku)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        plan.plan_id,
+                        snapshot_seq,
+                        ordinal,
+                        member.internal_sku,
+                        member.variant_key,
+                        member.price_clp,
+                        member.publish_quantity,
+                        member.units_per_sale,
+                        member.seller_sku,
+                    ),
+                )
 
     def save(self, previous: ListingPlan, current: ListingPlan) -> ListingPlan:
         """乐观 CAS 追加新快照：存行最新快照 == previous；只接受合法变化。"""
@@ -1651,6 +1872,10 @@ class SQLiteListingPlanRepository:
                 conn.execute(
                     "DELETE FROM listing_plan_members WHERE plan_id = ?", (cleaned,)
                 )
+                if _has_fixed_bundle_schema(conn):
+                    conn.execute(
+                        "DELETE FROM fixed_bundle_plan_members WHERE plan_id = ?", (cleaned,)
+                    )
                 conn.execute(
                     "DELETE FROM listing_plan_snapshots WHERE plan_id = ?", (cleaned,)
                 )
@@ -1682,6 +1907,13 @@ _LISTING_ALIASED_SELECT = (
 _LISTING_MEMBER_SELECT = (
     "SELECT channel_account_key, listing_key, member_key, product_key, variant_key,"
     " internal_sku, seller_sku, external_variant_id FROM channel_listing_members"
+)
+
+_FIXED_BUNDLE_LISTING_MEMBER_SELECT = (
+    "SELECT channel_account_key, listing_key, member_key, product_key, internal_sku,"
+    " variant_key, sale_identity, seller_sku, external_variant_id, packaging_id,"
+    " packaging_version, packaging_name, components_json, source_plan_id,"
+    " source_snapshot_seq, mapping_fingerprint FROM fixed_bundle_listing_members"
 )
 
 
@@ -1718,13 +1950,27 @@ def _decode_listing_row(conn: sqlite3.Connection, row: sqlite3.Row) -> ChannelLi
     try:
         account_key = _canonical_token(row, "channel_account_key")
         listing_key = _canonical_token(row, "listing_key")
-        member_rows = conn.execute(
+        scalar_rows = conn.execute(
             _LISTING_MEMBER_SELECT
             + " WHERE channel_account_key = ? AND listing_key = ?"
             + " ORDER BY member_key",
             (account_key, listing_key),
         ).fetchall()
-        members = _ListingMembers.decode(member_rows)
+        bundle_rows = (
+            conn.execute(
+                _FIXED_BUNDLE_LISTING_MEMBER_SELECT
+                + " WHERE channel_account_key = ? AND listing_key = ?"
+                + " ORDER BY member_key",
+                (account_key, listing_key),
+            ).fetchall()
+            if _has_fixed_bundle_schema(conn) else ()
+        )
+        if scalar_rows and bundle_rows:
+            raise _corrupt_record()
+        members = (
+            _ListingMembers.decode(scalar_rows)
+            if scalar_rows else _decode_fixed_bundle_listing_members(conn, bundle_rows, row)
+        )
         return ChannelListing(
             listing_key=listing_key,
             channel=parse_channel(_canonical_text(row, "channel")),
@@ -1748,6 +1994,122 @@ def _decode_listing_row(conn: sqlite3.Connection, row: sqlite3.Row) -> ChannelLi
         raise _corrupt_record() from exc
 
 
+def _bundle_mapping_document(
+    *, product_key: str, listing_key: str, member_key: str, sale_identity: str,
+    packaging_id: str, packaging_version: int, packaging_name: str,
+    components: Sequence[BundleComponent], plan_id: str, snapshot_seq: int,
+    hero_sha256: str | None, detail_sha256s: Sequence[str],
+) -> dict[str, object]:
+    return {
+        "product_key": product_key,
+        "listing_key": listing_key,
+        "member_key": member_key,
+        "sale_identity": sale_identity,
+        "packaging_id": packaging_id,
+        "packaging_version": packaging_version,
+        "packaging_name": packaging_name,
+        "components": components_to_public(components),
+        "hero_sha256": hero_sha256,
+        "detail_sha256s": list(detail_sha256s),
+        "plan_id": plan_id,
+        "snapshot_seq": snapshot_seq,
+    }
+
+
+def _bundle_mapping_fingerprint(**values: object) -> str:
+    return hashlib.sha256(canonical_json_bytes(values)).hexdigest()
+
+
+def _decode_fixed_bundle_listing_members(
+    conn: sqlite3.Connection, rows: Sequence[sqlite3.Row], listing_row: sqlite3.Row
+) -> tuple[ListingMember, ...]:
+    members: list[ListingMember] = []
+    for row in rows:
+        try:
+            account_key = _canonical_token(row, "channel_account_key")
+            listing_key = _canonical_token(row, "listing_key")
+            member_key = _canonical_token(row, "member_key")
+            product_key = _canonical_token(row, "product_key")
+            sale_identity = _canonical_token(row, "sale_identity")
+            packaging_id = _canonical_token(row, "packaging_id")
+            packaging_version = _int_column(row, "packaging_version")
+            packaging_name = _canonical_text(row, "packaging_name")
+            plan_id = _canonical_token(row, "source_plan_id")
+            snapshot_seq = _int_column(row, "source_snapshot_seq")
+            if (
+                account_key != _canonical_token(listing_row, "channel_account_key")
+                or listing_key != _canonical_token(listing_row, "listing_key")
+                or product_key != _canonical_token(listing_row, "product_key")
+                or plan_id != _canonical_token(listing_row, "created_from_plan_id")
+            ):
+                raise _corrupt_record()
+            components_doc = _doc_column(row, "components_json")
+            if not isinstance(components_doc, list):
+                raise _corrupt_record()
+            components = components_from_public(components_doc)
+            if components_to_public(components) != components_doc:
+                raise _corrupt_record()
+            _require_bundle_components_product(conn, product_key, components)
+            identity = conn.execute(
+                _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            snapshot = conn.execute(
+                _PLAN_SNAPSHOT_SELECT
+                + " WHERE plan_id = ? AND snapshot_seq = ? AND status = 'confirmed'",
+                (plan_id, snapshot_seq),
+            ).fetchone()
+            if identity is None or snapshot is None:
+                raise _corrupt_record()
+            if _canonical_token(identity, "product_key") != product_key:
+                raise _corrupt_record()
+            plan_members = _load_plan_members(conn, plan_id, snapshot_seq, product_key)
+            if len(plan_members) != 1 or plan_members[0].packaging_kind != "fixed_bundle":
+                raise _corrupt_record()
+            plan_member = plan_members[0]
+            if (
+                _optional_token(snapshot, "packaging_id") != packaging_id
+                or snapshot["packaging_version"] != packaging_version
+                or plan_member.sale_identity != sale_identity
+                or plan_member.components != components
+                or plan_member.packaging_name != packaging_name
+                or plan_member.seller_sku != _optional_token(row, "seller_sku")
+            ):
+                raise _corrupt_record()
+            _require_bundle_media_product(
+                conn, product_key, plan_member.hero_sha256, plan_member.detail_sha256s,
+                corrupt=True,
+            )
+            mapping = _bundle_mapping_document(
+                product_key=product_key, listing_key=listing_key, member_key=member_key,
+                sale_identity=sale_identity, packaging_id=packaging_id,
+                packaging_version=packaging_version, packaging_name=packaging_name,
+                components=components, plan_id=plan_id, snapshot_seq=snapshot_seq,
+                hero_sha256=plan_member.hero_sha256,
+                detail_sha256s=plan_member.detail_sha256s,
+            )
+            if _canonical_token(row, "mapping_fingerprint") != _bundle_mapping_fingerprint(**mapping):
+                raise _corrupt_record()
+            members.append(ListingMember(
+                member_key=member_key,
+                product_key=product_key,
+                variant_key=_optional_token(row, "variant_key"),
+                internal_sku=_optional_token(row, "internal_sku"),
+                seller_sku=_optional_token(row, "seller_sku"),
+                external_variant_id=_optional_token(row, "external_variant_id"),
+                sale_identity=sale_identity,
+                components=components,
+                packaging_kind="fixed_bundle",
+                packaging_name=packaging_name,
+            ))
+        except _DecodeFailure:
+            raise
+        except (ValueError, TypeError, InvalidArgumentError, ConflictError, InvalidStateError) as exc:
+            raise _corrupt_record() from exc
+    if len(members) > 1:
+        raise _corrupt_record()
+    return tuple(members)
+
+
 def _load_listing(
     conn: sqlite3.Connection, account_key: str, listing_key: str
 ) -> ChannelListing | None:
@@ -1761,6 +2123,62 @@ def _load_listing(
     return _decode_listing_row(conn, row)
 
 
+def _confirmed_bundle_source(
+    conn: sqlite3.Connection, listing: ChannelListing, member: ListingMember
+) -> tuple[int, str, int, str, str | None, tuple[str, ...]]:
+    identity = conn.execute(
+        _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?", (listing.created_from_plan_id,)
+    ).fetchone()
+    if identity is None:
+        raise _not_found("plan_id", "plan_not_found")
+    if (
+        _canonical_token(identity, "product_key") != listing.product_key
+        or _canonical_token(identity, "channel_account_key") != listing.channel_account_key
+        or _canonical_text(identity, "channel") != listing.channel.value
+        or _canonical_text(identity, "listing_mode") != listing.listing_mode.value
+        or _canonical_token(identity, "source_revision_id") != listing.source_revision_id
+    ):
+        raise _conflict("fixed_bundle_listing_plan_binding_mismatch")
+    rows = conn.execute(
+        _PLAN_SNAPSHOT_SELECT
+        + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
+        (listing.created_from_plan_id,),
+    ).fetchall()
+    if len(rows) != 1:
+        raise _invalid_state("confirmed_plan_snapshot_ambiguous")
+    snapshot = rows[0]
+    seq = _int_column(snapshot, "snapshot_seq")
+    package_id = _optional_token(snapshot, "packaging_id")
+    package_version = (
+        _int_column(snapshot, "packaging_version")
+        if snapshot["packaging_version"] is not None else None
+    )
+    if package_id is None or package_version is None:
+        raise _conflict("fixed_bundle_plan_packaging_missing")
+    plan_members = _load_plan_members(
+        conn, listing.created_from_plan_id, seq, listing.product_key
+    )
+    if len(plan_members) != 1 or plan_members[0].packaging_kind != "fixed_bundle":
+        raise _conflict("fixed_bundle_plan_member_missing")
+    plan_member = plan_members[0]
+    if (
+        plan_member.sale_identity != member.sale_identity
+        or plan_member.components != member.components
+        or plan_member.packaging_name != member.packaging_name
+        or plan_member.seller_sku != member.seller_sku
+    ):
+        raise _conflict("fixed_bundle_listing_member_mismatch")
+    _require_bundle_components_product(conn, listing.product_key, member.components)
+    _require_bundle_media_product(
+        conn, listing.product_key, plan_member.hero_sha256, plan_member.detail_sha256s
+    )
+    return (
+        seq, package_id, package_version,
+        _doc_text(components_to_public(member.components)),
+        plan_member.hero_sha256, plan_member.detail_sha256s,
+    )
+
+
 # ---------------------------------------------------------------- conn 级写辅助
 # （S6-04C SQLiteChannelStore 与窄 Repository 共用；调用方必须在单个事务内。）
 
@@ -1771,8 +2189,15 @@ def _insert_listing_row(conn: sqlite3.Connection, listing: ChannelListing) -> No
     _require_plan_exists(conn, listing.created_from_plan_id)
     _require_product(conn, listing.product_key)
     _require_revision(conn, listing.product_key, listing.source_revision_id)
+    bundle_source: dict[str, tuple[int, str, int, str, str | None, tuple[str, ...]]] = {}
     for member in listing.members:
-        _require_assigned(conn, member.internal_sku)
+        if member.packaging_kind == "fixed_bundle":
+            _require_fixed_bundle_schema(conn)
+            if member.external_variant_id is not None:
+                raise _invalid_state("listing_external_variant_id_on_create")
+            bundle_source[member.member_key] = _confirmed_bundle_source(conn, listing, member)
+        else:
+            _require_assigned(conn, member.internal_sku)
     if listing.external_listing_id is not None:
         raise _invalid_state("listing_external_id_on_create")
     conn.execute(
@@ -1797,21 +2222,54 @@ def _insert_listing_row(conn: sqlite3.Connection, listing: ChannelListing) -> No
         ),
     )
     for member in listing.members:
-        conn.execute(
-            "INSERT INTO channel_listing_members"
-            " (channel_account_key, listing_key, member_key, product_key,"
-            "  variant_key, internal_sku, seller_sku, external_variant_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-            (
-                listing.channel_account_key,
-                listing.listing_key,
-                member.member_key,
-                member.product_key,
-                member.variant_key,
-                member.internal_sku,
-                member.seller_sku,
-            ),
-        )
+        if member.packaging_kind == "fixed_bundle":
+            (snapshot_seq, packaging_id, packaging_version, components_json,
+             hero_sha256, detail_sha256s) = bundle_source[member.member_key]
+            mapping = _bundle_mapping_document(
+                product_key=member.product_key,
+                listing_key=listing.listing_key,
+                member_key=member.member_key,
+                sale_identity=member.sale_identity,
+                packaging_id=packaging_id,
+                packaging_version=packaging_version,
+                packaging_name=member.packaging_name,
+                components=member.components,
+                plan_id=listing.created_from_plan_id,
+                snapshot_seq=snapshot_seq,
+                hero_sha256=hero_sha256,
+                detail_sha256s=detail_sha256s,
+            )
+            conn.execute(
+                "INSERT INTO fixed_bundle_listing_members"
+                " (channel_account_key, listing_key, member_key, product_key, internal_sku,"
+                "  variant_key, sale_identity, seller_sku, external_variant_id, packaging_id,"
+                "  packaging_version, packaging_name, components_json, source_plan_id,"
+                "  source_snapshot_seq, mapping_fingerprint)"
+                " VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    listing.channel_account_key, listing.listing_key, member.member_key,
+                    member.product_key, member.sale_identity, member.seller_sku,
+                    packaging_id, packaging_version, member.packaging_name, components_json,
+                    listing.created_from_plan_id, snapshot_seq,
+                    _bundle_mapping_fingerprint(**mapping),
+                ),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO channel_listing_members"
+                " (channel_account_key, listing_key, member_key, product_key,"
+                "  variant_key, internal_sku, seller_sku, external_variant_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    listing.channel_account_key,
+                    listing.listing_key,
+                    member.member_key,
+                    member.product_key,
+                    member.variant_key,
+                    member.internal_sku,
+                    member.seller_sku,
+                ),
+            )
 
 
 def _update_listing_row(
@@ -1834,8 +2292,13 @@ def _update_listing_row(
         old = previous_by_key[member.member_key]
         if old.external_variant_id == member.external_variant_id:
             continue
+        table = (
+            "fixed_bundle_listing_members"
+            if member.packaging_kind == "fixed_bundle"
+            else "channel_listing_members"
+        )
         conn.execute(
-            "UPDATE channel_listing_members SET external_variant_id = ?"
+            f"UPDATE {table} SET external_variant_id = ?"
             " WHERE channel_account_key = ? AND listing_key = ?"
             " AND member_key = ?",
             (
@@ -1845,6 +2308,76 @@ def _update_listing_row(
                 member.member_key,
             ),
         )
+
+
+def resolve_confirmed_bundle_mapping(
+    conn: sqlite3.Connection,
+    channel_account_key: object,
+    external_listing_id: object,
+    external_variant_id: object | None,
+) -> Mapping[str, object] | None:
+    """Resolve one confirmed bundle mapping using the caller's open transaction."""
+    account_key = _clean_key(channel_account_key, field="channel_account_key")
+    external_listing = _clean_key(external_listing_id, field="external_listing_id")
+    external_variant = (
+        _clean_key(external_variant_id, field="external_variant_id")
+        if external_variant_id is not None else None
+    )
+    _require_schema(conn)
+    _require_fixed_bundle_schema(conn)
+    rows = conn.execute(
+        _LISTING_SELECT
+        + " WHERE channel_account_key = ? AND external_listing_id = ?"
+        + " ORDER BY listing_key",
+        (account_key, external_listing),
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise _conflict("external_listing_identity_ambiguous")
+    listing = _decode_listing_row(conn, rows[0])
+    if len(listing.members) != 1 or listing.members[0].packaging_kind != "fixed_bundle":
+        return None
+    member = listing.members[0]
+    stored = conn.execute(
+        _FIXED_BUNDLE_LISTING_MEMBER_SELECT
+        + " WHERE channel_account_key = ? AND listing_key = ? AND member_key = ?",
+        (account_key, listing.listing_key, member.member_key),
+    ).fetchone()
+    if stored is None:
+        raise _corrupt_record()
+    if external_variant is None:
+        if member.external_variant_id is not None:
+            raise _conflict("external_variant_identity_required")
+    elif member.external_variant_id != external_variant:
+        raise _conflict("external_variant_identity_mismatch")
+    source_plan_id = _canonical_token(stored, "source_plan_id")
+    source_snapshot_seq = _int_column(stored, "source_snapshot_seq")
+    source_members = _load_plan_members(
+        conn, source_plan_id, source_snapshot_seq, member.product_key
+    )
+    if len(source_members) != 1 or source_members[0].packaging_kind != "fixed_bundle":
+        raise _corrupt_record()
+    source_member = source_members[0]
+    return {
+        "channel_account_key": account_key,
+        "external_listing_id": external_listing,
+        "external_variant_id": member.external_variant_id,
+        "sale_identity": member.sale_identity,
+        "packaging_id": _canonical_token(stored, "packaging_id"),
+        "packaging_version": _int_column(stored, "packaging_version"),
+        "packaging_name": member.packaging_name,
+        "components": components_to_public(member.components),
+        "hero_sha256": source_member.hero_sha256,
+        "detail_sha256s": list(source_member.detail_sha256s),
+        "listing_key": listing.listing_key,
+        "member_key": member.member_key,
+        "plan_id": source_plan_id,
+        "snapshot_seq": source_snapshot_seq,
+        "mapping_fingerprint": _canonical_token(stored, "mapping_fingerprint"),
+        "product_key": member.product_key,
+        "seller_sku": member.effective_seller_sku,
+    }
 
 
 class SQLiteChannelListingRepository:
@@ -1957,6 +2490,23 @@ class SQLiteChannelListingRepository:
         try:
             _require_schema(conn)
             return _load_listing(conn, account_key, cleaned)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_confirmed_bundle_mapping(
+        self,
+        channel_account_key: object,
+        external_listing_id: object,
+        external_variant_id: object | None,
+    ) -> Mapping[str, object] | None:
+        """Resolve only a uniquely confirmed fixed-bundle remote listing identity."""
+        conn = self._database.connect()
+        try:
+            return resolve_confirmed_bundle_mapping(
+                conn, channel_account_key, external_listing_id, external_variant_id
+            )
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -4094,6 +4644,15 @@ class SQLiteChannelStore:
     ) -> ChannelListing | None:
         return self._listings.get(channel_account_key, listing_key)
 
+    def get_confirmed_bundle_mapping(
+        self, channel_account_key: str, external_listing_id: str,
+        external_variant_id: str | None,
+    ) -> Mapping[str, object] | None:
+        """Resolve a confirmed immutable bundle mapping by remote listing identity."""
+        return self._listings.get_confirmed_bundle_mapping(
+            channel_account_key, external_listing_id, external_variant_id
+        )
+
     def get_confirmed_member_packaging(
         self, channel_account_key: str, listing_key: str, member_key: str,
     ) -> Mapping[str, object] | None:
@@ -4857,6 +5416,10 @@ class SQLiteChannelStore:
                 conn.execute(
                     "DELETE FROM listing_plan_members WHERE plan_id = ?", (cleaned,)
                 )
+                if _has_fixed_bundle_schema(conn):
+                    conn.execute(
+                        "DELETE FROM fixed_bundle_plan_members WHERE plan_id = ?", (cleaned,)
+                    )
                 conn.execute(
                     "DELETE FROM listing_plan_snapshots WHERE plan_id = ?", (cleaned,)
                 )
