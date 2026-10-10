@@ -20,6 +20,7 @@ from commerce_ops.application.contracts.errors import (
     ConfigurationError, ConflictError, IdempotencyConflictError, InvalidArgumentError,
     InvalidStateError, NotFoundError,
 )
+from commerce_ops.application.sales.bundle_facts import SalesBundleFacts
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 from commerce_ops.infrastructure.sqlite._time import encode_datetime
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
@@ -464,6 +465,34 @@ class SQLiteSalesRepository:
         ).fetchall()
         keys = ["item_id", "variation_id", "internal_sku", "reason_code", "status", *[x for x in projected if x != "internal_sku"]]
         item_facts = [{key: row[index] for index, key in enumerate(keys)} for row in rows]
+        bundle_facts_available = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_bundle_facts'"
+        ).fetchone() is not None
+        if bundle_facts_available:
+            for fact in item_facts:
+                bundle = conn.execute(
+                    "SELECT facts_fingerprint,facts_json,product_key,hero_sha256,detail_sha256s_json "
+                    "FROM sales_inventory_bundle_facts WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
+                    (account, order_id, fact["item_id"], fact["variation_id"] or ""),
+                ).fetchone()
+                if bundle is None:
+                    continue
+                decoded = SalesBundleFacts.from_json(str(bundle[1]))
+                if decoded.to_json() != bundle[1] or decoded.fingerprint != bundle[0]:
+                    raise ValueError("stored bundle facts fingerprint is invalid")
+                detail_hashes = json.loads(str(bundle[4]))
+                if (not isinstance(detail_hashes, list)
+                        or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                               for value in detail_hashes)):
+                    raise ValueError("stored bundle media references are invalid")
+                hero_hash = bundle[3]
+                if hero_hash is not None and (
+                    not isinstance(hero_hash, str) or re.fullmatch(r"[0-9a-f]{64}", hero_hash) is None
+                ):
+                    raise ValueError("stored bundle hero reference is invalid")
+                fact["bundle_facts"] = decoded.to_dict()
+                fact["bundle_product_key"] = str(bundle[2])
+                fact["bundle_media_sha256s"] = ([hero_hash] if hero_hash else []) + detail_hashes
         issues = [{"item_id": fact["item_id"], "variation_id": fact["variation_id"],
                    "internal_sku": fact["internal_sku"], "reason_code": fact["reason_code"]}
                   for fact in item_facts if fact["status"] != "applied"]

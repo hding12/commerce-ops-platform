@@ -557,6 +557,61 @@ if (root) {
     }
     parent.append(section);
   }
+  function renderInventoryBundleLines(items, parent) {
+    const bundles = (Array.isArray(items) ? items : []).filter((item) =>
+      item?.bundle_facts && Array.isArray(item.bundle_facts.components));
+    for (const item of bundles) {
+      const facts = item.bundle_facts;
+      const section = document.createElement("section");
+      section.className = "sales-bundle-fulfillment";
+      const heading = document.createElement("h4");
+      heading.textContent = "固定组合配货（成交冻结组成）";
+      section.append(heading);
+      const summary = document.createElement("p");
+      summary.className = "sales-subline";
+      const issued = Number.isInteger(item.issue_quantity) ? String(item.issue_quantity) + " 件" : "件数未知";
+      const cost = facts.total_cost_clp == null ? "成本未知" : "组合成本 " + text(facts.total_cost_clp);
+      summary.textContent = text(facts.name, "固定组合") + " · 购买 " + text(facts.sold_quantity)
+        + " 套 · 库存扣账 " + issued + " · " + cost;
+      section.append(summary);
+      const list = document.createElement("ul");
+      list.className = "sales-bundle-components";
+      const costs = Array.isArray(facts.component_costs) ? facts.component_costs : [];
+      for (const [index, component] of facts.components.entries()) {
+        const row = document.createElement("li");
+        const needed = Number(component?.quantity) * Number(facts.sold_quantity);
+        const title = document.createElement("strong");
+        title.textContent = text(component?.internal_sku, "SKU 待核对") + "：每套 "
+          + text(component?.quantity) + " 件，实际配货 "
+          + (Number.isInteger(needed) ? String(needed) : "未知") + " 件";
+        row.append(title);
+        const costFact = costs[index];
+        const costLine = document.createElement("span");
+        costLine.textContent = costFact?.amount_clp == null || !Number.isInteger(needed)
+          ? "单件成本未知" : "单件成本 " + text(costFact.amount_clp) + " · 本行 " + text(costFact.amount_clp * needed);
+        row.append(costLine);
+        list.append(row);
+      }
+      section.append(list);
+      const media = Array.isArray(item.bundle_media_sha256s) ? item.bundle_media_sha256s : [];
+      if (item.bundle_product_key && media.length) {
+        const gallery = document.createElement("div");
+        gallery.className = "sales-bundle-media";
+        for (const [index, sha] of media.entries()) {
+          if (typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) continue;
+          const image = document.createElement("img");
+          image.src = apiUrl("/api/v1/products/" + encodeURIComponent(item.bundle_product_key) + "/gallery/" + sha);
+          image.alt = text(facts.name, "固定组合") + (index === 0 ? "主图" : "详情图 " + index);
+          image.loading = "lazy";
+          image.referrerPolicy = "no-referrer";
+          image.addEventListener("error", () => { image.replaceWith(document.createTextNode("组合图片暂不可读取")); }, { once: true });
+          gallery.append(image);
+        }
+        if (gallery.childElementCount) section.append(gallery);
+      }
+      parent.append(section);
+    }
+  }
   async function fetchOrderDetailCached(orderId) {
     const cacheKey = `${state.accountKey}:${orderId}`;
     if (state.orderDetailCache.has(cacheKey)) return state.orderDetailCache.get(cacheKey);
@@ -594,6 +649,7 @@ if (root) {
     unmatchedHost.replaceChildren();
     for (const { orderId, order } of details) {
       if (order) renderInventoryPackLines(order.inventory_status?.items, order.item_rows, unmatchedHost, orderId);
+      if (order) renderInventoryBundleLines(order.inventory_status?.items, unmatchedHost);
     }
     statusNode.textContent = "";
   }
@@ -1021,6 +1077,7 @@ if (root) {
       const orderDetail = detail?.order || order;
       renderItems(orderDetail.item_rows, target, orderDetail.inventory_status?.items, orderDetail.order_id);
       renderInventoryPackLines(orderDetail.inventory_status?.items, orderDetail.item_rows, target, orderDetail.order_id);
+      renderInventoryBundleLines(orderDetail.inventory_status?.items, target);
       const shipment = detail?.shipment;
       if (shipment) {
         const section = document.createElement("div");

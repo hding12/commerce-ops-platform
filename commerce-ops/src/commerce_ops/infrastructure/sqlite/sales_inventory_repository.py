@@ -34,6 +34,7 @@ from commerce_ops.application.sales.inventory import (
     SalesInventoryService,
     SalesInventoryWriteGate,
 )
+from commerce_ops.application.sales.bundle_facts import SalesBundleFacts
 from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 from commerce_ops.infrastructure.sqlite._time import decode_datetime, encode_datetime
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
@@ -49,6 +50,7 @@ from commerce_ops.infrastructure.sqlite.inventory_repository import (
     SQLiteInventoryLedgerRepository,
 )
 from commerce_ops.infrastructure.sqlite.allocation_repository import _allocation_rows_for_sku
+from commerce_ops.infrastructure.sqlite.channel_repository import resolve_confirmed_bundle_mapping
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 _REFUND_SIGNAL_RE = re.compile(r"refund|charge.?back|return|reclaim|cancel|canceled|cancelled", re.I)
@@ -235,6 +237,7 @@ class SQLiteSalesInventoryRepository:
                     order_eligibility = ("pending", "duplicate_item_identity")
 
                 before = self._state_signature(conn, account, order)
+                bundle_facts_before = _bundle_fact_count(conn, account, order)
                 for item in items:
                     identity = (account, order, item["item_id"], item["variation_id"])
                     occurrences = sum(1 for other in items
@@ -252,6 +255,14 @@ class SQLiteSalesInventoryRepository:
                     if prior_item is not None and prior_item[5] is not None:
                         # A completed sale keeps its original mapping and cost facts.
                         # Later channel/package edits never rewrite a frozen order.
+                        continue
+                    if self._process_bundle_order_item(
+                        conn, account=account, order=order, item=item,
+                        identity=identity, prior_item=prior_item, occurrences=occurrences,
+                        eligibility=order_eligibility,
+                        sale_time=_sale_time(order_row["date_closed"], order_row["date_created"]),
+                        now=now, updated_at=updated_at,
+                    ):
                         continue
                     mapping, mapping_reason = _map_listing_member(
                         conn, account=account, item_id=item["item_id"],
@@ -348,13 +359,212 @@ class SQLiteSalesInventoryRepository:
                 )
                 result = SalesInventoryResult(account, order, order_status,
                                               counts["applied"], counts["pending"], counts["needs_review"])
-                if before != self._state_signature(conn, account, order) or prior_order is None:
+                if (before != self._state_signature(conn, account, order) or prior_order is None
+                        or bundle_facts_before != _bundle_fact_count(conn, account, order)):
                     self._append_audit(conn, audit_event_factory, order_hash, result, now)
                 return result
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    def _process_bundle_order_item(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        account: str,
+        order: str,
+        item: Mapping[str, Any],
+        identity: tuple[str, str, str, str],
+        prior_item: sqlite3.Row | None,
+        occurrences: int,
+        eligibility: tuple[str, str],
+        sale_time: str | None,
+        now: datetime,
+        updated_at: str,
+    ) -> bool:
+        """Handle a confirmed fixed bundle within the enclosing order transaction."""
+        facts_row = _load_bundle_fact_row(conn, identity)
+        facts: SalesBundleFacts | None = None
+        mapping: Mapping[str, object] | None = None
+        if facts_row is not None:
+            facts, mapping = _decode_bundle_fact_row(facts_row, identity, item["quantity"])
+        else:
+            try:
+                mapping = resolve_confirmed_bundle_mapping(
+                    conn, account, item["item_id"], item["variation_id"] or None
+                )
+            except ConflictError as exc:
+                reason = exc.details.get("reason") if isinstance(exc.details, Mapping) else None
+                safe_reason = reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,80}", reason) else "conflict"
+                _upsert_pending_bundle(
+                    self._upsert_pending, conn, identity, prior_item, item["quantity"],
+                    ("pending", f"bundle_mapping_{safe_reason}"), updated_at,
+                )
+                return True
+            if mapping is None:
+                return False
+
+        if not _fixed_bundle_sales_schema_available(conn):
+            _upsert_pending_bundle(self._upsert_pending, conn, identity, prior_item, item["quantity"],
+                                   ("pending", "bundle_sales_schema_unavailable"), updated_at,
+                                   mapping=mapping)
+            return True
+        if occurrences != 1:
+            _upsert_pending_bundle(self._upsert_pending, conn, identity, prior_item, item["quantity"],
+                                   ("pending", "duplicate_item_identity"), updated_at,
+                                   mapping=mapping)
+            return True
+        if eligibility[0] != "eligible":
+            _upsert_pending_bundle(self._upsert_pending, conn, identity, prior_item, item["quantity"], eligibility,
+                                   updated_at, mapping=mapping, facts=facts, sale_time=sale_time)
+            return True
+        quantity = item["quantity"]
+        if quantity <= 0:
+            _upsert_pending_bundle(self._upsert_pending, conn, identity, prior_item, quantity,
+                                   ("pending", "invalid_quantity"), updated_at,
+                                   mapping=mapping, facts=facts, sale_time=sale_time)
+            return True
+
+        if facts is None:
+            assert mapping is not None
+            facts = self._create_bundle_facts(conn, mapping, quantity, sale_time)
+            mapping = dict(mapping)
+            mapping["mapping_fingerprint"] = _hash_doc([
+                mapping.get("mapping_fingerprint"), facts.fingerprint,
+                mapping.get("hero_sha256"), mapping.get("detail_sha256s", []),
+            ])
+            _upsert_pending_bundle(self._upsert_pending, conn, identity, prior_item, quantity,
+                                   ("pending", "evaluation_pending"), updated_at,
+                                   mapping=mapping, facts=facts, sale_time=sale_time)
+            _insert_bundle_fact_row(conn, identity, facts, mapping, quantity, updated_at)
+        else:
+            assert mapping is not None
+        required = facts.required_inventory
+        balances: dict[str, Any] = {}
+        failure: str | None = None
+        for sku, issue_quantity in sorted(required.items()):
+            blocker = _inventory_sync_blocker(conn, sku)
+            if blocker is not None:
+                failure = blocker
+                break
+            balance = _read_strict_balance(conn, sku)
+            if balance is None:
+                failure = "inventory_not_initialized"
+                break
+            occupied = sum(row.total_exposure_quantity for row in _allocation_rows_for_sku(conn, sku))
+            if issue_quantity > balance.on_hand:
+                failure = "insufficient_stock"
+                break
+            if balance.on_hand - issue_quantity < occupied:
+                failure = "occupancy_floor"
+                break
+            balances[sku] = balance
+        if failure is not None:
+            _upsert_pending_bundle(self._upsert_pending, conn, identity, _fetch_inventory_item(conn, identity), quantity,
+                                   ("pending", failure), updated_at, mapping=mapping,
+                                   facts=facts, sale_time=sale_time)
+            return True
+
+        for sku, issue_quantity in sorted(required.items()):
+            self._apply_bundle_component_movement(
+                conn, account=account, order=order, item_id=item["item_id"],
+                variation_id=item["variation_id"], sku=sku,
+                issue_quantity=issue_quantity, occurred_at=now,
+                expected_revision=balances[sku].revision,
+            )
+        _upsert_pending_bundle(
+            self._upsert_pending, conn, identity, _fetch_inventory_item(conn, identity), quantity,
+            ("applied", "deducted"), updated_at, mapping=mapping, facts=facts,
+            sale_time=sale_time,
+            operation_id=f"sales_bundle_sale_{_hash_doc(list(identity))}",
+            applied_at=updated_at,
+        )
+        return True
+
+    @staticmethod
+    def _create_bundle_facts(
+        conn: sqlite3.Connection,
+        mapping: Mapping[str, object],
+        quantity: int,
+        sale_time: str | None,
+    ) -> SalesBundleFacts:
+        try:
+            costs: dict[str, object] = {}
+            for component in mapping["components"]:  # type: ignore[index]
+                sku = str(component["internal_sku"])
+                part_quantity = int(component["quantity"])
+                cost = _sale_cost(conn, sku, sale_time, part_quantity * quantity)
+                costs[sku] = None if cost["cost_status"] != "known" else {
+                    "cost_record_id": cost["cost_record_id"],
+                    "effective_at": cost["cost_effective_at"],
+                    "amount_clp": cost["unit_cost_amount"],
+                }
+            return SalesBundleFacts.create(
+                sale_identity=mapping["sale_identity"],
+                packaging_id=mapping["packaging_id"],
+                packaging_version=mapping["packaging_version"],
+                name=mapping["packaging_name"],
+                components=mapping["components"],
+                sold_quantity=quantity,
+                listing_key=mapping["listing_key"],
+                member_key=mapping["member_key"],
+                plan_id=mapping["plan_id"],
+                snapshot_seq=mapping["snapshot_seq"],
+                component_costs=costs,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InvalidStateError("Confirmed fixed-bundle mapping cannot be safely evaluated",
+                                    details={"reason": "invalid_bundle_mapping"}) from exc
+
+    def _apply_bundle_component_movement(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        account: str,
+        order: str,
+        item_id: str,
+        variation_id: str,
+        sku: str,
+        issue_quantity: int,
+        occurred_at: datetime,
+        expected_revision: int,
+    ) -> None:
+        component_digest = _hash_doc([account, order, item_id, variation_id, sku])
+        operation_id = f"sales_bundle_{component_digest}"
+        request = InventoryAdjustmentRequest(
+            operation_id=operation_id,
+            actor_id="system:sales_inventory",
+            reason="销售固定组合订单扣库",
+            idempotency_key=operation_id,
+            occurred_at=occurred_at,
+            lines=(InventoryAdjustmentLine(
+                internal_sku=sku,
+                movement_type=MovementType.MANUAL_ADJUSTMENT,
+                quantity_delta=-issue_quantity,
+                reference_type="sales_order_bundle_component",
+                reference_id=component_digest,
+                expected_balance_revision=expected_revision,
+            ),),
+        )
+        fingerprint = _operation_fingerprint(_KIND_ADJUSTMENT, request)
+        prior = self._ledger_identity._resolve_operation_identity(
+            conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint
+        )
+        if prior is not None:
+            raise ConfigurationError("Sales inventory ledger is inconsistent",
+                                      details={"reason": "orphan_inventory_operation"})
+        balance = _read_strict_balance(conn, sku)
+        if balance is None:
+            raise InvalidStateError("Inventory balance is unavailable",
+                                    details={"reason": "inventory_not_initialized"})
+        movement = _derive_balance_movement(
+            conn, line=request.lines[0], request=request, prior=balance,
+            movement_id=uuid.uuid4().hex,
+        )
+        _insert_operation(conn, kind=_KIND_ADJUSTMENT, request=request, fingerprint=fingerprint)
+        _insert_movement(conn, movement)
+        _upsert_balance(conn, balance, movement)
 
     def get_order_result(self, context: ExecutionContext, account_key: str,
                          order_id: str) -> SalesInventoryResult | None:
@@ -572,6 +782,181 @@ def _require_sales_inventory_schema(conn: sqlite3.Connection) -> None:
     ).fetchone()
     if int(rows[0]) != len(names):
         raise ConfigurationError("Sales inventory schema is not installed", details={"reason": "schema_not_initialized"})
+
+
+def _fixed_bundle_sales_schema_available(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_bundle_facts'"
+    ).fetchone() is not None
+
+
+def _bundle_fact_count(conn: sqlite3.Connection, account: str, order: str) -> int:
+    if not _fixed_bundle_sales_schema_available(conn):
+        return 0
+    return int(conn.execute(
+        "SELECT count(*) FROM sales_inventory_bundle_facts WHERE account_key=? AND order_id=?",
+        (account, order),
+    ).fetchone()[0])
+
+
+def _load_bundle_fact_row(
+    conn: sqlite3.Connection, identity: tuple[str, str, str, str]
+) -> sqlite3.Row | None:
+    if not _fixed_bundle_sales_schema_available(conn):
+        return None
+    return conn.execute(
+        "SELECT source_fingerprint,facts_fingerprint,facts_json,mapping_fingerprint,"
+        "product_key,hero_sha256,detail_sha256s_json FROM sales_inventory_bundle_facts "
+        "WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
+        identity,
+    ).fetchone()
+
+
+def _decode_bundle_fact_row(
+    row: sqlite3.Row,
+    identity: tuple[str, str, str, str],
+    quantity: int,
+) -> tuple[SalesBundleFacts, dict[str, object]]:
+    try:
+        facts_json = str(row[2])
+        facts = SalesBundleFacts.from_json(facts_json)
+        details = _strict_json(row[6])
+        if (facts.to_json() != facts_json or facts.fingerprint != row[1]
+                or facts.sold_quantity != quantity or not isinstance(details, list)
+                or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                       for value in details)):
+            raise ValueError("stored bundle facts do not match their fingerprint")
+        hero = row[5]
+        if hero is not None and (not isinstance(hero, str) or re.fullmatch(r"[0-9a-f]{64}", hero) is None):
+            raise ValueError("stored bundle hero hash is invalid")
+        mapping_fingerprint = str(row[3])
+        if re.fullmatch(r"[0-9a-f]{64}", mapping_fingerprint) is None:
+            raise ValueError("stored bundle mapping fingerprint is invalid")
+        product_key = str(row[4])
+        if not product_key or str(row[0]) != _bundle_source_fingerprint(
+            identity, quantity, facts, mapping_fingerprint, product_key, hero, details
+        ):
+            raise ValueError("stored bundle source fingerprint is invalid")
+        return facts, {
+            "packaging_id": facts.packaging_id,
+            "packaging_version": facts.packaging_version,
+            "packaging_name": facts.name,
+            "listing_key": facts.listing_key,
+            "member_key": facts.member_key,
+            "plan_id": facts.plan_id,
+            "snapshot_seq": facts.snapshot_seq,
+            "mapping_fingerprint": mapping_fingerprint,
+            "product_key": product_key,
+            "hero_sha256": hero,
+            "detail_sha256s": details,
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise InvalidStateError("Stored fixed-bundle sales facts are invalid",
+                                details={"reason": "corrupt_bundle_sales_facts"}) from exc
+
+
+def _bundle_source_fingerprint(
+    identity: tuple[str, str, str, str],
+    quantity: int,
+    facts: SalesBundleFacts,
+    mapping_fingerprint: str,
+    product_key: str,
+    hero_sha256: object,
+    detail_sha256s: object,
+) -> str:
+    return _hash_doc([
+        list(identity), quantity, facts.fingerprint, mapping_fingerprint,
+        product_key, hero_sha256, detail_sha256s,
+    ])
+
+
+def _insert_bundle_fact_row(
+    conn: sqlite3.Connection,
+    identity: tuple[str, str, str, str],
+    facts: SalesBundleFacts,
+    mapping: Mapping[str, object],
+    quantity: int,
+    created_at: str,
+) -> None:
+    mapping_fingerprint = mapping.get("mapping_fingerprint")
+    if not isinstance(mapping_fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", mapping_fingerprint) is None:
+        raise InvalidStateError("Confirmed fixed-bundle mapping fingerprint is invalid",
+                                details={"reason": "invalid_bundle_mapping"})
+    hero = mapping.get("hero_sha256")
+    details = mapping.get("detail_sha256s", [])
+    if hero is not None and (not isinstance(hero, str) or re.fullmatch(r"[0-9a-f]{64}", hero) is None):
+        raise InvalidStateError("Confirmed fixed-bundle image reference is invalid",
+                                details={"reason": "invalid_bundle_mapping"})
+    if not isinstance(details, list) or any(
+        not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in details
+    ):
+        raise InvalidStateError("Confirmed fixed-bundle image references are invalid",
+                                details={"reason": "invalid_bundle_mapping"})
+    source_fingerprint = _bundle_source_fingerprint(
+        identity, quantity, facts, mapping_fingerprint, str(mapping.get("product_key") or ""), hero, details
+    )
+    conn.execute(
+        "INSERT INTO sales_inventory_bundle_facts(account_key,order_id,item_id,variation_id,"
+        "source_fingerprint,facts_fingerprint,facts_json,mapping_fingerprint,product_key,"
+        "hero_sha256,detail_sha256s_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (*identity, source_fingerprint, facts.fingerprint, facts.to_json(), mapping_fingerprint,
+         str(mapping.get("product_key") or ""), hero,
+         json.dumps(details, separators=(",", ":")), created_at),
+    )
+
+
+def _fetch_inventory_item(
+    conn: sqlite3.Connection, identity: tuple[str, str, str, str]
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT source_fingerprint,internal_sku,units_per_sale,source_quantity,status,operation_id "
+        "FROM sales_inventory_order_items WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
+        identity,
+    ).fetchone()
+
+
+def _bundle_cost_projection(facts: SalesBundleFacts) -> dict[str, Any]:
+    total = facts.total_cost_clp
+    return {
+        "cost_record_id": None,
+        "unit_cost_amount": None,
+        "cost_effective_at": None,
+        "line_cost_amount": total,
+        "cost_status": "unknown" if total is None else "known",
+    }
+
+
+def _upsert_pending_bundle(
+    upsert_pending: Callable[..., None],
+    conn: sqlite3.Connection,
+    identity: tuple[str, str, str, str],
+    prior: sqlite3.Row | None,
+    quantity: int,
+    outcome: tuple[str, str],
+    updated_at: str,
+    *,
+    mapping: Mapping[str, object] | None = None,
+    facts: SalesBundleFacts | None = None,
+    sale_time: str | None = None,
+    operation_id: str | None = None,
+    applied_at: str | None = None,
+) -> None:
+    if facts is not None:
+        units_per_sale = sum(component.quantity for component in facts.composition.components)
+    else:
+        components = mapping.get("components", ()) if mapping is not None else ()
+        component_total = sum(int(component["quantity"]) for component in components)
+        units_per_sale = component_total if component_total else None
+    issue_quantity = (sum(facts.required_inventory.values()) if facts is not None else None)
+    upsert_pending(
+        conn, identity, prior, quantity, None, None, units_per_sale,
+        outcome, updated_at, issue_quantity=issue_quantity,
+        operation_id=operation_id, applied_at=applied_at,
+        packaging=mapping, sale_occurred_at=sale_time,
+        cost=_bundle_cost_projection(facts) if facts is not None else None,
+        mapping_fingerprint=(str(mapping["mapping_fingerprint"])
+                             if mapping is not None and mapping.get("mapping_fingerprint") else None),
+    )
 
 
 def _order_created_at(value: object) -> datetime:
