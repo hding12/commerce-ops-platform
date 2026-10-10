@@ -707,7 +707,9 @@ function initialize(root) {
         selection.reason === "invalid_quantity" ? "每个 SKU 的数量须为 1 至 2,147,483,647 的整数。" :
         "请选择至少一个活动实物 SKU，并检查各项数量。";
       fixedError.hidden = false;
-      fixedComponentsHost.querySelector("input:not(:disabled)")?.focus(); return false;
+      const invalidQuantity = [...fixedComponentsHost.querySelectorAll('input[type="number"]:not(:disabled)')]
+        .find((input) => !input.validity.valid || !Number.isSafeInteger(Number(input.value)) || Number(input.value) < 1);
+      (invalidQuantity || fixedComponentsHost.querySelector("input:not(:disabled)"))?.focus(); return false;
     }
     fixedDraft.selected = new Map(selection.components.map((part) => [part.internal_sku, part.quantity]));
     fixedError.hidden = true; return true;
