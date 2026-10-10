@@ -178,6 +178,79 @@ class PackagingSelectionPort(Protocol):
     def list(self, product_key: str, context: object) -> object: ...
 
 
+class FixedBundleLabelReaderPort(Protocol):
+    """Resolve fixed-bundle SKU labels from the exact source Product Revision."""
+
+    def labels(
+        self, product_key: str, revision_id: str, internal_skus: Sequence[str],
+    ) -> Mapping[str, str]: ...
+
+
+_FIXED_BUNDLE_COPY_MARKER = "Composición fija seleccionada:"
+
+
+def _fixed_bundle_copy_block(
+    member: PlanMember, labels: Mapping[str, str],
+) -> str:
+    expected_skus = {component.internal_sku for component in member.components}
+    if set(labels) != expected_skus:
+        raise InvalidStateError(
+            "fixed bundle component labels could not be verified",
+            details={"field": "members", "reason": "fixed_bundle_labels_invalid"},
+        )
+    lines = [_FIXED_BUNDLE_COPY_MARKER]
+    for component in member.components:
+        label = labels.get(component.internal_sku)
+        if (
+            not isinstance(label, str) or not label.strip()
+            or any(ord(char) < 0x20 and char != "\n" for char in label)
+        ):
+            raise InvalidStateError(
+                "fixed bundle component labels could not be verified",
+                details={"field": "members", "reason": "fixed_bundle_labels_invalid"},
+            )
+        amount = "unidad" if component.quantity == 1 else "unidades"
+        lines.append(f"- {component.quantity} {amount}: {label.strip()}.")
+    lines.append(f"Total por venta: Pack de {member.units_per_sale} unidades.")
+    return "\n".join(lines)
+
+
+def _strip_fixed_bundle_copy(description: str) -> str:
+    marker = f"\n\n{_FIXED_BUNDLE_COPY_MARKER}\n"
+    if marker not in description:
+        if _FIXED_BUNDLE_COPY_MARKER in description:
+            raise InvalidArgumentError(
+                "fixed bundle composition text must remain a complete final section",
+                details={"field": "content", "reason": "fixed_bundle_copy_incomplete"},
+            )
+        return description
+    base, separator, _generated = description.rpartition(marker)
+    if not separator or _FIXED_BUNDLE_COPY_MARKER in base:
+        raise InvalidArgumentError(
+            "fixed bundle composition text must remain a complete final section",
+            details={"field": "content", "reason": "fixed_bundle_copy_incomplete"},
+        )
+    return base
+
+
+def _with_fixed_bundle_copy(
+    content: ListingContent, member: PlanMember, labels: Mapping[str, str],
+) -> ListingContent:
+    base = _strip_fixed_bundle_copy(content.description).strip()
+    block = _fixed_bundle_copy_block(member, labels)
+    description = f"{base}\n\n{block}" if base else block
+    if len(description) > 20000:
+        raise InvalidArgumentError(
+            "fixed bundle composition exceeds the channel description limit",
+            details={"field": "content", "reason": "fixed_bundle_copy_too_long"},
+        )
+    return dataclasses.replace(
+        content,
+        title=packaging_title(content.title, member.units_per_sale),
+        description=description,
+    )
+
+
 def _unit_basis_proven(package: Mapping[str, object], current_revision: object) -> bool:
     evidence = package.get("basis_evidence")
     if (
@@ -676,13 +749,8 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
     supported_packaging = supported.intersection(expected) if fixed_bundle else supported
     # Description is sent through its separate resource; its immutable plan copy
     # must carry the same presentation as the actual create-item title/family.
-    expected_title = plan.content.title if fixed_bundle else packaging_title(plan.content.title, units)
+    expected_title = packaging_title(plan.content.title, units)
     expected_description = plan.content.description if fixed_bundle else packaging_description(plan.content.description, units, max_length=20000)
-    if fixed_bundle and not _fixed_bundle_copy_is_descriptive(plan):
-        raise InvalidArgumentError(
-            "fixed bundle copy must identify the selected composition and unit count",
-            details={"field": "content", "reason": "fixed_bundle_copy_incomplete"},
-        )
     if expected_title != plan.content.title or expected_description != plan.content.description:
         raise InvalidArgumentError(
             "packaging text must match the selected package",
@@ -710,27 +778,6 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
                 "packaging payload attributes do not match the selected package and category",
                 details={"field": "payloads", "reason": "packaging_attributes_mismatch"},
             )
-
-
-def _fixed_bundle_copy_is_descriptive(plan: ListingPlan) -> bool:
-    """Require reviewed text to name the configured combination and its total units.
-
-    The configured packaging name is the human-readable composition label; physical
-    SKU identifiers remain internal and are never inserted into customer copy.
-    """
-    member = plan.members[0]
-    name = member.packaging_name
-    if not isinstance(name, str) or not name.strip():
-        return False
-    description = plan.content.description.casefold()
-    if name.casefold() not in description:
-        return False
-    unit_counts = {member.units_per_sale, *(component.quantity for component in member.components)}
-    return all(
-        re.search(rf"(?<!\w){quantity}\s*(?:unidad(?:es)?|uds?)(?!\w)", description)
-        is not None
-        for quantity in unit_counts
-    )
 
 
 def _derive_listing_token(value: str) -> str:
@@ -1513,7 +1560,7 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard", "_sales_packaging")
+    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard", "_sales_packaging", "_fixed_bundle_labels")
 
     def __init__(
         self, *, store: ChannelStore, write_gate: ChannelWriteGate,
@@ -1523,6 +1570,7 @@ class ChannelCommandService:
         write_lock: object | None = None,
         product_status_guard: object | None = None,
         sales_packaging: "PackagingSelectionPort | None" = None,
+        fixed_bundle_labels: "FixedBundleLabelReaderPort | None" = None,
     ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
@@ -1548,6 +1596,40 @@ class ChannelCommandService:
         if sales_packaging is not None and not callable(getattr(sales_packaging, "list", None)):
             raise _invalid("sales_packaging", "dependency_invalid", "sales packaging source is invalid")
         self._sales_packaging = sales_packaging
+        if fixed_bundle_labels is not None and not callable(
+            getattr(fixed_bundle_labels, "labels", None)
+        ):
+            raise _invalid("fixed_bundle_labels", "dependency_invalid", "fixed bundle label reader is invalid")
+        self._fixed_bundle_labels = fixed_bundle_labels
+
+    def _fixed_bundle_labels_for(
+        self, product_key: str, revision_id: str, member: PlanMember,
+    ) -> Mapping[str, str]:
+        reader = self._fixed_bundle_labels
+        if reader is None:
+            raise InvalidStateError(
+                "fixed bundle composition labels are unavailable",
+                details={"field": "members", "reason": "fixed_bundle_labels_unavailable"},
+            )
+        try:
+            labels = reader.labels(
+                product_key,
+                revision_id,
+                tuple(component.internal_sku for component in member.components),
+            )
+        except InvalidStateError:
+            raise
+        except Exception:
+            raise InvalidStateError(
+                "fixed bundle composition labels are unavailable",
+                details={"field": "members", "reason": "fixed_bundle_labels_unavailable"},
+            ) from None
+        if not isinstance(labels, Mapping):
+            raise InvalidStateError(
+                "fixed bundle composition labels are unavailable",
+                details={"field": "members", "reason": "fixed_bundle_labels_invalid"},
+            )
+        return labels
 
     @contextmanager
     def _product_write_scope(self, product_key: str):
@@ -1596,6 +1678,16 @@ class ChannelCommandService:
                 raise InvalidStateError(
                     "the fixed bundle snapshot does not match its selected configuration",
                     details={"field": "members", "reason": "fixed_bundle_snapshot_stale"},
+                )
+            labels = self._fixed_bundle_labels_for(
+                plan.product_key, plan.source_revision_id, plan.members[0],
+            )
+            block = _fixed_bundle_copy_block(plan.members[0], labels)
+            suffix = f"\n\n{block}"
+            if not plan.content.description.endswith(suffix) and plan.content.description != block:
+                raise InvalidStateError(
+                    "the reviewed fixed bundle composition copy no longer matches its source revision",
+                    details={"field": "content", "reason": "fixed_bundle_copy_stale"},
                 )
             return
         expected = {
@@ -1846,6 +1938,15 @@ class ChannelCommandService:
                 normalized_members = _members_for_fixed_bundle(
                     normalized_members, package_key, package_version, selected_package
                 )
+                content = _with_fixed_bundle_copy(
+                    content,
+                    normalized_members[0],
+                    self._fixed_bundle_labels_for(
+                        clean_identity_token(product_key, field="product_key"),
+                        clean_identity_token(source_revision_id, field="source_revision_id"),
+                        normalized_members[0],
+                    ),
+                )
             else:
                 normalized_members = _members_for_packaging(normalized_members, package_key)
                 content = _content_for_packaging(content, normalized_members[0].units_per_sale)
@@ -1975,8 +2076,32 @@ class ChannelCommandService:
                 "clearing a sales packaging requires explicit member, hero and content confirmation",
                 details={"field": "content", "reason": "single_unit_reconfirmation_required"},
             )
-        if target_packaging_id is not None and effective_members[0].packaging_kind != "fixed_bundle":
+        if target_packaging_id is not None and effective_members[0].packaging_kind == "fixed_bundle":
             effective_content = plan.content if content is None else content
+            if not isinstance(effective_content, ListingContent):
+                raise InvalidArgumentError(
+                    "fixed bundle plans require valid listing content",
+                    details={"field": "content", "reason": "invalid_content"},
+                )
+            content = _with_fixed_bundle_copy(
+                effective_content,
+                effective_members[0],
+                self._fixed_bundle_labels_for(
+                    plan.product_key, plan.source_revision_id, effective_members[0],
+                ),
+            )
+        elif target_packaging_id is not None:
+            effective_content = plan.content if content is None else content
+            if plan.members[0].packaging_kind == "fixed_bundle":
+                if not isinstance(effective_content, ListingContent):
+                    raise InvalidArgumentError(
+                        "packaged plans require valid listing content",
+                        details={"field": "content", "reason": "invalid_content"},
+                    )
+                effective_content = dataclasses.replace(
+                    effective_content,
+                    description=_strip_fixed_bundle_copy(effective_content.description),
+                )
             content = _content_for_packaging(
                 effective_content, effective_members[0].units_per_sale
             )
@@ -1985,6 +2110,11 @@ class ChannelCommandService:
                 raise InvalidArgumentError(
                     "clearing a sales packaging requires valid listing content",
                     details={"field": "content", "reason": "invalid_content"},
+                )
+            if plan.members[0].packaging_kind == "fixed_bundle":
+                content = dataclasses.replace(
+                    content,
+                    description=_strip_fixed_bundle_copy(content.description),
                 )
             if has_packaging_label(content.title) or has_packaging_label(content.description):
                 raise InvalidArgumentError(

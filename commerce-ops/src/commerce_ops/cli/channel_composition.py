@@ -666,6 +666,12 @@ def build_channel_api_services(
         from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
         from commerce_ops.adapters.channel.production_validation import MercadoProductionPayloadValidator
         from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
+        from commerce_ops.adapters.product_core.fixed_bundle_labels import (
+            ProductCoreFixedBundleLabelReader,
+        )
+        from commerce_ops.infrastructure.sqlite.sku_repository import (
+            SQLiteSkuRegistryRepository,
+        )
         from commerce_ops.application.contracts import InvalidStateError
         from core.v2 import ProductStatus
 
@@ -715,6 +721,14 @@ def build_channel_api_services(
         size_grid_store = SQLiteSizeGridManagementStore(
             runtime.database, runtime.maintenance_gate
         )
+        fixed_bundle_labels = ProductCoreFixedBundleLabelReader(
+            products=product_reader,
+            sku_allocations=SQLiteSkuRegistryRepository(
+                runtime.database,
+                clock=clock_now,
+                write_guard=_SkuRegistryAllocationGate(runtime),
+            ),
+        )
         commands = ChannelCommandService(
             store=runtime.channel_store,
             write_gate=runtime.maintenance_gate,
@@ -724,6 +738,7 @@ def build_channel_api_services(
             write_lock=runtime.lock,
             product_status_guard=require_publishable_product,
             sales_packaging=getattr(runtime, "sales_packaging", None),
+            fixed_bundle_labels=fixed_bundle_labels,
         )
 
         # ---- 确认前只读校验（同一 Adapter 注册表 + 真实售价/主图/库存） ----

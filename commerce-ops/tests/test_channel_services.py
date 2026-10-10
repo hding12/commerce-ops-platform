@@ -1144,8 +1144,20 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
                 "unit_basis_confirmation_required": True,
             }
 
+    current_labels = {
+        "sku-blue-m": "Chaqueta, color azul, talla M",
+        "sku-red-s": "Chaqueta, color rojo, talla S",
+    }
+
+    class BundleLabels:
+        def labels(self, product_key: str, revision_id: str, internal_skus: tuple[str, ...]) -> object:
+            assert (product_key, revision_id) == ("prod-1", "rev-9")
+            assert set(internal_skus) == {"sku-blue-m", "sku-red-s"}
+            return current_labels
+
     command = ChannelCommandService(
         store=make_store_with_account(), write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
+        fixed_bundle_labels=BundleLabels(),
     )
     client_member = ch.PlanMember(
         internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,
@@ -1153,11 +1165,12 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
         packaging_kind="fixed_bundle", packaging_name="Pack mixto",
     )
     editor = ctx_for(Role.EDITOR)
+    request_content = make_content(description="Texto del vendedor.")
     draft = command.create_plan_draft(
         editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
         product_key="prod-1", source_revision_id="rev-9",
         listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(client_member,),
-        content=make_content(description="Pack mixto de 3 unidades: 1 unidad roja S y 2 unidades azules M."),
+        content=request_content,
         adapter_version="a", rules_version="r",
         schema_version="mercado.publish.v1", hero_version_refs=(),
         packaging_id="bundle-7", packaging_version=4, created_at=t(1),
@@ -1168,16 +1181,26 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
     assert member.components == components
     assert member.price_clp == 27990 and member.publish_quantity == 2
     assert member.hero_sha256 == hero_sha and member.detail_sha256s == (detail_sha,)
+    assert draft.content.title.endswith("Pack de 3 unidades")
+    assert "2 unidades: Chaqueta, color azul, talla M." in draft.content.description
+    assert "1 unidad: Chaqueta, color rojo, talla S." in draft.content.description
+    assert "Pack mixto" not in draft.content.description
     assert draft.to_public()["members"][0]["price_clp"] == 27990
+    command._verify_plan_packaging(draft, editor)
+    current_labels["sku-blue-m"] = "Chaqueta, color azul, talla L"
+    with pytest.raises(InvalidStateError) as stale_copy:
+        command._verify_plan_packaging(draft, editor)
+    assert stale_copy.value.details["reason"] == "fixed_bundle_copy_stale"
+    current_labels["sku-blue-m"] = "Chaqueta, color azul, talla M"
     assert command.create_plan_draft(
         editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
         product_key="prod-1", source_revision_id="rev-9",
         listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(client_member,),
-        content=draft.content, adapter_version="a", rules_version="r",
+        content=request_content, adapter_version="a", rules_version="r",
         schema_version="mercado.publish.v1", hero_version_refs=(),
         packaging_id="bundle-7", packaging_version=4, created_at=t(1),
     ) == draft
-    assert packaging_calls == 1
+    assert packaging_calls == 3
 
     # A previously successful request replays from its original request fingerprint,
     # even if current packaging was later edited/deactivated.
@@ -1186,22 +1209,43 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
         editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
         product_key="prod-1", source_revision_id="rev-9",
         listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(client_member,),
-        content=draft.content, adapter_version="a", rules_version="r",
+        content=request_content, adapter_version="a", rules_version="r",
         schema_version="mercado.publish.v1", hero_version_refs=(),
         packaging_id="bundle-7", packaging_version=4, created_at=t(1),
     ) == draft
-    assert packaging_calls == 1
+    assert packaging_calls == 3
     changed_request = dataclasses.replace(client_member, price_clp=28990)
     with pytest.raises(ConflictError):
         command.create_plan_draft(
             editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
             product_key="prod-1", source_revision_id="rev-9",
             listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, members=(changed_request,),
-            content=draft.content, adapter_version="a", rules_version="r",
+            content=request_content, adapter_version="a", rules_version="r",
             schema_version="mercado.publish.v1", hero_version_refs=(),
             packaging_id="bundle-7", packaging_version=4, created_at=t(1),
         )
-    assert packaging_calls == 1
+    assert packaging_calls == 3
+
+    package.update({"active": True, "version": 4, "hero_sha256": hero_sha})
+    generated = draft.content.description.split("\n\nComposición fija seleccionada:\n", 1)[1]
+    edited = command.update_plan_draft(
+        ctx_for(Role.EDITOR), plan_id=draft.plan_id,
+        content=dataclasses.replace(
+            draft.content,
+            description=f"Texto actualizado.\n\nComposición fija seleccionada:\n{generated}",
+        ),
+    )
+    assert edited.content.description.count("Composición fija seleccionada:") == 1
+    assert edited.content.description.startswith("Texto actualizado.")
+
+    cleared = command.update_plan_draft(
+        ctx_for(Role.EDITOR), plan_id=draft.plan_id,
+        content=make_content(title="Poncho", description=edited.content.description),
+        members=(make_member("sku-blue-m"),), hero_version_refs=(),
+        packaging_id=None, packaging_version=None,
+    )
+    assert "Composición fija seleccionada:" not in cleared.content.description
+    assert "Total por venta: Pack de 3 unidades." not in cleared.content.description
 
 
 def test_fixed_bundle_plan_rejects_client_composition_drift() -> None:
@@ -1245,7 +1289,24 @@ def test_fixed_bundle_plan_rejects_client_composition_drift() -> None:
     assert error.value.details["reason"] == "fixed_bundle_selection_mismatch"
 
 
-def test_fixed_bundle_payload_allows_categories_without_packaging_attributes_but_requires_copy() -> None:
+def test_fixed_bundle_label_dependency_fails_closed_when_unavailable() -> None:
+    command = ChannelCommandService(
+        store=make_store_with_account(), write_gate=AllowWriteGate(),
+    )
+    member = ch.PlanMember(
+        internal_sku=None, variant_key=None, price_clp=27990,
+        units_per_sale=3, sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-blue-m", 2), BundleComponent("sku-red-s", 1)),
+        packaging_kind="fixed_bundle", packaging_name="Pack interno",
+    )
+
+    with pytest.raises(InvalidStateError) as error:
+        command._fixed_bundle_labels_for("prod-1", "rev-9", member)
+
+    assert error.value.details["reason"] == "fixed_bundle_labels_unavailable"
+
+
+def test_fixed_bundle_payload_allows_categories_without_packaging_attributes() -> None:
     member = ch.PlanMember(
         internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,
         units_per_sale=3, sale_identity="bundle-7-v4",
@@ -1254,7 +1315,13 @@ def test_fixed_bundle_payload_allows_categories_without_packaging_attributes_but
         hero_sha256="a" * 64, detail_sha256s=("b" * 64,),
     )
     content = make_content(
-        description="Pack mixto de 3 unidades: 1 unidad roja S y 2 unidades azules M."
+        title="Poncho | Pack de 3 unidades",
+        description=(
+            "Texto del vendedor.\n\nComposición fija seleccionada:\n"
+            "- 2 unidades: Poncho, color azul, talla M.\n"
+            "- 1 unidad: Poncho, color rojo, talla S.\n"
+            "Total por venta: Pack de 3 unidades."
+        ),
     )
     plan = validated_plan(
         "plan-fixed-copy", members=(member,), hero_version_refs=(),
@@ -1264,18 +1331,8 @@ def test_fixed_bundle_payload_allows_categories_without_packaging_attributes_but
     assert not plan.validation.checks[0].supported_packaging_attributes
     svc_mod._validate_packaging_payloads(
         plan,
-        (ch.ListingPayload(internal_sku=None, document={"title": content.title, "attributes": []}),),
+        (ch.ListingPayload(internal_sku=None, document={"family_name": content.title, "attributes": []}),),
     )
-
-    missing_count = dataclasses.replace(
-        plan, content=dataclasses.replace(content, description="Pack mixto rojo S y azul M.")
-    )
-    with pytest.raises(InvalidArgumentError) as error:
-        svc_mod._validate_packaging_payloads(
-            missing_count,
-            (ch.ListingPayload(internal_sku=None, document={"title": content.title, "attributes": []}),),
-        )
-    assert error.value.details["reason"] == "fixed_bundle_copy_incomplete"
 
 
 def test_update_draft_only_allows_drafts() -> None:
