@@ -25,7 +25,7 @@ from commerce_ops.infrastructure.sqlite.migrations import SchemaMigration
 _FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
 _HEX64 = "a" * 64
 
-# 当前尾部版本为 migration 20（本文件负责当前尾版本的总注册表断言，已发布
+# 当前尾部版本由注册表动态确定（本文件负责当前尾版本的总注册表断言，已发布
 # v1–v14 的历史断言不改写；migration 14 只做尾部连续追加，migration 15 把
 # migration 12 三张 reallocation plan 表的无条件 no-delete trigger 替换为
 # guarded delete：仅未启动（DRAFT/APPROVED）且无 occupancy_change_history 的
@@ -233,6 +233,71 @@ _V20_ADDED_TABLES = {
     "catalog_classification_idempotency",
 }
 _V20_ADDED_TRIGGERS = {"catalog_categories_no_delete"}
+_V21_ADDED_TABLES = {"machine_credentials", "machine_credential_audit"}
+_V22_ADDED_TABLES = {"channel_command_idempotency"}
+_V23_ADDED_TABLES = {
+    "size_grid_drafts", "size_grid_managed", "size_grid_operations",
+    "size_grid_local_idempotency",
+}
+_V24_ADDED_TABLES = {"intake_deferred_reviews", "intake_deferred_review_idempotency"}
+_V25_ADDED_TABLES = {"ads_account_grants", "ads_access_idempotency", "ads_read_snapshots"}
+_V26_ADDED_TABLES = {
+    "inventory_distributions", "inventory_distribution_history",
+    "inventory_distribution_idempotency",
+}
+_V27_ADDED_TABLES = {
+    "sales_orders", "sales_shipments", "sales_sync_state", "sales_item_picture_cache",
+    "sales_shipment_refresh_failures", "sales_machine_account_grants",
+    "sales_machine_grant_idempotency",
+}
+_V28_ADDED_TABLES = {"sales_shipment_contents"}
+_V29_ADDED_TABLES = {
+    "sales_resource_snapshots", "sales_resource_observations", "sales_order_archive_refresh",
+}
+_V30_ADDED_TABLES = {"sales_inventory_orders", "sales_inventory_order_items"}
+_V31_ADDED_TABLES = {"sales_history_tasks"}
+_V32_ADDED_TABLES = {
+    "sales_aftersales_sync_state", "sales_aftersales_cases", "sales_aftersales_snapshots",
+    "sales_aftersales_observations",
+}
+_V33_ADDED_TABLES = {"external_listing_associations", "external_listing_association_idempotency"}
+_V34_ADDED_TABLES = {
+    "sales_packaging_identities", "sales_packaging_versions", "sales_packaging_idempotency",
+}
+_V36_ADDED_TABLES = {"channel_link_occupancy", "channel_link_occupancy_effects"}
+_LATER_ADDED_TABLES = (
+    _V21_ADDED_TABLES | _V22_ADDED_TABLES | _V23_ADDED_TABLES | _V24_ADDED_TABLES
+    | _V25_ADDED_TABLES | _V26_ADDED_TABLES | _V27_ADDED_TABLES | _V28_ADDED_TABLES
+    | _V29_ADDED_TABLES | _V30_ADDED_TABLES | _V31_ADDED_TABLES | _V32_ADDED_TABLES
+    | _V33_ADDED_TABLES | _V34_ADDED_TABLES | _V36_ADDED_TABLES
+)
+_LATER_ADDED_TRIGGERS = {
+    "machine_credentials_identity_immutable", "machine_credentials_no_delete",
+    "machine_credential_audit_no_update", "machine_credential_audit_no_delete",
+    "channel_command_idempotency_no_update", "channel_command_idempotency_no_delete",
+    "intake_deferred_review_idempotency_no_update", "intake_deferred_review_idempotency_no_delete",
+    "ads_account_grants_no_delete", "ads_access_idempotency_no_update",
+    "ads_access_idempotency_no_delete", "inventory_distributions_identity_immutable",
+    "inventory_distributions_no_delete", "inventory_distribution_history_no_update",
+    "inventory_distribution_history_no_delete", "inventory_distribution_idempotency_no_update",
+    "inventory_distribution_idempotency_no_delete", "sales_machine_grant_idempotency_no_update",
+    "sales_machine_grant_idempotency_no_delete", "sales_resource_snapshots_no_update",
+    "sales_resource_snapshots_no_delete", "sales_resource_observations_no_update",
+    "sales_resource_observations_no_delete", "sales_inventory_orders_facts_immutable",
+    "sales_inventory_orders_no_delete", "sales_inventory_items_facts_immutable",
+    "sales_inventory_items_no_delete", "sales_history_task_identity_immutable",
+    "sales_history_task_no_delete", "sales_aftersales_snapshots_no_update",
+    "sales_aftersales_snapshots_no_delete", "sales_aftersales_observations_no_update",
+    "sales_aftersales_observations_no_delete", "external_association_listing_no_duplicate",
+    "channel_listing_no_association_duplicate", "channel_listing_no_association_duplicate_update",
+    "sales_packaging_versions_immutable_update", "sales_packaging_versions_immutable_delete",
+    "sales_packaging_hero_product_guard", "sales_packaging_identity_product_guard",
+    "sales_packaging_identity_immutable", "sales_packaging_identity_no_delete",
+    "sales_packaging_current_version_exists", "sales_packaging_idempotency_immutable_update",
+    "sales_packaging_idempotency_immutable_delete", "channel_link_occupancy_identity_immutable",
+    "channel_link_occupancy_no_delete", "channel_link_occupancy_effects_no_update",
+    "channel_link_occupancy_effects_no_delete",
+}
 
 
 @pytest.fixture
@@ -414,7 +479,7 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     # + S3-03B intake_sessions + S3-03D 初始 Hero 三表 + S4-02C1 Gallery 两表
     # + S4-02F1 media_mutations 台账表 + S5-01B 库存/采购成本四表
     # + S5-02B 渠道占用/重分配/对账六表 + S7-01g3 channel_media_uploads
-    # + S7-05A write_authorization；trigger 不属于 table
+    # + S7-05A write_authorization + migration 20..36 后续表；trigger 不属于 table
     assert _tables(db_path) == {
         "schema_migrations",
         "mutation_journal",
@@ -429,7 +494,8 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
         "intake_sessions",
     } | _EVIDENCE_TABLES | _HERO_TABLES | _GALLERY_TABLES | _V10_ADDED_TABLES \
         | _V11_ADDED_TABLES | _V12_ADDED_TABLES | _V13_ADDED_TABLES | _V14_ADDED_TABLES \
-        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | _V20_ADDED_TABLES | {"product_structure_intents"}
+        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | _V20_ADDED_TABLES \
+        | _LATER_ADDED_TABLES | {"product_structure_intents"}
     assert _triggers(db_path) == {
         "audit_events_no_update",
         "audit_events_no_delete",
@@ -444,7 +510,9 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     } | _EVIDENCE_TRIGGERS | _HERO_TRIGGERS | _GALLERY_TRIGGERS \
         | _V10_ADDED_TRIGGERS | _V11_ADDED_TRIGGERS \
         | (_V12_ADDED_TRIGGERS - _V15_DROPPED_TRIGGERS) \
-        | _V15_ADDED_TRIGGERS | _V13_ADDED_TRIGGERS | _V14_ADDED_TRIGGERS | _V16_ADDED_TRIGGERS | _V20_ADDED_TRIGGERS | {"product_structure_intents_no_update", "product_structure_intents_no_delete"}
+        | _V15_ADDED_TRIGGERS | _V13_ADDED_TRIGGERS | _V14_ADDED_TRIGGERS | _V16_ADDED_TRIGGERS \
+        | _V20_ADDED_TRIGGERS | _LATER_ADDED_TRIGGERS \
+        | {"product_structure_intents_no_update", "product_structure_intents_no_delete"}
     assert db.migrate() == ()  # 幂等：重复执行不重复写
     ledger = _ledger(db_path)
     assert len(ledger) == len(_TAIL_MIGRATIONS)
@@ -891,7 +959,8 @@ def test_v1_ledger_upgrades_to_current_version_without_reapplying_v1(db_path, mo
         "intake_sessions",
     } | _EVIDENCE_TABLES | _HERO_TABLES | _GALLERY_TABLES | _V10_ADDED_TABLES \
         | _V11_ADDED_TABLES | _V12_ADDED_TABLES | _V13_ADDED_TABLES | _V14_ADDED_TABLES \
-        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | _V20_ADDED_TABLES | {"product_structure_intents"}
+        | _V16_ADDED_TABLES | _V17_ADDED_TABLES | _V20_ADDED_TABLES \
+        | _LATER_ADDED_TABLES | {"product_structure_intents"}
 
 
 def test_migrate_fails_closed_on_v2_checksum_drift(db_path) -> None:

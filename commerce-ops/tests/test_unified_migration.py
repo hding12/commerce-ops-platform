@@ -1710,18 +1710,25 @@ def _insert_case_values() -> list[tuple[str, str, list[tuple[str, tuple[str, ...
 
 
 class TestSnapshotSchemaCompleteness:
-    """快照投影词表与当前软件 schema 的完整**业务**表集一致（§6.3）。
+    """快照投影词表与历史 schema 16 的完整**业务**表集一致（§6.3）。
 
     排除非业务行面：schema_migrations/audit_events（台账/审计）与
     write_authorization（schema 17 追加的系统授权元数据，属 enable-writes
-    产物而非旧业务数据）。"""
+    产物而非旧业务数据）。此项刻意构建 schema 16；较新的业务表不属于 v16
+    迁移快照合同，不能据此推断它们已纳入快照复制。"""
 
-    def test_snapshot_tables_cover_all_v16_business_tables(self, tmp_path: Path) -> None:
+    def test_snapshot_tables_cover_all_v16_business_tables(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
         from commerce_ops.application.migration.unified.snapshot import _SNAPSHOT_TABLES
         from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+        from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 
+        registry = migrations_module.get_migrations()
+        monkeypatch.setattr(migrations_module, "get_migrations", lambda: registry[:16])
         db_path = tmp_path / "schema.sqlite3"
         SQLiteDatabase(os.fspath(db_path)).migrate()
+        assert SQLiteDatabase(os.fspath(db_path)).schema_version() == 16
         conn = _db_connection(db_path)
         try:
             all_tables = {
@@ -1743,7 +1750,10 @@ class TestSnapshotSchemaCompleteness:
             "write_authorization",
         }
         projected = {spec["table"] for spec in _SNAPSHOT_TABLES}
-        assert projected == expected
+        # Product structure intents were added after v16 and are explicitly included by
+        # the current snapshot contract. No other post-v16 table is treated as copied.
+        assert projected - {"product_structure_intents"} == expected
+        assert "product_structure_intents" in projected
         # 词法护栏：投影列不得含 wall-clock/时间锚列；JSON 文本列已在词表中登记。
         wall_clock = ("created_at", "updated_at", "completed_at", "occurred_at")
         for spec in _SNAPSHOT_TABLES:

@@ -189,11 +189,21 @@ def test_order_query_shows_inventory_summary_without_join_multiplying_orders(run
                      ("acct-1", "applied", "a" * 64, "applied", "applied", None, "t", "t"))
         conn.execute("INSERT INTO sales_inventory_orders VALUES(?,?,?,?,?,?,?,?)",
                      ("acct-1", "pending", "b" * 64, "pending", "awaiting_mapping", None, "t", "t"))
-        conn.execute("""INSERT INTO sales_inventory_order_items VALUES
-            ('acct-1','applied','item-a','','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-             'SKU-1',1,2,2,'applied','applied','operation-1','idem-1','2026-02-03T00:00:00Z','t'),
-            ('acct-1','pending','item-b','',NULL,NULL,NULL,1,NULL,'pending','awaiting_mapping',NULL,NULL,NULL,'t'),
-            ('acct-1','pending','item-c','',NULL,NULL,NULL,1,NULL,'needs_review','source_changed',NULL,NULL,NULL,'t')""")
+        conn.executemany(
+            """INSERT INTO sales_inventory_order_items
+            (account_key, order_id, item_id, variation_id, source_fingerprint,
+             internal_sku, units_per_sale, source_quantity, issue_quantity, status,
+             reason_code, operation_id, idempotency_key, applied_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ("acct-1", "applied", "item-a", "", "a" * 64, "SKU-1", 1, 2, 2,
+                 "applied", "applied", "operation-1", "idem-1", "2026-02-03T00:00:00Z", "t"),
+                ("acct-1", "pending", "item-b", "", None, None, None, 1, None,
+                 "pending", "awaiting_mapping", None, None, None, "t"),
+                ("acct-1", "pending", "item-c", "", None, None, None, 1, None,
+                 "needs_review", "source_changed", None, None, None, "t"),
+            ],
+        )
     finally:
         conn.close()
 
@@ -203,9 +213,27 @@ def test_order_query_shows_inventory_summary_without_join_multiplying_orders(run
     assert result["total"] == 3 and len(result["items"]) == 3
     by_id = {order["order_id"]: order["inventory_status"] for order in result["items"]}
     assert by_id["no-ledger"] is None
-    assert by_id["applied"] == {"status": "applied", "reason_code": "applied",
-                                "applied_items": 1, "pending_items": 0, "review_items": 0, "issues": []}
-    assert by_id["pending"] == {"status": "pending", "reason_code": "awaiting_mapping",
-                                "applied_items": 0, "pending_items": 1, "review_items": 1, "issues": [
-                                    {"item_id": "item-b", "variation_id": "", "internal_sku": None, "reason_code": "awaiting_mapping"},
-                                    {"item_id": "item-c", "variation_id": "", "internal_sku": None, "reason_code": "source_changed"}]}
+    applied = by_id["applied"]
+    assert {key: applied[key] for key in
+            ("status", "reason_code", "applied_items", "pending_items", "review_items", "issues")} == {
+                "status": "applied", "reason_code": "applied", "applied_items": 1,
+                "pending_items": 0, "review_items": 0, "issues": [],
+            }
+    assert [(item["item_id"], item["internal_sku"], item["status"]) for item in applied["items"]] == [
+        ("item-a", "SKU-1", "applied"),
+    ]
+
+    pending = by_id["pending"]
+    assert {key: pending[key] for key in
+            ("status", "reason_code", "applied_items", "pending_items", "review_items", "issues")} == {
+                "status": "pending", "reason_code": "awaiting_mapping", "applied_items": 0,
+                "pending_items": 1, "review_items": 1, "issues": [
+                    {"item_id": "item-b", "variation_id": "", "internal_sku": None,
+                     "reason_code": "awaiting_mapping"},
+                    {"item_id": "item-c", "variation_id": "", "internal_sku": None,
+                     "reason_code": "source_changed"},
+                ],
+            }
+    assert [(item["item_id"], item["status"]) for item in pending["items"]] == [
+        ("item-b", "pending"), ("item-c", "needs_review"),
+    ]

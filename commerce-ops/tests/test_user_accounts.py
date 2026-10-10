@@ -117,8 +117,8 @@ def repo(db) -> SQLiteUserRepository:
 
 
 def test_migration_14_applies_idempotently_and_no_longer_tail(db_path) -> None:
-    """migration 14（users）不再是尾版：完整升级应用到当前尾版 migration 17
-    write_authorization 幂等；v14 台账 name/checksum 与注册表一致且不被改写，
+    """migration 14（users）不再是尾版：完整升级应用当前注册表，幂等；
+    v14 台账 name/checksum 与注册表一致且不被改写，
     users 表及 trigger 齐备。"""
     db = SQLiteDatabase(db_path)
     real = get_migrations()
@@ -131,10 +131,11 @@ def test_migration_14_applies_idempotently_and_no_longer_tail(db_path) -> None:
     # migration 14（users）仍冻结在 index 13，名称不被改写。
     assert real[13].version == 14
     assert real[13].name == "create-user-accounts"
-    # 当前尾版已推进到 migration 19（Product Apply aborted journal）。
+    # 只要求当前注册表尾版晚于 migration 14；后续版本继续追加不应让此历史
+    # 身份测试失效。
     tail = get_migrations()[-1]
-    assert tail.version == 19
-    assert tail.name == "enable-aborted-product-apply-mutations"
+    assert tail.version == expected[-1]
+    assert tail.version > real[13].version
     conn = _raw(db_path)
     try:
         row = conn.execute(

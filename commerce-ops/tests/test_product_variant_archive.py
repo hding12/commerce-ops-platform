@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from commerce_ops.application.contracts import CommerceOpsError, InvalidStateError
+from commerce_ops.application.contracts import CommerceOpsError, ConflictError, InvalidStateError
 from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
 from commerce_ops.application.inventory.allocation import ChannelMutationOutcome
 from commerce_ops.application.product.structure import ArchiveVariantCommand, StructureCreateCommand
@@ -111,11 +111,18 @@ def test_archive_variant_real_sqlite_channel_allocation_guard_rejects(tmp_path, 
     repository = SQLiteChannelAllocationRepository(runtime.database)
     change = _to_queued(repository, _change("archive-channel-change", "archive-channel-operation", "synthetic-channel", 1, sku=target_sku))
     _apply_and_commit(repository, change, ChannelMutationOutcome.CONFIRMED)
-    runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
-        operation_id="archive-channel-issue", actor_id="test", reason="synthetic archive guard",
-        idempotency_key="archive-channel-issue", occurred_at=datetime.now(timezone.utc),
-        lines=(InventoryAdjustmentLine(internal_sku=target_sku, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-1),),
-    ))
+
+    # The independent archive-guard branch requires zero inventory. A currently
+    # consistent database cannot reach (zero stock, positive occupancy), because the
+    # inventory floor test below guards that transition. Model a legacy/recovered zero
+    # balance at this read boundary so this test can specifically verify the real
+    # SQLite allocation lookup still blocks archiving.
+    get_balance = runtime.inventory_ledger.get_balance
+    monkeypatch.setattr(
+        runtime.inventory_ledger,
+        "get_balance",
+        lambda sku: replace(get_balance(sku), on_hand=0),
+    )
     with pytest.raises(InvalidStateError) as caught:
         service.archive_variant(
             ArchiveVariantCommand(key, before["revision_id"], target_id, "渠道占用时拒绝归档"),
@@ -123,6 +130,33 @@ def test_archive_variant_real_sqlite_channel_allocation_guard_rejects(tmp_path, 
         )
     assert caught.value.details["reason"] == "channel_allocation_active"
     assert service._metadata.latest(key).revision_id == before["revision_id"]
+
+
+def test_confirmed_channel_occupancy_prevents_inventory_reduction(tmp_path, monkeypatch):
+    from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteChannelAllocationRepository
+    from test_inventory_allocation_sqlite import _apply_and_commit, _change, _set_on_hand, _to_queued
+
+    runtime, _app, service = fixture(tmp_path, monkeypatch)
+    key = "calzas-rojas"
+    target_id = "v-calzas-0"
+    allocation = service._sku.get_product_allocation(key)
+    target_sku = next(item.internal_sku for item in allocation.assignments if item.variant_id == target_id)
+    _set_on_hand(runtime.inventory_ledger, target_sku, 1, "archive-channel-floor")
+    repository = SQLiteChannelAllocationRepository(runtime.database)
+    change = _to_queued(
+        repository,
+        _change("archive-floor-change", "archive-floor-operation", "synthetic-channel", 1, sku=target_sku),
+    )
+    _apply_and_commit(repository, change, ChannelMutationOutcome.CONFIRMED)
+
+    with pytest.raises(ConflictError) as caught:
+        runtime.inventory_ledger.commit_adjustment(InventoryAdjustmentRequest(
+            operation_id="archive-floor-issue", actor_id="test", reason="synthetic occupancy floor",
+            idempotency_key="archive-floor-issue", occurred_at=datetime.now(timezone.utc),
+            lines=(InventoryAdjustmentLine(internal_sku=target_sku, movement_type=MovementType.MANUAL_ADJUSTMENT, quantity_delta=-1),),
+        ))
+    assert caught.value.details["reason"] == "inventory_below_channel_occupancy"
+    assert runtime.inventory_ledger.get_balance(target_sku).on_hand == 1
 
 
 def test_archive_variant_requires_reason_and_keeps_one_active_variant(tmp_path, monkeypatch):

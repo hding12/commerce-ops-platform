@@ -21,7 +21,7 @@ def test_sales_upgrade_preserves_old_data_and_backup_is_restorable(tmp_path, mon
     backup.close()
     before.close()
     monkeypatch.setattr(migrations, 'get_migrations', lambda: registry)
-    assert db.migrate() == (29, 30, 31, 32)
+    assert db.migrate() == tuple(migration.version for migration in registry[28:])
     assert db.migrate() == ()
     conn = db.connect()
     assert [tuple(row) for row in conn.execute('SELECT * FROM channel_accounts')] == old_accounts
@@ -77,7 +77,7 @@ def test_sales_aftersales_32_upgrade_keeps_v31_order_archive_and_backup_restorab
     before.close()
 
     monkeypatch.setattr(migrations, 'get_migrations', lambda: registry)
-    assert db.migrate() == (32,)
+    assert db.migrate() == tuple(migration.version for migration in registry[31:])
     upgraded = db.connect()
     assert tuple(upgraded.execute('SELECT * FROM sales_orders WHERE account_key=? AND order_id=?',
                                   ('synthetic-v31', order_id)).fetchone()) == old_order
