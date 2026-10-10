@@ -34,6 +34,7 @@ MACHINE_SCOPES = frozenset({
     "intake.read", "intake.write", "product.structure.write", "product.media.write",
     "product.source.read", "product.archive", "inventory.cost.write",
     "channel.link.read", "channel.link.write",
+    "product.packaging.read", "product.packaging.write",
 })
 MAX_CREDENTIAL_LIFETIME_SECONDS = 30 * 24 * 60 * 60
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -72,12 +73,14 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
         Role.VIEWER: frozenset({
             "catalog.read", "channel.read", "channel.sync", "inventory.read", "size_grid.read",
             "product.structure.read",
+            "product.packaging.read",
         }),
         Role.EDITOR: frozenset({
             "catalog.read", "catalog.classify", "channel.read", "channel.sync",
             "channel.ai", "channel.draft", "channel.price", "inventory.read",
             "inventory.write", "inventory.allocate", "size_grid.read", "size_grid.draft",
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
+            "product.packaging.read", "product.packaging.write",
         }),
         Role.PUBLISHER: frozenset({
             "catalog.read", "catalog.classify", "channel.read", "channel.sync",
@@ -85,6 +88,7 @@ def validate_scopes(values: object, role: Role) -> frozenset[str]:
             "inventory.read", "inventory.write", "inventory.allocate", "size_grid.read",
             "size_grid.draft", "size_grid.publish", "inventory.sync",
             "product.structure.read", "product.sizes.write", "sales.read", "sales.export",
+            "product.packaging.read", "product.packaging.write",
         }),
         Role.ADMIN: MACHINE_SCOPES,
     }

@@ -167,6 +167,7 @@ from .api.source_description import (
     create_source_description_router,
 )
 from .api.catalog_classification import create_catalog_classification_router
+from .api.sales_packaging import create_sales_packaging_router
 from .errors import register_error_handlers
 from .pages import STATIC_DIR
 from .pages.intake import router as intake_pages_router
@@ -529,6 +530,7 @@ def create_app(
     product_management: Any | None = None,
     intake_notes: Any | None = None,
     catalog_classification: Any | None = None,
+    sales_packaging: Any | None = None,
     machine_identity: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
@@ -677,6 +679,7 @@ def create_app(
     app.state.product_management = product_management
     app.state.intake_notes = intake_notes
     app.state.catalog_classification = catalog_classification
+    app.state.sales_packaging = sales_packaging
     # -- S7 商品库修复：商品目录页面组显式组合装配（校验已在 FastAPI 构造前完成）
     # 进入本段即代表组合合法：列表页与落地页同时注册（不半启用）。页面导航与
     # 跨页（图片 / 库存 / 新建入库）链接按**实际注册路由**渲染，只出真实可用入口。
@@ -694,6 +697,8 @@ def create_app(
         app.include_router(create_intake_notes_router(intake_notes))
     if catalog_classification is not None:
         app.include_router(create_catalog_classification_router(catalog_classification))
+    if sales_packaging is not None:
+        app.include_router(create_sales_packaging_router(sales_packaging))
     if machine_identity is not None:
         from .api.machine_catalog import create_machine_capabilities_router
         catalog_machine_enabled = catalog_classification is not None and product_catalog is not None

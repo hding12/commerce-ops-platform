@@ -95,7 +95,7 @@ class MachineSecurityGate:
                 or not required_capabilities <= capabilities_for_role(identity.role)):
             return reject(403, "machine_scope_denied")
         idem = None
-        if scope.get("method") in {"POST", "PATCH"}:
+        if scope.get("method") in {"POST", "PUT", "PATCH"}:
             idem = _single_header(headers, "idempotency-key")
             if idem is None or _IDEMPOTENCY_RE.fullmatch(idem) is None:
                 return reject(400, "invalid_idempotency_key")

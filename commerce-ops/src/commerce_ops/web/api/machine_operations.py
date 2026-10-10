@@ -36,6 +36,23 @@ def _merge_schemas(*schemas: dict[str, Any]) -> dict[str, Any]:
 
 def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | None:
     module_globals = route.endpoint.__globals__
+    if operation.name == "products.sales_packaging_save":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "packaging_id": {"type": ["string", "null"], "minLength": 1},
+            "units_per_sale": {"type": "integer", "minimum": 2, "maximum": 2147483647},
+            "internal_skus": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
+            "hero_version_id": {"type": ["string", "null"], "minLength": 1},
+            "expected_version": {"type": "integer", "minimum": 0},
+            "expected_product_revision_id": {"type": "string", "minLength": 1},
+            "base_unit_confirmed": {"type": "boolean", "default": False},
+        }, "required": ["internal_skus", "hero_version_id", "expected_version", "expected_product_revision_id"]}
+    if operation.name == "products.sales_packaging_active":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "active": {"type": "boolean"},
+            "expected_version": {"type": "integer", "minimum": 0},
+            "expected_product_revision_id": {"type": "string", "minLength": 1},
+            "base_unit_confirmed": {"type": "boolean", "default": False},
+        }, "required": ["active", "expected_version", "expected_product_revision_id"]}
     if operation.name == "intake.create":
         return {"type": "object", "additionalProperties": False, "properties": {
             "description": {"type": "string"},

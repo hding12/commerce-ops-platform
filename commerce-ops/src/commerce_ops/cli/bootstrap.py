@@ -678,6 +678,7 @@ class Runtime:
         "_product_gallery",
         "_inventory_ledger",
         "_purchase_costs",
+        "_sales_packaging",
     )
 
     def __init__(self, *, config: RuntimeConfig, facts: RuntimeFacts) -> None:
@@ -762,6 +763,8 @@ class Runtime:
         self._product_gallery = SQLiteProductGalleryRepository(database)
         self._inventory_ledger = SQLiteInventoryLedgerRepository(database)
         self._purchase_costs = SQLitePurchaseCostRepository(database)
+        from commerce_ops.cli.sales_packaging_composition import build_sales_packaging_service
+        self._sales_packaging = build_sales_packaging_service(self)
 
     # ------------------------------------------------------------ 共享基础
 
@@ -818,6 +821,10 @@ class Runtime:
     @property
     def catalog_classification(self) -> CatalogClassificationService:
         return self._catalog_classification
+
+    @property
+    def sales_packaging(self):
+        return self._sales_packaging
 
     @property
     def mutation_unit_of_work(self) -> SQLiteMutationUnitOfWork:
@@ -920,6 +927,7 @@ class Runtime:
         product_management: Any | None = None,
         intake_notes: Any | None = None,
         catalog_classification: Any | None = None,
+        sales_packaging: Any | None = None,
     ) -> "WebDependencies":
         """构建可直接传给 ``create_app`` 的 Web 依赖（字段名一一对应）。
 
@@ -1107,6 +1115,8 @@ class Runtime:
             intake_notes = build_intake_notes_service(self)
         if catalog_classification is None:
             catalog_classification = self._catalog_classification
+        if sales_packaging is None:
+            sales_packaging = self._sales_packaging
         from commerce_ops.application.system.machine_identity import MachineIdentityService
         from commerce_ops.infrastructure.sqlite.machine_identity import SQLiteMachineIdentityStore
         return WebDependencies(
@@ -1128,6 +1138,7 @@ class Runtime:
             product_management=product_management,
             intake_notes=intake_notes,
             catalog_classification=catalog_classification,
+            sales_packaging=sales_packaging,
             machine_identity=MachineIdentityService(SQLiteMachineIdentityStore(self.database)),
         )
 
@@ -1176,6 +1187,7 @@ class WebDependencies:
     product_management: Any | None = None
     intake_notes: Any | None = None
     catalog_classification: Any | None = None
+    sales_packaging: Any | None = None
     machine_identity: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
@@ -1199,6 +1211,7 @@ class WebDependencies:
             "product_management": self.product_management,
             "intake_notes": self.intake_notes,
             "catalog_classification": self.catalog_classification,
+            "sales_packaging": self.sales_packaging,
             "machine_identity": self.machine_identity,
         }
 

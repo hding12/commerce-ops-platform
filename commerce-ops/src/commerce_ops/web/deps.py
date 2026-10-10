@@ -55,6 +55,8 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "size_grid.publish": frozenset({Capability.READ, Capability.CHANNEL_PUBLISH}),
             "product.structure.read": frozenset({Capability.READ}),
             "product.sizes.write": frozenset({Capability.READ, Capability.PRODUCT_WRITE}),
+            "product.packaging.read": frozenset({Capability.READ}),
+            "product.packaging.write": frozenset({Capability.PRODUCT_WRITE}),
             "intake.write": frozenset({Capability.PRODUCT_WRITE}),
             "product.structure.write": frozenset({Capability.PRODUCT_WRITE}),
             "product.media.write": frozenset({Capability.PRODUCT_WRITE}),

@@ -284,6 +284,7 @@ from .sales_inventory_migration import SALES_INVENTORY_MIGRATION
 from .sales_history_migration import SALES_HISTORY_MIGRATION
 from .sales_aftersales_migration import SALES_AFTERSALES_MIGRATION
 from .sales_picking_migration import SALES_PICKING_MIGRATION
+from .sales_packaging_migration import SALES_PACKAGING_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
 
@@ -4415,6 +4416,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             BEGIN SELECT RAISE(ABORT, 'external listing already belongs to association'); END""",
         ),
     ),
+    SchemaMigration(version=34, name="create-sales-packaging-configurations", statements=SALES_PACKAGING_MIGRATION),
 )
 
 
