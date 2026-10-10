@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import hashlib
 import sqlite3
 from dataclasses import replace
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from commerce_ops.config import RuntimeConfig
 from commerce_ops.cli import bootstrap
 from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteReconciliationRepository
 from commerce_ops.infrastructure.sqlite.inventory_distribution_store import SQLiteInventoryDistributionStore
+from commerce_ops.infrastructure.sqlite._time import encode_datetime
 from commerce_ops.infrastructure.sqlite.channel_repository import _inventory_distribution_blocks_skus
 from commerce_ops.infrastructure.sqlite.reallocation_store import SQLiteReallocationStore
 from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
@@ -103,9 +105,10 @@ class FakeInventoryAdapter:
 
 
 class LinkStore:
-    def __init__(self, account, listing, additional=()):
+    def __init__(self, account, listing, additional=(), *, database=None):
         self.account, self.listing = account, listing
         self.additional = tuple(additional)
+        self.database = database
 
     def list_accounts(self):
         return (self.account, *(account for account, _listing in self.additional))
@@ -124,12 +127,98 @@ class LinkStore:
         if len(matches) != 1:
             return None
         _account, listing, member = matches[0]
-        return {"internal_sku": member.internal_sku, "packaging_id": None,
-                "plan_id": listing.created_from_plan_id, "snapshot_seq": 1,
-                "units_per_sale": 1}
+        if self.database is None:
+            return None
+        conn = self.database.connect()
+        try:
+            snapshot_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(listing_plan_snapshots)")}
+            packaging_column = "ps.packaging_id" if "packaging_id" in snapshot_columns else "NULL"
+            rows = conn.execute(
+                f"SELECT pm.internal_sku,{packaging_column},ps.plan_id,ps.snapshot_seq,pm.units_per_sale "
+                "FROM channel_listings l JOIN listing_plan_snapshots ps "
+                "ON ps.plan_id=l.created_from_plan_id "
+                "JOIN listing_plan_members pm ON pm.plan_id=ps.plan_id AND pm.snapshot_seq=ps.snapshot_seq "
+                "WHERE l.channel_account_key=? AND l.listing_key=? AND pm.internal_sku=? AND pm.variant_key=? "
+                "AND ps.status='confirmed' AND ps.confirmed_at IS NOT NULL AND ps.frozen_payload_bytes IS NOT NULL",
+                (account_key, listing_key, member.internal_sku, member.variant_key),
+            ).fetchall()
+        finally:
+            conn.close()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        return {"internal_sku": str(row[0]), "packaging_id": row[1], "plan_id": str(row[2]),
+                "snapshot_seq": int(row[3]), "units_per_sale": int(row[4])}
 
     def get_link_occupancy(self, account_key, listing_key, member_key):
-        return None
+        if self.database is None:
+            return None
+        conn = self.database.connect()
+        try:
+            row = conn.execute(
+                "SELECT internal_sku,packaging_id,plan_id,snapshot_seq,units_per_sale,confirmed_base_units,unknown_base_units "
+                "FROM channel_link_occupancy WHERE channel_account_key=? AND listing_key=? AND member_key=?",
+                (account_key, listing_key, member_key),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {"internal_sku": row[0], "packaging_id": row[1], "plan_id": row[2],
+                "snapshot_seq": int(row[3]), "units_per_sale": int(row[4]),
+                "confirmed_base_units": int(row[5]), "unknown_base_units": int(row[6])}
+
+
+def _persist_channel_listing_fixture(runtime, account, listing):
+    """Persist the account, a confirmed source snapshot, and listing member via real stores."""
+    runtime.channel_store.save_account(account)
+    conn = runtime.database.connect()
+    try:
+        revision_id = listing.source_revision_id
+        mutation_id = f"mutation-{revision_id}"
+        stamp = encode_datetime(NOW)
+        conn.execute(
+            "INSERT OR IGNORE INTO mutation_journal(mutation_id,operation,status,idempotency_key,payload_ref,created_at,updated_at,completed_at,needs_review_reason) "
+            "VALUES(?, 'test_fixture', 'completed', ?, NULL, ?, ?, ?, NULL)",
+            (mutation_id, mutation_id, stamp, stamp, stamp),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO product_revisions(revision_id,product_key,revision_number,parent_revision_id,product_sha256,media_manifest_sha256,mutation_id,changed_by,change_reason,restored_from_revision_id,created_at) "
+            "VALUES(?,?,1,NULL,?,?,?,'test_fixture','confirmed listing fixture',NULL,?)",
+            (revision_id, listing.product_key, "a" * 64, "b" * 64, mutation_id, stamp),
+        )
+        conn.execute(
+            "INSERT INTO listing_plans(plan_id,channel,channel_account_key,product_key,source_revision_id,listing_mode,adapter_version,rules_version,schema_version,created_by,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (listing.created_from_plan_id, listing.channel.value, listing.channel_account_key,
+             listing.product_key, listing.source_revision_id, listing.listing_mode.value,
+             "fixture-adapter", "fixture-rules", "fixture-schema", "test_fixture", stamp),
+        )
+        snapshot_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(listing_plan_snapshots)")}
+        columns = ["plan_id", "snapshot_seq", "status", "stale", "stale_reasons_json",
+                   "content_json", "account_config_json", "hero_version_refs_json", "validation_json",
+                   "updated_at", "frozen_payload_bytes", "frozen_payload_sha256", "payload_schema_version",
+                   "payload_frozen_at", "confirmed_by", "confirmed_at"]
+        values = [listing.created_from_plan_id, 1, "confirmed", 0, "[]", "{}", "{}", "[]", "[]",
+                  stamp, b"{}", hashlib.sha256(b"{}").hexdigest(), "fixture-schema", stamp,
+                  "test_fixture", stamp]
+        for name in ("packaging_id", "packaging_version"):
+            if name in snapshot_columns:
+                columns.append(name)
+                values.append(None)
+        conn.execute(f"INSERT INTO listing_plan_snapshots({','.join(columns)}) VALUES({','.join('?' for _ in values)})", values)
+        for ordinal, member in enumerate(listing.members, 1):
+            conn.execute(
+                "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale,seller_sku) "
+                "VALUES(?,1,?,?,?,1000,1,1,?)",
+                (listing.created_from_plan_id, ordinal, member.internal_sku, member.variant_key, member.seller_sku),
+            )
+    finally:
+        conn.close()
+    # External IDs can only be backfilled after listing creation.
+    runtime.channel_store.save_listing(replace(listing, external_listing_id=None))
+    if listing.external_listing_id is not None:
+        runtime.channel_store.save_listing(listing)
 
 
 class ProductSource:
@@ -183,6 +272,18 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
                            secrets_root=str(tmp_path / "secrets"))
     bootstrap.initialize_runtime(config)
     runtime = bootstrap.open_runtime(config)
+    conn = runtime.database.connect()
+    try:
+        has_packaging_occupancy = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'"
+        ).fetchone() is not None
+        if not has_packaging_occupancy:
+            from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import PACKAGING_INVENTORY_FULL_MIGRATION
+            with runtime.database.transaction(conn):
+                for statement in PACKAGING_INVENTORY_FULL_MIGRATION:
+                    conn.execute(statement)
+    finally:
+        conn.close()
     clock = Clock()
     gate = AllowGate()
     skus = SQLiteSkuRegistryRepository(runtime.database, clock=clock.now, write_guard=lambda: None)
@@ -211,7 +312,7 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
         created_from_plan_id="source-plan-1", created_by="tester", created_at=NOW,
         external_listing_id="MLA123456",
     )
-    link_store = LinkStore(account, listing)
+    link_store = LinkStore(account, listing, database=runtime.database)
     account2 = ChannelAccount(Channel.MERCADO_LIBRE, "account-2", "Synthetic account 2",
                               "credential-ref-2", created_at=NOW)
     listing2 = ChannelListing(
@@ -246,6 +347,8 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
         external_listing_id="MLA345678",
     )
     link_store.additional = ((account2, listing2), (account3, listing3), (account4, listing4))
+    for fixture_account, fixture_listing in ((account, listing), *link_store.additional):
+        _persist_channel_listing_fixture(runtime, fixture_account, fixture_listing)
     events = []
     adapter = FakeInventoryAdapter(events=events)
     adapter.focus_sku = sku
