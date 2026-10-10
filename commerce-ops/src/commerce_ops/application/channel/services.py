@@ -553,23 +553,42 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
             "sales packaging is not supported for this channel",
             details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
         )
-    expected = {"SALE_FORMAT": "Pack", "UNITS_PER_PACK": str(plan.members[0].units_per_sale)}
+    units = plan.members[0].units_per_sale
+    expected = {"SALE_FORMAT": "Pack", "UNITS_PER_PACK": str(units)}
+    category_check = next(
+        (check for check in reversed(plan.validation.checks)
+         if check.check == "category_schema"), None,
+    )
+    supported = set(category_check.supported_packaging_attributes if category_check else ())
+    # Description is sent through its separate resource; its immutable plan copy
+    # must carry the same presentation as the actual create-item title/family.
+    expected_title = packaging_title(plan.content.title, units)
+    expected_description = packaging_description(plan.content.description, units, max_length=20000)
+    if expected_title != plan.content.title or expected_description != plan.content.description:
+        raise InvalidArgumentError(
+            "packaging text must match the selected package",
+            details={"field": "payloads", "reason": "packaging_text_conflict"},
+        )
     for entry in entries:
         document = entry.document
-        attributes = document.get("attributes") if isinstance(document, Mapping) else None
+        title = document.get("family_name", document.get("title"))
+        if title != expected_title:
+            raise InvalidArgumentError(
+                "packaging payload title must match the reviewed package text",
+                details={"field": "payloads", "reason": "packaging_text_conflict"},
+            )
+        attributes = document.get("attributes", ())
         if not isinstance(attributes, Sequence) or isinstance(attributes, (str, bytes)):
             raise InvalidArgumentError(
-                "packaging payload attributes are required",
+                "packaging payload attributes are invalid",
                 details={"field": "payloads", "reason": "packaging_attributes_missing"},
             )
-        values = {
-            row.get("id"): row.get("value_name")
-            for row in attributes
-            if isinstance(row, Mapping) and isinstance(row.get("id"), str)
-        }
-        if any(values.get(key) != value for key, value in expected.items()):
+        rows = [row for row in attributes if isinstance(row, Mapping) and row.get("id") in expected]
+        values = {row["id"]: row.get("value_name") for row in rows}
+        if (len(rows) != len(values) or set(values) != supported
+                or any(values[key] != expected[key] for key in supported)):
             raise InvalidArgumentError(
-                "packaging payload attributes do not match the selected package",
+                "packaging payload attributes do not match the selected package and category",
                 details={"field": "payloads", "reason": "packaging_attributes_mismatch"},
             )
 
