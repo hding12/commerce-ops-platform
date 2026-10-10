@@ -20,6 +20,8 @@ def build_sales_packaging_service(runtime):
             runtime.database, clock=utc_now, write_guard=_reject_standalone_sku_allocation,
         ),
         hero_versions=runtime.hero_versions,
+        gallery=runtime.product_gallery,
+        media_blobs=runtime.media_blob_files,
         write_lock=runtime.lock,
         write_gate=runtime.maintenance_gate,
     )

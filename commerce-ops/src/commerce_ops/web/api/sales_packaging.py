@@ -45,17 +45,33 @@ def create_sales_packaging_router(service: SalesPackagingApiService) -> APIRoute
     @router.put("", name="sales-packaging:save")
     async def save_packaging(product_key: str, request: Request, context: ExecutionContext = Depends(web_execution_context)) -> dict[str, object]:
         body = await _request_json(request)
-        allowed = {"packaging_id", "units_per_sale", "internal_skus", "hero_version_id", "expected_version", "expected_product_revision_id", "base_unit_confirmed"}
-        required = {"internal_skus", "hero_version_id", "expected_version", "expected_product_revision_id"}
-        if set(body) - allowed or not required <= set(body):
-            raise InvalidArgumentError("sales packaging payload has unknown or missing fields", details={"field": "payload", "reason": "invalid_fields"})
-        result = await run_in_threadpool(
-            service.save, product_key, packaging_id=body.get("packaging_id"),
-            units_per_sale=body.get("units_per_sale"), internal_skus=body["internal_skus"],
-            hero_version_id=body["hero_version_id"], expected_version=body["expected_version"],
-            expected_product_revision_id=body["expected_product_revision_id"],
-            base_unit_confirmed=body.get("base_unit_confirmed", False), context=context,
-        )
+        kind = body.get("kind", "uniform")
+        if kind == "uniform":
+            allowed = {"kind", "packaging_id", "units_per_sale", "internal_skus", "hero_version_id", "expected_version", "expected_product_revision_id", "base_unit_confirmed"}
+            required = {"internal_skus", "hero_version_id", "expected_version", "expected_product_revision_id"}
+            if set(body) - allowed or not required <= set(body):
+                raise InvalidArgumentError("sales packaging payload has unknown or missing fields", details={"field": "payload", "reason": "invalid_fields"})
+            result = await run_in_threadpool(
+                service.save, product_key, packaging_id=body.get("packaging_id"), kind="uniform",
+                units_per_sale=body.get("units_per_sale"), internal_skus=body["internal_skus"],
+                hero_version_id=body["hero_version_id"], expected_version=body["expected_version"],
+                expected_product_revision_id=body["expected_product_revision_id"],
+                base_unit_confirmed=body.get("base_unit_confirmed", False), context=context,
+            )
+        elif kind == "fixed_bundle":
+            allowed = {"kind", "packaging_id", "name", "components", "hero_sha256", "detail_sha256s", "expected_version", "expected_product_revision_id", "base_unit_confirmed"}
+            required = {"name", "components", "hero_sha256", "detail_sha256s", "expected_version", "expected_product_revision_id"}
+            if set(body) - allowed or not required <= set(body):
+                raise InvalidArgumentError("fixed bundle payload has unknown or missing fields", details={"field": "payload", "reason": "invalid_fields"})
+            result = await run_in_threadpool(
+                service.save, product_key, packaging_id=body.get("packaging_id"), kind=kind,
+                name=body["name"], components=body["components"], hero_sha256=body["hero_sha256"],
+                detail_sha256s=body["detail_sha256s"], expected_version=body["expected_version"],
+                expected_product_revision_id=body["expected_product_revision_id"],
+                base_unit_confirmed=body.get("base_unit_confirmed", False), context=context,
+            )
+        else:
+            raise InvalidArgumentError("sales packaging kind is invalid", details={"field": "kind", "reason": "invalid_kind"})
         return {"data": result}
 
     @router.patch("/{packaging_id}/active", name="sales-packaging:set_active")

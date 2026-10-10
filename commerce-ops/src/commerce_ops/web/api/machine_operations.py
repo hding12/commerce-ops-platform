@@ -37,15 +37,33 @@ def _merge_schemas(*schemas: dict[str, Any]) -> dict[str, Any]:
 def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | None:
     module_globals = route.endpoint.__globals__
     if operation.name == "products.sales_packaging_save":
-        return {"type": "object", "additionalProperties": False, "properties": {
+        common = {
             "packaging_id": {"type": ["string", "null"], "minLength": 1},
-            "units_per_sale": {"type": "integer", "minimum": 2, "maximum": 2147483647},
-            "internal_skus": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
-            "hero_version_id": {"type": ["string", "null"], "minLength": 1},
             "expected_version": {"type": "integer", "minimum": 0},
             "expected_product_revision_id": {"type": "string", "minLength": 1},
             "base_unit_confirmed": {"type": "boolean", "default": False},
+        }
+        uniform = {"type": "object", "additionalProperties": False, "properties": {
+            **common,
+            "kind": {"type": "string", "const": "uniform"},
+            "units_per_sale": {"type": "integer", "minimum": 2, "maximum": 2147483647},
+            "internal_skus": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
+            "hero_version_id": {"type": ["string", "null"], "minLength": 1},
         }, "required": ["internal_skus", "hero_version_id", "expected_version", "expected_product_revision_id"]}
+        fixed_bundle = {"type": "object", "additionalProperties": False, "properties": {
+            **common,
+            "kind": {"type": "string", "const": "fixed_bundle"},
+            "name": {"type": "string", "minLength": 1},
+            "components": {"type": "array", "minItems": 1, "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {"internal_sku": {"type": "string", "minLength": 1},
+                               "quantity": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
+                "required": ["internal_sku", "quantity"],
+            }},
+            "hero_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+            "detail_sha256s": {"type": "array", "uniqueItems": True, "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+        }, "required": ["kind", "name", "components", "hero_sha256", "detail_sha256s", "expected_version", "expected_product_revision_id"]}
+        return {"oneOf": [uniform, fixed_bundle]}
     if operation.name == "products.sales_packaging_active":
         return {"type": "object", "additionalProperties": False, "properties": {
             "active": {"type": "boolean"},

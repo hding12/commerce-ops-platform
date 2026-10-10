@@ -79,6 +79,22 @@ class HeroReader:
         return tuple(item for item in self.items if item.product_key == product_key)
 
 
+class GalleryReader:
+    def __init__(self, items=()):
+        self.items = tuple(items)
+
+    def get(self, product_key, sha256):
+        return next((item for item in self.items if item.product_key == product_key and item.sha256 == sha256), None)
+
+
+class MediaBlobs:
+    def __init__(self, hashes=()):
+        self.hashes = set(hashes)
+
+    def contains(self, sha256):
+        return sha256 in self.hashes
+
+
 def _product(key="product-1", revision="rev-1", skus=("SKU-1",), *, units=1, sale_format=None):
     fields = {}
     if units is not None:
@@ -120,7 +136,28 @@ def _seed(path):
     return db
 
 
-def _service(db, products=None, *, gate=None, audit=None, heroes=()):
+def _add_product_sku(db, sku="SKU-3"):
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO sku_assignments VALUES(?,?,?,?,?,?,?)",
+            (sku, "pid-1", f"var-{sku}", f"vkey-{sku}", 0, "{}", TS),
+        )
+    finally:
+        conn.close()
+
+
+def _add_gallery_asset(db, product_key, sha256):
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            conn.execute("INSERT INTO media_asset_facts VALUES(?,?,?,?,?,?)", (sha256, "jpeg", 10, 10, 100, TS))
+            conn.execute("INSERT INTO product_gallery_assets VALUES(?,?,?,?,?)", (product_key, sha256, "bundle.jpg", "admin", TS))
+    finally:
+        conn.close()
+
+
+def _service(db, products=None, *, gate=None, audit=None, heroes=(), gallery=(), blobs=()):
     products = products or {("product-1", "rev-1"): _product(), ("product-2", "rev-2"): _product("product-2", "rev-2", ("SKU-2",))}
     return SalesPackagingService(
         store=SQLiteSalesPackagingStore(db, audit),
@@ -128,6 +165,8 @@ def _service(db, products=None, *, gate=None, audit=None, heroes=()):
         products=ProductReader(products),
         sku_allocations=SkuAllocationReader(products),
         hero_versions=HeroReader(heroes),
+        gallery=GalleryReader(gallery),
+        media_blobs=MediaBlobs(blobs),
         write_lock=threading.RLock(),
         write_gate=gate or AllowGate(),
         clock=lambda: dt.datetime(2026, 10, 10, tzinfo=dt.timezone.utc),
@@ -220,6 +259,179 @@ def test_save_list_idempotency_unique_units_cas_and_disable_history(tmp_path):
         rows.close()
 
 
+def test_fixed_bundle_config_roundtrip_allows_same_unit_total_and_preserves_history(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle.sqlite")
+    _add_product_sku(db)
+    products = {("product-1", "rev-1"): _product(skus=("SKU-1", "SKU-3"))}
+    service = _service(db, products)
+    common = {"kind": "fixed_bundle", "name": "混合组合", "components": [
+        {"internal_sku": "SKU-3", "quantity": 1}, {"internal_sku": "SKU-1", "quantity": 1},
+    ], "hero_sha256": None, "detail_sha256s": [], "expected_version": 0,
+    "expected_product_revision_id": "rev-1", "base_unit_confirmed": False}
+    first = service.save("product-1", **common, context=_context(idem="fixed-1"))
+    replay = service.save("product-1", **common, context=_context(idem="fixed-1"))
+    assert replay["replayed"] is True
+    second = service.save("product-1", **{**common, "name": "另一组合", "components": [
+        {"internal_sku": "SKU-1", "quantity": 2},
+    ]}, context=_context(idem="fixed-2"))
+    assert first["packaging"]["kind"] == "fixed_bundle"
+    assert first["packaging"]["units_per_sale"] == second["packaging"]["units_per_sale"] == 2
+    listed = service.list("product-1", _context(Role.VIEWER))["items"]
+    assert len([item for item in listed if item["kind"] == "fixed_bundle"]) == 2
+    assert first["packaging"]["publish_readiness"]["ready"] is False
+    assert {issue["reason"] for issue in first["packaging"]["publish_readiness"]["issues"]} == {"missing_hero", "missing_detail"}
+    changed = service.save("product-1", **{**common, "packaging_id": first["packaging"]["packaging_id"],
+        "name": "改名组合", "components": [{"internal_sku": "SKU-1", "quantity": 2}],
+        "expected_version": 1}, context=_context(idem="fixed-edit"))
+    assert changed["packaging"]["version"] == 2
+    assert changed["packaging"]["components"] != first["packaging"]["components"]
+    with pytest.raises(ConflictError, match="changed"):
+        service.save("product-1", **{**common, "packaging_id": first["packaging"]["packaging_id"],
+            "expected_version": 1}, context=_context(idem="fixed-stale"))
+    disabled = service.set_active("product-1", first["packaging"]["packaging_id"], active=False,
+        expected_version=2, expected_product_revision_id="rev-1", context=_context(idem="fixed-disable"))
+    assert disabled["packaging"]["active"] is False
+    assert disabled["packaging"]["name"] == "改名组合"
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM fixed_bundle_versions WHERE bundle_id=?", (first["packaging"]["packaging_id"],)).fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM sales_packaging_idempotency WHERE operation='product.packaging.save'").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
+def test_fixed_bundle_requires_product_gallery_and_blob_facts_and_replays_idempotently(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle-media.sqlite")
+    _add_product_sku(db)
+    products = {("product-1", "rev-1"): _product(skus=("SKU-1", "SKU-3"))}
+    detail_sha = "b" * 64
+    for digest in (HEX, detail_sha):
+        _add_gallery_asset(db, "product-1", digest)
+    assets = tuple(SimpleNamespace(product_key="product-1", sha256=digest) for digest in (HEX, detail_sha))
+    service = _service(db, products, gallery=assets, blobs=(HEX,))
+    payload = {"kind": "fixed_bundle", "name": "测试组合", "components": [
+        {"internal_sku": "SKU-1", "quantity": 1}, {"internal_sku": "SKU-3", "quantity": 1}],
+        "hero_sha256": HEX, "detail_sha256s": [detail_sha], "expected_version": 0,
+        "expected_product_revision_id": "rev-1"}
+    with pytest.raises(InvalidArgumentError, match="blob"):
+        service.save("product-1", **payload, context=_context(idem="fixed-media-bad"))
+    foreign_assets = (assets[0], SimpleNamespace(product_key="product-2", sha256=detail_sha))
+    service = _service(db, products, gallery=foreign_assets, blobs=(HEX, detail_sha))
+    with pytest.raises(InvalidArgumentError, match="Gallery"):
+        service.save("product-1", **payload, context=_context(idem="fixed-media-foreign"))
+    service = _service(db, products, gallery=assets, blobs=(HEX, detail_sha))
+    with pytest.raises(InvalidArgumentError, match="unique"):
+        service.save("product-1", **{**payload, "detail_sha256s": [HEX]},
+            context=_context(idem="fixed-media-duplicate"))
+    assert service.save("product-1", **payload,
+        context=_context(idem="fixed-media-ok"))["packaging"]["publish_readiness"]["ready"] is True
+    replay = service.save("product-1", **payload, context=_context(idem="fixed-media-ok"))
+    assert replay["replayed"] is True
+
+
+def test_fixed_bundle_rejects_mixed_uniform_fields_and_external_skus(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle-invalid.sqlite")
+    _add_product_sku(db)
+    service = _service(db)
+    payload = {"kind": "fixed_bundle", "name": "测试组合", "components": [
+        {"internal_sku": "SKU-1", "quantity": 2}], "hero_sha256": None,
+        "detail_sha256s": [], "expected_version": 0, "expected_product_revision_id": "rev-1"}
+    with pytest.raises(InvalidArgumentError):
+        service.save("product-1", **payload, units_per_sale=2, context=_context(idem="fixed-mixed"))
+    with pytest.raises(InvalidArgumentError, match="active SKUs"):
+        service.save("product-1", **{**payload, "components": [{"internal_sku": "SKU-2", "quantity": 2}]},
+            context=_context(idem="fixed-outside"))
+    with pytest.raises(PermissionDeniedError):
+        service.save("product-1", **payload, context=_context(Role.VIEWER, idem="fixed-viewer"))
+    gated = _service(db, gate=DenyGate())
+    with pytest.raises(PermissionDeniedError):
+        gated.save("product-1", **payload, context=_context(idem="fixed-gated"))
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM fixed_bundle_identities").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sales_packaging_idempotency").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_fixed_bundle_audit_failure_rolls_back_version_and_idempotency(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle-audit.sqlite")
+    service = _service(db, audit=BrokenAudit())
+    with pytest.raises(RuntimeError, match="synthetic audit"):
+        service.save("product-1", kind="fixed_bundle", name="审计测试",
+            components=[{"internal_sku": "SKU-1", "quantity": 2}], hero_sha256=None,
+            detail_sha256s=[], expected_version=0, expected_product_revision_id="rev-1",
+            context=_context(idem="fixed-audit-failure"))
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM fixed_bundle_identities").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM fixed_bundle_versions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sales_packaging_idempotency").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_schema_36_upgrade_preserves_uniform_packaging_and_replay_and_rolls_back_failed_37(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from commerce_ops.application.contracts.errors import ConfigurationError
+    from commerce_ops.infrastructure.sqlite import migrations
+
+    full_registry = migrations.get_migrations()
+    monkeypatch.setattr(migrations, "get_migrations", lambda: full_registry[:36])
+    db = _seed(tmp_path / "schema-36.sqlite")
+    assert db.schema_version() == 36
+    idem = "schema36-package"
+    packaging_id = "pkg_" + hashlib.sha256(("product-1\0" + idem).encode()).hexdigest()[:32]
+    legacy_fingerprint = hashlib.sha256(json.dumps({
+        "actor": "editor", "product_key": "product-1", "packaging_id": None,
+        "units_per_sale": 3, "internal_skus": ["SKU-1"], "hero_version_id": None,
+        "expected_version": 0, "expected_product_revision_id": "rev-1", "base_unit_confirmed": False,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    legacy_snapshot = {
+        "packaging_id": packaging_id, "product_key": "product-1", "units_per_sale": 3,
+        "internal_skus": ["SKU-1"], "hero_version_id": None, "active": True, "version": 1,
+        "created_at": TS, "updated_at": TS, "unit_basis_revision_id": "rev-1",
+        "basis_evidence": {"basis": "units_per_pack=1", "source": "product_revision", "product_revision_id": "rev-1"},
+    }
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            conn.execute("INSERT INTO sales_packaging_identities VALUES(?,?,?,?,?,?)", (packaging_id, "product-1", 3, 1, TS, TS))
+            conn.execute(
+                "INSERT INTO sales_packaging_versions VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (packaging_id, "product-1", 1, '["SKU-1"]', None, 1, TS, TS, "editor", "rev-1", "rev-1", json.dumps(legacy_snapshot["basis_evidence"])),
+            )
+            conn.execute("INSERT INTO sales_packaging_idempotency VALUES(?,?,?,?,?)", (
+                "product.packaging.save", idem, legacy_fingerprint,
+                json.dumps(legacy_snapshot, sort_keys=True, separators=(",", ":")), TS,
+            ))
+    finally:
+        conn.close()
+    migration = full_registry[-1]
+    broken = migrations.SchemaMigration(
+        version=37, name=migration.name,
+        statements=migration.statements + ("CREATE TABLE fixed_bundle_partial_probe (id INTEGER)", "CREATE TABL invalid_ddl"),
+    )
+    monkeypatch.setattr(migrations, "get_migrations", lambda: full_registry[:36] + (broken,))
+    with pytest.raises(ConfigurationError):
+        db.migrate()
+    assert db.schema_version() == 36
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fixed_bundle_identities'").fetchone() is None
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fixed_bundle_partial_probe'").fetchone() is None
+    finally:
+        conn.close()
+    monkeypatch.setattr(migrations, "get_migrations", lambda: full_registry)
+    db.migrate()
+    service = _service(db)
+    replay = _save(service, _context(idem=idem))
+    assert replay["replayed"] is True
+    assert replay["packaging"] == legacy_snapshot
+    assert db.schema_version() == 37
+
+
 def test_cross_product_member_and_hero_references_are_rejected(tmp_path):
     db = _seed(tmp_path / "packaging.sqlite")
     service = _service(db, heroes=[SimpleNamespace(product_key="product-2", hero_version_id="hero-2")])
@@ -309,6 +521,38 @@ def test_http_save_list_csrf_and_viewer_write_denial(tmp_path):
         assert denied.json()["error"]["details"]["reason"] == "insufficient_capability"
 
 
+def test_http_fixed_bundle_uses_same_api_and_rejects_uniform_field_mixing(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle-http.sqlite")
+    _add_product_sku(db)
+    detail_sha = "b" * 64
+    _add_gallery_asset(db, "product-1", HEX)
+    _add_gallery_asset(db, "product-1", detail_sha)
+    assets = (SimpleNamespace(product_key="product-1", sha256=HEX), SimpleNamespace(product_key="product-1", sha256=detail_sha))
+    service = _service(db, {("product-1", "rev-1"): _product(skus=("SKU-1", "SKU-3"))}, gallery=assets, blobs=(HEX, detail_sha))
+    app = create_app(
+        resolve_user_role=FixedUserAccessResolver({"editor": Role.EDITOR}),
+        csrf_secret="synthetic-sales-packaging-csrf-secret",
+        trusted_proxy_hosts={"testclient"}, allowed_hosts={"testserver"}, sales_packaging=service,
+    )
+    with TestClient(app) as client:
+        path = "/api/v1/products/product-1/sales-packagings"
+        csrf = app.state.csrf.issue(actor="editor", host="testserver")
+        headers = {X_AUTHENTICATED_USER: "editor", X_CSRF_TOKEN: csrf, "Origin": "http://testserver", "Idempotency-Key": "fixed-http-1"}
+        payload = {"kind": "fixed_bundle", "name": "混色组合", "components": [
+            {"internal_sku": "SKU-1", "quantity": 1}, {"internal_sku": "SKU-3", "quantity": 1}],
+            "hero_sha256": HEX, "detail_sha256s": [detail_sha], "expected_version": 0,
+            "expected_product_revision_id": "rev-1"}
+        saved = client.put(path, headers=headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["data"]["packaging"]["publish_readiness"]["ready"] is True
+        mixed = client.put(path, headers={**headers, "Idempotency-Key": "fixed-http-mixed"}, json={
+            **payload, "internal_skus": ["SKU-1"]})
+        assert mixed.status_code == 400
+        listed = client.get(path, headers={X_AUTHENTICATED_USER: "editor"})
+        assert listed.status_code == 200
+        assert listed.json()["data"]["items"][0]["kind"] == "fixed_bundle"
+
+
 def test_machine_packaging_read_and_write_scopes_are_enforced_on_real_routes(tmp_path):
     db = _seed(tmp_path / "packaging.sqlite")
     service = _service(db)
@@ -357,6 +601,12 @@ def test_machine_packaging_read_and_write_scopes_are_enforced_on_real_routes(tmp
         denied_read = client.get(path, headers=headers)
         assert denied_read.status_code == 403
         assert denied_read.json()["error"]["details"]["reason"] == "machine_scope_denied"
+        machine_fixed = client.put(path, headers={**headers, "Idempotency-Key": "machine-fixed-write"}, json={
+            "kind": "fixed_bundle", "name": "机器组合", "components": [{"internal_sku": "SKU-1", "quantity": 2}],
+            "hero_sha256": None, "detail_sha256s": [], "expected_version": 0,
+            "expected_product_revision_id": "rev-1"})
+        assert machine_fixed.status_code == 200, machine_fixed.text
+        assert machine_fixed.json()["data"]["packaging"]["publish_readiness"]["ready"] is False
 
 
 def test_real_runtime_fixture_packaging_api_accepts_allocated_active_skus(tmp_path, monkeypatch):

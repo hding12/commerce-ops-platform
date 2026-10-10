@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime
 from typing import Any, Protocol, Sequence
 
-from core.sales_packaging import SalesPackaging, validate_internal_skus, validate_units_per_sale
+from core.sales_packaging import (
+    FixedBundleComposition,
+    SalesPackaging,
+    validate_internal_skus,
+    validate_units_per_sale,
+)
 from core.v2 import ItemStatus, ProductStatus
 
 from commerce_ops.application.audit import AuditEvent, AuditResult
@@ -30,11 +36,14 @@ READ_OPERATION = "product.packaging.read"
 SAVE_OPERATION = "product.packaging.save"
 ACTIVE_OPERATION = "product.packaging.set_active"
 _MULTI_UNIT_FORMATS = frozenset({"bundle", "bundled", "pack", "multipack", "multi_unit", "set", "kit"})
+_UNSET = object()
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class SalesPackagingStore(Protocol):
     def list(self, product_key: str) -> Sequence[dict[str, object]]: ...
     def save(self, **kwargs: Any) -> tuple[dict[str, object], bool]: ...
+    def save_fixed(self, **kwargs: Any) -> tuple[dict[str, object], bool]: ...
 
 
 class ProductReader(Protocol):
@@ -43,6 +52,14 @@ class ProductReader(Protocol):
 
 class HeroVersionReader(Protocol):
     def list(self, product_key: str) -> Sequence[object]: ...
+
+
+class ProductGalleryReader(Protocol):
+    def get(self, product_key: str, sha256: str) -> object | None: ...
+
+
+class MediaBlobReader(Protocol):
+    def contains(self, sha256: str) -> bool: ...
 
 
 class SkuAllocationReader(Protocol):
@@ -111,6 +128,8 @@ class SalesPackagingService:
         products: ProductReader,
         sku_allocations: SkuAllocationReader,
         hero_versions: HeroVersionReader,
+        gallery: ProductGalleryReader | None = None,
+        media_blobs: MediaBlobReader | None = None,
         write_lock: Any,
         write_gate: MaintenanceWriteGate,
         clock: Any = utc_now,
@@ -121,6 +140,8 @@ class SalesPackagingService:
         self._products = products
         self._sku_allocations = sku_allocations
         self._heroes = hero_versions
+        self._gallery = gallery
+        self._media_blobs = media_blobs
         self._lock = write_lock
         self._gate = write_gate
         self._clock = clock
@@ -132,6 +153,9 @@ class SalesPackagingService:
         metadata, product = self._load_product(key)
         can_write = ctx.has_capability(Capability.PRODUCT_WRITE)
         items = [dict(item) for item in self._store.list(key)]
+        for item in items:
+            if item.get("kind", "uniform") == "fixed_bundle":
+                item["publish_readiness"] = self._publish_readiness(item)
         return {
             "product_key": key,
             "current_product_revision_id": metadata.revision_id,
@@ -148,9 +172,14 @@ class SalesPackagingService:
         product_key: object,
         *,
         packaging_id: object = None,
-        units_per_sale: object = None,
-        internal_skus: object,
-        hero_version_id: object,
+        units_per_sale: object = _UNSET,
+        internal_skus: object = _UNSET,
+        hero_version_id: object = _UNSET,
+        kind: object = "uniform",
+        name: object = _UNSET,
+        components: object = _UNSET,
+        hero_sha256: object = _UNSET,
+        detail_sha256s: object = _UNSET,
         expected_version: object,
         expected_product_revision_id: object,
         base_unit_confirmed: object = False,
@@ -158,24 +187,35 @@ class SalesPackagingService:
     ) -> dict[str, object]:
         ctx = self._require_context(context, Capability.PRODUCT_WRITE)
         key = _token(product_key, "product_key")
+        if not isinstance(kind, str) or kind not in {"uniform", "fixed_bundle"}:
+            raise InvalidArgumentError("invalid sales packaging kind", details={"field": "kind", "reason": "invalid_kind"})
         expected_revision = _token(expected_product_revision_id, "expected_product_revision_id")
         version = _version(expected_version, "expected_version")
-        if packaging_id is None:
-            if version != 0:
-                raise InvalidArgumentError("new packaging must use version zero", details={"field": "expected_version", "reason": "invalid_version"})
-            units = self._units(units_per_sale)
+        fixed: dict[str, object] | None = None
+        if kind == "fixed_bundle":
+            if any(value is not _UNSET for value in (units_per_sale, internal_skus, hero_version_id)):
+                raise InvalidArgumentError("fixed bundle payload cannot mix uniform packaging fields", details={"field": "payload", "reason": "mixed_packaging_kind"})
+            fixed = self._fixed_values(name, components, hero_sha256, detail_sha256s)
+            units = int(fixed["units_per_sale"])
+            members = tuple(fixed["internal_skus"])
         else:
-            packaging_id = _token(packaging_id, "packaging_id")
-            if units_per_sale is not None:
+            if any(value is not _UNSET for value in (name, components, hero_sha256, detail_sha256s)):
+                raise InvalidArgumentError("uniform packaging payload cannot mix fixed bundle fields", details={"field": "payload", "reason": "mixed_packaging_kind"})
+            if packaging_id is None:
+                if version != 0:
+                    raise InvalidArgumentError("new packaging must use version zero", details={"field": "expected_version", "reason": "invalid_version"})
                 units = self._units(units_per_sale)
             else:
-                units = None
-        try:
-            members = validate_internal_skus(internal_skus)
-        except ValueError as exc:
-            field = "internal_skus"
-            raise InvalidArgumentError("invalid sales packaging members", details={"field": field, "reason": "invalid_members"}) from exc
-        hero_id = None if hero_version_id is None else _token(hero_version_id, "hero_version_id")
+                packaging_id = _token(packaging_id, "packaging_id")
+                if units_per_sale is not _UNSET and units_per_sale is not None:
+                    units = self._units(units_per_sale)
+                else:
+                    units = None
+            try:
+                members = validate_internal_skus(internal_skus)
+            except ValueError as exc:
+                raise InvalidArgumentError("invalid sales packaging members", details={"field": "internal_skus", "reason": "invalid_members"}) from exc
+            hero_id = None if hero_version_id is _UNSET or hero_version_id is None else _token(hero_version_id, "hero_version_id")
         if not isinstance(base_unit_confirmed, bool):
             raise InvalidArgumentError("base_unit_confirmed must be a bool", details={"field": "base_unit_confirmed", "reason": "invalid_type"})
         idem = self._require_idempotency(ctx)
@@ -183,17 +223,36 @@ class SalesPackagingService:
         metadata, product = self._load_product(key)
         self._require_revision(metadata.revision_id, expected_revision)
         self._require_members(key, product, members)
-        self._require_hero(key, hero_id)
+        if kind == "uniform":
+            self._require_hero(key, hero_id)
+        else:
+            assert fixed is not None
+            self._require_bundle_media(key, fixed)
         existing = next((item for item in self._store.list(key) if item.get("packaging_id") == packaging_id), None) if packaging_id else None
         if packaging_id is not None and existing is None:
             raise NotFoundError("sales packaging was not found", details={"field": "packaging_id", "reason": "packaging_not_found"})
-        if packaging_id is not None and units is not None and units != existing.get("units_per_sale"):
+        if existing is not None and existing.get("kind", "uniform") != kind:
+            raise ConflictError("sales packaging kind cannot be changed", details={"field": "kind", "reason": "packaging_kind_immutable"})
+        if kind == "uniform" and packaging_id is not None and units is not None and units != existing.get("units_per_sale"):
             raise ConflictError("sales packaging unit count is immutable", details={"field": "units_per_sale", "reason": "units_per_sale_immutable"})
-        if units is None and existing is not None:
+        if kind == "uniform" and units is None and existing is not None:
             units = existing.get("units_per_sale")
         now = ensure_aware_datetime(self._clock(), field="occurred_at")
         basis_evidence = self._basis_evidence(product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
-        fingerprint = _fingerprint({"actor": ctx.actor, "product_key": key, "packaging_id": packaging_id, "units_per_sale": units, "internal_skus": members, "hero_version_id": hero_id, "expected_version": version, "expected_product_revision_id": expected_revision, "base_unit_confirmed": base_unit_confirmed})
+        if fixed is not None:
+            fingerprint_payload = {"actor": ctx.actor, "product_key": key, "packaging_id": packaging_id,
+                                  "kind": kind, "name": fixed["name"], "components": fixed["components"],
+                                  "hero_sha256": fixed["hero_sha256"], "detail_sha256s": fixed["detail_sha256s"],
+                                  "expected_version": version, "expected_product_revision_id": expected_revision,
+                                  "base_unit_confirmed": base_unit_confirmed}
+        else:
+            # Keep the original uniform fingerprint byte-for-byte stable so stored v36
+            # idempotency records continue to replay after the schema upgrade.
+            fingerprint_payload = {"actor": ctx.actor, "product_key": key, "packaging_id": packaging_id,
+                                   "units_per_sale": units, "internal_skus": members, "hero_version_id": hero_id,
+                                   "expected_version": version, "expected_product_revision_id": expected_revision,
+                                   "base_unit_confirmed": base_unit_confirmed}
+        fingerprint = _fingerprint(fingerprint_payload)
         packaging_id = packaging_id or self._new_id(key, idem)
         with self._lock:
             self._gate.require_write_allowed(ctx, SAVE_OPERATION)
@@ -201,15 +260,39 @@ class SalesPackagingService:
             self._require_revision(latest.revision_id, expected_revision)
             basis_evidence = self._basis_evidence(current_product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
             self._require_members(key, current_product, members)
-            self._require_hero(key, hero_id)
-            event = self._event(ctx, idem, SAVE_OPERATION, key, {"product_key": key, "packaging_id": packaging_id, "units_per_sale": units, "expected_version": version, "expected_product_revision_id": expected_revision, "unit_basis_evidence": basis_evidence}, now)
-            result, replayed = self._store.save(
-                action="save", packaging_id=packaging_id, product_key=key, units_per_sale=units,
-                internal_skus=members, hero_version_id=hero_id, active=True if existing is None else bool(existing.get("active")),
-                expected_version=version, actor=ctx.actor, source_revision_id=expected_revision,
-                unit_basis_revision_id=expected_revision, basis_evidence=basis_evidence, operation=SAVE_OPERATION,
-                idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
-            )
+            if kind == "uniform":
+                self._require_hero(key, hero_id)
+            else:
+                assert fixed is not None
+                self._require_bundle_media(key, fixed)
+            summary = {"product_key": key, "packaging_id": packaging_id, "kind": kind,
+                       "units_per_sale": units, "expected_version": version,
+                       "expected_product_revision_id": expected_revision,
+                       "unit_basis_evidence": basis_evidence}
+            if fixed is not None:
+                summary.update({"name": fixed["name"], "components": fixed["components"],
+                                "hero_sha256": fixed["hero_sha256"], "detail_sha256s": list(fixed["detail_sha256s"])})
+            event = self._event(ctx, idem, SAVE_OPERATION, key, summary, now)
+            if fixed is not None:
+                result, replayed = self._store.save_fixed(
+                    action="save", packaging_id=packaging_id, product_key=key, name=fixed["name"],
+                    components=fixed["components"], units_per_sale=units, internal_skus=members,
+                    hero_sha256=fixed["hero_sha256"], detail_sha256s=fixed["detail_sha256s"],
+                    active=True if existing is None else bool(existing.get("active")), expected_version=version,
+                    actor=ctx.actor, source_revision_id=expected_revision, unit_basis_revision_id=expected_revision,
+                    basis_evidence=basis_evidence, operation=SAVE_OPERATION, idempotency_key=idem,
+                    fingerprint=fingerprint, event=event, occurred_at=now,
+                )
+            else:
+                result, replayed = self._store.save(
+                    action="save", packaging_id=packaging_id, product_key=key, units_per_sale=units,
+                    internal_skus=members, hero_version_id=hero_id, active=True if existing is None else bool(existing.get("active")),
+                    expected_version=version, actor=ctx.actor, source_revision_id=expected_revision,
+                    unit_basis_revision_id=expected_revision, basis_evidence=basis_evidence, operation=SAVE_OPERATION,
+                    idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
+                )
+            if kind == "fixed_bundle":
+                result["publish_readiness"] = self._publish_readiness(result)
         return {"packaging": result, "replayed": replayed}
 
     def set_active(
@@ -244,9 +327,23 @@ class SalesPackagingService:
         if active:
             basis_evidence = self._basis_evidence(product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
             self._require_members(key, product, members)
+            if existing.get("kind", "uniform") == "fixed_bundle":
+                self._require_bundle_media(key, existing)
         else:
             basis_evidence = existing.get("basis_evidence")
-        fingerprint = _fingerprint({"actor": ctx.actor, "product_key": key, "packaging_id": packaging, "active": active, "expected_version": version, "expected_product_revision_id": expected_revision, "base_unit_confirmed": base_unit_confirmed})
+        if existing.get("kind", "uniform") == "fixed_bundle":
+            fingerprint_payload = {"actor": ctx.actor, "product_key": key, "packaging_id": packaging,
+                                  "kind": "fixed_bundle", "name": existing.get("name"),
+                                  "components": existing.get("components"), "hero_sha256": existing.get("hero_sha256"),
+                                  "detail_sha256s": existing.get("detail_sha256s"), "active": active,
+                                  "expected_version": version, "expected_product_revision_id": expected_revision,
+                                  "base_unit_confirmed": base_unit_confirmed}
+        else:
+            fingerprint_payload = {"actor": ctx.actor, "product_key": key, "packaging_id": packaging,
+                                   "active": active, "expected_version": version,
+                                   "expected_product_revision_id": expected_revision,
+                                   "base_unit_confirmed": base_unit_confirmed}
+        fingerprint = _fingerprint(fingerprint_payload)
         with self._lock:
             self._gate.require_write_allowed(ctx, ACTIVE_OPERATION)
             latest, current_product = self._load_product(key)
@@ -254,15 +351,37 @@ class SalesPackagingService:
             if active:
                 basis_evidence = self._basis_evidence(current_product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
                 self._require_members(key, current_product, members)
-            event = self._event(ctx, idem, ACTIVE_OPERATION, packaging, {"product_key": key, "active": active, "expected_version": version, "expected_product_revision_id": expected_revision, "unit_basis_evidence": basis_evidence}, now)
-            result, replayed = self._store.save(
-                action="set_active", packaging_id=packaging, product_key=key,
-                units_per_sale=existing.get("units_per_sale"), internal_skus=members,
-                hero_version_id=existing.get("hero_version_id"), active=active,
-                expected_version=version, actor=ctx.actor, source_revision_id=expected_revision,
-                unit_basis_revision_id=expected_revision if active else existing.get("unit_basis_revision_id"), basis_evidence=basis_evidence, operation=ACTIVE_OPERATION,
-                idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
-            )
+            event_summary = {"product_key": key, "packaging_id": packaging,
+                             "kind": existing.get("kind", "uniform"), "active": active,
+                             "expected_version": version,
+                             "expected_product_revision_id": expected_revision,
+                             "unit_basis_evidence": basis_evidence}
+            if existing.get("kind", "uniform") == "fixed_bundle":
+                event_summary.update({"name": existing.get("name"), "components": existing.get("components"),
+                                      "hero_sha256": existing.get("hero_sha256"),
+                                      "detail_sha256s": existing.get("detail_sha256s")})
+            event = self._event(ctx, idem, ACTIVE_OPERATION, packaging, event_summary, now)
+            if existing.get("kind", "uniform") == "fixed_bundle":
+                result, replayed = self._store.save_fixed(
+                    action="set_active", packaging_id=packaging, product_key=key,
+                    name=existing.get("name"), components=existing.get("components"),
+                    units_per_sale=existing.get("units_per_sale"), internal_skus=members,
+                    hero_sha256=existing.get("hero_sha256"), detail_sha256s=existing.get("detail_sha256s"), active=active,
+                    expected_version=version, actor=ctx.actor, source_revision_id=expected_revision,
+                    unit_basis_revision_id=expected_revision if active else existing.get("unit_basis_revision_id"),
+                    basis_evidence=basis_evidence, operation=ACTIVE_OPERATION,
+                    idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
+                )
+                result["publish_readiness"] = self._publish_readiness(result)
+            else:
+                result, replayed = self._store.save(
+                    action="set_active", packaging_id=packaging, product_key=key,
+                    units_per_sale=existing.get("units_per_sale"), internal_skus=members,
+                    hero_version_id=existing.get("hero_version_id"), active=active,
+                    expected_version=version, actor=ctx.actor, source_revision_id=expected_revision,
+                    unit_basis_revision_id=expected_revision if active else existing.get("unit_basis_revision_id"), basis_evidence=basis_evidence, operation=ACTIVE_OPERATION,
+                    idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
+                )
         return {"packaging": result, "replayed": replayed}
 
     def _load_product(self, key: str) -> tuple[object, object]:
@@ -319,6 +438,57 @@ class SalesPackagingService:
         versions = self._heroes.list(key)
         if not any(getattr(item, "hero_version_id", None) == hero_id and getattr(item, "product_key", key) == key for item in versions):
             raise InvalidArgumentError("hero version must belong to this product", details={"field": "hero_version_id", "reason": "hero_version_product_mismatch"})
+
+    @staticmethod
+    def _fixed_values(name: object, components: object, hero_sha256: object, detail_sha256s: object) -> dict[str, object]:
+        if name is _UNSET or components is _UNSET or hero_sha256 is _UNSET or detail_sha256s is _UNSET:
+            raise InvalidArgumentError("fixed bundle fields are required", details={"field": "payload", "reason": "missing_fixed_bundle_fields"})
+        try:
+            label = _token(name, "name")
+            composition = FixedBundleComposition(tuple(components) if isinstance(components, (tuple, list)) else components)
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgumentError("invalid fixed bundle name or components", details={"field": "components", "reason": "invalid_components"}) from exc
+        if not isinstance(detail_sha256s, (list, tuple)):
+            raise InvalidArgumentError("detail_sha256s must be an array", details={"field": "detail_sha256s", "reason": "invalid_type"})
+        hero = None if hero_sha256 is None else SalesPackagingService._sha256(hero_sha256, "hero_sha256")
+        details = tuple(SalesPackagingService._sha256(item, "detail_sha256s") for item in detail_sha256s)
+        refs = ([hero] if hero is not None else []) + list(details)
+        if len(refs) != len(set(refs)):
+            raise InvalidArgumentError("fixed bundle media references must be unique", details={"field": "detail_sha256s", "reason": "duplicate_media_reference"})
+        return {
+            "name": label,
+            "components": composition.to_public(),
+            "units_per_sale": composition.units_per_sale,
+            "internal_skus": tuple(item.internal_sku for item in composition.components),
+            "hero_sha256": hero,
+            "detail_sha256s": details,
+        }
+
+    @staticmethod
+    def _sha256(value: object, field: str) -> str:
+        if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+            raise InvalidArgumentError("media reference must be a lowercase SHA-256", details={"field": field, "reason": "invalid_sha256"})
+        return value
+
+    def _require_bundle_media(self, product_key: str, bundle: dict[str, object]) -> None:
+        if self._gallery is None or self._media_blobs is None:
+            raise InvalidStateError("fixed bundle media repositories are unavailable", details={"reason": "media_repository_unavailable"})
+        refs = ([bundle["hero_sha256"]] if bundle["hero_sha256"] is not None else []) + list(bundle["detail_sha256s"])
+        for digest in refs:
+            asset = self._gallery.get(product_key, digest)
+            if asset is None or getattr(asset, "product_key", product_key) != product_key:
+                raise InvalidArgumentError("media reference must be registered in this Product Gallery", details={"field": "media", "reason": "gallery_reference_missing"})
+            if not self._media_blobs.contains(digest):
+                raise InvalidArgumentError("Gallery media blob is unavailable", details={"field": "media", "reason": "media_blob_missing"})
+
+    @staticmethod
+    def _publish_readiness(item: dict[str, object]) -> dict[str, object]:
+        issues: list[dict[str, str]] = []
+        if item.get("hero_sha256") is None:
+            issues.append({"field": "hero_sha256", "reason": "missing_hero", "message": "请为组合选择主图。"})
+        if not item.get("detail_sha256s"):
+            issues.append({"field": "detail_sha256s", "reason": "missing_detail", "message": "请至少为组合选择一张详情图。"})
+        return {"ready": not issues, "issues": issues}
 
     @staticmethod
     def _require_context(context: object, capability: Capability) -> ExecutionContext:
