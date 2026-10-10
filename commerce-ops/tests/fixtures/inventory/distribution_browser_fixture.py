@@ -44,6 +44,19 @@ SKU_COUNT = 30
 SYNTHETIC_SKUS = tuple(base.REGISTRY_SKUS) + tuple(
     f"DIST-{index:04d}" for index in range(4, SKU_COUNT + 1)
 )
+# One row intentionally demonstrates two packaging identities for the same SKU
+# and account. The two remote quantities are sale packs; occupancy is base units.
+PACKAGING_DEMO_SKU = SYNTHETIC_SKUS[0]
+PACKAGING_DEMO_LINKS = (
+    {"channel_account_key": "ml-account-01", "listing_key": "fixture-listing-single",
+     "member_key": "fixture-member-single", "packaging_id": "fixture-pack-single",
+     "plan_id": "fixture-plan-single", "snapshot_seq": 1, "units_per_sale": 1,
+     "quantity": 4, "confirmed_base_units": 4, "unknown_base_units": 0},
+    {"channel_account_key": "ml-account-01", "listing_key": "fixture-listing-three",
+     "member_key": "fixture-member-three", "packaging_id": "fixture-pack-three",
+     "plan_id": "fixture-plan-three", "snapshot_seq": 1, "units_per_sale": 3,
+     "quantity": 2, "confirmed_base_units": 6, "unknown_base_units": 0},
+)
 ACCOUNT_ROWS = (
     {"channel_account_key": "ml-account-01", "account_label": "ML 主店", "channel": "mercado_libre"},
     {"channel_account_key": "ml-account-02", "account_label": "ML 备用店", "channel": "mercado_libre"},
@@ -156,6 +169,13 @@ def _synthetic_state(composition: Any) -> None:
             digest = hashlib.sha256(image).hexdigest()
             state.thumbnail_bytes[sku] = image
             state.thumbnail_sha[sku] = digest
+        if sku == PACKAGING_DEMO_SKU:
+            state.rows[sku] = [base.ChannelAllocation(
+                internal_sku=sku, channel_account_key=accounts[0],
+                confirmed_quantity=sum(row["confirmed_base_units"] for row in PACKAGING_DEMO_LINKS),
+                unknown_exposure_quantity=0,
+            )]
+            continue
         if sku in state.rows:
             continue
         confirmed = index % 4 + 1
@@ -189,8 +209,21 @@ def _channel_snapshot(composition: Any, plans: dict[str, dict[str, Any]] | None 
                      ctx: ExecutionContext | None = None) -> dict[str, Any]:
     skus = []
     for index, sku in enumerate(SYNTHETIC_SKUS, start=1):
-        allocations = {row.channel_account_key: row for row in composition.state.allocation_rows(sku)}
         channels = []
+        if sku == PACKAGING_DEMO_SKU:
+            channels.extend({
+                **link,
+                "status": "ok",
+                "queried_at": base._T0.isoformat(),
+                "confirmed_quantity": link["confirmed_base_units"],
+                "unknown_exposure_quantity": link["unknown_base_units"],
+                "can_sync": True,
+                "reason": "",
+                "external_member_id": f"synthetic-{link['member_key']}",
+            } for link in PACKAGING_DEMO_LINKS)
+            skus.append({"internal_sku": sku, "channels": channels})
+            continue
+        allocations = {row.channel_account_key: row for row in composition.state.allocation_rows(sku)}
         for account in ACCOUNT_ROWS:
             key = account["channel_account_key"]
             row = allocations.get(key)

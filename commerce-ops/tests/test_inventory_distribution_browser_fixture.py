@@ -1,0 +1,40 @@
+"""UI demonstration data for packaging-aware per-listing inventory rows."""
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import sys
+
+
+_FIXTURE_FILE = (pathlib.Path(__file__).resolve().parent / "fixtures" / "inventory"
+                 / "distribution_browser_fixture.py")
+_SPEC = importlib.util.spec_from_file_location("inventory_distribution_browser_fixture", _FIXTURE_FILE)
+assert _SPEC is not None and _SPEC.loader is not None
+fixture = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = fixture
+_SPEC.loader.exec_module(fixture)
+
+
+def test_distribution_fixture_exposes_two_packaging_links_for_one_sku():
+    composition = fixture.base.build_fixture_composition(use_sqlite=False)
+    try:
+        fixture._synthetic_state(composition)
+        payload = fixture._channel_snapshot(composition)
+        sku = next(row for row in payload["skus"]
+                   if row["internal_sku"] == fixture.PACKAGING_DEMO_SKU)
+
+        assert len(sku["channels"]) == 2
+        single, triple = sku["channels"]
+        assert (single["channel_account_key"], single["units_per_sale"],
+                single["quantity"], single["confirmed_base_units"]) == (
+                    "ml-account-01", 1, 4, 4)
+        assert (triple["channel_account_key"], triple["units_per_sale"],
+                triple["quantity"], triple["confirmed_base_units"]) == (
+                    "ml-account-01", 3, 2, 6)
+        assert single["listing_key"] != triple["listing_key"]
+        assert single["member_key"] != triple["member_key"]
+        assert all(row["can_sync"] and row["unknown_base_units"] == 0
+                   for row in sku["channels"])
+    finally:
+        composition.close()
