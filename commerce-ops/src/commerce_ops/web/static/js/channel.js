@@ -1880,6 +1880,16 @@ export function errorReason(payload) {
 }
 export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
   const code = payload && payload.error ? payload.error.code : null;
+  const packagingErrors = {
+    packaging_title_too_long: "标题过长，请缩短商品名称，为“Pack de N unidades”预留空间；不会自动删减商品信息。",
+    packaging_description_too_long: "描述过长，请缩短描述，为套装数量说明预留空间。",
+    packaging_text_conflict: "文案中的套装数量或单件销售说明与所选包装不一致，请核对标题和描述后重试。",
+    packaging_label_not_cleared: "已切换为单件销售，请删除标题和描述中的多件装说明后保存。",
+    single_unit_reconfirmation_required: "切换为单件销售后，请重新核对规格、售价、数量、主图和文案，再保存。",
+  };
+  const reason = errorReason(payload);
+  if ((code === "invalid_argument" || code === "invalid_state")
+      && Object.prototype.hasOwnProperty.call(packagingErrors, reason)) return packagingErrors[reason];
   if (code && ERROR_TEXT[code] !== undefined) return ERROR_TEXT[code];
   return fallback;
 }

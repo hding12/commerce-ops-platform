@@ -727,6 +727,9 @@ out.sku = {
 // ---- 错误白名单（服务端动态正文绝不上屏） ----
 out.err = {
   codeText: m.apiErrorZh({ error: { code: "forbidden", message: "top secret" } }),
+  packTitle: m.apiErrorZh({ error: { code: "invalid_state", message: "secret", details: { reason: "packaging_title_too_long" } } }),
+  packConflict: m.apiErrorZh({ error: { code: "invalid_state", details: { reason: "packaging_text_conflict" } } }),
+  forbiddenPack: m.apiErrorZh({ error: { code: "forbidden", details: { reason: "packaging_title_too_long" } } }),
   unknownCode: m.apiErrorZh({ error: { code: "wat", message: "x" } }),
   reason: m.errorReason({ error: { details: { reason: "csrf_missing" } } }),
 };
@@ -1740,3 +1743,11 @@ def test_channel_js_hero_versions_array_parsed_in_both_load_paths() -> None:
     # fail-closed：沿用固定中文加载失败文案；SKU 由 workspace 派生，不依赖主图数组
     assert "skuOptionsOf(ws)" in src
     assert "加载失败，请刷新页面重试" in src
+
+
+def test_packaging_errors_explain_next_step_without_server_text(facts: dict[str, Any]) -> None:
+    assert "缩短" in facts["err"]["packTitle"]
+    assert "Pack de N unidades" in facts["err"]["packTitle"]
+    assert "secret" not in facts["err"]["packTitle"]
+    assert "核对标题和描述" in facts["err"]["packConflict"]
+    assert facts["err"]["forbiddenPack"] == facts["err"]["codeText"]
