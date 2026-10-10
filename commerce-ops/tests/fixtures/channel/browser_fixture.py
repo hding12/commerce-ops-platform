@@ -644,9 +644,17 @@ class FixturePlanChecksDeps:
 
     def current_price(
         self, channel_account_key: str, internal_sku: str,
+        packaging_id: str | None = None,
     ) -> ChannelPriceRecord | None:
         records = tuple(
             self._store.list_price_records(channel_account_key, internal_sku)
+        )
+        # ChannelPlanChecksService scopes current prices by the sale packaging.
+        # Older records do not carry the field; treat them as single-piece prices
+        # so they cannot satisfy a packaged plan by fallback.
+        records = tuple(
+            record for record in records
+            if getattr(record, "packaging_id", None) == packaging_id
         )
         return records[-1] if records else None
 
