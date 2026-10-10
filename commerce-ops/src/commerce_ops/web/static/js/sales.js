@@ -76,6 +76,9 @@ function salesPackagingDisplay(orderItem, projection) {
   const expectedIssue = sold == null ? null : sold * projection.units_per_sale;
   const issued = Number.isInteger(projection.issue_quantity) && projection.issue_quantity >= 0
     ? projection.issue_quantity : null;
+  if (projection.bundle_facts) {
+    return `固定组合 · ${sold == null ? "购买套数未知" : `购买 ${sold} 套`} · ${salesBundleDebitText(projection.status || projection.bundle_debit_status, expectedIssue)}`;
+  }
   return `${sold == null ? "购买套数未知" : `购买 ${sold} 套`} × 每套 ${projection.units_per_sale} 件 · 应配 ${expectedIssue == null ? "件数未知" : `${expectedIssue} 件`}${issued == null ? "" : ` · 库存扣账 ${issued} 件`}`;
 }
 

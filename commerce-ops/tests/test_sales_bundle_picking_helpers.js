@@ -52,3 +52,7 @@ const itemRowsWithBundleFacts = {
 };
 assert.equal(hasCompleteShipmentBundlePickingProjection(itemRowsWithBundleFacts), true);
 assert.deepEqual(shipmentBundlePickingItems(itemRowsWithBundleFacts)[0].bundle_components.map((component) => component.internal_sku), ["SKU-D"]);
+
+const { salesPackagingDisplay } = require("../src/commerce_ops/web/static/js/sales.js");
+assert.equal(salesPackagingDisplay({ quantity: 2 }, { units_per_sale: 3, issue_quantity: 6, status: "pending", bundle_facts: {} }), "固定组合 · 购买 2 套 · 未扣库 · 应配 6 件");
+assert.equal(salesPackagingDisplay({ quantity: 2 }, { units_per_sale: 3, issue_quantity: 6, status: "applied", bundle_facts: {} }), "固定组合 · 购买 2 套 · 已扣库 6 件");
