@@ -118,14 +118,14 @@ class ProductCoreFixedBundleLabelReader:
     @staticmethod
     def _formal_label(style: object, variant: object) -> str:
         style_name = getattr(getattr(style, "name", None), "value", None)
-        if not isinstance(style_name, str) or not style_name.strip() or "\n" in style_name:
+        if not isinstance(style_name, str) or not style_name.strip():
             raise ProductCoreFixedBundleLabelReader._invalid()
-        parts = [style_name.strip()]
+        parts = [" ".join(style_name.split())]
         variant_name = getattr(getattr(variant, "name", None), "value", None)
         if variant_name is not None:
-            if not isinstance(variant_name, str) or not variant_name.strip() or "\n" in variant_name:
+            if not isinstance(variant_name, str) or not variant_name.strip():
                 raise ProductCoreFixedBundleLabelReader._invalid()
-            parts.append(variant_name.strip())
+            parts.append(" ".join(variant_name.split()))
         dimensions = getattr(variant, "dimensions", None)
         color = getattr(dimensions, "color", None)
         size = getattr(dimensions, "size", None)

@@ -1328,6 +1328,20 @@ def test_fixed_bundle_generated_copy_can_be_resaved_without_user_prefix() -> Non
     assert resaved.description == generated
 
 
+@pytest.mark.parametrize("units", [10, 12, 100])
+def test_fixed_bundle_copy_resave_supports_multi_digit_unit_totals(units: int) -> None:
+    member = ch.PlanMember(
+        internal_sku=None, variant_key=None, price_clp=27990,
+        units_per_sale=units, sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-blue-m", units - 1), BundleComponent("sku-red-s", 1)),
+        packaging_kind="fixed_bundle", packaging_name="Pack interno",
+    )
+    labels = {"sku-blue-m": "Chaqueta azul", "sku-red-s": "Chaqueta roja"}
+    generated = svc_mod._fixed_bundle_copy_block(member, labels)
+
+    assert svc_mod._strip_fixed_bundle_copy(generated) == ""
+
+
 def test_fixed_bundle_payload_allows_categories_without_packaging_attributes() -> None:
     member = ch.PlanMember(
         internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,

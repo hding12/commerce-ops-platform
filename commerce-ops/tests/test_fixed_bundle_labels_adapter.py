@@ -108,3 +108,19 @@ def test_one_size_dimension_uses_the_existing_formal_display_label():
     result = reader.labels("product-1", "revision-7", ("real-sku-blue",))
 
     assert result == {"real-sku-blue": "Chaqueta, color azul, Talla única"}
+
+
+def test_formal_multiline_labels_are_normalized_to_a_single_copy_line():
+    product = _product()
+    product.styles[0].name = FormalText("Chaqueta\nligera")
+    reader = ProductCoreFixedBundleLabelReader(
+        products=ProductReader(product),
+        sku_allocations=AllocationReader((
+            _assignment("real-sku-blue", "variant-blue"),
+            _assignment("real-sku-red", "variant-red"),
+        )),
+    )
+
+    result = reader.labels("product-1", "revision-7", ("real-sku-blue",))
+
+    assert result == {"real-sku-blue": "Chaqueta ligera, color azul, talla m"}

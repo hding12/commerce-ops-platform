@@ -188,7 +188,7 @@ class FixedBundleLabelReaderPort(Protocol):
 
 _FIXED_BUNDLE_COPY_MARKER = "Composición fija seleccionada:"
 _FIXED_BUNDLE_COMPONENT_LINE = re.compile(r"- ([1-9][0-9]*) (unidad|unidades): (.+)\.")
-_FIXED_BUNDLE_TOTAL_LINE = re.compile(r"Total por venta: Pack de ([2-9][0-9]*) unidades\.")
+_FIXED_BUNDLE_TOTAL_LINE = re.compile(r"Total por venta: Pack de ([1-9][0-9]*) unidades\.")
 
 
 def _is_fixed_bundle_copy_block(value: str) -> bool:
@@ -196,7 +196,7 @@ def _is_fixed_bundle_copy_block(value: str) -> bool:
     if len(lines) < 3 or lines[0] != _FIXED_BUNDLE_COPY_MARKER:
         return False
     total_match = _FIXED_BUNDLE_TOTAL_LINE.fullmatch(lines[-1])
-    if total_match is None:
+    if total_match is None or int(total_match.group(1)) < 2:
         return False
     total = 0
     for line in lines[1:-1]:
