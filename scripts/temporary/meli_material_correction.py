@@ -373,6 +373,12 @@ class MeliFamilyClient:
             raise CorrectionError("family update payload is outside the allowlist")
         return self._request("PUT", family_id, credential_ref=credential_ref, body=payload_doc)
 
+    def put_family_name(self, family_id: str, family_name: str, *, credential_ref: str) -> dict[str, Any]:
+        """Update only the official family name field; attributes remain untouched."""
+        family_name = _text(family_name, field="family name", maximum=200)
+        return self._request("PUT", family_id, credential_ref=credential_ref,
+                             body={"family_name": family_name})
+
 
 class AuditPort(Protocol):
     def append(self, event: object) -> None: ...
