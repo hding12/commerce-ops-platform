@@ -2,9 +2,70 @@ function shouldPreserveUnitConfirmation(preserveChecked, wasChecked, previousKey
   return Boolean(preserveChecked && wasChecked && targetKey && previousKey === targetKey);
 }
 
+const FIXED_BUNDLE_MAX = 2147483647;
+const FIXED_BUNDLE_SHA256 = /^[0-9a-f]{64}$/;
+
+function normalizeFixedBundleComponents(selected, skuOptions) {
+  if (!Array.isArray(selected)) return { ok: false, reason: "invalid_selection", components: [], total: 0 };
+  const active = new Set((Array.isArray(skuOptions) ? skuOptions : []).map((item) => item?.sku).filter(Boolean));
+  const seen = new Set();
+  const components = [];
+  let total = 0;
+  for (const row of selected) {
+    const sku = row?.internal_sku;
+    const quantity = row?.quantity;
+    if (typeof sku !== "string" || !sku || !active.has(sku)) {
+      return { ok: false, reason: "sku_unavailable", components: [], total };
+    }
+    if (seen.has(sku)) return { ok: false, reason: "duplicate_sku", components: [], total };
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > FIXED_BUNDLE_MAX) {
+      return { ok: false, reason: "invalid_quantity", components: [], total };
+    }
+    seen.add(sku);
+    total += quantity;
+    if (total > FIXED_BUNDLE_MAX) return { ok: false, reason: "quantity_overflow", components: [], total };
+    components.push({ internal_sku: sku, quantity });
+  }
+  components.sort((a, b) => a.internal_sku.localeCompare(b.internal_sku));
+  if (components.length < 1 || total < 2) return { ok: false, reason: "bundle_too_small", components, total };
+  return { ok: true, reason: "", components, total };
+}
+
+function fixedBundleMediaReadiness(heroSha, detailShas) {
+  const hasHero = typeof heroSha === "string" && FIXED_BUNDLE_SHA256.test(heroSha);
+  const details = [...new Set((Array.isArray(detailShas) ? detailShas : [])
+    .filter((sha) => typeof sha === "string" && FIXED_BUNDLE_SHA256.test(sha)))];
+  const issues = [];
+  if (!hasHero) issues.push("missing_hero");
+  if (!details.length) issues.push("missing_detail");
+  return { ready: issues.length === 0, issues, hero_sha256: hasHero ? heroSha : null, detail_sha256s: details };
+}
+
+function fixedBundlePutBody({ item = null, name, components, heroSha, detailShas, expectedRevisionId, baseUnitConfirmed }) {
+  const media = fixedBundleMediaReadiness(heroSha, detailShas);
+  return {
+    ...(item?.packaging_id ? { packaging_id: item.packaging_id } : {}),
+    kind: "fixed_bundle",
+    name: typeof name === "string" ? name.trim() : "",
+    components: Array.isArray(components) ? components.map((part) => ({
+      internal_sku: part.internal_sku, quantity: part.quantity,
+    })) : [],
+    hero_sha256: media.hero_sha256,
+    detail_sha256s: media.detail_sha256s,
+    expected_version: item ? item.version : 0,
+    expected_product_revision_id: expectedRevisionId,
+    base_unit_confirmed: baseUnitConfirmed === true,
+  };
+}
+
 const root = globalThis.document?.querySelector("[data-sales-packaging]");
 if (root) initialize(root);
-if (typeof module !== "undefined" && module.exports) module.exports = { shouldPreserveUnitConfirmation };
+if (typeof module !== "undefined" && module.exports) module.exports = {
+  shouldPreserveUnitConfirmation,
+  normalizeFixedBundleComponents,
+  fixedBundleMediaReadiness,
+  fixedBundlePutBody,
+};
 
 function initialize(root) {
   const productKey = root.dataset.productKey;
@@ -21,13 +82,35 @@ function initialize(root) {
   const unitReason = root.querySelector("[data-unit-reason]");
   const unitConfirmed = root.querySelector("[data-unit-confirm]");
   const skuHost = root.querySelector("[data-packaging-skus]");
+  const fixedForm = root.querySelector("[data-fixed-bundle-form]");
+  const fixedTitle = root.querySelector("[data-fixed-bundle-title]");
+  const fixedName = root.querySelector("[data-fixed-bundle-name]");
+  const fixedComponentsHost = root.querySelector("[data-fixed-bundle-components]");
+  const fixedTotal = root.querySelector("[data-fixed-bundle-total]");
+  const fixedGalleryHero = root.querySelector("[data-fixed-bundle-hero-options]");
+  const fixedGalleryDetails = root.querySelector("[data-fixed-bundle-detail-options]");
+  const fixedMediaReadiness = root.querySelector("[data-fixed-bundle-media-readiness]");
+  const fixedPreview = root.querySelector("[data-fixed-bundle-preview]");
+  const fixedPublishHint = root.querySelector("[data-fixed-bundle-publish-hint]");
+  const fixedError = root.querySelector("[data-fixed-bundle-error]");
+  const fixedUploadInput = root.querySelector("[data-fixed-bundle-upload-input]");
+  const fixedUploadStatus = root.querySelector("[data-fixed-bundle-upload-status]");
+  const fixedUploadRetries = root.querySelector("[data-fixed-bundle-upload-retries]");
   const canWrite = root.dataset.canWrite === "1";
   let current = null;
   let editing = null;
+  let fixedEditing = null;
   let skuOptions = [];
+  let galleryAssets = [];
+  let galleryLoadError = false;
+  let fixedDraft = { name: "", selected: new Map(), heroSha: null, detailShas: new Set() };
+  let fixedStep = 1;
   let expectedRevisionId = revisionId;
   let basisBlocked = false;
   let pendingWrite = null;
+  let pendingFixedWrite = null;
+  let fixedWriteUnknown = false;
+  const pendingUploads = new Map();
 
   function key() {
     return globalThis.crypto?.randomUUID?.() || `pkg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -60,6 +143,11 @@ function initialize(root) {
       existing_multi_unit_product: "商品资料记录了多件基础单位，不能按单件包装规则创建或启用包装。",
       conflicting_unit_basis: "商品资料中的包装单位存在冲突，不能创建或启用销售包装。",
       invalid_units_per_sale: "每套件数必须是 2 或以上的整数。",
+      invalid_bundle_components: "组合 SKU 或件数有误，请返回第一步核对。",
+      duplicate_component_sku: "同一个实物 SKU 只能在组合中出现一次，请调整该 SKU 的件数。",
+      invalid_bundle_media: "组合图片标识无效，请重新从当前商品素材库选择。",
+      packaging_version_conflict: "组合配置已更新，请刷新列表后重新核对。",
+      sale_identity_conflict: "该渠道销售规格身份已发生变化，请刷新后重新核对。",
     };
     return messages[reason] || "保存未完成。请检查商品、SKU 与版本状态后重试。";
   }
@@ -68,6 +156,270 @@ function initialize(root) {
     node.textContent = value == null ? "" : String(value);
     if (className) node.className = className;
     return node;
+  }
+  function skuLabel(sku) {
+    const option = skuOptions.find((item) => item.sku === sku);
+    if (!option) return sku;
+    const variant = [option.style, option.color, option.size].filter(Boolean).join(" · ");
+    return variant ? `${variant} · ${sku}` : sku;
+  }
+  function selectedFixedRows() {
+    return [...fixedDraft.selected.entries()].map(([internal_sku, quantity]) => ({ internal_sku, quantity }));
+  }
+  function fixedSelectionResult() {
+    return normalizeFixedBundleComponents(selectedFixedRows(), skuOptions);
+  }
+  function updateFixedTotal() {
+    if (!fixedTotal) return;
+    const result = fixedSelectionResult();
+    if (result.ok) fixedTotal.textContent = `每套共 ${result.total} 件 · 已选 ${result.components.length} 个实物 SKU`;
+    else if (result.reason === "bundle_too_small") fixedTotal.textContent = `每套共 ${result.total} 件 · 至少选择 2 件`;
+    else if (result.reason === "quantity_overflow") fixedTotal.textContent = "件数超过允许上限，请减少数量。";
+    else if (result.reason === "invalid_quantity") fixedTotal.textContent = "每个 SKU 的数量须为 1 至 2,147,483,647 的整数。";
+    else fixedTotal.textContent = `每套共 ${result.total} 件 · 请选择至少一个活动 SKU`;
+  }
+  function renderFixedComponents() {
+    if (!fixedComponentsHost) return;
+    fixedComponentsHost.replaceChildren();
+    if (!skuOptions.length) {
+      fixedComponentsHost.append(text("p", "当前商品没有可选的活动实物 SKU。", "muted"));
+      updateFixedTotal();
+      return;
+    }
+    for (const option of skuOptions) {
+      const row = document.createElement("div");
+      row.className = "fixed-bundle-component";
+      const checkLabel = document.createElement("label");
+      checkLabel.className = "fixed-bundle-component-select";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.dataset.fixedBundleSku = option.sku;
+      check.checked = fixedDraft.selected.has(option.sku);
+      check.disabled = !canWrite || fixedWriteUnknown;
+      const thumb = document.createElement("span");
+      thumb.className = "fixed-bundle-sku-thumb";
+      if (option.thumbnailSha) {
+        const image = document.createElement("img");
+        image.src = `/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(option.thumbnailSha)}`;
+        image.alt = `${skuLabel(option.sku)} 图片证据`;
+        image.loading = "lazy";
+        thumb.append(image);
+      } else {
+        thumb.append(text("span", "无缩略图", "fixed-bundle-no-thumb"));
+      }
+      const details = document.createElement("span");
+      details.className = "fixed-bundle-component-copy";
+      details.append(text("strong", option.sku));
+      details.append(text("small", [option.style, option.color, option.size].filter(Boolean).join(" · ") || "默认规格"));
+      checkLabel.append(check, thumb, details);
+      const quantityLabel = document.createElement("label");
+      quantityLabel.className = "fixed-bundle-component-quantity";
+      quantityLabel.append(text("span", "每套件数"));
+      const quantity = document.createElement("input");
+      quantity.type = "number";
+      quantity.min = "1";
+      quantity.max = String(FIXED_BUNDLE_MAX);
+      quantity.step = "1";
+      quantity.inputMode = "numeric";
+      quantity.setAttribute("aria-label", `${skuLabel(option.sku)} 每套件数`);
+      quantity.value = String(fixedDraft.selected.get(option.sku) || 1);
+      quantity.disabled = !canWrite || fixedWriteUnknown || !check.checked;
+      check.addEventListener("change", () => {
+        if (check.checked) fixedDraft.selected.set(option.sku, Number(quantity.value) || 1);
+        else fixedDraft.selected.delete(option.sku);
+        quantity.disabled = !check.checked || !canWrite || fixedWriteUnknown;
+        updateFixedTotal();
+      });
+      quantity.addEventListener("input", () => {
+        if (check.checked) fixedDraft.selected.set(option.sku, quantity.value === "" ? NaN : Number(quantity.value));
+        updateFixedTotal();
+      });
+      quantityLabel.append(quantity);
+      row.append(checkLabel, quantityLabel);
+      fixedComponentsHost.append(row);
+    }
+    updateFixedTotal();
+  }
+  function mediaReadinessText(readiness) {
+    const issues = Array.isArray(readiness?.issues) ? readiness.issues : [];
+    const mediaMissing = issues.some((issue) => ["hero_sha256", "detail_sha256s", "hero", "details"].includes(issue?.field)
+      || ["missing_hero", "missing_detail", "hero_required", "detail_required"].includes(issue?.reason));
+    if (readiness?.ready === true) return "组合图片检查已通过。";
+    if (mediaMissing || !readiness) return "组合可先暂存；补齐主图和至少一张详情图后，再检查发布资格。";
+    return "组合可暂存；发布资格尚未通过检查。请先处理组合图片检查项。";
+  }
+  function updateFixedMediaReadiness() {
+    if (!fixedMediaReadiness) return;
+    const local = fixedBundleMediaReadiness(fixedDraft.heroSha, [...fixedDraft.detailShas]);
+    fixedMediaReadiness.textContent = local.ready
+      ? "已选择主图和详情图。保存后由服务端确认发布检查结果。"
+      : "组合可先暂存；补齐主图和至少一张详情图后，再检查发布资格。";
+  }
+  function renderGalleryOptions() {
+    if (!fixedGalleryHero || !fixedGalleryDetails) return;
+    fixedGalleryHero.replaceChildren();
+    fixedGalleryDetails.replaceChildren();
+    if (!galleryAssets.length) {
+      const emptyCopy = galleryLoadError
+        ? "素材库暂时无法读取。可刷新页面后重试；组合组成不会丢失。"
+        : "素材库暂无图片；可以上传后再选择，或先暂存缺图组合。";
+      fixedGalleryHero.append(text("p", emptyCopy, "muted"));
+      fixedGalleryDetails.append(text("p", emptyCopy, "muted"));
+      updateFixedMediaReadiness();
+      return;
+    }
+    for (const asset of galleryAssets) {
+      const addChoice = (host, kind, selected) => {
+        const label = document.createElement("label");
+        label.className = `fixed-bundle-gallery-choice${selected ? " is-selected" : ""}`;
+        const input = document.createElement("input");
+        input.type = kind === "hero" ? "radio" : "checkbox";
+        input.name = kind === "hero" ? "fixed-bundle-hero" : "fixed-bundle-detail";
+        input.value = asset.sha256;
+        input.checked = selected;
+        input.disabled = !canWrite || fixedWriteUnknown;
+        const image = document.createElement("img");
+        image.src = `/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(asset.sha256)}`;
+        image.alt = asset.basename || "商品素材";
+        image.loading = "lazy";
+        const caption = document.createElement("span");
+        caption.textContent = asset.basename || `${asset.sha256.slice(0, 12)}…`;
+        label.append(input, image, caption);
+        input.addEventListener("change", () => {
+          if (kind === "hero") fixedDraft.heroSha = input.checked ? asset.sha256 : null;
+          else if (input.checked) fixedDraft.detailShas.add(asset.sha256);
+          else fixedDraft.detailShas.delete(asset.sha256);
+          renderGalleryOptions();
+        });
+        host.append(label);
+      };
+      addChoice(fixedGalleryHero, "hero", fixedDraft.heroSha === asset.sha256);
+      addChoice(fixedGalleryDetails, "detail", fixedDraft.detailShas.has(asset.sha256));
+    }
+    updateFixedMediaReadiness();
+  }
+  async function loadGallery() {
+    try {
+      const result = await request(`/api/v1/products/${encodeURIComponent(productKey)}/gallery`);
+      const assets = Array.isArray(result) ? result : Array.isArray(result?.items) ? result.items : [];
+      galleryAssets = assets.filter((asset) => asset && typeof asset.sha256 === "string" && FIXED_BUNDLE_SHA256.test(asset.sha256))
+        .map((asset) => ({ sha256: asset.sha256, basename: typeof asset.basename === "string" ? asset.basename : "" }));
+      galleryLoadError = false;
+    } catch {
+      galleryLoadError = true;
+    }
+    if (fixedForm && !fixedForm.hidden) renderGalleryOptions();
+    return galleryAssets;
+  }
+  function setFixedStep(step, { focus = true } = {}) {
+    fixedStep = Math.min(3, Math.max(1, step));
+    for (const section of fixedForm.querySelectorAll("[data-fixed-step]")) {
+      section.hidden = Number(section.dataset.fixedStep) !== fixedStep;
+    }
+    for (const indicator of fixedForm.querySelectorAll("[data-fixed-step-indicator]")) {
+      const active = Number(indicator.dataset.fixedStepIndicator) === fixedStep;
+      if (active) indicator.setAttribute("aria-current", "step");
+      else indicator.removeAttribute("aria-current");
+    }
+    const back = fixedForm.querySelector("[data-fixed-bundle-back]");
+    const next = fixedForm.querySelector("[data-fixed-bundle-next]");
+    const save = fixedForm.querySelector("[data-fixed-bundle-save]");
+    back.hidden = fixedStep === 1;
+    next.hidden = fixedStep === 3;
+    save.hidden = fixedStep !== 3;
+    if (fixedStep === 3) renderFixedPreview();
+    if (focus) {
+      const section = fixedForm.querySelector(`[data-fixed-step="${fixedStep}"]`);
+      (section?.querySelector("input:not([type=hidden]):not(:disabled), button:not(:disabled)")
+        || section?.querySelector("h4"))?.focus?.();
+    }
+  }
+  function renderFixedPreview() {
+    fixedPreview.replaceChildren();
+    const selection = fixedSelectionResult();
+    fixedPreview.append(text("p", `组合名称：${fixedDraft.name.trim() || "待填写"}`, "fixed-bundle-preview-title"));
+    if (!selection.ok) fixedPreview.append(text("p", selection.reason === "bundle_too_small"
+      ? "每套至少需要 2 件实物。" : "请返回第一步核对 SKU 和数量。", "hint"));
+    const list = document.createElement("ul");
+    for (const component of selection.components) {
+      list.append(text("li", `${skuLabel(component.internal_sku)} × ${component.quantity}`));
+    }
+    fixedPreview.append(list, text("p", `每套合计 ${selection.total} 件`));
+    const heroName = galleryAssets.find((asset) => asset.sha256 === fixedDraft.heroSha)?.basename || "未选择";
+    fixedPreview.append(text("p", `主图：${heroName}`));
+    const details = [...fixedDraft.detailShas].map((sha) => galleryAssets.find((asset) => asset.sha256 === sha)?.basename || sha.slice(0, 12));
+    fixedPreview.append(text("p", `详情图：${details.join("、") || "未选择"}`));
+    const localReady = fixedBundleMediaReadiness(fixedDraft.heroSha, [...fixedDraft.detailShas]).ready;
+    fixedPublishHint.textContent = localReady
+      ? "图片已选择；保存后仍以服务端发布检查结果为准。"
+      : "此组合可先暂存。补齐整套主图和至少一张详情图后，再检查发布资格。";
+  }
+  function renderPendingUploadRetries() {
+    fixedUploadRetries.replaceChildren();
+    for (const [fingerprint, pending] of pendingUploads) {
+      const row = document.createElement("div");
+      row.className = "fixed-bundle-upload-retry";
+      row.append(text("span", `${pending.file.name}：上传结果待确认`));
+      const retry = text("button", "重试同一上传", "button button-ghost");
+      retry.type = "button";
+      retry.disabled = !canWrite || fixedWriteUnknown;
+      retry.addEventListener("click", async () => {
+        retry.disabled = true;
+        await uploadOneFile(fingerprint, pending);
+      });
+      row.append(retry);
+      fixedUploadRetries.append(row);
+    }
+  }
+  function uploadFingerprint(file) {
+    return `${file.name}:${file.size}:${file.lastModified}`;
+  }
+  async function uploadOneFile(fingerprint, pending) {
+    if (!canWrite) return;
+    fixedUploadStatus.textContent = `正在上传 ${pending.file.name}…`;
+    const headers = {
+      "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || "",
+      "Idempotency-Key": pending.key,
+    };
+    const body = new FormData();
+    body.append("file", pending.file);
+    let response;
+    try {
+      response = await fetch(`/api/v1/products/${encodeURIComponent(productKey)}/gallery`, { method: "POST", headers, body });
+    } catch {
+      fixedUploadStatus.textContent = "连接中断，上传结果待确认。可用同一文件重试，组成和图片选择会保留。";
+      pendingUploads.set(fingerprint, pending);
+      renderPendingUploadRetries();
+      return;
+    }
+    let payload = null;
+    try { payload = await response.json(); } catch { /* keep static failure text */ }
+    if (!response.ok && (response.status >= 500 || response.status === 408 || response.status === 429)) {
+      fixedUploadStatus.textContent = "服务器尚未确认上传结果。请保持当前图片和组成，并用同一文件重试。";
+      pendingUploads.set(fingerprint, pending);
+      renderPendingUploadRetries();
+      return;
+    }
+    if (!response.ok) {
+      pendingUploads.delete(fingerprint);
+      fixedUploadStatus.textContent = errorText(payload);
+      renderPendingUploadRetries();
+      return;
+    }
+    const data = payload?.data ?? payload;
+    if (!data || typeof data.sha256 !== "string" || !FIXED_BUNDLE_SHA256.test(data.sha256)) {
+      fixedUploadStatus.textContent = "上传已返回，但图片标识未能确认。请保留页面并重试同一上传。";
+      pendingUploads.set(fingerprint, pending);
+      renderPendingUploadRetries();
+      return;
+    }
+    pendingUploads.delete(fingerprint);
+    if (!galleryAssets.some((asset) => asset.sha256 === data.sha256)) {
+      galleryAssets.unshift({ sha256: data.sha256, basename: pending.file.name });
+    }
+    renderGalleryOptions();
+    renderPendingUploadRetries();
+    fixedUploadStatus.textContent = `${pending.file.name} 已加入素材库；请在主图和详情图列表中明确选择。`;
   }
   function selectedSkus() {
     return [...root.querySelectorAll("[data-packaging-sku]:checked")].map((input) => input.value);
@@ -92,11 +444,13 @@ function initialize(root) {
       if (style.status !== "active") continue;
       for (const variant of style.variants || []) {
         if (variant.status !== "active" || !variant.internal_sku) continue;
+        const evidence = (variant.detail_media || []).find((media) => typeof media?.sha256 === "string" && FIXED_BUNDLE_SHA256.test(media.sha256));
         skuOptions.push({ sku: variant.internal_sku, style: style.name || style.style_key,
-          color: variant.dimensions?.color, size: variant.dimensions?.size });
+          color: variant.dimensions?.color, size: variant.dimensions?.size, thumbnailSha: evidence?.sha256 || null });
       }
     }
     renderSkus();
+    renderFixedComponents();
     return workspace?.revision_id;
   }
   function hasCurrentConfirmation(item, revision = expectedRevisionId) {
@@ -112,13 +466,12 @@ function initialize(root) {
     const reason = data.unit_basis_blocked_reason;
     const blocked = ["existing_multi_unit_product", "conflicting_unit_basis"].includes(reason);
     basisBlocked = blocked;
-    const newButton = root.querySelector("[data-packaging-new]");
-    if (newButton) newButton.disabled = blocked;
+    for (const newButton of root.querySelectorAll("[data-packaging-new], [data-fixed-bundle-new]")) newButton.disabled = blocked || !canWrite;
     const needed = Boolean((data.unit_basis_confirmation_required || stale || revisionChanged)
       && !hasCurrentConfirmation(item, expectedRevisionId));
     const previousKey = unitCheck.dataset.confirmationKey || "";
     const targetKey = needed && !blocked ? `${expectedRevisionId}:${item?.packaging_id || "new"}` : "";
-    const showCheck = !form.hidden || showForAction;
+    const showCheck = !form.hidden || !fixedForm.hidden || showForAction;
     unitCheck.hidden = !showCheck || (!needed && !blocked);
     unitConfirmed.checked = shouldPreserveUnitConfirmation(preserveChecked, wasChecked, previousKey, targetKey);
     unitCheck.dataset.confirmationKey = targetKey;
@@ -140,6 +493,34 @@ function initialize(root) {
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) itemsHost.append(text("p", "还没有销售包装。新建后可选择适用 SKU。", "muted"));
     for (const item of items) {
+      if (item.kind === "fixed_bundle") {
+        const card = document.createElement("details");
+        card.className = `packaging-card fixed-bundle-card${item.active ? "" : " is-inactive"}`;
+        const summary = document.createElement("summary");
+        const components = Array.isArray(item.components) ? item.components : [];
+        const total = components.reduce((sum, component) => sum + (Number(component.quantity) || 0), 0);
+        summary.append(text("strong", item.name || "固定组合"));
+        summary.append(text("span", `${total} 件 · ${components.length} 个 SKU`, "packaging-card-count"));
+        summary.append(text("span", item.active ? "启用中" : "已停用", "packaging-state"));
+        card.append(summary);
+        const details = document.createElement("div"); details.className = "packaging-card-details";
+        details.append(text("p", `组成：${components.map((part) => `${skuLabel(part.internal_sku)} × ${part.quantity}`).join("、") || "未配置"}`));
+        const readiness = item.publish_readiness;
+        details.append(text("p", mediaReadinessText(readiness), readiness?.ready ? "fixed-bundle-ready" : "hint muted"));
+        if (Array.isArray(readiness?.issues) && readiness.issues.length) {
+          details.append(text("p", readiness.issues.map((issue) => issue.message).filter(Boolean).join("；"), "muted"));
+        }
+        if (canWrite) {
+          const actions = document.createElement("div"); actions.className = "button-row";
+          const edit = text("button", "编辑组合", "button button-secondary"); edit.type = "button";
+          edit.addEventListener("click", () => beginFixedEdit(item)); actions.append(edit);
+          const toggle = text("button", item.active ? "停用" : "恢复", "button button-ghost"); toggle.type = "button";
+          toggle.addEventListener("click", () => toggleActive(item)); actions.append(toggle);
+          details.append(actions);
+        }
+        card.append(details); itemsHost.append(card);
+        continue;
+      }
       const card = document.createElement("details");
       card.className = `packaging-card${item.active ? "" : " is-inactive"}`;
       const summary = document.createElement("summary");
@@ -183,6 +564,7 @@ function initialize(root) {
     } catch { /* the package remains saveable without a hero */ }
   }
   function beginNew() {
+    fixedForm.hidden = true; fixedEditing = null;
     editing = null; form.reset(); units.value = "2"; units.disabled = false;
     formTitle.textContent = "新建销售包装"; error.hidden = true; form.hidden = false;
     if (current) setUnitCheck(current);
@@ -191,6 +573,7 @@ function initialize(root) {
     form.scrollIntoView({ behavior: "smooth", block: "nearest" }); units.focus();
   }
   function beginEdit(item) {
+    fixedForm.hidden = true; fixedEditing = null;
     editing = item; units.value = String(item.units_per_sale); units.disabled = true;
     formTitle.textContent = `编辑 ${item.units_per_sale} 件装`; hero.value = item.hero_version_id || "";
     const included = new Set(item.internal_skus || []);
@@ -200,6 +583,109 @@ function initialize(root) {
     root.querySelector(".sales-packaging-grid")?.classList.add("is-editing");
     form.scrollIntoView({ behavior: "smooth", block: "nearest" });
     root.querySelector("[data-packaging-new]")?.focus();
+  }
+  function clearFixedDraft() {
+    fixedDraft = { name: "", selected: new Map(), heroSha: null, detailShas: new Set() };
+    fixedName.value = "";
+    fixedError.hidden = true;
+    fixedError.textContent = "";
+    fixedUploadStatus.textContent = "";
+    renderFixedComponents(); renderGalleryOptions(); renderPendingUploadRetries();
+  }
+  function beginFixedNew() {
+    if (!canWrite || basisBlocked) return;
+    fixedEditing = null; pendingFixedWrite = null; fixedWriteUnknown = false; clearFixedDraft();
+    fixedTitle.textContent = "新建固定组合";
+    fixedForm.hidden = false; form.hidden = true; editing = null;
+    if (current) setUnitCheck(current);
+    root.querySelector(".sales-packaging-grid")?.classList.add("is-editing");
+    setFixedStep(1, { focus: false });
+    fixedForm.scrollIntoView({ behavior: "smooth", block: "nearest" }); fixedName.focus();
+  }
+  function beginFixedEdit(item) {
+    fixedEditing = item; pendingFixedWrite = null; fixedWriteUnknown = false;
+    fixedDraft = {
+      name: item.name || "",
+      selected: new Map((item.components || []).map((part) => [part.internal_sku, part.quantity])),
+      heroSha: item.hero_sha256 || null,
+      detailShas: new Set(Array.isArray(item.detail_sha256s) ? item.detail_sha256s : []),
+    };
+    fixedName.value = fixedDraft.name; fixedError.hidden = true; fixedError.textContent = "";
+    fixedTitle.textContent = `编辑固定组合：${fixedDraft.name || "未命名"}`;
+    fixedForm.hidden = false; form.hidden = true; editing = null;
+    if (current) setUnitCheck(current, item);
+    renderFixedComponents(); renderGalleryOptions();
+    root.querySelector(".sales-packaging-grid")?.classList.add("is-editing");
+    setFixedStep(1, { focus: false });
+    fixedForm.scrollIntoView({ behavior: "smooth", block: "nearest" }); fixedName.focus();
+  }
+  function cancelFixed() {
+    fixedForm.hidden = true; fixedEditing = null; pendingFixedWrite = null;
+    root.querySelector(".sales-packaging-grid")?.classList.remove("is-editing");
+    if (current) setUnitCheck(current);
+  }
+  function validateFixedStepOne() {
+    fixedDraft.name = fixedName.value.trim();
+    if (!fixedDraft.name) {
+      fixedError.textContent = "请填写组合名称，方便仓库和商品人员识别。";
+      fixedError.hidden = false; fixedName.focus(); return false;
+    }
+    const selection = fixedSelectionResult();
+    if (!selection.ok) {
+      fixedError.textContent = selection.reason === "bundle_too_small" ? "固定组合每套至少包含 2 件实物。" :
+        selection.reason === "quantity_overflow" ? "每套总件数超过上限，请减少数量。" :
+        selection.reason === "invalid_quantity" ? "每个 SKU 的数量须为 1 至 2,147,483,647 的整数。" :
+        "请选择至少一个活动实物 SKU，并检查各项数量。";
+      fixedError.hidden = false;
+      fixedComponentsHost.querySelector("input:not(:disabled)")?.focus(); return false;
+    }
+    fixedDraft.selected = new Map(selection.components.map((part) => [part.internal_sku, part.quantity]));
+    fixedError.hidden = true; return true;
+  }
+  async function saveFixed(event) {
+    event.preventDefault(); fixedError.hidden = true;
+    if (fixedStep !== 3) {
+      if (fixedStep === 1 && !validateFixedStepOne()) return;
+      if (fixedStep === 2) renderFixedPreview();
+      setFixedStep(fixedStep + 1);
+      return;
+    }
+    if (!canWrite || basisBlocked) {
+      fixedError.textContent = basisBlocked ? unitReason.textContent : "当前账号没有维护销售包装的权限。";
+      fixedError.hidden = false; return;
+    }
+    if (!validateFixedStepOne()) { setFixedStep(1, { focus: false }); return; }
+    if (unitConfirmed.required && !unitConfirmed.checked) {
+      fixedError.textContent = "请先核对并确认商品的基础库存单位为单件。";
+      fixedError.hidden = false; unitConfirmed.focus(); return;
+    }
+    const components = fixedSelectionResult().components;
+    const body = fixedBundlePutBody({ item: fixedEditing, name: fixedDraft.name, components,
+      heroSha: fixedDraft.heroSha, detailShas: [...fixedDraft.detailShas],
+      expectedRevisionId, baseUnitConfirmed: unitConfirmed.checked });
+    const fingerprint = JSON.stringify(body);
+    if (!pendingFixedWrite || pendingFixedWrite.fingerprint !== fingerprint) pendingFixedWrite = { fingerprint, key: key() };
+    const submit = fixedForm.querySelector("[data-fixed-bundle-save]");
+    submit.disabled = true; status.textContent = "正在保存固定组合…";
+    try {
+      await request(base, { method: "PUT", body, idempotencyKey: pendingFixedWrite.key });
+      pendingFixedWrite = null; fixedWriteUnknown = false; fixedForm.hidden = true; fixedEditing = null;
+      root.querySelector(".sales-packaging-grid")?.classList.remove("is-editing");
+      await refresh();
+    } catch (exc) {
+      if (!exc.unknown) { pendingFixedWrite = null; fixedWriteUnknown = false; }
+      else {
+        fixedWriteUnknown = true;
+        fixedForm.querySelectorAll("input,button").forEach((control) => {
+          if (control.matches("[data-fixed-bundle-save]")) return;
+          control.disabled = true;
+        });
+        submit.disabled = false;
+        submit.textContent = "用同一请求重试";
+      }
+      fixedError.textContent = exc.message; fixedError.hidden = false;
+      status.textContent = exc.unknown ? "保存结果待确认" : "保存未完成";
+    } finally { submit.disabled = false; }
   }
   async function toggleActive(item) {
     if (!item.active && current) {
@@ -226,6 +712,7 @@ function initialize(root) {
     catch (exc) { status.textContent = exc.message; itemsHost.replaceChildren(); }
   }
   root.querySelector("[data-packaging-new]")?.addEventListener("click", beginNew);
+  root.querySelector("[data-fixed-bundle-new]")?.addEventListener("click", beginFixedNew);
   root.querySelector("[data-packaging-cancel]")?.addEventListener("click", () => {
     form.hidden = true; editing = null;
     root.querySelector(".sales-packaging-grid")?.classList.remove("is-editing");
@@ -261,8 +748,30 @@ function initialize(root) {
     }
     finally { submit.disabled = false; }
   });
+  fixedForm.querySelector("[data-fixed-bundle-cancel]")?.addEventListener("click", cancelFixed);
+  fixedForm.querySelector("[data-fixed-bundle-back]")?.addEventListener("click", () => setFixedStep(fixedStep - 1));
+  fixedForm.querySelector("[data-fixed-bundle-next]")?.addEventListener("click", () => {
+    fixedDraft.name = fixedName.value.trim();
+    if (fixedStep === 1 && !validateFixedStepOne()) return;
+    fixedError.hidden = true;
+    if (fixedStep === 2) renderFixedPreview();
+    setFixedStep(fixedStep + 1);
+  });
+  fixedName?.addEventListener("input", () => { fixedDraft.name = fixedName.value; });
+  fixedForm.addEventListener("submit", saveFixed);
+  root.querySelector("[data-fixed-bundle-upload]")?.addEventListener("click", () => fixedUploadInput.click());
+  fixedUploadInput?.addEventListener("change", async () => {
+    const files = [...(fixedUploadInput.files || [])];
+    fixedUploadInput.value = "";
+    for (const file of files) {
+      const fingerprint = uploadFingerprint(file);
+      const pending = pendingUploads.get(fingerprint) || { file, key: key() };
+      pendingUploads.set(fingerprint, pending);
+      await uploadOneFile(fingerprint, pending);
+    }
+  });
   (async () => {
-    await Promise.all([loadHeroes(), loadSkus()]);
+    await Promise.all([loadHeroes(), loadSkus(), loadGallery()]);
     await refresh();
   })().catch((exc) => { status.textContent = exc.message || "商品 SKU 暂时无法读取，请刷新页面重试。"; });
 }

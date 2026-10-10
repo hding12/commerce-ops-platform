@@ -1,0 +1,63 @@
+const assert = require("node:assert/strict");
+const {
+  normalizeFixedBundleComponents,
+  fixedBundleMediaReadiness,
+  fixedBundlePutBody,
+} = require("../src/commerce_ops/web/static/js/sales_packaging.js");
+
+const skus = [
+  { sku: "SKU-L", style: "Cotton Shirt", color: "Blue", size: "L" },
+  { sku: "SKU-M", style: "Cotton Shirt", color: "Blue", size: "M" },
+];
+const mixed = normalizeFixedBundleComponents([
+  { internal_sku: "SKU-L", quantity: 1 },
+  { internal_sku: "SKU-M", quantity: 2 },
+], skus);
+assert.deepEqual(mixed, {
+  ok: true, reason: "", total: 3,
+  components: [{ internal_sku: "SKU-L", quantity: 1 }, { internal_sku: "SKU-M", quantity: 2 }],
+}, "a fixed bundle can combine concrete SKUs across sizes and sums quantities per set");
+
+const reordered = normalizeFixedBundleComponents([
+  { internal_sku: "SKU-M", quantity: 2 },
+  { internal_sku: "SKU-L", quantity: 1 },
+], skus);
+assert.deepEqual(reordered.components, mixed.components, "component fingerprints use stable SKU ordering");
+assert.equal(normalizeFixedBundleComponents([
+  { internal_sku: "SKU-M", quantity: 1 }, { internal_sku: "SKU-M", quantity: 1 },
+], skus).reason, "duplicate_sku", "duplicate component SKUs are rejected rather than silently merged");
+assert.equal(normalizeFixedBundleComponents([{ internal_sku: "SKU-L", quantity: true }], skus).reason,
+  "invalid_quantity", "boolean quantities are not accepted as integers");
+assert.equal(normalizeFixedBundleComponents([
+  { internal_sku: "SKU-L", quantity: 2147483647 }, { internal_sku: "SKU-M", quantity: 1 },
+], skus).reason, "quantity_overflow", "sum is bounded by the domain unit limit");
+assert.equal(normalizeFixedBundleComponents([{ internal_sku: "SKU-L", quantity: 1 }], skus).reason,
+  "bundle_too_small", "a package representing one physical unit remains a uniform package");
+assert.equal(normalizeFixedBundleComponents([{ internal_sku: "SKU-GONE", quantity: 2 }], skus).reason,
+  "sku_unavailable", "only currently active product SKU options can be selected");
+
+const shaA = "a".repeat(64);
+const shaB = "b".repeat(64);
+assert.deepEqual(fixedBundleMediaReadiness(null, []), {
+  ready: false, issues: ["missing_hero", "missing_detail"], hero_sha256: null, detail_sha256s: [],
+}, "missing photos remain a valid draft state with explicit readiness issues");
+assert.deepEqual(fixedBundleMediaReadiness(shaA, [shaB, shaB, "invalid"]), {
+  ready: true, issues: [], hero_sha256: shaA, detail_sha256s: [shaB],
+}, "media identifiers are validated and duplicate details are collapsed");
+
+const body = fixedBundlePutBody({
+  item: { packaging_id: "pkg-fixed", version: 4 }, name: "Blue shirt pair",
+  components: mixed.components, heroSha: shaA, detailShas: [shaB],
+  expectedRevisionId: "revision-9", baseUnitConfirmed: true,
+});
+assert.deepEqual(body, {
+  packaging_id: "pkg-fixed", kind: "fixed_bundle", name: "Blue shirt pair",
+  components: mixed.components, hero_sha256: shaA, detail_sha256s: [shaB],
+  expected_version: 4, expected_product_revision_id: "revision-9", base_unit_confirmed: true,
+}, "fixed bundle PUT uses the frozen contract and does not send uniform-only fields");
+for (const legacyField of ["units_per_sale", "internal_skus", "hero_version_id"]) {
+  assert.equal(Object.hasOwn(body, legacyField), false, `${legacyField} is omitted for fixed bundles`);
+}
+assert.equal(fixedBundlePutBody({ name: "draft", components: mixed.components,
+  expectedRevisionId: "revision-9", baseUnitConfirmed: false }).hero_sha256, null,
+"the configuration can be saved before photos are assigned");

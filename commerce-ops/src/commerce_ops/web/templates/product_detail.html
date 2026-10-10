@@ -5,7 +5,7 @@
   <link rel="stylesheet" href="/static/css/catalog.css" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
   {% if view == 'channels' %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
-  {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css?v=sales-packaging-v1" />{% endif %}
+  {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css?v=sales-packaging-v2" />{% endif %}
   {# 共享图片预览层（window.CommerceOpsMediaPreview）的样式；与 product_detail.js 配套。 #}
   <link rel="stylesheet" href="/static/css/media_preview.css" />
 {% endblock %}
@@ -484,7 +484,7 @@
             <div class="sales-packaging-grid">
               <section class="sales-packaging-list" aria-labelledby="packaging-list-title">
                 <div class="sales-packaging-heading"><h3 id="packaging-list-title">已配置包装</h3>
-                  {% if can_write %}<button class="button button-primary" type="button" data-packaging-new>新建包装</button>{% endif %}
+                  {% if can_write %}<div class="button-row sales-packaging-create-actions"><button class="button button-secondary" type="button" data-packaging-new>新建同规格包装</button><button class="button button-primary" type="button" data-fixed-bundle-new>新建固定组合</button></div>{% endif %}
                 </div>
                 <div data-packaging-items><p class="muted">正在读取…</p></div>
               </section>
@@ -505,6 +505,54 @@
                   <button class="button button-ghost" type="button" data-packaging-cancel>取消</button>
                 </div>
                 <p class="sales-packaging-error" data-packaging-error role="alert" hidden></p>
+              </form>
+              <form class="sales-packaging-editor fixed-bundle-editor" data-fixed-bundle-form hidden>
+                <h3 data-fixed-bundle-title>新建固定组合</h3>
+                <p class="muted">组合按每个具体 SKU 的件数扣减实物库存；不会创建组合 SKU。保存的组成和图片版本会固定在组合记录中。</p>
+                <ol class="fixed-bundle-steps" aria-label="固定组合配置步骤">
+                  <li data-fixed-step-indicator="1" aria-current="step">选择实物 SKU</li>
+                  <li data-fixed-step-indicator="2">选择组合图片</li>
+                  <li data-fixed-step-indicator="3">核对并保存</li>
+                </ol>
+                <section class="fixed-bundle-step" data-fixed-step="1" aria-labelledby="fixed-bundle-components-title">
+                  <label for="fixed-bundle-name">组合名称</label>
+                  <input id="fixed-bundle-name" data-fixed-bundle-name type="text" maxlength="120" autocomplete="off" required>
+                  <h4 id="fixed-bundle-components-title" tabindex="-1">选择组合内的具体 SKU</h4>
+                  <p class="muted">每行可设定件数。请按商品款式、颜色和尺码逐项选择；没有图片证据时仍以文字 SKU 核对。</p>
+                  <div class="fixed-bundle-components" data-fixed-bundle-components aria-label="活动实物 SKU"></div>
+                  <p class="fixed-bundle-total" data-fixed-bundle-total role="status" aria-live="polite">每套共 0 件</p>
+                </section>
+                <section class="fixed-bundle-step" data-fixed-step="2" aria-labelledby="fixed-bundle-media-title" hidden>
+                  <h4 id="fixed-bundle-media-title" tabindex="-1">为整套选择图片</h4>
+                  <p class="muted">主图和详情图都从当前商品素材库选择。缺图时可以先暂存组合，补齐主图和至少一张详情图后才可发布。</p>
+                  <div class="fixed-bundle-upload-row">
+                    <button class="button button-secondary" type="button" data-fixed-bundle-upload>上传图片到素材库</button>
+                    <input type="file" data-fixed-bundle-upload-input accept="image/jpeg,image/png,image/webp" multiple hidden>
+                    <span class="muted" data-fixed-bundle-upload-status role="status" aria-live="polite"></span>
+                  </div>
+                  <div class="fixed-bundle-upload-retries" data-fixed-bundle-upload-retries></div>
+                  <fieldset class="fixed-bundle-gallery">
+                    <legend>整套主图</legend>
+                    <div class="fixed-bundle-gallery-grid" data-fixed-bundle-hero-options><p class="muted">正在读取素材库…</p></div>
+                  </fieldset>
+                  <fieldset class="fixed-bundle-gallery">
+                    <legend>详情图（至少选择一张才可发布）</legend>
+                    <div class="fixed-bundle-gallery-grid" data-fixed-bundle-detail-options><p class="muted">正在读取素材库…</p></div>
+                  </fieldset>
+                  <p class="fixed-bundle-media-readiness" data-fixed-bundle-media-readiness role="status"></p>
+                </section>
+                <section class="fixed-bundle-step" data-fixed-step="3" aria-labelledby="fixed-bundle-review-title" hidden>
+                  <h4 id="fixed-bundle-review-title" tabindex="-1">核对组合</h4>
+                  <div data-fixed-bundle-preview></div>
+                  <p class="fixed-bundle-publish-hint" data-fixed-bundle-publish-hint></p>
+                </section>
+                <p class="sales-packaging-error" data-fixed-bundle-error role="alert" hidden></p>
+                <div class="button-row fixed-bundle-actions">
+                  <button class="button button-ghost" type="button" data-fixed-bundle-back hidden>上一步</button>
+                  <button class="button button-primary" type="button" data-fixed-bundle-next>继续</button>
+                  <button class="button button-primary" type="submit" data-fixed-bundle-save hidden>保存组合</button>
+                  <button class="button button-ghost" type="button" data-fixed-bundle-cancel>取消</button>
+                </div>
               </form>
             </div>
           </section>
@@ -530,5 +578,5 @@
   {% endif %}
   {% if view == 'profile' %}<script type="module" src="/static/js/product_navigation.js"></script>{% endif %}
   {% if view == 'channels' %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
-  {% if view == 'sales-packaging' %}<script type="module" src="/static/js/sales_packaging.js?v=sales-packaging-v1"></script>{% endif %}
+  {% if view == 'sales-packaging' %}<script type="module" src="/static/js/sales_packaging.js?v=sales-packaging-v2"></script>{% endif %}
 {% endblock %}
