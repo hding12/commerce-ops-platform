@@ -673,15 +673,16 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
             details={"field": "validation", "reason": "checks_failed"},
         )
     supported = set(category_check.supported_packaging_attributes)
-    if fixed_bundle and not set(expected).issubset(supported):
-        raise InvalidArgumentError(
-            "the selected category does not support fixed bundle attributes",
-            details={"field": "validation", "reason": "fixed_bundle_attributes_unsupported"},
-        )
+    supported_packaging = supported.intersection(expected) if fixed_bundle else supported
     # Description is sent through its separate resource; its immutable plan copy
     # must carry the same presentation as the actual create-item title/family.
     expected_title = plan.content.title if fixed_bundle else packaging_title(plan.content.title, units)
     expected_description = plan.content.description if fixed_bundle else packaging_description(plan.content.description, units, max_length=20000)
+    if fixed_bundle and not _fixed_bundle_copy_is_descriptive(plan):
+        raise InvalidArgumentError(
+            "fixed bundle copy must identify the selected composition and unit count",
+            details={"field": "content", "reason": "fixed_bundle_copy_incomplete"},
+        )
     if expected_title != plan.content.title or expected_description != plan.content.description:
         raise InvalidArgumentError(
             "packaging text must match the selected package",
@@ -703,12 +704,33 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
             )
         rows = [row for row in attributes if isinstance(row, Mapping) and row.get("id") in expected]
         values = {row["id"]: row.get("value_name") for row in rows}
-        if (len(rows) != len(values) or set(values) != supported
-                or any(values[key] != expected[key] for key in supported)):
+        if (len(rows) != len(values) or set(values) != supported_packaging
+                or any(values[key] != expected[key] for key in supported_packaging)):
             raise InvalidArgumentError(
                 "packaging payload attributes do not match the selected package and category",
                 details={"field": "payloads", "reason": "packaging_attributes_mismatch"},
             )
+
+
+def _fixed_bundle_copy_is_descriptive(plan: ListingPlan) -> bool:
+    """Require reviewed text to name the configured combination and its total units.
+
+    The configured packaging name is the human-readable composition label; physical
+    SKU identifiers remain internal and are never inserted into customer copy.
+    """
+    member = plan.members[0]
+    name = member.packaging_name
+    if not isinstance(name, str) or not name.strip():
+        return False
+    description = plan.content.description.casefold()
+    if name.casefold() not in description:
+        return False
+    unit_counts = {member.units_per_sale, *(component.quantity for component in member.components)}
+    return all(
+        re.search(rf"(?<!\w){quantity}\s*(?:unidad(?:es)?|uds?)(?!\w)", description)
+        is not None
+        for quantity in unit_counts
+    )
 
 
 def _derive_listing_token(value: str) -> str:
@@ -1751,14 +1773,9 @@ class ChannelCommandService:
         }
         if packaging_id is not None or packaging_version is not None:
             create_fingerprint.update({"packaging_id": packaging_id, "packaging_version": packaging_version})
-        normalized_input_members = tuple(members) if isinstance(members, Sequence) else ()
-        fixed_bundle_request = bool(
-            normalized_input_members
-            and all(member.packaging_kind == "fixed_bundle" for member in normalized_input_members)
-        )
         fingerprint = _command_fingerprint(create_fingerprint) if idem_key is not None else ""
         receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
-        if receipt_store is not None and not fixed_bundle_request:
+        if receipt_store is not None:
             prior = receipt_store.get_plan_command_replay(
                 context.actor, "plan.create", idem_key, fingerprint
             )
@@ -1829,15 +1846,6 @@ class ChannelCommandService:
                 normalized_members = _members_for_fixed_bundle(
                     normalized_members, package_key, package_version, selected_package
                 )
-                if idem_key is not None:
-                    create_fingerprint["members"] = normalized_members
-                    fingerprint = _command_fingerprint(create_fingerprint)
-                if receipt_store is not None:
-                    prior = receipt_store.get_plan_command_replay(
-                        context.actor, "plan.create", idem_key, fingerprint
-                    )
-                    if prior is not None:
-                        return prior
             else:
                 normalized_members = _members_for_packaging(normalized_members, package_key)
                 content = _content_for_packaging(content, normalized_members[0].units_per_sale)
