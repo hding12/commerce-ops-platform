@@ -4210,6 +4210,9 @@ async function initPlanPage() {
   }
 
   function defaultPriceFor(internalSku) {
+    // New packaging publications require an explicit price, even if a previous
+    // publication of this packaging had a saved price. Existing drafts retain members.
+    if (state.packagingId) return "";
     const records = (state.accountData && Array.isArray(state.accountData.prices))
       ? state.accountData.prices : [];
     let found = null;

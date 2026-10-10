@@ -1763,3 +1763,15 @@ def test_saved_plan_canonical_text_refreshes_editor_and_review() -> None:
     assert '$("plan-title-input").value = content.title' in helper
     assert '$("plan-description-input").value = content.description' in helper
     assert "if (state.step === 4) paintStep4();" in helper
+
+
+def test_new_packaging_prices_are_manual_even_when_scope_has_history(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    source = (Path(__file__).parents[1] / "src/commerce_ops/web/static/js/channel.js").read_text()
+    function = source[source.index("  function defaultPriceFor("):source.index("  function unitsFor(")]
+    script = tmp_path / "packaging-prices.cjs"
+    script.write_text("const assert = require('node:assert/strict');\nconst state={accountData:{prices:[{internal_sku:'S',packaging_id:null,amount:100},{internal_sku:'S',packaging_id:'pack3',amount:250}]},packagingId:''};\n" + function + "\nassert.equal(defaultPriceFor('S'),'100'); state.packagingId='pack3'; assert.equal(defaultPriceFor('S'),''); state.packagingId='pack5'; assert.equal(defaultPriceFor('S'),'');\n")
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
