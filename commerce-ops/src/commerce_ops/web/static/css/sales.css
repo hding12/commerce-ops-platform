@@ -76,6 +76,7 @@
 .sales-picking-lines-heading { margin: .8rem 0 .45rem; color: #4b6069; font-size: .82rem; }
 .sales-items { display: grid; gap: .45rem; }
 .sales-item-line.sales-item-line-full { grid-template-columns: 4.5rem minmax(10rem, 1.4fr) minmax(9rem, 1fr) minmax(7rem, .8fr) minmax(7rem, .6fr) minmax(6rem, auto); }
+.sales-item-line-full .sales-item-packaging { grid-column: 2 / -1; color: var(--muted); font-size: .92rem; overflow-wrap: anywhere; }
 .sales-item-variant { color: #4e6671; font-size: .82rem; }
 .sales-item-quantity { justify-self: end; color: #173f50; font-size: 1.28rem; font-weight: 800; font-variant-numeric: tabular-nums; }
 .sales-item-image-button { position: relative; display: grid; place-items: center; width: 4rem; height: 4rem; overflow: hidden; padding: 0; border: 1px solid #dfe6e9; border-radius: .35rem; background: #f4f6f7; cursor: zoom-in; }
@@ -106,6 +107,7 @@
 .sales-print-line-copy { display: grid; gap: .12rem; }
 .sales-print-line-copy strong { font-size: 11pt; }
 .sales-print-line-copy span { color: #3e4c52; font-size: 9pt; }
+.sales-print-line-copy .sales-print-packaging { color: #173f32; font-weight: 700; }
 .sales-print-quantity { min-width: 3rem; text-align: right; font-size: 19pt; font-variant-numeric: tabular-nums; }
 .sales-print-note { margin-top: .65rem; color: #45545b; font-size: 8pt; }
 .sales-section-head h2 { margin: 0; font-size: 1.08rem; }
@@ -190,6 +192,7 @@
   .sales-item-line-full .sales-item-name, .sales-item-line-full .sales-item-variant, .sales-item-line-full .sales-item-sku { grid-column: 2; }
   .sales-item-line-full .sales-item-quantity { grid-column: 3; grid-row: 1 / span 3; font-size: 1.2rem; }
   .sales-item-line-full .sales-item-price { display: none; }
+  .sales-item-line-full .sales-item-packaging { grid-column: 2 / -1; }
   .sales-product-cell { width: 9rem; min-width: 9rem; max-width: 9rem; }
   .sales-product-lead { width: 8rem; gap: .35rem; }
   .sales-product-image { width: 2rem; height: 2rem; }

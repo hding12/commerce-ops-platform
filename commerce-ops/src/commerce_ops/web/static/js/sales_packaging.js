@@ -1,5 +1,10 @@
-const root = document.querySelector("[data-sales-packaging]");
+function shouldPreserveUnitConfirmation(preserveChecked, wasChecked, needed, stale, revisionChanged) {
+  return Boolean(preserveChecked && wasChecked && needed && !stale && !revisionChanged);
+}
+
+const root = globalThis.document?.querySelector("[data-sales-packaging]");
 if (root) initialize(root);
+if (typeof module !== "undefined" && module.exports) module.exports = { shouldPreserveUnitConfirmation };
 
 function initialize(root) {
   const productKey = root.dataset.productKey;
@@ -99,7 +104,8 @@ function initialize(root) {
     return item?.unit_basis_revision_id === revision && evidence?.source === "user_confirmation"
       && evidence?.product_revision_id === revision;
   }
-  function setUnitCheck(data, item = null) {
+  function setUnitCheck(data, item = null, { preserveChecked = false, showForAction = false } = {}) {
+    const wasChecked = unitConfirmed.checked;
     const stale = data.items?.some((item) => item.unit_basis_revision_id && item.unit_basis_revision_id !== revisionId);
     const revisionChanged = Boolean(data.current_product_revision_id && data.current_product_revision_id !== revisionId);
     if (data.current_product_revision_id) expectedRevisionId = data.current_product_revision_id;
@@ -110,8 +116,9 @@ function initialize(root) {
     if (newButton) newButton.disabled = blocked;
     const needed = Boolean((data.unit_basis_confirmation_required || stale || revisionChanged)
       && !hasCurrentConfirmation(item, expectedRevisionId));
-    unitCheck.hidden = !needed && !blocked;
-    unitConfirmed.checked = false;
+    const showCheck = !form.hidden || showForAction;
+    unitCheck.hidden = !showCheck || (!needed && !blocked);
+    unitConfirmed.checked = shouldPreserveUnitConfirmation(preserveChecked, wasChecked, needed, stale, revisionChanged);
     root.querySelector("[data-unit-confirm-row]").hidden = blocked || !needed;
     unitConfirmed.required = needed && !blocked;
     const knownReason = {
@@ -174,23 +181,26 @@ function initialize(root) {
   }
   function beginNew() {
     editing = null; form.reset(); units.value = "2"; units.disabled = false;
-    if (current) setUnitCheck(current);
     formTitle.textContent = "新建销售包装"; error.hidden = true; form.hidden = false;
+    if (current) setUnitCheck(current);
+    root.querySelector(".sales-packaging-grid")?.classList.add("is-editing");
     renderSkus();
     form.scrollIntoView({ behavior: "smooth", block: "nearest" }); units.focus();
   }
   function beginEdit(item) {
     editing = item; units.value = String(item.units_per_sale); units.disabled = true;
-    if (current) setUnitCheck(current, item);
     formTitle.textContent = `编辑 ${item.units_per_sale} 件装`; hero.value = item.hero_version_id || "";
     const included = new Set(item.internal_skus || []);
     renderSkus(included);
-    error.hidden = true; form.hidden = false; form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    error.hidden = true; form.hidden = false;
+    if (current) setUnitCheck(current, item);
+    root.querySelector(".sales-packaging-grid")?.classList.add("is-editing");
+    form.scrollIntoView({ behavior: "smooth", block: "nearest" });
     root.querySelector("[data-packaging-new]")?.focus();
   }
   async function toggleActive(item) {
     if (!item.active && current) {
-      setUnitCheck(current, item);
+      setUnitCheck(current, item, { preserveChecked: true, showForAction: true });
       if (unitConfirmed.required && !unitConfirmed.checked) {
         status.textContent = "请核对基础单位并勾选确认后，再次点击恢复。";
         unitCheck.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -213,7 +223,11 @@ function initialize(root) {
     catch (exc) { status.textContent = exc.message; itemsHost.replaceChildren(); }
   }
   root.querySelector("[data-packaging-new]")?.addEventListener("click", beginNew);
-  root.querySelector("[data-packaging-cancel]")?.addEventListener("click", () => { form.hidden = true; editing = null; });
+  root.querySelector("[data-packaging-cancel]")?.addEventListener("click", () => {
+    form.hidden = true; editing = null;
+    root.querySelector(".sales-packaging-grid")?.classList.remove("is-editing");
+    if (current) setUnitCheck(current);
+  });
   form.addEventListener("submit", async (event) => {
     event.preventDefault(); error.hidden = true;
     const count = Number(units.value);
@@ -234,7 +248,9 @@ function initialize(root) {
     if (!pendingWrite || pendingWrite.fingerprint !== fingerprint) pendingWrite = { fingerprint, key: key() };
     try {
       await request(base, { method: "PUT", body, idempotencyKey: pendingWrite.key });
-      pendingWrite = null; form.hidden = true; editing = null; await refresh();
+      pendingWrite = null; form.hidden = true; editing = null;
+      root.querySelector(".sales-packaging-grid")?.classList.remove("is-editing");
+      await refresh();
     }
     catch (exc) {
       if (!exc.unknown) pendingWrite = null;

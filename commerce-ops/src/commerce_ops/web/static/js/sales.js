@@ -51,6 +51,34 @@ function salesVariantText(item) {
   return "";
 }
 
+function exactSalesPackagingProjection(orderItem, inventoryItems, orderId = null) {
+  if (!orderItem || orderItem.item_id === null || orderItem.item_id === undefined) return null;
+  const normalizeIdentity = (value) => value == null ? "" : String(value).trim();
+  const itemId = normalizeIdentity(orderItem.item_id);
+  const variationId = normalizeIdentity(orderItem.variation_id);
+  if (!itemId) return null;
+  const expectedOrderId = orderId ?? orderItem.order_id ?? null;
+  const embedded = orderItem.inventory_item;
+  if (embedded && normalizeIdentity(embedded.item_id) === itemId
+      && normalizeIdentity(embedded.variation_id) === variationId
+      && Number.isInteger(embedded.units_per_sale) && embedded.units_per_sale > 1) return embedded;
+  const matches = (Array.isArray(inventoryItems) ? inventoryItems : []).filter((item) =>
+    item && normalizeIdentity(item.item_id) === itemId
+    && normalizeIdentity(item.variation_id) === variationId
+    && (expectedOrderId == null || item._order_id == null || String(item._order_id) === String(expectedOrderId))
+    && Number.isInteger(item.units_per_sale) && item.units_per_sale > 1);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function salesPackagingDisplay(orderItem, projection) {
+  if (!projection || !Number.isInteger(projection.units_per_sale) || projection.units_per_sale <= 1) return null;
+  const sold = Number.isInteger(orderItem?.quantity) && orderItem.quantity >= 0 ? orderItem.quantity : null;
+  const expectedIssue = sold == null ? null : sold * projection.units_per_sale;
+  const issued = Number.isInteger(projection.issue_quantity) && projection.issue_quantity >= 0
+    ? projection.issue_quantity : null;
+  return `${sold == null ? "购买套数未知" : `购买 ${sold} 套`} × 每套 ${projection.units_per_sale} 件 · 应配 ${expectedIssue == null ? "件数未知" : `${expectedIssue} 件`}${issued == null ? "" : ` · 库存扣账 ${issued} 件`}`;
+}
+
 function salesMergeRows(previous, incoming, idField) {
   const rows = new Map();
   let unknown = 0;
@@ -166,6 +194,7 @@ if (root) {
     loadingViews: new Set(), countsLoading: false,
     controllers: new Map(), expanded: new Set(), selectedShipments: new Set(), selectedPicking: new Set(), accountsController: null,
     lastLabelFocus: null, lastImageFocus: null, lastPrintFocus: null,
+    orderDetailCache: new Map(),
     labelRequestIds: [], labelRequestIsBatch: false,
   };
 
@@ -449,7 +478,7 @@ if (root) {
     }
     return button;
   }
-  function renderItems(items, parent) {
+  function renderItems(items, parent, packagingItems = [], orderId = null) {
     const wrap = document.createElement("div");
     wrap.className = "sales-items";
     if (!items?.length) {
@@ -478,38 +507,89 @@ if (root) {
       price.className = "sales-item-price";
       price.textContent = item.unit_price === null || item.unit_price === undefined ? "单价待同步" : `${text(item.currency_id)} ${item.unit_price}`;
       line.append(name, variant, sku, quantity, price);
+      const packageProjection = exactSalesPackagingProjection(item, packagingItems, orderId);
+      if (packageProjection) {
+        const unitCost = packageProjection.unit_cost_amount;
+        const lineCost = packageProjection.line_cost_amount;
+        const costText = packageProjection.cost_status === "unknown" || unitCost == null || lineCost == null
+          ? "成本未知" : `单件成本 ${text(unitCost)} · 行成本 ${text(lineCost)}`;
+        const packageLine = document.createElement("span");
+        packageLine.className = "sales-item-packaging";
+        packageLine.textContent = `${salesPackagingDisplay(item, packageProjection)} · ${costText}`;
+        line.append(packageLine);
+      }
       wrap.append(line);
     }
     parent.append(wrap);
   }
-  function renderInventoryPackLines(items, orderItems, parent) {
+  function renderInventoryPackLines(items, orderItems, parent, orderId = null) {
     const rows = Array.isArray(items) ? items : [];
     const packaged = rows.filter((item) => Number.isInteger(item?.units_per_sale) && item.units_per_sale > 1);
-    if (!packaged.length) return;
+    const unmatched = packaged.filter((item) => !exactSalesPackagingProjection(
+      (Array.isArray(orderItems) ? orderItems : []).find((row) =>
+        String(row?.item_id ?? "") === String(item.item_id ?? "")
+        && (row?.variation_id == null ? "" : String(row.variation_id)) === (item.variation_id == null ? "" : String(item.variation_id))),
+      [item], orderId,
+    ));
+    if (!unmatched.length) return;
     const section = document.createElement("section");
     section.className = "sales-packaging-issues";
     const heading = document.createElement("h4");
     heading.textContent = "包装配货与成本（实物件数）";
     section.append(heading);
-    for (const item of packaged) {
-      const source = (Array.isArray(orderItems) ? orderItems : []).find((row) =>
-        (item.item_id && row.item_id === item.item_id && (!item.variation_id || row.variation_id === item.variation_id))
-        || (item.internal_sku && row.seller_sku === item.internal_sku));
+    for (const item of unmatched) {
       const line = document.createElement("p");
       line.className = "sales-subline";
       const units = item.units_per_sale;
-      const sold = Number.isInteger(source?.quantity) && source.quantity >= 0 ? source.quantity : null;
       const issued = Number.isInteger(item.issue_quantity) && item.issue_quantity >= 0 ? item.issue_quantity : null;
-      const packageText = sold != null ? `购买 ${sold} 套 × 每套 ${units} 件` : `每套 ${units} 件 · 购买套数未知`;
-      const physicalText = issued != null ? `实际配货 ${issued} 件` : "实际配货件数未知";
-      const unitCost = item.unit_cost_amount ?? item.single_piece_cost_amount;
+      const physicalText = issued != null ? `库存扣账 ${issued} 件` : "库存扣账件数未知";
+      const unitCost = item.unit_cost_amount;
       const cost = item.cost_status === "unknown" || unitCost == null || item.line_cost_amount == null
         ? "成本未知" : `单件成本 ${text(unitCost)} · 行成本 ${text(item.line_cost_amount)}`;
       const identity = item.internal_sku ? `SKU ${item.internal_sku}` : item.item_id ? `商品 ${item.item_id}` : "商品行";
-      line.textContent = `${identity}：${packageText} = ${physicalText} · ${cost}`;
+      line.textContent = `${identity}：购买套数未知 · 每套 ${units} 件 · ${physicalText} · ${cost}（商品行未能按商品与规格精确关联）`;
       section.append(line);
     }
     parent.append(section);
+  }
+  async function fetchOrderDetailCached(orderId) {
+    const cacheKey = `${state.accountKey}:${orderId}`;
+    if (state.orderDetailCache.has(cacheKey)) return state.orderDetailCache.get(cacheKey);
+    const pending = requestJson(apiUrl(`/api/v1/sales/orders/${encodeURIComponent(orderId)}`, { account_key: state.accountKey }))
+      .then((payload) => payload?.order || payload)
+      .catch(() => null);
+    state.orderDetailCache.set(cacheKey, pending);
+    return pending;
+  }
+  function attachShipmentPackagingFacts(shipment, details) {
+    const projections = details.flatMap(({ orderId, order }) => (order?.inventory_status?.items || [])
+      .map((item) => ({ ...item, _order_id: String(orderId) })));
+    const itemRows = Array.isArray(shipment.item_rows) ? shipment.item_rows.map((row) => {
+      if (row.inventory_item) return row;
+      const itemId = row?.item_id == null ? "" : String(row.item_id).trim();
+      const variationId = row?.variation_id == null ? "" : String(row.variation_id).trim();
+      if (!itemId) return row;
+      const candidates = projections.filter((item) => String(item.item_id ?? "").trim() === itemId
+        && String(item.variation_id ?? "").trim() === variationId
+        && (row.order_id == null || String(item._order_id) === String(row.order_id)));
+      return candidates.length === 1 ? { ...row, inventory_item: candidates[0] } : row;
+    }) : [];
+    return { ...shipment, item_rows: itemRows, _packaging_projections: projections };
+  }
+  async function hydratePickingPackaging(shipment, itemHost, unmatchedHost, statusNode) {
+    const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
+    if (!orderIds.length) { statusNode.textContent = "包装配货明细未取得，购买套数与应配件数未知。"; return; }
+    statusNode.textContent = "正在读取订单包装配货明细…";
+    const details = await Promise.all(orderIds.map(async (orderId) => ({ orderId, order: await fetchOrderDetailCached(orderId) })));
+    if (!itemHost.isConnected) return;
+    const enriched = attachShipmentPackagingFacts(shipment, details);
+    itemHost.replaceChildren();
+    renderItems(enriched.item_rows, itemHost, enriched._packaging_projections);
+    unmatchedHost.replaceChildren();
+    for (const { orderId, order } of details) {
+      if (order) renderInventoryPackLines(order.inventory_status?.items, order.item_rows, unmatchedHost, orderId);
+    }
+    statusNode.textContent = "";
   }
   const CONTENT_CHECK_LABELS = {
     complete: "平台与本地商品数量一致",
@@ -660,8 +740,15 @@ if (root) {
       linesHeading.className = "sales-picking-lines-heading";
       linesHeading.textContent = "包裹内全部商品";
       card.append(linesHeading);
-      renderItems(lines, card);
+      const itemHost = document.createElement("div");
+      renderItems(lines, itemHost);
+      card.append(itemHost);
+      const packStatus = document.createElement("p");
+      packStatus.className = "sales-subline sales-packaging-load-status";
+      const unmatchedHost = document.createElement("div");
+      card.append(packStatus, unmatchedHost);
       list.append(card);
+      void hydratePickingPackaging(shipment, itemHost, unmatchedHost, packStatus);
     }
     if (!items?.length) {
       const empty = document.createElement("p");
@@ -811,7 +898,12 @@ if (root) {
           orderTimeLine.textContent = `订单 ${order.order_id} · 下单时间：${fmtDate(order.date_created)}`;
           detail.content.append(orderTimeLine);
         }
-        renderItems(shipment.item_rows, detail.content);
+        const itemHost = document.createElement("div");
+        renderItems(shipment.item_rows, itemHost);
+        const packStatus = document.createElement("p");
+        packStatus.className = "sales-subline sales-packaging-load-status";
+        const unmatchedHost = document.createElement("div");
+        detail.content.append(itemHost, packStatus, unmatchedHost);
         renderTimeline(shipment.history, detail.content);
         if (shipment.tracking_number) {
           const tracking = document.createElement("p");
@@ -820,6 +912,7 @@ if (root) {
           detail.content.append(tracking);
         }
         tbody.append(detail.row);
+        void hydratePickingPackaging(shipment, itemHost, unmatchedHost, packStatus);
       }
     }
   }
@@ -920,8 +1013,8 @@ if (root) {
       if (!state.expanded.has(`order:${order.order_id}`)) return;
       target.replaceChildren();
       const orderDetail = detail?.order || order;
-      renderItems(orderDetail.item_rows, target);
-      renderInventoryPackLines(orderDetail.inventory_status?.items, orderDetail.item_rows, target);
+      renderItems(orderDetail.item_rows, target, orderDetail.inventory_status?.items, orderDetail.order_id);
+      renderInventoryPackLines(orderDetail.inventory_status?.items, orderDetail.item_rows, target, orderDetail.order_id);
       const shipment = detail?.shipment;
       if (shipment) {
         const section = document.createElement("div");
@@ -1419,6 +1512,14 @@ if (root) {
       const sku = document.createElement("span");
       sku.textContent = item.seller_sku ? `SKU ${item.seller_sku}` : item.item_id ? `商品 ${item.item_id}` : "SKU 待同步";
       details.append(name, variant, sku);
+      const packageProjection = exactSalesPackagingProjection(item, shipment._packaging_projections || []);
+      const packageText = salesPackagingDisplay(item, packageProjection);
+      if (packageText) {
+        const pack = document.createElement("span");
+        pack.className = "sales-print-packaging";
+        pack.textContent = packageText;
+        details.append(pack);
+      }
       const quantity = document.createElement("strong");
       quantity.className = "sales-print-quantity";
       quantity.textContent = `× ${text(item.quantity, "—")}`;
@@ -1446,8 +1547,14 @@ if (root) {
     }
     selectors.printConfirm.disabled = true;
     selectors.printCancel.disabled = true;
-    selectors.printMessage.textContent = "正在准备所有包裹图片；每个商品行都会保留，无法载入的图片会以提示标出。";
-    selectors.printPackages.replaceChildren(...selected.map(buildPrintPage));
+    selectors.printMessage.textContent = "正在读取包装配货事实并准备所有包裹图片；每个商品行都会保留，无法载入的图片会以提示标出。";
+    const enriched = await Promise.all(selected.map(async (shipment) => {
+      const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
+      const details = await Promise.all(orderIds.map(async (orderId) => ({ orderId, order: await fetchOrderDetailCached(orderId) })));
+      const withFacts = attachShipmentPackagingFacts(shipment, details);
+      return { ...withFacts, _packaging_projections: withFacts._packaging_projections };
+    }));
+    selectors.printPackages.replaceChildren(...enriched.map(buildPrintPage));
     const images = [...selectors.printPackages.querySelectorAll("img")];
     await Promise.all(images.map((image) => new Promise((resolve) => {
       if (image.complete) { resolve(); return; }
@@ -1661,6 +1768,7 @@ if (root) {
   });
   selectors.account.addEventListener("change", () => {
     state.accountKey = selectors.account.value;
+    state.orderDetailCache.clear();
     state.expanded.clear();
     clearSelection();
     clearPickingSelection();
@@ -1836,4 +1944,5 @@ if (root) {
 
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
+  exactSalesPackagingProjection, salesPackagingDisplay,
 };

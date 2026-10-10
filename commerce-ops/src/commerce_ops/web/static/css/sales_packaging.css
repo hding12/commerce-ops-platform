@@ -5,6 +5,7 @@
 .sales-packaging-unit-check label { display: flex; align-items: flex-start; gap: 10px; font-weight: 650; color: var(--pack-ink); }
 .sales-packaging-unit-check input { margin-top: 4px; accent-color: var(--primary); }
 .sales-packaging-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(290px, .9fr); align-items: start; gap: var(--space-3); }
+.sales-packaging-grid:not(.is-editing) .sales-packaging-list { grid-column: 1 / -1; }
 .sales-packaging-list, .sales-packaging-editor { min-width: 0; padding: var(--space-3); border: 1px solid var(--pack-rule); border-radius: var(--radius); background: var(--surface); }
 .sales-packaging-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); }
 .sales-packaging-heading h3, .sales-packaging-editor h3 { margin: 0; color: var(--pack-ink); }

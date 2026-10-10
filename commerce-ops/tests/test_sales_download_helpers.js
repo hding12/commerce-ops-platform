@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
 const {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
-  salesAftersalesKey, salesAttentionCount,
+  salesAftersalesKey, salesAttentionCount, exactSalesPackagingProjection, salesPackagingDisplay,
 } = require("../src/commerce_ops/web/static/js/sales.js");
+const { shouldPreserveUnitConfirmation } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
 const twoVariations = [
   { item_id: "ITEM-A", variation_id: "RED-S", seller_sku: "SKU-1", quantity: 1, variation_attributes: [{ name: "Color", value_name: "Red" }] },
@@ -19,6 +20,26 @@ assert.equal(salesContentsStatus({ status: "complete", checked_at: checkedAt }, 
 assert.equal(salesContentsStatus({ status: "complete" }, checkTime), "stale");
 assert.equal(salesContentsStatus({ status: "unexpected" }), "unverified", "unknown status fails closed");
 assert.equal(salesVariantText({ attributes: { Color: "Blue", Size: "M" } }), "Color：Blue · Size：M");
+const packageProjection = { item_id: "ITEM-A", variation_id: " 17 ", units_per_sale: 3, issue_quantity: 6, cost_status: "unknown" };
+assert.equal(exactSalesPackagingProjection({ item_id: "ITEM-A", variation_id: 17, seller_sku: "SKU-1" }, [packageProjection]), packageProjection,
+  "package projections match the exact item and normalized variation identity");
+assert.equal(exactSalesPackagingProjection({ item_id: "ITEM-A", variation_id: 18, seller_sku: "SKU-1" }, [packageProjection]), null,
+  "seller SKU similarity cannot cross-match another variation");
+assert.equal(exactSalesPackagingProjection({ item_id: "ITEM-A", seller_sku: "SKU-1" }, [packageProjection]), null,
+  "missing variation identity cannot wildcard-match a known variation");
+assert.equal(exactSalesPackagingProjection({ item_id: "ITEM-A", variation_id: 17, inventory_item: packageProjection }, []), packageProjection,
+  "shipment's exact per-line inventory projection is preferred");
+assert.equal(salesPackagingDisplay({ quantity: 2 }, packageProjection), "购买 2 套 × 每套 3 件 · 应配 6 件 · 库存扣账 6 件");
+assert.equal(salesPackagingDisplay({ quantity: 2 }, { ...packageProjection, issue_quantity: null }), "购买 2 套 × 每套 3 件 · 应配 6 件",
+  "print and screen derive required physical quantity from confirmed N without claiming warehouse completion");
+assert.equal(salesPackagingDisplay({ quantity: 2 }, { units_per_sale: 3, issue_quantity: null }), "购买 2 套 × 每套 3 件 · 应配 6 件",
+  "unknown cost does not affect package quantity and does not become zero");
+assert.equal(shouldPreserveUnitConfirmation(true, true, true, false, false), true,
+  "a checked restore confirmation stays checked after the user retries");
+assert.equal(shouldPreserveUnitConfirmation(true, true, true, true, false), false,
+  "stale product evidence requires a fresh confirmation");
+assert.equal(shouldPreserveUnitConfirmation(true, true, true, false, true), false,
+  "a changed product revision requires a fresh confirmation");
 
 const originalCrypto = globalThis.crypto;
 try {

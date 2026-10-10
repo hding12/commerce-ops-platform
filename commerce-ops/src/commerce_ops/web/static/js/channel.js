@@ -3410,12 +3410,20 @@ async function initPlanPage() {
     }
     select.disabled = Boolean(state.planView && state.planView.status !== "draft");
     const hint = $("plan-packaging-hint");
+    const schemaIds = new Set((Array.isArray(state.categorySchema) ? state.categorySchema : [])
+      .map((item) => item && item.attribute_id).filter((id) => typeof id === "string"));
+    const hasPackageAttributes = schemaIds.has("SALE_FORMAT") || schemaIds.has("UNITS_PER_PACK");
+    const packageMarkup = !state.category
+      ? "选择平台类目后会显示可用的包装属性；发布内容会明确标记销售套数。"
+      : hasPackageAttributes
+        ? "包装方式由此配置固定；类目提供的 SALE_FORMAT / UNITS_PER_PACK 将使用确定值，AI 不会覆盖。发布内容也会明确标记销售套数。"
+        : "当前类目未提供包装属性；发布内容会明确标记 Pack de N unidades，不会发送不支持的属性。平台预检仍会核对实际发布要求。";
     if (hint) hint.textContent = state.packagingUnavailable
       ? "销售包装暂时无法读取；当前只能按单件销售继续。"
       : state.packagingId && state.packagings.some((item) => item.packaging_id === state.packagingId && item.version !== state.packagingVersion)
         ? "此草稿引用的包装版本已更新。请切换到单件或其他包装，再按当前配置重新选择；原售价与图片预览会清空。"
         : state.packagingId
-        ? `${state.packagingUnits} 件装已锁定每套件数；选择发布数量时请同时核对实际占用件数。切换将清空本页售价和图片预览。`
+        ? `${state.packagingUnits} 件装已锁定每套件数；选择发布数量时请同时核对实际占用件数。${packageMarkup}切换将清空本页售价和图片预览。`
         : "每个计划只选一种销售方式。包装件数固定；切换销售方式会清空本页售价与图片预览。";
   }
 
@@ -6199,6 +6207,7 @@ async function initPlanPage() {
       && Array.isArray(state.categorySchema) && state.categorySchema.length > 0;
     if (alreadyLoaded) {
       paintCategoryAttributes(host);
+      paintPackagingSelector();
       updateModeLockUI();
       return;
     }
@@ -6242,6 +6251,7 @@ async function initPlanPage() {
       // Schema 已更新：清理不再有效的变体值（同一类目重选时保留仍有效值；不代填）。
       const cleared = reconcileVariationToSchema();
       paintCategoryAttributes(host);
+      paintPackagingSelector();
       updateModeLockUI();
       if (state.step === 2) void requestOptionalAttributes();
       if (cleared.length > 0) {

@@ -105,6 +105,18 @@ const multiRows=normalizeSkuChannelRows(multi.skus.get("PACK"),multi.accounts);
 facts.multiLinks={{count:multiRows.length,physical:multiRows.map(row=>row.confirmedQuantity),sale:multiRows.map(row=>row.quantity),
   editable:multiRows.map(distributionChannelEditable),safe:safeDistributable(20,multiRows),
   summary:multi.skus.get("PACK").get("ml-main").length}};
+const legacyRows=normalizeSkuChannelRows(new Map([["ml-main",{{key:"ml-main",quantity:2,unitsPerSale:5,
+  canSync:true,accountConfirmedQuantity:10,accountUnknownExposureQuantity:0,
+  confirmedQuantity:null,unknownExposureQuantity:null}}]]),[{{key:"ml-main",label:"ML"}}]);
+const legacyMismatch=normalizeSkuChannelRows(new Map([["ml-main",{{key:"ml-main",quantity:2,unitsPerSale:5,
+  canSync:true,accountConfirmedQuantity:11,accountUnknownExposureQuantity:0,
+  confirmedQuantity:null,unknownExposureQuantity:null}}]]),[{{key:"ml-main",label:"ML"}}]);
+const legacyMulti=normalizeSkuChannelRows(new Map([["ml-main",[
+  {{key:"ml-main",quantity:2,unitsPerSale:5,canSync:true,accountConfirmedQuantity:10,accountUnknownExposureQuantity:0,confirmedQuantity:null}},
+  {{key:"ml-main",quantity:0,unitsPerSale:5,canSync:true,accountConfirmedQuantity:10,accountUnknownExposureQuantity:0,confirmedQuantity:null}},
+]]]),[{{key:"ml-main",label:"ML"}}]);
+facts.legacyBackfill={{exact:legacyRows[0].confirmedQuantity,unknown:legacyRows[0].unknownExposureQuantity,
+  mismatch:legacyMismatch[0].confirmedQuantity,multi:legacyMulti.map(row=>row.confirmedQuantity)}};
 facts.multiTarget=buildDistributionPreviewBody("包装库存调整",[{{internal_sku:"PACK",targets:[
   {{channel_account_key:"ml-main",listing_key:"listing-a",member_key:"member-a",quantity:3}},
   {{channel_account_key:"ml-main",listing_key:"listing-b",member_key:"member-b",quantity:0}},
@@ -197,6 +209,7 @@ def test_channel_snapshot_keeps_unknown_states_distinct_and_builds_scoped_previe
         "count": 2, "physical": [10, 5], "sale": [2, 1],
         "editable": [True, True], "safe": 5, "summary": 2,
     }
+    assert facts["legacyBackfill"] == {"exact": 10, "unknown": 0, "mismatch": None, "multi": [None, None]}
     assert facts["multiTarget"]["body"]["rows"][0]["targets"] == [
         {"channel_account_key": "ml-main", "listing_key": "listing-a", "member_key": "member-a", "quantity": 3},
         {"channel_account_key": "ml-main", "listing_key": "listing-b", "member_key": "member-b", "quantity": 0},

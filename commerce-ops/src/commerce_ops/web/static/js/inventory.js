@@ -295,7 +295,22 @@ export function normalizeSkuChannelRows(channels, accounts) {
   return (Array.isArray(accounts) ? accounts : []).flatMap((account) => {
     const value = map.get(account.key);
     const rows = Array.isArray(value) ? value : value ? [value] : [];
-    return rows.length ? rows.map((row) => ({ ...row, accountLabel: account.label })) : [{
+    return rows.length ? rows.map((row) => {
+      const projected = { ...row, accountLabel: account.label };
+      // 唯一链接的旧快照没有逐链接基础件字段时，只有服务端明确允许同步，且
+      // 账号聚合与远端套数 × N 精确相等、没有未知占用，才可回填已证明的基础件数。
+      // 多链接绝不从账号合计猜归属。
+      const units = projected.unitsPerSale || 1;
+      if (rows.length === 1 && projected.canSync === true
+          && Number.isInteger(projected.quantity) && Number.isInteger(projected.accountConfirmedQuantity)
+          && projected.accountUnknownExposureQuantity === 0
+          && projected.quantity * units === projected.accountConfirmedQuantity) {
+        projected.confirmedQuantity = projected.accountConfirmedQuantity;
+        projected.unknownExposureQuantity = 0;
+        projected.linkDetailKnown = true;
+      }
+      return projected;
+    }) : [{
       key: account.key, accountLabel: account.label, quantity: null, status: "unpublished", queriedAt: null,
       confirmedQuantity: 0, unknownExposureQuantity: 0, canSync: false,
       reason: "unpublished", listingKey: null, memberKey: null, unitsPerSale: 1, linkDetailKnown: true,
@@ -2173,16 +2188,37 @@ function skuRow(sku) {
     const tone = !["ok", "unpublished"].includes(cellStatus) ? " is-channel-risk"
       : cellStatus === "unpublished" ? " is-channel-muted" : "";
     const accountRows = linkRows;
-    const linkSummary = (item) => `${item.listingKey || "链接未知"}/${item.memberKey || "成员未知"} · 销售 ${channelStatusText(item.status, item.quantity)} 套 × ${item.unitsPerSale || 1} 件 · 基础占用 ${item.confirmedQuantity == null ? "未知" : fmtInt(item.confirmedQuantity)} 件 · 未知占用 ${item.unknownExposureQuantity == null ? "未知" : fmtInt(item.unknownExposureQuantity)} 件`;
-    const accountSummary = accountRows.length > 1
-      ? `账号合计基础占用 ${accountRows[0].accountConfirmedQuantity == null ? "未知" : fmtInt(accountRows[0].accountConfirmedQuantity)} 件 · 未知占用 ${accountRows[0].accountUnknownExposureQuantity == null ? "未知" : fmtInt(accountRows[0].accountUnknownExposureQuantity)} 件`
-      : "";
-    const displayText = accountRows.length > 1 ? `${accountRows.map(linkSummary).join("；")}；${accountSummary}`
-      : channel?.unitsPerSale > 1
-        ? `${statusText} 套 × ${channel.unitsPerSale} 件 · 基础占用 ${channel.confirmedQuantity == null ? "未知" : fmtInt(channel.confirmedQuantity)} 件 · 未知占用 ${channel.unknownExposureQuantity == null ? "未知" : fmtInt(channel.unknownExposureQuantity)} 件`
-        : statusText;
-    const cell = el("td", { class: `num channel-value${tone}`,
-      text: displayText, title: channel && channel.reason ? channelReasonText(channel.reason) : account.label });
+    const packagedRows = accountRows.filter((item) => item.unitsPerSale > 1 || item.packagingId);
+    let cell;
+    if (packagedRows.length || accountRows.length > 1) {
+      const aggregate = channel?.accountConfirmedQuantity;
+      const unknownAggregate = channel?.accountUnknownExposureQuantity;
+      const aggregateText = Number.isInteger(aggregate) ? `${fmtInt(aggregate)} 件` : "未知";
+      const packageCount = new Set(packagedRows.map((item) => item.packagingId || `units:${item.unitsPerSale}`)).size;
+      const summaryText = accountRows.length > 1
+        ? `${packageCount ? `${packageCount} 种包装` : `${accountRows.length} 个链接`} · 共占用 ${aggregateText}`
+        : `${channel.unitsPerSale} 件装 · 可售 ${channel.quantity == null ? "未知" : fmtInt(channel.quantity)} 套 · 占用 ${Number.isInteger(channel.confirmedQuantity) ? `${fmtInt(channel.confirmedQuantity)} 件` : "未知"}`;
+      const details = el("details", { class: "channel-link-details" });
+      details.append(el("summary", { text: summaryText }));
+      const list = el("ul", { class: "channel-link-list" });
+      for (const item of accountRows) {
+        const unitLabel = item.unitsPerSale > 1 ? `${item.unitsPerSale} 件装` : "单件";
+        const quantityLabel = item.unitsPerSale > 1 ? "套" : "件";
+        const identity = [item.listingKey, item.memberKey, item.externalMemberId].filter(Boolean).join(" / ");
+        const row = el("li", { text: `${unitLabel} · 可售 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} ${quantityLabel} · 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}` });
+        if (identity) row.title = identity;
+        list.append(row);
+      }
+      if (accountRows.length > 1 && Number.isInteger(unknownAggregate) && unknownAggregate > 0) {
+        list.append(el("li", { text: `账号内另有未知占用 ${fmtInt(unknownAggregate)} 件` }));
+      }
+      details.append(list);
+      cell = el("td", { class: `num channel-value${tone}` });
+      cell.append(details);
+    } else {
+      cell = el("td", { class: `num channel-value${tone}`,
+        text: statusText, title: channel && channel.reason ? channelReasonText(channel.reason) : account.label });
+    }
     channelCells.push(cell);
   }
   const distributable = safeDistributable(onHand, channelRows, availabilityOf(sku));
