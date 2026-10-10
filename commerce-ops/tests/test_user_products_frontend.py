@@ -22,6 +22,7 @@ def run_js(tmp_path, source):
 def test_user_products_keeps_per_sku_fields_and_frozen_model(tmp_path):
     src = JS.read_text()
     helpers = src[src.index('  function isUserProduct()'):src.index('  // ----- 第 1 步：目标 -----')]
+    helpers += src[src.index('  function isFixedBundle()'):src.index('  function componentDescription(')]
     result = run_js(tmp_path, '''const state = { modeValue: 'one_listing_per_sku', targetAccount: {check: {publishing_model: 'user_product'}}};\n''' + helpers + '''
 const detected = usesSkuAttributes();
 state.planView = {account_config_snapshot:{publishing_model:'legacy'}};

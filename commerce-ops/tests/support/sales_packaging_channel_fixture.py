@@ -31,6 +31,11 @@ if str(_TEST_ROOT) not in sys.path:
 from commerce_ops.application.contracts import Capability, ExecutionContext, InvalidStateError  # noqa: E402
 from commerce_ops.application.media.hero import HeroVersionStatus  # noqa: E402
 from commerce_ops.application.media.hero_query_service import HeroBindingView, HeroVersionView  # noqa: E402
+from commerce_ops.application.channel.media_preparation import (  # noqa: E402
+    MediaRole,
+    PlanMediaAssetRef,
+    build_media_selection,
+)
 from commerce_ops.web import FixedUserAccessResolver, create_app  # noqa: E402
 from fixtures.channel import browser_fixture as channel_fixture  # noqa: E402
 
@@ -173,6 +178,30 @@ class SyntheticBoundHeroQuery:
         return self._with_bindings(self._delegate.get(product_key, hero_version_id, context))
 
 
+class SyntheticBundleMediaResolver:
+    """固定组合按冻结的整包 SHA 解析；旧模式继续委托既有 SKU resolver。"""
+
+    def __init__(self, delegate: Any) -> None:
+        self._delegate = delegate
+
+    def resolve_media_selection(self, plan: Any) -> Any:
+        if not plan.members or plan.members[0].packaging_kind != "fixed_bundle":
+            return self._delegate.resolve_media_selection(plan)
+        member = plan.members[0]
+        if member.internal_sku is not None or not member.sale_identity:
+            raise InvalidStateError("fixture fixed bundle must use its sale identity")
+        assets = [PlanMediaAssetRef(
+            internal_sku=None, sale_key=member.sale_identity,
+            media_id=member.hero_sha256, sha256=member.hero_sha256,
+            role=MediaRole.HERO, ordinal=0,
+        )]
+        assets.extend(PlanMediaAssetRef(
+            internal_sku=None, sale_key=member.sale_identity,
+            media_id=sha, sha256=sha, role=MediaRole.DETAIL, ordinal=index,
+        ) for index, sha in enumerate(member.detail_sha256s))
+        return build_media_selection(plan=plan, assets=assets)
+
+
 class SyntheticFixedBundleLabels:
     """确定性合成正式 es-CL SKU 标签，供组合文案预览使用。"""
 
@@ -250,6 +279,10 @@ def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool 
     composition.commands._sales_packaging = packagings
     if fixed_bundle:
         composition.commands._fixed_bundle_labels = SyntheticFixedBundleLabels()
+        # The base channel fixture resolver predates sale_identity and assumes every
+        # plan member has a physical SKU. Keep its legacy behavior while resolving
+        # fixed-bundle refs from the immutable SHA snapshot stored on the member.
+        composition.media_preparation._resolver = SyntheticBundleMediaResolver(composition.media_resolver)
 
     if not fixed_bundle:
         # 旧 uniform 演示为 3/5 件装写入合成价格；组合模式只演示计划字段手工售价，

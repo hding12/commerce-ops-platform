@@ -1095,6 +1095,17 @@ def test_fixture_failed_resubmit_unknown_reconcile_and_roles() -> None:
                    if s.status is SubmissionStatus.UNKNOWN]
         assert len(unknown) == 1
         with client_for(app, "peter") as client:
+            # UNKNOWN has no proven absence of a remote side effect; the only legal
+            # next action is read-only reconciliation, never generic resubmission.
+            before = len(comp.store.list_submissions_for_account(ACCOUNT_ML))
+            rejected = client.post(
+                f"/api/v1/channel/submissions/{unknown[0].submission_id}/actions",
+                json={"action": "resubmit"},
+                headers=write_headers(app, "peter", idempotency="unknown-resubmit-1"),
+            )
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["error"]["details"]["reason"] == "submission_not_resubmittable"
+            assert len(comp.store.list_submissions_for_account(ACCOUNT_ML)) == before
             resp = client.post(
                 f"/api/v1/channel/submissions/{unknown[0].submission_id}/actions",
                 json={"action": "reconcile"},

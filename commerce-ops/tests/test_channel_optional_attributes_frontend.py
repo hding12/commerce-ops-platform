@@ -13,10 +13,12 @@ def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
+    fixed_bundle_helper = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
     functions = source[
         source.index('  async function onProductSelected('):
         source.index('  // ----- 第 2 步：内容 -----')
     ]
+    functions = fixed_bundle_helper + functions
     functions += source[source.index('  function sizeSelectionKey()'):source.index('  window.addEventListener("pagehide"')]
     functions += source[
         source.index('  function paintHeroSelect()'):
@@ -390,9 +392,11 @@ def test_member_selection_navigation_and_price_rows(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
+    fixed_bundle_helper = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
     functions = source[source.index('  function gotoStep('):source.index('  function currentStepIssue()')]
     functions += source[source.index('  function syncSelectionsFromContent()'):source.index('  function defaultPriceFor(')]
     functions += source[source.index('  function sizeSelectionKey()'):source.index('  window.addEventListener("pagehide"')]
+    functions = fixed_bundle_helper + functions
     driver = tmp_path / 'members.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
@@ -522,7 +526,8 @@ def test_explicit_channel_price_save_uses_inputs_and_stops_on_failure(tmp_path):
         pytest.skip('node unavailable')
     source = JS.read_text()
     start = source.index('  async function saveSelectedChannelPrices()')
-    function = source[start:source.index('  function updateUnitsCell(', start)]
+    function = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
+    function += source[start:source.index('  function updateUnitsCell(', start)]
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'prices.mjs'
     driver.write_text(r'''
@@ -769,8 +774,10 @@ def test_step_three_waits_for_price_save_and_stops_on_failure(tmp_path):
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'price-next.mjs'
     source = JS.read_text()
+    fixed_bundle_helper = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
     nav = source[source.index('  function bindStepNav('):source.index('  function currentStepIssue(')]
     save = source[source.index('  async function saveSelectedChannelPrices('):source.index('  function updateUnitsCell(')]
+    nav = fixed_bundle_helper + nav
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;

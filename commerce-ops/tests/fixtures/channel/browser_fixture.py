@@ -275,11 +275,13 @@ class FakeChannelFailure(Exception):
     def __init__(
         self, *, kind: str, message: str, code: str | None = None,
         details: dict[str, Any] | None = None,
+        no_remote_side_effect: bool = False,
     ) -> None:
         self.kind = kind
         self.message = message
         self.code = code
         self.details = details
+        self.no_remote_side_effect = no_remote_side_effect
         self.occurred_at = datetime.now(timezone.utc)
         super().__init__("opaque classified channel failure")
 
@@ -290,6 +292,7 @@ class FakeChannelFailure(Exception):
             "code": self.code,
             "details": dict(self.details) if self.details else None,
             "occurred_at": self.occurred_at.isoformat(),
+            "no_remote_side_effect": self.no_remote_side_effect,
         }
 
 
@@ -535,10 +538,11 @@ class FakeMarketplaceAdapter:
     ) -> ListingPublishResult:
         self.calls.append("publish")
         behavior = self.publish_behavior.get(listing.listing_key, "ok")
-        if behavior == "classified":
+        if behavior in ("classified", "classified_no_remote_side_effect"):
             raise FakeChannelFailure(
                 kind="account", code="seller_error",
                 message="el vendedor rechazó la publicación",
+                no_remote_side_effect=behavior == "classified_no_remote_side_effect",
             )
         if behavior == "transport":
             raise FakeTransportError("response_lost")
@@ -1583,7 +1587,9 @@ class ChannelFixtureComposition:
         # P3 fail：Worker 已分类失败 → Submission FAILED（无外部 ID）。
         mk(PLAN_ML_FAIL, PRODUCT_ROJAS, REVISION_ROJAS, ml_calzas,
            (_member(SKU_ROJ, 16990, 1),), (HERO_ML_1,))
-        driver.register_publish_behavior(PLAN_ML_FAIL, "classified")
+        # This fixture failure is explicitly known to happen before any remote write,
+        # so it is the one safe FAILED seed eligible for explicit resubmission.
+        driver.register_publish_behavior(PLAN_ML_FAIL, "classified_no_remote_side_effect")
         self._confirm_seed(PLAN_ML_FAIL)
         assert driver.worker_drain(1) == 1
         # P4 unknown：Worker 不确定传输 → Submission UNKNOWN（只读对账入口）。

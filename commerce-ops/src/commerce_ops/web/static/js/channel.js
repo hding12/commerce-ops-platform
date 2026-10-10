@@ -6757,7 +6757,20 @@ async function initPlanPage() {
     // S7-01x：以服务端为权威恢复每 SKU 变体属性组合（不自动选择维度、不做任何猜测）。
     const memberSkus = state.selected.map((m) => m.internal_sku);
     const loadedVariation = variationAttrsOf(plan.content && plan.content.variation_attributes);
-    if (usesSkuAttributes()) {
+    if (isFixedBundle()) {
+      // 固定组合没有 physical SKU 变体行，但仍可能携带平台对整套销售成员要求的
+      // 属性。按 sale_identity 单独恢复，避免刷新后保存草稿时静默丢掉合法属性。
+      const saleIdentity = state.selected[0]?.sale_identity;
+      state.variationDims = variationDimsUnion(loadedVariation, saleIdentity ? [saleIdentity] : []);
+      state.variationAttributes = {};
+      state.variationAttributeSources = {};
+      if (saleIdentity && loadedVariation[saleIdentity]) {
+        state.variationAttributes[saleIdentity] = Object.assign({}, loadedVariation[saleIdentity]);
+        state.variationAttributeSources[saleIdentity] = Object.fromEntries(
+          Object.keys(loadedVariation[saleIdentity]).map((id) => [id, "manual"]),
+        );
+      }
+    } else if (usesSkuAttributes()) {
       state.variationDims = variationDimsUnion(loadedVariation, memberSkus);
       state.variationAttributes = {};
       state.variationAttributeSources = {};
