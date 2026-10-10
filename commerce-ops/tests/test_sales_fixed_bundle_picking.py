@@ -118,3 +118,42 @@ def test_sales_csv_exports_include_all_bundle_components_and_debit_state():
     shipment_row = next(csv.DictReader(io.StringIO(shipment_csv)))
     assert [component["internal_sku"] for component in
             json.loads(shipment_row["bundle_components_json"])[0]["components"]] == ["SKU-A", "SKU-B"]
+
+
+def test_shipment_bundle_projection_carries_picking_specs_and_component_media_identity():
+    class Store:
+        def get_order(self, account_key, order_id):
+            assert (account_key, order_id) == ("acct-1", "order-1")
+            return {"inventory_status": {"items": [{
+                "item_id": "EXT-BUNDLE", "bundle_product_key": "pkey-1",
+                "bundle_facts": {
+                    "name": "Pack mixto", "sold_quantity": 2,
+                    "components": [{"internal_sku": "SKU-A", "quantity": 1}],
+                    "component_costs": [{"amount_clp": 1250}],
+                },
+                "issue_quantity": 2, "bundle_debit_status": "applied",
+                "cost_status": "known", "line_cost_amount": 2500,
+                "bundle_components": [{
+                    "internal_sku": "SKU-A", "quantity_per_set": 1, "issue_quantity": 2,
+                    "reference_media_sha256s": ["a" * 64],
+                }],
+            }]}}
+
+    service = object.__new__(SalesService)
+    service._store = Store()
+
+    class Projection:
+        def project_items(self, items):
+            return items
+
+    service._bundle_picking_projection = Projection()
+    shipment = service._project_shipment_collection({"items": [{
+        "shipment_id": "ship-1", "order_ids": ["order-1"],
+    }]}, "acct-1")["items"][0]
+
+    line = shipment["bundle_picking"][0]
+    assert (line["bundle_product_key"], line["issue_quantity"], line["debit_status"]) == (
+        "pkey-1", 2, "applied",
+    )
+    assert line["component_costs"] == [{"amount_clp": 1250}]
+    assert line["components"][0]["reference_media_sha256s"] == ["a" * 64]

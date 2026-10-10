@@ -259,10 +259,14 @@ class SalesService:
                         bundle_lines.append({
                             "order_id": order_id,
                             "item_id": item.get("item_id"),
+                            "bundle_product_key": item.get("bundle_product_key"),
                             "bundle_name": item["bundle_facts"].get("name"),
                             "sold_quantity": item["bundle_facts"].get("sold_quantity"),
                             "issue_quantity": item.get("issue_quantity"),
                             "debit_status": item.get("bundle_debit_status"),
+                            "cost_status": item.get("cost_status", "unknown"),
+                            "line_cost_amount": item.get("line_cost_amount"),
+                            "component_costs": item["bundle_facts"].get("component_costs", []),
                             "components": item.get("bundle_components", []),
                         })
             projected_shipments.append({**shipment, "bundle_picking": bundle_lines})

@@ -84,6 +84,33 @@ function hasShipmentPackagingProjection(itemRows) {
     || itemRows.every((item) => item && Object.prototype.hasOwnProperty.call(item, "inventory_item"));
 }
 
+function shipmentBundlePickingItems(shipment, fallbackInventoryItems = []) {
+  const projected = Array.isArray(shipment?.bundle_picking) ? shipment.bundle_picking : [];
+  if (projected.length) return projected.map((line) => {
+    const components = Array.isArray(line?.components) ? line.components : [];
+    return {
+      ...line,
+      status: line?.debit_status,
+      bundle_debit_status: line?.debit_status,
+      bundle_product_key: line?.bundle_product_key,
+      cost_status: line?.cost_status || "unknown",
+      line_cost_amount: line?.line_cost_amount ?? null,
+      bundle_components: components,
+      bundle_facts: {
+        name: line?.bundle_name,
+        sold_quantity: line?.sold_quantity,
+        components: components.map((component) => ({
+          internal_sku: component?.internal_sku,
+          quantity: component?.quantity_per_set,
+        })),
+        component_costs: Array.isArray(line?.component_costs) ? line.component_costs : [],
+      },
+    };
+  });
+  return (Array.isArray(fallbackInventoryItems) ? fallbackInventoryItems : [])
+    .filter((item) => item?.bundle_facts && Array.isArray(item.bundle_facts.components));
+}
+
 function salesMergeRows(previous, incoming, idField) {
   const rows = new Map();
   let unknown = 0;
@@ -664,7 +691,11 @@ if (root) {
     return { ...shipment, item_rows: itemRows, _packaging_projections: projections };
   }
   async function hydratePickingPackaging(shipment, itemHost, unmatchedHost, statusNode) {
-    if (hasShipmentPackagingProjection(shipment.item_rows)) { statusNode.textContent = ""; return; }
+    if (hasShipmentPackagingProjection(shipment.item_rows)) {
+      renderInventoryBundleLines(shipmentBundlePickingItems(shipment), unmatchedHost);
+      statusNode.textContent = "";
+      return;
+    }
     const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
     if (!orderIds.length) { statusNode.textContent = "包装配货明细未取得，购买套数与应配件数未知。"; return; }
     statusNode.textContent = "正在读取订单包装配货明细…";
@@ -674,9 +705,13 @@ if (root) {
     itemHost.replaceChildren();
     renderItems(enriched.item_rows, itemHost, enriched._packaging_projections);
     unmatchedHost.replaceChildren();
+    const projectedBundles = shipmentBundlePickingItems(enriched);
+    if (projectedBundles.length) renderInventoryBundleLines(projectedBundles, unmatchedHost);
     for (const { orderId, order } of details) {
       if (order) renderInventoryPackLines(order.inventory_status?.items, order.item_rows, unmatchedHost, orderId);
-      if (order) renderInventoryBundleLines(order.inventory_status?.items, unmatchedHost);
+      if (order && !projectedBundles.length) {
+        renderInventoryBundleLines(shipmentBundlePickingItems(null, order.inventory_status?.items), unmatchedHost);
+      }
     }
     statusNode.textContent = "";
   }
@@ -2037,5 +2072,5 @@ if (root) {
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
   exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
-  salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
+  shipmentBundlePickingItems, salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
 };
