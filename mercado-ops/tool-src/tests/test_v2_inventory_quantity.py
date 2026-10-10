@@ -19,6 +19,9 @@ class FakeMember:
     internal_sku: str = "sku-1"
     seller_sku: str | None = None
     external_variant_id: str | None = None
+    packaging_kind: str | None = None
+    components: tuple = ()
+    sale_identity: str | None = None
 
 @dataclass(frozen=True)
 class FakeListing:
@@ -110,6 +113,59 @@ def test_variations_show_exact_member_quantity_but_cannot_write():
     result = adapter.read_inventory_quantity(ACCOUNT, listing, "sku-1")
     assert result["quantity"] == 0 and result["external_member_id"] == "123"
     assert not result["can_sync"]
+
+
+def _fixed_bundle_listing(**member_changes):
+    component = type("Component", (), {"internal_sku": "sku-1", "quantity": 2})()
+    member = replace(FakeMember("bundle", internal_sku=None, seller_sku="bundle-seller",
+                                packaging_kind="fixed_bundle", components=(component,),
+                                sale_identity="bundle-sale"), **member_changes)
+    return FakeListing("MLC1234", (member,))
+
+
+def test_fixed_bundle_quantity_is_set_count_and_never_writable():
+    listing = _fixed_bundle_listing()
+    adapter, transport = make([
+        item(attributes=[{"id": "SELLER_SKU", "value_name": "bundle-seller"}]),
+        {"id": 123, "tags": []},
+    ])
+    result = adapter.read_inventory_quantity(ACCOUNT, listing, "sku-1")
+    assert result["quantity"] == 10
+    assert result["status"] == "unsupported"
+    assert result["reason"] == "fixed_bundle_inventory_read_only"
+    assert result["can_sync"] is False
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+    adapter, transport = make([
+        item(attributes=[{"id": "SELLER_SKU", "value_name": "bundle-seller"}]),
+        {"id": 123, "tags": []},
+    ])
+    result = adapter.write_inventory_quantity(ACCOUNT, listing, "sku-1", 2, expected_quantity=10)
+    assert result["status"] == "definitely_rejected"
+    assert result["reason"] == "fixed_bundle_inventory_read_only"
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def test_fixed_bundle_does_not_fall_back_to_first_component_seller_sku():
+    listing = _fixed_bundle_listing()
+    adapter, transport = make([item(attributes=[]), {"id": 123, "tags": []}])
+    result = adapter.read_inventory_quantity(ACCOUNT, listing, "sku-1")
+    assert result["quantity"] == 10
+    assert result["reason"] == "inventory_bundle_seller_sku_unavailable"
+    assert result["can_sync"] is False
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def test_fixed_bundle_variations_remain_read_only():
+    adapter, transport = make([
+        item(variations=[{"id": 55, "available_quantity": 10}],
+             attributes=[{"id": "SELLER_SKU", "value_name": "bundle-seller"}]),
+        {"id": 123, "tags": []},
+    ])
+    result = adapter.read_inventory_quantity(ACCOUNT, _fixed_bundle_listing(), "sku-1")
+    assert result["reason"] == "inventory_bundle_variations_read_only"
+    assert result["can_sync"] is False
+    assert all(call["method"] == "GET" for call in transport.calls)
 
 
 @pytest.mark.parametrize("quantity", [-1, True, 1.5, "10"])

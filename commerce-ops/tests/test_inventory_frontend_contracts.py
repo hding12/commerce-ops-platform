@@ -402,6 +402,34 @@ import * as m from "./inventory.mjs";
 
 const out = {};
 
+const bundleSnapshot = m.normalizeChannelSnapshot({
+  accounts: [{ channel_account_key: "acct", account_label: "Synthetic account" }],
+  skus: [{ internal_sku: "SKU-RED-M", channels: [{
+    channel_account_key: "acct", status: "unsupported", quantity: 7,
+    confirmed_base_units: 14, unknown_base_units: 0, confirmed_quantity: 14,
+    unknown_exposure_quantity: 0, can_sync: false,
+    reason: "fixed_bundle_inventory_read_only", listing_key: "listing-bundle",
+    member_key: "bundle-member", external_member_id: null,
+    packaging_kind: "fixed_bundle", packaging_name: "红M蓝L组合",
+    component_quantity_per_set: 2,
+    bundle_components: [{ internal_sku: "SKU-RED-M", quantity: 2 },
+      { internal_sku: "SKU-BLUE-L", quantity: 4 }],
+  }]}],
+});
+const bundleLink = m.normalizeSkuChannelRows(
+  bundleSnapshot.skus.get("SKU-RED-M"), bundleSnapshot.accounts)[0];
+out.fixedBundleProjection = {
+  fixedBundle: bundleLink.fixedBundle,
+  name: bundleLink.packagingName,
+  componentQuantityPerSet: bundleLink.componentQuantityPerSet,
+  quantity: bundleLink.quantity,
+  status: m.channelStatusText(bundleLink.status, bundleLink.quantity),
+  composition: bundleLink.bundleComponents,
+  canSync: bundleLink.canSync,
+  blockReason: m.distributionSkuBlockReason([bundleLink]),
+  readonlyReason: m.channelReasonText(bundleLink.reason, "fallback"),
+};
+
 // ---- 输入校验（数量 / 实盘 / 成本 / 原因） ----
 out.qty = {
   ok: m.parseQuantityText("5"),
@@ -1162,3 +1190,19 @@ def test_js_issue_guard_hints(facts: dict[str, Any]) -> None:
     assert g["ok"] is None
     assert g["blockedWarn"] is not None and "保存时会被拒绝" in g["blockedWarn"]
     assert g["fineOccupied"] is None
+
+
+def test_js_fixed_bundle_projection_is_visible_and_read_only(facts: dict[str, Any]) -> None:
+    row = facts["fixedBundleProjection"]
+    assert row["fixedBundle"] is True
+    assert row["name"] == "红M蓝L组合"
+    assert row["componentQuantityPerSet"] == 2
+    assert row["quantity"] == 7
+    assert row["status"] == "7 · 仅查询"
+    assert row["composition"] == [
+        {"internalSku": "SKU-RED-M", "quantity": 2},
+        {"internalSku": "SKU-BLUE-L", "quantity": 4},
+    ]
+    assert row["canSync"] is False
+    assert row["blockReason"] == "组合需整体调整，暂不能在单个 SKU 行修改"
+    assert row["readonlyReason"] == "组合需整体调整，暂不能在单个 SKU 行修改"

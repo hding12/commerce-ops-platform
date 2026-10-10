@@ -25,6 +25,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.contracts.dto import ensure_aware_datetime
 from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
+from commerce_ops.application.channel.fixed_bundle import PACKAGING_KIND_FIXED_BUNDLE
 from commerce_ops.application.inventory.allocation import ChannelAllocation
 from commerce_ops.application.inventory.contracts import InventoryBalance
 from commerce_ops.application.inventory.service import InventoryWriteGate
@@ -338,6 +339,11 @@ class InventoryDistributionService:
                     continue
                 if len(account_links) > 1:
                     for _linked_account, listing, member in account_links:
+                        if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+                            channels.append(self._fixed_bundle_channel_row(
+                                account, listing, member, sku, alloc, active_variant,
+                            ))
+                            continue
                         metadata_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
                         metadata = metadata_resolver(account.channel_account_key, listing.listing_key,
                                                      member.member_key) if callable(metadata_resolver) else None
@@ -370,6 +376,11 @@ class InventoryDistributionService:
                         })
                     continue
                 _linked_account, listing, member = account_links[0]
+                if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+                    channels.append(self._fixed_bundle_channel_row(
+                        account, listing, member, sku, alloc, active_variant,
+                    ))
+                    continue
                 observed = self._source.read(account, listing, sku)
                 packaging_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
                 packaging = packaging_resolver(account.channel_account_key, listing.listing_key,
@@ -423,6 +434,102 @@ class InventoryDistributionService:
                 "capabilities": {"preview": ctx.has_capability(Capability.PRODUCT_WRITE),
                                   "confirm": ctx.has_capability(Capability.CHANNEL_PUBLISH)}}
 
+    def _fixed_bundle_channel_row(self, account: object, listing: object, member: object,
+                                  internal_sku: str, allocation: ChannelAllocation | None,
+                                  active_variant: bool) -> dict[str, Any]:
+        mapping_reader = getattr(self._source, "get_confirmed_bundle_mapping", None)
+        mapping = mapping_reader(account.channel_account_key, listing, member) if callable(mapping_reader) else None
+        components = mapping.get("components") if isinstance(mapping, Mapping) else None
+        matches = [component for component in components if isinstance(component, Mapping)
+                   and component.get("internal_sku") == internal_sku] if isinstance(components, Sequence) else []
+        if (not isinstance(mapping, Mapping) or len(matches) != 1
+                or mapping.get("channel_account_key") != account.channel_account_key
+                or mapping.get("listing_key") != listing.listing_key
+                or mapping.get("member_key") != member.member_key
+                or mapping.get("external_listing_id") != listing.external_listing_id
+                or mapping.get("external_variant_id") != member.external_variant_id
+                or mapping.get("sale_identity") != member.sale_identity):
+            observed = InventoryChannelRead("blocked", None, listing.external_listing_id,
+                                            member.external_variant_id, self._clock.now(),
+                                            "fixed_bundle_mapping_unavailable")
+            component_quantity = None
+            mapping = {}
+        else:
+            component_quantity = matches[0].get("quantity")
+            if isinstance(component_quantity, bool) or not isinstance(component_quantity, int) or component_quantity < 1:
+                observed = InventoryChannelRead("blocked", None, listing.external_listing_id,
+                                                member.external_variant_id, self._clock.now(),
+                                                "fixed_bundle_mapping_unavailable")
+                component_quantity = None
+                mapping = {}
+            else:
+                observed = self._source.read(account, listing, internal_sku)
+
+        occupancy_reader = getattr(self._source, "get_fixed_bundle_link_occupancy", None)
+        occupancy = (occupancy_reader(account.channel_account_key, listing.listing_key,
+                                      member.member_key, internal_sku)
+                     if callable(occupancy_reader) and component_quantity is not None else None)
+        occupancy_identity = {
+            "channel_account_key": account.channel_account_key,
+            "listing_key": listing.listing_key,
+            "member_key": member.member_key,
+            "internal_sku": internal_sku,
+        }
+        occupancy_facts = {
+            "sale_identity": mapping.get("sale_identity"),
+            "plan_id": mapping.get("plan_id"),
+            "snapshot_seq": mapping.get("snapshot_seq"),
+            "component_quantity": component_quantity,
+        }
+        occupancy_valid = (isinstance(occupancy, Mapping)
+                           and isinstance(occupancy.get("identity"), Mapping)
+                           and all(occupancy["identity"].get(key) == value
+                                   for key, value in occupancy_identity.items())
+                           and all(occupancy.get(key) == value for key, value in occupancy_facts.items())
+                           and all(
+            type(occupancy.get(key)) is int and occupancy.get(key) >= 0
+            for key in ("confirmed_base_units", "unknown_base_units")
+        ))
+        confirmed_base_units = occupancy.get("confirmed_base_units") if occupancy_valid else None
+        unknown_base_units = occupancy.get("unknown_base_units") if occupancy_valid else None
+
+        reason = observed.reason
+        status = observed.status
+        if status == "ok":
+            status = "unsupported"
+            reason = "fixed_bundle_inventory_read_only"
+        elif reason is None and component_quantity is not None:
+            reason = "fixed_bundle_inventory_read_only"
+        if not active_variant:
+            reason = "product_or_variant_archived"
+        return {
+            "channel_account_key": account.channel_account_key,
+            "listing_key": listing.listing_key,
+            "member_key": member.member_key,
+            "external_member_id": member.external_variant_id,
+            "packaging_id": mapping.get("packaging_id"),
+            "snapshot_seq": mapping.get("snapshot_seq"),
+            "plan_id": mapping.get("plan_id"),
+            "packaging_kind": PACKAGING_KIND_FIXED_BUNDLE,
+            "packaging_name": mapping.get("packaging_name") or member.packaging_name,
+            "bundle_components": ([{"internal_sku": component.get("internal_sku"),
+                                    "quantity": component.get("quantity")}
+                                   for component in components
+                                   if isinstance(component, Mapping)]
+                                  if isinstance(components, Sequence) else []),
+            "component_quantity_per_set": component_quantity,
+            "units_per_sale": component_quantity or 1,
+            "quantity": observed.quantity,
+            "status": status,
+            "queried_at": observed.observed_at.isoformat(),
+            "confirmed_base_units": confirmed_base_units,
+            "unknown_base_units": unknown_base_units,
+            "confirmed_quantity": allocation.confirmed_quantity if allocation else 0,
+            "unknown_exposure_quantity": allocation.unknown_exposure_quantity if allocation else 0,
+            "can_sync": False,
+            "reason": reason,
+        }
+
     def preview(self, context: object, product_key: str, request: DistributionPreviewRequest | Mapping[str, Any]) -> dict[str, Any]:
         ctx = self._require_capability(context, Capability.PRODUCT_WRITE)
         if isinstance(request, Mapping):
@@ -466,8 +573,38 @@ class InventoryDistributionService:
             links: dict[tuple[str, str, str], tuple[object, object, object, Mapping[str, Any], InventoryChannelRead, object]] = {}
             for account, listing, member in source_links:
                 account_key = account.channel_account_key
-                meta_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
-                metadata = meta_resolver(account_key, listing.listing_key, member.member_key) if callable(meta_resolver) else None
+                if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+                    mapping_resolver = getattr(self._source, "get_confirmed_bundle_mapping", None)
+                    mapping = mapping_resolver(account_key, listing, member) if callable(mapping_resolver) else None
+                    components = mapping.get("components") if isinstance(mapping, Mapping) else None
+                    component_matches = [component for component in components if isinstance(component, Mapping)
+                                         and component.get("internal_sku") == row.internal_sku] \
+                        if isinstance(components, Sequence) else []
+                    if (not isinstance(mapping, Mapping) or len(component_matches) != 1
+                            or mapping.get("channel_account_key") != account_key
+                            or mapping.get("external_listing_id") != listing.external_listing_id
+                            or mapping.get("external_variant_id") != member.external_variant_id
+                            or mapping.get("listing_key") != listing.listing_key
+                            or mapping.get("member_key") != member.member_key
+                            or mapping.get("sale_identity") != member.sale_identity):
+                        raise ConflictError("the confirmed fixed bundle mapping is unavailable",
+                                            details={"field": "targets", "internal_sku": row.internal_sku,
+                                                     "channel_account_key": account_key,
+                                                     "reason": "fixed_bundle_mapping_unavailable"})
+                    component_quantity = component_matches[0].get("quantity")
+                    if type(component_quantity) is not int or component_quantity < 1:
+                        raise ConflictError("the confirmed fixed bundle mapping is invalid",
+                                            details={"field": "targets", "reason": "fixed_bundle_mapping_unavailable"})
+                    metadata = {
+                        **mapping,
+                        "internal_sku": row.internal_sku,
+                        "units_per_sale": component_quantity,
+                        "component_quantity_per_set": component_quantity,
+                        "packaging_kind": PACKAGING_KIND_FIXED_BUNDLE,
+                    }
+                else:
+                    meta_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
+                    metadata = meta_resolver(account_key, listing.listing_key, member.member_key) if callable(meta_resolver) else None
                 if not isinstance(metadata, Mapping) or metadata.get("internal_sku") != row.internal_sku:
                     raise ConflictError("the confirmed packaging snapshot is unavailable", details={"field": "targets", "channel_account_key": account_key, "listing_key": listing.listing_key, "reason": "packaging_snapshot_unavailable"})
                 observed = self._source.read(account, listing, row.internal_sku)
@@ -482,6 +619,16 @@ class InventoryDistributionService:
                                                  "channel_account_key": account_key,
                                                  "reason": observed.reason or observed.status})
                 links[(account_key, listing.listing_key, member.member_key)] = (account, listing, member, metadata, observed, None)
+            for target in row.targets:
+                requested = [values for identity, values in links.items()
+                             if identity[0] == target.channel_account_key
+                             and (target.listing_key is None or identity[1] == target.listing_key)
+                             and (target.member_key is None or identity[2] == target.member_key)]
+                if len(requested) == 1 and requested[0][2].packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+                    raise ConflictError("fixed bundles must be adjusted as a whole, not from a single SKU row",
+                                        details={"field": "targets", "internal_sku": row.internal_sku,
+                                                 "channel_account_key": target.channel_account_key,
+                                                 "reason": "fixed_bundle_inventory_read_only"})
             # Preserve account+SKU safety across every linked listing, including
             # links untouched by this request. Legacy attribution is accepted
             # only when one exact link explains its account aggregate.
@@ -490,11 +637,52 @@ class InventoryDistributionService:
                 aggregate = allocation_by_account.get(account_key, ChannelAllocation(row.internal_sku, account_key, 0, 0))
                 for identity, (_account, _listing, _member, metadata, observed, _unused) in account_links:
                     if observed.quantity is None:
+                        if metadata.get("packaging_kind") == PACKAGING_KIND_FIXED_BUNDLE:
+                            raise ConflictError("a fixed bundle platform quantity could not be verified",
+                                                details={"field": "internal_sku", "internal_sku": row.internal_sku,
+                                                         "channel_account_key": account_key,
+                                                         "reason": observed.reason or "inventory_quantity_unavailable"})
                         continue
                     units = metadata.get("units_per_sale")
                     if isinstance(units, bool) or not isinstance(units, int) or units < 1:
                         raise ConflictError("the confirmed packaging snapshot is invalid", details={"field": "internal_sku", "internal_sku": row.internal_sku, "channel_account_key": account_key, "reason": "packaging_snapshot_invalid"})
                     occupancy_reader = getattr(self._source, "get_link_occupancy", None)
+                    if metadata.get("packaging_kind") == PACKAGING_KIND_FIXED_BUNDLE:
+                        occupancy_reader = getattr(self._source, "get_fixed_bundle_link_occupancy", None)
+                        occupied = (occupancy_reader(*identity, row.internal_sku)
+                                    if callable(occupancy_reader) else None)
+                        expected_identity = {
+                            "channel_account_key": account_key,
+                            "listing_key": identity[1],
+                            "member_key": identity[2],
+                            "internal_sku": row.internal_sku,
+                        }
+                        expected_facts = {
+                            "sale_identity": metadata.get("sale_identity"),
+                            "plan_id": metadata.get("plan_id"),
+                            "snapshot_seq": metadata.get("snapshot_seq"),
+                            "component_quantity": units,
+                        }
+                        if (not isinstance(occupied, Mapping)
+                                or not isinstance(occupied.get("identity"), Mapping)
+                                or any(occupied["identity"].get(key) != value
+                                       for key, value in expected_identity.items())
+                                or any(occupied.get(key) != value
+                                       for key, value in expected_facts.items())):
+                            raise ConflictError("a fixed bundle's component occupancy is unknown",
+                                                details={"field": "internal_sku", "internal_sku": row.internal_sku,
+                                                         "channel_account_key": account_key,
+                                                         "reason": "link_occupancy_unknown"})
+                        confirmed_units = occupied.get("confirmed_base_units")
+                        unknown_units = occupied.get("unknown_base_units")
+                        if (type(confirmed_units) is not int or confirmed_units < 0
+                                or type(unknown_units) is not int or unknown_units < 0
+                                or unknown_units or observed.quantity * units != confirmed_units):
+                            raise ConflictError("a fixed bundle quantity differs from component occupancy",
+                                                details={"field": "internal_sku", "internal_sku": row.internal_sku,
+                                                         "channel_account_key": account_key,
+                                                         "reason": "quantity_mismatch"})
+                        continue
                     occupied = occupancy_reader(*identity) if callable(occupancy_reader) else None
                     if occupied is None:
                         if observed.quantity and (len(account_links) != 1 or aggregate.unknown_exposure_quantity
@@ -520,6 +708,11 @@ class InventoryDistributionService:
                     raise ConflictError("the account has multiple packaging links; select a listing and member", details={"field": "targets", "channel_account_key": target.channel_account_key, "reason": "ambiguous_listing_link"})
                 identity = candidates[0]
                 account, listing, _member, metadata, observed, _ = links[identity]
+                if _member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+                    raise ConflictError("fixed bundles must be adjusted as a whole, not from a single SKU row",
+                                        details={"field": "targets", "internal_sku": row.internal_sku,
+                                                 "channel_account_key": target.channel_account_key,
+                                                 "reason": "fixed_bundle_inventory_read_only"})
                 if observed.status != "ok" or observed.quantity is None:
                     raise ConflictError("the selected channel quantity is not safely readable", details={"field": "targets", "internal_sku": row.internal_sku, "channel_account_key": target.channel_account_key, "reason": observed.reason or observed.status})
                 current = allocation_by_account.get(

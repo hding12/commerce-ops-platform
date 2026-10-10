@@ -265,6 +265,15 @@ export function normalizeChannelSnapshot(data) {
           memberKey: typeof channel.member_key === "string" ? channel.member_key : null,
           externalMemberId: typeof channel.external_member_id === "string" ? channel.external_member_id : null,
           packagingId: typeof channel.packaging_id === "string" ? channel.packaging_id : null,
+          fixedBundle: channel.packaging_kind === "fixed_bundle",
+          packagingName: typeof channel.packaging_name === "string" ? channel.packaging_name : null,
+          componentQuantityPerSet: integer(channel.component_quantity_per_set),
+          bundleComponents: Array.isArray(channel.bundle_components)
+            ? channel.bundle_components.filter((component) => component
+              && isSkuToken(component.internal_sku)
+              && Number.isInteger(component.quantity) && component.quantity > 0)
+              .map((component) => ({ internalSku: component.internal_sku, quantity: component.quantity }))
+            : [],
           snapshotSeq: integer(channel.snapshot_seq),
           unitsPerSale: Number.isInteger(channel.units_per_sale) && channel.units_per_sale >= 1 ? channel.units_per_sale : 1,
           linkDetailKnown: typeof channel.listing_key === "string" && typeof channel.member_key === "string"
@@ -361,6 +370,9 @@ export function distributionChannelEditable(row) {
 }
 
 export function distributionSkuBlockReason(rows, unresolved = false) {
+  if (Array.isArray(rows) && rows.some((row) => row && row.fixedBundle)) {
+    return "组合需整体调整，暂不能在单个 SKU 行修改";
+  }
   if (unresolved) return "此 SKU 有未完成的渠道分配，请先核对结果";
   if (!Array.isArray(rows) || rows.length === 0) return "渠道占用信息不完整";
   for (const row of rows) {
@@ -487,6 +499,9 @@ export function channelReasonText(reason, fallback = "渠道返回异常，请�
     inventory_sku_unavailable: "平台缺少可核实的 SKU 标识，请先核对链接",
     inventory_listing_not_active: "平台链接状态暂不支持修改，请先查看渠道链接状态",
     inventory_bundle_read_only: "组合商品暂仅支持查询，请在平台管理库存",
+    fixed_bundle_inventory_read_only: "组合需整体调整，暂不能在单个 SKU 行修改",
+    inventory_bundle_seller_sku_unavailable: "组合链接缺少可核实的平台 SKU，暂仅显示查询结果",
+    inventory_bundle_variations_read_only: "组合链接包含多变体，暂仅支持查询",
     inventory_full_read_only: "平台仓库存暂仅支持查询，请在平台管理库存",
     inventory_multiwarehouse_read_only: "多仓库存暂仅支持查询，请在平台管理库存",
     inventory_distributed_stock_read_only: "分布式库存暂仅支持查询，请在平台管理库存",
@@ -2197,7 +2212,9 @@ function skuRow(sku) {
       const packageCount = new Set(packagedRows.map((item) => item.packagingId || `units:${item.unitsPerSale}`)).size;
       const summaryText = accountRows.length > 1
         ? `${packageCount ? `${packageCount} 种包装` : `${accountRows.length} 个链接`} · 共占用 ${aggregateText}`
-        : `${channel.unitsPerSale} 件装 · 可售 ${channel.quantity == null ? "未知" : fmtInt(channel.quantity)} 套 · 占用 ${Number.isInteger(channel.confirmedQuantity) ? `${fmtInt(channel.confirmedQuantity)} 件` : "未知"}`;
+        : channel.fixedBundle
+          ? `${channel.packagingName || "固定组合"} · 本 SKU 每套 ${channel.componentQuantityPerSet ?? "未知"} 件 · 平台剩余 ${channel.quantity == null ? "未知" : fmtInt(channel.quantity)} 套 · 本 SKU 占用 ${Number.isInteger(channel.confirmedQuantity) ? `${fmtInt(channel.confirmedQuantity)} 件` : "未知"}`
+          : `${channel.unitsPerSale} 件装 · 可售 ${channel.quantity == null ? "未知" : fmtInt(channel.quantity)} 套 · 占用 ${Number.isInteger(channel.confirmedQuantity) ? `${fmtInt(channel.confirmedQuantity)} 件` : "未知"}`;
       const details = el("details", { class: "channel-link-details" });
       details.append(el("summary", { text: summaryText }));
       const list = el("ul", { class: "channel-link-list" });
@@ -2205,7 +2222,12 @@ function skuRow(sku) {
         const unitLabel = item.unitsPerSale > 1 ? `${item.unitsPerSale} 件装` : "单件";
         const quantityLabel = item.unitsPerSale > 1 ? "套" : "件";
         const identity = [item.listingKey, item.memberKey, item.externalMemberId].filter(Boolean).join(" / ");
-        const row = el("li", { text: `${unitLabel} · 可售 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} ${quantityLabel} · 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}` });
+        const composition = item.bundleComponents.length
+          ? ` · 组成 ${item.bundleComponents.map((component) => `${component.internalSku}×${component.quantity}`).join(" / ")}` : "";
+        const text = item.fixedBundle
+          ? `${item.packagingName || "固定组合"} · 本 SKU 每套 ${item.componentQuantityPerSet ?? "未知"} 件 · 平台剩余 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} 套 · 本 SKU 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}${composition}`
+          : `${unitLabel} · 可售 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} ${quantityLabel} · 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}`;
+        const row = el("li", { text });
         if (identity) row.title = identity;
         list.append(row);
       }
@@ -3183,7 +3205,9 @@ function distributionSkuCard(sku, accounts) {
     const reason = row && row.reason ? channelReasonText(row.reason) : "";
     const details = el("div", { class: "distribution-account-copy" }, [
       el("strong", { text: account.label }),
-      el("span", { text: `${statusText} · 销售套数 ${currentText} · 基础件占用 ${baseText}${row?.unitsPerSale > 1 ? `（每套 ${row.unitsPerSale} 件）` : ""}${row?.listingKey ? ` · Listing ${row.listingKey}` : ""}${row?.externalMemberId ? ` · 渠道规格 ${row.externalMemberId}` : ""}${reason ? ` · ${reason}` : ""}` }),
+      el("span", { text: row?.fixedBundle
+        ? `${row.packagingName || "固定组合"} · 平台剩余 ${currentText} 套 · 本 SKU 每套 ${row.componentQuantityPerSet ?? "未知"} 件 · 本 SKU 占用 ${baseText} 件${row.bundleComponents.length ? ` · 组成 ${row.bundleComponents.map((component) => `${component.internalSku}×${component.quantity}`).join(" / ")}` : ""}${row?.listingKey ? ` · Listing ${row.listingKey}` : ""}${reason ? ` · ${reason}` : ""}`
+        : `${statusText} · 销售套数 ${currentText} · 基础件占用 ${baseText}${row?.unitsPerSale > 1 ? `（每套 ${row.unitsPerSale} 件）` : ""}${row?.listingKey ? ` · Listing ${row.listingKey}` : ""}${row?.externalMemberId ? ` · 渠道规格 ${row.externalMemberId}` : ""}${reason ? ` · ${reason}` : ""}` }),
     ]);
     if (row?.status === "unpublished") {
       details.append(el("a", {

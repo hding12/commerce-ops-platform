@@ -16,6 +16,77 @@ def _integer(value: object) -> bool:
     return type(value) is int and 0 <= value <= 2147483647
 
 
+def _read_fixed_bundle_quantity(adapter, account, listing, member, internal_sku: str,
+                                result: dict[str, Any], blocked):
+    """Read a fixed bundle's platform set count; this path can never enable writes."""
+    external = result["external_listing_id"]
+    members = tuple(getattr(listing, "members", ()))
+    components = tuple(getattr(member, "components", ()))
+    matching_components = [component for component in components
+                           if getattr(component, "internal_sku", None) == internal_sku]
+    if (not isinstance(external, str) or not _ITEM.fullmatch(external) or len(members) != 1
+            or getattr(listing, "channel_account_key", None) != getattr(account, "channel_account_key", None)
+            or getattr(member, "packaging_kind", None) != "fixed_bundle"
+            or len(matching_components) != 1 or getattr(member, "external_variant_id", None) is not None):
+        result["reason"] = "inventory_mapping_unavailable"
+        return result
+    if not adapter._account_enabled(account):
+        result["reason"] = "account_disabled"
+        return result
+    adapter._require_mercado_account(account)
+    try:
+        doc = adapter._client.get_item(external, credential_ref=account.credential_ref)
+        if doc.get("id") != external:
+            result.update(status="error", reason="inventory_identity_mismatch")
+            return result
+        me = adapter._client.get_current_user(credential_ref=account.credential_ref)
+        if (type(me.get("id")) is not int or me["id"] <= 0
+                or type(doc.get("seller_id")) is not int or me["id"] != doc["seller_id"]):
+            result["reason"] = "inventory_seller_mismatch"
+            return result
+        variations = doc.get("variations", [])
+        if not isinstance(variations, list):
+            result.update(status="error", reason="inventory_response_invalid")
+            return result
+        if variations:
+            result["reason"] = "inventory_bundle_variations_read_only"
+            return result
+        quantity = doc.get("available_quantity")
+        if not _integer(quantity):
+            result.update(status="error", reason="inventory_quantity_unavailable")
+            return result
+        result["quantity"] = quantity
+        if doc.get("status") not in ("active", "paused") or doc.get("sub_status"):
+            result["reason"] = "inventory_listing_not_active"
+            return result
+
+        expected_seller_sku = getattr(member, "seller_sku", None) or getattr(member, "sale_identity", None)
+        actual_seller_skus = set()
+        custom_field = doc.get("seller_custom_field")
+        if isinstance(custom_field, str) and custom_field:
+            actual_seller_skus.add(custom_field)
+        attributes = doc.get("attributes", [])
+        if not isinstance(attributes, list):
+            result.update(status="error", reason="inventory_sku_unavailable")
+            return result
+        for attribute in attributes:
+            if isinstance(attribute, dict) and attribute.get("id") == "SELLER_SKU":
+                value = attribute.get("value_name")
+                if isinstance(value, str) and value:
+                    actual_seller_skus.add(value)
+        if not expected_seller_sku or not actual_seller_skus:
+            result["reason"] = "inventory_bundle_seller_sku_unavailable"
+            return result
+        if actual_seller_skus != {expected_seller_sku}:
+            result["reason"] = "inventory_sku_mismatch"
+            return result
+        result.update(status="unsupported", reason="fixed_bundle_inventory_read_only")
+        return result
+    except (HttpFailure, TransportFailure, CredentialFailure, TimeoutError, ConnectionError):
+        result["quantity"] = None
+        return blocked("inventory_query_failed", error=True)
+
+
 def read_quantity(adapter, account, listing, internal_sku: str) -> dict[str, Any]:
     external = getattr(listing, "external_listing_id", None)
     result = {"quantity": None, "observed_at": datetime.now(timezone.utc).isoformat(),
@@ -28,6 +99,13 @@ def read_quantity(adapter, account, listing, internal_sku: str) -> dict[str, Any
 
     members = tuple(getattr(listing, "members", ()))
     match = [m for m in members if getattr(m, "internal_sku", None) == internal_sku]
+    bundle_matches = [m for m in members
+                      if getattr(m, "packaging_kind", None) == "fixed_bundle"
+                      and sum(getattr(component, "internal_sku", None) == internal_sku
+                              for component in getattr(m, "components", ())) == 1]
+    if len(bundle_matches) == 1 and not match:
+        return _read_fixed_bundle_quantity(adapter, account, listing, bundle_matches[0],
+                                           internal_sku, result, blocked)
     if (not isinstance(external, str) or not _ITEM.fullmatch(external) or len(match) != 1
             or getattr(listing, "channel_account_key", None) != getattr(account, "channel_account_key", None)):
         return blocked("inventory_mapping_unavailable")

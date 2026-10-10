@@ -8,6 +8,7 @@ from commerce_ops.application.channel.inventory_adapter import (
     InventoryChannelAdapter, InventoryChannelRead, InventoryChannelWrite,
 )
 from commerce_ops.application.channel.listings import ListingLifecycleStatus
+from commerce_ops.application.channel.fixed_bundle import PACKAGING_KIND_FIXED_BUNDLE
 
 
 class ChannelInventorySource:
@@ -25,7 +26,7 @@ class ChannelInventorySource:
                 if listing.product_key != product_key or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
                     continue
                 for member in listing.members:
-                    if member.internal_sku == internal_sku:
+                    if _member_contains_sku(member, internal_sku):
                         rows.append((account, listing, member))
         return tuple(sorted(rows, key=lambda row: (row[0].channel_account_key, row[1].listing_key)))
 
@@ -40,8 +41,9 @@ class ChannelInventorySource:
                 if listing.product_key != product_key or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
                     continue
                 for member in listing.members:
-                    if member.internal_sku in wanted:
-                        result[member.internal_sku].append((account, listing, member))
+                    member_skus = _member_skus(member).intersection(wanted)
+                    for internal_sku in member_skus:
+                        result[internal_sku].append((account, listing, member))
         return {sku: tuple(sorted(rows, key=lambda row: (row[0].channel_account_key, row[1].listing_key)))
                 for sku, rows in result.items()}
 
@@ -61,6 +63,19 @@ class ChannelInventorySource:
         method = getattr(self._store, "get_link_occupancy", None)
         return method(account_key, listing_key, member_key) if callable(method) else None
 
+    def get_confirmed_bundle_mapping(self, account_key: str, listing: object, member: object):
+        method = getattr(self._store, "get_confirmed_bundle_mapping", None)
+        if not callable(method):
+            return None
+        return method(account_key, listing.external_listing_id, member.external_variant_id)
+
+    def get_fixed_bundle_link_occupancy(self, account_key: str, listing_key: str,
+                                        member_key: str, internal_sku: str):
+        method = getattr(self._store, "get_fixed_bundle_link_occupancy", None)
+        if not callable(method):
+            return None
+        return method(account_key, listing_key, member_key, internal_sku)
+
     def read(self, account: object, listing: object, internal_sku: str) -> InventoryChannelRead:
         now = self._clock.now()
         adapter = self._adapters.get(account.channel)
@@ -73,19 +88,44 @@ class ChannelInventorySource:
             return InventoryChannelRead("error", None, listing.external_listing_id, None, now, "channel_read_failed")
         if not isinstance(result, InventoryChannelRead):
             return InventoryChannelRead("error", None, listing.external_listing_id, None, now, "channel_read_invalid")
-        member = next((item for item in listing.members if item.internal_sku == internal_sku), None)
-        if (result.status == "ok" and (result.external_listing_id != listing.external_listing_id
-                or result.external_member_id != (member.external_variant_id if member else None))):
+        members = [item for item in listing.members if _member_contains_sku(item, internal_sku)]
+        if len(members) != 1:
+            return InventoryChannelRead("blocked", result.quantity, listing.external_listing_id,
+                                        result.external_member_id, result.observed_at,
+                                        "inventory_mapping_unavailable")
+        member = members[0]
+        bundle_member = member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE
+        if ((result.status == "ok" or bundle_member and result.status == "unsupported")
+                and (result.external_listing_id != listing.external_listing_id
+                     or result.external_member_id != member.external_variant_id)):
             return InventoryChannelRead("blocked", result.quantity, listing.external_listing_id,
                                         result.external_member_id, result.observed_at, "listing_link_changed")
         return result
 
     def write(self, account: object, listing: object, internal_sku: str, quantity: int, *, expected_quantity: int) -> InventoryChannelWrite:
+        if any(member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE
+               and _member_contains_sku(member, internal_sku) for member in listing.members):
+            return InventoryChannelWrite("unsupported", listing.external_listing_id, None,
+                                         "fixed_bundle_inventory_read_only")
         adapter = self._adapters.get(account.channel)
         method = getattr(adapter, "write_inventory_quantity", None)
         if not callable(method):
             return InventoryChannelWrite("unsupported", listing.external_listing_id, None, "inventory_sync_unsupported")
         return method(account, listing, internal_sku, quantity, expected_quantity=expected_quantity)
+
+
+def _member_skus(member: object) -> set[str]:
+    if getattr(member, "packaging_kind", None) != PACKAGING_KIND_FIXED_BUNDLE:
+        sku = getattr(member, "internal_sku", None)
+        return {sku} if isinstance(sku, str) else set()
+    return {
+        component.internal_sku for component in getattr(member, "components", ())
+        if isinstance(getattr(component, "internal_sku", None), str)
+    }
+
+
+def _member_contains_sku(member: object, internal_sku: str) -> bool:
+    return internal_sku in _member_skus(member)
 
 
 __all__ = ["ChannelInventorySource"]
