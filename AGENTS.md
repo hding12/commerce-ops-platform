@@ -51,18 +51,16 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 ## 敏感与运行态目录
 
-未经用户明确授权，所有代理禁止读取、复制、修改或输出以下内容：
+所有线程和代理均须遵守以下数据边界。用户已明确授权的运营任务，可在任务必要范围内通过已批准的 Application/机机入口读取或变更相应正式业务数据；权限来自既有用户授权、角色、scope 和业务校验，不因代理身份、跨线程执行或要求回到特定线程而重新申请。该授权不扩大任何账号、scope 或数据范围：
 
-- 任意 `workspace/secrets/` 及 `COMMERCE_OPS_SECRETS_ROOT`
-- 任意 token、credential、`.env`、认证缓存或符号链接目标
-- 订单、买家信息和生产日志
-- 正式 `workspace/state/` 或正式数据根中的业务数据
-- 原始商品图片和媒体文件内容，除非任务明确要求处理指定图片
-- 正式 API 写操作。渠道工具的 production 写入必须保留各项目已有的环境 gate 与显式确认参数。
+- 不读取、复制或输出 token、credential、`.env`、认证缓存或符号链接目标；通过受控客户端使用已配置凭证，不查看凭证正文。
+- 订单、买家信息、生产日志、正式数据根及原始商品媒体仅可在用户授权且任务确有必要时，经相应受控业务入口访问；不得复制到文档、日志、测试 fixture 或交付物。不得直接读取数据库、文件库或平台 API 绕过 Application。
+- 生产写入仅限用户已明确授权的具体业务操作，并须经现有角色/scope、账号范围、业务校验、维护/生产门禁、CAS、幂等及审计；不得把某项授权解释为其它操作、账号或数据范围。
+- 生产渠道 API 写入须保留各项目已有环境 gate 与显式确认参数；超时、断线或响应不确定时遵循 `UNKNOWN` 对账保护，禁止盲目重发。
 
-测试例外：允许在任务指定的临时数据根中创建、读取和修改测试自建的假凭证、无效 `.env` fixture、合成媒体及测试状态；测试缓存也可写入指定临时目录。不得从真实敏感目录复制内容来制作 fixture；测试符号链接只允许指向测试自建目录。此例外不授予真实凭证或正式业务数据的访问权限。
+测试与开发任务默认只使用任务指定临时数据根中的自建假凭证、无效 `.env` fixture、合成媒体及测试状态；测试缓存也写入指定临时目录。不得从真实敏感目录复制内容制作 fixture，测试符号链接只允许指向测试自建目录。此开发默认约束不禁止另有明确授权的生产运营任务。
 
-新系统以 `MAINTENANCE_READ_ONLY` 首次启动；只有 Stage 7 全部门禁通过后，才允许 Admin 显式执行 `commerce-ops system enable-writes`。任何阶段、任何代理不得执行生产 API 写操作；渠道写测试只使用 fake server / recorded sanitized fixture。
+新系统以 `MAINTENANCE_READ_ONLY` 首次启动；只有 Stage 7 全部门禁通过后，才允许 Admin 显式执行 `commerce-ops system enable-writes`。线程不得绕过此门禁；渠道写测试只使用 fake server / recorded sanitized fixture。运营说明见 [机机运营共同入口](plans/machine-access/operations.md)；运营前运行 `~/.local/share/commerce-ops/machine-access/ops discover` 查看本机客户端当前实际开放能力。
 
 ## 生产写门禁、测试与 Web 验收
 
@@ -76,7 +74,7 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 ## 代理分工与调度
 
 - **Codex**：负责需求、方案、架构、任务合同、复杂 Debug 和最终验收；只有 Codex 可审查后将补丁合入正式源码。代理完成状态不等于验收通过。
-- **默认子代理**：使用 Codex 原生 subagent，模型固定为 `gpt-6-luna`，承担边界明确的代码实施、只读核对和测试；不再默认使用 pi-web / DeepSeek。仅用户明确指定其他执行链路时才切换。
+- **默认子代理**：使用 Codex 原生 subagent，模型固定为 `gpt-6-luna`，承担边界明确的代码实施、只读核对和测试；不再默认使用 pi-web / DeepSeek。仅用户明确指定其他执行链路时才切换。运营任务按用户已授权范围直接使用受控 Application/机机能力，不因线程或代理身份重新授权，也不要求回到 v2-5 或 root 线程。
 - **Luna 档位**：`gpt-6-luna` 机械任务用 `low`，普通实现/调试用 `medium`，复杂排障、安全边界或跨模块任务用 `high`，仅在不足时用 `max`。委派说明须给出档位理由，不承担最终验收。
 - 调度、诊断、验收或清理代理任务前必须读取 [执行细则](agent-control/agent-workflow.md)，包括模型档位、沙箱外回环请求、任务合同八个字段、隔离副本与清理要求。每个写任务有独立 worktree、明确 `allowed_write_paths` / `forbidden_paths` 和验收标准；代理不得扩展写集或改动架构、认证、生产 gate，除非合同已明确授权。
 - **直接实施例外**：边界明确、预计约 15 分钟且不改变架构或生产安全边界的极小修复，Codex 可在独立 worktree 直接实施。小型只读任务可由 Codex 直接处理。转交任务前原代理须停止写入，保留已有修改与验收证据。
