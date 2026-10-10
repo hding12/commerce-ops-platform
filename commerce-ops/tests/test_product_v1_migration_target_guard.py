@@ -463,6 +463,30 @@ class TestUnknownDatabaseContent:
             _guard(paths, database).inspect(_expectation())
         assert exc.value.details["reason"] == "schema_mismatch"
 
+    def test_fixed_bundle_sales_facts_are_known_schema_but_foreign_rows_are_rejected(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        paths, database = self._prepared(tmp_path, monkeypatch)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO sales_inventory_bundle_facts "
+                "(account_key,order_id,item_id,variation_id,source_fingerprint,facts_fingerprint,"
+                "facts_json,mapping_fingerprint,product_key,hero_sha256,detail_sha256s_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "acct-synthetic", "order-synthetic", "item-synthetic", "", "a" * 64,
+                    "b" * 64, "{}", "c" * 64, "product-synthetic", None, "[]",
+                    "2026-10-11T00:00:00.000000+00:00",
+                ),
+            )
+        finally:
+            conn.close()
+
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+
     def test_schema_version_drift_rejected(self, tmp_path: Path, monkeypatch) -> None:
         paths, database = self._prepared(tmp_path, monkeypatch)
         conn = sqlite3.connect(database.path, autocommit=True)

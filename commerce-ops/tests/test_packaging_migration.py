@@ -78,7 +78,8 @@ def test_schema_33_to_36_preserves_legacy_order_facts_and_backup_recovers(tmp_pa
     old = _legacy_item(database)
     assert (old["units_per_sale"], old["source_quantity"], old["issue_quantity"]) == (3, 2, 6)
 
-    monkeypatch.setattr(migrations, "get_migrations", lambda: baseline)
+    # 固定包装迁移验收只覆盖 v33→v36；后续固定组合迁移由各自合同测试。
+    monkeypatch.setattr(migrations, "get_migrations", lambda: baseline[:36])
     assert database.migrate() == (34, 35, 36)
     assert database.schema_version() == 36
     _assert_packaging_columns_are_unknown(database, old)
@@ -121,7 +122,7 @@ def test_schema_34_to_36_failure_rolls_back_and_retry_succeeds(tmp_path, monkeyp
     finally:
         restored_conn.close()
 
-    final = baseline
+    final = baseline[:36]
     assert tuple(m.version for m in final[-3:]) == (34, 35, 36)
     last = final[-1]
     broken_last = migrations.SchemaMigration(

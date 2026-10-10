@@ -265,11 +265,16 @@ _V34_ADDED_TABLES = {
     "sales_packaging_identities", "sales_packaging_versions", "sales_packaging_idempotency",
 }
 _V36_ADDED_TABLES = {"channel_link_occupancy", "channel_link_occupancy_effects"}
+_V37_ADDED_TABLES = {"fixed_bundle_identities", "fixed_bundle_versions"}
+_V38_ADDED_TABLES = {"fixed_bundle_plan_members", "fixed_bundle_listing_members"}
+_V39_ADDED_TABLES = {"fixed_bundle_channel_occupancy", "fixed_bundle_channel_occupancy_effects"}
+_V40_ADDED_TABLES = {"sales_inventory_bundle_facts"}
 _LATER_ADDED_TABLES = (
     _V21_ADDED_TABLES | _V22_ADDED_TABLES | _V23_ADDED_TABLES | _V24_ADDED_TABLES
     | _V25_ADDED_TABLES | _V26_ADDED_TABLES | _V27_ADDED_TABLES | _V28_ADDED_TABLES
     | _V29_ADDED_TABLES | _V30_ADDED_TABLES | _V31_ADDED_TABLES | _V32_ADDED_TABLES
     | _V33_ADDED_TABLES | _V34_ADDED_TABLES | _V36_ADDED_TABLES
+    | _V37_ADDED_TABLES | _V38_ADDED_TABLES | _V39_ADDED_TABLES | _V40_ADDED_TABLES
 )
 _LATER_ADDED_TRIGGERS = {
     "machine_credentials_identity_immutable", "machine_credentials_no_delete",
@@ -297,6 +302,16 @@ _LATER_ADDED_TRIGGERS = {
     "sales_packaging_idempotency_immutable_delete", "channel_link_occupancy_identity_immutable",
     "channel_link_occupancy_no_delete", "channel_link_occupancy_effects_no_update",
     "channel_link_occupancy_effects_no_delete",
+    "fixed_bundle_versions_immutable_update", "fixed_bundle_versions_immutable_delete",
+    "fixed_bundle_version_identity_product_guard", "fixed_bundle_identity_immutable",
+    "fixed_bundle_identity_no_delete", "fixed_bundle_current_version_exists",
+    "fixed_bundle_plan_member_insert_guard", "fixed_bundle_plan_member_no_update",
+    "fixed_bundle_plan_member_no_delete", "listing_plan_member_no_bundle_mix",
+    "fixed_bundle_listing_member_insert_guard", "fixed_bundle_listing_member_identity_immutable",
+    "fixed_bundle_listing_member_external_id_once", "fixed_bundle_listing_member_no_delete",
+    "channel_listing_member_no_bundle_mix", "fixed_bundle_occupancy_no_delete",
+    "fixed_bundle_occupancy_effect_no_update", "fixed_bundle_occupancy_effect_no_delete",
+    "sales_inventory_bundle_facts_no_update", "sales_inventory_bundle_facts_no_delete",
 }
 
 
@@ -846,6 +861,51 @@ def test_v15_failure_rolls_back_whole_batch_and_keeps_v14_schema(db_path, monkey
     assert db.schema_version() == 15
     assert not (_V15_DROPPED_TRIGGERS & _triggers(db_path))
     assert _V15_ADDED_TRIGGERS <= _triggers(db_path)
+
+
+def test_v40_failure_rolls_back_bundle_facts_ddl_and_retry_succeeds(db_path, monkeypatch) -> None:
+    """Schema 40 失败不留半个销售 facts 表或台账行，之后可从 v39 干净重试。"""
+    real = get_migrations()
+    db = SQLiteDatabase(db_path)
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:39])
+    assert db.migrate() == tuple(range(1, 40))
+    ledger_v39 = _ledger(db_path)
+    audit_conn = db.connect()
+    try:
+        audit_count_v39 = int(audit_conn.execute("SELECT count(*) FROM audit_events").fetchone()[0])
+    finally:
+        audit_conn.close()
+    assert db.schema_version() == 39
+    assert "sales_inventory_bundle_facts" not in _tables(db_path)
+
+    migration_v40 = real[39]
+    broken_v40 = SchemaMigration(
+        version=40,
+        name=migration_v40.name,
+        statements=(*migration_v40.statements, "THIS IS NOT VALID SQL;"),
+    )
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", (*real[:39], broken_v40))
+    with pytest.raises(ConfigurationError):
+        db.migrate()
+
+    assert db.schema_version() == 39
+    assert _ledger(db_path) == ledger_v39
+    audit_conn = db.connect()
+    try:
+        assert int(audit_conn.execute("SELECT count(*) FROM audit_events").fetchone()[0]) == audit_count_v39
+    finally:
+        audit_conn.close()
+    assert "sales_inventory_bundle_facts" not in _tables(db_path)
+    assert not ({"sales_inventory_bundle_facts_no_update", "sales_inventory_bundle_facts_no_delete"}
+                & _triggers(db_path))
+
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    assert db.migrate() == (40,)
+    assert db.schema_version() == 40
+    assert "sales_inventory_bundle_facts" in _tables(db_path)
+    assert {"sales_inventory_bundle_facts_no_update", "sales_inventory_bundle_facts_no_delete"} \
+        <= _triggers(db_path)
+    assert db.migrate() == ()
 
 
 # ------------------------------------------------------------ migration 2（S1-05A）

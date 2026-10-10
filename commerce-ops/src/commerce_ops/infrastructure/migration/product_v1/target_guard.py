@@ -248,7 +248,7 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "channel_media_uploads",
         # ---- migration 17 新增写入授权运行态（S7-05A enable-writes）----
         "write_authorization",
-        # ---- migration 20..36 后续注册表结构 ----
+        # ---- migration 20..40 后续注册表结构 ----
         "catalog_taxonomy_state",
         "catalog_categories",
         "catalog_classifications",
@@ -293,6 +293,14 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "sales_packaging_idempotency",
         "channel_link_occupancy",
         "channel_link_occupancy_effects",
+        # ---- migration 37..40 固定组合运行态结构 ----
+        "fixed_bundle_identities",
+        "fixed_bundle_versions",
+        "fixed_bundle_plan_members",
+        "fixed_bundle_listing_members",
+        "fixed_bundle_channel_occupancy",
+        "fixed_bundle_channel_occupancy_effects",
+        "sales_inventory_bundle_facts",
     }
 )
 
@@ -372,7 +380,7 @@ _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     "catalog_classification_idempotency",
     "intake_deferred_reviews",
     "intake_deferred_review_idempotency",
-    # Migrations 21..36 的账号、授权关联、尺码、广告、分配、销售、渠道命令与包装运行态。
+    # Migrations 21..40 的账号、授权关联、尺码、广告、分配、销售、渠道命令、包装与固定组合运行态。
     "machine_credentials",
     "machine_credential_audit",
     "channel_command_idempotency",
@@ -411,6 +419,13 @@ _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     "sales_packaging_idempotency",
     "channel_link_occupancy",
     "channel_link_occupancy_effects",
+    "fixed_bundle_identities",
+    "fixed_bundle_versions",
+    "fixed_bundle_plan_members",
+    "fixed_bundle_listing_members",
+    "fixed_bundle_channel_occupancy",
+    "fixed_bundle_channel_occupancy_effects",
+    "sales_inventory_bundle_facts",
 )
 
 #: NEW_EMPTY 零行全集（含台账三表：无 run 即无 assignment，台账必须为空）。
