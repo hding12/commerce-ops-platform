@@ -47,6 +47,8 @@ from commerce_ops.application.contracts.errors import (
     InvalidStateError,
 )
 from mercado_ops.adapters.v2.rules import check_item_payload
+from mercado_ops.adapters.v2 import MercadoChannelAdapter
+from mercado_ops.adapters.v2.transport import FakeHttpTransport
 
 ACCOUNT = "ml-main-01"
 SOURCE_REVISION = "rev-9"
@@ -326,6 +328,138 @@ def test_fixed_bundle_uses_sale_identity_and_manual_price_without_exposing_compo
     explicit_document = doc_of(compose(explicit_plan, picture_mapping=pictures))
     explicit_attributes = {row["id"]: row["value_name"] for row in explicit_document["attributes"]}
     assert explicit_attributes["SELLER_SKU"] == "bundle-local-code"
+
+
+def test_fixed_bundle_composer_payload_publishes_through_real_mercado_adapter() -> None:
+    sale_identity = "bundle-config-v3"
+    components = (
+        BundleComponent("sku-red-s", 1),
+        BundleComponent("sku-blue-m", 2),
+    )
+    bundle = ch.PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        price_clp=27990,
+        publish_quantity=2,
+        sale_identity=sale_identity,
+        components=components,
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto",
+        hero_sha256="a" * 64,
+        detail_sha256s=("b" * 64,),
+    )
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        make_plan(
+            "unused",
+            listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+            members=(bundle,),
+            content=make_content(
+                variation_attributes={
+                    # 物理组件身份不能作为固定组合计划的属性键。
+                    "sku-red-s": {"SIZE": "TALLA-ERRONEA", "SIZE_GRID_ROW_ID": "9999:99"},
+                },
+            ),
+        )
+    assert reason_of(exc_info.value) == "unknown_sale_identity"
+
+    plan = make_plan(
+        "unused",
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(bundle,),
+        packaging_id="bundle-config",
+        packaging_version=3,
+        hero_version_refs=(),
+        content=make_content(
+            attributes={"BRAND": "Generica", "MODEL": "Pack Poncho", "SIZE_GRID_ID": "5682895"},
+            variation_attributes={
+                sale_identity: {
+                    "COLOR": "Mixto",
+                    "SIZE": "Talla única",
+                    "SIZE_GRID_ROW_ID": "5682895:1",
+                },
+            },
+        ),
+    )
+    pictures = ch.ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku={sale_identity: ("PIC-BUNDLE-HERO", "PIC-BUNDLE-DETAIL")},
+    )
+    frozen = compose(plan, picture_mapping=pictures)
+    document = json.loads(frozen.payload_bytes.decode("utf-8"))
+
+    assert "variations" not in document
+    assert document["price"] == 27990
+    assert document["available_quantity"] == 2  # 两套，不是组件基础件数量
+    assert document["pictures"] == [
+        {"id": "PIC-BUNDLE-HERO"},
+        {"id": "PIC-BUNDLE-DETAIL"},
+    ]
+    attributes = {row["id"]: row["value_name"] for row in document["attributes"]}
+    assert attributes["SIZE"] == "Talla única"
+    assert attributes["SIZE_GRID_ROW_ID"] == "5682895:1"
+    assert attributes["COLOR"] == "Mixto"
+    assert "SELLER_SKU" not in attributes
+    serialized = json.dumps(document, ensure_ascii=False)
+    assert "sku-red-s" not in serialized and "sku-blue-m" not in serialized
+    assert "TALLA-ERRONEA" not in serialized and "9999:99" not in serialized
+
+    class FakeTokenProvider:
+        def token_for(self, credential_ref: str) -> str:
+            assert credential_ref == "credential-ref-test"
+            return "APP_USR-fake-access-token-000000000000"
+
+    transport = FakeHttpTransport(responses=[(200, {}, {"id": "MLC0000000000", "status": "active"})])
+    adapter = MercadoChannelAdapter(
+        transport=transport,
+        token_provider=FakeTokenProvider(),
+        api_base_url="https://api.mercadolibre.test",
+    )
+    account = ch.ChannelAccount(
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=ACCOUNT,
+        display_name="Synthetic account",
+        credential_ref="credential-ref-test",
+        config_profile={"listing_type_id": "gold_pro"},
+    )
+    listing_member = ch.ListingMember(
+        member_key="bundle-member",
+        product_key=plan.product_key,
+        variant_key=None,
+        internal_sku=None,
+        sale_identity=sale_identity,
+        components=components,
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto",
+    )
+    listing = ch.ChannelListing(
+        listing_key="listing-bundle",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=ACCOUNT,
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU.value,
+        members=(listing_member,),
+        product_key=plan.product_key,
+        source_revision_id=plan.source_revision_id,
+        created_from_plan_id=plan.plan_id,
+        created_by="synthetic-test",
+        created_at=t(20),
+    )
+
+    result = adapter.publish(account, listing, frozen)
+
+    assert result.external_listing_id == "MLC0000000000"
+    assert result.external_variant_ids == {}
+    assert len(transport.calls) == 1
+    sent_call = transport.calls[0]
+    assert sent_call["method"] == "POST"
+    sent = json.loads(sent_call["body"])
+    assert sent == document
+    assert "variations" not in sent
+    sent_attributes = {row["id"]: row["value_name"] for row in sent["attributes"]}
+    assert sent_attributes["SIZE"] == "Talla única"
+    assert sent_attributes["SIZE_GRID_ROW_ID"] == "5682895:1"
+    assert "SELLER_SKU" not in sent_attributes
 
 
 def test_packaging_unsupported_attributes_are_omitted_but_quantity_is_labeled() -> None:
