@@ -88,6 +88,11 @@ def product_nav_targets(request: Request, product_key: str) -> dict[str, str | N
         "nav_product_list_url": _PRODUCT_LIST_PATH if has_catalog else None,
         "nav_product_detail_url": detail if has_catalog else None,
         "nav_styles_url": f"{detail}/styles" if has_catalog else None,
+        "nav_sales_packaging_url": (
+            f"{detail}/sales-packaging"
+            if has_catalog and getattr(request.app.state, "sales_packaging", None) is not None and navigable
+            else None
+        ),
         "nav_channels_url": (
             f"{detail}/channels"
             if has_catalog and bool(getattr(request.app.state, "channel_pages_enabled", False))

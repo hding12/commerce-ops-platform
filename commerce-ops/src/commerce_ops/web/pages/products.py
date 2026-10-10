@@ -196,6 +196,7 @@ def _summary_view(item: Mapping[str, Any], *, targets: Mapping[str, str | None])
         "media_hero_url": targets["nav_media_hero_url"],
         "media_diagnostics_url": targets["nav_media_diagnostics_url"],
         "inventory_url": targets["nav_inventory_url"],
+        "sales_packaging_url": targets.get("nav_sales_packaging_url"),
     }
 
 
@@ -393,6 +394,7 @@ def _detail_response(
             nav_media_diagnostics_url=targets["nav_media_diagnostics_url"],
             nav_inventory_url=targets["nav_inventory_url"],
             nav_styles_url=targets["nav_styles_url"],
+            nav_sales_packaging_url=targets.get("nav_sales_packaging_url"),
             nav_channels_url=targets["nav_channels_url"],
         ),
         status_code=status,
@@ -440,6 +442,15 @@ def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
     def product_styles(request: Request, product_key: str):
         """款式与变体独立页面。"""
         return _render_product_detail(request, product_key, query=query, view="styles")
+
+    @router.get("/products/{product_key}/sales-packaging", include_in_schema=False)
+    def product_sales_packaging(request: Request, product_key: str):
+        """商品独立销售包装维护页；服务未装配时不暴露入口。"""
+        from fastapi import HTTPException
+
+        if getattr(request.app.state, "sales_packaging", None) is None:
+            raise HTTPException(status_code=404)
+        return _render_product_detail(request, product_key, query=query, view="sales-packaging")
 
     @router.get("/products/{product_key}/channels", include_in_schema=False)
     def product_channels(request: Request, product_key: str):

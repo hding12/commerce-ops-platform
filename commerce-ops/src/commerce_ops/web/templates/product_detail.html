@@ -1,10 +1,11 @@
 {% extends "base.html" %}
 
-{% block title %}{% if view == 'styles' %}款式与变体{% elif view == 'channels' %}渠道链接与状态{% else %}商品资料{% endif %} · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
+{% block title %}{% if view == 'styles' %}款式与变体{% elif view == 'channels' %}渠道链接与状态{% elif view == 'sales-packaging' %}销售包装{% else %}商品资料{% endif %} · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
 {% block styles %}
   <link rel="stylesheet" href="/static/css/catalog.css" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
   {% if view == 'channels' %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
+  {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css" />{% endif %}
   {# 共享图片预览层（window.CommerceOpsMediaPreview）的样式；与 product_detail.js 配套。 #}
   <link rel="stylesheet" href="/static/css/media_preview.css" />
 {% endblock %}
@@ -15,7 +16,7 @@
     <a href="/products">商品</a><span class="crumb-sep" aria-hidden="true">/</span>
     {% if view == 'profile' %}<span aria-current="page">{% if detail %}{{ detail.name }}{% else %}{{ product_key }}{% endif %}</span>{% else %}
     <a href="{{ nav_product_detail_url }}">{% if detail %}{{ detail.name }}{% else %}{{ product_key }}{% endif %}</a><span class="crumb-sep" aria-hidden="true">/</span>
-    <span aria-current="page">{{ '款式与变体' if view == 'styles' else '渠道链接与状态' }}</span>{% endif %}
+    <span aria-current="page">{{ '款式与变体' if view == 'styles' else ('渠道链接与状态' if view == 'channels' else '销售包装') }}</span>{% endif %}
   </nav>
 
   {% if error %}
@@ -114,6 +115,7 @@
             <ul class="side-list">
               <li><a class="side-link{% if view == 'profile' %} is-active{% endif %}" href="{{ nav_product_detail_url }}"{% if view == 'profile' %} aria-current="page"{% endif %}>商品资料</a></li>
               {% if nav_styles_url %}<li><a class="side-link{% if view == 'styles' %} is-active{% endif %}" href="{{ nav_styles_url }}"{% if view == 'styles' %} aria-current="page"{% endif %}>款式与变体</a></li>{% endif %}
+              {% if nav_sales_packaging_url %}<li><a class="side-link{% if view == 'sales-packaging' %} is-active{% endif %}" href="{{ nav_sales_packaging_url }}"{% if view == 'sales-packaging' %} aria-current="page"{% endif %}>销售包装</a></li>{% endif %}
             </ul>
           </div>
           {% if nav_channels_url %}
@@ -463,6 +465,50 @@
             <div class="channel-results" data-channel-results></div>
           </section>
           {% endif %}
+
+          {% if view == 'sales-packaging' %}
+          <section id="detail-sales-packaging" class="section-panel sales-packaging-panel" aria-labelledby="sales-packaging-title"
+                   data-sales-packaging data-product-key="{{ detail.product_key }}"
+                   data-product-revision-id="{{ detail.revision_id }}"
+                   data-can-write="{{ '1' if can_write else '0' }}">
+            <header class="panel-head">
+              <p class="catalog-kicker">实物 SKU 不变 · 库存按基础件数核算</p>
+              <h2 id="sales-packaging-title">销售包装</h2>
+              <p class="panel-desc muted">定义同款、同色、同尺码的销售件数。售价留在渠道发布计划；此处不创建包装 SKU，也不改变实物库存。</p>
+            </header>
+            <div class="sales-packaging-status" role="status" aria-live="polite" data-packaging-status>正在读取销售包装…</div>
+            <div class="sales-packaging-unit-check" data-unit-check hidden>
+              <p class="alert alert-warning" data-unit-reason></p>
+              <label data-unit-confirm-row><input type="checkbox" data-unit-confirm> 我已确认当前商品的基础库存单位是单件，且不是原生多件套。</label>
+            </div>
+            <div class="sales-packaging-grid">
+              <section class="sales-packaging-list" aria-labelledby="packaging-list-title">
+                <div class="sales-packaging-heading"><h3 id="packaging-list-title">已配置包装</h3>
+                  {% if can_write %}<button class="button button-primary" type="button" data-packaging-new>新建包装</button>{% endif %}
+                </div>
+                <div data-packaging-items><p class="muted">正在读取…</p></div>
+              </section>
+              <form class="sales-packaging-editor" data-packaging-form hidden>
+                <h3 data-packaging-form-title>新建销售包装</h3>
+                <p class="muted">保存后件数固定；如需不同件数，请新建另一种包装。</p>
+                <label for="packaging-units">每套包含几件</label>
+                <input id="packaging-units" data-packaging-units type="number" min="2" max="1000000" step="1" inputmode="numeric" required>
+                <fieldset class="sales-packaging-skus"><legend>适用 SKU</legend>
+                  <p class="muted">新建时默认勾选全部活动 SKU；新加入的 SKU 不会自动加入。</p>
+                  <div data-packaging-skus><p class="muted">正在读取当前活动 SKU…</p></div>
+                </fieldset>
+                <label for="packaging-hero">主图版本</label>
+                <select id="packaging-hero" data-packaging-hero><option value="">不绑定图片</option></select>
+                <p class="hint muted">可暂不配置图片；发布前必须选择主图版本并检查每个适用 SKU 的绑定。</p>
+                <div class="button-row">
+                  <button class="button button-primary" type="submit" data-packaging-save>保存包装</button>
+                  <button class="button button-ghost" type="button" data-packaging-cancel>取消</button>
+                </div>
+                <p class="sales-packaging-error" data-packaging-error role="alert" hidden></p>
+              </form>
+            </div>
+          </section>
+          {% endif %}
         </div>
       </div>
     </div>
@@ -484,4 +530,5 @@
   {% endif %}
   {% if view == 'profile' %}<script type="module" src="/static/js/product_navigation.js"></script>{% endif %}
   {% if view == 'channels' %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
+  {% if view == 'sales-packaging' %}<script type="module" src="/static/js/sales_packaging.js"></script>{% endif %}
 {% endblock %}
