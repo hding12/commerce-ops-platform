@@ -2209,9 +2209,8 @@ function skuRow(sku) {
       const aggregate = channel?.accountConfirmedQuantity;
       const unknownAggregate = channel?.accountUnknownExposureQuantity;
       const aggregateText = Number.isInteger(aggregate) ? `${fmtInt(aggregate)} 件` : "未知";
-      const packageCount = new Set(packagedRows.map((item) => item.packagingId || `units:${item.unitsPerSale}`)).size;
       const summaryText = accountRows.length > 1
-        ? `${packageCount ? `${packageCount} 种包装` : `${accountRows.length} 个链接`} · 共占用 ${aggregateText}`
+        ? `${accountRows.length} 个销售链接 · 共占用 ${aggregateText}`
         : channel.fixedBundle
           ? `${channel.packagingName || "固定组合"} · 本 SKU 每套 ${channel.componentQuantityPerSet ?? "未知"} 件 · 平台剩余 ${channel.quantity == null ? "未知" : fmtInt(channel.quantity)} 套 · 本 SKU 占用 ${Number.isInteger(channel.confirmedQuantity) ? `${fmtInt(channel.confirmedQuantity)} 件` : "未知"}`
           : `${channel.unitsPerSale} 件装 · 可售 ${channel.quantity == null ? "未知" : fmtInt(channel.quantity)} 套 · 占用 ${Number.isInteger(channel.confirmedQuantity) ? `${fmtInt(channel.confirmedQuantity)} 件` : "未知"}`;
