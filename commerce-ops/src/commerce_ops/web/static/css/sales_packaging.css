@@ -54,6 +54,7 @@
 .fixed-bundle-component-quantity input { min-height: 38px !important; }
 .fixed-bundle-total { padding: 10px 12px; border-radius: 8px; background: #f4f7f4; font-weight: 700; }
 .fixed-bundle-upload-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 14px 0; }
+.fixed-bundle-upload-help { margin: -6px 0 12px; }
 .fixed-bundle-gallery { min-width: 0; margin: 14px 0; padding: 12px; border: 1px solid var(--pack-rule); border-radius: var(--radius); }
 .fixed-bundle-gallery legend { padding: 0 6px; font-weight: 700; }
 .fixed-bundle-gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }

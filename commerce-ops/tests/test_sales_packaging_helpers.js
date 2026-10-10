@@ -5,6 +5,7 @@ const {
   fixedBundlePutBody,
   fixedBundleReadinessSummary,
   selectFixedBundleMediaRole,
+  galleryUploadErrorText,
 } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
 const skus = [
@@ -77,3 +78,9 @@ assert.deepEqual([...heroSelected.detailShas], [shaB], "an image cannot be both 
 const detailSelected = selectFixedBundleMediaRole({ heroSha: shaA, detailShas: new Set([shaB]) }, "detail", shaA, true);
 assert.equal(detailSelected.heroSha, null, "selecting a detail role clears the same image's hero role");
 assert.deepEqual([...detailSelected.detailShas], [shaB, shaA]);
+assert.match(galleryUploadErrorText({ error: { details: { reason: "below_min_side" } } }), /短边至少需要 800 像素/);
+assert.match(galleryUploadErrorText({ error: { details: { reason: "unsupported_media_format" } } }), /JPEG、PNG 或 WebP/);
+assert.match(galleryUploadErrorText({ error: { details: { reason: "too_large" } } }), /20 MiB/);
+assert.match(galleryUploadErrorText({ details: { reason: "empty" } }), /文件内容为空/);
+assert.equal(galleryUploadErrorText({ error: { details: { reason: "unrecognized_reason" } } }),
+  "图片上传失败，请检查图片格式、尺寸或权限后重试。", "unknown upload reasons never show the packaging-save error");

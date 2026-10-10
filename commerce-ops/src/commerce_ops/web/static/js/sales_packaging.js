@@ -85,6 +85,28 @@ function selectFixedBundleMediaRole(draft, role, sha256, selected) {
   return { heroSha, detailShas };
 }
 
+function galleryUploadErrorText(payload) {
+  const reason = payload?.error?.details?.reason || payload?.details?.reason || payload?.error?.code || "";
+  const messages = {
+    below_min_side: "图片短边至少需要 800 像素，请选择或导出更高分辨率的图片。",
+    not_square_or_portrait: "素材库只接受正方形或竖图，请裁剪图片后重试。",
+    unsupported_media_format: "图片格式不受支持，请使用 JPEG、PNG 或 WebP。",
+    unsupported_format: "图片格式不受支持，请使用 JPEG、PNG 或 WebP。",
+    invalid_format: "图片格式不受支持，请使用 JPEG、PNG 或 WebP。",
+    undecodable: "无法读取这张图片，请重新导出为 JPEG、PNG 或 WebP 后重试。",
+    animated: "暂不支持动图，请导出为静态 JPEG、PNG 或 WebP 后重试。",
+    too_large: "图片超出处理限制，请缩小像素或选择不超过 20 MiB 的文件。",
+    empty: "文件内容为空，请选择有效图片后重试。",
+    missing_file: "没有收到图片文件，请重新选择后上传。",
+    too_many_files: "请逐张上传图片后再重试。",
+    unknown_field: "上传内容不符合要求，请只选择图片文件后重试。",
+    product_write_required: "当前账号没有素材库上传权限，请联系管理员确认权限。",
+    permission_denied: "当前账号没有素材库上传权限，请联系管理员确认权限。",
+    product_missing: "找不到当前商品，请刷新页面后重试。",
+  };
+  return messages[reason] || "图片上传失败，请检查图片格式、尺寸或权限后重试。";
+}
+
 const root = globalThis.document?.querySelector("[data-sales-packaging]");
 if (root) initialize(root);
 if (typeof module !== "undefined" && module.exports) module.exports = {
@@ -94,6 +116,7 @@ if (typeof module !== "undefined" && module.exports) module.exports = {
   fixedBundlePutBody,
   fixedBundleReadinessSummary,
   selectFixedBundleMediaRole,
+  galleryUploadErrorText,
 };
 
 function initialize(root) {
@@ -442,7 +465,7 @@ function initialize(root) {
     }
     if (!response.ok) {
       pendingUploads.delete(fingerprint);
-      fixedUploadStatus.textContent = errorText(payload);
+      fixedUploadStatus.textContent = galleryUploadErrorText(payload);
       renderPendingUploadRetries();
       return;
     }
