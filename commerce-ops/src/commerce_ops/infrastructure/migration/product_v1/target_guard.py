@@ -189,7 +189,8 @@ _ALLOWED_STAGING_NAME_SETS: Final[frozenset[frozenset[str]]] = frozenset(
 #: ``_OPERATIONAL_DOMAIN_TABLES``；migration 14 新增的平台用户账号域
 #: ``users`` 见 ``_ACCOUNT_DOMAIN_TABLES``；migration 17 新增的写入授权运行态
 #: （``write_authorization``，S7-05A enable-writes）见
-#: ``_AUTHORIZATION_DOMAIN_TABLES``。
+#: ``_AUTHORIZATION_DOMAIN_TABLES``。后续已注册 migration 的所有新表也纳入精确
+#: 表集；除 migration 20 的固定分类种子外，离线 migration 不写这些新业务域。
 #: 它们都可被当前软件识别为合法 schema 表，但不得与离线迁移目标混用（行级
 #: 拒绝 reason 见各检查：Intake/Hero/交互运行态表零行 → unknown_rows；媒体三表
 #: 按 ``expectation.gallery_seed_required`` 分流（true：run Gallery seed 派生行，
@@ -247,6 +248,51 @@ _EXPECTED_TABLES: Final[frozenset[str]] = frozenset(
         "channel_media_uploads",
         # ---- migration 17 新增写入授权运行态（S7-05A enable-writes）----
         "write_authorization",
+        # ---- migration 20..36 后续注册表结构 ----
+        "catalog_taxonomy_state",
+        "catalog_categories",
+        "catalog_classifications",
+        "catalog_classification_idempotency",
+        "intake_deferred_reviews",
+        "intake_deferred_review_idempotency",
+        "machine_credentials",
+        "machine_credential_audit",
+        "channel_command_idempotency",
+        "size_grid_managed",
+        "size_grid_operations",
+        "size_grid_drafts",
+        "size_grid_local_idempotency",
+        "ads_account_grants",
+        "ads_access_idempotency",
+        "ads_read_snapshots",
+        "inventory_distributions",
+        "inventory_distribution_history",
+        "inventory_distribution_idempotency",
+        "sales_aftersales_cases",
+        "sales_aftersales_observations",
+        "sales_aftersales_snapshots",
+        "sales_aftersales_sync_state",
+        "sales_history_tasks",
+        "sales_inventory_order_items",
+        "sales_inventory_orders",
+        "sales_item_picture_cache",
+        "sales_machine_account_grants",
+        "sales_machine_grant_idempotency",
+        "sales_order_archive_refresh",
+        "sales_orders",
+        "sales_resource_observations",
+        "sales_resource_snapshots",
+        "sales_shipment_contents",
+        "sales_shipment_refresh_failures",
+        "sales_shipments",
+        "sales_sync_state",
+        "external_listing_associations",
+        "external_listing_association_idempotency",
+        "sales_packaging_identities",
+        "sales_packaging_versions",
+        "sales_packaging_idempotency",
+        "channel_link_occupancy",
+        "channel_link_occupancy_effects",
     }
 )
 
@@ -291,7 +337,8 @@ _INVENTORY_LEDGER_TABLES: Final[tuple[str, ...]] = (
 )
 
 #: migration 11-13 其余运营域表与 migration 16 新增的账号级渠道媒体上传运行态
-#: 表（``channel_media_uploads``，S7-01g3）：V1 离线迁移 run **永不写**这些域，
+#: 表（``channel_media_uploads``，S7-01g3）以及后续注册 migration 新增的运营表：
+#: V1 离线迁移 run **永不写**这些域，
 #: NEW_EMPTY/MATCHING_RUN 均必须零行。
 _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     # S5 成本 / 对账 / 再分配 / 占用历史
@@ -320,6 +367,50 @@ _FOREIGN_OPERATIONAL_TABLES: Final[tuple[str, ...]] = (
     # S7-01g 账号级渠道媒体上传记录（claim→settle 媒体准备/上传结果缓存；
     # 离线迁移 run 永不写，非空行 = 迁移期后的渠道运行态内容 → fail-closed）
     "channel_media_uploads",
+    # migration 20 仅安装固定导航 taxonomy seed；分类修改 / 幂等操作是运行态。
+    "catalog_classifications",
+    "catalog_classification_idempotency",
+    "intake_deferred_reviews",
+    "intake_deferred_review_idempotency",
+    # Migrations 21..36 的账号、授权关联、尺码、广告、分配、销售、渠道命令与包装运行态。
+    "machine_credentials",
+    "machine_credential_audit",
+    "channel_command_idempotency",
+    "size_grid_managed",
+    "size_grid_operations",
+    "size_grid_drafts",
+    "size_grid_local_idempotency",
+    "ads_account_grants",
+    "ads_access_idempotency",
+    "ads_read_snapshots",
+    "inventory_distributions",
+    "inventory_distribution_history",
+    "inventory_distribution_idempotency",
+    "sales_aftersales_cases",
+    "sales_aftersales_observations",
+    "sales_aftersales_snapshots",
+    "sales_aftersales_sync_state",
+    "sales_history_tasks",
+    "sales_inventory_order_items",
+    "sales_inventory_orders",
+    "sales_item_picture_cache",
+    "sales_machine_account_grants",
+    "sales_machine_grant_idempotency",
+    "sales_order_archive_refresh",
+    "sales_orders",
+    "sales_resource_observations",
+    "sales_resource_snapshots",
+    "sales_shipment_contents",
+    "sales_shipment_refresh_failures",
+    "sales_shipments",
+    "sales_sync_state",
+    "external_listing_associations",
+    "external_listing_association_idempotency",
+    "sales_packaging_identities",
+    "sales_packaging_versions",
+    "sales_packaging_idempotency",
+    "channel_link_occupancy",
+    "channel_link_occupancy_effects",
 )
 
 #: NEW_EMPTY 零行全集（含台账三表：无 run 即无 assignment，台账必须为空）。
@@ -871,6 +962,65 @@ class MigrationTargetSqliteFilesGuard:
         actual = {str(row[0]) for row in tables}
         if actual != set(_EXPECTED_TABLES):
             _configuration(reason=R_SCHEMA_MISMATCH, message="database table set is unexpected")
+        self._require_static_catalog_seed(conn)
+
+    @staticmethod
+    def _require_static_catalog_seed(conn: sqlite3.Connection) -> None:
+        """Permit only the exact catalog seed installed by the registered migration.
+
+        The V1 offline run does not own catalog taxonomy edits. Version 20 installs a
+        fixed navigation baseline, so verify every seed row against that migration's
+        statements while all user classifications/idempotency rows remain forbidden.
+        """
+        from commerce_ops.infrastructure.sqlite.migrations import get_migrations
+
+        matches = [
+            migration for migration in get_migrations()
+            if migration.name == "create-catalog-taxonomy-classifications"
+        ]
+        if len(matches) != 1:
+            _configuration(
+                reason=R_SCHEMA_MISMATCH,
+                message="the registered catalog taxonomy migration is unavailable",
+            )
+        baseline = sqlite3.connect(":memory:")
+        try:
+            for statement in matches[0].statements:
+                baseline.execute(statement)
+            expected_state = tuple(
+                tuple(row) for row in baseline.execute(
+                    "SELECT id, taxonomy_version FROM catalog_taxonomy_state ORDER BY id"
+                )
+            )
+            expected_categories = tuple(
+                tuple(row) for row in baseline.execute(
+                    "SELECT category_id, parent_id, label, sort_order"
+                    " FROM catalog_categories ORDER BY sort_order, category_id"
+                )
+            )
+        except sqlite3.Error as exc:
+            _configuration(
+                reason=R_SCHEMA_MISMATCH,
+                message="the registered catalog taxonomy seed cannot be evaluated",
+            )
+        finally:
+            baseline.close()
+        actual_state = tuple(
+            tuple(row) for row in conn.execute(
+                "SELECT id, taxonomy_version FROM catalog_taxonomy_state ORDER BY id"
+            )
+        )
+        actual_categories = tuple(
+            tuple(row) for row in conn.execute(
+                "SELECT category_id, parent_id, label, sort_order"
+                " FROM catalog_categories ORDER BY sort_order, category_id"
+            )
+        )
+        if actual_state != expected_state or actual_categories != expected_categories:
+            _configuration(
+                reason=R_UNKNOWN_TARGET_CONTENT,
+                message="catalog taxonomy rows must match the registered migration seed",
+            )
 
     def _require_new_empty_database(
         self, conn: sqlite3.Connection, content: _TargetContent

@@ -32,7 +32,8 @@ def _seed(db):
 
 def test_ads_migration_25_and_snapshot_cache_are_idempotent(tmp_path):
     db = SQLiteDatabase(tmp_path / "ads.db")
-    assert db.migrate()[-1] == 25
+    current_schema = migration_module.get_migrations()[-1].version
+    assert db.migrate()[-1] == current_schema
     assert db.migrate() == ()
     _seed(db)
     repo = SQLiteAdsReadRepository(db)
@@ -61,15 +62,16 @@ def test_ads_migration_25_and_snapshot_cache_are_idempotent(tmp_path):
         repo.load_snapshot("ml-one", key)
 
 
-def test_existing_schema_24_upgrades_only_migration_25(tmp_path, monkeypatch):
+def test_existing_schema_24_upgrades_remaining_registered_migrations(tmp_path, monkeypatch):
     db = SQLiteDatabase(tmp_path / "upgrade.db")
     complete_registry = migration_module.get_migrations()
-    monkeypatch.setattr(migration_module, "get_migrations", lambda: complete_registry[:-1])
+    assert complete_registry[24].version == 25
+    monkeypatch.setattr(migration_module, "get_migrations", lambda: complete_registry[:24])
     assert db.migrate() == tuple(range(1, 25))
     assert db.schema_version() == 24
     monkeypatch.setattr(migration_module, "get_migrations", lambda: complete_registry)
-    assert db.migrate() == (25,)
-    assert db.schema_version() == 25
+    assert db.migrate() == tuple(range(25, complete_registry[-1].version + 1))
+    assert db.schema_version() == complete_registry[-1].version
 
 
 def test_admin_grant_cas_audit_and_idempotent_replay(tmp_path):

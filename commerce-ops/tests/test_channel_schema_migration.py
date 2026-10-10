@@ -114,6 +114,7 @@ _PRICE_COLUMNS = (
     "set_by",
     "occurred_at",
     "note",
+    "packaging_id",
 )
 _PLAN_COLUMNS = (
     "plan_id",
@@ -148,6 +149,8 @@ _PLAN_SNAPSHOT_COLUMNS = (
     "canceled_reason",
     "canceled_by",
     "canceled_at",
+    "packaging_id",
+    "packaging_version",
 )
 _PLAN_MEMBER_COLUMNS = (
     "plan_id",
@@ -651,6 +654,7 @@ def test_channel_unique_and_partial_indexes(db_path) -> None:
     SQLiteDatabase(db_path).migrate()
     assert _index_column_sets(db_path, _PRICE_TABLE) == {
         ("channel_account_key", "internal_sku", "price_record_seq"),
+        ("channel_account_key", "internal_sku", "packaging_id", "price_record_seq"),
     }
     assert _index_column_sets(db_path, _PLAN_SNAPSHOT_TABLE) == {
         ("plan_id", "snapshot_seq"),

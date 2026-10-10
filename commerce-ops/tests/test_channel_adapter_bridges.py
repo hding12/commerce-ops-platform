@@ -244,6 +244,7 @@ def _success_docs() -> dict[str, dict[str, Any]]:
                 },
             ],
             "performed_at": _TS,
+            "supported_packaging_attributes": [],
         },
         "publish": {
             "external_listing_id": "ML1234567890",
@@ -1012,7 +1013,7 @@ def test_real_mercado_preflight_reaches_platform_category_check():
     ]), api_base_url='https://api.mercadolibre.test')
     result = MercadoChannelAdapterBridge(adapter=adapter).preflight(make_account(), make_plan())
     service = object.__new__(ChannelPlanChecksService)
-    row = service._build_category_schema_row(result, _AWARE)
+    row = service._build_category_schema_row(make_plan(), result, _AWARE)
     assert row.check == 'category_schema'
     assert row.ok is False  # 缺必填属性依然阻断，不伪装为通过或依赖错误。
 

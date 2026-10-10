@@ -1631,14 +1631,53 @@ _NEW_DOMAIN_SEED: dict[str, tuple[str, tuple]] = {
         ("up-0001", "ml-0001", "media-0001", "a" * 64, "pending", _TS, _TS,
          None, None),
     ),
+    "sales_packaging_identities": (
+        "INSERT INTO sales_packaging_identities (packaging_id, product_key,"
+        " units_per_sale, current_version, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        ("pack-0001", "chal-azul-001", 3, 0, _TS, _TS),
+    ),
+    "sales_packaging_versions": (
+        "INSERT INTO sales_packaging_versions (packaging_id, product_key, version,"
+        " internal_skus_json, hero_version_id, active, created_at, updated_at,"
+        " created_by, source_revision_id, unit_basis_revision_id, basis_evidence_json)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("pack-0001", "chal-azul-001", 1, '["CHA-0000001"]', None, 1,
+         _TS, _TS, "operator", "rev-0001", "rev-0001", "{}"),
+    ),
+    "sales_packaging_idempotency": (
+        "INSERT INTO sales_packaging_idempotency (operation, idempotency_key,"
+        " request_fingerprint, response_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        ("packaging.save", "idem-pack-1", _sha("packaging-request"), "{}", _TS),
+    ),
+    "channel_link_occupancy": (
+        "INSERT INTO channel_link_occupancy (channel_account_key, listing_key,"
+        " member_key, internal_sku, packaging_id, plan_id, snapshot_seq,"
+        " units_per_sale, confirmed_base_units, unknown_base_units, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("ml-0001", "lst-0001", "mem-0001", "CHA-0000001", "pack-0001",
+         "plan-0001", 1, 3, 3, 0, _TS),
+    ),
+    "channel_link_occupancy_effects": (
+        "INSERT INTO channel_link_occupancy_effects (effect_id, channel_account_key,"
+        " listing_key, member_key, internal_sku, packaging_id, plan_id, snapshot_seq,"
+        " units_per_sale, effect_kind, base_units, fingerprint, occurred_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("effect-0001", "ml-0001", "lst-0001", "mem-0001", "CHA-0000001",
+         "pack-0001", "plan-0001", 1, 3, "CONFIRM", 3,
+         _sha("occupancy-effect"), _TS),
+    ),
 }
 
-assert set(_NEW_DOMAIN_SEED) == set(_operational_domain_tables())
+_NEW_DOMAIN_PREREQUISITES: dict[str, tuple[str, tuple]] = {
+    "sales_packaging_versions": _NEW_DOMAIN_SEED["sales_packaging_identities"],
+}
+
+assert set(_NEW_DOMAIN_SEED) <= set(_operational_domain_tables())
 
 
-class TestOperationalDomainTablesSchema17:
-    """migration 11-13 运营业务域表与 migration 16 账号级渠道媒体上传运行态
-    （``channel_media_uploads``）在当前 schema 17 guard 下的空结构识别：空表
+class TestOperationalDomainTablesSchemaCurrent:
+    """当前迁移注册表的运营域表在 guard 下的空结构识别：空表
     作为受管结构被识别（不误报 schema_mismatch）；NEW_EMPTY / MATCHING_RUN
     出现任何行都以稳定 ConfigurationError reason=``unknown_target_content``
     fail-closed。
@@ -1652,7 +1691,7 @@ class TestOperationalDomainTablesSchema17:
     """
 
     def test_guard_recognizes_exact_current_schema_table_set(self, tmp_path, monkeypatch) -> None:
-        """防漂移：guard 期望表集 == 当前权威 migration（1..17）产出的真实表集
+        """防漂移：guard 期望表集 == 当前权威 migration 注册表产出的真实表集
         （未来追加 migration 时本测试先于运行期误判暴露缺口）。"""
         import commerce_ops.infrastructure.migration.product_v1.target_guard as guard_mod
 
@@ -1677,7 +1716,42 @@ class TestOperationalDomainTablesSchema17:
             set(_operational_domain_tables())
         )
 
-    @pytest.mark.parametrize("table", _operational_domain_tables())
+    @pytest.mark.parametrize(
+        "sql, params",
+        [
+            (
+                "UPDATE catalog_categories SET label = ? WHERE category_id = ?",
+                ("伪造类目名称", "home-textiles"),
+            ),
+            (
+                "UPDATE catalog_taxonomy_state SET taxonomy_version = ? WHERE id = 1",
+                (2,),
+            ),
+            (
+                "INSERT INTO catalog_categories (category_id, parent_id, label, sort_order)"
+                " VALUES (?, NULL, ?, ?)",
+                ("forged-category", "伪造类目", 999),
+            ),
+        ],
+    )
+    def test_catalog_seed_must_match_registered_migration_exactly(
+        self, tmp_path, monkeypatch, sql: str, params: tuple
+    ) -> None:
+        """固定分类种子逐字段匹配 migration；不能仅以行数或表名放行。"""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(sql, params)
+        finally:
+            conn.close()
+
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, "migration_run_intents") == 0
+
+    @pytest.mark.parametrize("table", sorted(_NEW_DOMAIN_SEED))
     def test_new_empty_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
         """NEW_EMPTY：任一运营/渠道运行态域表存在行 → unknown_target_content。
 
@@ -1687,10 +1761,11 @@ class TestOperationalDomainTablesSchema17:
         """
         paths, database = _create_target(tmp_path, monkeypatch)
         _boot(paths, database)
-        sql, params = _NEW_DOMAIN_SEED[table]
         conn = sqlite3.connect(database.path, autocommit=True)
         try:
-            conn.execute(sql, params)
+            if table in _NEW_DOMAIN_PREREQUISITES:
+                conn.execute(*_NEW_DOMAIN_PREREQUISITES[table])
+            conn.execute(*_NEW_DOMAIN_SEED[table])
         finally:
             conn.close()
         with pytest.raises(ConfigurationError) as exc:
@@ -1699,7 +1774,7 @@ class TestOperationalDomainTablesSchema17:
         assert _count(database, table) == 1
         assert _count(database, "migration_run_intents") == 0
 
-    @pytest.mark.parametrize("table", _operational_domain_tables())
+    @pytest.mark.parametrize("table", sorted(_NEW_DOMAIN_SEED))
     def test_matching_run_operational_row_rejected(self, tmp_path, monkeypatch, table: str) -> None:
         """MATCHING_RUN：单 run 目标混入任一运营/渠道运行态域行 →
         unknown_target_content（含 migration 16 ``channel_media_uploads``）。
@@ -1714,10 +1789,11 @@ class TestOperationalDomainTablesSchema17:
         SQLiteMigrationEvidenceRepository(database).create_run(
             expectation.run, expectation.items
         )
-        sql, params = _NEW_DOMAIN_SEED[table]
         conn = sqlite3.connect(database.path, autocommit=True)
         try:
-            conn.execute(sql, params)
+            if table in _NEW_DOMAIN_PREREQUISITES:
+                conn.execute(*_NEW_DOMAIN_PREREQUISITES[table])
+            conn.execute(*_NEW_DOMAIN_SEED[table])
         finally:
             conn.close()
         with pytest.raises(ConfigurationError) as exc:
