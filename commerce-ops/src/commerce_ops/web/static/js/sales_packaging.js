@@ -58,6 +58,18 @@ function fixedBundlePutBody({ item = null, name, components, heroSha, detailShas
   };
 }
 
+function fixedBundleReadinessSummary(readiness) {
+  if (readiness?.ready === true) return { text: "发布资料齐备", state: "ready" };
+  const issues = Array.isArray(readiness?.issues) ? readiness.issues : [];
+  const missingHero = issues.some((issue) => issue?.field === "hero_sha256" || issue?.reason === "missing_hero");
+  const missingDetails = issues.some((issue) => issue?.field === "detail_sha256s" || issue?.reason === "missing_detail");
+  const missing = [];
+  if (missingHero) missing.push("主图");
+  if (missingDetails) missing.push("详情图");
+  if (missing.length) return { text: `待补${missing.join("、")}`, state: "pending" };
+  return { text: "需重新核对", state: "review" };
+}
+
 const root = globalThis.document?.querySelector("[data-sales-packaging]");
 if (root) initialize(root);
 if (typeof module !== "undefined" && module.exports) module.exports = {
@@ -65,6 +77,7 @@ if (typeof module !== "undefined" && module.exports) module.exports = {
   normalizeFixedBundleComponents,
   fixedBundleMediaReadiness,
   fixedBundlePutBody,
+  fixedBundleReadinessSummary,
 };
 
 function initialize(root) {
@@ -163,6 +176,11 @@ function initialize(root) {
     const variant = [option.style, option.color, option.size].filter(Boolean).join(" · ");
     return variant ? `${variant} · ${sku}` : sku;
   }
+  function skuSpecLabel(sku) {
+    const option = skuOptions.find((item) => item.sku === sku);
+    if (!option) return `SKU ${sku}`;
+    return [option.style, option.color, option.size].filter(Boolean).join(" · ") || `SKU ${sku}`;
+  }
   function selectedFixedRows() {
     return [...fixedDraft.selected.entries()].map(([internal_sku, quantity]) => ({ internal_sku, quantity }));
   }
@@ -209,8 +227,8 @@ function initialize(root) {
       }
       const details = document.createElement("span");
       details.className = "fixed-bundle-component-copy";
-      details.append(text("strong", option.sku));
-      details.append(text("small", [option.style, option.color, option.size].filter(Boolean).join(" · ") || "默认规格"));
+      details.append(text("strong", [option.style, option.color, option.size].filter(Boolean).join(" · ") || "规格未命名"));
+      details.append(text("small", `实物 SKU：${option.sku}`));
       checkLabel.append(check, thumb, details);
       const quantityLabel = document.createElement("label");
       quantityLabel.className = "fixed-bundle-component-quantity";
@@ -498,14 +516,21 @@ function initialize(root) {
         card.className = `packaging-card fixed-bundle-card${item.active ? "" : " is-inactive"}`;
         const summary = document.createElement("summary");
         const components = Array.isArray(item.components) ? item.components : [];
-        const total = components.reduce((sum, component) => sum + (Number(component.quantity) || 0), 0);
+        const specs = components.map((component) => `${skuSpecLabel(component.internal_sku)} × ${component.quantity}`);
+        const visibleSpecs = specs.slice(0, 3);
+        if (specs.length > 3) visibleSpecs.push(`另有 ${specs.length - 3} 项`);
         summary.append(text("strong", item.name || "固定组合"));
-        summary.append(text("span", `${total} 件 · ${components.length} 个 SKU`, "packaging-card-count"));
+        summary.append(text("span", visibleSpecs.join("；") || "未配置组成", "packaging-card-count fixed-bundle-card-specs"));
         summary.append(text("span", item.active ? "启用中" : "已停用", "packaging-state"));
+        const readiness = item.publish_readiness;
+        const readinessSummary = fixedBundleReadinessSummary(readiness);
+        const readinessStatus = text("span", readinessSummary.text, `fixed-bundle-readiness is-${readinessSummary.state}`);
+        readinessStatus.setAttribute("aria-label", `发布准备状态：${readinessSummary.text}；不代表渠道已发布`);
+        summary.append(readinessStatus);
         card.append(summary);
         const details = document.createElement("div"); details.className = "packaging-card-details";
-        details.append(text("p", `组成：${components.map((part) => `${skuLabel(part.internal_sku)} × ${part.quantity}`).join("、") || "未配置"}`));
-        const readiness = item.publish_readiness;
+        details.append(text("p", `组成规格：${components.map((part) => `${skuSpecLabel(part.internal_sku)} × ${part.quantity}`).join("、") || "未配置"}`));
+        details.append(text("p", `实物 SKU：${components.map((part) => part.internal_sku).join("、") || "无"}`, "muted"));
         details.append(text("p", mediaReadinessText(readiness), readiness?.ready ? "fixed-bundle-ready" : "hint muted"));
         if (Array.isArray(readiness?.issues) && readiness.issues.length) {
           details.append(text("p", readiness.issues.map((issue) => issue.message).filter(Boolean).join("；"), "muted"));

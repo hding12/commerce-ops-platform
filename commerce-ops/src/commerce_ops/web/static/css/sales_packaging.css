@@ -15,6 +15,10 @@
 .packaging-card-count { color: var(--muted); }
 .packaging-state { margin-left: auto; padding: 3px 8px; border-radius: 999px; background: #e6f3ed; color: #215a45; font-size: .82em; }
 .is-inactive .packaging-state { background: #f1f0ec; color: #686a63; }
+.fixed-bundle-card-specs { flex: 1 1 15rem; min-width: 0; overflow-wrap: anywhere; }
+.fixed-bundle-readiness { flex: 0 0 auto; padding: 3px 8px; border-radius: 999px; font-size: .8em; font-weight: 650; }
+.fixed-bundle-readiness.is-pending, .fixed-bundle-readiness.is-review { background: #fff3dd; color: #73500e; }
+.fixed-bundle-readiness.is-ready { background: #e6f3ed; color: #215a45; }
 .packaging-card-details { padding: 0 8px 14px 28px; overflow-wrap: anywhere; }
 .packaging-card-details p { margin: 6px 0; }
 .sales-packaging-editor { position: sticky; top: 16px; }

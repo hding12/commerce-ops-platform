@@ -3,6 +3,7 @@ const {
   normalizeFixedBundleComponents,
   fixedBundleMediaReadiness,
   fixedBundlePutBody,
+  fixedBundleReadinessSummary,
 } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
 const skus = [
@@ -61,3 +62,11 @@ for (const legacyField of ["units_per_sale", "internal_skus", "hero_version_id"]
 assert.equal(fixedBundlePutBody({ name: "draft", components: mixed.components,
   expectedRevisionId: "revision-9", baseUnitConfirmed: false }).hero_sha256, null,
 "the configuration can be saved before photos are assigned");
+assert.deepEqual(fixedBundleReadinessSummary({ ready: false, issues: [
+  { field: "hero_sha256", reason: "missing_hero" },
+  { field: "detail_sha256s", reason: "missing_detail" },
+]}), { text: "待补主图、详情图", state: "pending" }, "collapsed rows state missing media readiness without conflating it with active state");
+assert.deepEqual(fixedBundleReadinessSummary({ ready: false, issues: [{ field: "components", reason: "stale" }] }),
+  { text: "需重新核对", state: "review" }, "unknown readiness issues require review");
+assert.deepEqual(fixedBundleReadinessSummary({ ready: true, issues: [] }),
+  { text: "发布资料齐备", state: "ready" }, "readiness says materials pass prepublish checks, not that a channel listing was published");
