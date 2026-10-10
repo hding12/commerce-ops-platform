@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -100,7 +101,6 @@ class SyntheticPackagingService:
                     "packaging_id": "bundle-rojas-mixed",
                     "product_key": key,
                     "name": "Kit mixto de calzas",
-                    "sale_identity": "bundle-rojas-mixed-v7",
                     "components": [
                         {"internal_sku": channel_fixture.SKU_STD, "quantity": 2},
                         {"internal_sku": channel_fixture.SKU_ROJ, "quantity": 1},
@@ -193,6 +193,54 @@ def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool 
     composition = channel_fixture.build_fixture_composition()
     packagings = SyntheticPackagingService(include_fixed_bundle=fixed_bundle)
     composition.hero_query = SyntheticBoundHeroQuery(composition.hero_query)
+
+    if fixed_bundle:
+        # The read DTO is synthetic, but plan persistence deliberately enforces that
+        # every fixed-bundle member references an immutable configuration version.
+        # Seed only this synthetic version and its synthetic Gallery facts so the
+        # browser/API path exercises the same storage invariant as production.
+        bundle = next(item for item in packagings.list(
+            channel_fixture.PRODUCT_ROJAS,
+            channel_fixture._ctx("bob", idempotency_key="fixture-bundle-read"),
+        )["items"] if item.get("kind") == "fixed_bundle")
+        database = composition.database
+        conn = database.connect()
+        try:
+            with database.transaction(conn):
+                for digest in (bundle["hero_sha256"], *bundle["detail_sha256s"]):
+                    conn.execute(
+                        "INSERT INTO media_asset_facts VALUES(?,?,?,?,?,?)",
+                        (digest, "jpeg", 10, 10, 100, "2026-09-01T12:00:00+00:00"),
+                    )
+                    conn.execute(
+                        "INSERT INTO product_gallery_assets VALUES(?,?,?,?,?)",
+                        (channel_fixture.PRODUCT_ROJAS, digest, "synthetic-bundle.jpg", "fixture", "2026-09-01T12:00:00+00:00"),
+                    )
+                conn.execute(
+                    "INSERT INTO fixed_bundle_identities(bundle_id,product_key,kind,current_version,created_at,updated_at) "
+                    "VALUES(?,?,'fixed_bundle',0,?,?)",
+                    (bundle["packaging_id"], channel_fixture.PRODUCT_ROJAS,
+                     "2026-09-01T12:00:00+00:00", "2026-09-01T12:00:00+00:00"),
+                )
+                conn.execute(
+                    "INSERT INTO fixed_bundle_versions(bundle_id,product_key,version,name,components_json,units_per_sale,"
+                    "internal_skus_json,hero_sha256,detail_sha256s_json,active,created_at,updated_at,created_by,"
+                    "source_revision_id,unit_basis_revision_id,basis_evidence_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (bundle["packaging_id"], channel_fixture.PRODUCT_ROJAS, bundle["version"], bundle["name"],
+                     json.dumps(sorted(bundle["components"], key=lambda row: row["internal_sku"]), separators=(",", ":")), bundle["units_per_sale"],
+                     json.dumps(sorted({row["internal_sku"] for row in bundle["components"]}), separators=(",", ":")), bundle["hero_sha256"],
+                     json.dumps(bundle["detail_sha256s"], separators=(",", ":")), 1,
+                     "2026-09-01T12:00:00+00:00", "2026-09-01T12:00:00+00:00", "fixture",
+                     channel_fixture.REVISION_ROJAS, channel_fixture.REVISION_ROJAS,
+                     json.dumps(bundle["basis_evidence"], sort_keys=True, separators=(",", ":"))),
+                )
+                conn.execute(
+                    "UPDATE fixed_bundle_identities SET current_version=? WHERE bundle_id=?",
+                    (bundle["version"], bundle["packaging_id"]),
+                )
+        finally:
+            conn.close()
 
     # 3037363+ 的真实 ChannelCommandService 从这同一只读合同复核包装 Revision、
     # SKU、Hero 与版本；旧单件 seed 和浏览器写入继续使用真实 command/store。

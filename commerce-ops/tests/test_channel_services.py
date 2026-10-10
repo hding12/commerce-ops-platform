@@ -1130,7 +1130,7 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path:
         "packaging_id": "bundle-7", "kind": "fixed_bundle", "name": "Pack mixto",
         "product_key": "prod-1", "active": True, "version": 4,
         "unit_basis_revision_id": "rev-9", "units_per_sale": 3,
-        "components": [component.to_public() for component in components],
+        "components": [component.to_public() for component in reversed(components)],
         "hero_sha256": hero_sha, "detail_sha256s": [detail_sha],
         "publish_readiness": {"ready": True, "issues": []},
     }
@@ -1175,8 +1175,8 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path:
     driver.write_text(
         "import * as m from './channel.mjs';\n"
         "const dto = {kind:'fixed_bundle', packaging_id:'bundle-7', version:4, name:'Pack mixto', "
-        "units_per_sale:3, components:[{internal_sku:'sku-blue-m',quantity:2},"
-        "{internal_sku:'sku-red-s',quantity:1}]};\n"
+        "units_per_sale:3, components:[{internal_sku:'sku-red-s',quantity:1},"
+        "{internal_sku:'sku-blue-m',quantity:2}]};\n"
         "const member = m.fixedBundleMemberFromPackaging(dto,{price:'27990',qty:'2'});\n"
         "const body = m.planDraftBody({channel_account_key:'ml-main-01', product_key:'prod-1', "
         "source_revision_id:'rev-9', listing_mode:'one_listing_per_sku', packaging_id:dto.packaging_id, "
@@ -1196,7 +1196,7 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path:
         BundleComponent(item["internal_sku"], item["quantity"])
         for item in browser_member["components"]
     )
-    assert browser_components == components
+    assert tuple(sorted(browser_components, key=lambda item: item.internal_sku)) == components
     client_member = ch.PlanMember(
         internal_sku=browser_member["internal_sku"], variant_key=browser_member["variant_key"],
         price_clp=27990, publish_quantity=2,

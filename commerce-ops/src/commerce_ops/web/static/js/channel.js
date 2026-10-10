@@ -1982,6 +1982,8 @@ export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
     packaging_text_conflict: "文案中的套装数量或单件销售说明与所选包装不一致，请核对标题和描述后重试。",
     packaging_label_not_cleared: "已切换为单件销售，请删除标题和描述中的多件装说明后保存。",
     single_unit_reconfirmation_required: "切换为单件销售后，请重新核对规格、售价、数量、主图和文案，再保存。",
+    fixed_bundle_selection_mismatch: "组合组成或图片版本与已保存配置不一致。请刷新包装列表、重新选择组合，并核对每套组成后再次保存。",
+    fixed_bundle_configuration_stale: "固定组合配置已变化或已停用。请刷新包装列表后选择当前有效版本，再次核对售价和套数。",
   };
   const reason = errorReason(payload);
   if ((code === "invalid_argument" || code === "invalid_state")
@@ -4468,7 +4470,7 @@ async function initPlanPage() {
     const total = state.selected.reduce((sum, member) => sum + unitsFor(member), 0);
     $("plan-step3-note").textContent = state.selected.length > 0
       ? isFixedBundle()
-        ? `本次发布一个固定组合，占用基础件数合计 ${total}（${state.selected[0]?.qty || 0} 套 × 每套 ${state.packagingUnits} 件）。`
+        ? `本次发布一条组合销售行，占用基础件数合计 ${total}（${state.selected[0]?.qty || 0} 套 × 每套 ${state.packagingUnits} 件）。售价按每套手动填写；不会生成组件 SKU 的独立 Listing。`
         : `本次发布共 ${state.selected.length} 个成员 SKU，占用基础件数合计 ${total}。`
       : "";
     if (caps.canWrite && state.selected.length && !isFixedBundle()) {
@@ -4484,7 +4486,9 @@ async function initPlanPage() {
     const productKey = state.targetProductKey || (state.planView && state.planView.product_key);
     if (productKey) {
       $("plan-step3-note").append(el("p", { class: "hint" }, [
-        el("span", { text: "商品入库仅创建商品与 SKU；发布数量不会增加实际库存。发布前请录入实际库存：" }),
+        el("span", { text: isFixedBundle()
+          ? "销售套数不会增加实物库存；请确认每套组成对应的实物库存："
+          : "商品入库仅创建商品与 SKU；发布数量不会增加实际库存。发布前请录入实际库存：" }),
         el("a", { href: `/products/${encodeURIComponent(productKey)}/inventory`,
           target: "_blank", rel: "noopener", text: "打开库存与成本（新窗口）" }),
       ]));
@@ -4678,8 +4682,14 @@ async function initPlanPage() {
           .filter(([id]) => !state.packagingId || !["SALE_FORMAT", "UNITS_PER_PACK"].includes(id))),
         // 每 SKU 变体属性值（内容模型第六键；只含非空值；归一/完整性由
         // planDraftBody 校验，严禁从 variant_key/规格名猜测值或自动选择维度）。
-        variation_attributes: Object.fromEntries(Object.entries(state.variationAttributes).map(([sku, values]) =>
-          [sku, writableVariationAttributes(values, state.categorySchema)])),
+        variation_attributes: isFixedBundle()
+          ? (() => {
+              const saleIdentity = state.selected[0]?.sale_identity;
+              const values = saleIdentity ? state.variationAttributes[saleIdentity] : null;
+              return values ? { [saleIdentity]: writableVariationAttributes(values, state.categorySchema) } : {};
+            })()
+          : Object.fromEntries(Object.entries(state.variationAttributes).map(([sku, values]) =>
+            [sku, writableVariationAttributes(values, state.categorySchema)])),
       },
       hero_version_refs: state.heroRef ? [state.heroRef] : [],
     };
@@ -4702,7 +4712,8 @@ async function initPlanPage() {
       ["账号", body.channel_account_key],
       ["商品", body.product_key],
       ["来源 Revision", body.source_revision_id],
-      ["组合方式", isUserProduct() ? "同一商品系列 · 变体平铺" : listingModeZh(body.listing_mode)],
+      ["组合方式", fixedBundle ? "固定组合 · 一个销售成员"
+        : isUserProduct() ? "同一商品系列 · 变体平铺" : listingModeZh(body.listing_mode)],
       [fixedBundle ? "销售成员" : "成员 SKU", fixedBundle ? "1 个固定组合" : String(body.members.length)],
       ...(body.packaging_id ? [["销售包装", fixedBundle
         ? `${body.members[0].packaging_name} · ${body.members[0].sale_identity} · 每套 ${body.members[0].units_per_sale} 件`
@@ -6469,17 +6480,22 @@ async function initPlanPage() {
     const modePerSku = $("plan-mode-per-sku");
     if (modeVariations) modeVariations.disabled = locked;
     if (modePerSku) modePerSku.disabled = locked;
-    fillText("plan-per-sku-label", isUserProduct() ? "同一商品系列 · 变体平铺" : "每个 SKU 独立 Listing");
-    fillText("plan-per-sku-desc", isUserProduct()
-      ? "各 Style 的 SKU 平铺为系列变体；系统按新版接口逐项提交，并检查归组属性一致性。"
-      : "所选每个 SKU 分别生成一个 Listing；属性按商品级填写。");
+    fillText("plan-per-sku-label", isFixedBundle() ? "固定组合 · 一个销售成员"
+      : isUserProduct() ? "同一商品系列 · 变体平铺" : "每个 SKU 独立 Listing");
+    fillText("plan-per-sku-desc", isFixedBundle()
+      ? "整套组成只对应一条销售行；下一步手动填写每套售价与销售套数。组件不会拆成多个 Listing。"
+      : isUserProduct()
+        ? "各 Style 的 SKU 平铺为系列变体；系统按新版接口逐项提交，并检查归组属性一致性。"
+        : "所选每个 SKU 分别生成一个 Listing；属性按商品级填写。");
     const note = $("plan-mode-note");
     if (!note) return;
     if (isUserProduct()) {
       note.textContent = "该账号使用 User Products 模式。系列名称及品牌等共用属性统一填写；颜色、尺码、每包件数等可逐 SKU 填写。属性分区按官方 hierarchy 判断，最终归组以渠道返回结果为准。";
       return;
     }
-    const base = locked
+    const base = isFixedBundle()
+      ? "固定组合以完整组成作为一个销售成员；平台必填属性只按类目规则填写，不从首个组件推断。"
+      : locked
       ? "该草稿/计划的组合方式已锁定（创建后不可修改，后端同样校验）。"
       : "每 SKU 变体属性值只在“一个 Listing 含全部所选变体”下使用；变体维度只来自官方 allow_variations 属性。";
     note.textContent = `${base} ${modelPlanNoteText()}`;

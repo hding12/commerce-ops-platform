@@ -78,7 +78,7 @@ from commerce_ops.application.channel.descriptions import (
     normalize_description_plain_text,
     plan_description_plain_text,
 )
-from commerce_ops.application.channel.fixed_bundle import BundleComponent
+from commerce_ops.application.channel.fixed_bundle import BundleComponent, normalize_bundle_components
 from commerce_ops.application.channel.jobs import Job, JobStatus
 from commerce_ops.application.channel.listings import (
     ChannelListing,
@@ -632,7 +632,19 @@ def _packaging_selection(
             {"internal_sku": item.internal_sku, "quantity": item.quantity}
             for item in members[0].components
         )
-        configured_components = tuple(dict(item) for item in component_rows if isinstance(item, Mapping))
+        raw_configured_components = tuple(
+            dict(item) for item in component_rows if isinstance(item, Mapping)
+        )
+        try:
+            normalized_configured_components = normalize_bundle_components(raw_configured_components)
+            configured_components = tuple(
+                {"internal_sku": item.internal_sku, "quantity": item.quantity}
+                for item in normalized_configured_components
+            )
+        except InvalidArgumentError:
+            configured_components = ()
+        if len(raw_configured_components) != len(component_rows):
+            configured_components = ()
         issues = readiness.get("issues", ())
         blocking_issues = [
             item for item in issues
