@@ -169,7 +169,7 @@ class LinkStore:
                 "confirmed_base_units": int(row[5]), "unknown_base_units": int(row[6])}
 
 
-def _persist_channel_listing_fixture(runtime, account, listing):
+def _persist_channel_listing_fixture(runtime, account, listing, *, units=1):
     """Persist the account, a confirmed source snapshot, and listing member via real stores."""
     runtime.channel_store.save_account(account)
     conn = runtime.database.connect()
@@ -210,8 +210,8 @@ def _persist_channel_listing_fixture(runtime, account, listing):
         for ordinal, member in enumerate(listing.members, 1):
             conn.execute(
                 "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale,seller_sku) "
-                "VALUES(?,1,?,?,?,1000,1,1,?)",
-                (listing.created_from_plan_id, ordinal, member.internal_sku, member.variant_key, member.seller_sku),
+                "VALUES(?,1,?,?,?,1000,1,?,?)",
+                (listing.created_from_plan_id, ordinal, member.internal_sku, member.variant_key, units, member.seller_sku),
             )
     finally:
         conn.close()
