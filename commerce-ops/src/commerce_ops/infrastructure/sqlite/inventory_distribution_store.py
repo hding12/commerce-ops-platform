@@ -25,6 +25,7 @@ from .allocation_repository import (
 )
 from .database import SQLiteDatabase
 from ._time import encode_datetime
+from .packaging_occupancy import apply_packaging_occupancy_effect_locked
 
 
 def _document(plan: InventoryDistribution) -> str:
@@ -53,7 +54,13 @@ def _document(plan: InventoryDistribution) -> str:
                          "external_member_id": step.link.external_member_id,
                          "variant_id": step.link.variant_id,
                          "observed_quantity": step.link.observed_quantity,
-                         "queried_at": step.link.queried_at.isoformat()},
+                         "queried_at": step.link.queried_at.isoformat(),
+                         "member_key": step.link.member_key,
+                         "packaging_id": step.link.packaging_id,
+                         "plan_id": step.link.plan_id,
+                         "snapshot_seq": step.link.snapshot_seq,
+                         "units_per_sale": step.link.units_per_sale,
+                         "legacy_backfill_base_units": step.link.legacy_backfill_base_units},
                 "target_quantity": step.target_quantity, "quantity_delta": step.quantity_delta,
                 "status": step.status.value, "observed_after": step.observed_after,
                 "reason": step.reason, "reconcile_only": step.reconcile_only,
@@ -78,6 +85,10 @@ def _decode(raw: str) -> InventoryDistribution:
                         external_member_id=link["external_member_id"], observed_quantity=link["observed_quantity"],
                         variant_id=link["variant_id"],
                         queried_at=datetime.fromisoformat(link["queried_at"]),
+                        member_key=link.get("member_key"), packaging_id=link.get("packaging_id"),
+                        plan_id=link.get("plan_id"), snapshot_seq=link.get("snapshot_seq"),
+                        units_per_sale=link.get("units_per_sale", 1),
+                        legacy_backfill_base_units=link.get("legacy_backfill_base_units", 0),
                     ), target_quantity=step["target_quantity"], quantity_delta=step["quantity_delta"],
                     status=DistributionStepStatus(step["status"]), observed_after=step["observed_after"],
                     reason=step["reason"], reconcile_only=bool(step.get("reconcile_only", False)),
@@ -109,8 +120,9 @@ def _same_request(left: InventoryDistribution, right: InventoryDistribution) -> 
             right.distribution_id, right.operation_id, right.product_key, right.actor_id,
             right.idempotency_key, right.reason):
         return False
-    def targets(plan: InventoryDistribution) -> dict[str, dict[str, int]]:
-        return {item.internal_sku: {step.link.channel_account_key: step.target_quantity
+    def targets(plan: InventoryDistribution) -> dict[str, dict[tuple[str, str, str], int]]:
+        return {item.internal_sku: {(step.link.channel_account_key, step.link.listing_key,
+                                    step.link.member_key or ""): step.target_quantity
                                     for step in item.steps} for item in plan.items}
     return targets(left) == targets(right)
 
@@ -263,6 +275,12 @@ class SQLiteInventoryDistributionStore:
                         if blocker is not None:
                             raise ConflictError("an existing channel job is unresolved for this sku",
                                                 details={"field": "internal_sku", "reason": "channel_job_pending"})
+                for item_index, item in enumerate(current.items):
+                    for step in item.steps:
+                        if step.link.legacy_backfill_base_units:
+                            self._apply_link_effect(conn, current, item_index, step, "legacy-backfill",
+                                "BACKFILL_CONFIRMED", step.link.legacy_backfill_base_units,
+                                event.occurred_at)
                 queued_items = tuple(
                     replace(item, status=DistributionStatus.QUEUED)
                     if item.status is DistributionStatus.PREVIEW else item
@@ -341,11 +359,16 @@ class SQLiteInventoryDistributionStore:
                         change = self._change(plan, item_index, step, status)
                         _insert_change_history(conn, change=change, resulting=resulting, fingerprint=_change_fingerprint(change, resulting))
                         _write_allocation_row(conn, allocation=resulting, writer_type=_WRITER_CHANGE, writer_id=change.change_id, writer_state=status.value)
+                        claim_event = event_factory(plan, item, step)
+                        self._apply_link_effect(conn, plan, item_index, step, "reserve", "RESERVE_UNKNOWN",
+                                                step.quantity_delta, claim_event.occurred_at)
+                    else:
+                        claim_event = event_factory(plan, item, step)
                     running_step = replace(step, status=DistributionStepStatus.RUNNING)
                     running_item = replace(item, status=DistributionStatus.RUNNING, steps=tuple(running_step if s.step_index == step.step_index else s for s in item.steps))
                     items = tuple(running_item if idx == item_index else other for idx, other in enumerate(plan.items))
                     running_plan = replace(plan, status=DistributionStatus.RUNNING, items=items)
-                    self._persist_locked(conn, running_plan, event_factory(running_plan, running_item, running_step))
+                    self._persist_locked(conn, running_plan, claim_event)
                     return running_plan, running_item, running_step
                 return None
         except sqlite3.Error as exc:
@@ -471,6 +494,17 @@ class SQLiteInventoryDistributionStore:
                     change = self._change(stored, stored.items.index(stored_item), stored_step, status)
                     _insert_change_history(conn, change=change, resulting=resulting, fingerprint=_change_fingerprint(change, resulting))
                     _write_allocation_row(conn, allocation=resulting, writer_type=_WRITER_CHANGE, writer_id=change.change_id, writer_state=status.value)
+                    if outcome == "succeeded":
+                        effect_kind = "CONFIRM_DISTRIBUTION" if step.quantity_delta > 0 else "RELEASE_DISTRIBUTION"
+                        effect_amount = abs(step.quantity_delta)
+                    elif outcome == "failed" and step.quantity_delta > 0:
+                        effect_kind, effect_amount = "RELEASE_UNKNOWN", step.quantity_delta
+                    else:
+                        effect_kind = None
+                        effect_amount = 0
+                    if effect_kind is not None:
+                        self._apply_link_effect(conn, stored, stored.items.index(stored_item), stored_step,
+                                                outcome, effect_kind, effect_amount, event.occurred_at)
                 next_step = replace(stored_step, status=terminal, observed_after=allocation.confirmed_quantity if outcome == "succeeded" else allocation.confirmed_quantity if outcome in ("unknown", "needs_review") else stored_step.observed_after, reason=None if outcome == "succeeded" else reason or outcome)
                 next_steps = tuple(next_step if s.step_index == stored_step.step_index else s for s in stored_item.steps)
                 # A failed or uncertain step blocks later steps for this SKU, while other SKUs continue.
@@ -567,6 +601,28 @@ class SQLiteInventoryDistributionStore:
     def _change(plan: InventoryDistribution, item_index: int, step: DistributionStep, status: OccupancyChangeStatus) -> OccupancyChange:
         change_id = _sha256(f"inventory-distribution-step\n{plan.distribution_id}\n{item_index}\n{step.step_index}")
         return OccupancyChange(change_id, plan.operation_id, step.link.internal_sku, step.link.channel_account_key, step.quantity_delta, status=status)
+
+    @staticmethod
+    def _apply_link_effect(conn: sqlite3.Connection, plan: InventoryDistribution, item_index: int,
+                           step: DistributionStep, phase: str, kind: str, base_units: int,
+                           occurred_at: datetime) -> None:
+        link = step.link
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
+            if link.units_per_sale > 1:
+                raise InvalidStateError("packaging occupancy schema is unavailable", details={"reason": "schema_not_initialized"})
+            return
+        if link.member_key is None or link.plan_id is None or link.snapshot_seq is None:
+            if link.units_per_sale > 1:
+                raise InvalidStateError("packaging occupancy identity is incomplete", details={"reason": "packaging_snapshot_unavailable"})
+            return  # legacy single-unit jobs remain on the aggregate ledger only
+        apply_packaging_occupancy_effect_locked(
+            conn, effect_id=_sha256(f"{plan.distribution_id}\n{item_index}\n{step.step_index}\n{phase}"),
+            account_key=link.channel_account_key, listing_key=link.listing_key,
+            member_key=link.member_key, internal_sku=link.internal_sku,
+            packaging_id=link.packaging_id, plan_id=link.plan_id, snapshot_seq=link.snapshot_seq,
+            units_per_sale=link.units_per_sale, effect_kind=kind, base_units=base_units,
+            occurred_at=occurred_at,
+        )
 
     def _persist_locked(self, conn: sqlite3.Connection, plan: InventoryDistribution, event: AuditEvent) -> None:
         document = _document(plan)

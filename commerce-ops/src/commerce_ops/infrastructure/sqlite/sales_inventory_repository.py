@@ -167,7 +167,7 @@ class SQLiteSalesInventoryRepository:
                 if account_row[0] != "mercado_libre" or account_row[1] != "enabled":
                     raise PermissionDeniedError("Sales inventory requires an enabled Mercado Libre account", details={"reason": "account_not_enabled"})
                 order_row = conn.execute(
-                    "SELECT status,date_created,date_last_updated,shipment_id,item_rows_json,payments_json"
+                    "SELECT status,date_created,date_closed,date_last_updated,shipment_id,item_rows_json,payments_json"
                     " FROM sales_orders WHERE account_key=? AND order_id=?", (account, order)
                 ).fetchone()
                 if order_row is None:
@@ -249,6 +249,10 @@ class SQLiteSalesInventoryRepository:
                             and order_eligibility[0] == "needs_review"):
                         self._set_item_state(conn, identity, "needs_review", order_eligibility[1], updated_at)
                         continue
+                    if prior_item is not None and prior_item[5] is not None:
+                        # A completed sale keeps its original mapping and cost facts.
+                        # Later channel/package edits never rewrite a frozen order.
+                        continue
                     mapping, mapping_reason = _map_listing_member(
                         conn, account=account, item_id=item["item_id"],
                         variation_id=item["variation_id"],
@@ -258,7 +262,12 @@ class SQLiteSalesInventoryRepository:
                                              None, None, None,
                                              ("pending", mapping_reason or "listing_unmapped"), updated_at)
                         continue
-                    sku, units_per_sale, _listing_key = mapping
+                    sku = mapping["internal_sku"]
+                    units_per_sale = mapping["units_per_sale"]
+                    mapping_fingerprint = _hash_doc([
+                        mapping["listing_key"], mapping["member_key"], mapping["packaging_id"],
+                        mapping["plan_id"], mapping["snapshot_seq"], units_per_sale,
+                    ])
                     fact = _item_fact_fingerprint(account=account, order=order,
                                                   item=item["item_id"], variation=item["variation_id"],
                                                   quantity=item["quantity"], sku=sku,
@@ -309,6 +318,8 @@ class SQLiteSalesInventoryRepository:
                                              fact, sku, units_per_sale,
                                              ("pending", "occupancy_floor"), updated_at)
                         continue
+                    sale_occurred_at = _sale_time(order_row["date_closed"], order_row["date_created"])
+                    cost_snapshot = _sale_cost(conn, sku, sale_occurred_at, issue_quantity)
                     self._apply_item_movement(
                         conn, context=context, account=account, order=order,
                         item_id=item["item_id"], variation_id=item["variation_id"],
@@ -321,7 +332,11 @@ class SQLiteSalesInventoryRepository:
                                          ("applied", "deducted"), updated_at,
                                          issue_quantity=issue_quantity,
                                          operation_id=f"sales_sale_{_hash_doc(list(identity))}",
-                                         applied_at=updated_at)
+                                         applied_at=updated_at,
+                                         packaging=mapping,
+                                         sale_occurred_at=sale_occurred_at,
+                                         cost=cost_snapshot,
+                                         mapping_fingerprint=mapping_fingerprint)
 
                 counts = self._state_counts(conn, account, order)
                 order_status = _overall_status(counts)
@@ -440,8 +455,31 @@ class SQLiteSalesInventoryRepository:
                         outcome: tuple[str, str], updated_at: str,
                         issue_quantity: int | None = None,
                         operation_id: str | None = None,
-                        applied_at: str | None = None) -> None:
+                        applied_at: str | None = None,
+                        packaging: Mapping[str, Any] | None = None,
+                        sale_occurred_at: str | None = None,
+                        cost: Mapping[str, Any] | None = None,
+                        mapping_fingerprint: str | None = None) -> None:
         status, reason = outcome
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_order_items)").fetchall()}
+        extended = {"packaging_id", "listing_key", "member_key", "plan_id", "snapshot_seq",
+                    "mapping_fingerprint", "sale_occurred_at", "cost_record_id", "unit_cost_amount",
+                    "cost_effective_at", "line_cost_amount", "cost_status"} <= columns
+        packaging_values = (
+            packaging.get("packaging_id") if packaging else None,
+            packaging.get("listing_key") if packaging else None,
+            packaging.get("member_key") if packaging else None,
+            packaging.get("plan_id") if packaging else None,
+            packaging.get("snapshot_seq") if packaging else None,
+            mapping_fingerprint,
+        )
+        cost_values = (
+            cost.get("cost_record_id") if cost else None,
+            cost.get("unit_cost_amount") if cost else None,
+            cost.get("cost_effective_at") if cost else None,
+            cost.get("line_cost_amount") if cost else None,
+            (cost.get("cost_status") if cost else "unknown"),
+        )
         if prior is not None:
             if prior[5] is not None:
                 return
@@ -450,25 +488,36 @@ class SQLiteSalesInventoryRepository:
                 fact, sku, units = prior[0], prior[1], prior[2]
             elif prior[0] is not None and fact is None:
                 fact, sku, units = prior[0], prior[1], prior[2]
-            conn.execute(
-                "UPDATE sales_inventory_order_items SET source_fingerprint=?,internal_sku=?,units_per_sale=?,"
-                "issue_quantity=coalesce(?,issue_quantity),operation_id=coalesce(?,operation_id),"
-                "idempotency_key=coalesce(?,idempotency_key),applied_at=coalesce(?,applied_at),"
-                "status=?,reason_code=?,updated_at=? WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
-                (fact, sku, units, issue_quantity, operation_id, operation_id, applied_at,
-                 status, reason, updated_at, *identity),
-            )
+            sql = ("UPDATE sales_inventory_order_items SET source_fingerprint=?,internal_sku=?,units_per_sale=?,"
+                   "issue_quantity=coalesce(?,issue_quantity),operation_id=coalesce(?,operation_id),"
+                   "idempotency_key=coalesce(?,idempotency_key),applied_at=coalesce(?,applied_at),"
+                   "status=?,reason_code=?,updated_at=?")
+            params: tuple[Any, ...] = (fact, sku, units, issue_quantity, operation_id, operation_id, applied_at,
+                                       status, reason, updated_at)
+            if extended:
+                sql += (",packaging_id=coalesce(?,packaging_id),listing_key=coalesce(?,listing_key),"
+                        "member_key=coalesce(?,member_key),plan_id=coalesce(?,plan_id),"
+                        "snapshot_seq=coalesce(?,snapshot_seq),mapping_fingerprint=coalesce(?,mapping_fingerprint),"
+                        "sale_occurred_at=coalesce(?,sale_occurred_at),cost_record_id=coalesce(?,cost_record_id),"
+                        "unit_cost_amount=coalesce(?,unit_cost_amount),cost_effective_at=coalesce(?,cost_effective_at),"
+                        "line_cost_amount=coalesce(?,line_cost_amount),cost_status=coalesce(?,cost_status)")
+                params += (*packaging_values, sale_occurred_at, *cost_values)
+            sql += " WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?"
+            conn.execute(sql, (*params, *identity))
             return
         digest = _hash_doc(list(identity))
-        conn.execute(
-            "INSERT INTO sales_inventory_order_items(account_key,order_id,item_id,variation_id,source_fingerprint,"
-            "internal_sku,units_per_sale,source_quantity,issue_quantity,status,reason_code,operation_id,idempotency_key,applied_at,updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (*identity, fact, sku, units, quantity, issue_quantity, status, reason,
-             f"sales_sale_{digest}" if status == "applied" else None,
-             f"sales_sale_{digest}" if status == "applied" else None,
-             updated_at if status == "applied" else None, updated_at),
-        )
+        base_columns = ("account_key,order_id,item_id,variation_id,source_fingerprint,internal_sku,units_per_sale,"
+                        "source_quantity,issue_quantity,status,reason_code,operation_id,idempotency_key,applied_at,updated_at")
+        base_values: tuple[Any, ...] = (*identity, fact, sku, units, quantity, issue_quantity, status, reason,
+            f"sales_sale_{digest}" if status == "applied" else None,
+            f"sales_sale_{digest}" if status == "applied" else None,
+            updated_at if status == "applied" else None, updated_at)
+        if extended:
+            base_columns += (",packaging_id,listing_key,member_key,plan_id,snapshot_seq,mapping_fingerprint,"
+                             "sale_occurred_at,cost_record_id,unit_cost_amount,cost_effective_at,line_cost_amount,cost_status")
+            base_values += (*packaging_values, sale_occurred_at, *cost_values)
+        placeholders = ",".join("?" for _ in base_values)
+        conn.execute(f"INSERT INTO sales_inventory_order_items({base_columns}) VALUES({placeholders})", base_values)
 
     @staticmethod
     def _set_item_state(conn: sqlite3.Connection, identity: tuple[str, str, str, str],
@@ -786,7 +835,7 @@ def _order_eligibility(status: object, payments: tuple[dict[str, str], ...], shi
 
 
 def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
-                        variation_id: str) -> tuple[tuple[str, int, str] | None, str | None]:
+                        variation_id: str) -> tuple[dict[str, Any] | None, str | None]:
     listings = conn.execute(
         "SELECT listing_key,listing_mode,created_from_plan_id FROM channel_listings "
         "WHERE channel_account_key=? AND external_listing_id=? ORDER BY listing_key",
@@ -808,19 +857,69 @@ def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
     if len(matched) != 1:
         return None, "member_unmapped" if not matched else "member_ambiguous"
     member = matched[0]
+    snapshot_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(listing_plan_snapshots)").fetchall()}
+    if not {"packaging_id", "packaging_version"} <= snapshot_columns:
+        return None, "packaging_snapshot_unavailable"
     snapshots = conn.execute(
-        "SELECT DISTINCT pm.units_per_sale FROM listing_plan_members pm "
+        "SELECT pm.snapshot_seq,pm.units_per_sale,ps.packaging_id,ps.packaging_version "
+        "FROM listing_plan_members pm "
         "JOIN listing_plan_snapshots ps ON ps.plan_id=pm.plan_id AND ps.snapshot_seq=pm.snapshot_seq "
         "WHERE pm.plan_id=? AND pm.internal_sku=? AND pm.variant_key=? "
-        "AND ps.confirmed_at IS NOT NULL AND ps.frozen_payload_bytes IS NOT NULL",
+        "AND ps.status='confirmed' AND ps.confirmed_at IS NOT NULL AND ps.frozen_payload_bytes IS NOT NULL",
         (plan_id, member[2], member[1]),
     ).fetchall()
     if len(snapshots) != 1:
         return None, "published_snapshot_unavailable" if not snapshots else "published_snapshot_ambiguous"
-    units = snapshots[0][0]
+    snapshot_seq, units, packaging_id, packaging_version = snapshots[0]
     if isinstance(units, bool) or not isinstance(units, int) or units < 1:
         return None, "published_snapshot_invalid"
-    return (str(member[2]), units, listing_key), None
+    legacy_packaging = packaging_id is None and packaging_version is None
+    configured_packaging = (isinstance(packaging_id, str) and bool(packaging_id.strip())
+                            and isinstance(packaging_version, int) and not isinstance(packaging_version, bool)
+                            and packaging_version >= 1)
+    if not (legacy_packaging or configured_packaging):
+        return None, "packaging_snapshot_invalid"
+    return ({"internal_sku": str(member[2]), "units_per_sale": units,
+             "listing_key": listing_key, "member_key": str(member[0]),
+             "packaging_id": packaging_id, "plan_id": plan_id,
+             "snapshot_seq": snapshot_seq, "packaging_version": packaging_version}, None)
+
+
+def _sale_time(date_closed: object, date_created: object) -> str | None:
+    value = date_closed or date_created
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return encode_datetime(parsed.astimezone(timezone.utc))
+
+
+def _sale_cost(conn: sqlite3.Connection, sku: str, sale_time: str | None,
+               issue_quantity: int) -> dict[str, Any]:
+    unknown = {"cost_record_id": None, "unit_cost_amount": None,
+               "cost_effective_at": None, "line_cost_amount": None,
+               "cost_status": "unknown"}
+    if sale_time is None:
+        return unknown
+    row = conn.execute(
+        "SELECT cost_record_id,amount,effective_at FROM purchase_cost_records "
+        "WHERE internal_sku=? AND effective_at<=? "
+        "ORDER BY effective_at DESC,created_at DESC,cost_record_id DESC LIMIT 1",
+        (sku, sale_time),
+    ).fetchone()
+    if row is None:
+        return unknown
+    amount = int(row[1])
+    total = amount * issue_quantity
+    if total > 9_223_372_036_854_775_807:
+        return unknown
+    return {"cost_record_id": str(row[0]), "unit_cost_amount": amount,
+            "cost_effective_at": str(row[2]), "line_cost_amount": total,
+            "cost_status": "known"}
 
 
 def _inventory_sync_blocker(conn: sqlite3.Connection, sku: str) -> str | None:

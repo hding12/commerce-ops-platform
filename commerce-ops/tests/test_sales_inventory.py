@@ -46,7 +46,7 @@ def _archive_json(payload):
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _seed(path, *, items=None, units=2, on_hand=20, occupancy=0, detail=True, unresolved_job=False,
+def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=False, on_hand=20, occupancy=0, detail=True, unresolved_job=False,
           shipment_detail=True, shipment_age_seconds=0, shipment_substatus="",
           mediations=None, returns=None, refund_amount=None, buyer_note=None):
     db = SQLiteDatabase(path)
@@ -54,6 +54,11 @@ def _seed(path, *, items=None, units=2, on_hand=20, occupancy=0, detail=True, un
     conn = _raw(path)
     conn.execute("PRAGMA foreign_keys=ON")
     try:
+        snapshot_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(listing_plan_snapshots)")}
+        if "packaging_id" not in snapshot_columns:
+            conn.execute("ALTER TABLE listing_plan_snapshots ADD COLUMN packaging_id TEXT")
+        if "packaging_version" not in snapshot_columns:
+            conn.execute("ALTER TABLE listing_plan_snapshots ADD COLUMN packaging_version INTEGER")
         with conn:
             conn.execute(
                 "INSERT INTO mutation_journal(mutation_id,operation,status,idempotency_key,payload_ref,created_at,updated_at,completed_at,needs_review_reason) "
@@ -70,17 +75,20 @@ def _seed(path, *, items=None, units=2, on_hand=20, occupancy=0, detail=True, un
                 plan = f'plan-{n}'
                 listing = f'listing-key-{n}'
                 external = f'EXT-{n}'
+                package_units = units_by_plan[n - 1] if units_by_plan is not None else units
+                packaging_id = None if legacy_packaging else f"pack-{n}"
+                packaging_version = None if legacy_packaging else 1
                 conn.execute(
                     "INSERT INTO listing_plans(plan_id,channel,channel_account_key,product_key,source_revision_id,listing_mode,adapter_version,rules_version,schema_version,created_by,created_at) "
                     "VALUES(?,'mercado_libre','acct-1','pkey-1','rev-1','one_listing_per_sku','adapter-v1','rules-v1','schema-v1','admin',?)",
                     (plan, TS))
                 conn.execute(
-                    "INSERT INTO listing_plan_snapshots(plan_id,snapshot_seq,status,stale,stale_reasons_json,content_json,account_config_json,hero_version_refs_json,validation_json,updated_at,frozen_payload_bytes,frozen_payload_sha256,payload_schema_version,payload_frozen_at,confirmed_by,confirmed_at) "
-                    "VALUES(?,1,'confirmed',0,'[]','{}','{}','[]','[]',?,X'7B7D',?,'schema-v1',?,'admin',?)",
-                    (plan, TS, HEX, TS, TS))
+                    "INSERT INTO listing_plan_snapshots(plan_id,snapshot_seq,status,stale,stale_reasons_json,content_json,account_config_json,hero_version_refs_json,validation_json,updated_at,frozen_payload_bytes,frozen_payload_sha256,payload_schema_version,payload_frozen_at,confirmed_by,confirmed_at,packaging_id,packaging_version) "
+                    "VALUES(?,1,'confirmed',0,'[]','{}','{}','[]','[]',?,X'7B7D',?,'schema-v1',?,'admin',?,?,?)",
+                    (plan, TS, HEX, TS, TS, packaging_id, packaging_version))
                 conn.execute(
                     "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale) VALUES(?,1,1,'SKU-1','vkey-1',100,10,?)",
-                    (plan, units))
+                    (plan, package_units))
                 conn.execute(
                     "INSERT INTO channel_listings(channel_account_key,listing_key,channel,listing_mode,product_key,source_revision_id,created_from_plan_id,created_by,created_at,lifecycle_status,external_listing_id) "
                     "VALUES('acct-1',?,'mercado_libre','one_listing_per_sku','pkey-1','rev-1',?,'admin',?,'active',?)",
@@ -111,6 +119,9 @@ def _seed(path, *, items=None, units=2, on_hand=20, occupancy=0, detail=True, un
                 conn.execute("INSERT INTO channel_allocations VALUES('SKU-1','acct-1',?,0,'change','occ-1','succeeded')", (occupancy,))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_orders'").fetchone() is None:
                 create_sales_inventory_tables(conn)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
+                from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import create_packaging_inventory_tables
+                create_packaging_inventory_tables(conn)
             conn.execute("""CREATE TABLE IF NOT EXISTS sales_resource_snapshots(
                 account_key TEXT NOT NULL, resource_kind TEXT NOT NULL, resource_id TEXT NOT NULL,
                 version INTEGER NOT NULL, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -220,6 +231,37 @@ def test_two_distinct_listings_same_sku_deduct_multiples_and_replay_is_idempoten
     try:
         assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
         assert conn.execute("SELECT count(*) FROM audit_events WHERE action='sales.inventory.process'").fetchone()[0] == 1
+        saved = conn.execute("SELECT packaging_id,units_per_sale,issue_quantity,cost_record_id,unit_cost_amount,line_cost_amount,cost_status FROM sales_inventory_order_items ORDER BY item_id").fetchall()
+        assert [tuple(row) for row in saved] == [
+            ("pack-1", 2, 2, None, None, None, "unknown"),
+            ("pack-2", 2, 2, None, None, None, "unknown"),
+        ]
+    finally:
+        conn.close()
+
+
+def test_sale_cost_uses_effective_history_and_freezes_missing_or_known_result(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units=3)
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute("INSERT INTO purchase_cost_records(cost_record_id,internal_sku,amount,currency,effective_at,recorded_by,reason,created_at,receipt_reference,set_as_current) VALUES('cost-old','SKU-1',100,'CLP','2026-10-09T11:00:00.000000+00:00','test','synthetic','2026-10-09T11:00:00.000000+00:00',NULL,1)")
+            conn.execute("INSERT INTO purchase_cost_records(cost_record_id,internal_sku,amount,currency,effective_at,recorded_by,reason,created_at,receipt_reference,set_as_current) VALUES('cost-future','SKU-1',900,'CLP','2026-10-09T13:00:00.000000+00:00','test','synthetic','2026-10-09T13:00:00.000000+00:00',NULL,0)")
+    finally:
+        conn.close()
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.applied_items == 2
+    conn = db.connect()
+    try:
+        assert {tuple(row) for row in conn.execute("SELECT cost_record_id,unit_cost_amount,line_cost_amount,cost_status FROM sales_inventory_order_items")} == {("cost-old", 100, 300, "known")}
+        with conn:
+            conn.execute("INSERT INTO purchase_cost_records(cost_record_id,internal_sku,amount,currency,effective_at,recorded_by,reason,created_at,receipt_reference,set_as_current) VALUES('cost-later-backfill','SKU-1',150,'CLP','2026-10-09T11:30:00.000000+00:00','test','synthetic','2026-10-10T00:00:00.000000+00:00',NULL,0)")
+    finally:
+        conn.close()
+    _service(db).process_order(_context(), "acct-1", "order-1")
+    conn = db.connect()
+    try:
+        assert {tuple(row) for row in conn.execute("SELECT cost_record_id,unit_cost_amount,line_cost_amount,cost_status FROM sales_inventory_order_items")} == {("cost-old", 100, 300, "known")}
     finally:
         conn.close()
 
@@ -266,6 +308,33 @@ def test_old_or_missing_shipment_detail_blocks_deduction(tmp_path, age, expected
     conn = db.connect()
     try:
         assert {row[0] for row in conn.execute("SELECT reason_code FROM sales_inventory_order_items")} == {expected_reason}
+    finally:
+        conn.close()
+
+
+def test_two_packaging_links_for_same_sku_use_distinct_confirmed_units(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(1, 3), on_hand=20)
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert (result.status, result.applied_items) == ("applied", 2)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+    conn = db.connect()
+    try:
+        rows = conn.execute("SELECT packaging_id,units_per_sale,issue_quantity FROM sales_inventory_order_items ORDER BY item_id").fetchall()
+        assert [tuple(row) for row in rows] == [("pack-1", 1, 1), ("pack-2", 3, 3)]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("units", [1, 3])
+def test_legacy_confirmed_snapshot_without_packaging_id_keeps_frozen_units(tmp_path, units):
+    db = _seed(str(tmp_path / f"legacy-{units}.sqlite"), units=units, legacy_packaging=True)
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert (result.status, result.applied_items) == ("applied", 2)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20 - 2 * units
+    conn = db.connect()
+    try:
+        rows = conn.execute("SELECT packaging_id,units_per_sale,issue_quantity,cost_status FROM sales_inventory_order_items").fetchall()
+        assert {tuple(row) for row in rows} == {(None, units, units, "unknown")}
     finally:
         conn.close()
 

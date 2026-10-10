@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from commerce_ops.application.audit import AuditEvent, AuditResult
@@ -107,8 +108,18 @@ class InventoryDistributionWorker:
             return None
         account, listing, member = matches[0]
         if (listing.external_listing_id != step.link.external_listing_id
-                or member.external_variant_id != step.link.external_member_id):
+                or member.external_variant_id != step.link.external_member_id
+                or (step.link.member_key is not None and member.member_key != step.link.member_key)):
             return None
+        resolver = getattr(self._source, "get_confirmed_member_packaging", None)
+        if step.link.member_key is not None:
+            metadata = resolver(step.link.channel_account_key, step.link.listing_key,
+                                step.link.member_key) if callable(resolver) else None
+            if not isinstance(metadata, Mapping) or any(metadata.get(key) != value for key, value in (
+                    ("internal_sku", step.link.internal_sku), ("packaging_id", step.link.packaging_id),
+                    ("plan_id", step.link.plan_id), ("snapshot_seq", step.link.snapshot_seq),
+                    ("units_per_sale", step.link.units_per_sale))):
+                return None
         return account, listing
 
     @staticmethod

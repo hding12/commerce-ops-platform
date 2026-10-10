@@ -80,6 +80,12 @@ class DistributionLink:
     variant_id: str
     observed_quantity: int
     queried_at: datetime
+    member_key: str | None = None
+    packaging_id: str | None = None
+    plan_id: str | None = None
+    snapshot_seq: int | None = None
+    units_per_sale: int = 1
+    legacy_backfill_base_units: int = 0
 
     def __post_init__(self) -> None:
         for field in ("internal_sku", "channel_account_key", "listing_key", "external_listing_id", "variant_id"):
@@ -88,6 +94,18 @@ class DistributionLink:
             object.__setattr__(self, "external_member_id", _token(self.external_member_id, "external_member_id"))
         _quantity(self.observed_quantity, "observed_quantity")
         object.__setattr__(self, "queried_at", ensure_aware_datetime(self.queried_at, field="queried_at"))
+        for field in ("member_key", "packaging_id", "plan_id"):
+            value = getattr(self, field)
+            if value is not None:
+                object.__setattr__(self, field, _token(value, field))
+        _quantity(self.units_per_sale, "units_per_sale", minimum=1)
+        if self.snapshot_seq is not None:
+            _quantity(self.snapshot_seq, "snapshot_seq", minimum=1)
+        _quantity(self.legacy_backfill_base_units, "legacy_backfill_base_units")
+
+    @property
+    def confirmed_base_quantity(self) -> int:
+        return self.observed_quantity * self.units_per_sale
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -106,7 +124,8 @@ class DistributionStep:
         _quantity(self.target_quantity, "target_quantity")
         if isinstance(self.quantity_delta, bool) or not isinstance(self.quantity_delta, int) or self.quantity_delta == 0:
             raise InvalidArgumentError("invalid distribution step", details={"field": "quantity_delta", "reason": "invalid_delta"})
-        if self.target_quantity != self.link.observed_quantity + self.quantity_delta:
+        if (self.quantity_delta % self.link.units_per_sale != 0
+                or self.target_quantity != self.link.observed_quantity + self.quantity_delta // self.link.units_per_sale):
             raise InvalidArgumentError("invalid distribution step", details={"field": "target_quantity", "reason": "inconsistent_target"})
         if self.observed_after is not None:
             _quantity(self.observed_after, "observed_after")
@@ -166,8 +185,6 @@ class InventoryDistribution:
         for sku, rows in snapshots.items():
             if any(not isinstance(row, ChannelAllocation) or row.internal_sku != sku for row in rows):
                 raise InvalidArgumentError("invalid distribution", details={"field": "allocation_snapshots", "reason": "invalid_snapshot"})
-            if len({row.channel_account_key for row in rows}) != len(rows):
-                raise InvalidArgumentError("invalid distribution", details={"field": "allocation_snapshots", "reason": "duplicate_account"})
         object.__setattr__(self, "allocation_snapshots", snapshots)
         object.__setattr__(self, "items", tuple(self.items))
 
@@ -176,10 +193,18 @@ class InventoryDistribution:
 class DistributionTarget:
     channel_account_key: str
     quantity: int
+    listing_key: str | None = None
+    member_key: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "channel_account_key", _token(self.channel_account_key, "channel_account_key"))
         _quantity(self.quantity, "quantity")
+        for field in ("listing_key", "member_key"):
+            value = getattr(self, field)
+            if value is not None:
+                object.__setattr__(self, field, _token(value, field))
+        if (self.listing_key is None) != (self.member_key is None):
+            raise InvalidArgumentError("invalid distribution target", details={"field": "target", "reason": "incomplete_link_identity"})
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -190,7 +215,7 @@ class DistributionPreviewRow:
     def __post_init__(self) -> None:
         object.__setattr__(self, "internal_sku", _token(self.internal_sku, "internal_sku"))
         targets = tuple(self.targets)
-        if not targets or len({target.channel_account_key for target in targets}) != len(targets):
+        if not targets or len({(target.channel_account_key, target.listing_key, target.member_key) for target in targets}) != len(targets):
             raise InvalidArgumentError("invalid distribution request", details={"field": "targets", "reason": "invalid_targets"})
         object.__setattr__(self, "targets", targets)
 
@@ -312,19 +337,51 @@ class InventoryDistributionService:
                     })
                     continue
                 if len(account_links) > 1:
-                    # One row per account: duplicate links are an ambiguity state,
-                    # never several UI rows that could overwrite one another.
-                    channels.append({
-                        "channel_account_key": account.channel_account_key, "quantity": None,
-                        "status": "blocked", "queried_at": self._clock.now().isoformat(),
-                        "confirmed_quantity": alloc.confirmed_quantity if alloc else 0,
-                        "unknown_exposure_quantity": alloc.unknown_exposure_quantity if alloc else 0,
-                        "can_sync": False, "reason": "ambiguous_listing_link" if active_variant else "product_or_variant_archived",
-                        "listing_key": None, "external_member_id": None,
-                    })
+                    for _linked_account, listing, member in account_links:
+                        metadata_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
+                        metadata = metadata_resolver(account.channel_account_key, listing.listing_key,
+                                                     member.member_key) if callable(metadata_resolver) else None
+                        occupancy_reader = getattr(self._source, "get_link_occupancy", None)
+                        occupancy = occupancy_reader(account.channel_account_key, listing.listing_key,
+                                                     member.member_key) if callable(occupancy_reader) else None
+                        observed = self._source.read(account, listing, sku)
+                        channels.append({
+                            "channel_account_key": account.channel_account_key,
+                            "listing_key": listing.listing_key, "member_key": member.member_key,
+                            "external_member_id": member.external_variant_id,
+                            "packaging_id": metadata.get("packaging_id") if isinstance(metadata, Mapping) else None,
+                            "snapshot_seq": metadata.get("snapshot_seq") if isinstance(metadata, Mapping) else None,
+                            "units_per_sale": metadata.get("units_per_sale") if isinstance(metadata, Mapping) else None,
+                            "quantity": observed.quantity, "status": observed.status,
+                            "queried_at": observed.observed_at.isoformat(),
+                            "confirmed_base_units": (occupancy.get("confirmed_base_units") if isinstance(occupancy, Mapping) else None),
+                            "unknown_base_units": (occupancy.get("unknown_base_units") if isinstance(occupancy, Mapping) else None),
+                            "confirmed_quantity": alloc.confirmed_quantity if alloc else 0,
+                            "unknown_exposure_quantity": alloc.unknown_exposure_quantity if alloc else 0,
+                            "can_sync": False,
+                            "reason": "select_listing_and_member" if active_variant else "product_or_variant_archived",
+                        })
                     continue
                 _linked_account, listing, member = account_links[0]
                 observed = self._source.read(account, listing, sku)
+                packaging_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
+                packaging = packaging_resolver(account.channel_account_key, listing.listing_key,
+                                               member.member_key) if callable(packaging_resolver) else None
+                occupancy_reader = getattr(self._source, "get_link_occupancy", None)
+                link_occupancy = occupancy_reader(account.channel_account_key, listing.listing_key,
+                                                  member.member_key) if callable(occupancy_reader) else None
+                package_units = packaging.get("units_per_sale") if isinstance(packaging, Mapping) else None
+                link_confirmed = link_occupancy.get("confirmed_base_units") if isinstance(link_occupancy, Mapping) else None
+                link_unknown = link_occupancy.get("unknown_base_units") if isinstance(link_occupancy, Mapping) else None
+                link_reconciled = (isinstance(package_units, int) and not isinstance(package_units, bool)
+                                   and package_units > 0 and isinstance(link_confirmed, int)
+                                   and not isinstance(link_confirmed, bool) and isinstance(link_unknown, int)
+                                   and not isinstance(link_unknown, bool) and link_unknown == 0
+                                   and observed.quantity is not None
+                                   and observed.quantity * package_units == link_confirmed)
+                safe_reason = ("product_or_variant_archived" if not active_variant else
+                               observed.reason if observed.status != "ok" else
+                               "link_occupancy_unknown" if not link_reconciled else None)
                 channels.append({
                     "channel_account_key": account.channel_account_key,
                     "quantity": observed.quantity,
@@ -332,10 +389,16 @@ class InventoryDistributionService:
                     "queried_at": observed.observed_at.isoformat(),
                     "confirmed_quantity": alloc.confirmed_quantity if alloc else 0,
                     "unknown_exposure_quantity": alloc.unknown_exposure_quantity if alloc else 0,
-                    "can_sync": active_variant and observed.status == "ok" and (alloc is None or alloc.unknown_exposure_quantity == 0) and observed.quantity == (alloc.confirmed_quantity if alloc else 0),
-                    "reason": ("product_or_variant_archived" if not active_variant else observed.reason or ("unknown_exposure" if alloc and alloc.unknown_exposure_quantity else "quantity_mismatch" if observed.quantity != (alloc.confirmed_quantity if alloc else 0) else None)),
+                    "can_sync": active_variant and observed.status == "ok" and link_reconciled and not (alloc and alloc.unknown_exposure_quantity),
+                    "reason": safe_reason or ("unknown_exposure" if alloc and alloc.unknown_exposure_quantity else None),
                     "listing_key": listing.listing_key,
+                    "member_key": member.member_key,
                     "external_member_id": member.external_variant_id,
+                    "packaging_id": packaging.get("packaging_id") if isinstance(packaging, Mapping) else None,
+                    "snapshot_seq": packaging.get("snapshot_seq") if isinstance(packaging, Mapping) else None,
+                    "units_per_sale": package_units,
+                    "confirmed_base_units": link_confirmed,
+                    "unknown_base_units": link_unknown,
                 })
             rows.append({"internal_sku": sku, "balance_revision": balance.revision if isinstance(balance, InventoryBalance) else 0,
                          "pending_distribution": sku in pending_by_sku or pending_channel_job,
@@ -396,43 +459,63 @@ class InventoryDistributionService:
             allocation_by_account = {a.channel_account_key: a for a in allocations}
             steps: list[DistributionStep] = []
             source_links = tuple(self._source.list_links(product, row.internal_sku))
-            links: dict[str, tuple[object, object, object]] = {}
+            links: dict[tuple[str, str, str], tuple[object, object, object, Mapping[str, Any], InventoryChannelRead, object]] = {}
             for account, listing, member in source_links:
-                if account.channel_account_key in links:
-                    raise ConflictError("the sku has more than one active listing in this channel account", details={"field": "targets", "reason": "ambiguous_listing_link"})
-                links[account.channel_account_key] = (account, listing, member)
-            # All linked accounts participate in the SKU safety decision, even
-            # when the operator changes only a subset. Cache observations so a
-            # target account is never queried twice during the same preview.
-            observations: dict[str, InventoryChannelRead] = {}
-            for account_key, (account, listing, _member) in links.items():
+                account_key = account.channel_account_key
+                meta_resolver = getattr(self._source, "get_confirmed_member_packaging", None)
+                metadata = meta_resolver(account_key, listing.listing_key, member.member_key) if callable(meta_resolver) else None
+                if not isinstance(metadata, Mapping) or metadata.get("internal_sku") != row.internal_sku:
+                    raise ConflictError("the confirmed packaging snapshot is unavailable", details={"field": "targets", "channel_account_key": account_key, "listing_key": listing.listing_key, "reason": "packaging_snapshot_unavailable"})
                 observed = self._source.read(account, listing, row.internal_sku)
                 if not isinstance(observed, InventoryChannelRead):
                     raise ConflictError("a linked channel quantity could not be verified",
                                         details={"field": "internal_sku", "internal_sku": row.internal_sku,
                                                  "channel_account_key": account_key,
                                                  "reason": "channel_read_invalid"})
-                observations[account_key] = observed
                 if observed.status in {"error", "blocked"}:
                     raise ConflictError("a linked channel is in an unsafe state",
                                         details={"field": "internal_sku", "internal_sku": row.internal_sku,
                                                  "channel_account_key": account_key,
                                                  "reason": observed.reason or observed.status})
-                linked_allocation = allocation_by_account.get(
-                    account_key, ChannelAllocation(row.internal_sku, account_key, 0, 0)
-                )
-                if (observed.quantity is not None
-                        and observed.quantity != linked_allocation.confirmed_quantity):
-                    raise ConflictError("a linked channel quantity differs from confirmed local occupancy",
-                                        details={"field": "internal_sku", "internal_sku": row.internal_sku,
-                                                 "channel_account_key": account_key,
-                                                 "reason": "quantity_mismatch"})
+                links[(account_key, listing.listing_key, member.member_key)] = (account, listing, member, metadata, observed, None)
+            # Preserve account+SKU safety across every linked listing, including
+            # links untouched by this request. Legacy attribution is accepted
+            # only when one exact link explains its account aggregate.
+            for account_key in sorted({identity[0] for identity in links}):
+                account_links = [(identity, values) for identity, values in links.items() if identity[0] == account_key]
+                aggregate = allocation_by_account.get(account_key, ChannelAllocation(row.internal_sku, account_key, 0, 0))
+                for identity, (_account, _listing, _member, metadata, observed, _unused) in account_links:
+                    if observed.quantity is None:
+                        continue
+                    units = metadata.get("units_per_sale")
+                    if isinstance(units, bool) or not isinstance(units, int) or units < 1:
+                        raise ConflictError("the confirmed packaging snapshot is invalid", details={"field": "internal_sku", "internal_sku": row.internal_sku, "channel_account_key": account_key, "reason": "packaging_snapshot_invalid"})
+                    occupancy_reader = getattr(self._source, "get_link_occupancy", None)
+                    occupied = occupancy_reader(*identity) if callable(occupancy_reader) else None
+                    if occupied is None:
+                        if observed.quantity and (len(account_links) != 1 or aggregate.unknown_exposure_quantity
+                                or observed.quantity * units != aggregate.confirmed_quantity):
+                            raise ConflictError("a linked channel quantity cannot be attributed to local occupancy", details={"field": "internal_sku", "internal_sku": row.internal_sku, "channel_account_key": account_key, "reason": "quantity_mismatch"})
+                    elif isinstance(occupied, Mapping):
+                        if (occupied.get("internal_sku") != row.internal_sku
+                                or occupied.get("packaging_id") != metadata.get("packaging_id")
+                                or occupied.get("plan_id") != metadata.get("plan_id")
+                                or occupied.get("snapshot_seq") != metadata.get("snapshot_seq")
+                                or occupied.get("units_per_sale") != units
+                                or occupied.get("unknown_base_units") != 0
+                                or observed.quantity * units != occupied.get("confirmed_base_units")):
+                            raise ConflictError("a linked channel quantity differs from exact link occupancy", details={"field": "internal_sku", "internal_sku": row.internal_sku, "channel_account_key": account_key, "reason": "quantity_mismatch"})
             projected_total = detail.snapshot.confirmed_allocated + detail.snapshot.unknown_exposure
             for target in row.targets:
-                if target.channel_account_key not in links:
+                candidates = [identity for identity in links if identity[0] == target.channel_account_key
+                              and (target.listing_key is None or identity[1] == target.listing_key)
+                              and (target.member_key is None or identity[2] == target.member_key)]
+                if not candidates:
                     raise InvalidArgumentError("the selected channel link is unavailable", details={"field": "targets", "internal_sku": row.internal_sku, "channel_account_key": target.channel_account_key, "reason": "unknown_channel"})
-                account, listing, _member = links[target.channel_account_key]
-                observed = observations[target.channel_account_key]
+                if len(candidates) != 1:
+                    raise ConflictError("the account has multiple packaging links; select a listing and member", details={"field": "targets", "channel_account_key": target.channel_account_key, "reason": "ambiguous_listing_link"})
+                identity = candidates[0]
+                account, listing, _member, metadata, observed, _ = links[identity]
                 if observed.status != "ok" or observed.quantity is None:
                     raise ConflictError("the selected channel quantity is not safely readable", details={"field": "targets", "internal_sku": row.internal_sku, "channel_account_key": target.channel_account_key, "reason": observed.reason or observed.status})
                 current = allocation_by_account.get(
@@ -441,9 +524,52 @@ class InventoryDistributionService:
                 )
                 if current.unknown_exposure_quantity:
                     raise ConflictError("the selected channel allocation needs reconciliation", details={"field": "targets", "internal_sku": row.internal_sku, "channel_account_key": target.channel_account_key, "reason": "unknown_exposure"})
-                if observed.quantity != current.confirmed_quantity:
-                    raise ConflictError("the local allocation differs from the channel quantity", details={"field": "targets", "internal_sku": row.internal_sku, "channel_account_key": target.channel_account_key, "reason": "quantity_mismatch"})
-                delta = target.quantity - current.confirmed_quantity
+                units = metadata.get("units_per_sale")
+                if isinstance(units, bool) or not isinstance(units, int) or units < 1:
+                    raise ConflictError("the confirmed packaging snapshot is invalid", details={"field": "targets", "reason": "packaging_snapshot_invalid"})
+                snapshot_seq = metadata.get("snapshot_seq")
+                plan_id, packaging_id = metadata.get("plan_id"), metadata.get("packaging_id")
+                if (isinstance(snapshot_seq, bool) or not isinstance(snapshot_seq, int) or snapshot_seq < 1
+                        or not isinstance(plan_id, str) or not plan_id.strip()
+                        or (packaging_id is not None and (not isinstance(packaging_id, str) or not packaging_id.strip()))):
+                    raise ConflictError("the confirmed packaging identity is incomplete", details={"field": "targets", "reason": "packaging_snapshot_invalid"})
+                occupancy_reader = getattr(self._source, "get_link_occupancy", None)
+                occupied = occupancy_reader(*identity) if callable(occupancy_reader) else None
+                legacy_backfill_base_units = 0
+                if occupied is None:
+                    if observed.quantity == 0:
+                        link_confirmed = 0
+                    elif (sum(1 for key_tuple in links if key_tuple[0] == target.channel_account_key) == 1
+                          and current.unknown_exposure_quantity == 0
+                          and observed.quantity * units == current.confirmed_quantity):
+                        # Only a unique legacy listing whose exact observed
+                        # quantity equals the aggregate may be attributed.
+                        link_confirmed = observed.quantity
+                        legacy_backfill_base_units = current.confirmed_quantity
+                    else:
+                        raise ConflictError("the existing link occupancy cannot be attributed safely", details={"field": "targets", "reason": "link_occupancy_unknown"})
+                else:
+                    if isinstance(occupied, Mapping):
+                        expected_identity = {
+                            "internal_sku": row.internal_sku, "packaging_id": metadata.get("packaging_id"),
+                    "plan_id": plan_id, "snapshot_seq": snapshot_seq,
+                            "units_per_sale": units,
+                        }
+                        if any(occupied.get(key) != value for key, value in expected_identity.items()):
+                            raise ConflictError("the link occupancy snapshot differs from the confirmed listing", details={"field": "targets", "reason": "link_snapshot_changed"})
+                        confirmed_units = occupied.get("confirmed_base_units")
+                        unknown_units = occupied.get("unknown_base_units")
+                    else:
+                        confirmed_units, unknown_units = occupied
+                    if (isinstance(confirmed_units, bool) or not isinstance(confirmed_units, int)
+                            or isinstance(unknown_units, bool) or not isinstance(unknown_units, int)):
+                        raise ConflictError("the link occupancy is invalid", details={"field": "targets", "reason": "link_occupancy_invalid"})
+                    if unknown_units:
+                        raise ConflictError("the selected link has unresolved occupancy", details={"field": "targets", "reason": "unknown_exposure"})
+                    if confirmed_units % units or observed.quantity != confirmed_units // units:
+                        raise ConflictError("the local link occupancy differs from the channel quantity", details={"field": "targets", "reason": "quantity_mismatch"})
+                    link_confirmed = confirmed_units // units
+                delta = (target.quantity - link_confirmed) * units
                 if delta > 0 and not self._is_active_variant(
                     latest_product, assignment_by_sku[row.internal_sku].variant_id
                 ):
@@ -453,7 +579,14 @@ class InventoryDistributionService:
                 if not delta:
                     continue
                 observed_at = observed.observed_at
-                steps.append(DistributionStep(len(steps), DistributionLink(row.internal_sku, target.channel_account_key, listing.listing_key, listing.external_listing_id, _member.external_variant_id, assignment_by_sku[row.internal_sku].variant_id, observed.quantity, observed_at), target.quantity, delta))
+                link = DistributionLink(row.internal_sku, target.channel_account_key, listing.listing_key,
+                    listing.external_listing_id, _member.external_variant_id,
+                    assignment_by_sku[row.internal_sku].variant_id, observed.quantity, observed_at,
+                    member_key=_member.member_key, packaging_id=packaging_id,
+                    plan_id=plan_id, snapshot_seq=snapshot_seq,
+                    units_per_sale=units,
+                    legacy_backfill_base_units=legacy_backfill_base_units)
+                steps.append(DistributionStep(len(steps), link, target.quantity, delta))
             steps.sort(key=lambda step: (step.quantity_delta > 0, step.step_index))
             steps = [DistributionStep(index, step.link, step.target_quantity, step.quantity_delta) for index, step in enumerate(steps)]
             if not steps:
@@ -468,15 +601,24 @@ class InventoryDistributionService:
 
     @staticmethod
     def _same_preview_request(plan: InventoryDistribution, request: DistributionPreviewRequest) -> bool:
-        requested = {
-            row.internal_sku: {target.channel_account_key: target.quantity for target in row.targets}
-            for row in request.rows
-        }
-        persisted = {
-            item.internal_sku: {step.link.channel_account_key: step.target_quantity for step in item.steps}
-            for item in plan.items
-        }
-        return plan.reason == request.reason and requested == persisted
+        if plan.reason != request.reason or len(request.rows) != len(plan.items):
+            return False
+        persisted_by_sku = {item.internal_sku: item for item in plan.items}
+        for row in request.rows:
+            item = persisted_by_sku.get(row.internal_sku)
+            if item is None or len(row.targets) != len(item.steps):
+                return False
+            unmatched = list(item.steps)
+            for target in row.targets:
+                matches = [step for step in unmatched
+                           if step.link.channel_account_key == target.channel_account_key
+                           and step.target_quantity == target.quantity
+                           and (target.listing_key is None or step.link.listing_key == target.listing_key)
+                           and (target.member_key is None or step.link.member_key == target.member_key)]
+                if len(matches) != 1:
+                    return False
+                unmatched.remove(matches[0])
+        return True
 
     @staticmethod
     def _parse_preview_request(payload: Mapping[str, Any]) -> DistributionPreviewRequest:
@@ -489,9 +631,10 @@ class InventoryDistributionService:
                 raise InvalidArgumentError("invalid distribution request", details={"field": "rows", "reason": "invalid_shape"})
             targets: list[DistributionTarget] = []
             for target in row["targets"]:
-                if not isinstance(target, Mapping) or set(target) != {"channel_account_key", "quantity"}:
+                if not isinstance(target, Mapping) or not {"channel_account_key", "quantity"} <= set(target) or set(target) - {"channel_account_key", "quantity", "listing_key", "member_key"}:
                     raise InvalidArgumentError("invalid distribution request", details={"field": "targets", "reason": "invalid_shape"})
-                targets.append(DistributionTarget(target["channel_account_key"], target["quantity"]))
+                targets.append(DistributionTarget(target["channel_account_key"], target["quantity"],
+                                                  target.get("listing_key"), target.get("member_key")))
             rows.append(DistributionPreviewRow(row["internal_sku"], tuple(targets)))
         return DistributionPreviewRequest(payload["reason"], tuple(rows))
 
@@ -574,14 +717,22 @@ class InventoryDistributionService:
             "items": [{"internal_sku": item.internal_sku, "status": item.status.value, "reason": item.reason,
                        "links": [{"channel_account_key": step.link.channel_account_key,
                                   "listing_key": step.link.listing_key,
+                                  "member_key": step.link.member_key,
                                   "external_listing_id": step.link.external_listing_id,
                                   "external_member_id": step.link.external_member_id,
+                                  "packaging_id": step.link.packaging_id,
+                                  "snapshot_seq": step.link.snapshot_seq,
+                                  "units_per_sale": step.link.units_per_sale,
                                   "observed_quantity": step.link.observed_quantity,
                                   "queried_at": step.link.queried_at.isoformat()} for step in item.steps],
                        "steps": [{"index": step.step_index, "channel_account_key": step.link.channel_account_key,
                                   "listing_key": step.link.listing_key, "external_member_id": step.link.external_member_id,
+                                  "member_key": step.link.member_key, "packaging_id": step.link.packaging_id,
+                                  "snapshot_seq": step.link.snapshot_seq, "units_per_sale": step.link.units_per_sale,
                                   "observed_quantity": step.link.observed_quantity, "target_quantity": step.target_quantity,
                                   "delta": step.quantity_delta, "status": step.status.value,
+                                  "delta_base_units": step.quantity_delta,
+                                  "delta_sale_units": step.quantity_delta // step.link.units_per_sale,
                                   "observed_after": step.observed_after, "reason": step.reason,
                                   "operation": "reconcile" if step.reconcile_only else "sync"} for step in item.steps]}
                       for item in plan.items],

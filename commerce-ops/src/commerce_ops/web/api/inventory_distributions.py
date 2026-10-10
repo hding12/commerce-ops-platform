@@ -27,6 +27,8 @@ class _StrictBody(BaseModel):
 class _DistributionTarget(_StrictBody):
     channel_account_key: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     quantity: int = Field(ge=0, le=2147483647)
+    listing_key: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+    member_key: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 
 
 class _DistributionRow(_StrictBody):

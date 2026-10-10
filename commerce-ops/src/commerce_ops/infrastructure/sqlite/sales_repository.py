@@ -448,12 +448,24 @@ class SQLiteSalesRepository:
                             (account, order_id)).fetchone()
         if row is None:
             return None
-        issues = [{"item_id": str(item[0]), "variation_id": str(item[1]),
-                   "internal_sku": item[2], "reason_code": str(item[3])}
-                  for item in conn.execute("SELECT item_id,variation_id,internal_sku,reason_code FROM sales_inventory_order_items WHERE account_key=? AND order_id=? AND status<>'applied' ORDER BY item_id,variation_id", (account, order_id))]
+        columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(sales_inventory_order_items)").fetchall()}
+        projected = ("internal_sku", "units_per_sale", "issue_quantity", "packaging_id", "listing_key",
+                     "member_key", "plan_id", "snapshot_seq", "mapping_fingerprint", "sale_occurred_at",
+                     "cost_record_id", "unit_cost_amount", "cost_effective_at", "line_cost_amount", "cost_status")
+        select = ["item_id", "variation_id", "internal_sku", "reason_code", "status"]
+        select.extend(column if column in columns else f"NULL AS {column}" for column in projected if column != "internal_sku")
+        rows = conn.execute(
+            "SELECT " + ",".join(select) + " FROM sales_inventory_order_items "
+            "WHERE account_key=? AND order_id=? ORDER BY item_id,variation_id", (account, order_id),
+        ).fetchall()
+        keys = ["item_id", "variation_id", "internal_sku", "reason_code", "status", *[x for x in projected if x != "internal_sku"]]
+        item_facts = [{key: row[index] for index, key in enumerate(keys)} for row in rows]
+        issues = [{"item_id": fact["item_id"], "variation_id": fact["variation_id"],
+                   "internal_sku": fact["internal_sku"], "reason_code": fact["reason_code"]}
+                  for fact in item_facts if fact["status"] != "applied"]
         return {"status": str(row[0]), "reason_code": str(row[1]),
                 "applied_items": int(row[2]), "pending_items": int(row[3]), "review_items": int(row[4]),
-                "issues": issues}
+                "issues": issues, "items": item_facts}
 
     def query_shipments(self, account_key: str, *, statuses: Sequence[str] | None, workbench_only: bool,
                         date_from: str | None = None, date_to: str | None = None,

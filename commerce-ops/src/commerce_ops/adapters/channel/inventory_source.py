@@ -52,6 +52,15 @@ class ChannelInventorySource:
         method = getattr(self._store, "has_pending_job_for_sku", None)
         return bool(method(internal_sku)) if callable(method) else False
 
+    def get_confirmed_member_packaging(self, account_key: str, listing_key: str,
+                                       member_key: str):
+        method = getattr(self._store, "get_confirmed_member_packaging", None)
+        return method(account_key, listing_key, member_key) if callable(method) else None
+
+    def get_link_occupancy(self, account_key: str, listing_key: str, member_key: str):
+        method = getattr(self._store, "get_link_occupancy", None)
+        return method(account_key, listing_key, member_key) if callable(method) else None
+
     def read(self, account: object, listing: object, internal_sku: str) -> InventoryChannelRead:
         now = self._clock.now()
         adapter = self._adapters.get(account.channel)

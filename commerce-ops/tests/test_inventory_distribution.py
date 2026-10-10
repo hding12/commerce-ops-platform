@@ -14,10 +14,10 @@ from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead, InventoryChannelWrite
 from commerce_ops.application.channel.listings import ChannelListing, ListingMember
 from commerce_ops.application.channel.plans import ListingMode
-from commerce_ops.application.contracts import Capability, ConflictError, ExecutionContext, PermissionDeniedError, Source
+from commerce_ops.application.contracts import Capability, ConflictError, ExecutionContext, InvalidArgumentError, PermissionDeniedError, Source
 from commerce_ops.application.inventory.allocation_service import AllocationQueryService
 from commerce_ops.application.inventory.contracts import StocktakeLine, StocktakeRequest
-from commerce_ops.application.inventory.distribution import DistributionStatus, InventoryDistributionService
+from commerce_ops.application.inventory.distribution import DistributionLink, DistributionStatus, DistributionStep, InventoryDistributionService
 from commerce_ops.application.product.sku import SkuAllocationRequest, SkuGenerationBasis, SkuVariantRequest
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.cli import bootstrap
@@ -30,6 +30,18 @@ from commerce_ops.worker.inventory_distribution import InventoryDistributionWork
 
 NOW = datetime(2026, 10, 8, tzinfo=timezone.utc)
 PRODUCT = "product-distribution-test"
+
+
+def test_three_unit_pack_targets_are_converted_to_base_unit_deltas():
+    link = DistributionLink("SKU-1", "acct-1", "listing-1", "EXT-1", "EXT-V1", "variant-1",
+                            2, NOW, member_key="member-1", packaging_id="pack-3",
+                            plan_id="plan-1", snapshot_seq=1, units_per_sale=3)
+    increase = DistributionStep(0, link, target_quantity=4, quantity_delta=6)
+    decrease = DistributionStep(1, link, target_quantity=1, quantity_delta=-3)
+    assert (increase.target_quantity, increase.quantity_delta) == (4, 6)
+    assert (decrease.target_quantity, decrease.quantity_delta) == (1, -3)
+    with pytest.raises(InvalidArgumentError):
+        DistributionStep(2, link, target_quantity=3, quantity_delta=2)
 
 
 class AllowGate:
@@ -103,6 +115,21 @@ class LinkStore:
             return (self.listing,)
         return tuple(listing for account, listing in self.additional
                      if account.channel_account_key == account_key)
+
+    def get_confirmed_member_packaging(self, account_key, listing_key, member_key):
+        account_listings = [(self.account, self.listing), *self.additional]
+        matches = [(account, listing, member) for account, listing in account_listings
+                   if account.channel_account_key == account_key and listing.listing_key == listing_key
+                   for member in listing.members if member.member_key == member_key]
+        if len(matches) != 1:
+            return None
+        _account, listing, member = matches[0]
+        return {"internal_sku": member.internal_sku, "packaging_id": None,
+                "plan_id": listing.created_from_plan_id, "snapshot_seq": 1,
+                "units_per_sale": 1}
+
+    def get_link_occupancy(self, account_key, listing_key, member_key):
+        return None
 
 
 class ProductSource:
