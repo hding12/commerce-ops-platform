@@ -87,6 +87,49 @@ def finding_fail(code: str, message: str, *, internal_sku: str | None = None) ->
     return Finding(ok=False, code=code, message=message, internal_sku=internal_sku)
 
 
+def _member_sale_key(member: Any) -> tuple[str | None, str | None]:
+    """Return ``(variation key, scalar SKU)`` only for a valid sale member shape.
+
+    Fixed bundles have no scalar SKU or variant; their variation facts are keyed by
+    the frozen sale identity. Legacy inputs without packaging metadata remain valid
+    only when both scalar identifiers are present.
+    """
+    internal_sku = getattr(member, "internal_sku", None)
+    variant_key = getattr(member, "variant_key", None)
+    packaging_kind = getattr(member, "packaging_kind", None)
+    sale_identity = getattr(member, "sale_identity", None)
+    components = getattr(member, "components", ())
+    sale_key = getattr(member, "sale_key", None)
+
+    if packaging_kind == "fixed_bundle":
+        if (
+            internal_sku is not None
+            or variant_key is not None
+            or not isinstance(sale_identity, str)
+            or not sale_identity.strip()
+            or not isinstance(components, Sequence)
+            or isinstance(components, (str, bytes))
+            or not components
+            or (sale_key is not None and sale_key != sale_identity)
+        ):
+            return None, None
+        return sale_identity, None
+
+    if packaging_kind not in (None, "uniform"):
+        return None, None
+    if (
+        not isinstance(internal_sku, str)
+        or not internal_sku.strip()
+        or not isinstance(variant_key, str)
+        or not variant_key.strip()
+        or sale_identity is not None
+        or components
+        or (sale_key is not None and sale_key != internal_sku)
+    ):
+        return None, None
+    return internal_sku, internal_sku
+
+
 # ---------------------------------------------------------------------------
 # 官方类目/属性解析（schema 只来自官方响应）
 # ---------------------------------------------------------------------------
@@ -322,12 +365,26 @@ def check_required_attributes(
         results: list[Finding] = []
         for member in getattr(plan, "members", ()):
             values = dict(plan_attribute_values(plan))
+            sale_key, _ = _member_sale_key(member)
+            if sale_key is None:
+                results.append(
+                    finding_fail(
+                        "member_identity_invalid",
+                        "plan member must have a valid scalar SKU or fixed bundle sale identity",
+                    )
+                )
+                continue
             # Mercado 将 SIZE_GRID_ROW_ID 标为 read_only，因为它不是普通类目
-            # 属性；user_product 的单 SKU payload 却必须把它带到该 SKU 的
-            # item attributes。不要把这个特殊字段并入固定属性冲突检查。
-            variation_values = getattr(plan.content, "variation_attributes", {}).get(
-                member.internal_sku, {}
+            # 属性；user_product 的单 SKU / fixed-bundle payload 却必须把它带到
+            # 对应销售身份的 item attributes。不要把该特殊字段并入固定属性冲突检查。
+            variation_attributes = getattr(plan.content, "variation_attributes", {})
+            variation_values = (
+                variation_attributes.get(sale_key, {})
+                if isinstance(variation_attributes, Mapping)
+                else {}
             )
+            if not isinstance(variation_values, Mapping):
+                variation_values = {}
             values.update(
                 {
                     attr_id: value
@@ -502,6 +559,15 @@ def check_listing_mode_composition(plan: Any, official_attributes: Sequence[Any]
     mode = getattr(plan, "listing_mode", None)
     mode_token = mode.value if hasattr(mode, "value") else str(mode)
     members = getattr(plan, "members", None) or ()
+    for member in members:
+        sale_key, _ = _member_sale_key(member)
+        if sale_key is None:
+            findings.append(
+                finding_fail(
+                    "member_identity_invalid",
+                    "plan member must have a valid scalar SKU or fixed bundle sale identity",
+                )
+            )
     if mode_token == "one_listing_with_variations":
         if not variation_attribute_ids(official_attributes):
             findings.append(
@@ -569,23 +635,29 @@ def check_size_chart_requirement(
         row_values: list[tuple[str, str | None]] = []
         members = getattr(plan, "members", ()) or ()
         for member in members:
-            sku = getattr(member, "internal_sku", None)
-            if not isinstance(sku, str):
+            sale_key, scalar_sku = _member_sale_key(member)
+            if sale_key is None:
+                findings.append(
+                    finding_fail(
+                        "member_identity_invalid",
+                        "plan member must have a valid scalar SKU or fixed bundle sale identity",
+                    )
+                )
                 continue
-            attrs = variation_values.get(sku, {}) if isinstance(variation_values, Mapping) else {}
+            attrs = variation_values.get(sale_key, {}) if isinstance(variation_values, Mapping) else {}
             value = attrs.get("SIZE_GRID_ROW_ID") if isinstance(attrs, Mapping) else None
-            if value is None and len(members) == 1:
+            if value is None and len(members) == 1 and scalar_sku is not None:
                 value = plan_values.get("SIZE_GRID_ROW_ID")
-            row_values.append((sku, value))
+            row_values.append((scalar_sku, value))
         if not row_values:
-            row_values.append(("", plan_values.get("SIZE_GRID_ROW_ID")))
+            row_values.append((None, plan_values.get("SIZE_GRID_ROW_ID")))
         for sku, size_row in row_values:
             if not isinstance(size_row, str) or not size_row.strip():
                 findings.append(
                     finding_fail(
                         "size_grid_row_missing",
-                        "each size SKU must carry SIZE_GRID_ROW_ID",
-                        internal_sku=sku or None,
+                        "each size sale identity must carry SIZE_GRID_ROW_ID",
+                        internal_sku=sku,
                     )
                 )
                 continue
@@ -595,7 +667,7 @@ def check_size_chart_requirement(
                     finding_fail(
                         "size_grid_row_invalid",
                         "SIZE_GRID_ROW_ID must be '<grid_id>:<row>' with the plan grid id",
-                        internal_sku=sku or None,
+                        internal_sku=sku,
                     )
                 )
     findings.append(

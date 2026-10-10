@@ -722,10 +722,14 @@ class ListingContentView(Protocol):
 
 @runtime_checkable
 class PlanMemberView(Protocol):
-    """``commerce_ops`` ``PlanMember`` 读面。"""
+    """``commerce_ops`` ``PlanMember`` 读面；固定组合使用 sale_identity 和 components。"""
 
-    internal_sku: str
-    variant_key: str
+    internal_sku: str | None
+    variant_key: str | None
+    sale_identity: str | None
+    packaging_kind: str
+    components: Sequence[Any]
+    sale_key: str
     price_clp: int
     publish_quantity: int
     units_per_sale: int
@@ -753,12 +757,16 @@ class ListingPlanView(Protocol):
 
 @runtime_checkable
 class ListingMemberView(Protocol):
-    """``commerce_ops`` ``ListingMember`` 读面。"""
+    """``commerce_ops`` ``ListingMember`` 读面；固定组合没有虚拟 SKU/variant。"""
 
     member_key: str
     product_key: str
-    variant_key: str
-    internal_sku: str
+    variant_key: str | None
+    internal_sku: str | None
+    sale_identity: str | None
+    packaging_kind: str
+    components: Sequence[Any]
+    sale_key: str
     seller_sku: str | None
     external_variant_id: str | None
 

@@ -38,7 +38,11 @@ from mercado_ops.adapters.v2 import (
 from mercado_ops.adapters.v2 import rules
 from mercado_ops.adapters.v2._clean import canonical_json_bytes
 from mercado_ops.adapters.v2.client import MeliClient, extract_error_cause_codes, extract_error_identifier
-from mercado_ops.adapters.v2.contracts import CategoryAttribute
+from mercado_ops.adapters.v2.contracts import (
+    CategoryAttribute,
+    ListingMemberView,
+    PlanMemberView,
+)
 from mercado_ops.adapters.v2.errors import ErrorScope
 from mercado_ops.adapters.v2.transport import HttpFailure
 from mercado_ops.adapters.v2.sanitize import (
@@ -122,10 +126,17 @@ class FakeAccount:
 class FakeMember:
     member_key: str
     product_key: str = "prod-1"
-    variant_key: str = "rojo"
-    internal_sku: str = "sku-1"
+    variant_key: str | None = "rojo"
+    internal_sku: str | None = "sku-1"
     seller_sku: str | None = None
     external_variant_id: str | None = None
+    sale_identity: str | None = None
+    packaging_kind: str = "uniform"
+    components: Sequence[Any] = ()
+
+    @property
+    def sale_key(self) -> str:
+        return self.sale_identity if self.packaging_kind == "fixed_bundle" else self.internal_sku
 
 
 @dataclass(frozen=True)
@@ -157,12 +168,19 @@ class FakeContent:
 
 @dataclass(frozen=True)
 class FakePlanMember:
-    internal_sku: str
-    variant_key: str
+    internal_sku: str | None
+    variant_key: str | None
     price_clp: int = 19990
     publish_quantity: int = 5
     units_per_sale: int = 1
     seller_sku: str | None = None
+    sale_identity: str | None = None
+    packaging_kind: str = "uniform"
+    components: Sequence[Any] = ()
+
+    @property
+    def sale_key(self) -> str:
+        return self.sale_identity if self.packaging_kind == "fixed_bundle" else self.internal_sku
 
 
 @dataclass(frozen=True)
@@ -844,6 +862,146 @@ class TestPreflight:
             and "SIZE_GRID_ROW_ID" in finding.message
             for finding in findings
         )
+
+    def test_fixed_bundle_user_product_preflight_and_publish_use_sale_identity(self) -> None:
+        bundle_identity = "sale-pack-red"
+        components = (
+            {"internal_sku": "sku-red", "quantity": 1},
+            {"internal_sku": "sku-blue", "quantity": 1},
+        )
+        bundle_member = FakePlanMember(
+            internal_sku=None,
+            variant_key=None,
+            price_clp=25990,
+            publish_quantity=2,
+            units_per_sale=2,
+            sale_identity=bundle_identity,
+            packaging_kind="fixed_bundle",
+            components=components,
+        )
+        bundle_plan = default_plan(
+            members=(bundle_member,),
+            account_config_snapshot={
+                "listing_type_id": "gold_pro",
+                "publishing_model": "user_product",
+            },
+            content=FakeContent(
+                category_id="MLC412051",
+                title="Pack Poncho",
+                description="Bundle test",
+                attributes={
+                    "BRAND": "Generica",
+                    "MODEL": "Pack Poncho",
+                    "GENDER": "Hombre",
+                    "SIZE_GRID_ID": "5682895",
+                },
+                variation_attributes={
+                    bundle_identity: {
+                        "COLOR": "Rojo",
+                        "SIZE": "M",
+                        "SIZE_GRID_ROW_ID": "5682895:1",
+                    },
+                    # A physical component must never be used as the bundle's sales key.
+                    "sku-red": {
+                        "COLOR": "Azul", "SIZE": "NOT-A-SIZE",
+                        "SIZE_GRID_ROW_ID": "999:2",
+                    },
+                },
+            ),
+        )
+        account_response = {**USERS_ME, "tags": ["user_product_seller"]}
+        response = {
+            "id": "MLC0000000000",
+            "status": "active",
+            "variations": [{
+                "id": "bundle-variant-1",
+                "attribute_combinations": [
+                    {"id": "COLOR", "value_name": "Rojo"},
+                    {"id": "SIZE", "value_name": "M"},
+                ],
+            }],
+        }
+        transport = make_transport(responses=[
+            (200, {}, account_response),
+            (200, {}, CATEGORY_PONCHOS),
+            (200, {}, [*ATTRIBUTES_PONCHOS,
+                       {"id": "SIZE_GRID_ROW_ID", "tags": {"read_only": True}}]),
+            (200, {}, response),
+        ])
+        adapter = make_adapter(transport)
+        preflight = adapter.preflight(FakeAccount(), bundle_plan)
+        assert preflight.ok, [(item.check, item.ok, item.message) for item in preflight.items]
+        assert isinstance(bundle_member, PlanMemberView)
+        assert bundle_member.sale_key == bundle_identity
+
+        listing_member = FakeMember(
+            member_key="bundle-member",
+            variant_key=None,
+            internal_sku=None,
+            sale_identity=bundle_identity,
+            packaging_kind="fixed_bundle",
+            components=components,
+        )
+        listing = FakeListing(members=(listing_member,))
+        assert isinstance(listing_member, ListingMemberView)
+        payload_doc = {
+            "category_id": "MLC412051",
+            "title": "Pack Poncho",
+            "listing_type_id": "gold_pro",
+            "currency_id": "CLP",
+            "condition": "new",
+            "pictures": [{"source": "https://images.example.test/bundle-hero.jpg"}],
+            "attributes": [
+                {"id": "BRAND", "value_name": "Generica"},
+                {"id": "MODEL", "value_name": "Pack Poncho"},
+                {"id": "GENDER", "value_name": "Hombre"},
+                {"id": "SIZE_GRID_ID", "value_name": "5682895"},
+            ],
+            "variations": [{
+                "attribute_combinations": [
+                    {"id": "COLOR", "value_name": "Rojo"},
+                    {"id": "SIZE", "value_name": "M"},
+                ],
+                "price": 25990,
+                "available_quantity": 2,
+                "picture_ids": ["bundle-picture-1"],
+            }],
+        }
+        result = adapter.publish(FakeAccount(), listing, FakePayload(payload_bytes(payload_doc)))
+        assert result.external_listing_id == "MLC0000000000"
+        assert result.external_variant_ids == {"bundle-member": "bundle-variant-1"}
+        assert len(transport.calls) == 4
+        assert transport.calls[-1]["method"] == "POST"
+        sent = json.loads(transport.calls[-1]["body"])
+        assert len(sent["variations"]) == 1
+        assert sent["variations"][0]["price"] == 25990
+        assert sent["variations"][0]["available_quantity"] == 2
+        assert sent["variations"][0]["attribute_combinations"] == payload_doc["variations"][0]["attribute_combinations"]
+        assert sent["pictures"] == payload_doc["pictures"]
+        assert all(attribute["id"] != "SELLER_SKU" for attribute in sent["attributes"])
+        assert "seller_custom_field" not in sent["variations"][0]
+
+    def test_missing_scalar_ids_are_valid_only_for_fixed_bundle_shape(self) -> None:
+        valid_bundle = FakePlanMember(
+            internal_sku=None,
+            variant_key=None,
+            sale_identity="sale-pack-red",
+            packaging_kind="fixed_bundle",
+            components=(
+                {"internal_sku": "sku-red", "quantity": 1},
+                {"internal_sku": "sku-blue", "quantity": 1},
+            ),
+        )
+        invalid_member = FakePlanMember(internal_sku=None, variant_key=None)
+        assert isinstance(valid_bundle, PlanMemberView)
+        findings = rules.check_listing_mode_composition(
+            default_plan(members=(valid_bundle,)), ATTRIBUTES_PONCHOS
+        )
+        assert not any(item.code == "member_identity_invalid" for item in findings)
+        findings = rules.check_listing_mode_composition(
+            default_plan(members=(invalid_member,)), ATTRIBUTES_PONCHOS
+        )
+        assert any(item.code == "member_identity_invalid" and not item.ok for item in findings)
 
     def test_size_grid_required_domain_missing_grid_fails(self) -> None:
         plan = default_plan()
