@@ -1,0 +1,169 @@
+"""渠道销售包装浏览器合成 fixture。
+
+它复用 channel/browser_fixture 的真实临时 SQLite、Product/库存查询、计划与售价
+Application 服务、假渠道 Adapter；只有包装目录读取是合成响应。浏览器可在单件、
+3 件装与 5 件装之间切换，并分别核对售价作用域和绑定主图。此 fixture 不是销售包装
+服务一致性测试，也不会请求真实平台。
+
+启动：
+
+    uv run --project commerce-ops python \
+      commerce-ops/tests/support/sales_packaging_channel_fixture.py --port 8897
+
+打开 http://127.0.0.1:8897/channel/plans/new 。
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import sys
+from pathlib import Path
+from typing import Any
+
+_TEST_ROOT = Path(__file__).resolve().parents[1]
+if str(_TEST_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TEST_ROOT))
+
+from commerce_ops.application.contracts import Capability, ExecutionContext, InvalidStateError  # noqa: E402
+from commerce_ops.web import FixedUserAccessResolver, create_app  # noqa: E402
+from fixtures.channel import browser_fixture as channel_fixture  # noqa: E402
+
+
+class SyntheticPackagingService:
+    """仅供此 fixture 使用的包装只读目录；售价/计划仍走真实 Application 服务。"""
+
+    _ITEMS = (
+        {
+            "packaging_id": "pkg-rojas-3",
+            "product_key": channel_fixture.PRODUCT_ROJAS,
+            "units_per_sale": 3,
+            "internal_skus": [channel_fixture.SKU_STD, channel_fixture.SKU_ROJ],
+            "hero_version_id": channel_fixture.HERO_ML_1,
+            "active": True,
+            "version": 1,
+        },
+        {
+            "packaging_id": "pkg-rojas-5",
+            "product_key": channel_fixture.PRODUCT_ROJAS,
+            "units_per_sale": 5,
+            "internal_skus": [channel_fixture.SKU_STD, channel_fixture.SKU_ROJ],
+            "hero_version_id": channel_fixture.HERO_PARIS_1,
+            "active": True,
+            "version": 1,
+        },
+    )
+
+    def list(self, product_key: object, context: ExecutionContext) -> dict[str, object]:
+        if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.READ):
+            raise InvalidStateError("fixture packaging read requires a reader context")
+        key = str(product_key)
+        revision = {
+            channel_fixture.PRODUCT_ROJAS: channel_fixture.REVISION_ROJAS,
+            channel_fixture.PRODUCT_NEGRA: channel_fixture.REVISION_NEGRA,
+        }.get(key)
+        if revision is None:
+            return {
+                "product_key": key,
+                "current_product_revision_id": "rev-unknown",
+                "items": [],
+                "unit_basis_blocked_reason": "unit_basis_unknown",
+                "unit_basis_confirmation_required": True,
+                "base_unit_confirmation_required": True,
+                "can_write": False,
+            }
+        items = []
+        if key == channel_fixture.PRODUCT_ROJAS:
+            for template in self._ITEMS:
+                item = dict(template)
+                item.update({
+                    "unit_basis_revision_id": revision,
+                    "basis_evidence": {
+                        "basis": "one inventory unit represents one item",
+                        "source": "user_confirmation",
+                        "actor": "synthetic-fixture",
+                        "product_revision_id": revision,
+                        "confirmed_at": "2026-09-01T12:00:00+00:00",
+                    },
+                })
+                items.append(item)
+        return {
+            "product_key": key,
+            "current_product_revision_id": revision,
+            "items": items,
+            "unit_basis_blocked_reason": None,
+            "unit_basis_confirmation_required": False,
+            "base_unit_confirmation_required": False,
+            "can_write": context.has_capability(Capability.PRODUCT_WRITE),
+        }
+
+    def save(self, *args: Any, **kwargs: Any) -> dict[str, object]:
+        raise InvalidStateError("packaging writes are disabled in the channel browser fixture")
+
+    def set_active(self, *args: Any, **kwargs: Any) -> dict[str, object]:
+        raise InvalidStateError("packaging writes are disabled in the channel browser fixture")
+
+
+def build_fixture(*, port: int = 8897, actor: str = "peter") -> tuple[Any, Any]:
+    channel_fixture.validate_fixture_environment()
+    composition = channel_fixture.build_fixture_composition()
+    packagings = SyntheticPackagingService()
+
+    # 3037363+ 的真实 ChannelCommandService 从这同一只读合同复核包装 Revision、
+    # SKU、Hero 与版本；旧单件 seed 和浏览器写入继续使用真实 command/store。
+    if not hasattr(composition.commands, "_sales_packaging"):
+        composition.close()
+        raise RuntimeError("channel fixture requires the packaging-aware ChannelCommandService")
+    composition.commands._sales_packaging = packagings
+
+    # 为 3/5 件装写入不同的合成价格；原有单件价格不覆盖、不复用。
+    for packaging_id, amount in (("pkg-rojas-3", 23990), ("pkg-rojas-5", 37990)):
+        composition.commands.set_channel_price(
+            channel_fixture._ctx("bob", idempotency_key=f"fixture-price-{packaging_id}"),
+            channel_account_key=channel_fixture.ACCOUNT_ML,
+            internal_sku=channel_fixture.SKU_STD,
+            amount=amount,
+            note="合成包装售价，仅用于浏览器验收",
+            product_key=channel_fixture.PRODUCT_ROJAS,
+            packaging_id=packaging_id,
+        )
+
+    app = create_app(
+        resolve_user_role=FixedUserAccessResolver(channel_fixture.DEMO_USERS),
+        csrf_secret=channel_fixture.FIXTURE_CSRF_SECRET,
+        trusted_proxy_hosts={"testserver", "127.0.0.1", "::1"},
+        allowed_hosts={
+            "127.0.0.1", "::1", "localhost", "testserver",
+            f"127.0.0.1:{port}", f"[::1]:{port}", f"localhost:{port}",
+        },
+        channel_services=composition.channel_bundle(),
+        product_catalog=composition.product_catalog,
+        media_services=composition.media_bundle(),
+        sales_packaging=packagings,
+    )
+    app = channel_fixture.demo_identity_app(app, actor=actor)
+    return composition, app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8897)
+    parser.add_argument("--actor", choices=tuple(channel_fixture.DEMO_USERS), default="peter")
+    args = parser.parse_args()
+    channel_fixture.validate_loopback_host(args.host)
+    composition, app = build_fixture(port=args.port, actor=args.actor)
+    atexit.register(composition.close)
+    import uvicorn
+
+    print("包装配置列表为合成 read-only fixture；Mercado fake Adapter、Plan/Price Application 与 SQLite 均为测试实现。")
+    print("商品、SKU、库存、Hero 和原单件价格均由既有合成 channel fixture 提供。")
+    print(f"打开：http://{args.host}:{args.port}/channel/plans/new")
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    finally:
+        composition.close()
+
+
+if __name__ == "__main__":
+    main()
