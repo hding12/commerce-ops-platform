@@ -127,6 +127,22 @@ def _same_request(left: InventoryDistribution, right: InventoryDistribution) -> 
     return targets(left) == targets(right)
 
 
+def _pending_channel_job_blocks_sku(conn: sqlite3.Connection, internal_sku: str) -> bool:
+    """Treat unresolved fixed-bundle jobs as blockers for each real component SKU."""
+    return conn.execute(
+        "SELECT 1 FROM channel_jobs j "
+        "JOIN submissions s ON s.submission_id=j.submission_id "
+        "LEFT JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key "
+        "AND m.listing_key=s.listing_key "
+        "LEFT JOIN fixed_bundle_listing_members bm ON bm.channel_account_key=s.channel_account_key "
+        "AND bm.listing_key=s.listing_key "
+        "WHERE j.status IN ('pending','running','unknown') AND (m.internal_sku=? OR EXISTS ("
+        "SELECT 1 FROM json_each(bm.components_json) c "
+        "WHERE json_extract(c.value,'$.internal_sku')=?)) LIMIT 1",
+        (internal_sku, internal_sku),
+    ).fetchone() is not None
+
+
 class SQLiteInventoryDistributionStore:
     """分配同步 Store；计划、步骤、占用历史和 audit_events 共用一个 SQLite 事务。"""
 
@@ -264,15 +280,7 @@ class SQLiteInventoryDistributionStore:
                             raise ConflictError("another distribution is unresolved for this sku",
                                                 details={"field": "internal_sku", "reason": "distribution_pending"})
                     for step in item.steps:
-                        blocker = conn.execute(
-                            "SELECT 1 FROM channel_jobs j "
-                            "JOIN submissions s ON s.submission_id=j.submission_id "
-                            "JOIN channel_listing_members m ON m.channel_account_key=s.channel_account_key "
-                            "AND m.listing_key=s.listing_key "
-                            "WHERE m.internal_sku=? AND j.status IN ('pending','running','unknown') LIMIT 1",
-                            (item.internal_sku,),
-                        ).fetchone()
-                        if blocker is not None:
+                        if _pending_channel_job_blocks_sku(conn, item.internal_sku):
                             raise ConflictError("an existing channel job is unresolved for this sku",
                                                 details={"field": "internal_sku", "reason": "channel_job_pending"})
                 for item_index, item in enumerate(current.items):

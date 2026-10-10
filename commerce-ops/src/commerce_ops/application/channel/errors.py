@@ -166,9 +166,15 @@ class ChannelError:
     code: str | None = None
     details: Mapping[str, Any] | None = None
     occurred_at: datetime | None = None
+    no_remote_side_effect: bool = False
 
     def __post_init__(self) -> None:
         kind = parse_failure_kind(self.kind)
+        if type(self.no_remote_side_effect) is not bool:
+            raise InvalidArgumentError(
+                "side effect evidence must be boolean",
+                details={"field": "no_remote_side_effect", "reason": "invalid_type"},
+            )
         message = clean_optional_free_text(self.message, field="message", max_length=2000)
         if message is None:
             raise InvalidArgumentError(
@@ -215,4 +221,5 @@ class ChannelError:
             "message": self.message,
             "details": dict(self.details),
             "occurred_at": to_iso8601(self.occurred_at),
+            "no_remote_side_effect": self.no_remote_side_effect,
         }

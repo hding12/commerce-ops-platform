@@ -409,6 +409,7 @@ def _channel_error_from_doc(doc: Mapping[str, Any]) -> ChannelError:
         code=doc.get("code"),
         details=doc.get("details"),
         occurred_at=_iso_to_aware(doc.get("occurred_at")),
+        no_remote_side_effect=doc.get("no_remote_side_effect", False),
     )
 
 

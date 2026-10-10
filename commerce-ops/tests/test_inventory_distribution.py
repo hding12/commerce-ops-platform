@@ -23,7 +23,9 @@ from commerce_ops.application.product.sku import SkuAllocationRequest, SkuGenera
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.cli import bootstrap
 from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteReconciliationRepository
-from commerce_ops.infrastructure.sqlite.inventory_distribution_store import SQLiteInventoryDistributionStore
+from commerce_ops.infrastructure.sqlite.inventory_distribution_store import (
+    SQLiteInventoryDistributionStore, _pending_channel_job_blocks_sku,
+)
 from commerce_ops.infrastructure.sqlite._time import encode_datetime
 from commerce_ops.infrastructure.sqlite.channel_repository import _inventory_distribution_blocks_skus
 from commerce_ops.infrastructure.sqlite.reallocation_store import SQLiteReallocationStore
@@ -253,6 +255,26 @@ def test_channel_publisher_pending_lock_is_per_sku_and_fails_closed_on_corruptio
     connection.execute("INSERT INTO inventory_distributions VALUES (?,?)", ("QUEUED", "not-json"))
     assert _inventory_distribution_blocks_skus(connection, ["SKU-OTHER"])
     connection.close()
+
+
+def test_pending_fixed_bundle_channel_job_blocks_each_component_sku():
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        "CREATE TABLE channel_jobs(job_id TEXT, submission_id TEXT, status TEXT);"
+        "CREATE TABLE submissions(submission_id TEXT, channel_account_key TEXT, listing_key TEXT);"
+        "CREATE TABLE channel_listing_members(channel_account_key TEXT, listing_key TEXT, internal_sku TEXT);"
+        "CREATE TABLE fixed_bundle_listing_members(channel_account_key TEXT, listing_key TEXT, components_json TEXT);"
+        "INSERT INTO channel_jobs VALUES('job-bundle','sub-bundle','pending');"
+        "INSERT INTO submissions VALUES('sub-bundle','acct-1','bundle-listing');"
+        "INSERT INTO fixed_bundle_listing_members VALUES('acct-1','bundle-listing',"
+        "'[ {\"internal_sku\": \"SKU-A\", \"quantity\": 2}, {\"internal_sku\": \"SKU-B\", \"quantity\": 1} ]');"
+    )
+    try:
+        assert _pending_channel_job_blocks_sku(connection, "SKU-A")
+        assert _pending_channel_job_blocks_sku(connection, "SKU-B")
+        assert not _pending_channel_job_blocks_sku(connection, "SKU-C")
+    finally:
+        connection.close()
 
 
 def test_needs_review_status_preserves_other_sku_unknown():

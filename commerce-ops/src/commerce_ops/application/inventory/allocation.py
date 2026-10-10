@@ -171,11 +171,13 @@ class OccupancyChangeStatus(StrEnum):
     DRAFT = "draft"
     CONFIRMED = "confirmed"
     QUEUED = "queued"
+    RESERVED = "reserved"
     CANCELLED = "cancelled"
     SUCCEEDED = "succeeded"
     UNKNOWN = "unknown"
     FAILED = "failed"
     NEEDS_REVIEW = "needs_review"
+    RELEASED_NO_SIDE_EFFECT = "released_no_side_effect"
 
     @classmethod
     def parse(cls, token: object) -> "OccupancyChangeStatus":
@@ -557,8 +559,14 @@ _OCCUPANCY_CHANGE_TRANSITIONS: dict[OccupancyChangeStatus, frozenset[OccupancyCh
             OccupancyChangeStatus.UNKNOWN,
             OccupancyChangeStatus.FAILED,
             OccupancyChangeStatus.CANCELLED,
+            OccupancyChangeStatus.RESERVED,
         }
     ),
+    OccupancyChangeStatus.RESERVED: frozenset({
+        OccupancyChangeStatus.SUCCEEDED,
+        OccupancyChangeStatus.UNKNOWN,
+        OccupancyChangeStatus.RELEASED_NO_SIDE_EFFECT,
+    }),
     OccupancyChangeStatus.UNKNOWN: frozenset(
         {
             OccupancyChangeStatus.SUCCEEDED,
@@ -570,6 +578,7 @@ _OCCUPANCY_CHANGE_TRANSITIONS: dict[OccupancyChangeStatus, frozenset[OccupancyCh
     OccupancyChangeStatus.FAILED: frozenset(),
     OccupancyChangeStatus.CANCELLED: frozenset(),
     OccupancyChangeStatus.NEEDS_REVIEW: frozenset(),
+    OccupancyChangeStatus.RELEASED_NO_SIDE_EFFECT: frozenset(),
 }
 
 

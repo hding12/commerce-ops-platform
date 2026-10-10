@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
@@ -435,11 +435,12 @@ def evaluate_send_gate(
                 return _block(SendBlockReason.PRICE_CHANGED)
         available = availability or {}
         for member in members:
-            result = available.get(member.internal_sku)
-            if result is None:
-                return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
-            if not availability_has_enough(result, member.required_base_units):
-                return _block(SendBlockReason.STOCK_UNAVAILABLE)
+            for internal_sku, required_units in member.required_inventory().items():
+                result = available.get(internal_sku)
+                if result is None:
+                    return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
+                if not availability_has_enough(result, required_units):
+                    return _block(SendBlockReason.STOCK_UNAVAILABLE)
     return None
 
 
@@ -486,14 +487,18 @@ def build_occupancy_effects(
                 "submission listing does not match its plan",
                 details={"field": "listing_key", "reason": "submission_listing_binding"},
             )
+    by_sku: dict[str, int] = {}
+    for member in members:
+        for internal_sku, base_units in member.required_inventory().items():
+            by_sku[internal_sku] = by_sku.get(internal_sku, 0) + base_units
     return tuple(
         SkuOccupancyEffect(
-            internal_sku=member.internal_sku,
+            internal_sku=internal_sku,
             channel_account_key=submission.channel_account_key,
-            base_units=member.required_base_units,
+            base_units=base_units,
             kind=effect,
         )
-        for member in members
+        for internal_sku, base_units in sorted(by_sku.items())
     )
 
 
@@ -510,10 +515,15 @@ class ExecutionDecision:
     error: ChannelError | None = None
     uncertain_reason: UncertainReason | None = None
     note: str | None = None
+    no_remote_side_effect_proven: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome, AttemptOutcome):
             raise TypeError("outcome must be an AttemptOutcome")
+        if type(self.no_remote_side_effect_proven) is not bool:
+            raise TypeError("no_remote_side_effect_proven must be a bool")
+        if self.no_remote_side_effect_proven and self.outcome is not AttemptOutcome.FAILED:
+            raise TypeError("side effect release proof requires a failed decision")
         if self.outcome is AttemptOutcome.FAILED and not isinstance(self.error, ChannelError):
             raise TypeError("failed decision requires a ChannelError")
         if self.outcome is AttemptOutcome.UNKNOWN and not isinstance(
@@ -570,6 +580,7 @@ def _duck_channel_error(exc: BaseException) -> ChannelError | None:
             code=code,
             details=dict(details) if details is not None else None,
             occurred_at=occurred_at,
+            no_remote_side_effect=getattr(candidate, "no_remote_side_effect", False),
         )
     except Exception:  # noqa: BLE001 —— 镜像形态不完整时按无法分类处理
         return None
@@ -1107,26 +1118,25 @@ class ChannelWorker:
             if members is None:
                 return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
             for member in members:
-                if member.packaging_kind == "fixed_bundle":
-                    continue
-                if plan.packaging_id is None:
-                    records = tuple(self._store.list_price_records(
-                        submission.channel_account_key, member.internal_sku
-                    ))
-                else:
-                    records = tuple(self._store.list_price_records(
-                        submission.channel_account_key, member.internal_sku, plan.packaging_id
-                    ))
-                if records:
-                    prices[member.internal_sku] = records[-1]
-            for member in members:
-                try:
-                    result = self._availability.check_available_units(member.internal_sku)
-                except Exception:  # noqa: BLE001 —— fail-closed：来源不可用按阻止处理
-                    return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
-                if not isinstance(result, InventoryAvailability):
-                    return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
-                availability[member.internal_sku] = result
+                if member.internal_sku is not None:
+                    if plan.packaging_id is None:
+                        records = tuple(self._store.list_price_records(
+                            submission.channel_account_key, member.internal_sku
+                        ))
+                    else:
+                        records = tuple(self._store.list_price_records(
+                            submission.channel_account_key, member.internal_sku, plan.packaging_id
+                        ))
+                    if records:
+                        prices[member.internal_sku] = records[-1]
+                for internal_sku in member.required_inventory():
+                    try:
+                        result = self._availability.check_available_units(internal_sku)
+                    except Exception:  # noqa: BLE001 —— fail-closed：来源不可用按阻止处理
+                        return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
+                    if not isinstance(result, InventoryAvailability):
+                        return _block(SendBlockReason.INVENTORY_UNAVAILABLE)
+                    availability[internal_sku] = result
         return evaluate_send_gate(
             account=account,
             submission=submission,
@@ -1230,8 +1240,10 @@ class ChannelWorker:
     ) -> None:
         adapter = self._adapter_for(submission.channel)
         started_at = at
+        adapter_invoked = False
         try:
             if is_description_payload(submission.payload):
+                adapter_invoked = True
                 result = self._write_description(adapter, account, listing, submission)
             elif _is_forbidden_delete_submission(submission):
                 delete_method = getattr(adapter, "delete_forbidden_listing", None)
@@ -1240,8 +1252,10 @@ class ChannelWorker:
                         "the channel adapter does not support controlled forbidden deletion",
                         details={"field": "adapter", "reason": "forbidden_delete_unsupported"},
                     )
+                adapter_invoked = True
                 result = delete_method(account, listing, submission.payload)
             elif submission.operation is SubmissionOperation.PUBLISH:
+                adapter_invoked = True
                 result = adapter.publish(account, listing, submission.payload)
             elif submission.operation is SubmissionOperation.UPDATE:
                 if _payload_has_deleted_field(submission):
@@ -1249,6 +1263,7 @@ class ChannelWorker:
                         "ordinary listing updates cannot carry deletion fields",
                         details={"field": "payload", "reason": "forbidden_delete_requires_admin_workflow"},
                     )
+                adapter_invoked = True
                 result = adapter.update(account, listing, submission.payload)
             else:
                 raise InvalidStateError(
@@ -1257,6 +1272,16 @@ class ChannelWorker:
                 )
         except Exception as exc:  # noqa: BLE001 —— Adapter 接缝统一分类
             decision = classify_execution_failure(exc)
+            if decision.outcome is AttemptOutcome.FAILED and decision.error is not None:
+                proven = decision.error.no_remote_side_effect or not adapter_invoked
+                if proven and not decision.error.no_remote_side_effect:
+                    decision = replace(
+                        decision,
+                        error=replace(decision.error, no_remote_side_effect=True),
+                        no_remote_side_effect_proven=True,
+                    )
+                elif proven:
+                    decision = replace(decision, no_remote_side_effect_proven=True)
             self._finalize_send_decision(
                 submission, job, listing, plan, ctx,
                 started_at=started_at, finished_at=at, decision=decision,
@@ -1413,7 +1438,19 @@ class ChannelWorker:
         )
         final_submission = submission.fail(attempt)
         final_job = job.fail(at=finished_at)
-        self._store.finalize_execution(submission=final_submission, job=final_job)
+        failed_effect = (
+            OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT
+            if decision.no_remote_side_effect_proven
+            else OccupancyEffectKind.MARK_UNKNOWN
+        )
+        effects = (
+            build_occupancy_effects(submission, plan, failed_effect, listing)
+            if submission.operation is SubmissionOperation.PUBLISH
+            else ()
+        )
+        self._store.finalize_execution(
+            submission=final_submission, job=final_job, occupancy_effects=effects
+        )
         if decision.error is not None and decision.error.is_global:
             # 全局失败（账号/鉴权/限流/渠道不可用）：同计划其余未发送项保持 BLOCKED。
             self._block_plan_siblings(ctx, submission, plan, decision.error.message, at=finished_at)

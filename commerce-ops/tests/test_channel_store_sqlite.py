@@ -667,7 +667,7 @@ def test_sqlite_finalize_scopes_expected_effects_to_persisted_listing_member(
 def test_store_per_sku_single_document_fail_closed(db_path: str) -> None:
     """多成员 per-sku 传单文档 → fail-closed（稳定 invalid_argument，零写入）；
     改用逐 Listing payload 集后正常确认。"""
-    _, store = build_env(db_path)
+    _, store = build_env(db_path, on_hand={_SKU: 10, _SKU2: 10})
     svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
     writer = ctx_writer()
     members = (make_member(_SKU), make_member(_SKU2, price=9990))
@@ -708,6 +708,36 @@ def test_store_per_sku_single_document_fail_closed(db_path: str) -> None:
     assert {s.listing_key for s in ok.submissions} == {
         "lst-plan-psk-single-sku-1", "lst-plan-psk-single-sku-2"
     }
+    # Each listing is a strict one-member projection of the multi-SKU plan.
+    # Claim and settle both through the SQLite store to protect legacy per-SKU sends.
+    for index, confirmed_submission in enumerate(ok.submissions, 1):
+        queued = store.get_submission(confirmed_submission.submission_id)
+        (pending_job,) = store.list_jobs_for_submission(queued.submission_id)
+        started = t(20 + index)
+        store.claim_send(pending_job.start(at=started), queued.send_started(at=started))
+        sending = store.get_submission(queued.submission_id)
+        running = store.get_job(pending_job.job_id)
+        plan = store.get_plan(ok.plan.plan_id)
+        listing = store.get_listing(_ACCOUNT, sending.listing_key)
+        succeeded = sending.succeed(
+            make_attempt(sending, ch.AttemptKind.SEND, ch.AttemptOutcome.SUCCEEDED,
+                         sec=30 + index)
+        )
+        listing_after = listing.record_external_ids(
+            external_listing_id=f"EXT-LEGACY-{index}",
+            external_variant_ids={member.member_key: f"EV-{index}" for member in listing.members},
+            recorded_at=t(30 + index),
+        )
+        effects = build_occupancy_effects(
+            sending, plan, OccupancyEffectKind.CONFIRM, listing
+        )
+        assert len(effects) == 1
+        store.finalize_execution(
+            submission=succeeded, job=running.succeed(at=t(30 + index)),
+            listing=listing_after, occupancy_effects=effects,
+        )
+        assert store.get_submission(sending.submission_id).status is ch.SubmissionStatus.SUCCEEDED
+        assert occupancy(db_path, effects[0].internal_sku) == (effects[0].base_units, 0)
 
 
 def occupancy(db_path: str, sku: str = _SKU, account: str = _ACCOUNT) -> tuple[int, int]:
@@ -1128,7 +1158,7 @@ def test_worker_publish_mainline_with_real_sqlite_store(db_path: str) -> None:
     # 占用与终态同事务落库：confirmed 5 / unknown 0；change 历史恰一条 succeeded。
     assert occupancy(db_path) == (5, 0)
     change_id = change_id_for(submission_id, _SKU, _ACCOUNT)
-    assert change_history(db_path, change_id) == [("succeeded", 5, 0)]
+    assert change_history(db_path, change_id) == [("reserved", 0, 5), ("succeeded", 5, 0)]
     # 冻结 payload 逐字节发送、不二次执行、可用量随占用消耗。
     name, acct, key, payload = bundle.adapter.calls[0]
     assert name == "publish" and payload is not None
@@ -1209,7 +1239,7 @@ def test_finalize_replay_with_drifted_content_conflicts_without_changes(db_path:
     assert store.get_job(result.jobs[0].job_id) == final_job
     assert store.get_listing(_ACCOUNT, final_sub.listing_key) == final_listing
     assert occupancy(db_path) == (5, 0)
-    assert history_count(db_path) == 1
+    assert history_count(db_path) == 2
     assert len(final_sub.attempts) == 1
 
 
@@ -1264,7 +1294,7 @@ def test_timeout_unknown_then_reconcile_confirms_same_change_history(db_path: st
     assert submission.attempts[0].uncertain_reason is ch.UncertainReason.TIMEOUT
     change_id = change_id_for(submission_id, _SKU, _ACCOUNT)
     assert occupancy(db_path) == (0, 5)  # 安全占用：unknown 5
-    assert change_history(db_path, change_id) == [("unknown", 0, 5)]
+    assert change_history(db_path, change_id) == [("reserved", 0, 5), ("unknown", 0, 5)]
 
     # UNKNOWN 不自动重发。
     assert worker.run_once() is False
@@ -1282,11 +1312,12 @@ def test_timeout_unknown_then_reconcile_confirms_same_change_history(db_path: st
     assert store.get_listing(_ACCOUNT, submission.listing_key).external_listing_id == "EXT-1"
     assert occupancy(db_path) == (5, 0)
     assert change_history(db_path, change_id) == [
+        ("reserved", 0, 5),
         ("unknown", 0, 5),
         ("succeeded", 5, 0),
     ]
     assert worker.run_once() is False
-    assert history_count(db_path) == 2
+    assert history_count(db_path) == 3
 
 
 def test_legacy_unknown_reconcile_preserves_proven_aggregate_without_attribution(
@@ -1493,11 +1524,11 @@ def test_claim_send_same_sku_serialized_until_terminal(db_path: str) -> None:
     store.claim_send(job_b.start(at=t(33)), sub_b.send_started(at=t(33)))
     assert store.get_job(job_b.job_id).status is ch.JobStatus.RUNNING
     assert store.get_submission(sub_b.submission_id).status is ch.SubmissionStatus.SENDING
-    assert occupancy(db_path) == (0, 5)
+    assert occupancy(db_path) == (0, 10)
 
 
 def test_concurrent_claim_send_single_winner(db_path: str) -> None:
-    _, store = build_env(db_path)
+    _, store = build_env(db_path, on_hand={_SKU: 10})
     svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
     result = confirm_scenario(store, svc, plan_id="plan-cc")
     submission_id = result.submissions[0].submission_id
@@ -1580,7 +1611,7 @@ def test_finalize_stale_running_job_conflicts(db_path: str) -> None:
         )
     assert store.get_submission(submission_id).status is ch.SubmissionStatus.SUCCEEDED
     assert occupancy(db_path) == (5, 0)
-    assert history_count(db_path) == 1
+    assert history_count(db_path) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1801,7 +1832,7 @@ def test_finalize_replay_drift_rejects_empty_extra_and_changed_effects(db_path: 
         _assert_drift_conflict(exc.value)
         assert store.get_submission(submission_id) == final_sub
         assert occupancy(db_path) == (5, 0)
-        assert history_count(db_path) == 1
+        assert history_count(db_path) == 2
 
     expect_rejected(())  # 省略 effects（原漏洞：可漏占用）
     expect_rejected(
@@ -1821,7 +1852,7 @@ def test_finalize_replay_drift_rejects_empty_extra_and_changed_effects(db_path: 
     )
     assert store.get_submission(submission_id) == final_sub
     assert occupancy(db_path) == (5, 0)
-    assert history_count(db_path) == 1
+    assert history_count(db_path) == 2
     assert len(final_sub.attempts) == 1
 
 
@@ -1910,7 +1941,7 @@ def test_long_token_occupancy_identity_is_bounded_and_stable(db_path: str) -> No
     assert occupancy(db_path, long_sku, long_account) == (5, 0)
     change_id = change_id_for(submission_id, long_sku, long_account)
     assert len(change_id) == len("occ-") + 64  # 固定有界（68）
-    assert change_history(db_path, change_id) == [("succeeded", 5, 0)]
+    assert change_history(db_path, change_id) == [("reserved", 0, 5), ("succeeded", 5, 0)]
     # operation_id 同样有界（submission: + 64 hex）。
     conn = _raw(db_path)
     try:
@@ -1936,7 +1967,7 @@ def test_long_token_occupancy_identity_is_bounded_and_stable(db_path: str) -> No
         listing=final_listing,
         occupancy_effects=effects,
     )
-    assert history_count(db_path) == 1
+    assert history_count(db_path) == 2
     assert occupancy(db_path, long_sku, long_account) == (5, 0)
 
 

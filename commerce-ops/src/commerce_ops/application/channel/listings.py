@@ -24,7 +24,7 @@ Channel Listing 是平台上**一个独立发布、审核、上下架和同步�
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -385,14 +385,7 @@ class ChannelListing:
                 )
             clean_identity_token(external_id, field="external_variant_ids")
         new_members = tuple(
-            ListingMember(
-                member_key=member.member_key,
-                product_key=member.product_key,
-                variant_key=member.variant_key,
-                internal_sku=member.internal_sku,
-                seller_sku=member.seller_sku,
-                external_variant_id=external_variant_ids.get(member.member_key),
-            )
+            replace(member, external_variant_id=external_variant_ids.get(member.member_key))
             for member in self.members
         )
         _ = recorded_at  # 时间戳由 Repository 层记录；本 DTO 不可变身份不受影响

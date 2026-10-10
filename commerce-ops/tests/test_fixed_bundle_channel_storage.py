@@ -21,6 +21,13 @@ from commerce_ops.infrastructure.sqlite import (
 )
 from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 from commerce_ops.infrastructure.sqlite.channel_repository import resolve_confirmed_bundle_mapping
+from commerce_ops.application.channel.adapter import ListingPublishResult, ListingStatusResult, ListingUpdateResult
+from commerce_ops.application.channel.inventory_port import InventoryAvailability
+from commerce_ops.application.inventory.contracts import (
+    InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType,
+)
+from commerce_ops.infrastructure.sqlite.inventory_repository import SQLiteInventoryLedgerRepository
+from commerce_ops.worker import ChannelWorker
 
 
 _HEX = "a" * 64
@@ -87,6 +94,7 @@ def _seed(path: str, *, schema_versions: int | None = None) -> SQLiteDatabase:
                 )
     finally:
         conn.close()
+
     SQLiteChannelAccountRepository(database).create(ch.ChannelAccount(
         channel=ch.Channel.MERCADO_LIBRE,
         channel_account_key="acct-1",
@@ -181,10 +189,12 @@ def _bundle_plan(*, plan_id: str = "plan-bundle", packaging_id: str = "bundle-1"
     )
 
 
-def _confirm_plan(repo: SQLiteListingPlanRepository, plan: ch.ListingPlan) -> ch.ListingPlan:
+def _confirm_plan(
+    repo: SQLiteListingPlanRepository, plan: ch.ListingPlan, *, payload_price: int = 19990,
+) -> ch.ListingPlan:
     stored = repo.create(plan)
     confirmed = stored.confirm(
-        ch.freeze_payload({"title": "Pack", "price_clp": 19990},
+        ch.freeze_payload({"title": "Pack", "price": payload_price},
                           payload_schema_version=stored.schema_version, frozen_at=t(3)),
         by="alice", at=t(3),
     )
@@ -273,6 +283,396 @@ def test_fixed_bundle_plan_listing_round_trip_confirmed_mapping_and_external_id_
     assert len(str(mapping["mapping_fingerprint"])) == 64
     assert SQLiteChannelStore(database).get_confirmed_bundle_mapping("acct-1", "missing", None) is None
 
+
+class _SyntheticChannelAdapter:
+    def __init__(self, publish_result=None):
+        self.publish_result = publish_result
+        self.publish_calls = 0
+
+    def check_account(self, account):
+        return None
+
+    def search_categories(self, account, search_term):
+        raise NotImplementedError
+
+    def get_attribute_schema(self, account, category_id):
+        raise NotImplementedError
+
+    def preflight(self, account, plan):
+        raise NotImplementedError
+
+    def publish(self, account, listing, payload):
+        self.publish_calls += 1
+        if isinstance(self.publish_result, BaseException):
+            raise self.publish_result
+        return self.publish_result or ListingPublishResult(
+            external_listing_id="EXT-BUNDLE",
+            external_variant_ids={},
+            platform_status="active",
+        )
+
+    def update(self, account, listing, payload):
+        raise NotImplementedError
+
+    def sync_status(self, account, listing):
+        return ListingStatusResult(
+            found=True, external_listing_id="EXT-BUNDLE", observed_at=t(10),
+            values={"platform_status": "active"},
+        )
+
+    def read_listing(self, account, listing):
+        return self.sync_status(account, listing)
+
+
+class _SyntheticAvailability:
+    def check_available_units(self, internal_sku):
+        return InventoryAvailability(internal_sku, 20, checked_at=t(5))
+
+
+class _SyntheticWriteGate:
+    def require_write_allowed(self, context, operation):
+        return None
+
+
+def _queued_bundle_worker(
+    tmp_path, *, publish_result=None, stock_by_sku=None, frozen_payload_price=19990,
+):
+    from commerce_ops.application.channel.submissions import Submission, SubmissionOperation, SubmissionStatus
+    from commerce_ops.application.channel.jobs import Job
+    from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+
+    database = _seed(str(tmp_path / "worker-bundle.db"))
+    _save_bundle_config(database)
+    plans = SQLiteListingPlanRepository(database)
+    confirmed = _confirm_plan(plans, _bundle_plan(), payload_price=frozen_payload_price)
+    listing = _listing(confirmed)
+    SQLiteChannelListingRepository(database).create(listing)
+    ledger = SQLiteInventoryLedgerRepository(database)
+    stock_by_sku = stock_by_sku or {"SKU-A": 10, "SKU-B": 10}
+    for index, sku in enumerate(("SKU-A", "SKU-B")):
+        ledger.commit_adjustment(InventoryAdjustmentRequest(
+            operation_id=f"receipt-{sku}", actor_id="test", reason="synthetic stock",
+            idempotency_key=f"receipt-key-{sku}", occurred_at=t(4 + index), lines=(
+                InventoryAdjustmentLine(sku, MovementType.RECEIPT, stock_by_sku[sku]),
+            ),
+        ))
+    store = SQLiteChannelStore(database)
+    submission = Submission(
+        submission_id="send-bundle", channel=confirmed.channel,
+        channel_account_key=confirmed.channel_account_key,
+        operation=SubmissionOperation.PUBLISH, listing_key=listing.listing_key,
+        payload=confirmed.frozen_payload, created_by="alice", created_at=t(5),
+        status=SubmissionStatus.QUEUED, plan_id=confirmed.plan_id,
+        source_revision_id=confirmed.source_revision_id,
+        idempotency_key="send-bundle-key", queued_at=t(5), updated_at=t(5),
+    )
+    store.save_submission(submission)
+    store.create_job(Job(
+        job_id="job-send-bundle", job_type="channel.publish",
+        submission_id=submission.submission_id, created_by="alice", created_at=t(5),
+    ))
+    adapter = _SyntheticChannelAdapter(publish_result)
+    worker = ChannelWorker(
+        store=store, adapters={ch.Channel.MERCADO_LIBRE: adapter},
+        availability=_SyntheticAvailability(), write_gate=_SyntheticWriteGate(),
+        clock=lambda: t(10),
+    )
+    return database, store, worker, adapter
+
+
+def test_sqlite_claim_send_reserves_all_components_atomically(tmp_path):
+    database, store, _worker, adapter = _queued_bundle_worker(tmp_path)
+    submission = store.get_submission("send-bundle")
+    job = store.get_job("job-send-bundle")
+    store.claim_send(job.start(at=t(6)), submission.send_started(at=t(6)))
+
+    conn = database.connect()
+    try:
+        allocations = dict(conn.execute(
+            "SELECT internal_sku,unknown_exposure_quantity FROM channel_allocations WHERE channel_account_key='acct-1'"
+        ).fetchall())
+        components = conn.execute(
+            "SELECT internal_sku,base_units,state FROM fixed_bundle_channel_occupancy "
+            "WHERE listing_key='listing-bundle' ORDER BY internal_sku"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert allocations == {"SKU-A": 2, "SKU-B": 2}
+    assert [tuple(row) for row in components] == [
+        ("SKU-A", 2, "reserved"), ("SKU-B", 2, "reserved"),
+    ]
+    assert adapter.publish_calls == 0
+
+
+def test_sqlite_bundle_claim_failure_rolls_back_every_component(tmp_path):
+    from commerce_ops.application.contracts.errors import ConflictError
+
+    database, store, _worker, adapter = _queued_bundle_worker(
+        tmp_path, stock_by_sku={"SKU-A": 10, "SKU-B": 1}
+    )
+    submission = store.get_submission("send-bundle")
+    job = store.get_job("job-send-bundle")
+    with pytest.raises(ConflictError):
+        store.claim_send(job.start(at=t(6)), submission.send_started(at=t(6)))
+
+    assert store.get_submission("send-bundle").status.value == "queued"
+    assert store.get_job("job-send-bundle").status.value == "pending"
+    conn = database.connect()
+    try:
+        assert conn.execute(
+            "SELECT count(*) FROM channel_allocations WHERE confirmed_quantity != 0 OR unknown_exposure_quantity != 0"
+        ).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM fixed_bundle_channel_occupancy").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM occupancy_change_history WHERE status='reserved'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert adapter.publish_calls == 0
+
+
+def test_unknown_bundle_reservation_blocks_legacy_single_sku_claim(tmp_path):
+    from commerce_ops.application.contracts.errors import ConflictError
+    from commerce_ops.application.channel.submissions import Submission, SubmissionOperation, SubmissionStatus
+    from commerce_ops.application.channel.jobs import Job
+
+    database, store, worker, adapter = _queued_bundle_worker(
+        tmp_path, stock_by_sku={"SKU-A": 2, "SKU-B": 10}
+    )
+    bundle_submission = store.get_submission("send-bundle")
+    bundle_job = store.get_job("job-send-bundle")
+    store.claim_send(bundle_job.start(at=t(6)), bundle_submission.send_started(at=t(6)))
+    assert worker.recover(at=t(7)) == 1
+    assert store.get_submission("send-bundle").status.value == "unknown"
+    assert adapter.publish_calls == 0
+    conn = database.connect()
+    try:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT internal_sku,base_units,state FROM fixed_bundle_channel_occupancy "
+            "WHERE listing_key='listing-bundle' ORDER BY internal_sku"
+        ).fetchall()] == [
+            ("SKU-A", 2, "unknown"), ("SKU-B", 2, "unknown"),
+        ]
+    finally:
+        conn.close()
+
+    scalar_plan = ch.ListingPlan(
+        plan_id="plan-single", channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="acct-1", product_key="pkey-1", source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(ch.PlanMember("SKU-A", "vkey-a", 1000, publish_quantity=1),),
+        content=ch.ListingContent(category_id="CAT-1", title="Single", description="Single",
+                                  attributes={}, catalog_snapshot_hash=None),
+        hero_version_refs=("hero-v1",), account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="adapter.v1", rules_version="rules.v1", schema_version="mercado.publish.v1",
+        created_by="alice", created_at=t(8),
+    ).update_draft(
+        validation=ch.PlanValidation()
+        .append(ch.PlanCheck(check="category_schema", ok=True, checked_at=t(8)))
+        .append(ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(8))),
+        at=t(8),
+    )
+    plans = SQLiteListingPlanRepository(database)
+    stored = plans.create(scalar_plan)
+    confirmed = plans.save(stored, stored.confirm(
+        ch.freeze_payload({"title": "Single", "price_clp": 1000},
+                          payload_schema_version=stored.schema_version, frozen_at=t(9)),
+        by="alice", at=t(9),
+    ))
+    listing = ch.ChannelListing(
+        listing_key="listing-single", channel=confirmed.channel,
+        channel_account_key=confirmed.channel_account_key,
+        listing_mode=confirmed.listing_mode,
+        members=(ch.ListingMember("single-member", confirmed.product_key, "vkey-a", "SKU-A"),),
+        product_key=confirmed.product_key, source_revision_id=confirmed.source_revision_id,
+        created_from_plan_id=confirmed.plan_id, created_by="alice", created_at=t(9),
+    )
+    SQLiteChannelListingRepository(database).create(listing)
+    single = Submission(
+        submission_id="send-single", channel=confirmed.channel,
+        channel_account_key=confirmed.channel_account_key,
+        operation=SubmissionOperation.PUBLISH, listing_key=listing.listing_key,
+        payload=confirmed.frozen_payload, created_by="alice", created_at=t(10),
+        status=SubmissionStatus.QUEUED, plan_id=confirmed.plan_id,
+        source_revision_id=confirmed.source_revision_id, idempotency_key="send-single-key",
+        queued_at=t(10), updated_at=t(10),
+    )
+    store.save_submission(single)
+    single_job = Job(
+        job_id="job-send-single", job_type="channel.publish", submission_id=single.submission_id,
+        created_by="alice", created_at=t(10),
+    )
+    store.create_job(single_job)
+
+    with pytest.raises(ConflictError):
+        store.claim_send(single_job.start(at=t(11)), single.send_started(at=t(11)))
+    assert store.get_submission("send-single").status.value == "queued"
+    assert store.get_job("job-send-single").status.value == "pending"
+    conn = database.connect()
+    try:
+        allocation = conn.execute(
+            "SELECT unknown_exposure_quantity FROM channel_allocations "
+            "WHERE internal_sku='SKU-A' AND channel_account_key='acct-1'"
+        ).fetchone()
+        assert allocation is not None and int(allocation[0]) == 2
+        assert conn.execute(
+            "SELECT count(*) FROM occupancy_change_history WHERE operation_id LIKE '%send-single%'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_real_worker_reserves_all_bundle_components_then_confirms_them(tmp_path):
+    database, store, worker, adapter = _queued_bundle_worker(tmp_path)
+    assert worker.run_once(at=t(10)) is True
+    assert adapter.publish_calls == 1
+    assert store.get_submission("send-bundle").status.value == "succeeded"
+    conn = database.connect()
+    try:
+        allocations = dict(conn.execute(
+            "SELECT internal_sku,confirmed_quantity FROM channel_allocations WHERE channel_account_key='acct-1'"
+        ).fetchall())
+        components = conn.execute(
+            "SELECT internal_sku,base_units,state FROM fixed_bundle_channel_occupancy "
+            "WHERE listing_key='listing-bundle' ORDER BY internal_sku"
+        ).fetchall()
+        states = [row[0] for row in conn.execute(
+            "SELECT status FROM occupancy_change_history ORDER BY rowid"
+        )]
+    finally:
+        conn.close()
+    assert allocations == {"SKU-A": 2, "SKU-B": 2}
+    assert [tuple(row) for row in components] == [
+        ("SKU-A", 2, "confirmed"), ("SKU-B", 2, "confirmed"),
+    ]
+    assert states == ["reserved", "reserved", "succeeded", "succeeded"]
+    store = SQLiteChannelStore(database)
+    assert store.get_fixed_bundle_link_occupancy(
+        "acct-1", "listing-bundle", "bundle-member", "SKU-A"
+    ) == {
+        "channel_account_key": "acct-1", "listing_key": "listing-bundle",
+        "member_key": "bundle-member", "internal_sku": "SKU-A",
+        "sale_identity": "sale-pack-red", "plan_id": "plan-bundle",
+        "snapshot_seq": 2, "component_quantity": 1,
+        "confirmed_base_units": 2, "unknown_base_units": 0,
+    }
+    assert store.get_fixed_bundle_link_occupancy(
+        "acct-1", "listing-bundle", "bundle-member", "SKU-NOT-IN-BUNDLE"
+    ) is None
+
+
+def test_real_worker_timeout_keeps_every_component_unknown_and_never_replays(tmp_path):
+    database, store, worker, adapter = _queued_bundle_worker(
+        tmp_path, publish_result=TimeoutError("synthetic timeout")
+    )
+    assert worker.run_once(at=t(10)) is True
+    assert adapter.publish_calls == 1
+    assert store.get_submission("send-bundle").status.value == "unknown"
+    # Repeated run cannot send a terminal UNKNOWN submission again.
+    assert worker.run_once(at=t(11)) is False
+    assert adapter.publish_calls == 1
+    conn = database.connect()
+    try:
+        exposure = dict(conn.execute(
+            "SELECT internal_sku,unknown_exposure_quantity FROM channel_allocations "
+            "WHERE channel_account_key='acct-1'"
+        ).fetchall())
+        components = conn.execute(
+            "SELECT internal_sku,base_units,state FROM fixed_bundle_channel_occupancy "
+            "WHERE listing_key='listing-bundle' ORDER BY internal_sku"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert exposure == {"SKU-A": 2, "SKU-B": 2}
+    assert [tuple(row) for row in components] == [
+        ("SKU-A", 2, "unknown"), ("SKU-B", 2, "unknown"),
+    ]
+
+
+def test_real_worker_blocks_fixed_bundle_when_frozen_document_price_differs(tmp_path):
+    database, store, worker, adapter = _queued_bundle_worker(
+        tmp_path, frozen_payload_price=19991,
+    )
+    assert worker.run_once(at=t(10)) is True
+    assert adapter.publish_calls == 0
+    submission = store.get_submission("send-bundle")
+    assert submission.status.value == "blocked"
+    assert submission.blocked_reason is not None
+    assert "售价发生变化" in submission.blocked_reason
+    conn = database.connect()
+    try:
+        assert conn.execute(
+            "SELECT count(*) FROM channel_allocations WHERE confirmed_quantity != 0 OR unknown_exposure_quantity != 0"
+        ).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM fixed_bundle_channel_occupancy").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+class _ProvenNoSideEffectFailure(RuntimeError):
+    def __init__(self):
+        from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+
+        self.channel_error = ChannelError(
+            kind=ChannelFailureKind.SKU, message="validated local rejection",
+            code="LOCAL-REJECT", occurred_at=t(10), no_remote_side_effect=True,
+        )
+
+
+def test_proven_no_side_effect_release_allows_explicit_resubmission(tmp_path):
+    from commerce_ops.application.channel.submissions import Submission, SubmissionOperation, SubmissionStatus
+    from commerce_ops.application.channel.jobs import Job
+    from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
+
+    database, store, worker, adapter = _queued_bundle_worker(
+        tmp_path, publish_result=_ProvenNoSideEffectFailure(),
+    )
+    assert worker.run_once(at=t(10)) is True
+    failed = store.get_submission("send-bundle")
+    assert failed.status.value == "failed"
+    assert failed.attempts[-1].error.no_remote_side_effect is True
+    conn = database.connect()
+    try:
+        assert conn.execute(
+            "SELECT count(*) FROM channel_allocations WHERE confirmed_quantity != 0 OR unknown_exposure_quantity != 0"
+        ).fetchone()[0] == 0
+        assert [row[0] for row in conn.execute(
+            "SELECT state FROM fixed_bundle_channel_occupancy ORDER BY internal_sku"
+        )] == ["released_no_side_effect", "released_no_side_effect"]
+    finally:
+        conn.close()
+
+    adapter.publish_result = None
+    retry = Submission(
+        submission_id="send-bundle-retry", channel=failed.channel,
+        channel_account_key=failed.channel_account_key,
+        operation=SubmissionOperation.PUBLISH, listing_key=failed.listing_key,
+        payload=failed.payload, created_by=failed.created_by, created_at=t(11),
+        status=SubmissionStatus.QUEUED, plan_id=failed.plan_id,
+        source_revision_id=failed.source_revision_id,
+        idempotency_key="send-bundle-retry-key", queued_at=t(11), updated_at=t(11),
+    )
+    store.save_submission(retry)
+    store.create_job(Job(
+        job_id="job-send-bundle-retry", job_type="channel.publish",
+        submission_id=retry.submission_id, created_by="alice", created_at=t(11),
+    ))
+    assert worker.run_once(at=t(12)) is True
+    assert store.get_submission(retry.submission_id).status.value == "succeeded"
+    assert adapter.publish_calls == 2
+    conn = database.connect()
+    try:
+        assert [row[0] for row in conn.execute(
+            "SELECT state FROM fixed_bundle_channel_occupancy ORDER BY internal_sku"
+        )] == ["confirmed", "confirmed"]
+        assert [row[0] for row in conn.execute(
+            "SELECT effect_kind FROM fixed_bundle_channel_occupancy_effects ORDER BY rowid"
+        )].count("release_no_side_effect") == 2
+        assert [row[0] for row in conn.execute(
+            "SELECT effect_kind FROM fixed_bundle_channel_occupancy_effects ORDER BY rowid"
+        )].count("reserve") == 4
+    finally:
+        conn.close()
 
 def test_fixed_bundle_listing_variation_identity_is_exact_and_ambiguous_none_fails_closed(tmp_path) -> None:
     database = _seed(str(tmp_path / "variation.db"))
@@ -441,5 +841,62 @@ def test_schema_38_failure_rolls_back_bundle_tables(tmp_path, monkeypatch) -> No
         names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "fixed_bundle_probe" not in names
         assert "fixed_bundle_plan_members" not in names
+    finally:
+        conn.close()
+
+
+def test_schema_39_preserves_occupancy_and_reallocation_history_and_triggers(tmp_path, monkeypatch) -> None:
+    registry = migrations_module.get_migrations()
+    database = _seed(str(tmp_path / "schema-39-preserve.db"), schema_versions=38)
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            conn.execute(
+                "INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,"
+                "channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) "
+                "VALUES('occ-legacy','succeeded','submission:legacy','SKU-A','acct-1',1,1,0,?)",
+                (_HEX,),
+            )
+            conn.execute(
+                "INSERT INTO reallocation_plan_history(plan_id,status,step_index,channel_account_key,"
+                "confirmed_after,unknown_after,request_fingerprint) VALUES('realloc-legacy','draft',0,NULL,NULL,NULL,?)",
+                (_HEX,),
+            )
+    finally:
+        conn.close()
+
+    broken = (*registry[:-1], migrations_module.SchemaMigration(
+        version=39,
+        name=registry[-1].name,
+        statements=(*registry[-1].statements, "INVALID SQL"),
+    ))
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", broken)
+    with pytest.raises(ConfigurationError):
+        database.migrate()
+    assert database.schema_version() == 38
+
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
+    database.migrate()
+    assert database.schema_version() == 39
+    conn = database.connect()
+    try:
+        assert tuple(conn.execute(
+            "SELECT status,confirmed_after,unknown_after FROM occupancy_change_history WHERE change_id='occ-legacy'"
+        ).fetchone()) == ("succeeded", 1, 0)
+        assert tuple(conn.execute(
+            "SELECT status,step_index FROM reallocation_plan_history WHERE plan_id='realloc-legacy'"
+        ).fetchone()) == ("draft", 0)
+        trigger_names = {str(row[0]) for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+        )}
+        assert {
+            "occupancy_change_history_no_update",
+            "occupancy_change_history_no_delete",
+            "reallocation_plans_guarded_delete",
+            "reallocation_plan_steps_guarded_delete",
+            "reallocation_plan_history_guarded_delete",
+        }.issubset(trigger_names)
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM occupancy_change_history WHERE change_id='occ-legacy'")
     finally:
         conn.close()

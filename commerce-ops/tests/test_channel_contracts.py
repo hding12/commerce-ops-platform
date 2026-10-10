@@ -27,6 +27,7 @@ import commerce_ops.application as application
 import commerce_ops.application.contracts as contracts
 import commerce_ops.application.channel as ch
 from core.sales_packaging import BundleComponent
+from core.sales_packaging import BundleComponent
 from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source
 from commerce_ops.application.contracts.capabilities import capabilities_for_role
 from commerce_ops.application.contracts.errors import (
@@ -1256,6 +1257,30 @@ def test_submission_cancel_rules() -> None:
     # 取消必须填原因
     with pytest.raises(InvalidArgumentError):
         make_submission().queue(at=t(5)).cancel(reason="  ", by="carol", at=t(6))
+
+
+def test_record_external_ids_preserves_fixed_bundle_member_identity() -> None:
+    listing = ch.ChannelListing(
+        listing_key="bundle-listing", channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(ch.ListingMember(
+            member_key="bundle-member", product_key="product-a", variant_key=None,
+            internal_sku=None, sale_identity="sale-pack", components=(
+                BundleComponent("SKU-A", 2), BundleComponent("SKU-B", 1),
+            ), packaging_kind="fixed_bundle", packaging_name="Pack",
+        ),),
+        product_key="product-a", source_revision_id="revision-a",
+        created_from_plan_id="plan-a", created_by="alice", created_at=t(1),
+    )
+
+    recorded = listing.record_external_ids(
+        external_listing_id="remote-bundle", external_variant_ids={}, recorded_at=t(2)
+    )
+
+    assert recorded.external_listing_id == "remote-bundle"
+    assert recorded.members == listing.members
+    assert listing.external_listing_id is None
 
 
 def test_submission_blocked_and_requeue() -> None:

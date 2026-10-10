@@ -633,10 +633,25 @@ def _expected_change_rows(
                     reconcile_change, unknown_change, base_row, ChannelMutationOutcome.CONFIRMED
                 )
             )
-    elif target is OccupancyChangeStatus.UNKNOWN:
+    elif target is OccupancyChangeStatus.RESERVED:
         candidates.extend(
             _apply_or_drop(apply_outcome, queued, base_row, ChannelMutationOutcome.UNKNOWN)
         )
+    elif target is OccupancyChangeStatus.UNKNOWN:
+        if prior_status is OccupancyChangeStatus.RESERVED:
+            candidates.append(base_row)
+        else:
+            candidates.extend(
+                _apply_or_drop(apply_outcome, queued, base_row, ChannelMutationOutcome.UNKNOWN)
+            )
+    elif target is OccupancyChangeStatus.RELEASED_NO_SIDE_EFFECT:
+        if prior_status is OccupancyChangeStatus.RESERVED and base_row.unknown_exposure_quantity >= change.quantity_delta:
+            candidates.append(ChannelAllocation(
+                internal_sku=change.internal_sku,
+                channel_account_key=change.channel_account_key,
+                confirmed_quantity=base_row.confirmed_quantity,
+                unknown_exposure_quantity=base_row.unknown_exposure_quantity-change.quantity_delta,
+            ))
     elif target is OccupancyChangeStatus.FAILED:
         candidates.extend(
             _apply_or_drop(apply_outcome, queued, base_row, ChannelMutationOutcome.FAILED)

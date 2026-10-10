@@ -115,9 +115,12 @@ def apply_packaging_occupancy_effect_locked(
                           values["internal_sku"], values["packaging_id"], values["plan_id"],
                           values["snapshot_seq"], values["units_per_sale"], values["base_units"])
         same_facts = all(tuple(row[2:]) == expected_facts for row in prior_rows)
-        allowed_followup = (same_facts and len(prior_rows) == 1
-                            and prior_rows[0][0] == "MARK_UNKNOWN"
-                            and values["effect_kind"] in ("CONFIRM_UNKNOWN", "RELEASE_UNKNOWN"))
+        prior_kinds = set(prior_by_kind)
+        allowed_followup = (
+            same_facts
+            and prior_kinds in ({"MARK_UNKNOWN"}, {"RESERVE_UNKNOWN"}, {"RESERVE_UNKNOWN", "MARK_UNKNOWN"})
+            and values["effect_kind"] in ("MARK_UNKNOWN", "CONFIRM", "CONFIRM_UNKNOWN", "RELEASE_UNKNOWN")
+        )
         if not allowed_followup:
             raise ConflictError("packaging occupancy effect transition is invalid", details={"reason": "packaging_occupancy_effect_transition_invalid"})
 
@@ -150,13 +153,18 @@ def apply_packaging_occupancy_effect_locked(
     amount = values["base_units"]
     kind = values["effect_kind"]
     if kind == "CONFIRM":
+        if "RESERVE_UNKNOWN" in prior_by_kind:
+            if unknown < amount:
+                raise ConflictError("packaging reservation is missing", details={"reason": "packaging_occupancy_exposure_mismatch"})
+            unknown -= amount
         confirmed += amount
     elif kind == "BACKFILL_CONFIRMED":
         # The aggregate predates link attribution. A caller may seed this only
         # after proving a unique legacy link and exact aggregate/read agreement.
         confirmed += amount
     elif kind in ("MARK_UNKNOWN", "RESERVE_UNKNOWN"):
-        unknown += amount
+        if not (kind == "MARK_UNKNOWN" and "RESERVE_UNKNOWN" in prior_by_kind):
+            unknown += amount
     elif kind == "CONFIRM_UNKNOWN":
         if unknown < amount:
             raise ConflictError("packaging unknown exposure is missing", details={"reason": "packaging_occupancy_exposure_mismatch"})

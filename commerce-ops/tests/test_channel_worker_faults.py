@@ -87,7 +87,7 @@ class _RaisedFailure(Exception):
         self.channel_error = channel_error
 
 
-def test_explicit_local_failure_marks_failed_without_occupancy_change() -> None:
+def test_adapter_failure_without_no_side_effect_proof_keeps_unknown_occupancy() -> None:
     env = Harness(on_hand={"sku-1": 10},
                   adapter=AdapterHarness(on_publish=_local_failure(ChannelFailureKind.SKU)))
     result = env.confirm(plan_id="plan-f1")
@@ -99,8 +99,8 @@ def test_explicit_local_failure_marks_failed_without_occupancy_change() -> None:
     assert submission.attempts[-1].outcome is AttemptOutcome.FAILED
     assert submission.attempts[-1].error.kind is ChannelFailureKind.SKU
     assert job.status is ch.JobStatus.FAILED
-    # 明确失败：占用零变化、Listing 外部 ID 不回填。
-    assert env.ledger.exposure("sku-1") == (0, 0)
+    # Adapter 分类错误本身不证明渠道无副作用；保留安全占用等待对账。
+    assert env.ledger.exposure("sku-1") == (0, 5)
     assert env.store.get_listing("ml-main-01", submission.listing_key).external_listing_id is None
     # 系统不自动重试（FAILED 只能显式重提生成新 Submission）。
     assert env.worker.run_once() is False

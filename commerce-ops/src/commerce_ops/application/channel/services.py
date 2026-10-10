@@ -1019,6 +1019,8 @@ class OccupancyEffectKind(StrEnum):
     CONFIRM = "confirm"
     MARK_UNKNOWN = "mark_unknown"
     CONFIRM_UNKNOWN = "confirm_unknown"
+    RESERVE = "reserve"
+    RELEASE_NO_SIDE_EFFECT = "release_no_side_effect"
     RELEASE_CONFIRMED_DELETE = "release_confirmed_delete"
 
 

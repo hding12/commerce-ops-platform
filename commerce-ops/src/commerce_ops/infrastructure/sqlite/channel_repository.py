@@ -2734,6 +2734,7 @@ def _error_doc(error: ChannelError) -> dict[str, object]:
         "message": error.message,
         "details": dict(error.details),
         "occurred_at": _ts_doc(error.occurred_at),
+        "no_remote_side_effect": error.no_remote_side_effect,
     }
 
 
@@ -2761,6 +2762,7 @@ def _decode_error_doc(doc: object | None, *, field: str) -> ChannelError | None:
             code=code,
             details=dict(details),
             occurred_at=decode_datetime(occurred_raw),
+            no_remote_side_effect=doc.get("no_remote_side_effect", False),
         )
     except _DecodeFailure:
         raise
@@ -4094,8 +4096,12 @@ def _store_occupancy_result_locked(
             raise _corrupt_record() from exc
     # 目标状态先定（CONFIRM/CONFIRM_UNKNOWN → SUCCEEDED；MARK_UNKNOWN → UNKNOWN）。
     target_status = (
-        OccupancyChangeStatus.UNKNOWN
+        OccupancyChangeStatus.RESERVED
+        if kind is OccupancyEffectKind.RESERVE
+        else OccupancyChangeStatus.UNKNOWN
         if kind is OccupancyEffectKind.MARK_UNKNOWN
+        else OccupancyChangeStatus.RELEASED_NO_SIDE_EFFECT
+        if kind is OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT
         else OccupancyChangeStatus.SUCCEEDED
     )
 
@@ -4144,13 +4150,29 @@ def _store_occupancy_result_locked(
         )
     )
 
-    if kind is OccupancyEffectKind.MARK_UNKNOWN:
+    if kind is OccupancyEffectKind.RESERVE:
         _, resulting = apply_outcome(
             _change(OccupancyChangeStatus.QUEUED),
             base_row,
             ChannelMutationOutcome.UNKNOWN,
         )
+        return _change(OccupancyChangeStatus.RESERVED), resulting
+    if kind is OccupancyEffectKind.MARK_UNKNOWN:
+        if prior_status is OccupancyChangeStatus.RESERVED:
+            return _change(OccupancyChangeStatus.UNKNOWN), base_row
+        _, resulting = apply_outcome(
+            _change(OccupancyChangeStatus.QUEUED), base_row, ChannelMutationOutcome.UNKNOWN
+        )
         return _change(OccupancyChangeStatus.UNKNOWN), resulting
+    if kind is OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT:
+        if prior_status is not OccupancyChangeStatus.RESERVED or base_row.unknown_exposure_quantity < delta:
+            raise _invalid_state("release_no_side_effect_requires_reservation")
+        return _change(OccupancyChangeStatus.RELEASED_NO_SIDE_EFFECT), ChannelAllocation(
+            internal_sku=internal_sku,
+            channel_account_key=channel_account_key,
+            confirmed_quantity=base_row.confirmed_quantity,
+            unknown_exposure_quantity=base_row.unknown_exposure_quantity-delta,
+        )
     if kind is OccupancyEffectKind.CONFIRM_UNKNOWN:
         if prior_status is not OccupancyChangeStatus.UNKNOWN:
             raise _invalid_state("confirm_unknown_requires_unknown")
@@ -4160,7 +4182,7 @@ def _store_occupancy_result_locked(
             ChannelMutationOutcome.CONFIRMED,
         )
         return _change(OccupancyChangeStatus.SUCCEEDED), resulting
-    if prior_status is OccupancyChangeStatus.UNKNOWN:
+    if prior_status in (OccupancyChangeStatus.UNKNOWN, OccupancyChangeStatus.RESERVED):
         # 该 submission 的占用此前已 UNKNOWN（数据漂移）：只能经 reconcile 转确认。
         _, resulting = reconcile_change(
             _change(OccupancyChangeStatus.UNKNOWN),
@@ -4288,6 +4310,10 @@ def _store_expected_occupancy_effects_locked(
     members = _members_for_submission_listing(plan, submission, listing)
     if members is None:
         raise _invalid_state("submission_listing_binding")
+    by_sku: dict[str, int] = {}
+    for member in members:
+        for internal_sku, quantity in member.required_inventory().items():
+            by_sku[internal_sku] = by_sku.get(internal_sku, 0) + quantity
     status = submission.status
     attempts = submission.attempts
     if status is SubmissionStatus.SUCCEEDED:
@@ -4302,16 +4328,36 @@ def _store_expected_occupancy_effects_locked(
             raise _invalid_state("unsupported_attempt_kind")
     elif status is SubmissionStatus.UNKNOWN:
         kind = OccupancyEffectKind.MARK_UNKNOWN
+    elif status is SubmissionStatus.FAILED:
+        prior_reservation = False
+        for internal_sku in by_sku:
+            change_id, _operation_id = _store_occupancy_change_id(
+                submission.submission_id, internal_sku, submission.channel_account_key
+            )
+            if conn.execute(
+                "SELECT 1 FROM occupancy_change_history WHERE change_id=? AND status='reserved' LIMIT 1",
+                (change_id,),
+            ).fetchone() is not None:
+                prior_reservation = True
+                break
+        if not prior_reservation:
+            return ()
+        last_error = attempts[-1].error if attempts else None
+        kind = (
+            OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT
+            if last_error is not None and last_error.no_remote_side_effect
+            else OccupancyEffectKind.MARK_UNKNOWN
+        )
     else:
         return ()
     return tuple(
         SkuOccupancyEffect(
-            internal_sku=member.internal_sku,
+            internal_sku=internal_sku,
             channel_account_key=submission.channel_account_key,
-            base_units=member.required_base_units,
+            base_units=quantity,
             kind=kind,
         )
-        for member in members
+        for internal_sku, quantity in sorted(by_sku.items())
     )
 
 
@@ -4727,6 +4773,45 @@ class SQLiteChannelStore:
                 "units_per_sale": _int_column(row, "units_per_sale"),
                 "confirmed_base_units": _int_column(row, "confirmed_base_units"),
                 "unknown_base_units": _int_column(row, "unknown_base_units"),
+            }
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_fixed_bundle_link_occupancy(
+        self, channel_account_key: str, listing_key: str, member_key: str,
+        internal_sku: str,
+    ) -> Mapping[str, object] | None:
+        """Read one exact fixed-bundle component attribution; never infer missing rows."""
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        listing_id = _clean_key(listing_key, field="listing_key")
+        member_id = _clean_key(member_key, field="member_key")
+        sku = _clean_key(internal_sku, field="internal_sku")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                "SELECT sale_identity,plan_id,snapshot_seq,component_quantity,base_units,state "
+                "FROM fixed_bundle_channel_occupancy WHERE channel_account_key=? AND listing_key=? "
+                "AND member_key=? AND internal_sku=?",
+                (account, listing_id, member_id, sku),
+            ).fetchone()
+            if row is None:
+                return None
+            state = _canonical_text(row, "state")
+            base_units = _int_column(row, "base_units")
+            return {
+                "channel_account_key": account,
+                "listing_key": listing_id,
+                "member_key": member_id,
+                "internal_sku": sku,
+                "sale_identity": _canonical_text(row, "sale_identity"),
+                "plan_id": _canonical_text(row, "plan_id"),
+                "snapshot_seq": _int_column(row, "snapshot_seq"),
+                "component_quantity": _int_column(row, "component_quantity"),
+                "confirmed_base_units": base_units if state == "confirmed" else 0,
+                "unknown_base_units": base_units if state in ("reserved", "unknown") else 0,
             }
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -5635,6 +5720,7 @@ class SQLiteChannelStore:
         conn = self._database.connect()
         try:
             _require_schema(conn)
+            _require_allocation_schema(conn)
             with self._database.transaction(conn):
                 stored_job = _load_job(conn, job.job_id)
                 if stored_job is None:
@@ -5658,6 +5744,32 @@ class SQLiteChannelStore:
                 )
                 if _store_job_claim_same_sku_blocked(conn, job.job_id, job.started_at):
                     raise _conflict("sku_busy")
+                if stored_sub.operation is SubmissionOperation.PUBLISH:
+                    if stored_sub.plan_id is None:
+                        raise _invalid_state("publish_submission_requires_plan")
+                    stored_plan = _load_latest_plan_snapshot(conn, stored_sub.plan_id)
+                    stored_listing = _load_listing(
+                        conn, stored_sub.channel_account_key, stored_sub.listing_key
+                    )
+                    if stored_plan is None or stored_listing is None:
+                        raise _invalid_state("send_reservation_binding_missing")
+                    members = _members_for_submission_listing(stored_plan, stored_sub, stored_listing)
+                    if members is None:
+                        raise _invalid_state("send_reservation_binding_invalid")
+                    by_sku: dict[str, int] = {}
+                    for member in members:
+                        for internal_sku, quantity in member.required_inventory().items():
+                            by_sku[internal_sku] = by_sku.get(internal_sku, 0) + quantity
+                    reservation_effects = tuple(
+                        SkuOccupancyEffect(
+                            internal_sku=internal_sku,
+                            channel_account_key=stored_sub.channel_account_key,
+                            base_units=quantity,
+                            kind=OccupancyEffectKind.RESERVE,
+                        )
+                        for internal_sku, quantity in sorted(by_sku.items())
+                    )
+                    self._apply_occupancy_effects_locked(conn, stored_sub, reservation_effects)
                 cursor = conn.execute(
                     "UPDATE channel_jobs SET status = 'running', started_at = ?,"
                     " updated_at = ?, lease_owner = ?, lease_expires_at = ?"
@@ -6114,6 +6226,69 @@ class SQLiteChannelStore:
         listing = _load_listing(conn, effect.channel_account_key, submission.listing_key)
         if listing is None or listing.created_from_plan_id is None:
             raise _invalid_state("confirmed_member_source_missing")
+        bundle_rows = conn.execute(
+            "SELECT 1 FROM fixed_bundle_listing_members WHERE channel_account_key=? AND listing_key=? LIMIT 1",
+            (effect.channel_account_key, submission.listing_key),
+        ).fetchone()
+        if bundle_rows is not None:
+            from commerce_ops.infrastructure.sqlite.fixed_bundle_occupancy import (
+                apply_fixed_bundle_occupancy_effect_locked,
+                inventory_components_for_listing,
+            )
+
+            identity = conn.execute(
+                _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
+                (listing.created_from_plan_id,),
+            ).fetchone()
+            snapshots = conn.execute(
+                _PLAN_SNAPSHOT_SELECT
+                + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
+                (listing.created_from_plan_id,),
+            ).fetchall()
+            if identity is None or len(snapshots) != 1:
+                raise _invalid_state("confirmed_plan_snapshot_ambiguous")
+            source_plan = _decode_plan_snapshot(conn, identity, snapshots[0])
+            components = tuple(
+                row for row in inventory_components_for_listing(source_plan, listing)
+                if row.internal_sku == effect.internal_sku and row.is_fixed_bundle
+            )
+            if not components:
+                raise _invalid_state("fixed_bundle_component_identity_mismatch")
+            ledger_exists = conn.execute(
+                "SELECT 1 FROM fixed_bundle_channel_occupancy WHERE channel_account_key=? AND listing_key=? AND internal_sku=? LIMIT 1",
+                (effect.channel_account_key, listing.listing_key, effect.internal_sku),
+            ).fetchone()
+            if ledger_exists is None and effect.kind is not OccupancyEffectKind.RESERVE:
+                # Preserve pre-schema-39 historical occupancy without inventing
+                # component attribution during recovery/replay.
+                return
+            event_kind = {
+                OccupancyEffectKind.RESERVE: "reserve",
+                OccupancyEffectKind.CONFIRM: "confirm",
+                OccupancyEffectKind.CONFIRM_UNKNOWN: "confirm_unknown",
+                OccupancyEffectKind.MARK_UNKNOWN: "mark_unknown",
+                OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT: "release_no_side_effect",
+            }.get(effect.kind)
+            if event_kind is None:
+                return
+            for component in components:
+                digest = hashlib.sha256(
+                    f"fixed-bundle-channel-occupancy\\nsubmission={submission.submission_id}\\n"
+                    f"member={component.member_key}\\nsku={component.internal_sku}\\neffect={event_kind}".encode("utf-8")
+                ).hexdigest()
+                apply_fixed_bundle_occupancy_effect_locked(
+                    conn,
+                    effect_id=f"bundle-occ-{digest}",
+                    submission_id=submission.submission_id,
+                    account_key=effect.channel_account_key,
+                    listing_key=listing.listing_key,
+                    plan_id=source_plan.plan_id,
+                    snapshot_seq=_int_column(snapshots[0], "snapshot_seq"),
+                    component=component,
+                    effect_kind=event_kind,
+                    occurred_at=submission.updated_at,
+                )
+            return
         listing_members = [
             row for row in listing.members if row.internal_sku == effect.internal_sku
         ]
@@ -6169,6 +6344,10 @@ class SQLiteChannelStore:
         kind = (
             "RELEASE_CONFIRMED"
             if effect.kind is OccupancyEffectKind.RELEASE_CONFIRMED_DELETE
+            else "RELEASE_UNKNOWN"
+            if effect.kind is OccupancyEffectKind.RELEASE_NO_SIDE_EFFECT
+            else "RESERVE_UNKNOWN"
+            if effect.kind is OccupancyEffectKind.RESERVE
             else effect.kind.name
         )
         apply_packaging_occupancy_effect_locked(
