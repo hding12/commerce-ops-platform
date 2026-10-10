@@ -250,7 +250,7 @@ if (root) {
     if (!known) return { kind: "unknown", label: "销售方式待核对", bundle: null, units: null };
     const units = known.units_per_sale;
     return units > 1
-      ? { kind: "uniform_multi_pack", label: `均匀多件装 · Pack de ${units} unidades`, bundle: null, units }
+      ? { kind: "uniform_multi_pack", label: `同款多件装 · Pack de ${units} unidades`, bundle: null, units }
       : { kind: "single", label: "单件销售", bundle: null, units: 1 };
   };
   const pictureInfo = (values, member, listing, listingScope = false) => {

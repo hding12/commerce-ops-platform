@@ -196,7 +196,7 @@ assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,3); asser
 assert.ok(requestOptions.every((options)=>options.cache === "no-store"));
 assert.match(results.textContent,/SKU-A/); assert.match(results.textContent,/SKU-B/);
 assert.match(results.textContent,/单件销售/);
-assert.match(results.textContent,/均匀多件装 · Pack de 3 unidades/);
+assert.match(results.textContent,/同款多件装 · Pack de 3 unidades/);
 assert.match(results.textContent,/已删除/);
 tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
 assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,3);
