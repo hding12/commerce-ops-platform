@@ -1618,9 +1618,29 @@ def _execute_product_listings(
                         or plan.channel_account_key != listing.channel_account_key
                         or plan.source_revision_id != listing.source_revision_id):
                     raise _invalid_state()
-                if (len(plan.members) == len(listing.members)
-                        and [member.sale_key for member in plan.members] == [member.sale_key for member in listing.members]):
-                    projected["frozen_plan_members"] = [member.to_public() for member in plan.members]
+                if plan.status is ListingPlanStatus.CONFIRMED and plan.frozen_payload is not None:
+                    plan_by_sale_key = {member.sale_key: member for member in plan.members}
+                    frozen_members = []
+                    for listing_member in listing.members:
+                        member = plan_by_sale_key.get(listing_member.sale_key)
+                        if member is None:
+                            frozen_members = []
+                            break
+                        same_identity = (
+                            member.internal_sku == listing_member.internal_sku
+                            and member.variant_key == listing_member.variant_key
+                            and member.sale_identity == listing_member.sale_identity
+                            and member.packaging_kind == listing_member.packaging_kind
+                            and member.effective_seller_sku == listing_member.effective_seller_sku
+                            and member.components == listing_member.components
+                            and member.packaging_name == listing_member.packaging_name
+                        )
+                        if not same_identity:
+                            frozen_members = []
+                            break
+                        frozen_members.append(member.to_public())
+                    if len(frozen_members) == len(listing.members):
+                        projected["frozen_plan_members"] = frozen_members
         listings.append(projected)
     external_rows: tuple[dict[str, Any], ...] = ()
     if association_service is not None:

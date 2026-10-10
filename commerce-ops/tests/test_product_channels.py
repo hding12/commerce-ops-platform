@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from commerce_ops.application.channel.services import ChannelQueryService
+from commerce_ops.application.channel.plans import ListingMode
 from commerce_ops.application.contracts import Capability, Role
 from commerce_ops.web.api.channel import _execute_product_listings
 
@@ -97,6 +98,29 @@ def test_product_api_returns_only_associated_accounts_and_local_rows() -> None:
     listing = body["data"]["listings"][0]
     assert len(listing["frozen_plan_members"]) == len(listing["members"])
     assert listing["frozen_plan_members"][0]["internal_sku"] == listing["members"][0]["internal_sku"]
+
+
+def test_product_api_projects_each_listing_member_from_confirmed_multi_member_plan() -> None:
+    """one_listing_per_sku stores one member per Listing but shares a frozen multi-member Plan."""
+    store = FakeChannelStore().seed(make_account())
+    plan_members = (make_member("SKU-A"), make_member("SKU-B"))
+    confirm_scenario(
+        store,
+        ctx_for(Role.VIEWER),
+        plan_id="plan-product-multi-sku",
+        mode=ListingMode.ONE_LISTING_PER_SKU,
+        members=plan_members,
+    )
+
+    response = _execute_product_listings(
+        ChannelQueryService(store=store),
+        product_key="prod-1",
+        ctx=ctx_with_capabilities(Capability.READ),
+    )
+    listings = json.loads(response.body)["data"]["listings"]
+    assert len(listings) == 2
+    assert [row["members"][0]["internal_sku"] for row in listings] == ["SKU-A", "SKU-B"]
+    assert [row["frozen_plan_members"][0]["internal_sku"] for row in listings] == ["SKU-A", "SKU-B"]
 
 
 @pytest.mark.parametrize("brand_reason", [
