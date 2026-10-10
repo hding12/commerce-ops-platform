@@ -6,6 +6,8 @@ import importlib.util
 import pathlib
 import sys
 
+from commerce_ops.application.inventory.allocation import derive_availability_snapshot
+
 
 _FIXTURE_FILE = (pathlib.Path(__file__).resolve().parent / "fixtures" / "inventory"
                  / "distribution_browser_fixture.py")
@@ -34,6 +36,12 @@ def test_distribution_fixture_exposes_two_packaging_links_for_one_sku():
                     "ml-account-01", 3, 2, 6)
         assert single["listing_key"] != triple["listing_key"]
         assert single["member_key"] != triple["member_key"]
+        assert single["confirmed_quantity"] == triple["confirmed_quantity"] == 10
+        assert composition.state.on_hand(fixture.PACKAGING_DEMO_SKU) == 18
+        allocation_rows = composition.state.allocation_rows(fixture.PACKAGING_DEMO_SKU)
+        snapshot = derive_availability_snapshot(fixture.PACKAGING_DEMO_SKU, 18, allocation_rows)
+        assert snapshot.confirmed_allocated == 10
+        assert snapshot.remaining_publishable == 8
         assert all(row["can_sync"] and row["unknown_base_units"] == 0
                    for row in sku["channels"])
     finally:

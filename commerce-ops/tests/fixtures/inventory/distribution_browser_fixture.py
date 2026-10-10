@@ -159,6 +159,11 @@ def _synthetic_state(composition: Any) -> None:
     state = composition.state
     accounts = [row["channel_account_key"] for row in ACCOUNT_ROWS]
     for index, sku in enumerate(SYNTHETIC_SKUS, start=1):
+        if sku == PACKAGING_DEMO_SKU:
+            state.balances[sku] = InventoryBalance(
+                internal_sku=sku, on_hand=18, revision=1,
+                updated_at=base._T0 + timedelta(minutes=index),
+            )
         if sku not in state.balances:
             state.balances[sku] = InventoryBalance(
                 internal_sku=sku, on_hand=12 + (index % 9), revision=1,
@@ -215,7 +220,9 @@ def _channel_snapshot(composition: Any, plans: dict[str, dict[str, Any]] | None 
                 **link,
                 "status": "ok",
                 "queried_at": base._T0.isoformat(),
-                "confirmed_quantity": link["confirmed_base_units"],
+                # Legacy account aggregate is repeated on both link rows; the
+                # per-link attribution remains in confirmed_base_units.
+                "confirmed_quantity": sum(row["confirmed_base_units"] for row in PACKAGING_DEMO_LINKS),
                 "unknown_exposure_quantity": link["unknown_base_units"],
                 "can_sync": True,
                 "reason": "",

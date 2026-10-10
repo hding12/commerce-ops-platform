@@ -107,6 +107,20 @@ def test_schema_33_to_36_preserves_legacy_order_facts_and_backup_recovers(tmp_pa
 def test_schema_34_to_36_failure_rolls_back_and_retry_succeeds(tmp_path, monkeypatch):
     database, baseline = _seed_schema_33(tmp_path / "rollback.sqlite", monkeypatch)
     old = _legacy_item(database)
+    backup_33_path = tmp_path / "schema-33-backup.sqlite"
+    _backup(database.path, backup_33_path)
+    restored_33 = SQLiteDatabase(backup_33_path)
+    assert restored_33.schema_version() == 33
+    assert _legacy_item(restored_33) == old
+    restored_conn = restored_33.connect()
+    try:
+        restored_columns = {str(row[1]) for row in restored_conn.execute(
+            "PRAGMA table_info(sales_inventory_order_items)")}
+        assert "packaging_id" not in restored_columns
+        assert "cost_status" not in restored_columns
+    finally:
+        restored_conn.close()
+
     final = baseline
     assert tuple(m.version for m in final[-3:]) == (34, 35, 36)
     last = final[-1]
