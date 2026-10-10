@@ -6,8 +6,14 @@ import sqlite3
 import pytest
 
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError
-from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import create_packaging_inventory_tables
+from commerce_ops.infrastructure.sqlite.migrations import SchemaMigration
+from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import (
+    PACKAGING_INVENTORY_FULL_MIGRATION,
+    PACKAGING_INVENTORY_MIGRATION,
+    create_packaging_inventory_tables,
+)
 from commerce_ops.infrastructure.sqlite.packaging_occupancy import apply_packaging_occupancy_effect_locked
+from commerce_ops.infrastructure.sqlite.sales_inventory_migration import create_sales_inventory_tables
 
 NOW = dt.datetime(2026, 10, 10, tzinfo=dt.timezone.utc)
 
@@ -138,4 +144,26 @@ def test_helper_refuses_to_run_outside_callers_transaction():
     with pytest.raises(InvalidArgumentError) as exc:
         _effect(conn)
     assert exc.value.details["reason"] == "transaction_required"
+    conn.close()
+
+
+def test_full_schema_migration_is_static_and_extends_sales_ledger():
+    migration = SchemaMigration(version=36, name="packaging-inventory", statements=PACKAGING_INVENTORY_FULL_MIGRATION)
+    assert len(migration.statements) == len(PACKAGING_INVENTORY_MIGRATION) + 14
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE sales_orders(account_key TEXT,order_id TEXT,PRIMARY KEY(account_key,order_id)) STRICT")
+    conn.execute("CREATE TABLE sku_assignments(internal_sku TEXT PRIMARY KEY) STRICT")
+    conn.execute("INSERT INTO sku_assignments VALUES('SKU-1')")
+    conn.execute("CREATE TABLE channel_listing_members(channel_account_key TEXT,listing_key TEXT,member_key TEXT,internal_sku TEXT,PRIMARY KEY(channel_account_key,listing_key,member_key)) STRICT")
+    create_sales_inventory_tables(conn)
+    conn.execute("INSERT INTO sales_orders VALUES('acct-1','order-1')")
+    conn.execute("INSERT INTO sales_inventory_orders VALUES('acct-1','order-1',?, 'pending','test',NULL,?,?)", ("a" * 64, "2026-10-10T00:00:00Z", "2026-10-10T00:00:00Z"))
+    conn.execute("INSERT INTO sales_inventory_order_items(account_key,order_id,item_id,source_quantity,status,reason_code,updated_at) VALUES('acct-1','order-1','item-1',1,'pending','test','2026-10-10T00:00:00Z')")
+    for statement in migration.statements:
+        conn.execute(statement)
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_order_items)")}
+    assert {"packaging_id", "snapshot_seq", "mapping_fingerprint", "cost_status"} <= columns
+    assert conn.execute("SELECT cost_status FROM sales_inventory_order_items").fetchone()[0] == "unknown"
+    assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone()
+    assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='sales_inventory_items_facts_immutable'").fetchone()
     conn.close()
