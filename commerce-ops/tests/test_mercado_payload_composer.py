@@ -239,6 +239,38 @@ def test_composer_public_exports() -> None:
     assert MERCADO_PUBLISH_SCHEMA_VERSION == "mercado.publish.v1"
 
 
+def test_packaging_adds_deterministic_pack_attributes_and_rejects_conflicts() -> None:
+    plan = make_plan(
+        "sku-a",
+        "sku-b",
+        packaging_id="pack-3",
+        packaging_version=4,
+        members=(make_member("sku-a", units_per_sale=3), make_member("sku-b", units_per_sale=3)),
+    )
+    payload = compose(plan)
+    attributes = doc_of(payload)["attributes"]
+    assert {item["id"]: item["value_name"] for item in attributes} == {
+        "BRAND": "Generica",
+        "MODEL": "Poncho Alpaca",
+        "SALE_FORMAT": "Pack",
+        "UNITS_PER_PACK": "3",
+        "SELLER_SKU": "prod-poncho-001",
+    }
+    assert all("value_id" not in item for item in attributes)
+
+    conflict = make_plan(
+        "sku-a",
+        "sku-b",
+        packaging_id="pack-3",
+        packaging_version=4,
+        members=(make_member("sku-a", units_per_sale=3), make_member("sku-b", units_per_sale=3)),
+        content=make_content(attributes={"SALE_FORMAT": "Unidad"}),
+    )
+    with pytest.raises(InvalidStateError) as caught:
+        compose(conflict)
+    assert reason_of(caught.value) == "packaging_attribute_conflict"
+
+
 def test_composer_imports_only_stdlib_and_contracts() -> None:
     import commerce_ops.adapters.channel.mercado_payload as module
 

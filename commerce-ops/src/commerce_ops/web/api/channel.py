@@ -547,6 +547,8 @@ class _PlanDraftBody(_StrictBody):
     members: list[_MemberRow] = Field(min_length=1, max_length=_MAX_MEMBERS)
     content: _ContentBody
     hero_version_refs: list[_Opaque] = Field(default_factory=list, max_length=_MAX_HERO_REFS)
+    packaging_id: _Opaque | None = None
+    packaging_version: int | None = Field(default=None, ge=1, le=2147483647)
 
 
 class _ClonePlanBody(_StrictBody):
@@ -562,6 +564,8 @@ class _PriceSetBody(_StrictBody):
     internal_sku: _Opaque
     amount: int = Field(ge=1, le=2147483647)
     note: str | None = Field(default=None, max_length=_MAX_NOTE)
+    product_key: _Opaque | None = None
+    packaging_id: _Opaque | None = None
 
 
 class _AiSuggestionBody(_StrictBody):
@@ -771,6 +775,8 @@ class ChannelCommandProtocol(Protocol):
         amount: object,
         note: object | None = None,
         occurred_at: object | None = None,
+        product_key: object | None = None,
+        packaging_id: object | None = None,
     ) -> ChannelPriceRecord:
         """录入一条渠道售价（``pricing.write``；CLP 正整数追加式）。"""
 
@@ -790,6 +796,8 @@ class ChannelCommandProtocol(Protocol):
         rules_version: object,
         schema_version: object,
         hero_version_refs: object = (),
+        packaging_id: object | None = None,
+        packaging_version: object | None = None,
         created_at: object | None = None,
     ) -> ListingPlan:
         """创建 Listing Plan 草稿（``product.write``；同 plan_id 同内容幂等）。"""
@@ -803,6 +811,8 @@ class ChannelCommandProtocol(Protocol):
         members: object | None = None,
         hero_version_refs: object | None = None,
         validation: object | None = None,
+        packaging_id: object = ...,
+        packaging_version: object = ...,
         at: object | None = None,
     ) -> ListingPlan:
         """编辑草稿（``product.write``；只允许 DRAFT）。"""
@@ -1841,13 +1851,15 @@ def _execute_set_price(
     # 账号归属/启用与能力（pricing.write）由 Command 服务权威判定；此处先做本地
     # 读面一致性核验（未知账号 404 与写前检查同一语义）。
     _require_account_row(query_service, ctx, body.channel_account_key)
-    record = command_service.set_channel_price(
-        ctx,
+    price_kwargs: dict[str, Any] = dict(
         channel_account_key=body.channel_account_key,
         internal_sku=body.internal_sku,
         amount=body.amount,
         note=body.note,
     )
+    if body.product_key is not None or body.packaging_id is not None:
+        price_kwargs.update(product_key=body.product_key, packaging_id=body.packaging_id)
+    record = command_service.set_channel_price(ctx, **price_kwargs)
     return _json_data({"record": _project_price(record)})
 
 
@@ -2119,8 +2131,7 @@ def _execute_create_plan(
     plan_id = derive_channel_token(
         "channel.plan", actor=ctx.actor, idempotency_key=ctx.idempotency_key,
     )
-    plan = command_service.create_plan_draft(
-        ctx,
+    create_kwargs: dict[str, Any] = dict(
         plan_id=plan_id,
         channel_account_key=body.channel_account_key,
         product_key=body.product_key,
@@ -2134,6 +2145,11 @@ def _execute_create_plan(
         schema_version=schema_version,
         created_at=clock.now(),
     )
+    if body.packaging_id is not None or body.packaging_version is not None:
+        create_kwargs.update(
+            packaging_id=body.packaging_id, packaging_version=body.packaging_version
+        )
+    plan = command_service.create_plan_draft(ctx, **create_kwargs)
     return _json_data({"plan": _project_plan(plan)})
 
 
@@ -2193,13 +2209,17 @@ def _execute_update_plan(
     # S7-01x：编辑请求一致性（创建后 dataclasses.replace 不再校验成员引用，故本层统一拒绝
     # 引用非成员 SKU 的变体值，避免草稿保存后留下脏值）。
     _require_variation_member_refs(body.content, body.members)
-    plan = command_service.update_plan_draft(
-        ctx,
+    update_kwargs: dict[str, Any] = dict(
         plan_id=plan_id,
         content=_draft_dto(body.content),
         members=_members_dto(body.members),
         hero_version_refs=tuple(body.hero_version_refs),
     )
+    if {"packaging_id", "packaging_version"} & body.model_fields_set:
+        update_kwargs.update(
+            packaging_id=body.packaging_id, packaging_version=body.packaging_version
+        )
+    plan = command_service.update_plan_draft(ctx, **update_kwargs)
     return _json_data({"plan": _project_plan(plan)})
 
 

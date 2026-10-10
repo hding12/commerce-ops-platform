@@ -945,6 +945,14 @@ def _compose_variation_item(
     variations: list[dict[str, Any]] = []
     for member in plan.members:
         pictures = _pictures_for_sku(picture_mapping, member.internal_sku)
+        if plan.packaging_id is not None and any(
+            combo.attribute_id in {"SALE_FORMAT", "UNITS_PER_PACK"}
+            for combo in combinations[member.internal_sku]
+        ):
+            raise _invalid_state(
+                "variation_combinations", "packaging_attribute_conflict",
+                "packaging attributes cannot be variation dimensions",
+            )
         # The item-level gallery is a set-like ordered collection. Multiple
         # variations may share the same hero; retain its first position while
         # keeping every variation's full picture_ids mapping below intact.
@@ -974,7 +982,7 @@ def _compose_variation_item(
         "condition": _CONDITION,
         "available_quantity": _ITEM_LEVEL_QUANTITY,
         "pictures": item_pictures,
-        "attributes": attributes,
+        "attributes": _packaging_attributes(plan, attributes),
         "variations": variations,
     }
 
@@ -1001,6 +1009,7 @@ def _compose_single_item(
         for attr_id, value in variant_values.items():
             merged[attr_id] = value
         attributes = [{"id": key, "value_name": value} for key, value in sorted(merged.items())]
+    attributes = _packaging_attributes(plan, attributes)
     attributes = _build_seller_sku_attributes(
         attributes, seller_sku_value=member.seller_sku or member.internal_sku
     )
@@ -1016,6 +1025,34 @@ def _compose_single_item(
     }
     document["family_name" if user_product else "title"] = plan.content.title
     return document
+
+
+def _packaging_attributes(
+    plan: ListingPlan, attributes: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Add deterministic Mercado Libre packaging facts after rejecting caller drift.
+
+    The official validation call remains authoritative for whether these attributes
+    are allowed in the current category and account. No value_id is guessed here.
+    """
+    if plan.packaging_id is None:
+        return attributes
+    if plan.channel.value != "mercado_libre":
+        raise _invalid_state(
+            "packaging_id", "packaging_channel_unsupported",
+            "this channel does not support the packaging payload contract",
+        )
+    units = plan.members[0].units_per_sale
+    required = {"SALE_FORMAT": "Pack", "UNITS_PER_PACK": str(units)}
+    merged = {entry["id"]: entry["value_name"] for entry in attributes}
+    for attribute_id, expected in required.items():
+        if attribute_id in merged and merged[attribute_id] != expected:
+            raise _invalid_state(
+                "content.attributes", "packaging_attribute_conflict",
+                "packaging attributes cannot contradict the selected sales package",
+            )
+        merged[attribute_id] = expected
+    return [{"id": key, "value_name": value} for key, value in sorted(merged.items())]
 
 
 __all__ = [

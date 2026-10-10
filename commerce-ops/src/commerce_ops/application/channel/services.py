@@ -147,6 +147,35 @@ class PayloadValidatorPort(Protocol):
     def validate(self, account: ChannelAccount, document: Mapping[str, Any]) -> Mapping[str, Any]: ...
 
 
+class PackagingSelectionPort(Protocol):
+    """Trusted read contract for the current sales-packaging configuration."""
+
+    def list(self, product_key: str, context: object) -> object: ...
+
+
+def _unit_basis_proven(package: Mapping[str, object], current_revision: object) -> bool:
+    evidence = package.get("basis_evidence")
+    if (
+        not isinstance(current_revision, str)
+        or package.get("unit_basis_revision_id") != current_revision
+        or not isinstance(evidence, Mapping)
+        or evidence.get("product_revision_id") != current_revision
+    ):
+        return False
+    source, basis = evidence.get("source"), evidence.get("basis")
+    if source == "product_revision":
+        return basis == "units_per_pack=1"
+    if source == "user_confirmation":
+        return (
+            basis == "one inventory unit represents one item"
+            and isinstance(evidence.get("actor"), str)
+            and bool(evidence.get("actor"))
+            and isinstance(evidence.get("confirmed_at"), str)
+            and bool(evidence.get("confirmed_at"))
+        )
+    return False
+
+
 # ---------------------------------------------------------------------------
 # 固定 token（维护只读门禁 / Job type；都不在 MAINTENANCE_READ_ONLY_ALLOWLIST 内）
 # ---------------------------------------------------------------------------
@@ -351,6 +380,8 @@ def _resolve_at(value: object | None) -> datetime:
 def _command_fingerprint(value: object, *, omit: frozenset[str] = frozenset()) -> str:
     """Hash canonical business input; omit caller-selected service clock fields."""
     def normalize(item: object) -> object:
+        if item is ...:
+            return {"$omitted": True}
         if dataclasses.is_dataclass(item) and not isinstance(item, type):
             return {
                 field.name: normalize(getattr(item, field.name))
@@ -375,6 +406,149 @@ def _command_fingerprint(value: object, *, omit: frozenset[str] = frozenset()) -
         normalize(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _packaging_selection(
+    source: object | None, *, product_key: str, source_revision_id: str,
+    context: object, packaging_id: str, packaging_version: int,
+    members: Sequence[PlanMember], hero_version_refs: Sequence[str],
+) -> Mapping[str, object]:
+    """Resolve the current, revision-bound package for a channel plan."""
+    if source is None or not callable(getattr(source, "list", None)):
+        raise InvalidStateError(
+            "sales packaging is unavailable for channel plans",
+            details={"field": "packaging_id", "reason": "packaging_source_unavailable"},
+        )
+    result = source.list(product_key, context)
+    if not isinstance(result, Mapping):
+        raise InvalidStateError(
+            "sales packaging could not be verified",
+            details={"field": "packaging_id", "reason": "packaging_source_invalid"},
+        )
+    items = result.get("items")
+    current_revision = result.get("current_product_revision_id")
+    blocked_reason = result.get("unit_basis_blocked_reason")
+    confirmation_required = result.get(
+        "unit_basis_confirmation_required", result.get("base_unit_confirmation_required")
+    )
+    if (
+        not isinstance(items, Sequence) or isinstance(items, (str, bytes))
+        or not isinstance(current_revision, str) or current_revision != source_revision_id
+        or blocked_reason in {"existing_multi_unit_product", "conflicting_unit_basis"}
+        or blocked_reason not in (None, "unit_basis_unknown", "unit_basis_confirmation_required")
+        or type(confirmation_required) is not bool
+    ):
+        raise InvalidStateError(
+            "sales packaging must be revalidated against the current product revision",
+            details={"field": "packaging_id", "reason": "packaging_revision_stale"},
+        )
+    matches = [item for item in items if isinstance(item, Mapping) and item.get("packaging_id") == packaging_id]
+    if len(matches) != 1:
+        raise InvalidStateError(
+            "the selected sales packaging does not exist",
+            details={"field": "packaging_id", "reason": "packaging_not_found"},
+        )
+    package = matches[0]
+    version, units = package.get("version"), package.get("units_per_sale")
+    sku_values = package.get("internal_skus")
+    hero_version_id = package.get("hero_version_id")
+    valid = (
+        package.get("product_key") == product_key
+        and package.get("active") is True
+        and type(version) is int and version == packaging_version
+        and type(units) is int and units >= 2
+        and isinstance(sku_values, Sequence) and not isinstance(sku_values, (str, bytes))
+        and _unit_basis_proven(package, current_revision)
+        and (hero_version_id is None or isinstance(hero_version_id, str))
+        and all(type(member.units_per_sale) is int and member.units_per_sale == units for member in members)
+        and {member.internal_sku for member in members}.issubset(set(sku_values))
+        and tuple(hero_version_refs) == ((hero_version_id,) if hero_version_id else ())
+    )
+    if not valid:
+        raise InvalidStateError(
+            "the selected sales packaging no longer matches this plan",
+            details={"field": "packaging_id", "reason": "packaging_configuration_stale"},
+        )
+    all_skus = {
+        sku for item in items if isinstance(item, Mapping)
+        for sku in item.get("internal_skus", ())
+        if isinstance(sku, str)
+    }
+    package_ids = {
+        item.get("packaging_id") for item in items
+        if isinstance(item, Mapping) and isinstance(item.get("packaging_id"), str)
+    }
+    if any(
+        _packaging_seller_sku(member.internal_sku, packaging_id) in all_skus
+        or sum(
+            1 for other_id in package_ids
+            if _packaging_seller_sku(member.internal_sku, other_id)
+            == _packaging_seller_sku(member.internal_sku, packaging_id)
+        ) != 1
+        for member in members
+    ):
+        raise InvalidStateError(
+            "the selected sales packaging seller SKU conflicts with another product identity",
+            details={"field": "seller_sku", "reason": "packaging_seller_sku_conflict"},
+        )
+    return package
+
+
+def _packaging_seller_sku(internal_sku: str, packaging_id: str) -> str:
+    digest = hashlib.sha256(f"{internal_sku}\0{packaging_id}".encode("utf-8")).hexdigest()[:12].upper()
+    return f"{internal_sku[:40]}-PKG{digest}"
+
+
+def _members_for_packaging(
+    members: Sequence[PlanMember], packaging_id: str | None,
+) -> tuple[PlanMember, ...]:
+    if packaging_id is None:
+        return tuple(members)
+    result: list[PlanMember] = []
+    seller_skus: set[str] = set()
+    for member in members:
+        seller_sku = _packaging_seller_sku(member.internal_sku, packaging_id)
+        if (
+            member.seller_sku not in (None, seller_sku)
+            or seller_sku in seller_skus
+            or seller_sku == member.internal_sku
+        ):
+            raise InvalidArgumentError(
+                "packaging seller SKU conflicts with the selected package",
+                details={"field": "seller_sku", "reason": "packaging_seller_sku_conflict"},
+            )
+        seller_skus.add(seller_sku)
+        result.append(replace(member, seller_sku=seller_sku))
+    return tuple(result)
+
+
+def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPayload]) -> None:
+    if plan.packaging_id is None:
+        return
+    if plan.channel.value != "mercado_libre":
+        raise InvalidArgumentError(
+            "sales packaging is not supported for this channel",
+            details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
+        )
+    expected = {"SALE_FORMAT": "Pack", "UNITS_PER_PACK": str(plan.members[0].units_per_sale)}
+    for entry in entries:
+        document = entry.document
+        attributes = document.get("attributes") if isinstance(document, Mapping) else None
+        if not isinstance(attributes, Sequence) or isinstance(attributes, (str, bytes)):
+            raise InvalidArgumentError(
+                "packaging payload attributes are required",
+                details={"field": "payloads", "reason": "packaging_attributes_missing"},
+            )
+        values = {
+            row.get("id"): row.get("value_name")
+            for row in attributes
+            if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+        }
+        if any(values.get(key) != value for key, value in expected.items()):
+            raise InvalidArgumentError(
+                "packaging payload attributes do not match the selected package",
+                details={"field": "payloads", "reason": "packaging_attributes_mismatch"},
+            )
 
 
 def _derive_listing_token(value: str) -> str:
@@ -719,7 +893,7 @@ class ChannelStore(Protocol):
         """按 job_id 精确返回 Job；不存在返回 None。"""
 
     def list_price_records(
-        self, channel_account_key: str, internal_sku: str
+        self, channel_account_key: str, internal_sku: str, packaging_id: str | None = None
     ) -> Sequence[ChannelPriceRecord]:
         """该 (账号, SKU) 的全部售价记录（occurred_at 升序；追加式历史）。"""
 
@@ -1149,7 +1323,7 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard")
+    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard", "_sales_packaging")
 
     def __init__(
         self, *, store: ChannelStore, write_gate: ChannelWriteGate,
@@ -1158,6 +1332,7 @@ class ChannelCommandService:
         size_grid_guard: object | None = None,
         write_lock: object | None = None,
         product_status_guard: object | None = None,
+        sales_packaging: "PackagingSelectionPort | None" = None,
     ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
@@ -1180,6 +1355,9 @@ class ChannelCommandService:
             raise _invalid("product_status_guard", "dependency_invalid", "product status guard is invalid")
         self._write_lock = write_lock
         self._product_status_guard = product_status_guard
+        if sales_packaging is not None and not callable(getattr(sales_packaging, "list", None)):
+            raise _invalid("sales_packaging", "dependency_invalid", "sales packaging source is invalid")
+        self._sales_packaging = sales_packaging
 
     @contextmanager
     def _product_write_scope(self, product_key: str):
@@ -1206,6 +1384,29 @@ class ChannelCommandService:
             return None
         guard = getattr(self._size_grid_guard, "assert_selection_enabled_in_transaction")
         return lambda connection: guard(connection, plan.channel_account_key, target)
+
+    def _verify_plan_packaging(self, plan: ListingPlan, context: object) -> None:
+        if plan.packaging_id is None:
+            return
+        package = _packaging_selection(
+            self._sales_packaging,
+            product_key=plan.product_key,
+            source_revision_id=plan.source_revision_id,
+            context=context,
+            packaging_id=plan.packaging_id,
+            packaging_version=plan.packaging_version,
+            members=plan.members,
+            hero_version_refs=plan.hero_version_refs,
+        )
+        expected = {
+            member.internal_sku: _packaging_seller_sku(member.internal_sku, plan.packaging_id)
+            for member in plan.members
+        }
+        if any(member.seller_sku != expected[member.internal_sku] for member in plan.members):
+            raise InvalidStateError(
+                "the plan seller SKU does not match its selected sales packaging",
+                details={"field": "seller_sku", "reason": "packaging_seller_sku_mismatch"},
+            )
 
     # ------------------------------------------------------------ 公共前置
 
@@ -1242,6 +1443,8 @@ class ChannelCommandService:
         amount: object,
         note: object | None = None,
         occurred_at: object | None = None,
+        product_key: object | None = None,
+        packaging_id: object | None = None,
     ) -> ChannelPriceRecord:
         """录入一条渠道售价（追加式；需要 ``pricing.write``，Editor+）。
 
@@ -1251,13 +1454,16 @@ class ChannelCommandService:
         """
         context = self._require_write(context, Capability.PRICING_WRITE)
         idem_key = context.idempotency_key
-        fingerprint = _command_fingerprint({
+        price_fingerprint: dict[str, object] = {
             "channel_account_key": channel_account_key,
             "internal_sku": internal_sku,
             "amount": amount,
             "note": note,
             "occurred_at": occurred_at,
-        }) if idem_key is not None else ""
+        }
+        if product_key is not None or packaging_id is not None:
+            price_fingerprint.update({"product_key": product_key, "packaging_id": packaging_id})
+        fingerprint = _command_fingerprint(price_fingerprint) if idem_key is not None else ""
         receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
         if receipt_store is not None:
             prior = receipt_store.get_price_command_replay(
@@ -1271,6 +1477,41 @@ class ChannelCommandService:
                 "the channel account is disabled",
                 details={"field": "status", "reason": _REASON_ACCOUNT_DISABLED},
             )
+        package_key = clean_identity_token(packaging_id, field="packaging_id") if packaging_id is not None else None
+        if package_key is not None:
+            if account.channel.value != "mercado_libre":
+                raise InvalidArgumentError(
+                    "sales packaging is not supported for this channel",
+                    details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
+                )
+            product = clean_identity_token(product_key, field="product_key")
+            if self._sales_packaging is None:
+                raise InvalidStateError(
+                    "sales packaging is unavailable for channel prices",
+                    details={"field": "packaging_id", "reason": "packaging_source_unavailable"},
+                )
+            package_list = self._sales_packaging.list(product, context)
+            if not isinstance(package_list, Mapping):
+                raise InvalidStateError("sales packaging could not be verified", details={"field": "packaging_id", "reason": "packaging_source_invalid"})
+            rows = package_list.get("items")
+            matches = [row for row in rows if isinstance(row, Mapping) and row.get("packaging_id") == package_key] if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)) else []
+            if (len(matches) != 1 or matches[0].get("product_key") != product
+                    or matches[0].get("active") is not True
+                    or not isinstance(package_list.get("current_product_revision_id"), str)
+                    or not _unit_basis_proven(matches[0], package_list.get("current_product_revision_id"))
+                    or package_list.get("unit_basis_blocked_reason") in {"existing_multi_unit_product", "conflicting_unit_basis"}
+                    or package_list.get("unit_basis_blocked_reason") not in (None, "unit_basis_unknown", "unit_basis_confirmation_required")
+                    or type(package_list.get("unit_basis_confirmation_required", package_list.get("base_unit_confirmation_required"))) is not bool
+                    or clean_identity_token(internal_sku, field="internal_sku") not in matches[0].get("internal_skus", ())):
+                raise InvalidArgumentError(
+                    "the selected sales packaging is not valid for this SKU",
+                    details={"field": "packaging_id", "reason": "packaging_sku_mismatch"},
+                )
+        elif product_key is not None:
+            raise InvalidArgumentError(
+                "product_key requires a packaging_id",
+                details={"field": "product_key", "reason": "packaging_required"},
+            )
         record = set_channel_price(
             context,
             account=account,
@@ -1278,6 +1519,7 @@ class ChannelCommandService:
             amount=amount,
             occurred_at=occurred_at,
             note=note,
+            packaging_id=package_key,
         )
         if receipt_store is not None:
             return receipt_store.append_price_command(
@@ -1304,6 +1546,8 @@ class ChannelCommandService:
         rules_version: object,
         schema_version: object,
         hero_version_refs: object = (),
+        packaging_id: object | None = None,
+        packaging_version: object | None = None,
         created_at: object | None = None,
     ) -> ListingPlan:
         """创建 Listing Plan 草稿（需要 ``product.write``，Editor+）并持久化。
@@ -1314,14 +1558,17 @@ class ChannelCommandService:
         """
         context = self._require_write(context, Capability.PRODUCT_WRITE)
         idem_key = context.idempotency_key
-        fingerprint = _command_fingerprint({
+        create_fingerprint: dict[str, object] = {
             "plan_id": plan_id, "channel_account_key": channel_account_key,
             "product_key": product_key, "source_revision_id": source_revision_id,
             "listing_mode": listing_mode, "members": members, "content": content,
             "account_config_snapshot": account_config_snapshot,
             "adapter_version": adapter_version, "rules_version": rules_version,
             "schema_version": schema_version, "hero_version_refs": hero_version_refs,
-        }) if idem_key is not None else ""
+        }
+        if packaging_id is not None or packaging_version is not None:
+            create_fingerprint.update({"packaging_id": packaging_id, "packaging_version": packaging_version})
+        fingerprint = _command_fingerprint(create_fingerprint) if idem_key is not None else ""
         receipt_store = _require_command_receipt_store(self._store) if idem_key is not None else None
         if receipt_store is not None:
             prior = receipt_store.get_plan_command_replay(
@@ -1362,6 +1609,26 @@ class ChannelCommandService:
             snapshot["publishing_model"] = model
             if model == "user_product":
                 listing_mode = ListingMode.ONE_LISTING_PER_SKU.value
+        normalized_members = tuple(members) if isinstance(members, Sequence) else members
+        normalized_hero_refs = tuple(hero_version_refs) if isinstance(hero_version_refs, Sequence) and not isinstance(hero_version_refs, (str, bytes)) else hero_version_refs
+        package_key = clean_identity_token(packaging_id, field="packaging_id") if packaging_id is not None else None
+        package_version = packaging_version
+        if package_key is None and package_version is not None:
+            raise InvalidArgumentError("packaging_version requires packaging_id", details={"field": "packaging_version", "reason": "missing_packaging"})
+        if package_key is not None:
+            if account.channel.value != "mercado_libre":
+                raise InvalidArgumentError(
+                    "sales packaging is not supported for this channel",
+                    details={"field": "packaging_id", "reason": "packaging_channel_unsupported"},
+                )
+            # Validate package selection before assigning its deterministic seller identity.
+            _packaging_selection(
+                self._sales_packaging, product_key=clean_identity_token(product_key, field="product_key"),
+                source_revision_id=clean_identity_token(source_revision_id, field="source_revision_id"),
+                context=context, packaging_id=package_key, packaging_version=package_version,
+                members=normalized_members, hero_version_refs=normalized_hero_refs,
+            )
+            normalized_members = _members_for_packaging(normalized_members, package_key)
         draft = create_plan_draft(
             context,
             plan_id=plan_id,
@@ -1369,14 +1636,16 @@ class ChannelCommandService:
             product_key=product_key,
             source_revision_id=source_revision_id,
             listing_mode=listing_mode,
-            members=members,
+            members=normalized_members,
             content=content,
             account_config_snapshot=snapshot,
             adapter_version=adapter_version,
             rules_version=rules_version,
             schema_version=schema_version,
-            hero_version_refs=hero_version_refs,
+            hero_version_refs=normalized_hero_refs,
             created_at=_resolve_at(created_at),
+            packaging_id=package_key,
+            packaging_version=package_version,
         )
         size_grid_guard = self._size_grid_transaction_guard(draft)
         with self._product_write_scope(draft.product_key):
@@ -1412,16 +1681,21 @@ class ChannelCommandService:
         members: object | None = None,
         hero_version_refs: object | None = None,
         validation: object | None = None,
+        packaging_id: object = ...,
+        packaging_version: object = ...,
         at: object | None = None,
     ) -> ListingPlan:
         """编辑草稿内容（需要 ``product.write``；只允许 DRAFT；返回新 DTO 并持久化）。"""
         context = self._require_write(context, Capability.PRODUCT_WRITE)
         cleaned_plan_id = clean_identity_token(plan_id, field="plan_id")
         idem_key = context.idempotency_key
-        fingerprint = _command_fingerprint({
+        update_fingerprint: dict[str, object] = {
             "plan_id": cleaned_plan_id, "content": content, "members": members,
             "hero_version_refs": hero_version_refs, "validation": validation,
-        }) if idem_key is not None else ""
+        }
+        if packaging_id is not ... or packaging_version is not ...:
+            update_fingerprint.update({"packaging_id": packaging_id, "packaging_version": packaging_version})
+        fingerprint = _command_fingerprint(update_fingerprint) if idem_key is not None else ""
         receipt_store = (
             _require_command_receipt_store(self._store)
             if idem_key is not None and validation is None else None
@@ -1440,14 +1714,35 @@ class ChannelCommandService:
             )
         if plan.status is not ListingPlanStatus.DRAFT:
             raise _state("plan", _REASON_PLAN_NOT_DRAFT, "only drafts may be edited")
+        target_packaging_id = plan.packaging_id if packaging_id is ... else (
+            clean_identity_token(packaging_id, field="packaging_id") if packaging_id is not None else None
+        )
+        target_packaging_version = plan.packaging_version if packaging_version is ... else packaging_version
+        effective_members = plan.members if members is None else tuple(members)
+        effective_hero_refs = plan.hero_version_refs if hero_version_refs is None else tuple(hero_version_refs)
+        if target_packaging_id is not None:
+            _packaging_selection(
+                self._sales_packaging, product_key=plan.product_key,
+                source_revision_id=plan.source_revision_id, context=context,
+                packaging_id=target_packaging_id, packaging_version=target_packaging_version,
+                members=effective_members, hero_version_refs=effective_hero_refs,
+            )
+            effective_members = _members_for_packaging(effective_members, target_packaging_id)
+        elif plan.packaging_id is not None and members is None:
+            raise InvalidArgumentError(
+                "clearing a sales packaging requires explicit member price, quantity, unit and seller SKU values",
+                details={"field": "members", "reason": "single_unit_reconfirmation_required"},
+            )
         at = _resolve_at(at)
         updated = update_plan_draft(
             context,
             plan,
             content=content,
-            members=members,
-            hero_version_refs=hero_version_refs,
+            members=effective_members if members is not None or target_packaging_id != plan.packaging_id else None,
+            hero_version_refs=effective_hero_refs if hero_version_refs is not None else None,
             validation=validation,
+            packaging_id=packaging_id,
+            packaging_version=packaging_version,
             at=at,
         )
         size_grid_guard = self._size_grid_transaction_guard(updated, previous=plan)
@@ -1536,6 +1831,7 @@ class ChannelCommandService:
             snapshot["publishing_model"] = capability.publishing_model
             mode = ListingMode.ONE_LISTING_PER_SKU if capability.publishing_model == "user_product" else cloned.listing_mode
             cloned = replace(cloned, account_config_snapshot=snapshot, listing_mode=mode)
+        self._verify_plan_packaging(cloned, context)
         size_grid_guard = self._size_grid_transaction_guard(cloned)
         if receipt_store is not None:
             if size_grid_guard is None:
@@ -1627,12 +1923,14 @@ class ChannelCommandService:
         if not isinstance(plan, ListingPlan):
             raise _state("store", _REASON_STORE_INVALID,
                          "the store returned an invalid plan row")
+        self._verify_plan_packaging(plan, context)
         at = _resolve_at(at)
         entries = _resolve_confirm_entries(
             plan,
             payload_document=payload_document,
             payloads=payloads,
         )
+        _validate_packaging_payloads(plan, entries)
         if plan.account_config_snapshot.get("publishing_model") == "user_product":
             for entry in entries:
                 document = entry.document

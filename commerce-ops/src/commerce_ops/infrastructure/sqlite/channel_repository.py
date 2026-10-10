@@ -823,7 +823,7 @@ class SQLiteChannelAccountRepository:
 
 _PRICE_SELECT = (
     "SELECT channel_account_key, channel, internal_sku, price_record_seq, amount,"
-    " currency, set_by, occurred_at, note FROM channel_price_records"
+    " currency, set_by, occurred_at, note, packaging_id FROM channel_price_records"
 )
 _PRICE_ORDER = " ORDER BY channel_account_key, internal_sku, price_record_seq"
 
@@ -852,6 +852,7 @@ def _decode_price_row(row: sqlite3.Row) -> ChannelPriceRecord:
             set_by=None if set_by == "" else set_by,
             occurred_at=_ts(row, "occurred_at"),
             note=note,
+            packaging_id=_optional_token(row, "packaging_id"),
         )
     except _DecodeFailure:
         raise _corrupt_record() from None
@@ -914,8 +915,9 @@ class SQLiteChannelPriceRepository:
                 tail = conn.execute(
                     _PRICE_SELECT
                     + " WHERE channel_account_key = ? AND internal_sku = ?"
+                    + " AND packaging_id IS ?"
                     + " ORDER BY price_record_seq DESC LIMIT 1",
-                    (record.channel_account_key, record.internal_sku),
+                    (record.channel_account_key, record.internal_sku, record.packaging_id),
                 ).fetchone()
                 if tail is not None:
                     tail_record = _decode_price_row(tail)
@@ -926,11 +928,17 @@ class SQLiteChannelPriceRepository:
                     next_seq = _int_column(tail, "price_record_seq") + 1
                 else:
                     next_seq = 1
+                global_tail = conn.execute(
+                    "SELECT MAX(price_record_seq) FROM channel_price_records"
+                    " WHERE channel_account_key = ? AND internal_sku = ?",
+                    (record.channel_account_key, record.internal_sku),
+                ).fetchone()
+                next_seq = (int(global_tail[0]) if global_tail and global_tail[0] is not None else 0) + 1
                 conn.execute(
                     "INSERT INTO channel_price_records"
                     " (channel_account_key, channel, internal_sku, price_record_seq,"
-                    "  amount, currency, set_by, occurred_at, note)"
-                    " VALUES (?, ?, ?, ?, ?, 'CLP', ?, ?, ?)",
+                    "  amount, currency, set_by, occurred_at, note, packaging_id)"
+                    " VALUES (?, ?, ?, ?, ?, 'CLP', ?, ?, ?, ?)",
                     (
                         record.channel_account_key,
                         record.channel.value,
@@ -940,13 +948,15 @@ class SQLiteChannelPriceRepository:
                         record.set_by,
                         encode_datetime(record.occurred_at),
                         record.note,
+                        record.packaging_id,
                     ),
                 )
                 inserted = conn.execute(
                     _PRICE_SELECT
                     + " WHERE channel_account_key = ? AND internal_sku = ?"
+                    + " AND packaging_id IS ?"
                     + " AND price_record_seq = ?",
-                    (record.channel_account_key, record.internal_sku, next_seq),
+                    (record.channel_account_key, record.internal_sku, record.packaging_id, next_seq),
                 ).fetchone()
                 if inserted is None:
                     raise _corrupt_record()
@@ -957,18 +967,20 @@ class SQLiteChannelPriceRepository:
             conn.close()
 
     def current(
-        self, channel_account_key: object, internal_sku: object
+        self, channel_account_key: object, internal_sku: object, packaging_id: object = None
     ) -> ChannelPriceRecord | None:
         account_key = _clean_key(channel_account_key, field="channel_account_key")
         sku = _clean_key(internal_sku, field="internal_sku")
+        package = _clean_key(packaging_id, field="packaging_id") if packaging_id is not None else None
         conn = self._database.connect()
         try:
             _require_schema(conn)
             row = conn.execute(
                 _PRICE_SELECT
                 + " WHERE channel_account_key = ? AND internal_sku = ?"
+                + " AND packaging_id IS ?"
                 + " ORDER BY price_record_seq DESC LIMIT 1",
-                (account_key, sku),
+                (account_key, sku, package),
             ).fetchone()
             return _decode_price_row(row) if row is not None else None
         except sqlite3.Error as exc:
@@ -982,23 +994,25 @@ class SQLiteChannelPriceRepository:
         internal_sku: object,
         *,
         limit: object | None = None,
+        packaging_id: object = None,
     ) -> Sequence[ChannelPriceRecord]:
         """升序返回 (account, sku) 完整售价历史；limit 返回最近 N 条（仍升序）。"""
         account_key = _clean_key(channel_account_key, field="channel_account_key")
         sku = _clean_key(internal_sku, field="internal_sku")
+        package = _clean_key(packaging_id, field="packaging_id") if packaging_id is not None else None
         cleaned_limit: int | None = None
         if limit is not None:
             cleaned_limit = _clean_limit(limit)
         conn = self._database.connect()
         try:
             _require_schema(conn)
-            base = _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ?"
+            base = _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ? AND packaging_id IS ?"
             if cleaned_limit is None:
-                rows = conn.execute(base + _PRICE_ORDER, (account_key, sku)).fetchall()
+                rows = conn.execute(base + _PRICE_ORDER, (account_key, sku, package)).fetchall()
             else:
                 rows = conn.execute(
                     base + " ORDER BY price_record_seq DESC LIMIT ?",
-                    (account_key, sku, cleaned_limit),
+                    (account_key, sku, package, cleaned_limit),
                 ).fetchall()
                 rows = tuple(reversed(rows))
             return tuple(_decode_price_row(row) for row in rows)
@@ -1023,7 +1037,7 @@ _PLAN_SNAPSHOT_SELECT = (
     " account_config_json, hero_version_refs_json, validation_json, updated_at,"
     " frozen_payload_bytes, frozen_payload_sha256, payload_schema_version,"
     " payload_frozen_at, confirmed_by, confirmed_at, canceled_reason, canceled_by,"
-    " canceled_at FROM listing_plan_snapshots"
+    " canceled_at, packaging_id, packaging_version FROM listing_plan_snapshots"
 )
 
 _PLAN_MEMBER_SELECT = (
@@ -1262,6 +1276,11 @@ def _decode_plan_snapshot(
             canceled_reason=_optional_free_text(snapshot, "canceled_reason"),
             canceled_by=_optional_token(snapshot, "canceled_by"),
             canceled_at=_optional_ts(snapshot, "canceled_at"),
+            packaging_id=_optional_token(snapshot, "packaging_id"),
+            packaging_version=(
+                _int_column(snapshot, "packaging_version")
+                if snapshot["packaging_version"] is not None else None
+            ),
         )
     except _DecodeFailure:
         raise _corrupt_record() from None
@@ -1309,6 +1328,8 @@ _PLAN_DRAFT_FIELDS = frozenset(
         "content",
         "hero_version_refs",
         "validation",
+        "packaging_id",
+        "packaging_version",
         "stale",
         "stale_reasons",
         "updated_at",
@@ -1409,8 +1430,9 @@ class SQLiteListingPlanRepository:
             "  content_json, account_config_json, hero_version_refs_json,"
             "  validation_json, updated_at, frozen_payload_bytes,"
             "  frozen_payload_sha256, payload_schema_version, payload_frozen_at,"
-            "  confirmed_by, confirmed_at, canceled_reason, canceled_by, canceled_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "  confirmed_by, confirmed_at, canceled_reason, canceled_by, canceled_at,"
+            "  packaging_id, packaging_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 plan.plan_id,
                 snapshot_seq,
@@ -1433,6 +1455,8 @@ class SQLiteListingPlanRepository:
                 plan.canceled_reason,
                 plan.canceled_by,
                 encode_datetime(plan.canceled_at) if plan.canceled_at is not None else None,
+                plan.packaging_id,
+                plan.packaging_version,
             ),
         )
         for ordinal, member in enumerate(plan.members, start=1):
@@ -3854,20 +3878,26 @@ class SQLiteChannelStore:
                     raise _invalid_state("price_channel_mismatch")
                 tail = conn.execute(
                     _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ?"
+                    " AND packaging_id IS ?"
                     " ORDER BY price_record_seq DESC LIMIT 1",
+                    (record.channel_account_key, record.internal_sku, record.packaging_id),
+                ).fetchone()
+                all_tail = conn.execute(
+                    "SELECT MAX(price_record_seq) FROM channel_price_records"
+                    " WHERE channel_account_key = ? AND internal_sku = ?",
                     (record.channel_account_key, record.internal_sku),
                 ).fetchone()
-                seq = int(tail["price_record_seq"]) + 1 if tail is not None else 1
+                seq = (int(all_tail[0]) if all_tail and all_tail[0] is not None else 0) + 1
                 if tail is not None and record.occurred_at < _decode_price_row(tail).occurred_at:
                     raise _invalid_state("price_history_regression")
                 conn.execute(
                     "INSERT INTO channel_price_records"
                     " (channel_account_key, channel, internal_sku, price_record_seq,"
-                    " amount, currency, set_by, occurred_at, note)"
-                    " VALUES (?, ?, ?, ?, ?, 'CLP', ?, ?, ?)",
+                    " amount, currency, set_by, occurred_at, note, packaging_id)"
+                    " VALUES (?, ?, ?, ?, ?, 'CLP', ?, ?, ?, ?)",
                     (record.channel_account_key, record.channel.value, record.internal_sku,
                      seq, record.amount, record.set_by, encode_datetime(record.occurred_at),
-                     record.note),
+                     record.note, record.packaging_id),
                 )
                 persisted = conn.execute(
                     _PRICE_SELECT + " WHERE channel_account_key = ? AND internal_sku = ?"
@@ -3916,6 +3946,86 @@ class SQLiteChannelStore:
         self, channel_account_key: str, listing_key: str
     ) -> ChannelListing | None:
         return self._listings.get(channel_account_key, listing_key)
+
+    def get_confirmed_member_packaging(
+        self, channel_account_key: str, listing_key: str, member_key: str,
+    ) -> Mapping[str, object] | None:
+        """Resolve a member's immutable confirmed plan facts; never infer from current package state."""
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        listing_id = _clean_key(listing_key, field="listing_key")
+        member_id = _clean_key(member_key, field="member_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            listing = _load_listing(conn, account, listing_id)
+            if listing is None:
+                return None
+            members = [row for row in listing.members if row.member_key == member_id]
+            if len(members) != 1:
+                return None
+            identity = conn.execute(
+                _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
+                (listing.created_from_plan_id,),
+            ).fetchone()
+            if identity is None:
+                raise _corrupt_record()
+            snapshots = conn.execute(
+                _PLAN_SNAPSHOT_SELECT
+                + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
+                (listing.created_from_plan_id,),
+            ).fetchall()
+            if len(snapshots) != 1:
+                raise _invalid_state("confirmed_plan_snapshot_ambiguous")
+            confirmed = _decode_plan_snapshot(conn, identity, snapshots[0])
+            plan_members = [row for row in confirmed.members if row.internal_sku == members[0].internal_sku]
+            if len(plan_members) != 1 or confirmed.channel_account_key != account:
+                raise _invalid_state("confirmed_member_identity_mismatch")
+            member = plan_members[0]
+            if member.effective_seller_sku != members[0].effective_seller_sku:
+                raise _invalid_state("confirmed_member_identity_mismatch")
+            return {
+                "internal_sku": member.internal_sku,
+                "packaging_id": confirmed.packaging_id,
+                "plan_id": confirmed.plan_id,
+                "snapshot_seq": _int_column(snapshots[0], "snapshot_seq"),
+                "units_per_sale": member.units_per_sale,
+            }
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_link_occupancy(
+        self, channel_account_key: str, listing_key: str, member_key: str,
+    ) -> Mapping[str, object] | None:
+        """Read per-link base-unit detail; None means unattributed/unknown, never zero."""
+        account = _clean_key(channel_account_key, field="channel_account_key")
+        listing_id = _clean_key(listing_key, field="listing_key")
+        member_id = _clean_key(member_key, field="member_key")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                "SELECT internal_sku, packaging_id, plan_id, snapshot_seq, units_per_sale,"
+                " confirmed_base_units, unknown_base_units FROM channel_link_occupancy"
+                " WHERE channel_account_key = ? AND listing_key = ? AND member_key = ?",
+                (account, listing_id, member_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "internal_sku": str(row["internal_sku"]),
+                "packaging_id": _optional_token(row, "packaging_id"),
+                "plan_id": str(row["plan_id"]),
+                "snapshot_seq": _int_column(row, "snapshot_seq"),
+                "units_per_sale": _int_column(row, "units_per_sale"),
+                "confirmed_base_units": _int_column(row, "confirmed_base_units"),
+                "unknown_base_units": _int_column(row, "unknown_base_units"),
+            }
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
 
     def list_listings_for_account(
         self, channel_account_key: str
@@ -4418,9 +4528,9 @@ class SQLiteChannelStore:
         return self._jobs.get(job_id)
 
     def list_price_records(
-        self, channel_account_key: str, internal_sku: str
+        self, channel_account_key: str, internal_sku: str, packaging_id: str | None = None
     ) -> Sequence[ChannelPriceRecord]:
-        return self._prices.list(channel_account_key, internal_sku)
+        return self._prices.list(channel_account_key, internal_sku, packaging_id=packaging_id)
 
     def list_prices_for_account(
         self, channel_account_key: str
@@ -5260,6 +5370,7 @@ class SQLiteChannelStore:
                     delta=-effect.base_units, kind=OccupancyEffectKind.CONFIRM,
                 )
                 self._allocations._commit_change_locked(conn, change, resulting)
+                self._apply_link_occupancy_effect_locked(conn, submission, effect)
                 continue
             change_id, operation_id = _store_occupancy_change_id(
                 submission.submission_id,
@@ -5276,3 +5387,72 @@ class SQLiteChannelStore:
                 kind=effect.kind,
             )
             self._allocations._commit_change_locked(conn, change, resulting)
+            self._apply_link_occupancy_effect_locked(conn, submission, effect)
+
+    @staticmethod
+    def _apply_link_occupancy_effect_locked(
+        conn: sqlite3.Connection,
+        submission: Submission,
+        effect: SkuOccupancyEffect,
+    ) -> None:
+        """Persist per-listing-member occupancy alongside the account/SKU aggregate."""
+        from commerce_ops.infrastructure.sqlite.packaging_occupancy import (
+            apply_packaging_occupancy_effect_locked,
+        )
+
+        listing = _load_listing(conn, effect.channel_account_key, submission.listing_key)
+        if listing is None or listing.created_from_plan_id is None:
+            raise _invalid_state("confirmed_member_source_missing")
+        listing_members = [
+            row for row in listing.members if row.internal_sku == effect.internal_sku
+        ]
+        if len(listing_members) != 1:
+            raise _invalid_state("confirmed_member_identity_mismatch")
+        identity = conn.execute(
+            _PLAN_IDENTITY_SELECT + " WHERE plan_id = ?",
+            (listing.created_from_plan_id,),
+        ).fetchone()
+        snapshots = conn.execute(
+            _PLAN_SNAPSHOT_SELECT
+            + " WHERE plan_id = ? AND status = 'confirmed' ORDER BY snapshot_seq",
+            (listing.created_from_plan_id,),
+        ).fetchall()
+        if identity is None or len(snapshots) != 1:
+            raise _invalid_state("confirmed_plan_snapshot_ambiguous")
+        source_plan = _decode_plan_snapshot(conn, identity, snapshots[0])
+        source_members = [
+            row for row in source_plan.members if row.internal_sku == effect.internal_sku
+        ]
+        if (
+            len(source_members) != 1
+            or source_plan.channel_account_key != effect.channel_account_key
+            or source_members[0].effective_seller_sku
+            != listing_members[0].effective_seller_sku
+            or source_members[0].required_base_units != effect.base_units
+        ):
+            raise _invalid_state("confirmed_member_identity_mismatch")
+        digest = hashlib.sha256(
+            f"channel-link-occupancy\nsubmission={submission.submission_id}\n"
+            f"account={effect.channel_account_key}\nlisting={listing.listing_key}\n"
+            f"member={listing_members[0].member_key}\nsku={effect.internal_sku}\n".encode("utf-8")
+        ).hexdigest()
+        kind = (
+            "RELEASE_CONFIRMED"
+            if effect.kind is OccupancyEffectKind.RELEASE_CONFIRMED_DELETE
+            else effect.kind.name
+        )
+        apply_packaging_occupancy_effect_locked(
+            conn,
+            effect_id=f"link-occ-{digest}",
+            account_key=effect.channel_account_key,
+            listing_key=listing.listing_key,
+            member_key=listing_members[0].member_key,
+            internal_sku=effect.internal_sku,
+            packaging_id=source_plan.packaging_id,
+            plan_id=source_plan.plan_id,
+            snapshot_seq=_int_column(snapshots[0], "snapshot_seq"),
+            units_per_sale=source_members[0].units_per_sale,
+            effect_kind=kind,
+            base_units=effect.base_units,
+            occurred_at=submission.updated_at,
+        )

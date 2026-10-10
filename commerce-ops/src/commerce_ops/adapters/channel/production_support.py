@@ -200,7 +200,7 @@ class ChannelPriceSource(Protocol):
     """
 
     def current(
-        self, channel_account_key: str, internal_sku: str
+        self, channel_account_key: str, internal_sku: str, packaging_id: str | None = None
     ) -> ChannelPriceRecord | None:
         """返回当前正式售价记录（无记录 None；归属漂移由 Reader 复核拒绝）。"""
 
@@ -305,7 +305,7 @@ class CurrentPriceReader:
         self._prices = prices
 
     def current_price(
-        self, channel_account_key: str, internal_sku: str
+        self, channel_account_key: str, internal_sku: str, packaging_id: str | None = None
     ) -> ChannelPriceRecord | None:
         """返回 ``(channel_account_key, internal_sku)`` 的当前正式售价记录。
 
@@ -319,10 +319,10 @@ class CurrentPriceReader:
         if not isinstance(internal_sku, str):
             raise _invalid(
                 "internal_sku", "invalid_sku", "internal_sku must be a string")
-        value = _call(
-            self._prices.current, channel_account_key, internal_sku,
-            field="prices",
-        )
+        if packaging_id is None:
+            value = _call(self._prices.current, channel_account_key, internal_sku, field="prices")
+        else:
+            value = _call(self._prices.current, channel_account_key, internal_sku, packaging_id, field="prices")
         if value is None:
             return None
         if not isinstance(value, ChannelPriceRecord):
@@ -330,6 +330,7 @@ class CurrentPriceReader:
         if (
             value.channel_account_key != channel_account_key
             or value.internal_sku != internal_sku
+            or value.packaging_id != packaging_id
         ):
             raise _state(
                 "prices", _REASON_PRICE_DRIFT, _MSG_PRICE_DRIFT)

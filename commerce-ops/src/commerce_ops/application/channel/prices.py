@@ -72,6 +72,7 @@ class ChannelPriceRecord:
     set_by: str = ""
     occurred_at: datetime | None = None
     note: str | None = None
+    packaging_id: str | None = None
 
     def __post_init__(self) -> None:
         channel = parse_channel(self.channel)
@@ -86,6 +87,7 @@ class ChannelPriceRecord:
             else utc_now()
         )
         note = clean_optional_free_text(self.note, field="note")
+        packaging_id = clean_optional_identity_token(self.packaging_id, field="packaging_id")
         object.__setattr__(self, "channel", channel)
         object.__setattr__(self, "channel_account_key", account_key)
         object.__setattr__(self, "internal_sku", sku)
@@ -94,6 +96,7 @@ class ChannelPriceRecord:
         object.__setattr__(self, "set_by", set_by)
         object.__setattr__(self, "occurred_at", occurred_at)
         object.__setattr__(self, "note", note)
+        object.__setattr__(self, "packaging_id", packaging_id)
 
     def to_public(self) -> dict[str, Any]:
         """确定性 JSON 安全公开结构（金额为正整数 CLP）。"""
@@ -101,6 +104,7 @@ class ChannelPriceRecord:
             "channel": self.channel.value,
             "channel_account_key": self.channel_account_key,
             "internal_sku": self.internal_sku,
+            "packaging_id": self.packaging_id,
             "amount": self.amount,
             "currency": self.currency.value,
             "set_by": self.set_by,

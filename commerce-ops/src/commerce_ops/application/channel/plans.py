@@ -546,6 +546,8 @@ class ListingPlan:
     canceled_reason: str | None = None
     canceled_by: str | None = None
     canceled_at: datetime | None = None
+    packaging_id: str | None = None
+    packaging_version: int | None = None
 
     def __post_init__(self) -> None:
         plan_id = clean_identity_token(self.plan_id, field="plan_id")
@@ -618,6 +620,18 @@ class ListingPlan:
             if self.canceled_at is not None
             else None
         )
+        packaging_id = clean_optional_identity_token(self.packaging_id, field="packaging_id")
+        packaging_version = self.packaging_version
+        if packaging_id is None:
+            if packaging_version is not None:
+                raise _invalid("packaging_version", "missing_packaging", "packaging version requires a packaging id")
+        else:
+            if (isinstance(packaging_version, bool) or not isinstance(packaging_version, int)
+                    or packaging_version < 1 or packaging_version > 2_147_483_647):
+                raise _invalid("packaging_version", "invalid_version", "packaging version must be a positive 32-bit integer")
+            units = {member.units_per_sale for member in members}
+            if len(units) != 1 or next(iter(units)) < 2:
+                raise _invalid("members", "packaging_units_mismatch", "packaging members must share one sales unit count greater than one")
         self._validate_status_fields(
             status=status,
             frozen_payload=self.frozen_payload,
@@ -653,6 +667,8 @@ class ListingPlan:
         object.__setattr__(self, "canceled_reason", canceled_reason)
         object.__setattr__(self, "canceled_by", canceled_by)
         object.__setattr__(self, "canceled_at", canceled_at)
+        object.__setattr__(self, "packaging_id", packaging_id)
+        object.__setattr__(self, "packaging_version", packaging_version)
 
     @staticmethod
     def _normalize_reason_tokens(value: Any, *, field: str) -> tuple[str, ...]:
@@ -757,6 +773,8 @@ class ListingPlan:
         members: Sequence[PlanMember] | None = None,
         hero_version_refs: Sequence[str] | None = None,
         validation: PlanValidation | None = None,
+        packaging_id: object = ...,
+        packaging_version: object = ...,
         at: datetime | None = None,
     ) -> ListingPlan:
         """草稿内容的不可变编辑（返回新 DTO；只允许 ``draft``）。
@@ -787,6 +805,10 @@ class ListingPlan:
                     "validation", "invalid_validation", "validation must be a PlanValidation"
                 )
             updates["validation"] = validation
+        if packaging_id is not ...:
+            updates["packaging_id"] = packaging_id
+        if packaging_version is not ...:
+            updates["packaging_version"] = packaging_version
         return _rebuild_plan(self, updates)
 
     def confirm(
@@ -941,6 +963,8 @@ class ListingPlan:
             schema_version=self.schema_version,
             created_by=by_text,
             created_at=at_aware,
+            packaging_id=self.packaging_id,
+            packaging_version=self.packaging_version,
             validation=self.validation,
             status=ListingPlanStatus.DRAFT,
             stale=False,
@@ -959,6 +983,9 @@ class ListingPlan:
             "channel": self.channel.value,
             "channel_account_key": self.channel_account_key,
             "product_key": self.product_key,
+            "packaging_id": self.packaging_id,
+            "packaging_version": self.packaging_version,
+            "units_per_sale": self.members[0].units_per_sale if self.packaging_id else None,
             "source_revision_id": self.source_revision_id,
             "listing_mode": self.listing_mode.value,
             "status": self.status.value,
@@ -1021,6 +1048,8 @@ def _rebuild_plan(plan: ListingPlan, updates: dict[str, Any]) -> ListingPlan:
         "canceled_reason",
         "canceled_by",
         "canceled_at",
+        "packaging_id",
+        "packaging_version",
     }
     unknown = set(updates) - allowed
     if unknown:

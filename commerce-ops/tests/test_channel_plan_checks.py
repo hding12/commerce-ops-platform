@@ -50,6 +50,7 @@ from commerce_ops.application.channel.plan_checks import (
     PLAN_CHECK_ORDER,
     ChannelPlanChecksService,
     HeroCheckResult,
+    _adapter_plan,
 )
 from commerce_ops.application.channel.plans import (
     ListingContent,
@@ -157,6 +158,26 @@ def default_plan(**overrides: Any) -> ListingPlan:
     }
     kwargs.update(overrides)
     return ListingPlan(**kwargs)  # type: ignore[arg-type]
+
+
+def test_packaging_preflight_view_includes_frozen_unit_facts_without_mutating_plan() -> None:
+    plan = default_plan(
+        members=(make_member("sku-a", price=10990, units=6),),
+        content=make_content(attributes={"BRAND": "Generica"}),
+        packaging_id="pack-6", packaging_version=2,
+    )
+    preview = _adapter_plan(plan)
+    assert preview.content.attributes["SALE_FORMAT"] == "Pack"
+    assert preview.content.attributes["UNITS_PER_PACK"] == "6"
+    assert "SALE_FORMAT" not in plan.content.attributes
+    assert plan.content.attributes == {"BRAND": "Generica"}
+
+    conflict = default_plan(
+        members=(make_member("sku-a", price=10990, units=6),),
+        content=make_content(attributes={"SALE_FORMAT": "Unidad"}),
+        packaging_id="pack-6", packaging_version=2,
+    )
+    assert _adapter_plan(conflict).content.attributes["SALE_FORMAT"] == "Unidad"
 
 
 def confirmed_plan() -> ListingPlan:

@@ -206,18 +206,31 @@ def _fmt_ids(ids: Sequence[str]) -> str:
 
 
 def _adapter_plan(plan: ListingPlan) -> ListingPlan:
-    """Adapter preflight 的**只读输入视图**：只剥离计划内部元数据键，不注入任何值。
+    """Adapter preflight 的**只读输入视图**：剥离内部键并加入冻结包装事实。
 
     - 剥离 ``MODEL_MODE``（内部预填语义，非渠道属性；防外泄/命名碰撞）；
     - **不**改写渠道属性、**不**为缺失 MODEL 补占位值：官方必填校验必须看到
       计划真实内容（默认 MODEL 只由 Mercado 生产 composer 在确认冻结前逐 Listing
       物化；不能拿占位值绕过校验）；
+    - 包装计划只在这个临时只读视图中加入已校验的 ``SALE_FORMAT=Pack`` 与
+      ``UNITS_PER_PACK=N``，使同一次官方类目 preflight 验证必填项和允许值；原计划
+      内容仍保留调用方输入，矛盾值交给官方 schema 检查失败。
     - 其余渠道（Paris 等）官方字段完全不变；计划对象不被修改（无需变更时原对象）。
     """
-    if MODEL_MODE_ATTRIBUTE_ID not in plan.content.attributes:
-        return plan
     attributes = dict(plan.content.attributes)
+    changed = MODEL_MODE_ATTRIBUTE_ID in attributes
     attributes.pop(MODEL_MODE_ATTRIBUTE_ID, None)
+    if plan.packaging_id is not None and plan.channel.value == "mercado_libre":
+        expected = {
+            "SALE_FORMAT": "Pack",
+            "UNITS_PER_PACK": str(plan.members[0].units_per_sale),
+        }
+        for key, value in expected.items():
+            if key not in attributes:
+                attributes[key] = value
+                changed = True
+    if not changed:
+        return plan
     content = replace(plan.content, attributes=attributes)
     return replace(plan, content=content)
 
@@ -362,7 +375,7 @@ class CurrentPricePort(Protocol):
     """
 
     def current_price(
-        self, channel_account_key: str, internal_sku: str
+        self, channel_account_key: str, internal_sku: str, packaging_id: str | None = None
     ) -> ChannelPriceRecord | None:
         """返回当前正式售价记录（无记录 None；记录身份与请求键漂移由服务拒绝）。"""
 
@@ -666,9 +679,12 @@ class ChannelPlanChecksService:
         missing: list[str] = []
         changed: list[str] = []
         for member in plan.members:
-            record = self._prices.current_price(
-                plan.channel_account_key, member.internal_sku
-            )
+            if plan.packaging_id is None:
+                record = self._prices.current_price(plan.channel_account_key, member.internal_sku)
+            else:
+                record = self._prices.current_price(
+                    plan.channel_account_key, member.internal_sku, plan.packaging_id
+                )
             if record is None:
                 missing.append(member.internal_sku)
                 continue
@@ -678,6 +694,7 @@ class ChannelPlanChecksService:
                 record.channel != plan.channel
                 or record.channel_account_key != plan.channel_account_key
                 or record.internal_sku != member.internal_sku
+                or record.packaging_id != plan.packaging_id
             ):
                 raise _state(
                     "prices",

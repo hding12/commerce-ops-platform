@@ -418,6 +418,8 @@ def evaluate_send_gate(
                 return _block(SendBlockReason.PRICE_MISSING)
             if record.amount != member.price_clp:
                 return _block(SendBlockReason.PRICE_CHANGED)
+            if record.packaging_id != plan.packaging_id:
+                return _block(SendBlockReason.PRICE_CHANGED)
         available = availability or {}
         for member in members:
             result = available.get(member.internal_sku)
@@ -1092,11 +1094,14 @@ class ChannelWorker:
             if members is None:
                 return _block(SendBlockReason.PAYLOAD_HASH_MISMATCH)
             for member in members:
-                records = tuple(
-                    self._store.list_price_records(
+                if plan.packaging_id is None:
+                    records = tuple(self._store.list_price_records(
                         submission.channel_account_key, member.internal_sku
-                    )
-                )
+                    ))
+                else:
+                    records = tuple(self._store.list_price_records(
+                        submission.channel_account_key, member.internal_sku, plan.packaging_id
+                    ))
                 if records:
                     prices[member.internal_sku] = records[-1]
             for member in members:

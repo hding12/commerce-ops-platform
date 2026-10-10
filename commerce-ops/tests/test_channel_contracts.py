@@ -33,6 +33,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidStateError,
     PermissionDeniedError,
 )
+from commerce_ops.application.channel.services import _packaging_selection, _packaging_seller_sku
 
 
 def t(seconds: int = 0) -> dt.datetime:
@@ -282,6 +283,119 @@ def test_price_record_rejects_non_clp_currency() -> None:
                 set_by="alice",
                 occurred_at=t(2),
             )
+
+
+def test_price_record_public_projection_carries_packaging_scope() -> None:
+    record = ch.ChannelPriceRecord(
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        internal_sku="sku-1",
+        packaging_id="pack-6",
+        amount=65940,
+        set_by="alice",
+        occurred_at=t(2),
+    )
+    assert record.to_public()["packaging_id"] == "pack-6"
+    single = ch.ChannelPriceRecord(
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01",
+        internal_sku="sku-1",
+        amount=10990,
+        set_by="alice",
+        occurred_at=t(2),
+    )
+    assert single.to_public()["packaging_id"] is None
+
+
+def test_price_history_rejects_mixed_packaging_scopes() -> None:
+    single = ch.ChannelPriceRecord(
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01", internal_sku="sku-1", amount=10990,
+        set_by="alice", occurred_at=t(2),
+    )
+    packaged = ch.ChannelPriceRecord(
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01", internal_sku="sku-1", packaging_id="pack-6",
+        amount=65940, set_by="alice", occurred_at=t(3),
+    )
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        ch.append_price_history(ch.PriceHistory((single,)), packaged)
+    assert excinfo.value.details == {"field": "packaging_id", "reason": "packaging_mismatch"}
+
+
+def test_listing_plan_packaging_identity_is_frozen_and_validated() -> None:
+    plan = validated_plan(
+        members=(make_member("sku-1", units_per_sale=6),),
+        packaging_id="pack-6", packaging_version=3,
+    )
+    public = plan.to_public()
+    assert public["packaging_id"] == "pack-6"
+    assert public["packaging_version"] == 3
+    assert public["units_per_sale"] == 6
+    confirmed = plan.confirm(make_payload(sec=4), by="alice", at=t(4))
+    clone = confirmed.clone_as_draft(new_plan_id="plan-clone", by="bob", at=t(5))
+    assert clone.packaging_id == "pack-6"
+    assert clone.packaging_version == 3
+    for bad_version in (True, 0, -1, 2**40):
+        with pytest.raises(InvalidArgumentError):
+            validated_plan(
+                members=(make_member("sku-1", units_per_sale=6),),
+                packaging_id="pack-6", packaging_version=bad_version,
+            )
+    with pytest.raises(InvalidArgumentError):
+        validated_plan(
+            members=(make_member("sku-1", units_per_sale=6), make_member("sku-2", units_per_sale=5)),
+            packaging_id="pack-6", packaging_version=3,
+        )
+
+
+def test_packaging_selection_accepts_current_user_confirmation_but_blocks_conflict() -> None:
+    class SalesPackaging:
+        result: dict[str, object]
+
+        def list(self, product_key: str, context: object) -> object:
+            assert product_key == "prod-1"
+            return self.result
+
+    source = SalesPackaging()
+    package = {
+        "packaging_id": "pack-6", "product_key": "prod-1", "units_per_sale": 6,
+        "internal_skus": ["sku-1"], "hero_version_id": "hero-v1", "active": True,
+        "version": 3, "unit_basis_revision_id": "rev-9",
+        "basis_evidence": {
+            "basis": "one inventory unit represents one item", "source": "user_confirmation",
+            "actor": "alice", "product_revision_id": "rev-9",
+            "confirmed_at": "2026-10-10T10:00:00+00:00",
+        },
+    }
+    source.result = {
+        "items": [package], "current_product_revision_id": "rev-9",
+        "unit_basis_blocked_reason": "unit_basis_unknown",
+        "unit_basis_confirmation_required": True,
+    }
+    selected = _packaging_selection(
+        source, product_key="prod-1", source_revision_id="rev-9", context=object(),
+        packaging_id="pack-6", packaging_version=3,
+        members=(make_member("sku-1", units_per_sale=6),), hero_version_refs=("hero-v1",),
+    )
+    assert selected["packaging_id"] == "pack-6"
+    assert _packaging_seller_sku("sku-1", "pack-6") == _packaging_seller_sku("sku-1", "pack-6")
+
+    source.result["unit_basis_blocked_reason"] = "conflicting_unit_basis"
+    with pytest.raises(InvalidStateError):
+        _packaging_selection(
+            source, product_key="prod-1", source_revision_id="rev-9", context=object(),
+            packaging_id="pack-6", packaging_version=3,
+            members=(make_member("sku-1", units_per_sale=6),), hero_version_refs=("hero-v1",),
+        )
+    source.result["unit_basis_blocked_reason"] = "unit_basis_unknown"
+    package["basis_evidence"] = {**package["basis_evidence"], "product_revision_id": "rev-8"}
+    with pytest.raises(InvalidStateError):
+        _packaging_selection(
+            source, product_key="prod-1", source_revision_id="rev-9", context=object(),
+            packaging_id="pack-6", packaging_version=3,
+            members=(make_member("sku-1", units_per_sale=6),), hero_version_refs=("hero-v1",),
+        )
 
 
 def test_price_history_is_append_only() -> None:

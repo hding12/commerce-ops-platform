@@ -83,6 +83,7 @@ from commerce_ops.infrastructure.sqlite import (
 )
 from commerce_ops.infrastructure.sqlite import channel_repository as channel_repository_module
 from commerce_ops.infrastructure.sqlite import migrations as migrations_module
+from commerce_ops.infrastructure.sqlite.packaging_channel_migration import PACKAGING_CHANNEL_MIGRATION
 
 _HEX64 = "1eb2c388e0c16bfaf65f9073e14ab237a24b35aece35a689fe90d7ad7a4269e8"
 _FIXED_TS = "2026-01-01T00:00:00.000000+00:00"
@@ -644,6 +645,51 @@ def test_price_append_current_list_and_replay(database) -> None:
     assert len(repo.list("acct-1", "SKU-1")) == 2
     # 无记录 → None（绝不返回 0）
     assert repo.current("acct-1", "SKU-MISSING") is None
+
+
+def test_packaging_price_scopes_interleave_and_plan_snapshot_roundtrips(database) -> None:
+    conn = database.connect()
+    try:
+        plan_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(listing_plan_snapshots)")}
+        price_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(channel_price_records)")}
+        if "packaging_id" not in plan_columns or "packaging_id" not in price_columns:
+            for statement in PACKAGING_CHANNEL_MIGRATION:
+                conn.execute(statement)
+    finally:
+        conn.close()
+
+    repo = SQLiteChannelPriceRepository(database)
+    single1 = ChannelPriceRecord(
+        channel=Channel.MERCADO_LIBRE, channel_account_key="acct-1",
+        internal_sku="SKU-1", amount=10990, set_by="alice", occurred_at=t(1),
+    )
+    pack = dataclasses.replace(
+        single1, amount=65940, packaging_id="pack-6", occurred_at=t(2)
+    )
+    single2 = dataclasses.replace(single1, amount=11990, occurred_at=t(3))
+    assert repo.append(single1) == single1
+    assert repo.append(pack) == pack
+    assert repo.append(single2) == single2
+    assert repo.current("acct-1", "SKU-1").amount == 11990
+    assert repo.current("acct-1", "SKU-1", packaging_id="pack-6").amount == 65940
+    assert [row.amount for row in repo.list("acct-1", "SKU-1")] == [10990, 11990]
+    assert [row.amount for row in repo.list("acct-1", "SKU-1", packaging_id="pack-6")] == [65940]
+    conn = database.connect()
+    try:
+        assert [row[0] for row in conn.execute(
+            "SELECT price_record_seq FROM channel_price_records"
+            " WHERE channel_account_key='acct-1' AND internal_sku='SKU-1' ORDER BY price_record_seq"
+        )] == [1, 2, 3]
+    finally:
+        conn.close()
+
+    plans = SQLiteListingPlanRepository(database)
+    draft = validated_plan(
+        "plan-packaging-roundtrip", members=(make_member("SKU-1", units_per_sale=6),),
+        packaging_id="pack-6", packaging_version=3,
+    )
+    assert plans.create(draft).packaging_id == "pack-6"
+    assert plans.get(draft.plan_id).to_public()["packaging_version"] == 3
 
 
 def test_price_rejects_regression_and_unknown_targets(database) -> None:

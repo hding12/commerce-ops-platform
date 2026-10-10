@@ -50,6 +50,7 @@ def set_channel_price(
     amount: int,
     occurred_at: datetime | None = None,
     note: str | None = None,
+    packaging_id: str | None = None,
 ) -> ChannelPriceRecord:
     """录入一条渠道售价（追加式；CLP 正整数；AI 不得生成/修改价格）。
 
@@ -65,6 +66,7 @@ def set_channel_price(
         set_by=ctx.actor,
         occurred_at=occurred_at,
         note=note,
+        packaging_id=packaging_id,
     )
 
 
@@ -89,6 +91,11 @@ def append_price_history(
                 "price record sku mismatch",
                 details={"field": "internal_sku", "reason": "sku_mismatch"},
             )
+        if record.packaging_id != last.packaging_id:
+            raise InvalidArgumentError(
+                "price record packaging mismatch",
+                details={"field": "packaging_id", "reason": "packaging_mismatch"},
+            )
     return history.append(record)
 
 
@@ -107,6 +114,8 @@ def create_plan_draft(
     rules_version: str,
     schema_version: str,
     hero_version_refs: Sequence[str] = (),
+    packaging_id: str | None = None,
+    packaging_version: int | None = None,
     created_at: datetime | None = None,
 ) -> ListingPlan:
     """创建 Listing Plan 草稿（需要 ``product.write``，Editor+）。
@@ -141,6 +150,8 @@ def create_plan_draft(
         schema_version=schema_version,
         created_by=ctx.actor,
         created_at=created_at,
+        packaging_id=packaging_id,
+        packaging_version=packaging_version,
     )
 
 
@@ -152,6 +163,8 @@ def update_plan_draft(
     members: Sequence[PlanMember] | None = None,
     hero_version_refs: Sequence[str] | None = None,
     validation: PlanValidation | None = None,
+    packaging_id: object = ...,
+    packaging_version: object = ...,
     at: datetime | None = None,
 ) -> ListingPlan:
     """编辑草稿内容（需要 ``product.write``；只允许 draft；返回新 DTO）。"""
@@ -161,6 +174,8 @@ def update_plan_draft(
         members=members,
         hero_version_refs=hero_version_refs,
         validation=validation,
+        packaging_id=packaging_id,
+        packaging_version=packaging_version,
         at=at,
     )
 

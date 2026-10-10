@@ -723,6 +723,7 @@ def build_channel_api_services(
             size_grid_guard=size_grid_store,
             write_lock=runtime.lock,
             product_status_guard=require_publishable_product,
+            sales_packaging=getattr(runtime, "sales_packaging", None),
         )
 
         # ---- 确认前只读校验（同一 Adapter 注册表 + 真实售价/主图/库存） ----
