@@ -111,12 +111,12 @@ class LinkStore:
         self.database = database
 
     def list_accounts(self):
-        return (self.account, *(account for account, _listing in self.additional))
+        accounts = (self.account, *(account for account, _listing in self.additional))
+        return tuple({account.channel_account_key: account for account in accounts}.values())
 
     def list_listings_for_account(self, account_key):
-        if account_key == self.account.channel_account_key:
-            return (self.listing,)
-        return tuple(listing for account, listing in self.additional
+        listings = ((self.account, self.listing), *self.additional)
+        return tuple(listing for account, listing in listings
                      if account.channel_account_key == account_key)
 
     def get_confirmed_member_packaging(self, account_key, listing_key, member_key):
@@ -375,6 +375,9 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
         {"channel_account_key": "account-4", "account_label": "Synthetic read-only account", "channel": "mercado_libre"},
     ]
     assert channels["skus"][0]["channels"][0]["queried_at"] == NOW.isoformat()
+    account_one_link = next(channel for channel in channels["skus"][0]["channels"]
+                            if channel.get("channel_account_key") == "account-1")
+    assert account_one_link["can_sync"] is True
     preview_context = _context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "preview-key-1")
     payload = {"reason": "Synthetic allocation", "rows": [
         {"internal_sku": sku, "targets": [{"channel_account_key": "account-1", "quantity": 3}]},
@@ -745,3 +748,92 @@ def test_preview_confirm_worker_readback_atomically_confirms_and_is_idempotent(t
     assert retained.accounts[0].unknown_exposure_quantity == 0
     assert service.get(_context("viewer", {Capability.READ}, "read-decrease-status"), PRODUCT,
                        decrease["distribution_id"])["status"] == "UNKNOWN"
+
+
+def test_multi_link_query_and_explicit_preview_share_link_safety(tmp_path):
+    config = RuntimeConfig(data_root=str(tmp_path / "data"), secrets_root=str(tmp_path / "secrets"))
+    bootstrap.initialize_runtime(config)
+    runtime = bootstrap.open_runtime(config)
+    conn = runtime.database.connect()
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
+            from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import PACKAGING_INVENTORY_FULL_MIGRATION
+            with runtime.database.transaction(conn):
+                for statement in PACKAGING_INVENTORY_FULL_MIGRATION:
+                    conn.execute(statement)
+    finally:
+        conn.close()
+    clock = Clock()
+    skus = SQLiteSkuRegistryRepository(runtime.database, clock=clock.now, write_guard=lambda: None)
+    assignment = skus.allocate_batch(SkuAllocationRequest(
+        product_id="product-id-multi-link", product_key=PRODUCT, product_type_key="apparel",
+        category_code="APP", variants=(SkuVariantRequest("variant-1", "variant-1", SkuGenerationBasis("default")),),
+    ))
+    sku = assignment.assignments[0].internal_sku
+    runtime.inventory_ledger.commit_stocktake(StocktakeRequest(
+        operation_id="stocktake-multi-link", actor_id="tester", reason="synthetic inventory",
+        idempotency_key="stocktake-multi-link", occurred_at=NOW, lines=(StocktakeLine(sku, 5),),
+    ))
+    account = ChannelAccount(Channel.MERCADO_LIBRE, "account-1", "Synthetic account",
+                             "credential-ref", created_at=NOW)
+    listings = tuple(ChannelListing(
+        listing_key=listing_key, channel=Channel.MERCADO_LIBRE, channel_account_key="account-1",
+        listing_mode=ListingMode.ONE_LISTING_PER_SKU,
+        members=(ListingMember(member_key, PRODUCT, "variant-1", sku),),
+        product_key=PRODUCT, source_revision_id="revision-multi-link",
+        created_from_plan_id=plan_id, created_by="tester", created_at=NOW,
+        external_listing_id=external_id,
+    ) for listing_key, member_key, plan_id, external_id in (
+        ("listing-a", "member-a", "plan-a", "MLA100001"),
+        ("listing-b", "member-b", "plan-b", "MLA100002"),
+    ))
+    for listing in listings:
+        _persist_channel_listing_fixture(runtime, account, listing)
+    conn = runtime.database.connect()
+    try:
+        for listing, member in zip(listings, ("member-a", "member-b")):
+            conn.execute(
+                "INSERT INTO channel_link_occupancy(channel_account_key,listing_key,member_key,internal_sku,packaging_id,plan_id,snapshot_seq,units_per_sale,confirmed_base_units,unknown_base_units,updated_at) "
+                "VALUES('account-1',?,?,?,NULL,?,1,1,0,0,?)",
+                (listing.listing_key, member, sku, listing.created_from_plan_id, encode_datetime(NOW)),
+            )
+    finally:
+        conn.close()
+    links = LinkStore(account, listings[0], ((account, listings[1]),), database=runtime.database)
+    adapter = FakeInventoryAdapter()
+    from commerce_ops.adapters.channel.inventory_source import ChannelInventorySource
+    source = ChannelInventorySource(store=links, adapters={Channel.MERCADO_LIBRE: adapter}, clock=clock)
+    allocations = AllocationQueryService(
+        skus=skus, ledger=runtime.inventory_ledger,
+        store=SQLiteReallocationStore(runtime.database),
+        reconciliations=SQLiteReconciliationRepository(runtime.database),
+    )
+    service = InventoryDistributionService(
+        store=SQLiteInventoryDistributionStore(runtime.database), source=source,
+        products=ProductSource(), skus=skus, ledger=runtime.inventory_ledger,
+        allocation=allocations, maintenance_gate=AllowGate(), clock=clock,
+    )
+    conn = runtime.database.connect()
+    try:
+        conn.execute("UPDATE channel_link_occupancy SET unknown_base_units=1 WHERE listing_key='listing-b'")
+    finally:
+        conn.close()
+    uncertain_rows = service.channels(_context("viewer", {Capability.READ}, "multi-link-unknown-query"), PRODUCT)["skus"][0]["channels"]
+    uncertain_link = next(row for row in uncertain_rows if row["listing_key"] == "listing-b")
+    assert uncertain_link["can_sync"] is False and uncertain_link["reason"] == "unknown_exposure"
+    conn = runtime.database.connect()
+    try:
+        conn.execute("UPDATE channel_link_occupancy SET unknown_base_units=0 WHERE listing_key='listing-b'")
+    finally:
+        conn.close()
+    rows = service.channels(_context("viewer", {Capability.READ}, "multi-link-query"), PRODUCT)["skus"][0]["channels"]
+    by_listing = {row["listing_key"]: row for row in rows}
+    assert set(by_listing) == {"listing-a", "listing-b"}
+    assert all(by_listing[key]["can_sync"] is True for key in by_listing)
+    request = {"reason": "Explicit packaging links", "rows": [{"internal_sku": sku, "targets": [
+        {"channel_account_key": "account-1", "listing_key": listing.listing_key,
+         "member_key": member, "quantity": 1}
+        for listing, member in zip(listings, ("member-a", "member-b"))
+    ]}]}
+    preview = service.preview(_context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "multi-link-preview"), PRODUCT, request)
+    assert [step["target_quantity"] for step in preview["items"][0]["steps"]] == [1, 1]

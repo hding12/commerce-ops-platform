@@ -640,6 +640,41 @@ def test_csv_exports_use_one_filtered_snapshot_and_preserve_row_totals(runtime, 
     assert error.value.details["reason"] == "export_limit"
 
 
+def test_items_csv_appends_packaging_and_frozen_cost_facts_without_zero_fallback():
+    orders = [{
+        "order_id": "order-packaging",
+        "status": "paid",
+        "date_created": "2026-10-09T00:00:00Z",
+        "shipment_id": "shipment-1",
+        "currency_id": "CLP",
+        "item_rows": [
+            {"item_id": "item-known", "variation_id": None, "quantity": 2,
+             "seller_sku": "SKU-PACK", "title": "known", "unit_price": "100"},
+            {"item_id": "item-unknown", "variation_id": "var-2", "quantity": 1,
+             "seller_sku": "SKU-UNKNOWN", "title": "unknown", "unit_price": "50"},
+        ],
+        "inventory_status": {"items": [
+            {"item_id": "item-known", "variation_id": "", "internal_sku": "SKU-PACK",
+             "listing_key": "listing-pack", "member_key": "member-pack", "packaging_id": "pack-3",
+             "plan_id": "plan-pack", "snapshot_seq": 1, "units_per_sale": 3,
+             "issue_quantity": 6, "sale_occurred_at": "2026-10-09T00:00:00Z",
+             "cost_status": "known", "cost_record_id": "cost-1", "unit_cost_amount": 20,
+             "cost_effective_at": "2026-10-01T00:00:00Z", "line_cost_amount": 120},
+            {"item_id": "item-unknown", "variation_id": "var-2", "internal_sku": "SKU-UNKNOWN",
+             "units_per_sale": 1, "issue_quantity": 1, "cost_status": "unknown",
+             "unit_cost_amount": None, "line_cost_amount": None},
+        ]},
+    }]
+    rows = list(csv.DictReader(SalesService._items_csv(orders).splitlines()))
+    assert rows[0]["quantity"] == "2" and rows[0]["sale_quantity"] == "2"
+    assert (rows[0]["units_per_sale"], rows[0]["issue_quantity"]) == ("3", "6")
+    assert (rows[0]["unit_cost_amount"], rows[0]["line_cost_amount"]) == ("20", "120")
+    assert (rows[0]["packaging_id"], rows[0]["snapshot_seq"], rows[0]["cost_status"]) == ("pack-3", "1", "known")
+    assert rows[1]["cost_status"] == "unknown"
+    assert rows[1]["unit_cost_amount"] == rows[1]["line_cost_amount"] == ""
+    assert "picture_url" in rows[0] and rows[0]["title"] == "known"
+
+
 def test_labels_require_write_gate_audit_failures_and_recheck_account(runtime):
     db, account, repo = runtime
     context, gate = _editor(), _Gate()

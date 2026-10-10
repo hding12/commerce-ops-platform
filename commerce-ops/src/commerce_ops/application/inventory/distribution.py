@@ -345,6 +345,13 @@ class InventoryDistributionService:
                         occupancy = occupancy_reader(account.channel_account_key, listing.listing_key,
                                                      member.member_key) if callable(occupancy_reader) else None
                         observed = self._source.read(account, listing, sku)
+                        aggregate = alloc or ChannelAllocation(sku, account.channel_account_key, 0, 0)
+                        link_reason = _link_sync_reason(
+                            internal_sku=sku, metadata=metadata, occupancy=occupancy,
+                            observed=observed, aggregate=aggregate, link_count=len(account_links),
+                        )
+                        reason = ("product_or_variant_archived" if not active_variant else
+                                  link_reason or ("unknown_exposure" if aggregate.unknown_exposure_quantity else None))
                         channels.append({
                             "channel_account_key": account.channel_account_key,
                             "listing_key": listing.listing_key, "member_key": member.member_key,
@@ -358,8 +365,8 @@ class InventoryDistributionService:
                             "unknown_base_units": (occupancy.get("unknown_base_units") if isinstance(occupancy, Mapping) else None),
                             "confirmed_quantity": alloc.confirmed_quantity if alloc else 0,
                             "unknown_exposure_quantity": alloc.unknown_exposure_quantity if alloc else 0,
-                            "can_sync": False,
-                            "reason": "select_listing_and_member" if active_variant else "product_or_variant_archived",
+                            "can_sync": active_variant and link_reason is None and not aggregate.unknown_exposure_quantity,
+                            "reason": reason,
                         })
                     continue
                 _linked_account, listing, member = account_links[0]
@@ -373,15 +380,12 @@ class InventoryDistributionService:
                 package_units = packaging.get("units_per_sale") if isinstance(packaging, Mapping) else None
                 link_confirmed = link_occupancy.get("confirmed_base_units") if isinstance(link_occupancy, Mapping) else None
                 link_unknown = link_occupancy.get("unknown_base_units") if isinstance(link_occupancy, Mapping) else None
-                link_reconciled = (isinstance(package_units, int) and not isinstance(package_units, bool)
-                                   and package_units > 0 and isinstance(link_confirmed, int)
-                                   and not isinstance(link_confirmed, bool) and isinstance(link_unknown, int)
-                                   and not isinstance(link_unknown, bool) and link_unknown == 0
-                                   and observed.quantity is not None
-                                   and observed.quantity * package_units == link_confirmed)
-                safe_reason = ("product_or_variant_archived" if not active_variant else
-                               observed.reason if observed.status != "ok" else
-                               "link_occupancy_unknown" if not link_reconciled else None)
+                aggregate = alloc or ChannelAllocation(sku, account.channel_account_key, 0, 0)
+                link_reason = _link_sync_reason(
+                    internal_sku=sku, metadata=packaging, occupancy=link_occupancy,
+                    observed=observed, aggregate=aggregate, link_count=1,
+                )
+                safe_reason = "product_or_variant_archived" if not active_variant else link_reason
                 channels.append({
                     "channel_account_key": account.channel_account_key,
                     "quantity": observed.quantity,
@@ -389,8 +393,8 @@ class InventoryDistributionService:
                     "queried_at": observed.observed_at.isoformat(),
                     "confirmed_quantity": alloc.confirmed_quantity if alloc else 0,
                     "unknown_exposure_quantity": alloc.unknown_exposure_quantity if alloc else 0,
-                    "can_sync": active_variant and observed.status == "ok" and link_reconciled and not (alloc and alloc.unknown_exposure_quantity),
-                    "reason": safe_reason or ("unknown_exposure" if alloc and alloc.unknown_exposure_quantity else None),
+                    "can_sync": active_variant and link_reason is None and not aggregate.unknown_exposure_quantity,
+                    "reason": safe_reason or ("unknown_exposure" if aggregate.unknown_exposure_quantity else None),
                     "listing_key": listing.listing_key,
                     "member_key": member.member_key,
                     "external_member_id": member.external_variant_id,
@@ -537,11 +541,9 @@ class InventoryDistributionService:
                 occupied = occupancy_reader(*identity) if callable(occupancy_reader) else None
                 legacy_backfill_base_units = 0
                 if occupied is None:
-                    if observed.quantity == 0:
-                        link_confirmed = 0
-                    elif (sum(1 for key_tuple in links if key_tuple[0] == target.channel_account_key) == 1
-                          and current.unknown_exposure_quantity == 0
-                          and observed.quantity * units == current.confirmed_quantity):
+                    if (sum(1 for key_tuple in links if key_tuple[0] == target.channel_account_key) == 1
+                            and current.unknown_exposure_quantity == 0
+                            and observed.quantity * units == current.confirmed_quantity):
                         # Only a unique legacy listing whose exact observed
                         # quantity equals the aggregate may be attributed.
                         link_confirmed = observed.quantity
@@ -737,6 +739,54 @@ class InventoryDistributionService:
                                   "operation": "reconcile" if step.reconcile_only else "sync"} for step in item.steps]}
                       for item in plan.items],
         }
+
+
+def _link_sync_reason(*, internal_sku: str, metadata: object, occupancy: object,
+                      observed: object, aggregate: ChannelAllocation,
+                      link_count: int) -> str | None:
+    """Match the read projection's sync eligibility to preview's frozen safety checks."""
+    if not isinstance(metadata, Mapping) or metadata.get("internal_sku") != internal_sku:
+        return "packaging_snapshot_unavailable"
+    units = metadata.get("units_per_sale")
+    snapshot_seq = metadata.get("snapshot_seq")
+    plan_id = metadata.get("plan_id")
+    packaging_id = metadata.get("packaging_id")
+    if (isinstance(units, bool) or not isinstance(units, int) or units < 1
+            or isinstance(snapshot_seq, bool) or not isinstance(snapshot_seq, int) or snapshot_seq < 1
+            or not isinstance(plan_id, str) or not plan_id.strip()
+            or (packaging_id is not None and (not isinstance(packaging_id, str) or not packaging_id.strip()))):
+        return "packaging_snapshot_invalid"
+    if not isinstance(observed, InventoryChannelRead):
+        return "channel_read_invalid"
+    if observed.status != "ok" or observed.quantity is None:
+        return observed.reason or observed.status
+    if aggregate.unknown_exposure_quantity:
+        return "unknown_exposure"
+    if occupancy is None:
+        if link_count == 1 and observed.quantity * units == aggregate.confirmed_quantity:
+            return None
+        return "link_occupancy_unknown"
+    if not isinstance(occupancy, Mapping):
+        return "link_occupancy_invalid"
+    identity = {
+        "internal_sku": internal_sku,
+        "packaging_id": packaging_id,
+        "plan_id": plan_id,
+        "snapshot_seq": snapshot_seq,
+        "units_per_sale": units,
+    }
+    if any(occupancy.get(key) != value for key, value in identity.items()):
+        return "link_snapshot_changed"
+    confirmed = occupancy.get("confirmed_base_units")
+    unknown = occupancy.get("unknown_base_units")
+    if (isinstance(confirmed, bool) or not isinstance(confirmed, int) or confirmed < 0
+            or isinstance(unknown, bool) or not isinstance(unknown, int) or unknown < 0):
+        return "link_occupancy_invalid"
+    if unknown:
+        return "unknown_exposure"
+    if observed.quantity * units != confirmed:
+        return "quantity_mismatch"
+    return None
 
 
 def _allocation_fingerprint(rows: Sequence[ChannelAllocation]) -> str:

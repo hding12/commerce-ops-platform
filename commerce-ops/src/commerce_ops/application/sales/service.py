@@ -444,12 +444,29 @@ class SalesService:
     def _items_csv(orders: Sequence[Mapping[str, Any]]) -> str:
         output = io.StringIO(newline="")
         columns = ("order_id", "status", "date_created", "shipment_id", "item_id", "variation_id",
-                   "user_product_id", "seller_sku", "title", "quantity", "unit_price", "currency_id", "picture_url")
+                   "user_product_id", "seller_sku", "title", "quantity", "unit_price", "currency_id", "picture_url",
+                   "internal_sku", "listing_key", "member_key", "packaging_id", "plan_id", "snapshot_seq",
+                   "units_per_sale", "sale_quantity", "issue_quantity", "sale_occurred_at", "cost_status",
+                   "cost_record_id", "unit_cost_amount", "cost_effective_at", "line_cost_amount")
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
         writer.writeheader()
         for order in orders:
+            inventory_status = order.get("inventory_status")
+            inventory_items = (inventory_status.get("items", ())
+                               if isinstance(inventory_status, Mapping) else ())
+            if not isinstance(inventory_items, Sequence) or isinstance(inventory_items, (str, bytes)):
+                inventory_items = ()
+            inventory_by_identity = {
+                (str(fact.get("item_id", "")), str(fact.get("variation_id") or "")): fact
+                for fact in inventory_items if isinstance(fact, Mapping)
+            }
             for item in order.get("item_rows", ()):
-                writer.writerow({key: _csv_cell(({**order, **item}).get(key)) for key in columns})
+                identity = (str(item.get("item_id", "")), str(item.get("variation_id") or ""))
+                inventory_item = inventory_by_identity.get(identity, {})
+                row = {**order, **item, **inventory_item}
+                row["sale_quantity"] = item.get("quantity")
+                row["cost_status"] = inventory_item.get("cost_status") or "unknown"
+                writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
     @staticmethod
