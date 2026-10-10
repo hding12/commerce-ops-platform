@@ -29,6 +29,8 @@ class FakeClient:
         self.association_reads = 0
         self.change_protected_field_after_put = False
         self.drift_title_after_description_for = None
+        self.raise_item_failure = None
+        self.item_put_attempts = 0
 
     def add(self, item_id, up_id, material, family, title, description):
         self.items[item_id] = {"id": item_id, "seller_id": 7, "user_product_id": up_id,
@@ -56,7 +58,11 @@ class FakeClient:
         return {"paging": {"total": len(ids)}, "results": ids}
 
     def put_item(self, item_id, payload_doc, *, credential_ref):
+        self.item_put_attempts += 1
         self.puts.append(("item", item_id, payload_doc))
+        if self.raise_item_failure is not None:
+            failure, self.raise_item_failure = self.raise_item_failure, None
+            raise failure
         item = self.items[item_id]
         assert set(payload_doc) <= {"attributes", "family_name", "title"}
         if "attributes" in payload_doc:
@@ -275,3 +281,38 @@ def test_real_audit_event_contract_accepts_fake_success_flow():
     result = app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
     assert result["status"] == "completed"
     assert audit.events
+
+
+def test_unknown_http_failure_keeps_safe_codes_without_raw_response_body():
+    from mercado_ops.adapters.v2.transport import HttpFailure
+    app, client, spec = setup_app()
+    manifest = app.preview(spec)
+    secret_marker = "RAW_PRIVATE_RESPONSE_MARKER"
+    body = ('{"error":"item_update_denied","message":"' + secret_marker
+            + '","cause":[{"code":"material_not_allowed","message":"' + secret_marker + '"}]}').encode()
+    client.raise_item_failure = HttpFailure(422, body, method="PUT", endpoint="/items/MLC1")
+    with pytest.raises(Exception, match="unknown; no resend"):
+        app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    step = app.journal.document["steps"]["item:UP1"]
+    assert step["status"] == "unknown"
+    assert step["error"] == {"type": "HttpFailure", "status": 422,
+                              "error": "item_update_denied", "cause_codes": ["material_not_allowed"]}
+    assert secret_marker not in str(app.journal.document)
+    assert secret_marker not in str([event.evidence for event in app.audit.events.values()])
+    assert client.item_put_attempts == 1
+
+
+def test_unknown_transport_failure_keeps_only_reason_token():
+    from mercado_ops.adapters.v2.transport import TransportFailure, TransportFailureReason
+    app, client, spec = setup_app()
+    manifest = app.preview(spec)
+    secret_marker = "RAW_TRANSPORT_MESSAGE_MARKER"
+    client.raise_item_failure = TransportFailure(TransportFailureReason.TIMEOUT, secret_marker)
+    with pytest.raises(Exception, match="unknown; no resend"):
+        app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    step = app.journal.document["steps"]["item:UP1"]
+    assert step["status"] == "unknown"
+    assert step["error"] == {"type": "TransportFailure", "reason": "timeout"}
+    assert secret_marker not in str(app.journal.document)
+    assert secret_marker not in str([event.evidence for event in app.audit.events.values()])
+    assert client.item_put_attempts == 1

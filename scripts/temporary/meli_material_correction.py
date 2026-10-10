@@ -180,6 +180,29 @@ def _manifest_fingerprint(manifest: Mapping[str, Any]) -> str:
     return sha256_json(unsigned)
 
 
+def _safe_failure_details(exc: Exception) -> dict[str, Any]:
+    """Return only bounded stable adapter diagnostics, never exception text/body."""
+    name = type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", name):
+        name = "Exception"
+    details: dict[str, Any] = {"type": name}
+    from mercado_ops.adapters.v2.transport import HttpFailure, TransportFailure
+    if isinstance(exc, HttpFailure):
+        details["status"] = int(exc.status)
+        from mercado_ops.adapters.v2.client import extract_error_cause_codes, extract_error_identifier
+        identifier = extract_error_identifier(exc.body_bytes)
+        if isinstance(identifier, str) and len(identifier) <= 96:
+            details["error"] = identifier
+        causes = extract_error_cause_codes(exc.body_bytes)
+        if causes:
+            details["cause_codes"] = [code for code in causes if len(code) <= 96]
+    elif isinstance(exc, TransportFailure):
+        reason = getattr(exc.reason, "value", None)
+        if reason in {"timeout", "disconnect", "response_lost", "malformed_response"}:
+            details["reason"] = reason
+    return details
+
+
 def load_private_json(path: str | Path, *, maximum: int) -> dict[str, Any]:
     candidate = Path(path)
     try:
@@ -365,7 +388,8 @@ class MaterialCorrectionApplication:
             result=result,
             change_summary={"status": status, "item_ids": list(target_ids),
                             "manifest_fingerprint": evidence.get("fingerprint"),
-                            "evidence": evidence.get("targets", [])},
+                            "evidence": evidence.get("targets", []),
+                            "step_error": evidence.get("step_error")},
             occurred_at=self.now(),
         )
 
@@ -505,11 +529,13 @@ class MaterialCorrectionApplication:
                         credential_ref=local["account"].credential_ref)
                     if response.get("id") != target.item_id:
                         raise CorrectionError("item update response identity mismatch")
-                except Exception:
+                except Exception as exc:
                     step["status"] = "unknown"
+                    step["error"] = _safe_failure_details(exc)
                     journal["steps"][item_step] = step
                     self._record(operation_id, journal, action="channel.material-correction.outcome",
-                                 status="unknown", item_ids=[targets[i].item_id for i in indices], step_key=item_step)
+                                 status="unknown", item_ids=[targets[i].item_id for i in indices], step_key=item_step,
+                                 evidence={"fingerprint": fingerprint, "step_error": step["error"]})
                     if all(self._item_matches_after(targets[i], rows[i]) for i in indices):
                         step["status"] = "reconciled"
                         journal["steps"][item_step] = step
@@ -573,10 +599,13 @@ class MaterialCorrectionApplication:
                     credential_ref=local["account"].credential_ref)
                 if response.get("item_id") not in (None, target.item_id):
                     raise CorrectionError("description response identity mismatch")
-            except Exception:
+            except Exception as exc:
                 journal["steps"][key]["status"] = "unknown"
+                journal["steps"][key]["error"] = _safe_failure_details(exc)
                 self._record(operation_id, journal, action="channel.material-correction.outcome",
-                             status="unknown", item_ids=[target.item_id], step_key=key)
+                             status="unknown", item_ids=[target.item_id], step_key=key,
+                             evidence={"fingerprint": fingerprint,
+                                       "step_error": journal["steps"][key]["error"]})
                 if self._description_equals(target, desired["description"]):
                     journal["steps"][key]["status"] = "reconciled"
                     self._record(operation_id, journal, action="channel.material-correction.outcome",
