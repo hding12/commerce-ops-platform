@@ -85,7 +85,7 @@
 
 - V2 统一环境变量 `COMMERCE_OPS_DATA_ROOT`、`COMMERCE_OPS_SECRETS_ROOT` 是所有数据访问的唯一入口；CLI/FastAPI/Worker 必须解析到同一数据根，不一致则启动失败；测试必须使用**显式临时数据根**（V2 4.2、16.2）。
 - 源码与运行态分离：源码（`tool-src/` 等）与运行态（workspace/state、媒体、SQLite、日志、备份等）不得混放；运行态与 secrets 永不提交 Git（V2 4.3）。
-- 本目录代理**禁止**读取、复制、修改或输出：任意 `workspace/secrets/`、token/credential/`.env`/认证缓存/符号链接目标、订单/买家信息、生产日志、正式 `workspace/state/` 业务数据、原始商品媒体内容（除非任务明确指定）。
+- 本目录开发与测试默认使用合成数据和临时数据根。用户明确授权的运营任务可在必要范围内经受控 Application/机机接口访问相应正式业务数据；不读取或输出凭证明文，不绕过 Application 直接访问数据库/文件/平台 API，不把敏感数据复制到日志、fixture、文档或交付物。详见根 [敏感与运行态边界](../AGENTS.md) 及 [机机运营共同入口](../plans/machine-access/operations.md)。
 - 文档中不得出现真实店铺、凭据、密钥或生产值；示例一律用脱敏占位。
 
 ## 5. 写操作 / AI / 确定性边界（V2）
@@ -94,7 +94,7 @@
 - AI 只生成 Proposal 与 Derived Data（翻译/解释/诊断说明等，不修改正式商品）。AI **永远不允许直接执行**：修改采购成本/售价/库存、删除商品/Variant、平台 Publish/Resubmit/Update（V2 18.2）。
 - AI 输入必须由 Application 主动构造（受控文件清单、缩略图、抽取文本、结构化 Schema），只返回结构化结果；AI 无平台凭据、无 shell、无任意文件访问、无写权限。
 - AI 不得伪造 GTIN/EAN 等标识码、认证、精确测量值、材质比例、价格、成本、库存；正式 Product 只保存用户最终 Apply 的西语规范值。
-- 生产 API 写入必须保留既有环境 gate 与显式确认参数；本文件不授权任何代理执行生产写操作。V2 正式写入以 `MAINTENANCE_READ_ONLY` 起始，仅 Admin 显式 `commerce-ops system enable-writes` 后开放（V2 17.3、实施计划 1.3）。
+- 用户授权的生产写入仅可经现有角色/scope、业务校验、环境 gate、显式确认、CAS、幂等与审计完成；不因代理身份重新申请授权。V2 正式写入以 `MAINTENANCE_READ_ONLY` 起始，仅 Admin 显式 `commerce-ops system enable-writes` 后开放（V2 17.3、实施计划 1.3）。
 
 ## 6. 目录与文档纪律
 

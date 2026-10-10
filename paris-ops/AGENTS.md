@@ -114,7 +114,7 @@ PYTHONPATH=src python3 -m pytest tests/ -q
 ## 8. 敏感与运行态声明
 
 - 未经用户明确授权，不读取/复制/修改/输出任何 `workspace/secrets/`、token、credential、`.env`、认证缓存、订单/买家数据、生产日志、正式 `workspace/state/` 业务数据与原始媒体内容。
-- 不得执行生产 API 写操作；生产写入必须保留既有环境 gate 与显式确认参数。
+- 用户明确授权的生产运营操作可经对应受控 Application/机机入口执行；必须保留既有角色/scope、账号范围、业务校验、环境 gate、显式确认参数、幂等及 UNKNOWN 对账保护。不得直接调用 Repository、生产数据库或平台 API，也不得因代理/线程身份扩大授权。
 - 文档示例一律使用占位符（`<store>`、`<store_key>`、`<product-id>`、`<sellerSku>`、`https://www.paris.cl/test-<parentSku>.html` 等），不出现真实店铺、SKU、商品、URL、凭据或生产值。
 
 ## 9. 不扩展范围
