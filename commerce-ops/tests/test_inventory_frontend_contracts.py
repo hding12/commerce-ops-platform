@@ -338,7 +338,7 @@ def test_inventory_server_html_has_no_write_controls() -> None:
             assert token not in text, f"服务端页面不应出现 {token}"
         assert 'style="' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
-        assert text.count('<script type="module" src="/static/js/inventory.js?v=20261008-inventory-allocation-2"></script>') == 1
+        assert text.count('<script type="module" src="/static/js/inventory.js?v=sales-packaging-v1"></script>') == 1
         assert "<script>" not in text
         _no_external_resources(text)
 

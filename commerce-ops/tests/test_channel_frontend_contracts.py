@@ -415,7 +415,7 @@ def test_channel_local_static_assets_and_no_inline_scripts() -> None:
         page = client.get(URLS["account"])
         assert "/static/css/app.css" in page.text
         assert "/static/css/channel.css" in page.text
-        assert '<script type="module" src="/static/js/channel.js"></script>' in page.text
+        assert '<script type="module" src="/static/js/channel.js?v=sales-packaging-v1"></script>' in page.text
         assert page.text.count('<script type="module"') == 1
         assert "<script>" not in page.text
         assert "onclick=" not in page.text

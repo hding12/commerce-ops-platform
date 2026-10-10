@@ -5,7 +5,7 @@
   <link rel="stylesheet" href="/static/css/catalog.css" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
   {% if view == 'channels' %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
-  {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css" />{% endif %}
+  {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css?v=sales-packaging-v1" />{% endif %}
   {# 共享图片预览层（window.CommerceOpsMediaPreview）的样式；与 product_detail.js 配套。 #}
   <link rel="stylesheet" href="/static/css/media_preview.css" />
 {% endblock %}
@@ -530,5 +530,5 @@
   {% endif %}
   {% if view == 'profile' %}<script type="module" src="/static/js/product_navigation.js"></script>{% endif %}
   {% if view == 'channels' %}<script type="module" src="/static/js/product_channels.js"></script>{% endif %}
-  {% if view == 'sales-packaging' %}<script type="module" src="/static/js/sales_packaging.js"></script>{% endif %}
+  {% if view == 'sales-packaging' %}<script type="module" src="/static/js/sales_packaging.js?v=sales-packaging-v1"></script>{% endif %}
 {% endblock %}

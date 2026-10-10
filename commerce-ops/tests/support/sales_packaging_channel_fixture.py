@@ -11,12 +11,14 @@ Application 服务、假渠道 Adapter；只有包装目录读取是合成响应
       commerce-ops/tests/support/sales_packaging_channel_fixture.py --port 8897
 
 打开 http://127.0.0.1:8897/channel/plans/new 。
+Hero 列表中的绑定使用合成 SHA256，仅供包装主图覆盖校验；不会写入媒体 bytes，也不覆盖实际图片上传流程。
 """
 
 from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,8 @@ if str(_TEST_ROOT) not in sys.path:
     sys.path.insert(0, str(_TEST_ROOT))
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, InvalidStateError  # noqa: E402
+from commerce_ops.application.media.hero import HeroVersionStatus  # noqa: E402
+from commerce_ops.application.media.hero_query_service import HeroBindingView, HeroVersionView  # noqa: E402
 from commerce_ops.web import FixedUserAccessResolver, create_app  # noqa: E402
 from fixtures.channel import browser_fixture as channel_fixture  # noqa: E402
 
@@ -104,10 +108,47 @@ class SyntheticPackagingService:
         raise InvalidStateError("packaging writes are disabled in the channel browser fixture")
 
 
+class SyntheticBoundHeroQuery:
+    """包装选中的合成 Hero 为 STD/ROJ 提供可校验的合成 variant bindings。"""
+
+    _VARIANTS = {
+        channel_fixture.HERO_ML_1: ("v-calzas-rojas-1", "v-calzas-rojas-2"),
+        channel_fixture.HERO_PARIS_1: ("v-calzas-rojas-1", "v-calzas-rojas-2"),
+        channel_fixture.HERO_ML_2: ("v-polera-negra-1",),
+    }
+
+    def __init__(self, delegate: Any) -> None:
+        self._delegate = delegate
+
+    def _with_bindings(self, view: HeroVersionView) -> HeroVersionView:
+        variant_ids = self._VARIANTS.get(view.hero_version_id, ())
+        bindings = tuple(HeroBindingView(
+            variant_id=variant_id,
+            sha256=hashlib.sha256(f"synthetic:{view.hero_version_id}:{variant_id}".encode()).hexdigest(),
+        ) for variant_id in variant_ids)
+        return HeroVersionView(
+            hero_version_id=view.hero_version_id,
+            product_key=view.product_key,
+            version_name=view.version_name,
+            status=HeroVersionStatus.READY,
+            created_by=view.created_by,
+            created_at=view.created_at,
+            updated_at=view.updated_at,
+            bindings=bindings,
+        )
+
+    def list(self, product_key: object, context: ExecutionContext) -> tuple[HeroVersionView, ...]:
+        return tuple(self._with_bindings(view) for view in self._delegate.list(product_key, context))
+
+    def get(self, product_key: object, hero_version_id: object, context: ExecutionContext) -> HeroVersionView:
+        return self._with_bindings(self._delegate.get(product_key, hero_version_id, context))
+
+
 def build_fixture(*, port: int = 8897, actor: str = "peter") -> tuple[Any, Any]:
     channel_fixture.validate_fixture_environment()
     composition = channel_fixture.build_fixture_composition()
     packagings = SyntheticPackagingService()
+    composition.hero_query = SyntheticBoundHeroQuery(composition.hero_query)
 
     # 3037363+ 的真实 ChannelCommandService 从这同一只读合同复核包装 Revision、
     # SKU、Hero 与版本；旧单件 seed 和浏览器写入继续使用真实 command/store。
@@ -157,7 +198,7 @@ def main() -> None:
     import uvicorn
 
     print("包装配置列表为合成 read-only fixture；Mercado fake Adapter、Plan/Price Application 与 SQLite 均为测试实现。")
-    print("商品、SKU、库存、Hero 和原单件价格均由既有合成 channel fixture 提供。")
+    print("商品、SKU、库存、Hero 与原单件价格由合成 channel fixture 提供；包装选用 Hero 的绑定和 SHA256 为合成数据，无媒体 bytes/上传验证。")
     print(f"打开：http://{args.host}:{args.port}/channel/plans/new")
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
