@@ -155,7 +155,9 @@ class SalesPackagingService:
         items = [dict(item) for item in self._store.list(key)]
         for item in items:
             if item.get("kind", "uniform") == "fixed_bundle":
-                item["publish_readiness"] = self._publish_readiness(item)
+                item["publish_readiness"] = self._publish_readiness(
+                    key, item, metadata.revision_id, product,
+                )
         return {
             "product_key": key,
             "current_product_revision_id": metadata.revision_id,
@@ -292,7 +294,9 @@ class SalesPackagingService:
                     idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
                 )
             if kind == "fixed_bundle":
-                result["publish_readiness"] = self._publish_readiness(result)
+                result["publish_readiness"] = self._publish_readiness(
+                    key, result, latest.revision_id, current_product,
+                )
         return {"packaging": result, "replayed": replayed}
 
     def set_active(
@@ -333,9 +337,7 @@ class SalesPackagingService:
             basis_evidence = existing.get("basis_evidence")
         if existing.get("kind", "uniform") == "fixed_bundle":
             fingerprint_payload = {"actor": ctx.actor, "product_key": key, "packaging_id": packaging,
-                                  "kind": "fixed_bundle", "name": existing.get("name"),
-                                  "components": existing.get("components"), "hero_sha256": existing.get("hero_sha256"),
-                                  "detail_sha256s": existing.get("detail_sha256s"), "active": active,
+                                  "kind": "fixed_bundle", "active": active,
                                   "expected_version": version, "expected_product_revision_id": expected_revision,
                                   "base_unit_confirmed": base_unit_confirmed}
         else:
@@ -372,7 +374,9 @@ class SalesPackagingService:
                     basis_evidence=basis_evidence, operation=ACTIVE_OPERATION,
                     idempotency_key=idem, fingerprint=fingerprint, event=event, occurred_at=now,
                 )
-                result["publish_readiness"] = self._publish_readiness(result)
+                result["publish_readiness"] = self._publish_readiness(
+                    key, result, latest.revision_id, current_product,
+                )
             else:
                 result, replayed = self._store.save(
                     action="set_active", packaging_id=packaging, product_key=key,
@@ -481,13 +485,55 @@ class SalesPackagingService:
             if not self._media_blobs.contains(digest):
                 raise InvalidArgumentError("Gallery media blob is unavailable", details={"field": "media", "reason": "media_blob_missing"})
 
-    @staticmethod
-    def _publish_readiness(item: dict[str, object]) -> dict[str, object]:
+    def _publish_readiness(
+        self, product_key: str, item: dict[str, object], current_revision_id: str,
+        product: object,
+    ) -> dict[str, object]:
         issues: list[dict[str, str]] = []
         if item.get("hero_sha256") is None:
             issues.append({"field": "hero_sha256", "reason": "missing_hero", "message": "请为组合选择主图。"})
         if not item.get("detail_sha256s"):
             issues.append({"field": "detail_sha256s", "reason": "missing_detail", "message": "请至少为组合选择一张详情图。"})
+        basis_revision = item.get("unit_basis_revision_id")
+        if basis_revision != current_revision_id:
+            issues.append({"field": "current_product_revision_id", "reason": "product_revision_changed", "message": "商品版本已变化，请检查组合的单件库存依据。"})
+
+        try:
+            active_variants = _active_product_variant_keys(product)
+            allocation = self._sku_allocations.get_product_allocation(product_key)
+            active_skus = set() if allocation is None else {
+                assignment.internal_sku
+                for assignment in getattr(allocation, "assignments", ())
+                if getattr(assignment, "variant_key", None) in active_variants
+                and isinstance(getattr(assignment, "internal_sku", None), str)
+            }
+            if allocation is not None and getattr(allocation, "product_key", None) != product_key:
+                active_skus = set()
+        except Exception:
+            active_skus = set()
+            issues.append({"field": "components", "reason": "component_validation_unavailable", "message": "暂时无法核验组合组件的商品 SKU 状态。"})
+        if not any(issue["field"] == "components" for issue in issues):
+            for index, component in enumerate(item.get("components", ())):
+                sku = component.get("internal_sku") if isinstance(component, dict) else None
+                if not isinstance(sku, str) or sku not in active_skus:
+                    issues.append({"field": f"components[{index}].internal_sku", "reason": "component_sku_inactive", "message": "该组件 SKU 已不属于商品的活动 SKU。"})
+
+        refs = []
+        hero = item.get("hero_sha256")
+        if isinstance(hero, str):
+            refs.append(("hero_sha256", hero))
+        refs.extend((f"detail_sha256s[{index}]", digest)
+                    for index, digest in enumerate(item.get("detail_sha256s", ()))
+                    if isinstance(digest, str))
+        for field, digest in refs:
+            try:
+                asset = None if self._gallery is None else self._gallery.get(product_key, digest)
+                if asset is None or getattr(asset, "product_key", product_key) != product_key:
+                    issues.append({"field": field, "reason": "gallery_reference_missing", "message": "该图片已不在当前商品 Gallery 中。"})
+                elif self._media_blobs is None or not self._media_blobs.contains(digest):
+                    issues.append({"field": field, "reason": "media_blob_missing", "message": "该图片文件当前不可用。"})
+            except Exception:
+                issues.append({"field": field, "reason": "media_validation_unavailable", "message": "暂时无法核验该图片素材。"})
         return {"ready": not issues, "issues": issues}
 
     @staticmethod

@@ -300,6 +300,31 @@ def test_fixed_bundle_config_roundtrip_allows_same_unit_total_and_preserves_hist
         conn.close()
 
 
+def test_fixed_bundle_set_active_replay_survives_later_composition_edit(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle-active-replay.sqlite")
+    _add_product_sku(db)
+    service = _service(db, {("product-1", "rev-1"): _product(skus=("SKU-1", "SKU-3"))})
+    payload = {"kind": "fixed_bundle", "name": "组合一", "components": [
+        {"internal_sku": "SKU-1", "quantity": 2}], "hero_sha256": None,
+        "detail_sha256s": [], "expected_version": 0,
+        "expected_product_revision_id": "rev-1"}
+    created = service.save("product-1", **payload, context=_context(idem="active-replay-create"))["packaging"]
+    first_disable = service.set_active("product-1", created["packaging_id"], active=False,
+        expected_version=1, expected_product_revision_id="rev-1", context=_context(idem="fixed-disable-replay"))
+    service.save("product-1", **{**payload, "packaging_id": created["packaging_id"],
+        "name": "组合二", "components": [{"internal_sku": "SKU-3", "quantity": 2}],
+        "expected_version": 2}, context=_context(idem="active-replay-edit"))
+    replay = service.set_active("product-1", created["packaging_id"], active=False,
+        expected_version=1, expected_product_revision_id="rev-1", context=_context(idem="fixed-disable-replay"))
+    assert replay["replayed"] is True
+    assert replay["packaging"] == first_disable["packaging"]
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM fixed_bundle_versions WHERE bundle_id=?", (created["packaging_id"],)).fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
 def test_fixed_bundle_requires_product_gallery_and_blob_facts_and_replays_idempotently(tmp_path):
     db = _seed(tmp_path / "fixed-bundle-media.sqlite")
     _add_product_sku(db)
@@ -327,6 +352,35 @@ def test_fixed_bundle_requires_product_gallery_and_blob_facts_and_replays_idempo
         context=_context(idem="fixed-media-ok"))["packaging"]["publish_readiness"]["ready"] is True
     replay = service.save("product-1", **payload, context=_context(idem="fixed-media-ok"))
     assert replay["replayed"] is True
+
+
+def test_fixed_bundle_readiness_tracks_current_components_media_and_revision(tmp_path):
+    db = _seed(tmp_path / "fixed-bundle-readiness.sqlite")
+    _add_product_sku(db)
+    products = {("product-1", "rev-1"): _product(skus=("SKU-1", "SKU-3"))}
+    detail_sha = "b" * 64
+    for digest in (HEX, detail_sha):
+        _add_gallery_asset(db, "product-1", digest)
+    assets = tuple(SimpleNamespace(product_key="product-1", sha256=digest) for digest in (HEX, detail_sha))
+    service = _service(db, products, gallery=assets, blobs=(HEX, detail_sha))
+    saved = service.save("product-1", kind="fixed_bundle", name="有图组合", components=[
+        {"internal_sku": "SKU-1", "quantity": 1}, {"internal_sku": "SKU-3", "quantity": 1}],
+        hero_sha256=HEX, detail_sha256s=[detail_sha], expected_version=0,
+        expected_product_revision_id="rev-1", context=_context(idem="readiness-save"))["packaging"]
+    assert saved["publish_readiness"]["ready"] is True
+
+    products[("product-1", "rev-2")] = _product(revision="rev-2", skus=("SKU-1",))
+    service._metadata.revision_id = "rev-2"
+    service._media_blobs.hashes.remove(detail_sha)
+    listed = service.list("product-1", _context(Role.VIEWER))["items"]
+    readiness = next(item["publish_readiness"] for item in listed if item["packaging_id"] == saved["packaging_id"])
+    issue_fields = {issue["field"] for issue in readiness["issues"]}
+    reasons = {issue["reason"] for issue in readiness["issues"]}
+    assert readiness["ready"] is False
+    assert "components[1].internal_sku" in issue_fields
+    assert "detail_sha256s[0]" in issue_fields
+    assert "current_product_revision_id" in issue_fields
+    assert {"component_sku_inactive", "media_blob_missing", "product_revision_changed"} <= reasons
 
 
 def test_fixed_bundle_rejects_mixed_uniform_fields_and_external_skus(tmp_path):
@@ -378,7 +432,11 @@ def test_schema_36_upgrade_preserves_uniform_packaging_and_replay_and_rolls_back
     from commerce_ops.infrastructure.sqlite import migrations
 
     full_registry = migrations.get_migrations()
-    monkeypatch.setattr(migrations, "get_migrations", lambda: full_registry[:36])
+    schema36_registry = tuple(item for item in full_registry if item.version <= 36)
+    schema37_registry = tuple(item for item in full_registry if item.version <= 37)
+    migration = next(item for item in schema37_registry if item.version == 37)
+    assert len(schema36_registry) == 36 and len(schema37_registry) == 37
+    monkeypatch.setattr(migrations, "get_migrations", lambda: schema36_registry)
     db = _seed(tmp_path / "schema-36.sqlite")
     assert db.schema_version() == 36
     idem = "schema36-package"
@@ -408,12 +466,11 @@ def test_schema_36_upgrade_preserves_uniform_packaging_and_replay_and_rolls_back
             ))
     finally:
         conn.close()
-    migration = full_registry[-1]
     broken = migrations.SchemaMigration(
         version=37, name=migration.name,
         statements=migration.statements + ("CREATE TABLE fixed_bundle_partial_probe (id INTEGER)", "CREATE TABL invalid_ddl"),
     )
-    monkeypatch.setattr(migrations, "get_migrations", lambda: full_registry[:36] + (broken,))
+    monkeypatch.setattr(migrations, "get_migrations", lambda: schema36_registry + (broken,))
     with pytest.raises(ConfigurationError):
         db.migrate()
     assert db.schema_version() == 36
@@ -423,7 +480,7 @@ def test_schema_36_upgrade_preserves_uniform_packaging_and_replay_and_rolls_back
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fixed_bundle_partial_probe'").fetchone() is None
     finally:
         conn.close()
-    monkeypatch.setattr(migrations, "get_migrations", lambda: full_registry)
+    monkeypatch.setattr(migrations, "get_migrations", lambda: schema37_registry)
     db.migrate()
     service = _service(db)
     replay = _save(service, _context(idem=idem))
