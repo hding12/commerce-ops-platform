@@ -229,6 +229,30 @@ if (root) {
     }
     return listing.members?.length === 1 && fallbackNames ? valueOf(values, fallbackNames) : null;
   };
+  const frozenPlanMember = (listing, member) => {
+    const saleIdentity = member?.sale_identity || member?.internal_sku;
+    return (listing.frozen_plan_members || []).find((row) =>
+      (row.sale_identity || row.internal_sku) === saleIdentity) || null;
+  };
+  const packagingInfo = (listing) => {
+    const members = Array.isArray(listing.members) ? listing.members : [];
+    const frozen = Array.isArray(listing.frozen_plan_members) ? listing.frozen_plan_members : [];
+    const bundle = members.find((member) => member?.packaging_kind === "fixed_bundle")
+      || frozen.find((member) => member?.packaging_kind === "fixed_bundle");
+    if (bundle) {
+      const components = Array.isArray(bundle.components) ? bundle.components : [];
+      const units = components.reduce((sum, component) => sum
+        + (Number.isInteger(component.quantity) && component.quantity > 0 ? component.quantity : 0), 0);
+      return { kind: "fixed_bundle", label: `固定组合 · Pack de ${units || "?"} unidades`, bundle, units };
+    }
+    const known = frozen.find((member) => member && Number.isInteger(member.units_per_sale))
+      || (members.length === 1 && members[0]?.units_per_sale ? members[0] : null);
+    if (!known) return { kind: "unknown", label: "销售方式待核对", bundle: null, units: null };
+    const units = known.units_per_sale;
+    return units > 1
+      ? { kind: "uniform_multi_pack", label: `均匀多件装 · Pack de ${units} unidades`, bundle: null, units }
+      : { kind: "single", label: "单件销售", bundle: null, units: 1 };
+  };
   const pictureInfo = (values, member, listing, listingScope = false) => {
     if (listing.channel !== "mercado_libre") return { state: "unsupported", count: null, ids: [] };
     const useListingPictures = listingScope || (!member.external_variant_id && listing.members?.length === 1);
@@ -315,9 +339,11 @@ if (root) {
     const values = snapshotValues(query);
     const row = document.createElement("li"); row.className = "product-channel-member";
     const identity = document.createElement("div"); identity.className = "product-channel-member-identity";
-    const sku = member.internal_sku || listing.external_listing_id || "SKU";
-    const skuLabel = document.createElement("strong"); skuLabel.textContent = sku; identity.append(skuLabel);
-    if (member.variant_key && member.variant_key !== sku) {
+    const fixedBundle = member.packaging_kind === "fixed_bundle";
+    const planMember = frozenPlanMember(listing, member);
+    const sku = fixedBundle ? (member.packaging_name || "固定组合") : (member.internal_sku || listing.external_listing_id || "SKU");
+    const skuLabel = document.createElement("strong"); skuLabel.textContent = fixedBundle ? `${sku} · ${member.sale_identity || "组合身份待核对"}` : sku; identity.append(skuLabel);
+    if (!fixedBundle && member.variant_key && member.variant_key !== sku) {
       const variant = document.createElement("span"); variant.textContent = member.variant_key; identity.append(variant);
     }
     const sellerSku = memberValue(values, member, listing, "seller_sku", null) || member.seller_sku;
@@ -328,6 +354,16 @@ if (root) {
     const price = memberValue(values, member, listing, "price", ["price", "price_clp"]);
     const currency = valueOf(values, ["currency_id", "currency"]);
     facts.append(dlItem("价格", price === null || price === undefined ? null : `${price}${currency ? ` ${currency}` : ""}`), dlItem("可售", memberValue(values, member, listing, "available_quantity", ["available_quantity", "available_units", "quantity"])), dlItem("已售", memberValue(values, member, listing, "sold_quantity", ["sold_quantity"])));
+    if (fixedBundle) {
+      const components = Array.isArray(member.components) ? member.components : [];
+      const units = components.reduce((sum, component) => sum + component.quantity, 0);
+      const quantity = planMember?.publish_quantity;
+      facts.append(dlItem("销售方式", `固定组合 · 每套 ${units} 件`),
+        dlItem("每套组成", components.map((component) => `${component.quantity} × ${component.internal_sku}`).join("；"), "fixed-bundle-card-components"),
+        dlItem("冻结售价", planMember ? `${planMember.price_clp} CLP / 套` : null),
+        dlItem("冻结套数", quantity),
+        dlItem("冻结实际占用", Number.isInteger(quantity) && Number.isInteger(units) ? quantity * units : null));
+    }
     row.append(identity, renderPictures(member, listing, values, historical), facts); return row;
   };
   const renderListing = (listing, payload) => {
@@ -344,8 +380,15 @@ if (root) {
       return sku && variant && sku !== variant ? `${sku}（${variant}）` : sku || variant;
     }).filter(Boolean))];
     const identity = document.createElement("span"); identity.className = "product-channel-listing-identity";
-    identity.textContent = skuNames.length ? `${skuNames.slice(0, 2).join("、")}${skuNames.length > 2 ? ` 等 ${skuNames.length} 个 SKU` : ""}` : "未关联 SKU";
+    const packageInfo = packagingInfo(listing);
+    identity.textContent = packageInfo.kind === "fixed_bundle"
+      ? `${packageInfo.label} · ${packageInfo.bundle.packaging_name || "固定组合"}`
+      : skuNames.length ? `${skuNames.slice(0, 2).join("、")}${skuNames.length > 2 ? ` 等 ${skuNames.length} 个 SKU` : ""}` : "未关联 SKU";
     disclosure.append(identity);
+    const saleMode = document.createElement("span");
+    saleMode.className = `product-channel-sale-mode is-${packageInfo.kind}`;
+    saleMode.textContent = packageInfo.label;
+    disclosure.append(saleMode);
     if (!familyIdOf(payload)) {
       const noFamily = document.createElement("span"); noFamily.className = "product-channel-family-unavailable";
       noFamily.textContent = query?.snapshot ? "快照未返回 Family ID" : "未取得 Family ID";

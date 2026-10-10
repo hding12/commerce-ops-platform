@@ -78,6 +78,11 @@
 .product-channel-remote-status { font-size: .84em; font-weight: 600; }
 .product-channel-query { font-size: .78em; margin: 4px 0; }
 .product-channel-member-identity { display: grid; gap: 2px; }
+.product-channel-sale-mode { display: inline-flex; align-items: center; width: fit-content; padding: 2px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: .76em; white-space: nowrap; }
+.product-channel-sale-mode.is-fixed_bundle { border-color: #9bcabd; background: #eef8f4; color: #075e53; font-weight: 700; }
+.product-channel-sale-mode.is-uniform_multi_pack { border-color: #c4d1e1; background: #f1f5fa; color: #334d68; }
+.product-channel-sale-mode.is-unknown { border-style: dashed; }
+.fixed-bundle-card-components { min-width: min(100%, 240px); }
 .product-channel-member-identity span { font-size: .85em; color: var(--muted); }
 .product-channel-thumbnails img { width: 42px; height: 42px; object-fit: contain; }
 .product-channel-tools { display: flex; flex-wrap: wrap; align-items: start; gap: 4px 16px; font-size: .82em; }

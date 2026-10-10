@@ -94,6 +94,9 @@ def test_product_api_returns_only_associated_accounts_and_local_rows() -> None:
     body = json.loads(response.body)
     assert [item["channel_account_key"] for item in body["data"]["accounts"]] == ["ml-main-01"]
     assert all(item["product_key"] == "prod-1" for item in body["data"]["listings"])
+    listing = body["data"]["listings"][0]
+    assert len(listing["frozen_plan_members"]) == len(listing["members"])
+    assert listing["frozen_plan_members"][0]["internal_sku"] == listing["members"][0]["internal_sku"]
 
 
 @pytest.mark.parametrize("brand_reason", [
@@ -144,26 +147,32 @@ globalThis.document={
 Object.defineProperty(N.prototype,"textContent",{get(){return this._text + (this.attrs.value || "") + this.children.map((node)=>node.textContent).join("");},set(value){this._text=String(value);this.children=[];}});
 globalThis.CSS={escape:(value)=>value}; globalThis.IntersectionObserver=class { constructor(){throw new Error("scroll observer must not be used");} };
 const windowListeners={}; globalThis.window={location:{hash:""},addEventListener(type,fn){(windowListeners[type] ||= []).push(fn);}};
-const ml={listing_key:"ml-1",channel:"mercado_libre",channel_account_key:"ml",product_key:"prod-1",external_listing_id:"EXT-ML",lifecycle_status:"active",listing_mode:"one_listing_with_variations",members:[{internal_sku:"SKU-A",variant_key:"rojo",external_variant_id:"VAR-A",seller_sku:"SELLER-A"},{internal_sku:"SKU-B",variant_key:"azul",external_variant_id:"VAR-B",seller_sku:"SELLER-B"}]};
-const paris={...ml,listing_key:"paris-1",channel:"paris",channel_account_key:"paris",external_listing_id:"EXT-PARIS"};
+const ml={listing_key:"ml-1",channel:"mercado_libre",channel_account_key:"ml",product_key:"prod-1",external_listing_id:"EXT-ML",lifecycle_status:"active",listing_mode:"one_listing_with_variations",members:[{internal_sku:"SKU-A",variant_key:"rojo",external_variant_id:"VAR-A",seller_sku:"SELLER-A"},{internal_sku:"SKU-B",variant_key:"azul",external_variant_id:"VAR-B",seller_sku:"SELLER-B"}],frozen_plan_members:[{internal_sku:"SKU-A",variant_key:"rojo",units_per_sale:1,price_clp:14990,publish_quantity:2},{internal_sku:"SKU-B",variant_key:"azul",units_per_sale:1,price_clp:16990,publish_quantity:2}]};
+const uniform={...ml,listing_key:"ml-uniform",external_listing_id:"EXT-UNIFORM",listing_mode:"one_listing_per_sku",members:[{member_key:"uniform-1",internal_sku:"SKU-C",variant_key:"verde",seller_sku:"SELLER-C"}],frozen_plan_members:[{internal_sku:"SKU-C",variant_key:"verde",units_per_sale:3,price_clp:29990,publish_quantity:5}]};
+const deleted={...ml,listing_key:"ml-deleted",external_listing_id:"EXT-DELETED",lifecycle_status:"external_deleted",members:[{member_key:"single-old",internal_sku:"SKU-D",variant_key:"negro",seller_sku:"SELLER-D"}],frozen_plan_members:[{internal_sku:"SKU-D",variant_key:"negro",units_per_sale:1,price_clp:12990,publish_quantity:2}]};
+const paris={...ml,listing_key:"paris-1",channel:"paris",channel_account_key:"paris",external_listing_id:"EXT-PARIS",members:[{member_key:"bundle-1",internal_sku:null,variant_key:null,sale_identity:"id-v7",seller_sku:"id-v7",packaging_kind:"fixed_bundle",packaging_name:"Kit mixto",components:[{internal_sku:"SKU-A",quantity:2},{internal_sku:"SKU-B",quantity:1}]}],frozen_plan_members:[{internal_sku:null,variant_key:null,sale_identity:"id-v7",packaging_kind:"fixed_bundle",packaging_name:"Kit mixto",components:[{internal_sku:"SKU-A",quantity:2},{internal_sku:"SKU-B",quantity:1}],units_per_sale:3,price_clp:19990,publish_quantity:4}]};
+const allListings=[ml,uniform,deleted,paris];
 let listingCalls=[]; let requestOptions=[]; let failNext=false; let malformedNext=false; let delayedMlResolve;
 let delayMlResponse=false;
 globalThis.fetch=async (url, options={})=>{
   listingCalls.push(url);
   requestOptions.push(options);
-  if (url.includes("/products/")) return {ok:true,json:async()=>({data:{product_key:"prod-1",listings:[ml,paris],accounts:[{channel_account_key:"ml",channel:"mercado_libre",display_name:"ML",status:"enabled"},{channel_account_key:"paris",channel:"paris",display_name:"Paris",status:"enabled"}]}})};
+  if (url.includes("/products/")) return {ok:true,json:async()=>({data:{product_key:"prod-1",listings:allListings,accounts:[{channel_account_key:"ml",channel:"mercado_libre",display_name:"ML",status:"enabled"},{channel_account_key:"paris",channel:"paris",display_name:"Paris",status:"enabled"}]}})};
   if (failNext) { failNext=false; throw new Error("network"); }
   if (url.includes("ml-1") && delayMlResponse) { delayMlResponse=false; return new Promise((resolve)=>{ delayedMlResolve=resolve; }); }
-  const row=url.includes("paris-1")?paris:ml;
+  const row=allListings.find((item)=>url.includes(item.listing_key)) || ml;
   if (malformedNext) { malformedNext=false; return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",snapshot:null}}})}; }
   return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:row.channel==="mercado_libre"?{channel_status:"under_review",sub_status:"forbidden",available_quantity:2,price:15990,currency_id:"CLP",sold_quantity:3,"moderation.query_status":"succeeded","moderation.observed_at":"2026-10-08T02:14:00Z","moderation.is_stale":0,"moderation.count":2,"moderation.0.code":"BRAND_NOT_AUTHORIZED","moderation.0.reason":"The seller is not authorized to sell this brand.","moderation.0.remedy":"Submit authorization.","moderation.0.evidence_count":1,"moderation.0.evidence.0.section":"brand","moderation.0.evidence.0.text":"<img src=x onerror=alert(1)>","moderation.1.code":"WRONG_CATEGORY","moderation.1.reason":"The item is in the wrong category.","moderation.1.evidence_count":1,"moderation.1.evidence.0.section":"category_id","moderation.1.evidence.0.text":"category differs",picture_ids:"PIC-GENERIC",pictures_count:1,"picture.PIC-GENERIC.url":"https://http2.mlstatic.com/D_NQ_NP_123-A.webp","variation.VAR-A.picture_ids":"PIC-A1,PIC-A2","variation.VAR-A.pictures_count":2,"picture.PIC-A1.url":"https://http2.mlstatic.com/D_NQ_NP_456-A.webp","picture.PIC-A2.url":"https://mlstatic.com/D_NQ_NP_789-A.webp","variation.VAR-A.price":14990,"variation.VAR-A.currency_id":"CLP","variation.VAR-A.available_quantity":0,"variation.VAR-A.sold_quantity":1,"variation.VAR-B.picture_ids":"PIC-B1","variation.VAR-B.pictures_count":1,"picture.PIC-B1.url":"https://img.mlstatic.com.evil.example/D_NQ_NP_654-B.webp","variation.VAR-B.price":16990,"variation.VAR-B.currency_id":"CLP","variation.VAR-B.available_quantity":4,"variation.VAR-B.sold_quantity":2}: {channel_status:"active",available_quantity:2}}}}})};
 };
 await import("./product_channels.mjs"); await new Promise((r)=>setTimeout(r,10));
-assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,1); assert.ok(listingCalls.at(-1).includes("ml-1"));
+assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,3); assert.ok(listingCalls.some((url)=>url.includes("ml-1")));
 assert.ok(requestOptions.every((options)=>options.cache === "no-store"));
 assert.match(results.textContent,/SKU-A/); assert.match(results.textContent,/SKU-B/);
+assert.match(results.textContent,/单件销售/);
+assert.match(results.textContent,/均匀多件装 · Pack de 3 unidades/);
+assert.match(results.textContent,/已删除/);
 tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
-assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,1);
+assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,3);
 assert.match(results.textContent,/14990/); assert.match(results.textContent,/16990/);
 assert.match(results.textContent,/平台已停用/); assert.match(results.textContent,/品牌销售未获授权/);
 assert.match(results.textContent,/类目不匹配/); assert.match(results.textContent,/2026-10-08 02:14:00Z/);
@@ -171,7 +180,7 @@ const moderation=results.querySelector(".product-channel-moderation");
 assert.ok(moderation.querySelector("details")); moderation.querySelector("details").dispatch("toggle");
 assert.match(moderation.textContent,/<img src=x onerror=alert\(1\)>/);
 assert.equal(moderation.querySelector("img"),null);
-assert.equal(results.querySelectorAll('[data-picture-scope="listing"]').length,1);
+assert.equal(results.querySelectorAll('[data-picture-scope="listing"]').length,3);
 assert.equal(results.querySelectorAll('[data-picture-scope="variant"]').length,2);
 const pictureButtons=results.querySelectorAll('[data-picture-scope="variant"]');
 assert.match(pictureButtons[0].textContent,/2/); assert.match(pictureButtons[1].textContent,/1/);
@@ -189,9 +198,13 @@ assert.equal(gallery.querySelectorAll("img").length,0); assert.match(gallery.tex
 gallery.dispatch("keydown",{key:"Escape",preventDefault(){this.prevented=true;}});
 assert.equal(results.querySelector(".product-channel-gallery"),null); assert.equal(pictureButtons[1].focused,true);
 tabs.querySelector('[data-channel="paris"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
+assert.match(results.textContent,/固定组合 · Pack de 3 unidades/);
+assert.match(results.textContent,/Kit mixto/); assert.match(results.textContent,/2 × SKU-A/);
+assert.match(results.textContent,/冻结售价19990 CLP \/ 套/);
+assert.match(results.textContent,/冻结套数4/); assert.match(results.textContent,/冻结实际占用12/);
 delayMlResponse=true; tabs.querySelector('[data-channel="mercado_libre"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
 tabs.querySelector('[data-channel="paris"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
-assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,4); assert.ok(listingCalls.at(-1).includes("paris-1"));
+assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,8); assert.ok(listingCalls.at(-1).includes("paris-1"));
 assert.match(results.textContent,/EXT-PARIS/); assert.doesNotMatch(results.textContent,/EXT-ML/);
 delayedMlResolve({ok:true,json:async()=>({data:{listing:ml,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:{channel_status:"active",available_quantity:99}}}}})});
 await new Promise((r)=>setTimeout(r,10));

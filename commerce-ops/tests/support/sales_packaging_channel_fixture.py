@@ -37,6 +37,9 @@ from fixtures.channel import browser_fixture as channel_fixture  # noqa: E402
 class SyntheticPackagingService:
     """仅供此 fixture 使用的包装只读目录；售价/计划仍走真实 Application 服务。"""
 
+    def __init__(self, *, include_fixed_bundle: bool = False) -> None:
+        self.include_fixed_bundle = include_fixed_bundle
+
     _ITEMS = (
         {
             "packaging_id": "pkg-rojas-3",
@@ -91,6 +94,32 @@ class SyntheticPackagingService:
                     },
                 })
                 items.append(item)
+            if self.include_fixed_bundle:
+                items.append({
+                    "kind": "fixed_bundle",
+                    "packaging_id": "bundle-rojas-mixed",
+                    "product_key": key,
+                    "name": "Kit mixto de calzas",
+                    "sale_identity": "bundle-rojas-mixed-v7",
+                    "components": [
+                        {"internal_sku": channel_fixture.SKU_STD, "quantity": 2},
+                        {"internal_sku": channel_fixture.SKU_ROJ, "quantity": 1},
+                    ],
+                    "units_per_sale": 3,
+                    "hero_sha256": hashlib.sha256(b"fixture:bundle:hero").hexdigest(),
+                    "detail_sha256s": [hashlib.sha256(b"fixture:bundle:detail").hexdigest()],
+                    "active": True,
+                    "version": 7,
+                    "unit_basis_revision_id": revision,
+                    "basis_evidence": {
+                        "basis": "one inventory unit represents one item",
+                        "source": "user_confirmation",
+                        "actor": "synthetic-fixture",
+                        "product_revision_id": revision,
+                        "confirmed_at": "2026-09-01T12:00:00+00:00",
+                    },
+                    "publish_readiness": {"ready": True, "issues": []},
+                })
         return {
             "product_key": key,
             "current_product_revision_id": revision,
@@ -144,10 +173,25 @@ class SyntheticBoundHeroQuery:
         return self._with_bindings(self._delegate.get(product_key, hero_version_id, context))
 
 
-def build_fixture(*, port: int = 8897, actor: str = "peter") -> tuple[Any, Any]:
+class SyntheticFixedBundleLabels:
+    """确定性合成正式 es-CL SKU 标签，供组合文案预览使用。"""
+
+    def labels(self, product_key: str, revision_id: str, internal_skus: tuple[str, ...]) -> dict[str, str]:
+        if product_key != channel_fixture.PRODUCT_ROJAS or revision_id != channel_fixture.REVISION_ROJAS:
+            raise InvalidStateError("fixture fixed-bundle labels require the seeded source revision")
+        allowed = {
+            channel_fixture.SKU_STD: "Calza deportiva negra talla S",
+            channel_fixture.SKU_ROJ: "Calza deportiva roja talla M",
+        }
+        if any(sku not in allowed for sku in internal_skus):
+            raise InvalidStateError("fixture fixed-bundle labels do not contain the requested SKU")
+        return {sku: allowed[sku] for sku in internal_skus}
+
+
+def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool = False) -> tuple[Any, Any]:
     channel_fixture.validate_fixture_environment()
     composition = channel_fixture.build_fixture_composition()
-    packagings = SyntheticPackagingService()
+    packagings = SyntheticPackagingService(include_fixed_bundle=fixed_bundle)
     composition.hero_query = SyntheticBoundHeroQuery(composition.hero_query)
 
     # 3037363+ 的真实 ChannelCommandService 从这同一只读合同复核包装 Revision、
@@ -156,18 +200,22 @@ def build_fixture(*, port: int = 8897, actor: str = "peter") -> tuple[Any, Any]:
         composition.close()
         raise RuntimeError("channel fixture requires the packaging-aware ChannelCommandService")
     composition.commands._sales_packaging = packagings
+    if fixed_bundle:
+        composition.commands._fixed_bundle_labels = SyntheticFixedBundleLabels()
 
-    # 为 3/5 件装写入不同的合成价格；原有单件价格不覆盖、不复用。
-    for packaging_id, amount in (("pkg-rojas-3", 23990), ("pkg-rojas-5", 37990)):
-        composition.commands.set_channel_price(
-            channel_fixture._ctx("bob", idempotency_key=f"fixture-price-{packaging_id}"),
-            channel_account_key=channel_fixture.ACCOUNT_ML,
-            internal_sku=channel_fixture.SKU_STD,
-            amount=amount,
-            note="合成包装售价，仅用于浏览器验收",
-            product_key=channel_fixture.PRODUCT_ROJAS,
-            packaging_id=packaging_id,
-        )
+    if not fixed_bundle:
+        # 旧 uniform 演示为 3/5 件装写入合成价格；组合模式只演示计划字段手工售价，
+        # 不走旧包装标量价格接口。
+        for packaging_id, amount in (("pkg-rojas-3", 23990), ("pkg-rojas-5", 37990)):
+            composition.commands.set_channel_price(
+                channel_fixture._ctx("bob", idempotency_key=f"fixture-price-{packaging_id}"),
+                channel_account_key=channel_fixture.ACCOUNT_ML,
+                internal_sku=channel_fixture.SKU_STD,
+                amount=amount,
+                note="合成包装售价，仅用于浏览器验收",
+                product_key=channel_fixture.PRODUCT_ROJAS,
+                packaging_id=packaging_id,
+            )
 
     app = create_app(
         resolve_user_role=FixedUserAccessResolver(channel_fixture.DEMO_USERS),
@@ -191,14 +239,17 @@ def main() -> None:
     parser.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8897)
     parser.add_argument("--actor", choices=tuple(channel_fixture.DEMO_USERS), default="peter")
+    parser.add_argument("--fixed-bundle", action="store_true", help="加入合成混合固定组合供发布计划预览")
     args = parser.parse_args()
     channel_fixture.validate_loopback_host(args.host)
-    composition, app = build_fixture(port=args.port, actor=args.actor)
+    composition, app = build_fixture(port=args.port, actor=args.actor, fixed_bundle=args.fixed_bundle)
     atexit.register(composition.close)
     import uvicorn
 
     print("包装配置列表为合成 read-only fixture；Mercado fake Adapter、Plan/Price Application 与 SQLite 均为测试实现。")
     print("商品、SKU、库存、Hero 与原单件价格由合成 channel fixture 提供；包装选用 Hero 的绑定和 SHA256 为合成数据，无媒体 bytes/上传验证。")
+    if args.fixed_bundle:
+        print("固定组合模式：2 × CAL-0001-STD + 1 × CAL-0001-ROJ；所有配置、媒体 SHA 和西语标签均为合成数据，不会发送到渠道。")
     print(f"打开：http://{args.host}:{args.port}/channel/plans/new")
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

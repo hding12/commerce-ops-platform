@@ -623,6 +623,23 @@ out.packagedDraft = m.planDraftBody(Object.assign({}, goodDraft, {
   packaging_id: "pkg-5", packaging_version: 2,
   members: [{ internal_sku: "SKU-1", variant_key: "azul", price_clp: "23990", publish_quantity: "3", units_per_sale: "5" }],
 }));
+out.fixedBundleDraft = m.planDraftBody(Object.assign({}, goodDraft, {
+  listing_mode: "one_listing_per_sku", packaging_id: "pkg-fixed", packaging_version: 7,
+  hero_version_refs: [],
+  members: [{ packaging_kind: "fixed_bundle", sale_identity: "id-v7", packaging_name: "Kit interno",
+    components: [{ internal_sku: "SKU-A", quantity: 2 }, { internal_sku: "SKU-B", quantity: 1 },
+      { internal_sku: "SKU-C", quantity: 2 }],
+    price_clp: "24990", publish_quantity: "4", units_per_sale: "5" }],
+}));
+out.fixedBundleDraftRejects = (() => {
+  try {
+    m.planDraftBody(Object.assign({}, goodDraft, { listing_mode: "one_listing_with_variations",
+      packaging_id: "pkg-fixed", packaging_version: 7,
+      members: [{ packaging_kind: "fixed_bundle", sale_identity: "id-v7", packaging_name: "Kit",
+        components: [{ internal_sku: "SKU-A", quantity: 2 }], price_clp: "100", publish_quantity: "1", units_per_sale: "2" }] }));
+    return false;
+  } catch { return true; }
+})();
 out.packageDraftThrows = (() => {
   const r = {};
   const base = { packaging_id: "pkg-5", packaging_version: 2 };
@@ -1462,6 +1479,18 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     assert facts["packagedDraft"]["packaging_id"] == "pkg-5"
     assert facts["packagedDraft"]["packaging_version"] == 2
     assert facts["packagedDraft"]["members"][0]["units_per_sale"] == 5
+    fixed = facts["fixedBundleDraft"]
+    assert fixed["packaging_id"] == "pkg-fixed" and fixed["packaging_version"] == 7
+    assert fixed["members"] == [{
+        "internal_sku": None, "variant_key": None, "packaging_kind": "fixed_bundle",
+        "sale_identity": "id-v7", "packaging_name": "Kit interno",
+        "components": [{"internal_sku": "SKU-A", "quantity": 2},
+                       {"internal_sku": "SKU-B", "quantity": 1},
+                       {"internal_sku": "SKU-C", "quantity": 2}],
+        "price_clp": 24990, "publish_quantity": 4, "units_per_sale": 5,
+    }]
+    assert fixed["hero_version_refs"] == []
+    assert facts["fixedBundleDraftRejects"] is True
     assert facts["packageDraftThrows"] == {"missingVersion": True, "singleUnit": True}
     assert facts["packagePriceBody"] == {
         "channel_account_key": "acct-1", "internal_sku": "SKU-1", "amount": 23990,

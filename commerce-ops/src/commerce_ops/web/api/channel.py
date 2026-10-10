@@ -163,6 +163,7 @@ from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
     ExternalPictureMapping,
 )
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeSuggestion,
 )
@@ -500,15 +501,26 @@ class _StrictBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class _MemberRow(_StrictBody):
-    """草稿成员：全部为严格用户决定值（CLP 正整数 / 正整数 / 可选 seller_sku）。"""
+class _BundleComponentRow(_StrictBody):
+    """固定组合中的真实库存 SKU 与每套数量（Application 会对照可信配置复验）。"""
 
     internal_sku: _Opaque
-    variant_key: _Opaque
+    quantity: int = Field(ge=1, le=2147483647)
+
+
+class _MemberRow(_StrictBody):
+    """普通成员或固定组合的一条销售行；固定组合没有标量 physical SKU。"""
+
+    internal_sku: _Opaque | None = None
+    variant_key: _Opaque | None = None
     price_clp: int = Field(ge=1, le=2147483647)
     publish_quantity: int = Field(ge=1, le=2147483647)
     units_per_sale: int = Field(ge=1, le=2147483647)
     seller_sku: _Opaque | None = None
+    packaging_kind: Literal["uniform", "fixed_bundle"] = "uniform"
+    sale_identity: _Opaque | None = None
+    components: list[_BundleComponentRow] = Field(default_factory=list, max_length=_MAX_MEMBERS)
+    packaging_name: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class _ContentBody(_StrictBody):
@@ -1591,8 +1603,25 @@ def _execute_product_listings(
     if not callable(method):
         raise _invalid_state()
     native_listings = _checked_rows(method(ctx, product_key), ChannelListing, "listing")
-    listings = [_project_listing(listing) | {"origin": "native_publish", "inventory_management_status": "managed"}
-                for listing in native_listings]
+    listings = []
+    get_plan = getattr(query_service, "get_plan", None)
+    for listing in native_listings:
+        projected = _project_listing(listing) | {"origin": "native_publish", "inventory_management_status": "managed"}
+        if callable(get_plan) and listing.created_from_plan_id:
+            try:
+                plan = get_plan(ctx, listing.created_from_plan_id)
+            except NotFoundError:
+                plan = None
+            if plan is not None:
+                if (not isinstance(plan, ListingPlan) or plan.plan_id != listing.created_from_plan_id
+                        or plan.product_key != listing.product_key
+                        or plan.channel_account_key != listing.channel_account_key
+                        or plan.source_revision_id != listing.source_revision_id):
+                    raise _invalid_state()
+                if (len(plan.members) == len(listing.members)
+                        and [member.sale_key for member in plan.members] == [member.sale_key for member in listing.members]):
+                    projected["frozen_plan_members"] = [member.to_public() for member in plan.members]
+        listings.append(projected)
     external_rows: tuple[dict[str, Any], ...] = ()
     if association_service is not None:
         read_associations = getattr(association_service, "list_for_product", None)
@@ -2052,7 +2081,7 @@ def _draft_dto(content: _ContentBody) -> ListingContent:
 
 
 def _require_variation_member_refs(content: _ContentBody, members: Sequence[_MemberRow]) -> None:
-    """草稿请求一致性：``content.variation_attributes`` 只能引用本请求 ``members`` 的 SKU。
+    """草稿请求一致性：变体属性只能引用本请求的 sale_key。
 
     ListingPlan 构造只在**创建**时校验成员引用；草稿 PATCH 经 ``dataclasses.replace`` 不
     触发该校验，故本层在服务调用前统一校验（创建与编辑同一稳定 reason
@@ -2060,12 +2089,16 @@ def _require_variation_member_refs(content: _ContentBody, members: Sequence[_Mem
     """
     if not content.variation_attributes:
         return
-    member_skus = {row.internal_sku for row in members}
-    for sku in content.variation_attributes:
-        if sku not in member_skus:
+    sale_keys = {
+        row.sale_identity if row.packaging_kind == "fixed_bundle" else row.internal_sku
+        for row in members
+    }
+    reason = "unknown_sale_identity" if any(row.packaging_kind == "fixed_bundle" for row in members) else "unknown_internal_sku"
+    for sale_key in content.variation_attributes:
+        if sale_key not in sale_keys:
             raise InvalidArgumentError(
-                "variation_attributes may only reference plan member internal_skus",
-                details={"field": "variation_attributes", "reason": "unknown_internal_sku"},
+                "variation_attributes may only reference plan member sale identities",
+                details={"field": "variation_attributes", "reason": reason},
             )
 
 
@@ -2081,6 +2114,13 @@ def _members_dto(rows: Sequence[_MemberRow]) -> tuple[PlanMember, ...]:
                 publish_quantity=row.publish_quantity,
                 units_per_sale=row.units_per_sale,
                 seller_sku=row.seller_sku,
+                packaging_kind=row.packaging_kind,
+                sale_identity=row.sale_identity,
+                components=tuple(
+                    BundleComponent(component.internal_sku, component.quantity)
+                    for component in row.components
+                ),
+                packaging_name=row.packaging_name,
             )
         )
     return tuple(members)
