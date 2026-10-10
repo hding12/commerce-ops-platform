@@ -61,6 +61,6 @@
 - **写路径与禁止路径锁定**：`allowed_write_paths` 与 `forbidden_paths` 必须在 prompt 中显式锁定并传予 Session。
 - **验收后关闭/归档**：Codex 审查并验收该 Session 的输出后关闭/归档 Session，再删除对应隔离 worktree 与临时 branch；验收不通过应让原 Session 修正或明确终止，不能表述为最终完成。
 - **并行边界**：数量与拆分遵循根 AGENTS.md；10 个 Session 是上限。共享接口、同一文件或未冻结合同必须串行。
-- **写约束**：pi-web 代理只能修改合同 `allowed_write_paths` 内的文件；**不能直接写正式源码**，不能修改 secrets/正式 state/生产运行态；**不能做最终验收**（最终验收仅由 Codex 执行）。
+- **写约束**：pi-web 代理只能修改合同 `allowed_write_paths` 内的文件；**不能直接写正式源码**，开发测试不得修改 secrets/正式 state/生产运行态，另有用户授权的运营任务遵循根规则；**不能做最终验收**（最终验收仅由 Codex 执行）。
 - **不能自行改变架构合同、认证或生产 gate**，除非任务合同明确授权；依赖版本按依赖变更规则处理。
 - 任务完成后按根 AGENTS.md 的交付要求提供补丁、可追溯测试证据、越界检查和风险说明；测试范围遵循分层门禁。
