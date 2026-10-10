@@ -146,12 +146,18 @@ def _card_records(composition: Any) -> tuple[tuple[ChannelListing, ...], dict[st
         members=(uniform_member,),
         content=replace(base_plan.content, variation_attributes={first.internal_sku: {}}),
     )
+    uniform_source_member = next(
+        (member for member in base_listing.members if member.internal_sku == first.internal_sku),
+        None,
+    )
+    if uniform_source_member is None:
+        raise RuntimeError("synthetic uniform pack SKU is missing from the listing seed")
     uniform_listing = replace(
         base_listing,
         listing_key="fixture-cards-uniform-3-pack",
         external_listing_id="EXT-FIXTURE-UNIFORM-3-PACK",
         created_from_plan_id=uniform_plan_id,
-        members=(replace(base_listing.members[0], member_key="fixture-uniform-3-pack",
+        members=(replace(uniform_source_member, member_key="fixture-uniform-3-pack",
                          external_variant_id=None),),
     )
 
