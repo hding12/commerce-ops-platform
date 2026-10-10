@@ -384,6 +384,8 @@ class SQLiteSalesInventoryRepository:
         updated_at: str,
     ) -> bool:
         """Handle a confirmed fixed bundle within the enclosing order transaction."""
+        if not _confirmed_bundle_mapping_schema_available(conn):
+            return False
         facts_row = _load_bundle_fact_row(conn, identity)
         facts: SalesBundleFacts | None = None
         mapping: Mapping[str, object] | None = None
@@ -788,6 +790,16 @@ def _fixed_bundle_sales_schema_available(conn: sqlite3.Connection) -> bool:
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_bundle_facts'"
     ).fetchone() is not None
+
+
+def _confirmed_bundle_mapping_schema_available(conn: sqlite3.Connection) -> bool:
+    required = ("fixed_bundle_plan_members", "fixed_bundle_listing_members")
+    placeholders = ",".join("?" for _ in required)
+    row = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (" + placeholders + ")",
+        required,
+    ).fetchone()
+    return int(row[0]) == len(required)
 
 
 def _bundle_fact_count(conn: sqlite3.Connection, account: str, order: str) -> int:

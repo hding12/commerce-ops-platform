@@ -11,9 +11,9 @@ from core.sales_packaging import BundleComponent
 
 from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
 from commerce_ops.infrastructure.sqlite import SQLiteChannelListingRepository, SQLiteInventoryLedgerRepository, SQLiteListingPlanRepository
-from commerce_ops.infrastructure.sqlite.fixed_bundle_sales_migration import create_fixed_bundle_sales_tables
 from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
 from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
+from commerce_ops.infrastructure.sqlite import migrations as migrations_module
 from test_fixed_bundle_channel_storage import _bundle_plan, _confirm_plan, _listing, _save_bundle_config
 from test_sales_inventory import NOW, TS, _context, _seed, _service
 
@@ -44,7 +44,6 @@ def _bundle_sales_db(path, *, second_sku_on_hand=10, quantity=2):
                     "INSERT INTO product_gallery_assets(product_key,sha256,basename,created_by,created_at) "
                     "VALUES('pkey-1',?,?,'test',?)", (digest, name, TS),
                 )
-        create_fixed_bundle_sales_tables(conn)
     finally:
         conn.close()
 
@@ -123,6 +122,8 @@ def test_fixed_bundle_deduction_is_atomic_idempotent_and_projects_frozen_facts(t
 
     detail = SQLiteSalesRepository(db).get_order("acct-1", "order-1")
     item = detail["inventory_status"]["items"][0]
+    assert item["bundle_source_revision_id"] == "rev-1"
+    assert item["bundle_debit_status"] == "debited"
     assert item["bundle_facts"]["sold_quantity"] == 2
     assert item["issue_quantity"] == 6
     assert [(component["internal_sku"], component["quantity"] * item["bundle_facts"]["sold_quantity"])
@@ -178,3 +179,20 @@ def test_exception_after_first_component_rolls_back_everything(tmp_path, monkeyp
         assert conn.execute("SELECT count(*) FROM sales_inventory_orders").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_schema36_database_upgrades_and_legacy_single_item_still_deducts(tmp_path, monkeypatch):
+    registry = migrations_module.get_migrations()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry[:36])
+    db = _seed(
+        str(tmp_path / "schema36.sqlite"),
+        items=[{"item_id": "EXT-1", "variation_id": None, "quantity": 1}],
+        units=2,
+        legacy_packaging=True,
+    )
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
+    db.migrate()
+    assert db.schema_version() == 40
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert (result.status, result.applied_items, result.pending_items) == ("applied", 1, 0)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 18

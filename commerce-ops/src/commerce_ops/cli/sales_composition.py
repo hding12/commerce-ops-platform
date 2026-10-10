@@ -6,6 +6,10 @@ def build_sales_service(runtime, *, credential_resolver=None, transport=None,
                         label_transport=None, clock=None):
     from commerce_ops.application.sales import SalesService
     from commerce_ops.infrastructure.sqlite.sales_aftersales_repository import SQLiteSalesAftersalesRepository
+    from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
+    from commerce_ops.application.contracts import InvalidStateError, utc_now
+    from commerce_ops.application.sales.fixed_bundle_picking import FixedBundlePickingProjection
+    from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
     from commerce_ops.infrastructure.sales import MercadoSalesReader, MercadoSalesTransport
     from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
     from .channel_composition import _default_credential_resolver
@@ -17,9 +21,19 @@ def build_sales_service(runtime, *, credential_resolver=None, transport=None,
         label_transport=label_transport,
     )
     kwargs = {} if clock is None else {"clock": clock}
+    def reject_standalone_sku_allocation():
+        raise InvalidStateError("standalone SKU allocation is disabled", details={"reason": "standalone_allocation_disabled"})
+
+    picking_projection = FixedBundlePickingProjection(
+        products=ProductCoreRevisionAdapter(runtime.revision_files),
+        sku_allocations=SQLiteSkuRegistryRepository(
+            runtime.database, clock=utc_now, write_guard=reject_standalone_sku_allocation,
+        ),
+    )
     return SalesService(accounts=runtime.channel_store,
                         store=SQLiteSalesAftersalesRepository(runtime.database),
-                        gateway=gateway, write_gate=runtime.maintenance_gate, **kwargs)
+                        gateway=gateway, write_gate=runtime.maintenance_gate,
+                        bundle_picking_projection=picking_projection, **kwargs)
 
 
 def build_sales_history_service(runtime, *, credential_resolver=None, transport=None, clock=None):

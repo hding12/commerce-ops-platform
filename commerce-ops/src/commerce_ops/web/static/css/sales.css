@@ -151,8 +151,8 @@
 .sales-bundle-components { display: grid; gap: .35rem; margin: 0; padding-left: 1.15rem; }
 .sales-bundle-components li { display: grid; gap: .12rem; color: #596b74; font-size: .82rem; }
 .sales-bundle-components strong { color: #294a57; font-weight: 650; }
-.sales-bundle-media { display: flex; flex-wrap: wrap; gap: .5rem; }
-.sales-bundle-media img { width: 4.5rem; height: 4.5rem; object-fit: cover; border: 1px solid #d9e3e5; border-radius: .35rem; background: #fff; }
+.sales-bundle-component-media { display: flex; flex-wrap: wrap; gap: .4rem; }
+.sales-bundle-component-media img { width: 4rem; height: 4rem; object-fit: cover; border: 1px solid #d9e3e5; border-radius: .35rem; background: #fff; }
 .sales-status { display: inline-flex; align-items: center; min-height: 1.45rem; padding: .12rem .48rem; border: 1px solid #d5dfe4; border-radius: 1rem; background: #f2f5f6; color: #4a5b64; font-size: .76rem; white-space: nowrap; }
 .sales-status[data-tone="good"] { border-color: #b7d6c4; background: #eef7f1; color: #286145; }
 .sales-status[data-tone="warning"] { border-color: #e6d1a4; background: #fbf5e8; color: #78571a; }

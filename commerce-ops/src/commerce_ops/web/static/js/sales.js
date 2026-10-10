@@ -108,6 +108,24 @@ function salesAttentionCount(response, requireComplete = false) {
   return complete && Number.isInteger(response?.total) && response.total >= 0 ? response.total : null;
 }
 
+function salesBundleDebitText(status, issueQuantity) {
+  const planned = Number.isInteger(issueQuantity) && issueQuantity >= 0 ? `${issueQuantity} 件` : "件数未知";
+  if (status === "applied" || status === "debited") return `已扣库 ${planned}`;
+  if (status === "needs_review" || status === "not_debited_review") return `待复核，未扣库 · 应配 ${planned}`;
+  return `未扣库 · 应配 ${planned}`;
+}
+
+function salesBundleCostText(item) {
+  if (item?.cost_status === "unknown" || item?.line_cost_amount == null) return "成本未知";
+  return `组合成本 ${item.line_cost_amount}`;
+}
+
+function salesBundleComponentText(component) {
+  const specs = [component?.style_name, component?.variant_name, component?.color, component?.size]
+    .filter((value) => typeof value === "string" && value.trim());
+  return specs.length ? specs.join(" · ") : "规格待核对";
+}
+
 const root = globalThis.document?.querySelector("[data-sales-root]");
 
 if (root) {
@@ -569,22 +587,47 @@ if (root) {
       section.append(heading);
       const summary = document.createElement("p");
       summary.className = "sales-subline";
-      const issued = Number.isInteger(item.issue_quantity) ? String(item.issue_quantity) + " 件" : "件数未知";
-      const cost = facts.total_cost_clp == null ? "成本未知" : "组合成本 " + text(facts.total_cost_clp);
+      const debit = salesBundleDebitText(item.status || item.bundle_debit_status, item.issue_quantity);
+      const cost = salesBundleCostText(item);
       summary.textContent = text(facts.name, "固定组合") + " · 购买 " + text(facts.sold_quantity)
-        + " 套 · 库存扣账 " + issued + " · " + cost;
+        + " 套 · " + debit + " · " + cost;
       section.append(summary);
       const list = document.createElement("ul");
       list.className = "sales-bundle-components";
       const costs = Array.isArray(facts.component_costs) ? facts.component_costs : [];
-      for (const [index, component] of facts.components.entries()) {
+      const components = Array.isArray(item.bundle_components) ? item.bundle_components : facts.components.map((component) => ({
+        internal_sku: component.internal_sku, quantity_per_set: component.quantity,
+        issue_quantity: component.quantity * Number(facts.sold_quantity),
+        reference_media_sha256s: [], spec_status: "awaiting_verification",
+      }));
+      for (const [index, component] of components.entries()) {
         const row = document.createElement("li");
-        const needed = Number(component?.quantity) * Number(facts.sold_quantity);
+        const needed = component?.issue_quantity;
         const title = document.createElement("strong");
-        title.textContent = text(component?.internal_sku, "SKU 待核对") + "：每套 "
-          + text(component?.quantity) + " 件，实际配货 "
+        title.textContent = [text(component?.internal_sku, "SKU 待核对"), salesBundleComponentText(component)].join(" · ")
+          + "：每套 " + text(component?.quantity_per_set) + " 件，应配 "
           + (Number.isInteger(needed) ? String(needed) : "未知") + " 件";
         row.append(title);
+        const images = Array.isArray(component?.reference_media_sha256s) ? component.reference_media_sha256s : [];
+        const validImages = images.filter((sha) => typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha));
+        if (item.bundle_product_key && validImages.length) {
+          const gallery = document.createElement("div");
+          gallery.className = "sales-bundle-component-media";
+          for (const [imageIndex, sha] of validImages.entries()) {
+            const image = document.createElement("img");
+            image.src = apiUrl("/api/v1/products/" + encodeURIComponent(item.bundle_product_key) + "/gallery/" + sha);
+            image.alt = salesBundleComponentText(component) + "规格参考图 " + (imageIndex + 1);
+            image.loading = "lazy";
+            image.referrerPolicy = "no-referrer";
+            image.addEventListener("error", () => { image.replaceWith(document.createTextNode("规格参考图暂不可读取")); }, { once: true });
+            gallery.append(image);
+          }
+          row.append(gallery);
+        } else {
+          const noImage = document.createElement("span");
+          noImage.textContent = "暂无规格参考图";
+          row.append(noImage);
+        }
         const costFact = costs[index];
         const costLine = document.createElement("span");
         costLine.textContent = costFact?.amount_clp == null || !Number.isInteger(needed)
@@ -593,22 +636,6 @@ if (root) {
         list.append(row);
       }
       section.append(list);
-      const media = Array.isArray(item.bundle_media_sha256s) ? item.bundle_media_sha256s : [];
-      if (item.bundle_product_key && media.length) {
-        const gallery = document.createElement("div");
-        gallery.className = "sales-bundle-media";
-        for (const [index, sha] of media.entries()) {
-          if (typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) continue;
-          const image = document.createElement("img");
-          image.src = apiUrl("/api/v1/products/" + encodeURIComponent(item.bundle_product_key) + "/gallery/" + sha);
-          image.alt = text(facts.name, "固定组合") + (index === 0 ? "主图" : "详情图 " + index);
-          image.loading = "lazy";
-          image.referrerPolicy = "no-referrer";
-          image.addEventListener("error", () => { image.replaceWith(document.createTextNode("组合图片暂不可读取")); }, { once: true });
-          gallery.append(image);
-        }
-        if (gallery.childElementCount) section.append(gallery);
-      }
       parent.append(section);
     }
   }
@@ -2010,4 +2037,5 @@ if (root) {
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
   exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
+  salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
 };

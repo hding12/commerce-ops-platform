@@ -492,7 +492,22 @@ class SQLiteSalesRepository:
                     raise ValueError("stored bundle hero reference is invalid")
                 fact["bundle_facts"] = decoded.to_dict()
                 fact["bundle_product_key"] = str(bundle[2])
+                plan_id = decoded.plan_id
+                source_snapshot = decoded.snapshot_seq
+                source = conn.execute(
+                    "SELECT p.source_revision_id FROM listing_plans p "
+                    "JOIN listing_plan_snapshots s ON s.plan_id=p.plan_id "
+                    "WHERE p.plan_id=? AND p.product_key=? AND p.channel_account_key=? "
+                    "AND s.snapshot_seq=? AND s.status='confirmed'",
+                    (plan_id, str(bundle[2]), account, source_snapshot),
+                ).fetchone()
+                fact["bundle_source_revision_id"] = str(source[0]) if source is not None else None
                 fact["bundle_media_sha256s"] = ([hero_hash] if hero_hash else []) + detail_hashes
+                fact["bundle_debit_status"] = (
+                    "debited" if fact.get("status") == "applied"
+                    else "not_debited_review" if fact.get("status") == "needs_review"
+                    else "not_debited"
+                )
         issues = [{"item_id": fact["item_id"], "variation_id": fact["variation_id"],
                    "internal_sku": fact["internal_sku"], "reason_code": fact["reason_code"]}
                   for fact in item_facts if fact["status"] != "applied"]

@@ -109,12 +109,14 @@ class SalesStore(Protocol):
 class SalesService:
     """Sales read Application service; all remote payloads pass a strict normalizer."""
 
-    __slots__ = ("_accounts", "_store", "_gateway", "_write_gate", "_clock", "_authorize", "_event_id_factory")
+    __slots__ = ("_accounts", "_store", "_gateway", "_write_gate", "_clock", "_authorize", "_event_id_factory",
+                 "_bundle_picking_projection")
 
     def __init__(self, *, accounts: SalesAccounts, store: SalesStore, gateway: SalesGateway,
                  write_gate: object, clock: Callable[[], datetime] = utc_now,
                  authorize: Callable[[ExecutionContext, str, str], None] | None = None,
-                 event_id_factory: Callable[[], str] = lambda: str(uuid.uuid4())) -> None:
+                 event_id_factory: Callable[[], str] = lambda: str(uuid.uuid4()),
+                 bundle_picking_projection: object | None = None) -> None:
         for dep, methods in ((accounts, ("list_accounts", "get_account")),
                              (store, ("can_access", "machine_can_access", "get_sync_state", "save_sync_state",
                                       "upsert_orders", "list_orders_requiring_detail", "record_order_archive_refresh_failure",
@@ -129,8 +131,13 @@ class SalesService:
                 raise InvalidArgumentError("Sales dependency is invalid", details={"reason": "dependency_invalid"})
         if not callable(clock) or (authorize is not None and not callable(authorize)) or not callable(event_id_factory):
             raise InvalidArgumentError("Sales factory is invalid", details={"reason": "dependency_invalid"})
+        if bundle_picking_projection is not None and not callable(
+            getattr(bundle_picking_projection, "project_items", None)
+        ):
+            raise InvalidArgumentError("Sales bundle picking projection is invalid", details={"reason": "dependency_invalid"})
         self._accounts, self._store, self._gateway = accounts, store, gateway
         self._write_gate, self._clock, self._authorize, self._event_id_factory = write_gate, clock, authorize, event_id_factory
+        self._bundle_picking_projection = bundle_picking_projection
 
     def accounts(self, context: ExecutionContext) -> list[dict[str, Any]]:
         self._require_identity(context, "read", account_key=None)
@@ -163,6 +170,7 @@ class SalesService:
                                           statuses=status_list, payment_status=payment, logistic_type=logistic,
                                           bucket=bucket, search=query, page=page, page_size=page_size, now=self._now(),
                                           **attention_filter)
+        result = self._project_order_collection(result)
         return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
 
     def shipments(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
@@ -186,6 +194,7 @@ class SalesService:
                                              search=query, page=page, page_size=page_size, now=self._now(),
                                              **attention_filter)
         result = self._with_contents_checks(result, self._now())
+        result = self._project_shipment_collection(result, account.channel_account_key)
         return {**result, "coverage": self._store.sync_coverage(account.channel_account_key)}
 
     def detail(self, context: ExecutionContext, account_key: str, order_id: str) -> dict[str, Any]:
@@ -194,6 +203,7 @@ class SalesService:
         order = self._store.get_order(account.channel_account_key, order_key)
         if order is None:
             raise NotFoundError("Sales order was not found", details={"reason": "order_not_found"})
+        order = self._project_order_bundle_picking(order)
         shipment_id = order.get("shipment_id")
         shipment = self._store.load_shipment(account.channel_account_key, shipment_id) if shipment_id else None
         if shipment is not None:
@@ -203,6 +213,60 @@ class SalesService:
         pictures = [{"item_id": item["item_id"], "variation_id": item.get("variation_id"),
                      "url": item["picture_url"]} for item in order["item_rows"] if item.get("picture_url")]
         return {"order": order, "shipment": shipment, "pictures": pictures}
+
+    def _project_order_bundle_picking(self, order: Mapping[str, Any]) -> dict[str, Any]:
+        if self._bundle_picking_projection is None:
+            return dict(order)
+        inventory = order.get("inventory_status")
+        if not isinstance(inventory, Mapping) or not isinstance(inventory.get("items"), Sequence):
+            return dict(order)
+        projected_items = self._bundle_picking_projection.project_items(inventory["items"])
+        return {**order, "inventory_status": {**inventory, "items": projected_items}}
+
+    def _project_order_collection(self, result: Mapping[str, Any]) -> dict[str, Any]:
+        rows = result.get("items")
+        if self._bundle_picking_projection is None or not isinstance(rows, Sequence):
+            return dict(result)
+        return {**result, "items": [self._project_order_bundle_picking(row)
+                                    if isinstance(row, Mapping) else row for row in rows]}
+
+    def _project_shipment_collection(self, result: Mapping[str, Any], account_key: str) -> dict[str, Any]:
+        if self._bundle_picking_projection is None:
+            return dict(result)
+        shipments = result.get("items")
+        if not isinstance(shipments, Sequence):
+            return dict(result)
+        projected_shipments = []
+        for shipment in shipments:
+            if not isinstance(shipment, Mapping):
+                projected_shipments.append(shipment)
+                continue
+            bundle_lines: list[dict[str, Any]] = []
+            order_ids = shipment.get("order_ids", ())
+            if isinstance(order_ids, Sequence) and not isinstance(order_ids, (str, bytes)):
+                for order_id in order_ids:
+                    if not isinstance(order_id, str):
+                        continue
+                    order = self._store.get_order(account_key, order_id)
+                    if not isinstance(order, Mapping):
+                        continue
+                    projected_order = self._project_order_bundle_picking(order)
+                    inventory = projected_order.get("inventory_status")
+                    facts = inventory.get("items", ()) if isinstance(inventory, Mapping) else ()
+                    for item in facts if isinstance(facts, Sequence) else ():
+                        if not isinstance(item, Mapping) or not item.get("bundle_facts"):
+                            continue
+                        bundle_lines.append({
+                            "order_id": order_id,
+                            "item_id": item.get("item_id"),
+                            "bundle_name": item["bundle_facts"].get("name"),
+                            "sold_quantity": item["bundle_facts"].get("sold_quantity"),
+                            "issue_quantity": item.get("issue_quantity"),
+                            "debit_status": item.get("bundle_debit_status"),
+                            "components": item.get("bundle_components", []),
+                        })
+            projected_shipments.append({**shipment, "bundle_picking": bundle_lines})
+        return {**result, "items": projected_shipments}
 
     def aftersales(self, context: ExecutionContext, account_key: str, *, date_from: str | None = None,
                    date_to: str | None = None, statuses: Sequence[str] | None = None,
@@ -397,9 +461,12 @@ class SalesService:
         items = list(result["items"])
         if kind == "shipments":
             result = self._with_contents_checks(result, self._now())
+            result = self._project_shipment_collection(result, account.channel_account_key)
             items = list(result["items"])
             return self._shipments_csv(items)
         if kind == "items":
+            result = self._project_order_collection(result)
+            items = list(result["items"])
             return self._items_csv(items)
         output = io.StringIO(newline="")
         columns = ("order_id", "status", "date_created", "date_closed", "date_last_updated", "shipment_id",
@@ -447,7 +514,8 @@ class SalesService:
                    "user_product_id", "seller_sku", "title", "quantity", "unit_price", "currency_id", "picture_url",
                    "internal_sku", "listing_key", "member_key", "packaging_id", "plan_id", "snapshot_seq",
                    "units_per_sale", "sale_quantity", "issue_quantity", "sale_occurred_at", "cost_status",
-                   "cost_record_id", "unit_cost_amount", "cost_effective_at", "line_cost_amount")
+                   "cost_record_id", "unit_cost_amount", "cost_effective_at", "line_cost_amount",
+                   "bundle_debit_status", "bundle_components_json")
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
         writer.writeheader()
         for order in orders:
@@ -471,6 +539,11 @@ class SalesService:
                     row[key] = inventory_item.get(key)
                 row["sale_quantity"] = item.get("quantity")
                 row["cost_status"] = inventory_item.get("cost_status") or "unknown"
+                row["bundle_debit_status"] = inventory_item.get("bundle_debit_status")
+                row["bundle_components_json"] = json.dumps(
+                    inventory_item.get("bundle_components", []), ensure_ascii=False,
+                    sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ) if inventory_item.get("bundle_facts") else ""
                 writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
@@ -479,7 +552,7 @@ class SalesService:
         output = io.StringIO(newline="")
         columns = ("shipment_id", "status", "substatus", "logistic_type", "mode", "tracking_number",
                    "tracking_method", "date_created", "last_updated", "expected_dispatch_date", "sla_status", "order_ids", "item_count",
-                   "contents_status", "contents_checked_at", "contents_issues")
+                   "contents_status", "contents_checked_at", "contents_issues", "bundle_components_json")
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
         writer.writeheader()
         for shipment in shipments:
@@ -487,7 +560,11 @@ class SalesService:
                    "item_count": sum(item.get("quantity", 0) for item in shipment.get("item_rows", ())),
                    "contents_status": shipment.get("contents_check", {}).get("status", "unverified"),
                    "contents_checked_at": shipment.get("contents_check", {}).get("checked_at"),
-                   "contents_issues": ";".join(shipment.get("contents_check", {}).get("issues", ()))}
+                   "contents_issues": ";".join(shipment.get("contents_check", {}).get("issues", ())),
+                   "bundle_components_json": json.dumps(
+                       shipment.get("bundle_picking", []), ensure_ascii=False,
+                       sort_keys=True, separators=(",", ":"), allow_nan=False,
+                   )}
             writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
