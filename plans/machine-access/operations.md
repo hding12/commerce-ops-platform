@@ -108,25 +108,25 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 
 模型建议不能自动覆盖人工属性，原始描述短证据须明确选中；未选证据默认不发送。更换商品 Revision、类目或主图后重新获取辅助。上传渠道图片可能产生外部写入；确认发布前核对商品、店铺、SKU、价格、数量和媒体 READY。UNKNOWN 只读对账后再决策，不能自动重新发布。
 
-## 已安装的本机运营入口
+## 跨线程共同入口（2026-10-10）
 
-本机已部署独立、non-editable 客户端，固定使用本次 release 对应依赖，不依赖临时 worktree，也不改已有开发虚拟环境。默认私有目录为 `~/.local/share/commerce-ops/machine-access/`；目录 0700，私钥和 token 0600，不纳入 Git。连接和客户端脚本在此目录，不含凭证正文。
-
-```sh
-~/.local/share/commerce-ops/machine-access/connect
-~/.local/share/commerce-ops/machine-access/catalog-ops discover
-~/.local/share/commerce-ops/machine-access/catalog-ops catalog-list --limit 100 --offset 0
-~/.local/share/commerce-ops/machine-access/catalog-ops classifications
-```
-
-`catalog-ops assign --input <绝对JSON路径> --idempotency-key <唯一键>` 沿用上文请求格式和错误处理。脚本不自动重试写入。当前七天凭证为 Editor + 查询/归类，类目树管理仍需 Admin；过期通过管理员 CLI 重新签发。后续运营任务先运行 `discover` 确认实际能力，不读取服务器数据根或借用管理员 SSH 密钥。连接信息及关闭隧道命令见本机私有目录内 README，凭证正文不复制到任务记录。
-
-渠道和库存入口已完成 schema 22 部署及写入验收。独立入口如下，仍使用既有受限 SSH 隧道；旧 `catalog-ops` 保持原权限：
+不分线程目录。所有已获用户业务授权的线程使用同一套 non-editable 客户端；不需要回到特定线程申请凭证。
 
 ```sh
-~/.local/share/commerce-ops/machine-access/connect
-~/.local/share/commerce-ops/machine-access/channel-ops discover
-~/.local/share/commerce-ops/machine-access/channel-ops invoke inventory.workspace --params /private/tmp/product-params.json
+~/.local/share/commerce-ops/machine-access/ops discover
+~/.local/share/commerce-ops/machine-access/ops catalog-list --limit 1
+~/.local/share/commerce-ops/machine-access/product-ops discover
 ```
 
-`channel-ops` 使用单独签发的七天 Publisher 凭证，包含本节批准的 channel/inventory scopes，不包含分类树管理。凭证文件与脚本权限受限，正文不得复制到聊天或 Git。库存、售价及发布数量须以用户确认事实为准，开放接口不代表已为真实商品补库存或发布。
+- `ops`：Publisher，商品分类查询/归类、渠道查询/同步/辅助/草稿/售价/发布、库存查询/盘点/分配/同步、尺码结构读取/配置和尺码表管理。
+- `product-ops`：受限 Admin scopes，商品事实/内部来源读取、手工入库、结构/媒体维护、归档、成本/库存维护、类目管理及已有渠道链接预览/关联。Admin 角色不等于拥有全部 API，凭证不能签发凭证或管理系统。
+- 兼容入口 `catalog-ops`、`channel-ops`、`product-sizes-ops` 现在指向新的 ops 配置；旧凭证本身未扩权。商品维护使用独立新凭证。
+- 未开放销售个人信息等无关权限。每项操作仍检查角色、scope、账号范围、业务门禁、CAS、幂等及审计。凭证授权不代替商品/数量/价格等业务事实授权。
+
+入口源代码在 `scripts/machine-access/entry.py`。本机私有目录 `~/.local/share/commerce-ops/machine-access/` 为 0700，配置、凭证为 0600；不读取或输出凭证明文。自动加锁建立/复用 SSH 隧道，严格校验主机密钥，只转发至服务器 8081。业务请求只执行一次，不自动重试或提权。配置 host 使用服务域名，主机密钥别名保留已验证身份。
+
+凭证最长 30 天，到期由已有管理员连接按上文 machine-identity CLI 轮换，保留相同明确 scope，先安全安装新文件、只读验证，再撤销旧凭证。到期状态见本机 `access-status.json`。这不是自动续期；任务结束不撤销共享凭证、不关闭共享隧道。轮换、泄露撤销由运维负责，不绑定某个 thread。
+
+客户端更新：在已验收代码上用 `uv pip install --python <私有目录>/client-venv/bin/python --no-deps ./product-core/tool-src ./product-ingest ./mercado-ops/tool-src ./paris-ops/tool-src ./commerce-ops` 安装固定本地包；不使用开发 venv 或 editable 临时 worktree。
+
+执行前 discover，按返回 schema 组合原子能力；写后回读。错误区分凭证到期、scope 不足、维护只读、业务校验失败和 UNKNOWN。不得为消除错误自行扩大权限、重复提交或直接改库。共享凭证审计显示共同身份，任务应记录请求幂等键及操作结果以便追溯；暂未实现逐线程身份隔离。
