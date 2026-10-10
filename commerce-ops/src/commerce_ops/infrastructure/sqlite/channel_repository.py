@@ -3364,6 +3364,149 @@ def _store_occupancy_change_id(
     return f"occ-{digest}", f"submission:{digest}"
 
 
+def _legacy_unknown_transition_is_proven_locked(
+    conn: sqlite3.Connection, submission: Submission, effect: SkuOccupancyEffect
+) -> bool:
+    """Recognize an exact pre-schema-36 UNKNOWN→SUCCEEDED transition without attribution.
+
+    Old occupancy rows are account/SKU aggregates. Only the same immutable event id,
+    matching UNKNOWN and SUCCEEDED history snapshots, and the current aggregate writer
+    together prove that this transition was already applied. We deliberately leave the
+    link ledger absent instead of assigning those historical units to a listing.
+    """
+    if (
+        submission.status is not SubmissionStatus.SUCCEEDED
+        or not submission.attempts
+        or submission.attempts[-1].kind is not AttemptKind.RECONCILE
+        or submission.attempts[-1].outcome is not AttemptOutcome.SUCCEEDED
+        or not any(
+            attempt.kind is AttemptKind.SEND and attempt.outcome is AttemptOutcome.UNKNOWN
+            for attempt in submission.attempts[:-1]
+        )
+    ):
+        return False
+    change_id, _ = _store_occupancy_change_id(
+        submission.submission_id, effect.internal_sku, effect.channel_account_key
+    )
+    rows = conn.execute(
+        "SELECT status, internal_sku, channel_account_key, quantity_delta, confirmed_after, unknown_after"
+        " FROM occupancy_change_history WHERE change_id = ? AND status IN ('unknown','succeeded')",
+        (change_id,),
+    ).fetchall()
+    by_status = {str(row["status"]): row for row in rows}
+    unknown = by_status.get("unknown")
+    succeeded = by_status.get("succeeded")
+    if unknown is None or succeeded is None:
+        return False
+    if any(
+        str(row["internal_sku"]) != effect.internal_sku
+        or str(row["channel_account_key"]) != effect.channel_account_key
+        or _int_column(row, "quantity_delta") != effect.base_units
+        for row in (unknown, succeeded)
+    ):
+        return False
+    before_confirmed = _int_column(unknown, "confirmed_after")
+    before_unknown = _int_column(unknown, "unknown_after")
+    after_confirmed = _int_column(succeeded, "confirmed_after")
+    after_unknown = _int_column(succeeded, "unknown_after")
+    if (
+        before_unknown < effect.base_units
+        or after_confirmed != before_confirmed + effect.base_units
+        or after_unknown != before_unknown - effect.base_units
+    ):
+        return False
+    allocation = conn.execute(
+        "SELECT confirmed_quantity, unknown_exposure_quantity, writer_type, writer_id, writer_state"
+        " FROM channel_allocations WHERE internal_sku = ? AND channel_account_key = ?",
+        (effect.internal_sku, effect.channel_account_key),
+    ).fetchone()
+    return bool(
+        allocation is not None
+        and _int_column(allocation, "confirmed_quantity") == after_confirmed
+        and _int_column(allocation, "unknown_exposure_quantity") == after_unknown
+        and str(allocation["writer_type"]) == "change"
+        and str(allocation["writer_id"]) == change_id
+        and str(allocation["writer_state"]) == "succeeded"
+    )
+
+
+def _legacy_forbidden_delete_release_is_proven_locked(
+    conn: sqlite3.Connection,
+    submission: Submission,
+    effect: SkuOccupancyEffect,
+    listing: ChannelListing,
+    source_plan: ListingPlan,
+    source_member: PlanMember,
+) -> bool:
+    """Allow a fully evidenced legacy aggregate release, keeping it unattributed."""
+    if (
+        submission.status is not SubmissionStatus.SUCCEEDED
+        or submission.payload.payload_schema_version != "mercado.forbidden-delete.v1"
+        or source_member.required_base_units != effect.base_units
+    ):
+        return False
+    rows = conn.execute(
+        _SUBMISSION_SELECT + " WHERE channel_account_key = ? AND listing_key = ?",
+        (listing.channel_account_key, listing.listing_key),
+    ).fetchall()
+    sources = [
+        _decode_submission_row(conn, row)
+        for row in rows
+        if row["operation"] == SubmissionOperation.PUBLISH.value
+        and row["status"] == SubmissionStatus.SUCCEEDED.value
+        and row["plan_id"] == source_plan.plan_id
+    ]
+    if len(sources) != 1:
+        return False
+    source = sources[0]
+    source_change_id, _ = _store_occupancy_change_id(
+        source.submission_id, effect.internal_sku, effect.channel_account_key
+    )
+    source_history = conn.execute(
+        "SELECT internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after"
+        " FROM occupancy_change_history WHERE change_id = ? AND status = 'succeeded'",
+        (source_change_id,),
+    ).fetchone()
+    if (
+        source_history is None
+        or str(source_history["internal_sku"]) != effect.internal_sku
+        or str(source_history["channel_account_key"]) != effect.channel_account_key
+        or _int_column(source_history, "quantity_delta") != effect.base_units
+        or _int_column(source_history, "confirmed_after") != effect.base_units
+        or _int_column(source_history, "unknown_after") != 0
+    ):
+        return False
+    digest = hashlib.sha256(
+        f"channel-store-forbidden-delete\nsubmission={submission.submission_id}\n"
+        f"sku={effect.internal_sku}\naccount={effect.channel_account_key}".encode("utf-8")
+    ).hexdigest()
+    release_id = f"occ-{digest}"
+    release_history = conn.execute(
+        "SELECT internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after"
+        " FROM occupancy_change_history WHERE change_id = ? AND status = 'succeeded'",
+        (release_id,),
+    ).fetchone()
+    allocation = conn.execute(
+        "SELECT confirmed_quantity,unknown_exposure_quantity,writer_type,writer_id,writer_state"
+        " FROM channel_allocations WHERE internal_sku = ? AND channel_account_key = ?",
+        (effect.internal_sku, effect.channel_account_key),
+    ).fetchone()
+    return bool(
+        release_history is not None
+        and str(release_history["internal_sku"]) == effect.internal_sku
+        and str(release_history["channel_account_key"]) == effect.channel_account_key
+        and _int_column(release_history, "quantity_delta") == -effect.base_units
+        and _int_column(release_history, "confirmed_after") == 0
+        and _int_column(release_history, "unknown_after") == 0
+        and allocation is not None
+        and _int_column(allocation, "confirmed_quantity") == 0
+        and _int_column(allocation, "unknown_exposure_quantity") == 0
+        and str(allocation["writer_type"]) == "change"
+        and str(allocation["writer_id"]) == release_id
+        and str(allocation["writer_state"]) == "succeeded"
+    )
+
+
 def _store_occupancy_result_locked(
     conn: sqlite3.Connection,
     *,
@@ -5398,6 +5541,7 @@ class SQLiteChannelStore:
         """Persist per-listing-member occupancy alongside the account/SKU aggregate."""
         from commerce_ops.infrastructure.sqlite.packaging_occupancy import (
             apply_packaging_occupancy_effect_locked,
+            get_packaging_link_occupancy_locked,
         )
 
         listing = _load_listing(conn, effect.channel_account_key, submission.listing_key)
@@ -5431,6 +5575,25 @@ class SQLiteChannelStore:
             or source_members[0].required_base_units != effect.base_units
         ):
             raise _invalid_state("confirmed_member_identity_mismatch")
+        # Schema 36 is additive. A deployment may contain old UNKNOWN or confirmed
+        # allocations whose exact source is still in occupancy_change_history but
+        # which have no per-link row. Preserve those proven aggregate transitions
+        # without inventing a link attribution. Future operations that need to
+        # release such unattributed exposure remain blocked by the normal guard.
+        link_occupancy = get_packaging_link_occupancy_locked(
+            conn,
+            account_key=effect.channel_account_key,
+            listing_key=listing.listing_key,
+            member_key=listing_members[0].member_key,
+        )
+        if link_occupancy is None and effect.kind is OccupancyEffectKind.CONFIRM_UNKNOWN:
+            if _legacy_unknown_transition_is_proven_locked(conn, submission, effect):
+                return
+        if link_occupancy is None and effect.kind is OccupancyEffectKind.RELEASE_CONFIRMED_DELETE:
+            if _legacy_forbidden_delete_release_is_proven_locked(
+                conn, submission, effect, listing, source_plan, source_members[0]
+            ):
+                return
         digest = hashlib.sha256(
             f"channel-link-occupancy\nsubmission={submission.submission_id}\n"
             f"account={effect.channel_account_key}\nlisting={listing.listing_key}\n"

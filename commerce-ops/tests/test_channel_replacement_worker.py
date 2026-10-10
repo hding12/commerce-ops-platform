@@ -12,6 +12,7 @@ from commerce_ops.application.channel.services import OccupancyEffectKind, SkuOc
 from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
 from commerce_ops.application.contracts.errors import InvalidStateError
 from commerce_ops.infrastructure.sqlite import SQLiteChannelAllocationRepository
+from commerce_ops.infrastructure.sqlite import packaging_occupancy
 from test_channel_replacement_sqlite import _prepare_fixture, _admin
 from test_channel_store_sqlite import (
     _ACCOUNT,
@@ -134,6 +135,31 @@ def test_confirmed_delete_releases_only_old_allocation_then_publish_supersedes(t
     )
     assert _allocation(db).confirmed_quantity == 5
     assert len(_worker_audit_rows(db)) == audit_count
+
+
+def test_legacy_confirmed_delete_releases_proven_aggregate_without_attribution(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy published rows with exact aggregate evidence remain deletable after upgrade."""
+    real_apply = packaging_occupancy.apply_packaging_occupancy_effect_locked
+    monkeypatch.setattr(
+        packaging_occupancy,
+        "apply_packaging_occupancy_effect_locked",
+        lambda *args, **kwargs: None,
+    )
+    adapter = _DeleteAdapter()
+    db, store, commands, worker, prepared, old_key = _queue_delete(tmp_path, adapter)
+    listing = store.get_listing(_ACCOUNT, old_key)
+    assert listing is not None and len(listing.members) == 1
+    assert _allocation(db).confirmed_quantity == 5
+    assert store.get_link_occupancy(_ACCOUNT, old_key, listing.members[0].member_key) is None
+
+    monkeypatch.setattr(packaging_occupancy, "apply_packaging_occupancy_effect_locked", real_apply)
+    assert worker.run_once() is True
+    deletion = store.get_submission(prepared["submissions"][0]["submission_id"])
+    assert deletion.status is ch.SubmissionStatus.SUCCEEDED
+    assert _allocation(db).confirmed_quantity == 0
+    assert store.get_link_occupancy(_ACCOUNT, old_key, listing.members[0].member_key) is None
 
 
 def test_unconfirmed_delete_response_keeps_original_occupancy(tmp_path) -> None:

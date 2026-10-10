@@ -32,6 +32,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -364,6 +365,155 @@ def check_required_attributes(
             )
     if not findings:
         findings.append(finding_ok("required_attributes", "required attributes are complete"))
+    return findings
+
+
+def check_packaging_attributes(plan: Any, official_attributes: Sequence[Any]) -> list[Finding]:
+    """Validate the packaging facts against the same live category schema used by preflight.
+
+    These two fields are required by the packaging contract even when a category does not
+    mark them generally required. Unlike ordinary extension attributes, they must be
+    explicitly supported by the category before the frozen payload can be confirmed.
+    """
+    packaging_id = getattr(plan, "packaging_id", None)
+    if packaging_id is None:
+        return []
+
+    members = tuple(getattr(plan, "members", ()) or ())
+    units = tuple(getattr(member, "units_per_sale", None) for member in members)
+    if (
+        not members
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 2
+            or value > 2_147_483_647
+            for value in units
+        )
+        or len(set(units)) != 1
+    ):
+        return [
+            finding_fail(
+                "packaging_units_invalid",
+                "packaging members must use one supported integer quantity",
+            )
+        ]
+
+    values = plan_attribute_values(plan)
+    if values.get("SALE_FORMAT") != "Pack":
+        return [finding_fail("packaging_sale_format_conflict", "SALE_FORMAT must match the selected packaging")]
+    if values.get("UNITS_PER_PACK") != str(units[0]):
+        return [finding_fail("packaging_units_conflict", "UNITS_PER_PACK must match the selected packaging")]
+
+    by_id: dict[str, list[Any]] = {"SALE_FORMAT": [], "UNITS_PER_PACK": []}
+    for attribute in official_attributes:
+        attr_id = _attr_id(attribute)
+        if attr_id in by_id:
+            by_id[attr_id].append(attribute)
+
+    findings: list[Finding] = []
+    for attr_id in by_id:
+        if len(by_id[attr_id]) != 1:
+            findings.append(
+                finding_fail(
+                    "packaging_schema_missing" if not by_id[attr_id] else "packaging_schema_ambiguous",
+                    f"official category schema must define {attr_id} exactly once",
+                )
+            )
+    if findings:
+        return findings
+
+    sale_format = by_id["SALE_FORMAT"][0]
+    if _attr_tags(sale_format) & _FIXED_TAGS:
+        findings.append(
+            finding_fail(
+                "packaging_schema_read_only",
+                "SALE_FORMAT is fixed by the official category schema",
+            )
+        )
+    elif not isinstance(sale_format, Mapping) or sale_format.get("value_type") != "list":
+        findings.append(
+            finding_fail(
+                "packaging_schema_type_unsupported",
+                "SALE_FORMAT must use an official list schema",
+            )
+        )
+    elif "Pack" not in (attribute_domain_names(sale_format) or ()):
+        findings.append(
+            finding_fail(
+                "packaging_sale_format_not_allowed",
+                "official category schema does not allow Pack",
+            )
+        )
+
+    quantity = by_id["UNITS_PER_PACK"][0]
+    if _attr_tags(quantity) & _FIXED_TAGS:
+        findings.append(
+            finding_fail(
+                "packaging_schema_read_only",
+                "UNITS_PER_PACK is fixed by the official category schema",
+            )
+        )
+    elif not isinstance(quantity, Mapping) or quantity.get("value_type") != "number":
+        findings.append(
+            finding_fail(
+                "packaging_schema_type_unsupported",
+                "UNITS_PER_PACK must use an official number schema",
+            )
+        )
+    else:
+        amount = Decimal(units[0])
+        for bound_name, code, comparison in (
+            ("value_min", "packaging_units_below_minimum", lambda bound: amount < bound),
+            ("value_max", "packaging_units_above_maximum", lambda bound: amount > bound),
+        ):
+            bound_value = quantity.get(bound_name)
+            if bound_value is None:
+                continue
+            if isinstance(bound_value, bool):
+                findings.append(
+                    finding_fail(
+                        "packaging_schema_bounds_invalid",
+                        "official quantity bounds are invalid",
+                    )
+                )
+                break
+            try:
+                bound = Decimal(str(bound_value))
+            except (InvalidOperation, ValueError):
+                findings.append(
+                    finding_fail(
+                        "packaging_schema_bounds_invalid",
+                        "official quantity bounds are invalid",
+                    )
+                )
+                break
+            if not bound.is_finite():
+                findings.append(
+                    finding_fail(
+                        "packaging_schema_bounds_invalid",
+                        "official quantity bounds are invalid",
+                    )
+                )
+                break
+            if comparison(bound):
+                findings.append(finding_fail(code, "packaging quantity is outside the official category bounds"))
+        domain = attribute_domain_names(quantity)
+        if domain is not None and str(units[0]) not in domain:
+            findings.append(
+                finding_fail(
+                    "packaging_units_not_allowed",
+                    "official category schema does not allow this packaging quantity",
+                )
+            )
+
+    if not findings:
+        findings.append(
+            finding_ok(
+                "packaging_attributes",
+                "packaging facts are supported by the official category schema",
+            )
+        )
     return findings
 
 

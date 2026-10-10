@@ -561,6 +561,8 @@ class MercadoChannelAdapter:
         if category_doc is not None and raw_attributes is not None:
             for finding in rules.check_required_attributes(plan, raw_attributes):
                 items.append(self._item_from_finding(finding, fallback_check="required_attributes"))
+            for finding in rules.check_packaging_attributes(plan, raw_attributes):
+                items.append(self._item_from_finding(finding, fallback_check="packaging_attributes"))
             for finding in rules.check_listing_mode_composition(plan, raw_attributes):
                 items.append(self._item_from_finding(finding, fallback_check="listing_mode"))
             for finding in rules.check_size_chart_requirement(plan, category_doc, raw_attributes):

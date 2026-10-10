@@ -1289,6 +1289,39 @@ def test_timeout_unknown_then_reconcile_confirms_same_change_history(db_path: st
     assert history_count(db_path) == 2
 
 
+def test_legacy_unknown_reconcile_preserves_proven_aggregate_without_attribution(
+    db_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-schema-36 UNKNOWN history may reconcile, but remains explicitly unattributed."""
+    from commerce_ops.infrastructure.sqlite import packaging_occupancy
+
+    real_apply = packaging_occupancy.apply_packaging_occupancy_effect_locked
+    monkeypatch.setattr(packaging_occupancy, "apply_packaging_occupancy_effect_locked", lambda *args, **kwargs: None)
+    db, store = build_env(db_path, on_hand={_SKU: 10})
+    svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    bundle = make_worker(db, store)
+    result = confirm_scenario(store, svc, plan_id="plan-legacy-unknown")
+    submission_id = result.submissions[0].submission_id
+    bundle.adapter.on_publish = TimeoutError("channel timed out")
+    assert bundle.worker.run_once() is True
+    unknown = store.get_submission(submission_id)
+    listing = store.get_listing(_ACCOUNT, unknown.listing_key)
+    assert listing is not None and len(listing.members) == 1
+    assert unknown.status is ch.SubmissionStatus.UNKNOWN
+    assert occupancy(db_path) == (0, 5)
+    assert store.get_link_occupancy(_ACCOUNT, unknown.listing_key, listing.members[0].member_key) is None
+
+    # 从这一点开始模拟升级后新代码；历史 UNKNOWN 只有聚合 change history。
+    monkeypatch.setattr(packaging_occupancy, "apply_packaging_occupancy_effect_locked", real_apply)
+    svc.reconcile_submission(ctx_for(Role.VIEWER, actor="viewer-legacy"),
+                             submission_id=submission_id, at=t(50))
+    bundle.worker.run_once()
+    reconciled = store.get_submission(submission_id)
+    assert reconciled.status is ch.SubmissionStatus.SUCCEEDED
+    assert occupancy(db_path) == (5, 0)
+    assert store.get_link_occupancy(_ACCOUNT, unknown.listing_key, listing.members[0].member_key) is None
+
+
 def test_reconcile_not_found_fails_keeping_safe_occupancy(db_path: str) -> None:
     db, store = build_env(db_path, on_hand={_SKU: 10})
     svc = ChannelCommandService(store=store, write_gate=AllowWriteGate())

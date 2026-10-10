@@ -10,7 +10,7 @@ Bridge 可分类）。
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -187,6 +187,8 @@ class FakePlan:
     stale: bool = False
     stale_reasons: tuple[str, ...] = ()
     frozen_payload: Any = None
+    packaging_id: str | None = None
+    packaging_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -645,6 +647,83 @@ class TestPreflight:
         assert checks["size_chart_requirement"].ok
         assert checks["gtin_empty_semantics"].ok
         assert checks["listing_type"].ok
+
+    @staticmethod
+    def _packaging_plan() -> FakePlan:
+        plan = default_plan(packaging_id="pack-3", packaging_version=1)
+        members = tuple(replace(member, units_per_sale=3) for member in plan.members)
+        attributes = dict(plan.content.attributes or {})
+        attributes.update({"SALE_FORMAT": "Pack", "UNITS_PER_PACK": "3"})
+        return replace(plan, members=members, content=replace(plan.content, attributes=attributes))
+
+    @staticmethod
+    def _packaging_schema(*, allowed_pack: bool = True) -> list[dict[str, Any]]:
+        return [
+            *ATTRIBUTES_PONCHOS,
+            {
+                "id": "SALE_FORMAT",
+                "name": "Formato de venta",
+                "value_type": "list",
+                "tags": {"required": True},
+                "values": ([{"id": "unit", "name": "Unidad"}, {"id": "pack", "name": "Pack"}]
+                           if allowed_pack else [{"id": "unit", "name": "Unidad"}]),
+            },
+            {
+                "id": "UNITS_PER_PACK",
+                "name": "Unidades por pack",
+                "value_type": "number",
+                "tags": {"required": True},
+                "value_min": 2,
+                "value_max": 12,
+            },
+        ]
+
+    def test_packaging_preflight_requires_schema_and_allows_supported_pack(self) -> None:
+        schema = self._packaging_schema()
+        transport = _preflight_transport(attributes_response=schema)
+        result = make_adapter(transport).preflight(FakeAccount(), self._packaging_plan())
+        assert result.ok, [(item.check, item.ok, item.message) for item in result.items]
+        packaging_check = next(item for item in result.items if item.check == "packaging_attributes")
+        assert packaging_check.ok
+        schema_calls = [call for call in transport.calls if call["url"].endswith("/categories/MLC412051/attributes")]
+        assert len(schema_calls) == 1
+
+    def test_packaging_preflight_blocks_missing_and_disallowed_schema_values(self) -> None:
+        missing = self._packaging_schema()
+        missing = [attribute for attribute in missing if attribute["id"] != "UNITS_PER_PACK"]
+        missing_result = make_adapter(_preflight_transport(attributes_response=missing)).preflight(
+            FakeAccount(), self._packaging_plan()
+        )
+        assert not missing_result.ok
+        assert any(item.check == "packaging_schema_missing" for item in missing_result.items)
+
+        disallowed_result = make_adapter(
+            _preflight_transport(attributes_response=self._packaging_schema(allowed_pack=False))
+        ).preflight(FakeAccount(), self._packaging_plan())
+        assert not disallowed_result.ok
+        assert any(item.check == "packaging_sale_format_not_allowed" for item in disallowed_result.items)
+
+    @pytest.mark.parametrize(
+        ("field", "expected_check"),
+        [
+            ("SALE_FORMAT", "packaging_schema_read_only"),
+            ("UNITS_PER_PACK", "packaging_schema_type_unsupported"),
+        ],
+    )
+    def test_packaging_preflight_blocks_read_only_or_unsupported_fields(
+        self, field: str, expected_check: str
+    ) -> None:
+        schema = self._packaging_schema()
+        attribute = next(item for item in schema if item["id"] == field)
+        if field == "SALE_FORMAT":
+            attribute["tags"] = {"read_only": True}
+        else:
+            attribute["value_type"] = "list"
+        result = make_adapter(_preflight_transport(attributes_response=schema)).preflight(
+            FakeAccount(), self._packaging_plan()
+        )
+        assert not result.ok
+        assert any(item.check == expected_check for item in result.items)
 
 
     def test_category_not_found_blocks_confirm(self) -> None:
