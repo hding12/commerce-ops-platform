@@ -655,6 +655,7 @@ def test_items_csv_appends_packaging_and_frozen_cost_facts_without_zero_fallback
         ],
         "inventory_status": {"items": [
             {"item_id": "item-known", "variation_id": "", "internal_sku": "SKU-PACK",
+             "status": "issued",
              "listing_key": "listing-pack", "member_key": "member-pack", "packaging_id": "pack-3",
              "plan_id": "plan-pack", "snapshot_seq": 1, "units_per_sale": 3,
              "issue_quantity": 6, "sale_occurred_at": "2026-10-09T00:00:00Z",
@@ -666,6 +667,8 @@ def test_items_csv_appends_packaging_and_frozen_cost_facts_without_zero_fallback
         ]},
     }]
     rows = list(csv.DictReader(SalesService._items_csv(orders).splitlines()))
+    assert rows[0]["status"] == "paid"
+    assert orders[0]["inventory_status"]["items"][0]["status"] == "issued"
     assert rows[0]["quantity"] == "2" and rows[0]["sale_quantity"] == "2"
     assert (rows[0]["units_per_sale"], rows[0]["issue_quantity"]) == ("3", "6")
     assert (rows[0]["unit_cost_amount"], rows[0]["line_cost_amount"]) == ("20", "120")

@@ -463,7 +463,12 @@ class SalesService:
             for item in order.get("item_rows", ()):
                 identity = (str(item.get("item_id", "")), str(item.get("variation_id") or ""))
                 inventory_item = inventory_by_identity.get(identity, {})
-                row = {**order, **item, **inventory_item}
+                row = {**order, **item}
+                for key in ("internal_sku", "listing_key", "member_key", "packaging_id", "plan_id",
+                            "snapshot_seq", "units_per_sale", "issue_quantity", "sale_occurred_at",
+                            "cost_status", "cost_record_id", "unit_cost_amount", "cost_effective_at",
+                            "line_cost_amount"):
+                    row[key] = inventory_item.get(key)
                 row["sale_quantity"] = item.get("quantity")
                 row["cost_status"] = inventory_item.get("cost_status") or "unknown"
                 writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
