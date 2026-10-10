@@ -13,6 +13,7 @@ from typing import Protocol
 from core.v2 import ItemStatus, ProductStatus
 
 from commerce_ops.application.contracts import InvalidStateError
+from commerce_ops.application.product.size_identity import canonical_size_identity
 
 
 class ProductRevisionReader(Protocol):
@@ -117,25 +118,28 @@ class ProductCoreFixedBundleLabelReader:
     @staticmethod
     def _formal_label(style: object, variant: object) -> str:
         style_name = getattr(getattr(style, "name", None), "value", None)
-        if not isinstance(style_name, str) or not style_name.strip():
+        if not isinstance(style_name, str) or not style_name.strip() or "\n" in style_name:
             raise ProductCoreFixedBundleLabelReader._invalid()
         parts = [style_name.strip()]
         variant_name = getattr(getattr(variant, "name", None), "value", None)
         if variant_name is not None:
-            if not isinstance(variant_name, str) or not variant_name.strip():
+            if not isinstance(variant_name, str) or not variant_name.strip() or "\n" in variant_name:
                 raise ProductCoreFixedBundleLabelReader._invalid()
             parts.append(variant_name.strip())
         dimensions = getattr(variant, "dimensions", None)
         color = getattr(dimensions, "color", None)
         size = getattr(dimensions, "size", None)
         if color is not None:
-            if not isinstance(color, str) or not color.strip():
+            if not isinstance(color, str) or not color.strip() or "\n" in color:
                 raise ProductCoreFixedBundleLabelReader._invalid()
             parts.append(f"color {color.strip()}")
         if size is not None:
-            if not isinstance(size, str) or not size.strip():
+            if not isinstance(size, str) or not size.strip() or "\n" in size:
                 raise ProductCoreFixedBundleLabelReader._invalid()
-            parts.append(f"talla {size.strip()}")
+            if canonical_size_identity(size) == "one_size":
+                parts.append("Talla única")
+            else:
+                parts.append(f"talla {size.strip()}")
         return ", ".join(parts)
 
     @staticmethod

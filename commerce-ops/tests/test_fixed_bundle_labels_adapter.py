@@ -12,11 +12,11 @@ from commerce_ops.adapters.product_core.fixed_bundle_labels import (
 from commerce_ops.application.contracts import InvalidStateError
 
 
-def _product():
+def _product(size_blue="m"):
     variants = (
         SimpleNamespace(
             variant_id="variant-blue", status=ItemStatus.ACTIVE,
-            name=None, dimensions=VariantDims(color="azul", size="m"), sku=None,
+            name=None, dimensions=VariantDims(color="azul", size=size_blue), sku=None,
         ),
         SimpleNamespace(
             variant_id="variant-red", status=ItemStatus.ACTIVE,
@@ -94,3 +94,17 @@ def test_fixed_bundle_labels_fail_closed_on_incomplete_component_mapping(assignm
         reader.labels("product-1", "revision-7", ("real-sku-blue", "real-sku-red"))
 
     assert error.value.details["reason"] == "fixed_bundle_labels_unavailable"
+
+
+def test_one_size_dimension_uses_the_existing_formal_display_label():
+    reader = ProductCoreFixedBundleLabelReader(
+        products=ProductReader(_product("one_size")),
+        sku_allocations=AllocationReader((
+            _assignment("real-sku-blue", "variant-blue"),
+            _assignment("real-sku-red", "variant-red"),
+        )),
+    )
+
+    result = reader.labels("product-1", "revision-7", ("real-sku-blue",))
+
+    assert result == {"real-sku-blue": "Chaqueta, color azul, Talla única"}

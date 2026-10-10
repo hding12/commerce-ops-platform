@@ -1306,6 +1306,28 @@ def test_fixed_bundle_label_dependency_fails_closed_when_unavailable() -> None:
     assert error.value.details["reason"] == "fixed_bundle_labels_unavailable"
 
 
+def test_fixed_bundle_generated_copy_can_be_resaved_without_user_prefix() -> None:
+    member = ch.PlanMember(
+        internal_sku=None, variant_key=None, price_clp=27990,
+        units_per_sale=3, sale_identity="bundle-7-v4",
+        components=(BundleComponent("sku-blue-m", 2), BundleComponent("sku-red-s", 1)),
+        packaging_kind="fixed_bundle", packaging_name="Pack interno",
+    )
+    labels = {
+        "sku-blue-m": "Chaqueta, color azul, talla M",
+        "sku-red-s": "Chaqueta, color rojo, talla S",
+    }
+    generated = svc_mod._fixed_bundle_copy_block(member, labels)
+
+    assert svc_mod._strip_fixed_bundle_copy(generated) == ""
+    resaved = svc_mod._with_fixed_bundle_copy(
+        make_content(title="Chaqueta | Pack de 3 unidades", description=generated),
+        member,
+        labels,
+    )
+    assert resaved.description == generated
+
+
 def test_fixed_bundle_payload_allows_categories_without_packaging_attributes() -> None:
     member = ch.PlanMember(
         internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,

@@ -187,6 +187,28 @@ class FixedBundleLabelReaderPort(Protocol):
 
 
 _FIXED_BUNDLE_COPY_MARKER = "Composición fija seleccionada:"
+_FIXED_BUNDLE_COMPONENT_LINE = re.compile(r"- ([1-9][0-9]*) (unidad|unidades): (.+)\.")
+_FIXED_BUNDLE_TOTAL_LINE = re.compile(r"Total por venta: Pack de ([2-9][0-9]*) unidades\.")
+
+
+def _is_fixed_bundle_copy_block(value: str) -> bool:
+    lines = value.splitlines()
+    if len(lines) < 3 or lines[0] != _FIXED_BUNDLE_COPY_MARKER:
+        return False
+    total_match = _FIXED_BUNDLE_TOTAL_LINE.fullmatch(lines[-1])
+    if total_match is None:
+        return False
+    total = 0
+    for line in lines[1:-1]:
+        match = _FIXED_BUNDLE_COMPONENT_LINE.fullmatch(line)
+        if match is None:
+            return False
+        quantity = int(match.group(1))
+        expected_unit = "unidad" if quantity == 1 else "unidades"
+        if match.group(2) != expected_unit:
+            return False
+        total += quantity
+    return total == int(total_match.group(1))
 
 
 def _fixed_bundle_copy_block(
@@ -217,7 +239,15 @@ def _fixed_bundle_copy_block(
 
 def _strip_fixed_bundle_copy(description: str) -> str:
     marker = f"\n\n{_FIXED_BUNDLE_COPY_MARKER}\n"
+    leading_marker = f"{_FIXED_BUNDLE_COPY_MARKER}\n"
     if marker not in description:
+        if description.startswith(leading_marker):
+            if _is_fixed_bundle_copy_block(description):
+                return ""
+            raise InvalidArgumentError(
+                "fixed bundle composition text must remain a complete final section",
+                details={"field": "content", "reason": "fixed_bundle_copy_incomplete"},
+            )
         if _FIXED_BUNDLE_COPY_MARKER in description:
             raise InvalidArgumentError(
                 "fixed bundle composition text must remain a complete final section",
@@ -225,7 +255,11 @@ def _strip_fixed_bundle_copy(description: str) -> str:
             )
         return description
     base, separator, _generated = description.rpartition(marker)
-    if not separator or _FIXED_BUNDLE_COPY_MARKER in base:
+    generated = f"{_FIXED_BUNDLE_COPY_MARKER}\n{_generated}"
+    if (
+        not separator or _FIXED_BUNDLE_COPY_MARKER in base
+        or not _is_fixed_bundle_copy_block(generated)
+    ):
         raise InvalidArgumentError(
             "fixed bundle composition text must remain a complete final section",
             details={"field": "content", "reason": "fixed_bundle_copy_incomplete"},
