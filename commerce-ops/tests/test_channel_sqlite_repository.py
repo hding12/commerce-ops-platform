@@ -513,31 +513,43 @@ def test_schema21_backup_upgrade_preserves_channel_plan_and_price_rows(tmp_path,
     path = str(tmp_path / "legacy-channel.db")
     backup = str(tmp_path / "legacy-channel-backup.db")
     real = migrations_module.get_migrations()
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:21])
-    seed_graph(path)
-    database = SQLiteDatabase(path)
-    plans = SQLiteListingPlanRepository(database)
-    original_plan = plans.create(validated_plan(plan_id="legacy-plan"))
+    # Build canonical synthetic rows with the current writer, then project only
+    # columns that existed in schema 21. New writers must not run on old schemas.
+    source_path = str(tmp_path / "current-synthetic.db")
+    seed_graph(source_path)
+    source_db = SQLiteDatabase(source_path)
+    original_plan = SQLiteListingPlanRepository(source_db).create(validated_plan(plan_id="legacy-plan"))
     original_price = ch.ChannelPriceRecord(
         channel=Channel.MERCADO_LIBRE, channel_account_key="acct-1",
         internal_sku="SKU-1", amount=12990, set_by="alice", occurred_at=t(20),
     )
-    price_repo = SQLiteChannelPriceRepository(database)
-    price_repo.append(original_price)
+    SQLiteChannelPriceRepository(source_db).append(original_price)
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:21])
+    seed_graph(path)
+    database = SQLiteDatabase(path)
+    snapshots = {}
+    with sqlite3.connect(source_path) as source, sqlite3.connect(path) as legacy:
+        for table in ("listing_plans", "listing_plan_snapshots", "listing_plan_members", "channel_price_records"):
+            columns = [row[1] for row in legacy.execute(f"PRAGMA table_info({table})")]
+            names = ",".join(columns)
+            rows = source.execute(f"SELECT {names} FROM {table}").fetchall()
+            legacy.executemany(f"INSERT INTO {table} ({names}) VALUES ({','.join('?' for _ in columns)})", rows)
+            snapshots[table] = (names, rows)
     shutil.copy2(path, backup)
 
     monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
     assert database.migrate() == tuple(migration.version for migration in real[21:])
-    assert plans.history("legacy-plan") == (original_plan,)
-    assert price_repo.list("acct-1", "SKU-1") == (original_price,)
+    assert SQLiteListingPlanRepository(database).history("legacy-plan") == (original_plan,)
+    assert SQLiteChannelPriceRepository(database).list("acct-1", "SKU-1") == (original_price,)
     assert database.schema_version() == real[-1].version
     assert database.integrity_check()[0].detail == "ok"
-
-    # Restoring the pre-migration backup retains the same business rows and old schema.
-    restored = SQLiteDatabase(backup)
-    assert restored.schema_version() == 21
-    assert SQLiteListingPlanRepository(restored).history("legacy-plan") == (original_plan,)
-    assert SQLiteChannelPriceRepository(restored).list("acct-1", "SKU-1") == (original_price,)
+    # The old backup remains usable by its matching old release; compare its
+    # original persisted columns without trying to run the new reader against it.
+    assert SQLiteDatabase(backup).schema_version() == 21
+    for file in (path, backup):
+        with sqlite3.connect(file) as conn:
+            for table, (columns, rows) in snapshots.items():
+                assert conn.execute(f"SELECT {columns} FROM {table}").fetchall() == rows
 
 
 # ===========================================================================
