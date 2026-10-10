@@ -4,6 +4,7 @@ const {
   fixedBundleMediaReadiness,
   fixedBundlePutBody,
   fixedBundleReadinessSummary,
+  selectFixedBundleMediaRole,
 } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
 const skus = [
@@ -70,3 +71,9 @@ assert.deepEqual(fixedBundleReadinessSummary({ ready: false, issues: [{ field: "
   { text: "需重新核对", state: "review" }, "unknown readiness issues require review");
 assert.deepEqual(fixedBundleReadinessSummary({ ready: true, issues: [] }),
   { text: "发布资料齐备", state: "ready" }, "readiness says materials pass prepublish checks, not that a channel listing was published");
+const heroSelected = selectFixedBundleMediaRole({ heroSha: null, detailShas: new Set([shaA, shaB]) }, "hero", shaA, true);
+assert.equal(heroSelected.heroSha, shaA);
+assert.deepEqual([...heroSelected.detailShas], [shaB], "an image cannot be both hero and detail media");
+const detailSelected = selectFixedBundleMediaRole({ heroSha: shaA, detailShas: new Set([shaB]) }, "detail", shaA, true);
+assert.equal(detailSelected.heroSha, null, "selecting a detail role clears the same image's hero role");
+assert.deepEqual([...detailSelected.detailShas], [shaB, shaA]);

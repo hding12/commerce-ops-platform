@@ -70,6 +70,21 @@ function fixedBundleReadinessSummary(readiness) {
   return { text: "需重新核对", state: "review" };
 }
 
+function selectFixedBundleMediaRole(draft, role, sha256, selected) {
+  let heroSha = draft?.heroSha || null;
+  const detailShas = new Set(draft?.detailShas || []);
+  if (role === "hero") {
+    heroSha = selected ? sha256 : null;
+    if (selected) detailShas.delete(sha256);
+  } else if (role === "detail") {
+    if (selected) {
+      detailShas.add(sha256);
+      if (heroSha === sha256) heroSha = null;
+    } else detailShas.delete(sha256);
+  }
+  return { heroSha, detailShas };
+}
+
 const root = globalThis.document?.querySelector("[data-sales-packaging]");
 if (root) initialize(root);
 if (typeof module !== "undefined" && module.exports) module.exports = {
@@ -78,6 +93,7 @@ if (typeof module !== "undefined" && module.exports) module.exports = {
   fixedBundleMediaReadiness,
   fixedBundlePutBody,
   fixedBundleReadinessSummary,
+  selectFixedBundleMediaRole,
 };
 
 function initialize(root) {
@@ -273,7 +289,7 @@ function initialize(root) {
       ? "已选择主图和详情图。保存后由服务端确认发布检查结果。"
       : "组合可先暂存；补齐主图和至少一张详情图后，再检查发布资格。";
   }
-  function renderGalleryOptions() {
+  function renderGalleryOptions(focusSelection = null) {
     if (!fixedGalleryHero || !fixedGalleryDetails) return;
     fixedGalleryHero.replaceChildren();
     fixedGalleryDetails.replaceChildren();
@@ -293,6 +309,7 @@ function initialize(root) {
         const input = document.createElement("input");
         input.type = kind === "hero" ? "radio" : "checkbox";
         input.name = kind === "hero" ? "fixed-bundle-hero" : "fixed-bundle-detail";
+        input.dataset.fixedBundleRole = kind;
         input.value = asset.sha256;
         input.checked = selected;
         input.disabled = !canWrite || fixedWriteUnknown;
@@ -304,10 +321,10 @@ function initialize(root) {
         caption.textContent = asset.basename || `${asset.sha256.slice(0, 12)}…`;
         label.append(input, image, caption);
         input.addEventListener("change", () => {
-          if (kind === "hero") fixedDraft.heroSha = input.checked ? asset.sha256 : null;
-          else if (input.checked) fixedDraft.detailShas.add(asset.sha256);
-          else fixedDraft.detailShas.delete(asset.sha256);
-          renderGalleryOptions();
+          const next = selectFixedBundleMediaRole(fixedDraft, kind, asset.sha256, input.checked);
+          fixedDraft.heroSha = next.heroSha;
+          fixedDraft.detailShas = next.detailShas;
+          renderGalleryOptions({ role: kind, sha256: asset.sha256 });
         });
         host.append(label);
       };
@@ -315,6 +332,11 @@ function initialize(root) {
       addChoice(fixedGalleryDetails, "detail", fixedDraft.detailShas.has(asset.sha256));
     }
     updateFixedMediaReadiness();
+    if (focusSelection) {
+      const target = [...fixedForm.querySelectorAll("[data-fixed-bundle-role]")]
+        .find((input) => input.dataset.fixedBundleRole === focusSelection.role && input.value === focusSelection.sha256);
+      target?.focus();
+    }
   }
   async function loadGallery() {
     try {
