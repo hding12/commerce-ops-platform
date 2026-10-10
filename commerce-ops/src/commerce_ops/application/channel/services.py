@@ -559,7 +559,12 @@ def _validate_packaging_payloads(plan: ListingPlan, entries: Sequence[ListingPay
         (check for check in reversed(plan.validation.checks)
          if check.check == "category_schema"), None,
     )
-    supported = set(category_check.supported_packaging_attributes if category_check else ())
+    if category_check is None or not category_check.ok:
+        raise InvalidArgumentError(
+            "packaging confirmation requires a successful category check",
+            details={"field": "validation", "reason": "checks_failed"},
+        )
+    supported = set(category_check.supported_packaging_attributes)
     # Description is sent through its separate resource; its immutable plan copy
     # must carry the same presentation as the actual create-item title/family.
     expected_title = packaging_title(plan.content.title, units)

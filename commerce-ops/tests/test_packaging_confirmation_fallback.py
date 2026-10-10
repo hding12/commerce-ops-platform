@@ -47,3 +47,13 @@ def test_confirmation_still_requires_a_supported_packaging_attribute():
     plan = plan_with_support(('UNITS_PER_PACK',))
     with pytest.raises(InvalidArgumentError):
         _validate_packaging_payloads(plan, (ch.ListingPayload(document={'title': plan.content.title}),))
+
+
+@pytest.mark.parametrize('validation', [
+    ch.PlanValidation(),
+    ch.PlanValidation().append(ch.PlanCheck(check='category_schema', ok=False, checked_at=t(3))),
+])
+def test_confirmation_does_not_treat_missing_category_evidence_as_unsupported(validation):
+    plan = replace(plan_with_support(), validation=validation)
+    with pytest.raises(InvalidArgumentError):
+        _validate_packaging_payloads(plan, (ch.ListingPayload(document={'title': plan.content.title}),))
