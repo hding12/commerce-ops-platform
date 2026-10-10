@@ -74,6 +74,7 @@ from commerce_ops.application.channel.descriptions import (
     is_description_submission,
     is_open_description_step,
     normalize_description_plain_text,
+    plan_description_plain_text,
 )
 from commerce_ops.application.channel.jobs import Job, JobStatus
 from commerce_ops.application.channel.listings import (
@@ -100,11 +101,17 @@ from commerce_ops.application.channel.payload import (
     freeze_payload,
 )
 from commerce_ops.application.channel.plans import (
+    ListingContent,
     ListingMode,
     ListingPlan,
     ListingPlanStatus,
     PlanMember,
     parse_listing_mode,
+)
+from commerce_ops.application.channel.packaging_text import (
+    has_packaging_label,
+    packaging_description,
+    packaging_title,
 )
 from commerce_ops.application.channel.prices import ChannelPriceRecord
 from commerce_ops.application.channel.submissions import (
@@ -112,6 +119,22 @@ from commerce_ops.application.channel.submissions import (
     SubmissionOperation,
     SubmissionStatus,
 )
+
+
+def _content_for_packaging(content: object, units_per_sale: int) -> ListingContent:
+    """Freeze the buyer-facing package facts into the persisted plan projection."""
+    if not isinstance(content, ListingContent):
+        raise InvalidArgumentError(
+            "packaged plans require valid listing content",
+            details={"field": "content", "reason": "invalid_content"},
+        )
+    return dataclasses.replace(
+        content,
+        title=packaging_title(content.title, units_per_sale),
+        description=packaging_description(
+            content.description, units_per_sale, max_length=20000
+        ),
+    )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型标注（future annotations 下不求值）
     from commerce_ops.application.channel.account_management import (
@@ -1629,6 +1652,7 @@ class ChannelCommandService:
                 members=normalized_members, hero_version_refs=normalized_hero_refs,
             )
             normalized_members = _members_for_packaging(normalized_members, package_key)
+            content = _content_for_packaging(content, normalized_members[0].units_per_sale)
         draft = create_plan_draft(
             context,
             plan_id=plan_id,
@@ -1728,11 +1752,29 @@ class ChannelCommandService:
                 members=effective_members, hero_version_refs=effective_hero_refs,
             )
             effective_members = _members_for_packaging(effective_members, target_packaging_id)
-        elif plan.packaging_id is not None and members is None:
+        elif plan.packaging_id is not None and (
+            members is None or hero_version_refs is None or content is None
+        ):
             raise InvalidArgumentError(
-                "clearing a sales packaging requires explicit member price, quantity, unit and seller SKU values",
-                details={"field": "members", "reason": "single_unit_reconfirmation_required"},
+                "clearing a sales packaging requires explicit member, hero and content confirmation",
+                details={"field": "content", "reason": "single_unit_reconfirmation_required"},
             )
+        if target_packaging_id is not None:
+            effective_content = plan.content if content is None else content
+            content = _content_for_packaging(
+                effective_content, effective_members[0].units_per_sale
+            )
+        elif plan.packaging_id is not None:
+            if not isinstance(content, ListingContent):
+                raise InvalidArgumentError(
+                    "clearing a sales packaging requires valid listing content",
+                    details={"field": "content", "reason": "invalid_content"},
+                )
+            if has_packaging_label(content.title) or has_packaging_label(content.description):
+                raise InvalidArgumentError(
+                    "remove the multi-unit package label before clearing this packaging",
+                    details={"field": "content", "reason": "packaging_label_not_cleared"},
+                )
         at = _resolve_at(at)
         updated = update_plan_draft(
             context,
@@ -2563,7 +2605,7 @@ class ChannelCommandService:
         source, plan, listing, sequence = self._description_backfill_target(
             publish_submission_id
         )
-        text = normalize_description_plain_text(plan.content.description)
+        text = plan_description_plain_text(plan)
         if not text:
             raise InvalidArgumentError(
                 "the confirmed plan carries no description",
@@ -2606,7 +2648,7 @@ class ChannelCommandService:
         source, plan, listing, sequence = self._description_backfill_target(
             publish_submission_id
         )
-        text = normalize_description_plain_text(plan.content.description)
+        text = plan_description_plain_text(plan)
         if not text:
             raise InvalidArgumentError(
                 "the confirmed plan carries no description",

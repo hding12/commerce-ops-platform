@@ -45,6 +45,7 @@ from .jobs import Job, JobStatus
 from .listings import ChannelListing
 from .payload import FrozenPayload, freeze_payload
 from .plans import ListingPlan, ListingPlanStatus
+from .packaging_text import packaging_description
 from .submissions import Submission, SubmissionOperation, SubmissionStatus
 
 #: 描述写步骤的 payload schema 版本（稳定机器 token；识别描述步骤的唯一依据）。
@@ -163,6 +164,21 @@ def normalize_description_plain_text(value: object) -> str:
             "description", "too_long", "description exceeds the local plain-text limit"
         )
     return result
+
+
+def plan_description_source_text(plan: ListingPlan) -> str:
+    """Return frozen source text with package facts before channel plain-text conversion."""
+    text = plan.content.description
+    if plan.packaging_id is None:
+        return text
+    return packaging_description(
+        text, plan.members[0].units_per_sale, max_length=MAX_DESCRIPTION_LENGTH
+    )
+
+
+def plan_description_plain_text(plan: ListingPlan) -> str:
+    """Return the buyer-facing plain description, including package facts."""
+    return normalize_description_plain_text(plan_description_source_text(plan))
 
 
 def description_sha256(plain_text: str) -> str:
@@ -407,10 +423,10 @@ def build_description_step(
     if not listing.external_listing_id:
         raise _invalid("listing", "external_id_missing", "the listing has no external id yet")
     creator = clean_identity_token(created_by, field="created_by")
-    text = normalize_description_plain_text(plan.content.description)
+    text = plan_description_source_text(plan)
     if not text:
         return None
-    payload = build_description_payload(plan.content.description, frozen_at=at_aware)
+    payload = build_description_payload(text, frozen_at=at_aware)
     source = publish_submission.submission_id
     submission_id = description_submission_id(source, sequence=sequence)
     draft = Submission(

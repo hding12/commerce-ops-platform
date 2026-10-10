@@ -81,6 +81,7 @@ from commerce_ops.application.channel.descriptions import (
     description_plain_text,
     is_description_payload,
     normalize_description_plain_text,
+    plan_description_source_text,
 )
 from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
 from commerce_ops.application.channel.exchange import SanitizedExchange, sanitize_body
@@ -1710,10 +1711,13 @@ class ChannelWorker:
         `build_description_payload` 必须成功；空描述视为无需描述（可发布）。
         """
         try:
-            text = normalize_description_plain_text(plan.content.description)
+            source_text = plan_description_source_text(plan)
+            # Keep this preflight normalization probe explicit: failures must stop the
+            # item POST before the actual frozen description step is queued.
+            text = normalize_description_plain_text(source_text)
             if not text:
                 return True
-            build_description_payload(text)
+            build_description_payload(source_text)
             return True
         except Exception:  # noqa: BLE001 —— 任何不可编译都 fail-closed
             return False

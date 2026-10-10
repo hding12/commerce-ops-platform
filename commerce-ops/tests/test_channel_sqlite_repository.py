@@ -696,12 +696,22 @@ def test_packaging_price_scopes_interleave_and_plan_snapshot_roundtrips(database
         conn.close()
 
     plans = SQLiteListingPlanRepository(database)
+    roundtrip_validation = PlanValidation(checks=(
+        ch.PlanCheck(check="category_schema", ok=True, checked_at=t(3),
+                     supported_packaging_attributes=("SALE_FORMAT", "UNITS_PER_PACK")),
+        ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(3)),
+    ))
     draft = validated_plan(
         "plan-packaging-roundtrip", members=(make_member("SKU-1", units_per_sale=6),),
         packaging_id="pack-6", packaging_version=3,
     )
+    draft = draft.update_draft(validation=roundtrip_validation, at=t(5))
     assert plans.create(draft).packaging_id == "pack-6"
-    assert plans.get(draft.plan_id).to_public()["packaging_version"] == 3
+    reloaded = plans.get(draft.plan_id)
+    assert reloaded.to_public()["packaging_version"] == 3
+    category_check = next(check for check in reloaded.validation.checks
+                          if check.check == "category_schema")
+    assert category_check.supported_packaging_attributes == ("SALE_FORMAT", "UNITS_PER_PACK")
 
 
 def test_price_rejects_regression_and_unknown_targets(database) -> None:

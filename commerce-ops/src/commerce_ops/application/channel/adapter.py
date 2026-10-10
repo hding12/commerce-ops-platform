@@ -468,6 +468,7 @@ class PreflightResult:
 
     items: tuple[PreflightItemResult, ...]
     performed_at: datetime | None = None
+    supported_packaging_attributes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.items, str) or not isinstance(self.items, Sequence):
@@ -484,6 +485,14 @@ class PreflightResult:
             else utc_now()
         )
         object.__setattr__(self, "items", frozen)
+        supported = tuple(self.supported_packaging_attributes)
+        allowed = ("SALE_FORMAT", "UNITS_PER_PACK")
+        if (any(value not in allowed for value in supported)
+                or len(set(supported)) != len(supported)):
+            raise _invalid("supported_packaging_attributes", "invalid_value",
+                           "packaging schema capabilities are invalid")
+        object.__setattr__(self, "supported_packaging_attributes",
+                           tuple(value for value in allowed if value in supported))
         object.__setattr__(self, "performed_at", performed_at)
 
     @property
@@ -499,6 +508,7 @@ class PreflightResult:
             "ok": self.ok,
             "items": [item.to_public() for item in self.items],
             "performed_at": to_iso8601(self.performed_at),
+            "supported_packaging_attributes": list(self.supported_packaging_attributes),
         }
 
 

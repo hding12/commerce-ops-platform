@@ -1066,6 +1066,58 @@ def test_create_plan_draft_persists_and_replays() -> None:
         )
 
 
+def test_packaging_plan_persists_deterministic_buyer_facing_copy() -> None:
+    class SalesPackaging:
+        def list(self, product_key: str, context: object) -> object:
+            assert product_key == "prod-1"
+            return {
+                "items": [{
+                    "packaging_id": "pack-6", "product_key": "prod-1",
+                    "units_per_sale": 6, "internal_skus": ["sku-1"],
+                    "hero_version_id": "hero-v1", "active": True, "version": 3,
+                    "unit_basis_revision_id": "rev-9",
+                    "basis_evidence": {
+                        "basis": "one inventory unit represents one item",
+                        "source": "user_confirmation", "actor": "alice",
+                        "product_revision_id": "rev-9",
+                        "confirmed_at": "2026-10-10T10:00:00+00:00",
+                    },
+                }],
+                "current_product_revision_id": "rev-9",
+                "unit_basis_blocked_reason": "unit_basis_unknown",
+                "unit_basis_confirmation_required": True,
+            }
+
+    command = ChannelCommandService(
+        store=make_store_with_account(), write_gate=AllowWriteGate(),
+        sales_packaging=SalesPackaging(),
+    )
+    original = make_content()
+    draft = command.create_plan_draft(
+        ctx_for(Role.EDITOR), plan_id="plan-copy-pack", channel_account_key="ml-main-01",
+        product_key="prod-1", source_revision_id="rev-9",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member("sku-1", units_per_sale=6),), content=original,
+        adapter_version="a", rules_version="r", schema_version="mercado.publish.v1",
+        hero_version_refs=("hero-v1",), packaging_id="pack-6", packaging_version=3,
+        created_at=t(1),
+    )
+    assert draft.content.title == "Polerón Niño Azul | Pack de 6 unidades"
+    assert draft.content.description.endswith("Presentación: Pack de 6 unidades.")
+    assert draft.to_public()["content"]["title"] == draft.content.title
+    assert draft.to_public()["content"]["description"] == draft.content.description
+    assert original.title == "Polerón Niño Azul"
+    assert original.description == "Polerón de algodón"
+    with pytest.raises(InvalidArgumentError) as clear_error:
+        command.update_plan_draft(
+            ctx_for(Role.EDITOR), plan_id=draft.plan_id,
+            packaging_id=None, packaging_version=None,
+            members=(make_member("sku-1", units_per_sale=1),),
+            hero_version_refs=("hero-v1",), content=draft.content, at=t(2),
+        )
+    assert clear_error.value.details["reason"] == "packaging_label_not_cleared"
+
+
 def test_update_draft_only_allows_drafts() -> None:
     command, _, store = service_pair()
     editor = ctx_for(Role.EDITOR)

@@ -400,6 +400,7 @@ class PlanCheck:
     ok: bool
     checked_at: datetime
     message: str | None = None
+    supported_packaging_attributes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "check", clean_identity_token(self.check, field="check"))
@@ -413,6 +414,17 @@ class PlanCheck:
             "message",
             clean_optional_free_text(self.message, field="message", max_length=2000),
         )
+        supported = tuple(self.supported_packaging_attributes)
+        allowed = ("SALE_FORMAT", "UNITS_PER_PACK")
+        if (any(not isinstance(value, str) or value not in allowed for value in supported)
+                or len(set(supported)) != len(supported)):
+            raise _invalid("supported_packaging_attributes", "invalid_value",
+                           "supported packaging attributes are invalid")
+        if self.check != "category_schema" and supported:
+            raise _invalid("supported_packaging_attributes", "invalid_scope",
+                           "packaging schema support belongs to category_schema")
+        object.__setattr__(self, "supported_packaging_attributes",
+                           tuple(value for value in allowed if value in supported))
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -420,6 +432,7 @@ class PlanCheck:
             "ok": self.ok,
             "checked_at": to_iso8601(self.checked_at),
             "message": self.message,
+            "supported_packaging_attributes": list(self.supported_packaging_attributes),
         }
 
 

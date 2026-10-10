@@ -116,6 +116,7 @@ from .plans import (
     PlanMember,
     PlanValidation,
 )
+from .packaging_text import packaging_description, packaging_title
 from .prices import ChannelPriceRecord
 
 __all__ = [
@@ -212,26 +213,34 @@ def _adapter_plan(plan: ListingPlan) -> ListingPlan:
     - **不**改写渠道属性、**不**为缺失 MODEL 补占位值：官方必填校验必须看到
       计划真实内容（默认 MODEL 只由 Mercado 生产 composer 在确认冻结前逐 Listing
       物化；不能拿占位值绕过校验）；
-    - 包装计划只在这个临时只读视图中加入已校验的 ``SALE_FORMAT=Pack`` 与
-      ``UNITS_PER_PACK=N``，使同一次官方类目 preflight 验证必填项和允许值；原计划
-      内容仍保留调用方输入，矛盾值交给官方 schema 检查失败。
+    - 包装计划在临时只读视图中确定性标记标题/描述，并 canonicalize 包装属性。
+      Mercado Adapter 会基于同一次 raw category schema 过滤不支持字段，再执行其余
+      官方必填属性校验；原计划内容不会被改写。
     - 其余渠道（Paris 等）官方字段完全不变；计划对象不被修改（无需变更时原对象）。
     """
     attributes = dict(plan.content.attributes)
     changed = MODEL_MODE_ATTRIBUTE_ID in attributes
     attributes.pop(MODEL_MODE_ATTRIBUTE_ID, None)
     if plan.packaging_id is not None and plan.channel.value == "mercado_libre":
-        expected = {
-            "SALE_FORMAT": "Pack",
-            "UNITS_PER_PACK": str(plan.members[0].units_per_sale),
-        }
-        for key, value in expected.items():
-            if key not in attributes:
-                attributes[key] = value
-                changed = True
-    if not changed:
+        units = plan.members[0].units_per_sale
+        attributes["SALE_FORMAT"] = "Pack"
+        attributes["UNITS_PER_PACK"] = str(units)
+        changed = True
+        content = replace(
+            plan.content,
+            title=packaging_title(plan.content.title, units),
+            description=packaging_description(
+                plan.content.description, units, max_length=20_000
+            ),
+        )
+    else:
+        content = plan.content
+    if not changed and content is plan.content:
         return plan
-    content = replace(plan.content, attributes=attributes)
+    if content is plan.content:
+        content = replace(plan.content, attributes=attributes)
+    else:
+        content = replace(content, attributes=attributes)
     return replace(plan, content=content)
 
 
@@ -531,7 +540,7 @@ class ChannelPlanChecksService:
         preflight = self._run_adapter_preflight(account, adapter, plan)
         return PlanValidation(
             checks=(
-                self._build_category_schema_row(preflight, checked_at),
+                self._build_category_schema_row(plan, preflight, checked_at),
                 self._check_prices_set(plan, checked_at),
                 self._check_hero_selected(plan, checked_at),
                 self._build_final_preflight_row(plan, preflight, checked_at),
@@ -603,6 +612,7 @@ class ChannelPlanChecksService:
 
     def _build_category_schema_row(
         self,
+        plan: ListingPlan,
         preflight: PreflightResult | None,
         checked_at: datetime,
     ) -> PlanCheck:
@@ -626,8 +636,16 @@ class ChannelPlanChecksService:
         if not category_items:
             raise _drift("adapter")  # 契约：preflight 必含官方类目校验项
         failed = [item for item in category_items if not item.ok]
+        supported = (
+            preflight.supported_packaging_attributes
+            if plan.packaging_id is not None and plan.channel.value == "mercado_libre"
+            else ()
+        )
         if not failed:
-            return PlanCheck(check=CHECK_CATEGORY_SCHEMA, ok=True, checked_at=checked_at)
+            return PlanCheck(
+                check=CHECK_CATEGORY_SCHEMA, ok=True, checked_at=checked_at,
+                supported_packaging_attributes=supported,
+            )
         failed_skus = tuple(
             dict.fromkeys(
                 item.internal_sku for item in failed if item.internal_sku is not None
@@ -665,6 +683,7 @@ class ChannelPlanChecksService:
             ok=False,
             checked_at=checked_at,
             message=message,
+            supported_packaging_attributes=supported,
         )
 
     # ------------------------------------------------------------ prices_set

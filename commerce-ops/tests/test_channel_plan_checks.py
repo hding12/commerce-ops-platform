@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import dataclasses
 from typing import Any
 
 import pytest
@@ -169,6 +170,8 @@ def test_packaging_preflight_view_includes_frozen_unit_facts_without_mutating_pl
     preview = _adapter_plan(plan)
     assert preview.content.attributes["SALE_FORMAT"] == "Pack"
     assert preview.content.attributes["UNITS_PER_PACK"] == "6"
+    assert preview.content.title.endswith("| Pack de 6 unidades")
+    assert "Presentación: Pack de 6 unidades." in preview.content.description
     assert "SALE_FORMAT" not in plan.content.attributes
     assert plan.content.attributes == {"BRAND": "Generica"}
 
@@ -177,7 +180,27 @@ def test_packaging_preflight_view_includes_frozen_unit_facts_without_mutating_pl
         content=make_content(attributes={"SALE_FORMAT": "Unidad"}),
         packaging_id="pack-6", packaging_version=2,
     )
-    assert _adapter_plan(conflict).content.attributes["SALE_FORMAT"] == "Unidad"
+    assert _adapter_plan(conflict).content.attributes["SALE_FORMAT"] == "Pack"
+
+
+def test_packaging_preflight_label_requires_title_budget_and_rejects_single_unit_claim() -> None:
+    too_long = default_plan(
+        members=(make_member("sku-a", price=10990, units=6),),
+        content=dataclasses.replace(make_content(), title="x" * 50),
+        packaging_id="pack-6", packaging_version=2,
+    )
+    with pytest.raises(InvalidStateError) as title_error:
+        _adapter_plan(too_long)
+    assert title_error.value.details["reason"] == "packaging_title_too_long"
+
+    single_unit = default_plan(
+        members=(make_member("sku-a", price=10990, units=6),),
+        content=dataclasses.replace(make_content(), description="Unidad suelta"),
+        packaging_id="pack-6", packaging_version=2,
+    )
+    with pytest.raises(InvalidStateError) as description_error:
+        _adapter_plan(single_unit)
+    assert description_error.value.details["reason"] == "packaging_text_conflict"
 
 
 def confirmed_plan() -> ListingPlan:

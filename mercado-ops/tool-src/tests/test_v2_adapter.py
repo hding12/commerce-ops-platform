@@ -664,7 +664,7 @@ class TestPreflight:
                 "id": "SALE_FORMAT",
                 "name": "Formato de venta",
                 "value_type": "list",
-                "tags": {"required": True},
+                "tags": {},
                 "values": ([{"id": "unit", "name": "Unidad"}, {"id": "pack", "name": "Pack"}]
                            if allowed_pack else [{"id": "unit", "name": "Unidad"}]),
             },
@@ -672,36 +672,36 @@ class TestPreflight:
                 "id": "UNITS_PER_PACK",
                 "name": "Unidades por pack",
                 "value_type": "number",
-                "tags": {"required": True},
+                "tags": {},
                 "value_min": 2,
                 "value_max": 12,
             },
         ]
 
-    def test_packaging_preflight_requires_schema_and_allows_supported_pack(self) -> None:
+    def test_packaging_preflight_reports_supported_fields_from_single_schema_read(self) -> None:
         schema = self._packaging_schema()
         transport = _preflight_transport(attributes_response=schema)
         result = make_adapter(transport).preflight(FakeAccount(), self._packaging_plan())
         assert result.ok, [(item.check, item.ok, item.message) for item in result.items]
-        packaging_check = next(item for item in result.items if item.check == "packaging_attributes")
-        assert packaging_check.ok
+        assert any(item.check == "required_attributes" and item.ok for item in result.items)
+        assert result.supported_packaging_attributes == ("SALE_FORMAT", "UNITS_PER_PACK")
         schema_calls = [call for call in transport.calls if call["url"].endswith("/categories/MLC412051/attributes")]
         assert len(schema_calls) == 1
 
-    def test_packaging_preflight_blocks_missing_and_disallowed_schema_values(self) -> None:
+    def test_packaging_preflight_falls_back_when_optional_fields_are_missing_or_disallowed(self) -> None:
         missing = self._packaging_schema()
         missing = [attribute for attribute in missing if attribute["id"] != "UNITS_PER_PACK"]
         missing_result = make_adapter(_preflight_transport(attributes_response=missing)).preflight(
             FakeAccount(), self._packaging_plan()
         )
-        assert not missing_result.ok
-        assert any(item.check == "packaging_schema_missing" for item in missing_result.items)
+        assert missing_result.ok, [(item.check, item.ok, item.message) for item in missing_result.items]
+        assert missing_result.supported_packaging_attributes == ("SALE_FORMAT",)
 
         disallowed_result = make_adapter(
             _preflight_transport(attributes_response=self._packaging_schema(allowed_pack=False))
         ).preflight(FakeAccount(), self._packaging_plan())
-        assert not disallowed_result.ok
-        assert any(item.check == "packaging_sale_format_not_allowed" for item in disallowed_result.items)
+        assert disallowed_result.ok, [(item.check, item.ok, item.message) for item in disallowed_result.items]
+        assert disallowed_result.supported_packaging_attributes == ("UNITS_PER_PACK",)
 
     @pytest.mark.parametrize(
         ("field", "expected_check"),
@@ -722,8 +722,8 @@ class TestPreflight:
         result = make_adapter(_preflight_transport(attributes_response=schema)).preflight(
             FakeAccount(), self._packaging_plan()
         )
-        assert not result.ok
-        assert any(item.check == expected_check for item in result.items)
+        assert result.ok, [(item.check, item.ok, item.message) for item in result.items]
+        assert field not in result.supported_packaging_attributes
 
 
     def test_category_not_found_blocks_confirm(self) -> None:

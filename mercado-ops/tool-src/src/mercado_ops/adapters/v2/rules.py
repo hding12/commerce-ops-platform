@@ -237,6 +237,40 @@ def plan_attribute_values(plan: Any) -> Mapping[str, str]:
     return {}
 
 
+def plan_with_supported_packaging_attributes(
+    plan: Any, supported: Sequence[str],
+) -> Any:
+    """Project canonical package values for preflight, ignoring caller overrides."""
+    if getattr(plan, "packaging_id", None) is None:
+        return plan
+    from types import SimpleNamespace
+
+    content = getattr(plan, "content", None)
+    attributes = dict(plan_attribute_values(plan))
+    attributes.pop("SALE_FORMAT", None)
+    attributes.pop("UNITS_PER_PACK", None)
+    members = tuple(getattr(plan, "members", ()) or ())
+    units = getattr(members[0], "units_per_sale", None) if members else None
+    if "SALE_FORMAT" in supported:
+        attributes["SALE_FORMAT"] = "Pack"
+    if "UNITS_PER_PACK" in supported:
+        attributes["UNITS_PER_PACK"] = str(units)
+    projected_content = SimpleNamespace(
+        attributes=attributes,
+        variation_attributes=getattr(content, "variation_attributes", {}),
+        category_id=getattr(content, "category_id", None),
+        title=getattr(content, "title", None),
+        description=getattr(content, "description", None),
+    )
+    return SimpleNamespace(
+        packaging_id=getattr(plan, "packaging_id", None),
+        members=getattr(plan, "members", ()),
+        listing_mode=getattr(plan, "listing_mode", None),
+        account_config_snapshot=getattr(plan, "account_config_snapshot", {}),
+        content=projected_content,
+    )
+
+
 def plan_category_id(plan: Any) -> str | None:
     content = getattr(plan, "content", None)
     if content is None:
@@ -368,16 +402,18 @@ def check_required_attributes(
     return findings
 
 
-def check_packaging_attributes(plan: Any, official_attributes: Sequence[Any]) -> list[Finding]:
-    """Validate the packaging facts against the same live category schema used by preflight.
+def supported_packaging_attribute_ids(
+    plan: Any, official_attributes: Sequence[Any],
+) -> tuple[str, ...]:
+    """Return package fields the current schema can safely accept for this plan.
 
-    These two fields are required by the packaging contract even when a category does not
-    mark them generally required. Unlike ordinary extension attributes, they must be
-    explicitly supported by the category before the frozen payload can be confirmed.
+    Missing, read-only, ambiguous, or incompatible optional attributes are omitted so the
+    publisher can carry the package identity in buyer-facing text instead. Each field is
+    assessed independently because Mercado categories may support only one of the pair.
     """
     packaging_id = getattr(plan, "packaging_id", None)
     if packaging_id is None:
-        return []
+        return ()
 
     members = tuple(getattr(plan, "members", ()) or ())
     units = tuple(getattr(member, "units_per_sale", None) for member in members)
@@ -392,18 +428,7 @@ def check_packaging_attributes(plan: Any, official_attributes: Sequence[Any]) ->
         )
         or len(set(units)) != 1
     ):
-        return [
-            finding_fail(
-                "packaging_units_invalid",
-                "packaging members must use one supported integer quantity",
-            )
-        ]
-
-    values = plan_attribute_values(plan)
-    if values.get("SALE_FORMAT") != "Pack":
-        return [finding_fail("packaging_sale_format_conflict", "SALE_FORMAT must match the selected packaging")]
-    if values.get("UNITS_PER_PACK") != str(units[0]):
-        return [finding_fail("packaging_units_conflict", "UNITS_PER_PACK must match the selected packaging")]
+        return ()
 
     by_id: dict[str, list[Any]] = {"SALE_FORMAT": [], "UNITS_PER_PACK": []}
     for attribute in official_attributes:
@@ -411,57 +436,22 @@ def check_packaging_attributes(plan: Any, official_attributes: Sequence[Any]) ->
         if attr_id in by_id:
             by_id[attr_id].append(attribute)
 
-    findings: list[Finding] = []
-    for attr_id in by_id:
-        if len(by_id[attr_id]) != 1:
-            findings.append(
-                finding_fail(
-                    "packaging_schema_missing" if not by_id[attr_id] else "packaging_schema_ambiguous",
-                    f"official category schema must define {attr_id} exactly once",
-                )
-            )
-    if findings:
-        return findings
+    supported: list[str] = []
+    sale_rows = by_id["SALE_FORMAT"]
+    if len(sale_rows) == 1:
+        sale_format = sale_rows[0]
+        if (isinstance(sale_format, Mapping)
+                and not (_attr_tags(sale_format) & _FIXED_TAGS)
+                and sale_format.get("value_type") == "list"
+                and "Pack" in (attribute_domain_names(sale_format) or ())):
+            supported.append("SALE_FORMAT")
 
-    sale_format = by_id["SALE_FORMAT"][0]
-    if _attr_tags(sale_format) & _FIXED_TAGS:
-        findings.append(
-            finding_fail(
-                "packaging_schema_read_only",
-                "SALE_FORMAT is fixed by the official category schema",
-            )
-        )
-    elif not isinstance(sale_format, Mapping) or sale_format.get("value_type") != "list":
-        findings.append(
-            finding_fail(
-                "packaging_schema_type_unsupported",
-                "SALE_FORMAT must use an official list schema",
-            )
-        )
-    elif "Pack" not in (attribute_domain_names(sale_format) or ()):
-        findings.append(
-            finding_fail(
-                "packaging_sale_format_not_allowed",
-                "official category schema does not allow Pack",
-            )
-        )
-
-    quantity = by_id["UNITS_PER_PACK"][0]
-    if _attr_tags(quantity) & _FIXED_TAGS:
-        findings.append(
-            finding_fail(
-                "packaging_schema_read_only",
-                "UNITS_PER_PACK is fixed by the official category schema",
-            )
-        )
-    elif not isinstance(quantity, Mapping) or quantity.get("value_type") != "number":
-        findings.append(
-            finding_fail(
-                "packaging_schema_type_unsupported",
-                "UNITS_PER_PACK must use an official number schema",
-            )
-        )
-    else:
+    quantity_rows = by_id["UNITS_PER_PACK"]
+    if (len(quantity_rows) == 1 and isinstance(quantity_rows[0], Mapping)
+            and not (_attr_tags(quantity_rows[0]) & _FIXED_TAGS)
+            and quantity_rows[0].get("value_type") == "number"):
+        quantity = quantity_rows[0]
+        valid_bounds = True
         amount = Decimal(units[0])
         for bound_name, code, comparison in (
             ("value_min", "packaging_units_below_minimum", lambda bound: amount < bound),
@@ -471,50 +461,38 @@ def check_packaging_attributes(plan: Any, official_attributes: Sequence[Any]) ->
             if bound_value is None:
                 continue
             if isinstance(bound_value, bool):
-                findings.append(
-                    finding_fail(
-                        "packaging_schema_bounds_invalid",
-                        "official quantity bounds are invalid",
-                    )
-                )
+                valid_bounds = False
                 break
             try:
                 bound = Decimal(str(bound_value))
             except (InvalidOperation, ValueError):
-                findings.append(
-                    finding_fail(
-                        "packaging_schema_bounds_invalid",
-                        "official quantity bounds are invalid",
-                    )
-                )
+                valid_bounds = False
                 break
-            if not bound.is_finite():
-                findings.append(
-                    finding_fail(
-                        "packaging_schema_bounds_invalid",
-                        "official quantity bounds are invalid",
-                    )
-                )
+            if not bound.is_finite() or comparison(bound):
+                valid_bounds = False
                 break
-            if comparison(bound):
-                findings.append(finding_fail(code, "packaging quantity is outside the official category bounds"))
         domain = attribute_domain_names(quantity)
         if domain is not None and str(units[0]) not in domain:
-            findings.append(
-                finding_fail(
-                    "packaging_units_not_allowed",
-                    "official category schema does not allow this packaging quantity",
-                )
-            )
+            valid_bounds = False
+        if valid_bounds:
+            supported.append("UNITS_PER_PACK")
+    return tuple(supported)
 
-    if not findings:
-        findings.append(
-            finding_ok(
-                "packaging_attributes",
-                "packaging facts are supported by the official category schema",
-            )
-        )
-    return findings
+
+def check_packaging_attributes(plan: Any, official_attributes: Sequence[Any]) -> list[Finding]:
+    """Validate package quantity shape; category support is exposed as metadata."""
+    if getattr(plan, "packaging_id", None) is None:
+        return []
+    members = tuple(getattr(plan, "members", ()) or ())
+    units = tuple(getattr(member, "units_per_sale", None) for member in members)
+    if (not members or any(isinstance(value, bool) or not isinstance(value, int)
+                           or value < 2 or value > 2_147_483_647 for value in units)
+            or len(set(units)) != 1):
+        return [finding_fail("packaging_units_invalid",
+                             "packaging members must use one supported integer quantity")]
+    # Category support is optional. Do not reject a plan merely because the category
+    # omits these properties; the payload composer omits unsupported fields.
+    return [finding_ok("packaging_facts_valid", "package quantity is frozen by the plan")]
 
 
 def check_listing_mode_composition(plan: Any, official_attributes: Sequence[Any]) -> list[Finding]:

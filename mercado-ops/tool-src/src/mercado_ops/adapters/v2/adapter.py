@@ -558,10 +558,17 @@ class MercadoChannelAdapter:
                 raise self._uncertain_from_transport(exc) from exc
 
         # 4.4 确定性计划检查（官方响应 + 历史失败规则）
+        supported_packaging_attributes: tuple[str, ...] = ()
         if category_doc is not None and raw_attributes is not None:
-            for finding in rules.check_required_attributes(plan, raw_attributes):
+            supported_packaging_attributes = rules.supported_packaging_attribute_ids(
+                plan, raw_attributes
+            )
+            checked_plan = rules.plan_with_supported_packaging_attributes(
+                plan, supported_packaging_attributes
+            )
+            for finding in rules.check_required_attributes(checked_plan, raw_attributes):
                 items.append(self._item_from_finding(finding, fallback_check="required_attributes"))
-            for finding in rules.check_packaging_attributes(plan, raw_attributes):
+            for finding in rules.check_packaging_attributes(checked_plan, raw_attributes):
                 items.append(self._item_from_finding(finding, fallback_check="packaging_attributes"))
             for finding in rules.check_listing_mode_composition(plan, raw_attributes):
                 items.append(self._item_from_finding(finding, fallback_check="listing_mode"))
@@ -582,7 +589,10 @@ class MercadoChannelAdapter:
             )
         if not items:
             items.append(PreflightItemResult(ok=True, check="preflight", message="no checks produced"))
-        return PreflightResult(items=tuple(items), performed_at=utc_now())
+        return PreflightResult(
+            items=tuple(items), performed_at=utc_now(),
+            supported_packaging_attributes=supported_packaging_attributes,
+        )
 
     # ------------------------------------------------------------------
     # 5/6. publish / update（只发送冻结 payload；payload 守卫 fail-closed）

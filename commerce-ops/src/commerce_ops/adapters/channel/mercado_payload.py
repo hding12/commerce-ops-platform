@@ -99,6 +99,7 @@ from commerce_ops.application.channel.plans import (
     ListingPlanStatus,
     PlanMember,
 )
+from commerce_ops.application.channel.packaging_text import packaging_title
 
 # ---------------------------------------------------------------------------
 # 渠道事实常量（对齐 Mercado v2 Adapter 守卫与既有实测；变更须 Codex 审核）
@@ -976,7 +977,7 @@ def _compose_variation_item(
         variations.append(variation)
     return {
         "category_id": plan.content.category_id,
-        "title": plan.content.title,
+        "title": _plan_title(plan),
         "listing_type_id": _require_listing_type(plan),
         "currency_id": _CURRENCY_ID,
         "condition": _CONDITION,
@@ -1023,7 +1024,7 @@ def _compose_single_item(
         "pictures": [{"id": picture} for picture in pictures],
         "attributes": attributes,
     }
-    document["family_name" if user_product else "title"] = plan.content.title
+    document["family_name" if user_product else "title"] = _plan_title(plan)
     return document
 
 
@@ -1044,15 +1045,27 @@ def _packaging_attributes(
         )
     units = plan.members[0].units_per_sale
     required = {"SALE_FORMAT": "Pack", "UNITS_PER_PACK": str(units)}
+    category_check = next(
+        (check for check in reversed(plan.validation.checks)
+         if check.check == "category_schema"),
+        None,
+    )
+    supported = set(
+        category_check.supported_packaging_attributes if category_check is not None else ()
+    )
     merged = {entry["id"]: entry["value_name"] for entry in attributes}
+    for attribute_id in required:
+        merged.pop(attribute_id, None)
     for attribute_id, expected in required.items():
-        if attribute_id in merged and merged[attribute_id] != expected:
-            raise _invalid_state(
-                "content.attributes", "packaging_attribute_conflict",
-                "packaging attributes cannot contradict the selected sales package",
-            )
-        merged[attribute_id] = expected
+        if attribute_id in supported:
+            merged[attribute_id] = expected
     return [{"id": key, "value_name": value} for key, value in sorted(merged.items())]
+
+
+def _plan_title(plan: ListingPlan) -> str:
+    if plan.packaging_id is None:
+        return plan.content.title
+    return packaging_title(plan.content.title, plan.members[0].units_per_sale)
 
 
 __all__ = [

@@ -82,6 +82,10 @@ def make_member(sku: str = "sku-a", **overrides: object) -> ch.PlanMember:
 def _valid_validation() -> ch.PlanValidation:
     return ch.PlanValidation(
         checks=(
+            ch.PlanCheck(
+                check="category_schema", ok=True, checked_at=t(1),
+                supported_packaging_attributes=("SALE_FORMAT", "UNITS_PER_PACK"),
+            ),
             ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(1)),
         )
     )
@@ -239,7 +243,7 @@ def test_composer_public_exports() -> None:
     assert MERCADO_PUBLISH_SCHEMA_VERSION == "mercado.publish.v1"
 
 
-def test_packaging_adds_deterministic_pack_attributes_and_rejects_conflicts() -> None:
+def test_packaging_canonicalizes_supported_attributes_and_buyer_facing_title() -> None:
     plan = make_plan(
         "sku-a",
         "sku-b",
@@ -249,6 +253,7 @@ def test_packaging_adds_deterministic_pack_attributes_and_rejects_conflicts() ->
     )
     payload = compose(plan)
     attributes = doc_of(payload)["attributes"]
+    assert doc_of(payload)["title"].endswith("| Pack de 3 unidades")
     assert {item["id"]: item["value_name"] for item in attributes} == {
         "BRAND": "Generica",
         "MODEL": "Poncho Alpaca",
@@ -258,7 +263,7 @@ def test_packaging_adds_deterministic_pack_attributes_and_rejects_conflicts() ->
     }
     assert all("value_id" not in item for item in attributes)
 
-    conflict = make_plan(
+    conflicting_input = make_plan(
         "sku-a",
         "sku-b",
         packaging_id="pack-3",
@@ -266,9 +271,58 @@ def test_packaging_adds_deterministic_pack_attributes_and_rejects_conflicts() ->
         members=(make_member("sku-a", units_per_sale=3), make_member("sku-b", units_per_sale=3)),
         content=make_content(attributes={"SALE_FORMAT": "Unidad"}),
     )
-    with pytest.raises(InvalidStateError) as caught:
-        compose(conflict)
-    assert reason_of(caught.value) == "packaging_attribute_conflict"
+    conflict_payload = compose(conflicting_input)
+    conflict_attrs = {item["id"]: item["value_name"] for item in doc_of(conflict_payload)["attributes"]}
+    assert conflict_attrs["SALE_FORMAT"] == "Pack"
+
+
+def test_packaging_unsupported_attributes_are_omitted_but_quantity_is_labeled() -> None:
+    plan = make_plan(
+        "sku-a", "sku-b", packaging_id="pack-3", packaging_version=4,
+        members=(make_member("sku-a", units_per_sale=3), make_member("sku-b", units_per_sale=3)),
+        content=make_content(attributes={"BRAND": "Generica", "SALE_FORMAT": "Unidad",
+                                        "UNITS_PER_PACK": "1"}),
+        validation=ch.PlanValidation(checks=(
+            ch.PlanCheck(check="category_schema", ok=True, checked_at=t(1)),
+            ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(1)),
+        )),
+    )
+    document = doc_of(compose(plan))
+    attributes = {item["id"]: item["value_name"] for item in document["attributes"]}
+    assert "SALE_FORMAT" not in attributes
+    assert "UNITS_PER_PACK" not in attributes
+    assert document["title"].endswith("| Pack de 3 unidades")
+    from commerce_ops.application.channel.descriptions import plan_description_plain_text
+    assert "Presentación: Pack de 3 unidades." in plan_description_plain_text(plan)
+
+
+def test_packaging_only_emits_individually_supported_attributes() -> None:
+    plan = make_plan(
+        "sku-a", packaging_id="pack-3", packaging_version=4,
+        listing_mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=(make_member("sku-a", units_per_sale=3),),
+        validation=ch.PlanValidation(checks=(
+            ch.PlanCheck(check="category_schema", ok=True, checked_at=t(1),
+                         supported_packaging_attributes=("SALE_FORMAT",)),
+            ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(1)),
+        )),
+    )
+    document = doc_of(compose(plan, internal_sku="sku-a"))
+    attributes = {item["id"]: item["value_name"] for item in document["attributes"]}
+    assert attributes["SALE_FORMAT"] == "Pack"
+    assert "UNITS_PER_PACK" not in attributes
+
+
+def test_packaging_text_conflicts_and_title_budget_fail_clearly() -> None:
+    from commerce_ops.application.channel.packaging_text import packaging_title
+
+    assert packaging_title("Poncho | Pack de 2 unidades", 3) == "Poncho | Pack de 3 unidades"
+    with pytest.raises(InvalidStateError) as conflict:
+        packaging_title("Unidad suelta", 3)
+    assert reason_of(conflict.value) == "packaging_text_conflict"
+    with pytest.raises(InvalidStateError) as too_long:
+        packaging_title("x" * 50, 3)
+    assert reason_of(too_long.value) == "packaging_title_too_long"
 
 
 def test_composer_imports_only_stdlib_and_contracts() -> None:

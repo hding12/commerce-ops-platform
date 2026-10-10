@@ -251,6 +251,9 @@ def _rebuild_preflight_result(doc: Mapping[str, Any]) -> PreflightResult:
     return PreflightResult(
         items=tuple(_rebuild_preflight_item_result(item) for item in items),
         performed_at=_iso_to_aware(doc.get("performed_at")),
+        supported_packaging_attributes=tuple(
+            doc.get("supported_packaging_attributes") or ()
+        ),
     )
 
 

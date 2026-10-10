@@ -1147,6 +1147,7 @@ def _validation_doc(validation: PlanValidation) -> list[dict[str, object]]:
             "ok": check.ok,
             "checked_at": _ts_doc(check.checked_at),
             "message": check.message,
+            "supported_packaging_attributes": list(check.supported_packaging_attributes),
         }
         for check in validation.checks
     ]
@@ -1177,6 +1178,9 @@ def _decode_validation_doc(doc: object) -> PlanValidation:
                 ok=item["ok"],
                 checked_at=checked_at,
                 message=message,
+                supported_packaging_attributes=tuple(
+                    item.get("supported_packaging_attributes") or ()
+                ),
             )
         )
     return PlanValidation(checks=tuple(checks))
