@@ -201,11 +201,13 @@ def test_change_and_reallocation_status_frozen_sets() -> None:
         "draft",
         "confirmed",
         "queued",
+        "reserved",
         "cancelled",
         "succeeded",
         "unknown",
         "failed",
         "needs_review",
+        "released_no_side_effect",
     ]
     assert [member.value for member in ReallocationStatus] == [
         "draft",
