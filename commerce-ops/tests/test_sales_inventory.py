@@ -15,6 +15,7 @@ from commerce_ops.application.contracts.errors import InvalidArgumentError, Perm
 from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
 from commerce_ops.application.sales.inventory import SalesInventoryService
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase, SQLiteInventoryLedgerRepository
+from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
 from commerce_ops.infrastructure.sqlite.sales_inventory_migration import create_sales_inventory_tables
 from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
 
@@ -238,6 +239,53 @@ def test_two_distinct_listings_same_sku_deduct_multiples_and_replay_is_idempoten
         ]
     finally:
         conn.close()
+
+
+def test_order_detail_and_shipment_items_project_exact_packaging_inventory_facts(tmp_path):
+    db = _seed(
+        str(tmp_path / "sales.sqlite"),
+        items=[
+            {"item_id": "EXT-1", "variation_id": None, "quantity": 2},
+            {"item_id": "EXT-2", "variation_id": None, "quantity": 1},
+        ],
+        units_by_plan=(3, 1),
+    )
+    _service(db).process_order(_context(), "acct-1", "order-1")
+    sales = SQLiteSalesRepository(db)
+
+    detail = sales.get_order("acct-1", "order-1")
+    assert detail is not None
+    assert [(row["item_id"], row["units_per_sale"], row["issue_quantity"])
+            for row in detail["inventory_status"]["items"]] == [
+                ("EXT-1", 3, 6), ("EXT-2", 1, 1),
+            ]
+
+    shipment = sales.query_shipments(
+        "acct-1", statuses=None, workbench_only=True, search=None, page=1, page_size=10,
+        now=NOW,
+    )["items"][0]
+    assert [(row["item_id"], row["order_id"], row["inventory_item"]["units_per_sale"],
+             row["inventory_item"]["issue_quantity"]) for row in shipment["item_rows"]] == [
+                 ("EXT-1", "order-1", 3, 6), ("EXT-2", "order-1", 1, 1),
+             ]
+    assert all(row["inventory_item"]["cost_status"] == "unknown"
+               and row["inventory_item"]["unit_cost_amount"] is None
+               and row["inventory_item"]["line_cost_amount"] is None
+               for row in shipment["item_rows"])
+
+
+def test_order_and_shipment_projection_keep_missing_inventory_facts_unknown(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    sales = SQLiteSalesRepository(db)
+
+    detail = sales.get_order("acct-1", "order-1")
+    assert detail is not None and detail["inventory_status"] is None
+    shipment = sales.query_shipments(
+        "acct-1", statuses=None, workbench_only=True, search=None, page=1, page_size=10,
+        now=NOW,
+    )["items"][0]
+    assert shipment["item_rows"]
+    assert all(row["inventory_item"] is None for row in shipment["item_rows"])
 
 
 def test_sale_cost_uses_effective_history_and_freezes_missing_or_known_result(tmp_path):

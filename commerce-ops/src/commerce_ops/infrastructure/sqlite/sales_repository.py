@@ -342,6 +342,10 @@ class SQLiteSalesRepository:
             if row is None:
                 return None
             order_row = self._decode_order(row)
+            order_row["inventory_status"] = (
+                self._sales_inventory_status(conn, account, order)
+                if self._sales_inventory_tables_available(conn) else None
+            )
             self._with_item_pictures(conn, order_row)
             return self._with_shipment_summary(conn, order_row)
         except sqlite3.Error as exc:
@@ -1002,7 +1006,15 @@ class SQLiteSalesRepository:
     def _with_shipment_orders(self, conn: sqlite3.Connection, shipment: dict[str, Any]) -> dict[str, Any]:
         rows = conn.execute("SELECT order_id,account_key,item_rows_json,status,date_created,date_closed,date_last_updated,total_amount,paid_amount,currency_id,payments_json,shipment_id,pack_id,warnings_json FROM sales_orders WHERE account_key=? AND shipment_id=? ORDER BY date_created,order_id",
                             (shipment["account_key"], shipment["shipment_id"])).fetchall()
-        orders = [self._with_item_pictures(conn, self._decode_order(row)) for row in rows]
+        inventory_available = self._sales_inventory_tables_available(conn)
+        orders = []
+        for row in rows:
+            order = self._with_item_pictures(conn, self._decode_order(row))
+            order["inventory_status"] = (
+                self._sales_inventory_status(conn, order["account_key"], order["order_id"])
+                if inventory_available else None
+            )
+            orders.append(order)
         shipment["order_ids"] = [order["order_id"] for order in orders]
         order_times = [order["date_created"] for order in orders if order.get("date_created")]
         shipment["orders"] = [{"order_id": order["order_id"], "date_created": order["date_created"]}
@@ -1013,9 +1025,16 @@ class SQLiteSalesRepository:
                                         "latest": max(order_times) if order_times else None}
         aggregate: list[dict[str, Any]] = []
         for order in orders:
+            inventory_items = (order.get("inventory_status") or {}).get("items", ())
+            facts_by_identity = {
+                (str(fact.get("item_id", "")), str(fact.get("variation_id") or "")): fact
+                for fact in inventory_items if isinstance(fact, dict)
+            }
             for source_item in order["item_rows"]:
                 item = dict(source_item)
                 item["order_id"] = order["order_id"]
+                identity = (str(item.get("item_id", "")), str(item.get("variation_id") or ""))
+                item["inventory_item"] = facts_by_identity.get(identity)
                 aggregate.append(item)
         shipment["item_rows"] = aggregate
         row = conn.execute("SELECT manifest_json,observed_at,last_attempt_at,last_outcome FROM sales_shipment_contents WHERE account_key=? AND shipment_id=?",
