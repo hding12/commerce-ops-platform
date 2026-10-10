@@ -9,6 +9,7 @@ def build_sales_service(runtime, *, credential_resolver=None, transport=None,
     from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
     from commerce_ops.application.contracts import InvalidStateError, utc_now
     from commerce_ops.application.sales.fixed_bundle_picking import FixedBundlePickingProjection
+    from commerce_ops.adapters.product_core.fixed_bundle_picking import project_component_specs
     from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
     from commerce_ops.infrastructure.sales import MercadoSalesReader, MercadoSalesTransport
     from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
@@ -29,6 +30,7 @@ def build_sales_service(runtime, *, credential_resolver=None, transport=None,
         sku_allocations=SQLiteSkuRegistryRepository(
             runtime.database, clock=utc_now, write_guard=reject_standalone_sku_allocation,
         ),
+        component_projector=project_component_specs,
     )
     return SalesService(accounts=runtime.channel_store,
                         store=SQLiteSalesAftersalesRepository(runtime.database),

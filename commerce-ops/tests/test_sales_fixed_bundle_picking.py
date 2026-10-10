@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from core.v2 import MediaRef, Product, Style, Variant, VariantDims
 
+from commerce_ops.adapters.product_core.fixed_bundle_picking import project_component_specs
 from commerce_ops.application.sales.fixed_bundle_picking import FixedBundlePickingProjection
 from commerce_ops.application.sales.service import SalesService
 
@@ -47,7 +48,9 @@ def _product():
 
 def test_projection_reads_only_frozen_revision_and_keeps_every_component_with_reference_image():
     products = ProductReader(_product())
-    projection = FixedBundlePickingProjection(products=products, sku_allocations=AllocationReader())
+    projection = FixedBundlePickingProjection(
+        products=products, sku_allocations=AllocationReader(), component_projector=project_component_specs,
+    )
     rows = projection.project_items([{
         "item_id": "EXT-BUNDLE",
         "bundle_product_key": "pkey-1",
@@ -73,7 +76,10 @@ def test_projection_reads_only_frozen_revision_and_keeps_every_component_with_re
 
 
 def test_missing_frozen_revision_keeps_sku_and_quantity_visible_without_image():
-    projection = FixedBundlePickingProjection(products=ProductReader(_product()), sku_allocations=AllocationReader())
+    projection = FixedBundlePickingProjection(
+        products=ProductReader(_product()), sku_allocations=AllocationReader(),
+        component_projector=project_component_specs,
+    )
     item = projection.project_items([{
         "bundle_product_key": "pkey-1",
         "bundle_source_revision_id": "missing-rev",

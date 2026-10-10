@@ -14,18 +14,34 @@ class SkuAllocationReader(Protocol):
     def get_product_allocation(self, product_key: str) -> object | None: ...
 
 
+class ComponentSpecProjector(Protocol):
+    def __call__(
+        self,
+        product: object,
+        allocation: object,
+        components: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]: ...
+
+
 class FixedBundlePickingProjection:
     """Enrich sales bundle lines with immutable source-Revision SKU evidence."""
 
-    __slots__ = ("_products", "_sku_allocations")
+    __slots__ = ("_products", "_sku_allocations", "_component_projector")
 
-    def __init__(self, *, products: ProductRevisionReader, sku_allocations: SkuAllocationReader) -> None:
+    def __init__(
+        self,
+        *,
+        products: ProductRevisionReader,
+        sku_allocations: SkuAllocationReader,
+        component_projector: ComponentSpecProjector,
+    ) -> None:
         if not callable(getattr(products, "get", None)) or not callable(
             getattr(sku_allocations, "get_product_allocation", None)
-        ):
+        ) or not callable(component_projector):
             raise TypeError("fixed-bundle picking readers are invalid")
         self._products = products
         self._sku_allocations = sku_allocations
+        self._component_projector = component_projector
 
     def project_items(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         product_cache: dict[tuple[str, str], object | None] = {}
@@ -64,11 +80,9 @@ class FixedBundlePickingProjection:
                     row["bundle_spec_status"] = "sku_assignment_unavailable"
                     projected.append(row)
                     continue
-                from commerce_ops.adapters.product_core.fixed_bundle_picking import project_component_specs
-
-                specs = project_component_specs(product, allocation, components)
+                specs = self._component_projector(product, allocation, components)
                 enriched = []
-                for spec, source_component in zip(specs, components, strict=True):
+                for spec in specs:
                     enriched.append({
                         **spec,
                         "issue_quantity": int(spec["quantity_per_set"]) * int(facts.get("sold_quantity", 0)),
@@ -102,4 +116,9 @@ def _fallback_component(component: Mapping[str, Any], sold_quantity: object) -> 
     }
 
 
-__all__ = ["FixedBundlePickingProjection", "ProductRevisionReader", "SkuAllocationReader"]
+__all__ = [
+    "ComponentSpecProjector",
+    "FixedBundlePickingProjection",
+    "ProductRevisionReader",
+    "SkuAllocationReader",
+]
