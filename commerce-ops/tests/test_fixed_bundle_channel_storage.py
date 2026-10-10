@@ -413,7 +413,7 @@ def test_schema_36_and_37_scalar_plan_upgrade_remains_readable(tmp_path, monkeyp
     repo.create(plan)
     monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
     database.migrate()
-    assert database.schema_version() == 38
+    assert database.schema_version() == 39
     assert SQLiteListingPlanRepository(database).get("legacy-scalar") == plan
     conn = database.connect()
     try:
