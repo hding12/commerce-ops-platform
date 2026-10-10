@@ -10,12 +10,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core.v2 import ItemStatus, ProductStatus
-from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
+from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError, InvalidStateError, PermissionDeniedError
 from commerce_ops.application.product.sales_packaging import SalesPackagingService
+from commerce_ops.application.system.write_gate import WriteEnablePreconditions
 from commerce_ops.application.system.machine_identity import validate_scopes
 from commerce_ops.infrastructure.sqlite import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.sales_packaging import SQLiteSalesPackagingStore
+from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
 from commerce_ops.web import FixedUserAccessResolver, X_AUTHENTICATED_USER, X_CSRF_TOKEN, create_app
 from commerce_ops.web.security.machine import MACHINE_HOST, TRANSPORT_HEADER, TRANSPORT_VALUE
 
@@ -54,6 +56,21 @@ class ProductReader:
         return self.products.get((product_key, revision_id))
 
 
+class SkuAllocationReader:
+    def __init__(self, products):
+        self.products = products
+
+    def get_product_allocation(self, product_key):
+        product = next((item for (key, _revision), item in self.products.items() if key == product_key), None)
+        if product is None:
+            return None
+        assignments = tuple(
+            SimpleNamespace(variant_key=variant.variant_key, internal_sku=variant.variant_key)
+            for style in product.styles for variant in style.variants
+        )
+        return SimpleNamespace(product_key=product_key, assignments=assignments)
+
+
 class HeroReader:
     def __init__(self, items=()):
         self.items = tuple(items)
@@ -68,7 +85,7 @@ def _product(key="product-1", revision="rev-1", skus=("SKU-1",), *, units=1, sal
         fields["units_per_pack"] = SimpleNamespace(state=SimpleNamespace(value="value"), value=units)
     if sale_format is not None:
         fields["sale_format"] = SimpleNamespace(state=SimpleNamespace(value="value"), value=SimpleNamespace(code=sale_format))
-    variants = tuple(SimpleNamespace(status=ItemStatus.ACTIVE, sku=SimpleNamespace(internal_sku=sku)) for sku in skus)
+    variants = tuple(SimpleNamespace(status=ItemStatus.ACTIVE, variant_key=sku) for sku in skus)
     style = SimpleNamespace(status=ItemStatus.ACTIVE, variants=variants)
     return SimpleNamespace(product_key=key, status=ProductStatus.ACTIVE, fields=fields, styles=(style,), revision_id=revision)
 
@@ -109,6 +126,7 @@ def _service(db, products=None, *, gate=None, audit=None, heroes=()):
         store=SQLiteSalesPackagingStore(db, audit),
         metadata=Metadata(),
         products=ProductReader(products),
+        sku_allocations=SkuAllocationReader(products),
         hero_versions=HeroReader(heroes),
         write_lock=threading.RLock(),
         write_gate=gate or AllowGate(),
@@ -339,3 +357,45 @@ def test_machine_packaging_read_and_write_scopes_are_enforced_on_real_routes(tmp
         denied_read = client.get(path, headers=headers)
         assert denied_read.status_code == 403
         assert denied_read.json()["error"]["details"]["reason"] == "machine_scope_denied"
+
+
+def test_real_runtime_fixture_packaging_api_accepts_allocated_active_skus(tmp_path, monkeypatch):
+    monkeypatch.delenv("COMMERCE_OPS_DATA_ROOT", raising=False)
+    monkeypatch.delenv("COMMERCE_OPS_SECRETS_ROOT", raising=False)
+    from support.product_catalog_browser_fixture import build_fixture_runtime
+
+    runtime, app = build_fixture_runtime(data_root=str(tmp_path / "real-runtime-fixture"))
+    runtime.maintenance_gate.enable_writes(
+        ExecutionContext("dana", Source.CLI, frozenset(Capability)),
+        reason="synthetic packaging integration test",
+        event_id="evt-packaging-fixture-enable",
+        occurred_at=dt.datetime(2026, 10, 10, tzinfo=dt.timezone.utc),
+        preconditions=WriteEnablePreconditions(
+            migration_complete=True, migration_report_sha256="cd" * 32,
+            schema_current=True, data_root_verified=True, write_lock_verified=True,
+        ),
+    )
+    allocations = SQLiteSkuRegistryRepository(
+        runtime.database, clock=lambda: dt.datetime(2026, 10, 10, tzinfo=dt.timezone.utc),
+        write_guard=lambda: (_ for _ in ()).throw(InvalidStateError("read only")),
+    ).get_product_allocation("calzas-rojas")
+    assert allocations is not None
+    skus = [item.internal_sku for item in allocations.assignments]
+    assert len(skus) == 3
+    csrf = app.state.csrf.issue(actor="bob", host="testserver")
+    with TestClient(app, headers={X_AUTHENTICATED_USER: "bob"}) as client:
+        path = "/api/v1/products/calzas-rojas/sales-packagings"
+        response = client.put(path, headers={
+            X_CSRF_TOKEN: csrf, "Origin": "http://testserver", "Idempotency-Key": "real-fixture-packaging",
+        }, json={
+            "units_per_sale": 3, "internal_skus": skus, "hero_version_id": None,
+            "expected_version": 0, "expected_product_revision_id": "rev-calzas-2",
+            "base_unit_confirmed": True,
+        })
+        assert response.status_code == 200, response.text
+        listed = client.get(path)
+    assert listed.status_code == 200, listed.text
+    item = listed.json()["data"]["items"][0]
+    assert item["internal_skus"] == sorted(skus)
+    assert item["unit_basis_revision_id"] == "rev-calzas-2"
+    assert item["basis_evidence"]["source"] == "user_confirmation"

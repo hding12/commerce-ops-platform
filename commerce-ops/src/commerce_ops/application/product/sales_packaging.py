@@ -45,6 +45,10 @@ class HeroVersionReader(Protocol):
     def list(self, product_key: str) -> Sequence[object]: ...
 
 
+class SkuAllocationReader(Protocol):
+    def get_product_allocation(self, product_key: str) -> object | None: ...
+
+
 def _token(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip() or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
         raise InvalidArgumentError("invalid sales packaging field", details={"field": field, "reason": "invalid"})
@@ -82,7 +86,7 @@ def _unit_basis(product: object) -> tuple[bool, str | None]:
     return True, None
 
 
-def _active_product_skus(product: object) -> set[str]:
+def _active_product_variant_keys(product: object) -> set[str]:
     result: set[str] = set()
     if getattr(product, "status", None) is not ProductStatus.ACTIVE:
         return result
@@ -90,10 +94,9 @@ def _active_product_skus(product: object) -> set[str]:
         if getattr(style, "status", None) is not ItemStatus.ACTIVE:
             continue
         for variant in getattr(style, "variants", ()):
-            sku = getattr(variant, "sku", None)
-            internal_sku = getattr(sku, "internal_sku", None)
-            if getattr(variant, "status", None) is ItemStatus.ACTIVE and isinstance(internal_sku, str):
-                result.add(internal_sku)
+            variant_key = getattr(variant, "variant_key", None)
+            if getattr(variant, "status", None) is ItemStatus.ACTIVE and isinstance(variant_key, str):
+                result.add(variant_key)
     return result
 
 
@@ -106,6 +109,7 @@ class SalesPackagingService:
         store: SalesPackagingStore,
         metadata: RevisionMetadataRepository,
         products: ProductReader,
+        sku_allocations: SkuAllocationReader,
         hero_versions: HeroVersionReader,
         write_lock: Any,
         write_gate: MaintenanceWriteGate,
@@ -115,6 +119,7 @@ class SalesPackagingService:
         self._store = store
         self._metadata = metadata
         self._products = products
+        self._sku_allocations = sku_allocations
         self._heroes = hero_versions
         self._lock = write_lock
         self._gate = write_gate
@@ -177,7 +182,7 @@ class SalesPackagingService:
         self._gate.require_write_allowed(ctx, SAVE_OPERATION)
         metadata, product = self._load_product(key)
         self._require_revision(metadata.revision_id, expected_revision)
-        self._require_members(product, members)
+        self._require_members(key, product, members)
         self._require_hero(key, hero_id)
         existing = next((item for item in self._store.list(key) if item.get("packaging_id") == packaging_id), None) if packaging_id else None
         if packaging_id is not None and existing is None:
@@ -195,7 +200,7 @@ class SalesPackagingService:
             latest, current_product = self._load_product(key)
             self._require_revision(latest.revision_id, expected_revision)
             basis_evidence = self._basis_evidence(current_product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
-            self._require_members(current_product, members)
+            self._require_members(key, current_product, members)
             self._require_hero(key, hero_id)
             event = self._event(ctx, idem, SAVE_OPERATION, key, {"product_key": key, "packaging_id": packaging_id, "units_per_sale": units, "expected_version": version, "expected_product_revision_id": expected_revision, "unit_basis_evidence": basis_evidence}, now)
             result, replayed = self._store.save(
@@ -238,7 +243,7 @@ class SalesPackagingService:
         now = ensure_aware_datetime(self._clock(), field="occurred_at")
         if active:
             basis_evidence = self._basis_evidence(product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
-            self._require_members(product, members)
+            self._require_members(key, product, members)
         else:
             basis_evidence = existing.get("basis_evidence")
         fingerprint = _fingerprint({"actor": ctx.actor, "product_key": key, "packaging_id": packaging, "active": active, "expected_version": version, "expected_product_revision_id": expected_revision, "base_unit_confirmed": base_unit_confirmed})
@@ -248,7 +253,7 @@ class SalesPackagingService:
             self._require_revision(latest.revision_id, expected_revision)
             if active:
                 basis_evidence = self._basis_evidence(current_product, key, expected_revision, ctx, base_unit_confirmed, existing=existing, confirmed_at=now)
-                self._require_members(current_product, members)
+                self._require_members(key, current_product, members)
             event = self._event(ctx, idem, ACTIVE_OPERATION, packaging, {"product_key": key, "active": active, "expected_version": version, "expected_product_revision_id": expected_revision, "unit_basis_evidence": basis_evidence}, now)
             result, replayed = self._store.save(
                 action="set_active", packaging_id=packaging, product_key=key,
@@ -291,9 +296,20 @@ class SalesPackagingService:
         confirmed_at = ensure_aware_datetime(confirmed_at or self._clock(), field="confirmed_at")
         return {"basis": "one inventory unit represents one item", "source": "user_confirmation", "actor": context.actor, "product_revision_id": revision_id, "confirmed_at": confirmed_at.isoformat()}
 
-    @staticmethod
-    def _require_members(product: object, members: Sequence[str]) -> None:
-        active = _active_product_skus(product)
+    def _require_members(self, product_key: str, product: object, members: Sequence[str]) -> None:
+        active_variant_keys = _active_product_variant_keys(product)
+        allocation = self._sku_allocations.get_product_allocation(product_key)
+        if allocation is None:
+            active: set[str] = set()
+        else:
+            if getattr(allocation, "product_key", None) != product_key:
+                raise InvalidStateError("product SKU allocation is inconsistent", details={"reason": "sku_allocation_product_mismatch"})
+            active = {
+                assignment.internal_sku
+                for assignment in getattr(allocation, "assignments", ())
+                if getattr(assignment, "variant_key", None) in active_variant_keys
+                and isinstance(getattr(assignment, "internal_sku", None), str)
+            }
         if any(member not in active for member in members):
             raise InvalidArgumentError("sales packaging members must be active SKUs of this product", details={"field": "internal_skus", "reason": "sku_not_active_for_product"})
 
