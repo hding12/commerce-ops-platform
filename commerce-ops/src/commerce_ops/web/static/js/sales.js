@@ -84,31 +84,48 @@ function hasShipmentPackagingProjection(itemRows) {
     || itemRows.every((item) => item && Object.prototype.hasOwnProperty.call(item, "inventory_item"));
 }
 
-function shipmentBundlePickingItems(shipment, fallbackInventoryItems = []) {
-  const projected = Array.isArray(shipment?.bundle_picking) ? shipment.bundle_picking : [];
-  if (projected.length) return projected.map((line) => {
-    const components = Array.isArray(line?.components) ? line.components : [];
-    return {
-      ...line,
-      status: line?.debit_status,
-      bundle_debit_status: line?.debit_status,
-      bundle_product_key: line?.bundle_product_key,
-      cost_status: line?.cost_status || "unknown",
-      line_cost_amount: line?.line_cost_amount ?? null,
-      bundle_components: components,
-      bundle_facts: {
-        name: line?.bundle_name,
-        sold_quantity: line?.sold_quantity,
-        components: components.map((component) => ({
-          internal_sku: component?.internal_sku,
-          quantity: component?.quantity_per_set,
-        })),
-        component_costs: Array.isArray(line?.component_costs) ? line.component_costs : [],
-      },
-    };
-  });
-  return (Array.isArray(fallbackInventoryItems) ? fallbackInventoryItems : [])
-    .filter((item) => item?.bundle_facts && Array.isArray(item.bundle_facts.components));
+function shipmentBundlePickingItems(shipment, fallbackInventoryItems) {
+  if (Object.prototype.hasOwnProperty.call(shipment || {}, "bundle_picking")) {
+    const projected = shipment.bundle_picking;
+    if (!Array.isArray(projected) || !projected.every((line) =>
+      line && Array.isArray(line.components))) return null;
+    return projected.map((line) => {
+      const components = Array.isArray(line?.components) ? line.components : [];
+      return {
+        ...line,
+        status: line?.debit_status,
+        bundle_debit_status: line?.debit_status,
+        bundle_product_key: line?.bundle_product_key,
+        cost_status: line?.cost_status || "unknown",
+        line_cost_amount: line?.line_cost_amount ?? null,
+        bundle_components: components,
+        bundle_facts: {
+          name: line?.bundle_name,
+          sold_quantity: line?.sold_quantity,
+          components: components.map((component) => ({
+            internal_sku: component?.internal_sku,
+            quantity: component?.quantity_per_set,
+          })),
+          component_costs: Array.isArray(line?.component_costs) ? line.component_costs : [],
+        },
+      };
+    });
+  }
+  const rows = Array.isArray(shipment?.item_rows) ? shipment.item_rows : [];
+  if (rows.length && rows.every((row) => row && Object.prototype.hasOwnProperty.call(row, "inventory_item"))) {
+    const embedded = rows.map((row) => row.inventory_item)
+      .filter((item) => item?.bundle_facts && Array.isArray(item.bundle_facts.components));
+    if (embedded.length) return embedded;
+  }
+  if (Array.isArray(fallbackInventoryItems)) {
+    return fallbackInventoryItems.filter((item) => item?.bundle_facts && Array.isArray(item.bundle_facts.components));
+  }
+  return null;
+}
+
+function hasCompleteShipmentBundlePickingProjection(shipment) {
+  return hasShipmentPackagingProjection(shipment?.item_rows)
+    && shipmentBundlePickingItems(shipment) !== null;
 }
 
 function salesMergeRows(previous, incoming, idField) {
@@ -691,8 +708,9 @@ if (root) {
     return { ...shipment, item_rows: itemRows, _packaging_projections: projections };
   }
   async function hydratePickingPackaging(shipment, itemHost, unmatchedHost, statusNode) {
-    if (hasShipmentPackagingProjection(shipment.item_rows)) {
-      renderInventoryBundleLines(shipmentBundlePickingItems(shipment), unmatchedHost);
+    const projectedBundles = shipmentBundlePickingItems(shipment);
+    if (hasShipmentPackagingProjection(shipment.item_rows) && projectedBundles !== null) {
+      renderInventoryBundleLines(projectedBundles, unmatchedHost);
       statusNode.textContent = "";
       return;
     }
@@ -705,11 +723,11 @@ if (root) {
     itemHost.replaceChildren();
     renderItems(enriched.item_rows, itemHost, enriched._packaging_projections);
     unmatchedHost.replaceChildren();
-    const projectedBundles = shipmentBundlePickingItems(enriched);
-    if (projectedBundles.length) renderInventoryBundleLines(projectedBundles, unmatchedHost);
+    const resolvedBundles = shipmentBundlePickingItems(enriched);
+    if (resolvedBundles !== null) renderInventoryBundleLines(resolvedBundles, unmatchedHost);
     for (const { orderId, order } of details) {
       if (order) renderInventoryPackLines(order.inventory_status?.items, order.item_rows, unmatchedHost, orderId);
-      if (order && !projectedBundles.length) {
+      if (order && resolvedBundles === null) {
         renderInventoryBundleLines(shipmentBundlePickingItems(null, order.inventory_status?.items), unmatchedHost);
       }
     }
@@ -2072,5 +2090,6 @@ if (root) {
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
   exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
-  shipmentBundlePickingItems, salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
+  shipmentBundlePickingItems, hasCompleteShipmentBundlePickingProjection,
+  salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
 };

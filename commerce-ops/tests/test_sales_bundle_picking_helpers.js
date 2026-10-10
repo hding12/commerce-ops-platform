@@ -4,6 +4,7 @@ const {
   salesBundleCostText,
   salesBundleComponentText,
   shipmentBundlePickingItems,
+  hasCompleteShipmentBundlePickingProjection,
 } = require("../src/commerce_ops/web/static/js/sales.js");
 
 assert.equal(salesBundleDebitText("applied", 6), "已扣库 6 件");
@@ -32,3 +33,22 @@ const fallbackPicking = shipmentBundlePickingItems(null, [{
   bundle_components: [{ internal_sku: "SKU-C", quantity_per_set: 3, issue_quantity: 3 }],
 }]);
 assert.deepEqual(fallbackPicking[0].bundle_components.map((component) => component.internal_sku), ["SKU-C"]);
+
+const itemRowsWithoutBundleProjection = {
+  item_rows: [{ item_id: "BUNDLE-3", inventory_item: { item_id: "BUNDLE-3" } }],
+};
+assert.equal(hasCompleteShipmentBundlePickingProjection(itemRowsWithoutBundleProjection), false,
+  "item-row inventory projections without bundle facts must continue to order-detail fallback");
+assert.equal(shipmentBundlePickingItems(itemRowsWithoutBundleProjection), null);
+
+const itemRowsWithBundleFacts = {
+  item_rows: [{
+    item_id: "BUNDLE-4",
+    inventory_item: {
+      bundle_facts: { name: "Pack mixto", sold_quantity: 1, components: [{ internal_sku: "SKU-D", quantity: 2 }] },
+      bundle_components: [{ internal_sku: "SKU-D", quantity_per_set: 2, issue_quantity: 2 }],
+    },
+  }],
+};
+assert.equal(hasCompleteShipmentBundlePickingProjection(itemRowsWithBundleFacts), true);
+assert.deepEqual(shipmentBundlePickingItems(itemRowsWithBundleFacts)[0].bundle_components.map((component) => component.internal_sku), ["SKU-D"]);
