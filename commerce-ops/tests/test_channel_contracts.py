@@ -530,6 +530,8 @@ def test_plan_member_positive_ints_and_units_per_sale() -> None:
 
 
 def test_fixed_bundle_plan_member_identity_inventory_and_public_round_trip() -> None:
+    hero_sha = "a" * 64
+    detail_sha = "b" * 64
     member = ch.PlanMember(
         internal_sku=None,
         variant_key=None,
@@ -539,6 +541,8 @@ def test_fixed_bundle_plan_member_identity_inventory_and_public_round_trip() -> 
         components=(BundleComponent("sku-a", 1), BundleComponent("sku-b", 2)),
         packaging_kind="fixed_bundle",
         packaging_name="Pack rojo surtido",
+        hero_sha256=hero_sha,
+        detail_sha256s=(detail_sha,),
     )
     assert member.packaging_kind == "fixed_bundle"
     assert member.sale_key == "bundle-red-mixed-3"
@@ -557,6 +561,8 @@ def test_fixed_bundle_plan_member_identity_inventory_and_public_round_trip() -> 
         {"internal_sku": "sku-a", "quantity": 1},
         {"internal_sku": "sku-b", "quantity": 2},
     ]
+    assert public_member["hero_sha256"] == hero_sha
+    assert public_member["detail_sha256s"] == [detail_sha]
 
 
 def test_plan_member_reads_legacy_public_document() -> None:
@@ -630,6 +636,14 @@ def test_fixed_bundle_plan_rejects_invalid_identity_components_and_mixing() -> N
             components=(BundleComponent("sku-a", 2),),
             packaging_kind="fixed_bundle", packaging_name="Pack",
         )
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", components=components,
+                      packaging_kind="fixed_bundle", packaging_name="Pack",
+                      hero_sha256="not-a-sha")
+    with pytest.raises(InvalidArgumentError):
+        ch.PlanMember(None, None, 15990, sale_identity="bundle", components=components,
+                      packaging_kind="fixed_bundle", packaging_name="Pack",
+                      hero_sha256="a" * 64, detail_sha256s=("a" * 64,))
 
 
 def test_plan_stale_blocks_confirm_and_reasons() -> None:

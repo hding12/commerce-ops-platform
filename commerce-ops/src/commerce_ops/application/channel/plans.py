@@ -177,10 +177,24 @@ class PlanMember:
     components: tuple[BundleComponent, ...] = ()
     packaging_kind: str = PACKAGING_KIND_UNIFORM
     packaging_name: str | None = None
+    hero_sha256: str | None = None
+    detail_sha256s: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         kind = normalize_packaging_kind(self.packaging_kind)
         components = normalize_bundle_components(self.components)
+        if isinstance(self.detail_sha256s, (str, bytes)) or not isinstance(self.detail_sha256s, Sequence):
+            raise _invalid("detail_sha256s", "invalid_type", "detail sha256 values must be a sequence")
+        detail_sha256s = tuple(clean_identity_token(item, field="detail_sha256s").lower() for item in self.detail_sha256s)
+        if any(_SHA256_RE.fullmatch(item) is None for item in detail_sha256s):
+            raise _invalid("detail_sha256s", "invalid_sha256", "detail sha256 values must be 64 lowercase hex characters")
+        if len(detail_sha256s) != len(set(detail_sha256s)):
+            raise _invalid("detail_sha256s", "duplicate_sha256", "detail sha256 values must not repeat")
+        hero_sha256 = None
+        if self.hero_sha256 is not None:
+            hero_sha256 = clean_identity_token(self.hero_sha256, field="hero_sha256").lower()
+            if _SHA256_RE.fullmatch(hero_sha256) is None:
+                raise _invalid("hero_sha256", "invalid_sha256", "hero sha256 must be 64 lowercase hex characters")
         if components and kind == PACKAGING_KIND_UNIFORM:
             raise _invalid("packaging_kind", "kind_components_mismatch", "components require packaging_kind=fixed_bundle")
         if kind == PACKAGING_KIND_FIXED_BUNDLE:
@@ -196,8 +210,10 @@ class PlanMember:
             if configured_units not in (1, units):
                 raise _invalid("units_per_sale", "component_total_mismatch", "units_per_sale must equal the bundle component total")
             packaging_name = clean_required_free_text(self.packaging_name, field="packaging_name")
+            if hero_sha256 is not None and hero_sha256 in detail_sha256s:
+                raise _invalid("detail_sha256s", "hero_detail_overlap", "hero and detail media must be distinct")
         else:
-            if components or self.sale_identity is not None or self.packaging_name is not None:
+            if components or self.sale_identity is not None or self.packaging_name is not None or hero_sha256 is not None or detail_sha256s:
                 raise _invalid("components", "uniform_bundle_fields", "uniform members must not carry fixed bundle identity or components")
             sale_identity = None
             packaging_name = None
@@ -224,6 +240,8 @@ class PlanMember:
         object.__setattr__(self, "components", components)
         object.__setattr__(self, "packaging_kind", kind)
         object.__setattr__(self, "packaging_name", packaging_name)
+        object.__setattr__(self, "hero_sha256", hero_sha256)
+        object.__setattr__(self, "detail_sha256s", detail_sha256s)
 
     @property
     def sale_key(self) -> str:
@@ -268,6 +286,8 @@ class PlanMember:
                 "components": components_to_public(self.components),
                 "packaging_kind": self.packaging_kind,
                 "packaging_name": self.packaging_name,
+                "hero_sha256": self.hero_sha256,
+                "detail_sha256s": list(self.detail_sha256s),
             })
         return document
 
@@ -298,6 +318,8 @@ class PlanMember:
             components=components,
             packaging_kind=value.get("packaging_kind", PACKAGING_KIND_UNIFORM),
             packaging_name=value.get("packaging_name"),
+            hero_sha256=value.get("hero_sha256"),
+            detail_sha256s=value.get("detail_sha256s", ()),
         )
 
 
@@ -973,7 +995,15 @@ class ListingPlan:
                 "payload schema version must match the plan schema version",
                 details={"field": "payload_schema_version", "reason": "schema_mismatch"},
             )
-        if not self.hero_version_refs:
+        fixed_bundle = self.members[0].packaging_kind == PACKAGING_KIND_FIXED_BUNDLE
+        if fixed_bundle:
+            member = self.members[0]
+            if member.hero_sha256 is None or not member.detail_sha256s:
+                raise InvalidArgumentError(
+                    "fixed bundle confirmation requires a hero and at least one detail image",
+                    details={"field": "media", "reason": "fixed_bundle_media_incomplete"},
+                )
+        elif not self.hero_version_refs:
             raise InvalidArgumentError(
                 "confirm requires at least one hero image version",
                 details={"field": "hero_version_refs", "reason": "empty"},
