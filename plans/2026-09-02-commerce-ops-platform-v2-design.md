@@ -285,7 +285,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 ### 7.5 seller_sku 与渠道标识
 
-- 默认等于 `internal_sku`；映射按 `(channel_account_key, internal_sku)` 独立保存。
+- 默认等于 `internal_sku`；历史映射按 `(channel_account_key, internal_sku)` 保留。2026-10-10 批准新增销售包装维度：新包装 seller_sku 按账号、实物 SKU、包装身份隔离，不修改实物 SKU 或旧渠道标识；见 [销售包装实施合同](2026-10-10-sales-packaging.md)。
 - 接入历史店铺或渠道格式受限时允许覆盖；首次成功发布后锁定；后续修改走渠道更新计划与审计，不能直接改库。
 - `seller_sku` 变化不影响内部库存、成本与商品身份；Listing Member 同时记录 `internal_sku`、`seller_sku`、`external_variant_id`。
 
@@ -293,6 +293,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 
 - 每个 Listing Plan 的 SKU 明细中记录 `units_per_sale`，默认 `1`、用户确定性填写；AI 不得填写/修改。
 - N 件装不创建新包装 SKU；冻结进已确认计划与最终请求载荷；修改包装数量必须克隆为新草稿。
+- 2026-10-10 批准商品销售包装配置：同商品同件数唯一、适用实物 SKU 明确、独立绑定已有主图版本；一次计划一种包装，冻结配置身份/版本。售价按账号、实物 SKU、包装隔离且发布时手填，不复用另一包装价格。库存账号汇总保留基础件数，链接明细携带包装换算；订单保存确认时组成与成交有效单件成本，不改历史。
 - 页面同时显示“销售份数”与“占用基础库存件数”；渠道可售份数 = `floor(可分配基础库存 / units_per_sale)`；库存分配与安全校验使用基础件数。
 
 ### 7.7 商品生命周期（停售 / 归档）
