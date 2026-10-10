@@ -1618,7 +1618,9 @@ def _execute_product_listings(
                         or plan.channel_account_key != listing.channel_account_key
                         or plan.source_revision_id != listing.source_revision_id):
                     raise _invalid_state()
-                if plan.status is ListingPlanStatus.CONFIRMED and plan.frozen_payload is not None:
+                # Confirmed snapshots retain their frozen evidence after later price or
+                # cancellation state changes; keep historic published rows attributable.
+                if plan.status is not ListingPlanStatus.DRAFT and plan.frozen_payload is not None:
                     plan_by_sale_key = {member.sale_key: member for member in plan.members}
                     frozen_members = []
                     for listing_member in listing.members:

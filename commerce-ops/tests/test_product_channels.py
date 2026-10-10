@@ -104,13 +104,16 @@ def test_product_api_projects_each_listing_member_from_confirmed_multi_member_pl
     """one_listing_per_sku stores one member per Listing but shares a frozen multi-member Plan."""
     store = FakeChannelStore().seed(make_account())
     plan_members = (make_member("SKU-A"), make_member("SKU-B"))
-    confirm_scenario(
+    result, _ = confirm_scenario(
         store,
         ctx_for(Role.VIEWER),
         plan_id="plan-product-multi-sku",
         mode=ListingMode.ONE_LISTING_PER_SKU,
         members=plan_members,
     )
+    # A later partial cancellation changes plan status but retains the confirmed
+    # immutable payload/member evidence for already-created Listings.
+    store.save_plan(result.plan.cancel(reason="synthetic partial cancellation", by="publisher", at=result.plan.updated_at, partial=True))
 
     response = _execute_product_listings(
         ChannelQueryService(store=store),

@@ -312,6 +312,43 @@ export function isOpaqueToken(value) {
   return typeof value === "string" && OPAQUE_TOKEN_RE.test(value);
 }
 
+/** Bundle images are usable only when the package read model confirms the full image set. */
+export function fixedBundleMediaReady(packaging) {
+  if (!packaging || packaging.kind !== "fixed_bundle"
+      || packaging.publish_readiness?.ready !== true
+      || !SHA256_RE.test(packaging.hero_sha256 || "")
+      || !Array.isArray(packaging.detail_sha256s) || packaging.detail_sha256s.length < 1) return false;
+  const refs = [packaging.hero_sha256, ...packaging.detail_sha256s];
+  return refs.every((sha) => typeof sha === "string" && SHA256_RE.test(sha))
+    && new Set(refs).size === refs.length;
+}
+
+export function fixedBundleComponentLabel(component, options = []) {
+  const option = Array.isArray(options)
+    ? options.find((row) => row?.internal_sku === component?.internal_sku) : null;
+  const style = option?.style_name || option?.style_key || "款式待核对";
+  const color = option?.dimensions?.color || option?.dimensions?.COLOR || "颜色待核对";
+  const size = option?.dimensions?.size || option?.dimensions?.SIZE || "尺码待核对";
+  return `${style} · ${color} · ${size}`;
+}
+
+/** Return only dimensions shared by every physical component; never select the first SKU's value. */
+export function sharedBundleDimensionFacts(components, options) {
+  if (!Array.isArray(components) || components.length === 0 || !Array.isArray(options)) return {};
+  const selected = components.map((component) => options.find((option) =>
+    option?.internal_sku === component?.internal_sku));
+  if (selected.some((option) => !option)) return {};
+  const facts = {};
+  for (const [key, dimension] of [["color", "color"], ["size", "size"]]) {
+    const values = selected.map((option) => {
+      const value = option.dimensions?.[dimension] || option.dimensions?.[dimension.toUpperCase()];
+      return typeof value === "string" && value.trim() ? value.trim() : "";
+    });
+    if (values[0] && values.every((value) => value === values[0])) facts[key] = values[0];
+  }
+  return facts;
+}
+
 /** 正整数输入校验（售价/数量/units_per_sale）：返回 {ok,message,value}。 */
 export function parsePositiveInt(value) {
   if (typeof value === "number") {
@@ -3449,9 +3486,9 @@ async function initPlanPage() {
 
   function componentDescription(packaging) {
     if (!packaging || !Array.isArray(packaging.components)) return "";
-    return packaging.components.map((component) =>
-      `${component.quantity} × ${component.internal_sku}`,
-    ).join("；");
+    return packaging.components.map((component) => {
+      return `${component.quantity} × ${fixedBundleComponentLabel(component, state.options)}（${component.internal_sku}）`;
+    }).join("；");
   }
 
   function paintPackagingSelector() {
@@ -3559,6 +3596,7 @@ async function initPlanPage() {
       } else state.heroRef = packaging.hero_version_id || state.heroRef;
     }
     paintPackagingSelector();
+    if (Array.isArray(state.categorySchema) && state.categorySchema.length) autoFillAttributesFromProduct();
     if (state.step === 2) paintCategoryAttributes($("category-attributes"));
     paintContent();
     if (state.step >= 3) syncStep3Rows();
@@ -3978,14 +4016,17 @@ async function initPlanPage() {
     const fixed = isFixedBundle()
       ? (activeFixed || (savedFixed && {
         ...savedFixed, version: state.packagingVersion,
+        name: savedFixed.packaging_name,
         units_per_sale: Number(savedFixed.units || state.packagingUnits || 0),
         hero_sha256: savedFixed.hero_sha256, detail_sha256s: savedFixed.detail_sha256s,
       })) : null;
     const modeSet = $("plan-mode-set")?.closest(".block");
     const heroBlock = $("plan-hero-block");
     const bundlePreview = $("plan-fixed-bundle-preview");
+    const memberHead = $("plan-members-body")?.closest("table")?.querySelector("thead");
     if (modeSet) modeSet.hidden = Boolean(fixed);
     if (heroBlock) heroBlock.hidden = Boolean(fixed);
+    if (memberHead) memberHead.hidden = Boolean(fixed);
     if (bundlePreview) {
       bundlePreview.hidden = !fixed;
       clearNode(bundlePreview);
@@ -3996,10 +4037,21 @@ async function initPlanPage() {
         for (const component of fixed.components || []) {
           list.append(el("li", {}, [
             el("strong", { text: `${component.quantity} 件` }),
-            el("span", { class: "mono", text: component.internal_sku }),
+            el("span", { text: fixedBundleComponentLabel(component, state.options) }),
+            el("small", { class: "mono muted", text: `内部 SKU：${component.internal_sku}` }),
           ]));
         }
         bundlePreview.append(list);
+        const componentDimensionsDiffer = ["color", "size"].some((dimension) => {
+          const values = (fixed.components || []).map((component) => {
+            const option = state.options.find((row) => row.internal_sku === component.internal_sku);
+            const value = option?.dimensions?.[dimension] || option?.dimensions?.[dimension.toUpperCase()];
+            return typeof value === "string" ? value.trim() : "";
+          });
+          return values.some((value) => value !== values[0]);
+        });
+        if (componentDimensionsDiffer) bundlePreview.append(el("p", { class: "hint attr-unfilled", role: "status",
+          text: "组成包含不同颜色或尺码；系统只会预填所有组成共有的属性，不会用首个 SKU 代表整套。请确认类目级属性确实描述整套；平台必填项若无法合法表达，校验会阻断发布。" }));
         const gallery = el("div", { class: "fixed-bundle-gallery", "aria-label": "固定组合图片" });
         const hashes = [
           ...(SHA256_RE.test(fixed.hero_sha256 || "") ? [{ sha: fixed.hero_sha256, label: "组合主图" }] : []),
@@ -4025,7 +4077,7 @@ async function initPlanPage() {
             el("span", { class: "muted", text: ` · ${componentDescription(fixed)}` }),
           ]),
         ]));
-        if (hint) hint.textContent = "本计划只发布一个固定组合成员；组件以实际 SKU 数量记入库存占用，不拆成多个销售行。";
+        if (hint) hint.textContent = "本计划只创建一条组合销售行；每套组成均为商品库中已有规格，不会新增实物 SKU。";
         state.selected = [{
           ...(state.selected[0] || {}), internal_sku: null, variant_key: null,
           sale_identity: fixed.sale_identity || `id-v${fixed.version}`, packaging_kind: "fixed_bundle",
@@ -4194,9 +4246,15 @@ async function initPlanPage() {
   function contentIssues() {
     const issues = [];
     if (state.selected.length === 0) issues.push("请至少选择一个成员 SKU");
-    if (!state.heroRef) issues.push("请选择一个就绪主图版本");
-    if (state.packagingId && !state.packagings.some((item) => item.packaging_id === state.packagingId && item.hero_version_id === state.heroRef)) {
-      issues.push("销售包装未绑定有效主图，请先到商品销售包装补图");
+    if (isFixedBundle()) {
+      const packaging = selectedPackaging();
+      if (!packaging) issues.push("当前固定组合配置不可用或版本已变化，请刷新后重新选择组合");
+      else if (!fixedBundleMediaReady(packaging)) issues.push("固定组合必须有一张有效主图和至少一张详情图，并且图片状态就绪");
+    } else {
+      if (!state.heroRef) issues.push("请选择一个就绪主图版本");
+      if (state.packagingId && !state.packagings.some((item) => item.packaging_id === state.packagingId && item.hero_version_id === state.heroRef)) {
+        issues.push("销售包装未绑定有效主图，请先到商品销售包装补图");
+      }
     }
     if (!state.category) issues.push("请从官方候选中选择类目");
     const missingAttrs = requiredAttributeIssues();
@@ -5317,12 +5375,22 @@ async function initPlanPage() {
   function autoFillAttributesFromProduct() {
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return;
     const facts = Object.assign({}, productFactsOf(state.workspace));
-    for (const option of state.options) {
-      const values = option && option.dimensions && typeof option.dimensions === "object"
-        ? option.dimensions : {};
-      for (const key of ["color", "size"]) {
-        const value = typeof values[key] === "string" ? values[key].trim() : "";
-        if (value && !facts[key] && !isPlaceholderFact(value)) facts[key] = value;
+    if (isFixedBundle()) {
+      // COLOR/SIZE are variant facts; for a bundle only the intersection shared by
+      // every configured component can safely become a single-listing attribute.
+      delete facts.color;
+      delete facts.size;
+      const packaging = selectedPackaging();
+      const components = packaging?.components || state.selected[0]?.components || [];
+      Object.assign(facts, sharedBundleDimensionFacts(components, state.options));
+    } else {
+      for (const option of state.options) {
+        const values = option && option.dimensions && typeof option.dimensions === "object"
+          ? option.dimensions : {};
+        for (const key of ["color", "size"]) {
+          const value = typeof values[key] === "string" ? values[key].trim() : "";
+          if (value && !facts[key] && !isPlaceholderFact(value)) facts[key] = value;
+        }
       }
     }
     const productKey = state.targetProductKey
@@ -5952,7 +6020,9 @@ async function initPlanPage() {
     const host = el("section", { class: "size-grid-section", "aria-label": "尺码表设置" });
     const required = attr?.required || state.sizeGrids.required;
     host.append(el("h4", { text: `尺码表${required ? " · 必填" : " · 按类目发布条件填写"}` }),
-      el("p", { class: "hint muted", text: "整个商品使用一张尺码表，每个 SKU 对应其中一行。已有 SKU 只需关联对应尺码，不必新增或归档。填写已有 ID 后加载，或留空查询可用表；先核对性别等商品属性。" }));
+      el("p", { class: "hint muted", text: isFixedBundle()
+        ? "固定组合是一条销售成员，不会按尺码表扩展实物 SKU。若所选类目要求一个尺码行代表整套，请提供整套适用的官方值；无法合法表达时平台校验会阻断。"
+        : "整个商品使用一张尺码表，每个 SKU 对应其中一行。已有 SKU 只需关联对应尺码，不必新增或归档。填写已有 ID 后加载，或留空查询可用表；先核对性别等商品属性。" }));
     const manageUrl = new URL("/channel/size-grids/new", window.location.origin);
     if (state.targetAccountKey) manageUrl.searchParams.set("channel_account_key", state.targetAccountKey);
     if (state.targetProductKey) manageUrl.searchParams.set("product_key", state.targetProductKey);
@@ -6008,10 +6078,14 @@ async function initPlanPage() {
       else host.append(el("p", { class: "hint", text: "未查到可用尺码表，请核对 ID、类目和性别。" }));
       const grid = selectedSizeGrid();
       if (grid) {
-        const selected = new Set(state.selected.map(item => item.internal_sku));
-        const groups = new Set(state.options.filter(option => selected.has(option.internal_sku)).map(option => JSON.stringify([option.style_key, option.dimensions?.color || ""])));
-        host.append(el("p", { class: "hint", text: `${grid.name} · ${grid.rows.map(row => row.size).join(" / ")}。${groups.size} 组颜色 × ${grid.rows.length} 个尺码 = ${groups.size * grid.rows.length} 个目标 SKU；保存前可取消不销售的尺码。` }));
-        if (caps.canWrite && !state.confirmed) {
+        if (isFixedBundle()) {
+          host.append(el("p", { class: "hint", text: `${grid.name} · ${grid.rows.map(row => row.size).join(" / ")}。固定组合不会生成目标尺码 SKU。` }));
+        } else {
+          const selected = new Set(state.selected.map(item => item.internal_sku));
+          const groups = new Set(state.options.filter(option => selected.has(option.internal_sku)).map(option => JSON.stringify([option.style_key, option.dimensions?.color || ""])));
+          host.append(el("p", { class: "hint", text: `${grid.name} · ${grid.rows.map(row => row.size).join(" / ")}。${groups.size} 组颜色 × ${grid.rows.length} 个尺码 = ${groups.size * grid.rows.length} 个目标 SKU；保存前可取消不销售的尺码。` }));
+        }
+        if (!isFixedBundle() && caps.canWrite && !state.confirmed) {
           host.append(button("设置销售尺码", "button-ghost", () => { void openSizeExpansion(); }));
           if (grid.rows.length === 1) {
             const unlinked = state.selected.filter(member => {

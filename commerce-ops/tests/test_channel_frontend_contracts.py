@@ -640,6 +640,30 @@ out.fixedBundleDraftRejects = (() => {
     return false;
   } catch { return true; }
 })();
+const bundleMediaSha = "a".repeat(64);
+out.fixedBundleRules = {
+  mediaReady: m.fixedBundleMediaReady({ kind: "fixed_bundle", publish_readiness: { ready: true },
+    hero_sha256: bundleMediaSha, detail_sha256s: ["b".repeat(64)] }),
+  mediaMissingDetail: m.fixedBundleMediaReady({ kind: "fixed_bundle", publish_readiness: { ready: true },
+    hero_sha256: bundleMediaSha, detail_sha256s: [] }),
+  mediaNotReady: m.fixedBundleMediaReady({ kind: "fixed_bundle", publish_readiness: { ready: false },
+    hero_sha256: bundleMediaSha, detail_sha256s: ["b".repeat(64)] }),
+  sharedDimensions: m.sharedBundleDimensionFacts([
+    { internal_sku: "SKU-A", quantity: 2 }, { internal_sku: "SKU-B", quantity: 1 },
+  ], [
+    { internal_sku: "SKU-A", dimensions: { color: "Negro", size: "S" } },
+    { internal_sku: "SKU-B", dimensions: { color: "Rojo", size: "M" } },
+  ]),
+  sharedDimensionOnly: m.sharedBundleDimensionFacts([
+    { internal_sku: "SKU-A", quantity: 2 }, { internal_sku: "SKU-C", quantity: 1 },
+  ], [
+    { internal_sku: "SKU-A", dimensions: { color: "Negro", size: "S" } },
+    { internal_sku: "SKU-C", dimensions: { color: "Negro", size: "M" } },
+  ]),
+  componentLabel: m.fixedBundleComponentLabel({ internal_sku: "SKU-A" }, [
+    { internal_sku: "SKU-A", style_name: "Calza deportiva", dimensions: { color: "Negro", size: "S" } },
+  ]),
+};
 out.packageDraftThrows = (() => {
   const r = {};
   const base = { packaging_id: "pkg-5", packaging_version: 2 };
@@ -1491,6 +1515,14 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     }]
     assert fixed["hero_version_refs"] == []
     assert facts["fixedBundleDraftRejects"] is True
+    assert facts["fixedBundleRules"] == {
+        "mediaReady": True,
+        "mediaMissingDetail": False,
+        "mediaNotReady": False,
+        "sharedDimensions": {},
+        "sharedDimensionOnly": {"color": "Negro"},
+        "componentLabel": "Calza deportiva · Negro · S",
+    }
     assert facts["packageDraftThrows"] == {"missingVersion": True, "singleUnit": True}
     assert facts["packagePriceBody"] == {
         "channel_account_key": "acct-1", "internal_sku": "SKU-1", "amount": 23990,
