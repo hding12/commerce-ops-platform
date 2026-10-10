@@ -33,7 +33,11 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import dataclasses
+import json
+import shutil
+import subprocess
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from collections.abc import Sequence
 
@@ -1119,7 +1123,7 @@ def test_packaging_plan_persists_deterministic_buyer_facing_copy() -> None:
     assert clear_error.value.details["reason"] == "packaging_label_not_cleared"
 
 
-def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None:
+def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path: Path) -> None:
     hero_sha, detail_sha = "a" * 64, "b" * 64
     components = (BundleComponent("sku-blue-m", 2), BundleComponent("sku-red-s", 1))
     package = {
@@ -1160,9 +1164,46 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
         store=store, write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
         fixed_bundle_labels=BundleLabels(),
     )
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node unavailable for fixed-bundle browser-to-Application identity check")
+    channel_js = tmp_path / "channel.mjs"
+    channel_js.write_bytes((
+        Path(__file__).resolve().parents[1] / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
+    ).read_bytes())
+    driver = tmp_path / "bundle_member.mjs"
+    driver.write_text(
+        "import * as m from './channel.mjs';\n"
+        "const dto = {kind:'fixed_bundle', packaging_id:'bundle-7', version:4, name:'Pack mixto', "
+        "units_per_sale:3, components:[{internal_sku:'sku-blue-m',quantity:2},"
+        "{internal_sku:'sku-red-s',quantity:1}]};\n"
+        "const member = m.fixedBundleMemberFromPackaging(dto,{price:'27990',qty:'2'});\n"
+        "const body = m.planDraftBody({channel_account_key:'ml-main-01', product_key:'prod-1', "
+        "source_revision_id:'rev-9', listing_mode:'one_listing_per_sku', packaging_id:dto.packaging_id, "
+        "packaging_version:dto.version, hero_version_refs:[], members:[{...member, price_clp:member.price, "
+        "publish_quantity:member.qty, units_per_sale:member.units}], content:{category_id:'MLC1051', "
+        "title:'Pack mixto', description:'', attributes:{}}});\n"
+        "console.log(JSON.stringify({dto,body}));\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    browser_result = json.loads(proc.stdout)
+    assert "sale_identity" not in browser_result["dto"]
+    browser_member = browser_result["body"]["members"][0]
+    assert browser_member["sale_identity"] == "bundle-7-v4"
+    browser_components = tuple(
+        BundleComponent(item["internal_sku"], item["quantity"])
+        for item in browser_member["components"]
+    )
+    assert browser_components == components
     client_member = ch.PlanMember(
-        internal_sku=None, variant_key=None, price_clp=27990, publish_quantity=2,
-        units_per_sale=3, sale_identity="bundle-7-v4", components=components,
+        internal_sku=browser_member["internal_sku"], variant_key=browser_member["variant_key"],
+        price_clp=27990, publish_quantity=2,
+        # The browser builds identity/components from a query DTO without sale_identity;
+        # Application independently reassigns both from its trusted configuration.
+        units_per_sale=browser_member["units_per_sale"], sale_identity=browser_member["sale_identity"],
+        components=browser_components,
         packaging_kind="fixed_bundle", packaging_name="Pack mixto",
     )
     editor = ctx_for(Role.EDITOR)

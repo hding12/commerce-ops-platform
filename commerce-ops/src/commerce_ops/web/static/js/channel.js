@@ -323,6 +323,29 @@ export function fixedBundleMediaReady(packaging) {
     && new Set(refs).size === refs.length;
 }
 
+/** Build the stable sale identity from the trusted packaging DTO identity/version. */
+export function fixedBundleSaleIdentity(packaging) {
+  if (!packaging || !isOpaqueToken(packaging.packaging_id)
+      || !Number.isInteger(packaging.version) || packaging.version < 1) {
+    throw new Error("固定组合配置身份无效，请刷新包装后重试");
+  }
+  return `${packaging.packaging_id}-v${packaging.version}`;
+}
+
+/** Create the sole sale member from the trusted package response (which has no sale_identity). */
+export function fixedBundleMemberFromPackaging(packaging, previous = {}) {
+  return {
+    ...previous,
+    internal_sku: null,
+    variant_key: null,
+    sale_identity: fixedBundleSaleIdentity(packaging),
+    packaging_kind: "fixed_bundle",
+    packaging_name: packaging.name,
+    components: packaging.components.map(({ internal_sku, quantity }) => ({ internal_sku, quantity })),
+    units: String(packaging.units_per_sale),
+  };
+}
+
 export function fixedBundleComponentLabel(component, options = []) {
   const option = Array.isArray(options)
     ? options.find((row) => row?.internal_sku === component?.internal_sku) : null;
@@ -723,7 +746,9 @@ export function planDraftBody({
           units_per_sale: units.value,
         };
         if (m.packaging_kind === "fixed_bundle") {
-          if (!isOpaqueToken(m.sale_identity) || typeof m.packaging_name !== "string"
+          const expectedSaleIdentity = fixedBundleSaleIdentity({ packaging_id, version: packaging_version });
+          if ((m.sale_identity !== undefined && m.sale_identity !== expectedSaleIdentity)
+              || typeof m.packaging_name !== "string"
               || !m.packaging_name.trim() || !Array.isArray(m.components) || m.components.length === 0) {
             throw new Error("固定组合配置不完整，请刷新包装后重新选择");
           }
@@ -737,7 +762,7 @@ export function planDraftBody({
           row.internal_sku = null;
           row.variant_key = null;
           row.packaging_kind = "fixed_bundle";
-          row.sale_identity = m.sale_identity;
+          row.sale_identity = expectedSaleIdentity;
           row.components = components;
           row.packaging_name = m.packaging_name.trim();
         } else {
@@ -3564,10 +3589,7 @@ async function initPlanPage() {
     if (allowed) state.options = state.options.filter((option) => allowed.has(option.internal_sku));
     if (resetValues) {
       state.selected = fixedBundle ? [{
-        internal_sku: null, variant_key: null, sale_identity: `id-v${packaging.version}`,
-        packaging_kind: "fixed_bundle", packaging_name: packaging.name,
-        components: packaging.components.map(({ internal_sku, quantity }) => ({ internal_sku, quantity })),
-        price: "", qty: "1", units: String(packaging.units_per_sale),
+        ...fixedBundleMemberFromPackaging(packaging), price: "", qty: "1",
       }] : state.options.map((option) => ({
         internal_sku: option.internal_sku, variant_key: option.variant_key, variant_id: option.variant_id,
         price: "", qty: "1", units: String(packaging?.units_per_sale || 1),
@@ -3585,11 +3607,8 @@ async function initPlanPage() {
       for (const member of state.selected) member.units = String(packaging.units_per_sale);
       if (fixedBundle) {
         state.selected = [{
-          internal_sku: null, variant_key: null, sale_identity: `id-v${packaging.version}`,
-          packaging_kind: "fixed_bundle", packaging_name: packaging.name,
-          components: packaging.components.map(({ internal_sku, quantity }) => ({ internal_sku, quantity })),
+          ...fixedBundleMemberFromPackaging(packaging),
           price: state.selected[0]?.price || "", qty: state.selected[0]?.qty || "1",
-          units: String(packaging.units_per_sale),
         }];
         state.modeValue = "one_listing_per_sku";
         state.heroRef = "";
@@ -4079,10 +4098,7 @@ async function initPlanPage() {
         ]));
         if (hint) hint.textContent = "本计划只创建一条组合销售行；每套组成均为商品库中已有规格，不会新增实物 SKU。";
         state.selected = [{
-          ...(state.selected[0] || {}), internal_sku: null, variant_key: null,
-          sale_identity: fixed.sale_identity || `id-v${fixed.version}`, packaging_kind: "fixed_bundle",
-          packaging_name: fixed.name || fixed.packaging_name,
-          components: (fixed.components || []).map(({ internal_sku, quantity }) => ({ internal_sku, quantity })),
+          ...fixedBundleMemberFromPackaging(fixed, state.selected[0] || {}),
           price: state.selected[0]?.price || "", qty: state.selected[0]?.qty || "1", units: String(fixed.units_per_sale),
         }];
         state.modeValue = "one_listing_per_sku";
@@ -4386,13 +4402,7 @@ async function initPlanPage() {
       const packaging = selectedPackaging();
       if (!packaging) return;
       const previous = state.selected[0] || {};
-      state.selected = [{
-        ...previous, internal_sku: null, variant_key: null,
-        sale_identity: `id-v${packaging.version}`, packaging_kind: "fixed_bundle",
-        packaging_name: packaging.name,
-        components: packaging.components.map(({ internal_sku, quantity }) => ({ internal_sku, quantity })),
-        units: String(packaging.units_per_sale),
-      }];
+      state.selected = [fixedBundleMemberFromPackaging(packaging, previous)];
       state.modeValue = "one_listing_per_sku";
       state.heroRef = "";
       state.title = ($("plan-title-input").value || "").trim() || state.title;

@@ -199,6 +199,7 @@ SKU_ROJ = "CAL-0001-ROJ"
 SKU_NEG = "POL-0001-NEG"
 CATEGORY_ML = "MLC1051"
 CATEGORY_ML_2 = "MLC1900"
+CATEGORY_ML_BUNDLE = "MLC9001"  # synthetic accessory category without size-chart requirements
 CATEGORY_PARIS = "PSC-0140"
 
 ML_VERSION = ("mercado.adapter.v1", "rules.v3", "mercado.publish.v1")
@@ -319,7 +320,10 @@ class ChannelResult:
 # ---------------------------------------------------------------------------
 
 _OFFICIAL_CATEGORIES: dict[Channel, dict[str, str]] = {
-    Channel.MERCADO_LIBRE: {CATEGORY_ML: "Calzas y Leggings", CATEGORY_ML_2: "Polerones"},
+    Channel.MERCADO_LIBRE: {
+        CATEGORY_ML: "Calzas y Leggings", CATEGORY_ML_2: "Polerones",
+        CATEGORY_ML_BUNDLE: "Accesorios sintéticos sin tabla de tallas",
+    },
     Channel.PARIS: {CATEGORY_PARIS: "Calzas y Leggings"},
 }
 
@@ -382,6 +386,12 @@ class FakeMarketplaceAdapter:
                 kind="listing", code="category_not_found",
                 message="the requested official category does not exist",
             )
+        if category_id == CATEGORY_ML_BUNDLE:
+            return ChannelResult({
+                "category_id": category_id,
+                "attributes": [],
+                "retrieved_at": t(3600).isoformat(),
+            })
         return ChannelResult({
             "category_id": category_id,
             "attributes": [
@@ -425,6 +435,13 @@ class FakeMarketplaceAdapter:
                 kind="listing", code="category_not_found",
                 message="the requested official category does not exist",
             )
+        if category_id == CATEGORY_ML_BUNDLE:
+            return ChannelResult({
+                "category_id": category_id, "domain_id": None,
+                "enabled": False, "required": False,
+                "static_required_attribute_ids": [], "grids": [],
+                "retrieved_at": t(3600).isoformat(),
+            })
         if grid_id and grid_id != "8174398":
             return ChannelResult({
                 "category_id": category_id, "domain_id": "WOMEN",

@@ -250,6 +250,7 @@ def main() -> None:
     print("商品、SKU、库存、Hero 与原单件价格由合成 channel fixture 提供；包装选用 Hero 的绑定和 SHA256 为合成数据，无媒体 bytes/上传验证。")
     if args.fixed_bundle:
         print("固定组合模式：2 × CAL-0001-STD + 1 × CAL-0001-ROJ；所有配置、媒体 SHA 和西语标签均为合成数据，不会发送到渠道。")
+        print(f"完整保存演示可选合成无尺码表类目 {channel_fixture.CATEGORY_ML_BUNDLE}；服饰类目仍按官方尺码表要求校验。")
     print(f"打开：http://{args.host}:{args.port}/channel/plans/new")
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

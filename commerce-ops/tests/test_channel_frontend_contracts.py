@@ -623,19 +623,28 @@ out.packagedDraft = m.planDraftBody(Object.assign({}, goodDraft, {
   packaging_id: "pkg-5", packaging_version: 2,
   members: [{ internal_sku: "SKU-1", variant_key: "azul", price_clp: "23990", publish_quantity: "3", units_per_sale: "5" }],
 }));
+const fixedBundleQueryDto = {
+  kind: "fixed_bundle", packaging_id: "pkg-fixed", version: 7, name: "Kit interno",
+  units_per_sale: 5,
+  components: [{ internal_sku: "SKU-A", quantity: 2 }, { internal_sku: "SKU-B", quantity: 1 },
+    { internal_sku: "SKU-C", quantity: 2 }],
+};
+const fixedBundleMember = m.fixedBundleMemberFromPackaging(fixedBundleQueryDto, {
+  price: "24990", qty: "4",
+});
+out.fixedBundleQueryDtoHasNoIdentity = !Object.hasOwn(fixedBundleQueryDto, "sale_identity");
 out.fixedBundleDraft = m.planDraftBody(Object.assign({}, goodDraft, {
-  listing_mode: "one_listing_per_sku", packaging_id: "pkg-fixed", packaging_version: 7,
+  listing_mode: "one_listing_per_sku", packaging_id: fixedBundleQueryDto.packaging_id,
+  packaging_version: fixedBundleQueryDto.version,
   hero_version_refs: [],
-  members: [{ packaging_kind: "fixed_bundle", sale_identity: "id-v7", packaging_name: "Kit interno",
-    components: [{ internal_sku: "SKU-A", quantity: 2 }, { internal_sku: "SKU-B", quantity: 1 },
-      { internal_sku: "SKU-C", quantity: 2 }],
-    price_clp: "24990", publish_quantity: "4", units_per_sale: "5" }],
+  members: [{ ...fixedBundleMember, price_clp: fixedBundleMember.price,
+    publish_quantity: fixedBundleMember.qty, units_per_sale: fixedBundleMember.units }],
 }));
 out.fixedBundleDraftRejects = (() => {
   try {
     m.planDraftBody(Object.assign({}, goodDraft, { listing_mode: "one_listing_with_variations",
       packaging_id: "pkg-fixed", packaging_version: 7,
-      members: [{ packaging_kind: "fixed_bundle", sale_identity: "id-v7", packaging_name: "Kit",
+      members: [{ packaging_kind: "fixed_bundle", sale_identity: "wrong-v7", packaging_name: "Kit",
         components: [{ internal_sku: "SKU-A", quantity: 2 }], price_clp: "100", publish_quantity: "1", units_per_sale: "2" }] }));
     return false;
   } catch { return true; }
@@ -1505,9 +1514,10 @@ def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
     assert facts["packagedDraft"]["members"][0]["units_per_sale"] == 5
     fixed = facts["fixedBundleDraft"]
     assert fixed["packaging_id"] == "pkg-fixed" and fixed["packaging_version"] == 7
+    assert facts["fixedBundleQueryDtoHasNoIdentity"] is True
     assert fixed["members"] == [{
         "internal_sku": None, "variant_key": None, "packaging_kind": "fixed_bundle",
-        "sale_identity": "id-v7", "packaging_name": "Kit interno",
+        "sale_identity": "pkg-fixed-v7", "packaging_name": "Kit interno",
         "components": [{"internal_sku": "SKU-A", "quantity": 2},
                        {"internal_sku": "SKU-B", "quantity": 1},
                        {"internal_sku": "SKU-C", "quantity": 2}],
