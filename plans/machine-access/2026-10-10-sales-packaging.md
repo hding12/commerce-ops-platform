@@ -33,3 +33,12 @@ HTTP前缀为 `/api/v1/products/{product_key}/sales-packagings`：GET读取，PU
 scope必须由Admin显式签发。已有ops/product-ops共享凭证不会因部署自行扩权；是否更换凭证、有效期及实际验收结果在上线记录中另行说明。调用方仍需用户明确业务任务授权；开放包装能力不授权自动为全部商品创建或发布多件套。
 
 类目无可用包装属性时，界面与机器统一以标题和描述中的“Pack de N unidades”表达包装，不因属性缺失阻断；仅发送类目允许的属性。预览展示最终渠道内容，确认冻结同一内容；平台实际校验拒绝仍返回具体原因。内部件数与库存换算不从标题反向猜测。
+
+
+## 同商品固定组合扩展（2026-10-11，待部署）
+
+完整边界见[固定组合合同](../2026-10-11-fixed-bundles.md)。沿用上述包装原子能力及独立 scope；不新增合并接口、不扩大旧凭证。`products.sales_packaging_save` 选择 `kind=fixed_bundle`，提供 `name`、`components[{internal_sku,quantity}]`、`hero_sha256`、`detail_sha256s` 以及原有版本/Revision/单位确认参数。同商品活动 SKU 可跨款式、颜色、尺码；数量为正整数，重复 SKU 拒绝。整套一张主图、至少一张详情图；缺图可保存，不能发布。
+
+渠道计划只含一个组合成员：`internal_sku=null`、`variant_key=null`、`packaging_kind=fixed_bundle`、`sale_identity=<packaging_id>-v<version>`，组成必须与所选不可变包装版本一致。售价手填，`publish_quantity` 表示套数；需要的成员属性以销售身份为键，不能用首个物理 SKU 代替。先读取 `discover` 当前请求合同，再调用原有草稿、图片准备、预览、确认与回读能力。
+
+初次发布在同一事务预占所有组件；订单保存组成并原子扣库。库存查询按每个组件显示组合占用及远端套数。已有组合的数量调整暂不接入单 SKU 库存写入口，界面与机器一致拒绝并说明需整体调整；不能逐组件伪装成独立渠道库存修改。
