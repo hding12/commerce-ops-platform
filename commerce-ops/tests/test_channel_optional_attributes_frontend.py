@@ -27,7 +27,7 @@ def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
 const assert=require('node:assert/strict');
 const state={targetAccount:{channel:'mercado_libre'},catalogItems:[{product_key:'new-product',revision_id:'rev-new'}],
   targetProductKey:'old-product',targetRevision:'rev-old',heroRef:'hero-old',heroes:[{hero_version_id:'hero-old',status:'ready'}],
-  workspace:null,options:[],categorySchema:[],productLoaded:true,planView:null};
+  workspace:null,options:[],categorySchema:[],productLoaded:true,planView:null,packagings:[],packagingId:null,packagingVersion:null};
 const select={options:[],disabled:false,_value:'',append(...items){this.options.push(...items);},
   set value(value){this._value=this.options.some((item)=>item.value===value)?value:'';},get value(){return this._value;}};
 const fields={'plan-hero-select':select,'plan-title-input':{value:''},'plan-description-input':{value:''},
@@ -38,12 +38,13 @@ const el=(_tag,attrs)=>({...attrs});
 const invalidateOptionalAi=()=>{},resetAttributeState=()=>{},paintProductPreview=()=>{};
 const liveStatus=()=>{},clearLiveStatus=()=>{},live={};
 const MEDIA_API={workspace:()=>'/workspace',heroVersions:()=>'/heroes'};
+const loadPackagings=async()=>[];
 const apiFetch=async(path)=>path==='/workspace'
   ? {data:{revision_id:'rev-new',styles:[]}}
-  : {data:[{hero_version_id:'hero-new',version_name:'ml-ready',status:'ready'}]};
+  : {data:[{hero_version_id:'hero-new',version_name:'ml-ready',status:'ready',bindings:[]}]};
 const requireObject=(payload)=>payload.data,requireHeroVersions=(payload)=>payload.data;
 const skuOptionsOf=()=>[],autoFillProductDraft=()=>{},autoFillAttributesFromProduct=()=>{};
-const paintCategoryAttributes=()=>{},updateModeLockUI=()=>{},setNotice=()=>{};
+const paintCategoryAttributes=()=>{},paintPackagingSelector=()=>{},updateModeLockUI=()=>{},setNotice=()=>{};
 const channelZh=()=>'',requestAiSuggestion=async()=>{};
 const fillText=()=>{};
 const paintContent=()=>{paintHeroSelect();};
@@ -599,7 +600,7 @@ Object.assign(state,{targetAccountKey:'account',category:null,categorySchema:[],
 const noop=()=>{};const host={append:noop};
 const body=source.slice(source.indexOf('  async function selectCategory('),source.indexOf('  function applySuggestion('));
 let categoryRequest=0;
-const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,requireCategorySchema:p=>p.data,categoryRequest,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:e=>{throw Error(String(e))},alertNode:{},defaultPriceFor:()=> '100',document,attributeAllowsCustom};
+const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,paintPackagingSelector:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,requireCategorySchema:p=>p.data,categoryRequest,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:(_node,error)=>{throw Error(error?.message||String(error))},alertNode:{},defaultPriceFor:()=> '100',document,attributeAllowsCustom};
 const choose=new Function(...Object.keys(args),body+';return selectCategory')(...Object.values(args));
 await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR','SIZE']);assert.equal(state.selected.length,2);
 state.planView={};state.variationDims=['COLOR'];state.loadedCategoryId='';await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR']);

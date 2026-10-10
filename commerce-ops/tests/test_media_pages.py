@@ -275,6 +275,9 @@ def test_media_invalid_product_key_safe_404_no_echo() -> None:
 
 def test_media_zh_ia_groups_real_links_and_no_placeholders() -> None:
     app = build_app()
+    # This navigation assertion exercises the product route with its optional
+    # packaging service assembled, matching the production app composition.
+    app.state.sales_packaging = object()
     with client_for(app, "bob") as client:
         text = client.get(media_url("gallery")).text
         nav = nav_of(text)
@@ -293,7 +296,9 @@ def test_media_zh_ia_groups_real_links_and_no_placeholders() -> None:
         assert nav.count(f'href="/products/{KEY}"') == 1
         assert nav.count(f'href="/products/{KEY}/styles"') == 1
         assert nav.count(f'href="/products/{KEY}/inventory"') == 1
-        assert "商品资料" in nav and "款式与变体" in nav and "库存与成本" in nav
+        assert "商品资料" in nav and "款式与变体" in nav and "库存与分配" in nav
+        assert nav.count(f'href="/products/{KEY}/sales-packaging"') == 1
+        assert "销售包装" in nav
         # 无功能的占位项已移除：不渲染后续开放 / 禁用占位
         assert "后续开放" not in nav
         assert "aria-disabled" not in nav

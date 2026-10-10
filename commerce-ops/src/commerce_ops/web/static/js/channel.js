@@ -4647,6 +4647,10 @@ async function initPlanPage() {
       }
       plan = state.planView;
     }
+    // The application persists canonical packaging labels in plan.content. Reflect
+    // that exact returned text in the editor and review before the user confirms;
+    // the browser must not maintain a second implementation of the label rules.
+    applySavedPlanContent(plan);
     // 保存成功即成为既有草稿：组合方式锁定（服务端 PATCH 亦校验，防误改后清空变体值）。
     if (plan && plan.plan_id) {
       try { sessionStorage.removeItem(sizeSelectionKey()); } catch { /* 草稿已由服务端保存。 */ }
@@ -4656,6 +4660,14 @@ async function initPlanPage() {
       updateModeLockUI();
     }
     return plan;
+  }
+
+  function applySavedPlanContent(plan) {
+    const content = plan && plan.content && typeof plan.content === "object" ? plan.content : null;
+    if (!content) return;
+    if (typeof content.title === "string") $("plan-title-input").value = content.title;
+    if (typeof content.description === "string") $("plan-description-input").value = content.description;
+    if (state.step === 4) paintStep4();
   }
 
   //: 确认/重提后追踪的 Job（页面内只轮询一次；刷新按钮供手动重查）

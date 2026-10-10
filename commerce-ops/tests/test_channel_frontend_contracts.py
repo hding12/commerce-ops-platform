@@ -1751,3 +1751,15 @@ def test_packaging_errors_explain_next_step_without_server_text(facts: dict[str,
     assert "secret" not in facts["err"]["packTitle"]
     assert "核对标题和描述" in facts["err"]["packConflict"]
     assert facts["err"]["forbiddenPack"] == facts["err"]["codeText"]
+
+
+def test_saved_plan_canonical_text_refreshes_editor_and_review() -> None:
+    src = _src()
+    ensure_start = src.index("async function ensureDraft()")
+    ensure_end = src.index("function applySavedPlanContent", ensure_start)
+    assert "applySavedPlanContent(plan);" in src[ensure_start:ensure_end]
+    helper_end = src.index("//: 确认/重提后追踪", ensure_end)
+    helper = src[ensure_end:helper_end]
+    assert '$("plan-title-input").value = content.title' in helper
+    assert '$("plan-description-input").value = content.description' in helper
+    assert "if (state.step === 4) paintStep4();" in helper
