@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
-  salesAftersalesKey, salesAttentionCount, exactSalesPackagingProjection, salesPackagingDisplay,
+  salesAftersalesKey, salesAttentionCount, exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
 } = require("../src/commerce_ops/web/static/js/sales.js");
 const { shouldPreserveUnitConfirmation } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
@@ -34,12 +34,24 @@ assert.equal(salesPackagingDisplay({ quantity: 2 }, { ...packageProjection, issu
   "print and screen derive required physical quantity from confirmed N without claiming warehouse completion");
 assert.equal(salesPackagingDisplay({ quantity: 2 }, { units_per_sale: 3, issue_quantity: null }), "购买 2 套 × 每套 3 件 · 应配 6 件",
   "unknown cost does not affect package quantity and does not become zero");
-assert.equal(shouldPreserveUnitConfirmation(true, true, true, false, false), true,
-  "a checked restore confirmation stays checked after the user retries");
-assert.equal(shouldPreserveUnitConfirmation(true, true, true, true, false), false,
-  "stale product evidence requires a fresh confirmation");
-assert.equal(shouldPreserveUnitConfirmation(true, true, true, false, true), false,
-  "a changed product revision requires a fresh confirmation");
+assert.equal(shouldPreserveUnitConfirmation(true, true, "rev-2:pkg-3", "rev-2:pkg-3"), true,
+  "a checked restore confirmation stays checked for the same packaging and revision");
+assert.equal(shouldPreserveUnitConfirmation(true, true, "rev-2:pkg-3", "rev-2:pkg-5"), false,
+  "a different packaging selection clears the prior confirmation");
+assert.equal(shouldPreserveUnitConfirmation(true, true, "rev-2:pkg-3", "rev-3:pkg-3"), false,
+  "a changed product revision clears the prior confirmation");
+assert.equal(shouldPreserveUnitConfirmation(true, true, "rev-2:pkg-3", "rev-2:pkg-3"), true,
+  "stale evidence for the same packaging asks for confirmation without clearing a checked retry");
+const stalePackaging = { packaging_id: "pkg-3", unit_basis_revision_id: "rev-1" };
+const currentConfirmationKey = `rev-2:${stalePackaging.packaging_id}`;
+assert.equal(shouldPreserveUnitConfirmation(true, true, currentConfirmationKey, currentConfirmationKey), true,
+  "a stale package basis still preserves the retry confirmation for its current revision and package id");
+assert.equal(hasShipmentPackagingProjection([{ inventory_item: null }, { inventory_item: { units_per_sale: 3 } }]), true,
+  "explicit null is a complete projection and must not trigger fallback reads");
+assert.equal(hasShipmentPackagingProjection([{ inventory_item: null }, {}]), false,
+  "only legacy rows missing the projection field need fallback reads");
+assert.equal(hasShipmentPackagingProjection([]), true);
+assert.equal(hasShipmentPackagingProjection(undefined), true, "no item rows do not trigger unnecessary order reads");
 
 const originalCrypto = globalThis.crypto;
 try {

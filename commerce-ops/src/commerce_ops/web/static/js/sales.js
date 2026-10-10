@@ -79,6 +79,11 @@ function salesPackagingDisplay(orderItem, projection) {
   return `${sold == null ? "购买套数未知" : `购买 ${sold} 套`} × 每套 ${projection.units_per_sale} 件 · 应配 ${expectedIssue == null ? "件数未知" : `${expectedIssue} 件`}${issued == null ? "" : ` · 库存扣账 ${issued} 件`}`;
 }
 
+function hasShipmentPackagingProjection(itemRows) {
+  return !Array.isArray(itemRows) || itemRows.length === 0
+    || itemRows.every((item) => item && Object.prototype.hasOwnProperty.call(item, "inventory_item"));
+}
+
 function salesMergeRows(previous, incoming, idField) {
   const rows = new Map();
   let unknown = 0;
@@ -565,7 +570,7 @@ if (root) {
     const projections = details.flatMap(({ orderId, order }) => (order?.inventory_status?.items || [])
       .map((item) => ({ ...item, _order_id: String(orderId) })));
     const itemRows = Array.isArray(shipment.item_rows) ? shipment.item_rows.map((row) => {
-      if (row.inventory_item) return row;
+      if (Object.prototype.hasOwnProperty.call(row, "inventory_item")) return row;
       const itemId = row?.item_id == null ? "" : String(row.item_id).trim();
       const variationId = row?.variation_id == null ? "" : String(row.variation_id).trim();
       if (!itemId) return row;
@@ -577,6 +582,7 @@ if (root) {
     return { ...shipment, item_rows: itemRows, _packaging_projections: projections };
   }
   async function hydratePickingPackaging(shipment, itemHost, unmatchedHost, statusNode) {
+    if (hasShipmentPackagingProjection(shipment.item_rows)) { statusNode.textContent = ""; return; }
     const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
     if (!orderIds.length) { statusNode.textContent = "包装配货明细未取得，购买套数与应配件数未知。"; return; }
     statusNode.textContent = "正在读取订单包装配货明细…";
@@ -1258,6 +1264,7 @@ if (root) {
   }
   async function loadCurrent({ append = false, refresh = false } = {}) {
     if (!state.accountKey) return;
+    if (refresh) state.orderDetailCache.clear();
     const view = state.activeTab;
     const controller = abort(`list:${view}`);
     state.loadingViews.add(view);
@@ -1549,6 +1556,7 @@ if (root) {
     selectors.printCancel.disabled = true;
     selectors.printMessage.textContent = "正在读取包装配货事实并准备所有包裹图片；每个商品行都会保留，无法载入的图片会以提示标出。";
     const enriched = await Promise.all(selected.map(async (shipment) => {
+      if (hasShipmentPackagingProjection(shipment.item_rows)) return { ...shipment, _packaging_projections: [] };
       const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
       const details = await Promise.all(orderIds.map(async (orderId) => ({ orderId, order: await fetchOrderDetailCached(orderId) })));
       const withFacts = attachShipmentPackagingFacts(shipment, details);
@@ -1944,5 +1952,5 @@ if (root) {
 
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
-  exactSalesPackagingProjection, salesPackagingDisplay,
+  exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
 };

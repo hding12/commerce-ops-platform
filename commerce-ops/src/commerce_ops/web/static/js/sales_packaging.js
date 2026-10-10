@@ -1,5 +1,5 @@
-function shouldPreserveUnitConfirmation(preserveChecked, wasChecked, needed, stale, revisionChanged) {
-  return Boolean(preserveChecked && wasChecked && needed && !stale && !revisionChanged);
+function shouldPreserveUnitConfirmation(preserveChecked, wasChecked, previousKey, targetKey) {
+  return Boolean(preserveChecked && wasChecked && targetKey && previousKey === targetKey);
 }
 
 const root = globalThis.document?.querySelector("[data-sales-packaging]");
@@ -116,9 +116,12 @@ function initialize(root) {
     if (newButton) newButton.disabled = blocked;
     const needed = Boolean((data.unit_basis_confirmation_required || stale || revisionChanged)
       && !hasCurrentConfirmation(item, expectedRevisionId));
+    const previousKey = unitCheck.dataset.confirmationKey || "";
+    const targetKey = needed && !blocked ? `${expectedRevisionId}:${item?.packaging_id || "new"}` : "";
     const showCheck = !form.hidden || showForAction;
     unitCheck.hidden = !showCheck || (!needed && !blocked);
-    unitConfirmed.checked = shouldPreserveUnitConfirmation(preserveChecked, wasChecked, needed, stale, revisionChanged);
+    unitConfirmed.checked = shouldPreserveUnitConfirmation(preserveChecked, wasChecked, previousKey, targetKey);
+    unitCheck.dataset.confirmationKey = targetKey;
     root.querySelector("[data-unit-confirm-row]").hidden = blocked || !needed;
     unitConfirmed.required = needed && !blocked;
     const knownReason = {
