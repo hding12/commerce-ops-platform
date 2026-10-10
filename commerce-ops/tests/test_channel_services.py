@@ -2411,7 +2411,10 @@ def test_resubmit_only_from_failed_or_needs_review() -> None:
             sequence=1, kind=ch.AttemptKind.SEND, outcome=ch.AttemptOutcome.FAILED,
             started_at=t(6), finished_at=t(7),
             exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(7)),
-            error=ch.ChannelError(kind=ch.ChannelFailureKind.LISTING, message="channel rejected"),
+            error=ch.ChannelError(
+                kind=ch.ChannelFailureKind.LISTING, message="validated no-side-effect rejection",
+                no_remote_side_effect=True,
+            ),
         )
     )
     (job,) = store.list_jobs_for_submission(original.submission_id)
@@ -2425,6 +2428,30 @@ def test_resubmit_only_from_failed_or_needs_review() -> None:
     assert renewed.payload == original.payload
     assert any(j.status is ch.JobStatus.PENDING for j in action.jobs)
     assert store.get_submission(original.submission_id).status is ch.SubmissionStatus.FAILED
+
+
+def test_resubmit_rejects_unproven_send_failure() -> None:
+    command, _, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    result, _ = confirm_scenario(store, publisher, plan_id="plan-rs-unproven")
+    original = store.get_submission(result.submissions[0].submission_id)
+    sending = original.send_started(at=t(6))
+    store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = store.list_jobs_for_submission(original.submission_id)
+    store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    failed = sending.fail(
+        ch.SubmissionAttempt(
+            attempt_id=f"{original.submission_id}.att.1", submission_id=original.submission_id,
+            sequence=1, kind=ch.AttemptKind.SEND, outcome=ch.AttemptOutcome.FAILED,
+            started_at=t(6), finished_at=t(7),
+            exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(7)),
+            error=ch.ChannelError(kind=ch.ChannelFailureKind.LISTING, message="unproven rejection"),
+        )
+    )
+    store.finalize_execution(submission=failed, job=store.get_job(job.job_id).fail(at=t(7)))
+    with pytest.raises(InvalidStateError, match="proven absence"):
+        command.resubmit_submission(publisher, submission_id=original.submission_id, at=t(8))
+    assert len(store.list_submissions_for_listing(original.channel_account_key, original.listing_key)) == 1
 
 
 def test_reconcile_unknown_only_and_creates_reconcile_job() -> None:

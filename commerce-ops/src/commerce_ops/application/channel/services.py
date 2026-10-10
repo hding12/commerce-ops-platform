@@ -62,6 +62,7 @@ from commerce_ops.application.channel._common import (
     clean_required_free_text,
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
+from commerce_ops.application.channel.attempts import AttemptKind, AttemptOutcome
 from commerce_ops.application.channel.adapter import AccountCheckResult
 from commerce_ops.application.channel.descriptions import (
     JOB_TYPE_DESCRIPTION,
@@ -2906,6 +2907,23 @@ class ChannelCommandService:
         if original.status not in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW):
             raise _state("submission", _REASON_SUBMISSION_NOT_RESUBMITTABLE,
                          "resubmit requires a terminal failed or needs_review submission")
+        unresolved_send = any(
+            attempt.kind is AttemptKind.SEND
+            and (
+                attempt.outcome is AttemptOutcome.UNKNOWN
+                or (
+                    attempt.outcome is AttemptOutcome.FAILED
+                    and (attempt.error is None or not attempt.error.no_remote_side_effect)
+                )
+            )
+            for attempt in original.attempts
+        )
+        if unresolved_send:
+            raise _state(
+                "submission",
+                "send_outcome_requires_reconciliation",
+                "a send without proven absence cannot be resubmitted",
+            )
         listing = self._store.get_listing(original.channel_account_key, original.listing_key)
         if listing is None:
             raise _state("store", _REASON_STORE_INVALID,

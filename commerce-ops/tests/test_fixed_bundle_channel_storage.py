@@ -561,6 +561,35 @@ def test_real_worker_reserves_all_bundle_components_then_confirms_them(tmp_path)
     ) is None
 
 
+class _UnprovenFailure(RuntimeError):
+    def __init__(self):
+        from commerce_ops.application.channel.errors import ChannelError, ChannelFailureKind
+
+        self.channel_error = ChannelError(
+            kind=ChannelFailureKind.LISTING, message="synthetic unproven failure",
+            code="REMOTE-ERROR", occurred_at=t(10), no_remote_side_effect=False,
+        )
+
+
+def test_real_fixed_bundle_unproven_failure_cannot_be_resubmitted(tmp_path):
+    from test_channel_services import AllowWriteGate, ctx_for
+    from commerce_ops.application.channel.services import ChannelCommandService
+    from commerce_ops.application.contracts import Role
+
+    _, store, worker, _ = _queued_bundle_worker(
+        tmp_path, publish_result=_UnprovenFailure(),
+    )
+    assert worker.run_once(at=t(10)) is True
+    failed = store.get_submission("send-bundle")
+    assert failed.status.value == "failed"
+    assert failed.attempts[-1].error.no_remote_side_effect is False
+    command = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    with pytest.raises(InvalidStateError, match="proven absence"):
+        command.resubmit_submission(ctx_for(Role.PUBLISHER), submission_id=failed.submission_id, at=t(11))
+    assert store.get_submission(failed.submission_id).status.value == "failed"
+    assert worker.run_once(at=t(12)) is False
+
+
 def test_real_worker_timeout_keeps_every_component_unknown_and_never_replays(tmp_path):
     database, store, worker, adapter = _queued_bundle_worker(
         tmp_path, publish_result=TimeoutError("synthetic timeout")
@@ -846,7 +875,11 @@ def test_schema_38_failure_rolls_back_bundle_tables(tmp_path, monkeypatch) -> No
 
 
 def test_schema_39_preserves_occupancy_and_reallocation_history_and_triggers(tmp_path, monkeypatch) -> None:
-    registry = migrations_module.get_migrations()
+    registry = tuple(
+        migration for migration in migrations_module.get_migrations() if migration.version <= 39
+    )
+    assert registry[-1].version == 39
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
     database = _seed(str(tmp_path / "schema-39-preserve.db"), schema_versions=38)
     conn = database.connect()
     try:
