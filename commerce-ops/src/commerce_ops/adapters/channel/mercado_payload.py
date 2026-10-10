@@ -773,6 +773,27 @@ def _compose_mercado_document_core(
         )
     _plan_member_gates(plan)
 
+    if plan.members[0].packaging_kind == "fixed_bundle":
+        if len(plan.members) != 1:
+            raise _invalid_state(
+                "members",
+                "bundle_member_count",
+                "a fixed bundle must compile as one sale member",
+            )
+        if variation_combinations is not None or variation_size_grid_rows:
+            raise _invalid_state(
+                "variation_combinations",
+                "fixed_bundle_variations_unsupported",
+                "a fixed bundle is a standalone item, not a variation set",
+            )
+        document = _compose_single_item(
+            plan,
+            picture_mapping,
+            plan.members[0].sale_key,
+        )
+        _verify_sendable_create(document)
+        return document
+
     if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
         if internal_sku is not None:
             raise _invalid_state(

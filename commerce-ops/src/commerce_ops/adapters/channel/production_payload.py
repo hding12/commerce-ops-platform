@@ -330,12 +330,12 @@ class ProductionPlanPayloadComposer:
             raise _state("media", _REASON_MEDIA_IDENTITY_MISMATCH, _MSG_MEDIA_IDENTITY_MISMATCH)
         if mapping.channel_account_key != plan.channel_account_key:
             raise _state("media", _REASON_MEDIA_IDENTITY_MISMATCH, _MSG_MEDIA_IDENTITY_MISMATCH)
-        plan_skus = {member.internal_sku for member in plan.members}
+        plan_sale_keys = {member.sale_key for member in plan.members}
         mapping_skus = set(mapping.pictures_by_sku)
-        unknown = mapping_skus - plan_skus
+        unknown = mapping_skus - plan_sale_keys
         if unknown:
             raise _state("picture_mapping", _REASON_MAPPING_UNKNOWN_SKU, _MSG_MAPPING_UNKNOWN_SKU)
-        missing = plan_skus - mapping_skus
+        missing = plan_sale_keys - mapping_skus
         if missing:
             raise _state("picture_mapping", _REASON_MAPPING_MISSING_SKU, _MSG_MAPPING_MISSING_SKU)
         return mapping
@@ -361,6 +361,24 @@ class ProductionPlanPayloadComposer:
         has_model = MODEL_ATTRIBUTE_ID in attributes
         # 只在 auto 语义且 MODEL 缺失时注入；manual/none/未知一律不注入（不静默改写）。
         inject_model = (not has_model) and mode == MODEL_MODE_AUTO
+        if plan.members[0].packaging_kind == "fixed_bundle":
+            # One fixed-bundle identity is one standalone sale listing. Its
+            # physical components remain inventory facts and never become
+            # separate payload members or a synthetic SKU.
+            if len(plan.members) != 1:
+                raise _state(
+                    "listing_mode",
+                    "fixed_bundle_listing_mode_invalid",
+                    "a fixed bundle must compile as one standalone listing",
+                )
+            document = compose_mercado_publish_document(
+                plan=plan,
+                picture_mapping=mapping,
+                internal_sku=None,
+            )
+            if inject_model:
+                document = _with_mercado_model(document, model_value=plan.product_key)
+            return ComposedPlanPayloads.single(document)
         if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
             combos = self._combos_from_plan_variation_attributes(plan)
             size_grid_rows = self._size_grid_rows_from_plan_variation_attributes(plan)
@@ -402,11 +420,12 @@ class ProductionPlanPayloadComposer:
         self,
         plan: ListingPlan,
     ) -> dict[str, tuple[MercadoCombinationValue, ...]]:
-        """把计划内冻结的每 SKU 变体属性转成 Mercado 组合值（唯一来源）。
+        """把计划内冻结的销售身份变体属性转成 Mercado 组合值（唯一来源）。
 
-        只读取 ``plan.content.variation_attributes``（``internal_sku →
-        attribute_id → 值``；ListingContent 构造已清洗/拒绝未知 SKU 与重复属性）；
-        按 ``plan.members`` 顺序逐 member 构造 ``MercadoCombinationValue``。
+        只读取 ``plan.content.variation_attributes``（普通销售身份为 SKU，固定组合
+        为 ``sale_identity``；``sale_key → attribute_id → 值``；ListingContent
+        构造已清洗/拒绝未知销售身份与重复属性），按 ``plan.members`` 顺序逐 member
+        构造 ``MercadoCombinationValue``。
         **不从 variant_key / title / 图片猜测颜色尺码**；成员覆盖 / 每 SKU 组合
         非空 / 维度一致性由渠道 document composer 的 combos 门禁稳定阻断
         （``combos_missing_sku`` / ``combos_empty`` / ``combos_dimension_mismatch``
@@ -417,7 +436,7 @@ class ProductionPlanPayloadComposer:
         if not raw:
             return combos
         for member in plan.members:
-            per_sku = raw.get(member.internal_sku)
+            per_sku = raw.get(member.sale_key)
             if per_sku is None:
                 continue
             values: list[MercadoCombinationValue] = []
@@ -429,7 +448,7 @@ class ProductionPlanPayloadComposer:
                 values.append(
                     MercadoCombinationValue(attribute_id=attribute_id, value_name=value)
                 )
-            combos[member.internal_sku] = tuple(
+            combos[member.sale_key] = tuple(
                 sorted(values, key=lambda item: item.attribute_id)
             )
         return combos
@@ -441,10 +460,10 @@ class ProductionPlanPayloadComposer:
         """Extract explicit official size-grid row IDs for variation attributes."""
         rows: dict[str, str] = {}
         for member in plan.members:
-            per_sku = plan.content.variation_attributes.get(member.internal_sku, {})
+            per_sku = plan.content.variation_attributes.get(member.sale_key, {})
             row_id = per_sku.get("SIZE_GRID_ROW_ID")
             if row_id is not None:
-                rows[member.internal_sku] = row_id
+                rows[member.sale_key] = row_id
         return rows
 
     # ------------------------------------------------------------ Paris
@@ -460,6 +479,12 @@ class ProductionPlanPayloadComposer:
         映射/无图兼容路径在本组合层不存在（无图只在渠道 composer document 入口
         显式无图调用中保留）。
         """
+        if plan.members[0].packaging_kind == "fixed_bundle":
+            raise _state(
+                "channel",
+                "fixed_bundle_channel_unsupported",
+                "fixed bundles are not supported by this channel payload composer",
+            )
         if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS:
             document = compose_paris_publish_document(
                 plan=plan,

@@ -1155,8 +1155,9 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
             assert set(internal_skus) == {"sku-blue-m", "sku-red-s"}
             return current_labels
 
+    store = make_store_with_account()
     command = ChannelCommandService(
-        store=make_store_with_account(), write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
+        store=store, write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
         fixed_bundle_labels=BundleLabels(),
     )
     client_member = ch.PlanMember(
@@ -1246,6 +1247,70 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price() -> None
     )
     assert "Composición fija seleccionada:" not in cleared.content.description
     assert "Total por venta: Pack de 3 unidades." not in cleared.content.description
+
+    # Exercise the real production media gate + payload composer + Application
+    # confirmation path. Media and payload keys must use the sale identity, while
+    # confirmation still creates one Listing with no scalar component SKU.
+    from commerce_ops.adapters.channel import ProductionPlanPayloadComposer
+    from commerce_ops.application.channel.media_preparation import (
+        ChannelMediaPreparationStatus,
+        ExternalPictureMapping,
+    )
+
+    validated = command.create_plan_draft(
+        ctx_for(Role.EDITOR), plan_id="plan-fixed-bundle-confirm",
+        channel_account_key="ml-main-01", product_key="prod-1",
+        source_revision_id="rev-9",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(client_member,), content=request_content,
+        adapter_version="a", rules_version="r", schema_version="mercado.publish.v1",
+        hero_version_refs=(), packaging_id="bundle-7", packaging_version=4,
+        created_at=t(5),
+    )
+    validated = command.update_plan_draft(
+        ctx_for(Role.EDITOR), plan_id=validated.plan_id,
+        validation=ch.PlanValidation(checks=(
+            ch.PlanCheck(check="category_schema", ok=True, checked_at=t(5)),
+            ch.PlanCheck(check="prices_set", ok=True, checked_at=t(5)),
+            ch.PlanCheck(check="hero_selected", ok=True, checked_at=t(5)),
+            ch.PlanCheck(check="final_preflight", ok=True, checked_at=t(5)),
+        )),
+        at=t(5),
+    )
+    mapping = ExternalPictureMapping(
+        plan_id=validated.plan_id,
+        channel_account_key=validated.channel_account_key,
+        source_revision_id=validated.source_revision_id,
+        pictures_by_sku={validated.members[0].sale_key: ("PIC-bundle-hero", "PIC-bundle-detail")},
+    )
+    status = ChannelMediaPreparationStatus(
+        plan_id=validated.plan_id,
+        source_revision_id=validated.source_revision_id,
+        channel_account_key=validated.channel_account_key,
+        total=1, missing=0, pending=0, ready=1, failed=0, unknown=0,
+        mapping=mapping,
+    )
+
+    class ReadyMedia:
+        def inspect(self, plan: object) -> ChannelMediaPreparationStatus:
+            assert plan is validated
+            return status
+
+    composed = ProductionPlanPayloadComposer(media=ReadyMedia()).compose(validated)  # type: ignore[arg-type]
+    assert len(composed.items) == 1 and composed.items[0].internal_sku is None
+    publisher = ctx_with_capabilities(
+        Capability.READ, Capability.CHANNEL_PUBLISH, actor="bundle-publisher",
+    )
+    confirmed = command.confirm_plan(
+        publisher, plan_id=validated.plan_id, payloads=composed, at=t(6),
+    )
+    assert confirmed.plan.status is ch.ListingPlanStatus.CONFIRMED
+    assert len(confirmed.submissions) == 1 and len(confirmed.jobs) == 1
+    listings = store.list_listings_for_account("ml-main-01")
+    listing = next(item for item in listings if item.created_from_plan_id == validated.plan_id)
+    assert len(listing.members) == 1
+    assert listing.members[0].internal_sku is None
+    assert listing.members[0].sale_key == "bundle-7-v4"
 
 
 def test_fixed_bundle_plan_rejects_client_composition_drift() -> None:

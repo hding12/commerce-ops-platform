@@ -33,6 +33,7 @@ from collections.abc import Mapping
 import pytest
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel.media_preparation import ChannelMediaPreparationStatus
 from commerce_ops.adapters.channel import (
     MediaPreparationInspector,
@@ -386,6 +387,72 @@ def test_mercado_per_sku_outputs_one_document_per_member_in_members_order() -> N
         internal_sku="sku-a",
     )
     assert ch.canonical_json_bytes(direct) == ch.canonical_json_bytes(first_doc)
+
+
+def test_fixed_bundle_composes_one_sale_identity_entry_and_never_component_sku() -> None:
+    sale_identity = "bundle-7-v4"
+    member = ch.PlanMember(
+        internal_sku=None,
+        variant_key=None,
+        sale_identity=sale_identity,
+        components=(
+            BundleComponent(internal_sku="sku-blue-m", quantity=2),
+            BundleComponent(internal_sku="sku-red-s", quantity=1),
+        ),
+        packaging_kind="fixed_bundle",
+        packaging_name="Pack mixto interno",
+        units_per_sale=3,
+        price_clp=27990,
+        publish_quantity=2,
+        seller_sku="SELLER-BUNDLE-7",
+    )
+    plan = make_mercado_plan(
+        "unused-placeholder",
+        mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(member,),
+        packaging_id="bundle-7",
+        packaging_version=4,
+        content=make_content(
+            title="Pack de 3 unidades",
+            description="Composición fija seleccionada: 3 unidades.",
+            variation_attributes={sale_identity: {"COLOR": "Azul y rojo"}},
+        ),
+    )
+    mapping = ch.ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku={sale_identity: ("PIC-bundle-hero", "PIC-bundle-detail")},
+    )
+    composer, fake = composer_with(ready_status(plan, mapping))
+
+    result = composer.compose(plan)
+
+    assert fake.calls == 1
+    assert len(result.items) == 1
+    (entry,) = result.items
+    assert entry.internal_sku is None
+    assert result.sku_attributions == (None,)
+    document = as_json(entry.document)
+    assert isinstance(document, dict)
+    assert document["price"] == 27990
+    assert document["available_quantity"] == 2
+    assert document["pictures"] == [{"id": "PIC-bundle-hero"}, {"id": "PIC-bundle-detail"}]
+    assert {item["id"]: item["value_name"] for item in document["attributes"]}["SELLER_SKU"] == "SELLER-BUNDLE-7"
+    serialized = json.dumps(document, ensure_ascii=False)
+    for forbidden in ("sku-blue-m", "sku-red-s", sale_identity, "Pack mixto interno"):
+        assert forbidden not in serialized
+
+    # Coverage is against sale_identity. A tempting first-component key is rejected.
+    component_key_mapping = ch.ExternalPictureMapping(
+        plan_id=plan.plan_id,
+        channel_account_key=plan.channel_account_key,
+        source_revision_id=plan.source_revision_id,
+        pictures_by_sku={"sku-blue-m": ("PIC-hero", "PIC-detail")},
+    )
+    bad_composer, _ = composer_with(ready_status(plan, component_key_mapping))
+    with pytest.raises(InvalidStateError):
+        bad_composer.compose(plan)
 
 
 # ---------------------------------------------------------------------------
