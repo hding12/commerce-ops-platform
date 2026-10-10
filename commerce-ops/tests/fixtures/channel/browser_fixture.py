@@ -647,7 +647,9 @@ class FixturePlanChecksDeps:
         packaging_id: str | None = None,
     ) -> ChannelPriceRecord | None:
         records = tuple(
-            self._store.list_price_records(channel_account_key, internal_sku)
+            self._store.list_price_records(
+                channel_account_key, internal_sku, packaging_id=packaging_id,
+            )
         )
         # ChannelPlanChecksService scopes current prices by the sale packaging.
         # Older records do not carry the field; treat them as single-piece prices
