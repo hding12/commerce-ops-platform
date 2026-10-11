@@ -12,3 +12,13 @@
 6. 最后逐条从官方与平台查询入口回读尺码、文案、价格、数量、单件事实及 SKU 映射。生产原始响应/操作清单保留在服务器权限受限目录，不进入测试或代码库。
 
 官方依据：[本地 User Product 属性更新](https://developers.mercadolibre.com.ar/es_ar/api-docs-es/precio-variacion)、[尺码表验证](https://developers.mercadolivre.com.br/en_us/size-guide-validations)。请求被官方拒绝时不盲目另建链接或重复提交。
+
+## 验收与兼容
+
+- 新工具及既有 copy/material 工具合成屏障：33 项通过。补充官方返回表示兼容后，新工具 10 项通过；测试使用显式临时 data/secrets 根。
+- 标签按唯一字符串集合排序，受保护属性按 ID 比较；不把响应数组重排视为业务变化。
+- 尺码表比较仅排除 `conversion_type`、`template_id`、行 `validate_row` 三个不稳定辅助字段；保留所有真实尺码、测量值、品牌、性别、归属及域。
+- 实际调用若写成功但回读因表示差异未通过，必须沿原 journal 对账确认，不能更换幂等身份重发。未发送请求的预览失效则重新预览。
+- `FILTRABLE_SIZE` 若由官方类目标为 read_only，不得因销售尺码更正而直接强写；独立核对并如实报告平台派生筛选值状态。
+
+本次授权案例的渠道尺码三字段更新已完成；家族文案更新经过 `reconcile` 确认 `completed`，无 pending/unresolved step，异步标题传播完成。原六条链接继续使用原 SKU 映射，未删除或新建刊登。真实操作指纹、逐项前后值及确认记录保存在受控操作 journal 与平台审计中，不复制到本仓库。全站服务未重启。
