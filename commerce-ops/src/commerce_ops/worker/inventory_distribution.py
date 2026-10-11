@@ -120,7 +120,9 @@ class InventoryDistributionWorker:
         read_bundle = getattr(self._source, "read_bundle", None)
         write_bundle = getattr(self._source, "write_bundle", None)
         if not callable(read_bundle) or not callable(write_bundle):
-            self._settle(plan, item, step, "failed", "fixed_bundle_inventory_unsupported")
+            self._settle(plan, item, step,
+                         "unknown" if step.reconcile_only else "failed",
+                         "fixed_bundle_inventory_unsupported")
             return
         read = read_bundle(account, listing, member, mapping)
         if not isinstance(read, InventoryChannelRead) or not self._read_matches(read, step):

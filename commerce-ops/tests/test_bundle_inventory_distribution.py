@@ -276,6 +276,30 @@ def test_bundle_unknown_reconcile_keeps_unknown_when_component_allocation_drifts
     assert detail.unknown_exposure_quantity == 3
 
 
+def test_bundle_reconcile_keeps_unknown_reserve_when_adapter_capability_disappears(tmp_path, monkeypatch):
+    database, _channels, adapter, service, worker, allocations = _system(tmp_path)
+    adapter.mode = "unknown"
+    preview = _preview(service, 3, "bundle-unknown-adapter-disappears")
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH},
+        "bundle-confirm-adapter-disappears"), "pkey-1", preview["distribution_id"])
+    assert worker.run_once() is True
+    adapter.quantity = 3
+    service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH},
+        "bundle-reconcile-adapter-disappears"), "pkey-1", preview["distribution_id"])
+    monkeypatch.setattr(type(service._source), "write_bundle", None)
+
+    assert worker.run_once() is True
+    result = service.get(_context("viewer", {Capability.READ}, "bundle-get-adapter-disappears"),
+        "pkey-1", preview["distribution_id"])
+    assert result["status"] == "UNKNOWN"
+    assert adapter.writes == [(3, 2)]
+    for sku in ("SKU-A", "SKU-B"):
+        detail = allocations.get_sku_availability("pkey-1", sku,
+            _context("viewer", {Capability.READ}, "adapter-disappears-" + sku)).accounts[0]
+        assert detail.confirmed_quantity == 2
+        assert detail.unknown_exposure_quantity == 1
+
+
 def test_bundle_preview_rejects_changed_inventory_revision_and_generic_write_stays_blocked(tmp_path):
     database, _channels, adapter, service, _worker, _allocations = _system(tmp_path)
     preview = _preview(service, 3, "bundle-stale")
