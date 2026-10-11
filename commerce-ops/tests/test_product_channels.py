@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -77,13 +78,13 @@ def test_channel_picture_ui_contract_is_compact_variant_scoped_and_remote_only()
 
 
 def test_channel_api_projection_has_only_associated_accounts() -> None:
-    """投影合同：账户摘要不得包含凭证引用或无关账号。"""
+    """投影合同：关联账号字段不扩散，完整可见列表不含凭证引用。"""
     source = (ROOT / "api/channel.py").read_text()
     assert "PRODUCT_LISTINGS_PATH" in source
     assert "credential_ref" not in source[source.find("def _execute_product_listings"):]
 
 
-def test_product_api_returns_only_associated_accounts_and_local_rows() -> None:
+def test_product_api_keeps_associated_accounts_and_projects_visible_account_directory() -> None:
     store = FakeChannelStore().seed(make_account())
     store.seed(make_account(key="other-account"))
     confirm_scenario(store, ctx_for(Role.VIEWER), plan_id="plan-product")
@@ -94,10 +95,51 @@ def test_product_api_returns_only_associated_accounts_and_local_rows() -> None:
     )
     body = json.loads(response.body)
     assert [item["channel_account_key"] for item in body["data"]["accounts"]] == ["ml-main-01"]
+    assert {item["channel_account_key"] for item in body["data"]["visible_accounts"]} == {
+        "ml-main-01", "other-account",
+    }
+    assert all("credential_ref" not in item for item in body["data"]["visible_accounts"])
     assert all(item["product_key"] == "prod-1" for item in body["data"]["listings"])
     listing = body["data"]["listings"][0]
     assert len(listing["frozen_plan_members"]) == len(listing["members"])
     assert listing["frozen_plan_members"][0]["internal_sku"] == listing["members"][0]["internal_sku"]
+
+
+def test_product_api_projects_packaging_identity_from_confirmed_frozen_plan() -> None:
+    store = FakeChannelStore().seed(make_account())
+    result, _ = confirm_scenario(store, ctx_for(Role.VIEWER), plan_id="plan-product-packaging")
+    # Simulate a confirmed plan created from a historical packaging version. The
+    # product response must use this immutable plan snapshot, never today's config.
+    members = tuple(replace(member, units_per_sale=3) for member in result.plan.members)
+    store._plans[result.plan.plan_id] = replace(
+        result.plan, members=members, packaging_id="pkg-three-pack", packaging_version=4,
+    )
+
+    response = _execute_product_listings(
+        ChannelQueryService(store=store),
+        product_key="prod-1",
+        ctx=ctx_with_capabilities(Capability.READ),
+    )
+    listing = json.loads(response.body)["data"]["listings"][0]
+    assert listing["frozen_packaging"] == {
+        "packaging_id": "pkg-three-pack",
+        "packaging_version": 4,
+        "kind": "uniform",
+    }
+
+
+def test_product_api_omits_packaging_identity_without_frozen_plan_evidence() -> None:
+    store = FakeChannelStore().seed(make_account())
+    result, _ = confirm_scenario(store, ctx_for(Role.VIEWER), plan_id="plan-product-unpackaged")
+    store._plans.pop(result.plan.plan_id)
+
+    response = _execute_product_listings(
+        ChannelQueryService(store=store),
+        product_key="prod-1",
+        ctx=ctx_with_capabilities(Capability.READ),
+    )
+    listing = json.loads(response.body)["data"]["listings"][0]
+    assert "frozen_packaging" not in listing
 
 
 def test_product_api_projects_each_listing_member_from_confirmed_multi_member_plan() -> None:

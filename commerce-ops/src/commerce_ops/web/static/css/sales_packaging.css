@@ -21,6 +21,22 @@
 .fixed-bundle-readiness.is-ready { background: #e6f3ed; color: #215a45; }
 .packaging-card-details { padding: 0 8px 14px 28px; overflow-wrap: anywhere; }
 .packaging-card-details p { margin: 6px 0; }
+.packaging-channel-state { margin: 0 8px 10px 28px; border: 1px solid var(--pack-rule); border-radius: 8px; background: #f8faf8; }
+.packaging-channel-state > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; cursor: pointer; color: var(--pack-ink); }
+.packaging-channel-count { font-weight: 700; }
+.packaging-channel-stale { color: #73500e; font-size: .88em; }
+.packaging-channel-accounts { display: grid; gap: 5px; margin: 0; padding: 2px 12px 10px 34px; overflow-wrap: anywhere; }
+.packaging-channel-accounts li { padding-left: 2px; }
+.packaging-channel-accounts details > summary { cursor: pointer; }
+.packaging-channel-listings { display: grid; gap: 5px; margin: 5px 0 10px; padding-left: 22px; }
+.packaging-channel-listings a { margin-left: 6px; }
+.packaging-channel-listings .is-stale { color: #73500e; }
+.packaging-channel-accounts .is-paused { color: #73500e; font-weight: 650; }
+.packaging-channel-accounts .is-unknown, .packaging-channel-accounts .is-stale { color: #73500e; }
+.packaging-channel-accounts .is-published { color: #215a45; }
+.packaging-channel-accounts .is-unpublished { color: var(--muted); }
+.packaging-channel-deleted-history { margin-top: 5px; color: var(--muted); }
+.packaging-channel-deleted-history > summary { cursor: pointer; }
 .sales-packaging-editor { position: sticky; top: 16px; }
 .sales-packaging-editor label, .sales-packaging-editor > label { display: block; margin: 14px 0 6px; font-weight: 650; }
 .sales-packaging-editor input[type="number"], .sales-packaging-editor select { width: 100%; min-height: 42px; }

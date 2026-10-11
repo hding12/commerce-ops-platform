@@ -1592,11 +1592,12 @@ def _execute_product_listings(
     ctx: ExecutionContext,
     association_service: object | None = None,
 ) -> Response:
-    """商品级本地渠道聚合：只返回关联 Listing 与账号安全摘要。
+    """商品级本地渠道聚合：返回关联 Listing、关联账号和当前可见账号目录。
 
     此端点只读取 Application Query Service，不要求 ``channel.sync``，也不调用
-    ``overview`` 或实时 Listing 查询；用户选择具体渠道后由前端逐 Listing 复用
-    既有实时端点。
+    ``overview`` 或实时 Listing 查询；``accounts`` 保持关联账号行为，
+    ``visible_accounts`` 供用户界面按当前 READ 可见范围统计总账号数。用户选择
+    具体渠道后由前端逐 Listing 复用既有实时端点。
     """
     _require_read(ctx)
     method = getattr(query_service, "list_listings_for_product", None)
@@ -1621,6 +1622,15 @@ def _execute_product_listings(
                 # Confirmed snapshots retain their frozen evidence after later price or
                 # cancellation state changes; keep historic published rows attributable.
                 if plan.status is not ListingPlanStatus.DRAFT and plan.frozen_payload is not None:
+                    frozen_packaging = None
+                    if plan.packaging_id is not None and plan.packaging_version is not None:
+                        kinds = {member.packaging_kind for member in plan.members}
+                        if len(kinds) == 1:
+                            frozen_packaging = {
+                                "packaging_id": plan.packaging_id,
+                                "packaging_version": plan.packaging_version,
+                                "kind": next(iter(kinds)),
+                            }
                     plan_by_sale_key = {member.sale_key: member for member in plan.members}
                     frozen_members = []
                     for listing_member in listing.members:
@@ -1643,6 +1653,8 @@ def _execute_product_listings(
                         frozen_members.append(member.to_public())
                     if len(frozen_members) == len(listing.members):
                         projected["frozen_plan_members"] = frozen_members
+                        if frozen_packaging is not None:
+                            projected["frozen_packaging"] = frozen_packaging
         listings.append(projected)
     external_rows: tuple[dict[str, Any], ...] = ()
     if association_service is not None:
@@ -1684,6 +1696,7 @@ def _execute_product_listings(
             "product_key": product_key,
             "listings": listings,
             "accounts": [_account_public(account) for account in ordered_accounts],
+            "visible_accounts": [_account_public(account) for account in accounts],
         }
     )
 

@@ -5,6 +5,103 @@ function shouldPreserveUnitConfirmation(preserveChecked, wasChecked, previousKey
 const FIXED_BUNDLE_MAX = 2147483647;
 const FIXED_BUNDLE_SHA256 = /^[0-9a-f]{64}$/;
 
+function indexPackagingListings(items, channelData) {
+  const visibleAccounts = Array.isArray(channelData?.visible_accounts) ? channelData.visible_accounts : null;
+  const accounts = new Map((visibleAccounts || []).filter((account) => account?.channel_account_key)
+    .map((account) => [account.channel_account_key, account]));
+  const byPackagingId = new Map();
+  const unattributedAccounts = new Set();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (typeof item?.packaging_id === "string") byPackagingId.set(item.packaging_id, {
+      item, links: new Map(), deleted: [], accountCount: visibleAccounts === null ? null : accounts.size,
+    });
+  }
+  for (const listing of Array.isArray(channelData?.listings) ? channelData.listings : []) {
+    if (!accounts.has(listing?.channel_account_key) || !listing?.external_listing_id) continue;
+    const evidence = listing?.frozen_packaging;
+    if (!evidence || typeof evidence.packaging_id !== "string" || !Number.isSafeInteger(evidence.packaging_version)) {
+      unattributedAccounts.add(listing.channel_account_key);
+      continue;
+    }
+    const group = byPackagingId.get(evidence.packaging_id);
+    const expectedKind = group?.item?.kind === "fixed_bundle" ? "fixed_bundle" : "uniform";
+    if (group && evidence.kind !== expectedKind) {
+      unattributedAccounts.add(listing.channel_account_key);
+      continue;
+    }
+    if (!group) continue;
+    if (listing.lifecycle_status === "external_deleted") {
+      group.deleted.push({ listing, packagingVersion: evidence.packaging_version });
+      continue;
+    }
+    const rows = group.links.get(listing.channel_account_key) || [];
+    rows.push({ listing, packagingVersion: evidence.packaging_version, queryState: { state: "pending", stale: false } });
+    group.links.set(listing.channel_account_key, rows);
+  }
+  return { visibleAccounts, accounts, byPackagingId, unattributedAccounts };
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      try { results[index] = await worker(items[index], index); }
+      catch (error) { results[index] = { error }; }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function listingQueryState(payload) {
+  const query = payload?.query;
+  const snapshot = query?.snapshot;
+  const channelStatus = snapshot?.values?.channel_status;
+  if (typeof channelStatus !== "string" || !channelStatus) return { state: "unknown", raw: null, stale: true };
+  const stale = query?.query_status !== "succeeded" || query?.snapshot_is_stale === true;
+  return { state: translateChannelStatus(channelStatus), raw: channelStatus, stale };
+}
+
+function translateChannelStatus(value) {
+  return ({
+    active: "在线", paused: "暂停", closed: "已关闭", under_review: "审核中",
+    inactive: "未激活", not_yet_active: "尚未激活", stopped: "已停止", deleted: "已删除",
+    pending: "待处理", rejected: "已拒绝", unknown: "未知",
+  })[value] || "unknown";
+}
+
+function summarizeListingStatuses(rows) {
+  const values = Array.isArray(rows) ? rows : [];
+  const states = values.map((row) => row?.queryState).filter(Boolean);
+  return {
+    paused: states.some((entry) => entry.raw === "paused"),
+    unknown: states.length < values.length
+      || states.some((entry) => entry.state === "unknown" || entry.state === "pending"),
+    stale: states.some((entry) => entry.stale),
+    knownStates: [...new Set(states.filter((entry) => entry.state !== "unknown" && entry.state !== "pending")
+      .map((entry) => entry.state))],
+  };
+}
+
+function carryListingQueryStates(next, previous) {
+  for (const [packagingId, group] of next?.byPackagingId || []) {
+    const priorGroup = previous?.byPackagingId?.get(packagingId);
+    if (!priorGroup) continue;
+    for (const [accountKey, rows] of group.links) {
+      const priorRows = priorGroup.links.get(accountKey) || [];
+      for (const row of rows) {
+        const prior = priorRows.find((candidate) => candidate.listing.listing_key === row.listing.listing_key);
+        if (prior?.queryState && prior.queryState.state !== "pending") {
+          row.queryState = { ...prior.queryState, stale: true };
+        }
+      }
+    }
+  }
+  return next;
+}
+
 function normalizeFixedBundleComponents(selected, skuOptions) {
   if (!Array.isArray(selected)) return { ok: false, reason: "invalid_selection", components: [], total: 0 };
   const active = new Set((Array.isArray(skuOptions) ? skuOptions : []).map((item) => item?.sku).filter(Boolean));
@@ -117,6 +214,12 @@ if (typeof module !== "undefined" && module.exports) module.exports = {
   fixedBundleReadinessSummary,
   selectFixedBundleMediaRole,
   galleryUploadErrorText,
+  indexPackagingListings,
+  runWithConcurrency,
+  listingQueryState,
+  translateChannelStatus,
+  summarizeListingStatuses,
+  carryListingQueryStates,
 };
 
 function initialize(root) {
@@ -163,11 +266,14 @@ function initialize(root) {
   let pendingFixedWrite = null;
   let fixedWriteUnknown = false;
   const pendingUploads = new Map();
+  let channelStatusData = null;
+  let channelStatusLoadError = false;
+  let statusGeneration = 0;
 
   function key() {
     return globalThis.crypto?.randomUUID?.() || `pkg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
-  async function request(path, { method = "GET", body, idempotencyKey } = {}) {
+  async function request(path, { method = "GET", body, idempotencyKey, timeoutMs, noStore = false } = {}) {
     const headers = {};
     if (method !== "GET") {
       headers["X-CSRF-Token"] = document.querySelector('meta[name="csrf-token"]')?.content || "";
@@ -175,7 +281,14 @@ function initialize(root) {
       headers["Content-Type"] = "application/json";
     }
     let response;
-    try { response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); }
+    try {
+      response = await fetch(path, {
+        method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+        ...(method === "GET" && noStore ? { cache: "no-store" } : {}),
+        ...(timeoutMs && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      });
+    }
     catch { const failure = new Error("连接中断，暂时无法确认保存结果。请保持内容不变并重试。"); failure.unknown = true; throw failure; }
     let payload = null;
     try { payload = await response.json(); } catch { /* keep stable error below */ }
@@ -549,15 +662,20 @@ function initialize(root) {
       revisionChanged || stale ? "商品 Revision 已变化。请重新核对当前基础库存单位后确认。" :
       needed ? "请核对该商品库存中的 1 件代表 1 件单品，再勾选确认。" : "";
   }
-  function render(data) {
+  function render(data, { preserveUI = false } = {}) {
+    const openState = new Map();
+    if (preserveUI) for (const details of itemsHost.querySelectorAll("details[data-ui-key]")) {
+      openState.set(details.dataset.uiKey, details.open);
+    }
     current = data;
-    setUnitCheck(data);
+    if (!preserveUI) setUnitCheck(data);
     itemsHost.replaceChildren();
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) itemsHost.append(text("p", "还没有销售包装。新建后可选择适用 SKU。", "muted"));
     for (const item of items) {
       if (item.kind === "fixed_bundle") {
         const card = document.createElement("details");
+        card.dataset.uiKey = `card:${item.packaging_id}`;
         card.className = `packaging-card fixed-bundle-card${item.active ? "" : " is-inactive"}`;
         const summary = document.createElement("summary");
         const components = Array.isArray(item.components) ? item.components : [];
@@ -572,7 +690,9 @@ function initialize(root) {
         const readinessStatus = text("span", readinessSummary.text, `fixed-bundle-readiness is-${readinessSummary.state}`);
         readinessStatus.setAttribute("aria-label", `发布准备状态：${readinessSummary.text}；不代表渠道已发布`);
         summary.append(readinessStatus);
+        const channelDetails = appendChannelStatus(item, summary);
         card.append(summary);
+        card.append(channelDetails);
         const details = document.createElement("div"); details.className = "packaging-card-details";
         details.append(text("p", `组成规格：${components.map((part) => `${skuSpecLabel(part.internal_sku)} × ${part.quantity}`).join("、") || "未配置"}`));
         details.append(text("p", `实物 SKU：${components.map((part) => part.internal_sku).join("、") || "无"}`, "muted"));
@@ -592,12 +712,15 @@ function initialize(root) {
         continue;
       }
       const card = document.createElement("details");
+      card.dataset.uiKey = `card:${item.packaging_id}`;
       card.className = `packaging-card${item.active ? "" : " is-inactive"}`;
       const summary = document.createElement("summary");
       summary.append(text("strong", `${item.units_per_sale} 件装`));
       summary.append(text("span", `${(item.internal_skus || []).length} 个规格`, "packaging-card-count"));
       summary.append(text("span", item.active ? "启用中" : "已停用", "packaging-state"));
+      const channelDetails = appendChannelStatus(item, summary);
       card.append(summary);
+      card.append(channelDetails);
       const details = document.createElement("div");
       details.className = "packaging-card-details";
       details.append(text("p", `适用 SKU：${(item.internal_skus || []).join("、") || "无"}`));
@@ -616,6 +739,96 @@ function initialize(root) {
       card.append(details); itemsHost.append(card);
     }
     status.textContent = items.length ? `已读取 ${items.length} 种包装` : "尚无销售包装";
+    for (const details of itemsHost.querySelectorAll("details[data-ui-key]")) {
+      if (openState.has(details.dataset.uiKey)) details.open = openState.get(details.dataset.uiKey);
+    }
+  }
+  function appendChannelStatus(item, packageSummary) {
+    const state = channelStatusData?.byPackagingId?.get(item.packaging_id);
+    const expanded = document.createElement("details");
+    expanded.className = "packaging-channel-state";
+    expanded.dataset.uiKey = `channel:${item.packaging_id}`;
+    const denominator = channelStatusData?.visibleAccounts?.length;
+    const numerator = state?.links?.size;
+    const hasUnattributed = Boolean(channelStatusData?.unattributedAccounts?.size);
+    const numeratorText = numerator == null ? "?" : hasUnattributed ? `至少 ${numerator}` : String(numerator);
+    const count = denominator == null
+      ? `${numeratorText}/? 已发布账号`
+      : `${numeratorText}/${denominator} 已发布账号`;
+    packageSummary.append(text("span", count, "packaging-channel-count"));
+    if (hasUnattributed) packageSummary.append(text("span", "另有发布记录缺少包装证据", "packaging-channel-stale"));
+    if (channelStatusLoadError) packageSummary.append(text("span", "渠道状态过期或未知", "packaging-channel-stale"));
+    const detailsSummary = text("summary", "账号发布状态");
+    expanded.append(detailsSummary);
+    const list = document.createElement("ul");
+    list.className = "packaging-channel-accounts";
+    if (!state || !channelStatusData?.visibleAccounts) {
+      list.append(text("li", "账号目录或发布记录暂时未知；无法确认未发布状态。", "is-unknown"));
+    } else {
+      for (const account of channelStatusData.visibleAccounts) {
+        const rows = state.links.get(account.channel_account_key) || [];
+        const label = account.display_name || account.channel_account_key;
+        if (!rows.length) {
+          const unattributed = channelStatusData.unattributedAccounts?.has(account.channel_account_key);
+          list.append(text("li", unattributed
+            ? `${label}：已有发布记录，但缺少包装证据，归属未知`
+            : `${label}：未发布`, unattributed ? "is-unknown" : "is-unpublished"));
+          continue;
+        }
+        const summary = summarizeListingStatuses(rows);
+        const { paused, unknown, knownStates } = summary;
+        const stale = channelStatusLoadError || summary.stale;
+        const stateSummary = knownStates.length ? knownStates.join("、") : unknown ? "正在查询或未知" : "状态未知";
+        const staleNote = stale ? " · 状态过期/未知" : "";
+        const unattributedNote = channelStatusData.unattributedAccounts?.has(account.channel_account_key)
+          ? " · 另有包装归属未知链接" : "";
+        const accountDetails = document.createElement("details");
+        accountDetails.dataset.uiKey = `account:${item.packaging_id}:${account.channel_account_key}`;
+        const accountSummary = text("summary", `${label}：已发布 ${rows.length} 条链接 · 实时状态：${stateSummary}${paused ? "（含暂停链接）" : ""}${staleNote}${unattributedNote}`,
+          `${paused ? "is-paused" : unknown ? "is-unknown" : "is-published"}${stale ? " is-stale" : ""}`);
+        accountSummary.setAttribute("aria-label", `${label}，已发布 ${rows.length} 条链接，实时状态 ${stateSummary}${paused ? "，含暂停链接" : ""}`);
+        accountDetails.append(accountSummary);
+        const listingRows = document.createElement("ul");
+        listingRows.className = "packaging-channel-listings";
+        for (const row of rows) {
+          const versionNote = row.packagingVersion === item.version
+            ? `v${row.packagingVersion}` : `v${row.packagingVersion}（当前 v${item.version} 历史版本）`;
+          const query = row.queryState || { state: "pending", stale: false };
+          const liveState = query.state === "unknown"
+            ? `未知${query.raw ? `（平台状态：${query.raw}）` : "（暂无可信实时状态）"}`
+            : query.state === "pending" ? "正在查询" : query.state;
+          const entry = document.createElement("li");
+          entry.className = query.stale ? "is-stale" : "";
+          entry.append(text("span", `已发布 · ${row.listing.external_listing_id} · ${versionNote} · 实时状态：${liveState}${query.stale ? "（过期）" : ""}`));
+          const pageLink = document.createElement("a");
+          pageLink.href = `/channel/listings/${encodeURIComponent(account.channel_account_key)}/${encodeURIComponent(row.listing.listing_key)}`;
+          pageLink.textContent = "查看渠道记录";
+          pageLink.setAttribute("aria-label", `查看 ${row.listing.external_listing_id} 的渠道记录`);
+          entry.append(document.createTextNode(" "), pageLink);
+          listingRows.append(entry);
+        }
+        accountDetails.append(listingRows);
+        const accountItem = document.createElement("li");
+        accountItem.append(accountDetails);
+        list.append(accountItem);
+      }
+    }
+    expanded.append(list);
+    if (state?.deleted?.length) {
+      const history = document.createElement("details");
+      history.className = "packaging-channel-deleted-history";
+      history.dataset.uiKey = `deleted:${item.packaging_id}`;
+      history.append(text("summary", `删除历史（${state.deleted.length} 条）`));
+      const historyList = document.createElement("ul");
+      for (const row of state.deleted) {
+        const account = channelStatusData.accounts.get(row.listing.channel_account_key);
+        const accountName = account?.display_name || row.listing.channel_account_key;
+        historyList.append(text("li", `${accountName}：已删除的 v${row.packagingVersion} 发布记录`));
+      }
+      history.append(historyList);
+      expanded.append(history);
+    }
+    return expanded;
   }
   const heroNames = new Map();
   async function loadHeroes() {
@@ -779,9 +992,67 @@ function initialize(root) {
     } catch (exc) { status.textContent = exc.message; }
   }
   async function refresh() {
+    const generation = ++statusGeneration;
     status.textContent = "正在读取销售包装…";
-    try { render(await request(base)); }
-    catch (exc) { status.textContent = exc.message; itemsHost.replaceChildren(); }
+    try {
+      const [packagingResult, listingsResult] = await Promise.allSettled([request(base),
+        request(`/api/v1/channel/products/${encodeURIComponent(productKey)}/listings`)]);
+      if (generation !== statusGeneration) return;
+      if (packagingResult.status !== "fulfilled") throw packagingResult.reason;
+      const packaging = packagingResult.value;
+      const previousChannelStatus = channelStatusData;
+      channelStatusData = null;
+      channelStatusLoadError = listingsResult.status !== "fulfilled";
+      if (listingsResult.status === "fulfilled") {
+        const indexed = indexPackagingListings(Array.isArray(packaging.items) ? packaging.items : [], listingsResult.value);
+        carryListingQueryStates(indexed, previousChannelStatus);
+        channelStatusData = indexed;
+      }
+      render(packaging);
+      if (!channelStatusData) return;
+      void loadChannelStatus(channelStatusData, generation).then((indexed) => {
+        if (generation !== statusGeneration) return;
+        channelStatusData = indexed;
+        channelStatusLoadError = false;
+        render(packaging, { preserveUI: true });
+      }).catch(() => {
+        if (generation !== statusGeneration) return;
+        channelStatusLoadError = true;
+        for (const group of channelStatusData?.byPackagingId?.values() || []) {
+          for (const rows of group.links.values()) for (const row of rows) {
+            row.queryState = row.queryState?.state && row.queryState.state !== "pending"
+              ? { ...row.queryState, stale: true } : { state: "unknown", stale: true };
+          }
+        }
+        render(packaging, { preserveUI: true });
+      });
+    }
+    catch (exc) {
+      if (generation !== statusGeneration) return;
+      status.textContent = exc.message;
+      itemsHost.replaceChildren();
+    }
+  }
+  async function loadChannelStatus(indexed, generation) {
+    const work = [];
+    for (const group of indexed.byPackagingId.values()) {
+      for (const rows of group.links.values()) work.push(...rows);
+    }
+    const queried = await runWithConcurrency(work, 3, async (row) => {
+      const account = encodeURIComponent(row.listing.channel_account_key);
+      const listing = encodeURIComponent(row.listing.listing_key);
+      if (generation !== statusGeneration) throw new Error("stale refresh generation");
+      const result = await request(`/api/v1/channel/listings/${account}/${listing}`, { timeoutMs: 20000, noStore: true });
+      return listingQueryState(result);
+    });
+    work.forEach((row, index) => {
+      const result = queried[index];
+      if (result?.error) {
+        row.queryState = row.queryState?.state && row.queryState.state !== "pending"
+          ? { ...row.queryState, stale: true } : { state: "unknown", raw: null, stale: true };
+      } else row.queryState = result;
+    });
+    return indexed;
   }
   root.querySelector("[data-packaging-new]")?.addEventListener("click", beginNew);
   root.querySelector("[data-fixed-bundle-new]")?.addEventListener("click", beginFixedNew);
@@ -843,7 +1114,6 @@ function initialize(root) {
     }
   });
   (async () => {
-    await Promise.all([loadHeroes(), loadSkus(), loadGallery()]);
-    await refresh();
+    await Promise.all([loadHeroes(), loadSkus(), loadGallery(), refresh()]);
   })().catch((exc) => { status.textContent = exc.message || "商品 SKU 暂时无法读取，请刷新页面重试。"; });
 }
