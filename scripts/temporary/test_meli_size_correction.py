@@ -288,3 +288,19 @@ def test_duplicate_or_invalid_tags_rejected_and_measurement_drift_still_blocks()
     with pytest.raises(CorrectionError, match="changed after preview"):
         app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
     assert not client.puts
+
+
+def test_readback_attribute_reordering_reconciles_without_resending():
+    app, client, _local, spec = make_app()
+    manifest = app.preview(spec)
+    original_put = client.put_item
+    def reordered_put(item_id, payload, *, credential_ref):
+        result = original_put(item_id, payload, credential_ref=credential_ref)
+        client.items[item_id]["attributes"].reverse()
+        return result
+    client.put_item = reordered_put
+    result = app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert result["status"] == "completed"
+    assert len(client.puts) == 6
+    assert app.reconcile(manifest, confirmed_fingerprint=manifest["fingerprint"])["status"] == "completed"
+    assert len(client.puts) == 6

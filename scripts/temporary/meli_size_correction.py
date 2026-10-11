@@ -168,7 +168,7 @@ def _snapshot(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _outside_size(attrs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [row for row in attrs if row.get("id") not in SIZE_FIELDS]
+    return sorted((row for row in attrs if row.get("id") not in SIZE_FIELDS), key=lambda row: row["id"])
 
 
 def _size_projection(attrs: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
