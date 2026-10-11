@@ -1086,9 +1086,13 @@ def _recent_order_detail_proof(
         for payment in raw_payments:
             if not isinstance(payment, dict):
                 return "order_detail_projection_mismatch", None
+            # The safe order projection stores a missing/null optional detail
+            # as an empty string. Preserve all populated values for comparison;
+            # do not turn false, zero, or malformed values into an empty detail.
+            detail = payment.get("status_detail")
             payment_facts.append({
                 "status": str(payment.get("status", "")).strip().lower(),
-                "status_detail": str(payment.get("status_detail", "")).strip().lower(),
+                "status_detail": "" if detail is None else str(detail).strip().lower(),
             })
         if sorted(payment_facts, key=lambda x: (x["status"], x["status_detail"])) != sorted(
                 current_payments, key=lambda x: (x["status"], x["status_detail"])):

@@ -723,3 +723,39 @@ def test_official_integer_variation_id_is_normalized_for_detail_proof(tmp_path):
         assert row[0] == "member_unmapped"
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("raw_detail", [None, "", "refunded", False, 0, {}])
+def test_nullable_payment_detail_matches_safe_order_projection(tmp_path, raw_detail):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    conn = db.connect()
+    try:
+        with conn:
+            row = conn.execute("SELECT payload_json FROM sales_resource_snapshots WHERE resource_kind='order' AND version=1").fetchone()
+            payload = json.loads(row[0])
+            payload["resource"]["payments"][0]["status_detail"] = raw_detail
+            body = _archive_json(payload)
+            conn.execute(
+                "INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) "
+                "SELECT account_key,resource_kind,resource_id,2,?,?,observed_at,upstream_updated_at,source,is_complete "
+                "FROM sales_resource_snapshots WHERE resource_kind='order' AND version=1",
+                (hashlib.sha256(body.encode()).hexdigest(), body),
+            )
+            conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order','order-1',2,?)", (TS,))
+            conn.execute("UPDATE sales_orders SET payments_json=? WHERE account_key='acct-1' AND order_id='order-1'", ('[{"status":"approved","status_detail":""}]',))
+    finally:
+        conn.close()
+    service = _service(db)
+    result = service.process_order(_context(), "acct-1", "order-1")
+    if raw_detail not in (None, ""):
+        assert result.applied_items == 0
+        assert result.pending_items == 2
+        return
+    assert result.applied_items == 2
+    replay = service.process_order(_context(), "acct-1", "order-1")
+    assert replay.applied_items == 2
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+    finally:
+        conn.close()
