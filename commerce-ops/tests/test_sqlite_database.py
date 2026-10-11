@@ -269,14 +269,17 @@ _V37_ADDED_TABLES = {"fixed_bundle_identities", "fixed_bundle_versions"}
 _V38_ADDED_TABLES = {"fixed_bundle_plan_members", "fixed_bundle_listing_members"}
 _V39_ADDED_TABLES = {"fixed_bundle_channel_occupancy", "fixed_bundle_channel_occupancy_effects"}
 _V40_ADDED_TABLES = {"sales_inventory_bundle_facts"}
+_V41_ADDED_TABLES = {"fixed_bundle_distribution_occupancy_effects"}
 _LATER_ADDED_TABLES = (
     _V21_ADDED_TABLES | _V22_ADDED_TABLES | _V23_ADDED_TABLES | _V24_ADDED_TABLES
     | _V25_ADDED_TABLES | _V26_ADDED_TABLES | _V27_ADDED_TABLES | _V28_ADDED_TABLES
     | _V29_ADDED_TABLES | _V30_ADDED_TABLES | _V31_ADDED_TABLES | _V32_ADDED_TABLES
     | _V33_ADDED_TABLES | _V34_ADDED_TABLES | _V36_ADDED_TABLES
-    | _V37_ADDED_TABLES | _V38_ADDED_TABLES | _V39_ADDED_TABLES | _V40_ADDED_TABLES
+    | _V37_ADDED_TABLES | _V38_ADDED_TABLES | _V39_ADDED_TABLES | _V40_ADDED_TABLES | _V41_ADDED_TABLES
 )
 _LATER_ADDED_TRIGGERS = {
+    "fixed_bundle_distribution_occupancy_effect_no_update",
+    "fixed_bundle_distribution_occupancy_effect_no_delete",
     "machine_credentials_identity_immutable", "machine_credentials_no_delete",
     "machine_credential_audit_no_update", "machine_credential_audit_no_delete",
     "channel_command_idempotency_no_update", "channel_command_idempotency_no_delete",
@@ -899,7 +902,7 @@ def test_v40_failure_rolls_back_bundle_facts_ddl_and_retry_succeeds(db_path, mon
     assert not ({"sales_inventory_bundle_facts_no_update", "sales_inventory_bundle_facts_no_delete"}
                 & _triggers(db_path))
 
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", real)
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", real[:40])
     assert db.migrate() == (40,)
     assert db.schema_version() == 40
     assert "sales_inventory_bundle_facts" in _tables(db_path)
