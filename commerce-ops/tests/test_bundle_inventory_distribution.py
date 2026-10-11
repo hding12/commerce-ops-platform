@@ -219,6 +219,12 @@ def test_fixed_bundle_unknown_holds_full_component_reserve_until_reconcile_readb
     # The remote value is learned before the explicit read-only reconciliation pass.
     adapter.quantity = 4
     adapter.read_error = False
+    from commerce_ops.application.inventory.contracts import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
+    ledger = SQLiteInventoryLedgerRepository(_database)
+    ledger.commit_adjustment(InventoryAdjustmentRequest(
+        operation_id="receipt-during-bundle-unknown", actor_id="test", reason="synthetic stock receipt",
+        idempotency_key="receipt-during-bundle-unknown-key", occurred_at=t(101), lines=(
+            InventoryAdjustmentLine("SKU-A", MovementType.RECEIPT, 1),)))
     reconcile_context = _context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "bundle-reconcile")
     reconcile = service.reconcile(reconcile_context, "pkey-1", preview["distribution_id"])
     assert service.reconcile(reconcile_context, "pkey-1", preview["distribution_id"])["status"] == "QUEUED"
@@ -233,6 +239,41 @@ def test_fixed_bundle_unknown_holds_full_component_reserve_until_reconcile_readb
             _context("viewer", {Capability.READ}, "final-" + sku))
         assert availability.accounts[0].confirmed_quantity == 4
         assert availability.accounts[0].unknown_exposure_quantity == 0
+
+
+def test_bundle_unknown_reconcile_keeps_unknown_when_component_allocation_drifts(tmp_path):
+    database, _channels, adapter, service, worker, allocations = _system(tmp_path)
+    adapter.mode = "unknown"
+    preview = _preview(service, 3, "bundle-unknown-allocation-drift")
+    service.confirm(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH},
+        "bundle-confirm-allocation-drift"), "pkey-1", preview["distribution_id"])
+    assert worker.run_once() is True
+
+    conn = database.connect()
+    try:
+        with database.transaction(conn):
+            conn.execute(
+                "INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,"
+                "channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) "
+                "VALUES('synthetic-concurrent-allocation','unknown','synthetic-concurrent-operation',"
+                "'SKU-A','acct-1',1,2,3,?)", ("e" * 64,))
+            conn.execute("UPDATE channel_allocations SET unknown_exposure_quantity=3,"
+                         "writer_id='synthetic-concurrent-allocation',writer_state='unknown' "
+                         "WHERE internal_sku='SKU-A' AND channel_account_key='acct-1'")
+    finally:
+        conn.close()
+    service.reconcile(_context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH},
+        "bundle-reconcile-allocation-drift"), "pkey-1", preview["distribution_id"])
+    assert worker.run_once() is False
+    result = service.get(_context("viewer", {Capability.READ}, "bundle-get-allocation-drift"),
+        "pkey-1", preview["distribution_id"])
+    assert result["status"] == "UNKNOWN"
+    assert all(item["status"] == "UNKNOWN" for item in result["items"])
+    assert adapter.writes == [(3, 2)]
+    detail = allocations.get_sku_availability("pkey-1", "SKU-A",
+        _context("viewer", {Capability.READ}, "allocation-drift-sku-a")).accounts[0]
+    assert detail.confirmed_quantity == 2
+    assert detail.unknown_exposure_quantity == 3
 
 
 def test_bundle_preview_rejects_changed_inventory_revision_and_generic_write_stays_blocked(tmp_path):

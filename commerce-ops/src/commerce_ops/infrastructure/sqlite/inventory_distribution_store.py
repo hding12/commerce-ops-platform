@@ -469,7 +469,17 @@ class SQLiteInventoryDistributionStore:
         for component in target.components:
             item_index, item, step = steps_by_sku[component.internal_sku]
             balance = _read_strict_balance(conn, component.internal_sku)
-            if (balance.revision if balance is not None else 0) != plan.balance_revisions[component.internal_sku] or not self._allocation_matches_plan(conn, plan, item):
+            revision_changed = ((balance.revision if balance is not None else 0)
+                                != plan.balance_revisions[component.internal_sku])
+            allocation_matches = self._allocation_matches_plan(conn, plan, item)
+            if step.reconcile_only and not allocation_matches:
+                # Reconciliation is a read-only proof of a prior remote write.
+                # A changed stock balance does not invalidate that proof, but an
+                # allocation change means another writer owns part of the exposure.
+                self._mark_bundle_unknown(conn, plan, event_factory,
+                                          "allocation_changed_during_reconciliation")
+                return None
+            if (revision_changed and not step.reconcile_only) or not allocation_matches:
                 self._mark_bundle_needs_review(conn, plan, event_factory, "inventory_or_allocation_changed")
                 return None
             if step.quantity_delta > 0 and not step.reconcile_only:
@@ -516,6 +526,17 @@ class SQLiteInventoryDistributionStore:
             updated_items.append(replace(item, status=DistributionStatus.NEEDS_REVIEW,
                                          steps=(step,), reason=reason))
         updated = replace(plan, status=DistributionStatus.NEEDS_REVIEW, items=tuple(updated_items))
+        self._persist_locked(conn, updated, event_factory(updated, updated.items[0], updated.items[0].steps[0]))
+
+    def _mark_bundle_unknown(self, conn: sqlite3.Connection, plan: InventoryDistribution,
+                             event_factory: object, reason: str) -> None:
+        """Keep every component retryable as UNKNOWN when reconciliation is inconclusive."""
+        updated_items = []
+        for item in plan.items:
+            step = replace(item.steps[0], status=DistributionStepStatus.UNKNOWN, reason=reason)
+            updated_items.append(replace(item, status=DistributionStatus.UNKNOWN,
+                                         steps=(step,), reason=reason))
+        updated = replace(plan, status=DistributionStatus.UNKNOWN, items=tuple(updated_items))
         self._persist_locked(conn, updated, event_factory(updated, updated.items[0], updated.items[0].steps[0]))
 
     @staticmethod
