@@ -23,10 +23,11 @@ class CommandContext:
 def build_parser(*, prog: str = "commerce-ops promotions-probe") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description="Admin 专用美客多 Promotions 只读验证")
     parser.add_argument("--account-key", required=True, help="本地已启用的 Mercado Libre 账号键")
-    parser.add_argument("--kind", required=True, choices=("seller", "campaign-items", "item"))
-    parser.add_argument("--resource-id", help="campaign-items 或 item 查询所需资源 ID")
-    parser.add_argument("--promotion-type", choices=("DEAL", "MARKETPLACE_CAMPAIGN", "PRICE_DISCOUNT", "SELLER_CAMPAIGN"),
-                        help="campaign-items 必填，例如 DEAL")
+    parser.add_argument("--kind", required=True, choices=("seller", "campaign-items", "campaign-detail", "item"))
+    parser.add_argument("--resource-id", help="campaign-items、campaign-detail 或 item 查询所需资源 ID")
+    parser.add_argument("--promotion-type", choices=("DEAL", "MARKETPLACE_CAMPAIGN", "PRICE_DISCOUNT", "SELLER_CAMPAIGN",
+                                                      "SMART", "LIGHTNING", "DOD", "VOLUME", "PRICE_MATCHING"),
+                        help="campaign-items 或 campaign-detail 必填，例如 DEAL")
     parser.add_argument("--limit", type=int, default=50)
     parser.add_argument("--cursor")
     return parser

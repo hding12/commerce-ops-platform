@@ -7,7 +7,7 @@ import pytest
 from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
-from commerce_ops.application.contracts.errors import InvalidArgumentError, NotFoundError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError
 from commerce_ops.application.promotions_probe import PromotionsProbeService
 from commerce_ops.cli.promotions_probe import CommandContext, run
 from commerce_ops.infrastructure.promotions_probe import MercadoPromotionsProbe
@@ -52,7 +52,12 @@ def test_seller_query_is_fixed_get_scoped_and_filters_sensitive_fields():
     assert parsed.path == "/seller-promotions/users/123456"
     assert parse_qs(parsed.query) == {"app_version": ["v2"], "limit": ["1"]}
     assert result["complete"] is False and result["next_cursor"] is None
-    assert result["data"] == {"results": [{"id": "p1", "name": "Promo", "status": "active"}], "paging": {"total": 2}}
+    assert result["data"] == {
+        "results": [{"id": "p1", "name": "Promo", "status": "active",
+                     "observed_fields": ["access_token", "id", "name", "status"]}],
+        "paging": {"total": 2, "observed_fields": ["total"]},
+        "observed_fields": ["paging", "results"],
+    }
     assert resolver.refs == ["synthetic-ref"]
 
 
@@ -119,3 +124,129 @@ def test_user_account_key_is_not_assumed_to_be_platform_seller_id():
     transport = FakeHttpTransport(responses=[(200, {}, {"id": 123456, "site_id": "MLC"}), (200, {}, {"results": [], "paging": {"total": 0}})])
     service = PromotionsProbeService(accounts=NamedAccounts(), gateway=MercadoPromotionsProbe(token_provider=MercadoStringTokenProvider(Resolver()), transport=transport))
     assert service.query(_ctx(), "shop-primary", "seller")["complete"] is True
+
+
+def test_campaign_detail_verifies_seller_membership_then_uses_fixed_get_and_safe_fields():
+    detail = {
+        "id": "campaign-7", "type": "DEAL", "status": "active",
+        "top_deal_price": 14990, "top_price": 19990, "ref_id": "ref-1",
+        "buy_quantity": 2, "pay_quantity": 1, "discount_percentage": 25,
+        "allow_combination": False, "discount_meli_boost_amount": 500,
+        "end_date": "2026-10-31", "benefits": {"discount_percentage": 10, "secret_value": "nested-secret"},
+        "internal_secret": "must-not-escape",
+        "access_token": "also-secret",
+    }
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, {"results": [{"id": "campaign-7", "type": "DEAL"}]}),
+        (200, {}, detail),
+    ])
+    service, _ = _service(transport)
+    result = service.query(_ctx(), "123456", "campaign-detail", resource_id="campaign-7",
+                           promotion_type="DEAL")
+    call = transport.calls[-1]
+    assert call["method"] == "GET" and call["body"] is None
+    parsed = urlsplit(call["url"])
+    assert parsed.path == "/seller-promotions/promotions/campaign-7"
+    assert parse_qs(parsed.query) == {"promotion_type": ["DEAL"], "app_version": ["v2"]}
+    assert result["count"] == 1 and result["complete"] is True
+    assert result["data"]["top_deal_price"] == 14990
+    assert result["data"]["discount_meli_boost_amount"] == 500
+    assert result["data"]["benefits"] == {"discount_percentage": 10, "observed_fields": ["discount_percentage", "secret_value"]}
+    assert result["data"]["observed_fields"] == sorted(detail)
+    assert "internal_secret" not in result["data"] and "access_token" not in result["data"]
+    assert "must-not-escape" not in json.dumps(result) and "also-secret" not in json.dumps(result)
+    assert "nested-secret" not in json.dumps(result)
+
+
+def test_campaign_detail_rejects_unlisted_campaign_before_detail_get():
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, {"results": [{"id": "someone-elses-campaign", "type": "DEAL"}]}),
+    ])
+    service, _ = _service(transport)
+    with pytest.raises(InvalidStateError) as exc:
+        service.query(_ctx(), "123456", "campaign-detail", resource_id="campaign-7",
+                      promotion_type="DEAL")
+    assert getattr(exc.value, "details", {}).get("reason") == "promotion_not_verified"
+    assert len(transport.calls) == 2
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+@pytest.mark.parametrize("detail", [[], {}, {"id": "another-campaign", "type": "DEAL"},
+                                    {"id": "campaign-7", "type": "SMART"}])
+def test_campaign_detail_rejects_response_that_does_not_match_requested_identity(detail):
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, {"results": [{"id": "campaign-7", "type": "DEAL"}]}),
+        (200, {}, detail),
+    ])
+    service, _ = _service(transport)
+    with pytest.raises(InvalidStateError) as exc:
+        service.query(_ctx(), "123456", "campaign-detail", resource_id="campaign-7",
+                      promotion_type="DEAL")
+    assert exc.value.details.get("reason") == "invalid_response"
+    assert len(transport.calls) == 3
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+@pytest.mark.parametrize("promotion_type", ["DEAL", "MARKETPLACE_CAMPAIGN", "PRICE_DISCOUNT",
+                                             "SELLER_CAMPAIGN", "SMART", "LIGHTNING", "DOD",
+                                             "VOLUME", "PRICE_MATCHING"])
+def test_campaign_detail_accepts_supported_types(promotion_type):
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, {"results": [{"id": "campaign-7", "type": promotion_type}]}),
+        (200, {}, {"id": "campaign-7", "type": promotion_type}),
+    ])
+    service, _ = _service(transport)
+    result = service.query(_ctx(), "123456", "campaign-detail", resource_id="campaign-7",
+                           promotion_type=promotion_type)
+    assert result["count"] == 1 and result["complete"] is True
+
+
+def test_item_reports_only_loyalty_capability_from_tags_and_keeps_unknown_names_only():
+    item_payload = {"id": "MLC123", "seller_id": 123456, "site_id": "MLC",
+                    "tags": ["loyalty_discount_eligible", "unrecognized-private-tag"],
+                    "secret_payload": "never-return-this"}
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, item_payload),
+        (200, {}, {"top_deal_price": 100, "access_token": "never", "private_value": "secret"}),
+    ])
+    service, _ = _service(transport)
+    result = service.query(_ctx(), "123456", "item", resource_id="MLC123")
+    assert result["item_capabilities"] == {"loyalty_discount_eligible": True}
+    assert "tags" not in result["data"]["observed_fields"]
+    assert result["data"]["top_deal_price"] == 100
+    assert result["data"]["observed_fields"] == ["access_token", "private_value", "top_deal_price"]
+    assert "secret" not in json.dumps(result) and "unrecognized-private-tag" not in json.dumps(result)
+
+
+def test_wrong_owner_item_stops_before_promotions_item_get():
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, {"id": "MLC123", "seller_id": 999999, "site_id": "MLC"}),
+    ])
+    service, _ = _service(transport)
+    with pytest.raises(InvalidStateError) as exc:
+        service.query(_ctx(), "123456", "item", resource_id="MLC123")
+    assert exc.value.details.get("reason") == "item_identity_mismatch"
+    assert len(transport.calls) == 2
+
+
+def test_cursor_accepts_opaque_encoded_value_and_falls_back_to_top_level_search_after():
+    cursor = "opaque/+ cursor=one"
+    transport = FakeHttpTransport(responses=[
+        (200, {}, {"id": 123456, "site_id": "MLC"}),
+        (200, {}, {"results": [{"id": "campaign-7", "type": "DEAL"}]}),
+        (200, {}, {"results": [], "paging": {"total": 2}, "search_after": "next/+ cursor=two"}),
+    ])
+    service, _ = _service(transport)
+    result = service.query(_ctx(), "123456", "campaign-items", resource_id="campaign-7",
+                           promotion_type="DEAL", cursor=cursor)
+    assert parse_qs(urlsplit(transport.calls[-1]["url"]).query)["search_after"] == [cursor]
+    assert result["next_cursor"] == "next/+ cursor=two"
+    with pytest.raises(InvalidArgumentError):
+        service.query(_ctx(), "123456", "campaign-items", resource_id="campaign-7",
+                      promotion_type="DEAL", cursor="bad\nvalue")
