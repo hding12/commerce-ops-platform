@@ -28,15 +28,17 @@ class FakeWorkspaceQuery:
         self.product_status = "active"
         self.style_status = "active"
         self.cross_style_destination = False
+        self.sku_map = {
+            None: "sku-red-old", "M": "sku-red-m", "L": "sku-red-l",
+            "XL": "sku-red-xl", "2XL": "sku-red-2xl",
+        }
 
     def query(self, product_key, context):
         from commerce_ops.application.media.workspace_query_service import (
             MediaWorkspaceStyleView, MediaWorkspaceVariantView, MediaWorkspaceView,
         )
         variants = []
-        for sku, size in (("sku-red-old", None), ("sku-red-m", "M"),
-                          ("sku-red-l", "L"), ("sku-red-xl", "XL"),
-                          ("sku-red-2xl", "2XL")):
+        for size, sku in self.sku_map.items():
             style_id = "style-red"
             if self.cross_style_destination and sku == "sku-red-m":
                 style_id = "style-red-another"
@@ -190,3 +192,106 @@ def test_preview_manifest_file_is_private_and_operation_tokens_are_stable(tmp_pa
     assert target.stat().st_mode & 0o777 == 0o600
     assert _derive_leg_tokens("op", "key", 0) == _derive_leg_tokens("op", "key", 0)
     assert _derive_leg_tokens("op", "key", 0) != _derive_leg_tokens("op", "key", 1)
+
+
+def test_operator_real_application_service_and_sqlite_batch_replay(tmp_path):
+    """Exercise the operator with the integration worktree's real service/repository.
+
+    The caller prepends that tree's commerce-ops/src to PYTHONPATH. Everything here
+    is synthetic and stored in this test's temporary SQLite database.
+    """
+    from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
+    from commerce_ops.application.inventory import (
+        Currency, InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType,
+        PurchaseCostRecord,
+    )
+    from commerce_ops.application.inventory.service import InventoryCommandService, InventoryQueryService
+    from commerce_ops.application.product.sku import (
+        SkuAllocationRequest, SkuGenerationBasis, SkuVariantRequest,
+    )
+    from commerce_ops.infrastructure.sqlite import (
+        SQLiteDatabase, SQLiteInventoryLedgerRepository, SQLitePurchaseCostRepository,
+    )
+    from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
+
+    product_key = "product-e2e"
+    database = SQLiteDatabase(tmp_path / "synthetic-inventory.db")
+    database.migrate()
+    registry = SQLiteSkuRegistryRepository(database, clock=lambda: NOW, write_guard=lambda: None)
+    variants = []
+    for size, code in ((None, None), ("M", "M"), ("L", "L"), ("XL", "XL"), ("2XL", "2X")):
+        name = "source" if size is None else size.lower()
+        variants.append(SkuVariantRequest(
+            variant_id=f"variant-{name}", variant_key=f"key-{name}",
+            basis=SkuGenerationBasis(style_key="default", color="red", color_code="RED",
+                size=size, size_code=code)))
+    allocation = registry.allocate_batch(SkuAllocationRequest(
+        product_id="product-e2e-id", product_key=product_key,
+        product_type_key="synthetic-type", category_code="TEST", variants=tuple(variants)))
+    sku_map = {assignment.basis.size: assignment.internal_sku for assignment in allocation.assignments}
+    source_sku = sku_map[None]
+
+    ledger = SQLiteInventoryLedgerRepository(database)
+    costs = SQLitePurchaseCostRepository(database)
+    gate = SimpleNamespace(require_write_allowed=lambda context, operation: None)
+    commands = InventoryCommandService(ledger=ledger, costs=costs, skus=registry,
+        maintenance_gate=gate)
+    context = ExecutionContext(actor="admin-e2e", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), request_id="seed-receipt",
+        idempotency_key="seed-receipt-key")
+    commands.receive(context, product_key, InventoryAdjustmentRequest(
+        operation_id="seed-receipt-op", actor_id=context.actor,
+        reason="synthetic test stock", idempotency_key=context.idempotency_key,
+        occurred_at=NOW,
+        lines=(InventoryAdjustmentLine(internal_sku=source_sku,
+            movement_type=MovementType.RECEIPT, quantity_delta=400,
+            expected_balance_revision=1),)))
+    for index, assignment in enumerate(allocation.assignments):
+        costs.append(PurchaseCostRecord(cost_record_id=f"synthetic-cost-{index}",
+            internal_sku=assignment.internal_sku, amount=1200, currency=Currency.CLP,
+            effective_at=NOW, recorded_by=context.actor, reason="synthetic test cost",
+            created_at=NOW, set_as_current=True))
+
+    workspace = FakeWorkspaceQuery()
+    workspace.sku_map = sku_map
+    inventory_query = InventoryQueryService(skus=registry, ledger=ledger, costs=costs)
+    services = SimpleNamespace(product_workspace_query=workspace,
+        inventory_query=inventory_query, inventory_commands=commands, clock=FakeClock())
+    operator_context = ExecutionContext(actor="admin-e2e", source=Source.CLI,
+        capabilities=capabilities_for_role(Role.ADMIN), request_id="operator-e2e")
+    operator = InventoryReclassificationOperator(services=services,
+        runtime=FakeRuntime(), context=operator_context)
+
+    manifest = operator.preview(product_key=product_key, expected_revision_id="rev-1",
+        source_sku=source_sku,
+        target_rows=[{"destination_sku": sku_map[size], "quantity": 100}
+                     for size in ("M", "L", "XL", "2XL")],
+        reason="synthetic confirmed recount", idempotency_key="synthetic-batch-key")
+    assert manifest["source"]["size"] is None
+    assert manifest["source"]["on_hand"] == 400
+
+    first = operator.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert first["status"] == "completed"
+    balances_after_first = ledger.get_balances((source_sku,) + tuple(sku_map[size]
+        for size in ("M", "L", "XL", "2XL")))
+    movements_after_first = sum(len(ledger.list_movements(sku))
+        for sku in (source_sku,) + tuple(sku_map[size] for size in ("M", "L", "XL", "2XL")))
+    assert [balance.on_hand for balance in balances_after_first] == [0, 100, 100, 100, 100]
+    assert [balance.revision for balance in balances_after_first] == [6, 2, 2, 2, 2]
+    for index, target in enumerate(manifest["targets"]):
+        from scripts.temporary.inventory_reclassify import _derive_leg_tokens
+        operation_id, idempotency_key = _derive_leg_tokens(
+            manifest["operation_id"], manifest["idempotency_key"], index)
+        movements = ledger.list_movements_by_operation(operation_id)
+        assert len(movements) == 2
+        assert {movement.idempotency_key for movement in movements} == {idempotency_key}
+        assert {movement.internal_sku for movement in movements} == {source_sku, target["internal_sku"]}
+
+    second = operator.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    balances_after_replay = ledger.get_balances((source_sku,) + tuple(sku_map[size]
+        for size in ("M", "L", "XL", "2XL")))
+    movements_after_replay = sum(len(ledger.list_movements(sku))
+        for sku in (source_sku,) + tuple(sku_map[size] for size in ("M", "L", "XL", "2XL")))
+    assert second == first
+    assert balances_after_replay == balances_after_first
+    assert movements_after_replay == movements_after_first
