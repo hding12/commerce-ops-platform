@@ -5,10 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
+import product_measure_correction as subject
 from core.v2 import (FieldState, FieldValue, FormalText, Product, ProductStatus,
                      SkuBasis, SkuRef, Style, Variant)
 from commerce_ops.application.contracts import (
-    Capability, ConflictError, ExecutionContext, PermissionDeniedError, Role, Source,
+    Capability, ConfigurationError, ConflictError, ExecutionContext, PermissionDeniedError, Role, Source,
     capabilities_for_role,
 )
 from commerce_ops.application.mutation import MutationExecutor, MutationRequest
@@ -176,3 +177,33 @@ def test_idempotency_key_reuse_with_changed_target_conflicts(tmp_path):
             product_key="synthetic-measures", expected_revision_id="seed-rev",
             expected_old="30 x 40 cm", new_value="36 x 46 cm",
             reason="Correct synthetic measurement", idempotency_key="measure-fix-01"))
+
+
+def test_revision_storage_owner_guard_accepts_owner_and_rejects_other_uid(tmp_path):
+    storage = tmp_path / "revisions"
+    storage.mkdir()
+    owner_uid = storage.stat().st_uid
+    subject._require_revision_storage_owner(storage, effective_uid=owner_uid)
+    with pytest.raises(ConfigurationError) as raised:
+        subject._require_revision_storage_owner(storage, effective_uid=owner_uid + 1)
+    assert getattr(raised.value, "details", {}).get("reason") == "revision_storage_owner_required"
+
+
+def test_preview_does_not_require_revision_storage_owner(monkeypatch, capsys):
+    calls = []
+
+    class _Auth:
+        def require_system_operator(self):
+            return None
+
+    class _App:
+        def preview(self, **kwargs):
+            return {"preview": True}
+
+    monkeypatch.setattr(subject, "_build_application",
+                        lambda *, require_write=False: (calls.append(require_write) or _App(), _Auth()))
+    assert subject.main(["preview", "--product-key", "synthetic", "--expected-revision", "rev",
+        "--expected-old", "old", "--new-value", "new", "--reason", "synthetic test",
+        "--idempotency-key", "preview-test"]) == 0
+    assert calls == [False]
+    assert '"preview": true' in capsys.readouterr().out

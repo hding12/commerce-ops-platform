@@ -9,12 +9,13 @@ import os
 import re
 import sys
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from core.product_types import FieldType, TextConstraint
 from core.v2 import FieldScope, FieldState, FieldValue, FormalText, Product, ProductStatus, product_from_json
 from commerce_ops.application.contracts import (
-    Capability, ConflictError, ExecutionContext, InvalidArgumentError,
+    Capability, ConfigurationError, ConflictError, ExecutionContext, InvalidArgumentError,
     InvalidStateError, PermissionDeniedError, Role, Source, capabilities_for_role,
 )
 from commerce_ops.application.mutation.contracts import MutationRequest
@@ -241,11 +242,25 @@ class ProductMeasureCorrection:
                 "fingerprint": fingerprint}
 
 
-def _build_application() -> tuple[ProductMeasureCorrection, Any]:
+def _require_revision_storage_owner(revisions_root: str | Path, *, effective_uid: int | None = None) -> None:
+    """Avoid a completed CLI write that leaves revisions unreadable to the web service."""
+    uid = os.geteuid() if effective_uid is None else effective_uid
+    try:
+        owner_uid = Path(revisions_root).stat().st_uid
+    except OSError:
+        raise ConfigurationError("the revision storage owner cannot be verified",
+                                 details={"reason": "revision_storage_owner_unavailable"}) from None
+    if uid != owner_uid:
+        raise ConfigurationError("apply must run as the revision storage owner",
+                                 details={"reason": "revision_storage_owner_required"})
+
+
+def _build_application(*, require_write: bool = False) -> tuple[ProductMeasureCorrection, Any]:
     from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
     from commerce_ops.cli.bootstrap import SystemClock, open_runtime, resolve_config
     from commerce_ops.cli.intake_settings import load_intake_product_types
     from commerce_ops.infrastructure.caddy import SystemOperatorAuthorization
+    from commerce_ops.infrastructure.paths import DataPaths
 
     authorization = SystemOperatorAuthorization()
     authorization.require_system_operator()
@@ -254,7 +269,12 @@ def _build_application() -> tuple[ProductMeasureCorrection, Any]:
         sudo_user = os.environ.get("SUDO_USER", "")
         if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", sudo_user):
             actor = sudo_user
-    runtime = open_runtime(resolve_config())
+    config = resolve_config()
+    if require_write:
+        # Check the existing authority directory before constructing the runtime or
+        # attempting a write. Preview remains available to an authorized root operator.
+        _require_revision_storage_owner(DataPaths(config).revisions_root)
+    runtime = open_runtime(config)
     products = ProductCoreRevisionAdapter(runtime.revision_files)
 
     def executor_factory(precondition_checker: Any) -> MutationExecutor:
@@ -294,7 +314,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        app, authorization = _build_application()
+        app, authorization = _build_application(require_write=args.command == "apply")
         authorization.require_system_operator()
         common = dict(product_key=args.product_key,
             expected_revision_id=args.expected_revision, expected_old=args.expected_old,
