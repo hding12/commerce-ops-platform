@@ -57,7 +57,7 @@
 
 复用库存分配的查询、预览、确认、执行与对账，不增设透传接口。界面按钮“调整组合可售套数”和机器预览的 `target_kind=fixed_bundle` 使用同一 Application。调用方只提交已有账号、链接、成员身份与非负目标套数；服务器从该链接已冻结的销售组成解析全部实物 SKU，不接受客户端更换组成。
 
-- 查询沿用 `inventory.read`；预览沿用 `inventory.allocate`；确认同步要求 Publisher/Admin 与 `inventory.sync`，旧凭证不扩权。具体操作名以客户端 `discover` 为准。
+- 实时查询要求 `inventory.read`、`channel.read`、`channel.sync`；预览另需 Editor 及以上与 `inventory.allocate`；确认和核对要求 Publisher/Admin，以及 `inventory.sync`、`inventory.read`、`channel.read`、`channel.sync`。读取已保存计划要求 `inventory.read` 与 `channel.read`。旧凭证不扩权，具体操作名以客户端 `discover` 为准。
 - 每个组件在同一事务中校验余额版本与全部渠道安全占用。增加先整体预占；减少回读确认后才整体释放。最多可售套数以受约束最多可售的组件为准，只回收本链接自身已核实占用。
 - 一个组合链接仅执行一次远端套数修改；普通单 SKU 调量入口继续拒绝组合链接。目标 0 合法。调整套数不产生实物出入库，售出后按订单冻结组成独立幂等扣除。
 - 超时、断线或回读不一致保留安全占用并标记待核对；刷新按原分配 ID 恢复，不重新提交成功步骤。界面与机器不能用新幂等键跳过未决操作。

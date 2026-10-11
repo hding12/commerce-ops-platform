@@ -192,7 +192,7 @@ def test_schema36_database_upgrades_and_legacy_single_item_still_deducts(tmp_pat
     )
     monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
     db.migrate()
-    assert db.schema_version() == 40
+    assert db.schema_version() == registry[-1].version
     result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert (result.status, result.applied_items, result.pending_items) == ("applied", 1, 0)
     assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 18

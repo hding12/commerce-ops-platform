@@ -110,3 +110,39 @@ def test_old_publisher_credentials_cannot_sync_and_editor_cannot_gain_scope():
     gate.register_operations(MACHINE_OPERATIONS)
     _, error = gate.inspect(_scope("POST", "/machine/v1/products/demo/inventory/distributions/dist-1/confirm", key="synthetic-key"))
     assert error is None
+
+
+@pytest.mark.parametrize("machine", [False, True])
+def test_fixed_bundle_preview_preserves_identity_in_both_entries(api, machine):
+    app, service = api
+    payload = {"target_kind": "fixed_bundle", "reason": "合成整套调量",
+               "bundle_target": {"channel_account_key": "account-1", "listing_key": "listing-1",
+                                 "member_key": "member-1", "quantity": 0}}
+    if machine:
+        scope = _scope("POST", "/machine/v1/products/demo/inventory/distributions/preview", key="bundle-preview-1")
+        headers = {k.decode(): v.decode() for k, v in scope["headers"]}
+        path = scope["path"]
+    else:
+        headers = _headers(app)
+        path = "/api/v1/products/demo/inventory/distributions/preview"
+    response = TestClient(app).post(path, headers=headers, json=payload)
+    assert response.status_code == 200, response.text
+    assert service.calls[-1][3] == payload
+    operation = next(op for op in app.state.machine_operations if op.name == "inventory.distribution_preview")
+    assert "bundle_target" in operation.input_schema["properties"]
+
+
+@pytest.mark.parametrize("extra", [
+    {"rows": [{"internal_sku": "SKU-1", "targets": [{"channel_account_key": "account-1", "quantity": 1}]}]},
+    {"components": [{"internal_sku": "SKU-INJECTED", "quantity": 1}]},
+    {"target_kind": "single_sku"},
+])
+def test_bundle_preview_rejects_mixed_or_client_supplied_composition(api, extra):
+    app, service = api
+    payload = {"target_kind": "fixed_bundle", "reason": "合成校验",
+               "bundle_target": {"channel_account_key": "account-1", "listing_key": "listing-1",
+                                 "member_key": "member-1", "quantity": 2}, **extra}
+    response = TestClient(app).post("/api/v1/products/demo/inventory/distributions/preview",
+                                   headers=_headers(app), json=payload)
+    assert response.status_code in (400, 422)
+    assert not service.calls
