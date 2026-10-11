@@ -139,6 +139,12 @@ def test_bundle_quantity_summary_keeps_before_value_and_marks_confirmed_target(t
     }
 
 
+def test_available_capacity_label_describes_capacity_for_this_link() -> None:
+    source = _JS_PATH.read_text(encoding="utf-8")
+    assert '["可供本链接", component.available, "件", false]' in source
+    assert '["剩余可用", component.available, "件", false]' not in source
+
+
 def test_confirm_button_is_explicitly_bound_to_confirm_handler() -> None:
     source = _JS_PATH.read_text(encoding="utf-8")
     assert 'confirm.addEventListener("click", () => confirmBundleQuantity(plan, confirm))' in source

@@ -3701,7 +3701,7 @@ function renderBundleQuantityPlan(body, plan, operation) {
     for (const [label, value, suffix, signed] of [
       ["每套", component.quantity_per_set, "件", false], ["现存", component.on_hand, "件", false],
       ["当前链接占用", component.current_link_occupation, "件", false],
-      ["目标占用", component.target_required, "件", false], ["剩余可用", component.available, "件", false],
+      ["目标占用", component.target_required, "件", false], ["可供本链接", component.available, "件", false],
       ["占用变化", component.reserve_delta, "件", true],
     ]) facts.append(el("span", { text: `${label} ${Number.isInteger(value)
       ? (signed ? fmtSigned(value) : fmtInt(value)) : "未知"}${suffix}` }));
