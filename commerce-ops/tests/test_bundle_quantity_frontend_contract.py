@@ -84,10 +84,50 @@ def test_bundle_quantity_request_is_strict_and_preserves_exact_link_identity(tmp
     }
 
 
-def test_preview_submit_button_is_associated_with_external_form_and_confirm_has_handler() -> None:
+def test_external_preview_submit_button_dispatches_the_form_submit_behavior(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 不可用；真实交互由主代理通过浏览器验收")
+    module = tmp_path / "inventory.mjs"
+    driver = tmp_path / "bundle-submit-dom.mjs"
+    module.write_text(_JS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    driver.write_text(
+        f'''import assert from "node:assert/strict";
+import {{ bindSubmitButtonToForm }} from {json.dumps(module.as_uri())};
+class FakeNode {{
+  constructor(doc, id="") {{ this.ownerDocument=doc; this.id=id; this.attrs={{}}; this.listeners={{}}; }}
+  setAttribute(name,value) {{ this.attrs[name]=String(value); }}
+  getAttribute(name) {{ return this.attrs[name] ?? null; }}
+  addEventListener(type,handler) {{ (this.listeners[type] ||= []).push(handler); }}
+  dispatch(type,event={{}}) {{ for (const fn of this.listeners[type] || []) fn(event); }}
+  click() {{
+    if (this.attrs.type === "submit") {{
+      const form=this.ownerDocument.getElementById(this.attrs.form);
+      if (form) form.dispatch("submit", {{preventDefault(){{}}}});
+    }}
+  }}
+}}
+const nodes=new Map();
+const doc={{ getElementById(id){{ return nodes.get(id) || null; }} }};
+const form=new FakeNode(doc,"bundle-quantity-form");
+const button=new FakeNode(doc);
+button.attrs.type="submit";
+nodes.set(form.id,form);
+let previews=0;
+form.addEventListener("submit",event=>{{event.preventDefault(); previews+=1;}});
+assert.equal(bindSubmitButtonToForm(button,form),button);
+assert.equal(button.getAttribute("form"),"bundle-quantity-form");
+button.click();
+assert.equal(previews,1,"external preview button click submits its owning form");
+''',
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(driver)], text=True, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_confirm_button_is_explicitly_bound_to_confirm_handler() -> None:
     source = _JS_PATH.read_text(encoding="utf-8")
-    assert 'id: "bundle-quantity-form", class: "bundle-quantity-form"' in source
-    assert 'type: "submit", form: form.id' in source
     assert 'confirm.addEventListener("click", () => confirmBundleQuantity(plan, confirm))' in source
 
 

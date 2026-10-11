@@ -468,6 +468,11 @@ export function buildBundleQuantityPreviewBody(reason, target, quantityText) {
   } };
 }
 
+export function bindSubmitButtonToForm(button, form) {
+  button.setAttribute("form", form.id);
+  return button;
+}
+
 export function distributionStatusText(status) {
   const normalized = typeof status === "string" ? status.toUpperCase() : "";
   const labels = {
@@ -3645,8 +3650,9 @@ function renderBundleQuantityDialog({ focusTarget = false } = {}) {
     body.append(el("p", { class: "distribution-row-warning", role: "note",
       text: "预览请求结果未知，已锁定数量与原因。请用同一请求标识取回结果；不要另建新目标。" }));
   } else {
-    const preview = el("button", { class: "inv-btn inv-btn-primary", type: "submit", form: form.id,
+    const preview = el("button", { class: "inv-btn inv-btn-primary", type: "submit",
       text: operation.busy ? "正在计算安全上限…" : "预览组合可售套数", disabled: operation.busy });
+    bindSubmitButtonToForm(preview, form);
     actions.append(preview);
   }
   actions.append(el("button", { class: "inv-btn", type: "button", text: "关闭" }));
