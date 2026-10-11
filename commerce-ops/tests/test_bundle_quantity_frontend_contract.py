@@ -26,7 +26,7 @@ def _facts(tmp_path: Path) -> dict:
     driver = tmp_path / "bundle-facts.mjs"
     module.write_text(_JS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     driver.write_text(
-        f'''import {{ buildBundleQuantityPreviewBody, normalizeChannelSnapshot }} from {json.dumps(module.as_uri())};
+        f'''import {{ buildBundleQuantityPreviewBody, bundleQuantitySummaryLabels, normalizeChannelSnapshot }} from {json.dumps(module.as_uri())};
 const target={{channelAccountKey:"shop-a",listingKey:"listing-7",memberKey:"member-9"}};
 const components=[{{internal_sku:"SKU-A",quantity:2}},{{internal_sku:"SKU-B",quantity:1}},{{internal_sku:"SKU-C",quantity:3}}];
 const snapshot=normalizeChannelSnapshot({{
@@ -47,6 +47,8 @@ console.log(JSON.stringify({{
   badIdentity:buildBundleQuantityPreviewBody("补充组合库存",{{...target,memberKey:""}},"1"),
   canAdjust:row.canAdjustBundle,blockedReason:row.adjustBundleReason,componentCount:row.bundleComponents.length,
   recent:snapshot.distributions[0],
+  summaryPreview:bundleQuantitySummaryLabels(4,2,"PREVIEW"),
+  summarySuccess:bundleQuantitySummaryLabels(4,2,"SUCCEEDED"),
 }}));
 ''',
         encoding="utf-8",
@@ -124,6 +126,17 @@ assert.equal(previews,1,"external preview button click submits its owning form")
     )
     proc = subprocess.run([node, str(driver)], text=True, capture_output=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_bundle_quantity_summary_keeps_before_value_and_marks_confirmed_target(tmp_path: Path) -> None:
+    facts = _facts(tmp_path)
+    assert facts["summaryPreview"] == {
+        "before": "调整前 4 套", "target": "目标 2 套", "success": "",
+    }
+    assert facts["summarySuccess"] == {
+        "before": "调整前 4 套", "target": "已确认 2 套",
+        "success": "渠道数量已回读确认：已确认 2 套。",
+    }
 
 
 def test_confirm_button_is_explicitly_bound_to_confirm_handler() -> None:

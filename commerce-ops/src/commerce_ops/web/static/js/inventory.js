@@ -3668,17 +3668,27 @@ function setBundleQuantityStatus(message, tone) {
   node.className = `entry-status${tone ? ` is-${tone}` : ""}`;
 }
 
+export function bundleQuantitySummaryLabels(current, requested, status) {
+  const quantity = (value) => Number.isInteger(value) ? `${fmtInt(value)} 套` : "未知";
+  return {
+    before: `调整前 ${quantity(current)}`,
+    target: status === "SUCCEEDED" ? `已确认 ${quantity(requested)}` : `目标 ${quantity(requested)}`,
+    success: status === "SUCCEEDED" ? `渠道数量已回读确认：已确认 ${quantity(requested)}。` : "",
+  };
+}
+
 function renderBundleQuantityPlan(body, plan, operation) {
   const target = plan.bundle_target || {};
   const current = Number.isInteger(target.current_quantity) ? target.current_quantity : null;
   const requested = Number.isInteger(target.target_quantity) ? target.target_quantity : null;
   const maximum = Number.isInteger(target.max_available_sets) ? target.max_available_sets : null;
   const status = DISTRIBUTION_STATES.has(plan.status) ? plan.status : "UNKNOWN";
+  const labels = bundleQuantitySummaryLabels(current, requested, status);
   const capacityUnknown = requested == null || maximum == null;
   const tooHigh = requested != null && maximum != null && requested > maximum;
   body.append(el("p", { class: "bundle-quantity-summary" }, [
-    el("span", { text: `当前 ${current == null ? "未知" : `${fmtInt(current)} 套`}` }),
-    el("span", { text: `目标 ${requested == null ? "未知" : `${fmtInt(requested)} 套`}` }),
+    el("span", { text: labels.before }),
+    el("span", { text: labels.target }),
     el("strong", { text: `最多 ${maximum == null ? "未知" : `${fmtInt(maximum)} 套`}` }),
     el("span", { class: "bundle-quantity-state", text: distributionStatusText(status) }),
   ]));
@@ -3747,7 +3757,7 @@ function renderBundleQuantityPlan(body, plan, operation) {
       bundleRefreshButton(plan.distribution_id));
   } else {
     actions.append(el("p", { class: status === "SUCCEEDED" ? "hint" : "distribution-row-warning",
-      text: status === "SUCCEEDED" ? "渠道数量已回读确认。" : "计划未完成；原计划不会自动重发。请核对组件及后台状态。" }),
+      text: status === "SUCCEEDED" ? labels.success : "计划未完成；原计划不会自动重发。请核对组件及后台状态。" }),
       bundleRefreshButton(plan.distribution_id));
   }
   body.append(actions);
