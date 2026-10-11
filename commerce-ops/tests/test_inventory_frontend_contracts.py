@@ -344,7 +344,7 @@ def test_inventory_server_html_has_no_write_controls() -> None:
         assert label.strip() == "关闭"
         assert 'style="' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
-        assert text.count('<script type="module" src="/static/js/inventory.js?v=sales-packaging-v1"></script>') == 1
+        assert len(re.findall(r'<script type="module" src="/static/js/inventory\.js\?v=[A-Za-z0-9-]+"></script>', text)) == 1
         assert "<script>" not in text
         _no_external_resources(text)
 
