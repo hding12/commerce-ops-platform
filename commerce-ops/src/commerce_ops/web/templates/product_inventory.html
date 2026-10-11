@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}库存与分配{% endblock %}
-{% block styles %}<link rel="stylesheet" href="/static/css/inventory.css?v=20261008-inventory-allocation" />{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/inventory.css?v=20261011-bundle-quantity" />{% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
     {% if nav_product_list_url %}<a href="{{ nav_product_list_url }}">返回商品列表</a>{% else %}<a href="/">工作台</a>{% endif %}<span class="crumb-sep" aria-hidden="true">/</span>
@@ -181,6 +181,21 @@
           </section>
           </dialog>
 
+          {# ---- 固定组合销售套数：逐渠道商品身份预览、确认与状态恢复 ---- #}
+          <dialog id="bundle-quantity-dialog" class="bundle-quantity-dialog"
+                  aria-labelledby="bundle-quantity-title" aria-describedby="bundle-quantity-help">
+            <div class="bundle-quantity-shell">
+              <header class="bundle-quantity-header">
+                <div><p class="overview-eyebrow">固定组合 · 渠道库存</p>
+                  <h2 id="bundle-quantity-title">调整组合可售套数</h2></div>
+                <button id="bundle-quantity-close" class="inv-btn drawer-close" type="button">关闭</button>
+              </header>
+              <p id="bundle-quantity-help" class="hint muted">这里调整的是整包可售套数。组件仍是实物 SKU；减少套数只会在回读确认后释放对应占用，成交扣库由销售订单处理。</p>
+              <div id="bundle-quantity-body"></div>
+              <p id="bundle-quantity-status" class="entry-status" role="status" aria-live="polite"></p>
+            </div>
+          </dialog>
+
           {# ---- 历史与采购成本：次级展开区域 ---- #}
           <details class="block secondary-disclosure" aria-labelledby="history-title">
             <summary><span id="history-title" class="block-title" tabindex="-1">库存与成本历史</span><span class="disclosure-hint">选择 SKU 后查看流水和成本记录</span></summary>
@@ -219,5 +234,5 @@
 {% block scripts %}
   {# S5-03B：库存与成本页经 base.html scripts block 引用随包本地 ES Module；无内联
      脚本、无外部资源。页面壳不含任何原生按钮/输入框，写控件由模块按角色与能力渲染。 #}
-  <script type="module" src="/static/js/inventory.js?v=sales-packaging-v1"></script>
+  <script type="module" src="/static/js/inventory.js?v=20261011-bundle-quantity"></script>
 {% endblock %}

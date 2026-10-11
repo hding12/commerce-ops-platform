@@ -260,6 +260,9 @@ export function normalizeChannelSnapshot(data) {
           accountConfirmedQuantity: integer(channel.confirmed_quantity),
           accountUnknownExposureQuantity: integer(channel.unknown_exposure_quantity),
           canSync: channel.can_sync === true,
+          canAdjustBundle: channel.can_adjust_bundle === true,
+          adjustBundleReason: typeof channel.bundle_adjust_reason === "string"
+            ? channel.bundle_adjust_reason : (typeof channel.reason === "string" ? channel.reason : ""),
           reason: typeof channel.reason === "string" ? channel.reason : "",
           listingKey: typeof channel.listing_key === "string" ? channel.listing_key : null,
           memberKey: typeof channel.member_key === "string" ? channel.member_key : null,
@@ -295,6 +298,14 @@ export function normalizeChannelSnapshot(data) {
       status: DISTRIBUTION_STATES.has(item.status) ? item.status : "UNKNOWN",
       reason: typeof item.reason === "string" ? item.reason : "",
       createdAt: typeof item.created_at === "string" ? item.created_at : null,
+      targetKind: item.target_kind === "fixed_bundle" ? "fixed_bundle" : null,
+      bundleTarget: item.bundle_target && typeof item.bundle_target === "object" ? {
+        channelAccountKey: item.bundle_target.channel_account_key,
+        listingKey: item.bundle_target.listing_key,
+        memberKey: item.bundle_target.member_key,
+        packagingName: typeof item.bundle_target.packaging_name === "string"
+          ? item.bundle_target.packaging_name : "固定组合",
+      } : null,
     })) : [];
   return { accounts, skus, pendingSkus, capabilities, distributions };
 }
@@ -432,6 +443,29 @@ export function buildDistributionPreviewBody(reason, rows) {
     normalized.push({ internal_sku: row.internal_sku, targets });
   }
   return { ok: true, body: { reason: cleanReason, rows: normalized } };
+}
+
+export function buildBundleQuantityPreviewBody(reason, target, quantityText) {
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  const reasonProblem = reasonError(cleanReason);
+  if (reasonProblem) return { ok: false, message: reasonProblem, body: null };
+  const parsed = parseBound(quantityText, { min: 0, what: "组合可售套数" });
+  if (!parsed.ok) return { ok: false, message: parsed.message, body: null };
+  if (!target || typeof target.channelAccountKey !== "string" || !target.channelAccountKey.trim()
+      || typeof target.listingKey !== "string" || !target.listingKey.trim()
+      || typeof target.memberKey !== "string" || !target.memberKey.trim()) {
+    return { ok: false, message: "固定组合链接身份不完整，请刷新后重试", body: null };
+  }
+  return { ok: true, body: {
+    target_kind: "fixed_bundle",
+    reason: cleanReason,
+    bundle_target: {
+      channel_account_key: target.channelAccountKey,
+      listing_key: target.listingKey,
+      member_key: target.memberKey,
+      quantity: parsed.value,
+    },
+  } };
 }
 
 export function distributionStatusText(status) {
@@ -2110,6 +2144,7 @@ function renderSkuTable() {
   }
   const allSkus = Array.isArray(state.data.skus) ? state.data.skus : [];
   const skus = visibleSkus();
+  state.bundleActionKeys = new Set();
   if (skus.length === 0) {
     const colspan = 5 + visibleAccounts().length;
     tbody.append(el("tr", {}, [el("td", {
@@ -2224,10 +2259,25 @@ function skuRow(sku) {
         const composition = item.bundleComponents.length
           ? ` · 组成 ${item.bundleComponents.map((component) => `${component.internalSku}×${component.quantity}`).join(" / ")}` : "";
         const text = item.fixedBundle
-          ? `${item.packagingName || "固定组合"} · 本 SKU 每套 ${item.componentQuantityPerSet ?? "未知"} 件 · 平台剩余 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} 套 · 本 SKU 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}${composition}`
+          ? `${item.packagingName || "固定组合"} · 本 SKU 每套 ${item.componentQuantityPerSet ?? "未知"} 件 · 平台剩余 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} 套 · 本 SKU 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}${composition}${item.canAdjustBundle ? "" : item.adjustBundleReason ? ` · ${channelReasonText(item.adjustBundleReason)}` : ""}`
           : `${unitLabel} · 可售 ${item.quantity == null ? "未知" : fmtInt(item.quantity)} ${quantityLabel} · 占用 ${Number.isInteger(item.confirmedQuantity) ? `${fmtInt(item.confirmedQuantity)} 件` : "未知"}${item.unknownExposureQuantity > 0 ? ` · 未知占用 ${fmtInt(item.unknownExposureQuantity)} 件` : ""}`;
         const row = el("li", { text });
         if (identity) row.title = identity;
+        if (item.fixedBundle && item.canAdjustBundle && state.canWrite
+            && state.channelSnapshot.capabilities.preview && item.listingKey && item.memberKey) {
+          const actionKey = JSON.stringify([item.key, item.listingKey, item.memberKey]);
+          if (!state.bundleActionKeys.has(actionKey)) {
+            state.bundleActionKeys.add(actionKey);
+            const adjust = el("button", { class: "inv-btn bundle-quantity-action", type: "button",
+              text: "调整组合可售套数",
+              "aria-label": `调整${item.packagingName || "固定组合"}的可售套数` });
+            adjust.addEventListener("click", (event) => {
+              event.stopPropagation();
+              openBundleQuantityEditor(item);
+            });
+            row.append(el("br"), adjust);
+          }
+        }
         list.append(row);
       }
       if (accountRows.length > 1 && Number.isInteger(unknownAggregate) && unknownAggregate > 0) {
@@ -3447,13 +3497,427 @@ function renderRecentDistributions(host) {
   const list = el("ul");
   for (const item of recent) {
     const button = el("button", { class: "inv-btn", type: "button",
-      text: distributionStatusText(item.status),
-      "aria-label": `查看渠道分配方案 ${item.id}，${distributionStatusText(item.status)}` });
-    button.addEventListener("click", () => loadDistributionState(item.id, button));
+      text: item.targetKind === "fixed_bundle"
+        ? `固定组合 · ${distributionStatusText(item.status)}` : distributionStatusText(item.status),
+      "aria-label": item.targetKind === "fixed_bundle"
+        ? `恢复固定组合套数调整 ${item.id}，${distributionStatusText(item.status)}`
+        : `查看渠道分配方案 ${item.id}，${distributionStatusText(item.status)}` });
+    button.addEventListener("click", () => item.targetKind === "fixed_bundle"
+      ? loadBundleQuantityState(item.id, button) : loadDistributionState(item.id, button));
     list.append(el("li", {}, [button]));
   }
   section.append(list);
   host.append(section);
+}
+
+function bundleTargetIdentity(target) {
+  if (!target) return "";
+  return JSON.stringify([target.channel_account_key || target.channelAccountKey || "",
+    target.listing_key || target.listingKey || "", target.member_key || target.memberKey || ""]);
+}
+
+function bundleConfirmStorageKey() {
+  return `commerce-ops:bundle-quantity-confirmed:${state.key}`;
+}
+
+function bundleConfirmWasSent(id) {
+  try {
+    const values = JSON.parse(sessionStorage.getItem(bundleConfirmStorageKey()) || "[]");
+    return Array.isArray(values) && values.includes(id);
+  } catch { return false; }
+}
+
+function rememberBundleConfirm(id) {
+  try {
+    const key = bundleConfirmStorageKey();
+    const values = JSON.parse(sessionStorage.getItem(key) || "[]");
+    const next = Array.isArray(values) ? values.filter((value) => typeof value === "string") : [];
+    if (!next.includes(id)) next.push(id);
+    sessionStorage.setItem(key, JSON.stringify(next.slice(-100)));
+  } catch { /* Server state remains authoritative; this is only a same-tab duplicate guard. */ }
+}
+
+function openBundleQuantityEditor(channel) {
+  const dialog = byId("bundle-quantity-dialog");
+  if (!dialog || !channel || !channel.canAdjustBundle) return;
+  const target = {
+    channelAccountKey: channel.key,
+    listingKey: channel.listingKey,
+    memberKey: channel.memberKey,
+    packagingName: channel.packagingName || "固定组合",
+    currentQuantity: channel.quantity,
+    components: channel.bundleComponents,
+  };
+  const identity = bundleTargetIdentity(target);
+  let operation = state.bundleQuantityOperations.get(identity);
+  if (!operation) {
+    operation = {
+      target,
+      draft: { quantity: Number.isInteger(channel.quantity) ? String(channel.quantity) : "", reason: "" },
+      plan: null,
+      busy: false,
+      previewBody: null,
+      previewKey: null,
+      previewUnknown: false,
+      confirmStarted: false,
+      confirmKey: null,
+    };
+    state.bundleQuantityOperations.set(identity, operation);
+  }
+  state.bundleQuantity = operation;
+  if (operation.plan && operation.plan.distribution_id) {
+    operation.confirmStarted = operation.confirmStarted || bundleConfirmWasSent(operation.plan.distribution_id);
+  }
+  renderBundleQuantityDialog();
+  if (!dialog.open) dialog.showModal();
+  byId("bundle-target-quantity")?.focus({ preventScroll: true });
+}
+
+function closeBundleQuantityDialog() {
+  const dialog = byId("bundle-quantity-dialog");
+  if (dialog?.open) dialog.close();
+}
+
+function renderBundleQuantityDialog({ focusTarget = false } = {}) {
+  const body = byId("bundle-quantity-body");
+  if (!body || !state?.bundleQuantity) return;
+  const operation = state.bundleQuantity;
+  clearNode(body);
+  setBundleQuantityStatus("", "");
+  const plan = operation.plan;
+  const target = plan?.bundle_target || operation.target;
+  const accountKey = target.channel_account_key || target.channelAccountKey;
+  const listingKey = target.listing_key || target.listingKey;
+  const memberKey = target.member_key || target.memberKey;
+  const account = state.channelSnapshot.accounts.find((row) => row.key === accountKey);
+  const packagingName = target.packaging_name || target.packagingName || "固定组合";
+  body.append(el("p", { class: "bundle-quantity-identity" }, [
+    el("strong", { text: `${packagingName} · ${account?.label || accountKey || "渠道账号"}` }),
+    el("span", { class: "mono", text: `${listingKey || "链接身份未知"} / ${memberKey || "成员身份未知"}` }),
+  ]));
+
+  if (plan && Array.isArray(plan.components)) {
+    renderBundleQuantityPlan(body, plan, operation);
+    return;
+  }
+
+  const form = el("form", { id: "bundle-quantity-form", class: "bundle-quantity-form" });
+  form.addEventListener("submit", (event) => { event.preventDefault(); previewBundleQuantity(); });
+  const quantityField = el("div", { class: "field" });
+  const quantityInput = el("input", { id: "bundle-target-quantity", type: "number", min: "0",
+    step: "1", inputmode: "numeric", value: operation.draft.quantity,
+    disabled: operation.busy || operation.previewUnknown,
+    "aria-describedby": "bundle-quantity-max-hint" });
+  const currentText = Number.isInteger(operation.target.currentQuantity)
+    ? `${fmtInt(operation.target.currentQuantity)} 套` : "未知";
+  quantityField.append(
+    el("label", { class: "field-label", for: "bundle-target-quantity", text: "目标可售套数" }),
+    quantityInput,
+    el("p", { id: "bundle-quantity-max-hint", class: "field-hint muted",
+      text: `当前平台回读 ${currentText}。系统会根据每个组件的实物库存与占用计算本次最多可售套数。` }),
+  );
+  const reasonField = el("div", { class: "field" });
+  const reasonInput = el("textarea", { id: "bundle-target-reason", rows: "2",
+    maxlength: "500",
+    disabled: operation.busy || operation.previewUnknown,
+    placeholder: "例如：按本次组合库存重新核定可售数量" });
+  reasonInput.value = operation.draft.reason;
+  reasonField.append(el("label", { class: "field-label", for: "bundle-target-reason", text: "调整原因（必填）" }), reasonInput);
+  const components = Array.isArray(operation.target.components) ? operation.target.components : [];
+  const componentList = el("ul", { class: "bundle-quantity-components" });
+  for (const component of components) {
+    const sku = skuOf(component.internalSku);
+    componentList.append(el("li", {}, [
+      el("span", { class: "bundle-component-name",
+        text: `${sku ? skuLabel(sku) : component.internalSku} · ${component.internalSku}` }),
+      el("strong", { text: `每套 ${fmtInt(component.quantity)} 件` }),
+    ]));
+  }
+  form.append(quantityField, reasonField);
+  body.append(form, el("h3", { class: "block-title", text: "组合组成" }), componentList,
+    el("p", { class: "hint muted", text: "所有组件共同决定最多可售套数；此处不以某一个 SKU 代表整包。" }));
+  const actions = el("div", { class: "bundle-quantity-actions" });
+  if (operation.previewUnknown) {
+    const retry = el("button", { class: "inv-btn inv-btn-primary", type: "button",
+      text: "按原请求取回预览", disabled: operation.busy });
+    retry.addEventListener("click", previewBundleQuantity);
+    actions.append(retry);
+    body.append(el("p", { class: "distribution-row-warning", role: "note",
+      text: "预览请求结果未知，已锁定数量与原因。请用同一请求标识取回结果；不要另建新目标。" }));
+  } else {
+    const preview = el("button", { class: "inv-btn inv-btn-primary", type: "submit", form: form.id,
+      text: operation.busy ? "正在计算安全上限…" : "预览组合可售套数", disabled: operation.busy });
+    actions.append(preview);
+  }
+  actions.append(el("button", { class: "inv-btn", type: "button", text: "关闭" }));
+  actions.lastChild.addEventListener("click", closeBundleQuantityDialog);
+  body.append(actions);
+  if (focusTarget) quantityInput.focus({ preventScroll: true });
+}
+
+function setBundleQuantityStatus(message, tone) {
+  const node = byId("bundle-quantity-status");
+  if (!node) return;
+  node.textContent = message;
+  node.className = `entry-status${tone ? ` is-${tone}` : ""}`;
+}
+
+function renderBundleQuantityPlan(body, plan, operation) {
+  const target = plan.bundle_target || {};
+  const current = Number.isInteger(target.current_quantity) ? target.current_quantity : null;
+  const requested = Number.isInteger(target.target_quantity) ? target.target_quantity : null;
+  const maximum = Number.isInteger(target.max_available_sets) ? target.max_available_sets : null;
+  const status = DISTRIBUTION_STATES.has(plan.status) ? plan.status : "UNKNOWN";
+  const capacityUnknown = requested == null || maximum == null;
+  const tooHigh = requested != null && maximum != null && requested > maximum;
+  body.append(el("p", { class: "bundle-quantity-summary" }, [
+    el("span", { text: `当前 ${current == null ? "未知" : `${fmtInt(current)} 套`}` }),
+    el("span", { text: `目标 ${requested == null ? "未知" : `${fmtInt(requested)} 套`}` }),
+    el("strong", { text: `最多 ${maximum == null ? "未知" : `${fmtInt(maximum)} 套`}` }),
+    el("span", { class: "bundle-quantity-state", text: distributionStatusText(status) }),
+  ]));
+  if (plan.reason) body.append(el("p", { class: "hint muted", text: `调整原因：${plan.reason}` }));
+  const list = el("ul", { class: "bundle-quantity-components", "aria-label": "组件库存安全预览" });
+  for (const component of plan.components) {
+    if (!component || typeof component.internal_sku !== "string") continue;
+    const sku = skuOf(component.internal_sku);
+    const facts = el("div", { class: "bundle-component-facts" });
+    for (const [label, value, suffix, signed] of [
+      ["每套", component.quantity_per_set, "件", false], ["现存", component.on_hand, "件", false],
+      ["当前链接占用", component.current_link_occupation, "件", false],
+      ["目标占用", component.target_required, "件", false], ["剩余可用", component.available, "件", false],
+      ["占用变化", component.reserve_delta, "件", true],
+    ]) facts.append(el("span", { text: `${label} ${Number.isInteger(value)
+      ? (signed ? fmtSigned(value) : fmtInt(value)) : "未知"}${suffix}` }));
+    list.append(el("li", {}, [
+      el("span", { class: "bundle-component-name",
+        text: `${sku ? skuLabel(sku) : component.internal_sku} · ${component.internal_sku}` }), facts,
+    ]));
+  }
+  body.append(el("h3", { class: "block-title", text: "全组件安全校验" }), list);
+  const actions = el("div", { class: "bundle-quantity-actions" });
+  if (status === "PREVIEW" && tooHigh) {
+    actions.append(el("p", { class: "bundle-quantity-error",
+      text: `目标超过后端计算的安全上限 ${fmtInt(maximum)} 套。请调整目标后重新预览。` }));
+    const edit = el("button", { class: "inv-btn", type: "button", text: "调整目标数量" });
+    edit.addEventListener("click", () => {
+      operation.plan = null;
+      operation.previewBody = null;
+      operation.previewKey = null;
+      operation.previewUnknown = false;
+      renderBundleQuantityDialog({ focusTarget: true });
+    });
+    actions.append(edit);
+  } else if (status === "PREVIEW" && capacityUnknown) {
+    actions.append(el("p", { class: "distribution-row-warning",
+      text: "后端没有返回完整的目标套数或安全上限；暂不能确认。请刷新计划状态。" }),
+    bundleRefreshButton(plan.distribution_id));
+  } else if (status === "PREVIEW" && operation.confirmStarted) {
+    actions.append(el("p", { class: "distribution-row-warning",
+      text: "本页面已提交过确认请求。为避免重复提交，请刷新计划状态或通过只读对账确认结果。" }));
+    actions.append(bundleRefreshButton(plan.distribution_id));
+  } else if (status === "PREVIEW") {
+    if (state.channelSnapshot.capabilities.confirm) {
+      const confirm = el("button", { class: "inv-btn inv-btn-primary", type: "button",
+        text: "确认调整组合套数", disabled: operation.busy });
+      confirm.addEventListener("click", () => confirmBundleQuantity(plan, confirm));
+      actions.append(confirm, el("span", { class: "hint muted",
+        text: "确认后由后台执行；本页不会乐观修改库存或渠道数量。" }));
+    } else {
+      actions.append(el("p", { class: "hint muted",
+        text: "预览已保存；当前账号无发布确认权限，请由 Publisher 或 Admin 核对并确认。" }));
+    }
+  } else if (status === "UNKNOWN") {
+    actions.append(el("p", { class: "distribution-row-warning",
+      text: "结果待核对；不会自动重发。请只读刷新状态或执行核对。" }));
+    actions.append(bundleRefreshButton(plan.distribution_id));
+    if (state.channelSnapshot.capabilities.confirm) {
+      const reconcile = el("button", { class: "inv-btn", type: "button", text: "对账当前渠道状态" });
+      reconcile.addEventListener("click", () => reconcileBundleQuantity(plan, reconcile));
+      actions.append(reconcile);
+    }
+  } else if (["QUEUED", "RUNNING"].includes(status)) {
+    actions.append(el("p", { class: "hint muted", text: "后台正在执行；页面会自动回读计划状态。" }),
+      bundleRefreshButton(plan.distribution_id));
+  } else {
+    actions.append(el("p", { class: status === "SUCCEEDED" ? "hint" : "distribution-row-warning",
+      text: status === "SUCCEEDED" ? "渠道数量已回读确认。" : "计划未完成；原计划不会自动重发。请核对组件及后台状态。" }),
+      bundleRefreshButton(plan.distribution_id));
+  }
+  body.append(actions);
+  if (["QUEUED", "RUNNING"].includes(status)) scheduleBundleQuantityPoll(plan.distribution_id);
+}
+
+function bundleRefreshButton(id) {
+  const button = el("button", { class: "inv-btn", type: "button", text: "刷新计划状态" });
+  button.addEventListener("click", () => loadBundleQuantityState(id, button));
+  return button;
+}
+
+function validatedBundlePlan(value, id = null) {
+  if (!value || typeof value !== "object" || typeof value.distribution_id !== "string"
+      || (id && value.distribution_id !== id) || !DISTRIBUTION_STATES.has(value.status)
+      || value.target_kind !== "fixed_bundle" || !value.bundle_target
+      || !Array.isArray(value.components) || value.components.length === 0) {
+    const error = new Error("固定组合预览响应不完整，请刷新计划状态");
+    error.unknown = true;
+    throw error;
+  }
+  return value;
+}
+
+async function previewBundleQuantity() {
+  const operation = state?.bundleQuantity;
+  if (!operation || operation.busy || operation.plan) return;
+  if (!operation.previewBody) {
+    const built = buildBundleQuantityPreviewBody(
+      byId("bundle-target-reason")?.value,
+      operation.target,
+      byId("bundle-target-quantity")?.value,
+    );
+    if (!built.ok) {
+      setBundleQuantityStatus(built.message, "error");
+      if (!parseBound(byId("bundle-target-quantity")?.value, { min: 0, what: "组合可售套数" }).ok) {
+        byId("bundle-target-quantity")?.focus();
+      }
+      else byId("bundle-target-reason")?.focus();
+      return;
+    }
+    operation.previewBody = built.body;
+    operation.previewKey = newOpaqueId();
+    operation.draft = { quantity: String(built.body.bundle_target.quantity), reason: built.body.reason };
+  }
+  operation.busy = true;
+  renderBundleQuantityDialog();
+  let gotResponse = false;
+  try {
+    const payload = await apiFetch(API.distributionPreview(state.key), {
+      method: "POST", body: JSON.stringify(operation.previewBody), idempotencyKey: operation.previewKey,
+    });
+    gotResponse = true;
+    let plan;
+    try { plan = validatedBundlePlan(requireData(payload, "固定组合预览")); }
+    catch (err) { err.unknown = true; throw err; }
+    operation.plan = plan;
+    operation.previewUnknown = false;
+    operation.busy = false;
+    renderBundleQuantityDialog();
+    if (["QUEUED", "RUNNING"].includes(plan.status)) scheduleBundleQuantityPoll(plan.distribution_id);
+  } catch (err) {
+    operation.busy = false;
+    if (err?.unknown || gotResponse) operation.previewUnknown = true;
+    else {
+      operation.previewBody = null;
+      operation.previewKey = null;
+    }
+    renderBundleQuantityDialog();
+    setBundleQuantityStatus(err?.message || ERROR_FALLBACK_TEXT, err?.unknown ? "warn" : "error");
+    if (!err?.unknown && !gotResponse) byId("bundle-target-quantity")?.focus({ preventScroll: true });
+  }
+}
+
+async function loadBundleQuantityState(id, button = null) {
+  if (button) { button.disabled = true; button.textContent = "正在读取计划…"; }
+  try {
+    const data = validatedBundlePlan(requireData(await apiFetch(API.distribution(state.key, id)), "固定组合计划状态"), id);
+    state.bundleQuantity = {
+      target: { ...data.bundle_target }, draft: null, plan: data, busy: false,
+      previewBody: null, previewKey: null, previewUnknown: false,
+      confirmStarted: bundleConfirmWasSent(id), confirmKey: null,
+    };
+    state.bundleQuantityOperations.set(bundleTargetIdentity(data.bundle_target), state.bundleQuantity);
+    const dialog = byId("bundle-quantity-dialog");
+    renderBundleQuantityDialog();
+    if (dialog && !dialog.open) dialog.showModal();
+    if (["QUEUED", "RUNNING"].includes(data.status)) scheduleBundleQuantityPoll(id);
+  } catch (err) {
+    setBundleQuantityStatus(err?.message || ERROR_FALLBACK_TEXT, "error");
+  } finally {
+    if (button) { button.disabled = false; button.textContent = "固定组合 · 查看状态"; }
+  }
+}
+
+function confirmBundleQuantity(plan, button) {
+  const operation = state?.bundleQuantity;
+  if (!operation || operation.busy || operation.confirmStarted
+      || !state.channelSnapshot.capabilities.confirm || plan?.status !== "PREVIEW") return;
+  operation.confirmStarted = true;
+  operation.confirmKey = newOpaqueId();
+  rememberBundleConfirm(plan.distribution_id);
+  operation.busy = true;
+  renderBundleQuantityDialog();
+  enqueueWrite("确认固定组合可售套数", async () => {
+    try {
+      const data = validatedBundlePlan(requireData(await apiFetch(
+        API.distributionConfirm(state.key, plan.distribution_id), {
+          method: "POST", body: JSON.stringify({}), idempotencyKey: operation.confirmKey,
+        }), "固定组合确认"), plan.distribution_id);
+      operation.plan = data;
+      if (data.status === "SUCCEEDED") {
+        await Promise.all([refreshAll({ keepEntry: true }), loadChannelSnapshot()]);
+        renderAll(true);
+      }
+      if (["QUEUED", "RUNNING"].includes(data.status)) scheduleBundleQuantityPoll(data.distribution_id);
+    } catch (err) {
+      operation.plan = { ...plan, status: "UNKNOWN" };
+      operation.plan.poll_error = err?.message || ERROR_FALLBACK_TEXT;
+      setBundleQuantityStatus("确认请求已提交，当前无法确定结果。请通过状态回读或对账核验；不要再次确认。", "warn");
+    } finally {
+      operation.busy = false;
+      renderBundleQuantityDialog();
+    }
+  });
+}
+
+async function reconcileBundleQuantity(plan, button) {
+  const operation = state?.bundleQuantity;
+  if (!operation || operation.busy || plan?.status !== "UNKNOWN"
+      || !state.channelSnapshot.capabilities.confirm) return;
+  operation.busy = true;
+  if (button) button.disabled = true;
+  try {
+    const data = validatedBundlePlan(requireData(await apiFetch(
+      API.distributionReconcile(state.key, plan.distribution_id), {
+        method: "POST", body: JSON.stringify({}), idempotencyKey: newOpaqueId(),
+      }), "固定组合对账"), plan.distribution_id);
+    operation.plan = data;
+    if (data.status === "SUCCEEDED") {
+      await Promise.all([refreshAll({ keepEntry: true }), loadChannelSnapshot()]);
+      renderAll(true);
+    }
+    if (["QUEUED", "RUNNING"].includes(data.status)) scheduleBundleQuantityPoll(data.distribution_id);
+  } catch (err) {
+    setBundleQuantityStatus(err?.message || ERROR_FALLBACK_TEXT, "error");
+  } finally {
+    operation.busy = false;
+    renderBundleQuantityDialog();
+  }
+}
+
+function clearBundleQuantityPoll() {
+  if (state?.bundleQuantityPolling) window.clearTimeout(state.bundleQuantityPolling);
+  if (state) state.bundleQuantityPolling = null;
+}
+
+function scheduleBundleQuantityPoll(id) {
+  if (state.bundleQuantityPolling || document.hidden) return;
+  state.bundleQuantityPolling = window.setTimeout(async () => {
+    state.bundleQuantityPolling = null;
+    if (state.bundleQuantity?.plan?.distribution_id !== id
+        || !["QUEUED", "RUNNING"].includes(state.bundleQuantity.plan.status)) return;
+    try {
+      const data = validatedBundlePlan(requireData(await apiFetch(API.distribution(state.key, id)), "固定组合计划状态"), id);
+      state.bundleQuantity.plan = data;
+      if (data.status === "SUCCEEDED") {
+        await Promise.all([refreshAll({ keepEntry: true }), loadChannelSnapshot()]);
+        renderAll(true);
+      }
+    } catch (err) {
+      state.bundleQuantity.plan = { ...state.bundleQuantity.plan, status: "UNKNOWN",
+        poll_error: err?.message || ERROR_FALLBACK_TEXT };
+    }
+    renderBundleQuantityDialog();
+  }, 4000);
 }
 
 async function loadDistributionState(id, button) {
@@ -3851,6 +4315,9 @@ function initInventoryPage() {
     distributionRows: {},
     distributionPlan: null,
     distributionPolling: null,
+    bundleQuantity: null,
+    bundleQuantityOperations: new Map(),
+    bundleQuantityPolling: null,
   };
   state.bulkDraft = loadBulkDraft();
   initBulkControls();
@@ -3861,10 +4328,16 @@ function initInventoryPage() {
     if (entry) { entry.hidden = true; clearNode(byId("entry-body")); }
     if (cost) { cost.hidden = true; clearNode(byId("cost-body")); }
   });
+  const bundleClose = byId("bundle-quantity-close");
+  if (bundleClose) bundleClose.addEventListener("click", closeBundleQuantityDialog);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.distributionPlan
         && ["QUEUED", "RUNNING"].includes(state.distributionPlan.status)) {
       scheduleDistributionPoll(state.distributionPlan.distribution_id);
+    }
+    if (!document.hidden && state.bundleQuantity?.plan
+        && ["QUEUED", "RUNNING"].includes(state.bundleQuantity.plan.status)) {
+      scheduleBundleQuantityPoll(state.bundleQuantity.plan.distribution_id);
     }
   });
   liveStatus("加载中…");
