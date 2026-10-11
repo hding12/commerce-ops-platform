@@ -700,7 +700,8 @@ class MercadoSalesReader:
         shipping = order.get("shipping") if isinstance(order.get("shipping"), dict) else {}
         return {"order_id": _scalar_id(order.get("id")), "account_key": account_key, "item_rows": rows,
                 "status": _text(order.get("status")), "date_created": _text(order.get("date_created")),
-                "date_closed": _text(order.get("date_closed")), "date_last_updated": _text(order.get("date_last_updated")),
+                "date_closed": _text(order.get("date_closed")),
+                "date_last_updated": _text(order.get("date_last_updated") or order.get("last_updated")),
                 "total_amount": _number_or_none(order.get("total_amount")), "paid_amount": _number_or_none(order.get("paid_amount")),
                 "currency_id": _text(order.get("currency_id")),
                 "payments": [{"status": _text(p.get("status")), "status_detail": _text(p.get("status_detail"))}

@@ -306,6 +306,24 @@ def test_order_detail_206_is_archived_as_incomplete_and_supports_last_updated_al
     assert archive["payload"]["last_updated"] == archive["upstream_updated_at"]
 
 
+@pytest.mark.parametrize(
+    ("date_last_updated", "last_updated", "expected"),
+    [
+        ("2026-10-10T12:30:00Z", "2026-10-10T12:24:52-04:00", "2026-10-10T12:30:00Z"),
+        (None, "2026-10-10T12:24:52-04:00", "2026-10-10T12:24:52-04:00"),
+        (None, None, None),
+    ],
+)
+def test_order_projection_uses_last_updated_when_primary_timestamp_is_missing(
+    date_last_updated, last_updated, expected
+):
+    raw = {"id": 123, "seller_id": 7, "order_items": [], "payments": [],
+           "date_last_updated": date_last_updated, "last_updated": last_updated}
+    reader_, _, _ = reader([response({"id": 7}), response(raw)])
+    order = reader_.get_order(account(), "123")
+    assert order["date_last_updated"] == expected
+
+
 @pytest.mark.parametrize("status,logistic_type", [("cancelled", "cross_docking"), ("ready_to_ship", "fulfillment")])
 def test_cancelled_and_fulfillment_shipments_do_not_invent_sla(status, logistic_type):
     raw = {"id": 88, "origin": {"sender_id": 7}, "status": status,
