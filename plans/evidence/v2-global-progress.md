@@ -1,6 +1,6 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-10-09
+> 更新时间：2026-10-11
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-09，源码 `2fe74117b8fbb111adaa942c9fc18e310d96e3e8`，release `sales-history-2fe7411`。完整订单/物流归档、历史补查与安全库存扣减上线，保留入库预压缩修复。Linux377项+独立分层1项、安全49项、13维门禁通过；schema28→31，70张旧表校验不变。write_enabled，Web/Worker/Caddy/销售timer正常；历史补查持续中，首批5笔缺渠道关联待处理、未扣库。仅本次运行快照。[方案与验收](../2026-10-09-sales-history-inventory.md)。
+- 最新部署：2026-10-11，源码 `fa495cc2c359994c9224175c39270fbdeebd8bc4`，固定组合（可跨尺码）及整套图片、原子占用/订单扣库、渠道包装标识上线；schema40/40。Linux 1196 项通过、1 跳过，安全49项；87张旧表旧值不变，重启后 write_enabled、服务与定时器正常。共享机机客户端已更新，旧凭证未扩权。已发布组合的单SKU库存入口只读。[验收记录](2026-10-11-fixed-bundle-rollout.md)。
 - 最新模型配置：2026-10-05，渠道属性 `bound_vision_p2` / `openai/gpt-6-luna`，使用固定绑定主图 P2 提示词；纯文本 `text_p2` 可回退。Intake 配置逐字不变，仍为 `qwen/qwen3.8-27b`，150000 bytes 单图压缩路径保留。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 - 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。
