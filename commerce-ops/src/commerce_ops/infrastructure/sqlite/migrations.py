@@ -289,6 +289,7 @@ from .fixed_bundle_config_migration import FIXED_BUNDLE_CONFIG_MIGRATION
 from .fixed_bundle_channel_migration import FIXED_BUNDLE_CHANNEL_MIGRATION
 from .fixed_bundle_occupancy_migration import FIXED_BUNDLE_OCCUPANCY_MIGRATION
 from .fixed_bundle_sales_migration import FIXED_BUNDLE_SALES_MIGRATION
+from .fixed_bundle_adjustment_migration import FIXED_BUNDLE_ADJUSTMENT_MIGRATION
 from .packaging_channel_migration import PACKAGING_CHANNEL_MIGRATION
 from .packaging_inventory_migration import PACKAGING_INVENTORY_FULL_MIGRATION
 
@@ -4429,6 +4430,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=38, name="create-fixed-bundle-channel-snapshots", statements=FIXED_BUNDLE_CHANNEL_MIGRATION),
     SchemaMigration(version=39, name="create-fixed-bundle-send-reservations", statements=FIXED_BUNDLE_OCCUPANCY_MIGRATION),
     SchemaMigration(version=40, name="create-fixed-bundle-sales-facts", statements=FIXED_BUNDLE_SALES_MIGRATION),
+    SchemaMigration(version=41, name="enable-fixed-bundle-inventory-adjustments", statements=FIXED_BUNDLE_ADJUSTMENT_MIGRATION),
 )
 
 

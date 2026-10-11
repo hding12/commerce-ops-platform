@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -202,6 +203,117 @@ def write_quantity(adapter, account, listing, internal_sku: str, quantity: int, 
         return result
     try:
         doc = adapter._client.put_item(current["external_listing_id"], {"available_quantity": quantity}, credential_ref=account.credential_ref)
+        if doc.get("id") != current["external_listing_id"]:
+            result.update(status="unknown", reason="inventory_write_response_invalid")
+        else:
+            result.update(status="accepted", reason=None)
+    except CredentialFailure:
+        result["reason"] = "inventory_credentials_unavailable"
+    except HttpFailure as exc:
+        result.update(status="definitely_rejected" if 400 <= exc.status < 500 and exc.status != 408 else "unknown",
+                      reason="inventory_write_rejected" if 400 <= exc.status < 500 and exc.status != 408 else "inventory_write_uncertain")
+    except (TransportFailure, TimeoutError, ConnectionError):
+        result.update(status="unknown", reason="inventory_write_uncertain")
+    return result
+
+
+def read_fixed_bundle_quantity(adapter, account, listing, member, frozen_mapping) -> dict[str, Any]:
+    """Read one explicitly frozen fixed bundle; the generic SKU reader stays read-only."""
+    external = getattr(listing, "external_listing_id", None)
+    result = {"quantity": None, "observed_at": datetime.now(timezone.utc).isoformat(),
+              "external_listing_id": external, "external_member_id": None,
+              "status": "unsupported", "reason": "fixed_bundle_mapping_unavailable", "can_sync": False}
+
+    def blocked(reason: str, *, error: bool = False):
+        result.update(status="error" if error else "unsupported", reason=reason)
+        return result
+
+    members = tuple(getattr(listing, "members", ()))
+    components = tuple(getattr(member, "components", ()))
+    expected = frozen_mapping.get("components") if isinstance(frozen_mapping, Mapping) else None
+    actual_components = sorted((getattr(c, "internal_sku", None), getattr(c, "quantity", None)) for c in components)
+    expected_components = sorted((c.get("internal_sku"), c.get("quantity")) for c in expected
+                                 if isinstance(c, Mapping)) if isinstance(expected, (list, tuple)) else []
+    if (not isinstance(frozen_mapping, Mapping)
+            or not isinstance(external, str) or not _ITEM.fullmatch(external) or len(members) != 1
+            or getattr(listing, "channel_account_key", None) != getattr(account, "channel_account_key", None)
+            or getattr(member, "packaging_kind", None) != "fixed_bundle"
+            or members[0] is not member or getattr(member, "external_variant_id", None) is not None
+            or frozen_mapping.get("channel_account_key") != getattr(account, "channel_account_key", None)
+            or frozen_mapping.get("listing_key") != getattr(listing, "listing_key", None)
+            or frozen_mapping.get("member_key") != getattr(member, "member_key", None)
+            or frozen_mapping.get("external_listing_id") != external
+            or frozen_mapping.get("sale_identity") != getattr(member, "sale_identity", None)
+            or not actual_components or len({row[0] for row in actual_components}) != len(actual_components)
+            or actual_components != expected_components):
+        return result
+    if not adapter._account_enabled(account):
+        return blocked("account_disabled")
+    adapter._require_mercado_account(account)
+    try:
+        doc = adapter._client.get_item(external, credential_ref=account.credential_ref)
+        if doc.get("id") != external:
+            return blocked("inventory_identity_mismatch", error=True)
+        me = adapter._client.get_current_user(credential_ref=account.credential_ref)
+        if (type(me.get("id")) is not int or me["id"] <= 0 or type(doc.get("seller_id")) is not int
+                or me["id"] != doc["seller_id"]):
+            return blocked("inventory_seller_mismatch")
+        if not isinstance(doc.get("variations", []), list) or doc.get("variations", []):
+            return blocked("inventory_bundle_variations_read_only")
+        quantity = doc.get("available_quantity")
+        if not _integer(quantity):
+            return blocked("inventory_quantity_unavailable", error=True)
+        if doc.get("status") not in ("active", "paused") or doc.get("sub_status"):
+            return blocked("inventory_listing_not_active")
+        actual_seller_skus = set()
+        custom_field = doc.get("seller_custom_field")
+        if isinstance(custom_field, str) and custom_field:
+            actual_seller_skus.add(custom_field)
+        attributes = doc.get("attributes", [])
+        if not isinstance(attributes, list):
+            return blocked("inventory_sku_unavailable")
+        for attribute in attributes:
+            if isinstance(attribute, dict) and attribute.get("id") == "SELLER_SKU":
+                value = attribute.get("value_name")
+                if isinstance(value, str) and value:
+                    actual_seller_skus.add(value)
+        if actual_seller_skus != {member.sale_identity}:
+            return blocked("inventory_sku_mismatch")
+        tags, item_tags, shipping = me.get("tags"), doc.get("tags"), doc.get("shipping")
+        if not isinstance(tags, list) or not isinstance(item_tags, list) or not isinstance(shipping, dict):
+            return blocked("inventory_model_unavailable")
+        if "warehouse_management" in tags or "warehouse_management" in item_tags:
+            return blocked("inventory_multiwarehouse_read_only")
+        if shipping.get("logistic_type") in ("fulfillment", "self_service_fulfillment"):
+            return blocked("inventory_full_read_only")
+        if not isinstance(shipping.get("logistic_type"), str) or not shipping["logistic_type"]:
+            return blocked("inventory_model_unavailable")
+        if "bundle" in item_tags or doc.get("bundle"):
+            return blocked("inventory_bundle_read_only")
+        result.update(quantity=quantity, status="ok", reason=None, can_sync=True)
+        return result
+    except (HttpFailure, TransportFailure, CredentialFailure, TimeoutError, ConnectionError):
+        result["quantity"] = None
+        return blocked("inventory_query_failed", error=True)
+
+
+def write_fixed_bundle_quantity(adapter, account, listing, member, frozen_mapping,
+                                quantity: int, *, expected_quantity: int) -> dict[str, Any]:
+    """CAS write one whole fixed bundle, reachable only through its dedicated port."""
+    result = {"status": "definitely_rejected", "external_listing_id": getattr(listing, "external_listing_id", None),
+              "external_member_id": None, "reason": "inventory_quantity_invalid"}
+    if not _integer(quantity) or not _integer(expected_quantity):
+        return result
+    current = read_fixed_bundle_quantity(adapter, account, listing, member, frozen_mapping)
+    if not current["can_sync"]:
+        result["reason"] = current["reason"]
+        return result
+    if current["quantity"] != expected_quantity:
+        result["reason"] = "inventory_remote_changed"
+        return result
+    try:
+        doc = adapter._client.put_item(current["external_listing_id"], {"available_quantity": quantity},
+                                       credential_ref=account.credential_ref)
         if doc.get("id") != current["external_listing_id"]:
             result.update(status="unknown", reason="inventory_write_response_invalid")
         else:

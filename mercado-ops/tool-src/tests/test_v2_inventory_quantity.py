@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import pytest
 
 from mercado_ops.adapters.v2 import MercadoChannelAdapter
+from mercado_ops.adapters.v2.inventory import read_fixed_bundle_quantity, write_fixed_bundle_quantity
 from mercado_ops.adapters.v2.transport import FakeHttpTransport, HttpFailure, TransportFailure, TransportFailureReason
 @dataclass(frozen=True)
 class FakeAccount:
@@ -28,6 +29,7 @@ class FakeListing:
     external_listing_id: str
     members: tuple
     channel_account_key: str = "account-1"
+    listing_key: str = "listing-1"
 
 class FakeTokenProvider:
     def token_for(self, credential_ref):
@@ -166,6 +168,50 @@ def test_fixed_bundle_variations_remain_read_only():
     assert result["reason"] == "inventory_bundle_variations_read_only"
     assert result["can_sync"] is False
     assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def _fixed_bundle_mapping(listing, member):
+    return {"channel_account_key": "account-1", "listing_key": listing.listing_key,
+            "member_key": member.member_key, "external_listing_id": listing.external_listing_id,
+            "sale_identity": member.sale_identity, "plan_id": "plan-bundle",
+            "snapshot_seq": 1, "components": [{"internal_sku": "sku-1", "quantity": 2}]}
+
+
+def test_dedicated_fixed_bundle_read_and_write_use_full_frozen_identity_and_allow_zero():
+    listing = _fixed_bundle_listing(seller_sku="bundle-sale")
+    member = listing.members[0]
+    mapping = _fixed_bundle_mapping(listing, member)
+    adapter, transport = make([
+        item(attributes=[{"id": "SELLER_SKU", "value_name": "bundle-sale"}]),
+        {"id": 123, "tags": []},
+        item(attributes=[{"id": "SELLER_SKU", "value_name": "bundle-sale"}]),
+        {"id": 123, "tags": []},
+        {"id": "MLC1234"},
+    ])
+    result = read_fixed_bundle_quantity(adapter, ACCOUNT, listing, member, mapping)
+    assert result["status"] == "ok" and result["can_sync"] is True
+    assert result["quantity"] == 10 and result["external_member_id"] is None
+    written = write_fixed_bundle_quantity(adapter, ACCOUNT, listing, member, mapping, 0,
+                                          expected_quantity=10)
+    assert written["status"] == "accepted"
+    assert json.loads(transport.calls[-1]["body"]) == {"available_quantity": 0}
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda listing, member, mapping: (replace(ACCOUNT, channel_account_key="other"), listing, member, mapping),
+    lambda listing, member, mapping: (ACCOUNT, replace(listing, members=(member, replace(member, member_key="second"))), member, mapping),
+    lambda listing, member, mapping: (ACCOUNT, listing, member, {**mapping, "components": [{"internal_sku": "other-sku", "quantity": 2}]}),
+    lambda listing, member, mapping: (ACCOUNT, listing, member, {key: value for key, value in mapping.items() if key != "sale_identity"}),
+])
+def test_dedicated_fixed_bundle_rejects_wrong_scope_or_unknown_frozen_mapping(mutate):
+    listing = _fixed_bundle_listing(seller_sku="bundle-sale")
+    member = listing.members[0]
+    mapping = _fixed_bundle_mapping(listing, member)
+    account, bad_listing, bad_member, bad_mapping = mutate(listing, member, mapping)
+    adapter, transport = make([])
+    result = read_fixed_bundle_quantity(adapter, account, bad_listing, bad_member, bad_mapping)
+    assert result["status"] == "unsupported" and result["can_sync"] is False
+    assert transport.calls == []
 
 
 @pytest.mark.parametrize("quantity", [-1, True, 1.5, "10"])

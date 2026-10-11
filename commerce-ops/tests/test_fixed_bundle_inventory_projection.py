@@ -125,7 +125,14 @@ def test_bundle_projection_uses_exact_mapping_and_nested_occupancy_identity():
     assert row["unknown_base_units"] == 0
     assert row["bundle_components"] == mapping["components"]
     assert row["can_sync"] is False
+    assert row["can_adjust_bundle"] is False
     assert row["reason"] == "fixed_bundle_inventory_read_only"
+
+    archived_row = service._fixed_bundle_channel_row(
+        account, listing, member, "SKU-RED-M", ChannelAllocation("SKU-RED-M", "acct-1", 14, 0), False,
+    )
+    assert archived_row["can_adjust_bundle"] is False
+    assert archived_row["reason"] == "product_or_variant_archived"
 
 
 def test_bundle_projection_fails_closed_when_four_key_identity_differs():

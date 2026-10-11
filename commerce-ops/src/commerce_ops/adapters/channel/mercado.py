@@ -104,6 +104,40 @@ class MercadoChannelAdapterBridge(ChannelAdapterBridge):
             items.append(item)
         return replace(result, items=tuple(items))
 
+    def read_fixed_bundle_inventory_quantity(self, account, listing, member, frozen_mapping):
+        from mercado_ops.adapters.v2.inventory import read_fixed_bundle_quantity
+        try:
+            doc = read_fixed_bundle_quantity(self._adapter, account, listing, member, frozen_mapping)
+        except _MERCADO_FAILURE_TYPES as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except _MERCADO_TRANSPORT_TYPES as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        if not isinstance(doc, Mapping):
+            raise InvalidArgumentError("channel bundle inventory read returned an invalid result", details={"field": "inventory", "reason": "invalid_result"})
+        return InventoryChannelRead(
+            status=doc.get("status", "error"), quantity=doc.get("quantity"),
+            external_listing_id=doc.get("external_listing_id"),
+            external_member_id=doc.get("external_member_id"),
+            observed_at=_iso_to_aware(doc.get("observed_at")) or utc_now(), reason=doc.get("reason"),
+        )
+
+    def write_fixed_bundle_inventory_quantity(self, account, listing, member, frozen_mapping,
+                                              quantity: int, *, expected_quantity: int):
+        from mercado_ops.adapters.v2.inventory import write_fixed_bundle_quantity
+        try:
+            doc = write_fixed_bundle_quantity(self._adapter, account, listing, member, frozen_mapping,
+                                              quantity, expected_quantity=expected_quantity)
+        except _MERCADO_FAILURE_TYPES as exc:
+            raise ChannelBridgeError(_channel_error_from_doc(_doc(exc))) from exc
+        except _MERCADO_TRANSPORT_TYPES as exc:
+            raise ChannelBridgeTransportError(_uncertain_reason_from_doc(_doc(exc))) from exc
+        if not isinstance(doc, Mapping):
+            raise InvalidArgumentError("channel bundle inventory write returned an invalid result", details={"field": "inventory", "reason": "invalid_result"})
+        token = {"accepted": "accepted", "definitely_rejected": "rejected", "rejected": "rejected",
+                 "unknown": "unknown", "unsupported": "unsupported"}.get(doc.get("status"), "unknown")
+        return InventoryChannelWrite(token, doc.get("external_listing_id"),
+                                     doc.get("external_member_id"), doc.get("reason"))
+
     def delete_forbidden_listing(self, account, listing, payload) -> ListingUpdateResult:
         """执行受限 forbidden 删除，并重新构造平台冻结结果 DTO。"""
         return self._run_delete_operation("delete_forbidden_listing", account, listing, payload)

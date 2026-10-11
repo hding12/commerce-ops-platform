@@ -49,6 +49,9 @@ class InventoryDistributionWorker:
         return True
 
     def _execute(self, plan: InventoryDistribution, item: object, step: DistributionStep) -> None:
+        if plan.bundle_target is not None:
+            self._execute_bundle(plan, item, step)
+            return
         if step.quantity_delta > 0 and not step.reconcile_only:
             product = self._products.get_latest_product(plan.product_key)
             if not self._is_active_variant(product, step.link.variant_id):
@@ -100,6 +103,62 @@ class InventoryDistributionWorker:
             self._settle(plan, item, step, "unknown", "readback_not_confirmed",
                          observed_after=after.quantity if isinstance(after, InventoryChannelRead) else None)
 
+    def _execute_bundle(self, plan: InventoryDistribution, item: object, step: DistributionStep) -> None:
+        target = plan.bundle_target
+        assert target is not None
+        if step.quantity_delta > 0 and not step.reconcile_only:
+            product = self._products.get_latest_product(plan.product_key)
+            if any(not self._is_active_variant(product, component.variant_id)
+                   for component in target.components):
+                self._settle(plan, item, step, "failed", "product_or_variant_archived")
+                return
+        exact = self._resolve_link(plan, step)
+        if exact is None or len(exact) != 4:
+            self._settle(plan, item, step, "unknown" if step.reconcile_only else "failed", "listing_link_changed")
+            return
+        account, listing, member, mapping = exact
+        read_bundle = getattr(self._source, "read_bundle", None)
+        write_bundle = getattr(self._source, "write_bundle", None)
+        if not callable(read_bundle) or not callable(write_bundle):
+            self._settle(plan, item, step, "failed", "fixed_bundle_inventory_unsupported")
+            return
+        read = read_bundle(account, listing, member, mapping)
+        if not isinstance(read, InventoryChannelRead) or not self._read_matches(read, step):
+            self._settle(plan, item, step, "unknown" if step.reconcile_only else "failed", "channel_read_unverified")
+            return
+        if step.reconcile_only:
+            if read.quantity == target.target_quantity:
+                self._settle(plan, item, step, "succeeded", None, observed_after=read.quantity)
+            else:
+                self._settle(plan, item, step, "unknown", "target_not_confirmed", observed_after=read.quantity)
+            return
+        if read.quantity != target.observed_quantity:
+            self._settle(plan, item, step, "failed", "channel_quantity_changed", observed_after=read.quantity)
+            return
+        try:
+            result = write_bundle(account, listing, member, mapping, target.target_quantity,
+                                  expected_quantity=target.observed_quantity)
+        except Exception:  # noqa: BLE001 - no blind retry after an uncertain platform call
+            self._settle(plan, item, step, "unknown", "channel_write_uncertain")
+            return
+        if not isinstance(result, InventoryChannelWrite):
+            self._settle(plan, item, step, "unknown", "channel_write_result_invalid")
+            return
+        if result.outcome in ("rejected", "unsupported"):
+            self._settle(plan, item, step, "failed", result.reason or "channel_rejected")
+            return
+        if (result.outcome != "accepted" or result.external_listing_id != target.external_listing_id
+                or result.external_member_id != step.link.external_member_id):
+            self._settle(plan, item, step, "unknown", result.reason or "channel_write_uncertain")
+            return
+        after = read_bundle(account, listing, member, mapping)
+        if (isinstance(after, InventoryChannelRead) and self._read_matches(after, step)
+                and after.quantity == target.target_quantity):
+            self._settle(plan, item, step, "succeeded", None, observed_after=after.quantity)
+        else:
+            self._settle(plan, item, step, "unknown", "readback_not_confirmed",
+                         observed_after=after.quantity if isinstance(after, InventoryChannelRead) else None)
+
     def _resolve_link(self, plan: InventoryDistribution, step: DistributionStep):
         rows = self._source.list_links(plan.product_key, step.link.internal_sku)
         matches = [row for row in rows if row[0].channel_account_key == step.link.channel_account_key
@@ -112,7 +171,7 @@ class InventoryDistributionWorker:
                 or (step.link.member_key is not None and member.member_key != step.link.member_key)):
             return None
         resolver = getattr(self._source, "get_confirmed_member_packaging", None)
-        if step.link.member_key is not None:
+        if plan.bundle_target is None and step.link.member_key is not None:
             metadata = resolver(step.link.channel_account_key, step.link.listing_key,
                                 step.link.member_key) if callable(resolver) else None
             if not isinstance(metadata, Mapping) or any(metadata.get(key) != value for key, value in (
@@ -120,6 +179,28 @@ class InventoryDistributionWorker:
                     ("plan_id", step.link.plan_id), ("snapshot_seq", step.link.snapshot_seq),
                     ("units_per_sale", step.link.units_per_sale))):
                 return None
+        if plan.bundle_target is not None:
+            target = plan.bundle_target
+            members = [candidate for candidate in listing.members if candidate.member_key == target.member_key]
+            if len(members) != 1 or members[0].packaging_kind != "fixed_bundle":
+                return None
+            member = members[0]
+            if (member.sale_identity != target.sale_identity or listing.external_listing_id != target.external_listing_id):
+                return None
+            resolver = getattr(self._source, "get_confirmed_bundle_mapping", None)
+            mapping = resolver(account.channel_account_key, listing, member) if callable(resolver) else None
+            if (not isinstance(mapping, Mapping) or any(mapping.get(key) != value for key, value in (
+                    ("sale_identity", target.sale_identity), ("plan_id", target.plan_id),
+                    ("snapshot_seq", target.snapshot_seq), ("external_listing_id", target.external_listing_id),
+                    ("channel_account_key", target.channel_account_key), ("listing_key", target.listing_key),
+                    ("member_key", target.member_key)))):
+                return None
+            frozen = {(row.get("internal_sku"), row.get("quantity"))
+                      for row in mapping.get("components", ()) if isinstance(row, Mapping)}
+            expected = {(row.internal_sku, row.quantity_per_set) for row in target.components}
+            if frozen != expected:
+                return None
+            return account, listing, member, mapping
         return account, listing
 
     @staticmethod
@@ -139,7 +220,7 @@ class InventoryDistributionWorker:
 
     def _settle(self, plan: InventoryDistribution, item: object, step: DistributionStep,
                 outcome: str, reason: str | None, *, observed_after: int | None = None) -> None:
-        quantity = observed_after if observed_after is not None else step.link.observed_quantity
+        quantity = observed_after if observed_after is not None else (plan.bundle_target.observed_quantity if plan.bundle_target else step.link.observed_quantity)
         projected = ChannelAllocation(step.link.internal_sku, step.link.channel_account_key, quantity, 0)
         now = self._clock.now()
         event = self._audit_event(plan, "inventory.distribution.step.settle", {

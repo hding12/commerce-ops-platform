@@ -13,7 +13,7 @@ from commerce_ops.application.audit import AuditEvent
 from commerce_ops.application.contracts.errors import ConfigurationError, ConflictError, InvalidArgumentError, InvalidStateError
 from commerce_ops.application.inventory.allocation import ChannelAllocation, ChannelMutationOutcome, OccupancyChange, OccupancyChangeStatus, apply_outcome
 from commerce_ops.application.inventory.distribution import (
-    DistributionItem, DistributionLink, DistributionStatus, DistributionStep,
+    BundleDistributionComponent, BundleDistributionTarget, DistributionItem, DistributionLink, DistributionStatus, DistributionStep,
     DistributionStepStatus, InventoryDistribution,
 )
 from commerce_ops.infrastructure.audit.sqlite_repository import SQLiteAuditEventRepository
@@ -26,6 +26,7 @@ from .allocation_repository import (
 from .database import SQLiteDatabase
 from ._time import encode_datetime
 from .packaging_occupancy import apply_packaging_occupancy_effect_locked
+from .fixed_bundle_occupancy import apply_fixed_bundle_distribution_effect_locked
 
 
 def _document(plan: InventoryDistribution) -> str:
@@ -43,6 +44,28 @@ def _document(plan: InventoryDistribution) -> str:
                   for row in rows]
             for sku, rows in plan.allocation_snapshots.items()
         },
+        "bundle_target": ({
+            "channel_account_key": plan.bundle_target.channel_account_key,
+            "listing_key": plan.bundle_target.listing_key,
+            "member_key": plan.bundle_target.member_key,
+            "external_listing_id": plan.bundle_target.external_listing_id,
+            "sale_identity": plan.bundle_target.sale_identity,
+            "plan_id": plan.bundle_target.plan_id,
+            "snapshot_seq": plan.bundle_target.snapshot_seq,
+            "packaging_id": plan.bundle_target.packaging_id,
+            "packaging_name": plan.bundle_target.packaging_name,
+            "observed_quantity": plan.bundle_target.observed_quantity,
+            "target_quantity": plan.bundle_target.target_quantity,
+            "max_available_sets": plan.bundle_target.max_available_sets,
+            "components": [{
+                "internal_sku": row.internal_sku, "variant_id": row.variant_id,
+                "quantity_per_set": row.quantity_per_set, "on_hand": row.on_hand,
+                "balance_revision": row.balance_revision,
+                "current_link_occupation": row.current_link_occupation,
+                "target_required": row.target_required, "available": row.available,
+                "reserve_delta": row.reserve_delta,
+            } for row in plan.bundle_target.components],
+        } if plan.bundle_target is not None else None),
         "items": [{
             "internal_sku": item.internal_sku, "status": item.status.value, "reason": item.reason,
             "steps": [{
@@ -94,6 +117,19 @@ def _decode(raw: str) -> InventoryDistribution:
                     reason=step["reason"], reconcile_only=bool(step.get("reconcile_only", False)),
                 ))
             items.append(DistributionItem(item["internal_sku"], DistributionStatus(item["status"]), tuple(steps), item["reason"]))
+        bundle_doc = doc.get("bundle_target")
+        bundle_target = None
+        if isinstance(bundle_doc, dict):
+            bundle_target = BundleDistributionTarget(
+                channel_account_key=bundle_doc["channel_account_key"], listing_key=bundle_doc["listing_key"],
+                member_key=bundle_doc["member_key"], external_listing_id=bundle_doc["external_listing_id"],
+                sale_identity=bundle_doc["sale_identity"], plan_id=bundle_doc["plan_id"],
+                snapshot_seq=bundle_doc["snapshot_seq"], packaging_id=bundle_doc.get("packaging_id"),
+                packaging_name=bundle_doc.get("packaging_name"),
+                observed_quantity=bundle_doc["observed_quantity"], target_quantity=bundle_doc["target_quantity"],
+                max_available_sets=bundle_doc["max_available_sets"],
+                components=tuple(BundleDistributionComponent(**row) for row in bundle_doc["components"]),
+            )
         return InventoryDistribution(
             distribution_id=doc["distribution_id"], operation_id=doc["operation_id"], product_key=doc["product_key"],
             actor_id=doc["actor_id"], idempotency_key=doc["idempotency_key"], reason=doc["reason"],
@@ -103,7 +139,7 @@ def _decode(raw: str) -> InventoryDistribution:
                 sku, row["channel_account_key"], row["confirmed_quantity"],
                 row["unknown_exposure_quantity"]
             ) for row in rows) for sku, rows in doc["allocation_snapshots"].items()},
-            items=tuple(items),
+            items=tuple(items), bundle_target=bundle_target,
         )
     except Exception as exc:  # noqa: BLE001 - persisted row corruption is one safe failure
         raise ConfigurationError("a stored inventory distribution is corrupt", details={"reason": "corrupt_distribution"}) from exc
@@ -119,6 +155,8 @@ def _same_request(left: InventoryDistribution, right: InventoryDistribution) -> 
             left.idempotency_key, left.reason) != (
             right.distribution_id, right.operation_id, right.product_key, right.actor_id,
             right.idempotency_key, right.reason):
+        return False
+    if left.bundle_target != right.bundle_target:
         return False
     def targets(plan: InventoryDistribution) -> dict[str, dict[tuple[str, str, str], int]]:
         return {item.internal_sku: {(step.link.channel_account_key, step.link.listing_key,
@@ -194,6 +232,18 @@ class SQLiteInventoryDistributionStore:
         finally:
             conn.close()
 
+    def get_version(self, distribution_id: str) -> int:
+        key = _clean_key(distribution_id, field="distribution_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute("SELECT coalesce(max(sequence),0) FROM inventory_distribution_history WHERE distribution_id=?", (key,)).fetchone()
+            return int(row[0]) if row is not None else 0
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def list_recent(self, product_key: str, limit: int = 20) -> Sequence[InventoryDistribution]:
         key = _clean_key(product_key, field="product_key")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
@@ -263,6 +313,8 @@ class SQLiteInventoryDistributionStore:
                 if current.status is not expected_status or current != distribution:
                     raise ConflictError("the distribution changed before confirmation", details={"reason": "stale_distribution"})
                 self._assert_snapshot_locked(conn, current)
+                if current.bundle_target is not None:
+                    self._assert_bundle_occupancy_locked(conn, current)
                 # A preview is non-blocking; confirmation serializes same-SKU
                 # plans and existing publisher jobs under this SQLite write tx.
                 for item in current.items:
@@ -315,6 +367,24 @@ class SQLiteInventoryDistributionStore:
             if _sha256(json.dumps(body, sort_keys=True, separators=(",", ":"))) != plan.allocation_fingerprints[sku]:
                 raise ConflictError("the allocation changed after preview", details={"field": "internal_sku", "reason": "allocation_revision_conflict"})
 
+    @staticmethod
+    def _assert_bundle_occupancy_locked(conn: sqlite3.Connection, plan: InventoryDistribution) -> None:
+        target = plan.bundle_target
+        if target is None:
+            return
+        for component in target.components:
+            row = conn.execute(
+                "SELECT sale_identity,plan_id,snapshot_seq,component_quantity,base_units,state "
+                "FROM fixed_bundle_channel_occupancy WHERE channel_account_key=? AND listing_key=? "
+                "AND member_key=? AND internal_sku=?",
+                (target.channel_account_key, target.listing_key, target.member_key, component.internal_sku),
+            ).fetchone()
+            if row is None:
+                raise ConflictError("fixed-bundle occupancy is missing", details={"reason": "fixed_bundle_occupancy_conflict"})
+            elif (tuple(row[:4]) != (target.sale_identity, target.plan_id, target.snapshot_seq, component.quantity_per_set)
+                  or int(row[4]) != component.current_link_occupation or str(row[5]) != "confirmed"):
+                raise ConflictError("fixed-bundle occupancy changed after preview", details={"reason": "fixed_bundle_occupancy_conflict"})
+
     def claim_next(self, *, event_factory: object) -> tuple[InventoryDistribution, DistributionItem, DistributionStep] | None:
         conn = self._database.connect()
         try:
@@ -334,6 +404,11 @@ class SQLiteInventoryDistributionStore:
                     if found is None:
                         continue
                     item_index, item, step = found
+                    if plan.bundle_target is not None:
+                        claimed = self._claim_bundle_locked(conn, plan, event_factory)
+                        if claimed is not None:
+                            return claimed
+                        continue
                     balance = _read_strict_balance(conn, step.link.internal_sku)
                     actual_revision = balance.revision if balance is not None else 0
                     expected_revision = plan.balance_revisions[step.link.internal_sku]
@@ -383,6 +458,65 @@ class SQLiteInventoryDistributionStore:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    def _claim_bundle_locked(self, conn: sqlite3.Connection, plan: InventoryDistribution,
+                             event_factory: object):
+        target = plan.bundle_target
+        if target is None:
+            return None
+        self._assert_bundle_occupancy_locked(conn, plan)
+        steps_by_sku = {item.internal_sku: (index, item, item.steps[0]) for index, item in enumerate(plan.items)}
+        for component in target.components:
+            item_index, item, step = steps_by_sku[component.internal_sku]
+            balance = _read_strict_balance(conn, component.internal_sku)
+            if (balance.revision if balance is not None else 0) != plan.balance_revisions[component.internal_sku] or not self._allocation_matches_plan(conn, plan, item):
+                self._mark_bundle_needs_review(conn, plan, event_factory, "inventory_or_allocation_changed")
+                return None
+            if step.quantity_delta > 0 and not step.reconcile_only:
+                current = _read_allocation_row(conn, component.internal_sku, target.channel_account_key)
+                current = current or ChannelAllocation(component.internal_sku, target.channel_account_key, 0, 0)
+                resulting = ChannelAllocation(component.internal_sku, target.channel_account_key,
+                    current.confirmed_quantity, current.unknown_exposure_quantity + step.quantity_delta)
+                try:
+                    _assert_no_over_allocation(conn, internal_sku=component.internal_sku,
+                        affected_channel=target.channel_account_key, base=current, resulting=resulting)
+                except ConflictError:
+                    self._mark_bundle_needs_review(conn, plan, event_factory, "would_over_allocate")
+                    return None
+        claim_event = event_factory(plan, plan.items[0], plan.items[0].steps[0])
+        for component in target.components:
+            item_index, item, step = steps_by_sku[component.internal_sku]
+            if step.quantity_delta > 0 and not step.reconcile_only:
+                current = _read_allocation_row(conn, component.internal_sku, target.channel_account_key)
+                current = current or ChannelAllocation(component.internal_sku, target.channel_account_key, 0, 0)
+                resulting = ChannelAllocation(component.internal_sku, target.channel_account_key,
+                    current.confirmed_quantity, current.unknown_exposure_quantity + step.quantity_delta)
+                change = self._change(plan, item_index, step, OccupancyChangeStatus.UNKNOWN)
+                _insert_change_history(conn, change=change, resulting=resulting,
+                    fingerprint=_change_fingerprint(change, resulting))
+                _write_allocation_row(conn, allocation=resulting, writer_type=_WRITER_CHANGE,
+                    writer_id=change.change_id, writer_state=OccupancyChangeStatus.UNKNOWN.value)
+            apply_fixed_bundle_distribution_effect_locked(conn, plan=plan, component=component,
+                outcome="reserved", occurred_at=claim_event.occurred_at)
+        updated_items = []
+        for item in plan.items:
+            step = item.steps[0]
+            running_step = replace(step, status=DistributionStepStatus.RUNNING)
+            updated_items.append(replace(item, status=DistributionStatus.RUNNING, steps=(running_step,)))
+        running = replace(plan, status=DistributionStatus.RUNNING, items=tuple(updated_items))
+        first_item, first_step = running.items[0], running.items[0].steps[0]
+        self._persist_locked(conn, running, claim_event)
+        return running, first_item, first_step
+
+    def _mark_bundle_needs_review(self, conn: sqlite3.Connection, plan: InventoryDistribution,
+                                  event_factory: object, reason: str) -> None:
+        updated_items = []
+        for item in plan.items:
+            step = replace(item.steps[0], status=DistributionStepStatus.NEEDS_REVIEW, reason=reason)
+            updated_items.append(replace(item, status=DistributionStatus.NEEDS_REVIEW,
+                                         steps=(step,), reason=reason))
+        updated = replace(plan, status=DistributionStatus.NEEDS_REVIEW, items=tuple(updated_items))
+        self._persist_locked(conn, updated, event_factory(updated, updated.items[0], updated.items[0].steps[0]))
 
     @staticmethod
     def _allocation_matches_plan(conn: sqlite3.Connection, plan: InventoryDistribution,
@@ -481,6 +615,11 @@ class SQLiteInventoryDistributionStore:
                 stored_step = next((x for x in stored_item.steps if x.step_index == step.step_index), None) if stored_item else None
                 if stored_step is None or stored_step.status not in (DistributionStepStatus.RUNNING, DistributionStepStatus.UNKNOWN) or stored_step != step:
                     raise ConflictError("the distribution step changed concurrently", details={"reason": "stale_step"})
+                if stored.bundle_target is not None:
+                    self._settle_bundle_locked(conn, stored, outcome=outcome, reason=reason,
+                                               observed_after=allocation.confirmed_quantity,
+                                               event=event)
+                    return
                 current = _read_allocation_row(conn, step.link.internal_sku, step.link.channel_account_key)
                 current = current or ChannelAllocation(step.link.internal_sku, step.link.channel_account_key, 0, 0)
                 resulting = current
@@ -529,6 +668,69 @@ class SQLiteInventoryDistributionStore:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+    def _settle_bundle_locked(self, conn: sqlite3.Connection, plan: InventoryDistribution, *,
+                              outcome: str, reason: str | None, observed_after: int,
+                              event: AuditEvent) -> None:
+        target = plan.bundle_target
+        if target is None:
+            raise InvalidStateError("fixed-bundle plan is missing", details={"reason": "invalid_distribution"})
+        terminal = (DistributionStepStatus.SUCCEEDED if outcome == "succeeded" else
+                    DistributionStepStatus.FAILED if outcome == "failed" else
+                    DistributionStepStatus.UNKNOWN)
+        for index, item in enumerate(plan.items):
+            step = item.steps[0]
+            component = next((row for row in target.components if row.internal_sku == item.internal_sku), None)
+            if component is None:
+                raise InvalidStateError("fixed-bundle component is missing", details={"reason": "component_mismatch"})
+            current = _read_allocation_row(conn, item.internal_sku, target.channel_account_key)
+            current = current or ChannelAllocation(item.internal_sku, target.channel_account_key, 0, 0)
+            resulting = current
+            if outcome == "succeeded":
+                if step.quantity_delta > 0:
+                    if current.unknown_exposure_quantity < step.quantity_delta:
+                        raise InvalidStateError("the fixed-bundle reserve is missing", details={"reason": "allocation_state_invalid"})
+                    resulting = ChannelAllocation(item.internal_sku, target.channel_account_key,
+                        current.confirmed_quantity + step.quantity_delta,
+                        current.unknown_exposure_quantity - step.quantity_delta)
+                else:
+                    if current.confirmed_quantity < abs(step.quantity_delta):
+                        raise ConflictError("the fixed-bundle occupancy changed before settlement", details={"reason": "allocation_revision_conflict"})
+                    resulting = ChannelAllocation(item.internal_sku, target.channel_account_key,
+                        current.confirmed_quantity + step.quantity_delta, current.unknown_exposure_quantity)
+                _assert_no_over_allocation(conn, internal_sku=item.internal_sku,
+                    affected_channel=target.channel_account_key, base=current, resulting=resulting)
+            elif outcome == "failed" and step.quantity_delta > 0:
+                if current.unknown_exposure_quantity < step.quantity_delta:
+                    raise InvalidStateError("the fixed-bundle reserve is missing", details={"reason": "allocation_state_invalid"})
+                resulting = ChannelAllocation(item.internal_sku, target.channel_account_key,
+                    current.confirmed_quantity, current.unknown_exposure_quantity - step.quantity_delta)
+            if resulting != current:
+                status = OccupancyChangeStatus.SUCCEEDED if outcome == "succeeded" else OccupancyChangeStatus.FAILED
+                change = self._change(plan, index, step, status)
+                _insert_change_history(conn, change=change, resulting=resulting,
+                    fingerprint=_change_fingerprint(change, resulting))
+                _write_allocation_row(conn, allocation=resulting, writer_type=_WRITER_CHANGE,
+                    writer_id=change.change_id, writer_state=status.value)
+            effect_outcome = "confirmed" if outcome == "succeeded" else "failed" if outcome == "failed" else "unknown"
+            apply_fixed_bundle_distribution_effect_locked(conn, plan=plan, component=component,
+                outcome=effect_outcome, occurred_at=event.occurred_at)
+
+        updated_items = []
+        for item in plan.items:
+            old = item.steps[0]
+            new_step = replace(old, status=terminal,
+                observed_after=observed_after if outcome != "failed" else old.observed_after,
+                reason=None if outcome == "succeeded" else reason or outcome)
+            updated_items.append(replace(item,
+                status=DistributionStatus.SUCCEEDED if outcome == "succeeded" else
+                       DistributionStatus.FAILED if outcome == "failed" else DistributionStatus.UNKNOWN,
+                steps=(new_step,), reason=None if outcome == "succeeded" else reason or outcome))
+        final = replace(plan,
+            status=DistributionStatus.SUCCEEDED if outcome == "succeeded" else
+                   DistributionStatus.FAILED if outcome == "failed" else DistributionStatus.UNKNOWN,
+            items=tuple(updated_items))
+        self._persist_locked(conn, final, event)
 
     def queue_reconcile(self, distribution: InventoryDistribution, *, actor_id: str,
                         idempotency_key: str, event: AuditEvent) -> None:

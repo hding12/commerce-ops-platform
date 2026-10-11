@@ -166,6 +166,7 @@ class InventoryDistribution:
     allocation_fingerprints: Mapping[str, str]
     allocation_snapshots: Mapping[str, tuple[ChannelAllocation, ...]]
     items: tuple[DistributionItem, ...]
+    bundle_target: "BundleDistributionTarget | None" = None
 
     def __post_init__(self) -> None:
         for field in ("distribution_id", "operation_id", "product_key", "actor_id", "idempotency_key"):
@@ -188,6 +189,11 @@ class InventoryDistribution:
                 raise InvalidArgumentError("invalid distribution", details={"field": "allocation_snapshots", "reason": "invalid_snapshot"})
         object.__setattr__(self, "allocation_snapshots", snapshots)
         object.__setattr__(self, "items", tuple(self.items))
+        if self.bundle_target is not None:
+            if not isinstance(self.bundle_target, BundleDistributionTarget):
+                raise InvalidArgumentError("invalid distribution", details={"field": "bundle_target", "reason": "invalid_type"})
+            if {row.internal_sku for row in self.bundle_target.components} != set(snapshots):
+                raise InvalidArgumentError("invalid distribution", details={"field": "bundle_target", "reason": "component_mismatch"})
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -234,6 +240,77 @@ class DistributionPreviewRequest:
             raise InvalidArgumentError("invalid distribution request", details={"field": "rows", "reason": "invalid_rows"})
         object.__setattr__(self, "reason", self.reason.strip())
         object.__setattr__(self, "rows", rows)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class BundleDistributionPreviewRequest:
+    reason: str
+    channel_account_key: str
+    listing_key: str
+    member_key: str
+    quantity: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise InvalidArgumentError("invalid distribution request", details={"field": "reason", "reason": "required"})
+        object.__setattr__(self, "reason", self.reason.strip())
+        for field in ("channel_account_key", "listing_key", "member_key"):
+            object.__setattr__(self, field, _token(getattr(self, field), field))
+        _quantity(self.quantity, "quantity")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class BundleDistributionComponent:
+    internal_sku: str
+    variant_id: str
+    quantity_per_set: int
+    on_hand: int
+    balance_revision: int
+    current_link_occupation: int
+    target_required: int
+    available: int
+    reserve_delta: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "internal_sku", _token(self.internal_sku, "internal_sku"))
+        object.__setattr__(self, "variant_id", _token(self.variant_id, "variant_id"))
+        for field in ("quantity_per_set", "on_hand", "balance_revision", "current_link_occupation", "target_required", "available"):
+            _quantity(getattr(self, field), field, minimum=1 if field == "quantity_per_set" else 0)
+        if isinstance(self.reserve_delta, bool) or not isinstance(self.reserve_delta, int):
+            raise InvalidArgumentError("invalid bundle distribution component", details={"field": "reserve_delta", "reason": "invalid_quantity"})
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class BundleDistributionTarget:
+    channel_account_key: str
+    listing_key: str
+    member_key: str
+    external_listing_id: str
+    sale_identity: str
+    plan_id: str
+    snapshot_seq: int
+    packaging_id: str | None
+    packaging_name: str | None
+    observed_quantity: int
+    target_quantity: int
+    max_available_sets: int
+    components: tuple[BundleDistributionComponent, ...]
+
+    def __post_init__(self) -> None:
+        for field in ("channel_account_key", "listing_key", "member_key", "external_listing_id", "sale_identity", "plan_id"):
+            object.__setattr__(self, field, _token(getattr(self, field), field))
+        for field in ("packaging_id", "packaging_name"):
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise InvalidArgumentError("invalid bundle distribution target", details={"field": field, "reason": "invalid_value"})
+        _quantity(self.snapshot_seq, "snapshot_seq", minimum=1)
+        _quantity(self.observed_quantity, "observed_quantity")
+        _quantity(self.target_quantity, "target_quantity")
+        _quantity(self.max_available_sets, "max_available_sets")
+        components = tuple(self.components)
+        if not components or len({row.internal_sku for row in components}) != len(components):
+            raise InvalidArgumentError("invalid bundle distribution target", details={"field": "components", "reason": "invalid_components"})
+        object.__setattr__(self, "components", components)
 
 
 @runtime_checkable
@@ -427,7 +504,14 @@ class InventoryDistributionService:
                 "distributions": [{"distribution_id": item.distribution_id,
                                    "status": item.status.value,
                                    "created_at": item.created_at.isoformat(),
-                                   "internal_skus": [row.internal_sku for row in item.items]}
+                                   "internal_skus": [row.internal_sku for row in item.items],
+                                   "target_kind": "fixed_bundle" if item.bundle_target else "sku",
+                                   "bundle_target": ({
+                                       "channel_account_key": item.bundle_target.channel_account_key,
+                                       "listing_key": item.bundle_target.listing_key,
+                                       "member_key": item.bundle_target.member_key,
+                                       "packaging_name": item.bundle_target.packaging_name,
+                                   } if item.bundle_target else None)}
                                   for item in sorted(distributions_by_id.values(),
                                                      key=lambda value: (value.created_at, value.distribution_id),
                                                      reverse=True)],
@@ -463,7 +547,9 @@ class InventoryDistributionService:
                 component_quantity = None
                 mapping = {}
             else:
-                observed = self._source.read(account, listing, internal_sku)
+                bundle_reader = getattr(self._source, "read_bundle", None)
+                observed = (bundle_reader(account, listing, member, mapping)
+                            if callable(bundle_reader) else self._source.read(account, listing, internal_sku))
 
         occupancy_reader = getattr(self._source, "get_fixed_bundle_link_occupancy", None)
         occupancy = (occupancy_reader(account.channel_account_key, listing.listing_key,
@@ -495,11 +581,10 @@ class InventoryDistributionService:
 
         reason = observed.reason
         status = observed.status
-        if status == "ok":
-            status = "unsupported"
-            reason = "fixed_bundle_inventory_read_only"
+        if status == "ok" and occupancy_valid and not unknown_base_units:
+            reason = None
         elif reason is None and component_quantity is not None:
-            reason = "fixed_bundle_inventory_read_only"
+            reason = "fixed_bundle_inventory_unsupported"
         if not active_variant:
             reason = "product_or_variant_archived"
         return {
@@ -527,14 +612,16 @@ class InventoryDistributionService:
             "confirmed_quantity": allocation.confirmed_quantity if allocation else 0,
             "unknown_exposure_quantity": allocation.unknown_exposure_quantity if allocation else 0,
             "can_sync": False,
+            "can_adjust_bundle": bool(active_variant and status == "ok" and occupancy_valid and not unknown_base_units
+                                       and not (allocation and allocation.unknown_exposure_quantity)),
             "reason": reason,
         }
 
-    def preview(self, context: object, product_key: str, request: DistributionPreviewRequest | Mapping[str, Any]) -> dict[str, Any]:
+    def preview(self, context: object, product_key: str, request: DistributionPreviewRequest | BundleDistributionPreviewRequest | Mapping[str, Any]) -> dict[str, Any]:
         ctx = self._require_capability(context, Capability.PRODUCT_WRITE)
         if isinstance(request, Mapping):
             request = self._parse_preview_request(request)
-        if not isinstance(request, DistributionPreviewRequest):
+        if not isinstance(request, (DistributionPreviewRequest, BundleDistributionPreviewRequest)):
             raise InvalidArgumentError("invalid distribution request", details={"field": "request", "reason": "invalid_type"})
         product = _token(product_key, "product_key")
         key = ctx.idempotency_key
@@ -545,8 +632,10 @@ class InventoryDistributionService:
         if existing is not None:
             if existing.product_key != product or not self._same_preview_request(existing, request):
                 raise ConflictError("the idempotency key was already used for different distribution content", details={"reason": "idempotency_conflict"})
-            return self._project(existing)
+            return self._project(existing, self._distribution_version(existing))
         self._gate.require_write_allowed(ctx, "inventory.write")
+        if isinstance(request, BundleDistributionPreviewRequest):
+            return self._preview_bundle(ctx, product, request, distribution_id)
         registered = self._skus.get_product_allocation(product)
         sku_set = {item.internal_sku for item in registered.assignments} if registered else set()
         latest_product = self._products.get_latest_product(product)
@@ -792,10 +881,154 @@ class InventoryDistributionService:
         now = self._clock.now()
         distribution = InventoryDistribution(distribution_id, _derive("operation", ctx.actor, key), product, ctx.actor, key, request.reason, now, DistributionStatus.PREVIEW, revisions, fingerprints, snapshots, tuple(items))
         self._store.create(distribution, self._event(ctx, "inventory.distribution.preview", distribution, now))
-        return self._project(distribution)
+        return self._project(distribution, 1)
+
+    def _preview_bundle(self, ctx: ExecutionContext, product: str,
+                        request: BundleDistributionPreviewRequest, distribution_id: str) -> dict[str, Any]:
+        registered = self._skus.get_product_allocation(product)
+        if registered is None:
+            raise NotFoundError("the product was not found", details={"field": "product_key", "reason": "not_found"})
+        assignments = {row.internal_sku: row for row in registered.assignments}
+        matches = []
+        for sku in assignments:
+            for account, listing, member in self._source.list_links(product, sku):
+                if (account.channel_account_key == request.channel_account_key
+                        and listing.listing_key == request.listing_key
+                        and member.member_key == request.member_key
+                        and member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE):
+                    matches.append((account, listing, member))
+        unique = {(row[0].channel_account_key, row[1].listing_key, row[2].member_key): row for row in matches}
+        if len(unique) != 1:
+            raise NotFoundError("the fixed bundle link was not found", details={"field": "bundle_target", "reason": "not_found"})
+        account, listing, member = next(iter(unique.values()))
+        resolver = getattr(self._source, "get_confirmed_bundle_mapping", None)
+        mapping = resolver(account.channel_account_key, listing, member) if callable(resolver) else None
+        if (not isinstance(mapping, Mapping)
+                or any(mapping.get(key) != value for key, value in (
+                    ("channel_account_key", account.channel_account_key),
+                    ("listing_key", listing.listing_key), ("member_key", member.member_key),
+                    ("external_listing_id", listing.external_listing_id),
+                    ("external_variant_id", member.external_variant_id),
+                    ("sale_identity", member.sale_identity)))):
+            raise ConflictError("the confirmed fixed bundle mapping is unavailable",
+                                details={"field": "bundle_target", "reason": "fixed_bundle_mapping_unavailable"})
+        raw_components = mapping.get("components")
+        if not isinstance(raw_components, Sequence) or isinstance(raw_components, (str, bytes)) or not raw_components:
+            raise ConflictError("the confirmed fixed bundle components are unavailable",
+                                details={"field": "bundle_target", "reason": "fixed_bundle_mapping_unavailable"})
+        components: list[BundleDistributionComponent] = []
+        revisions: dict[str, int] = {}
+        fingerprints: dict[str, str] = {}
+        snapshots: dict[str, tuple[ChannelAllocation, ...]] = {}
+        items: list[DistributionItem] = []
+        by_sku: set[str] = set()
+        reader = getattr(self._source, "read_bundle", None)
+        if not callable(reader):
+            raise ConflictError("the channel does not support fixed bundle inventory reads",
+                                details={"field": "bundle_target", "reason": "fixed_bundle_inventory_unsupported"})
+        observed = reader(account, listing, member, mapping)
+        if not isinstance(observed, InventoryChannelRead) or observed.status != "ok" or observed.quantity is None:
+            raise ConflictError("the fixed bundle quantity is not safely readable",
+                                details={"field": "bundle_target", "reason": getattr(observed, "reason", None) or "channel_read_unverified"})
+        if (observed.external_listing_id != listing.external_listing_id
+                or observed.external_member_id != member.external_variant_id):
+            raise ConflictError("the fixed bundle link changed",
+                                details={"field": "bundle_target", "reason": "listing_link_changed"})
+        occupancy_reader = getattr(self._source, "get_fixed_bundle_link_occupancy", None)
+        if not callable(occupancy_reader):
+            raise ConflictError("the fixed bundle occupancy is unavailable",
+                                details={"field": "bundle_target", "reason": "link_occupancy_unknown"})
+        latest_product = self._products.get_latest_product(product)
+        for raw in raw_components:
+            if not isinstance(raw, Mapping):
+                raise ConflictError("the confirmed fixed bundle component is invalid",
+                                    details={"field": "bundle_target", "reason": "fixed_bundle_mapping_unavailable"})
+            sku, per_set = raw.get("internal_sku"), raw.get("quantity")
+            if (not isinstance(sku, str) or sku not in assignments or sku in by_sku
+                    or type(per_set) is not int or per_set < 1):
+                raise ConflictError("the confirmed fixed bundle component is invalid",
+                                    details={"field": "bundle_target", "reason": "fixed_bundle_mapping_unavailable"})
+            by_sku.add(sku)
+            assignment = assignments[sku]
+            if not self._is_active_variant(latest_product, assignment.variant_id):
+                raise ConflictError("archived products and variants cannot receive inventory increases",
+                                    details={"field": "internal_sku", "reason": "product_or_variant_archived"})
+            balance = self._ledger.get_balance(sku)
+            on_hand = balance.on_hand if isinstance(balance, InventoryBalance) else 0
+            revisions[sku] = balance.revision if isinstance(balance, InventoryBalance) else 0
+            detail = self._allocation.get_sku_availability(product, sku, ctx)
+            if detail.snapshot.unknown_exposure:
+                raise ConflictError("the component has unresolved channel exposure",
+                                    details={"field": "internal_sku", "reason": "unknown_exposure"})
+            allocation_rows = tuple(sorted(detail.accounts, key=lambda row: row.channel_account_key))
+            snapshots[sku] = allocation_rows
+            fingerprints[sku] = _allocation_fingerprint(allocation_rows)
+            occupied = occupancy_reader(account.channel_account_key, listing.listing_key, member.member_key, sku)
+            if occupied is None:
+                # A confirmed fixed-bundle link must already have an occupancy row,
+                # including after it is adjusted to zero. Never infer/rebuild history.
+                link_units = None
+            elif (not isinstance(occupied, Mapping)
+                  or any(occupied.get(key) != value for key, value in (
+                      ("channel_account_key", account.channel_account_key),
+                      ("listing_key", listing.listing_key), ("member_key", member.member_key),
+                      ("internal_sku", sku), ("sale_identity", member.sale_identity),
+                      ("plan_id", mapping.get("plan_id")), ("snapshot_seq", mapping.get("snapshot_seq")),
+                      ("component_quantity", per_set)))):
+                link_units = None
+            else:
+                confirmed_units = occupied.get("confirmed_base_units")
+                unknown_units = occupied.get("unknown_base_units")
+                link_units = confirmed_units if type(confirmed_units) is int and type(unknown_units) is int and unknown_units == 0 else None
+            if link_units is None or link_units != observed.quantity * per_set:
+                raise ConflictError("the fixed bundle quantity differs from component occupancy",
+                                    details={"field": "internal_sku", "reason": "quantity_mismatch"})
+            # `remaining_publishable` includes every account's occupancy. Add back
+            # this exact link's confirmed units to compute its total safe ceiling.
+            free_for_link = detail.snapshot.remaining_publishable + link_units
+            max_sets = max(0, free_for_link // per_set)
+            if request.quantity > max_sets:
+                raise ConflictError("the requested bundle quantity exceeds component availability",
+                                    details={"field": "bundle_target", "internal_sku": sku,
+                                             "reason": "would_over_allocate"})
+            delta = (request.quantity - observed.quantity) * per_set
+            components.append(BundleDistributionComponent(sku, assignment.variant_id, per_set, on_hand,
+                revisions[sku], link_units, request.quantity * per_set, max(0, free_for_link), delta))
+            if delta:
+                link = DistributionLink(sku, account.channel_account_key, listing.listing_key,
+                    listing.external_listing_id, member.external_variant_id, assignment.variant_id,
+                    observed.quantity, observed.observed_at, member_key=member.member_key,
+                    packaging_id=mapping.get("packaging_id"), plan_id=mapping.get("plan_id"),
+                    snapshot_seq=mapping.get("snapshot_seq"), units_per_sale=per_set)
+                items.append(DistributionItem(sku, DistributionStatus.PREVIEW,
+                                              (DistributionStep(0, link, request.quantity, delta),)))
+        if request.quantity == observed.quantity:
+            raise InvalidArgumentError("the requested distribution has no changes",
+                                       details={"field": "bundle_target", "reason": "no_change"})
+        target = BundleDistributionTarget(account.channel_account_key, listing.listing_key, member.member_key,
+            listing.external_listing_id, member.sale_identity, str(mapping.get("plan_id")),
+            mapping.get("snapshot_seq"), mapping.get("packaging_id"), mapping.get("packaging_name"),
+            observed.quantity, request.quantity,
+            min(component.available // component.quantity_per_set for component in components),
+            tuple(components))
+        now = self._clock.now()
+        distribution = InventoryDistribution(distribution_id, _derive("operation", ctx.actor, ctx.idempotency_key or ""),
+            product, ctx.actor, ctx.idempotency_key or "", request.reason, now, DistributionStatus.PREVIEW,
+            revisions, fingerprints, snapshots, tuple(items), target)
+        self._store.create(distribution, self._event(ctx, "inventory.distribution.preview", distribution, now))
+        return self._project(distribution, 1)
 
     @staticmethod
-    def _same_preview_request(plan: InventoryDistribution, request: DistributionPreviewRequest) -> bool:
+    def _same_preview_request(plan: InventoryDistribution, request: DistributionPreviewRequest | BundleDistributionPreviewRequest) -> bool:
+        if isinstance(request, BundleDistributionPreviewRequest):
+            target = plan.bundle_target
+            return (target is not None and plan.reason == request.reason
+                    and target.channel_account_key == request.channel_account_key
+                    and target.listing_key == request.listing_key
+                    and target.member_key == request.member_key
+                    and target.target_quantity == request.quantity)
+        if plan.bundle_target is not None:
+            return False
         if plan.reason != request.reason or len(request.rows) != len(plan.items):
             return False
         persisted_by_sku = {item.internal_sku: item for item in plan.items}
@@ -816,8 +1049,17 @@ class InventoryDistributionService:
         return True
 
     @staticmethod
-    def _parse_preview_request(payload: Mapping[str, Any]) -> DistributionPreviewRequest:
+    def _parse_preview_request(payload: Mapping[str, Any]) -> DistributionPreviewRequest | BundleDistributionPreviewRequest:
         """解析 API/CLI 共用的纯 dict 合同，未知字段一律拒绝。"""
+        if payload.get("target_kind") == "fixed_bundle":
+            if set(payload) != {"target_kind", "reason", "bundle_target"} or not isinstance(payload.get("bundle_target"), Mapping):
+                raise InvalidArgumentError("invalid distribution request", details={"field": "request", "reason": "invalid_shape"})
+            target = payload["bundle_target"]
+            if set(target) != {"channel_account_key", "listing_key", "member_key", "quantity"}:
+                raise InvalidArgumentError("invalid distribution request", details={"field": "bundle_target", "reason": "invalid_shape"})
+            return BundleDistributionPreviewRequest(payload["reason"], target["channel_account_key"],
+                                                    target["listing_key"], target["member_key"],
+                                                    target["quantity"])
         if set(payload) != {"reason", "rows"} or not isinstance(payload.get("rows"), list):
             raise InvalidArgumentError("invalid distribution request", details={"field": "request", "reason": "invalid_shape"})
         rows: list[DistributionPreviewRow] = []
@@ -842,11 +1084,13 @@ class InventoryDistributionService:
         self._store.confirm(plan, expected_status=DistributionStatus.PREVIEW,
                             actor_id=ctx.actor, idempotency_key=ctx.idempotency_key,
                             event=self._event(ctx, "inventory.distribution.confirm", plan, self._clock.now()))
-        return self._project(self._require_plan(product_key, distribution_id))
+        plan = self._require_plan(product_key, distribution_id)
+        return self._project(plan, self._distribution_version(plan))
 
     def get(self, context: object, product_key: str, distribution_id: str) -> dict[str, Any]:
         self._require_capability(context, Capability.READ)
-        return self._project(self._require_plan(product_key, distribution_id))
+        plan = self._require_plan(product_key, distribution_id)
+        return self._project(plan, self._distribution_version(plan))
 
     def reconcile(self, context: object, product_key: str, distribution_id: str) -> dict[str, Any]:
         ctx = self._require_capability(context, Capability.CHANNEL_PUBLISH)
@@ -856,7 +1100,8 @@ class InventoryDistributionService:
             raise InvalidArgumentError("an idempotency key is required", details={"field": "idempotency_key", "reason": "required"})
         self._store.queue_reconcile(plan, actor_id=ctx.actor, idempotency_key=ctx.idempotency_key,
                                     event=self._event(ctx, "inventory.distribution.reconcile", plan, self._clock.now()))
-        return self._project(self._require_plan(product_key, distribution_id))
+        plan = self._require_plan(product_key, distribution_id)
+        return self._project(plan, self._distribution_version(plan))
 
     def _require_plan(self, product_key: str, distribution_id: str) -> InventoryDistribution:
         key, identity = _token(product_key, "product_key"), _token(distribution_id, "distribution_id")
@@ -864,6 +1109,10 @@ class InventoryDistributionService:
         if plan is None or plan.product_key != key:
             raise NotFoundError("the inventory distribution was not found", details={"field": "distribution_id", "reason": "not_found"})
         return plan
+
+    def _distribution_version(self, plan: InventoryDistribution) -> int:
+        reader = getattr(self._store, "get_version", None)
+        return reader(plan.distribution_id) if callable(reader) else 1
 
     @staticmethod
     def _is_active_variant(product: object | None, variant_id: str) -> bool:
@@ -905,10 +1154,31 @@ class InventoryDistributionService:
         )
 
     @classmethod
-    def _project(cls, plan: InventoryDistribution) -> dict[str, Any]:
+    def _project(cls, plan: InventoryDistribution, version: int = 1) -> dict[str, Any]:
+        bundle = plan.bundle_target
         return {
             "distribution_id": plan.distribution_id, "product_key": plan.product_key,
-            "status": plan.status.value, "reason": plan.reason, "created_at": plan.created_at.isoformat(),
+            "status": plan.status.value, "version": version,
+            "reason": plan.reason, "created_at": plan.created_at.isoformat(),
+            "target_kind": "fixed_bundle" if bundle else "sku",
+            "bundle_target": ({
+                "channel_account_key": bundle.channel_account_key,
+                "listing_key": bundle.listing_key, "member_key": bundle.member_key,
+                "external_listing_id": bundle.external_listing_id, "sale_identity": bundle.sale_identity,
+                "packaging_id": bundle.packaging_id, "plan_id": bundle.plan_id,
+                "snapshot_seq": bundle.snapshot_seq, "packaging_name": bundle.packaging_name,
+                "current_quantity": bundle.observed_quantity,
+                "target_quantity": bundle.target_quantity,
+                "max_available_sets": bundle.max_available_sets,
+            } if bundle else None),
+            "components": ([{
+                "internal_sku": row.internal_sku, "variant_id": row.variant_id,
+                "quantity_per_set": row.quantity_per_set, "on_hand": row.on_hand,
+                "balance_revision": row.balance_revision,
+                "current_link_occupation": row.current_link_occupation,
+                "target_required": row.target_required, "available": row.available,
+                "reserve_delta": row.reserve_delta,
+            } for row in bundle.components] if bundle else []),
             "items": [{"internal_sku": item.internal_sku, "status": item.status.value, "reason": item.reason,
                        "links": [{"channel_account_key": step.link.channel_account_key,
                                   "listing_key": step.link.listing_key,

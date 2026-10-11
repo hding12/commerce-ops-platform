@@ -283,6 +283,81 @@ def apply_fixed_bundle_occupancy_effect_locked(
     )
 
 
+def apply_fixed_bundle_distribution_effect_locked(
+    conn: sqlite3.Connection,
+    *,
+    plan: object,
+    component: object,
+    outcome: str,
+    occurred_at: datetime,
+) -> None:
+    """Persist one adjustment audit effect and settle the current occupancy atomically.
+
+    Pending/unknown exposure remains in ``channel_allocations`` and the immutable
+    distribution snapshot. The published occupancy row remains the prior confirmed
+    value until exact remote readback succeeds.
+    """
+    from commerce_ops.application.inventory.distribution import InventoryDistribution
+
+    if not isinstance(plan, InventoryDistribution) or plan.bundle_target is None:
+        raise InvalidArgumentError("fixed-bundle distribution is invalid", details={"reason": "invalid_distribution"})
+    if outcome not in {"reserved", "confirmed", "failed", "unknown"}:
+        raise InvalidArgumentError("fixed-bundle distribution outcome is invalid", details={"reason": "invalid_outcome"})
+    target = plan.bundle_target
+    if not any(row is component for row in target.components) and component not in target.components:
+        raise InvalidArgumentError("fixed-bundle component is outside the frozen plan", details={"reason": "component_mismatch"})
+    _schema(conn)
+    occurred_at_text = encode_datetime(occurred_at)
+    identity = (target.channel_account_key, target.listing_key, target.member_key, component.internal_sku)
+    row = conn.execute(
+        "SELECT sale_identity,plan_id,snapshot_seq,component_quantity,base_units,state "
+        "FROM fixed_bundle_channel_occupancy WHERE channel_account_key=? AND listing_key=? "
+        "AND member_key=? AND internal_sku=?", identity,
+    ).fetchone()
+    before = component.current_link_occupation
+    if row is None:
+        raise ConflictError("fixed-bundle occupancy is missing", details={"reason": "fixed_bundle_occupancy_conflict"})
+    elif tuple(row[:4]) != (target.sale_identity, target.plan_id, target.snapshot_seq, component.quantity_per_set) or str(row[5]) != "confirmed" or int(row[4]) != before:
+        raise ConflictError("fixed-bundle occupancy changed after preview", details={"reason": "fixed_bundle_occupancy_conflict"})
+
+    after = component.target_required if outcome == "confirmed" else before
+    facts = (plan.distribution_id, *identity, target.sale_identity, target.plan_id,
+             target.snapshot_seq, component.quantity_per_set, before, after, outcome)
+    fingerprint = hashlib.sha256(json.dumps(facts, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
+    effect_id = hashlib.sha256(f"{plan.distribution_id}\n{component.internal_sku}\n{outcome}".encode()).hexdigest()
+    prior = conn.execute("SELECT fingerprint FROM fixed_bundle_distribution_occupancy_effects WHERE effect_id=?", (effect_id,)).fetchone()
+    if prior is not None:
+        if str(prior[0]) != fingerprint:
+            raise ConflictError("fixed-bundle distribution effect conflicts", details={"reason": "fixed_bundle_effect_conflict"})
+        return
+
+    if outcome == "confirmed":
+        values = (target.channel_account_key, target.listing_key, target.member_key,
+                  component.internal_sku, target.sale_identity, target.plan_id,
+                  target.snapshot_seq, component.quantity_per_set, after, "confirmed", occurred_at_text)
+        if row is None:
+            conn.execute(
+                "INSERT INTO fixed_bundle_channel_occupancy "
+                "(channel_account_key,listing_key,member_key,internal_sku,sale_identity,plan_id,snapshot_seq,component_quantity,base_units,state,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)", values,
+            )
+        else:
+            conn.execute(
+                "UPDATE fixed_bundle_channel_occupancy SET plan_id=?,snapshot_seq=?,component_quantity=?,base_units=?,state='confirmed',updated_at=? "
+                "WHERE channel_account_key=? AND listing_key=? AND member_key=? AND internal_sku=?",
+                (target.plan_id, target.snapshot_seq, component.quantity_per_set, after, occurred_at_text, *identity),
+            )
+    conn.execute(
+        "INSERT INTO fixed_bundle_distribution_occupancy_effects "
+        "(effect_id,distribution_id,channel_account_key,listing_key,member_key,sale_identity,internal_sku,plan_id,snapshot_seq,component_quantity,before_base_units,after_base_units,outcome,fingerprint,occurred_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (effect_id, plan.distribution_id, target.channel_account_key, target.listing_key,
+         target.member_key, target.sale_identity, component.internal_sku, target.plan_id,
+         target.snapshot_seq, component.quantity_per_set, before, after, outcome,
+         fingerprint, occurred_at_text),
+    )
+
+
 __all__ = [
     "InventoryComponent",
     "apply_fixed_bundle_occupancy_effect_locked",

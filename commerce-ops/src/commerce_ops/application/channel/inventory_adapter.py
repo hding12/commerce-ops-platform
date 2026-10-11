@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Mapping, Protocol, runtime_checkable
 
 from commerce_ops.application.contracts.dto import ensure_aware_datetime
 
@@ -46,6 +46,8 @@ class InventoryChannelWrite:
 class InventoryChannelAdapter(Protocol):
     def read_inventory_quantity(self, account: object, listing: object, internal_sku: str) -> InventoryChannelRead: ...
     def write_inventory_quantity(self, account: object, listing: object, internal_sku: str, quantity: int, *, expected_quantity: int) -> InventoryChannelWrite: ...
+    def read_fixed_bundle_inventory_quantity(self, account: object, listing: object, member: object, frozen_mapping: Mapping[str, object]) -> InventoryChannelRead: ...
+    def write_fixed_bundle_inventory_quantity(self, account: object, listing: object, member: object, frozen_mapping: Mapping[str, object], quantity: int, *, expected_quantity: int) -> InventoryChannelWrite: ...
 
 
 __all__ = ["InventoryChannelRead", "InventoryChannelWrite", "InventoryChannelAdapter"]

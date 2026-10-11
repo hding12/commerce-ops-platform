@@ -336,15 +336,16 @@ class _SyntheticWriteGate:
 
 def _queued_bundle_worker(
     tmp_path, *, publish_result=None, stock_by_sku=None, frozen_payload_price=19990,
+    schema_versions=None, bundle_components=None,
 ):
     from commerce_ops.application.channel.submissions import Submission, SubmissionOperation, SubmissionStatus
     from commerce_ops.application.channel.jobs import Job
     from commerce_ops.infrastructure.sqlite import SQLiteChannelStore
 
-    database = _seed(str(tmp_path / "worker-bundle.db"))
-    _save_bundle_config(database)
+    database = _seed(str(tmp_path / "worker-bundle.db"), schema_versions=schema_versions)
+    _save_bundle_config(database, components=bundle_components)
     plans = SQLiteListingPlanRepository(database)
-    confirmed = _confirm_plan(plans, _bundle_plan(), payload_price=frozen_payload_price)
+    confirmed = _confirm_plan(plans, _bundle_plan(components=bundle_components), payload_price=frozen_payload_price)
     listing = _listing(confirmed)
     SQLiteChannelListingRepository(database).create(listing)
     ledger = SQLiteInventoryLedgerRepository(database)
@@ -898,6 +899,7 @@ def test_schema_39_preserves_occupancy_and_reallocation_history_and_triggers(tmp
     finally:
         conn.close()
 
+
     broken = (*registry[:-1], migrations_module.SchemaMigration(
         version=39,
         name=registry[-1].name,
@@ -931,5 +933,39 @@ def test_schema_39_preserves_occupancy_and_reallocation_history_and_triggers(tmp
         }.issubset(trigger_names)
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("DELETE FROM occupancy_change_history WHERE change_id='occ-legacy'")
+    finally:
+        conn.close()
+
+
+def test_schema_41_preserves_fixed_bundle_occupancy_and_allows_zero_units(tmp_path, monkeypatch) -> None:
+    registry = migrations_module.get_migrations()
+    assert registry[-1].version == 41
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry[:40])
+    database, _store, worker, _adapter = _queued_bundle_worker(tmp_path, schema_versions=40)
+    assert worker.run_once() is True
+    conn = database.connect()
+    try:
+        before_rows = [tuple(row) for row in conn.execute(
+            "SELECT * FROM fixed_bundle_channel_occupancy ORDER BY internal_sku")]
+        before_effects = [tuple(row) for row in conn.execute(
+            "SELECT * FROM fixed_bundle_channel_occupancy_effects ORDER BY rowid")]
+        assert len(before_rows) == 2 and len(before_effects) == 4
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
+    database.migrate()
+    assert database.schema_version() == 41
+    conn = database.connect()
+    try:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT * FROM fixed_bundle_channel_occupancy ORDER BY internal_sku")] == before_rows
+        assert [tuple(row) for row in conn.execute(
+            "SELECT * FROM fixed_bundle_channel_occupancy_effects ORDER BY rowid")] == before_effects
+        conn.execute("UPDATE fixed_bundle_channel_occupancy SET base_units=0 WHERE internal_sku='SKU-A'")
+        assert conn.execute(
+            "SELECT base_units FROM fixed_bundle_channel_occupancy WHERE internal_sku='SKU-A'"
+        ).fetchone()[0] == 0
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         conn.close()

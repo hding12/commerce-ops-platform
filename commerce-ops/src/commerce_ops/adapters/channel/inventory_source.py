@@ -102,6 +102,55 @@ class ChannelInventorySource:
                                         result.external_member_id, result.observed_at, "listing_link_changed")
         return result
 
+    def read_bundle(self, account: object, listing: object, member: object, mapping: Mapping[str, object]) -> InventoryChannelRead:
+        """Use the explicitly scoped fixed-bundle quantity reader."""
+        now = self._clock.now()
+        if (getattr(member, "packaging_kind", None) != PACKAGING_KIND_FIXED_BUNDLE
+                or len(getattr(listing, "members", ())) != 1
+                or mapping.get("channel_account_key") != account.channel_account_key
+                or mapping.get("listing_key") != listing.listing_key
+                or mapping.get("member_key") != member.member_key
+                or mapping.get("external_listing_id") != listing.external_listing_id
+                or mapping.get("sale_identity") != member.sale_identity):
+            return InventoryChannelRead("blocked", None, listing.external_listing_id,
+                                        member.external_variant_id, now, "fixed_bundle_mapping_unavailable")
+        adapter = self._adapters.get(account.channel)
+        method = getattr(adapter, "read_fixed_bundle_inventory_quantity", None)
+        if not callable(method):
+            return InventoryChannelRead("unsupported", None, listing.external_listing_id,
+                                        member.external_variant_id, now, "fixed_bundle_inventory_unsupported")
+        try:
+            result = method(account, listing, member, mapping)
+        except Exception:  # noqa: BLE001 - keep public status safe and fail closed
+            return InventoryChannelRead("error", None, listing.external_listing_id,
+                                        member.external_variant_id, now, "channel_read_failed")
+        if not isinstance(result, InventoryChannelRead):
+            return InventoryChannelRead("error", None, listing.external_listing_id,
+                                        member.external_variant_id, now, "channel_read_invalid")
+        if (result.status == "ok" and (result.external_listing_id != listing.external_listing_id
+                or result.external_member_id != member.external_variant_id)):
+            return InventoryChannelRead("blocked", result.quantity, listing.external_listing_id,
+                                        result.external_member_id, result.observed_at, "listing_link_changed")
+        return result
+
+    def write_bundle(self, account: object, listing: object, member: object,
+                     mapping: Mapping[str, object], quantity: int, *, expected_quantity: int) -> InventoryChannelWrite:
+        if (getattr(member, "packaging_kind", None) != PACKAGING_KIND_FIXED_BUNDLE
+                or len(getattr(listing, "members", ())) != 1
+                or mapping.get("channel_account_key") != account.channel_account_key
+                or mapping.get("listing_key") != listing.listing_key
+                or mapping.get("member_key") != member.member_key
+                or mapping.get("external_listing_id") != listing.external_listing_id
+                or mapping.get("sale_identity") != member.sale_identity):
+            return InventoryChannelWrite("unsupported", listing.external_listing_id,
+                                         member.external_variant_id, "fixed_bundle_mapping_unavailable")
+        adapter = self._adapters.get(account.channel)
+        method = getattr(adapter, "write_fixed_bundle_inventory_quantity", None)
+        if not callable(method):
+            return InventoryChannelWrite("unsupported", listing.external_listing_id,
+                                         member.external_variant_id, "fixed_bundle_inventory_unsupported")
+        return method(account, listing, member, mapping, quantity, expected_quantity=expected_quantity)
+
     def write(self, account: object, listing: object, internal_sku: str, quantity: int, *, expected_quantity: int) -> InventoryChannelWrite:
         if any(member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE
                and _member_contains_sku(member, internal_sku) for member in listing.members):
