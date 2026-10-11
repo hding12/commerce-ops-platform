@@ -250,6 +250,9 @@ class FakeLedger:
     def commit_reclassify(self, request: object) -> None:
         raise NotImplementedError("read-only fake ledger")
 
+    def commit_reclassify_batch(self, requests: object) -> None:
+        raise NotImplementedError("read-only fake ledger")
+
 
 class FakeCosts:
     """内存 PurchaseCostRepository 占位 fake（查询本方法不触碰成本；满足 Protocol）。"""

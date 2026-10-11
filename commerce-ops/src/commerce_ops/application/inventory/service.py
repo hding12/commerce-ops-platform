@@ -77,6 +77,7 @@ Repository 原子校验原样透传。
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol, runtime_checkable
@@ -766,6 +767,85 @@ class InventoryCommandService:
         if not isinstance(result, SkuReclassifyResult):
             raise _state(_REASON_LEDGER_INVALID, _MSG_LEDGER_RESULT, field="ledger")
         return result
+
+    def reclassify_batch(
+        self,
+        context: object,
+        product_key: object,
+        requests: Sequence[SkuReclassifyRequest],
+    ) -> tuple[SkuReclassifyResult, ...]:
+        """以一个 Repository 事务原子完成同一来源 SKU 的多腿重分类。"""
+        if isinstance(requests, (str, bytes, bytearray)) or not isinstance(
+            requests, Sequence
+        ):
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "requests must be a non-empty sequence of reclassification requests")
+        items = tuple(requests)
+        if not items or len(items) > 100:
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "requests must contain between 1 and 100 reclassification requests")
+        if any(not isinstance(item, SkuReclassifyRequest) for item in items):
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "every request must be a SkuReclassifyRequest")
+        if any(
+            item.expected_source_balance_revision is None
+            or item.expected_destination_balance_revision is None
+            for item in items
+        ):
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "every batch request must include both expected balance revisions")
+        source = items[0].source_internal_sku
+        if any(item.source_internal_sku != source for item in items):
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "all batch requests must share one source sku")
+        destinations = tuple(item.destination_internal_sku for item in items)
+        if len(set(destinations)) != len(destinations):
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "batch destination skus must be unique")
+        if len({item.operation_id for item in items}) != len(items) or len(
+            {item.idempotency_key for item in items}
+        ) != len(items):
+            raise _invalid("requests", _REASON_REQUEST_INVALID,
+                           "batch operation ids and idempotency keys must be unique")
+
+        context = self._require_command_context(context)
+        self._require_capability(context, Capability.PRODUCT_WRITE,
+                                 _REASON_PRODUCT_WRITE_REQUIRED,
+                                 _MSG_PRODUCT_WRITE_CAPABILITY)
+        self._maintenance_gate.require_write_allowed(
+            context, INVENTORY_RECLASSIFY_OPERATION
+        )
+        if context.idempotency_key is None:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_REQUIRED,
+                           _MSG_IDEMPOTENCY_REQUIRED)
+        for index, item in enumerate(items):
+            self._require_operation_identity(
+                context, item.actor_id, context.idempotency_key
+            )
+            expected_key = hashlib.sha256(
+                f"{context.idempotency_key}:leg:{index}".encode("utf-8")
+            ).hexdigest()
+            if item.idempotency_key != expected_key:
+                raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISMATCH,
+                               _MSG_IDEMPOTENCY_MISMATCH)
+        key = clean_required_token(product_key, field="product_key")
+        self._require_product_skus(
+            key,
+            tuple(
+                sku
+                for item in items
+                for sku in (item.source_internal_sku, item.destination_internal_sku)
+            ),
+        )
+        result = self._ledger.commit_reclassify_batch(items)
+        if (
+            isinstance(result, (str, bytes, bytearray))
+            or not isinstance(result, Sequence)
+            or len(result) != len(items)
+            or any(not isinstance(item, SkuReclassifyResult) for item in result)
+        ):
+            raise _state(_REASON_LEDGER_INVALID, _MSG_LEDGER_RESULT, field="ledger")
+        return tuple(result)
 
     # ------------------------------------------------------------ record_cost
 

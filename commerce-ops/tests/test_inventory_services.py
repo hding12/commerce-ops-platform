@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import importlib
 import itertools
 import sys
@@ -184,6 +185,8 @@ def _reclassify_request(
     operation_id: str | None = None,
     reason: str = "重分类",
     occurred_at: dt.datetime | None = None,
+    expected_source_balance_revision: int | None = None,
+    expected_destination_balance_revision: int | None = None,
 ) -> SkuReclassifyRequest:
     return SkuReclassifyRequest(
         operation_id=operation_id or _next_token("op"),
@@ -194,6 +197,8 @@ def _reclassify_request(
         source_internal_sku=source,
         destination_internal_sku=destination,
         quantity=quantity,
+        expected_source_balance_revision=expected_source_balance_revision,
+        expected_destination_balance_revision=expected_destination_balance_revision,
     )
 
 
@@ -461,6 +466,15 @@ class FakeLedger:
         result = SkuReclassifyResult(request, out_movement, in_movement, balances)
         self._store(request, signature, result, [out_movement, in_movement], balances)
         return result
+
+    def commit_reclassify_batch(
+        self, requests: tuple[SkuReclassifyRequest, ...]
+    ) -> tuple[SkuReclassifyResult, ...]:
+        start = len(self.calls)
+        results = tuple(self.commit_reclassify(request) for request in requests)
+        del self.calls[start:]
+        self.calls.append(("commit_reclassify_batch", requests))
+        return results
 
     # ------------------------------------------------ 内部
 
@@ -1094,6 +1108,59 @@ class TestCommandDirections:
         assert result.out_movement.quantity_delta == -3
         assert result.in_movement.quantity_delta == 3
         assert [b.on_hand for b in result.balances] == [7, 5]
+
+    def test_reclassify_batch_uses_one_repository_call_and_derived_leg_keys(
+        self, world: SimpleNamespace,
+    ) -> None:
+        _open_ledger(world.ledger, world.sku_a)
+        _open_ledger(world.ledger, world.sku_b)
+        _receive(world.ledger, world.sku_a, 10)
+        batch_key = "inventory-reclassify-batch"
+        requests = tuple(
+            _reclassify_request(
+                source=world.sku_a,
+                destination=destination,
+                quantity=2,
+                operation_id=f"op-reclassify-batch-{index}",
+                idempotency_key=hashlib.sha256(
+                    f"{batch_key}:leg:{index}".encode("utf-8")
+                ).hexdigest(),
+                expected_source_balance_revision=2 + index,
+                expected_destination_balance_revision=1,
+            )
+            for index, destination in enumerate((world.sku_b,))
+        )
+        world.ledger.reset_calls()
+        ctx = _editor(idempotency_key=batch_key)
+        result = world.commands.reclassify_batch(ctx, world.product_a, requests)
+        assert len(result) == 1
+        assert world.ledger.calls == [("commit_reclassify_batch", requests)]
+
+    def test_reclassify_batch_rejects_wrong_derived_key_before_repository_io(
+        self, world: SimpleNamespace,
+    ) -> None:
+        _open_ledger(world.ledger, world.sku_a)
+        _open_ledger(world.ledger, world.sku_b)
+        _receive(world.ledger, world.sku_a, 10)
+        request = _reclassify_request(
+            source=world.sku_a,
+            destination=world.sku_b,
+            quantity=1,
+            idempotency_key="wrong-key",
+            expected_source_balance_revision=2,
+            expected_destination_balance_revision=1,
+        )
+        world.ledger.reset_calls()
+        with pytest.raises(InvalidArgumentError) as exc_info:
+            world.commands.reclassify_batch(
+                _editor(idempotency_key="inventory-reclassify-batch"),
+                world.product_a,
+                (request,),
+            )
+        assert exc_info.value.details == {
+            "field": "idempotency_key", "reason": "idempotency_key_mismatch",
+        }
+        assert world.ledger.calls == []
 
     def test_direction_errors_do_not_echo_inputs(self, world: SimpleNamespace) -> None:
         request = _adjustment_request(lines=(

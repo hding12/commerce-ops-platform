@@ -239,6 +239,19 @@ def _operation_fingerprint(kind: str, request: object) -> str:
     payload = as_public(request)
     # Older internal callers may omit expected revisions. Preserve their historical
     # fingerprints so persisted successful operations remain replayable after upgrade.
+    if kind == _KIND_RECLASSIFY and isinstance(payload, dict):
+        # Keep the historical single-pair fingerprint byte-for-byte stable when
+        # callers omit the newly optional CAS fields.
+        versioned = (
+            payload.get("expected_source_balance_revision") is not None
+            or payload.get("expected_destination_balance_revision") is not None
+        )
+        if payload.get("expected_source_balance_revision") is None:
+            payload.pop("expected_source_balance_revision", None)
+        if payload.get("expected_destination_balance_revision") is None:
+            payload.pop("expected_destination_balance_revision", None)
+        if versioned:
+            payload.pop("occurred_at", None)
     if kind in (_KIND_ADJUSTMENT, _KIND_STOCKTAKE) and isinstance(payload, dict):
         lines = payload.get("lines")
         if isinstance(lines, list):
@@ -258,6 +271,30 @@ def _operation_fingerprint(kind: str, request: object) -> str:
                 payload.pop("occurred_at", None)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(f"{kind}\n{canonical}".encode("utf-8")).hexdigest()
+
+
+def _reclassify_batch_fingerprints(
+    requests: Sequence[SkuReclassifyRequest],
+) -> tuple[str, ...]:
+    """批次顺序与完整内容绑定到每条 operation，禁止拆分或重排后重放。"""
+    payloads = []
+    for request in requests:
+        payload = as_public(request)
+        if isinstance(payload, dict):
+            payload.pop("occurred_at", None)
+        payloads.append(payload)
+    canonical = json.dumps(
+        payloads, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    batch_digest = hashlib.sha256(
+        f"{_KIND_RECLASSIFY}-batch\n{canonical}".encode("utf-8")
+    ).hexdigest()
+    return tuple(
+        hashlib.sha256(
+            f"{_KIND_RECLASSIFY}-batch-leg\n{batch_digest}\n{index}".encode("utf-8")
+        ).hexdigest()
+        for index, _request in enumerate(requests)
+    )
 
 
 # ---------------------------------------------------------------- 行 <-> DTO
@@ -566,6 +603,8 @@ def _derive_balance_movement(
 def _check_expected_balance_revision(
     expected_revision: int | None,
     prior: InventoryBalance | None,
+    *,
+    field: str = "expected_balance_revision",
 ) -> None:
     """原子写事务内校验客户端读取时的余额版本。未开户 SKU 版本为 0。"""
     if expected_revision is None:
@@ -575,7 +614,7 @@ def _check_expected_balance_revision(
         raise ConflictError(
             "inventory changed; refresh and confirm again",
             details={
-                "field": "expected_balance_revision",
+                "field": field,
                 "reason": "balance_revision_conflict",
             },
         )
@@ -847,8 +886,17 @@ class SQLiteInventoryLedgerRepository:
             )
         replay_request = request
         lines = getattr(request, "lines", ())
-        if any(getattr(line, "expected_balance_revision", None) is not None
-               for line in lines):
+        versioned = any(
+            getattr(line, "expected_balance_revision", None) is not None
+            for line in lines
+        ) or any(
+            getattr(request, field, None) is not None
+            for field in (
+                "expected_source_balance_revision",
+                "expected_destination_balance_revision",
+            )
+        )
+        if versioned:
             try:
                 replay_request = replace(
                     request,
@@ -1017,6 +1065,78 @@ class SQLiteInventoryLedgerRepository:
         finally:
             conn.close()
 
+    def commit_reclassify_batch(
+        self, requests: Sequence[SkuReclassifyRequest]
+    ) -> tuple[SkuReclassifyResult, ...]:
+        """在单个 IMMEDIATE 事务中提交或重放完整的有序重分类组。"""
+        if isinstance(requests, (str, bytes, bytearray)) or not isinstance(
+            requests, Sequence
+        ):
+            raise InvalidArgumentError(
+                "requests must be a non-empty sequence of reclassification requests",
+                details={"field": "requests", "reason": "invalid_batch"},
+            )
+        items = tuple(requests)
+        if not items or len(items) > 100 or any(
+            not isinstance(item, SkuReclassifyRequest) for item in items
+        ):
+            raise InvalidArgumentError(
+                "requests must contain between 1 and 100 reclassification requests",
+                details={"field": "requests", "reason": "invalid_batch"},
+            )
+        if any(
+            item.expected_source_balance_revision is None
+            or item.expected_destination_balance_revision is None
+            for item in items
+        ):
+            raise InvalidArgumentError(
+                "every batch request must include both expected balance revisions",
+                details={"field": "requests", "reason": "balance_revisions_required"},
+            )
+        sources = {item.source_internal_sku for item in items}
+        destinations = tuple(item.destination_internal_sku for item in items)
+        if (
+            len(sources) != 1
+            or len(set(destinations)) != len(destinations)
+            or len({item.operation_id for item in items}) != len(items)
+            or len({item.idempotency_key for item in items}) != len(items)
+        ):
+            raise InvalidArgumentError(
+                "reclassification batch identity or SKU grouping is invalid",
+                details={"field": "requests", "reason": "invalid_batch_group"},
+            )
+
+        fingerprints = _reclassify_batch_fingerprints(items)
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                existing = tuple(
+                    self._resolve_operation_identity(
+                        conn,
+                        kind=_KIND_RECLASSIFY,
+                        request=request,
+                        fingerprint=fingerprint,
+                    )
+                    for request, fingerprint in zip(items, fingerprints)
+                )
+                replayed = tuple(result is not None for result in existing)
+                if any(replayed) and not all(replayed):
+                    raise ConflictError(
+                        "the reclassification batch was only partially committed",
+                        details={"reason": "reclassify_batch_incomplete"},
+                    )
+                if all(replayed):
+                    return tuple(existing)  # type: ignore[return-value]
+                return tuple(
+                    self._commit_reclassify_locked(conn, request, fingerprint)
+                    for request, fingerprint in zip(items, fingerprints)
+                )
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def _commit_reclassify_locked(
         self,
         conn: sqlite3.Connection,
@@ -1031,6 +1151,16 @@ class SQLiteInventoryLedgerRepository:
         source_on_hand = source_prior.on_hand if source_prior is not None else None
         destination_on_hand = (
             destination_prior.on_hand if destination_prior is not None else None
+        )
+        _check_expected_balance_revision(
+            request.expected_source_balance_revision,
+            source_prior,
+            field="expected_source_balance_revision",
+        )
+        _check_expected_balance_revision(
+            request.expected_destination_balance_revision,
+            destination_prior,
+            field="expected_destination_balance_revision",
         )
         source_resulting = (
             (source_on_hand - quantity) if source_on_hand is not None else -quantity
@@ -1054,6 +1184,7 @@ class SQLiteInventoryLedgerRepository:
             quantity,
             destination_resulting,
         )
+        _require_occupancy_floor(conn, request.source_internal_sku, source_resulting)
         out_movement = InventoryMovement(
             movement_id=uuid.uuid4().hex,
             operation_id=request.operation_id,

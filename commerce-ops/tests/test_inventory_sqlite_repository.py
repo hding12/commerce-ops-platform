@@ -32,6 +32,8 @@ workspace / state / secrets / 日志。
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import sqlite3
 import threading
 
@@ -44,6 +46,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
 )
+from commerce_ops.application.contracts.dto import as_public
 from commerce_ops.application.inventory import (
     Currency,
     InventoryAdjustmentLine,
@@ -58,6 +61,7 @@ from commerce_ops.application.inventory import (
     StocktakeLine,
     StocktakeRequest,
 )
+from commerce_ops.infrastructure.sqlite import inventory_repository as inventory_repo_module
 from commerce_ops.infrastructure.sqlite import (
     SQLiteDatabase,
     SQLiteInventoryLedgerRepository,
@@ -447,6 +451,26 @@ def test_initial_requires_unopened_and_registered_sku(ledger) -> None:
         "field": "prior_on_hand",
         "reason": "prior_balance_required",
     }
+    # destination 未开户：先给 source 备货再重分类，destination 必须先开户。
+    ledger.commit_adjustment(
+        _receipt_request("op-stock", "idem-stock", seconds=2, delta=5)
+    )
+    request = SkuReclassifyRequest(
+        operation_id="op-rc-unopen-dest",
+        actor_id="carol",
+        reason="重分类",
+        idempotency_key="idem-rc-unopen-dest",
+        occurred_at=_at(3),
+        source_internal_sku=_SKU_A,
+        destination_internal_sku="NOT-REGISTERED",
+        quantity=1,
+    )
+    with pytest.raises(InvalidStateError) as exc_info:
+        ledger.commit_reclassify(request)
+    assert dict(exc_info.value.details) == {
+        "field": "prior_on_hand",
+        "reason": "prior_balance_required",
+    }
 
 
 # ------------------------------------------------------------ 幂等与漂移
@@ -662,28 +686,166 @@ def test_reclassify_requires_open_source_and_destination(ledger) -> None:
         "field": "prior_on_hand",
         "reason": "prior_balance_required",
     }
-    # destination 未开户：先给 source 备货再重分类，destination 必须先开户。
-    ledger.commit_adjustment(
-        _receipt_request("op-stock", "idem-stock", seconds=2, delta=5)
+
+
+def test_reclassify_checks_both_balance_revisions_before_writing(ledger, db_path) -> None:
+    ledger.commit_adjustment(_receipt_request("op-cas-seed", "idem-cas-seed", seconds=1, delta=5))
+    for index, (source_revision, destination_revision, expected_field) in enumerate(
+        ((99, 1, "expected_source_balance_revision"),
+         (2, 99, "expected_destination_balance_revision")),
+        start=1,
+    ):
+        request = SkuReclassifyRequest(
+            operation_id=f"op-cas-{index}", actor_id="carol", reason="重分类",
+            idempotency_key=f"idem-cas-{index}", occurred_at=_at(index + 1),
+            source_internal_sku=_SKU_A, destination_internal_sku=_SKU_B,
+            quantity=1, expected_source_balance_revision=source_revision,
+            expected_destination_balance_revision=destination_revision,
+        )
+        with pytest.raises(ConflictError) as exc_info:
+            ledger.commit_reclassify(request)
+        assert exc_info.value.details == {
+            "field": expected_field, "reason": "balance_revision_conflict",
+        }
+        assert ledger.get_balance(_SKU_A).on_hand == 5
+        assert ledger.get_balance(_SKU_B).on_hand == 0
+    assert _movement_count(db_path, "inventory_operations") == 3
+
+
+def test_reclassify_batch_is_atomic_and_uses_sequential_source_revisions(
+    ledger, db_path,
+) -> None:
+    _seed_skus(db_path, _SKU_C)
+    ledger.commit_adjustment(_receipt_request("op-batch-seed", "idem-batch-seed", seconds=1, delta=5))
+    first = SkuReclassifyRequest(
+        operation_id="op-batch-first", actor_id="carol", reason="修正颜色 SKU",
+        idempotency_key="idem-batch-first", occurred_at=_at(2),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_B,
+        quantity=2, expected_source_balance_revision=2,
+        expected_destination_balance_revision=1,
     )
+    later_fails = SkuReclassifyRequest(
+        operation_id="op-batch-second", actor_id="carol", reason="修正颜色 SKU",
+        idempotency_key="idem-batch-second", occurred_at=_at(3),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_C,
+        quantity=99, expected_source_balance_revision=3,
+        expected_destination_balance_revision=1,
+    )
+    movements_before = _movement_count(db_path, "inventory_movements")
+    operations_before = _movement_count(db_path, "inventory_operations")
+    with pytest.raises(InvalidStateError):
+        ledger.commit_reclassify_batch((first, later_fails))
+    assert _movement_count(db_path, "inventory_movements") == movements_before
+    assert _movement_count(db_path, "inventory_operations") == operations_before
+    assert ledger.get_balance(_SKU_A).on_hand == 5
+    assert ledger.get_balance(_SKU_B).on_hand == 0
+    assert ledger.get_balance(_SKU_C).on_hand == 0
+
+
+def test_reclassify_batch_replays_complete_group_with_saved_results_and_binds_order(
+    ledger, db_path,
+) -> None:
+    _seed_skus(db_path, _SKU_C)
+    ledger.commit_adjustment(_receipt_request("op-batch-seed", "idem-batch-seed", seconds=1, delta=10))
+    first = SkuReclassifyRequest(
+        operation_id="op-batch-first", actor_id="carol", reason="修正颜色 SKU",
+        idempotency_key="idem-batch-first", occurred_at=_at(2),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_B,
+        quantity=3, expected_source_balance_revision=2,
+        expected_destination_balance_revision=1,
+    )
+    second = SkuReclassifyRequest(
+        operation_id="op-batch-second", actor_id="carol", reason="修正颜色 SKU",
+        idempotency_key="idem-batch-second", occurred_at=_at(3),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_C,
+        quantity=2, expected_source_balance_revision=3,
+        expected_destination_balance_revision=1,
+    )
+    requests = (first, second)
+    committed = ledger.commit_reclassify_batch(requests)
+    movement_count = _movement_count(db_path, "inventory_movements")
+    later = _receipt_request(
+        "op-after-batch", "idem-after-batch", seconds=4, sku=_SKU_B, delta=4
+    )
+    ledger.commit_adjustment(later)
+    replay_requests = tuple(
+        SkuReclassifyRequest(
+            operation_id=item.operation_id, actor_id=item.actor_id,
+            reason=item.reason, idempotency_key=item.idempotency_key,
+            occurred_at=_at(20 + index), source_internal_sku=item.source_internal_sku,
+            destination_internal_sku=item.destination_internal_sku,
+            quantity=item.quantity,
+            expected_source_balance_revision=item.expected_source_balance_revision,
+            expected_destination_balance_revision=item.expected_destination_balance_revision,
+        )
+        for index, item in enumerate(requests)
+    )
+    assert ledger.commit_reclassify_batch(replay_requests) == committed
+    assert [balance.on_hand for balance in committed[0].balances] == [7, 3]
+    assert ledger.get_balance(_SKU_B).on_hand == 7
+    assert _movement_count(db_path, "inventory_movements") == movement_count + 1
+    with pytest.raises(ConflictError):
+        ledger.commit_reclassify_batch(tuple(reversed(replay_requests)))
+    with pytest.raises(ConflictError):
+        ledger.commit_reclassify(replay_requests[0])
+
+
+def test_reclassify_batch_rejects_a_partially_persisted_group(ledger, db_path) -> None:
+    _seed_skus(db_path, _SKU_C)
+    ledger.commit_adjustment(_receipt_request("op-partial-seed", "idem-partial-seed", seconds=1, delta=5))
+    first = SkuReclassifyRequest(
+        operation_id="op-partial-first", actor_id="carol", reason="修正颜色 SKU",
+        idempotency_key="idem-partial-first", occurred_at=_at(2),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_B,
+        quantity=1, expected_source_balance_revision=2,
+        expected_destination_balance_revision=1,
+    )
+    second = SkuReclassifyRequest(
+        operation_id="op-partial-second", actor_id="carol", reason="修正颜色 SKU",
+        idempotency_key="idem-partial-second", occurred_at=_at(3),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_C,
+        quantity=1, expected_source_balance_revision=3,
+        expected_destination_balance_revision=1,
+    )
+    operations_before = _movement_count(db_path, "inventory_operations")
+    movements_before = _movement_count(db_path, "inventory_movements")
+    fingerprints = inventory_repo_module._reclassify_batch_fingerprints((first, second))
+    conn = ledger._database.connect()
+    try:
+        with ledger._database.transaction(conn):
+            ledger._commit_reclassify_locked(conn, first, fingerprints[0])
+    finally:
+        conn.close()
+    with pytest.raises(ConflictError) as exc_info:
+        ledger.commit_reclassify_batch((first, second))
+    assert exc_info.value.details == {"reason": "reclassify_batch_incomplete"}
+    assert _movement_count(db_path, "inventory_operations") == operations_before + 1
+    assert _movement_count(db_path, "inventory_movements") == movements_before + 2
+    assert ledger.get_balance(_SKU_A).on_hand == 4
+    assert ledger.get_balance(_SKU_B).on_hand == 1
+    assert ledger.get_balance(_SKU_C).on_hand == 0
+
+
+def test_legacy_reclassify_without_revisions_keeps_historical_fingerprint(ledger) -> None:
+    ledger.commit_adjustment(_receipt_request("op-legacy-seed", "idem-legacy-seed", seconds=1, delta=5))
     request = SkuReclassifyRequest(
-        operation_id="op-rc-unopen-dest",
-        actor_id="carol",
-        reason="重分类",
-        idempotency_key="idem-rc-unopen-dest",
-        occurred_at=_at(3),
-        source_internal_sku=_SKU_A,
-        destination_internal_sku="NOT-REGISTERED",
-        quantity=1,
+        operation_id="op-legacy-reclassify", actor_id="carol", reason="旧版请求",
+        idempotency_key="idem-legacy-reclassify", occurred_at=_at(2),
+        source_internal_sku=_SKU_A, destination_internal_sku=_SKU_B, quantity=1,
     )
-    with pytest.raises(InvalidStateError) as exc_info:
-        ledger.commit_reclassify(request)
-    assert dict(exc_info.value.details) == {
-        "field": "prior_on_hand",
-        "reason": "prior_balance_required",
-    }
-
-
+    committed = ledger.commit_reclassify(request)
+    legacy_payload = as_public(request)
+    assert isinstance(legacy_payload, dict)
+    legacy_payload.pop("expected_source_balance_revision", None)
+    legacy_payload.pop("expected_destination_balance_revision", None)
+    canonical = json.dumps(
+        legacy_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    legacy_fingerprint = hashlib.sha256(
+        f"reclassify\n{canonical}".encode("utf-8")
+    ).hexdigest()
+    assert inventory_repo_module._operation_fingerprint("reclassify", request) == legacy_fingerprint
+    assert ledger.commit_reclassify(request) == committed
 # ------------------------------------------------------------ 流水读取
 
 

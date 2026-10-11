@@ -866,8 +866,10 @@ class SkuReclassifyRequest:
     共享同一 ``operation_id``/``actor_id``/``reason``/``idempotency_key``/
     ``occurred_at``。前置条件（提交时以当前余额校验，见
     ``validate_balance_transition``）：source 扣减后不得为负；destination 必须是已
-    开户（已有余额）的 SKU（未开户目标先经 INITIAL 开启）。重分类**只能**经本请求
-    提交，普通调整请求拒绝重分类类型。
+    开户（已有余额）的 SKU（未开户目标先经 INITIAL 开启）。可选 CAS revision 字段
+    在 Repository 写事务中分别校验源/目标余额；省略时保留旧内部调用兼容。原子批量
+    重分类要求两侧 revision 均存在。重分类**只能**经本请求提交，普通调整请求拒绝
+    重分类类型。
     """
 
     operation_id: str
@@ -878,6 +880,8 @@ class SkuReclassifyRequest:
     source_internal_sku: str
     destination_internal_sku: str
     quantity: int
+    expected_source_balance_revision: int | None = None
+    expected_destination_balance_revision: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "operation_id", _clean_identity_token(self.operation_id, field="operation_id"))
@@ -900,6 +904,17 @@ class SkuReclassifyRequest:
         object.__setattr__(
             self, "quantity", _require_int(self.quantity, field="quantity", minimum=1)
         )
+        for field_name in (
+            "expected_source_balance_revision",
+            "expected_destination_balance_revision",
+        ):
+            revision = getattr(self, field_name)
+            if revision is not None:
+                object.__setattr__(
+                    self,
+                    field_name,
+                    _require_int(revision, field=field_name, minimum=0),
+                )
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -1137,6 +1152,19 @@ class InventoryLedgerRepository(Protocol):
         ``sku_reclassify_in``（destination，``+quantity``）并更新两侧余额缓存。
         source 扣减后为负 / destination 未开户 / 成对不变量不成立 → 整体拒绝
         （``InvalidStateError``），不留任何中间状态。
+        """
+        ...
+
+    def commit_reclassify_batch(
+        self, requests: Sequence[SkuReclassifyRequest]
+    ) -> Sequence[SkuReclassifyResult]:
+        """原子提交有序的 SKU 重分类组（所有 OUT→IN 对同一 source）。
+
+        同组每个 operation 保留独立身份、幂等键和两条流水，但整个有序组在单个
+        SQLite 事务中提交或回滚。每项必须携带 source/destination 余额 revision；
+        source revision 是该腿执行前的期望版本，故同一 source 的后续腿按先前腿
+        各推进一版。仅允许全部未提交后新提交，或整个组完整一致地重放；部分旧组
+        一律冲突。批次成员、顺序或内容变化不得重放已提交批次。
         """
         ...
 

@@ -825,6 +825,17 @@ def test_reclassify_request_pair_validation() -> None:
             _reclassify_request(quantity=quantity)  # type: ignore[arg-type]
     with pytest.raises(InvalidArgumentError):
         _reclassify_request(source_internal_sku="")  # type: ignore[arg-type]
+    for field in (
+        "expected_source_balance_revision",
+        "expected_destination_balance_revision",
+    ):
+        for invalid in (-1, True, "1"):
+            with pytest.raises(InvalidArgumentError):
+                _reclassify_request(**{field: invalid})
+    assert _reclassify_request(
+        expected_source_balance_revision=0,
+        expected_destination_balance_revision=2,
+    ).expected_destination_balance_revision == 2
 
 
 def _reclassify_result_pair(request: SkuReclassifyRequest) -> SkuReclassifyResult:
@@ -1109,6 +1120,11 @@ class _FullLedgerRepository:
     def commit_reclassify(self, request: SkuReclassifyRequest) -> SkuReclassifyResult:
         raise NotImplementedError
 
+    def commit_reclassify_batch(
+        self, requests: Sequence[SkuReclassifyRequest]
+    ) -> Sequence[SkuReclassifyResult]:
+        raise NotImplementedError
+
 
 class _MissingCommitStocktakeRepository:
     def get_balance(self, internal_sku: str) -> InventoryBalance | None:
@@ -1160,7 +1176,7 @@ def test_ledger_repository_port_does_not_expose_mutation_methods() -> None:
     }
     assert {"get_balance", "get_balances", "list_movements", "list_movements_by_operation",
             "list_movements_by_idempotency_key", "commit_adjustment", "commit_stocktake",
-            "commit_reclassify"} <= public_methods
+            "commit_reclassify", "commit_reclassify_batch"} <= public_methods
     assert not public_methods & {"update", "delete", "overwrite", "parse"}
 
 

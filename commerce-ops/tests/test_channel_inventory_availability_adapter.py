@@ -163,6 +163,10 @@ class FakeLedger:
         self.calls.append(("commit_reclassify", (request,)))
         raise AssertionError("inventory write must not be called: commit_reclassify")
 
+    def commit_reclassify_batch(self, requests: Any) -> Any:
+        self.calls.append(("commit_reclassify_batch", (requests,)))
+        raise AssertionError("inventory write must not be called: commit_reclassify_batch")
+
 
 class FakeAllocations:
     """内存 ``ChannelAllocationRepository`` fake（只读；写/未用方法调用即失败）。

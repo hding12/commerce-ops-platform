@@ -40,6 +40,7 @@ from commerce_ops.application.inventory import (
     InventoryAdjustmentLine,
     InventoryAdjustmentRequest,
     MovementType,
+    SkuReclassifyRequest,
     StocktakeLine,
     StocktakeRequest,
 )
@@ -549,6 +550,38 @@ def test_inventory_adjustments_respect_confirmed_and_unknown_occupancy_atomicall
         assert ledger.get_balance(_SKU).revision == equal_result.balances[0].revision
         assert len(ledger.list_movements(_SKU)) == movements_before
         assert _history_count(db_path, "inventory_operations") == operations_before
+
+
+def test_reclassify_batch_respects_confirmed_and_unknown_occupancy_atomically(
+    allocations, ledger, db_path,
+) -> None:
+    destination = "SKU-B"
+    _seed_sku(db_path, destination)
+    _seed_channel_allocations(ledger, allocations, on_a=3, on_b=2)
+    unknown = _change("chg-reclassify-unknown", "op-reclassify-unknown", _CHANNEL_A, 2)
+    unknown = _to_queued(allocations, unknown)
+    _apply_and_commit(allocations, unknown, ChannelMutationOutcome.UNKNOWN)
+    assert allocations.get_allocation(_SKU, _CHANNEL_A).total_exposure_quantity == 5
+
+    request = SkuReclassifyRequest(
+        operation_id="op-reclassify-below-floor", actor_id="alice",
+        reason="reclassify occupied units", idempotency_key="idem-reclassify-below-floor",
+        occurred_at=_at(2), source_internal_sku=_SKU,
+        destination_internal_sku=destination, quantity=14,
+        expected_source_balance_revision=2,
+        expected_destination_balance_revision=1,
+    )
+    operations_before = _history_count(db_path, "inventory_operations")
+    movements_before = _history_count(db_path, "inventory_movements")
+    with pytest.raises(ConflictError) as exc_info:
+        ledger.commit_reclassify_batch((request,))
+    assert exc_info.value.details == {
+        "field": "on_hand", "reason": "inventory_below_channel_occupancy",
+    }
+    assert ledger.get_balance(_SKU).on_hand == 20
+    assert ledger.get_balance(destination).on_hand == 0
+    assert _history_count(db_path, "inventory_operations") == operations_before
+    assert _history_count(db_path, "inventory_movements") == movements_before
 
 
 def test_concurrent_inventory_shrink_and_allocation_increase_are_serialized(db_path) -> None:

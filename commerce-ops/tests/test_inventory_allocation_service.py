@@ -360,6 +360,9 @@ class FakeLedger:
     def commit_reclassify(self, request: object) -> object:
         raise NotImplementedError("ledger writes are not part of the allocation service surface")
 
+    def commit_reclassify_batch(self, requests: object) -> object:
+        raise NotImplementedError("ledger writes are not part of the allocation service surface")
+
 
 class FakeReconciliations:
     """内存 ReconciliationRepository：追加幂等 + 确定性 list（fake）。"""
