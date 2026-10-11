@@ -769,7 +769,7 @@ class SQLiteSalesRepository:
         conn = self._database.connect()
         try:
             with _read_snapshot(conn):
-                row = conn.execute("SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE account_key=? AND shipment_id=?", (account, shipment)).fetchone()
+                row = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json,{_shipment_stage_sql(datetime.now(timezone.utc))} FROM sales_shipments WHERE account_key=? AND shipment_id=?", (account, shipment)).fetchone()
                 return self._with_shipment_orders(conn, self._decode_shipment(row)) if row else None
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -1033,7 +1033,7 @@ class SQLiteSalesRepository:
                 "tracking_number": str(row[6]), "tracking_method": str(row[7]), "date_created": row[8],
                 "last_updated": row[9], "expected_dispatch_date": row[10], "sla_status": str(row[11]),
                 "history": history,
-                **({"logistics_stage": str(row[13])} if len(row) > 13 else {})}
+                **({"logistics_stage": str(row[13]) if row[13] is not None else None} if len(row) > 13 else {})}
 
     @staticmethod
     def _with_item_pictures(conn: sqlite3.Connection, order: dict[str, Any]) -> dict[str, Any]:
@@ -1071,8 +1071,10 @@ class SQLiteSalesRepository:
             orders.append(order)
         shipment["order_ids"] = [order["order_id"] for order in orders]
         pack_ids = [str(order["pack_id"]) if order.get("pack_id") else None for order in orders]
-        shipment["pack_id"] = pack_ids[0] if pack_ids and pack_ids[0] and all(
-            pack_id == pack_ids[0] for pack_id in pack_ids) else None
+        consistent_pack = bool(pack_ids and pack_ids[0] and all(pack_id == pack_ids[0] for pack_id in pack_ids))
+        shipment["pack_id"] = pack_ids[0] if consistent_pack else None
+        shipment["pack_id_conflict"] = bool(pack_ids and any(pack_id is not None for pack_id in pack_ids)
+                                             and not consistent_pack)
         order_times = [order["date_created"] for order in orders if order.get("date_created")]
         shipment["orders"] = [{"order_id": order["order_id"], "date_created": order["date_created"]}
                                for order in orders]
@@ -1250,7 +1252,7 @@ def _verified_historical_handoff_sql(now: datetime, alias: str | None = None) ->
     # Only recover this known API regression state. A dated carrier handoff must be
     # present in the sanitized history and cannot be from the future.
     cutoff = encode_datetime(now).replace("'", "''")
-    return (f"(lower({status})='ready_to_ship' AND lower({substatus})='in_packing_list' "
+    return (f"(lower({status})='ready_to_ship' AND coalesce(lower({substatus}),'')='in_packing_list' "
             f"AND coalesce(lower({logistic_type}),'')<>'fulfillment' AND EXISTS ("
             f"SELECT 1 FROM json_each(CASE WHEN json_valid({history_json}) "
             f"THEN {history_json} ELSE '[]' END) AS handoff "

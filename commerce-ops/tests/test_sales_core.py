@@ -506,9 +506,12 @@ def test_ready_to_ship_uses_only_valid_past_handoff_history_for_logistics_stage(
         ("CANCELLED", "cancelled", "in_packing_list", [
             {"status": "ready_to_ship", "substatus": "picked_up", "date": "2026-10-09T09:00:00Z"},
         ]),
+        ("MIXED_PACK", "handling", "", []),
+        ("UNKNOWN_STAGE", "processing", "", []),
     )
     orders = [{**_order(shipment_id.lower(), shipment_id=shipment_id), "account_key": "acct-1",
-               **({"pack_id": "PACK-GROUP"} if shipment_id == "HANDOFF" else {})}
+               **({"pack_id": "PACK-GROUP"} if shipment_id == "HANDOFF" else
+                  {"pack_id": "PACK-A"} if shipment_id == "MIXED_PACK" else {})}
               for shipment_id, *_ in fixtures]
     repo.upsert_orders("acct-1", orders, now, context=context, write_gate=gate)
     for shipment_id, status, substatus, history in fixtures:
@@ -518,8 +521,10 @@ def test_ready_to_ship_uses_only_valid_past_handoff_history_for_logistics_stage(
                                          "expected_dispatch_date": "2026-10-09T11:00:00Z" if shipment_id == "HANDOFF" else None,
                                          "history": history},
                              now, context=context, write_gate=gate)
-    repo.upsert_orders("acct-1", [{**_order("handoff-2", shipment_id="HANDOFF"),
-                                    "account_key": "acct-1", "pack_id": "PACK-GROUP"}],
+    repo.upsert_orders("acct-1", [
+        {**_order("handoff-2", shipment_id="HANDOFF"), "account_key": "acct-1", "pack_id": "PACK-GROUP"},
+        {**_order("mixed-2", shipment_id="MIXED_PACK"), "account_key": "acct-1", "pack_id": "PACK-B"},
+    ],
                        now, context=context, write_gate=gate)
     conn = database.connect()
     try:
@@ -542,8 +547,8 @@ def test_ready_to_ship_uses_only_valid_past_handoff_history_for_logistics_stage(
     awaiting, awaiting_total = ids("awaiting_shipment")
     assert in_transit == {"HANDOFF"}
     assert transit_total == 1
-    assert awaiting == {"NO_HISTORY", "NO_DATE", "FUTURE_EVENT", "WRONG_EVENT_STATUS"}
-    assert awaiting_total == 4
+    assert awaiting == {"NO_HISTORY", "NO_DATE", "FUTURE_EVENT", "WRONG_EVENT_STATUS", "MIXED_PACK"}
+    assert awaiting_total == 5
     assert ids("completed")[0] == {"CANCELLED"}
     assert "HANDOFF" not in ids("due_soon")[0] | ids("overdue")[0]
     workbench = repo.query_shipments("acct-1", statuses=None, workbench_only=True, bucket="all",
@@ -556,7 +561,7 @@ def test_ready_to_ship_uses_only_valid_past_handoff_history_for_logistics_stage(
     assert all(row["shipment_logistics_stage"] == "in_transit" for row in order_transit["items"])
     order_awaiting = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
                                        bucket="awaiting_shipment", search=None, page=1, page_size=20, now=now)
-    assert order_awaiting["total"] == 4
+    assert order_awaiting["total"] == 6
     order_pack_search = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
                                           bucket="all", search="pack-group", page=1, page_size=20, now=now)
     assert order_pack_search["total"] == 2
@@ -566,12 +571,19 @@ def test_ready_to_ship_uses_only_valid_past_handoff_history_for_logistics_stage(
     assert shipment_pack_search["total"] == 1
     assert shipment_pack_search["items"][0]["pack_id"] == "PACK-GROUP"
     assert shipment_pack_search["items"][0]["order_ids"] == ["handoff", "handoff-2"]
+    mixed_pack = next(row for row in repo.query_shipments(
+        "acct-1", statuses=None, workbench_only=False, bucket="all", search=None,
+        page=1, page_size=20, now=now)["items"] if row["shipment_id"] == "MIXED_PACK")
+    assert mixed_pack["pack_id"] is None and mixed_pack["pack_id_conflict"] is True
     handoff = next(row for row in repo.query_shipments(
         "acct-1", statuses=None, workbench_only=False, bucket="all", search=None,
         page=1, page_size=20, now=now)["items"] if row["shipment_id"] == "HANDOFF")
     assert handoff["status"] == "ready_to_ship"
     assert handoff["substatus"] == "in_packing_list"
     assert handoff["logistics_stage"] == "in_transit"
+    assert repo.load_shipment("acct-1", "HANDOFF")["logistics_stage"] == handoff["logistics_stage"]
+    assert repo.load_shipment("acct-1", "CANCELLED")["logistics_stage"] == "completed"
+    assert repo.load_shipment("acct-1", "UNKNOWN_STAGE")["logistics_stage"] is None
 
 
 def test_shipment_date_range_requires_one_order_in_pack_to_match_both_bounds(runtime):

@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
   salesAftersalesKey, salesAttentionCount, exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
+  salesLogisticsStageLabel, salesShipmentPrimaryLabel,
 } = require("../src/commerce_ops/web/static/js/sales.js");
 const { shouldPreserveUnitConfirmation } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
@@ -52,6 +53,13 @@ assert.equal(hasShipmentPackagingProjection([{ inventory_item: null }, {}]), fal
   "only legacy rows missing the projection field need fallback reads");
 assert.equal(hasShipmentPackagingProjection([]), true);
 assert.equal(hasShipmentPackagingProjection(undefined), true, "no item rows do not trigger unnecessary order reads");
+assert.equal(salesLogisticsStageLabel({logistics_stage: "in_transit", status: "ready_to_ship", substatus: "in_packing_list"}, "in_packing_list"), "运输中");
+assert.equal(salesLogisticsStageLabel({logistics_stage: "completed", status: "cancelled", substatus: "in_packing_list"}, "in_packing_list"), "已取消");
+assert.equal(salesLogisticsStageLabel({shipment_logistics_stage: "completed", status: "paid", shipment_status: "returned"}, "paid"), "已退回");
+assert.equal(salesLogisticsStageLabel({status: "ready_to_ship", substatus: "ready_to_print"}, "ready_to_print"), "ready_to_print");
+assert.equal(salesShipmentPrimaryLabel({pack_id: "PACK-1", shipment_id: "S-1"}, ["O-1", "O-2"]), "交易组 PACK-1");
+assert.equal(salesShipmentPrimaryLabel({shipment_id: "S-1"}, ["O-1"]), "订单 O-1");
+assert.equal(salesShipmentPrimaryLabel({shipment_id: "S-1", pack_id_conflict: true}, ["O-1", "O-2"]), "包裹 S-1");
 
 const originalCrypto = globalThis.crypto;
 try {

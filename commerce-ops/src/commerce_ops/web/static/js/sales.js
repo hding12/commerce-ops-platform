@@ -173,6 +173,24 @@ function salesBundleComponentText(component) {
   return specs.length ? specs.join(" · ") : "规格待核对";
 }
 
+function salesLogisticsStageLabel(row, fallback) {
+  const stage = row?.logistics_stage || row?.shipment_logistics_stage;
+  if (stage === "completed") {
+    const status = String(row?.shipment_status || row?.status || fallback || "").toLowerCase();
+    return ({delivered: "已送达", cancelled: "已取消", canceled: "已取消", returned: "已退回", closed: "已关闭"})[status] || fallback;
+  }
+  if (stage === "awaiting_shipment") return "待发货";
+  if (stage === "in_transit") return "运输中";
+  return fallback;
+}
+
+function salesShipmentPrimaryLabel(shipment, orderIds) {
+  if (shipment?.pack_id) return `交易组 ${shipment.pack_id}`;
+  if (shipment?.pack_id_conflict) return `包裹 ${shipment?.shipment_id || "编号待同步"}`;
+  if (orderIds.length) return `订单 ${orderIds[0]}`;
+  return `包裹 ${shipment?.shipment_id || "编号待同步"}`;
+}
+
 const root = globalThis.document?.querySelector("[data-sales-root]");
 
 if (root) {
@@ -234,7 +252,7 @@ if (root) {
     cancelled: "已取消", canceled: "已取消", ready_to_ship: "待发货", handling: "处理中",
     awaiting_shipment: "待发货", completed: "已完成",
     shipped: "已发出", in_transit: "运输中", out_for_delivery: "派送中", delivered: "已送达",
-    not_delivered: "未送达", returned: "已退回", delayed: "运输延迟", unknown: "未知状态",
+    not_delivered: "未送达", returned: "已退回", delayed: "运输延迟", closed: "已关闭", unknown: "未知状态",
     ready_to_print: "待打印面单", printed: "面单已生成", picked_up: "承运商已揽收", authorized_by_carrier: "承运商已接收", in_hub: "已到分拨中心",
     dropped_off: "已投递至网点",
     drop_off: "门店投递", xd_drop_off: "投递后转运", cross_docking: "集运转运", self_service: "自助配送", fulfillment: "平台仓配", custom: "自定义物流", on_time: "时效正常",
@@ -435,10 +453,6 @@ if (root) {
     if (["cancelled", "canceled", "rejected", "not_delivered", "returned", "delayed"].includes(normalized)) return "bad";
     if (["ready_to_ship", "handling", "pending", "in_process", "shipped", "in_transit", "out_for_delivery"].includes(normalized)) return "warning";
     return "neutral";
-  }
-  function logisticsStageLabel(row, fallback) {
-    const stage = row?.logistics_stage || row?.shipment_logistics_stage;
-    return stage ? (BUCKET_LABELS[stage] || statusLabel(stage)) : fallback;
   }
   function labelDownloadReason(shipment) {
     const status = String(shipment?.status || "").toLowerCase();
@@ -791,8 +805,7 @@ if (root) {
       const heading = document.createElement("h3");
       const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
       const relatedOrders = Array.isArray(shipment.orders) ? shipment.orders : orderIds.map((orderId) => ({ order_id: orderId }));
-      const groupId = shipment.pack_id || orderIds[0];
-      heading.textContent = `交易组 ${groupId || "编号待同步"}`;
+      heading.textContent = salesShipmentPrimaryLabel(shipment, orderIds);
       const account = document.createElement("p");
       account.className = "sales-subline";
       account.textContent = `账号：${accountName()} · ${orderIds.length} 笔订单`;
@@ -860,12 +873,13 @@ if (root) {
       const metadata = document.createElement("div");
       metadata.className = "sales-picking-meta";
       const status = document.createElement("span");
-      status.append(badge(logisticsStageLabel(shipment, shipment.substatus || shipment.status), statusTone(shipment.status)));
+      status.append(badge(salesLogisticsStageLabel(shipment, shipment.substatus || shipment.status), statusTone(shipment.status)));
       const dispatch = document.createElement("span");
       dispatch.className = "sales-dispatch-deadline";
-      dispatch.textContent = `交寄截止：${fmtDate(shipment.expected_dispatch_date)}`;
+      const handedOff = ["in_transit", "completed"].includes(shipment.logistics_stage);
+      dispatch.textContent = `${handedOff ? "原交寄截止" : "交寄截止"}：${fmtDate(shipment.expected_dispatch_date)}`;
       const sla = document.createElement("span");
-      sla.textContent = shipment.sla_status ? statusLabel(shipment.sla_status) : shipment.expected_dispatch_date ? "平台未提供时效状态" : "截止时间待同步";
+      sla.textContent = handedOff ? "" : shipment.sla_status ? statusLabel(shipment.sla_status) : shipment.expected_dispatch_date ? "平台未提供时效状态" : "截止时间待同步";
       const singleLabel = document.createElement("button");
       singleLabel.type = "button";
       singleLabel.className = "sales-inline-label button button-secondary";
@@ -993,7 +1007,7 @@ if (root) {
       const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
       const idText = document.createElement("span");
       idText.className = "sales-order-id";
-      idText.textContent = `交易组 ${shipment.pack_id || orderIds[0] || "—"}`;
+      idText.textContent = salesShipmentPrimaryLabel(shipment, orderIds);
       const sub = document.createElement("span");
       sub.className = "sales-subline";
       sub.textContent = `包裹号 ${id || "—"} · ${orderIds.length} 笔订单（${orderIds.join("、") || "待同步"}）· ${itemSummary(shipment.item_rows)} 件商品`;
@@ -1020,7 +1034,7 @@ if (root) {
       singleDownload.addEventListener("click", () => openLabelDialog([id], { batch: false }));
       idsCell.append(singleDownload);
       row.append(idsCell);
-      addBadgeCell(row, logisticsStageLabel(shipment, shipment.substatus || shipment.status));
+      addBadgeCell(row, salesLogisticsStageLabel(shipment, shipment.substatus || shipment.status));
       cell(row, statusLabel(shipment.logistic_type), "");
       const dispatch = document.createElement("td");
       dispatch.className = "sales-time";
@@ -1148,7 +1162,7 @@ if (root) {
       addBadgeCell(row, paymentStatuses.length ? paymentStatuses.join("、") : "付款状态待同步");
       addBadgeCell(row, order.status);
       const shipmentCell = document.createElement("td");
-      const shipmentState = associationUnknown ? "物流关联查询未完成" : logisticsStageLabel(order, order.shipment_substatus || order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹"));
+      const shipmentState = associationUnknown ? "物流关联查询未完成" : salesLogisticsStageLabel(order, order.shipment_substatus || order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹"));
       const shipmentBadge = badge(shipmentState, associationUnknown ? "warning" : statusTone(order.shipment_status));
       shipmentCell.append(shipmentBadge);
       row.append(shipmentCell);
@@ -1178,8 +1192,11 @@ if (root) {
       if (shipment) {
         const section = document.createElement("div");
         const label = document.createElement("strong");
-        label.textContent = `包裹 ${text(shipment.shipment_id)} · ${statusLabel(shipment.substatus || shipment.status)}`;
-        section.append(label);
+        label.textContent = `包裹 ${text(shipment.shipment_id)} · ${salesLogisticsStageLabel(shipment, shipment.substatus || shipment.status)}`;
+        const rawStatus = document.createElement("span");
+        rawStatus.className = "sales-subline";
+        rawStatus.textContent = `平台状态：${shipment.status || "未知"} · 原始子状态：${shipment.substatus || "未提供"}`;
+        section.append(label, rawStatus);
         const downloadReason = labelDownloadReason(shipment);
         const labelDownload = document.createElement("button");
         labelDownload.type = "button";
@@ -2106,6 +2123,7 @@ if (root) {
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
   exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
+  salesLogisticsStageLabel, salesShipmentPrimaryLabel,
   shipmentBundlePickingItems, hasCompleteShipmentBundlePickingProjection,
   salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
 };
