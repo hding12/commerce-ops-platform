@@ -3,6 +3,7 @@ const {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows,
   salesAftersalesKey, salesAttentionCount, exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
   salesLogisticsStageLabel, salesShipmentPrimaryLabel,
+  salesTimelinePrimaryStatus, salesTimelineRawStatus,
 } = require("../src/commerce_ops/web/static/js/sales.js");
 const { shouldPreserveUnitConfirmation } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
@@ -60,6 +61,8 @@ assert.equal(salesLogisticsStageLabel({status: "ready_to_ship", substatus: "read
 assert.equal(salesShipmentPrimaryLabel({pack_id: "PACK-1", shipment_id: "S-1"}, ["O-1", "O-2"]), "交易组 PACK-1");
 assert.equal(salesShipmentPrimaryLabel({shipment_id: "S-1"}, ["O-1"]), "订单 O-1");
 assert.equal(salesShipmentPrimaryLabel({shipment_id: "S-1", pack_id_conflict: true}, ["O-1", "O-2"]), "包裹 S-1");
+assert.equal(salesTimelinePrimaryStatus({status: "ready_to_ship", substatus: "picked_up"}), "picked_up");
+assert.equal(salesTimelineRawStatus({status: "ready_to_ship", substatus: "picked_up"}), "原始状态：ready_to_ship · 原始子状态：picked_up");
 
 const originalCrypto = globalThis.crypto;
 try {

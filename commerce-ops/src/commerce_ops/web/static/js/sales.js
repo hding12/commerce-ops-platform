@@ -191,6 +191,14 @@ function salesShipmentPrimaryLabel(shipment, orderIds) {
   return `包裹 ${shipment?.shipment_id || "编号待同步"}`;
 }
 
+function salesTimelinePrimaryStatus(event) {
+  return event?.substatus || event?.status || "未知状态";
+}
+
+function salesTimelineRawStatus(event) {
+  return `原始状态：${event?.status || "未提供"} · 原始子状态：${event?.substatus || "未提供"}`;
+}
+
 const root = globalThis.document?.querySelector("[data-sales-root]");
 
 if (root) {
@@ -934,11 +942,15 @@ if (root) {
     for (const event of history) {
       const li = document.createElement("li");
       const title = document.createElement("strong");
-      title.textContent = [statusLabel(event.status), event.substatus].filter(Boolean).join(" · ");
+      title.textContent = statusLabel(salesTimelinePrimaryStatus(event));
+      title.title = salesTimelineRawStatus(event);
+      const rawState = document.createElement("span");
+      rawState.className = "sales-subline";
+      rawState.textContent = salesTimelineRawStatus(event);
       const time = document.createElement("time");
       time.dateTime = text(event.date, "");
       time.textContent = fmtDate(event.date);
-      li.append(title, time);
+      li.append(title, rawState, time);
       list.append(li);
     }
     parent.append(list);
@@ -2123,7 +2135,7 @@ if (root) {
 if (typeof module !== "undefined" && module.exports) module.exports = {
   makeIdempotencyKey, scheduleObjectUrlRelease, salesContentsStatus, salesDistinctSpecCount, salesUnitCount, salesVariantText, salesMergeRows, salesAftersalesKey, salesAttentionCount,
   exactSalesPackagingProjection, salesPackagingDisplay, hasShipmentPackagingProjection,
-  salesLogisticsStageLabel, salesShipmentPrimaryLabel,
+  salesLogisticsStageLabel, salesShipmentPrimaryLabel, salesTimelinePrimaryStatus, salesTimelineRawStatus,
   shipmentBundlePickingItems, hasCompleteShipmentBundlePickingProjection,
   salesBundleDebitText, salesBundleCostText, salesBundleComponentText,
 };
