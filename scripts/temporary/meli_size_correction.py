@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
@@ -104,6 +106,20 @@ def _family_snapshot(document: Mapping[str, Any]) -> dict[str, Any]:
             "family_name": family_name, "attributes": attrs}
 
 
+def _normalize_chart(document: object) -> dict[str, Any]:
+    if not isinstance(document, dict):
+        raise guards.CorrectionError("official size chart is unavailable")
+    chart = copy.deepcopy(document)
+    chart.pop("conversion_type", None)
+    chart.pop("template_id", None)
+    rows = chart.get("rows")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise guards.CorrectionError("size chart rows are unavailable")
+    for row in rows:
+        row.pop("validate_row", None)
+    return chart
+
+
 def _snapshot(item: Mapping[str, Any]) -> dict[str, Any]:
     item_id = guards._identity(item.get("id"), field="item id")
     seller_id = item.get("seller_id")
@@ -119,8 +135,11 @@ def _snapshot(item: Mapping[str, Any]) -> dict[str, Any]:
         raise guards.CorrectionError("CBT and Global User Products are not supported")
     domain_id = guards._identity(item.get("domain_id"), field="remote domain id") if item.get("domain_id") else None
     tags = item.get("tags")
-    if not isinstance(tags, list) or "user_product_listing" not in tags:
+    if (not isinstance(tags, list) or any(not isinstance(tag, str) or not tag or tag != tag.strip()
+            or re.fullmatch(r"[A-Za-z0-9_-]{1,80}", tag) is None for tag in tags)
+            or len(tags) != len(set(tags)) or "user_product_listing" not in tags):
         raise guards.CorrectionError("target is not an ordinary User Product listing")
+    tags = sorted(tags)
     attrs = _attrs(item.get("attributes"), field="remote item attributes")
     for aid in SIZE_FIELDS:
         _single_attr(attrs, aid)
@@ -274,7 +293,7 @@ class SizeCorrectionApplication:
         for row in rows:
             row["desired"] = dict(desired)
         # The official chart is read and frozen in the operation manifest.
-        chart = self.client.get_size_chart(desired["grid_id"], credential_ref=credential)
+        chart = _normalize_chart(self.client.get_size_chart(desired["grid_id"], credential_ref=credential))
         _validate_chart(chart, grid_id=desired["grid_id"], row_id=desired["row_id"],
             size=desired["size"], seller_id=seller_id, site_id="MLC", domain_id=family["domain_id"],
             item_attrs=rows[0]["before"]["attributes"])

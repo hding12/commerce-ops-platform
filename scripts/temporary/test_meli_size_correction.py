@@ -53,18 +53,22 @@ class FakeClient:
         self.timeout_after_put = False
         self.protected_change_after_put = False
         self.chart = {"id": "90001", "seller_id": "7", "names": {"MLC": "synthetic chart"}, "domain_id": "UNDERPANTS",
-            "type": "SPECIFIC", "attributes": [
+            "type": "SPECIFIC", "conversion_type": "manual", "template_id": "template-1", "attributes": [
                 {"id": "BRAND", "values": [{"id": "brand-1", "name": "Marca"}]},
                 {"id": "GENDER", "values": [{"id": "gender-1", "name": "Mujer"}]},
             ], "rows": [
-                {"id": "1", "attributes": [{"id": "SIZE", "values": [{"name": "Única"}]}]},
-                {"id": "2", "attributes": [{"id": "SIZE", "values": [{"name": "XL"}]}]},
+                {"id": "1", "validate_row": True, "attributes": [
+                    {"id": "SIZE", "values": [{"name": "Única"}]},
+                    {"id": "HIP_CIRCUMFERENCE_FROM", "values": [{"name": "92 cm", "struct": {"number": 92, "unit": "cm"}}]}]},
+                {"id": "2", "validate_row": True, "attributes": [
+                    {"id": "SIZE", "values": [{"name": "XL"}]},
+                    {"id": "HIP_CIRCUMFERENCE_FROM", "values": [{"name": "102 cm", "struct": {"number": 102, "unit": "cm"}}]}]},
             ]}
         for ix, item_id in enumerate(self.ids):
             self.items[item_id] = {"id": item_id, "seller_id": 7, "site_id": "MLC",
                 "domain_id": "MLC-UNDERPANTS", "user_product_id": f"up-{ix}", "family_id": "family-1",
                 "status": "active", "title": f"Calzón XL {ix}", "family_name": "Calzón XL",
-                "tags": ["user_product_listing"], "price": 5990, "currency_id": "CLP",
+                "tags": ["user_product_listing", "good_quality_thumbnail"], "price": 5990, "currency_id": "CLP",
                 "available_quantity": 3, "seller_custom_field": f"SKU-{ix}",
                 "pictures": [{"id": f"picture-{ix}"}], "variations": [], "category_id": "MLC6428",
                 "attributes": [attr("BRAND", "Marca"), attr("GENDER", "Mujer"), attr("COLOR", "Negro"),
@@ -251,5 +255,36 @@ def test_maintenance_gate_refusal_prevents_remote_write():
     app, client, _local, spec = make_app(gate=Gate(reject=True))
     manifest = app.preview(spec)
     with pytest.raises(CorrectionError, match="gate refusal"):
+        app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert not client.puts
+
+
+def test_apply_ignores_tag_order_and_only_chart_transient_metadata():
+    app, client, _local, spec = make_app()
+    manifest = app.preview(spec)
+    for item in client.items.values():
+        item["tags"].reverse()
+    client.chart["conversion_type"] = "automatic"
+    client.chart.pop("template_id")
+    for row in client.chart["rows"]:
+        row.pop("validate_row")
+    result = app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
+    assert result["status"] == "completed"
+    assert len(client.puts) == 6
+
+
+def test_duplicate_or_invalid_tags_rejected_and_measurement_drift_still_blocks():
+    app, client, _local, spec = make_app()
+    first = next(iter(client.items.values()))
+    first["tags"] = ["user_product_listing", "user_product_listing"]
+    with pytest.raises(CorrectionError, match="User Product listing"):
+        app.preview(spec)
+    first["tags"] = ["user_product_listing", "bad tag"]
+    with pytest.raises(CorrectionError, match="User Product listing"):
+        app.preview(spec)
+    first["tags"] = ["user_product_listing", "good_quality_thumbnail"]
+    manifest = app.preview(spec)
+    client.chart["rows"][0]["attributes"][1]["values"][0]["struct"]["number"] = 93
+    with pytest.raises(CorrectionError, match="changed after preview"):
         app.apply(manifest, confirmed_fingerprint=manifest["fingerprint"])
     assert not client.puts
