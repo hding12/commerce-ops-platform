@@ -230,3 +230,9 @@ def test_non_admin_context_and_other_seller_item_are_rejected_or_unknown():
     assert records[1]["error"] == "item_identity_mismatch"
     assert "title" not in records[1]
     assert len(transport.calls) == 3
+
+
+def test_price_discount_can_have_no_promotion_id():
+    from commerce_ops.infrastructure.promotions_census import _activities
+    rows, complete = _activities([{"type": "PRICE_DISCOUNT", "status": "candidate"}])
+    assert complete and rows == [{"type": "PRICE_DISCOUNT", "status": "candidate"}]

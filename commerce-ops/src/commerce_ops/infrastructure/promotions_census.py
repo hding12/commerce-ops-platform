@@ -194,8 +194,8 @@ def _activities(payload: object) -> tuple[list[dict[str, Any]], bool]:
     if isinstance(payload, dict):
         rows = next((payload.get(key) for key in ("promotions", "results", "items")
                      if isinstance(payload.get(key), list)), None)
-        if rows is None and ("id" in payload or "promotion_id" in payload):
-            if not (payload.get("id") or payload.get("promotion_id")) or not payload.get("type") or not payload.get("status"):
+        if rows is None and "type" in payload:
+            if not payload.get("type") or not payload.get("status"):
                 raise _ProbeFailure("invalid_promotions_response")
             rows = [payload]
         if rows is None:
@@ -207,8 +207,7 @@ def _activities(payload: object) -> tuple[list[dict[str, Any]], bool]:
     output: list[dict[str, Any]] = []
     activities_complete = len(rows) <= 100
     for row in rows[:100]:
-        if (not isinstance(row, dict) or not (row.get("id") or row.get("promotion_id"))
-                or not row.get("type") or not row.get("status")):
+        if (not isinstance(row, dict) or not row.get("type") or not row.get("status")):
             raise _ProbeFailure("invalid_promotions_response")
         activity: dict[str, Any] = {}
         for source, target in (("id", "id"), ("promotion_id", "id"), ("type", "type"),
