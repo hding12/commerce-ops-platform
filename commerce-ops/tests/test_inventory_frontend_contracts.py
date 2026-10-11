@@ -329,13 +329,19 @@ def test_inventory_reallocation_static_copy() -> None:
 
 
 def test_inventory_server_html_has_no_write_controls() -> None:
-    """页面壳不渲染任何原生按钮/输入；写控件一律由 JS 按角色与能力动态构建。"""
+    """页面壳只允许关闭弹窗按钮；写控件一律由 JS 按角色与能力动态构建。"""
     app = build_app()
     with client_for(app, "bob") as client:
         text = client.get(page_url()).text
-        for token in ("<button", "<input", "<textarea", "<select",
+        for token in ("<input", "<textarea", "<select",
                       'type="file"', "onclick=", "javascript:"):
             assert token not in text, f"服务端页面不应出现 {token}"
+        buttons = re.findall(r"<button\b([^>]*)>(.*?)</button>", text, flags=re.S)
+        assert len(buttons) == 1
+        attrs, label = buttons[0]
+        assert 'id="bundle-quantity-close"' in attrs
+        assert 'type="button"' in attrs and "form=" not in attrs
+        assert label.strip() == "关闭"
         assert 'style="' not in text
         # 唯一脚本引用是随包本地 ES Module（无内联脚本内容/属性）
         assert text.count('<script type="module" src="/static/js/inventory.js?v=sales-packaging-v1"></script>') == 1
