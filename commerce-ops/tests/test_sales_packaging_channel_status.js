@@ -6,6 +6,7 @@ const {
   translateChannelStatus,
   summarizeListingStatuses,
   carryListingQueryStates,
+  resolveDisclosureOpen,
 } = require("../src/commerce_ops/web/static/js/sales_packaging.js");
 
 const items = [
@@ -30,6 +31,8 @@ const listings = [
 ];
 
 const indexed = indexPackagingListings(items, { visible_accounts: visibleAccounts, listings });
+assert.equal(resolveDisclosureOpen(undefined, true), true, "channel account status opens when its package row is expanded");
+assert.equal(resolveDisclosureOpen(false, true), false, "a user-collapsed channel status disclosure stays collapsed after refresh");
 const uniform = indexed.byPackagingId.get("pkg-blue-3");
 assert.equal(indexed.visibleAccounts.length, 3, "denominator uses all and only visible connected accounts");
 assert.equal(uniform.links.size, 2, "duplicate links on one account count once; deleted history is excluded");

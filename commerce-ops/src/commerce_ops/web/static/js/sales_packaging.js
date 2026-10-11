@@ -2,6 +2,10 @@ function shouldPreserveUnitConfirmation(preserveChecked, wasChecked, previousKey
   return Boolean(preserveChecked && wasChecked && targetKey && previousKey === targetKey);
 }
 
+function resolveDisclosureOpen(previousOpen, defaultOpen = false) {
+  return typeof previousOpen === "boolean" ? previousOpen : defaultOpen;
+}
+
 const FIXED_BUNDLE_MAX = 2147483647;
 const FIXED_BUNDLE_SHA256 = /^[0-9a-f]{64}$/;
 
@@ -208,6 +212,7 @@ const root = globalThis.document?.querySelector("[data-sales-packaging]");
 if (root) initialize(root);
 if (typeof module !== "undefined" && module.exports) module.exports = {
   shouldPreserveUnitConfirmation,
+  resolveDisclosureOpen,
   normalizeFixedBundleComponents,
   fixedBundleMediaReadiness,
   fixedBundlePutBody,
@@ -740,7 +745,8 @@ function initialize(root) {
     }
     status.textContent = items.length ? `已读取 ${items.length} 种包装` : "尚无销售包装";
     for (const details of itemsHost.querySelectorAll("details[data-ui-key]")) {
-      if (openState.has(details.dataset.uiKey)) details.open = openState.get(details.dataset.uiKey);
+      details.open = resolveDisclosureOpen(openState.get(details.dataset.uiKey),
+        details.dataset.uiKey.startsWith("channel:"));
     }
   }
   function appendChannelStatus(item, packageSummary) {
