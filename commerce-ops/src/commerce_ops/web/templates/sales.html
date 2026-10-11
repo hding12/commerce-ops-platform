@@ -103,7 +103,7 @@
     <p class="sales-attention-filter" data-attention-filter="all" hidden>当前仅显示需处理订单 <button class="button button-secondary" type="button" data-clear-attention>清除筛选</button></p>
     <div class="sales-table-scroll" tabindex="0" aria-label="可横向滚动的订单列表">
       <table class="sales-table sales-orders-table">
-        <thead><tr><th scope="col" class="sales-arrow-col"><span class="sr-only">展开订单详情</span></th><th scope="col">商品</th><th scope="col">订单</th><th scope="col">付款</th><th scope="col">订单状态</th><th scope="col">发货状态</th><th scope="col">物流</th><th scope="col">下单时间</th><th scope="col">金额</th></tr></thead>
+        <thead><tr><th scope="col" class="sales-arrow-col"><span class="sr-only">展开订单详情</span></th><th scope="col">商品</th><th scope="col">交易组 / 订单</th><th scope="col">付款</th><th scope="col">订单状态</th><th scope="col">发货阶段</th><th scope="col">物流</th><th scope="col">下单时间</th><th scope="col">金额</th></tr></thead>
         <tbody data-orders><tr><td colspan="9" class="sales-empty">正在读取订单快照…</td></tr></tbody>
       </table>
     </div>
@@ -156,4 +156,4 @@
 </section>
 {% endblock %}
 
-{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-packaging-v1"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/sales.js?v=sales-logistics-stage-v1"></script>{% endblock %}

@@ -348,7 +348,7 @@ class SQLiteSalesRepository:
                 if self._sales_inventory_tables_available(conn) else None
             )
             self._with_item_pictures(conn, order_row)
-            return self._with_shipment_summary(conn, order_row)
+            return self._with_shipment_summary(conn, order_row, datetime.now(timezone.utc))
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         except (ValueError, TypeError) as exc:
@@ -370,6 +370,7 @@ class SQLiteSalesRepository:
             where.append(f"{date_column} >= ?"); params.append(_santiago_boundary(date_from, end=False))
         if date_to:
             where.append(f"{date_column} < ?"); params.append(_santiago_boundary(date_to, end=True))
+        query_now = now or datetime.now(timezone.utc)
         if statuses:
             where.append("status IN (" + ",".join("?" for _ in statuses) + ")"); params.extend(statuses)
         if payment_status:
@@ -381,11 +382,10 @@ class SQLiteSalesRepository:
         if bucket and bucket != "all":
             if bucket not in {"awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
                 raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
-            bucket_now = now or datetime.now(timezone.utc)
-            where.append(_order_bucket_sql(bucket)); params.extend(_bucket_params(bucket, bucket_now))
+            where.append(_order_bucket_sql(bucket, query_now)); params.extend(_bucket_params(bucket, query_now))
         if search:
-            where.append("(instr(lower(order_id),lower(?))>0 OR instr(lower(coalesce(item_rows_json,'')),lower(?))>0 OR instr(lower(coalesce(shipment_id,'')),lower(?))>0)")
-            params.extend((search, search, search))
+            where.append("(instr(lower(order_id),lower(?))>0 OR instr(lower(coalesce(item_rows_json,'')),lower(?))>0 OR instr(lower(coalesce(shipment_id,'')),lower(?))>0 OR instr(lower(coalesce(pack_id,'')),lower(?))>0)")
+            params.extend((search, search, search, search))
         if not isinstance(needs_attention, bool):
             raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
         conn = self._database.connect()
@@ -419,7 +419,7 @@ class SQLiteSalesRepository:
                     order["inventory_status"] = (self._sales_inventory_status(conn, account, order["order_id"])
                                                   if inventory_tables else None)
                     self._with_item_pictures(conn, order)
-                    items.append(self._with_shipment_summary(conn, order))
+                    items.append(self._with_shipment_summary(conn, order, query_now))
                 return {"items": items, "page": page, "page_size": page_size, "total": total}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -541,13 +541,14 @@ class SQLiteSalesRepository:
             where.append("lower(status) NOT IN ('delivered','cancelled','canceled','returned')")
         if logistic_type:
             where.append("logistic_type=?"); params.append(logistic_type)
+        query_now = now or datetime.now(timezone.utc)
         if bucket and bucket != "all":
             if bucket not in {"awaiting_shipment", "in_transit", "due_soon", "overdue", "attention", "completed", "unknown"}:
                 raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
-            where.append(_shipment_bucket_sql(bucket)); params.extend(_bucket_params(bucket, now or datetime.now(timezone.utc)))
+            where.append(_shipment_bucket_sql(bucket, query_now)); params.extend(_bucket_params(bucket, query_now))
         if search:
-            where.append("(instr(lower(shipment_id),lower(?))>0 OR instr(lower(coalesce(tracking_number,'')),lower(?))>0 OR instr(lower(coalesce(substatus,'')),lower(?))>0 OR EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND (instr(lower(o.order_id),lower(?))>0 OR instr(lower(o.item_rows_json),lower(?))>0)))")
-            params.extend((search, search, search, search, search))
+            where.append("(instr(lower(shipment_id),lower(?))>0 OR instr(lower(coalesce(tracking_number,'')),lower(?))>0 OR instr(lower(coalesce(substatus,'')),lower(?))>0 OR EXISTS (SELECT 1 FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id AND (instr(lower(o.order_id),lower(?))>0 OR instr(lower(o.item_rows_json),lower(?))>0 OR instr(lower(coalesce(o.pack_id,'')),lower(?))>0)))")
+            params.extend((search, search, search, search, search, search))
         if not isinstance(needs_attention, bool):
             raise InvalidArgumentError("needs_attention must be boolean", details={"field": "needs_attention", "reason": "invalid_type"})
         conn = self._database.connect()
@@ -555,7 +556,7 @@ class SQLiteSalesRepository:
             # Export requests use one oversized page; keep count and rows on one snapshot.
             with _read_snapshot(conn):
                 if needs_attention:
-                    attention = "(" + _AWAITING_MERCHANT + " OR lower(status)='delayed' OR " + _shipment_bucket_sql("attention") + ")"
+                    attention = "(" + _awaiting_merchant_sql(query_now) + " OR lower(status)='delayed' OR " + _shipment_bucket_sql("attention", query_now) + ")"
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_shipment_contents'").fetchone():
                         attention = "(" + attention + " OR (lower(status) NOT IN ('delivered','cancelled','canceled','returned') AND EXISTS (SELECT 1 FROM sales_shipment_contents ac WHERE ac.account_key=sales_shipments.account_key AND ac.shipment_id=sales_shipments.shipment_id AND (ac.last_outcome<>'available' OR ac.observed_at IS NULL OR julianday(ac.observed_at)<julianday(?)))))"
                         attention_now = now or datetime.now(timezone.utc)
@@ -563,7 +564,7 @@ class SQLiteSalesRepository:
                     where.append(attention)
                 clause = " AND ".join(where)
                 total = int(conn.execute(f"SELECT count(*) FROM sales_shipments WHERE {clause}", params).fetchone()[0])
-                rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json FROM sales_shipments WHERE {clause} ORDER BY (SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) IS NULL,(SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,shipment_id LIMIT ? OFFSET ?",
+                rows = conn.execute(f"SELECT shipment_id,account_key,status,substatus,logistic_type,mode,tracking_number,tracking_method,date_created,last_updated,expected_dispatch_date,sla_status,history_json,{_shipment_stage_sql(query_now)} FROM sales_shipments WHERE {clause} ORDER BY (SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) IS NULL,(SELECT MAX(o.date_created) FROM sales_orders o WHERE o.account_key=sales_shipments.account_key AND o.shipment_id=sales_shipments.shipment_id) DESC,shipment_id LIMIT ? OFFSET ?",
                                     (*params, page_size, (page - 1) * page_size)).fetchall()
                 items = [self._with_shipment_orders(conn, self._decode_shipment(row)) for row in rows]
                 return {"items": items, "page": page, "page_size": page_size, "total": total}
@@ -1021,11 +1022,18 @@ class SQLiteSalesRepository:
 
     @staticmethod
     def _decode_shipment(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            history = json.loads(str(row[12]))
+        except (TypeError, ValueError):
+            history = []
+        if not isinstance(history, list):
+            history = []
         return {"shipment_id": str(row[0]), "account_key": str(row[1]), "status": str(row[2]),
                 "substatus": str(row[3]), "logistic_type": str(row[4]), "mode": str(row[5]),
                 "tracking_number": str(row[6]), "tracking_method": str(row[7]), "date_created": row[8],
                 "last_updated": row[9], "expected_dispatch_date": row[10], "sla_status": str(row[11]),
-                "history": json.loads(str(row[12]))}
+                "history": history,
+                **({"logistics_stage": str(row[13])} if len(row) > 13 else {})}
 
     @staticmethod
     def _with_item_pictures(conn: sqlite3.Connection, order: dict[str, Any]) -> dict[str, Any]:
@@ -1036,15 +1044,17 @@ class SQLiteSalesRepository:
         return order
 
     @staticmethod
-    def _with_shipment_summary(conn: sqlite3.Connection, order: dict[str, Any]) -> dict[str, Any]:
-        order.update({"shipment_status": None, "shipment_substatus": None, "logistic_type": None})
+    def _with_shipment_summary(conn: sqlite3.Connection, order: dict[str, Any], now: datetime) -> dict[str, Any]:
+        order.update({"shipment_status": None, "shipment_substatus": None,
+                      "shipment_logistics_stage": None, "logistic_type": None})
         shipment_id = order.get("shipment_id")
         if shipment_id is None:
             return order
-        row = conn.execute("SELECT status,substatus,logistic_type FROM sales_shipments WHERE account_key=? AND shipment_id=?",
+        row = conn.execute(f"SELECT status,substatus,logistic_type,{_shipment_stage_sql(now)} FROM sales_shipments WHERE account_key=? AND shipment_id=?",
                            (order["account_key"], shipment_id)).fetchone()
         if row is not None:
             order["shipment_status"], order["shipment_substatus"], order["logistic_type"] = row[0], row[1], row[2]
+            order["shipment_logistics_stage"] = row[3]
         return order
 
     def _with_shipment_orders(self, conn: sqlite3.Connection, shipment: dict[str, Any]) -> dict[str, Any]:
@@ -1060,6 +1070,9 @@ class SQLiteSalesRepository:
             )
             orders.append(order)
         shipment["order_ids"] = [order["order_id"] for order in orders]
+        pack_ids = [str(order["pack_id"]) if order.get("pack_id") else None for order in orders]
+        shipment["pack_id"] = pack_ids[0] if pack_ids and pack_ids[0] and all(
+            pack_id == pack_ids[0] for pack_id in pack_ids) else None
         order_times = [order["date_created"] for order in orders if order.get("date_created")]
         shipment["orders"] = [{"order_id": order["order_id"], "date_created": order["date_created"]}
                                for order in orders]
@@ -1224,19 +1237,64 @@ _COMPLETED = "lower(status) IN ('delivered','cancelled','canceled','returned','c
 _KNOWN_ORDERS = "lower(status) IN ('confirmed','payment_required','payment_in_process','paid','partially_paid','partially_refunded','cancelled','canceled','invalid','closed')"
 _KNOWN_SHIPMENTS = "lower(status) IN ('ready_to_ship','handling','shipped','in_transit','out_for_delivery','delayed','delivered','cancelled','canceled','not_delivered','returned')"
 _TERMINAL_SHIPMENT = "lower(status) IN ('delivered','cancelled','canceled','returned')"
-_AWAITING_MERCHANT = "(lower(status) IN ('ready_to_ship','handling') AND coalesce(lower(logistic_type),'')<>'fulfillment' AND coalesce(lower(substatus),'') NOT IN ('picked_up','authorized_by_carrier','in_hub','dropped_off'))"
-_SHIPMENT_IN_TRANSIT = "(lower(status) IN ('shipped','in_transit','out_for_delivery','delayed') OR (lower(status)='ready_to_ship' AND coalesce(lower(substatus),'') IN ('picked_up','authorized_by_carrier','in_hub','dropped_off')))"
+_CURRENT_HANDOFF_SUBSTATUSES = "'picked_up','authorized_by_carrier','in_hub','dropped_off'"
 
 
-def _shipment_bucket_sql(bucket: str) -> str:
+def _column(name: str, alias: str | None) -> str:
+    return f"{alias}.{name}" if alias else name
+
+
+def _verified_historical_handoff_sql(now: datetime, alias: str | None = None) -> str:
+    status, substatus = _column("status", alias), _column("substatus", alias)
+    logistic_type, history_json = _column("logistic_type", alias), _column("history_json", alias)
+    # Only recover this known API regression state. A dated carrier handoff must be
+    # present in the sanitized history and cannot be from the future.
+    cutoff = encode_datetime(now).replace("'", "''")
+    return (f"(lower({status})='ready_to_ship' AND lower({substatus})='in_packing_list' "
+            f"AND coalesce(lower({logistic_type}),'')<>'fulfillment' AND EXISTS ("
+            f"SELECT 1 FROM json_each(CASE WHEN json_valid({history_json}) "
+            f"THEN {history_json} ELSE '[]' END) AS handoff "
+            f"WHERE handoff.type='object' "
+            f"AND lower(coalesce(json_extract(CASE WHEN handoff.type='object' THEN handoff.value ELSE '{{}}' END,'$.status'),'')) "
+            f"IN ('ready_to_ship','shipped','in_transit','out_for_delivery','delayed') "
+            f"AND lower(coalesce(json_extract(CASE WHEN handoff.type='object' THEN handoff.value ELSE '{{}}' END,'$.substatus'),'')) IN ({_CURRENT_HANDOFF_SUBSTATUSES}) "
+            f"AND json_type(CASE WHEN handoff.type='object' THEN handoff.value ELSE '{{}}' END,'$.date')='text' "
+            f"AND julianday(json_extract(CASE WHEN handoff.type='object' THEN handoff.value ELSE '{{}}' END,'$.date')) IS NOT NULL "
+            f"AND julianday(json_extract(CASE WHEN handoff.type='object' THEN handoff.value ELSE '{{}}' END,'$.date'))<=julianday('{cutoff}')))" )
+
+
+def _awaiting_merchant_sql(now: datetime, alias: str | None = None) -> str:
+    status, logistic_type, substatus = (_column(name, alias) for name in ("status", "logistic_type", "substatus"))
+    return (f"(lower({status}) IN ('ready_to_ship','handling') "
+            f"AND coalesce(lower({logistic_type}),'')<>'fulfillment' "
+            f"AND coalesce(lower({substatus}),'') NOT IN ({_CURRENT_HANDOFF_SUBSTATUSES}) "
+            f"AND NOT {_verified_historical_handoff_sql(now, alias)})")
+
+
+def _shipment_in_transit_sql(now: datetime, alias: str | None = None) -> str:
+    status, substatus = _column("status", alias), _column("substatus", alias)
+    current = (f"(lower({status})='ready_to_ship' AND coalesce(lower({substatus}),'') "
+               f"IN ({_CURRENT_HANDOFF_SUBSTATUSES}))")
+    stable = f"lower({status}) IN ('shipped','in_transit','out_for_delivery','delayed')"
+    return f"({stable} OR {current} OR {_verified_historical_handoff_sql(now, alias)})"
+
+
+def _shipment_stage_sql(now: datetime, alias: str | None = None) -> str:
+    status = _column("status", alias)
+    return (f"CASE WHEN lower({status}) IN ('delivered','cancelled','canceled','returned','closed') THEN 'completed' "
+            f"WHEN {_awaiting_merchant_sql(now, alias)} THEN 'awaiting_shipment' "
+            f"WHEN {_shipment_in_transit_sql(now, alias)} THEN 'in_transit' ELSE NULL END AS logistics_stage")
+
+
+def _shipment_bucket_sql(bucket: str, now: datetime, alias: str | None = None) -> str:
     if bucket == "awaiting_shipment":
-        return _AWAITING_MERCHANT
+        return _awaiting_merchant_sql(now, alias)
     if bucket == "in_transit":
-        return _SHIPMENT_IN_TRANSIT
+        return _shipment_in_transit_sql(now, alias)
     if bucket == "due_soon":
-        return "expected_dispatch_date >= ? AND expected_dispatch_date < ? AND " + _AWAITING_MERCHANT
+        return _column("expected_dispatch_date", alias) + " >= ? AND " + _column("expected_dispatch_date", alias) + " < ? AND " + _awaiting_merchant_sql(now, alias)
     if bucket == "overdue":
-        return "expected_dispatch_date < ? AND " + _AWAITING_MERCHANT
+        return _column("expected_dispatch_date", alias) + " < ? AND " + _awaiting_merchant_sql(now, alias)
     if bucket == "attention":
         return "(lower(status) IN ('failed','unknown','error','not_delivered') OR NOT " + _KNOWN_SHIPMENTS + ")"
     if bucket == "completed":
@@ -1246,17 +1304,17 @@ def _shipment_bucket_sql(bucket: str) -> str:
     raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
 
 
-def _order_bucket_sql(bucket: str) -> str:
+def _order_bucket_sql(bucket: str, now: datetime) -> str:
     if bucket == "awaiting_shipment":
-        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _AWAITING_MERCHANT + ")"
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _awaiting_merchant_sql(now, "b") + ")"
     if bucket == "in_transit":
-        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _SHIPMENT_IN_TRANSIT + ")"
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_in_transit_sql(now, "b") + ")"
     if bucket == "completed":
-        return "lower(sales_orders.status) IN ('cancelled','canceled','closed') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
+        return "lower(sales_orders.status) IN ('cancelled','canceled','closed') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket, now, "b") + ")"
     if bucket == "attention":
-        return "EXISTS (SELECT 1 FROM json_each(sales_orders.warnings_json) w WHERE w.value='shipment_association_unavailable') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
+        return "EXISTS (SELECT 1 FROM json_each(sales_orders.warnings_json) w WHERE w.value='shipment_association_unavailable') OR EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket, now, "b") + ")"
     if bucket in {"due_soon", "overdue", "unknown"}:
-        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket) + ")"
+        return "EXISTS (SELECT 1 FROM sales_shipments b WHERE b.account_key=sales_orders.account_key AND b.shipment_id=sales_orders.shipment_id AND " + _shipment_bucket_sql(bucket, now, "b") + ")"
     raise InvalidArgumentError("bucket is invalid", details={"field": "bucket", "reason": "invalid_value"})
 
 

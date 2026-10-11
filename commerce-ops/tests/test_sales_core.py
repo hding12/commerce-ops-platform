@@ -484,6 +484,96 @@ def test_shipment_buckets_separate_merchant_action_from_carrier_transit(runtime)
     assert {row["shipment_id"] for row in order_query["items"]} == {"B1", "B2"}
 
 
+def test_ready_to_ship_uses_only_valid_past_handoff_history_for_logistics_stage(runtime):
+    database, _, repo = runtime
+    context, gate = _worker(), _Gate()
+    now = datetime(2026, 10, 9, 12, tzinfo=timezone.utc)
+    fixtures = (
+        ("HANDOFF", "ready_to_ship", "in_packing_list", [
+            {"status": "ready_to_ship", "substatus": "dropped_off", "date": "2026-10-09T09:00:00Z"},
+            {"status": "ready_to_ship", "substatus": "in_packing_list", "date": "2026-10-09T10:00:00Z"},
+        ]),
+        ("NO_HISTORY", "ready_to_ship", "in_packing_list", []),
+        ("NO_DATE", "ready_to_ship", "in_packing_list", [
+            {"status": "ready_to_ship", "substatus": "picked_up"},
+        ]),
+        ("FUTURE_EVENT", "ready_to_ship", "in_packing_list", [
+            {"status": "ready_to_ship", "substatus": "picked_up", "date": "2026-10-09T13:00:00Z"},
+        ]),
+        ("WRONG_EVENT_STATUS", "ready_to_ship", "in_packing_list", [
+            {"status": "cancelled", "substatus": "picked_up", "date": "2026-10-09T09:00:00Z"},
+        ]),
+        ("CANCELLED", "cancelled", "in_packing_list", [
+            {"status": "ready_to_ship", "substatus": "picked_up", "date": "2026-10-09T09:00:00Z"},
+        ]),
+    )
+    orders = [{**_order(shipment_id.lower(), shipment_id=shipment_id), "account_key": "acct-1",
+               **({"pack_id": "PACK-GROUP"} if shipment_id == "HANDOFF" else {})}
+              for shipment_id, *_ in fixtures]
+    repo.upsert_orders("acct-1", orders, now, context=context, write_gate=gate)
+    for shipment_id, status, substatus, history in fixtures:
+        repo.upsert_shipment("acct-1", {"account_key": "acct-1", "shipment_id": shipment_id,
+                                         "status": status, "substatus": substatus,
+                                         "logistic_type": "xd_drop_off", "mode": "me2",
+                                         "expected_dispatch_date": "2026-10-09T11:00:00Z" if shipment_id == "HANDOFF" else None,
+                                         "history": history},
+                             now, context=context, write_gate=gate)
+    repo.upsert_orders("acct-1", [{**_order("handoff-2", shipment_id="HANDOFF"),
+                                    "account_key": "acct-1", "pack_id": "PACK-GROUP"}],
+                       now, context=context, write_gate=gate)
+    conn = database.connect()
+    try:
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        conn.execute("UPDATE sales_shipments SET history_json=? WHERE account_key=? AND shipment_id=?",
+                     ("not valid json", "acct-1", "NO_HISTORY"))
+        conn.execute("UPDATE sales_shipments SET history_json=? WHERE account_key=? AND shipment_id=?",
+                     ('["noise", {"status":"ready_to_ship","substatus":"dropped_off","date":"2026-10-09T09:00:00Z"}]',
+                      "acct-1", "HANDOFF"))
+        conn.commit()
+    finally:
+        conn.close()
+
+    def ids(bucket):
+        result = repo.query_shipments("acct-1", statuses=None, workbench_only=False, bucket=bucket,
+                                      search=None, page=1, page_size=20, now=now)
+        return {row["shipment_id"] for row in result["items"]}, result["total"]
+
+    in_transit, transit_total = ids("in_transit")
+    awaiting, awaiting_total = ids("awaiting_shipment")
+    assert in_transit == {"HANDOFF"}
+    assert transit_total == 1
+    assert awaiting == {"NO_HISTORY", "NO_DATE", "FUTURE_EVENT", "WRONG_EVENT_STATUS"}
+    assert awaiting_total == 4
+    assert ids("completed")[0] == {"CANCELLED"}
+    assert "HANDOFF" not in ids("due_soon")[0] | ids("overdue")[0]
+    workbench = repo.query_shipments("acct-1", statuses=None, workbench_only=True, bucket="all",
+                                     search=None, page=1, page_size=20, now=now)
+    assert "CANCELLED" not in {row["shipment_id"] for row in workbench["items"]}
+    order_transit = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
+                                      bucket="in_transit", search=None, page=1, page_size=20, now=now)
+    assert {row["shipment_id"] for row in order_transit["items"]} == {"HANDOFF"}
+    assert order_transit["total"] == 2
+    assert all(row["shipment_logistics_stage"] == "in_transit" for row in order_transit["items"])
+    order_awaiting = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
+                                       bucket="awaiting_shipment", search=None, page=1, page_size=20, now=now)
+    assert order_awaiting["total"] == 4
+    order_pack_search = repo.query_orders("acct-1", date_from=None, date_to=None, statuses=None,
+                                          bucket="all", search="pack-group", page=1, page_size=20, now=now)
+    assert order_pack_search["total"] == 2
+    assert len(order_pack_search["items"]) == 2
+    shipment_pack_search = repo.query_shipments("acct-1", statuses=None, workbench_only=False, bucket="all",
+                                                search="pack-group", page=1, page_size=20, now=now)
+    assert shipment_pack_search["total"] == 1
+    assert shipment_pack_search["items"][0]["pack_id"] == "PACK-GROUP"
+    assert shipment_pack_search["items"][0]["order_ids"] == ["handoff", "handoff-2"]
+    handoff = next(row for row in repo.query_shipments(
+        "acct-1", statuses=None, workbench_only=False, bucket="all", search=None,
+        page=1, page_size=20, now=now)["items"] if row["shipment_id"] == "HANDOFF")
+    assert handoff["status"] == "ready_to_ship"
+    assert handoff["substatus"] == "in_packing_list"
+    assert handoff["logistics_stage"] == "in_transit"
+
+
 def test_shipment_date_range_requires_one_order_in_pack_to_match_both_bounds(runtime):
     db, account, repo = runtime
     context, gate = _worker(), _Gate()

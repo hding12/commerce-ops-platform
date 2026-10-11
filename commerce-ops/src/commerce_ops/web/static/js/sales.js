@@ -232,6 +232,7 @@ if (root) {
   const STATUS_LABELS = {
     paid: "已付款", confirmed: "已确认", payment_in_process: "付款处理中", partially_refunded: "部分退款",
     cancelled: "已取消", canceled: "已取消", ready_to_ship: "待发货", handling: "处理中",
+    awaiting_shipment: "待发货", completed: "已完成",
     shipped: "已发出", in_transit: "运输中", out_for_delivery: "派送中", delivered: "已送达",
     not_delivered: "未送达", returned: "已退回", delayed: "运输延迟", unknown: "未知状态",
     ready_to_print: "待打印面单", printed: "面单已生成", picked_up: "承运商已揽收", authorized_by_carrier: "承运商已接收", in_hub: "已到分拨中心",
@@ -434,6 +435,10 @@ if (root) {
     if (["cancelled", "canceled", "rejected", "not_delivered", "returned", "delayed"].includes(normalized)) return "bad";
     if (["ready_to_ship", "handling", "pending", "in_process", "shipped", "in_transit", "out_for_delivery"].includes(normalized)) return "warning";
     return "neutral";
+  }
+  function logisticsStageLabel(row, fallback) {
+    const stage = row?.logistics_stage || row?.shipment_logistics_stage;
+    return stage ? (BUCKET_LABELS[stage] || statusLabel(stage)) : fallback;
   }
   function labelDownloadReason(shipment) {
     const status = String(shipment?.status || "").toLowerCase();
@@ -784,20 +789,24 @@ if (root) {
       head.className = "sales-picking-card-head";
       const identity = document.createElement("div");
       const heading = document.createElement("h3");
-      heading.textContent = `包裹 ${id || "编号待同步"}`;
       const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
       const relatedOrders = Array.isArray(shipment.orders) ? shipment.orders : orderIds.map((orderId) => ({ order_id: orderId }));
+      const groupId = shipment.pack_id || orderIds[0];
+      heading.textContent = `交易组 ${groupId || "编号待同步"}`;
       const account = document.createElement("p");
       account.className = "sales-subline";
       account.textContent = `账号：${accountName()} · ${orderIds.length} 笔订单`;
       const orderNumbers = document.createElement("p");
       orderNumbers.className = "sales-subline";
-      orderNumbers.textContent = orderIds.length ? `订单：${orderIds.join("、")}` : "订单号待同步";
+      orderNumbers.textContent = `包裹号：${id || "待同步"}`;
+      const orderNumberLine = document.createElement("p");
+      orderNumberLine.className = "sales-subline";
+      orderNumberLine.textContent = orderIds.length ? `订单号（内部）：${orderIds.join("、")}` : "订单号待同步";
       const latest = shipment.order_time_range?.latest || relatedOrders.map((order) => order.date_created).filter(Boolean).sort().at(-1);
       const ordered = document.createElement("p");
       ordered.className = "sales-subline sales-order-time";
       ordered.textContent = `最近下单 ${fmtDate(latest)}`;
-      identity.append(heading, account, orderNumbers, ordered);
+      identity.append(heading, account, orderNumbers, orderNumberLine, ordered);
       const check = contentsCheck(shipment);
       const checkBadge = document.createElement("span");
       checkBadge.className = "sales-check-status";
@@ -851,7 +860,7 @@ if (root) {
       const metadata = document.createElement("div");
       metadata.className = "sales-picking-meta";
       const status = document.createElement("span");
-      status.append(badge(shipment.substatus || shipment.status, statusTone(shipment.status)));
+      status.append(badge(logisticsStageLabel(shipment, shipment.substatus || shipment.status), statusTone(shipment.status)));
       const dispatch = document.createElement("span");
       dispatch.className = "sales-dispatch-deadline";
       dispatch.textContent = `交寄截止：${fmtDate(shipment.expected_dispatch_date)}`;
@@ -984,12 +993,10 @@ if (root) {
       const orderIds = Array.isArray(shipment.order_ids) ? shipment.order_ids : [];
       const idText = document.createElement("span");
       idText.className = "sales-order-id";
-      idText.textContent = `包裹 ${id || "—"}`;
+      idText.textContent = `交易组 ${shipment.pack_id || orderIds[0] || "—"}`;
       const sub = document.createElement("span");
       sub.className = "sales-subline";
-      sub.textContent = orderIds.length === 1
-        ? `订单 ${orderIds[0]} · ${itemSummary(shipment.item_rows)} 件商品`
-        : `${orderIds.length} 笔订单（${orderIds.join("、")}）· ${itemSummary(shipment.item_rows)} 件商品`;
+      sub.textContent = `包裹号 ${id || "—"} · ${orderIds.length} 笔订单（${orderIds.join("、") || "待同步"}）· ${itemSummary(shipment.item_rows)} 件商品`;
       idsCell.append(idText, sub);
       const relatedOrders = Array.isArray(shipment.orders) ? shipment.orders : orderIds.map((orderId) => ({ order_id: orderId }));
       const orderTime = document.createElement("span");
@@ -1013,7 +1020,7 @@ if (root) {
       singleDownload.addEventListener("click", () => openLabelDialog([id], { batch: false }));
       idsCell.append(singleDownload);
       row.append(idsCell);
-      addBadgeCell(row, shipment.substatus || shipment.status);
+      addBadgeCell(row, logisticsStageLabel(shipment, shipment.substatus || shipment.status));
       cell(row, statusLabel(shipment.logistic_type), "");
       const dispatch = document.createElement("td");
       dispatch.className = "sales-time";
@@ -1045,10 +1052,13 @@ if (root) {
         }
         const itemHost = document.createElement("div");
         renderItems(shipment.item_rows, itemHost);
+        const rawShipmentState = document.createElement("p");
+        rawShipmentState.className = "sales-subline";
+        rawShipmentState.textContent = `平台状态：${shipment.status || "未知"} · 原始子状态：${shipment.substatus || "未提供"}`;
         const packStatus = document.createElement("p");
         packStatus.className = "sales-subline sales-packaging-load-status";
         const unmatchedHost = document.createElement("div");
-        detail.content.append(itemHost, packStatus, unmatchedHost);
+        detail.content.append(rawShipmentState, itemHost, packStatus, unmatchedHost);
         renderTimeline(shipment.history, detail.content);
         if (shipment.tracking_number) {
           const tracking = document.createElement("p");
@@ -1074,15 +1084,18 @@ if (root) {
       const identity = document.createElement("td");
       const orderId = document.createElement("span");
       orderId.className = "sales-order-id";
-      orderId.textContent = `订单 ${id}`;
+      orderId.textContent = `交易组 ${order.pack_id || id}`;
       const orderCreatedAt = document.createElement("span");
       orderCreatedAt.className = "sales-subline sales-order-time";
       orderCreatedAt.textContent = `下单时间 ${fmtDate(order.date_created)}`;
+      const internalOrderId = document.createElement("span");
+      internalOrderId.className = "sales-subline";
+      internalOrderId.textContent = `订单号（内部）：${id}`;
       const shipment = document.createElement("span");
       shipment.className = "sales-subline";
       const associationUnknown = Array.isArray(order.warnings) && order.warnings.includes("shipment_association_unavailable");
       shipment.textContent = associationUnknown ? "物流关联查询未完成" : order.shipment_id ? `包裹 ${order.shipment_id}` : "尚无关联包裹";
-      identity.append(orderId, orderCreatedAt, shipment);
+      identity.append(orderId, internalOrderId, orderCreatedAt, shipment);
       if (order.archive_status === "conflict") {
         identity.append(badge("平台数据有差异，正在重新核对", "warning"));
       } else if (order.archive_status === "pending") {
@@ -1135,7 +1148,7 @@ if (root) {
       addBadgeCell(row, paymentStatuses.length ? paymentStatuses.join("、") : "付款状态待同步");
       addBadgeCell(row, order.status);
       const shipmentCell = document.createElement("td");
-      const shipmentState = associationUnknown ? "物流关联查询未完成" : order.shipment_substatus || order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹");
+      const shipmentState = associationUnknown ? "物流关联查询未完成" : logisticsStageLabel(order, order.shipment_substatus || order.shipment_status || (order.shipment_id ? "物流状态待同步" : "尚无关联包裹"));
       const shipmentBadge = badge(shipmentState, associationUnknown ? "warning" : statusTone(order.shipment_status));
       shipmentCell.append(shipmentBadge);
       row.append(shipmentCell);
