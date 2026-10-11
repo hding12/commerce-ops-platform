@@ -1051,10 +1051,11 @@ if (root) {
       const dispatch = document.createElement("td");
       dispatch.className = "sales-time";
       const dispatchTime = document.createElement("strong");
-      dispatchTime.textContent = fmtDate(shipment.expected_dispatch_date);
+      const handedOff = ["in_transit", "completed"].includes(shipment.logistics_stage);
+      dispatchTime.textContent = `${handedOff ? "原交寄截止：" : ""}${fmtDate(shipment.expected_dispatch_date)}`;
       const sla = document.createElement("span");
       sla.className = "sales-subline";
-      sla.textContent = shipment.sla_status ? statusLabel(shipment.sla_status) : shipment.expected_dispatch_date ? "平台未提供时效状态" : "截止时间待同步";
+      sla.textContent = handedOff ? "" : shipment.sla_status ? statusLabel(shipment.sla_status) : shipment.expected_dispatch_date ? "平台未提供时效状态" : "截止时间待同步";
       dispatch.append(dispatchTime, sla);
       row.append(dispatch);
       tbody.append(row);
