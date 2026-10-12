@@ -806,6 +806,56 @@ class SQLiteSalesRepository:
         finally:
             conn.close()
 
+    def sales_by_item_variation(self, account_key: str, *, since: str, until: str) -> dict[str, Any]:
+        """Aggregate current order projection quantities by external item/variation.
+
+        ``sales_orders`` has one current row per (account, order), so this reads each
+        order once and never exposes order or buyer data. Completeness is reported
+        separately from the aggregate; callers must not treat incomplete coverage as 0.
+        """
+        account = self._token(account_key, "account_key")
+        start = _santiago_boundary(since, end=False)
+        end = _santiago_boundary(until, end=True)
+        if start >= end:
+            raise InvalidArgumentError("Sales aggregation range is invalid", details={"reason": "invalid_range"})
+        conn = self._database.connect()
+        try:
+            with _read_snapshot(conn):
+                rows = conn.execute(
+                    """SELECT json_extract(i.value,'$.item_id') AS item_id,
+                              coalesce(json_extract(i.value,'$.variation_id'),'') AS variation_id,
+                              sum(cast(json_extract(i.value,'$.quantity') AS INTEGER)) AS quantity
+                       FROM sales_orders o, json_each(o.item_rows_json) i
+                       WHERE o.account_key=? AND o.date_created>=? AND o.date_created<?
+                         AND lower(o.status) NOT IN ('cancelled','canceled')
+                       GROUP BY item_id, variation_id ORDER BY item_id, variation_id""",
+                    (account, start, end),
+                ).fetchall()
+                state = conn.execute(
+                    "SELECT status,coverage_start,coverage_end,last_success_at FROM sales_sync_state WHERE account_key=?",
+                    (account,),
+                ).fetchone()
+                coverage = None if state is None else {
+                    "status": state[0], "coverage_start": state[1],
+                    "coverage_end": state[2], "last_success_at": state[3],
+                }
+                complete = bool(
+                    state is not None and state[0] == "complete"
+                    and state[1] is not None and state[1] <= since
+                    and state[2] is not None and state[2] >= until
+                )
+                return {
+                    "rows": [{"item_id": str(row[0]), "variation_id": str(row[1]) or None,
+                              "sold_quantity": int(row[2])} for row in rows],
+                    "sales_as_of": None if state is None else state[3],
+                    "sales_complete": complete,
+                    "coverage": coverage,
+                }
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     @staticmethod
     def _sales_archive_counts(conn: sqlite3.Connection, account: str, order_count: int) -> dict[str, int]:
         if not SQLiteSalesRepository._sales_archive_tables_available(conn):
