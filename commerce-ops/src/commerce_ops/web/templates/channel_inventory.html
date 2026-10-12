@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <link rel="stylesheet" href="/static/css/channel.css" />
-  <link rel="stylesheet" href="/static/css/channel_inventory.css" />
+  <link rel="stylesheet" href="/static/css/channel_inventory.css?v=channel-stock-images-v2" />
 {% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
@@ -129,5 +129,5 @@
   </dialog>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel_inventory.js?v=channel-stock-ui-v1"></script>
+  <script type="module" src="/static/js/channel_inventory.js?v=channel-stock-images-v2"></script>
 {% endblock %}

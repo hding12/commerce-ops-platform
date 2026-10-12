@@ -9,7 +9,7 @@ const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString("b
 const {
   LOW_STOCK_LIMIT, salesItemLabel, catalogFilters, aggregateSales, buildCatalogTree, channelTargetKey, dedupeSalesIdentities,
   filterCatalogRows, isCurrentOperation, isDeletedCatalogRow, isPendingCatalogRow, readTargetsForRows,
-  selectionCounts, sortCatalogRows, splitIntoChunks, supportsChannelInventory,
+  representativeChannelImage, safeImageUrl, selectionCounts, sortCatalogRows, splitIntoChunks, supportsChannelInventory,
 } = await import(moduleUrl);
 
 const rows = [
@@ -95,4 +95,35 @@ test("unchecked modified filter keeps the initial catalog visible", () => {
 test("sales identity distinguishes variants and prefers live labels", () => {
   assert.equal(salesItemLabel({title:"Polera",label:"M"}), "Polera · M");
   assert.equal(salesItemLabel({title:"Polera",label:"M",channel_inventory:{title:"Polera",label:"L"}}), "Polera · L");
+});
+
+test("channel image URLs allow only HTTPS mlstatic hosts or controlled same-origin product paths", () => {
+  const origin = "https://ops.example";
+  assert.equal(safeImageUrl("https://http2.mlstatic.com/D_NQ_NP_demo.jpg", origin), "https://http2.mlstatic.com/D_NQ_NP_demo.jpg");
+  assert.equal(safeImageUrl("https://mlstatic.com/demo.jpg", origin), "https://mlstatic.com/demo.jpg");
+  assert.equal(safeImageUrl("/api/v1/products/p/gallery/image-1", origin), "/api/v1/products/p/gallery/image-1");
+  for (const url of [
+    "http://http2.mlstatic.com/demo.jpg",
+    "https://mlstatic.com.attacker.example/demo.jpg",
+    "https://user@http2.mlstatic.com/demo.jpg",
+    "https://http2.mlstatic.com:444/demo.jpg",
+    "https://images.example/demo.jpg",
+    "//images.example/demo.jpg",
+    "https://ops.example/static/private.jpg",
+    "https://ops.example.evil/api/v1/products/p/image",
+  ]) assert.equal(safeImageUrl(url, origin), "", url);
+});
+
+test("parent image selection uses only its own descendants and skips invalid or missing images", () => {
+  const family = buildCatalogTree([
+    { row_key: "f1", family_id: "f", listing_key: "l1", title: "Family", thumbnail: "javascript:alert(1)" },
+    { row_key: "f2", family_id: "f", listing_key: "l1", title: "Family", thumbnail: "https://http2.mlstatic.com/representative.jpg" },
+    { row_key: "f3", family_id: "f", listing_key: "l2", title: "Family", thumbnail: "" },
+    { row_key: "other", family_id: "other", listing_key: "l2", title: "Other", thumbnail: "/api/v1/products/other/gallery/cover" },
+  ], "title").find((node) => node.key === "f");
+  assert.equal(representativeChannelImage(family.imageRows, "https://ops.example"), "https://http2.mlstatic.com/representative.jpg");
+  assert.equal(representativeChannelImage(family.children.find((node) => node.key === "l1").imageRows, "https://ops.example"), "https://http2.mlstatic.com/representative.jpg");
+  assert.equal(representativeChannelImage(family.children.find((node) => node.key === "l2").imageRows, "https://ops.example"), "");
+  assert.equal(representativeChannelImage([{ channel_inventory: { thumbnail: "https://evil.example/x" }, thumbnail: "/api/v1/products/p/gallery/cover" }], "https://ops.example"), "/api/v1/products/p/gallery/cover");
+  assert.equal(representativeChannelImage([{ thumbnail: "" }], "https://ops.example"), "");
 });

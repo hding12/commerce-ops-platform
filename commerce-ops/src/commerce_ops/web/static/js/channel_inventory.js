@@ -119,6 +119,7 @@ export function buildCatalogTree(rows, sort = "sales") {
       type: "listing", key: listingKey, rows: members,
       title: text(members[0]?.title || members[0]?.label || listingKey),
       children: members,
+      imageRows: members,
       simple: members.length === 1,
       sales: aggregateSales(members),
     };
@@ -131,7 +132,7 @@ export function buildCatalogTree(rows, sort = "sales") {
       listings.get(key).push(row);
     }
     const children = [...listings.entries()].map(([key, values]) => listingNode(key, values)).sort((a, b) => compareTreeNodes(a, b, sort));
-    const family = { type: "family", key: familyId, title: text(familyRows[0]?.family_name || familyRows[0]?.title || familyId), rows: familyRows, children, sales: aggregateSales(familyRows) };
+    const family = { type: "family", key: familyId, title: text(familyRows[0]?.family_name || familyRows[0]?.title || familyId), rows: familyRows, children, imageRows: familyRows, sales: aggregateSales(familyRows) };
     family.quantity = aggregateQuantity(familyRows);
     return family;
   });
@@ -228,13 +229,27 @@ function formatSales(row) {
   return value === null ? "未知" : text(value);
 }
 
-function safeImageUrl(value) {
+export function safeImageUrl(value, origin = globalThis.location?.origin || "http://localhost") {
   if (typeof value !== "string") return "";
   try {
-    const url = new URL(value, window.location.origin);
-    if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/v1/products/")) return "";
-    return `${url.pathname}${url.search}`;
+    const url = new URL(value, origin);
+    if (url.username || url.password) return "";
+    if (url.origin === origin && url.pathname.startsWith("/api/v1/products/")) return `${url.pathname}${url.search}`;
+    if (url.protocol !== "https:" || url.port || !(url.hostname === "mlstatic.com" || url.hostname.endsWith(".mlstatic.com"))) return "";
+    return url.href;
   } catch { return ""; }
+}
+
+function safeRowImage(row, origin = globalThis.location?.origin || "http://localhost") {
+  return safeImageUrl(row?.channel_inventory?.thumbnail, origin) || safeImageUrl(row?.thumbnail, origin);
+}
+
+export function representativeChannelImage(rows, origin = globalThis.location?.origin || "http://localhost") {
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const url = safeRowImage(row, origin);
+    if (url) return url;
+  }
+  return "";
 }
 
 async function requestJson(url, options = {}) {
@@ -354,28 +369,35 @@ function statusLabel(row) {
   return { label: raw ? "状态待核对" : "状态未知", cls: "" };
 }
 
-function appendIdentityCell(cell, row) {
-  const product = make("div", "ci-product");
-  const imageUrl = safeImageUrl(row.channel_inventory?.thumbnail || row.thumbnail);
+function appendThumbnail(product, imageUrl, title, imageScope = "销售项目") {
   if (imageUrl) {
     const button = make("button", "ci-thumb-button");
-    button.type = "button"; button.setAttribute("aria-label", `放大图片：${text(row.channel_inventory?.title || row.title || row.label || "商品")}`);
+    button.type = "button"; button.title = `${imageScope}代表图，可放大：${title}`;
+    button.setAttribute("aria-label", `放大${imageScope}代表图：${title}`);
     const image = document.createElement("img"); image.src = imageUrl; image.alt = ""; image.loading = "lazy";
-    image.addEventListener("error", () => { button.replaceWith(make("span", "ci-thumb-placeholder", "无图")); }, { once: true });
+    image.addEventListener("error", () => { button.replaceWith(make("span", "ci-thumb-placeholder is-image-error", "图片加载失败")); }, { once: true });
     button.append(image);
     button.addEventListener("click", () => {
       const dialog = document.getElementById("ci-image-dialog");
       const large = document.getElementById("ci-image-large");
-      large.src = imageUrl; large.alt = text(row.channel_inventory?.title || row.title || row.label || "商品图片");
-      document.getElementById("ci-image-caption").textContent = text(row.channel_inventory?.title || row.title || row.label || "");
+      large.src = imageUrl; large.alt = `${imageScope}代表图：${title}`;
+      document.getElementById("ci-image-caption").textContent = `${imageScope}代表图 · ${title}`;
       if (typeof dialog.showModal === "function") dialog.showModal();
     });
     product.append(button);
-  } else product.append(make("span", "ci-thumb-placeholder", "无图"));
+  } else product.append(make("span", "ci-thumb-placeholder", "无图片"));
+}
+
+function appendIdentityCell(cell, row) {
+  const product = make("div", "ci-product");
+  const imageUrl = safeRowImage(row);
+  const title = text(row.channel_inventory?.title || row.title || row.label || "商品");
+  appendThumbnail(product, imageUrl, title);
   const copy = make("div", "ci-product-copy");
-  copy.append(make("strong", "", row.channel_inventory?.title || row.title || row.label || row.internal_sku || "未命名销售项目"));
+  copy.append(make("strong", "", title || row.internal_sku || "未命名销售项目"));
   const variantLabel = row.channel_inventory?.label || row.label;
   if (variantLabel && variantLabel !== (row.channel_inventory?.title || row.title)) copy.append(make("span", "ci-variant-label", variantLabel));
+  copy.append(make("small", "ci-item-kind", row.external_member_id ? "变体 Variant" : "销售项"));
   const subline = [row.internal_sku, row.external_listing_id, row.external_member_id].filter(Boolean).join(" · ");
   if (subline) copy.append(make("small", "", subline));
   product.append(copy); cell.append(product);
@@ -451,7 +473,7 @@ function aggregateQuantity(rows) {
 }
 
 function makeTreeRow(node, depth, state, toggleable = true) {
-  const tr = make("tr", "ci-tree-row"); tr.dataset.treeKey = node.key;
+  const tr = make("tr", `ci-tree-row ci-tree-${node.type} ${depth ? "is-nested" : ""}`); tr.dataset.treeKey = node.key;
   const check = document.createElement("td"); check.className = "ci-check-cell";
   const eligible = node.rows.filter((row) => writable(row) && !deleted(row));
   if (eligible.length) {
@@ -467,20 +489,30 @@ function makeTreeRow(node, depth, state, toggleable = true) {
     check.append(select);
   }
   tr.append(check);
-  const identity = make("td", `ci-identity ${depth ? "ci-listing-cell" : ""}`);
+  const identity = make("td", `ci-identity ci-tree-identity ${depth ? "ci-listing-cell" : ""}`);
+  const product = make("div", "ci-product ci-parent-product");
+  const parentKind = node.type === "family" ? "商品族 Family" : "刊登 Listing";
+  appendThumbnail(product, representativeChannelImage(node.imageRows), node.title, parentKind);
+  const copy = make("div", "ci-product-copy");
   const toggle = make("button", "ci-tree-toggle", node.title); toggle.type = "button";
   const treeId = `ci-children-${state.idFor(node.key)}`;
   toggle.setAttribute("aria-controls", treeId); toggle.setAttribute("aria-expanded", state.collapsed.has(node.key) ? "false" : "true");
   toggle.disabled = !toggleable;
   toggle.addEventListener("click", () => { state.collapsed.has(node.key) ? state.collapsed.delete(node.key) : state.collapsed.add(node.key); state.render(); });
-  identity.append(toggle);
-  identity.append(make("span", "ci-tree-meta", `${node.rows.length} 个销售项目`));
+  copy.append(toggle);
+  copy.append(make("small", "ci-tree-kind", parentKind));
+  const statuses = [];
+  if (node.rows.some(deleted)) statuses.push(node.rows.every(deleted) ? "已删除" : "含已删除销售项");
+  if (node.rows.some(paused)) statuses.push(node.rows.every(paused) ? "已暂停" : "含已暂停刊登");
+  for (const status of statuses) copy.append(make("small", "ci-tree-status", status));
+  copy.append(make("small", "ci-tree-meta", `${node.rows.length} 个销售项目`));
+  product.append(copy); identity.append(product);
   tr.append(identity);
   const q = aggregateQuantity(node.rows);
   const quantityClass = q === null ? "is-unknown" : q === 0 ? "is-zero" : q <= LOW_STOCK_LIMIT ? "is-low" : "";
   tr.append(make("td", `ci-quantity ${quantityClass}`, q === null ? "未知" : text(q)));
   tr.append(make("td", "", node.sales === null ? "未知" : text(node.sales)));
-  tr.append(make("td", "", depth === 0 && node.type === "family" ? "商品族" : "Listing"));
+  tr.append(make("td", "", parentKind));
   tr.append(make("td", "", "")); tr.append(make("td", "", ""));
   return { row: tr, childrenId: treeId };
 }

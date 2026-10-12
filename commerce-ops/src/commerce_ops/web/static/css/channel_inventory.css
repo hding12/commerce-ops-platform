@@ -37,6 +37,14 @@
 .ci-tree-row { background:color-mix(in srgb, var(--primary-soft) 40%, var(--surface)); font-weight:700; }
 .ci-tree-row td { padding-top:9px; padding-bottom:9px; }
 .ci-tree-row .ci-identity { background:color-mix(in srgb, var(--primary-soft) 40%, var(--surface)); }
+.ci-tree-row.is-nested { background:color-mix(in srgb, var(--bg) 72%, var(--surface)); }
+.ci-tree-row.is-nested .ci-identity { background:color-mix(in srgb, var(--bg) 72%, var(--surface)); }
+.ci-tree-row.is-nested .ci-tree-identity { box-shadow:inset 3px 0 0 var(--border), 1px 0 0 var(--border); }
+.ci-tree-family .ci-tree-identity { box-shadow:inset 4px 0 0 var(--primary), 1px 0 0 var(--border); }
+.ci-tree-row .ci-parent-product { align-items:center; }
+.ci-tree-kind, .ci-item-kind { display:block; color:var(--muted); font-size:.72rem; font-weight:650; letter-spacing:.01em; }
+.ci-tree-status { display:inline-block; margin-top:3px; color:var(--warn); font-size:.75rem; }
+.ci-tree-meta { display:block; margin:3px 0 0 !important; color:var(--muted); font-size:.72rem; font-weight:500; }
 .ci-tree-toggle { display:inline-flex; align-items:center; gap:8px; border:0; background:none; color:inherit; font:inherit; cursor:pointer; padding:2px 0; }
 .ci-tree-toggle::before { content:"▾"; color:var(--primary); font-size:.86em; }
 .ci-tree-toggle[aria-expanded="false"]::before { content:"▸"; }
@@ -47,6 +55,7 @@
 .ci-thumb-button { flex:0 0 44px; width:44px; height:44px; overflow:hidden; padding:0; border:1px solid var(--border); border-radius:7px; background:var(--bg); cursor:zoom-in; }
 .ci-thumb-button img { width:100%; height:100%; object-fit:cover; }
 .ci-thumb-placeholder { display:grid; place-items:center; width:44px; height:44px; border:1px dashed var(--border); border-radius:7px; color:var(--muted); font-size:.67rem; }
+.ci-thumb-placeholder.is-image-error { width:74px; padding:2px; color:var(--err); border-color:var(--err); line-height:1.2; text-align:center; }
 .ci-product-copy { min-width:0; max-width:260px; }
 .ci-product-copy strong, .ci-product-copy small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ci-product-copy small { margin-top:2px; color:var(--muted); font-weight:400; }
@@ -111,4 +120,6 @@
   .ci-product-copy { max-width:125px; }
   .ci-member-cell { padding-left:12px !important; }
   .ci-tree-toggle { max-width:180px; overflow:hidden; }
+  .ci-tree-row .ci-thumb-button, .ci-tree-row .ci-thumb-placeholder { flex-basis:36px; width:36px; height:36px; }
+  .ci-tree-row .ci-thumb-placeholder.is-image-error { flex-basis:74px; width:74px; }
 }

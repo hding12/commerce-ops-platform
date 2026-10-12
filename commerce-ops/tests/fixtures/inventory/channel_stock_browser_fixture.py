@@ -101,7 +101,11 @@ def _build_rows() -> None:
             "family_id": family,
             "title": title,
             "label": f"Talla {member_index + 1}" if family else title,
-            "thumbnail": "/api/v1/products/synthetic-product/gallery/demo-photo",
+            "thumbnail": (
+                "/api/v1/products/synthetic-product/gallery/missing-demo-photo" if index == 8
+                else "" if index == 9
+                else "/api/v1/products/synthetic-product/gallery/demo-photo"
+            ),
             "lifecycle_status": "active",
             "listing_status": listing_status,
             "sold_quantity_30d": sales,
