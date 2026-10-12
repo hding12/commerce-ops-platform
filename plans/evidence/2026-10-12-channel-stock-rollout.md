@@ -13,3 +13,12 @@
 完整备份ID：`channel-stock-e019504`；升级前数据库备份：`/mnt/commerce-ops-backup/channel-stock-e019504/schema42.sqlite3`；回退程序：`/var/lib/commerce-ops-evidence/channel-stock-e019504-rollback/release`。未执行生产恢复演练，schema升级后不能直接覆盖旧数据库回退。
 
 本轮不修改正式渠道库存、本地库存、售价或分配；不读取凭证正文。未推送GitHub。
+
+## 缩略图与树层级修复
+
+2026-10-12 20:42（上海时间）运行版本更新为 `d86db66813e3380345be1effa4369c3d6b47c726`。
+
+- 修复前端图片地址过滤误拒官方 HTTPS mlstatic.com 图片；Family、Listing 使用自身子项代表图并可放大，增加三级标识/缩进与图片失败提示。
+- Node 11/11、Linux页面及Web组合12/12、安全扫描通过；3个运行文件构建哈希一致。真实浏览器使用合成数据验证展开、父图放大关闭、缺图/加载失败、窄屏；不声明逐一验证生产CDN图片。
+- 既有管理员部署入口完整备份后切换，无数据库迁移。两个运营身份页面、账号查询、JS、CSS均200。13维门禁通过并恢复 write_enabled；schema43/43，无pending journal。Web、Worker、Caddy、销售同步及令牌刷新timer正常。
+- 证据 `/var/lib/commerce-ops-evidence/channel-stock-images-d86db66/`；备份ID `channel-stock-images-d86db66`；回退程序 `/var/lib/commerce-ops-evidence/channel-stock-images-d86db66-rollback/release`。未修改任何生产商品或库存，未读取凭证正文，未推送GitHub。
