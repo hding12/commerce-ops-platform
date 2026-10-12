@@ -335,10 +335,7 @@ class PromotionsService:
     def get_plan(self, ctx: ExecutionContext, plan_id: str) -> dict[str, Any]:
         plan = self._plan(plan_id)
         self._authorize(ctx, plan["account_key"], "read")
-        plan["can_execute"] = bool(
-            ctx.has_capability(Capability.ADMIN)
-            and any(r.get("state") == "READY" for r in plan.get("rows", []))
-        )
+        plan["can_execute"] = ctx.has_capability(Capability.ADMIN)
         return plan
 
     def history(self, ctx: ExecutionContext, account_key: str) -> list[dict[str, Any]]:

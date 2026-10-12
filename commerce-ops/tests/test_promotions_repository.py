@@ -9,7 +9,6 @@ from commerce_ops.infrastructure.sqlite.channel_repository import (
     SQLiteChannelAccountRepository,
 )
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
-from commerce_ops.infrastructure.sqlite.promotions_migration import PROMOTIONS_MIGRATION
 from commerce_ops.infrastructure.sqlite.promotions_repository import (
     SQLitePromotionsRepository,
 )
@@ -36,13 +35,6 @@ def setup_db(tmp_path):
             config_profile={"listing_type_id": "gold_special"},
         )
     )
-    conn = db.connect()
-    try:
-        with db.transaction(conn):
-            for stmt in PROMOTIONS_MIGRATION:
-                conn.execute(stmt)
-    finally:
-        conn.close()
     return db
 
 
