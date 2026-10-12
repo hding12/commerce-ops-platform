@@ -1,0 +1,553 @@
+const root = document.querySelector("[data-promotions-root]");
+
+if (root) {
+  const $ = (selector, scope = root) => scope.querySelector(selector);
+  const $$ = (selector, scope = root) => [...scope.querySelectorAll(selector)];
+  const accountSelect = $("[data-account-select]");
+  const status = $("[data-status]");
+  const progressWrap = $("[data-progress]");
+  const progressLabel = $("[data-progress-label]");
+  const progressBar = $("[data-progress-bar]");
+  const activityBody = $("[data-activities]");
+  const itemBody = $("[data-promotion-items]");
+  const editor = $("[data-editor]");
+  const historyPanel = $("[data-history-panel]");
+  const planPanel = $("[data-plan-panel]");
+  const planRows = $("[data-plan-rows]");
+  const confirmDialog = $("[data-confirm-dialog]");
+  const permittedTypes = new Set(["DEAL", "SMART", "VOLUME", "LIGHTNING", "PRICE_DISCOUNT"]);
+  const stateLabels = { READY: "可执行", BLOCKED: "阻断", SENDING: "处理中", UNKNOWN: "待核对", SUCCEEDED: "成功", FAILED: "失败", SKIPPED: "已跳过", DRAFT: "草稿", CONFIRMED: "已确认", COMPLETED: "已完成", EXPIRED: "已过期" };
+  let accounts = [];
+  let account = null;
+  let items = [];
+  let activities = [];
+  let selectedActivity = null;
+  let selectedAction = "";
+  let selectedItems = new Set();
+  let view = "available";
+  let complete = false;
+  let loadController = null;
+  let loadGeneration = 0;
+  let planGeneration = 0;
+  let plan = null;
+  let executing = false;
+
+  const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
+  const clp = (value) => Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
+  const quantity = (value) => Number.isFinite(Number(value)) ? new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value)) : "—";
+  const el = (tag, value, className) => { const node = document.createElement(tag); if (value !== undefined) node.textContent = value; if (className) node.className = className; return node; };
+  const statusText = (message, tone = "info") => { status.textContent = message; status.dataset.tone = tone; };
+  const api = async (url, options = {}) => {
+    const response = await fetch(url, { credentials: "same-origin", ...options, headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload?.error?.message || payload?.detail || `请求失败 (${response.status})`);
+    return payload.data;
+  };
+  const post = (url, body = {}) => {
+    const idempotencyKey = body.idempotency_key || crypto.randomUUID();
+    return api(url, { method: "POST", body: JSON.stringify(body), headers: {
+      "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || "",
+      "Idempotency-Key": idempotencyKey,
+    } });
+  };
+  const activityState = (activity) => String(activity.status || "").toLowerCase();
+  const keyId = (activity) => `${activity.id || ""}::${activity.type || "UNKNOWN"}::${activity.name || ""}::${activityState(activity)}`;
+  const actionList = (activity) => {
+    if (!permittedTypes.has(activity.type) || (!activity.id && activity.type !== "PRICE_DISCOUNT")) return [];
+    const state = activityState(activity);
+    const fallback = state === "candidate" ? ["join"]
+      : ["started", "pending", "in_progress", "active", "joined"].includes(state) && !(activity.type === "LIGHTNING" && state === "started") ? ["exit"] : [];
+    const actions = Array.isArray(activity.actions) && activity.actions.length ? activity.actions : fallback;
+    if (state === "candidate") return actions.filter((action) => action === "join");
+    if (["started", "pending", "in_progress", "active", "joined"].includes(state)) {
+      const allowed = actions.filter((action) => ["modify", "exit"].includes(action));
+      return activity.type === "LIGHTNING" && state === "started" ? allowed.filter((action) => action !== "exit") : allowed;
+    }
+    return [];
+  };
+  const defaultActionFor = (activity) => {
+    const actions = actionList(activity);
+    if (view === "joined") return actions.includes("modify") ? "modify" : actions.includes("exit") ? "exit" : "";
+    return actions.includes("join") ? "join" : "";
+  };
+  const actionFor = (activity) => activity === selectedActivity && selectedAction ? selectedAction : defaultActionFor(activity);
+  const getAllRows = () => [...itemBody.querySelectorAll("tr[data-item-id]")];
+
+  function productCell(item) {
+    const cell = el("div", undefined, "product-cell");
+    const image = document.createElement("img");
+    image.alt = "";
+    image.loading = "lazy";
+    let thumbnail = image;
+    const url = item.thumbnail_url;
+    try {
+      const parsed = new URL(url, window.location.href);
+      const safeMlStatic = parsed.protocol === "https:" && (parsed.hostname === "mlstatic.com" || parsed.hostname.endsWith(".mlstatic.com")) && !parsed.username && !parsed.password;
+      const safeLocalAsset = parsed.origin === window.location.origin && parsed.pathname.startsWith("/static/") && !parsed.username && !parsed.password;
+      if (safeMlStatic || safeLocalAsset) image.src = parsed.href;
+      else throw new Error("unsafe thumbnail");
+      image.addEventListener("error", () => { image.replaceWith(el("span", "无图", "product-thumb-placeholder")); }, { once: true });
+    } catch { thumbnail = el("span", "无图", "product-thumb-placeholder"); }
+    const info = el("div");
+    const title = el("button", text(item.title, item.item_id), "product-title");
+    title.type = "button";
+    title.title = text(item.title, item.item_id);
+    title.setAttribute("aria-expanded", "false");
+    title.addEventListener("click", () => { const expanded = title.getAttribute("aria-expanded") === "true"; title.setAttribute("aria-expanded", String(!expanded)); });
+    info.append(title, el("div", text(item.item_id), "product-identity"));
+    cell.append(thumbnail, info);
+    return cell;
+  }
+
+  function aggregateActivities() {
+    const groups = new Map();
+    for (const item of items) for (const activity of (Array.isArray(item.activities) ? item.activities : [])) {
+      const key = keyId(activity);
+      if (!groups.has(key)) groups.set(key, { ...activity, key, products: [] });
+      groups.get(key).products.push(item);
+    }
+    activities = [...groups.values()];
+  }
+
+  function visibleActivities() {
+    const filter = $("[data-activity-filter]").value;
+    return activities.filter((activity) => {
+      const joined = ["in_progress", "started", "pending", "active", "joined"].includes(activityState(activity));
+      if (view === "available" && joined) return false;
+      if (view === "joined" && !joined) return false;
+      if (filter === "eligible") return !joined && actionFor(activity) === "join";
+      if (filter === "joined") return joined;
+      return true;
+    });
+  }
+
+  function renderActivities() {
+    activityBody.replaceChildren();
+    const groups = visibleActivities();
+    if (!groups.length) {
+      const row = activityBody.insertRow(); const cell = row.insertCell(); cell.colSpan = 6; cell.className = "empty-row";
+      cell.textContent = complete ? "没有符合条件的活动。" : "尚未载入活动。";
+      return;
+    }
+    for (const activity of groups) {
+      const row = activityBody.insertRow(); row.className = "promotion-group-row";
+      const expandCell = row.insertCell();
+      const expand = el("button", "＋"); expand.type = "button"; expand.dataset.expand = activity.key; expand.setAttribute("aria-label", `展开 ${text(activity.name, activity.type)} 商品`); expandCell.append(expand);
+      const name = row.insertCell(); name.className = "promotion-name"; name.append(document.createTextNode(text(activity.name, "未命名活动")), el("small", text(activity.type, "未知类型")));
+      row.insertCell().append(el("span", text(activity.type, "未知"), "state-chip"));
+      row.insertCell().append(el("span", text(activity.status)));
+      row.insertCell().textContent = String(activity.products.length);
+      row.insertCell().textContent = [activity.start_date, activity.finish_date].filter(Boolean).join(" — ") || text(activity.min_discounted_price ? `最低 ${clp(activity.min_discounted_price)}` : activity.suggested_discounted_price ? `建议 ${clp(activity.suggested_discounted_price)}` : "按平台规则");
+      const detail = activityBody.insertRow(); detail.hidden = true; detail.className = "promotion-products-row";
+      const detailCell = detail.insertCell(); detailCell.colSpan = 6;
+      const wrapper = el("div", undefined, "promotion-products");
+      const table = document.createElement("table"); table.className = "promotions-table";
+      table.innerHTML = '<thead><tr><th>商品</th><th>原价</th><th>活动价</th><th>Meli+ 价</th><th>平台补贴</th><th>资格</th><th>动作</th></tr></thead>';
+      const body = document.createElement("tbody");
+      for (const item of activity.products) {
+        const tr = body.insertRow();
+        tr.insertCell().append(productCell(item));
+        const matching = (item.activities || []).find((candidate) => keyId(candidate) === activity.key) || {};
+        tr.insertCell().textContent = clp(matching.original_price ?? item.original_price);
+        tr.insertCell().textContent = clp(matching.price ?? item.current_price);
+        tr.insertCell().textContent = clp(matching.top_deal_price);
+        const subsidy = matching.meli_percentage !== undefined || matching.seller_percentage !== undefined
+          ? `平台 ${text(matching.meli_percentage, "—")}% · 卖家 ${text(matching.seller_percentage, "—")}%` : "—";
+        tr.insertCell().textContent = subsidy;
+        tr.insertCell().textContent = text(item.error || (matching.eligible === false ? matching.reason : "符合活动商品"));
+        const actionCell = tr.insertCell();
+        const action = defaultActionFor({ ...matching, ...activity, actions: matching.actions || activity.actions || [] });
+        if (actionList({ ...matching, ...activity, actions: matching.actions || activity.actions || [] }).includes(action) && !matching.error && !item.error && item.activities_complete !== false) {
+          const choose = document.createElement("input"); choose.type = "checkbox"; choose.dataset.chooseItem = item.item_id; choose.dataset.activityKey = activity.key;
+          choose.setAttribute("aria-label", `选择商品 ${text(item.title, item.item_id)}`); choose.disabled = Boolean(item.error); actionCell.append(choose);
+        } else actionCell.textContent = permittedTypes.has(activity.type) ? "只读" : "未知类型，只读";
+      }
+      table.append(body); wrapper.append(table); detailCell.append(wrapper);
+      expand.addEventListener("click", () => { detail.hidden = !detail.hidden; expand.textContent = detail.hidden ? "＋" : "−"; expand.setAttribute("aria-expanded", String(!detail.hidden)); });
+      row.addEventListener("dblclick", (event) => { if (event.target === row || event.target === name) expand.click(); });
+      body.addEventListener("change", (event) => {
+        const input = event.target.closest("[data-choose-item]"); if (!input) return;
+        if (input.checked) selectedItems.add(input.dataset.chooseItem); else selectedItems.delete(input.dataset.chooseItem);
+        if (selectedItems.size) selectActivity(activity); else refreshPreviewButton();
+      });
+    }
+  }
+
+  function setView(next) {
+    view = next;
+    $$('[data-view]').forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.view === view)));
+    const history = view === "history" || view === "pending";
+    $("[data-activity-panel]").hidden = history;
+    historyPanel.hidden = view !== "history";
+    planPanel.hidden = view !== "pending" && !plan;
+    $("[data-list-title]").textContent = view === "joined" ? "已参加活动" : "可报名活动";
+    $("[data-list-note]").textContent = view === "joined" ? "查看进行中商品及可用的修改 / 退出动作。" : "活动按平台规则分组；展开活动查看商品。";
+    $("[data-activity-filter]").value = "all";
+    selectedItems.clear(); editor.hidden = true;
+    renderActivities();
+    if (history || view === "pending") loadHistory();
+  }
+
+  function selectActivity(activity) {
+    discardUnconfirmedPlan();
+    selectedActivity = activity;
+    const selected = activity.products.filter((item) => selectedItems.has(item.item_id));
+    const perItemActions = selected.map((item) => actionList((item.activities || []).find((candidate) => keyId(candidate) === activity.key) || activity));
+    const offered = perItemActions.length ? perItemActions.reduce((common, actions) => common.filter((action) => actions.includes(action)), ["join", "modify", "exit"]) : actionList(activity);
+    selectedAction = offered.includes("modify") ? "modify" : offered.includes("join") ? "join" : offered[0] || "";
+    const actionSelect = $("[data-action-select]"); actionSelect.replaceChildren();
+    for (const action of offered) actionSelect.append(new Option(({ join: "报名", modify: "修改", exit: "退出" })[action], action));
+    actionSelect.disabled = offered.length < 2;
+    $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(activity.type) || selectedAction === "exit";
+    $("[data-selected-promotion]").textContent = text(activity.name, activity.type);
+    $("[data-selected-meta]").textContent = `${text(activity.type)} · ${text(activity.status)} · ${activity.products.length} 个商品`;
+    editor.hidden = false;
+    renderSelectedItems();
+    editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function renderSelectedItems() {
+    if (!selectedActivity) return;
+    itemBody.replaceChildren();
+    const action = actionFor(selectedActivity);
+    const products = selectedActivity.products;
+    for (const item of products) {
+      const tr = itemBody.insertRow(); tr.dataset.itemId = item.item_id;
+      const matchingActivity = (item.activities || []).find((candidate) => keyId(candidate) === selectedActivity.key) || {};
+      const itemActions = actionList(matchingActivity);
+      const check = document.createElement("input"); check.type = "checkbox"; check.dataset.selected = item.item_id; check.checked = selectedItems.has(item.item_id); check.disabled = Boolean(item.error || matchingActivity.error) || item.activities_complete === false || !action || !itemActions.includes(action) || !permittedTypes.has(selectedActivity.type);
+      check.setAttribute("aria-label", `选择 ${text(item.title, item.item_id)}`); tr.insertCell().append(check);
+      tr.insertCell().append(productCell(item));
+      const current = matchingActivity;
+      tr.insertCell().textContent = clp(current.original_price ?? item.original_price);
+      tr.insertCell().textContent = clp(current.price ?? item.current_price);
+      tr.insertCell().textContent = clp(current.top_deal_price);
+      tr.insertCell().textContent = current.meli_percentage !== undefined ? `平台 ${current.meli_percentage}% / 卖家 ${text(current.seller_percentage, "—")}%` : "—";
+      tr.insertCell().textContent = quantity(current.stock ?? item.available_quantity ?? current.remaining_stock);
+      const inputCell = tr.insertCell();
+      const input = (name, value, label, step = "1") => { const field = document.createElement("input"); field.type = "number"; field.min = "1"; field.step = step; field.className = "row-price-input"; field.dataset.parameter = name; field.value = value ?? ""; field.setAttribute("aria-label", `${label}: ${text(item.title, item.item_id)}`); inputCell.append(field); };
+      if (selectedAction === "exit") inputCell.textContent = "退出活动，不提交价格或数量";
+      else if (["DEAL", "PRICE_DISCOUNT"].includes(selectedActivity.type)) {
+        input("deal_price", current.price || "", "活动价");
+        if (selectedActivity.type === "DEAL" || (selectedActivity.type === "PRICE_DISCOUNT" && current.top_deal_price)) {
+          input("top_deal_price", current.top_deal_price || "", "Meli+ 价格或总折扣");
+          const mode = document.createElement("select"); mode.dataset.topMode = "true"; mode.setAttribute("aria-label", "Meli+ 价格输入方式");
+          mode.append(new Option("最终价格", "price"), new Option("相对原价折扣 %", "discount")); inputCell.append(mode);
+        }
+        if (selectedActivity.type === "PRICE_DISCOUNT") {
+          const start = document.createElement("input"); start.type = "date"; start.dataset.parameter = "start_date"; start.setAttribute("aria-label", "开始日期");
+          const finish = document.createElement("input"); finish.type = "date"; finish.dataset.parameter = "finish_date"; finish.setAttribute("aria-label", "结束日期"); inputCell.append(start, finish);
+        }
+      } else if (selectedActivity.type === "LIGHTNING") input("deal_price", current.price || "", "闪购价格"), input("stock", current.stock || "", "活动预留数量");
+      else inputCell.textContent = selectedActivity.type === "SMART" ? "接受官方报价" : "接受活动规则";
+      tr.insertCell().textContent = text(item.error || current.reason || "待预览");
+    }
+    itemBody.addEventListener("change", onSelectedChange, { once: true });
+    $("[data-item-count]").textContent = `${selectedItems.size} 项已选择 · ${products.length} 项已载入 · ${complete ? "账号商品扫描完整" : "当前仅为部分结果，不能全选"}`;
+    $("[data-select-items]").disabled = !complete;
+    refreshPreviewButton();
+  }
+
+  function onSelectedChange(event) {
+    const checkbox = event.target.closest("[data-selected]");
+    if (checkbox) { checkbox.checked ? selectedItems.add(checkbox.dataset.selected) : selectedItems.delete(checkbox.dataset.selected); renderSelectedItems(); }
+  }
+
+  function refreshPreviewButton() {
+    $("[data-preview]").disabled = !selectedActivity || selectedItems.size === 0 || !permittedTypes.has(selectedActivity.type) || !actionFor(selectedActivity);
+  }
+
+  function parameterValue(row, name) {
+    const input = row.querySelector(`[data-parameter="${name}"]`);
+    if (!input || input.value === "") return undefined;
+    const value = name.endsWith("_date") ? input.value : Number(input.value);
+    return Number.isFinite(value) || typeof value === "string" ? value : undefined;
+  }
+
+  function applyBulkRule() {
+    const mode = $("[data-bulk-mode]").value;
+    const value = Number($("[data-bulk-value]").value);
+    for (const tr of getAllRows()) {
+      if (!selectedItems.has(tr.dataset.itemId)) continue;
+      const item = selectedActivity.products.find((candidate) => candidate.item_id === tr.dataset.itemId);
+      const current = (item.activities || []).find((x) => keyId(x) === selectedActivity.key) || {};
+      const target = tr.querySelector('[data-parameter="deal_price"]');
+      if (target && ["percent", "amount", "suggested"].includes(mode)) {
+        if (mode === "suggested") target.value = current.suggested_discounted_price || selectedActivity.suggested_discounted_price || "";
+        else {
+          const originalPrice = Number(current.original_price ?? item.original_price);
+          if (!(originalPrice > 0 && Number.isInteger(value) && value > 0)) continue;
+          const amount = mode === "percent" ? Math.round(originalPrice * (100 - value) / 100) : originalPrice - value;
+          target.value = String(amount);
+        }
+      }
+    }
+  }
+
+  function parametersFor(tr) {
+    if (selectedAction === "exit") return {};
+    const parameters = {};
+    for (const name of ["deal_price", "top_deal_price", "stock", "start_date", "finish_date"]) {
+      const value = parameterValue(tr, name); if (value !== undefined) parameters[name] = value;
+    }
+    const original = selectedActivity.products.find((item) => item.item_id === tr.dataset.itemId);
+    const existing = (original.activities || []).find((x) => keyId(x) === selectedActivity.key) || {};
+    // Existing Meli+ price is retained unless the operator explicitly entered a replacement.
+    if (existing.top_deal_price && parameters.top_deal_price === undefined) parameters.top_deal_price = Number(existing.top_deal_price);
+    const topMode = tr.querySelector("[data-top-mode]")?.value;
+    if (parameters.top_deal_price !== undefined && topMode === "discount") {
+      const originalPrice = Number(existing.original_price ?? original.original_price);
+      const discount = parameters.top_deal_price;
+      if (Number.isInteger(originalPrice) && originalPrice > 0 && Number.isInteger(discount) && discount > 0 && discount < 100) {
+        parameters.top_deal_price = Math.round(originalPrice * (100 - discount) / 100);
+      }
+    }
+    return parameters;
+  }
+
+  async function preview() {
+    applyBulkRule();
+    const action = actionFor(selectedActivity);
+    const bulkMode = $("[data-bulk-mode]").value;
+    const bulkValue = Number($("[data-bulk-value]").value);
+    if (bulkMode === "percent" && (!Number.isInteger(bulkValue) || bulkValue < 1 || bulkValue > 99)) {
+      statusText("折扣比例须为 1–99 的整数；系统不会自动调整价格。", "error"); return;
+    }
+    for (const tr of getAllRows().filter((candidate) => selectedItems.has(candidate.dataset.itemId))) {
+      if (tr.querySelector("[data-top-mode]")?.value === "discount") {
+        const percent = parameterValue(tr, "top_deal_price");
+        if (percent !== undefined && (!Number.isInteger(percent) || percent < 1 || percent > 99)) {
+          statusText("Meli+ 总折扣比例须为 1–99 的整数。", "error"); return;
+        }
+      }
+    }
+    discardUnconfirmedPlan();
+    const rows = getAllRows().filter((tr) => selectedItems.has(tr.dataset.itemId)).map((tr) => ({ item_id: tr.dataset.itemId, parameters: parametersFor(tr) }));
+    if (rows.some((row) => Object.values(row.parameters).some((value) => typeof value === "number" && (!Number.isInteger(value) || value < 1)))) {
+      statusText("价格和数量须为正整数；请修正每一行后重新预览。", "error"); return;
+    }
+    try {
+      const body = { account_key: account.account_key || account.account_key_id || account.key, promotion_id: String(selectedActivity.id || ""), promotion_type: selectedActivity.type, action, rows, idempotency_key: crypto.randomUUID() };
+      plan = await post("/api/promotions/previews", body);
+      savePlanUrl(plan.plan_id);
+      renderPlan(); setView("pending");
+      statusText("预览已保存。请检查逐项结果；Admin 可继续明确确认。", "info");
+    } catch (error) { statusText(error.message, "error"); }
+  }
+
+  function savePlanUrl(planId) {
+    if (!planId) return;
+    const url = new URL(window.location.href); url.searchParams.set("plan", planId); history.replaceState({}, "", url);
+  }
+
+  function clearPlanUrl() { const url = new URL(window.location.href); url.searchParams.delete("plan"); history.replaceState({}, "", url); }
+
+  function discardUnconfirmedPlan() {
+    if (!plan || !["DRAFT", "READY", "BLOCKED"].includes(plan.state)) return;
+    plan = null; clearPlanUrl(); planPanel.hidden = true;
+  }
+
+  function renderPlan() {
+    if (!plan) { planPanel.hidden = true; return; }
+    planPanel.hidden = false;
+    const rows = Array.isArray(plan.rows) ? plan.rows : [];
+    const ready = rows.filter((row) => row.state === "READY").length;
+    const needsReconcile = rows.some((row) => ["UNKNOWN", "SENDING"].includes(row.state));
+    $("[data-plan-summary]").textContent = `${text(plan.promotion_type)} · ${text(plan.action)} · ${rows.length} 项；${ready} 项可执行 · ${text(plan.state)} · ${text(plan.expires_at)}`;
+    planRows.replaceChildren();
+    for (const row of rows) {
+      const tr = planRows.insertRow(); tr.insertCell().append(productCell(row));
+      tr.insertCell().textContent = clp(row.original_price); tr.insertCell().textContent = clp(row.current_price);
+      tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}${row.parameters?.stock ? ` / 数量 ${row.parameters.stock}` : ""}`;
+      const stateCell = tr.insertCell(); stateCell.append(el("span", stateLabels[row.state] || text(row.state), "state-chip"));
+      if (row.reason) stateCell.append(el("div", row.reason));
+    }
+    const canExecute = Boolean(plan.can_execute && account?.can_execute);
+    const sending = rows.some((row) => row.state === "SENDING");
+    const terminal = ["COMPLETED", "EXPIRED", "CANCELLED", "FAILED"].includes(plan.state);
+    $("[data-confirm]").hidden = !canExecute || ready === 0 || sending || terminal;
+    $("[data-run-next]").hidden = !canExecute || ready === 0 || terminal;
+    $("[data-reconcile]").hidden = !canExecute || !needsReconcile;
+    $("[data-confirm]").disabled = ready === 0 || Boolean(plan.expires_at && new Date(plan.expires_at) < new Date());
+  }
+
+  async function loadPlan(planId) {
+    const generation = ++planGeneration;
+    try {
+      const loaded = await api(`/api/promotions/plans/${encodeURIComponent(planId)}`);
+      if (generation !== planGeneration) return;
+      plan = loaded; savePlanUrl(planId);
+      account = accounts.find((entry) => (entry.account_key || entry.key) === plan.account_key) || account;
+      if (account) accountSelect.value = account.account_key || account.key;
+      renderPlan(); setView("pending");
+    }
+    catch (error) { statusText(`无法恢复计划：${error.message}`, "error"); }
+  }
+
+  function renderHistory(rows) {
+    const body = $("[data-history]"); body.replaceChildren();
+    if (!rows.length) { const tr = body.insertRow(); const td = tr.insertCell(); td.colSpan = 7; td.className = "empty-row"; td.textContent = "暂无活动操作记录。"; return; }
+    for (const row of rows) {
+      const tr = body.insertRow(); tr.insertCell().textContent = text(row.plan_id); tr.insertCell().textContent = `${text(row.promotion_type)} · ${text(row.promotion_id)}`;
+      tr.insertCell().textContent = text(row.action); tr.insertCell().textContent = stateLabels[row.state] || text(row.state); tr.insertCell().textContent = text(row.item_count);
+      tr.insertCell().textContent = text(row.created_at); const cell = tr.insertCell();
+      const button = el("button", "恢复查看", "button button-secondary"); button.type = "button"; button.addEventListener("click", () => loadPlan(row.plan_id)); cell.append(button);
+    }
+  }
+
+  async function loadHistory() {
+    if (!account) return;
+    try { renderHistory(await api(`/api/promotions/history?account_key=${encodeURIComponent(account.account_key || account.key)}`)); }
+    catch (error) { statusText(`无法载入操作记录：${error.message}`, "error"); }
+  }
+
+  async function runSerial() {
+    if (!plan || executing) return;
+    executing = true; $("[data-run-next]").disabled = true;
+    try {
+      // One request advances at most one item. Stop on UNKNOWN, errors, or when READY is exhausted.
+      while (true) {
+        const ready = (plan.rows || []).filter((row) => row.state === "READY");
+        if (!ready.length || (plan.rows || []).some((row) => ["UNKNOWN", "SENDING"].includes(row.state))) break;
+        const beforeStates = JSON.stringify((plan.rows || []).map((row) => [row.row_id, row.state]));
+        plan = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/execute`, {});
+        renderPlan();
+        const afterStates = JSON.stringify((plan.rows || []).map((row) => [row.row_id, row.state]));
+        if (beforeStates === afterStates) break;
+      }
+      statusText("执行已暂停：没有可执行项，或需要先处理待核对结果。", "info");
+    } catch (error) { statusText(`逐项执行已暂停：${error.message}`, "error"); }
+    finally { executing = false; $("[data-run-next]").disabled = false; }
+  }
+
+  async function confirmPlan() {
+    if (!plan || !account?.can_execute) return;
+    const rows = (plan.rows || []).filter((row) => ["READY", "BLOCKED"].includes(row.state));
+    $("[data-confirm-copy]").textContent = `即将确认 ${rows.filter((row) => row.state === "READY").length} 项可执行商品；阻断项不会提交。每次只处理一项，状态 UNKNOWN 时会停下等待只读对账。`;
+    const body = $("[data-confirm-rows]"); body.replaceChildren();
+    for (const row of rows) {
+      const tr = body.insertRow(); tr.insertCell().append(productCell(row)); tr.insertCell().textContent = `${clp(row.original_price)} / ${clp(row.current_price)}`;
+      tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}`;
+      tr.insertCell().textContent = text(row.parameters?.stock); tr.insertCell().textContent = text(row.observed?.subsidy); tr.insertCell().textContent = `${stateLabels[row.state] || row.state}${row.reason ? ` · ${row.reason}` : ""}`;
+    }
+    confirmDialog.showModal();
+  }
+
+  async function confirmAndExecute() {
+    if (!plan) return;
+    $("[data-dialog-confirm]").disabled = true;
+    try {
+      plan = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/confirm`, { expected_version: plan.version, idempotency_key: crypto.randomUUID(), confirm: true });
+      confirmDialog.close(); renderPlan(); await runSerial();
+    } catch (error) { statusText(`确认未完成：${error.message}`, "error"); }
+    finally { $("[data-dialog-confirm]").disabled = false; }
+  }
+
+  async function reconcile() {
+    if (!plan) return;
+    $("[data-reconcile]").disabled = true;
+    try { plan = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/reconcile`, {}); renderPlan(); statusText("只读对账完成；UNKNOWN 项没有重发。", "info"); }
+    catch (error) { statusText(`对账未完成：${error.message}`, "error"); }
+    finally { $("[data-reconcile]").disabled = false; }
+  }
+
+  function cursorOf(result) { return result.next_cursor ?? null; }
+
+  async function loadCatalog() {
+    if (!account) return;
+    if (loadController) loadController.abort();
+    loadController = new AbortController(); const controller = loadController; const generation = ++loadGeneration;
+    const accountKey = account.account_key || account.key;
+    items = []; complete = false; selectedItems.clear(); editor.hidden = true;
+    $("[data-activity-filter]").disabled = true; $("[data-select-visible]").disabled = true; $("[data-select-items]").disabled = true;
+    $("[data-cancel-load]").hidden = false; progressWrap.hidden = false; progressBar.removeAttribute("value");
+    const seenItemIds = new Set(); let cursor = null; let page = 0; let total = null; let allPagesComplete = true; let hasPageError = false; let queriedAt = null;
+    try {
+      do {
+        const params = new URLSearchParams({ account_key: accountKey, limit: "50" }); if (cursor) params.set("cursor", cursor);
+        const response = await fetch(`/api/promotions/catalog?${params}`, { credentials: "same-origin", signal: controller.signal });
+        const envelope = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(envelope?.error?.message || envelope?.detail || `分页请求失败 (${response.status})`);
+        const data = envelope.data || {}; const batch = Array.isArray(data.items) ? data.items : [];
+        let added = 0;
+        for (const item of batch) {
+          if (!item || !item.item_id || seenItemIds.has(item.item_id)) continue;
+          seenItemIds.add(item.item_id); items.push(item); added += 1;
+          if (item.error || item.activities_complete === false || (Array.isArray(item.activities) && item.activities.some((activity) => activity.error))) hasPageError = true;
+        }
+        if (Array.isArray(data.errors) && data.errors.length) hasPageError = true;
+        page += 1; queriedAt = data.queried_at || queriedAt; total = Number.isFinite(Number(data.total)) ? Number(data.total) : total;
+        const next = cursorOf(data); allPagesComplete = allPagesComplete && Boolean(data.complete);
+        const loaded = total === null ? items.length : Math.min(items.length, total);
+        progressLabel.textContent = `${loaded}${total === null ? "" : ` / ${total}`} 个商品 · 第 ${page} 页 · ${next ? "逐页载入中" : allPagesComplete && !hasPageError ? "扫描完成" : "扫描结束，结果不完整"}`;
+        if (total && total > 0) progressBar.value = Math.floor(Math.min(100, items.length / total * 100));
+        aggregateActivities(); renderActivities();
+        if (!next) break;
+        if (added === 0) throw new Error("本页没有新增商品，已停止继续请求；已保留载入结果。");
+        if (page >= 2000) throw new Error("已达到安全分页上限，保留当前部分结果。");
+        cursor = next;
+      } while (!controller.signal.aborted && generation === loadGeneration);
+      complete = allPagesComplete && !hasPageError && !controller.signal.aborted;
+      if (generation !== loadGeneration) return;
+      $("[data-activity-filter]").disabled = !complete; $("[data-select-visible]").disabled = !complete;
+      progressLabel.textContent = `${items.length}${total === null ? "" : ` / ${total}`} 个商品 · ${complete ? "完整扫描" : "部分结果"}${queriedAt ? ` · 查询于 ${queriedAt}` : ""}`;
+      progressBar.value = complete ? 100 : progressBar.value;
+      statusText(complete ? `扫描完成，共 ${items.length} 个商品。` : `仅载入 ${items.length} 个商品；全部筛选与全选已禁用。`, complete ? "success" : "warning");
+    } catch (error) {
+      if (generation === loadGeneration && error.name === "AbortError") statusText(`已取消加载，保留 ${items.length} 个已载入商品；“全部”选择仍不可用。`, "warning");
+      else if (generation === loadGeneration) statusText(`活动加载中断，已保留 ${items.length} 个商品：${error.message}`, "error");
+      complete = false; $("[data-activity-filter]").disabled = true; $("[data-select-visible]").disabled = true;
+      aggregateActivities(); renderActivities();
+    } finally {
+      if (generation === loadGeneration) { $("[data-cancel-load]").hidden = true; progressWrap.hidden = false; loadController = null; }
+    }
+  }
+
+  async function loadAccounts() {
+    try {
+      accounts = await api("/api/promotions/accounts"); accountSelect.replaceChildren();
+      accountSelect.append(new Option("选择渠道账号", ""));
+      for (const entry of accounts) accountSelect.append(new Option(text(entry.label, entry.account_key), entry.account_key || entry.key));
+      accountSelect.disabled = accounts.length === 0;
+      statusText(accounts.length ? "请选择账号并刷新活动。" : "当前身份没有可访问的广告账号。", accounts.length ? "info" : "warning");
+      const params = new URLSearchParams(window.location.search); const savedPlan = params.get("plan");
+      if (savedPlan) { await loadPlan(savedPlan); if (account) await loadCatalog(); }
+      else if (accounts.length === 1) { accountSelect.value = accounts[0].account_key || accounts[0].key; account = accounts[0]; await loadCatalog(); }
+    } catch (error) { accountSelect.disabled = true; statusText(`账号加载失败：${error.message}`, "error"); }
+  }
+
+  accountSelect.addEventListener("change", () => {
+    if (loadController) loadController.abort();
+    loadGeneration += 1; planGeneration += 1; plan = null; planPanel.hidden = true; clearPlanUrl();
+    if (confirmDialog.open) confirmDialog.close();
+    selectedItems.clear(); selectedActivity = null; selectedAction = ""; editor.hidden = true;
+    account = accounts.find((entry) => (entry.account_key || entry.key) === accountSelect.value) || null;
+    if (account) loadCatalog();
+  });
+  $("[data-refresh]").addEventListener("click", loadCatalog);
+  $("[data-cancel-load]").addEventListener("click", () => { if (loadController) loadController.abort(); });
+  $("[data-activity-filter]").addEventListener("change", renderActivities);
+  $("[data-select-visible]").addEventListener("click", () => {
+    if (!complete || !selectedActivity) return;
+    for (const item of selectedActivity.products) {
+      const matching = (item.activities || []).find((candidate) => keyId(candidate) === selectedActivity.key) || {};
+      if (!item.error && !matching.error && item.activities_complete !== false && actionList(matching).includes(selectedAction)) selectedItems.add(item.item_id);
+    }
+    renderSelectedItems();
+  });
+  $$('[data-view]').forEach((button) => button.addEventListener("click", () => setView(button.dataset.view)));
+  $("[data-select-items]").addEventListener("change", (event) => { if (!complete) { event.target.checked = false; return; } discardUnconfirmedPlan(); for (const item of selectedActivity.products) { const matching = (item.activities || []).find((candidate) => keyId(candidate) === selectedActivity.key) || {}; if (!event.target.checked) selectedItems.delete(item.item_id); else if (actionList(matching).includes(selectedAction) && !item.error && !matching.error && item.activities_complete !== false) selectedItems.add(item.item_id); } renderSelectedItems(); });
+  $("[data-bulk-mode]").addEventListener("change", () => { discardUnconfirmedPlan(); const mode = $("[data-bulk-mode]").value; $("[data-bulk-value-wrap]").hidden = !["percent", "amount"].includes(mode); $("[data-bulk-value]").setAttribute("aria-label", mode === "percent" ? "原价折扣比例" : "原价减免金额"); });
+  $("[data-bulk-value]").addEventListener("input", () => { discardUnconfirmedPlan(); applyBulkRule(); });
+  editor.addEventListener("input", (event) => { if (event.target.matches("[data-parameter]")) discardUnconfirmedPlan(); });
+  $("[data-action-select]").addEventListener("change", (event) => { discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(selectedActivity.type) || selectedAction === "exit"; renderSelectedItems(); });
+  $("[data-preview]").addEventListener("click", preview);
+  $("[data-clear-selection]").addEventListener("click", () => { selectedItems.clear(); renderSelectedItems(); });
+  $("[data-confirm]").addEventListener("click", confirmPlan);
+  $("[data-dialog-cancel]").addEventListener("click", () => confirmDialog.close());
+  $("[data-dialog-confirm]").addEventListener("click", confirmAndExecute);
+  $("[data-run-next]").addEventListener("click", runSerial);
+  $("[data-reconcile]").addEventListener("click", reconcile);
+
+  loadAccounts();
+}

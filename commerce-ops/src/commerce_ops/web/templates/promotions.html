@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+
+{% block title %}活动中心{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/promotions.css" />{% endblock %}
+
+{% block content %}
+<main class="promotions-page" data-promotions-root>
+  <header class="page-header promotions-header">
+    <div><p class="eyebrow">Mercado Libre · Promociones</p><h1>活动中心</h1>
+      <p class="muted">查看可报名与已参加活动，先预览变更，再由 Admin 明确确认。此页面不会自动增加第二档优惠价。</p></div>
+    <span class="badge badge-neutral">逐项执行 · 可恢复</span>
+  </header>
+
+  <section class="panel promotions-toolbar" aria-label="活动查询条件">
+    <label>渠道账号<select data-account-select><option value="">正在载入账号…</option></select></label>
+    <div class="toolbar-actions"><button class="button button-secondary" type="button" data-refresh>刷新活动</button>
+      <button class="button button-secondary" type="button" data-cancel-load hidden>取消加载</button></div>
+    <p class="promotions-status" data-status role="status" aria-live="polite">正在载入可访问的账号…</p>
+    <div class="load-progress" data-progress hidden><span data-progress-label></span><progress data-progress-bar max="100" value="0"></progress></div>
+  </section>
+
+  <nav class="promotions-tabs" aria-label="活动视图">
+    <button class="button button-secondary" type="button" data-view="available" aria-pressed="true">可报名</button>
+    <button class="button button-secondary" type="button" data-view="joined" aria-pressed="false">已参加</button>
+    <button class="button button-secondary" type="button" data-view="pending" aria-pressed="false">待处理</button>
+    <button class="button button-secondary" type="button" data-view="history" aria-pressed="false">操作记录</button>
+  </nav>
+
+  <section class="panel promotions-list-panel" data-activity-panel>
+    <div class="section-heading"><div><h2 data-list-title>可报名活动</h2><p class="muted" data-list-note>选择活动查看商品及报名规则。</p></div>
+      <div class="list-tools"><label>筛选<select data-activity-filter disabled><option value="all">全部</option><option value="eligible">可报名</option><option value="joined">已参加</option></select></label>
+        <button class="button button-secondary" type="button" data-select-visible disabled>选择活动全部商品</button></div>
+    </div>
+    <div class="table-scroll"><table class="promotions-table" data-activity-table>
+      <thead><tr><th scope="col" class="expander-col"></th><th scope="col">活动</th><th scope="col">类型</th><th scope="col">状态</th><th scope="col">商品数</th><th scope="col">规则 / 时间</th></tr></thead>
+      <tbody data-activities><tr><td colspan="6" class="empty-row">请选择账号并刷新活动。</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel promotion-editor" data-editor hidden>
+    <div class="section-heading"><div><h2 data-selected-promotion>活动商品</h2><p class="muted" data-selected-meta></p></div>
+      <button class="button button-secondary" type="button" data-clear-selection>清除选择</button></div>
+    <div class="bulk-controls" data-bulk-controls>
+      <label>操作<select data-action-select></select></label>
+      <div class="bulk-price-controls" data-bulk-price-controls>
+        <label>批量规则<select data-bulk-mode><option value="keep">保留平台建议 / 当前价格</option><option value="percent">原价折扣比例</option><option value="amount">原价固定减免</option><option value="suggested">采用官方建议</option></select></label>
+        <label data-bulk-value-wrap hidden>折扣值<input type="number" min="1" step="1" data-bulk-value /></label>
+        <span class="muted">CLP 整数；每行仍可单独修改。Meli+ 输入最终优惠价或总折扣价。</span>
+      </div>
+      <button class="button button-primary" type="button" data-preview disabled>预览所选</button>
+    </div>
+    <div class="table-scroll"><table class="promotions-table promotion-items-table">
+      <thead><tr><th scope="col"><input type="checkbox" aria-label="选择所有已载入商品" data-select-items disabled></th><th scope="col" class="product-col">商品</th><th scope="col">原价</th><th scope="col">活动价</th><th scope="col">Meli+ 价</th><th scope="col">平台补贴</th><th scope="col">活动数量</th><th scope="col">拟定价格 / 条件</th><th scope="col">结果</th></tr></thead>
+      <tbody data-promotion-items><tr><td colspan="9" class="empty-row">展开活动查看商品。</td></tr></tbody>
+    </table></div>
+    <p class="muted item-count" data-item-count></p>
+  </section>
+
+  <section class="panel history-panel" data-history-panel hidden><div class="section-heading"><div><h2>活动操作记录</h2><p class="muted">计划及逐商品状态来自持久化操作记录。</p></div></div>
+    <div class="table-scroll"><table class="promotions-table"><thead><tr><th scope="col">计划</th><th scope="col">活动</th><th scope="col">动作</th><th scope="col">状态</th><th scope="col">商品</th><th scope="col">创建时间</th><th scope="col">恢复</th></tr></thead><tbody data-history><tr><td colspan="7" class="empty-row">选择账号查看操作记录。</td></tr></tbody></table></div>
+  </section>
+
+  <section class="panel plan-panel" data-plan-panel hidden aria-live="polite"><div class="section-heading"><div><h2>待处理计划</h2><p class="muted" data-plan-summary></p></div>
+    <div class="plan-actions"><button class="button button-secondary" type="button" data-reconcile hidden>只读对账</button><button class="button button-primary" type="button" data-confirm hidden>Admin 确认执行</button><button class="button button-secondary" type="button" data-run-next hidden>执行下一项</button></div></div>
+    <div class="table-scroll"><table class="promotions-table"><thead><tr><th scope="col">商品</th><th scope="col">原价</th><th scope="col">当前价</th><th scope="col">拟定价格 / 条件</th><th scope="col">状态 / 原因</th></tr></thead><tbody data-plan-rows></tbody></table></div>
+  </section>
+
+  <dialog class="promotion-confirm-dialog" data-confirm-dialog aria-labelledby="confirm-title">
+    <form method="dialog"><button class="dialog-close" aria-label="关闭确认窗口">×</button></form>
+    <h2 id="confirm-title">确认逐项执行</h2><p data-confirm-copy></p>
+    <div class="table-scroll"><table class="promotions-table"><thead><tr><th>商品</th><th>原价 / 当前价</th><th>拟定价格</th><th>数量 / 条件</th><th>补贴</th><th>状态</th></tr></thead><tbody data-confirm-rows></tbody></table></div>
+    <footer><button class="button button-secondary" type="button" data-dialog-cancel>返回检查</button><button class="button button-primary" type="button" data-dialog-confirm>明确确认并执行</button></footer>
+  </dialog>
+</main>
+{% endblock %}
+
+{% block scripts %}<script type="module" src="/static/js/promotions.js"></script>{% endblock %}
