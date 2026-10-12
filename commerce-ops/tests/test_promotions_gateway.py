@@ -157,7 +157,7 @@ def test_inspect_verifies_configured_identity_and_item_ownership():
 ])
 def test_write_uses_fixed_method_path_and_type_specific_contract(kind, action, params, method,
                                                                   expected_body, expected_query):
-    promotion = {"id": "P1", "type": kind, "status": "candidate", "price": 9000,
+    promotion = {"id": "P1", "type": kind, "status": "active" if action == "exit" else "candidate", "price": 9000,
                  "suggested_discounted_price": 9000, "ref_id": "REF1", "offer_id": "OFFER1",
                  "start_date": "2099-10-12T00:00:00Z"}
     routes = default_routes(activities={"results": [promotion]})
@@ -305,6 +305,36 @@ def test_delete_accepts_null_success_body():
     routes[("DELETE", "/seller-promotions/items/MLC123")] = Exchange(None)
     result = gateway(Router(routes)).write(account(), "MLC123", "exit", {"id": "P1", "type": "DEAL"}, {})
     assert result == {"http_status": 200}
+
+
+def test_nested_lightning_stock_shape_is_preserved_safely():
+    stock = {"min": 1, "max": 20, "remaining_stock": 9, "secret": "drop",
+             "bad_min": -1}
+    routes = default_routes(activities={"results": [{"id": "P1", "type": "LIGHTNING",
+                                                       "stock": stock}]})
+    activity = gateway(Router(routes)).inspect(account(), "MLC123")["activities"][0]
+    assert activity["stock"] == {"min": 1, "max": 20, "remaining_stock": 9}
+
+
+@pytest.mark.parametrize("kind", ["SMART", "VOLUME"])
+def test_joined_smart_volume_delete_uses_offer_id_or_offer_ref_but_rejects_candidate(kind):
+    active = {"id": "P1", "type": kind, "status": "active", "ref_id": "OFFER-42"}
+    routes = default_routes(activities={"results": [active]})
+    routes[("DELETE", "/seller-promotions/items/MLC123")] = {}
+    router = Router(routes)
+    result = gateway(router).write(account(), "MLC123", "exit", active, {})
+    assert result["http_status"] == 200
+    call = next(call for call in router.calls if call[0] == "DELETE")
+    assert call[2]["offer_id"] == ["OFFER-42"]
+
+    candidate = {**active, "status": "candidate"}
+    routes = default_routes(activities={"results": [candidate]})
+    router = Router(routes)
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(router).write(account(), "MLC123", "exit", candidate, {})
+    assert error.value.known_no_effect is True
+    assert error.value.safe_code == "offer_id_unavailable"
+    assert not any(call[0] == "DELETE" for call in router.calls)
 
 
 def test_sale_price_failure_keeps_current_price_unknown_and_activity_error_is_not_empty():

@@ -315,7 +315,11 @@ def _parse_activities(payload: object) -> tuple[list[dict[str, Any]], bool]:
         if activity_type is None or not isinstance(activity_type, str):
             raise InvalidStateError("Promotions activity response was invalid", details={"reason": "invalid_activities_response"})
         activity: dict[str, Any] = {key: _safe_value(value) for key, value in row.items()
-                                     if key in _ACTIVITY_FIELDS and key != "boosted_offer"}
+                                     if key in _ACTIVITY_FIELDS and key not in {"boosted_offer", "stock"}}
+        if "stock" in row:
+            stock = _safe_stock(row["stock"])
+            if stock is not None:
+                activity["stock"] = stock
         if activity_type == "PRICE_DISCOUNT" and activity_id in (None, ""):
             activity["id"] = None
         elif activity_id is not None and isinstance(activity_id, (str, int)) and not isinstance(activity_id, bool):
@@ -392,12 +396,12 @@ def _write_request(action: str, kind: str, promotion_id: str | None, activity: d
             params["promotion_id"] = promotion_id
         params["promotion_type"] = kind
         if kind == "VOLUME":
-            offer_id = _safe_id(activity.get("offer_id"))
+            offer_id = _deletion_offer_id(activity)
             if offer_id is None:
                 raise InvalidStateError("VOLUME offer identity is unavailable", details={"reason": "offer_id_unavailable"})
             params["offer_id"] = offer_id
         if kind == "SMART":
-            offer_id = _safe_id(activity.get("offer_id") or activity.get("ref_id"))
+            offer_id = _deletion_offer_id(activity)
             if offer_id is None:
                 raise InvalidStateError("SMART offer identity is unavailable", details={"reason": "offer_id_unavailable"})
             params["offer_id"] = offer_id
@@ -461,6 +465,29 @@ def _safe_value(value: object) -> object:
     if isinstance(value, float):
         return value if value == value and abs(value) != float("inf") else None
     return None
+
+
+def _safe_stock(value: object) -> dict[str, int | float] | int | float | None:
+    if isinstance(value, dict):
+        result: dict[str, int | float] = {}
+        for key in ("min", "max"):
+            candidate = value.get(key)
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
+                result[key] = candidate
+        remaining = value.get("remaining_stock")
+        if (isinstance(remaining, (int, float)) and not isinstance(remaining, bool)
+                and remaining >= 0 and remaining == remaining and abs(remaining) != float("inf")):
+            result["remaining_stock"] = remaining
+        return result or None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _money(value)
+    return None
+
+
+def _deletion_offer_id(activity: dict[str, Any]) -> str | None:
+    if str(activity.get("status", "")).lower() == "candidate":
+        return None
+    return _safe_id(activity.get("offer_id") or activity.get("ref_id"))
 
 
 def _scalar(value: object) -> str | None:
