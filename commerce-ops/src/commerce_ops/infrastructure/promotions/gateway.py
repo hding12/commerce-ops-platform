@@ -139,31 +139,45 @@ class MercadoPromotionsGateway:
 
     def write(self, account: object, item_id: str, action: str, promotion: dict[str, Any],
               parameters: dict[str, Any]) -> dict[str, int]:
-        if action not in {"join", "modify", "exit"}:
-            raise InvalidStateError("unsupported Promotions action", details={"reason": "unsupported_action"})
-        if not isinstance(item_id, str) or not _ITEM_ID.fullmatch(item_id):
-            raise InvalidStateError("item identifier is invalid", details={"reason": "invalid_item_id"})
-        promotion_id, promotion_type = _validate_activity(promotion)
-        values = _validate_parameters(action, promotion_type, parameters)
-        headers = self._headers(account)
-        seller_id = self._seller_identity(account, headers)
-        current = self._inspect_with_headers(account, item_id, seller_id, headers)
-        if current.get("activities_complete") is not True:
-            raise InvalidStateError("item Promotions state is incomplete", details={"reason": "activities_incomplete"})
-        verified = next((row for row in current["activities"]
-                         if _activity_id(row) == promotion_id and row.get("type") == promotion_type), None)
-        if verified is None:
-            raise InvalidStateError("promotion was not verified for this item", details={"reason": "promotion_not_verified"})
-        # Caller data is only an identifier and pre-validated official activity;
-        # write prices and offer references come from current remote state.
-        verified_id, verified_type = _validate_activity(verified)
-        if (verified_id, verified_type) != (promotion_id, promotion_type):
-            raise InvalidStateError("promotion identity changed", details={"reason": "promotion_not_verified"})
-        _verify_activity_fingerprint(promotion, verified)
-        if action == "exit" and promotion_type == "LIGHTNING" and _is_started(verified.get("start_date")):
-            raise InvalidStateError("started LIGHTNING promotion cannot be exited", details={"reason": "promotion_already_started"})
-
-        method, query, body = _write_request(action, promotion_type, promotion_id, verified, values)
+        try:
+            if action not in {"join", "modify", "exit"}:
+                raise InvalidStateError("unsupported Promotions action", details={"reason": "unsupported_action"})
+            if not isinstance(item_id, str) or not _ITEM_ID.fullmatch(item_id):
+                raise InvalidStateError("item identifier is invalid", details={"reason": "invalid_item_id"})
+            promotion_id, promotion_type = _validate_activity(promotion)
+            values = _validate_parameters(action, promotion_type, parameters)
+            headers = self._headers(account)
+            seller_id = self._seller_identity(account, headers)
+            current = self._inspect_with_headers(account, item_id, seller_id, headers)
+            if current.get("activities_complete") is not True:
+                raise InvalidStateError("item Promotions state is incomplete", details={"reason": "activities_incomplete"})
+            matches = [row for row in current["activities"]
+                       if _activity_id(row) == promotion_id and row.get("type") == promotion_type]
+            if not matches:
+                raise InvalidStateError("promotion was not verified for this item", details={"reason": "promotion_not_verified"})
+            if len(matches) != 1:
+                raise InvalidStateError("promotion identity is ambiguous for this item", details={"reason": "promotion_ambiguous"})
+            verified = matches[0]
+            verified_id, verified_type = _validate_activity(verified)
+            if (verified_id, verified_type) != (promotion_id, promotion_type):
+                raise InvalidStateError("promotion identity changed", details={"reason": "promotion_not_verified"})
+            _verify_activity_fingerprint(promotion, verified)
+            if promotion_type == "SMART" and action == "join":
+                expected_quote, current_quote = _money(promotion.get("price")), _money(verified.get("price"))
+                if expected_quote is None or current_quote is None or expected_quote != current_quote:
+                    raise InvalidStateError("official SMART quote changed or is unavailable", details={"reason": "promotion_changed"})
+            if action == "exit" and promotion_type == "LIGHTNING" and _is_started(verified.get("start_date")):
+                raise InvalidStateError("started LIGHTNING promotion cannot be exited", details={"reason": "promotion_already_started"})
+            method, query, body = _write_request(action, promotion_type, promotion_id, verified, values)
+        except PromotionsGatewayError:
+            raise
+        except InvalidStateError as exc:
+            details = getattr(exc, "details", None)
+            reason = details.get("reason") if isinstance(details, dict) else "preflight_failed"
+            status = details.get("http_status") if isinstance(details, dict) else None
+            raise PromotionsGatewayError("Promotions preflight failed", http_status=status if isinstance(status, int) else None,
+                                         reason=reason if isinstance(reason, str) else "preflight_failed",
+                                         known_no_effect=True) from None
         _, status = self._request(method, f"/seller-promotions/items/{item_id}", query, headers,
                                   body=body, is_write=True)
         return {"http_status": status}
@@ -260,6 +274,8 @@ class MercadoPromotionsGateway:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise PromotionsGatewayError("Promotions response was invalid", http_status=status,
                 reason="response_invalid", known_no_effect=False if is_write else True) from None
+        if method == "DELETE" and payload is None:
+            return payload, status
         if not isinstance(payload, (dict, list)):
             raise PromotionsGatewayError("Promotions response was invalid", http_status=status,
                 reason="response_invalid", known_no_effect=False if is_write else True)
@@ -312,6 +328,8 @@ def _parse_activities(payload: object) -> tuple[list[dict[str, Any]], bool]:
         if isinstance(row.get("boosted_offer"), dict):
             activity["boosted_offer"] = {key: _safe_value(value) for key, value in row["boosted_offer"].items()
                                           if key in _SAFE_NESTED_FIELDS}
+        elif isinstance(row.get("boosted_offer"), bool):
+            activity["boosted_offer"] = row["boosted_offer"]
         activities.append(activity)
     paging = payload.get("paging") if isinstance(payload, dict) else None
     has_more = bool(isinstance(paging, dict) and any(
@@ -370,7 +388,7 @@ def _write_request(action: str, kind: str, promotion_id: str | None, activity: d
                    values: dict[str, Any]) -> tuple[str, dict[str, str], dict[str, Any] | None]:
     params = {"app_version": "v2"}
     if action == "exit":
-        if kind != "PRICE_DISCOUNT":
+        if kind not in {"PRICE_DISCOUNT", "LIGHTNING"}:
             params["promotion_id"] = promotion_id
         params["promotion_type"] = kind
         if kind == "VOLUME":
@@ -378,19 +396,22 @@ def _write_request(action: str, kind: str, promotion_id: str | None, activity: d
             if offer_id is None:
                 raise InvalidStateError("VOLUME offer identity is unavailable", details={"reason": "offer_id_unavailable"})
             params["offer_id"] = offer_id
+        if kind == "SMART":
+            offer_id = _safe_id(activity.get("offer_id") or activity.get("ref_id"))
+            if offer_id is None:
+                raise InvalidStateError("SMART offer identity is unavailable", details={"reason": "offer_id_unavailable"})
+            params["offer_id"] = offer_id
         return "DELETE", params, None
     body: dict[str, Any] = {"promotion_type": kind}
-    if kind != "PRICE_DISCOUNT":
+    if kind not in {"PRICE_DISCOUNT", "LIGHTNING"}:
         body["promotion_id"] = promotion_id
     if kind == "SMART":
-        offer = _safe_id(activity.get("ref_id", activity.get("offer_id")))
-        quote = _money(activity.get("suggested_discounted_price"))
+        offer = _safe_id(activity.get("ref_id") or activity.get("offer_id"))
         if offer is None:
             raise InvalidStateError("SMART offer identity is unavailable", details={"reason": "offer_id_unavailable"})
-        if quote is None:
+        if _money(activity.get("price")) is None:
             raise InvalidStateError("official SMART quote is unavailable", details={"reason": "official_quote_unavailable"})
         body["offer_id"] = offer
-        body["deal_price"] = quote
     elif kind == "VOLUME":
         pass
     else:

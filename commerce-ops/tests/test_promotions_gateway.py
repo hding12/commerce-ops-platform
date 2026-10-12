@@ -74,7 +74,7 @@ def test_catalog_scan_uses_scroll_cursor_and_returns_listing_picture_and_safe_va
         ("GET", "/users/me"): {"id": "123456", "site_id": "MLC"},
         ("GET", "/users/123456/items/search"): {"results": ["MLC123"], "scroll_id": "same-cursor", "paging": {"total": 1}},
         ("GET", "/items/MLC123"): item(),
-        ("GET", "/seller-promotions/items/MLC123"): {"results": [{"id": "PROMO1", "type": "DEAL", "status": "candidate", "suggested_discounted_price": 9000, "internal_secret": "omit"}]},
+        ("GET", "/seller-promotions/items/MLC123"): {"results": [{"id": "PROMO1", "type": "DEAL", "status": "candidate", "suggested_discounted_price": 9000, "boosted_offer": True, "internal_secret": "omit"}]},
         ("GET", "/items/MLC123/sale_price"): {"prices": [{"type": "standard", "amount": 11000}]},
     })
     result = gateway(router).catalog(account(), limit=1)
@@ -85,6 +85,7 @@ def test_catalog_scan_uses_scroll_cursor_and_returns_listing_picture_and_safe_va
     assert result["items"][0]["variation_label"] == "Azul · M"
     assert result["items"][0]["variant_count"] == 2
     assert result["items"][0]["activities"][0]["suggested_discounted_price"] == 9000
+    assert result["items"][0]["activities"][0]["boosted_offer"] is True
     assert "internal_secret" not in result["items"][0]["activities"][0]
     call = next(call for call in router.calls if urlsplit(call[1]).path.endswith("items/search"))
     assert call[2] == {"search_type": ["scan"], "limit": ["1"]}
@@ -136,14 +137,15 @@ def test_inspect_verifies_configured_identity_and_item_ownership():
      {"promotion_id": "P1", "promotion_type": "DEAL", "deal_price": 8800}, {}),
     ("DEAL", "exit", {}, "DELETE", None, {"promotion_id": ["P1"], "promotion_type": ["DEAL"]}),
     ("SMART", "join", {}, "POST",
-     {"promotion_id": "P1", "promotion_type": "SMART", "offer_id": "REF1", "deal_price": 9000}, {}),
-    ("SMART", "exit", {}, "DELETE", None, {"promotion_id": ["P1"], "promotion_type": ["SMART"]}),
+     {"promotion_id": "P1", "promotion_type": "SMART", "offer_id": "REF1"}, {}),
+    ("SMART", "exit", {}, "DELETE", None,
+     {"promotion_id": ["P1"], "promotion_type": ["SMART"], "offer_id": ["OFFER1"]}),
     ("VOLUME", "join", {}, "POST", {"promotion_id": "P1", "promotion_type": "VOLUME"}, {}),
     ("VOLUME", "exit", {}, "DELETE", None,
      {"promotion_id": ["P1"], "promotion_type": ["VOLUME"], "offer_id": ["OFFER1"]}),
     ("LIGHTNING", "join", {"deal_price": 9500, "stock": 3}, "POST",
-     {"promotion_id": "P1", "promotion_type": "LIGHTNING", "deal_price": 9500, "stock": 3}, {}),
-    ("LIGHTNING", "exit", {}, "DELETE", None, {"promotion_id": ["P1"], "promotion_type": ["LIGHTNING"]}),
+     {"promotion_type": "LIGHTNING", "deal_price": 9500, "stock": 3}, {}),
+    ("LIGHTNING", "exit", {}, "DELETE", None, {"promotion_type": ["LIGHTNING"]}),
     ("PRICE_DISCOUNT", "join", {"deal_price": 8000, "top_deal_price": 7500,
                                   "start_date": "2026-10-12T00:00:00-03:00",
                                   "finish_date": "2026-10-13T00:00:00-03:00"}, "POST",
@@ -155,7 +157,7 @@ def test_inspect_verifies_configured_identity_and_item_ownership():
 ])
 def test_write_uses_fixed_method_path_and_type_specific_contract(kind, action, params, method,
                                                                   expected_body, expected_query):
-    promotion = {"id": "P1", "type": kind, "status": "candidate",
+    promotion = {"id": "P1", "type": kind, "status": "candidate", "price": 9000,
                  "suggested_discounted_price": 9000, "ref_id": "REF1", "offer_id": "OFFER1",
                  "start_date": "2099-10-12T00:00:00Z"}
     routes = default_routes(activities={"results": [promotion]})
@@ -177,37 +179,44 @@ def test_write_uses_fixed_method_path_and_type_specific_contract(kind, action, p
 
 def test_smart_quote_and_offer_are_taken_from_verified_remote_activity():
     activity = {"id": "P1", "type": "SMART", "status": "candidate",
-                "suggested_discounted_price": 9250, "ref_id": "OFFICIAL_REF"}
+                "price": 9250, "suggested_discounted_price": 1000, "ref_id": "OFFICIAL_REF"}
     routes = default_routes(activities={"results": [activity]})
     routes[("POST", "/seller-promotions/items/MLC123")] = {}
     router = Router(routes)
-    gateway(router).write(account(), "MLC123", "join", {"id": "P1", "type": "SMART"}, {})
+    gateway(router).write(account(), "MLC123", "join", {"id": "P1", "type": "SMART", "price": 9250}, {})
     call = next(call for call in router.calls if call[0] == "POST")
     assert call[3]["offer_id"] == "OFFICIAL_REF"
-    assert call[3]["deal_price"] == 9250
+    assert "deal_price" not in call[3]
+    assert set(call[3]) == {"promotion_id", "promotion_type", "offer_id"}
 
 
 def test_write_refuses_incomplete_activity_state_and_started_lightning_exit():
     incomplete = {"results": [{"id": "P1", "type": "DEAL"}], "paging": {"total": 2}}
     router = Router(default_routes(activities=incomplete))
-    with pytest.raises(InvalidStateError, match="incomplete"):
+    with pytest.raises(PromotionsGatewayError) as error:
         gateway(router).write(account(), "MLC123", "join", {"id": "P1", "type": "DEAL"}, {"deal_price": 9000})
+    assert error.value.safe_code == "activities_incomplete"
+    assert error.value.known_no_effect is True
     assert not any(call[0] in {"POST", "PUT", "DELETE"} for call in router.calls)
 
     started = {"results": [{"id": "P1", "type": "LIGHTNING", "start_date": "2020-01-01T00:00:00Z"}]}
     router = Router(default_routes(activities=started))
-    with pytest.raises(InvalidStateError, match="cannot be exited"):
+    with pytest.raises(PromotionsGatewayError) as error:
         gateway(router).write(account(), "MLC123", "exit", {"id": "P1", "type": "LIGHTNING"}, {})
+    assert error.value.known_no_effect is True
+    assert error.value.safe_code == "promotion_already_started"
     assert not any(call[0] == "DELETE" for call in router.calls)
 
 
 def test_write_refuses_activity_fingerprint_drift_and_price_discount_null_id_is_supported():
     before = {"id": "P1", "type": "SMART", "status": "candidate",
-              "suggested_discounted_price": 9250, "ref_id": "OLD_REF"}
-    after = {**before, "suggested_discounted_price": 9000, "ref_id": "NEW_REF"}
+              "price": 9250, "ref_id": "OLD_REF"}
+    after = {**before, "price": 9000, "ref_id": "NEW_REF"}
     router = Router(default_routes(activities={"results": [after]}))
-    with pytest.raises(InvalidStateError, match="conditions changed"):
+    with pytest.raises(PromotionsGatewayError) as error:
         gateway(router).write(account(), "MLC123", "join", before, {})
+    assert error.value.safe_code == "promotion_changed"
+    assert error.value.known_no_effect is True
     assert not any(call[0] == "POST" for call in router.calls)
 
     routes = default_routes(activities={"results": [{"id": None, "type": "PRICE_DISCOUNT"}]})
@@ -278,6 +287,24 @@ def test_http_408_write_response_is_unknown():
     with pytest.raises(PromotionsGatewayError) as error:
         gateway(Router(routes)).write(account(), "MLC123", "join", {"id": "P1", "type": "DEAL"}, {"deal_price": 9000})
     assert error.value.known_no_effect is False
+
+
+def test_duplicate_matching_activities_are_rejected_and_preflight_is_known_no_effect():
+    routes = default_routes(activities={"results": [
+        {"id": "P1", "type": "DEAL"}, {"id": "P1", "type": "DEAL"}]})
+    router = Router(routes)
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(router).write(account(), "MLC123", "join", {"id": "P1", "type": "DEAL"}, {"deal_price": 9000})
+    assert error.value.known_no_effect is True
+    assert error.value.safe_code == "promotion_ambiguous"
+    assert not any(call[0] in {"POST", "PUT", "DELETE"} for call in router.calls)
+
+
+def test_delete_accepts_null_success_body():
+    routes = default_routes(activities={"results": [{"id": "P1", "type": "DEAL"}]})
+    routes[("DELETE", "/seller-promotions/items/MLC123")] = Exchange(None)
+    result = gateway(Router(routes)).write(account(), "MLC123", "exit", {"id": "P1", "type": "DEAL"}, {})
+    assert result == {"http_status": 200}
 
 
 def test_sale_price_failure_keeps_current_price_unknown_and_activity_error_is_not_empty():
