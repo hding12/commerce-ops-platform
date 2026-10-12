@@ -1,8 +1,13 @@
 """SQLite persistence for promotion plans; no platform/network access."""
 
 from __future__ import annotations
+import fcntl
+import hashlib
 import json, sqlite3
+import os
+from contextlib import contextmanager
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
@@ -31,6 +36,36 @@ class SQLitePromotionsRepository:
                 details={"field": "database", "reason": "invalid_type"},
             )
         self._database = database
+
+    @contextmanager
+    def execution_guard(self, plan_id: str):
+        """Hold one non-blocking, cross-process lock for a plan's external work."""
+        if not isinstance(plan_id, str) or not plan_id:
+            raise InvalidArgumentError(
+                "promotion plan identity is invalid",
+                details={"field": "plan_id", "reason": "invalid_value"},
+            )
+        lock_dir = Path(self._database.path).absolute().parent / "promotions-locks"
+        lock_name = hashlib.sha256(plan_id.encode("utf-8")).hexdigest()
+        lock_path = lock_dir / lock_name
+        try:
+            lock_dir.mkdir(mode=0o700, exist_ok=True)
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise _storage_error() from exc
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ConflictError(
+                    "Promotion plan is already being processed",
+                    details={"reason": "execution_in_progress"},
+                ) from exc
+            except OSError as exc:
+                raise _storage_error() from exc
+            yield
+        finally:
+            os.close(descriptor)
 
     def save_plan(
         self,

@@ -1,4 +1,8 @@
 from datetime import datetime, timezone
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -118,6 +122,46 @@ def test_idempotent_preview_and_claim_lock_until_explicit_success(tmp_path):
     )
     assert result["rows"][0]["state"] == "SUCCEEDED"
     assert "promotions.preview" in gate.actions and "promotions.result" in gate.actions
+
+
+def test_execution_guard_releases_after_exception(tmp_path):
+    repo = SQLitePromotionsRepository(setup_db(tmp_path))
+
+    with pytest.raises(RuntimeError):
+        with repo.execution_guard("plan-guard"):
+            raise RuntimeError("synthetic failure")
+
+    with repo.execution_guard("plan-guard"):
+        pass
+
+
+def test_execution_guard_is_exclusive_across_processes(tmp_path):
+    db = setup_db(tmp_path)
+    repo = SQLitePromotionsRepository(db)
+    script = """
+import sys
+from commerce_ops.application.contracts.errors import ConflictError
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+from commerce_ops.infrastructure.sqlite.promotions_repository import SQLitePromotionsRepository
+
+repo = SQLitePromotionsRepository(SQLiteDatabase(sys.argv[1]))
+try:
+    with repo.execution_guard(sys.argv[2]):
+        print('acquired')
+except ConflictError as exc:
+    print(exc.details['reason'])
+"""
+
+    with repo.execution_guard("plan-cross-process"):
+        result = subprocess.run(
+            [sys.executable, "-c", script, db.path, "plan-cross-process"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "execution_in_progress"
 
 
 def test_idempotency_conflict_and_cas(tmp_path):
@@ -430,6 +474,59 @@ def test_timeout_window_expiry_before_write_makes_row_stale(tmp_path):
     result = svc.execute_next(admin, plan["plan_id"])
     assert result["rows"][0]["state"] == "STALE"
     assert gateway.write_calls == 0
+
+
+def test_active_write_excludes_reconcile_until_worker_finishes(tmp_path):
+    class BlockingGateway(RuntimeGateway):
+        def __init__(self):
+            super().__init__("success")
+            self.write_started = Event()
+            self.finish_write = Event()
+            self.inspect_calls = 0
+
+        def inspect(self, account, item_id):
+            self.inspect_calls += 1
+            return super().inspect(account, item_id)
+
+        def write(self, account, item_id, action, promotion, parameters):
+            self.write_calls += 1
+            self.write_started.set()
+            if not self.finish_write.wait(timeout=5):
+                raise TimeoutError("test write wait timed out")
+            self.activity.update(
+                status="started", price=parameters["deal_price"],
+                top_deal_price=parameters.get("top_deal_price"),
+            )
+            return {"http_status": 200}
+
+    gateway = BlockingGateway()
+    svc, repo, _, admin = runtime_service(tmp_path, gateway)
+    plan = create_plan(svc, admin)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(svc.execute_next, admin, plan["plan_id"])
+        assert gateway.write_started.wait(timeout=3)
+        inspections_before_reconcile = gateway.inspect_calls
+
+        with pytest.raises(ConflictError) as error:
+            svc.reconcile(admin, plan["plan_id"])
+
+        assert error.value.details["reason"] == "execution_in_progress"
+        assert gateway.inspect_calls == inspections_before_reconcile
+        conn = repo._database.connect()
+        try:
+            lock = conn.execute(
+                "SELECT state FROM promotions_item_locks WHERE plan_id=?",
+                (plan["plan_id"],),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert lock is not None and lock["state"] == "SENDING"
+
+        gateway.finish_write.set()
+        completed = running.result(timeout=5)
+
+    assert completed["rows"][0]["state"] == "SUCCEEDED"
 
 
 @pytest.mark.parametrize(

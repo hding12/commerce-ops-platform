@@ -1,6 +1,6 @@
 """Ports for promotion persistence and Mercado gateway."""
 
-from typing import Any, Protocol
+from typing import Any, ContextManager, Protocol
 
 
 class PromotionsGateway(Protocol):
@@ -19,6 +19,8 @@ class PromotionsGateway(Protocol):
 
 
 class PromotionsStore(Protocol):
+    def execution_guard(self, plan_id: str) -> ContextManager[None]: ...
+
     def save_plan(
         self,
         context: Any,

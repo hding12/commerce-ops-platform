@@ -124,6 +124,7 @@ class PromotionsService:
                     "save_plan",
                     "get_plan",
                     "list_history",
+                    "execution_guard",
                     "confirm_plan",
                     "claim_next",
                     "finish_row",
@@ -394,6 +395,15 @@ class PromotionsService:
         plan = self._plan(plan_id)
         self._authorize(ctx, plan["account_key"], "execute")
         self._write_gate.require_write_allowed(ctx, "promotions.execute")
+        with self._store.execution_guard(plan_id):
+            return self._execute_next_locked(ctx, plan_id)
+
+    def _execute_next_locked(
+        self, ctx: ExecutionContext, plan_id: str
+    ) -> dict[str, Any]:
+        plan = self._plan(plan_id)
+        self._authorize(ctx, plan["account_key"], "execute")
+        self._write_gate.require_write_allowed(ctx, "promotions.execute")
         claim = self._store.claim_next(
             ctx, plan_id, now=self._now().isoformat(), write_gate=self._write_gate
         )
@@ -555,6 +565,13 @@ class PromotionsService:
             )
 
     def reconcile(self, ctx: ExecutionContext, plan_id: str) -> dict[str, Any]:
+        plan = self._plan(plan_id)
+        self._authorize(ctx, plan["account_key"], "execute")
+        self._write_gate.require_write_allowed(ctx, "promotions.reconcile")
+        with self._store.execution_guard(plan_id):
+            return self._reconcile_locked(ctx, plan_id)
+
+    def _reconcile_locked(self, ctx: ExecutionContext, plan_id: str) -> dict[str, Any]:
         plan = self._plan(plan_id)
         self._authorize(ctx, plan["account_key"], "execute")
         self._write_gate.require_write_allowed(ctx, "promotions.reconcile")

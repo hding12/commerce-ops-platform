@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+from contextlib import contextmanager
+from threading import Lock
 
 import pytest
 
@@ -8,7 +10,7 @@ from commerce_ops.application.channel.accounts import (
     ChannelAccountStatus,
 )
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
-from commerce_ops.application.contracts.errors import InvalidArgumentError
+from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError
 from commerce_ops.application.promotions.service import PromotionsService
 
 
@@ -74,6 +76,19 @@ class Gateway:
 class Store:
     def __init__(self):
         self.plans = {}
+        self._execution_lock = Lock()
+
+    @contextmanager
+    def execution_guard(self, plan_id):
+        if not self._execution_lock.acquire(blocking=False):
+            raise ConflictError(
+                "Promotion plan is already being processed",
+                details={"reason": "execution_in_progress"},
+            )
+        try:
+            yield
+        finally:
+            self._execution_lock.release()
 
     def save_plan(self, context, plan, **kwargs):
         self.plans[plan["plan_id"]] = plan
