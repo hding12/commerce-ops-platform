@@ -83,6 +83,16 @@ def _service(*, sales=None, sales_result=None, snapshots=None, listings=None):
     return service, repository
 
 
+def test_sales_dates_follow_chile_day_and_packaging_is_confirmed_only():
+    service, repo = _service(sales=_Sales([{"channel_account_key": "a"}]),
+                             listings={"a": [_listing("l1", "a", _member())]})
+    service._packaging = SimpleNamespace(get_confirmed_member_packaging=lambda *args: {"units_per_sale": 3})
+    result = service.catalog(ExecutionContext("editor", Source.WEB), "a")
+    assert repo.calls == [("a", "2026-09-12", "2026-10-11")]
+    assert result["rows"][0]["units_per_sale"] == 3
+    assert result["rows"][0]["packaging_name"] == "3 件套"
+
+
 def test_catalog_keeps_account_scope_and_only_uses_confirmed_listing_rows():
     listing_a = _listing("l1", "a", _member())
     listing_b = _listing("l2", "b", _member("m2", variant="v2"))

@@ -1,0 +1,92 @@
+"""店铺库存窄入口；数量操作不联动本地实物账。"""
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, ConfigDict, Field
+from commerce_ops.application.contracts import ExecutionContext, ConfigurationError
+from ..deps import web_execution_context
+
+
+@runtime_checkable
+class ChannelStockProtocol(Protocol):
+    def read(self, ctx, account_key, targets): ...
+    def preview(self, ctx, account_key, targets, reason): ...
+    def confirm(self, ctx, account_key, plan_id, expected_version): ...
+    def get(self, ctx, account_key, plan_id): ...
+    def list(self, ctx, account_key, limit=50): ...
+    def reconcile(self, ctx, account_key, plan_id): ...
+
+
+@runtime_checkable
+class ChannelStockCatalogProtocol(Protocol):
+    def accounts(self, ctx): ...
+    def catalog(self, ctx, account_key): ...
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _Target(_Body):
+    item_id: str = Field(pattern=r"^MLC[0-9]{1,24}$")
+    variation_id: str | None = Field(default=None, pattern=r"^[0-9]{1,24}$")
+
+
+class _Read(_Body):
+    targets: list[_Target] = Field(min_length=1, max_length=100)
+
+
+class _Quantity(_Target):
+    quantity: int = Field(ge=0, le=2147483647)
+    expected_quantity: int = Field(ge=0, le=2147483647)
+
+
+class _Preview(_Body):
+    targets: list[_Quantity] = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class _Confirm(_Body):
+    expected_version: int = Field(ge=1)
+
+
+def create_channel_inventory_router(catalog, service):
+    if not isinstance(service, ChannelStockProtocol) or not isinstance(catalog, ChannelStockCatalogProtocol):
+        raise ConfigurationError("Channel stock services are unavailable", details={"reason": "dependency_invalid"})
+    router = APIRouter(prefix="/api/v1/channel/inventory")
+
+    @router.get("/accounts")
+    def accounts(ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": catalog.accounts(ctx)}
+
+    @router.get("/accounts/{account_key}/catalog")
+    def listings(account_key: str, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": catalog.catalog(ctx, account_key)}
+
+    @router.post("/accounts/{account_key}/read")
+    def read(account_key: str, body: _Read, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": service.read(ctx, account_key, [row.model_dump() for row in body.targets])}
+
+    @router.post("/accounts/{account_key}/preview")
+    def preview(account_key: str, body: _Preview, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": service.preview(ctx, account_key, [row.model_dump() for row in body.targets], body.reason)}
+
+    @router.get("/accounts/{account_key}/plans")
+    def history(account_key: str, ctx: ExecutionContext = Depends(web_execution_context)):
+        result = service.list(ctx, account_key)
+        return {"data": result if isinstance(result, dict) else {"plans": result}}
+
+    @router.get("/accounts/{account_key}/plans/{plan_id}")
+    def plan(account_key: str, plan_id: str, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": service.get(ctx, account_key, plan_id)}
+
+    @router.post("/accounts/{account_key}/plans/{plan_id}/confirm")
+    def confirm(account_key: str, plan_id: str, body: _Confirm, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": service.confirm(ctx, account_key, plan_id, body.expected_version)}
+
+    @router.post("/accounts/{account_key}/plans/{plan_id}/reconcile")
+    def reconcile(account_key: str, plan_id: str, body: _Body, ctx: ExecutionContext = Depends(web_execution_context)):
+        return {"data": service.reconcile(ctx, account_key, plan_id)}
+
+    return router

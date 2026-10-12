@@ -373,7 +373,7 @@ def _check_source_db_directory(db_path: str) -> None:
     except OSError as exc:
         raise _internal_storage() from exc
     process_lock_names = ("worker-process.lock", "sales-sync.lock")
-    allowed = {DB_FILENAME, DB_LOCK_FILENAME, *process_lock_names, "promotions-locks"}
+    allowed = {DB_FILENAME, DB_LOCK_FILENAME, *process_lock_names, "promotions-locks", "direct-stock-locks"}
     for name in names:
         if name.startswith(DB_FILENAME) and name[len(DB_FILENAME):] in DB_SIDECAR_SUFFIXES:
             _blocked(
@@ -386,6 +386,7 @@ def _check_source_db_directory(db_path: str) -> None:
                 "the source db directory carries unexpected content",
             )
     _check_promotions_lock_directory(os.path.join(directory, "promotions-locks"))
+    _check_promotions_lock_directory(os.path.join(directory, "direct-stock-locks"))
     for lock_name in process_lock_names:
         lock_kind = _ls_kind(os.path.join(directory, lock_name))
         if lock_kind not in ("missing", "file"):

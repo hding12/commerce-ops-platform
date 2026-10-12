@@ -53,3 +53,5 @@
 2026-10-11 固定组合扩展允许同商品跨款式、颜色、尺码，整包媒体独立于组件。Application/渠道/订单使用版本化组成与独立销售身份；所有组件占用和扣库原子完成，保留 UNKNOWN、历史成本及幂等。界面与机器复用包装能力，不伪造实物 SKU。见 [合同](../plans/2026-10-11-fixed-bundles.md)。
 
 2026-10-12 活动模块采用 Application 统一的账号授权、预览、Admin 确认与逐项执行，SQLite 保存计划及操作审计，渠道 Adapter 固定 API 路径。UNKNOWN 只回读核对，旧机器凭证不扩权。见 [活动实施合同](../plans/promotions/2026-10-12-module-implementation.md)。
+
+2026-10-12 用户批准独立渠道库存页面直接修改店铺可售数量，暂不联动本地库存/占用。专用 Application 窄服务保留预览、Publisher/Admin 确认、数量复核、幂等、审计及 UNKNOWN；不调用本地库存分配确认，不扩旧机器 scope。见 [合同](../plans/2026-10-12-channel-inventory.md)。

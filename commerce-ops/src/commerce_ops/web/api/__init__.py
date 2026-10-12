@@ -181,6 +181,8 @@ class InventoryApiServices:
     product_workspace_query: ProductWorkspaceQueryProtocol
     clock: InventoryClockProtocol | None = None
     distributions: object | None = None
+    channel_stock_catalog: object | None = None
+    channel_stock: object | None = None
 
 
 __all__ = [

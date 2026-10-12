@@ -11,6 +11,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
+from concurrent.futures import ThreadPoolExecutor
 
 _ROOT = "https://api.mercadolibre.com"
 _ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
@@ -34,8 +35,46 @@ class MercadoDirectStockGateway:
              variation_id: str | None = None) -> dict[str, Any]:
         return self._read(account, item_id, variation_id, include_item=False)
 
+    def read_many(self, account: object, targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """一次只读请求内复用卖家身份及同 Listing 响应，不跨请求缓存库存。"""
+        if not isinstance(targets, list) or not 1 <= len(targets) <= 100:
+            raise ValueError("invalid stock read batch")
+        if any(_validate_request(account, row.get("item_id"), row.get("variation_id")) for row in targets):
+            return [self.read(account, row.get("item_id"), row.get("variation_id")) for row in targets]
+        try:
+            headers = self._headers(account)
+            seller, user = self._seller_identity(account, headers)
+        except Exception:
+            return [self._unavailable(row) for row in targets]
+        groups: dict[str, list[tuple[int, dict]]] = {}
+        for index, row in enumerate(targets):
+            groups.setdefault(row["item_id"], []).append((index, row))
+
+        def inspect(group):
+            item_id, entries = group
+            try:
+                item, _ = self._request("GET", f"/items/{item_id}", {}, headers)
+            except Exception:
+                return [(index, self._unavailable(row)) for index, row in entries]
+            return [(index, self._read(account, item_id, row.get("variation_id"),
+                    include_item=False, preload=(headers, seller, user, item))) for index, row in entries]
+
+        results: list[dict | None] = [None] * len(targets)
+        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as pool:
+            for rows in pool.map(inspect, groups.items()):
+                for index, row in rows:
+                    results[index] = row
+        return results
+
+    @staticmethod
+    def _unavailable(row):
+        return {"item_id": row["item_id"], "variation_id": row.get("variation_id"),
+                "quantity": None, "can_write": False, "reason": "read_failed",
+                "observed_at": _now(), "fingerprint": None, "stock_identity": None,
+                "listing_status": None, "title": None, "thumbnail": None, "family_id": None, "label": None}
+
     def _read(self, account: object, item_id: str,
-              variation_id: str | None, *, include_item: bool) -> dict[str, Any]:
+              variation_id: str | None, *, include_item: bool, preload=None) -> dict[str, Any]:
         observed_at = _now()
         result: dict[str, Any] = {
             "item_id": item_id if isinstance(item_id, str) else None,
@@ -50,15 +89,19 @@ class MercadoDirectStockGateway:
             "title": None,
             "thumbnail": None,
             "family_id": None,
+            "label": None,
         }
         reason = _validate_request(account, item_id, variation_id)
         if reason:
             result["reason"] = reason
             return result
         try:
-            headers = self._headers(account)
-            seller_id, user = self._seller_identity(account, headers)
-            item, _ = self._request("GET", f"/items/{item_id}", {}, headers)
+            if preload is None:
+                headers = self._headers(account)
+                seller_id, user = self._seller_identity(account, headers)
+                item, _ = self._request("GET", f"/items/{item_id}", {}, headers)
+            else:
+                headers, seller_id, user, item = preload
             if not _owned_mlc_item(item, item_id, seller_id):
                 result["reason"] = "item_identity_mismatch"
                 return result
@@ -94,12 +137,13 @@ class MercadoDirectStockGateway:
                 fingerprint=_fingerprint(fingerprint_data),
                 stock_identity=_fingerprint({
                     "seller_id": seller_id, "site_id": "MLC", "item_id": item_id,
-                    "variation_id": variation_id, "stock_model": stock_model,
+                    "variation_id": variation_id,
                 }),
                 listing_status=_safe_text(item.get("status")),
                 title=_safe_text(item.get("title"), limit=512),
                 thumbnail=_thumbnail_for(item, variation_id),
                 family_id=_safe_id(item.get("family_id")),
+                label=_variation_label(stock_row) if variation_id is not None else None,
                 reason=model_reason,
                 can_write=model_reason is None,
             )
@@ -201,10 +245,25 @@ class MercadoDirectStockGateway:
                      seller_id: str, headers: dict[str, str],
                      variation_id: str | None) -> tuple[str, str | None]:
         tags = set(_string_list(user.get("tags")))
+        item_tags = set(_string_list(item.get("tags")))
         shipping = item.get("shipping") if isinstance(item.get("shipping"), dict) else {}
         logistic_type = shipping.get("logistic_type")
-        if "warehouse_management" in tags or "multiwarehouse" in tags:
+        if not isinstance(logistic_type, str) or not logistic_type:
+            return "unknown", "stock_model_unavailable"
+        if not isinstance(user.get("tags"), list):
+            return "unknown", "stock_model_unavailable"
+        if logistic_type in {"fulfillment", "self_service_fulfillment"}:
+            return "full", "full_stock_read_only"
+        if ({"warehouse_management", "multiwarehouse"} & (tags | item_tags)):
             return "warehouse", "warehouse_stock_read_only"
+        sub_status = item.get("sub_status")
+        if not isinstance(sub_status, list) or any(status != "out_of_stock" for status in sub_status):
+            return "restricted", "listing_not_writable"
+        variations = item.get("variations", [])
+        variation_ids = _variation_ids(variations)
+        if (variation_ids is None or "invalid_variation_list" in variation_ids
+                or len(variation_ids) != len(set(variation_ids))):
+            return "unknown", "stock_model_unavailable"
         if item.get("bundle") or "bundle" in set(_string_list(item.get("tags"))):
             return "bundle", "bundle_stock_read_only"
         if item.get("stock_locations"):
@@ -380,7 +439,17 @@ def _safe_text(value: object, *, limit: int = 160) -> str | None:
     return normalized[:limit] or None
 
 
+def _variation_label(row: dict[str, Any]) -> str | None:
+    attributes = row.get("attribute_combinations")
+    if not isinstance(attributes, list):
+        return None
+    values = [_safe_text(attr.get("value_name")) for attr in attributes if isinstance(attr, dict)]
+    return " / ".join(value for value in values if value)[:300] or None
+
+
 def _safe_id(value: object) -> str | None:
+    if type(value) is int and value >= 0:
+        value = str(value)
     if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
         return value
     return None

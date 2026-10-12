@@ -4,16 +4,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from commerce_ops.application.contracts import ExecutionContext, utc_now
-from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import CommerceOpsError, InvalidArgumentError, PermissionDeniedError
 
 
 class ChannelInventoryCatalogService:
     """Project local confirmed listings, latest observations and safe sales totals."""
 
     def __init__(self, *, query: object, snapshots: object, sales: object | None,
-                 sales_repository: object, clock: Callable[[], datetime] = utc_now) -> None:
+                 sales_repository: object, clock: Callable[[], datetime] = utc_now,
+                 packaging: object | None = None) -> None:
         for dependency, names in ((query, ("list_accounts", "get_account", "list_listings_for_account")),
                                   (snapshots, ("get",)),
                                   (sales_repository, ("sales_by_item_variation",))):
@@ -27,6 +29,7 @@ class ChannelInventoryCatalogService:
             raise InvalidArgumentError("Channel inventory clock is invalid", details={"reason": "dependency_invalid"})
         self._query, self._snapshots, self._sales = query, snapshots, sales
         self._sales_repository, self._clock = sales_repository, clock
+        self._packaging = packaging
 
     def accounts(self, context: ExecutionContext) -> dict[str, Any]:
         rows = self._query.list_accounts(context)
@@ -43,7 +46,7 @@ class ChannelInventoryCatalogService:
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise InvalidArgumentError("Channel inventory clock must return an aware datetime",
                                        details={"reason": "invalid_clock"})
-        today = now.astimezone(timezone.utc).date()
+        today = now.astimezone(ZoneInfo("America/Santiago")).date()
         until = today.isoformat()
         since = (today - timedelta(days=29)).isoformat()
         aggregate = (self._sales_repository.sales_by_item_variation(account_key, since=since, until=until)
@@ -62,6 +65,15 @@ class ChannelInventoryCatalogService:
                 variation_key = str(variant) if variant is not None else ""
                 thumb = _snapshot_thumbnail(values, variation_key)
                 total_units = sum(component.quantity for component in member.components)
+                units = total_units if member.packaging_kind == "fixed_bundle" else None
+                if member.packaging_kind != "fixed_bundle" and self._packaging is not None:
+                    try:
+                        facts = self._packaging.get_confirmed_member_packaging(account_key, listing.listing_key, member.member_key)
+                    except CommerceOpsError:
+                        facts = None
+                    candidate = facts.get("units_per_sale") if isinstance(facts, Mapping) else None
+                    if type(candidate) is int and candidate > 0:
+                        units = candidate
                 rows.append({
                     "row_key": f"{listing.listing_key}:{member.member_key}",
                     "product_key": listing.product_key,
@@ -70,11 +82,9 @@ class ChannelInventoryCatalogService:
                     "external_listing_id": listing.external_listing_id,
                     "external_member_id": variant,
                     "internal_sku": member.internal_sku,
-                    # Ordinary SKU members do not carry a confirmed packaging snapshot
-                    # on ChannelListing. Only fixed bundles have immutable components
-                    # on this DTO, so leave other packaging facts unknown.
                     "packaging_kind": (member.packaging_kind
-                                       if member.packaging_kind == "fixed_bundle" else None),
+                                       if member.packaging_kind == "fixed_bundle" else
+                                       "same_sku" if units is not None else None),
                     "family_id": _snapshot_value(values, "family_id"),
                     "title": _snapshot_value(values, "title"),
                     "label": _snapshot_label(values, variation_key),
@@ -85,8 +95,8 @@ class ChannelInventoryCatalogService:
                                            if sales_allowed and complete else None),
                     "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
                     "sales_complete": complete if sales_allowed else False,
-                    "packaging_name": member.packaging_name,
-                    "units_per_sale": total_units if member.packaging_kind == "fixed_bundle" else None,
+                    "packaging_name": member.packaging_name or (f"{units} 件套" if units and units > 1 else "单件" if units == 1 else None),
+                    "units_per_sale": units,
                     "target_kind": "fixed_bundle" if member.packaging_kind == "fixed_bundle" else "sku",
                     "bundle_components": ([{"internal_sku": component.internal_sku,
                                              "quantity_per_set": component.quantity}

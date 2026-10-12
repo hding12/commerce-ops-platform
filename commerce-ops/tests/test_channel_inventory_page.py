@@ -35,7 +35,7 @@ def test_channel_inventory_page_shell_and_role_capabilities() -> None:
     html = response.text
     for value in (
         'data-channel-page="inventory"', 'id="ci-account"', 'id="ci-rows"',
-        "近 30 日销量", "仅修改店铺库存，本地库存不变", "每个销售项目标数量",
+        "近 30 日销量", "仅修改店铺库存，本地库存不变", "每个销售项目的目标数量",
         'name="app-can-write" content="1"',
     ):
         assert value in html

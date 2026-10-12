@@ -29,7 +29,7 @@
 
     <aside class="ci-scope-note" role="note">
       <span aria-hidden="true">店</span>
-      <p><strong>仅修改店铺库存，本地库存不变。</strong>数量按每个销售项目标数量填写；包装按件、按套显示。</p>
+      <p><strong>仅修改店铺库存，本地库存不变。</strong>数量按每个销售项目的目标数量填写；包装按件、按套显示。</p>
     </aside>
 
     <section class="ci-summary" aria-label="当前账号概况">
@@ -86,7 +86,7 @@
       </div>
 
       <section id="ci-edit-dock" class="ci-edit-dock" aria-label="批量设定店铺库存" hidden>
-        <div><strong>设定目标</strong><span class="muted">每个销售项目标数量（件/套），不增加数量。</span></div>
+        <div><strong>设定目标</strong><span class="muted">每个销售项目的目标数量（件/套），不是在原数量上累加。</span></div>
         <label>统一数量
           <input id="ci-bulk-quantity" type="number" min="0" step="1" inputmode="numeric" disabled />
         </label>
@@ -103,6 +103,7 @@
         <p id="ci-plan-message" class="muted"></p>
         <div id="ci-plan-rows" class="ci-plan-rows"></div>
         <div class="ci-plan-actions">
+          <label id="ci-confirm-ack-wrap" hidden><input id="ci-confirm-ack" type="checkbox">我已核对以上目标数量，确认修改店铺库存</label>
           <button id="ci-confirm" class="button" type="button" hidden>确认同步到店铺</button>
           <button id="ci-check-plan" class="button button-ghost" type="button" hidden>查询执行状态</button>
           <button id="ci-reconcile-plan" class="button button-ghost" type="button" hidden>核对未决结果</button>

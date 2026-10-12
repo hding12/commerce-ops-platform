@@ -48,6 +48,7 @@ const salesOf = (row) => {
   return Number.isFinite(value) && value >= 0 ? value : null;
 };
 const writable = (row) => row?.channel_inventory?.can_write === true
+  && row?.channel_inventory?.pending !== true
   && quantityOf(row) !== null && Boolean(token(row.external_listing_id));
 const deleted = (row) => row?.deleted === true
   || [row?.lifecycle_status, row?.channel_inventory?.listing_status, row?.listing_status]
@@ -73,6 +74,16 @@ export function sortCatalogRows(rows, sort = "sales") {
     if (as === null || bs === null) return as === bs ? 0 : as === null ? 1 : -1;
     return bs - as || text(a.title).localeCompare(text(b.title), "zh");
   });
+}
+
+export function salesItemLabel(row) {
+  const title = text(row?.channel_inventory?.title || row?.title || row?.internal_sku || "销售项目");
+  const label = text(row?.channel_inventory?.label || row?.label);
+  return label && label !== title ? `${title} · ${label}` : title;
+}
+
+export function catalogFilters(checks, query, modifiedKeys) {
+  return { ...checks, query, modified: checks.modified ? modifiedKeys : null };
 }
 
 export function filterCatalogRows(rows, filters = {}) {
@@ -363,7 +374,9 @@ function appendIdentityCell(cell, row) {
   } else product.append(make("span", "ci-thumb-placeholder", "无图"));
   const copy = make("div", "ci-product-copy");
   copy.append(make("strong", "", row.channel_inventory?.title || row.title || row.label || row.internal_sku || "未命名销售项目"));
-  const subline = [row.internal_sku, row.external_listing_id || row.external_member_id].filter(Boolean).join(" · ");
+  const variantLabel = row.channel_inventory?.label || row.label;
+  if (variantLabel && variantLabel !== (row.channel_inventory?.title || row.title)) copy.append(make("span", "ci-variant-label", variantLabel));
+  const subline = [row.internal_sku, row.external_listing_id, row.external_member_id].filter(Boolean).join(" · ");
   if (subline) copy.append(make("small", "", subline));
   product.append(copy); cell.append(product);
 }
@@ -375,13 +388,21 @@ function createLeafRow(row, state) {
   if (row.channel_inventory?.read_failed === true) tr.classList.add("ci-row-failed");
   const checkboxCell = make("td", "ci-check-cell");
   const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.checked = state.selected.has(rowIdentity(row));
-  checkbox.disabled = !state.enabled || !writable(row) || deleted(row); checkbox.setAttribute("aria-label", `选择 ${text(row.title || row.internal_sku || "销售项目")}`);
+  checkbox.disabled = !state.enabled || !writable(row) || deleted(row); checkbox.setAttribute("aria-label", `选择 ${salesItemLabel(row)}`);
   checkbox.addEventListener("change", () => { checkbox.checked ? state.selected.add(rowIdentity(row)) : state.selected.delete(rowIdentity(row)); state.updateCounts(); state.refreshActionState(); });
   checkboxCell.append(checkbox); tr.append(checkboxCell);
 
   const identity = make("td", "ci-identity ci-member-cell"); appendIdentityCell(identity, row); tr.append(identity);
   const quantityCell = document.createElement("td");
-  const q = formatQuantity(row); quantityCell.append(make("span", `ci-quantity ${q.className}`, q.label)); tr.append(quantityCell);
+  const q = formatQuantity(row); quantityCell.append(make("span", `ci-quantity ${q.className}`, q.label));
+  if (row.channel_inventory?.observed_at) {
+    const observed = new Date(row.channel_inventory.observed_at);
+    if (!Number.isNaN(observed.getTime())) {
+      const stamp = make("small", "ci-observed-time", `查询 ${observed.toLocaleTimeString("zh-CN", {hour:"2-digit", minute:"2-digit"})}`);
+      stamp.title = observed.toLocaleString("zh-CN"); quantityCell.append(stamp);
+    }
+  }
+  tr.append(quantityCell);
   tr.append(make("td", "", formatSales(row)));
   const packaging = make("td", "ci-packaging");
   const kind = row.target_kind === "fixed_bundle" ? "固定组合" : "渠道销售单位";
@@ -395,11 +416,11 @@ function createLeafRow(row, state) {
   const targetCell = make("td", "");
   const targetWrap = make("label", "ci-target");
   const input = document.createElement("input"); input.type = "number"; input.min = "0"; input.step = "1"; input.inputMode = "numeric";
-  input.setAttribute("aria-label", `店铺库存目标：${text(row.title || row.internal_sku || "销售项目")}`);
+  input.setAttribute("aria-label", `店铺库存目标：${salesItemLabel(row)}`);
   const initial = row.channel_inventory?.quantity ?? row.current_quantity ?? row.remote_quantity;
   input.value = state.drafts.has(rowIdentity(row)) ? state.drafts.get(rowIdentity(row)) : (initial === null || initial === undefined ? "" : text(initial));
   input.disabled = !state.enabled || Boolean(state.operation) || !state.canEdit || !writable(row) || deleted(row);
-  input.dataset.original = input.value;
+  input.dataset.original = initial === null || initial === undefined ? "" : text(initial);
   input.addEventListener("input", () => {
     state.drafts.set(rowIdentity(row), input.value);
     if (input.value === input.dataset.original) state.modified.delete(rowIdentity(row));
@@ -517,7 +538,7 @@ function createPageState() {
     idFor(key) { return [...text(key)].map((char) => char.codePointAt(0).toString(16)).join("").slice(0, 48) || "item"; },
     getFilters() {
       const checks = Object.fromEntries([...document.querySelectorAll(".ci-filter-set input")].map((el) => [el.value, el.checked]));
-      return { ...checks, query: document.getElementById("ci-search").value, modified: state.modified };
+      return catalogFilters(checks, document.getElementById("ci-search").value, state.modified);
     },
     updateCounts() {
       const counts = selectionCounts(state.rows, state.selected, state.visibleKeys, state.modified);
@@ -541,7 +562,7 @@ function createPageState() {
 }
 
 const PLAN_STATUS_ZH = Object.freeze({
-  PREVIEW: "待 Publisher 确认", RUNNING: "后台执行中", SUCCEEDED: "已全部生效",
+  PREVIEW: "待发布者确认", RUNNING: "后台执行中", SUCCEEDED: "已全部生效",
   PARTIAL: "部分成功", UNKNOWN: "待核对", FAILED: "执行失败",
 });
 const ROW_STATUS_ZH = Object.freeze({
@@ -570,6 +591,8 @@ function invalidatePlan(state) {
   document.getElementById("ci-plan-panel").hidden = true;
   document.getElementById("ci-plan-result").textContent = "草稿已变更，请重新预览；旧预览不能确认。";
   document.getElementById("ci-confirm").hidden = true;
+  document.getElementById("ci-confirm-ack-wrap").hidden = true;
+  document.getElementById("ci-confirm-ack").checked = false;
 }
 
 function renderPlan(state, plan) {
@@ -582,24 +605,27 @@ function renderPlan(state, plan) {
   const list = document.getElementById("ci-plan-rows"); list.replaceChildren();
   for (const item of Array.isArray(plan.rows) ? plan.rows : []) {
     const row = make("div", "ci-plan-row");
-    const title = make("span", "", text(item.title || item.item_id || "销售项目"));
+    const catalogRow = state.rows.find((candidate) => token(candidate.external_listing_id) === token(item.item_id) && token(candidate.external_member_id) === token(item.variation_id));
+    const title = make("span", "", catalogRow ? salesItemLabel(catalogRow) : [item.title || item.item_id || "销售项目", item.variation_id].filter(Boolean).join(" · "));
     const status = make("strong", "", ROW_STATUS_ZH[item.status] || "状态待核对");
     const values = make("span", "", `${item.before_quantity ?? "未知"} → ${item.target_quantity ?? "未知"}`);
     row.append(title, values, status);
-    if (item.reason) row.append(make("small", "", item.reason));
+    if (item.reason) row.append(make("small", "", READ_REASON_ZH[item.reason] || item.reason));
     list.append(row);
   }
   const preview = plan.status === "PREVIEW";
   const active = ["RUNNING", "UNKNOWN"].includes(plan.status);
   const needsReconcile = plan.status === "UNKNOWN" || (Array.isArray(plan.rows) && plan.rows.some((row) => ["UNKNOWN", "SENDING"].includes(row.status)));
   const confirm = document.getElementById("ci-confirm");
-  confirm.hidden = !preview || !state.canPublish || state.confirmUnknown || state.currentPlanSource !== "preview";
-  confirm.disabled = Boolean(state.operation);
+  confirm.hidden = !preview || !state.canPublish || state.confirmUnknown || !["preview", "reviewed_history"].includes(state.currentPlanSource);
+  document.getElementById("ci-confirm-ack-wrap").hidden = confirm.hidden;
+  document.getElementById("ci-confirm-ack").disabled = Boolean(state.operation);
+  confirm.disabled = Boolean(state.operation) || !document.getElementById("ci-confirm-ack").checked;
   document.getElementById("ci-check-plan").hidden = !active;
   document.getElementById("ci-reconcile-plan").hidden = !needsReconcile;
   document.getElementById("ci-reconcile-plan").disabled = Boolean(state.operation);
   document.getElementById("ci-plan-result").textContent = preview
-    ? (state.canPublish ? "Editor 可拟定；只有 Publisher/Admin 可以确认。" : "等待 Publisher/Admin 明确确认。")
+    ? (state.canPublish ? "编辑者可拟定；只有发布者或管理员可以确认。" : "等待发布者或管理员确认。")
     : (PLAN_STATUS_ZH[plan.status] || "请查询计划状态。");
 }
 
@@ -626,10 +652,10 @@ async function loadPlanHistory(state, accountKey, requestId = state.requestId) {
     const plans = Array.isArray(payload.plans) ? payload.plans : [];
     for (const row of state.rows) if (row.channel_inventory) row.channel_inventory.pending = false;
     for (const plan of plans) {
-      const planActive = ["PREVIEW", "RUNNING", "UNKNOWN", "PARTIAL"].includes(plan.status);
+      const planActive = ["RUNNING", "UNKNOWN", "PARTIAL"].includes(plan.status);
       if (!planActive || !Array.isArray(plan.rows)) continue;
       for (const planned of plan.rows) {
-        if (!["READY", "SENDING", "UNKNOWN", "STALE"].includes(planned.status)) continue;
+        if (!["SENDING", "UNKNOWN"].includes(planned.status)) continue;
         const row = state.rows.find((candidate) => token(candidate.external_listing_id) === token(planned.item_id)
           && (token(candidate.external_member_id) || "") === (token(planned.variation_id) || ""));
         if (row?.channel_inventory) row.channel_inventory.pending = true;
@@ -658,12 +684,14 @@ async function inspectPlan(state, accountKey, planId) {
   state.currentPlan = null;
   state.currentPlanSource = "history";
   document.getElementById("ci-confirm").hidden = true;
+  document.getElementById("ci-confirm-ack-wrap").hidden = true;
+  document.getElementById("ci-confirm-ack").checked = false;
   document.getElementById("ci-plan-result").textContent = "正在读取操作状态…";
   document.getElementById("ci-plan-panel").hidden = false;
   try {
     const payload = await requestJson(CHANNEL_INVENTORY_API.plan(accountKey, planId));
     if (accountKey !== state.accountKey || requestId !== state.requestId || opId !== state.planRequestId) return;
-    state.currentPlanSource = "history";
+    state.currentPlanSource = "reviewed_history";
     renderPlan(state, payload.plan || payload);
   } catch (error) {
     if (accountKey !== state.accountKey || requestId !== state.requestId || opId !== state.planRequestId) return;
@@ -680,7 +708,7 @@ function beginOperation(state, kind, accountKey) {
   state.operation = operation;
   document.getElementById("ci-account").disabled = true;
   document.getElementById("ci-refresh").disabled = true;
-  state.refreshActionState();
+  state.render();
   return operation;
 }
 
@@ -690,7 +718,7 @@ function endOperation(state, operation) {
   document.getElementById("ci-account").disabled = false;
   document.getElementById("ci-refresh").disabled = !state.accountKey;
   if (state.currentPlan) renderPlan(state, state.currentPlan);
-  state.refreshActionState();
+  state.render();
 }
 
 function applyPlanObservations(state, plan) {
@@ -734,15 +762,16 @@ function pendingTargets(state) {
 }
 
 function connectPlanActions(state) {
+  document.getElementById("ci-confirm-ack").addEventListener("change", () => { if (state.currentPlan) renderPlan(state, state.currentPlan); });
   document.getElementById("ci-review").addEventListener("click", async (buttonEvent) => {
     const button = buttonEvent.currentTarget;
     if (state.operation) return;
     const accountKey = state.accountKey; const requestId = state.requestId;
     const reason = document.getElementById("ci-reason").value.trim();
-    if (!reason) { document.getElementById("ci-plan-result").textContent = "请填写修改原因后再预览。"; return; }
+    if (!reason) { document.getElementById("ci-status").textContent = "请填写修改原因后再预览。"; document.getElementById("ci-reason").focus(); return; }
     let targets;
     try { targets = pendingTargets(state); }
-    catch (error) { document.getElementById("ci-plan-result").textContent = error.message; return; }
+    catch (error) { document.getElementById("ci-status").textContent = error.message; return; }
     ++state.planRequestId;
     state.currentPlan = null; state.currentPlanSource = "";
     invalidatePlan(state);
@@ -766,8 +795,8 @@ function connectPlanActions(state) {
 
   document.getElementById("ci-confirm").addEventListener("click", async (event) => {
     const plan = state.currentPlan; const source = state.currentPlanSource;
-    if (state.operation || !state.canPublish || !plan || plan.status !== "PREVIEW" || source !== "preview") return;
-    if (!window.confirm("确认把预览中的店铺可售数量同步到渠道吗？本地库存不会改变。")) return;
+    if (state.operation || !state.canPublish || !plan || plan.status !== "PREVIEW" || !["preview", "reviewed_history"].includes(source)) return;
+    if (!document.getElementById("ci-confirm-ack").checked) return;
     const accountKey = state.accountKey; const requestId = state.requestId; const planId = plan.plan_id;
     const operation = beginOperation(state, "confirm", accountKey);
     document.getElementById("ci-plan-result").textContent = "已提交确认，后台正在逐项执行。";

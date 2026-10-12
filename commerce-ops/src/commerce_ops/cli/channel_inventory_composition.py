@@ -18,8 +18,30 @@ def build_channel_inventory_catalog_service(runtime, *, sales_service=None, cloc
         snapshots=SQLiteObservedSnapshotRepository(runtime.database),
         sales=sales_service,
         sales_repository=SQLiteSalesRepository(runtime.database),
+        packaging=runtime.channel_store,
         **kwargs,
     )
 
 
 __all__ = ["build_channel_inventory_catalog_service"]
+
+
+def build_direct_channel_stock_service(runtime, *, credential_resolver=None, transport=None, clock=None):
+    """专用店铺库存操作；不装配实物库存或分配服务。"""
+    from commerce_ops.application.channel.services import ChannelQueryService
+    from commerce_ops.application.inventory.direct_stock import DirectChannelStockService
+    from commerce_ops.infrastructure.sqlite.direct_stock_repository import SQLiteDirectChannelStockRepository
+    from commerce_ops.infrastructure.channel_inventory_gateway import MercadoDirectStockGateway
+    from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
+    from mercado_ops.adapters.v2.transport import UrllibJsonTransport
+    from .channel_composition import _default_credential_resolver
+
+    resolver = credential_resolver if credential_resolver is not None else _default_credential_resolver(runtime)
+    return DirectChannelStockService(
+        accounts=ChannelQueryService(store=runtime.channel_store),
+        gateway=MercadoDirectStockGateway(
+            token_provider=MercadoStringTokenProvider(resolver),
+            transport=transport if transport is not None else UrllibJsonTransport()),
+        store=SQLiteDirectChannelStockRepository(runtime.database),
+        write_gate=runtime.maintenance_gate, clock=clock,
+    )

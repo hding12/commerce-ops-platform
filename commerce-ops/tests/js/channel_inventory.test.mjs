@@ -7,7 +7,7 @@ const sourcePath = fileURLToPath(new URL("../../src/commerce_ops/web/static/js/c
 const source = await readFile(sourcePath, "utf8");
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const {
-  LOW_STOCK_LIMIT, aggregateSales, buildCatalogTree, channelTargetKey, dedupeSalesIdentities,
+  LOW_STOCK_LIMIT, salesItemLabel, catalogFilters, aggregateSales, buildCatalogTree, channelTargetKey, dedupeSalesIdentities,
   filterCatalogRows, isCurrentOperation, isDeletedCatalogRow, isPendingCatalogRow, readTargetsForRows,
   selectionCounts, sortCatalogRows, splitIntoChunks, supportsChannelInventory,
 } = await import(moduleUrl);
@@ -85,4 +85,14 @@ test("operation response guard rejects stale account and request responses", () 
   assert.equal(isCurrentOperation(state, "account-b", 12, 5), false);
   assert.equal(isCurrentOperation(state, "account-a", 13, 5), false);
   assert.equal(isCurrentOperation(state, "account-a", 12, 6), false);
+});
+
+test("unchecked modified filter keeps the initial catalog visible", () => {
+  assert.equal(filterCatalogRows(rows, catalogFilters({modified: false}, "", new Set())).length, 4);
+  assert.deepEqual(filterCatalogRows(rows, catalogFilters({modified: true}, "", new Set(["a"]))).map(row => row.row_key), ["a"]);
+});
+
+test("sales identity distinguishes variants and prefers live labels", () => {
+  assert.equal(salesItemLabel({title:"Polera",label:"M"}), "Polera · M");
+  assert.equal(salesItemLabel({title:"Polera",label:"M",channel_inventory:{title:"Polera",label:"L"}}), "Polera · L");
 });

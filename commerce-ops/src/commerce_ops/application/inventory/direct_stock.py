@@ -80,11 +80,11 @@ class DirectChannelStockService:
         if isinstance(expected_version, bool) or not isinstance(expected_version, int):
             raise InvalidArgumentError("expected_version must be an integer", details={"field": "expected_version", "reason": "invalid_type"})
         self._write_gate.require_write_allowed(ctx, "channel.write")
-        plan = self._store.confirm_plan(ctx, plan_id, expected_version=expected_version, idempotency_key=idempotency_key, fingerprint=_digest({"account_key": account_key, "plan_id": plan_id, "expected_version": expected_version}), now=self._now().isoformat(), write_gate=self._write_gate)
-        replay = plan.pop("_confirm_replay", False)
-        if replay:
-            return plan
         with self._store.execution_guard(plan_id):
+            plan = self._store.confirm_plan(ctx, plan_id, expected_version=expected_version, idempotency_key=idempotency_key, fingerprint=_digest({"account_key": account_key, "plan_id": plan_id, "expected_version": expected_version}), now=self._now().isoformat(), write_gate=self._write_gate)
+            replay = plan.pop("_confirm_replay", False)
+            if replay:
+                return plan
             account = self._account(ctx, account_key)
             for _ in range(len(plan["rows"])):
                 claim = self._store.claim_next(ctx, plan_id, write_gate=self._write_gate)
@@ -100,6 +100,7 @@ class DirectChannelStockService:
                     self._finish(ctx, plan_id, row, "BLOCKED", "无法确认当前渠道库存。", None, True)
                     continue
                 try:
+                    self._write_gate.require_write_allowed(ctx, "channel.write")
                     result = self._gateway.write(account, row["item_id"], row["variation_id"], row["target_quantity"], row["fingerprint"])
                 except Exception:
                     self._finish(ctx, plan_id, row, "UNKNOWN", "渠道写入结果未知，需只读对账。", None, False)
@@ -112,7 +113,7 @@ class DirectChannelStockService:
                 else:
                     try:
                         observed = self._read_one(account, row)
-                        ok = observed["quantity"] == row["target_quantity"]
+                        ok = observed["quantity"] == row["target_quantity"] and observed["stock_identity"] == row["stock_identity"]
                         self._finish(ctx, plan_id, row, "SUCCEEDED" if ok else "UNKNOWN", None if ok else "回读未确认目标库存。", observed, ok)
                     except Exception:
                         self._finish(ctx, plan_id, row, "UNKNOWN", "回读未确认目标库存。", None, False)
@@ -199,13 +200,13 @@ class DirectChannelStockService:
             reason = row.get("reason")
             reason_code = reason if isinstance(reason, str) and _SAFE_REASON_CODE.fullmatch(reason) else ("channel_identity_unavailable" if not can_write and quantity is not None else None)
             listing_status = row.get("listing_status") if isinstance(row.get("listing_status"), str) else None
-            return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": quantity, "can_write": can_write, "reason": None, "reason_code": reason_code, "observed_at": row.get("observed_at"), "fingerprint": fingerprint, "stock_identity": stock_identity, "listing_status": listing_status, "title": row.get("title"), "thumbnail": row.get("thumbnail"), "label": row.get("label"), "family_id": row.get("family_id")}
+            return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": quantity, "can_write": can_write, "reason": reason_code, "reason_code": reason_code, "observed_at": row.get("observed_at"), "fingerprint": fingerprint, "stock_identity": stock_identity, "listing_status": listing_status, "title": row.get("title"), "thumbnail": row.get("thumbnail"), "label": row.get("label"), "family_id": row.get("family_id")}
         except Exception:
             return self._read_failure(target)
 
     @staticmethod
     def _read_failure(target):
-        return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": None, "can_write": False, "reason": "无法读取渠道库存。", "reason_code": "channel_read_failed", "observed_at": None, "fingerprint": None, "stock_identity": None, "listing_status": None, "title": None, "thumbnail": None, "label": None, "family_id": None}
+        return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": None, "can_write": False, "reason": "channel_read_failed", "reason_code": "channel_read_failed", "observed_at": None, "fingerprint": None, "stock_identity": None, "listing_status": None, "title": None, "thumbnail": None, "label": None, "family_id": None}
 
     @staticmethod
     def _reject_duplicate_identity(rows):

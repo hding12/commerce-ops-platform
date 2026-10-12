@@ -218,6 +218,26 @@ def test_zero_remote_stock_can_be_previewed_without_local_inventory_dependency(t
     assert plan["rows"][0]["status"] == "READY"
 
 
+def test_remote_increase_needs_no_local_sku_and_maintenance_still_blocks(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    editor = context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "increase")
+    publisher = context("publisher", {Capability.READ, Capability.CHANNEL_PUBLISH}, "increase-confirm")
+    plan = service.preview(editor, "acct-1", [{"item_id": "MLC2", "quantity": 100, "expected_quantity": 2}], "店铺补库存")
+
+    class ClosedGate(Gate):
+        def require_write_allowed(self, ctx, action):
+            raise PermissionDeniedError("maintenance", details={"reason": "maintenance_read_only"})
+
+    service._write_gate = ClosedGate()
+    with pytest.raises(PermissionDeniedError):
+        service.confirm(publisher, "acct-1", plan["plan_id"], plan["version"])
+    assert gateway.writes == []
+    assert service.get(publisher, "acct-1", plan["plan_id"])["status"] == "PREVIEW"
+    service._write_gate = Gate()
+    assert service.confirm(publisher, "acct-1", plan["plan_id"], plan["version"])["status"] == "SUCCEEDED"
+    assert gateway.quantities[("MLC2", None)] == 100
+
+
 def test_execution_guard_rejects_symlinked_lock_directory(tmp_path):
     _, _, repo = setup(tmp_path)
     (tmp_path / "lock-target").mkdir()

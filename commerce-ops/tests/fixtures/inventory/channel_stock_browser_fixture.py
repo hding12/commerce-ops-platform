@@ -229,6 +229,7 @@ def build_app(port: int = 8894, actor: str = "peter") -> FastAPI:
             else:
                 row["status"] = "SUCCEEDED"
                 _QUANTITIES[(row["item_id"], row["variation_id"])] = row["target_quantity"]
+                row["observed"] = {"item_id": row["item_id"], "variation_id": row["variation_id"], "quantity": row["target_quantity"], "observed_at": "2026-10-12T12:01:00Z"}
         plan["status"] = "UNKNOWN" if has_unknown else "PARTIAL" if has_failure else "SUCCEEDED"
         plan["version"] += 1
         return _response({"plan": plan})
@@ -245,7 +246,8 @@ def build_app(port: int = 8894, actor: str = "peter") -> FastAPI:
             if row["status"] == "UNKNOWN":
                 row["status"] = "SUCCEEDED"
                 _QUANTITIES[(row["item_id"], row["variation_id"])] = row["target_quantity"]
-        plan["status"] = "SUCCEEDED"
+                row["observed"] = {"item_id": row["item_id"], "variation_id": row["variation_id"], "quantity": row["target_quantity"], "observed_at": "2026-10-12T12:01:00Z"}
+        plan["status"] = "PARTIAL" if any(row["status"] == "FAILED" for row in plan["rows"]) else "SUCCEEDED"
         plan["version"] += 1
         return _response({"plan": plan})
 

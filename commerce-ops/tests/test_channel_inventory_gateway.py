@@ -71,6 +71,40 @@ def gateway(transport):
     return MercadoDirectStockGateway(Tokens(), transport)
 
 
+@pytest.mark.parametrize("changes", [
+    {"shipping": {}}, {"shipping": {"logistic_type": "self_service_fulfillment"}},
+    {"tags": ["warehouse_management"]}, {"sub_status": ["pending_documentation"]},
+    {"variations": "invalid"}, {"variations": [{"id": 1}, {"id": 1}]},
+])
+def test_unknown_or_restricted_model_never_enables_write(changes):
+    transport = FakeTransport(item=listing(**changes))
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is False
+    assert not any(call["method"] == "PUT" for call in transport.calls)
+
+
+def test_numeric_family_identity_and_exact_variant_label():
+    item = listing(family_id=123456, variations=[{
+        "id": 7, "available_quantity": 3,
+        "attribute_combinations": [{"id": "COLOR", "value_name": "Azul"}, {"id": "SIZE", "value_name": "M"}],
+    }])
+    result = gateway(FakeTransport(item=item)).read(account(), "MLC100", "7")
+    assert result["family_id"] == "123456"
+    assert result["label"] == "Azul / M"
+
+
+def test_batch_read_reuses_identity_and_listing_without_cross_request_cache():
+    transport = FakeTransport(item=listing(variations=[
+        {"id": 7, "available_quantity": 3}, {"id": 8, "available_quantity": 5}]))
+    reader = gateway(transport)
+    targets = [{"item_id": "MLC100", "variation_id": "7"}, {"item_id": "MLC100", "variation_id": "8"}]
+    assert [row["quantity"] for row in reader.read_many(account(), targets)] == [3, 5]
+    assert len(transport.calls) == 2
+    transport.item["variations"][0]["available_quantity"] = 2
+    assert reader.read_many(account(), targets)[0]["quantity"] == 2
+    assert len(transport.calls) == 4
+
+
 def test_read_verifies_seller_and_returns_safe_remote_facts():
     transport = FakeTransport()
     result = gateway(transport).read(account(), "MLC100")

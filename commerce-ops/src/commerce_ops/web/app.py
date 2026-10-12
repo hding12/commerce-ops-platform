@@ -320,6 +320,12 @@ def _validate_inventory_composition(
         if not isinstance(inventory_services.distributions, InventoryDistributionProtocol):
             raise ConfigurationError("inventory distributions are not configured",
                                      details={"reason": "dependency_invalid"})
+    if inventory_services.channel_stock is not None or inventory_services.channel_stock_catalog is not None:
+        from .api.channel_inventory import ChannelStockProtocol, ChannelStockCatalogProtocol
+        if (not isinstance(inventory_services.channel_stock, ChannelStockProtocol)
+                or not isinstance(inventory_services.channel_stock_catalog, ChannelStockCatalogProtocol)):
+            raise ConfigurationError("channel stock services are not configured",
+                                     details={"reason": "dependency_invalid"})
     clock = inventory_services.clock
     if clock is not None and not isinstance(clock, InventoryClockProtocol):
         raise ConfigurationError(
@@ -761,6 +767,11 @@ def create_app(
     if inventory_services is not None and inventory_services.distributions is not None:
         from .api.inventory_distributions import create_inventory_distribution_router
         app.include_router(create_inventory_distribution_router(inventory_services.distributions))
+
+    if inventory_services is not None and inventory_services.channel_stock is not None:
+        from .api.channel_inventory import create_channel_inventory_router
+        app.include_router(create_channel_inventory_router(
+            inventory_services.channel_stock_catalog, inventory_services.channel_stock))
 
     # -- S6-05C：Channel 显式整组组合装配（校验已在 FastAPI 构造前完成）-----
     # 进入本段即代表组合合法：渠道页面 router 与全部渠道 API Router 同时注册
