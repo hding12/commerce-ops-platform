@@ -48,6 +48,7 @@ if (root) {
   const stateLabel = (value) => stateLabels[value] || stateLabels[String(value || "").toLowerCase()] || text(value);
   const typeLabel = (value) => typeLabels[value] ? `${typeLabels[value]}（${value}）` : text(value, "未知类型");
   const clp = (value) => Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
+  const activityPrice = (value, activity) => activityState(activity) === "candidate" && Number(value) === 0 ? "未报名 / 未设置" : clp(value);
   const quantity = (value) => Number.isFinite(Number(value)) ? new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value)) : "—";
   const stockText = (value) => {
     if (value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value))) return quantity(value);
@@ -187,12 +188,12 @@ if (root) {
         tr.insertCell().append(productCell(item));
         const matching = (item.activities || []).find((candidate) => keyId(candidate) === activity.key) || {};
         tr.insertCell().textContent = clp(matching.original_price ?? item.original_price);
-        tr.insertCell().textContent = clp(matching.price ?? item.current_price);
+        tr.insertCell().textContent = activityPrice(matching.price ?? item.current_price, activity);
         tr.insertCell().textContent = clp(matching.top_deal_price);
         const subsidy = matching.meli_percentage !== undefined || matching.seller_percentage !== undefined
           ? `平台 ${text(matching.meli_percentage, "—")}% · 卖家 ${text(matching.seller_percentage, "—")}%` : "—";
         tr.insertCell().textContent = subsidy;
-        tr.insertCell().textContent = text(item.error || (matching.eligible === false ? matching.reason : "符合活动商品"));
+        tr.insertCell().textContent = text(item.error || (matching.eligible === false ? matching.reason : activityState(activity) === "candidate" ? "可报名" : "符合活动商品"));
         const actionCell = tr.insertCell();
         const rowActions = actionList({ ...matching, ...activity, actions: matching.actions || activity.actions || [] });
         const editable = rowActions.includes("modify") && !matching.error && !item.error && item.activities_complete !== false;
@@ -288,7 +289,7 @@ if (root) {
       tr.insertCell().append(productCell(item));
       const current = matchingActivity;
       tr.insertCell().textContent = clp(current.original_price ?? item.original_price);
-      tr.insertCell().textContent = clp(current.price ?? item.current_price);
+      tr.insertCell().textContent = activityPrice(current.price ?? item.current_price, selectedActivity);
       tr.insertCell().textContent = clp(current.top_deal_price);
       tr.insertCell().textContent = current.meli_percentage !== undefined ? `平台 ${current.meli_percentage}% / 卖家 ${text(current.seller_percentage, "—")}%` : "—";
       tr.insertCell().textContent = stockText(current.stock ?? item.available_quantity ?? current.remaining_stock);
