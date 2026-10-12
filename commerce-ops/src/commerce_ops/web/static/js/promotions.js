@@ -15,6 +15,32 @@ export function catalogIsComplete(finalPageComplete, hasPageError) {
   return Boolean(finalPageComplete) && !hasPageError;
 }
 
+export function isRepairableBlockedPlan(plan) {
+  const rows = Array.isArray(plan?.rows) ? plan.rows : [];
+  return plan?.state === "BLOCKED" && !plan.confirmed_at && rows.length > 0 && rows.every((row) => row.state === "BLOCKED");
+}
+
+export function lightningPriceIssue(value, { minimum, maximum, original } = {}) {
+  const price = Number(value), min = Number(minimum), max = Number(maximum), base = Number(original);
+  if (value === "" || value === undefined || value === null || !Number.isInteger(price) || price < 1) return "请输入正整数闪购价。";
+  if (![min, max, base].every(Number.isInteger) || min < 1 || max < min || base < 1) return "缺少有效官方价格范围或原价，无法验证闪购价。";
+  const upper = Math.min(max, base);
+  if (upper < min) return "官方价格范围与原价不相容，无法验证闪购价。";
+  if (price < min || price > upper || price >= base) return `闪购价须在 ${min}–${Math.min(max, base - 1)} 之间且低于原价。`;
+  return "";
+}
+
+export function lightningStockIssue(value, { minimum, maximum, available } = {}) {
+  const stock = Number(value), min = Number(minimum), max = Number(maximum), qty = Number(available);
+  if (value === "" || value === undefined || value === null) return "请填写本商品的活动预留数量。";
+  if (!Number.isInteger(stock) || stock < 1) return "预留数量须为正整数。";
+  if (![min, max, qty].every(Number.isInteger) || min < 1 || max < min || qty < 0) return "缺少官方数量范围或可用库存，无法验证预留数量。";
+  const upper = Math.min(max, qty);
+  if (upper < min) return `官方最低数量为 ${min}，但可用库存仅 ${qty}，无法满足。`;
+  if (stock < min || stock > upper) return `预留数量须在 ${min}–${upper} 之间（可用库存 ${qty}）。`;
+  return "";
+}
+
 if (root) {
   const $ = (selector, scope = root) => scope.querySelector(selector);
   const $$ = (selector, scope = root) => [...scope.querySelectorAll(selector)];
@@ -52,6 +78,7 @@ if (root) {
   let historyGeneration = 0;
   let plan = null;
   let executing = false;
+  let recoveryMissing = [];
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
   const localDateTime = (value) => {
@@ -265,6 +292,8 @@ if (root) {
 
   function selectActivity(activity) {
     saveDraftValues();
+    recoveryMissing = [];
+    $(`[data-recovery-note]`).textContent = ""; $(`[data-recovery-ack-wrap]`).hidden = true; $(`[data-recovery-ack]`).checked = false;
     discardUnconfirmedPlan();
     selectedActivity = activity;
     const selected = activity.products.filter((item) => selectedItems.has(item.item_id));
@@ -275,6 +304,7 @@ if (root) {
     for (const action of offered) actionSelect.append(new Option(({ join: "报名", modify: "修改", exit: "退出" })[action], action));
     actionSelect.disabled = offered.length < 2;
     $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(activity.type) || selectedAction === "exit";
+    $("[data-bulk-stock-controls]").hidden = activity.type !== "LIGHTNING" || selectedAction === "exit";
     $("[data-selected-promotion]").textContent = text(activity.name, activity.type);
     $("[data-selected-meta]").textContent = `${typeLabel(activity.type)} · ${stateLabel(activity.status)} · ${activity.products.length} 个商品`;
     editor.hidden = false;
@@ -331,8 +361,19 @@ if (root) {
           input("start_date", "", "开始日期", "date"); input("finish_date", "", "结束日期", "date");
         }
       } else if (selectedActivity.type === "LIGHTNING") {
-        input("deal_price", current.price || "", "闪购价格");
-        input("stock", typeof current.stock === "number" ? current.stock : "", "活动预留数量");
+        const original = Number(current.original_price ?? item.original_price);
+        const suggested = current.suggested_discounted_price;
+        const minimum = current.min_discounted_price;
+        const maximum = current.max_discounted_price;
+        const validSuggestion = typeof suggested === "number" && Number.isInteger(suggested) && lightningPriceIssue(suggested, { minimum, maximum, original }) === "";
+        input("deal_price", Object.prototype.hasOwnProperty.call(draft, "deal_price") ? draft.deal_price : validSuggestion ? suggested : "", "闪购价格");
+        const priceRangeText = Number.isInteger(Number(minimum)) && Number.isInteger(Number(maximum)) && Number.isInteger(original) ? `${clp(minimum)}–${clp(Math.min(Number(maximum), original - 1))}` : "官方价格范围或原价缺失，无法验证";
+        inputCell.append(el("p", validSuggestion ? `官方建议 ${clp(suggested)}；本商品有效范围 ${priceRangeText}。` : `无有效官方建议价，请按本商品有效范围 ${priceRangeText} 手动填写。`, "lightning-guidance"));
+        const range = current.stock && typeof current.stock === "object" ? current.stock : {};
+        input("stock", Object.prototype.hasOwnProperty.call(draft, "stock") ? draft.stock : "", "本商品预留数量");
+        const stockUpper = Math.min(Number(range.max), Number(item.available_quantity));
+        const stockLabel = range.min == null || range.max == null || item.available_quantity == null ? "缺少官方范围或库存，无法验证" : stockUpper < Number(range.min) ? `官方最低 ${quantity(range.min)}，但可用库存仅 ${quantity(item.available_quantity)}，无法满足` : `${quantity(range.min)}–${quantity(stockUpper)}（库存 ${quantity(item.available_quantity)}）`;
+        inputCell.append(el("p", `本商品数量范围：${stockLabel}。`, "lightning-guidance"));
       }
       else inputCell.textContent = selectedActivity.type === "SMART" ? "接受官方报价" : "接受活动规则";
       tr.insertCell().textContent = text(item.error || current.reason || (current.min_discounted_price != null && current.max_discounted_price != null ? `允许 ${clp(current.min_discounted_price)}–${clp(current.max_discounted_price)}` : "提交时由平台校验"));
@@ -371,7 +412,7 @@ if (root) {
       const current = (item.activities || []).find((x) => keyId(x) === selectedActivity.key) || {};
       const target = tr.querySelector('[data-parameter="deal_price"]');
       if (target && ["percent", "amount", "suggested"].includes(mode)) {
-        if (mode === "suggested") target.value = current.suggested_discounted_price || selectedActivity.suggested_discounted_price || "";
+        if (mode === "suggested") target.value = selectedActivity.type === "LIGHTNING" ? (current.suggested_discounted_price ?? "") : (current.suggested_discounted_price || selectedActivity.suggested_discounted_price || "");
         else {
           const originalPrice = Number(current.original_price ?? item.original_price);
           if (!(originalPrice > 0 && Number.isInteger(value) && value > 0)) continue;
@@ -380,6 +421,47 @@ if (root) {
         }
       }
     }
+  }
+
+  function clearValidation() {
+    for (const field of $$('[data-parameter]')) {
+      field.removeAttribute("aria-invalid");
+      field.closest(".row-field")?.querySelector(".field-error")?.remove();
+    }
+    $(`[data-validation-summary]`).textContent = "";
+    if (status.dataset.tone === "error") statusText("输入已更新，请检查每行条件后重新预览。", "info");
+  }
+
+  function applyBulkStock() {
+    const value = $(`[data-bulk-stock]`).value;
+    for (const row of getAllRows()) if (selectedItems.has(row.dataset.itemId)) {
+      const target = row.querySelector('[data-parameter="stock"]');
+      if (target) target.value = value;
+    }
+    saveDraftValues(); clearValidation();
+  }
+
+  function validateLightningRows(rows) {
+    const errors = [];
+    for (const row of rows) {
+      const tr = getAllRows().find((candidate) => candidate.dataset.itemId === row.item_id);
+      const item = selectedActivity.products.find((candidate) => candidate.item_id === row.item_id);
+      const current = (item.activities || []).find((candidate) => keyId(candidate) === selectedActivity.key) || {};
+      const range = current.stock && typeof current.stock === "object" ? current.stock : {};
+      const issues = [
+        ["deal_price", lightningPriceIssue(row.parameters.deal_price, { minimum: current.min_discounted_price, maximum: current.max_discounted_price, original: current.original_price ?? item.original_price })],
+        ["stock", lightningStockIssue(row.parameters.stock, { minimum: range.min, maximum: range.max, available: item.available_quantity })],
+      ].filter(([, message]) => message);
+      for (const [name, message] of issues) {
+        const field = tr?.querySelector(`[data-parameter="${name}"]`);
+        if (field) {
+          field.setAttribute("aria-invalid", "true");
+          field.closest(".row-field")?.append(el("span", message, "field-error"));
+        }
+        errors.push(`${text(item.title, item.item_id)}：${message}`);
+      }
+    }
+    return errors;
   }
 
   function parametersFor(tr) {
@@ -406,6 +488,7 @@ if (root) {
 
   async function preview() {
     saveDraftValues();
+    clearValidation();
     const action = actionFor(selectedActivity);
     const bulkMode = $("[data-bulk-mode]").value;
     const bulkValue = Number($("[data-bulk-value]").value);
@@ -420,8 +503,19 @@ if (root) {
         }
       }
     }
-    discardUnconfirmedPlan();
     const rows = getAllRows().filter((tr) => selectedItems.has(tr.dataset.itemId)).map((tr) => ({ item_id: tr.dataset.itemId, parameters: parametersFor(tr) }));
+    if (selectedActivity.type === "LIGHTNING" && selectedAction !== "exit") {
+      const errors = validateLightningRows(rows);
+      if (errors.length) {
+        $(`[data-validation-summary]`).textContent = `请修正 ${errors.length} 个问题：${errors.join("；")}`;
+        statusText(`预览未发送：发现 ${errors.length} 个价格或数量问题，请查看每行提示。`, "error");
+        itemBody.querySelector('[aria-invalid="true"]')?.focus(); return;
+      }
+    }
+    if (recoveryMissing.length && !$(`[data-recovery-ack]`).checked) {
+      statusText(`尚有 ${recoveryMissing.length} 项未能匹配；请先阅读清单并明确确认仅预览已恢复商品。`, "error");
+      $(`[data-recovery-ack]`).focus(); return;
+    }
     if (rows.some((row) => Object.values(row.parameters).some((value) => typeof value === "number" && (!Number.isInteger(value) || value < 1)))) {
       statusText("价格和数量须为正整数；请修正每一行后重新预览。", "error"); return;
     }
@@ -431,6 +525,7 @@ if (root) {
       const result = await post("/api/promotions/previews", body);
       if (generation !== accountGeneration) return;
       plan = result;
+      recoveryMissing = []; $(`[data-recovery-note]`).textContent = ""; $(`[data-recovery-ack-wrap]`).hidden = true; $(`[data-recovery-ack]`).checked = false;
       savePlanUrl(plan.plan_id);
       renderPlan(); setView("pending");
       statusText("预览已保存。请检查逐项结果；Admin 可继续明确确认。", "info");
@@ -446,6 +541,7 @@ if (root) {
 
   function discardUnconfirmedPlan() {
     if (!plan || !["DRAFT", "READY", "BLOCKED"].includes(plan.state)) return;
+    if (plan.state === "BLOCKED" && !plan.confirmed_at && (plan.rows || []).length && plan.rows.every((row) => row.state === "BLOCKED")) return;
     plan = null; clearPlanUrl(); planPanel.hidden = true;
   }
 
@@ -453,6 +549,7 @@ if (root) {
     if (!plan) { planPanel.hidden = true; return; }
     planPanel.hidden = false;
     const rows = Array.isArray(plan.rows) ? plan.rows : [];
+    const blockedOnly = isRepairableBlockedPlan(plan);
     const ready = rows.filter((row) => row.state === "READY").length;
     const needsReconcile = rows.some((row) => ["UNKNOWN", "SENDING"].includes(row.state));
     $("[data-plan-summary]").textContent = `${typeLabel(plan.promotion_type)} · ${({join: "报名", modify: "修改", exit: "退出"})[plan.action] || text(plan.action)} · ${rows.length} 项；${ready} 项可执行 · ${stateLabel(plan.state)} · ${localDateTime(plan.expires_at)}`;
@@ -462,6 +559,7 @@ if (root) {
       tr.insertCell().textContent = clp(row.original_price); tr.insertCell().textContent = clp(row.current_price);
       tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}${row.parameters?.stock !== undefined ? ` / 数量 ${stockText(row.parameters.stock)}` : ""}`;
       const stateCell = tr.insertCell(); stateCell.append(el("span", stateLabels[row.state] || text(row.state), "state-chip"));
+      if (blockedOnly && row.state === "BLOCKED") stateCell.firstChild.textContent = "预览未通过（未提交）";
       if (row.reason) stateCell.append(el("div", row.reason));
     }
     const canExecute = Boolean(account?.can_execute);
@@ -470,6 +568,9 @@ if (root) {
     $("[data-confirm]").hidden = !canExecute || Boolean(plan.confirmed_at) || ready === 0 || sending || terminal;
     $("[data-run-next]").hidden = !canExecute || !plan.confirmed_at || ready === 0 || sending || terminal;
     $("[data-reconcile]").hidden = !canExecute || !needsReconcile;
+    $("[data-repair-preview]").hidden = !blockedOnly;
+    if (blockedOnly) $("[data-plan-summary]").textContent = $("[data-plan-summary]").textContent.replace(stateLabel(plan.state), "预览未通过（未提交）");
+    $("[data-plan-note]").textContent = blockedOnly ? "所有商品均未通过预览，因此没有提交报名或变更；无需撤销。可重新载入资格并修正后重新预览。" : "";
     $("[data-confirm]").disabled = ready === 0 || Boolean(plan.expires_at && new Date(plan.expires_at) < new Date());
   }
 
@@ -485,6 +586,44 @@ if (root) {
       renderPlan(); setView("pending");
     }
     catch (error) { if (generation === planGeneration && accountVersion === accountGeneration) statusText(`无法恢复计划：${error.message}`, "error"); }
+  }
+
+  async function repairBlockedPreview() {
+    recoveryMissing = [];
+    const oldPlan = plan, rows = oldPlan?.rows || [];
+    if (!isRepairableBlockedPlan(oldPlan)) return;
+    const accountVersion = accountGeneration;
+    const oldIds = rows.map((row) => row.item_id);
+    const activityPrefix = `${oldPlan.promotion_id}::${oldPlan.promotion_type}::`;
+    for (const key of draftParameters.keys()) if (key.startsWith(activityPrefix) && oldIds.some((id) => key.endsWith(`::${id}`))) draftParameters.delete(key);
+    await loadCatalog();
+    if (accountVersion !== accountGeneration || plan?.plan_id !== oldPlan.plan_id) return;
+    if (!complete) { statusText("最新资格未能完整载入，未恢复商品选择。请重新刷新后再试。", "error"); return; }
+    const activity = activities.find((candidate) => String(candidate.id) === String(oldPlan.promotion_id) && candidate.type === oldPlan.promotion_type && candidate.products.some((item) => {
+      const current = (item.activities || []).find((entry) => keyId(entry) === candidate.key) || {};
+      return !item.error && !current.error && item.activities_complete !== false && actionList({ ...current, ...candidate, actions: current.actions || candidate.actions || [] }).includes(oldPlan.action);
+    }));
+    if (!activity) { statusText(`最新目录中找不到匹配活动；未恢复的商品：${oldIds.join("、")}`, "error"); return; }
+    setView("available");
+    const matched = [], missing = [];
+    for (const id of oldIds) {
+      const item = activity.products.find((candidate) => candidate.item_id === id);
+      const current = item && ((item.activities || []).find((candidate) => keyId(candidate) === activity.key) || {});
+      if (item && !item.error && !current.error && item.activities_complete !== false && actionList({ ...current, ...activity, actions: current.actions || activity.actions || [] }).includes(oldPlan.action)) matched.push(id);
+      else missing.push(id);
+    }
+    selectedItems = new Set(matched);
+    itemBody.replaceChildren();
+    selectedActivity = activity; selectedAction = oldPlan.action; plan = null;
+    selectActivity(activity); selectedAction = oldPlan.action; $(`[data-action-select]`).value = oldPlan.action;
+    plan = oldPlan; renderPlan();
+    planPanel.hidden = true;
+    recoveryMissing = missing;
+    $(`[data-recovery-note]`).textContent = missing.length ? `未能恢复以下商品：${missing.join("、")}。若最新活动中仍不可选，须确认本次预览仅包含其余已恢复商品。` : "";
+    $(`[data-recovery-ack-wrap]`).hidden = missing.length === 0;
+    $(`[data-recovery-ack]`).checked = false;
+    const omitted = missing.length ? `；无法匹配或当前不可选：${missing.join("、")}` : "";
+    statusText(`已按最新资格恢复 ${matched.length}/${oldIds.length} 项。请审核每行官方建议价并填写数量，再手动点击“预览所选”。${omitted}`, missing.length ? "warning" : "info");
   }
 
   function renderHistory(rows) {
@@ -583,7 +722,7 @@ if (root) {
     if (loadController) loadController.abort();
     loadController = new AbortController(); const controller = loadController; const generation = ++loadGeneration;
     const accountKey = account.account_key || account.key;
-    items = []; complete = false; selectedItems.clear(); draftParameters.clear(); selectedActivity = null; selectedAction = ""; editor.hidden = true;
+    items = []; complete = false; selectedItems.clear(); selectedActivity = null; selectedAction = ""; editor.hidden = true;
     $("[data-activity-filter]").disabled = true; $("[data-select-visible]").disabled = true; $("[data-select-items]").disabled = true;
     $("[data-cancel-load]").hidden = false; progressWrap.hidden = false; progressBar.removeAttribute("value");
     loadArea.inert = true; loadArea.setAttribute("aria-busy", "true");
@@ -677,11 +816,13 @@ if (root) {
   $("[data-select-items]").addEventListener("change", (event) => { if (!complete) { event.target.checked = false; return; } discardUnconfirmedPlan(); for (const item of selectedActivity.products) { const matching = (item.activities || []).find((candidate) => keyId(candidate) === selectedActivity.key) || {}; if (!event.target.checked) selectedItems.delete(item.item_id); else if (actionList(matching).includes(selectedAction) && !item.error && !matching.error && item.activities_complete !== false) selectedItems.add(item.item_id); } renderSelectedItems(); });
   $("[data-bulk-mode]").addEventListener("change", () => { discardUnconfirmedPlan(); const mode = $("[data-bulk-mode]").value; $("[data-bulk-value-wrap]").hidden = !["percent", "amount"].includes(mode); $("[data-bulk-value]").setAttribute("aria-label", mode === "percent" ? "原价折扣比例" : "原价减免金额"); });
   $("[data-bulk-value]").addEventListener("input", discardUnconfirmedPlan);
-  $("[data-apply-bulk]").addEventListener("click", () => { discardUnconfirmedPlan(); applyBulkRule(); saveDraftValues(); });
-  editor.addEventListener("input", (event) => { if (event.target.matches("[data-parameter]")) { saveDraftValues(); discardUnconfirmedPlan(); } });
+  $("[data-apply-bulk]").addEventListener("click", () => { discardUnconfirmedPlan(); applyBulkRule(); saveDraftValues(); clearValidation(); });
+
+  $("[data-apply-bulk-stock]").addEventListener("click", () => { discardUnconfirmedPlan(); applyBulkStock(); });
+  editor.addEventListener("input", (event) => { if (event.target.matches("[data-parameter]")) { saveDraftValues(); clearValidation(); discardUnconfirmedPlan(); } });
   editor.addEventListener("change", (event) => { if (event.target.matches("[data-parameter], [data-top-mode]")) { saveDraftValues(); discardUnconfirmedPlan(); } });
   itemBody.addEventListener("change", onSelectedChange);
-  $("[data-action-select]").addEventListener("change", (event) => { saveDraftValues(); discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(selectedActivity.type) || selectedAction === "exit"; renderSelectedItems(); });
+  $("[data-action-select]").addEventListener("change", (event) => { saveDraftValues(); discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(selectedActivity.type) || selectedAction === "exit"; $("[data-bulk-stock-controls]").hidden = selectedActivity.type !== "LIGHTNING" || selectedAction === "exit"; renderSelectedItems(); });
   $("[data-preview]").addEventListener("click", preview);
   $("[data-clear-selection]").addEventListener("click", () => { selectedItems.clear(); renderSelectedItems(); });
   $("[data-confirm]").addEventListener("click", confirmPlan);
@@ -689,6 +830,7 @@ if (root) {
   $("[data-dialog-confirm]").addEventListener("click", confirmAndExecute);
   $("[data-run-next]").addEventListener("click", runSerial);
   $("[data-reconcile]").addEventListener("click", reconcile);
+  $("[data-repair-preview]").addEventListener("click", repairBlockedPreview);
 
   loadAccounts();
 }

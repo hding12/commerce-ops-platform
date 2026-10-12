@@ -55,10 +55,19 @@
 .promotion-items-table { min-width: 1180px; }
 .bulk-controls { display: flex; align-items: end; gap: .75rem; flex-wrap: wrap; margin: .85rem 0; padding: .75rem; border: 1px solid #dce4df; background: #f7faf8; border-radius: .5rem; }
 .bulk-price-controls { display: flex; align-items: end; gap: .75rem; flex-wrap: wrap; flex: 1 1 auto; }
+.bulk-stock-controls { display: flex; align-items: end; gap: .75rem; flex-wrap: wrap; flex: 1 1 100%; padding-top: .65rem; border-top: 1px solid #dce4df; }
+.bulk-stock-controls[hidden] { display: none; }
+.bulk-stock-controls label { display: grid; gap: .35rem; min-width: 190px; font-size: .875rem; font-weight: 600; }
+.bulk-stock-controls input { min-height: 2.5rem; }
+.bulk-stock-controls .muted { flex: 1 1 230px; font-size: .8rem; }
 .bulk-controls label { min-width: 180px; }
 .bulk-controls > .muted { flex: 1 1 230px; font-size: .8rem; }
 .item-count { margin: .65rem 0 0; }
 .row-price-input { width: 112px; }
+.lightning-guidance { margin: .15rem 0 .35rem; max-width: 245px; color: #59636e; font-size: .72rem; line-height: 1.35; }
+.row-field input[aria-invalid="true"] { border: 2px solid #a32121; background: #fff7f6; }
+.field-error { display: block; color: #a32121; font-size: .72rem; line-height: 1.3; }
+.validation-summary { margin: 0 0 .65rem; color: #a32121; font-size: .85rem; }
 .row-parameter-input { width: 100px; }
 .price-fact { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .state-chip { display: inline-flex; align-items: center; border-radius: 99px; padding: .15rem .5rem; background: #edf1ef; color: #46524d; font-size: .75rem; white-space: nowrap; }

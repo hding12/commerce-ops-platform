@@ -50,8 +50,16 @@
         <button class="button button-secondary" type="button" data-apply-bulk>应用批量规则</button>
         <span class="muted">CLP 整数；每行仍可单独修改。Meli+ 输入最终优惠价或总折扣价。</span>
       </div>
+      <div class="bulk-stock-controls" data-bulk-stock-controls hidden>
+        <label>每个渠道商品预留数量<input type="number" min="1" step="1" data-bulk-stock /></label>
+        <button class="button button-secondary" type="button" data-apply-bulk-stock>应用到已选商品</button>
+        <span class="muted">仅点击应用后填入各行；每行仍需按其官方范围和库存核对。</span>
+      </div>
       <button class="button button-primary" type="button" data-preview disabled>预览所选</button>
     </div>
+    <p class="validation-summary" data-validation-summary role="alert" aria-live="assertive"></p>
+    <p class="validation-summary" data-recovery-note role="status"></p>
+    <label class="recovery-ack" data-recovery-ack-wrap hidden><input type="checkbox" data-recovery-ack />我已核对未恢复商品清单，本次只预览已恢复的商品</label>
     <div class="table-scroll"><table class="promotions-table promotion-items-table">
       <thead><tr><th scope="col"><input type="checkbox" aria-label="选择所有已载入商品" data-select-items disabled></th><th scope="col" class="product-col">商品</th><th scope="col">原价</th><th scope="col">活动价</th><th scope="col">Meli+ 价</th><th scope="col">平台补贴</th><th scope="col">活动数量</th><th scope="col">拟定价格 / 条件</th><th scope="col">结果</th></tr></thead>
       <tbody data-promotion-items><tr><td colspan="9" class="empty-row">展开活动查看商品。</td></tr></tbody>
@@ -63,8 +71,8 @@
     <div class="table-scroll"><table class="promotions-table"><thead><tr><th scope="col">计划</th><th scope="col">活动</th><th scope="col">动作</th><th scope="col">状态</th><th scope="col">商品</th><th scope="col">创建时间</th><th scope="col">恢复</th></tr></thead><tbody data-history><tr><td colspan="7" class="empty-row">选择账号查看操作记录。</td></tr></tbody></table></div>
   </section>
 
-  <section class="panel plan-panel" data-plan-panel hidden aria-live="polite"><div class="section-heading"><div><h2>待处理计划</h2><p class="muted" data-plan-summary></p></div>
-    <div class="plan-actions"><button class="button button-secondary" type="button" data-reconcile hidden>只读对账</button><button class="button button-primary" type="button" data-confirm hidden>Admin 确认执行</button><button class="button button-secondary" type="button" data-run-next hidden>执行下一项</button></div></div>
+  <section class="panel plan-panel" data-plan-panel hidden aria-live="polite"><div class="section-heading"><div><h2>待处理计划</h2><p class="muted" data-plan-summary></p><p class="muted" data-plan-note></p></div>
+    <div class="plan-actions"><button class="button button-secondary" type="button" data-repair-preview hidden>修正后重新预览</button><button class="button button-secondary" type="button" data-reconcile hidden>只读对账</button><button class="button button-primary" type="button" data-confirm hidden>Admin 确认执行</button><button class="button button-secondary" type="button" data-run-next hidden>执行下一项</button></div></div>
     <div class="table-scroll"><table class="promotions-table"><thead><tr><th scope="col">商品</th><th scope="col">原价</th><th scope="col">当前价</th><th scope="col">拟定价格 / 条件</th><th scope="col">状态 / 原因</th></tr></thead><tbody data-plan-rows></tbody></table></div>
   </section>
   </div>
