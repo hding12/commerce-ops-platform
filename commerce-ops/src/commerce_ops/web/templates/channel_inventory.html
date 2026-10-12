@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block title %}渠道库存{% endblock %}
+{% block styles %}
+  <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+  <link rel="stylesheet" href="/static/css/channel_inventory.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel">渠道运营</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">渠道库存</span>
+  </nav>
+
+  <div id="channel-inventory" class="channel-page channel-inventory" data-channel-page="inventory">
+    <header class="ci-heading">
+      <div>
+        <p class="identity-kicker">渠道运营 · 库存</p>
+        <h1>渠道库存</h1>
+        <p class="muted">按一个渠道账号查看销售项目，并拟定店铺可售数量。</p>
+      </div>
+      <label class="ci-account-label" for="ci-account">渠道账号
+        <select id="ci-account" aria-describedby="ci-account-hint" disabled>
+          <option value="">正在载入账号…</option>
+        </select>
+        <span id="ci-account-hint" class="sr-only">一次选择一个渠道账号。</span>
+      </label>
+    </header>
+
+    <aside class="ci-scope-note" role="note">
+      <span aria-hidden="true">店</span>
+      <p><strong>仅修改店铺库存，本地库存不变。</strong>数量按每个销售项目标数量填写；包装按件、按套显示。</p>
+    </aside>
+
+    <section class="ci-summary" aria-label="当前账号概况">
+      <p id="ci-status" class="live-status" role="status" aria-live="polite">正在载入渠道账号…</p>
+      <button id="ci-refresh" class="button button-ghost" type="button" disabled>刷新渠道数据</button>
+    </section>
+
+    <section id="ci-workspace" class="ci-workspace" aria-busy="true">
+      <div id="ci-loading" class="ci-loading" role="status" aria-live="polite">
+        <span class="ci-spinner" aria-hidden="true"></span>
+        <div><strong>正在载入渠道目录</strong><p>读取账号销售项目与渠道状态；载入完成前不能编辑。</p></div>
+      </div>
+
+      <div class="ci-controls" aria-label="目录筛选与排序">
+        <label class="ci-search">搜索销售项目
+          <input id="ci-search" type="search" placeholder="商品、SKU 或渠道编号" autocomplete="off" disabled />
+        </label>
+        <label>排序
+          <select id="ci-sort" disabled>
+            <option value="sales">近 30 日销量：高到低</option>
+            <option value="quantity">店铺可售：低到高</option>
+            <option value="title">名称：A 到 Z</option>
+          </select>
+        </label>
+        <div class="ci-filter-set" role="group" aria-label="状态筛选">
+          <label><input type="checkbox" value="low" disabled />低库存</label>
+          <label><input type="checkbox" value="soldout" disabled />售罄</label>
+          <label><input type="checkbox" value="pending" disabled />待处理</label>
+          <label><input type="checkbox" value="modified" disabled />已修改</label>
+        </div>
+      </div>
+
+      <div class="ci-selection-bar">
+        <label class="ci-select-all"><input id="ci-select-visible" type="checkbox" disabled />
+          选择当前可操作项目</label>
+        <span id="ci-selection-count" class="muted" aria-live="polite">已选 0 项</span>
+        <span id="ci-hidden-count" class="muted"></span>
+        <span id="ci-modified-count" class="muted"></span>
+      </div>
+
+      <div class="ci-table-scroll" tabindex="0" aria-label="渠道销售项目表格，可横向滚动">
+        <table class="ci-table">
+          <thead><tr>
+            <th scope="col" class="ci-check-col"><span class="sr-only">选择</span></th>
+            <th scope="col" class="ci-identity-col">销售项目</th>
+            <th scope="col">店铺可售</th>
+            <th scope="col">近 30 日销量</th>
+            <th scope="col">销售身份</th>
+            <th scope="col">库存目标</th>
+            <th scope="col">状态</th>
+          </tr></thead>
+          <tbody id="ci-rows"><tr><td colspan="7" class="ci-empty">选择渠道账号以查看目录。</td></tr></tbody>
+        </table>
+      </div>
+
+      <section id="ci-edit-dock" class="ci-edit-dock" aria-label="批量设定店铺库存" hidden>
+        <div><strong>设定目标</strong><span class="muted">每个销售项目标数量（件/套），不增加数量。</span></div>
+        <label>统一数量
+          <input id="ci-bulk-quantity" type="number" min="0" step="1" inputmode="numeric" disabled />
+        </label>
+        <label class="ci-reason-label">修改原因
+          <input id="ci-reason" type="text" maxlength="500" placeholder="简述本次调整原因" />
+        </label>
+        <button id="ci-apply-bulk" class="button button-ghost" type="button" disabled>应用到已选</button>
+        <button id="ci-review" class="button" type="button" disabled>预览改动</button>
+      </section>
+
+      <section id="ci-plan-panel" class="ci-plan-panel" aria-label="预览与确认" hidden>
+        <div class="ci-plan-head"><div><p class="identity-kicker">显式确认</p><h2 id="ci-plan-title">预览结果</h2></div>
+          <button id="ci-dismiss-plan" class="button button-ghost" type="button">关闭</button></div>
+        <p id="ci-plan-message" class="muted"></p>
+        <div id="ci-plan-rows" class="ci-plan-rows"></div>
+        <div class="ci-plan-actions">
+          <button id="ci-confirm" class="button" type="button" hidden>确认同步到店铺</button>
+          <button id="ci-check-plan" class="button button-ghost" type="button" hidden>查询执行状态</button>
+          <button id="ci-reconcile-plan" class="button button-ghost" type="button" hidden>核对未决结果</button>
+          <span id="ci-plan-result" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+
+      <section id="ci-plan-history" class="ci-plan-history" aria-label="近期操作记录" hidden>
+        <h2>近期操作记录</h2><div id="ci-history-list"></div>
+      </section>
+
+      <section id="ci-results" class="ci-results" aria-label="渠道库存操作结果" hidden>
+        <h2>处理结果</h2>
+        <div id="ci-result-list" aria-live="polite"></div>
+      </section>
+    </section>
+  </div>
+
+  <dialog id="ci-image-dialog" class="ci-image-dialog" aria-label="商品图片预览">
+    <form method="dialog"><button class="button button-ghost" aria-label="关闭图片预览">关闭</button></form>
+    <img id="ci-image-large" alt="" />
+    <p id="ci-image-caption"></p>
+  </dialog>
+{% endblock %}
+{% block scripts %}
+  <script type="module" src="/static/js/channel_inventory.js?v=channel-stock-ui-v1"></script>
+{% endblock %}

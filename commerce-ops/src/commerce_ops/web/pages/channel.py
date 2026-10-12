@@ -107,6 +107,16 @@ def channel_overview(request: Request):
     )
 
 
+@router.get("/channel/inventory", include_in_schema=False)
+def channel_inventory(request: Request):
+    """渠道库存工作区页面壳；商品与渠道状态全部经受控 JSON API 加载。"""
+    return templates.TemplateResponse(
+        request,
+        "channel_inventory.html",
+        channel_page_context(request),
+    )
+
+
 @router.get("/channel/size-grids", include_in_schema=False)
 def size_grid_management(request: Request):
     """尺码表管理列表页面壳；数据一律经共用渠道 API 加载。"""
