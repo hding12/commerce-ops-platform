@@ -1,5 +1,20 @@
 const root = document.querySelector("[data-promotions-root]");
 
+export function createSubmissionKey() {
+  const random = globalThis.crypto;
+  if (typeof random?.randomUUID === "function") return random.randomUUID();
+  if (typeof random?.getRandomValues !== "function") throw new Error("浏览器不支持安全随机数，请更新浏览器后重试。");
+  const bytes = random.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
+
+export function catalogIsComplete(finalPageComplete, hasPageError) {
+  return Boolean(finalPageComplete) && !hasPageError;
+}
+
 if (root) {
   const $ = (selector, scope = root) => scope.querySelector(selector);
   const $$ = (selector, scope = root) => [...scope.querySelectorAll(selector)];
@@ -14,6 +29,8 @@ if (root) {
   const historyPanel = $("[data-history-panel]");
   const planPanel = $("[data-plan-panel]");
   const planRows = $("[data-plan-rows]");
+  const loadArea = $("[data-load-area]");
+  const loadOverlayProgress = $("[data-load-overlay-progress]");
   const confirmDialog = $("[data-confirm-dialog]");
   const permittedTypes = new Set(["DEAL", "SMART", "VOLUME", "LIGHTNING", "PRICE_DISCOUNT"]);
   const stateLabels = { READY: "可执行", BLOCKED: "阻断", SENDING: "处理中", UNKNOWN: "待核对", SUCCEEDED: "成功", FAILED: "失败", SKIPPED: "已跳过", DRAFT: "草稿", CONFIRMED: "已确认", COMPLETED: "已完成", EXPIRED: "已过期", candidate: "可报名", started: "进行中", pending: "待开始", in_progress: "进行中", active: "进行中", joined: "已参加" };
@@ -68,7 +85,7 @@ if (root) {
     return payload.data;
   };
   const post = (url, body = {}) => {
-    const idempotencyKey = body.idempotency_key || crypto.randomUUID();
+    const idempotencyKey = body.idempotency_key || createSubmissionKey();
     return api(url, { method: "POST", body: JSON.stringify(body), headers: {
       "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || "",
       "Idempotency-Key": idempotencyKey,
@@ -410,7 +427,7 @@ if (root) {
     }
     const generation = accountGeneration;
     try {
-      const body = { account_key: account.account_key || account.account_key_id || account.key, promotion_id: String(selectedActivity.id || ""), promotion_type: selectedActivity.type, action, rows, idempotency_key: crypto.randomUUID() };
+      const body = { account_key: account.account_key || account.account_key_id || account.key, promotion_id: String(selectedActivity.id || ""), promotion_type: selectedActivity.type, action, rows, idempotency_key: createSubmissionKey() };
       const result = await post("/api/promotions/previews", body);
       if (generation !== accountGeneration) return;
       plan = result;
@@ -541,7 +558,7 @@ if (root) {
     const accountVersion = accountGeneration;
     $("[data-dialog-confirm]").disabled = true;
     try {
-      const result = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/confirm`, { expected_version: plan.version, idempotency_key: crypto.randomUUID(), confirm: true });
+      const result = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/confirm`, { expected_version: plan.version, idempotency_key: createSubmissionKey(), confirm: true });
       if (accountVersion !== accountGeneration || plan?.plan_id !== confirmedPlanId) return;
       plan = result;
       confirmDialog.close(); renderPlan(); await runSerial();
@@ -569,7 +586,9 @@ if (root) {
     items = []; complete = false; selectedItems.clear(); draftParameters.clear(); selectedActivity = null; selectedAction = ""; editor.hidden = true;
     $("[data-activity-filter]").disabled = true; $("[data-select-visible]").disabled = true; $("[data-select-items]").disabled = true;
     $("[data-cancel-load]").hidden = false; progressWrap.hidden = false; progressBar.removeAttribute("value");
-    const seenItemIds = new Set(); let cursor = null; let page = 0; let total = null; let allPagesComplete = true; let hasPageError = false; let queriedAt = null;
+    loadArea.inert = true; loadArea.setAttribute("aria-busy", "true");
+    loadOverlayProgress.textContent = "正在准备商品目录…";
+    const seenItemIds = new Set(); let cursor = null; let page = 0; let total = null; let finalPageComplete = false; let hasPageError = false; let queriedAt = null;
     try {
       do {
         const params = new URLSearchParams({ account_key: accountKey, limit: "50" }); if (cursor) params.set("cursor", cursor);
@@ -586,34 +605,39 @@ if (root) {
         }
         if (Array.isArray(data.errors) && data.errors.length) hasPageError = true;
         page += 1; queriedAt = data.queried_at || queriedAt; total = Number.isFinite(Number(data.total)) ? Number(data.total) : total;
-        const next = cursorOf(data); allPagesComplete = allPagesComplete && Boolean(data.complete);
+        const next = cursorOf(data); finalPageComplete = Boolean(data.complete);
         const loaded = total === null ? items.length : Math.min(items.length, total);
-        progressLabel.textContent = `${loaded}${total === null ? "" : ` / ${total}`} 个商品 · 第 ${page} 页 · ${next ? "逐页载入中" : allPagesComplete && !hasPageError ? "扫描完成" : "扫描结束，结果不完整"}`;
+        progressLabel.textContent = `${loaded}${total === null ? "" : ` / ${total}`} 个商品 · 第 ${page} 页 · ${next ? "逐页载入中" : finalPageComplete && !hasPageError ? "扫描完成" : "扫描结束，结果不完整"}`;
+        loadOverlayProgress.textContent = progressLabel.textContent;
         if (total && total > 0) progressBar.value = Math.floor(Math.min(100, items.length / total * 100));
-        aggregateActivities(); renderActivities();
+        aggregateActivities();
         if (!next) break;
         if (added === 0) throw new Error("本页没有新增商品，已停止继续请求；已保留载入结果。");
         if (page >= 2000) throw new Error("已达到安全分页上限，保留当前部分结果。");
         cursor = next;
       } while (!controller.signal.aborted && generation === loadGeneration);
-      complete = allPagesComplete && !hasPageError && !controller.signal.aborted;
+      complete = catalogIsComplete(finalPageComplete, hasPageError) && !controller.signal.aborted;
       if (generation !== loadGeneration) return;
       $("[data-activity-filter]").disabled = !complete; $("[data-select-visible]").disabled = !complete;
       progressLabel.textContent = `${items.length}${total === null ? "" : ` / ${total}`} 个商品 · ${complete ? "完整扫描" : "部分结果"}${queriedAt ? ` · 查询于 ${localDateTime(queriedAt)}` : ""}`;
+      loadOverlayProgress.textContent = progressLabel.textContent;
       progressBar.value = complete ? 100 : progressBar.value;
       statusText(complete ? `扫描完成，共 ${items.length} 个商品。` : `仅载入 ${items.length} 个商品；全部筛选与全选已禁用。`, complete ? "success" : "warning");
     } catch (error) {
       if (generation !== loadGeneration) return;
       if (error.name === "AbortError") statusText(`已取消加载，保留 ${items.length} 个已载入商品；“全部”选择仍不可用。`, "warning");
       else statusText(`活动加载中断，已保留 ${items.length} 个商品：${error.message}`, "error");
+      loadOverlayProgress.textContent = `加载中断 · 已载入 ${items.length} 个商品`;
       complete = false; $("[data-activity-filter]").disabled = true; $("[data-select-visible]").disabled = true;
-      aggregateActivities(); renderActivities();
+      aggregateActivities();
     } finally {
-      if (generation === loadGeneration) { $("[data-cancel-load]").hidden = true; progressWrap.hidden = false; loadController = null; }
+      if (generation === loadGeneration) { $("[data-cancel-load]").hidden = true; progressWrap.hidden = false; loadController = null; loadArea.inert = false; loadArea.removeAttribute("aria-busy"); renderActivities(); }
     }
   }
 
   async function loadAccounts() {
+    loadArea.inert = true; loadArea.setAttribute("aria-busy", "true");
+    loadOverlayProgress.textContent = "正在载入账号…";
     try {
       accounts = await api("/api/promotions/accounts"); accountSelect.replaceChildren();
       accountSelect.append(new Option("选择渠道账号", ""));
@@ -623,7 +647,8 @@ if (root) {
       const params = new URLSearchParams(window.location.search); const savedPlan = params.get("plan");
       if (savedPlan) { await loadPlan(savedPlan); if (account) await loadCatalog(); }
       else if (accounts.length === 1) { accountSelect.value = accounts[0].account_key || accounts[0].key; account = accounts[0]; await loadCatalog(); }
-    } catch (error) { accountSelect.disabled = true; statusText(`账号加载失败：${error.message}`, "error"); }
+      if (!loadController) { loadArea.inert = false; loadArea.removeAttribute("aria-busy"); }
+    } catch (error) { accountSelect.disabled = true; statusText(`账号加载失败：${error.message}`, "error"); loadArea.inert = false; loadArea.removeAttribute("aria-busy"); }
   }
 
   accountSelect.addEventListener("change", () => {
@@ -635,6 +660,7 @@ if (root) {
     draftParameters.clear();
     account = accounts.find((entry) => (entry.account_key || entry.key) === accountSelect.value) || null;
     if (account) loadCatalog();
+    else { loadArea.inert = false; loadArea.removeAttribute("aria-busy"); }
   });
   $("[data-refresh]").addEventListener("click", loadCatalog);
   $("[data-cancel-load]").addEventListener("click", () => { if (loadController) loadController.abort(); });

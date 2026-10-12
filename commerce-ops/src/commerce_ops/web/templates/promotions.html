@@ -19,6 +19,8 @@
     <div class="load-progress" data-progress hidden><span data-progress-label></span><progress data-progress-bar max="100" value="0"></progress></div>
   </section>
 
+  <div class="promotions-load-area" data-load-area inert aria-busy="true">
+  <div class="promotions-load-overlay" data-load-overlay aria-hidden="true"><span class="promotions-load-spinner"></span><strong>正在载入活动商品</strong><span data-load-overlay-progress>正在准备…</span></div>
   <nav class="promotions-tabs" aria-label="活动视图">
     <button class="button button-secondary" type="button" data-view="available" aria-pressed="true">可报名</button>
     <button class="button button-secondary" type="button" data-view="joined" aria-pressed="false">已参加</button>
@@ -65,6 +67,7 @@
     <div class="plan-actions"><button class="button button-secondary" type="button" data-reconcile hidden>只读对账</button><button class="button button-primary" type="button" data-confirm hidden>Admin 确认执行</button><button class="button button-secondary" type="button" data-run-next hidden>执行下一项</button></div></div>
     <div class="table-scroll"><table class="promotions-table"><thead><tr><th scope="col">商品</th><th scope="col">原价</th><th scope="col">当前价</th><th scope="col">拟定价格 / 条件</th><th scope="col">状态 / 原因</th></tr></thead><tbody data-plan-rows></tbody></table></div>
   </section>
+  </div>
 
   <dialog class="promotion-confirm-dialog" data-confirm-dialog aria-labelledby="confirm-title">
     <form method="dialog"><button class="dialog-close" aria-label="关闭确认窗口">×</button></form>

@@ -1,4 +1,9 @@
 .promotions-page { display: grid; gap: 1rem; min-width: 0; }
+.promotions-load-area { position: relative; display: grid; gap: 1rem; min-width: 0; }
+.promotions-load-overlay { display: none; position: absolute; z-index: 10; inset: 0; place-content: center; justify-items: center; gap: .8rem; min-height: 14rem; color: #164e48; background: #f7faf8eF; backdrop-filter: blur(2px); }
+.promotions-load-area[inert] .promotions-load-overlay { display: grid; }
+.promotions-load-spinner { width: 2.8rem; height: 2.8rem; border: .28rem solid #b9d5cf; border-top-color: #176d64; border-radius: 50%; animation: promotions-spin .8s linear infinite; }
+@keyframes promotions-spin { to { transform: rotate(360deg); } }
 .promotions-header { align-items: flex-start; }
 .promotions-header h1 { margin-bottom: .35rem; }
 .promotions-toolbar { display: grid; grid-template-columns: minmax(220px, 1fr) auto; gap: .75rem 1rem; align-items: end; }
@@ -82,7 +87,7 @@
   .bulk-controls > .muted { flex-basis: 100%; }
   .promotion-confirm-dialog { padding: .9rem; }
 }
-@media (prefers-reduced-motion: reduce) { .promotion-confirm-dialog[open] { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .promotion-confirm-dialog[open] { animation: none; } .promotions-load-spinner { animation-duration: 1.8s; } }
 
 /* Long product names and editable prices stay within their table columns. */
 .promotions-page .product-cell > div { min-width: 0; }
