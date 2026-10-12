@@ -106,6 +106,10 @@ def ctx(actor="editor", caps=None):
     )
 
 
+def admin_ctx():
+    return ctx("admin", {Capability.READ, Capability.ADMIN})
+
+
 def make_service(activities):
     store = Store()
     svc = PromotionsService(
@@ -153,6 +157,41 @@ def test_deal_candidate_two_prices_and_no_real_write():
     assert row["proposed_price"] == 9000
     assert row["proposed_top_price"] == 8500
     assert row["parameters"]["deal_price"] != 9900
+
+
+def test_lightning_exit_preserves_offset_and_input_rules_include_required_prices():
+    activity = {
+        "type": "LIGHTNING",
+        "status": "started",
+        "start_date": "2026-10-12T08:00:00-05:00",
+        "finish_date": "2026-10-13",
+    }
+    now = datetime(2026, 10, 12, 12, tzinfo=timezone.utc)
+    svc, _ = make_service([])
+    assert svc._validate_parameters("LIGHTNING", "exit", {}, {}, activity, now) == (
+        None,
+        {},
+    )
+    assert PromotionsService._input_rules({"type": "LIGHTNING"})["deal_price"]
+    assert PromotionsService._input_rules({"type": "PRICE_DISCOUNT"})[
+        "deal_price"
+    ]
+
+
+def test_admin_can_reconcile_unknown_only_plan():
+    svc, store = make_service([])
+    store.plans["plan-unknown"] = {
+        "plan_id": "plan-unknown",
+        "account_key": "acct-1",
+        "promotion_id": "P-1",
+        "promotion_type": "DEAL",
+        "action": "join",
+        "rows": [{"row_id": "row-1", "item_id": "MLC100", "state": "UNKNOWN"}],
+    }
+
+    plan = svc.get_plan(admin_ctx(), "plan-unknown")
+
+    assert plan["can_execute"] is True
 
 
 def test_existing_deal_preserves_or_explicitly_changes_top_price():

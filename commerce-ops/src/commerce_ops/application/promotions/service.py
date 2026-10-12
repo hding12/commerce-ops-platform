@@ -791,7 +791,7 @@ class PromotionsService:
     def _input_rules(a):
         kind = a.get("type")
         return {
-            "deal_price": kind == "DEAL",
+            "deal_price": kind in {"DEAL", "LIGHTNING", "PRICE_DISCOUNT"},
             "top_deal_price": kind == "DEAL",
             "stock": kind == "LIGHTNING",
             "dates": kind == "PRICE_DISCOUNT",
@@ -834,9 +834,13 @@ class PromotionsService:
         if action == "exit":
             if kind == "LIGHTNING":
                 try:
-                    future = datetime.fromisoformat(
-                        str(activity["start_date"])
-                    ).replace(tzinfo=_CL) > now.astimezone(_CL)
+                    start = datetime.fromisoformat(str(activity["start_date"]))
+                    start = (
+                        start.replace(tzinfo=_CL)
+                        if start.tzinfo is None
+                        else start.astimezone(_CL)
+                    )
+                    future = start > now.astimezone(_CL)
                 except Exception:
                     future = False
                 if not future:
