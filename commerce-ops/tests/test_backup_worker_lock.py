@@ -28,3 +28,45 @@ def test_worker_lock_rejects_non_regular_paths(tmp_path, lock_name, kind):
         lock.mkdir()
     with pytest.raises(CommerceOpsError):
         _check_source_db_directory(str(db))
+
+
+def test_promotions_lock_directory_allows_only_empty_digest_files(tmp_path):
+    directory = tmp_path / 'db'
+    directory.mkdir()
+    db = _db(directory)
+    locks = directory / 'promotions-locks'
+    locks.mkdir()
+    (locks / ('a' * 64)).touch()
+    _check_source_db_directory(str(db))
+
+
+@pytest.mark.parametrize('kind', ['directory_symlink', 'file_instead_of_directory', 'child_symlink', 'child_directory', 'unknown_name', 'nonempty', 'hardlink'])
+def test_promotions_lock_directory_rejects_unexpected_content(tmp_path, kind):
+    directory = tmp_path / 'db'
+    directory.mkdir()
+    db = _db(directory)
+    locks = directory / 'promotions-locks'
+    if kind == 'directory_symlink':
+        target = tmp_path / 'synthetic-locks'
+        target.mkdir()
+        locks.symlink_to(target, target_is_directory=True)
+    elif kind == 'file_instead_of_directory':
+        locks.touch()
+    else:
+        locks.mkdir()
+        lock = locks / ('a' * 64)
+        if kind == 'child_symlink':
+            lock.symlink_to(db)
+        elif kind == 'child_directory':
+            lock.mkdir()
+        elif kind == 'unknown_name':
+            (locks / 'unexpected').touch()
+        elif kind == 'nonempty':
+            lock.write_bytes(b'synthetic unexpected data')
+        else:
+            import os
+            lock.touch()
+            os.link(lock, locks / ('b' * 64))
+    with pytest.raises(CommerceOpsError) as caught:
+        _check_source_db_directory(str(db))
+    assert caught.value.details['reason'] == 'unknown_source_content'

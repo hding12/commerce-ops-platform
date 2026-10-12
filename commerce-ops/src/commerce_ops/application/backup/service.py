@@ -332,8 +332,31 @@ def _read_source_runtime_mode(snapshot_path: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _check_promotions_lock_directory(path: str) -> None:
+    """Recognize only transient empty plan flock files; never read their contents."""
+    if _ls_kind(path) == "missing":
+        return
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        for name in os.listdir(descriptor):
+            if len(name) != 64 or any(char not in "0123456789abcdef" for char in name):
+                _blocked(REASON_UNKNOWN_SOURCE_CONTENT, "the promotions lock directory carries unexpected content")
+            entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_size != 0 or entry.st_nlink != 1:
+                _blocked(REASON_UNKNOWN_SOURCE_CONTENT, "the promotions lock entry must be an empty regular file")
+    except OSError as exc:
+        raise InvalidStateError(
+            "the promotions lock directory is not safe to inspect",
+            details={"reason": REASON_UNKNOWN_SOURCE_CONTENT},
+        ) from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _check_source_db_directory(db_path: str) -> None:
-    """db 目录检查：只允许 {db 文件, 全局写锁文件, Worker 进程锁文件, 销售同步锁文件}；出现任何 SQLite 侧车 → 拒绝。
+    """db 目录检查：只允许 {db 文件, 全局写锁文件, Worker 进程锁文件, 销售同步锁文件、活动进程锁目录}；出现任何 SQLite 侧车 → 拒绝。
 
     - ``-wal`` / ``-shm`` / 热 ``-journal`` 侧车 → ``db_sidecar_present``
       （不执行 checkpoint/恢复动作，拒绝在侧车未决状态下备份）；
@@ -350,7 +373,7 @@ def _check_source_db_directory(db_path: str) -> None:
     except OSError as exc:
         raise _internal_storage() from exc
     process_lock_names = ("worker-process.lock", "sales-sync.lock")
-    allowed = {DB_FILENAME, DB_LOCK_FILENAME, *process_lock_names}
+    allowed = {DB_FILENAME, DB_LOCK_FILENAME, *process_lock_names, "promotions-locks"}
     for name in names:
         if name.startswith(DB_FILENAME) and name[len(DB_FILENAME):] in DB_SIDECAR_SUFFIXES:
             _blocked(
@@ -362,6 +385,7 @@ def _check_source_db_directory(db_path: str) -> None:
                 REASON_UNKNOWN_SOURCE_CONTENT,
                 "the source db directory carries unexpected content",
             )
+    _check_promotions_lock_directory(os.path.join(directory, "promotions-locks"))
     for lock_name in process_lock_names:
         lock_kind = _ls_kind(os.path.join(directory, lock_name))
         if lock_kind not in ("missing", "file"):
