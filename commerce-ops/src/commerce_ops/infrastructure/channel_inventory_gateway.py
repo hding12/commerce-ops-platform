@@ -1,0 +1,417 @@
+"""Fixed-path Mercado Libre listing stock gateway.
+
+This adapter changes only remote available stock. It deliberately does not
+resolve or infer local SKU, physical inventory, or allocation state.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlencode
+
+_ROOT = "https://api.mercadolibre.com"
+_ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
+_VARIATION_ID = re.compile(r"[0-9]{1,24}\Z")
+_UP_ID = re.compile(r"ML[A-Z]U[0-9]{1,24}\Z")
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_QUANTITY = 2_147_483_647
+
+
+class MercadoDirectStockGateway:
+    """Read and set stock for a verified MLC listing through fixed endpoints."""
+
+    def __init__(self, token_provider: object, transport: object) -> None:
+        if (not callable(getattr(token_provider, "token_for", None))
+                or not callable(getattr(transport, "request", None))):
+            raise TypeError("invalid channel stock gateway dependencies")
+        self._tokens = token_provider
+        self._transport = transport
+
+    def read(self, account: object, item_id: str,
+             variation_id: str | None = None) -> dict[str, Any]:
+        return self._read(account, item_id, variation_id, include_item=False)
+
+    def _read(self, account: object, item_id: str,
+              variation_id: str | None, *, include_item: bool) -> dict[str, Any]:
+        observed_at = _now()
+        result: dict[str, Any] = {
+            "item_id": item_id if isinstance(item_id, str) else None,
+            "variation_id": variation_id,
+            "quantity": None,
+            "can_write": False,
+            "reason": None,
+            "observed_at": observed_at,
+            "fingerprint": None,
+            "stock_identity": None,
+            "listing_status": None,
+            "title": None,
+            "thumbnail": None,
+            "family_id": None,
+        }
+        reason = _validate_request(account, item_id, variation_id)
+        if reason:
+            result["reason"] = reason
+            return result
+        try:
+            headers = self._headers(account)
+            seller_id, user = self._seller_identity(account, headers)
+            item, _ = self._request("GET", f"/items/{item_id}", {}, headers)
+            if not _owned_mlc_item(item, item_id, seller_id):
+                result["reason"] = "item_identity_mismatch"
+                return result
+            stock_row = _target_stock(item, variation_id)
+            if stock_row is None:
+                result["reason"] = "variation_not_found" if variation_id is not None else "item_quantity_unavailable"
+                return result
+            quantity = stock_row.get("available_quantity")
+            if not _valid_quantity(quantity):
+                result["reason"] = "item_quantity_unavailable"
+                return result
+
+            stock_model, model_reason = self._stock_model(
+                account, item, user, seller_id, headers, variation_id
+            )
+            fingerprint_data = {
+                "item_id": item_id,
+                "variation_id": variation_id,
+                "seller_id": seller_id,
+                "site_id": item.get("site_id"),
+                "status": item.get("status"),
+                "sub_status": _sorted_strings(item.get("sub_status")),
+                "stock_model": stock_model,
+                "user_product_id": item.get("user_product_id"),
+                "stock_locations": item.get("stock_locations"),
+                "logistic_type": (item.get("shipping") or {}).get("logistic_type")
+                    if isinstance(item.get("shipping"), dict) else None,
+                "quantity": quantity,
+                "variation_ids": _variation_ids(item.get("variations")),
+            }
+            result.update(
+                quantity=quantity,
+                fingerprint=_fingerprint(fingerprint_data),
+                stock_identity=_fingerprint({
+                    "seller_id": seller_id, "site_id": "MLC", "item_id": item_id,
+                    "variation_id": variation_id, "stock_model": stock_model,
+                }),
+                listing_status=_safe_text(item.get("status")),
+                title=_safe_text(item.get("title"), limit=512),
+                thumbnail=_thumbnail_for(item, variation_id),
+                family_id=_safe_id(item.get("family_id")),
+                reason=model_reason,
+                can_write=model_reason is None,
+            )
+            status = item.get("status")
+            if status not in {"active", "paused"}:
+                result.update(can_write=False, reason="listing_not_writable")
+            if include_item:
+                result["_item"] = item
+            return result
+        except _GatewayFailure as exc:
+            result["reason"] = exc.reason
+            return result
+        except Exception:
+            result["reason"] = "read_failed"
+            return result
+
+    def write(self, account: object, item_id: str, variation_id: str | None,
+              quantity: int, expected_fingerprint: str) -> dict[str, Any]:
+        if not _valid_quantity(quantity):
+            return {"status": "rejected", "reason": "invalid_quantity"}
+        if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_fingerprint):
+            return {"status": "rejected", "reason": "invalid_fingerprint"}
+        reason = _validate_request(account, item_id, variation_id)
+        if reason:
+            return {"status": "rejected", "reason": reason}
+        current = self._read(account, item_id, variation_id, include_item=True)
+        if current["quantity"] is None or current["fingerprint"] is None:
+            return {"status": "rejected", "reason": current["reason"] or "read_failed"}
+        if not current["can_write"]:
+            return {"status": "rejected", "reason": current["reason"] or "stock_model_read_only"}
+        if current["fingerprint"] != expected_fingerprint:
+            return {"status": "rejected", "reason": "remote_changed"}
+        try:
+            headers = self._headers(account)
+            body = self._write_body(account, item_id, variation_id, quantity, current)
+            _, status = self._request("PUT", f"/items/{item_id}", {}, headers,
+                                      body=body, allow_error_status=True)
+        except _GatewayFailure as exc:
+            if exc.http_status is not None and 400 <= exc.http_status < 500 and exc.http_status != 408:
+                return {"status": "rejected", "reason": "http_error"}
+            return {"status": "unknown", "reason": "request_outcome_unknown"}
+        except Exception:
+            return {"status": "unknown", "reason": "request_outcome_unknown"}
+        if 200 <= status < 300:
+            return {"status": "accepted", "reason": None}
+        if 400 <= status < 500 and status != 408:
+            return {"status": "rejected", "reason": "http_error"}
+        return {"status": "unknown", "reason": "request_outcome_unknown"}
+
+    def _write_body(self, account: object, item_id: str, variation_id: str | None,
+                    quantity: int, current: dict[str, Any]) -> dict[str, Any]:
+        # Re-read the item already happened in read(); a second GET here would
+        # widen the race. The cached private snapshot is supplied transiently.
+        item = current.get("_item")
+        if variation_id is None:
+            return {"available_quantity": quantity}
+        variations = item.get("variations") if isinstance(item, dict) else None
+        if not isinstance(variations, list):
+            raise _GatewayFailure("variation_not_found")
+        body_rows: list[dict[str, int]] = []
+        target_count = 0
+        for row in variations:
+            if not isinstance(row, dict):
+                raise _GatewayFailure("invalid_variations")
+            raw_id = row.get("id")
+            row_id = str(raw_id) if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
+            if not _VARIATION_ID.fullmatch(row_id):
+                raise _GatewayFailure("invalid_variations")
+            if row_id == variation_id:
+                body_rows.append({"id": int(row_id), "available_quantity": quantity})
+                target_count += 1
+            else:
+                body_rows.append({"id": int(row_id)})
+        if target_count != 1:
+            raise _GatewayFailure("variation_not_found")
+        return {"variations": body_rows}
+
+    def _headers(self, account: object) -> dict[str, str]:
+        try:
+            token = self._tokens.token_for(account.credential_ref)
+        except Exception:
+            raise _GatewayFailure("credential_unavailable") from None
+        if not isinstance(token, str) or not token:
+            raise _GatewayFailure("credential_unavailable")
+        return {"Authorization": f"Bearer {token}", "Accept": "application/json",
+                "Content-Type": "application/json"}
+
+    def _seller_identity(self, account: object, headers: dict[str, str]) -> tuple[str, dict[str, Any]]:
+        me, _ = self._request("GET", "/users/me", {}, headers)
+        seller_id = _decimal_identity(me.get("id")) if isinstance(me, dict) else None
+        profile = getattr(account, "config_profile", None) or {}
+        if (seller_id is None or me.get("site_id") != "MLC"
+                or (profile.get("seller_id") is not None and str(profile["seller_id"]) != seller_id)
+                or (profile.get("site_id") is not None and profile["site_id"] != "MLC")):
+            raise _GatewayFailure("account_identity_mismatch")
+        return seller_id, me
+
+    def _stock_model(self, account: object, item: dict[str, Any], user: dict[str, Any],
+                     seller_id: str, headers: dict[str, str],
+                     variation_id: str | None) -> tuple[str, str | None]:
+        tags = set(_string_list(user.get("tags")))
+        shipping = item.get("shipping") if isinstance(item.get("shipping"), dict) else {}
+        logistic_type = shipping.get("logistic_type")
+        if "warehouse_management" in tags or "multiwarehouse" in tags:
+            return "warehouse", "warehouse_stock_read_only"
+        if item.get("bundle") or "bundle" in set(_string_list(item.get("tags"))):
+            return "bundle", "bundle_stock_read_only"
+        if item.get("stock_locations"):
+            return "distributed", "distributed_stock_read_only"
+        user_product_id = item.get("user_product_id")
+        if user_product_id is not None:
+            if variation_id is not None:
+                return "user_product_variation", "variation_user_product_read_only"
+            if not isinstance(user_product_id, str) or not _UP_ID.fullmatch(user_product_id):
+                return "unknown_user_product", "stock_model_unavailable"
+            related, _ = self._request(
+                "GET", f"/users/{seller_id}/items/search",
+                {"user_product_id": user_product_id}, headers,
+            )
+            paging = related.get("paging") if isinstance(related, dict) else None
+            results = related.get("results") if isinstance(related, dict) else None
+            if (not isinstance(paging, dict) or type(paging.get("total")) is not int
+                    or paging["total"] != 1 or results != [item["id"]]):
+                return "shared_user_product", "shared_user_product_read_only"
+            stock, _ = self._request(
+                "GET", f"/user-products/{user_product_id}/stock", {}, headers,
+                with_headers=True,
+            )
+            locations = stock.get("locations") if isinstance(stock, dict) else None
+            if (stock.get("id") != user_product_id or str(stock.get("user_id")) != seller_id
+                    or not isinstance(locations, list) or len(locations) != 1
+                    or not isinstance(locations[0], dict)
+                    or locations[0].get("type") != "selling_address"
+                    or not _valid_quantity(locations[0].get("quantity"))):
+                return "distributed", "distributed_stock_read_only"
+            item_quantity = item.get("available_quantity")
+            if not _valid_quantity(item_quantity) or locations[0]["quantity"] != item_quantity:
+                return "up_stock_mismatch", "stock_views_differ"
+            if logistic_type == "fulfillment":
+                return "full_flex", "full_stock_read_only"
+            return "single_selling_address", None
+        if logistic_type == "fulfillment":
+            return "full", "full_stock_read_only"
+        return "item", None
+
+    def _request(self, method: str, path: str, params: dict[str, str], headers: dict[str, str],
+                 *, body: object = None, allow_error_status: bool = False,
+                 with_headers: bool = False) -> Any:
+        url = _ROOT + path + (("?" + urlencode(params)) if params else "")
+        try:
+            exchange = self._transport.request(
+                method, url, headers=headers,
+                body_bytes=None if body is None else json.dumps(body, separators=(",", ":")).encode(),
+                timeout_seconds=15.0,
+            )
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            raise _GatewayFailure("http_error" if isinstance(status, int) else "request_failed",
+                                  http_status=status if isinstance(status, int) else None) from None
+        status = getattr(exchange, "status", None)
+        if not isinstance(status, int):
+            raise _GatewayFailure("invalid_response")
+        if not 200 <= status < 300:
+            if allow_error_status:
+                return {}, status
+            raise _GatewayFailure("http_error", http_status=status)
+        raw = getattr(exchange, "body_bytes", b"")
+        if not isinstance(raw, bytes) or len(raw) > _MAX_RESPONSE_BYTES:
+            raise _GatewayFailure("invalid_response", http_status=status)
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise _GatewayFailure("invalid_response", http_status=status) from None
+        if not isinstance(payload, dict):
+            raise _GatewayFailure("invalid_response", http_status=status)
+        if with_headers:
+            return payload, getattr(exchange, "headers", {})
+        return payload, status
+
+
+class _GatewayFailure(Exception):
+    def __init__(self, reason: str, *, http_status: int | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.http_status = http_status
+
+
+def _validate_request(account: object, item_id: object, variation_id: object) -> str | None:
+    if not isinstance(item_id, str) or not _ITEM_ID.fullmatch(item_id):
+        return "invalid_item_id"
+    if variation_id is not None and (not isinstance(variation_id, str) or not _VARIATION_ID.fullmatch(variation_id)):
+        return "invalid_variation_id"
+    if getattr(account, "status", None) != "enabled":
+        return "account_disabled"
+    channel = getattr(account, "channel", None)
+    if str(getattr(channel, "value", channel)) != "mercado_libre":
+        return "unsupported_account"
+    if getattr(account, "credential_ref", None) is None:
+        return "credential_unavailable"
+    return None
+
+
+def _owned_mlc_item(item: object, item_id: str, seller_id: str) -> bool:
+    return (isinstance(item, dict) and str(item.get("id", "")) == item_id
+            and _decimal_identity(item.get("seller_id")) == seller_id and item.get("site_id") == "MLC")
+
+
+def _target_stock(item: dict[str, Any], variation_id: str | None) -> dict[str, Any] | None:
+    variations = item.get("variations")
+    if variation_id is None:
+        if isinstance(variations, list) and variations:
+            return None
+        return {"available_quantity": item.get("available_quantity")}
+    if not isinstance(variations, list):
+        return None
+    matches = [row for row in variations if isinstance(row, dict)
+               and str(row.get("id", "")) == variation_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _valid_quantity(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_QUANTITY
+
+
+def _decimal_identity(value: object) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    result = str(value)
+    return result if re.fullmatch(r"[0-9]{1,24}", result) else None
+
+
+def _fingerprint(value: dict[str, Any]) -> str:
+    raw = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _thumbnail_for(item: dict[str, Any], variation_id: str | None) -> str | None:
+    pictures = item.get("pictures")
+    if not isinstance(pictures, list):
+        return None
+    if variation_id is None:
+        for picture in pictures:
+            if isinstance(picture, dict):
+                url = _safe_image_url(picture.get("secure_url"))
+                if url:
+                    return url
+        return None
+    variation = _target_stock(item, variation_id)
+    picture_ids = variation.get("picture_ids") if isinstance(variation, dict) else None
+    if not isinstance(picture_ids, list):
+        return None
+    wanted = {str(value) for value in picture_ids if isinstance(value, (str, int)) and not isinstance(value, bool)}
+    for picture in pictures:
+        if isinstance(picture, dict) and str(picture.get("id", "")) in wanted:
+            return _safe_image_url(picture.get("secure_url"))
+    return None
+
+
+def _safe_image_url(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(value)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if (parts.scheme != "https" or not host.endswith(".mlstatic.com")
+                or parts.username is not None or parts.password is not None or parts.port is not None):
+            return None
+        return value
+    except ValueError:
+        return None
+
+
+def _safe_text(value: object, *, limit: int = 160) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    return normalized[:limit] or None
+
+
+def _safe_id(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
+        return value
+    return None
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, str)]
+
+
+def _sorted_strings(value: object) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return sorted(entry for entry in value if isinstance(entry, str))
+
+
+def _variation_ids(value: object) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    ids: list[str] = []
+    for row in value:
+        if not isinstance(row, dict):
+            return ["invalid_variation_list"]
+        raw_id = row.get("id")
+        item_id = str(raw_id) if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
+        if not _VARIATION_ID.fullmatch(item_id):
+            return ["invalid_variation_list"]
+        ids.append(item_id)
+    return sorted(ids)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")

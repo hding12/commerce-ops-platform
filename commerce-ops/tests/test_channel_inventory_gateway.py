@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+
+from commerce_ops.infrastructure.channel_inventory_gateway import MercadoDirectStockGateway
+
+
+@dataclass
+class Exchange:
+    status: int
+    body_bytes: bytes = b"{}"
+    headers: dict[str, str] | None = None
+
+
+class Tokens:
+    def token_for(self, credential_ref: str) -> str:
+        assert credential_ref == "credential-ref"
+        return "synthetic-token"
+
+
+class FakeTransport:
+    def __init__(self, *, user=None, item=None, extra=None, put=None, error=None):
+        self.user = user or {"id": 123, "site_id": "MLC", "tags": []}
+        self.item = item or listing()
+        self.extra = list(extra or [])
+        self.put = put or Exchange(200)
+        self.error = error
+        self.calls = []
+
+    def request(self, method, url, *, headers, body_bytes, timeout_seconds):
+        self.calls.append({"method": method, "url": url, "headers": headers,
+                           "body": body_bytes, "timeout": timeout_seconds})
+        if method == "PUT":
+            if self.error:
+                raise self.error
+            return self.put
+        if url.endswith("/users/me"):
+            payload = self.user
+        elif "/items/MLC" in url:
+            payload = self.item
+        elif self.extra:
+            payload = self.extra.pop(0)
+        else:
+            payload = {}
+        if isinstance(payload, Exchange):
+            return payload
+        return Exchange(200, json.dumps(payload).encode())
+
+
+def account(**changes):
+    values = {"channel": "mercado_libre", "status": "enabled",
+              "credential_ref": "credential-ref", "config_profile": {"site_id": "MLC", "seller_id": "123"}}
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def listing(**changes):
+    value = {"id": "MLC100", "seller_id": 123, "site_id": "MLC", "status": "active",
+             "sub_status": [], "available_quantity": 8, "title": "Synthetic listing",
+             "family_id": "FAM_1", "pictures": [{"id": "P1", "secure_url": "https://img.mlstatic.com/p1.jpg"}],
+             "shipping": {"logistic_type": "cross_docking"}}
+    value.update(changes)
+    return value
+
+
+def gateway(transport):
+    return MercadoDirectStockGateway(Tokens(), transport)
+
+
+def test_read_verifies_seller_and_returns_safe_remote_facts():
+    transport = FakeTransport()
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["quantity"] == 8 and result["can_write"] is True
+    assert result["listing_status"] == "active"
+    assert result["thumbnail"] == "https://img.mlstatic.com/p1.jpg"
+    assert result["family_id"] == "FAM_1"
+    assert result["fingerprint"] and result["stock_identity"]
+    assert [call["method"] for call in transport.calls] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("user,item,reason", [
+    ({"id": 123, "site_id": "MLA", "tags": []}, listing(), "account_identity_mismatch"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(seller_id=999), "item_identity_mismatch"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(site_id="MLA"), "item_identity_mismatch"),
+])
+def test_other_seller_or_site_is_rejected(user, item, reason):
+    result = gateway(FakeTransport(user=user, item=item)).read(account(), "MLC100")
+    assert result["quantity"] is None and result["can_write"] is False
+    assert result["reason"] == reason
+
+
+def test_disabled_and_invalid_account_are_rejected_without_io():
+    transport = FakeTransport()
+    disabled = gateway(transport).read(account(status="disabled"), "MLC100")
+    invalid_id = gateway(transport).read(account(), "MLA100")
+    assert disabled["reason"] == "account_disabled"
+    assert invalid_id["reason"] == "invalid_item_id"
+    assert not transport.calls
+
+
+def test_exact_variation_quantity_and_image_are_returned():
+    item = listing(
+        available_quantity=15,
+        variations=[
+            {"id": 71, "available_quantity": 0, "picture_ids": ["P2"]},
+            {"id": 72, "available_quantity": 15, "picture_ids": ["P1"]},
+        ],
+        pictures=[{"id": "P1", "secure_url": "https://img.mlstatic.com/variant.jpg"},
+                  {"id": "P2", "secure_url": "https://img.mlstatic.com/other.jpg"}],
+    )
+    result = gateway(FakeTransport(item=item)).read(account(), "MLC100", "72")
+    assert result["quantity"] == 15
+    assert result["thumbnail"] == "https://img.mlstatic.com/variant.jpg"
+
+
+def test_missing_variation_does_not_fall_back_to_item_quantity_or_image():
+    item = listing(variations=[{"id": 71, "available_quantity": 3, "picture_ids": ["P1"]}])
+    result = gateway(FakeTransport(item=item)).read(account(), "MLC100", "72")
+    assert result["quantity"] is None and result["reason"] == "variation_not_found"
+    assert result["thumbnail"] is None
+
+
+def test_variation_put_keeps_every_id_and_changes_only_target_quantity():
+    item = listing(available_quantity=15, variations=[
+        {"id": 71, "available_quantity": 0}, {"id": 72, "available_quantity": 15},
+    ])
+    transport = FakeTransport(item=item)
+    api = gateway(transport)
+    snapshot = api.read(account(), "MLC100", "72")
+    result = api.write(account(), "MLC100", "72", 0, snapshot["fingerprint"])
+    put = next(call for call in transport.calls if call["method"] == "PUT")
+    assert result == {"status": "accepted", "reason": None}
+    assert json.loads(put["body"]) == {"variations": [
+        {"id": 71}, {"id": 72, "available_quantity": 0},
+    ]}
+
+
+def test_non_variation_write_contains_quantity_only_and_allows_zero():
+    transport = FakeTransport(item=listing(status="paused", sub_status=["out_of_stock"]))
+    api = gateway(transport)
+    snapshot = api.read(account(), "MLC100")
+    result = api.write(account(), "MLC100", None, 0, snapshot["fingerprint"])
+    put = next(call for call in transport.calls if call["method"] == "PUT")
+    assert result["status"] == "accepted"
+    assert json.loads(put["body"]) == {"available_quantity": 0}
+
+
+@pytest.mark.parametrize("user,item,extra,reason", [
+    ({"id": 123, "site_id": "MLC", "tags": ["warehouse_management"]}, listing(), [], "warehouse_stock_read_only"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(shipping={"logistic_type": "fulfillment"}), [], "full_stock_read_only"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(stock_locations=[{"type": "selling_address"}]), [], "distributed_stock_read_only"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(bundle=True), [], "bundle_stock_read_only"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(user_product_id="MLCU8"),
+     [{"paging": {"total": 2}, "results": ["MLC100", "MLC101"]}], "shared_user_product_read_only"),
+    ({"id": 123, "site_id": "MLC", "tags": []}, listing(user_product_id="MLCU8"),
+     [{"paging": {"total": 1}, "results": ["MLC100"]},
+      {"id": "MLCU8", "user_id": 123, "locations": [{"type": "seller_warehouse", "quantity": 8}]}],
+     "distributed_stock_read_only"),
+])
+def test_unsafe_stock_models_are_read_only(user, item, extra, reason):
+    transport = FakeTransport(user=user, item=item, extra=extra)
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is False and result["reason"] == reason
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def test_single_item_single_selling_address_up_is_supported():
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 1}, "results": ["MLC100"]},
+        {"id": "MLCU8", "user_id": 123, "locations": [{"type": "selling_address", "quantity": 8}]},
+    ])
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["can_write"] is True and result["quantity"] == 8
+    assert transport.calls[-2]["url"].endswith("/users/123/items/search?user_product_id=MLCU8")
+    assert transport.calls[-1]["url"].endswith("/user-products/MLCU8/stock")
+
+
+def test_changed_fingerprint_rejects_before_put():
+    transport = FakeTransport(item=listing())
+    api = gateway(transport)
+    snapshot = api.read(account(), "MLC100")
+    transport.item = listing(available_quantity=9)
+    result = api.write(account(), "MLC100", None, 11, snapshot["fingerprint"])
+    assert result == {"status": "rejected", "reason": "remote_changed"}
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def test_variation_set_change_rejects_before_put():
+    item = listing(available_quantity=8, variations=[
+        {"id": 71, "available_quantity": 0}, {"id": 72, "available_quantity": 8},
+    ])
+    transport = FakeTransport(item=item)
+    api = gateway(transport)
+    snapshot = api.read(account(), "MLC100", "72")
+    transport.item = listing(available_quantity=8, variations=[
+        {"id": 71, "available_quantity": 0}, {"id": 72, "available_quantity": 8},
+        {"id": 73, "available_quantity": 4},
+    ])
+    result = api.write(account(), "MLC100", "72", 12, snapshot["fingerprint"])
+    assert result == {"status": "rejected", "reason": "remote_changed"}
+    assert all(call["method"] == "GET" for call in transport.calls)
+
+
+def test_query_failure_returns_null_quantity_without_exception_details():
+    transport = FakeTransport(error=RuntimeError("secret synthetic-token credential body"))
+    transport.item = Exchange(503, b"{}")
+    result = gateway(transport).read(account(), "MLC100")
+    assert result["quantity"] is None
+    assert result["reason"] == "http_error"
+    assert "synthetic-token" not in repr(result)
+
+
+def test_write_timeout_is_unknown_and_never_retried():
+    transport = FakeTransport(error=TimeoutError("synthetic-token timeout"))
+    api = gateway(transport)
+    snapshot = api.read(account(), "MLC100")
+    result = api.write(account(), "MLC100", None, 12, snapshot["fingerprint"])
+    assert result == {"status": "unknown", "reason": "request_outcome_unknown"}
+    assert sum(call["method"] == "PUT" for call in transport.calls) == 1
+    assert "synthetic-token" not in repr(result)
+
+
+def test_http_4xx_is_rejected_and_5xx_is_unknown():
+    for status, expected in ((422, "rejected"), (503, "unknown")):
+        transport = FakeTransport(put=Exchange(status))
+        api = gateway(transport)
+        snapshot = api.read(account(), "MLC100")
+        result = api.write(account(), "MLC100", None, 12, snapshot["fingerprint"])
+        assert result["status"] == expected
+
+
+@pytest.mark.parametrize("quantity", [True, -1, 2_147_483_648, "2"])
+def test_invalid_quantity_is_rejected_without_io(quantity):
+    transport = FakeTransport()
+    result = gateway(transport).write(account(), "MLC100", None, quantity, "a" * 64)
+    assert result == {"status": "rejected", "reason": "invalid_quantity"}
+    assert not transport.calls
