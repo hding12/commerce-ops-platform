@@ -15,6 +15,58 @@ export function catalogIsComplete(finalPageComplete, hasPageError) {
   return Boolean(finalPageComplete) && !hasPageError;
 }
 
+const DATE_TOKEN = /^\d{4}-\d{2}-\d{2}$/;
+function validDateToken(value) {
+  if (typeof value !== "string" || !DATE_TOKEN.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+export function addCalendarDays(value, amount) {
+  if (!validDateToken(value) || !Number.isInteger(amount)) return "";
+  const parsed = new Date(`${value}T00:00:00Z`);
+  parsed.setUTCDate(parsed.getUTCDate() + amount);
+  return parsed.toISOString().slice(0, 10);
+}
+export function chileDateToken(value) {
+  if (validDateToken(value)) return value;
+  if (!value) return "";
+  const officialLocalTimestamp = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.exec(String(value));
+  if (officialLocalTimestamp && validDateToken(officialLocalTimestamp[1])) return officialLocalTimestamp[1];
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return "";
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(parsed);
+  const part = Object.fromEntries(parts.map(({ type, value: token }) => [type, token]));
+  return `${part.year}-${part.month}-${part.day}`;
+}
+export function promotionDateDefaults(metadata, queriedAt) {
+  const today = chileDateToken(queriedAt);
+  const minDate = validDateToken(metadata?.min_start_date) ? metadata.min_start_date : today;
+  const suppliedStart = validDateToken(metadata?.default_start_date) ? metadata.default_start_date : minDate;
+  const start = suppliedStart < minDate ? minDate : suppliedStart;
+  const suppliedFinish = validDateToken(metadata?.default_finish_date) ? metadata.default_finish_date : "";
+  const finish = start === suppliedStart && suppliedFinish >= start && suppliedFinish <= addCalendarDays(start, 13)
+    ? suppliedFinish : addCalendarDays(start, 13);
+  const duration = Number(metadata?.max_duration_days);
+  return { timezone: "America/Santiago", min_start_date: minDate, default_start_date: start, default_finish_date: finish, max_duration_days: Number.isInteger(duration) && duration > 0 ? duration : 14 };
+}
+export function priceDiscountDateIssues(start, finish, minStart, maxDuration = 14) {
+  if (!validDateToken(start)) return { field: "start_date", message: "请选择开始日期。" };
+  if (!validDateToken(finish)) return { field: "finish_date", message: "请选择结束日期。" };
+  if (validDateToken(minStart) && start < minStart) return { field: "start_date", message: `开始日期不能早于智利日期 ${minStart}。` };
+  if (finish < start) return { field: "finish_date", message: "结束日期不能早于开始日期。" };
+  const lastAllowed = addCalendarDays(start, maxDuration - 1);
+  if (finish > lastAllowed) return { field: "finish_date", message: `活动须按智利日期含首尾不超过 ${maxDuration} 天（最晚 ${lastAllowed}）。` };
+  return null;
+}
+export function recoverPriceDiscountDraft(parameters, defaults, minStart, maxDuration = 14) {
+  const draft = { ...(parameters || {}), finish_date_touched: false };
+  if (priceDiscountDateIssues(draft.start_date, draft.finish_date, minStart, maxDuration)) {
+    draft.start_date = defaults.start;
+    draft.finish_date = defaults.finish;
+  }
+  return draft;
+}
+
 export function isRepairableBlockedPlan(plan) {
   const rows = Array.isArray(plan?.rows) ? plan.rows : [];
   return plan?.state === "BLOCKED" && !plan.confirmed_at && rows.length > 0 && rows.every((row) => row.state === "BLOCKED");
@@ -79,6 +131,7 @@ if (root) {
   let plan = null;
   let executing = false;
   let recoveryMissing = [];
+  let dateDefaults = promotionDateDefaults(null, null);
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
   const localDateTime = (value) => {
@@ -103,6 +156,12 @@ if (root) {
     return "—";
   };
   const draftKey = (itemId) => `${selectedActivity?.key || ""}::${itemId}`;
+  const datesForActivity = (activity) => {
+    const candidateStart = chileDateToken(activity?.start_date);
+    const start = validDateToken(candidateStart) && candidateStart > dateDefaults.default_start_date ? candidateStart : dateDefaults.default_start_date;
+    const suppliedFinish = start === dateDefaults.default_start_date ? dateDefaults.default_finish_date : "";
+    return { start, finish: suppliedFinish || addCalendarDays(start, dateDefaults.max_duration_days - 1) };
+  };
   const el = (tag, value, className) => { const node = document.createElement(tag); if (value !== undefined) node.textContent = value; if (className) node.className = className; return node; };
   const statusText = (message, tone = "info") => { status.textContent = message; status.dataset.tone = tone; };
   const api = async (url, options = {}) => {
@@ -305,6 +364,8 @@ if (root) {
     actionSelect.disabled = offered.length < 2;
     $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(activity.type) || selectedAction === "exit";
     $("[data-bulk-stock-controls]").hidden = activity.type !== "LIGHTNING" || selectedAction === "exit";
+    $("[data-reset-discount-dates]").hidden = activity.type !== "PRICE_DISCOUNT" || selectedAction === "exit";
+    $("[data-date-guidance]").hidden = activity.type !== "PRICE_DISCOUNT" || selectedAction === "exit";
     $("[data-selected-promotion]").textContent = text(activity.name, activity.type);
     $("[data-selected-meta]").textContent = `${typeLabel(activity.type)} · ${stateLabel(activity.status)} · ${activity.products.length} 个商品`;
     editor.hidden = false;
@@ -314,7 +375,7 @@ if (root) {
 
   function saveDraftValues() {
     for (const row of getAllRows()) {
-      const draft = {};
+      const draft = { finish_date_touched: draftParameters.get(draftKey(row.dataset.itemId))?.finish_date_touched === true };
       row.querySelectorAll("[data-parameter]").forEach((field) => { draft[field.dataset.parameter] = field.value; });
       const mode = row.querySelector("[data-top-mode]");
       if (mode) draft.top_mode = mode.value;
@@ -340,7 +401,16 @@ if (root) {
       tr.insertCell().textContent = clp(current.top_deal_price);
       tr.insertCell().textContent = current.meli_percentage !== undefined ? `平台 ${current.meli_percentage}% / 卖家 ${text(current.seller_percentage, "—")}%` : "—";
       tr.insertCell().textContent = stockText(current.stock ?? item.available_quantity ?? current.remaining_stock);
-      const inputCell = tr.insertCell(); inputCell.className = "parameter-cell"; const draft = draftParameters.get(draftKey(item.item_id)) || {};
+      const inputCell = tr.insertCell(); inputCell.className = "parameter-cell"; const key = draftKey(item.item_id); const draft = draftParameters.get(key) || {};
+      if (selectedActivity.type === "PRICE_DISCOUNT") {
+        const defaults = datesForActivity(current);
+        const existingStart = chileDateToken(current.start_date);
+        const existingFinish = chileDateToken(current.finish_date);
+        if (!Object.prototype.hasOwnProperty.call(draft, "start_date")) draft.start_date = existingStart || defaults.start;
+        if (!Object.prototype.hasOwnProperty.call(draft, "finish_date")) draft.finish_date = existingFinish || defaults.finish;
+        if (!Object.prototype.hasOwnProperty.call(draft, "finish_date_touched")) draft.finish_date_touched = false;
+        draftParameters.set(key, draft);
+      }
       const input = (name, value, label, type = "number") => {
         const fieldLabel = el("label", undefined, "row-field"); fieldLabel.append(el("span", label));
         const field = document.createElement("input"); field.type = type; field.dataset.parameter = name;
@@ -358,7 +428,7 @@ if (root) {
           mode.append(new Option("最终价格", "price"), new Option("相对原价折扣 %", "discount")); mode.value = draft.top_mode || "price"; modeLabel.append(mode); inputCell.append(modeLabel);
         }
         if (selectedActivity.type === "PRICE_DISCOUNT") {
-          input("start_date", "", "开始日期", "date"); input("finish_date", "", "结束日期", "date");
+          input("start_date", draft.start_date, "开始日期", "date"); input("finish_date", draft.finish_date, "结束日期", "date");
         }
       } else if (selectedActivity.type === "LIGHTNING") {
         const original = Number(current.original_price ?? item.original_price);
@@ -464,6 +534,27 @@ if (root) {
     return errors;
   }
 
+  function validatePriceDiscountDates(rows) {
+    const errors = [];
+    for (const row of rows) {
+      const item = selectedActivity.products.find((candidate) => candidate.item_id === row.item_id);
+      const issue = priceDiscountDateIssues(row.parameters.start_date, row.parameters.finish_date, dateDefaults.min_start_date, dateDefaults.max_duration_days);
+      if (!issue) continue;
+      const tr = getAllRows().find((candidate) => candidate.dataset.itemId === row.item_id);
+      const field = tr?.querySelector(`[data-parameter="${issue.field}"]`);
+      if (field) {
+        field.setAttribute("aria-invalid", "true");
+        field.closest(".row-field")?.append(el("span", issue.message, "field-error"));
+      }
+      errors.push(`${text(item?.title, row.item_id)}：${issue.message}`);
+    }
+    if (errors.length) {
+      $(`[data-validation-summary]`).textContent = `请修正 ${errors.length} 个日期问题：${errors.join("；")}`;
+      $(`[data-status]`).focus?.();
+    }
+    return errors;
+  }
+
   function parametersFor(tr) {
     if (selectedAction === "exit") return {};
     const parameters = {};
@@ -504,6 +595,13 @@ if (root) {
       }
     }
     const rows = getAllRows().filter((tr) => selectedItems.has(tr.dataset.itemId)).map((tr) => ({ item_id: tr.dataset.itemId, parameters: parametersFor(tr) }));
+    if (selectedActivity.type === "PRICE_DISCOUNT" && selectedAction !== "exit") {
+      const errors = validatePriceDiscountDates(rows);
+      if (errors.length) {
+        statusText(`预览未发送：发现 ${errors.length} 个日期问题，请查看每行提示。`, "error");
+        itemBody.querySelector('[aria-invalid="true"]')?.focus(); return;
+      }
+    }
     if (selectedActivity.type === "LIGHTNING" && selectedAction !== "exit") {
       const errors = validateLightningRows(rows);
       if (errors.length) {
@@ -557,7 +655,8 @@ if (root) {
     for (const row of rows) {
       const tr = planRows.insertRow(); tr.insertCell().append(productCell(row));
       tr.insertCell().textContent = clp(row.original_price); tr.insertCell().textContent = clp(row.current_price);
-      tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}${row.parameters?.stock !== undefined ? ` / 数量 ${stockText(row.parameters.stock)}` : ""}`;
+      const dateText = row.parameters?.start_date && row.parameters?.finish_date ? ` · 智利时间 ${row.parameters.start_date} 至 ${row.parameters.finish_date}（含首尾）` : "";
+      tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}${row.parameters?.stock !== undefined ? ` / 数量 ${stockText(row.parameters.stock)}` : ""}${dateText}`;
       const stateCell = tr.insertCell(); stateCell.append(el("span", stateLabels[row.state] || text(row.state), "state-chip"));
       if (blockedOnly && row.state === "BLOCKED") stateCell.firstChild.textContent = "预览未通过（未提交）";
       if (row.reason) stateCell.append(el("div", row.reason));
@@ -595,11 +694,13 @@ if (root) {
     const accountVersion = accountGeneration;
     const oldIds = rows.map((row) => row.item_id);
     const activityPrefix = `${oldPlan.promotion_id}::${oldPlan.promotion_type}::`;
-    for (const key of draftParameters.keys()) if (key.startsWith(activityPrefix) && oldIds.some((id) => key.endsWith(`::${id}`))) draftParameters.delete(key);
+    if (oldPlan.promotion_type !== "PRICE_DISCOUNT") {
+      for (const key of draftParameters.keys()) if (key.startsWith(activityPrefix) && oldIds.some((id) => key.endsWith(`::${id}`))) draftParameters.delete(key);
+    }
     await loadCatalog();
     if (accountVersion !== accountGeneration || plan?.plan_id !== oldPlan.plan_id) return;
     if (!complete) { statusText("最新资格未能完整载入，未恢复商品选择。请重新刷新后再试。", "error"); return; }
-    const activity = activities.find((candidate) => String(candidate.id) === String(oldPlan.promotion_id) && candidate.type === oldPlan.promotion_type && candidate.products.some((item) => {
+    const activity = activities.find((candidate) => String(candidate.id ?? "") === String(oldPlan.promotion_id ?? "") && candidate.type === oldPlan.promotion_type && candidate.products.some((item) => {
       const current = (item.activities || []).find((entry) => keyId(entry) === candidate.key) || {};
       return !item.error && !current.error && item.activities_complete !== false && actionList({ ...current, ...candidate, actions: current.actions || candidate.actions || [] }).includes(oldPlan.action);
     }));
@@ -615,6 +716,16 @@ if (root) {
     selectedItems = new Set(matched);
     itemBody.replaceChildren();
     selectedActivity = activity; selectedAction = oldPlan.action; plan = null;
+    if (oldPlan.promotion_type === "PRICE_DISCOUNT") {
+      for (const row of rows) {
+        if (!matched.includes(row.item_id)) continue;
+        const item = activity.products.find((candidate) => candidate.item_id === row.item_id);
+        const current = (item?.activities || []).find((entry) => keyId(entry) === activity.key) || {};
+        const defaults = datesForActivity(current);
+        const parameters = recoverPriceDiscountDraft(row.parameters, defaults, dateDefaults.min_start_date, dateDefaults.max_duration_days);
+        draftParameters.set(`${activity.key}::${row.item_id}`, parameters);
+      }
+    }
     selectActivity(activity); selectedAction = oldPlan.action; $(`[data-action-select]`).value = oldPlan.action;
     plan = oldPlan; renderPlan();
     planPanel.hidden = true;
@@ -623,7 +734,7 @@ if (root) {
     $(`[data-recovery-ack-wrap]`).hidden = missing.length === 0;
     $(`[data-recovery-ack]`).checked = false;
     const omitted = missing.length ? `；无法匹配或当前不可选：${missing.join("、")}` : "";
-    statusText(`已按最新资格恢复 ${matched.length}/${oldIds.length} 项。请审核每行官方建议价并填写数量，再手动点击“预览所选”。${omitted}`, missing.length ? "warning" : "info");
+    statusText(`${oldPlan.promotion_type === "PRICE_DISCOUNT" ? "已保留上次活动价格；日期已重设为最新有效范围。" : ""}已按最新资格恢复 ${matched.length}/${oldIds.length} 项。请重新核对后手动点击“预览所选”。${omitted}`, missing.length ? "warning" : "info");
   }
 
   function renderHistory(rows) {
@@ -679,11 +790,12 @@ if (root) {
     if (!plan || !account?.can_execute) return;
     const accountVersion = accountGeneration;
     const rows = (plan.rows || []).filter((row) => ["READY", "BLOCKED"].includes(row.state));
-    $("[data-confirm-copy]").textContent = `即将确认 ${rows.filter((row) => row.state === "READY").length} 项可执行商品；阻断项不会提交。每次只处理一项；UNKNOWN 项会保留待只读对账，其它可执行项继续串行处理。`;
+    $("[data-confirm-copy]").textContent = `即将确认 ${rows.filter((row) => row.state === "READY").length} 项可执行商品；阻断项不会提交。PRICE_DISCOUNT 日期按智利时间计算且含首尾，须不超过 14 天。每次只处理一项；UNKNOWN 项会保留待只读对账，其它可执行项继续串行处理。`;
     const body = $("[data-confirm-rows]"); body.replaceChildren();
     for (const row of rows) {
       const tr = body.insertRow(); tr.insertCell().append(productCell(row)); tr.insertCell().textContent = `${clp(row.original_price)} / ${clp(row.current_price)}`;
-      tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}`;
+      const dates = row.parameters?.start_date && row.parameters?.finish_date ? ` · 智利时间 ${row.parameters.start_date} 至 ${row.parameters.finish_date}（含首尾）` : "";
+      tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}${dates}`;
       tr.insertCell().textContent = stockText(row.parameters?.stock); tr.insertCell().textContent = (row.promotion?.meli_percentage != null ? `平台 ${row.promotion.meli_percentage}% / 卖家 ${text(row.promotion.seller_percentage)}%` : "—"); tr.insertCell().textContent = `${stateLabels[row.state] || row.state}${row.reason ? ` · ${row.reason}` : ""}`;
     }
     if (accountVersion !== accountGeneration) return;
@@ -743,7 +855,7 @@ if (root) {
           if (item.error || item.activities_complete === false || (Array.isArray(item.activities) && item.activities.some((activity) => activity.error))) hasPageError = true;
         }
         if (Array.isArray(data.errors) && data.errors.length) hasPageError = true;
-        page += 1; queriedAt = data.queried_at || queriedAt; total = Number.isFinite(Number(data.total)) ? Number(data.total) : total;
+        page += 1; queriedAt = data.queried_at || queriedAt; dateDefaults = promotionDateDefaults(data.date_defaults, queriedAt); total = Number.isFinite(Number(data.total)) ? Number(data.total) : total;
         const next = cursorOf(data); finalPageComplete = Boolean(data.complete);
         const loaded = total === null ? items.length : Math.min(items.length, total);
         progressLabel.textContent = `${loaded}${total === null ? "" : ` / ${total}`} 个商品 · 第 ${page} 页 · ${next ? "逐页载入中" : finalPageComplete && !hasPageError ? "扫描完成" : "扫描结束，结果不完整"}`;
@@ -819,10 +931,36 @@ if (root) {
   $("[data-apply-bulk]").addEventListener("click", () => { discardUnconfirmedPlan(); applyBulkRule(); saveDraftValues(); clearValidation(); });
 
   $("[data-apply-bulk-stock]").addEventListener("click", () => { discardUnconfirmedPlan(); applyBulkStock(); });
+  $("[data-reset-discount-dates]").addEventListener("click", () => {
+    if (selectedActivity?.type !== "PRICE_DISCOUNT") return;
+    for (const row of getAllRows()) {
+      const item = selectedActivity.products.find((candidate) => candidate.item_id === row.dataset.itemId);
+      const current = (item?.activities || []).find((entry) => keyId(entry) === selectedActivity.key) || {};
+      const dates = datesForActivity(current);
+      const start = row.querySelector('[data-parameter="start_date"]'); const finish = row.querySelector('[data-parameter="finish_date"]');
+      if (start) start.value = dates.start; if (finish) finish.value = dates.finish;
+      const draft = draftParameters.get(draftKey(row.dataset.itemId)) || {};
+      draft.start_date = dates.start; draft.finish_date = dates.finish; draft.finish_date_touched = false;
+      draftParameters.set(draftKey(row.dataset.itemId), draft);
+    }
+    clearValidation(); discardUnconfirmedPlan(); statusText("已将所选商品日期恢复为智利时间默认范围。", "info");
+  });
   editor.addEventListener("input", (event) => { if (event.target.matches("[data-parameter]")) { saveDraftValues(); clearValidation(); discardUnconfirmedPlan(); } });
-  editor.addEventListener("change", (event) => { if (event.target.matches("[data-parameter], [data-top-mode]")) { saveDraftValues(); discardUnconfirmedPlan(); } });
+  editor.addEventListener("change", (event) => {
+    if (event.target.matches('[data-parameter="start_date"]')) {
+      const row = event.target.closest("tr"); const draft = draftParameters.get(draftKey(row.dataset.itemId)) || {};
+      if (draft.finish_date_touched !== true) {
+        const finish = row.querySelector('[data-parameter="finish_date"]');
+        if (finish && validDateToken(event.target.value)) finish.value = addCalendarDays(event.target.value, dateDefaults.max_duration_days - 1);
+      }
+    } else if (event.target.matches('[data-parameter="finish_date"]')) {
+      const row = event.target.closest("tr"); const draft = draftParameters.get(draftKey(row.dataset.itemId)) || {};
+      draft.finish_date_touched = true; draftParameters.set(draftKey(row.dataset.itemId), draft);
+    }
+    if (event.target.matches("[data-parameter], [data-top-mode]")) { saveDraftValues(); discardUnconfirmedPlan(); }
+  });
   itemBody.addEventListener("change", onSelectedChange);
-  $("[data-action-select]").addEventListener("change", (event) => { saveDraftValues(); discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(selectedActivity.type) || selectedAction === "exit"; $("[data-bulk-stock-controls]").hidden = selectedActivity.type !== "LIGHTNING" || selectedAction === "exit"; renderSelectedItems(); });
+  $("[data-action-select]").addEventListener("change", (event) => { saveDraftValues(); discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(selectedActivity.type) || selectedAction === "exit"; $("[data-bulk-stock-controls]").hidden = selectedActivity.type !== "LIGHTNING" || selectedAction === "exit"; $("[data-reset-discount-dates]").hidden = selectedActivity.type !== "PRICE_DISCOUNT" || selectedAction === "exit"; $("[data-date-guidance]").hidden = selectedActivity.type !== "PRICE_DISCOUNT" || selectedAction === "exit"; renderSelectedItems(); });
   $("[data-preview]").addEventListener("click", preview);
   $("[data-clear-selection]").addEventListener("click", () => { selectedItems.clear(); renderSelectedItems(); });
   $("[data-confirm]").addEventListener("click", confirmPlan);

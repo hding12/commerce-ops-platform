@@ -193,6 +193,31 @@ def test_lightning_exit_preserves_offset_and_input_rules_include_required_prices
     ]
 
 
+def test_catalog_exposes_server_clock_chile_date_defaults():
+    svc, _ = make_service([])
+    result = svc.catalog(ctx(), "acct-1")
+    assert result["date_defaults"] == {
+        "timezone": "America/Santiago",
+        "min_start_date": "2026-10-12",
+        "default_start_date": "2026-10-12",
+        "default_finish_date": "2026-10-25",
+        "max_duration_days": 14,
+    }
+
+
+def test_price_discount_join_cannot_start_in_the_past():
+    svc, _ = make_service([{
+        "type": "PRICE_DISCOUNT", "status": "candidate", "original_price": 10000,
+        "min_discounted_price": 1000, "max_discounted_price": 9500,
+    }])
+    plan = svc.preview(
+        ctx(), "acct-1", promotion_id="", promotion_type="PRICE_DISCOUNT", action="join",
+        rows=[{"item_id": "MLC100", "parameters": {"deal_price": 8990, "start_date": "2026-10-10", "finish_date": "2026-10-23"}}],
+        idempotency_key="price-discount-no-past-join",
+    )
+    assert plan["rows"][0]["state"] == "BLOCKED"
+
+
 def test_admin_can_reconcile_unknown_only_plan():
     svc, store = make_service([])
     store.plans["plan-unknown"] = {

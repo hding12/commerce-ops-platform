@@ -191,12 +191,21 @@ class PromotionsService:
                 "Promotion catalog response is invalid",
                 details={"reason": "invalid_catalog"},
             )
+        now = self._now()
+        today = now.astimezone(_CL).date()
+        data["date_defaults"] = {
+            "timezone": "America/Santiago",
+            "min_start_date": today.isoformat(),
+            "default_start_date": today.isoformat(),
+            "default_finish_date": (today + timedelta(days=13)).isoformat(),
+            "max_duration_days": 14,
+        }
         for item in data["items"]:
             if not isinstance(item, dict):
                 continue
             for activity in item.get("activities", []):
                 if isinstance(activity, dict):
-                    activity["actions"] = self._actions(activity, self._now())
+                    activity["actions"] = self._actions(activity, now)
                     activity["input_rules"] = self._input_rules(activity)
         return data
 

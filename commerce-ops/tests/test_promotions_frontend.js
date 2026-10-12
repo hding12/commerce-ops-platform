@@ -2,12 +2,43 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 globalThis.document = { querySelector: () => null };
-const { createSubmissionKey, catalogIsComplete, lightningPriceIssue, lightningStockIssue, isRepairableBlockedPlan } = await import("../src/commerce_ops/web/static/js/promotions.js");
+const { createSubmissionKey, catalogIsComplete, lightningPriceIssue, lightningStockIssue, isRepairableBlockedPlan, addCalendarDays, promotionDateDefaults, priceDiscountDateIssues, recoverPriceDiscountDraft, chileDateToken } = await import("../src/commerce_ops/web/static/js/promotions.js");
 
 test("catalog completion follows the final page and rejects any page error", () => {
   assert.equal(catalogIsComplete(true, false), true);
   assert.equal(catalogIsComplete(false, false), false);
   assert.equal(catalogIsComplete(true, true), false);
+});
+
+test("PRICE_DISCOUNT defaults and validation use Chile calendar dates inclusively", () => {
+  assert.deepEqual(promotionDateDefaults({ timezone: "America/Santiago", min_start_date: "2026-12-25", default_start_date: "2026-12-25", default_finish_date: "2027-01-07", max_duration_days: 14 }), {
+    timezone: "America/Santiago", min_start_date: "2026-12-25", default_start_date: "2026-12-25", default_finish_date: "2027-01-07", max_duration_days: 14,
+  });
+  assert.equal(addCalendarDays("2026-12-25", 13), "2027-01-07");
+  assert.equal(addCalendarDays("2026-09-05", 13), "2026-09-18"); // calendar-day arithmetic spans Chile's DST change
+  assert.deepEqual(priceDiscountDateIssues("2026-12-25", "2027-01-07", "2026-12-25", 14), null);
+  assert.equal(priceDiscountDateIssues("2026-12-25", "2027-01-08", "2026-12-25", 14)?.field, "finish_date");
+  assert.equal(priceDiscountDateIssues("2026-12-25", "2026-12-24", "2026-12-25", 14)?.field, "finish_date");
+  assert.equal(priceDiscountDateIssues("2026-12-24", "2026-12-25", "2026-12-25", 14)?.field, "start_date");
+});
+
+test("catalog fallback derives Chile date from queried_at and preserves offset-free official dates", () => {
+  const fallback = promotionDateDefaults(null, "2026-10-13T02:00:00Z");
+  assert.equal(fallback.default_start_date, "2026-10-12");
+  assert.equal(fallback.default_finish_date, "2026-10-25");
+  assert.equal(promotionDateDefaults(null, "2026-12-31T23:00:00-03:00").default_start_date, "2026-12-31");
+  assert.equal(chileDateToken("2026-10-13T00:00:00"), "2026-10-13");
+  assert.equal(chileDateToken("2026-10-13T02:00:00Z"), "2026-10-12");
+});
+
+test("blocked PRICE_DISCOUNT repair preserves prices and resets only invalid dates", () => {
+  const defaults = { start: "2026-10-13", finish: "2026-10-26" };
+  const repaired = recoverPriceDiscountDraft({ deal_price: 8500, top_deal_price: 8200, start_date: "2026-10-13", finish_date: "2026-11-13" }, defaults, "2026-10-13", 14);
+  assert.equal(repaired.deal_price, 8500);
+  assert.equal(repaired.top_deal_price, 8200);
+  assert.equal(repaired.start_date, defaults.start);
+  assert.equal(repaired.finish_date, defaults.finish);
+  assert.equal(repaired.finish_date_touched, false);
 });
 
 test("only unconfirmed plans with every row BLOCKED are repairable", () => {
