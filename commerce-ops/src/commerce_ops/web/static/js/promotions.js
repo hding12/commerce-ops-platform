@@ -404,10 +404,8 @@ if (root) {
       const inputCell = tr.insertCell(); inputCell.className = "parameter-cell"; const key = draftKey(item.item_id); const draft = draftParameters.get(key) || {};
       if (selectedActivity.type === "PRICE_DISCOUNT") {
         const defaults = datesForActivity(current);
-        const existingStart = chileDateToken(current.start_date);
-        const existingFinish = chileDateToken(current.finish_date);
-        if (!Object.prototype.hasOwnProperty.call(draft, "start_date")) draft.start_date = existingStart || defaults.start;
-        if (!Object.prototype.hasOwnProperty.call(draft, "finish_date")) draft.finish_date = existingFinish || defaults.finish;
+        if (!Object.prototype.hasOwnProperty.call(draft, "start_date")) draft.start_date = defaults.start;
+        if (!Object.prototype.hasOwnProperty.call(draft, "finish_date")) draft.finish_date = defaults.finish;
         if (!Object.prototype.hasOwnProperty.call(draft, "finish_date_touched")) draft.finish_date_touched = false;
         draftParameters.set(key, draft);
       }
@@ -734,7 +732,7 @@ if (root) {
     $(`[data-recovery-ack-wrap]`).hidden = missing.length === 0;
     $(`[data-recovery-ack]`).checked = false;
     const omitted = missing.length ? `；无法匹配或当前不可选：${missing.join("、")}` : "";
-    statusText(`${oldPlan.promotion_type === "PRICE_DISCOUNT" ? "已保留上次活动价格；日期已重设为最新有效范围。" : ""}已按最新资格恢复 ${matched.length}/${oldIds.length} 项。请重新核对后手动点击“预览所选”。${omitted}`, missing.length ? "warning" : "info");
+    statusText(`${oldPlan.promotion_type === "PRICE_DISCOUNT" ? "已保留上次活动价格，并补齐或修正无效日期。" : ""}已按最新资格恢复 ${matched.length}/${oldIds.length} 项。请重新核对后手动点击“预览所选”。${omitted}`, missing.length ? "warning" : "info");
   }
 
   function renderHistory(rows) {
@@ -790,7 +788,7 @@ if (root) {
     if (!plan || !account?.can_execute) return;
     const accountVersion = accountGeneration;
     const rows = (plan.rows || []).filter((row) => ["READY", "BLOCKED"].includes(row.state));
-    $("[data-confirm-copy]").textContent = `即将确认 ${rows.filter((row) => row.state === "READY").length} 项可执行商品；阻断项不会提交。PRICE_DISCOUNT 日期按智利时间计算且含首尾，须不超过 14 天。每次只处理一项；UNKNOWN 项会保留待只读对账，其它可执行项继续串行处理。`;
+    $("[data-confirm-copy]").textContent = `即将确认 ${rows.filter((row) => row.state === "READY").length} 项可执行商品；阻断项不会提交。${plan.promotion_type === "PRICE_DISCOUNT" ? "日期按智利时间计算且含首尾，须不超过 14 天。" : ""}每次只处理一项；UNKNOWN 项会保留待只读对账，其它可执行项继续串行处理。`;
     const body = $("[data-confirm-rows]"); body.replaceChildren();
     for (const row of rows) {
       const tr = body.insertRow(); tr.insertCell().append(productCell(row)); tr.insertCell().textContent = `${clp(row.original_price)} / ${clp(row.current_price)}`;
@@ -934,6 +932,7 @@ if (root) {
   $("[data-reset-discount-dates]").addEventListener("click", () => {
     if (selectedActivity?.type !== "PRICE_DISCOUNT") return;
     for (const row of getAllRows()) {
+      if (!selectedItems.has(row.dataset.itemId)) continue;
       const item = selectedActivity.products.find((candidate) => candidate.item_id === row.dataset.itemId);
       const current = (item?.activities || []).find((entry) => keyId(entry) === selectedActivity.key) || {};
       const dates = datesForActivity(current);
