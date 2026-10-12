@@ -523,6 +523,7 @@ def create_app(
     inventory_services: InventoryApiServices | None = None,
     channel_services: ChannelApiServices | None = None,
     ads_services: Any | None = None,
+    promotions_service: Any | None = None,
     sales_services: Any | None = None,
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
@@ -627,6 +628,12 @@ def create_app(
     ):
         raise ConfigurationError("ads service is not configured",
                                  details={"field": "ads_services", "reason": "dependency_invalid"})
+    if promotions_service is not None and not all(
+        callable(getattr(promotions_service, method, None))
+        for method in ("accounts", "catalog", "preview", "get_plan", "history", "confirm", "execute_next", "reconcile")
+    ):
+        raise ConfigurationError("promotions service is not configured",
+                                 details={"field": "promotions_service", "reason": "dependency_invalid"})
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
@@ -672,6 +679,7 @@ def create_app(
     app.state.intake_pages_enabled = intake_services is not None
     app.state.channel_pages_enabled = channel_services is not None
     app.state.ads_pages_enabled = ads_services is not None
+    app.state.promotions_pages_enabled = promotions_service is not None
     app.state.sales_pages_enabled = sales_services is not None
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
@@ -790,6 +798,11 @@ def create_app(
         from .pages.sales import create_sales_pages
         app.include_router(create_sales_router(sales_services))
         app.include_router(create_sales_pages())
+    if promotions_service is not None:
+        from .api.promotions import create_promotions_router
+        from .pages.promotions import create_promotions_pages
+        app.include_router(create_promotions_router(promotions_service))
+        app.include_router(create_promotions_pages())
     if ads_services is not None:
         from .api.ads import create_ads_router
         from .pages.ads import create_ads_pages

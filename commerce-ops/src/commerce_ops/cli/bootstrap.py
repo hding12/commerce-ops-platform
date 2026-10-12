@@ -920,6 +920,7 @@ class Runtime:
         inventory_services: Any | None = None,
         channel_services: Any | None = None,
         ads_services: Any | None = None,
+        promotions_service: Any | None = None,
         sales_services: Any | None = None,
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
@@ -1093,6 +1094,9 @@ class Runtime:
         if sales_services is None and require_all_groups:
             from commerce_ops.cli.sales_composition import build_sales_service
             sales_services = build_sales_service(self)
+        if promotions_service is None and require_all_groups:
+            from commerce_ops.cli.promotions_composition import build_promotions_service
+            promotions_service = build_promotions_service(self)
         if ads_services is None and require_all_groups:
             from commerce_ops.cli.ads_composition import build_ads_read_service
             ads_services = build_ads_read_service(self)
@@ -1131,6 +1135,7 @@ class Runtime:
             inventory_services=inventory_services,
             channel_services=channel_services,
             ads_services=ads_services,
+            promotions_service=promotions_service,
             sales_services=sales_services,
             product_catalog=product_catalog,
             product_structure=product_structure,
@@ -1178,6 +1183,7 @@ class WebDependencies:
     inventory_services: Any | None = None
     channel_services: Any | None = None
     ads_services: Any | None = None
+    promotions_service: Any | None = None
     sales_services: Any | None = None
     # S7 商品库修复：商品目录页面组注入（production = ``Runtime.product_catalog_query``；
     # 确实注入时 ``create_app`` 同时注册列表页与 ``/products/{product_key}`` 落地页）。
@@ -1204,6 +1210,7 @@ class WebDependencies:
             "inventory_services": self.inventory_services,
             "channel_services": self.channel_services,
             "ads_services": self.ads_services,
+            "promotions_service": self.promotions_service,
             "sales_services": self.sales_services,
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,

@@ -51,3 +51,5 @@
 2026-10-10 用户批准商品销售包装：保留实物 SKU，任意整数多件套共享基础库存；一次发布计划一种包装、售价手填、仅维护单件成本。包装配置、渠道价格和确认快照保留独立身份；订单保存成交时组成与有效单件成本。新增 product.packaging.read/write scope 须显式签发，界面与机器共用权限、CAS、幂等、审计和写入门禁。见[设计](../plans/2026-10-10-sales-packaging.md)与[能力对照](../plans/machine-access/2026-10-10-sales-packaging.md)。
 
 2026-10-11 固定组合扩展允许同商品跨款式、颜色、尺码，整包媒体独立于组件。Application/渠道/订单使用版本化组成与独立销售身份；所有组件占用和扣库原子完成，保留 UNKNOWN、历史成本及幂等。界面与机器复用包装能力，不伪造实物 SKU。见 [合同](../plans/2026-10-11-fixed-bundles.md)。
+
+2026-10-12 活动模块采用 Application 统一的账号授权、预览、Admin 确认与逐项执行，SQLite 保存计划及操作审计，渠道 Adapter 固定 API 路径。UNKNOWN 只回读核对，旧机器凭证不扩权。见 [活动实施合同](../plans/promotions/2026-10-12-module-implementation.md)。
