@@ -83,3 +83,13 @@
   .promotion-confirm-dialog { padding: .9rem; }
 }
 @media (prefers-reduced-motion: reduce) { .promotion-confirm-dialog[open] { animation: none; } }
+
+/* Long product names and editable prices stay within their table columns. */
+.promotions-page .product-cell > div { min-width: 0; }
+.promotions-page .product-title { display: block; width: 100%; max-width: 290px; border: 0; background: transparent; padding: 0; text-align: left; color: inherit; font: inherit; cursor: pointer; }
+.promotions-table td { font-variant-numeric: tabular-nums; }
+.promotion-items-table td:nth-child(3), .promotion-items-table td:nth-child(4), .promotion-items-table td:nth-child(5) { white-space: nowrap; }
+.promotions-page .parameter-cell { min-width: 350px; }
+.promotions-page .row-field { display: inline-flex; flex-direction: column; gap: .2rem; vertical-align: top; margin: .15rem .4rem .15rem 0; width: 108px; font-size: .74rem; }
+.promotions-page .row-field input, .promotions-page .row-field select { width: 100%; min-height: 2.2rem; padding: .35rem; }
+.promotion-items-table thead th:nth-child(2) { z-index: 4; }

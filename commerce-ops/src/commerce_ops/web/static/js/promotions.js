@@ -47,9 +47,9 @@ if (root) {
   };
   const stateLabel = (value) => stateLabels[value] || stateLabels[String(value || "").toLowerCase()] || text(value);
   const typeLabel = (value) => typeLabels[value] ? `${typeLabels[value]}（${value}）` : text(value, "未知类型");
-  const clp = (value) => Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
+  const clp = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
   const activityPrice = (value, activity) => activityState(activity) === "candidate" && Number(value) === 0 ? "未报名 / 未设置" : clp(value);
-  const quantity = (value) => Number.isFinite(Number(value)) ? new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value)) : "—";
+  const quantity = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value)) : "—";
   const stockText = (value) => {
     if (value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value))) return quantity(value);
     if (value && typeof value === "object") {
@@ -236,7 +236,7 @@ if (root) {
     const history = view === "history" || view === "pending";
     $("[data-activity-panel]").hidden = history;
     historyPanel.hidden = view !== "history";
-    planPanel.hidden = view !== "pending" && !plan;
+    planPanel.hidden = view !== "pending" || !plan;
     $("[data-list-title]").textContent = view === "joined" ? "已参加活动" : "可报名活动";
     $("[data-list-note]").textContent = view === "joined" ? "查看进行中商品及可用的修改 / 退出动作。" : "活动按平台规则分组；展开活动查看商品。";
     $("[data-select-visible]").hidden = view === "joined";
@@ -293,7 +293,7 @@ if (root) {
       tr.insertCell().textContent = clp(current.top_deal_price);
       tr.insertCell().textContent = current.meli_percentage !== undefined ? `平台 ${current.meli_percentage}% / 卖家 ${text(current.seller_percentage, "—")}%` : "—";
       tr.insertCell().textContent = stockText(current.stock ?? item.available_quantity ?? current.remaining_stock);
-      const inputCell = tr.insertCell(); const draft = draftParameters.get(draftKey(item.item_id)) || {};
+      const inputCell = tr.insertCell(); inputCell.className = "parameter-cell"; const draft = draftParameters.get(draftKey(item.item_id)) || {};
       const input = (name, value, label, type = "number") => {
         const fieldLabel = el("label", undefined, "row-field"); fieldLabel.append(el("span", label));
         const field = document.createElement("input"); field.type = type; field.dataset.parameter = name;
@@ -318,7 +318,7 @@ if (root) {
         input("stock", typeof current.stock === "number" ? current.stock : "", "活动预留数量");
       }
       else inputCell.textContent = selectedActivity.type === "SMART" ? "接受官方报价" : "接受活动规则";
-      tr.insertCell().textContent = text(item.error || current.reason || "待预览");
+      tr.insertCell().textContent = text(item.error || current.reason || (current.min_discounted_price != null && current.max_discounted_price != null ? `允许 ${clp(current.min_discounted_price)}–${clp(current.max_discounted_price)}` : "提交时由平台校验"));
     }
     $("[data-item-count]").textContent = `${selectedItems.size} 项已选择 · ${products.length} 项已载入 · ${complete ? "账号商品扫描完整" : "当前仅为部分结果，不能全选"}`;
     $("[data-select-items]").disabled = !complete;
@@ -438,7 +438,7 @@ if (root) {
     const rows = Array.isArray(plan.rows) ? plan.rows : [];
     const ready = rows.filter((row) => row.state === "READY").length;
     const needsReconcile = rows.some((row) => ["UNKNOWN", "SENDING"].includes(row.state));
-    $("[data-plan-summary]").textContent = `${typeLabel(plan.promotion_type)} · ${text(plan.action)} · ${rows.length} 项；${ready} 项可执行 · ${stateLabel(plan.state)} · ${localDateTime(plan.expires_at)}`;
+    $("[data-plan-summary]").textContent = `${typeLabel(plan.promotion_type)} · ${({join: "报名", modify: "修改", exit: "退出"})[plan.action] || text(plan.action)} · ${rows.length} 项；${ready} 项可执行 · ${stateLabel(plan.state)} · ${localDateTime(plan.expires_at)}`;
     planRows.replaceChildren();
     for (const row of rows) {
       const tr = planRows.insertRow(); tr.insertCell().append(productCell(row));
@@ -447,7 +447,7 @@ if (root) {
       const stateCell = tr.insertCell(); stateCell.append(el("span", stateLabels[row.state] || text(row.state), "state-chip"));
       if (row.reason) stateCell.append(el("div", row.reason));
     }
-    const canExecute = Boolean(plan.can_execute && account?.can_execute);
+    const canExecute = Boolean(account?.can_execute);
     const sending = rows.some((row) => row.state === "SENDING");
     const terminal = ["COMPLETED", "EXPIRED", "CANCELLED", "FAILED"].includes(plan.state);
     $("[data-confirm]").hidden = !canExecute || Boolean(plan.confirmed_at) || ready === 0 || sending || terminal;
@@ -475,7 +475,7 @@ if (root) {
     if (!rows.length) { const tr = body.insertRow(); const td = tr.insertCell(); td.colSpan = 7; td.className = "empty-row"; td.textContent = "暂无活动操作记录。"; return; }
     for (const row of rows) {
       const tr = body.insertRow(); tr.insertCell().textContent = text(row.plan_id); tr.insertCell().textContent = `${typeLabel(row.promotion_type)} · ${text(row.promotion_id)}`;
-      tr.insertCell().textContent = text(row.action); tr.insertCell().textContent = stateLabel(row.state); tr.insertCell().textContent = text(row.row_count);
+      tr.insertCell().textContent = ({join: "报名", modify: "修改", exit: "退出"})[row.action] || text(row.action); tr.insertCell().textContent = stateLabel(row.state); tr.insertCell().textContent = text(row.row_count);
       tr.insertCell().textContent = localDateTime(row.created_at); const cell = tr.insertCell();
       const button = el("button", "恢复查看", "button button-secondary"); button.type = "button"; button.addEventListener("click", () => loadPlan(row.plan_id)); cell.append(button);
     }
@@ -493,17 +493,18 @@ if (root) {
 
   async function runSerial() {
     if (!plan || executing) return;
+    const executingPlanId = plan.plan_id;
     const accountVersion = accountGeneration;
     executing = true; $("[data-run-next]").disabled = true;
     try {
       // Each request advances at most one READY row. UNKNOWN rows reconcile independently.
       while (true) {
-        if (accountVersion !== accountGeneration) return;
+        if (accountVersion !== accountGeneration || plan?.plan_id !== executingPlanId) return;
         const ready = (plan.rows || []).filter((row) => row.state === "READY");
         if (!ready.length || (plan.rows || []).some((row) => row.state === "SENDING")) break;
         const beforeStates = JSON.stringify((plan.rows || []).map((row) => [row.row_id, row.state]));
         const result = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/execute`, {});
-        if (accountVersion !== accountGeneration) return;
+        if (accountVersion !== accountGeneration || plan?.plan_id !== executingPlanId) return;
         plan = result;
         renderPlan();
         const afterStates = JSON.stringify((plan.rows || []).map((row) => [row.row_id, row.state]));
@@ -511,10 +512,12 @@ if (root) {
       }
       if (accountVersion !== accountGeneration) return;
       const hasUnknown = (plan.rows || []).some((row) => row.state === "UNKNOWN");
-      statusText(hasUnknown ? "其他可执行项已串行处理；UNKNOWN 项保留待只读对账，不会自动重发。" : "执行已暂停：没有可执行项，或存在正在处理的 SENDING 项。", "info");
+      statusText(hasUnknown ? "其他可执行项已处理；待核对项不会自动重发，请点击只读核对。" : plan.state === "SUCCEEDED" ? "所选商品均已生效，已完成平台回读核验。" : "本轮处理已结束，请查看各商品结果及下一步提示。", "info");
     } catch (error) { statusText(`逐项执行已暂停：${error.message}`, "error"); }
     finally { executing = false; $("[data-run-next]").disabled = false; }
   }
+
+  let confirmationTarget = null;
 
   async function confirmPlan() {
     if (!plan || !account?.can_execute) return;
@@ -525,19 +528,21 @@ if (root) {
     for (const row of rows) {
       const tr = body.insertRow(); tr.insertCell().append(productCell(row)); tr.insertCell().textContent = `${clp(row.original_price)} / ${clp(row.current_price)}`;
       tr.insertCell().textContent = `${clp(row.proposed_price)}${row.proposed_top_price ? ` / Meli+ ${clp(row.proposed_top_price)}` : ""}`;
-      tr.insertCell().textContent = stockText(row.parameters?.stock); tr.insertCell().textContent = text(row.observed?.subsidy); tr.insertCell().textContent = `${stateLabels[row.state] || row.state}${row.reason ? ` · ${row.reason}` : ""}`;
+      tr.insertCell().textContent = stockText(row.parameters?.stock); tr.insertCell().textContent = (row.promotion?.meli_percentage != null ? `平台 ${row.promotion.meli_percentage}% / 卖家 ${text(row.promotion.seller_percentage)}%` : "—"); tr.insertCell().textContent = `${stateLabels[row.state] || row.state}${row.reason ? ` · ${row.reason}` : ""}`;
     }
     if (accountVersion !== accountGeneration) return;
+    confirmationTarget = {plan_id: plan.plan_id, version: plan.version, accountVersion};
     confirmDialog.showModal();
   }
 
   async function confirmAndExecute() {
-    if (!plan) return;
+    if (!plan || !confirmationTarget || plan.plan_id !== confirmationTarget.plan_id || plan.version !== confirmationTarget.version || accountGeneration !== confirmationTarget.accountVersion) { confirmDialog.close(); statusText("计划已变化，请重新打开确认页。", "error"); return; }
+    const confirmedPlanId = confirmationTarget.plan_id;
     const accountVersion = accountGeneration;
     $("[data-dialog-confirm]").disabled = true;
     try {
       const result = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/confirm`, { expected_version: plan.version, idempotency_key: crypto.randomUUID(), confirm: true });
-      if (accountVersion !== accountGeneration) return;
+      if (accountVersion !== accountGeneration || plan?.plan_id !== confirmedPlanId) return;
       plan = result;
       confirmDialog.close(); renderPlan(); await runSerial();
     } catch (error) { if (accountVersion === accountGeneration) statusText(`确认未完成：${error.message}`, "error"); }
@@ -546,9 +551,10 @@ if (root) {
 
   async function reconcile() {
     if (!plan) return;
+    const reconciledPlanId = plan.plan_id;
     const accountVersion = accountGeneration;
     $("[data-reconcile]").disabled = true;
-    try { const result = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/reconcile`, {}); if (accountVersion !== accountGeneration) return; plan = result; renderPlan(); statusText("只读对账完成；UNKNOWN 项没有重发。", "info"); }
+    try { const result = await post(`/api/promotions/plans/${encodeURIComponent(plan.plan_id)}/reconcile`, {}); if (accountVersion !== accountGeneration || plan?.plan_id !== reconciledPlanId) return; plan = result; renderPlan(); statusText("只读对账完成；UNKNOWN 项没有重发。", "info"); }
     catch (error) { if (accountVersion === accountGeneration) statusText(`对账未完成：${error.message}`, "error"); }
     finally { $("[data-reconcile]").disabled = false; }
   }
@@ -613,7 +619,7 @@ if (root) {
       accountSelect.append(new Option("选择渠道账号", ""));
       for (const entry of accounts) accountSelect.append(new Option(text(entry.label, entry.account_key), entry.account_key || entry.key));
       accountSelect.disabled = accounts.length === 0;
-      statusText(accounts.length ? "请选择账号并刷新活动。" : "当前身份没有可访问的广告账号。", accounts.length ? "info" : "warning");
+      statusText(accounts.length ? "请选择账号并刷新活动。" : "当前身份没有可访问的活动账号。", accounts.length ? "info" : "warning");
       const params = new URLSearchParams(window.location.search); const savedPlan = params.get("plan");
       if (savedPlan) { await loadPlan(savedPlan); if (account) await loadCatalog(); }
       else if (accounts.length === 1) { accountSelect.value = accounts[0].account_key || accounts[0].key; account = accounts[0]; await loadCatalog(); }
