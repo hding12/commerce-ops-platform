@@ -117,6 +117,20 @@ def channel_inventory(request: Request):
     )
 
 
+@router.get("/channel/content", include_in_schema=False)
+def channel_content(request: Request):
+    """已发布渠道内容维护页面；仅透出经过白名单校验的导航预选值。"""
+    context = _safe_preselect(dict(request.query_params))
+    account_key = request.query_params.get("channel_account_key", "")
+    if isinstance(account_key, str) and _IDENTITY_TOKEN_RE.fullmatch(account_key):
+        context["channel_account_key"] = account_key
+    else:
+        context["channel_account_key"] = ""
+    return templates.TemplateResponse(
+        request, "channel_content.html", channel_page_context(request, content_context=context)
+    )
+
+
 @router.get("/channel/size-grids", include_in_schema=False)
 def size_grid_management(request: Request):
     """尺码表管理列表页面壳；数据一律经共用渠道 API 加载。"""

@@ -566,6 +566,11 @@ if (root) {
       const account = model.accounts.find((row) => row.channel_account_key === accountKey);
       const group = document.createElement("section"); group.className = "product-channel-account";
       const heading = document.createElement("h3"); heading.textContent = account ? `${account.display_name} · ${accountKey}` : accountKey; group.append(heading);
+      if (selectedChannel === "mercado_libre") {
+        const editLink = document.createElement("a"); editLink.className = "button button-ghost";
+        editLink.href = `/channel/content?channel_account_key=${encodeURIComponent(accountKey)}&product_key=${encodeURIComponent(productKey)}`;
+        editLink.textContent = "编辑已发布标题与描述"; group.append(editLink);
+      }
       if (account?.status === "disabled") { const note = document.createElement("p"); note.className = "muted"; note.textContent = "账号已停用，未发起渠道请求。"; group.append(note); }
       const families = new Map(); const ungroupedCurrent = []; const ungroupedDeleted = [];
       for (const entry of items) {

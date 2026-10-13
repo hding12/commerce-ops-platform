@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}已发布标题与描述{% endblock %}
+{% block styles %}
+  <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+  <link rel="stylesheet" href="/static/css/channel_content.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑"><a href="/">工作台</a><span class="crumb-sep">/</span><a href="/channel">渠道运营</a><span class="crumb-sep">/</span><span aria-current="page">已发布标题与描述</span></nav>
+  <main class="channel-page cc-page" data-channel-content data-preselected-account="{{ content_context.channel_account_key }}" data-preselected-product="{{ content_context.product_key }}" data-can-edit="{{ '1' if can_write else '0' }}" data-can-confirm="{{ '1' if can_publish else '0' }}">
+    <header class="cc-heading"><div><p class="identity-kicker">渠道运营 · 已发布内容</p><h1>编辑商品标题与描述</h1><p class="muted">只更新已发布美客多商品的标题或描述。有编辑权限的成员可拟定，确认需发布权限。</p></div>
+      <label>渠道账号<select data-accounts disabled><option>正在载入账号…</option></select></label></header>
+    <p class="cc-status" data-status role="status" aria-live="polite">正在准备目录…</p>
+    <section class="cc-tools" aria-label="目录选择"><label>搜索商品<input type="search" data-search placeholder="标题或商品名称" disabled></label><span data-selected-count>已选 0 项（最多 50）</span><button type="button" class="button button-ghost" data-refresh disabled>刷新目录</button><button type="button" class="button button-ghost" data-read-selection disabled>编辑所选</button><button type="button" class="button button-ghost" data-read-plans>查看计划与结果</button><button type="button" class="button button-ghost" data-reconcile hidden>核对未确定结果</button></section>
+    <div class="cc-table-scroll"><table class="cc-table"><thead><tr><th><span class="sr-only">选择</span></th><th>商品</th><th>标题</th><th>状态</th></tr></thead><tbody data-rows><tr><td colspan="4">选择渠道账号以载入目录。</td></tr></tbody></table></div>
+    <button type="button" class="button" data-load-more hidden>载入更多</button>
+    <section class="cc-editor" data-editor hidden aria-labelledby="cc-editor-title"><h2 id="cc-editor-title">拟定内容</h2><p class="muted">仅勾选的字段会覆盖渠道内容；未勾选字段保持原样。</p>
+      <label><input type="checkbox" data-title-enabled> 修改标题</label><label class="cc-field">统一标题<input data-title data-inactive="true" maxlength="300" disabled></label>
+      <label><input type="checkbox" data-description-enabled> 修改描述</label><label class="cc-field">统一描述<textarea data-description data-inactive="true" rows="5" maxlength="5000" disabled></textarea></label>
+      <div class="cc-target-edits" data-target-edits></div>
+      <label>修改原因<input data-reason maxlength="500" value="运营调整标题与描述" placeholder="说明本次内容调整原因"></label>
+      <div class="button-row"><button type="button" class="button" data-preview disabled>预览改动</button></div>
+    </section>
+    <section class="cc-preview" data-preview-panel hidden aria-labelledby="cc-preview-title"><h2 id="cc-preview-title">确认前预览</h2><div data-preview-rows></div><p data-preview-status role="status"></p><button type="button" class="button button-primary" data-confirm hidden disabled>确认并执行</button></section>
+    <section class="cc-history" data-history hidden aria-label="计划与结果"><h2>计划与结果</h2><div data-history-rows></div></section>
+    <dialog data-image-dialog aria-label="商品图片预览"><button type="button" class="button button-ghost" data-close-image>关闭</button><img alt="商品缩略图放大预览"></dialog>
+  </main>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/channel_content.js"></script>{% endblock %}
