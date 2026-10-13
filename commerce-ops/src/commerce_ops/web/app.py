@@ -166,6 +166,10 @@ from .api.source_description import (
     SourceDescriptionApiService,
     create_source_description_router,
 )
+from .api.size_measurements import (
+    SizeMeasurementsApiService,
+    create_size_measurements_router,
+)
 from .api.catalog_classification import create_catalog_classification_router
 from .api.sales_packaging import create_sales_packaging_router
 from .errors import register_error_handlers
@@ -419,6 +423,16 @@ def _validate_source_description_composition(service: SourceDescriptionApiServic
         )
 
 
+def _validate_size_measurements_composition(service: SizeMeasurementsApiService | None) -> None:
+    if service is None:
+        return
+    if not isinstance(service, SizeMeasurementsApiService):
+        raise ConfigurationError(
+            "size_measurements must satisfy SizeMeasurementsApiService",
+            details={"field": "size_measurements", "reason": "dependency_invalid"},
+        )
+
+
 def _validate_intake_composition(
     intake_services: IntakeApiServices | None,
     intake_ai_scheduler: IntakeAiScheduler | None,
@@ -543,6 +557,7 @@ def create_app(
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
+    size_measurements: SizeMeasurementsApiService | None = None,
     product_management: Any | None = None,
     intake_notes: Any | None = None,
     catalog_classification: Any | None = None,
@@ -670,6 +685,7 @@ def create_app(
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
+    _validate_size_measurements_composition(size_measurements)
     for service_name, service in (("product_management", product_management), ("intake_notes", intake_notes)):
         if service is not None and not all(callable(getattr(service, method, None)) for method in ("get", "update")):
             raise ConfigurationError("product service is not configured", details={"field": service_name, "reason": "dependency_invalid"})
@@ -717,6 +733,7 @@ def create_app(
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
     app.state.source_description = source_description
+    app.state.size_measurements = size_measurements
     app.state.product_management = product_management
     app.state.intake_notes = intake_notes
     app.state.catalog_classification = catalog_classification
@@ -730,6 +747,8 @@ def create_app(
         app.include_router(create_product_structure_router(product_structure))
     if source_description is not None:
         app.include_router(create_source_description_router(source_description))
+    if size_measurements is not None:
+        app.include_router(create_size_measurements_router(size_measurements))
     if product_management is not None:
         from .api.product_management import create_product_management_router
         app.include_router(create_product_management_router(product_management))

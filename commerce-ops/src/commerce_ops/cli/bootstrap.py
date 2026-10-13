@@ -926,6 +926,7 @@ class Runtime:
         product_catalog: Any | None = None,
         product_structure: Any | None = None,
         source_description: Any | None = None,
+        size_measurements: Any | None = None,
         product_management: Any | None = None,
         intake_notes: Any | None = None,
         catalog_classification: Any | None = None,
@@ -1115,6 +1116,9 @@ class Runtime:
         if source_description is None:
             from commerce_ops.cli.source_description_composition import build_source_description_service
             source_description = build_source_description_service(self)
+        if size_measurements is None:
+            from commerce_ops.cli.size_measurements_composition import build_size_measurements_service
+            size_measurements = build_size_measurements_service(self)
         if product_management is None:
             from commerce_ops.cli.product_management_composition import build_product_management_service
             product_management = build_product_management_service(self)
@@ -1145,6 +1149,7 @@ class Runtime:
             product_catalog=product_catalog,
             product_structure=product_structure,
             source_description=source_description,
+            size_measurements=size_measurements,
             product_management=product_management,
             intake_notes=intake_notes,
             catalog_classification=catalog_classification,
@@ -1201,6 +1206,7 @@ class WebDependencies:
     catalog_classification: Any | None = None
     sales_packaging: Any | None = None
     machine_identity: Any | None = None
+    size_measurements: Any | None = None
 
     def to_create_app_kwargs(self) -> dict[str, Any]:
         """返回可直接 ``create_app(**kwargs)`` 的参数字典（浅拷贝，安全标量）。"""
@@ -1222,6 +1228,7 @@ class WebDependencies:
             "product_catalog": self.product_catalog,
             "product_structure": self.product_structure,
             "source_description": self.source_description,
+            "size_measurements": self.size_measurements,
             "product_management": self.product_management,
             "intake_notes": self.intake_notes,
             "catalog_classification": self.catalog_classification,
@@ -1240,6 +1247,7 @@ class WebDependencies:
                 ("product_catalog", self.product_catalog),
                 ("product_structure", self.product_structure),
                 ("source_description", self.source_description),
+                ("size_measurements", self.size_measurements),
             )
             if value is not None
         ]
