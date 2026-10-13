@@ -3412,6 +3412,13 @@ async function initPlanPage() {
     invalidateCategoryRecommendation();
   }
 
+  function clearAllCategoryRecommendationTerms() {
+    const field = $("category-recommendation-terms");
+    if (field) field.value = "";
+    state.categoryRecommendationAiTerms = [];
+    invalidateCategoryRecommendation();
+  }
+
   function appendAiSuggestedCategoryTerms(suggestions) {
     const field = $("category-recommendation-terms");
     if (!field) return;
@@ -3846,7 +3853,7 @@ async function initPlanPage() {
   }
 
   async function onAccountSelected(accountKey) {
-    clearAiSuggestedCategoryTerms();
+    clearAllCategoryRecommendationTerms();
     invalidateCategorySearch();
     invalidateOptionalAi();
     state.selected = [];
@@ -4013,7 +4020,7 @@ async function initPlanPage() {
 
   async function onProductSelected(productKey) {
     if (!productKey || !state.targetAccount) return;
-    clearAiSuggestedCategoryTerms();
+    clearAllCategoryRecommendationTerms();
     const account = state.targetAccount;
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
@@ -7252,7 +7259,7 @@ async function initPlanPage() {
 
   // ----- 恢复既有计划 / 新计划初始化 -----
   function fromPlanView(plan) {
-    clearAiSuggestedCategoryTerms();
+    clearAllCategoryRecommendationTerms();
     state.planView = plan;
     state.planId = plan.plan_id;
     state.targetAccountKey = plan.channel_account_key;

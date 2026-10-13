@@ -1265,6 +1265,7 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert '逐词查询结果' in src and '来源关键词：' in src
     assert '全部有效 VLM 建议词已加入下方多词框' in src
     assert 'clearAiSuggestedCategoryTerms();' in src
+    assert 'clearAllCategoryRecommendationTerms();' in src
     assert 'appendAiSuggestedCategoryTerms(suggestions)' in src
     assert 'disabled: state.categorySearchBusy || isRecommended' in src
     assert 'if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate)' in src
