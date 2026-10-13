@@ -614,6 +614,7 @@ out.categoryRecommendationBody = m.categoryRecommendationBody({
   channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
   search_terms: ["  zapatillas  ", "running", "ZAPATILLAS"],
 });
+out.categorySearchTermMerge = m.mergeCategorySearchTerms([" zapato ", "running"], ["ZAPATO", "sandalia", "" ]);
 out.categoryRecommendationThrows = (() => {
   const r = {};
   for (const body of [
@@ -1263,6 +1264,8 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert '搜索词建议与类目建议都只作辅助，只有你确认后才应用正式类目' in template
     assert '逐词查询结果' in src and '来源关键词：' in src
     assert '全部有效 VLM 建议词已加入下方多词框' in src
+    assert 'clearAiSuggestedCategoryTerms();' in src
+    assert 'appendAiSuggestedCategoryTerms(suggestions)' in src
     assert 'disabled: state.categorySearchBusy || isRecommended' in src
     assert 'if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate)' in src
     assert 'confirm.textContent = "已使用该类目"' in src
@@ -1579,6 +1582,7 @@ def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
 
 
 def test_js_category_recommendation_body_is_revision_bound_and_minimal(facts: dict[str, Any]) -> None:
+    assert facts["categorySearchTermMerge"] == ["zapato", "running", "sandalia"]
     assert facts["categoryRecommendationBody"] == {
         "channel_account_key": "acct-1", "product_key": "prod-1",
         "source_revision_id": "rev-0001", "search_terms": ["zapatillas", "running"],

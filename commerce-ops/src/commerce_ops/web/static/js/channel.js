@@ -691,18 +691,24 @@ export function aiSuggestionBody(kind, { channel_account_key, current } = {}) {
 }
 
 /** 类目建议请求只绑定本地账号、商品 Revision 与搜索词，不携带属性或原始描述。 */
-export function normalizeCategorySearchTerms(searchTerms = []) {
-  if (!Array.isArray(searchTerms)) throw new Error("invalid search_terms");
+export function mergeCategorySearchTerms(existingTerms = [], addedTerms = []) {
+  if (!Array.isArray(existingTerms) || !Array.isArray(addedTerms)) throw new Error("invalid search_terms");
   const terms = [];
   const seen = new Set();
-  for (const raw of searchTerms) {
+  for (const raw of [...existingTerms, ...addedTerms]) {
     if (typeof raw !== "string") throw new Error("invalid search_terms");
     const term = raw.trim();
     if (!term) continue;
-    if (term.length > 200) throw new Error("search term exceeds 200 characters");
     const key = term.toLocaleLowerCase();
     if (!seen.has(key)) { seen.add(key); terms.push(term); }
   }
+  return terms;
+}
+
+export function normalizeCategorySearchTerms(searchTerms = []) {
+  if (!Array.isArray(searchTerms)) throw new Error("invalid search_terms");
+  const terms = mergeCategorySearchTerms(searchTerms);
+  if (terms.some((term) => term.length > 200)) throw new Error("search term exceeds 200 characters");
   if (terms.length === 0) throw new Error("at least one search term is required");
   if (terms.length > 12) throw new Error("at most 12 search terms are supported");
   return terms;
@@ -3300,6 +3306,7 @@ async function initPlanPage() {
     categoryRecommendationBusy: false,
     categoryRecommendationId: "",
     categoryRecommendationConfirmedId: "",
+    categoryRecommendationAiTerms: [],
     categorySchema: [],        // {attribute_id, required, allow_variations, domain}
     sizeGrids: { context: "", status: "idle", grids: [], required: false, error: "" },
     originalSizeGridId: "",   // 已保存计划中的尺码表，仅此旧引用可在本地停用后保留
@@ -3391,6 +3398,40 @@ async function initPlanPage() {
     state.categorySearchBusy = false;
     invalidateCategoryRecommendation();
     syncCategorySearchControls();
+  }
+
+  function clearAiSuggestedCategoryTerms() {
+    const field = $("category-recommendation-terms");
+    const oldTerms = new Set((state.categoryRecommendationAiTerms || [])
+      .map((term) => typeof term === "string" ? term.trim().toLocaleLowerCase() : "").filter(Boolean));
+    if (field && oldTerms.size) {
+      field.value = (field.value || "").split(/\r?\n/)
+        .filter((term) => !oldTerms.has(term.trim().toLocaleLowerCase())).join("\n");
+    }
+    state.categoryRecommendationAiTerms = [];
+    invalidateCategoryRecommendation();
+  }
+
+  function appendAiSuggestedCategoryTerms(suggestions) {
+    const field = $("category-recommendation-terms");
+    if (!field) return;
+    const existing = (field.value || "").split(/\r?\n/).filter((term) => term.trim());
+    const seen = new Set(existing.map((term) => term.trim().toLocaleLowerCase()));
+    const appended = [];
+    for (const text of suggestions) {
+      if (typeof text !== "string" || !text.trim()) continue;
+      const term = text.trim();
+      const key = term.toLocaleLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      existing.push(term);
+      appended.push(term);
+    }
+    field.value = mergeCategorySearchTerms(existing, appended).join("\n");
+    const tracked = new Set((state.categoryRecommendationAiTerms || []).map((term) => term.toLocaleLowerCase()));
+    state.categoryRecommendationAiTerms = [...(state.categoryRecommendationAiTerms || []),
+      ...appended.filter((term) => !tracked.has(term.toLocaleLowerCase()))];
+    invalidateCategoryRecommendation();
   }
 
   function setNotice(text, kind = "") {
@@ -3805,6 +3846,7 @@ async function initPlanPage() {
   }
 
   async function onAccountSelected(accountKey) {
+    clearAiSuggestedCategoryTerms();
     invalidateCategorySearch();
     invalidateOptionalAi();
     state.selected = [];
@@ -3971,7 +4013,7 @@ async function initPlanPage() {
 
   async function onProductSelected(productKey) {
     if (!productKey || !state.targetAccount) return;
-    invalidateCategoryRecommendation();
+    clearAiSuggestedCategoryTerms();
     const account = state.targetAccount;
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
@@ -4020,6 +4062,7 @@ async function initPlanPage() {
       //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
       //: 目录未带时回退媒体工作区活动 Revision。
       state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
+      clearAiSuggestedCategoryTerms();
       syncCategorySearchControls();
       const restoredGridSelection = restoreSizeSelection(ws);
       state.productLoaded = true;
@@ -4148,6 +4191,7 @@ async function initPlanPage() {
           const appliedGrid = pending?.grid || chart;
           state.workspace = ws; state.heroes = heroes; state.options = options;
           state.targetRevision = result.revision_id; state.heroRef = result.hero_version_id || "";
+          clearAiSuggestedCategoryTerms();
           state.planId = ""; state.planView = null; state.mode = "new"; state.mediaPrep = null;
           state.selected = options.filter(option => created.has(option.internal_sku)).map(option => {
             const assignment = assignments.find(item => item.internal_sku === option.internal_sku);
@@ -7111,11 +7155,7 @@ async function initPlanPage() {
         host.append(el("p", { class: "state-line muted", text: "暂无可用建议，请稍后重试或手动输入搜索词。" }));
         return false;
       }
-      const termsField = $("category-recommendation-terms");
-      const existingTerms = (termsField.value || "").split(/\r?\n/);
-      const suggestedTerms = suggestions.filter((text) => typeof text === "string" && text.trim());
-      termsField.value = [...existingTerms, ...suggestedTerms].join("\n");
-      invalidateCategoryRecommendation();
+      appendAiSuggestedCategoryTerms(suggestions);
       for (const text of suggestions) {
         if (typeof text !== "string" || text.length === 0 || text.length > 200) continue;
         const row = el("div", { class: "suggestion-row" }, [
@@ -7212,6 +7252,7 @@ async function initPlanPage() {
 
   // ----- 恢复既有计划 / 新计划初始化 -----
   function fromPlanView(plan) {
+    clearAiSuggestedCategoryTerms();
     state.planView = plan;
     state.planId = plan.plan_id;
     state.targetAccountKey = plan.channel_account_key;
