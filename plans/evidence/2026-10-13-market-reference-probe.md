@@ -23,3 +23,9 @@
 结论：完整路径链路可行；热销卡片五项齐全尚未打通。榜单权限拒绝不能解释为没有销量；相关搜索结果不能当销量排名。目录身份与 Listing 报价需分别标注，不混用。后续优先补类目路径和规则对比；市场参考允许字段缺失并标来源/时间，官方热销能力需权限支持后启用。暂不开放普通用户接口或新增抓取途径。
 
 官方依据：https://developers.mercadolibre.com.ar/en_us/messaging-after-sale/best-sellers-in-mercado-libre 、https://developers.mercadolibre.com.ar/en_us/products-authentication-authorization/categories-and-attributes 。文档合同与当前应用实测权限分别记录。
+
+## 无凭证收窄（用户后续决定）
+
+`3bf43ed` 移除 item/highlights 入口和 token/users/me 链路，category/product 仅允许固定公共 GET、Accept 头，不允许 Authorization/Cookie，401/403 不重试、不以凭证回退；Admin CLI 和本地账号约束保留。22 项合成测试通过，主代理审查固定路径、脱敏与无重试约束。
+
+本机经同一 Application 服务、合成本地账号上下文的真实公共请求（未读取正式账号/凭证）：MLC28130 类目 HTTP 200，完整路径可用；此前目录样本 MLC51912155 HTTP 401，停止读取。旧记录中目录 HTTP 200 是有凭证条件下结果，不能用于宣称无凭证可用。当前可确认公共类目信息可读，未打通完整竞品卡片；不显示虚构价格或销量。
