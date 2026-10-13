@@ -47,16 +47,14 @@ def project_discount_evidence(raw: object, item_rows: object) -> dict[str, Any]:
             quantity = _safe_quantity(raw_item.get("quantity"))
             amounts = raw_item.get("amounts") if isinstance(raw_item.get("amounts"), Mapping) else {}
             amount = _safe_amount(amounts.get("total"))
-            seller = raw_item.get("seller")
-            seller_value = seller if isinstance(seller, bool) else _safe_amount(seller)
+            seller_value = _safe_amount(amounts.get("seller"))
             evidence = {**offer, "item_id": item_id, "quantity": quantity, "amount": amount,
-                        "seller": seller_value}
+                        "seller_amount": seller_value}
             matches = item_ids.get(item_id or "", ())
-            variants = {str(row.get("variation_id") or "") for row in matches}
-            if item_id is not None and matches and len(variants) == 1:
+            if item_id is not None and len(matches) == 1:
                 allocations.append(evidence)
             else:
-                order_level.append({**evidence, "reason": "item_variant_ambiguous" if matches else "item_unmatched"})
+                order_level.append({**evidence, "reason": "item_line_ambiguous" if matches else "item_unmatched"})
     return {"status": "complete", "offers": offers, "items": allocations, "order_level": order_level,
             "observed_at": None, "last_error_code": None}
 

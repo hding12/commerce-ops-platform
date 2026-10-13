@@ -324,20 +324,27 @@ class SQLiteSalesRepository:
         finally:
             conn.close()
 
-    def get_order_discount_evidence(self, account_key: str, order_id: str, item_rows: object) -> dict[str, Any]:
+    def get_order_discount_evidence(self, account_key: str, order_id: str, item_rows: object, *,
+                                   now: datetime | None = None) -> dict[str, Any]:
         from commerce_ops.application.sales.origins import project_discount_evidence
         account, order = self._token(account_key, "account_key"), self._token(order_id, "order_id")
+        checked_at = now or datetime.now(timezone.utc)
+        if not isinstance(checked_at, datetime) or checked_at.tzinfo is None:
+            raise InvalidArgumentError("now must be timezone-aware", details={"reason": "invalid_datetime"})
         conn = self._database.connect()
         try:
             if not self._sales_origins_tables_available(conn):
                 return {"status": "unknown", "offers": [], "items": [], "order_level": [],
                         "observed_at": None, "last_success_at": None, "last_error_code": None}
             row = conn.execute("""SELECT s.payload_json,s.version,s.observed_at,
-                latest.status,latest.observed_at,latest.error_code
+                latest.status,latest.observed_at,latest.error_code,success.observed_at
                 FROM sales_orders o
                 LEFT JOIN sales_order_discount_observations latest ON latest.observation_id=(
                     SELECT max(x.observation_id) FROM sales_order_discount_observations x
                     WHERE x.account_key=o.account_key AND x.order_id=o.order_id)
+                LEFT JOIN sales_order_discount_observations success ON success.observation_id=(
+                    SELECT max(y.observation_id) FROM sales_order_discount_observations y
+                    WHERE y.account_key=o.account_key AND y.order_id=o.order_id AND y.status='success')
                 LEFT JOIN sales_order_discount_snapshots s ON s.account_key=o.account_key AND s.order_id=o.order_id
                     AND s.version=(SELECT max(y.version) FROM sales_order_discount_snapshots y
                                    WHERE y.account_key=o.account_key AND y.order_id=o.order_id)
@@ -349,8 +356,11 @@ class SQLiteSalesRepository:
             raw = json.loads(str(row[0]))
             projected = project_discount_evidence(raw, item_rows)
             failed = row[3] == "failed"
-            return {**projected, "status": "stale" if failed else "complete", "version": int(row[1]),
-                    "observed_at": row[4] if not failed else row[2], "last_success_at": row[2],
+            last_success = datetime.fromisoformat(str(row[6]).replace("Z", "+00:00")) if row[6] else None
+            expired = last_success is not None and checked_at - last_success > timedelta(hours=24)
+            stale = failed or expired
+            return {**projected, "status": "stale" if stale else "complete", "version": int(row[1]),
+                    "observed_at": row[4] if failed else row[6], "last_success_at": row[6],
                     "last_error_code": row[5] if failed else None}
         except sqlite3.Error as exc:
             raise _storage_error() from exc

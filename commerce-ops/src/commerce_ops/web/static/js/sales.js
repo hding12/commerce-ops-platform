@@ -1202,7 +1202,9 @@ if (root) {
     const evidence = origin?.discounts || {};
     const statusText = evidence.status === "complete"
       ? (evidence.offers?.length ? "已取得优惠记录" : "平台本次未返回优惠记录")
-      : evidence.status === "stale" ? "查询失败，显示上次成功证据（已过期）" : "优惠证据未知，尚无成功查询";
+      : evidence.status === "stale" ? (evidence.last_error_code
+        ? "查询失败，显示上次成功证据（已过期）"
+        : "超过 24 小时未刷新，显示上次成功证据（已过期）") : "优惠证据未知，尚无成功查询";
     const discount = document.createElement("p");
     discount.className = "sales-subline";
     discount.textContent = `活动优惠：${statusText}`;
@@ -1223,7 +1225,7 @@ if (root) {
     for (const allocation of Array.isArray(evidence.order_level) ? evidence.order_level : []) {
       const line = document.createElement("p");
       line.className = "sales-subline";
-      line.textContent = `订单级优惠 ${allocation.amount ?? "金额未知"}${allocation.reason === "item_variant_ambiguous" ? " · 商品变体无法唯一匹配" : ""}`;
+      line.textContent = `订单级优惠 ${allocation.amount ?? "金额未知"}${allocation.reason === "item_line_ambiguous" ? " · 商品行无法唯一匹配" : ""}`;
       section.append(line);
     }
     target.append(section);

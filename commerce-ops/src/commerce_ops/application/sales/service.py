@@ -31,6 +31,7 @@ _MAX_SYNC_PAGES = 3
 _SYNC_PAGE_SIZE = 50
 _MAX_LABELS = 50
 _MAX_ORDER_DETAIL_REFRESH = 10
+_MAX_ORDER_DISCOUNT_REFRESH = 5
 _MAX_SHIPMENT_REFRESH = 50
 _MAX_PICTURE_REFRESH = 20
 _SYNC_BUDGET_SECONDS = 180.0
@@ -74,7 +75,8 @@ class SalesStore(Protocol):
     def record_order_discounts(self, account_key: str, order_id: str, *, response: object,
                                observed_at: datetime, error_code: str | None = None,
                                context: ExecutionContext, write_gate: object) -> None: ...
-    def get_order_discount_evidence(self, account_key: str, order_id: str, item_rows: object) -> dict[str, Any]: ...
+    def get_order_discount_evidence(self, account_key: str, order_id: str, item_rows: object, *,
+                                   now: datetime | None = None) -> dict[str, Any]: ...
     def record_order_archive_refresh_failure(self, account_key: str, order_id: str, attempted_at: datetime,
                                              error_code: str, *, context: ExecutionContext, write_gate: object) -> None: ...
     def get_order(self, account_key: str, order_id: str) -> dict[str, Any] | None: ...
@@ -216,7 +218,7 @@ class SalesService:
             order = {**order, "sale_origin": {"traffic_source": "unknown",
                                                  "discounts": get_discount_evidence(
                                                      account.channel_account_key, order_key,
-                                                     order.get("item_rows"))}}
+                                                     order.get("item_rows"), now=self._now())}}
         shipment_id = order.get("shipment_id")
         shipment = self._store.load_shipment(account.channel_account_key, shipment_id) if shipment_id else None
         if shipment is not None:
@@ -551,7 +553,7 @@ class SalesService:
                 (str(fact.get("item_id", "")), str(fact.get("variation_id") or "")): fact
                 for fact in inventory_items if isinstance(fact, Mapping)
             }
-            for item in order.get("item_rows", ()):
+            for item_index, item in enumerate(order.get("item_rows", ())):
                 identity = (str(item.get("item_id", "")), str(item.get("variation_id") or ""))
                 inventory_item = inventory_by_identity.get(identity, {})
                 row = {**order, **item}
@@ -576,6 +578,8 @@ class SalesService:
                            and str(entry.get("item_id")) == identity[0]
                            and entry.get("amount") is not None]
                 row["item_discount_amount"] = ";".join(str(entry["amount"]) for entry in matches)
+                if item_index > 0:
+                    row["discount_order_level_amount"] = ""
                 writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
@@ -583,7 +587,7 @@ class SalesService:
         getter = getattr(self._store, "get_order_discount_evidence", None)
         output = []
         for order in orders:
-            evidence = getter(account_key, str(order.get("order_id", "")), order.get("item_rows")) if callable(getter) else {
+            evidence = getter(account_key, str(order.get("order_id", "")), order.get("item_rows"), now=self._now()) if callable(getter) else {
                 "status": "unknown", "offers": [], "items": [], "order_level": [], "last_error_code": None,
             }
             output.append({**order, "sale_origin": {"traffic_source": "unknown", "discounts": evidence}})
@@ -732,7 +736,6 @@ class SalesService:
                     continue
                 self._store.upsert_orders(account_key, [detailed_order], self._now(),
                                           context=context, write_gate=self._write_gate)
-            self._refresh_order_discounts(context, account, account_key, now, sync_started)
             # Shipment work runs on every scheduler turn, including during a large resumable order backfill.
             stale_before = _utc_text(now - timedelta(minutes=5))
             shipment_ids = self._store.list_shipments_to_refresh(account_key, limit=_MAX_SHIPMENT_REFRESH, stale_before=stale_before)
@@ -772,6 +775,7 @@ class SalesService:
                         self._store.record_shipment_contents(
                             account_key, shipment_id, manifest=manifest, outcome="available", observed_at=self._now(),
                             attempted_at=now, context=context, write_gate=self._write_gate)
+            self._refresh_order_discounts(context, account, account_key, now, sync_started)
             remaining_shipments = self._store.shipment_refresh_remaining(account_key, stale_before)
             if not self._budget_exhausted(sync_started):
                 self._cache_pictures(context, account, now, sync_started)
@@ -991,7 +995,7 @@ class SalesService:
             return
         order_ids = list_due(account_key, stale_before=now - timedelta(hours=24),
                              failed_before=now - timedelta(minutes=5),
-                             limit=_MAX_ORDER_DETAIL_REFRESH)
+                             limit=_MAX_ORDER_DISCOUNT_REFRESH)
         for order_id in order_ids:
             if self._budget_exhausted(sync_started):
                 break
