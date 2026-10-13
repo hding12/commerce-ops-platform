@@ -74,7 +74,7 @@ def test_optional_attribute_actual_page_lifecycle(tmp_path):
     driver = tmp_path / 'driver.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -149,6 +149,10 @@ assert.equal(await retry,true);assert.equal(state.attributes.MATERIAL,'lana');as
 assert.deepEqual(state.optionalAi.reviewRequiredAttributes,['MATERIAL']);assert.equal(state.optionalAi.promptRevision,'p2-test');
 const [,suggestedInput,suggestedSource]=productInputFor(schema[0]);
 assert.equal(suggestedSource.textContent,'推断建议·待确认');
+const failedRetry=request({manual:true});await new Promise(setImmediate);reject({reason:'provider_unavailable'});
+assert.equal(await failedRetry,false);assert.deepEqual(state.optionalAi.reviewRequiredAttributes,['MATERIAL']);
+const [,preservedInput,preservedSource]=productInputFor(schema[0]);
+assert.equal(preservedInput.value,'lana');assert.equal(preservedSource.textContent,'推断建议·待确认');
 suggestedInput.value='人工确认值';suggestedInput.events.input();
 assert.deepEqual(state.optionalAi.reviewRequiredAttributes,[],'manual edit clears review-required metadata');
 assert.equal(suggestedSource.textContent,'来源：人工修改');
@@ -169,6 +173,7 @@ def test_next_button_shows_validation_reason_at_navigation(tmp_path):
     driver.write_text('''
 const assert = require('node:assert/strict');
 const state={step:2,confirmed:false}; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
+const isAttributeAnalysisBusy=()=>false;
 const nodes={};
 const $=id=>nodes[id] ||= {textContent:'',addEventListener(type,fn){this.click=fn;}};
 let next=0, issue='请填写必填属性：COLOR';
@@ -277,7 +282,7 @@ def test_text_attribute_evidence_requires_approval_and_preserves_late_manual_edi
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'evidence-lifecycle.mjs'
     driver.write_text(r'''
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -356,7 +361,7 @@ def test_bound_vision_evidence_uses_selected_hero_and_p2_approval_flow(tmp_path)
     (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
     driver = tmp_path / 'bound-vision.mjs'
     driver.write_text(r'''
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -446,7 +451,7 @@ def test_member_selection_navigation_and_price_rows(tmp_path):
     driver = tmp_path / 'members.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 const assert=require('node:assert/strict');
 const state={step:2,confirmed:false,selected:[],options:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],categorySchema:[]};
 const nodes={};
@@ -490,7 +495,7 @@ def test_save_draft_refreshes_media_without_upload(tmp_path):
     driver = tmp_path / 'save.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 const assert=require('node:assert/strict');
 const state={inFlight:false,planId:'p'};let reads=0,paint=0,saved=0,fail=false;
 const noop=()=>{};
@@ -520,7 +525,7 @@ def test_variation_cell_color_custom_datalist_and_manual_clear(tmp_path):
     driver = tmp_path / 'variation-cell.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 const assert=require('node:assert/strict');
 const state={variationAttributes:{SKU:{COLOR:''}},variationAttributeSources:{SKU:{}},optionalAi:{unfilledVariant:{}}};
 const el=(tag,attrs,children=[])=>({tag,attrs:attrs||{},value:attrs&&attrs.value||'',children:[...(Array.isArray(children)?children:[])],events:{},append(...xs){this.children.push(...xs)},addEventListener(k,f){this.events[k]=f;},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}});
@@ -552,7 +557,7 @@ def test_reconcile_schema_keeps_custom_color_and_clears_invalid_size(tmp_path):
     driver = tmp_path / 'variation-schema.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 const assert=require('node:assert/strict');
 const attributeAllowsCustom=attr=>attr && (attr.allow_custom===true || attr.customizable===true || attr.attribute_id==='COLOR');
 const state={variationDims:['COLOR','SIZE'],categorySchema:[{attribute_id:'COLOR',allow_variations:true,domain:['rojo'],allow_custom:true},{attribute_id:'SIZE',allow_variations:true,domain:['M'],allow_custom_value:false}],variationAttributes:{SKU:{COLOR:'rojo - regalos',SIZE:'XL'}}};
@@ -578,7 +583,7 @@ def test_explicit_channel_price_save_uses_inputs_and_stops_on_failure(tmp_path):
     driver = tmp_path / 'prices.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
 const state={inFlight:false,targetAccountKey:'account',selected:[
@@ -611,7 +616,7 @@ def test_color_uniqueness_real_controls_and_default_dimensions(tmp_path):
     driver = tmp_path / 'unique.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -800,7 +805,7 @@ def test_read_only_attributes_excluded_from_prefill_and_saved_draft(tmp_path):
     driver = tmp_path / 'read-only.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -837,7 +842,7 @@ def test_step_three_waits_for_price_save_and_stops_on_failure(tmp_path):
     nav = fixed_bundle_helper + nav
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
-globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;
+globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
 const state={step:3,inFlight:false,targetAccountKey:'account',selected:[{internal_sku:'A',price:'9990'},{internal_sku:'B',price:'9990'}]};
@@ -853,6 +858,73 @@ await $('wizard-next').click();assert.equal(calls,1);
 release();await running;assert.equal(calls,2);assert.equal(state.step,4);
 state.step=3;fail=true;await $('wizard-next').click();assert.equal(state.step,3);assert.match($('wizard-hint').textContent,/保存中断/);assert.equal(state.inFlight,false);
 ''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_attribute_analysis_locks_form_and_restores_it_after_loading(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    template = JS.parents[1].parent / 'templates/listing_plan.html'
+    markup = template.read_text()
+    assert 'id="plan-step-2-content"' in markup
+    assert 'id="attribute-analysis-overlay" class="attribute-analysis-overlay" role="status"' in markup
+    assert 'class="attribute-analysis-spinner" aria-hidden="true"' in markup
+    functions = source[
+        source.index('  function isAttributeAnalysisBusy()'):
+        source.index('  function paintSteps()')
+    ]
+    driver = tmp_path / 'attribute-analysis-lock.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+const state={attributeAnalysisBusy:false,optionalAi:{status:'idle'},attributeEvidence:{status:'idle'},schemaLoadingFor:''};
+const pane={attrs:{},setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];}};
+const content={inert:false};const overlay={hidden:true};const status={textContent:''};
+const nodes={'plan-step-2':pane,'plan-step-2-content':content,'attribute-analysis-overlay':overlay,'attribute-analysis-status':status};
+const $=id=>nodes[id];
+''' + functions + r'''
+const ui={isAttributeAnalysisBusy,syncAttributeAnalysisBusy};
+state.attributeEvidence.status='loading';ui.syncAttributeAnalysisBusy();
+assert.equal(ui.isAttributeAnalysisBusy(),true);assert.equal(content.inert,true);assert.equal(overlay.hidden,false);
+assert.equal(pane.attrs['aria-busy'],'true');assert.match(status.textContent,/准备属性证据预览/);
+state.attributeEvidence.status='ready';state.attributeAnalysisBusy=true;ui.syncAttributeAnalysisBusy();
+assert.equal(content.inert,true,'the bridge lock must prevent a gap between preview and model analysis');
+state.attributeAnalysisBusy=false;state.optionalAi.status='loading';ui.syncAttributeAnalysisBusy();
+assert.equal(content.inert,true);assert.equal(overlay.hidden,false);assert.match(status.textContent,/AI 正在分析/);
+state.optionalAi.status='error';ui.syncAttributeAnalysisBusy();
+assert.equal(content.inert,false);assert.equal(overlay.hidden,true);assert.equal(pane.attrs['aria-busy'],undefined);
+state.schemaLoadingFor='category-a';ui.syncAttributeAnalysisBusy();assert.equal(content.inert,true);
+state.schemaLoadingFor='';ui.syncAttributeAnalysisBusy();assert.equal(content.inert,false);
+''', encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_fixed_category_audience_is_visible_without_inference(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    function = source[
+        source.index('  function fixedCategoryAudienceNotice('):
+        source.index('  //: 商品级属性区')
+    ]
+    driver = tmp_path / 'fixed-category-audience.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+''' + function + r'''
+const notice=fixedCategoryAudienceNotice([
+  {attribute_id:'GENDER',read_only:true,domain:['Bebés']},
+  {attribute_id:'AGE_GROUP',read_only:true,domain:['Bebés']},
+  {attribute_id:'COLOR',read_only:true,domain:['Rojo']},
+  {attribute_id:'GENDER',read_only:false,domain:['Mujer']},
+]);
+assert.equal(notice,'该类目固定适用人群：Bebés。若与商品不符，请重新选择类目；AI 不能修改此项。');
+assert.equal(fixedCategoryAudienceNotice([{attribute_id:'GENDER',read_only:true,domain:['Mujer','Hombre']}]),'');
+assert.equal(fixedCategoryAudienceNotice([]),'');
+''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
 

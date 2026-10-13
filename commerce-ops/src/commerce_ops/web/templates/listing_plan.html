@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
-  <link rel="stylesheet" href="/static/css/channel.css" />
+  <link rel="stylesheet" href="/static/css/channel.css?v=attribute-analysis-wait-v1" />
   <link rel="stylesheet" href="/static/css/costing.css" />
 {% endblock %}
 {% block content %}
@@ -135,6 +135,7 @@
           <p class="panel-desc muted">核对所选 SKU、主图和渠道类目，再补齐必填属性与尺码。已带入的商品信息和 VLM 建议均可修改。</p>
         </header>
 
+        <div id="plan-step-2-content">
         <div class="block">
           <h3 class="block-title">组合方式</h3>
           <fieldset class="radio-set" id="plan-mode-set">
@@ -234,6 +235,12 @@
                       aria-describedby="plan-desc-hint"></textarea>
             <p id="plan-desc-hint" class="hint muted">优先使用入库 VLM 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
           </div>
+        </div>
+        </div>
+        <div id="attribute-analysis-overlay" class="attribute-analysis-overlay" role="status"
+             aria-live="polite" aria-atomic="true" hidden>
+          <span class="attribute-analysis-spinner" aria-hidden="true"></span>
+          <span id="attribute-analysis-status">正在分析商品属性，请等待…</span>
         </div>
       </section>
 
@@ -340,6 +347,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=attribute-assistance-v2"></script>
+  <script type="module" src="/static/js/channel.js?v=attribute-analysis-wait-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

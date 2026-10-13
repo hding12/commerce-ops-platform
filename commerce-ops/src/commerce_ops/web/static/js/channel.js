@@ -3280,6 +3280,7 @@ async function initPlanPage() {
     optionalAi: { status: "idle", context: "", request: 0, attempted: false, error: "", variantAttributes: {}, unfilledVariant: {},
       reviewRequiredAttributes: [], reviewRequiredVariantAttributes: {}, promptRevision: "", unappliedVariant: [] },
     attributeEvidence: { status: "idle", mode: "", context: "", request: 0, previewId: "", claims: [], excludedCount: 0, selected: {}, error: "", imageCount: 0, visualStatus: "", visualReason: "", heroVersionId: "" },
+    attributeAnalysisBusy: false,
     modelCleared: false,       // 用户是否显式清空 MODEL（区别于“从未填写”的自动默认）
     variationAttributes: {},   // S7-01x：{internal_sku → attribute_id → 西语值}（每 SKU）
     variationAttributeSources: {},
@@ -3304,6 +3305,30 @@ async function initPlanPage() {
     noticeNode.className = "notice" + (kind ? ` notice-${kind}` : "");
   }
 
+  function isAttributeAnalysisBusy() {
+    return state.attributeAnalysisBusy === true || state.optionalAi.status === "loading"
+      || state.attributeEvidence.status === "loading" || Boolean(state.schemaLoadingFor);
+  }
+
+  function syncAttributeAnalysisBusy() {
+    const busy = isAttributeAnalysisBusy();
+    const pane = $("plan-step-2");
+    const content = $("plan-step-2-content");
+    const overlay = $("attribute-analysis-overlay");
+    if (pane) {
+      if (busy) pane.setAttribute("aria-busy", "true");
+      else pane.removeAttribute("aria-busy");
+    }
+    if (content) content.inert = busy;
+    if (overlay) overlay.hidden = !busy;
+    const status = $("attribute-analysis-status");
+    if (status && busy) {
+      status.textContent = state.optionalAi.status === "loading"
+        ? "AI 正在分析商品属性，发布内容已锁定，请等待…"
+        : "正在准备属性证据预览，发布内容已锁定，请等待…";
+    }
+  }
+
   function paintSteps() {
     for (const s of WIZARD_STEPS) {
       const li = document.querySelector(`.wizard-step[data-wizard-step="${s.step}"]`);
@@ -3314,15 +3339,18 @@ async function initPlanPage() {
     }
     const prevBtn = $("wizard-prev");
     const nextBtn = $("wizard-next");
+    const attributeBusy = isAttributeAnalysisBusy();
     prevBtn.hidden = state.step === 1;
     nextBtn.hidden = state.step === 4;
-    nextBtn.disabled = state.step === 2 && state.optionalAi.status === "loading";
+    prevBtn.disabled = attributeBusy;
+    nextBtn.disabled = state.step === 2 && attributeBusy;
     for (const pane of document.querySelectorAll(".wizard-pane")) {
       pane.hidden = pane.dataset.wizardPane !== String(state.step);
     }
     $("wizard-hint").textContent = wizardHint();
     nextBtn.textContent = state.step === 3 && caps.canWrite
       ? (isFixedBundle() ? "确认手工套装售价并下一步" : "保存渠道售价并下一步") : "下一步";
+    syncAttributeAnalysisBusy();
   }
 
   function wizardHint() {
@@ -3333,6 +3361,7 @@ async function initPlanPage() {
   }
 
   function gotoStep(step) {
+    if (isAttributeAnalysisBusy()) return;
     const previousStep = state.step;
     state.step = step;
     if (previousStep === 2 && step !== 2) suspendOptionalAi();
@@ -3351,11 +3380,13 @@ async function initPlanPage() {
     $("wizard-prev").addEventListener("click", () => {
       if (state.confirmed) return;
       if (state.inFlight) return; // 保存期间禁止切换步骤
+      if (isAttributeAnalysisBusy()) return;
       if (state.step > 1) gotoStep(state.step - 1);
     });
     $("wizard-next").addEventListener("click", async () => {
       if (state.confirmed) return;
       if (state.inFlight) return; // 保存期间禁止重复操作
+      if (isAttributeAnalysisBusy()) return;
       // 默认勾选也必须在校验前收集，不能依赖用户触发 change。
       if (state.step === 2) syncSelectionsFromContent();
       const issue = currentStepIssue();
@@ -5701,10 +5732,20 @@ async function initPlanPage() {
     return nodes;
   }
 
+  function fixedCategoryAudienceNotice(schema) {
+    const values = [...new Set((Array.isArray(schema) ? schema : [])
+      .filter((attr) => attr && attr.read_only === true && ["GENDER", "AGE_GROUP"].includes(attr.attribute_id)
+        && Array.isArray(attr.domain) && attr.domain.length === 1 && typeof attr.domain[0] === "string")
+      .map((attr) => attr.domain[0].trim()).filter(Boolean))];
+    if (!values.length) return "";
+    return `该类目固定适用人群：${values.join("、")}。若与商品不符，请重新选择类目；AI 不能修改此项。`;
+  }
+
   //: 商品级属性区：必填优先分组，可选属性折叠（含已填值默认展开）；
   //: 变体属性区（#plan-variation-block）单独绘制。保留既有 attributes-grid /
   //: field-group / field-label / attr-<id> DOM hooks。
   function paintCategoryAttributes(host) {
+    syncAttributeAnalysisBusy();
     clearNode(host);
     const title = el("h4", { class: "block-subtitle", text: `类目属性：${state.category ? state.category.category_id : ""}` });
     host.append(title);
@@ -5731,6 +5772,8 @@ async function initPlanPage() {
         () => requestOptionalAttributes({ manual: true })));
     }
     host.append(aiStatus);
+    const fixedAudience = fixedCategoryAudienceNotice(state.categorySchema);
+    if (fixedAudience) host.append(el("p", { class: "hint muted category-fixed-audience", role: "note", text: fixedAudience }));
     paintAttributeEvidence(host);
     if (state.packagingId) {
       host.append(el("p", { class: "hint", text: `销售包装固定发布属性：SALE_FORMAT = Pack，UNITS_PER_PACK = ${state.packagingUnits}。发布时由系统按实时类目 schema 校验允许值。` }));
@@ -5786,11 +5829,13 @@ async function initPlanPage() {
   }
 
   function invalidateOptionalAi() {
+    state.attributeAnalysisBusy = false;
     state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
       attempted: false, autoAttemptContext: "", error: "", reviewRequiredAttributes: [],
       reviewRequiredVariantAttributes: {}, promptRevision: "", unappliedVariant: [] };
     state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
       previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+    syncAttributeAnalysisBusy();
   }
 
   function suspendOptionalAi() {
@@ -5801,10 +5846,12 @@ async function initPlanPage() {
       context: previous.context || "", request: previous.request + 1,
       attempted: Boolean(previous.attempted || wasInterrupted), autoAttemptContext: previous.autoAttemptContext || "",
       error: wasInterrupted ? "辅助请求已中断，可手动重试。" : previous.error || "" };
+    state.attributeAnalysisBusy = false;
     if (state.attributeEvidence.status === "loading") {
       state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
         previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
     }
+    syncAttributeAnalysisBusy();
   }
 
   async function requestAttributeEvidencePreview({ retry = false } = {}) {
@@ -5825,7 +5872,14 @@ async function initPlanPage() {
         category_id: state.category.category_id,
         hero_version_id: state.heroRef || null,
       } });
-      if (requestId !== state.attributeEvidence.request || context !== attributeEvidenceContext() || state.step !== 2) return false;
+      if (requestId !== state.attributeEvidence.request) return false;
+      if (context !== attributeEvidenceContext() || state.step !== 2) {
+        state.attributeEvidence = { status: "idle", mode: "", context: "", request: requestId + 1,
+          previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+        state.attributeAnalysisBusy = false;
+        syncAttributeAnalysisBusy();
+        return false;
+      }
       const data = requireObject(payload, "属性证据预览");
       if (data.source_revision_id !== state.targetRevision || !["text", "vision", "bound_vision"].includes(data.mode)) {
         throw new Error("商品版本或证据模式已变化，请刷新后重试。");
@@ -5852,12 +5906,21 @@ async function initPlanPage() {
         visualStatus: data.mode === "bound_vision" ? data.visual_status : "text_only",
         visualReason: data.mode === "bound_vision" && typeof data.visual_reason === "string" ? data.visual_reason : "",
         heroVersionId: typeof data.hero_version_id === "string" ? data.hero_version_id : "" };
+      syncAttributeAnalysisBusy();
       paintCategoryAttributes($("category-attributes"));
       return true;
     } catch (err) {
-      if (requestId !== state.attributeEvidence.request || context !== attributeEvidenceContext()) return false;
+      if (requestId !== state.attributeEvidence.request) return false;
+      if (context !== attributeEvidenceContext() || state.step !== 2) {
+        state.attributeEvidence = { status: "idle", mode: "", context: "", request: requestId + 1,
+          previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
+        state.attributeAnalysisBusy = false;
+        syncAttributeAnalysisBusy();
+        return false;
+      }
       state.attributeEvidence = { status: "error", mode: "", context, request: requestId,
         previewId: "", claims: [], excludedCount: 0, selected: {}, error: err && err.message ? err.message : "证据准备失败，可手动填写或重试。" };
+      syncAttributeAnalysisBusy();
       paintCategoryAttributes($("category-attributes"));
       return false;
     }
@@ -5894,15 +5957,37 @@ async function initPlanPage() {
     const evidenceContext = attributeEvidenceContext();
     if (state.attributeEvidence.context !== evidenceContext || state.attributeEvidence.status === "idle"
         || state.attributeEvidence.status === "error") {
-      if (!await requestAttributeEvidencePreview()) return false;
+      state.attributeAnalysisBusy = true;
+      syncAttributeAnalysisBusy();
+      if (!await requestAttributeEvidencePreview()) {
+        state.attributeAnalysisBusy = false;
+        syncAttributeAnalysisBusy();
+        return false;
+      }
       if (state.step !== 2 || context !== optionalAiContext() || state.optionalAi.status === "loading"
-          || (!manual && state.optionalAi.autoAttemptContext !== context)) return false;
+          || (!manual && state.optionalAi.autoAttemptContext !== context)) {
+        state.attributeAnalysisBusy = false;
+        syncAttributeAnalysisBusy();
+        return false;
+      }
     }
-    if (state.attributeEvidence.status === "loading") return false;
+    if (state.attributeEvidence.status === "loading") {
+      state.attributeAnalysisBusy = false;
+      syncAttributeAnalysisBusy();
+      return false;
+    }
     const textResearch = isEvidenceAttributeResearch();
     if (textResearch && (state.attributeEvidence.status !== "ready" || !state.attributeEvidence.previewId
-        || state.attributeEvidence.context !== evidenceContext)) return false;
-    if (!manual && state.optionalAi.attempted) return false;
+        || state.attributeEvidence.context !== evidenceContext)) {
+      state.attributeAnalysisBusy = false;
+      syncAttributeAnalysisBusy();
+      return false;
+    }
+    if (!manual && state.optionalAi.attempted) {
+      state.attributeAnalysisBusy = false;
+      syncAttributeAnalysisBusy();
+      return false;
+    }
     const eligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
       .filter((attr) => attr.read_only !== true && attr.attribute_id !== "BRAND" && !attr.allow_variations);
     const variantEligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
@@ -5914,11 +5999,17 @@ async function initPlanPage() {
     })))) {
       state.optionalAi = { status: "success", context: optionalAiContext(), request: state.optionalAi.request,
         attempted: true, error: "", filled: 0 };
+      state.attributeAnalysisBusy = false;
+      syncAttributeAnalysisBusy();
       paintCategoryAttributes($("category-attributes"));
       return false;
     }
-    if (!state.targetRevision) return false;
-    state.optionalAi = { status: "loading", context, request: state.optionalAi.request + 1, attempted: true,
+    if (!state.targetRevision) {
+      state.attributeAnalysisBusy = false;
+      syncAttributeAnalysisBusy();
+      return false;
+    }
+    state.optionalAi = { ...state.optionalAi, status: "loading", context, request: state.optionalAi.request + 1, attempted: true,
       autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: "" };
     const requestId = state.optionalAi.request;
     paintCategoryAttributes($("category-attributes"));
@@ -5942,7 +6033,14 @@ async function initPlanPage() {
           lockedVariantAttributes: textResearch ? lockedVariantAttributeValues() : {},
         }),
       });
-      if (state.step !== 2 || requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
+      if (requestId !== state.optionalAi.request) return false;
+      if (state.step !== 2 || context !== optionalAiContext()) {
+        state.attributeAnalysisBusy = false;
+        state.optionalAi = { ...state.optionalAi, status: "idle", context: "", request: requestId + 1, error: "" };
+        syncAttributeAnalysisBusy();
+        paintSteps();
+        return false;
+      }
       const data = requireObject(payload, "可选属性");
       const result = mergeOptionalAttributes({
         schema: state.categorySchema,
@@ -5981,11 +6079,19 @@ async function initPlanPage() {
         reviewRequiredAttributes, reviewRequiredVariantAttributes,
         promptRevision: typeof data.prompt_revision === "string" ? data.prompt_revision : "",
         unappliedVariant: state.optionalAi.unappliedVariant || [] };
+      state.attributeAnalysisBusy = false;
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return true;
     } catch (err) {
-      if (state.step !== 2 || requestId !== state.optionalAi.request || context !== optionalAiContext()) return false;
+      if (requestId !== state.optionalAi.request) return false;
+      if (state.step !== 2 || context !== optionalAiContext()) {
+        state.attributeAnalysisBusy = false;
+        state.optionalAi = { ...state.optionalAi, status: "idle", context: "", request: requestId + 1, error: "" };
+        syncAttributeAnalysisBusy();
+        paintSteps();
+        return false;
+      }
       const code = err && err.reason;
       if (textResearch && ["evidence_preview_expired", "evidence_preview_mismatch"].includes(code)) {
         state.attributeEvidence = { status: "error", mode: "", context: attributeEvidenceContext(),
@@ -6003,8 +6109,9 @@ async function initPlanPage() {
       const genericError = state.attributeEvidence.mode === "bound_vision"
         ? "文本＋主图辅助失败，可手动填写或重试。"
         : textResearch ? "文本属性辅助失败，可手动填写或重试。" : "VLM 可选属性识别失败，可手动填写。";
-      state.optionalAi = { status: "error", context, request: requestId, attempted: true,
+      state.optionalAi = { ...state.optionalAi, status: "error", context, request: requestId, attempted: true,
         autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: reason || genericError };
+      state.attributeAnalysisBusy = false;
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
       return false;
@@ -6607,6 +6714,7 @@ async function initPlanPage() {
     // 防并发：同一类目正在请求时不重复发请求（change + click 双事件）。
     if (state.schemaLoadingFor === candidate.category_id) return;
     state.schemaLoadingFor = candidate.category_id;
+    syncAttributeAnalysisBusy();
     const request = ++categoryRequest;
     // 换类目 = 官方属性事实改变：旧类目的每 SKU 变体值不再有效，立即清理（不猜值、
     // 不留隐藏脏值），并在 Schema 载入期间隐藏变体区。
@@ -6659,6 +6767,7 @@ async function initPlanPage() {
       host.append(el("p", { class: "state-line muted", text: "属性 Schema 加载失败，可稍后重试。" }));
     } finally {
       if (state.schemaLoadingFor === candidate.category_id) state.schemaLoadingFor = "";
+      syncAttributeAnalysisBusy();
     }
   }
 
