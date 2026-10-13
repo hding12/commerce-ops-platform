@@ -248,6 +248,117 @@ class SQLiteSalesRepository:
         finally:
             conn.close()
 
+    def list_orders_requiring_discounts(self, account_key: str, *, stale_before: datetime,
+                                       failed_before: datetime, limit: int) -> Sequence[str]:
+        account = self._token(account_key, "account_key")
+        if (not isinstance(stale_before, datetime) or stale_before.tzinfo is None
+                or not isinstance(failed_before, datetime) or failed_before.tzinfo is None
+                or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100):
+            raise InvalidArgumentError("discount refresh bounds are invalid", details={"reason": "invalid_argument"})
+        conn = self._database.connect()
+        try:
+            if not self._sales_origins_tables_available(conn):
+                return ()
+            rows = conn.execute("""SELECT o.order_id FROM sales_orders o
+                LEFT JOIN sales_order_discount_observations obs ON obs.observation_id=(
+                    SELECT max(x.observation_id) FROM sales_order_discount_observations x
+                    WHERE x.account_key=o.account_key AND x.order_id=o.order_id)
+                WHERE o.account_key=? AND (obs.observation_id IS NULL OR
+                    (obs.status='success' AND obs.observed_at<=?) OR
+                    (obs.status='failed' AND obs.observed_at<=?))
+                ORDER BY coalesce(obs.observed_at,''),coalesce(o.date_created,''),o.order_id LIMIT ?""",
+                                (account, encode_datetime(stale_before), encode_datetime(failed_before), limit)).fetchall()
+            return tuple(str(row[0]) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def record_order_discounts(self, account_key: str, order_id: str, *, response: object,
+                               observed_at: datetime, error_code: str | None = None,
+                               context: ExecutionContext, write_gate: object) -> None:
+        account, order = self._token(account_key, "account_key"), self._token(order_id, "order_id")
+        if not isinstance(observed_at, datetime) or observed_at.tzinfo is None:
+            raise InvalidArgumentError("observed_at must be timezone-aware", details={"reason": "invalid_datetime"})
+        if error_code is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", str(error_code)):
+            error_code = "discount_fetch_failed"
+        payload_json = None
+        payload_hash = None
+        if error_code is None:
+            try:
+                details = response.get("details") if isinstance(response, Mapping) else response
+                if not isinstance(details, list):
+                    raise ValueError
+                payload_json = json.dumps(response, ensure_ascii=False, sort_keys=True,
+                                          separators=(",", ":"), allow_nan=False)
+                if len(payload_json.encode("utf-8")) > 8 * 1024 * 1024:
+                    raise ValueError
+                payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+            except (InvalidArgumentError, ValueError, TypeError):
+                raise InvalidArgumentError("Sales discount response is invalid", details={"reason": "invalid_discounts_response"}) from None
+        gate = getattr(write_gate, "require_write_allowed_in_transaction", None)
+        if not callable(gate):
+            raise InvalidArgumentError("Sales write gate lacks transactional check", details={"reason": "dependency_invalid"})
+        observed_text = encode_datetime(observed_at)
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                gate(context, "sales.sync", conn)
+                version = None
+                if error_code is None:
+                    latest = conn.execute("SELECT version,payload_sha256 FROM sales_order_discount_snapshots WHERE account_key=? AND order_id=? ORDER BY version DESC LIMIT 1",
+                                          (account, order)).fetchone()
+                    if latest is not None and latest[1] == payload_hash:
+                        version = int(latest[0])
+                    else:
+                        version = int(latest[0]) + 1 if latest is not None else 1
+                        conn.execute("INSERT INTO sales_order_discount_snapshots(account_key,order_id,version,payload_sha256,payload_json,observed_at) VALUES(?,?,?,?,?,?)",
+                                     (account, order, version, payload_hash, payload_json, observed_text))
+                    conn.execute("INSERT INTO sales_order_discount_observations(account_key,order_id,status,snapshot_version,observed_at,error_code) VALUES(?,?,'success',?,?,NULL)",
+                                 (account, order, version, observed_text))
+                else:
+                    conn.execute("INSERT INTO sales_order_discount_observations(account_key,order_id,status,snapshot_version,observed_at,error_code) VALUES(?,?,'failed',NULL,?,?)",
+                                 (account, order, observed_text, error_code))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_order_discount_evidence(self, account_key: str, order_id: str, item_rows: object) -> dict[str, Any]:
+        from commerce_ops.application.sales.origins import project_discount_evidence
+        account, order = self._token(account_key, "account_key"), self._token(order_id, "order_id")
+        conn = self._database.connect()
+        try:
+            if not self._sales_origins_tables_available(conn):
+                return {"status": "unknown", "offers": [], "items": [], "order_level": [],
+                        "observed_at": None, "last_success_at": None, "last_error_code": None}
+            row = conn.execute("""SELECT s.payload_json,s.version,s.observed_at,
+                latest.status,latest.observed_at,latest.error_code
+                FROM sales_orders o
+                LEFT JOIN sales_order_discount_observations latest ON latest.observation_id=(
+                    SELECT max(x.observation_id) FROM sales_order_discount_observations x
+                    WHERE x.account_key=o.account_key AND x.order_id=o.order_id)
+                LEFT JOIN sales_order_discount_snapshots s ON s.account_key=o.account_key AND s.order_id=o.order_id
+                    AND s.version=(SELECT max(y.version) FROM sales_order_discount_snapshots y
+                                   WHERE y.account_key=o.account_key AND y.order_id=o.order_id)
+                WHERE o.account_key=? AND o.order_id=?""", (account, order)).fetchone()
+            if row is None or row[0] is None:
+                return {"status": "unknown", "offers": [], "items": [], "order_level": [],
+                        "observed_at": None, "last_success_at": None,
+                        "last_error_code": row[5] if row is not None else None}
+            raw = json.loads(str(row[0]))
+            projected = project_discount_evidence(raw, item_rows)
+            failed = row[3] == "failed"
+            return {**projected, "status": "stale" if failed else "complete", "version": int(row[1]),
+                    "observed_at": row[4] if not failed else row[2], "last_success_at": row[2],
+                    "last_error_code": row[5] if failed else None}
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        except (ValueError, TypeError) as exc:
+            raise InvalidStateError("Stored Sales discount evidence is invalid", details={"reason": "corrupt_discount_evidence"}) from exc
+        finally:
+            conn.close()
+
     @staticmethod
     def _record_order_archive_refresh_locked(conn: sqlite3.Connection, account: str, order_id: str,
                                              attempted_at: datetime, error_code: str) -> None:
@@ -433,6 +544,12 @@ class SQLiteSalesRepository:
         row = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)",
                            ("sales_inventory_orders", "sales_inventory_order_items")).fetchone()
         return int(row[0]) == 2
+
+    @staticmethod
+    def _sales_origins_tables_available(conn: sqlite3.Connection) -> bool:
+        names = ("sales_order_discount_snapshots", "sales_order_discount_observations")
+        row = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)", names).fetchone()
+        return int(row[0]) == len(names)
 
     @staticmethod
     def _sales_archive_tables_available(conn: sqlite3.Connection) -> bool:

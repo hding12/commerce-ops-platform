@@ -54,6 +54,7 @@ class SalesGateway(Protocol):
     def fetch_orders(self, account: ChannelAccount, *, date_from: str, date_to: str, offset: int = 0,
                      limit: int = 50, updated_since: str | None = None) -> Mapping[str, Any]: ...
     def get_order(self, account: ChannelAccount, order_id: str) -> Mapping[str, Any]: ...
+    def fetch_order_discounts(self, account: ChannelAccount, order_id: str) -> Mapping[str, Any]: ...
     def fetch_shipment(self, account: ChannelAccount, shipment_id: str) -> Mapping[str, Any]: ...
     def fetch_shipment_items(self, account: ChannelAccount, shipment_id: str) -> Sequence[Mapping[str, Any]]: ...
     def fetch_item_picture(self, account: ChannelAccount, item_id: str,
@@ -68,6 +69,12 @@ class SalesStore(Protocol):
     def save_sync_state(self, account_key: str, state: Mapping[str, Any], *, context: ExecutionContext, write_gate: object) -> None: ...
     def upsert_orders(self, account_key: str, orders: Sequence[Mapping[str, Any]], fetched_at: datetime, *, context: ExecutionContext, write_gate: object) -> None: ...
     def list_orders_requiring_detail(self, account_key: str, *, now: datetime, limit: int) -> Sequence[str]: ...
+    def list_orders_requiring_discounts(self, account_key: str, *, stale_before: datetime,
+                                       failed_before: datetime, limit: int) -> Sequence[str]: ...
+    def record_order_discounts(self, account_key: str, order_id: str, *, response: object,
+                               observed_at: datetime, error_code: str | None = None,
+                               context: ExecutionContext, write_gate: object) -> None: ...
+    def get_order_discount_evidence(self, account_key: str, order_id: str, item_rows: object) -> dict[str, Any]: ...
     def record_order_archive_refresh_failure(self, account_key: str, order_id: str, attempted_at: datetime,
                                              error_code: str, *, context: ExecutionContext, write_gate: object) -> None: ...
     def get_order(self, account_key: str, order_id: str) -> dict[str, Any] | None: ...
@@ -204,6 +211,12 @@ class SalesService:
         if order is None:
             raise NotFoundError("Sales order was not found", details={"reason": "order_not_found"})
         order = self._project_order_bundle_picking(order)
+        get_discount_evidence = getattr(self._store, "get_order_discount_evidence", None)
+        if callable(get_discount_evidence):
+            order = {**order, "sale_origin": {"traffic_source": "unknown",
+                                                 "discounts": get_discount_evidence(
+                                                     account.channel_account_key, order_key,
+                                                     order.get("item_rows"))}}
         shipment_id = order.get("shipment_id")
         shipment = self._store.load_shipment(account.channel_account_key, shipment_id) if shipment_id else None
         if shipment is not None:
@@ -470,11 +483,13 @@ class SalesService:
             return self._shipments_csv(items)
         if kind == "items":
             result = self._project_order_collection(result)
-            items = list(result["items"])
+            items = self._attach_discount_evidence(account.channel_account_key, result["items"])
             return self._items_csv(items)
+        items = self._attach_discount_evidence(account.channel_account_key, items)
         output = io.StringIO(newline="")
         columns = ("order_id", "status", "date_created", "date_closed", "date_last_updated", "shipment_id",
-                   "pack_id", "total_amount", "paid_amount", "currency_id", "payment_status", "item_count", "total_quantity")
+                   "pack_id", "total_amount", "paid_amount", "currency_id", "payment_status", "item_count", "total_quantity",
+                   "traffic_source", "discount_status", "discount_types", "discount_campaigns", "discount_order_level_amount")
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
         writer.writeheader()
         for order in items:
@@ -482,6 +497,9 @@ class SalesService:
             payment_status = ";".join(str(p.get("status", "")) for p in payments if isinstance(p, Mapping))
             row = {**order, "payment_status": payment_status, "item_count": len(order.get("item_rows", ())),
                    "total_quantity": sum(item.get("quantity", 0) for item in order.get("item_rows", ()))}
+            evidence = order.get("sale_origin", {}).get("discounts", {}) if isinstance(order.get("sale_origin"), Mapping) else {}
+            row.update(_discount_csv_fields(evidence))
+            row["traffic_source"] = "unknown"
             writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
 
@@ -519,7 +537,8 @@ class SalesService:
                    "internal_sku", "listing_key", "member_key", "packaging_id", "plan_id", "snapshot_seq",
                    "units_per_sale", "sale_quantity", "issue_quantity", "sale_occurred_at", "cost_status",
                    "cost_record_id", "unit_cost_amount", "cost_effective_at", "line_cost_amount",
-                   "bundle_debit_status", "bundle_components_json")
+                   "bundle_debit_status", "bundle_components_json", "traffic_source", "discount_status",
+                   "discount_types", "discount_campaigns", "item_discount_amount", "discount_order_level_amount")
         writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\r\n")
         writer.writeheader()
         for order in orders:
@@ -548,8 +567,27 @@ class SalesService:
                     inventory_item.get("bundle_components", []), ensure_ascii=False,
                     sort_keys=True, separators=(",", ":"), allow_nan=False,
                 ) if inventory_item.get("bundle_facts") else ""
+                origin = order.get("sale_origin", {}) if isinstance(order.get("sale_origin"), Mapping) else {}
+                evidence = origin.get("discounts", {}) if isinstance(origin.get("discounts"), Mapping) else {}
+                row.update(_discount_csv_fields(evidence))
+                row["traffic_source"] = "unknown"
+                allocations = evidence.get("items", ()) if isinstance(evidence, Mapping) else ()
+                matches = [entry for entry in allocations if isinstance(entry, Mapping)
+                           and str(entry.get("item_id")) == identity[0]
+                           and entry.get("amount") is not None]
+                row["item_discount_amount"] = ";".join(str(entry["amount"]) for entry in matches)
                 writer.writerow({key: _csv_cell(row.get(key)) for key in columns})
         return output.getvalue()
+
+    def _attach_discount_evidence(self, account_key: str, orders: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        getter = getattr(self._store, "get_order_discount_evidence", None)
+        output = []
+        for order in orders:
+            evidence = getter(account_key, str(order.get("order_id", "")), order.get("item_rows")) if callable(getter) else {
+                "status": "unknown", "offers": [], "items": [], "order_level": [], "last_error_code": None,
+            }
+            output.append({**order, "sale_origin": {"traffic_source": "unknown", "discounts": evidence}})
+        return output
 
     @staticmethod
     def _shipments_csv(shipments: Sequence[Mapping[str, Any]]) -> str:
@@ -694,6 +732,7 @@ class SalesService:
                     continue
                 self._store.upsert_orders(account_key, [detailed_order], self._now(),
                                           context=context, write_gate=self._write_gate)
+            self._refresh_order_discounts(context, account, account_key, now, sync_started)
             # Shipment work runs on every scheduler turn, including during a large resumable order backfill.
             stale_before = _utc_text(now - timedelta(minutes=5))
             shipment_ids = self._store.list_shipments_to_refresh(account_key, limit=_MAX_SHIPMENT_REFRESH, stale_before=stale_before)
@@ -942,6 +981,37 @@ class SalesService:
     @staticmethod
     def _budget_exhausted(started: float) -> bool:
         return time.monotonic() - started >= _SYNC_BUDGET_SECONDS
+
+    def _refresh_order_discounts(self, context: ExecutionContext, account: ChannelAccount,
+                                 account_key: str, now: datetime, sync_started: float) -> None:
+        fetch = getattr(self._gateway, "fetch_order_discounts", None)
+        list_due = getattr(self._store, "list_orders_requiring_discounts", None)
+        record = getattr(self._store, "record_order_discounts", None)
+        if not all(callable(value) for value in (fetch, list_due, record)):
+            return
+        order_ids = list_due(account_key, stale_before=now - timedelta(hours=24),
+                             failed_before=now - timedelta(minutes=5),
+                             limit=_MAX_ORDER_DETAIL_REFRESH)
+        for order_id in order_ids:
+            if self._budget_exhausted(sync_started):
+                break
+            self._require_account(context, account_key, "sync")
+            observed_at = self._now()
+            try:
+                result = fetch(account, order_id)
+                if (not isinstance(result, Mapping)
+                        or result.get("account_key") != account_key
+                        or str(result.get("order_id")) != str(order_id)
+                        or "response" not in result):
+                    raise InvalidStateError("Sales discount response identity is invalid",
+                                            details={"reason": "discount_identity_mismatch"})
+                response = result["response"]
+            except Exception as exc:
+                record(account_key, order_id, response=None, observed_at=observed_at,
+                       error_code=_safe_error_code(exc), context=context, write_gate=self._write_gate)
+                continue
+            record(account_key, order_id, response=response, observed_at=observed_at,
+                   context=context, write_gate=self._write_gate)
 
     def _require_account(self, context: ExecutionContext, account_key: str, action: str) -> ChannelAccount:
         self._require_identity(context, action, account_key)
@@ -1388,6 +1458,32 @@ def _safe_text(value: object) -> str:
     if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
         return ""
     return str(value)[:1000]
+
+
+def _discount_csv_fields(evidence: object) -> dict[str, str]:
+    if not isinstance(evidence, Mapping):
+        evidence = {}
+    offers = evidence.get("offers", ())
+    offers = [offer for offer in offers if isinstance(offer, Mapping)] if isinstance(offers, Sequence) and not isinstance(offers, (str, bytes)) else []
+    status = str(evidence.get("status") or "unknown")
+    if status == "stale":
+        display_status = "stale"
+    elif status != "complete":
+        display_status = "unknown"
+    elif offers:
+        display_status = "discount_evidence_returned"
+    else:
+        display_status = "no_discount_evidence_returned"
+    types = list(dict.fromkeys(str(offer["type"]) for offer in offers if offer.get("type")))
+    campaigns = list(dict.fromkeys(str(offer.get("campaign") or offer.get("offer_id"))
+                                   for offer in offers if offer.get("campaign") or offer.get("offer_id")))
+    order_level = evidence.get("order_level", ())
+    amounts = [str(entry["amount"]) for entry in order_level
+               if isinstance(entry, Mapping) and entry.get("amount") is not None] \
+        if isinstance(order_level, Sequence) and not isinstance(order_level, (str, bytes)) else []
+    return {"discount_status": display_status, "discount_types": ";".join(types),
+            "discount_campaigns": ";".join(campaigns),
+            "discount_order_level_amount": ";".join(amounts)}
 
 
 def _money(value: object) -> str | None:

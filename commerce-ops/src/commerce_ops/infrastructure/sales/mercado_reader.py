@@ -349,6 +349,23 @@ class MercadoSalesReader:
             row["shipment_id"] = self._resolve_order_shipment(run, row["order_id"], row)
         return row
 
+    def fetch_order_discounts(self, account: object, order_id: object) -> dict[str, Any]:
+        """Read official discount evidence only after checking the order seller."""
+        self._validate_account(account)
+        order_id = _safe_numeric_id(order_id)
+        run = self._run(account)
+        seller = self._seller(run)
+        order, _ = self._get_json_with_status(run, f"/orders/{order_id}")
+        if not isinstance(order, Mapping) or _scalar_id(order.get("id")) != order_id:
+            raise MercadoSalesReaderError("invalid_order_response")
+        self._assert_order_owner(order, seller)
+        raw, status = self._get_json_with_status(run, f"/orders/{order_id}/discounts")
+        details = raw.get("details") if isinstance(raw, Mapping) else raw
+        if status != 200 or not isinstance(details, list):
+            raise MercadoSalesReaderError("invalid_order_discounts_response")
+        return {"account_key": account.channel_account_key, "order_id": order_id,
+                "response": raw, "observed_at": None}
+
     def fetch_shipment(self, account: object, shipment_id: object) -> dict[str, Any]:
         self._validate_account(account)
         shipment_id = _safe_numeric_id(shipment_id)

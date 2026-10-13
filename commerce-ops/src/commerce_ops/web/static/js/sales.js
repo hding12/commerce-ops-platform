@@ -1190,6 +1190,44 @@ if (root) {
       }
     }
   }
+  function renderSaleOrigin(origin, target) {
+    const section = document.createElement("section");
+    section.className = "sales-origin-evidence";
+    const heading = document.createElement("strong");
+    heading.textContent = "销售来源与优惠";
+    const source = document.createElement("p");
+    source.className = "sales-subline";
+    source.textContent = `广告归因：${origin?.traffic_source || "未知"}`;
+    section.append(heading, source);
+    const evidence = origin?.discounts || {};
+    const statusText = evidence.status === "complete"
+      ? (evidence.offers?.length ? "已取得优惠记录" : "平台本次未返回优惠记录")
+      : evidence.status === "stale" ? "查询失败，显示上次成功证据（已过期）" : "优惠证据未知，尚无成功查询";
+    const discount = document.createElement("p");
+    discount.className = "sales-subline";
+    discount.textContent = `活动优惠：${statusText}`;
+    section.append(discount);
+    for (const offer of Array.isArray(evidence.offers) ? evidence.offers : []) {
+      const line = document.createElement("p");
+      line.className = "sales-subline";
+      const campaign = offer.campaign || offer.offer_id || "未提供活动标识";
+      line.textContent = `${offer.type || "未知优惠类型"} · ${campaign}${offer.funding_mode ? ` · ${offer.funding_mode}` : ""}`;
+      section.append(line);
+    }
+    for (const allocation of Array.isArray(evidence.items) ? evidence.items : []) {
+      const line = document.createElement("p");
+      line.className = "sales-subline";
+      line.textContent = `商品 ${allocation.item_id || "未知"} · 优惠 ${allocation.amount ?? "未知"} · 数量 ${allocation.quantity ?? "未知"}`;
+      section.append(line);
+    }
+    for (const allocation of Array.isArray(evidence.order_level) ? evidence.order_level : []) {
+      const line = document.createElement("p");
+      line.className = "sales-subline";
+      line.textContent = `订单级优惠 ${allocation.amount ?? "金额未知"}${allocation.reason === "item_variant_ambiguous" ? " · 商品变体无法唯一匹配" : ""}`;
+      section.append(line);
+    }
+    target.append(section);
+  }
   async function loadOrderDetail(order, target) {
     const controller = abort(`detail:${order.order_id}`);
     target.textContent = "正在读取本地订单详情…";
@@ -1199,6 +1237,7 @@ if (root) {
       target.replaceChildren();
       const orderDetail = detail?.order || order;
       renderItems(orderDetail.item_rows, target, orderDetail.inventory_status?.items, orderDetail.order_id);
+      renderSaleOrigin(orderDetail.sale_origin, target);
       renderInventoryPackLines(orderDetail.inventory_status?.items, orderDetail.item_rows, target, orderDetail.order_id);
       renderInventoryBundleLines(orderDetail.inventory_status?.items, target);
       const shipment = detail?.shipment;
