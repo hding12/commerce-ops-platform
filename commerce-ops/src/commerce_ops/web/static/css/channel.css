@@ -493,6 +493,8 @@
 .category-search-row .field-group { flex: 1 1 320px; }
 .button-row-nowrap { margin-top: 0; padding-bottom: var(--space-2); }
 .category-search-row .button-row-nowrap { flex-wrap: wrap; justify-content: flex-start; }
+.category-recommendation-terms { margin-top: var(--space-2); }
+.category-recommendation-terms textarea { min-height: 4.5rem; resize: vertical; }
 .candidate-list {
   display: flex;
   flex-direction: column;
@@ -537,6 +539,17 @@
 .category-recommendation-uncertainties { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
 .category-recommendation-run { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
 .category-recommendation-run code { overflow-wrap: anywhere; }
+.category-recommendation-search-results {
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.category-recommendation-search-results[hidden] { display: none; }
+.category-recommendation-search-results ul { margin: 6px 0 0; padding-left: 1.25rem; }
+.category-recommendation-search-results li { margin: 3px 0; overflow-wrap: anywhere; }
+.category-same-product-reference { margin: var(--space-2) 0; }
 
 .attributes-block { margin-top: var(--space-2); }
 .attributes-grid {

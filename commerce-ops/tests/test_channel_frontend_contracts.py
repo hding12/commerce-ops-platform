@@ -612,13 +612,15 @@ out.ai = {
 };
 out.categoryRecommendationBody = m.categoryRecommendationBody({
   channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
-  search_term: "  zapatillas  ",
+  search_terms: ["  zapatillas  ", "running", "ZAPATILLAS"],
 });
 out.categoryRecommendationThrows = (() => {
   const r = {};
   for (const body of [
-    { channel_account_key: "bad key", product_key: "prod-1", source_revision_id: "rev-1", search_term: "shoe" },
-    { channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-1", search_term: " " },
+    { channel_account_key: "bad key", product_key: "prod-1", source_revision_id: "rev-1", search_terms: ["shoe"] },
+    { channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-1", search_terms: [] },
+    { channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-1", search_terms: Array.from({length: 13}, (_, i) => `word${i}`) },
+    { channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-1", search_terms: ["x".repeat(201)] },
   ]) {
     try { m.categoryRecommendationBody(body); r[`bad${Object.keys(r).length}`] = false; }
     catch { r[`bad${Object.keys(r).length}`] = true; }
@@ -1230,20 +1232,22 @@ def test_category_search_discards_stale_replies_and_blocks_candidate_selection_w
 def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> None:
     src = _code_only()
     assert 'categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`' in src
-    assert 'return { channel_account_key, product_key, source_revision_id, search_term: search_term.trim() }' in src
+    assert 'return { channel_account_key, product_key, source_revision_id, search_terms: normalizeCategorySearchTerms(search_terms) }' in src
+    assert 'search_terms' in src and 'at most 12 search terms are supported' in src
     assert 'apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body })' in src
     assert 'headers["X-CSRF-Token"] = readMeta("csrf-token")' in src
     assert 'data.source_revision_id !== revision' in src
     assert 'request !== categoryRecommendationRequest' in src
     assert 'productKey === state.targetProductKey' in src
     assert 'revision === state.targetRevision' in src
-    assert 'searchTerm === ($("category-search-input").value || "").trim()' in src
+    assert 'searchTermsSignature === JSON.stringify' in src
+    assert 'addEventListener("input", invalidateCategoryRecommendation)' in src
     assert 'node.disabled = busy' in src
     assert 'state.categoryRecommendationBusy' in src
     # The recommendation renderer only writes a proposed id; category selection happens
     # from an explicit confirmation click and uses the existing Schema/selection path.
     paint = src[src.index("function paintCategoryRecommendation"):src.index("async function requestCategoryRecommendation")]
-    assert 'void selectCategory(candidate)' in paint
+    assert 'await selectCategory(candidate)' in paint
     request = src[src.index("async function requestCategoryRecommendation"):src.index("function variationAreaEnabled")]
     assert "selectCategory(" not in request
     assert "evidence_preview_id" not in request and "source_description" not in request
@@ -1253,6 +1257,16 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     template = (Path(__file__).resolve().parents[1]
                 / "src" / "commerce_ops" / "web" / "templates" / "listing_plan.html").read_text(encoding="utf-8")
     assert 'id="category-ai-recommend"' in template and 'data-ai-role="1">分析并推荐类目' in template
+    assert 'id="category-recommendation-terms"' in template
+    assert '最多 12 个词、每词 200 字' in template
+    assert '暂无已取得的可核验同品参考。' in template
+    assert '搜索词建议与类目建议都只作辅助，只有你确认后才应用正式类目' in template
+    assert '逐词查询结果' in src and '来源关键词：' in src
+    assert '全部有效 VLM 建议词已加入下方多词框' in src
+    assert 'disabled: state.categorySearchBusy || isRecommended' in src
+    assert 'if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate)' in src
+    assert 'confirm.textContent = "已使用该类目"' in src
+    assert 'candidate.category_id !== state.categoryRecommendationId' in src
     assert 'id="category-recommendation-loading"' in template
     assert "正在分析商品事实并推荐官方类目…" in template
     assert 'id="category-recommendation-result"' in template
@@ -1567,9 +1581,9 @@ def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
 def test_js_category_recommendation_body_is_revision_bound_and_minimal(facts: dict[str, Any]) -> None:
     assert facts["categoryRecommendationBody"] == {
         "channel_account_key": "acct-1", "product_key": "prod-1",
-        "source_revision_id": "rev-0001", "search_term": "zapatillas",
+        "source_revision_id": "rev-0001", "search_terms": ["zapatillas", "running"],
     }
-    assert facts["categoryRecommendationThrows"] == {"bad0": True, "bad1": True}
+    assert facts["categoryRecommendationThrows"] == {"bad0": True, "bad1": True, "bad2": True, "bad3": True}
 
 
 def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
