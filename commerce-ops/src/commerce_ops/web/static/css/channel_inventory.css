@@ -115,6 +115,27 @@
 .ci-variant-label { display:block; font-weight:650; font-size:.85rem; }
 
 .ci-observed-time { display:block; color:var(--muted); font-size:.7rem; white-space:nowrap; margin-top:3px; }
+.ci-tree-family { background:color-mix(in srgb, var(--primary-soft) 56%, var(--surface)); }
+.ci-tree-family .ci-identity { background:color-mix(in srgb, var(--primary-soft) 56%, var(--surface)); }
+.ci-tree-family .ci-product-copy { max-width:430px; }
+.ci-tree-family .ci-tree-meta { white-space:normal; line-height:1.35; }
+.ci-image-mosaic { display:grid; flex:0 0 68px; width:68px; height:68px; grid-template-columns:repeat(2, 32px); grid-template-rows:repeat(2, 32px); gap:4px; }
+.ci-mosaic-item { display:block; width:32px; height:32px; overflow:hidden; border-radius:4px; }
+.ci-mosaic-item .ci-thumb-button, .ci-mosaic-item .ci-thumb-placeholder { display:block; width:32px; height:32px; border-radius:4px; }
+.ci-mosaic-item .ci-thumb-placeholder { font-size:0; }
+.ci-image-more { display:grid; place-items:center; width:32px; height:32px; border-radius:4px; color:var(--muted); background:var(--bg); font-size:.68rem; font-weight:700; }
+.ci-copy-id, .ci-row-retry, .ci-row-save { border:0; padding:0; background:transparent; color:var(--primary); font:inherit; font-size:.69rem; text-decoration:underline; cursor:pointer; white-space:nowrap; }
+.ci-copy-id { margin-top:2px; }
+.ci-id-line { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; }
+.ci-listing-id, .ci-price { color:var(--muted); font-size:.69rem; }
+.ci-parent-availability { display:flex; flex-direction:column; gap:2px; font-size:.72rem; white-space:nowrap; }
+.ci-parent-availability small { color:var(--muted); }
+.ci-row-retry, .ci-row-save { display:block; margin-top:4px; }
+.ci-row-save { color:var(--primary); font-weight:750; }
+.ci-tree-listing .ci-tree-meta { font-size:.72rem; }
+.ci-single-sale-row .ci-solo-cell { padding-left:30px !important; }
+.ci-member-row .ci-member-cell { padding-left:42px !important; }
+.ci-row-failed .ci-status { color:var(--warn); }
 @media (max-width:700px) {
   .ci-table .ci-identity-col { min-width:215px; width:215px; }
   .ci-product-copy { max-width:125px; }

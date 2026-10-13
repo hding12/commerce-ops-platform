@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <link rel="stylesheet" href="/static/css/channel.css" />
-  <link rel="stylesheet" href="/static/css/channel_inventory.css?v=channel-stock-images-v2" />
+  <link rel="stylesheet" href="/static/css/channel_inventory.css?v=channel-stock-tree-v4" />
 {% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
@@ -74,7 +74,7 @@
         <table class="ci-table">
           <thead><tr>
             <th scope="col" class="ci-check-col"><span class="sr-only">选择</span></th>
-            <th scope="col" class="ci-identity-col">销售项目</th>
+            <th scope="col" class="ci-identity-col">商品 / 渠道链接</th>
             <th scope="col">店铺可售</th>
             <th scope="col">近 30 日销量</th>
             <th scope="col">销售身份</th>
@@ -129,5 +129,5 @@
   </dialog>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel_inventory.js?v=channel-stock-images-v2"></script>
+    <script type="module" src="/static/js/channel_inventory.js?v=channel-stock-tree-v4"></script>
 {% endblock %}

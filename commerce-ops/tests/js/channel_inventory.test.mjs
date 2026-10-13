@@ -9,7 +9,7 @@ const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString("b
 const {
   LOW_STOCK_LIMIT, salesItemLabel, catalogFilters, aggregateSales, buildCatalogTree, channelTargetKey, dedupeSalesIdentities,
   filterCatalogRows, isCurrentOperation, isDeletedCatalogRow, isPendingCatalogRow, readTargetsForRows,
-  representativeChannelImage, safeImageUrl, selectionCounts, sortCatalogRows, splitIntoChunks, supportsChannelInventory,
+  quantityOf, representativeChannelImage, safeImageUrl, selectionCounts, setInlineDraft, sortCatalogRows, splitIntoChunks, supportsChannelInventory,
 } = await import(moduleUrl);
 
 const rows = [
@@ -37,7 +37,7 @@ test("quantity filters preserve unknown as unknown and selection counts hidden e
   assert.deepEqual(counts, { selected: 2, hidden: 1, modified: 1, lowStock: 1 });
 });
 
-test("catalog channel identities deduplicate, keep variants distinct, and chunk at 100", () => {
+test("catalog channel identities deduplicate, keep variants distinct, and chunk reads at 20", () => {
   const targets = readTargetsForRows([...rows, { ...rows[0], row_key: "duplicate" }]);
   assert.equal(dedupeSalesIdentities([...rows, { ...rows[0], row_key: "duplicate" }]).length, rows.length);
   assert.deepEqual(targets.slice(0, 3), [
@@ -46,7 +46,8 @@ test("catalog channel identities deduplicate, keep variants distinct, and chunk 
     { item_id: "item-b", variation_id: null },
   ]);
   assert.equal(channelTargetKey("item-a", null), "item-a\u0000");
-  assert.deepEqual(splitIntoChunks(Array.from({ length: 205 }, (_, i) => i)).map((chunk) => chunk.length), [100, 100, 5]);
+  assert.deepEqual(splitIntoChunks(Array.from({ length: 45 }, (_, i) => i)).map((chunk) => chunk.length), [20, 20, 5]);
+  assert.deepEqual(splitIntoChunks(Array.from({ length: 205 }, (_, i) => i), 100).map((chunk) => chunk.length), [100, 100, 5]);
 });
 
 test("tree sorting applies to family and listing parents and aggregates remote identities once", () => {
@@ -60,16 +61,32 @@ test("tree sorting applies to family and listing parents and aggregates remote i
   assert.deepEqual(sales.map((node) => node.key), ["family-a", "family-b"]);
   assert.equal(sales[0].sales, 10);
   assert.deepEqual(sales[0].children.map((node) => node.key), ["listing-a", "listing-b"]);
-  assert.deepEqual(buildCatalogTree(siblings, "quantity").map((node) => node.key), ["family-b", "family-a"]);
+  assert.deepEqual(buildCatalogTree(siblings, "quantity").map((node) => node.key), ["family-a", "family-b"]);
   assert.deepEqual(buildCatalogTree(siblings, "title").map((node) => node.key), ["family-a", "family-b"]);
   assert.deepEqual(buildCatalogTree(siblings, "title")[0].children.map((node) => node.title), ["Alpha", "Beta"]);
 });
 
 test("pending and deleted filters retain read failures and external deletion evidence", () => {
   assert.equal(isPendingCatalogRow({ channel_inventory: { read_failed: true, can_write: false } }), true);
-  assert.equal(isPendingCatalogRow({ channel_inventory: { quantity: 2, can_write: false } }), true);
+  assert.equal(isPendingCatalogRow({ channel_inventory: { quantity: 2, can_write: false } }), false);
   assert.equal(isDeletedCatalogRow({ lifecycle_status: "external_deleted", listing_status: "active" }), true);
   assert.equal(isDeletedCatalogRow({ deleted: true, listing_status: "active" }), true);
+});
+
+test("a live unknown quantity stays unknown and is not replaced by an older catalog value", () => {
+  assert.equal(quantityOf({ channel_inventory: { quantity: null }, current_quantity: 9 }), null);
+  assert.equal(quantityOf({ channel_inventory: { quantity: 3 }, current_quantity: 9 }), 3);
+  assert.equal(quantityOf({ current_quantity: 9 }), 9);
+});
+
+test("inline draft state shows the row save action after editing and hides it when restored", () => {
+  const row = { row_key: "inline-row" };
+  const state = { drafts: new Map(), modified: new Set() };
+  assert.equal(setInlineDraft(state, row, "12", "9"), true);
+  assert.equal(state.drafts.get("inline-row"), "12");
+  assert.equal(state.modified.has("inline-row"), true);
+  assert.equal(setInlineDraft(state, row, "9", "9"), false);
+  assert.equal(state.modified.has("inline-row"), false);
 });
 
 test("unsupported channel accounts remain unknown and read-only", () => {

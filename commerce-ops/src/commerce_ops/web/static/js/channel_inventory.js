@@ -36,8 +36,10 @@ const rowIdentity = (row) => token(row?.row_key);
 const listingIdentity = (row) => token(row?.listing_key) || `listing:${token(row?.row_key)}`;
 const memberIdentity = (row) => token(row?.member_key) || token(row?.internal_sku) || token(row?.row_key);
 const hasFamily = (row) => token(row?.family_id) !== "";
-const quantityOf = (row) => {
-  const raw = row?.channel_inventory?.quantity ?? row?.current_quantity ?? row?.remote_quantity;
+export const quantityOf = (row) => {
+  const live = row?.channel_inventory;
+  const raw = live && Object.prototype.hasOwnProperty.call(live, "quantity")
+    ? live.quantity : (row?.current_quantity ?? row?.remote_quantity);
   if (raw === null || raw === undefined || raw === "") return null;
   const value = Number(raw);
   return Number.isFinite(value) && value >= 0 ? value : null;
@@ -54,8 +56,9 @@ const deleted = (row) => row?.deleted === true
   || [row?.lifecycle_status, row?.channel_inventory?.listing_status, row?.listing_status]
     .some((value) => ["deleted", "external_deleted", "removed", "archived"].includes(token(value).toLowerCase()));
 const paused = (row) => ["paused", "inactive", "disabled"].includes(token(row?.channel_inventory?.listing_status || row?.listing_status).toLowerCase());
+const active = (row) => ["active", "enabled", "published"].includes(token(row?.channel_inventory?.listing_status || row?.listing_status).toLowerCase());
 const pending = (row) => row?.channel_inventory?.pending === true || row?.pending === true
-  || row?.channel_inventory?.read_failed === true || row?.channel_inventory?.can_write !== true
+  || row?.channel_inventory?.read_failed === true
   || ["pending", "preview", "running", "unknown", "sending", "read_failed"].includes(token(row?.channel_inventory?.listing_status || row?.listing_status).toLowerCase());
 
 export const isDeletedCatalogRow = deleted;
@@ -132,9 +135,7 @@ export function buildCatalogTree(rows, sort = "sales") {
       listings.get(key).push(row);
     }
     const children = [...listings.entries()].map(([key, values]) => listingNode(key, values)).sort((a, b) => compareTreeNodes(a, b, sort));
-    const family = { type: "family", key: familyId, title: text(familyRows[0]?.family_name || familyRows[0]?.title || familyId), rows: familyRows, children, imageRows: familyRows, sales: aggregateSales(familyRows) };
-    family.quantity = aggregateQuantity(familyRows);
-    return family;
+    return { type: "family", key: familyId, title: text(familyRows[0]?.family_name || familyRows[0]?.title || familyId), rows: familyRows, children, imageRows: familyRows, sales: aggregateSales(familyRows) };
   });
   const looseNodes = [...loose.entries()].map(([key, values]) => listingNode(key, values));
   return [...familyNodes, ...looseNodes].sort((a, b) => compareTreeNodes(a, b, sort));
@@ -142,7 +143,7 @@ export function buildCatalogTree(rows, sort = "sales") {
 
 function compareTreeNodes(a, b, sort) {
   if (sort === "quantity") {
-    const aq = a.quantity ?? aggregateQuantity(a.rows); const bq = b.quantity ?? aggregateQuantity(b.rows);
+    const aq = minimumQuantity(a.rows); const bq = minimumQuantity(b.rows);
     if (aq === null || aq === undefined || bq === null || bq === undefined) return aq == null && bq == null ? a.title.localeCompare(b.title, "zh") : aq == null ? 1 : -1;
     return aq - bq || a.title.localeCompare(b.title, "zh");
   }
@@ -150,6 +151,15 @@ function compareTreeNodes(a, b, sort) {
   const as = a.sales; const bs = b.sales;
   if (as === null || bs === null) return as === bs ? a.title.localeCompare(b.title, "zh") : as === null ? 1 : -1;
   return bs - as || a.title.localeCompare(b.title, "zh");
+}
+
+function minimumQuantity(rows) {
+  const values = [...new Map((Array.isArray(rows) ? rows : []).map((row) => {
+    const id = token(row.external_listing_id);
+    const key = id ? channelTargetKey(id, row.external_member_id) : rowIdentity(row);
+    return [key, row];
+  })).values()].map(quantityOf).filter((value) => value !== null);
+  return values.length ? Math.min(...values) : null;
 }
 
 export function aggregateSales(rows) {
@@ -181,6 +191,15 @@ export function selectionCounts(rows, selectedKeys, visibleKeys, modifiedKeys = 
   };
 }
 
+export function setInlineDraft(state, row, value, originalValue) {
+  const key = rowIdentity(row);
+  state.drafts.set(key, value);
+  const modified = text(value) !== text(originalValue);
+  if (modified) state.modified.add(key);
+  else state.modified.delete(key);
+  return modified;
+}
+
 export function readTargetsForRows(rows) {
   const unique = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
@@ -197,7 +216,7 @@ export function channelTargetKey(itemId, variationId) {
   return `${token(itemId)}\u0000${token(variationId)}`;
 }
 
-export function splitIntoChunks(items, size = 100) {
+export function splitIntoChunks(items, size = 20) {
   const chunks = [];
   for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
   return chunks;
@@ -302,9 +321,32 @@ async function writeJson(url, body, key = safeIdempotencyKey()) {
   return payload.data;
 }
 
+function applyReadResult(row, result) {
+  const readReason = text(result.read_reason || result.reason);
+  row.channel_inventory = {
+    ...(row.channel_inventory || {}),
+    quantity: Number.isInteger(result.quantity) && result.quantity >= 0 ? result.quantity : null,
+    can_write: result.can_write === true,
+    read_failed: ["http_error", "stock_check_failed"].includes(readReason),
+    reason: READ_REASON_ZH[readReason] || (result.can_write === true ? "" : "当前库存可见，但此项目不能修改。"),
+    observed_at: text(result.observed_at), fingerprint: text(result.fingerprint),
+    stock_identity: text(result.stock_identity), pending: result.pending === true,
+    listing_status: text(result.listing_status), title: text(result.title), label: text(result.label),
+    thumbnail: safeImageUrl(result.thumbnail) || row.thumbnail,
+    family_id: text(result.family_id) || row.family_id,
+    family_name: text(result.family_name) || row.family_name,
+    price: result.price, currency_id: text(result.currency_id), user_product_id: text(result.user_product_id),
+  };
+  if (row.channel_inventory.title) row.title = row.channel_inventory.title;
+  if (row.channel_inventory.label) row.label = row.channel_inventory.label;
+  if (row.channel_inventory.family_id) row.family_id = row.channel_inventory.family_id;
+  if (row.channel_inventory.family_name) row.family_name = row.channel_inventory.family_name;
+  if (row.channel_inventory.thumbnail) row.thumbnail = row.channel_inventory.thumbnail;
+}
+
 async function readChannelRows(state, accountKey, requestId) {
   const targets = readTargetsForRows(state.rows);
-  const chunks = splitIntoChunks(targets, 100);
+  const chunks = splitIntoChunks(targets, 20);
   const catalogByIdentity = new Map();
   for (const row of state.rows) {
     const itemId = token(row.external_listing_id);
@@ -322,29 +364,12 @@ async function readChannelRows(state, accountKey, requestId) {
         for (const result of Array.isArray(payload.rows) ? payload.rows : []) {
           const row = catalogByIdentity.get(channelTargetKey(result.item_id, result.variation_id));
           if (!row) continue;
-          row.channel_inventory = {
-            quantity: Number.isInteger(result.quantity) && result.quantity >= 0 ? result.quantity : null,
-            can_write: result.can_write === true,
-            reason: READ_REASON_ZH[text(result.reason)] || (result.can_write === true ? "" : "渠道库存状态需核对。"),
-            observed_at: text(result.observed_at),
-            fingerprint: text(result.fingerprint),
-            stock_identity: text(result.stock_identity),
-            pending: result.pending === true,
-            listing_status: text(result.listing_status),
-            title: text(result.title),
-            label: text(result.label),
-            thumbnail: safeImageUrl(result.thumbnail) || row.thumbnail,
-            family_id: text(result.family_id) || row.family_id,
-          };
-          if (row.channel_inventory.title) row.title = row.channel_inventory.title;
-          if (row.channel_inventory.label) row.label = row.channel_inventory.label;
-          if (row.channel_inventory.family_id) row.family_id = row.channel_inventory.family_id;
-          if (row.channel_inventory.thumbnail) row.thumbnail = row.channel_inventory.thumbnail;
+          applyReadResult(row, result);
         }
       } catch {
         for (const target of chunk) {
           const row = catalogByIdentity.get(channelTargetKey(target.item_id, target.variation_id));
-          if (row) row.channel_inventory = { read_failed: true, can_write: false, reason: "渠道库存读取失败" };
+          if (row) row.channel_inventory = { ...row.channel_inventory, quantity: null, read_failed: true, can_write: false, reason: "渠道库存读取失败" };
         }
       }
     }
@@ -363,6 +388,9 @@ function statusLabel(row) {
   const raw = text(row.channel_inventory?.listing_status || row.listing_status || row.lifecycle_status).toLowerCase();
   if (deleted(row)) return { label: "已删除 · 只读", cls: "is-deleted" };
   if (row.channel_inventory?.unsupported === true) return { label: "该渠道暂未支持店铺库存修改", cls: "is-paused" };
+  if (row.channel_inventory?.read_failed === true) return { label: quantityOf(row) === null ? "读取失败 · 库存未知" : "部分读取失败 · 当前只读", cls: "is-paused" };
+  if (row.channel_inventory?.can_write === false && quantityOf(row) !== null) return { label: "库存可见 · 当前不能修改", cls: "is-paused" };
+  if (row.channel_inventory?.can_write === false && quantityOf(row) === null) return { label: "库存未知 · 当前只读", cls: "is-paused" };
   if (paused(row)) return { label: "已暂停", cls: "is-paused" };
   if (pending(row)) return { label: "待处理", cls: "is-paused" };
   if (raw === "active" || raw === "enabled" || raw === "published") return { label: "销售中", cls: "is-active" };
@@ -385,26 +413,76 @@ function appendThumbnail(product, imageUrl, title, imageScope = "销售项目") 
       if (typeof dialog.showModal === "function") dialog.showModal();
     });
     product.append(button);
-  } else product.append(make("span", "ci-thumb-placeholder", "无图片"));
+  } else product.append(make("span", "ci-thumb-placeholder", "未提供图"));
+}
+
+async function copyText(value) {
+  const textValue = text(value);
+  if (!textValue) return false;
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(textValue); return true; }
+  } catch { /* use the compatibility path below */ }
+  const input = document.createElement("textarea"); input.value = textValue;
+  input.setAttribute("readonly", ""); input.style.position = "fixed"; input.style.opacity = "0";
+  document.body.append(input); input.select();
+  const copied = document.execCommand("copy"); input.remove(); return copied;
+}
+
+function appendParentImages(product, rows, title) {
+  const seen = new Set(); const urls = [];
+  for (const row of rows) {
+    const url = safeRowImage(row);
+    if (url && !seen.has(url)) { seen.add(url); urls.push(url); }
+  }
+  if (urls.length <= 1) {
+    appendThumbnail(product, urls[0] || "", title, "商品族");
+    return;
+  }
+  const mosaic = make("span", "ci-image-mosaic is-multiple");
+  for (const url of urls.slice(0, 3)) {
+    const holder = make("span", "ci-mosaic-item"); appendThumbnail(holder, url, title, "商品"); mosaic.append(holder);
+  }
+  if (!urls.length) mosaic.append(make("span", "ci-thumb-placeholder", "未提供图"));
+  if (urls.length > 3) mosaic.append(make("span", "ci-image-more", `+${urls.length - 3}`));
+  product.append(mosaic);
+}
+
+function appendCopyButton(parent, value, label) {
+  if (!value) return;
+  const button = make("button", "ci-copy-id", `复制${label}`); button.type = "button";
+  button.setAttribute("aria-label", `复制${label} ${value}`);
+  button.addEventListener("click", async () => {
+    const copied = await copyText(value);
+    button.textContent = copied ? "已复制" : "复制失败";
+    window.setTimeout(() => { button.textContent = `复制${label}`; }, 1600);
+  });
+  parent.append(button);
 }
 
 function appendIdentityCell(cell, row) {
   const product = make("div", "ci-product");
   const imageUrl = safeRowImage(row);
-  const title = text(row.channel_inventory?.title || row.title || row.label || "商品");
+  const title = text(row.channel_inventory?.title || row.family_name || row.title || row.label || "商品");
   appendThumbnail(product, imageUrl, title);
   const copy = make("div", "ci-product-copy");
   copy.append(make("strong", "", title || row.internal_sku || "未命名销售项目"));
   const variantLabel = row.channel_inventory?.label || row.label;
   if (variantLabel && variantLabel !== (row.channel_inventory?.title || row.title)) copy.append(make("span", "ci-variant-label", variantLabel));
-  copy.append(make("small", "ci-item-kind", row.external_member_id ? "变体 Variant" : "销售项"));
-  const subline = [row.internal_sku, row.external_listing_id, row.external_member_id].filter(Boolean).join(" · ");
+  copy.append(make("small", "ci-item-kind", row.external_member_id ? "规格销售项" : "单销售项链接"));
+  const subline = [row.label === title ? "" : row.label, row.internal_sku, row.external_member_id ? `规格 ${row.external_member_id}` : ""].filter(Boolean).join(" · ");
   if (subline) copy.append(make("small", "", subline));
+  const idLine = make("div", "ci-id-line");
+  if (row.external_listing_id) {
+    idLine.append(make("small", "ci-listing-id", `ML ${row.external_listing_id}`));
+    appendCopyButton(idLine, row.external_listing_id, "MLCID");
+  }
+  if (idLine.childNodes.length) copy.append(idLine);
   product.append(copy); cell.append(product);
 }
 
-function createLeafRow(row, state) {
+function createLeafRow(row, state, { solo = false, showListingId = true } = {}) {
   const tr = document.createElement("tr");
+  tr.classList.add(solo ? "ci-single-sale-row" : "ci-member-row");
   tr.dataset.rowKey = rowIdentity(row);
   if (deleted(row)) tr.classList.add("ci-row-deleted");
   if (row.channel_inventory?.read_failed === true) tr.classList.add("ci-row-failed");
@@ -414,7 +492,9 @@ function createLeafRow(row, state) {
   checkbox.addEventListener("change", () => { checkbox.checked ? state.selected.add(rowIdentity(row)) : state.selected.delete(rowIdentity(row)); state.updateCounts(); state.refreshActionState(); });
   checkboxCell.append(checkbox); tr.append(checkboxCell);
 
-  const identity = make("td", "ci-identity ci-member-cell"); appendIdentityCell(identity, row); tr.append(identity);
+  const identity = make("td", `ci-identity ${solo ? "ci-solo-cell" : "ci-member-cell"}`); appendIdentityCell(identity, row);
+  if (!showListingId) identity.querySelector(".ci-id-line")?.remove();
+  tr.append(identity);
   const quantityCell = document.createElement("td");
   const q = formatQuantity(row); quantityCell.append(make("span", `ci-quantity ${q.className}`, q.label));
   if (row.channel_inventory?.observed_at) {
@@ -439,14 +519,17 @@ function createLeafRow(row, state) {
   const targetWrap = make("label", "ci-target");
   const input = document.createElement("input"); input.type = "number"; input.min = "0"; input.step = "1"; input.inputMode = "numeric";
   input.setAttribute("aria-label", `店铺库存目标：${salesItemLabel(row)}`);
-  const initial = row.channel_inventory?.quantity ?? row.current_quantity ?? row.remote_quantity;
+  const initial = quantityOf(row);
   input.value = state.drafts.has(rowIdentity(row)) ? state.drafts.get(rowIdentity(row)) : (initial === null || initial === undefined ? "" : text(initial));
   input.disabled = !state.enabled || Boolean(state.operation) || !state.canEdit || !writable(row) || deleted(row);
   input.dataset.original = initial === null || initial === undefined ? "" : text(initial);
+  let saveAction = null;
   input.addEventListener("input", () => {
-    state.drafts.set(rowIdentity(row), input.value);
-    if (input.value === input.dataset.original) state.modified.delete(rowIdentity(row));
-    else state.modified.add(rowIdentity(row));
+    const modified = setInlineDraft(state, row, input.value, input.dataset.original);
+    if (saveAction) {
+      saveAction.hidden = !modified;
+      saveAction.disabled = Boolean(state.operation) || !state.canEdit || !state.enabled || !writable(row);
+    }
     invalidatePlan(state);
     state.updateCounts(); state.refreshActionState();
   });
@@ -457,19 +540,71 @@ function createLeafRow(row, state) {
   const statusCell = document.createElement("td");
   const status = statusLabel(row); statusCell.append(make("span", `ci-status ${status.cls}`, status.label));
   if (row.channel_inventory?.reason) statusCell.append(make("small", "ci-blocked-reason", row.channel_inventory.reason));
+  if (row.channel_inventory?.read_failed === true) {
+    const retry = make("button", "ci-row-retry", state.refreshing.has(rowIdentity(row)) ? "正在重读…" : "重新读取此项");
+    retry.type = "button"; retry.disabled = state.refreshing.has(rowIdentity(row)) || Boolean(state.operation);
+    retry.addEventListener("click", () => refreshCatalogRow(state, row)); statusCell.append(retry);
+  }
+  saveAction = make("button", "ci-row-save", "保存此项"); saveAction.type = "button";
+  saveAction.hidden = !state.modified.has(rowIdentity(row));
+  saveAction.disabled = Boolean(state.operation) || !state.canEdit || !state.enabled || !writable(row);
+  saveAction.addEventListener("click", () => previewModified(state, [rowIdentity(row)])); statusCell.append(saveAction);
   tr.append(statusCell);
   return tr;
 }
 
-function aggregateQuantity(rows) {
-  const distinct = new Map();
-  for (const row of rows) {
-    const item = token(row.external_listing_id);
-    const key = item ? channelTargetKey(item, row.external_member_id) : rowIdentity(row);
-    if (!distinct.has(key)) distinct.set(key, row);
+async function refreshCatalogRow(state, row) {
+  const key = rowIdentity(row);
+  if (state.refreshing.has(key) || state.operation || !state.accountKey || !token(row.external_listing_id)) return;
+  const accountKey = state.accountKey; const requestId = state.requestId;
+  state.refreshing.add(key); state.render();
+  try {
+    const payload = await writeJson(CHANNEL_INVENTORY_API.read(accountKey), {
+      targets: [{ item_id: token(row.external_listing_id), variation_id: token(row.external_member_id) || null }],
+    });
+    if (state.accountKey !== accountKey || state.requestId !== requestId) return;
+    const result = (Array.isArray(payload.rows) ? payload.rows : []).find((item) =>
+      channelTargetKey(item.item_id, item.variation_id) === channelTargetKey(row.external_listing_id, row.external_member_id));
+    if (!result) throw new Error("本次没有返回此销售项的库存结果。");
+    applyReadResult(row, result);
+  } catch {
+    if (state.accountKey === accountKey && state.requestId === requestId) {
+      row.channel_inventory = { ...row.channel_inventory, read_failed: true, can_write: false, reason: "渠道库存读取失败，请重试。" };
+    }
+  } finally {
+    state.refreshing.delete(key); if (state.accountKey === accountKey && state.requestId === requestId) state.render();
   }
-  const values = [...distinct.values()].map(quantityOf);
-  return values.length && values.every((value) => value !== null) ? values.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function parentAvailability(rows) {
+  const unique = new Map();
+  for (const row of rows) {
+    const id = token(row.external_listing_id);
+    const key = id ? channelTargetKey(id, row.external_member_id) : rowIdentity(row);
+    if (!unique.has(key)) unique.set(key, row);
+  }
+  const values = [...unique.values()].map(quantityOf);
+  const known = values.filter((value) => value !== null).length;
+  const low = values.filter((value) => value !== null && value <= LOW_STOCK_LIMIT).length;
+  const unknown = values.length - known;
+  const exceptions = [...unique.values()].filter((row) => row.channel_inventory?.read_failed === true).length;
+  return { total: values.length, known, low, unknown, exceptions };
+}
+
+function listingSummary(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = listingIdentity(row);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const listings = [...groups.values()];
+  return {
+    total: listings.length,
+    active: listings.filter((group) => group.some(active)).length,
+    paused: listings.filter((group) => group.every(paused)).length,
+    deleted: listings.filter((group) => group.every(deleted)).length,
+  };
 }
 
 function makeTreeRow(node, depth, state, toggleable = true) {
@@ -491,8 +626,9 @@ function makeTreeRow(node, depth, state, toggleable = true) {
   tr.append(check);
   const identity = make("td", `ci-identity ci-tree-identity ${depth ? "ci-listing-cell" : ""}`);
   const product = make("div", "ci-product ci-parent-product");
-  const parentKind = node.type === "family" ? "商品族 Family" : "刊登 Listing";
-  appendThumbnail(product, representativeChannelImage(node.imageRows), node.title, parentKind);
+  const parentKind = node.type === "family" ? "商品族 Family" : "渠道链接 Listing";
+  if (node.type === "family") appendParentImages(product, node.imageRows, node.title);
+  else appendThumbnail(product, representativeChannelImage(node.imageRows), node.title, parentKind);
   const copy = make("div", "ci-product-copy");
   const toggle = make("button", "ci-tree-toggle", node.title); toggle.type = "button";
   const treeId = `ci-children-${state.idFor(node.key)}`;
@@ -501,16 +637,27 @@ function makeTreeRow(node, depth, state, toggleable = true) {
   toggle.addEventListener("click", () => { state.collapsed.has(node.key) ? state.collapsed.delete(node.key) : state.collapsed.add(node.key); state.render(); });
   copy.append(toggle);
   copy.append(make("small", "ci-tree-kind", parentKind));
+  if (node.type === "family") appendCopyButton(copy, node.key, "Family ID");
+  const listingId = node.rows.find((row) => row.external_listing_id)?.external_listing_id;
+  if (node.type === "listing") appendCopyButton(copy, listingId, "MLCID");
   const statuses = [];
   if (node.rows.some(deleted)) statuses.push(node.rows.every(deleted) ? "已删除" : "含已删除销售项");
   if (node.rows.some(paused)) statuses.push(node.rows.every(paused) ? "已暂停" : "含已暂停刊登");
   for (const status of statuses) copy.append(make("small", "ci-tree-status", status));
-  copy.append(make("small", "ci-tree-meta", `${node.rows.length} 个销售项目`));
+  if (node.type === "family") {
+    const summary = listingSummary(node.rows);
+    const exceptions = node.rows.filter((row) => row.channel_inventory?.read_failed === true).length;
+    copy.append(make("small", "ci-tree-meta", `${summary.total} 条链接 · 销售中 ${summary.active} · 已暂停 ${summary.paused} · 已删除 ${summary.deleted} · ${exceptions} 项读取异常`));
+  } else copy.append(make("small", "ci-tree-meta", `${node.rows.length} 个销售项`));
   product.append(copy); identity.append(product);
   tr.append(identity);
-  const q = aggregateQuantity(node.rows);
-  const quantityClass = q === null ? "is-unknown" : q === 0 ? "is-zero" : q <= LOW_STOCK_LIMIT ? "is-low" : "";
-  tr.append(make("td", `ci-quantity ${quantityClass}`, q === null ? "未知" : text(q)));
+  const availability = parentAvailability(node.rows);
+  const quantitySummary = make("div", "ci-parent-availability");
+  if (availability.low) quantitySummary.append(make("strong", "ci-quantity is-low", `${availability.low} 项 ≤${LOW_STOCK_LIMIT}`));
+  else quantitySummary.append(make("span", "ci-quantity", "无低库存项"));
+  quantitySummary.append(make("small", "", `已知 ${availability.known}/${availability.total}`));
+  if (availability.unknown) quantitySummary.append(make("small", "ci-quantity is-unknown", `${availability.unknown} 项未知/异常`));
+  const availabilityCell = document.createElement("td"); availabilityCell.append(quantitySummary); tr.append(availabilityCell);
   tr.append(make("td", "", node.sales === null ? "未知" : text(node.sales)));
   tr.append(make("td", "", parentKind));
   tr.append(make("td", "", "")); tr.append(make("td", "", ""));
@@ -528,29 +675,34 @@ function renderCatalog(state) {
       const familyRow = makeTreeRow(node, 0, state); body.append(familyRow.row);
       if (state.collapsed.has(node.key)) continue;
       for (const listing of node.children) {
+        if (listing.simple && !deleted(listing.children[0])) {
+          const row = listing.children[0];
+          visibleKeys.push(rowIdentity(row)); body.append(createLeafRow(row, state, { solo: true }));
+          continue;
+        }
         if (listing.simple && deleted(listing.children[0])) {
           const deletedRow = makeTreeRow(listing, 1, state); body.append(deletedRow.row);
-          if (!state.collapsed.has(listing.key)) { visibleKeys.push(rowIdentity(listing.children[0])); body.append(createLeafRow(listing.children[0], state)); }
+          if (!state.collapsed.has(listing.key)) { visibleKeys.push(rowIdentity(listing.children[0])); body.append(createLeafRow(listing.children[0], state, { showListingId: false })); }
           continue;
         }
         const listingRow = makeTreeRow(listing, 1, state); body.append(listingRow.row);
         if (state.collapsed.has(listing.key)) continue;
-        for (const row of listing.children) { visibleKeys.push(rowIdentity(row)); body.append(createLeafRow(row, state)); }
+        for (const row of listing.children) { visibleKeys.push(rowIdentity(row)); body.append(createLeafRow(row, state, { showListingId: false })); }
       }
       continue;
     }
     if (node.simple) {
       if (deleted(node.children[0])) {
         const deletedRow = makeTreeRow(node, 0, state); body.append(deletedRow.row);
-        if (!state.collapsed.has(node.key)) { visibleKeys.push(rowIdentity(node.children[0])); body.append(createLeafRow(node.children[0], state)); }
+        if (!state.collapsed.has(node.key)) { visibleKeys.push(rowIdentity(node.children[0])); body.append(createLeafRow(node.children[0], state, { showListingId: false })); }
       } else {
-        visibleKeys.push(rowIdentity(node.children[0])); body.append(createLeafRow(node.children[0], state));
+        visibleKeys.push(rowIdentity(node.children[0])); body.append(createLeafRow(node.children[0], state, { solo: true }));
       }
       continue;
     }
     const listingRow = makeTreeRow(node, 0, state); body.append(listingRow.row);
     if (!state.collapsed.has(node.key)) {
-      for (const row of node.children) { visibleKeys.push(rowIdentity(row)); body.append(createLeafRow(row, state)); }
+      for (const row of node.children) { visibleKeys.push(rowIdentity(row)); body.append(createLeafRow(row, state, { showListingId: false })); }
     }
   }
   if (!body.children.length) {
@@ -563,7 +715,7 @@ function renderCatalog(state) {
 
 function createPageState() {
   const state = {
-    rows: [], accountsByKey: new Map(), selected: new Set(), modified: new Set(), drafts: new Map(), collapsed: new Set(), enabled: false, sort: "sales", currentPlan: null, currentPlanSource: "", planRequestId: 0, operation: null, operationId: 0, previewUnknown: false, confirmUnknown: false,
+    rows: [], accountsByKey: new Map(), selected: new Set(), modified: new Set(), drafts: new Map(), collapsed: new Set(), refreshing: new Set(), enabled: false, sort: "sales", currentPlan: null, currentPlanSource: "", planRequestId: 0, operation: null, operationId: 0, previewUnknown: false, confirmUnknown: false,
     canEdit: document.querySelector('meta[name="app-can-write"]')?.content === "1",
     canPublish: document.querySelector('meta[name="app-can-publish"]')?.content === "1",
     accountKey: "", requestId: 0, visibleKeys: [],
@@ -607,6 +759,8 @@ const READ_REASON_ZH = Object.freeze({
   shared_user_product_read_only: "此商品由多个销售身份共享库存，只读。",
   distributed_stock_read_only: "此销售项目使用分布式库存模式，只读。",
   stock_model_unavailable: "无法确认该销售项目的库存模式，只读。",
+  stock_check_failed: "库存能力校验失败，可重新读取。",
+  http_error: "渠道库存校验失败，可重新读取。",
   listing_not_writable: "该 Listing 当前不可修改。",
   channel_read_failed: "渠道库存读取失败。",
   read_failed: "渠道库存读取失败。",
@@ -772,9 +926,9 @@ function applyPlanObservations(state, plan) {
   if (changed) state.render();
 }
 
-function pendingTargets(state) {
+function pendingTargets(state, keys = state.modified) {
   const targets = [];
-  for (const key of state.modified) {
+  for (const key of keys) {
     const row = state.rows.find((item) => rowIdentity(item) === key);
     const raw = state.drafts.get(key);
     if (!row || !writable(row) || deleted(row)) continue;
@@ -793,16 +947,13 @@ function pendingTargets(state) {
   return targets;
 }
 
-function connectPlanActions(state) {
-  document.getElementById("ci-confirm-ack").addEventListener("change", () => { if (state.currentPlan) renderPlan(state, state.currentPlan); });
-  document.getElementById("ci-review").addEventListener("click", async (buttonEvent) => {
-    const button = buttonEvent.currentTarget;
+async function previewModified(state, keys = state.modified) {
     if (state.operation) return;
     const accountKey = state.accountKey; const requestId = state.requestId;
     const reason = document.getElementById("ci-reason").value.trim();
     if (!reason) { document.getElementById("ci-status").textContent = "请填写修改原因后再预览。"; document.getElementById("ci-reason").focus(); return; }
     let targets;
-    try { targets = pendingTargets(state); }
+    try { targets = pendingTargets(state, keys); }
     catch (error) { document.getElementById("ci-status").textContent = error.message; return; }
     ++state.planRequestId;
     state.currentPlan = null; state.currentPlanSource = "";
@@ -823,7 +974,11 @@ function connectPlanActions(state) {
       document.getElementById("ci-plan-result").textContent = error instanceof Error ? error.message : "预览失败，请刷新后重试。";
       if (error?.unknown) state.previewUnknown = true;
     } finally { endOperation(state, operation); }
-  });
+}
+
+function connectPlanActions(state) {
+  document.getElementById("ci-confirm-ack").addEventListener("change", () => { if (state.currentPlan) renderPlan(state, state.currentPlan); });
+  document.getElementById("ci-review").addEventListener("click", () => previewModified(state));
 
   document.getElementById("ci-confirm").addEventListener("click", async (event) => {
     const plan = state.currentPlan; const source = state.currentPlanSource;

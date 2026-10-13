@@ -41,8 +41,9 @@ def test_channel_inventory_page_shell_and_role_capabilities() -> None:
         assert value in html
     assert "app-can-publish" in html
     assert 'src="/static/js/channel_inventory.js' in html
-    assert 'href="/static/css/channel_inventory.css?v=channel-stock-images-v2"' in html
-    assert 'channel-stock-images-v2' in html
+    assert 'href="/static/css/channel_inventory.css?v=channel-stock-tree-v4"' in html
+    assert 'channel-stock-tree-v4' in html
+    assert "商品 / 渠道链接" in html
 
 
 def test_viewer_cannot_edit_and_publisher_can_confirm() -> None:
