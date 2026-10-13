@@ -11,7 +11,6 @@ from commerce_ops.application.sales.origins import project_discount_evidence
 from commerce_ops.application.sales.service import SalesService
 from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelAccountRepository
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
-from commerce_ops.infrastructure.sqlite.sales_origins_migration import apply_sales_origins_migration
 from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
 from commerce_ops.infrastructure.sales.mercado_reader import MercadoSalesReader, MercadoSalesReaderError
 from mercado_ops.adapters.v2.transport import FakeHttpTransport
@@ -121,11 +120,6 @@ def archive(tmp_path):
     SQLiteChannelAccountRepository(db).create(account)
     repo = SQLiteSalesRepository(db)
     repo.upsert_orders("synthetic-shop", [order()], NOW, context=context(), write_gate=Gate())
-    conn = db.connect()
-    try:
-        apply_sales_origins_migration(conn)
-    finally:
-        conn.close()
     return db, repo, account
 
 

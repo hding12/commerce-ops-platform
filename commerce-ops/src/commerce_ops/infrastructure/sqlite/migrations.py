@@ -295,6 +295,7 @@ from .fixed_bundle_adjustment_migration import FIXED_BUNDLE_ADJUSTMENT_MIGRATION
 from .packaging_channel_migration import PACKAGING_CHANNEL_MIGRATION
 from .packaging_inventory_migration import PACKAGING_INVENTORY_FULL_MIGRATION
 from .costing_migration import COSTING_MIGRATION
+from .sales_origins_migration import SALES_ORIGINS_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
 
@@ -4437,6 +4438,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=42, name="create-promotions-batch-operations", statements=PROMOTIONS_MIGRATION),
     SchemaMigration(version=43, name="create-direct-channel-stock-plans", statements=DIRECT_STOCK_MIGRATION),
     SchemaMigration(version=44, name="create-costing-rules-and-estimate-history", statements=COSTING_MIGRATION),
+    SchemaMigration(version=45, name="create-sales-discount-evidence", statements=SALES_ORIGINS_MIGRATION),
 )
 
 

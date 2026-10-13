@@ -530,6 +530,7 @@ def create_app(
     channel_services: ChannelApiServices | None = None,
     ads_services: Any | None = None,
     promotions_service: Any | None = None,
+    costing_service: Any | None = None,
     sales_services: Any | None = None,
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
@@ -640,6 +641,8 @@ def create_app(
     ):
         raise ConfigurationError("promotions service is not configured",
                                  details={"field": "promotions_service", "reason": "dependency_invalid"})
+    if costing_service is not None and not all(callable(getattr(costing_service, name, None)) for name in ("accounts", "rules", "save_rules", "calculate", "latest", "history", "listing_estimates")):
+        raise ConfigurationError("costing service is not configured", details={"field": "costing_service", "reason": "dependency_invalid"})
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
@@ -814,6 +817,11 @@ def create_app(
         from .pages.promotions import create_promotions_pages
         app.include_router(create_promotions_router(promotions_service))
         app.include_router(create_promotions_pages())
+    if costing_service is not None:
+        from .api.costing import create_costing_router
+        from .costing_pages import create_costing_pages
+        app.include_router(create_costing_router(costing_service))
+        app.include_router(create_costing_pages())
     if ads_services is not None:
         from .api.ads import create_ads_router
         from .pages.ads import create_ads_pages

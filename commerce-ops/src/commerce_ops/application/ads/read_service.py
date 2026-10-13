@@ -41,10 +41,10 @@ class AdsReadStore(AdsAccountGrants, Protocol):
 
 
 class AdsReadService:
-    __slots__ = ("_accounts", "_gateway", "_store", "_clock")
+    __slots__ = ("_accounts", "_gateway", "_store", "_clock", "_costing")
 
     def __init__(self, *, accounts: AdsAccounts, gateway: AdsGateway, store: AdsReadStore,
-                 clock: Callable[[], datetime]) -> None:
+                 clock: Callable[[], datetime], costing_service=None) -> None:
         for dep, methods, field in ((accounts, ("list_accounts", "get_account"), "accounts"),
                                     (gateway, ("fetch",), "gateway"),
                                     (store, ("can_access", "load_snapshot", "save_snapshot"), "store")):
@@ -53,6 +53,7 @@ class AdsReadService:
         if not callable(clock):
             raise InvalidArgumentError("Ads read clock is invalid", details={"field": "clock", "reason": "dependency_invalid"})
         self._accounts, self._gateway, self._store, self._clock = accounts, gateway, store, clock
+        self._costing = costing_service
 
     def accounts(self, context: ExecutionContext) -> list[dict[str, str]]:
         if not isinstance(context, ExecutionContext):
@@ -128,6 +129,10 @@ class AdsReadService:
         if report["status"] == "error":
             raise InvalidStateError("Ads export is unavailable", details={"reason": "report_unavailable"})
         rows = report[kind]
+        if self._costing is not None and kind == "items":
+            from commerce_ops.application.cost_sources.exports import cost_evidence, flat_cost_fields
+            estimates = cost_evidence(self._costing, context, account_key, [r.get("item_id", r.get("id")) for r in rows])
+            rows = [{**r, **flat_cost_fields(estimates.get(r.get("item_id", r.get("id")), []))} for r in rows]
         columns = ["query_report_status", "query_observed_at", "query_period_start", "query_period_end",
                    "query_account_key", "query_campaign_filter", "query_currency_id", "query_warnings"]
         fieldnames: list[str] = []

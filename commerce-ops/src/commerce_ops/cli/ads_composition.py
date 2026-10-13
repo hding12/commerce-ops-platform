@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 
-def build_ads_read_service(runtime, *, credential_resolver=None, transport=None, clock=None):
+def build_ads_read_service(runtime, *, credential_resolver=None, transport=None, clock=None, costing_service=None):
     from commerce_ops.application.ads.read_service import AdsReadService
     from commerce_ops.infrastructure.sqlite.ads_read_repository import SQLiteAdsReadRepository
     from commerce_ops.infrastructure.ads.mercado_reader import MercadoAdsReader
@@ -24,11 +24,12 @@ def build_ads_read_service(runtime, *, credential_resolver=None, transport=None,
         gateway=gateway,
         store=store,
         clock=selected_clock,
+        costing_service=costing_service,
     )
     from commerce_ops.application.ads.snapshot_service import AdsSnapshotService, AdsServices
     from commerce_ops.infrastructure.ads.snapshot_exporter import MercadoAdsSnapshotExporter
     snapshot = AdsSnapshotService(accounts=runtime.channel_store, grants=store,
         exporter=MercadoAdsSnapshotExporter(token_provider=MercadoStringTokenProvider(resolver),
             transport=transport if transport is not None else UrllibJsonTransport(), clock=selected_clock),
-        clock=selected_clock)
+        clock=selected_clock, costing_service=costing_service)
     return AdsServices(read, snapshot)

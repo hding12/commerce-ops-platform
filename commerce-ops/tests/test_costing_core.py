@@ -81,7 +81,7 @@ def _fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("COMMERCE_OPS_DATA_ROOT", str(data))
     monkeypatch.setenv("COMMERCE_OPS_SECRETS_ROOT", str(secrets))
     database = SQLiteDatabase(data / "costing.sqlite")
-    assert database.migrate()[-1] == get_migrations()[-1].version == 44
+    assert database.migrate()[-1] == get_migrations()[-1].version
     connection = database.connect()
     try:
         connection.execute(

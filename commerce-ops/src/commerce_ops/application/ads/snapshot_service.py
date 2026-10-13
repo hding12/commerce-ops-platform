@@ -9,8 +9,9 @@ from .read_service import _validate_query, _query_key
 
 
 class AdsSnapshotService:
-    def __init__(self, *, accounts, grants, exporter, clock):
+    def __init__(self, *, accounts, grants, exporter, clock, costing_service=None):
         self.accounts, self.grants, self.exporter, self.clock = accounts, grants, exporter, clock
+        self.costing = costing_service
 
     def validate(self, context, account_key, *, date_from, date_to):
         require_ads_access(context, account_key, grants=self.grants, action="read")
@@ -33,6 +34,14 @@ class AdsSnapshotService:
         result = self.exporter.collect(account, date_from=date_from, date_to=date_to,
                                        on_progress=on_progress, check_access=check_access, cancelled=cancelled)
         check_access()
+        if self.costing is not None:
+            from commerce_ops.application.cost_sources.exports import cost_evidence
+            rows = result.get("ad_state_observations", [])
+            estimates = cost_evidence(self.costing, context, account_key, [r.get("item_id") for r in rows])
+            result["cost_estimate_basis"] = "latest_saved_estimate_not_historical_actual_cost"
+            for row in rows:
+                row["cost_estimates"] = estimates.get(row.get("item_id"), [])
+            check_access()
         return result
 
 

@@ -84,3 +84,36 @@ def test_schema21_backup_restore_then_upgrade_preserves_existing_state(tmp_path,
         ).fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_schema43_cost_and_discount_upgrade_preserves_history_and_backup(tmp_path, monkeypatch):
+    import shutil
+    db_path = tmp_path / 'before.db'
+    backup_path = tmp_path / 'backup.db'
+    db = SQLiteDatabase(db_path)
+    real = get_migrations()
+    monkeypatch.setattr(migrations_module, 'MIGRATIONS', real[:43])
+    db.migrate()
+    conn = db.connect()
+    try:
+        conn.execute("INSERT INTO mutation_journal(mutation_id,operation,status,created_at,updated_at) VALUES('legacy-cost-test','catalog.legacy','pending','2026-01-01T00:00:00.000000+00:00','2026-01-01T00:00:00.000000+00:00')")
+        before = conn.execute('SELECT * FROM schema_migrations ORDER BY version').fetchall()
+    finally:
+        conn.close()
+    shutil.copy2(db_path, backup_path)
+    monkeypatch.setattr(migrations_module, 'MIGRATIONS', real)
+    assert db.migrate() == (44, 45)
+    assert db.migrate() == ()
+    conn = db.connect()
+    try:
+        assert conn.execute('SELECT * FROM schema_migrations WHERE version<=43 ORDER BY version').fetchall() == before
+        assert conn.execute("SELECT status FROM mutation_journal WHERE mutation_id='legacy-cost-test'").fetchone()[0] == 'pending'
+        assert conn.execute('SELECT count(*) FROM costing_estimates').fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM sales_order_discount_snapshots').fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert db.integrity_check()[0].detail == 'ok'
+    assert db.foreign_key_check() == ()
+    restored = SQLiteDatabase(backup_path)
+    assert restored.schema_version() == 43
+    assert restored.integrity_check()[0].detail == 'ok'

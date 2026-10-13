@@ -362,9 +362,11 @@ class CostingService:
         return result
 
     @staticmethod
-    def _normalize_inputs(value: object) -> dict[str, Any]:
+    def _normalize_inputs(value: object, *, authoritative: bool = False) -> dict[str, Any]:
         if not isinstance(value, dict) or set(value) - _ALLOWED_INPUTS:
             raise InvalidArgumentError("Cost inputs contain unsupported fields", details={"field": "inputs", "reason": "invalid_shape"})
+        if not authoritative and set(value) & {"item_id", "condition"}:
+            raise InvalidArgumentError("Remote identity must come from the saved source", details={"reason": "unsupported_input"})
         result = dict(value)
         if "price_clp" in result:
             result["price_clp"] = int(_integer_clp(result["price_clp"], "price_clp", minimum=Decimal(1)))
@@ -397,7 +399,7 @@ class CostingService:
             if source_cost.get("currency") != "CLP":
                 raise InvalidArgumentError("Purchase cost currency is unsupported", details={"reason": "source_invalid"})
             _integer_clp(source_cost.get("amount"), "purchase_cost")
-        inputs = cls._normalize_inputs(value["inputs"])
+        inputs = cls._normalize_inputs(value["inputs"], authoritative=True)
         if not isinstance(value["components"], list):
             raise InvalidArgumentError("Cost components are invalid", details={"reason": "source_invalid"})
         components = []
@@ -421,7 +423,7 @@ class CostingService:
             raise InvalidArgumentError("Cost source fingerprint is invalid", details={"reason": "source_invalid"})
         source = value.get("source", {})
         source_fields = {"kind", "id", "plan_id", "product_key", "source_revision_id", "item_id", "variation_id",
-                         "packaging_id", "packaging_version"}
+                         "packaging_id", "packaging_version", "revision", "updated_at", "sale_key", "listing_key", "mapping_status", "association_id"}
         if not isinstance(source, dict) or set(source) - source_fields:
             raise InvalidArgumentError("Cost source projection is invalid", details={"reason": "source_invalid"})
         return {"inputs": inputs, "purchase_cost": value["purchase_cost"], "components": components,
@@ -470,7 +472,7 @@ class CostingService:
     def _subject_key(subject: dict[str, Any]) -> str:
         # Keep identity canonical: caller-supplied association hints are not SKU identity.
         if subject["kind"] == "plan":
-            names = ("kind", "plan_id", "sale_key", "internal_sku", "packaging_id", "packaging_version")
+            return _digest({"kind": "plan", "plan_id": subject["plan_id"], "sale_key": subject.get("sale_key") or subject.get("internal_sku")})
         else:
             names = ("kind", "item_id", "variation_id")
         identity = {key: subject[key] for key in names if key in subject}
