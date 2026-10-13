@@ -6,7 +6,6 @@ import math
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,8 +14,10 @@ from commerce_ops.application.contracts.errors import InvalidStateError, Permiss
 _ROOT = "https://api.mercadolibre.com"
 _BODY_LIMIT = 2 * 1024 * 1024
 _RESOURCE_ID = re.compile(r"MLC[0-9]{1,24}\Z")
-_SCALARS = frozenset({"id", "title", "name", "price", "currency_id", "currency", "original_price",
-                      "category_id", "rank", "position", "type", "query_data"})
+_RESOURCE_PATH = re.compile(r"/(?:categories|products)/MLC[0-9]{1,24}\Z")
+_CATEGORY_FIELDS = frozenset({"id", "name"})
+_PRODUCT_FIELDS = frozenset({"id", "title", "name", "price", "currency_id", "currency",
+                             "original_price", "category_id"})
 _MAX_CHILDREN = 20
 
 
@@ -30,7 +31,11 @@ class SafeMarketTransport:
 
     def request(self, method: str, url: str, *, headers: dict[str, str], body_bytes: bytes | None,
                 timeout_seconds: float) -> tuple[int, bytes]:
-        if method != "GET" or body_bytes is not None or not url.startswith(_ROOT + "/"):
+        parsed = urlsplit(url)
+        if (method != "GET" or body_bytes is not None or parsed.scheme != "https"
+                or parsed.netloc != "api.mercadolibre.com" or parsed.query or parsed.fragment
+                or not _RESOURCE_PATH.fullmatch(parsed.path)
+                or headers != {"Accept": "application/json"}):
             raise ValueError("unsupported market reference request")
         request = urllib.request.Request(url, headers=headers, method="GET")
         opener = urllib.request.build_opener(_NoRedirect)
@@ -46,45 +51,20 @@ class SafeMarketTransport:
 
 
 class MercadoMarketReferenceProbe:
-    def __init__(self, *, token_provider: object, transport: object) -> None:
-        if not callable(getattr(token_provider, "token_for", None)) or not callable(getattr(transport, "request", None)):
+    def __init__(self, *, transport: object) -> None:
+        if not callable(getattr(transport, "request", None)):
             raise TypeError("invalid market reference probe dependencies")
-        self._tokens, self._transport = token_provider, transport
+        self._transport = transport
 
-    def fetch(self, account: object, kind: str, resource_id: str, *, limit: int) -> dict[str, Any]:
-        if kind not in {"category", "highlights", "item", "product"} or not isinstance(resource_id, str) or not _RESOURCE_ID.fullmatch(resource_id):
+    def fetch(self, account: object, kind: str, resource_id: str) -> dict[str, Any]:
+        if kind not in {"category", "product"} or not isinstance(resource_id, str) or not _RESOURCE_ID.fullmatch(resource_id):
             raise InvalidStateError("unsupported market reference query", details={"reason": "unsupported_query"})
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
-            raise InvalidStateError("market reference limit is invalid", details={"reason": "invalid_limit"})
         try:
-            token = self._tokens.token_for(account.credential_ref)
-            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-            me, me_status = self._get("/users/me", headers)
-            if me_status in (401, 403):
-                raise PermissionDeniedError("Mercado Libre denied market reference access", details={"reason": "platform_permission_denied", "http_status": me_status})
-            if not 200 <= me_status < 300:
-                raise InvalidStateError("Market reference query failed", details={"reason": _http_reason(me_status), "http_status": me_status})
-            seller_id = str(me.get("id")) if isinstance(me, dict) else ""
-            if not seller_id.isdigit() or me.get("site_id") != "MLC":
-                raise InvalidStateError("Mercado Libre account identity did not match", details={"reason": "account_identity_mismatch", "http_status": me_status})
-            profile = getattr(account, "config_profile", None) or {}
-            expected_seller = profile.get("seller_id") if isinstance(profile, Mapping) else None
-            expected_site = profile.get("site_id") if isinstance(profile, Mapping) else None
-            if ((expected_seller is not None and str(expected_seller) != seller_id)
-                    or (expected_site is not None and expected_site != "MLC")):
-                raise InvalidStateError("Mercado Libre account identity did not match", details={"reason": "account_identity_mismatch", "http_status": me_status})
-
             if kind == "category":
                 path = f"/categories/{resource_id}"
-            elif kind == "highlights":
-                path = f"/highlights/MLC/category/{resource_id}"
-            elif kind == "item":
-                path = f"/items/{resource_id}"
-            elif kind == "product":
-                path = f"/products/{resource_id}"
             else:
-                raise InvalidStateError("unsupported market reference query", details={"reason": "unsupported_query"})
-            payload, status = self._get(path, headers)
+                path = f"/products/{resource_id}"
+            payload, status = self._get(path)
         except Exception as exc:
             if isinstance(exc, (InvalidStateError, PermissionDeniedError)):
                 raise
@@ -100,28 +80,17 @@ class MercadoMarketReferenceProbe:
         if not isinstance(payload, (dict, list)):
             return {"http_status": status, "reason": "invalid_response", "data": None,
                     "missing_fields": _missing(kind, None)}
-        if kind in {"category", "item", "product"} and (
-                not isinstance(payload, dict) or str(payload.get("id", "")) != resource_id
-                or (kind == "item" and payload.get("site_id") != "MLC")):
+        if not isinstance(payload, dict) or str(payload.get("id", "")) != resource_id:
             raise InvalidStateError("Mercado Libre response did not match the requested resource", details={"reason": "invalid_response", "http_status": status})
-        if kind == "highlights":
-            query_data = payload.get("query_data") if isinstance(payload, dict) else None
-            if (not isinstance(query_data, Mapping) or str(query_data.get("id", "")) != resource_id
-                    or query_data.get("highlight_type") != "BEST_SELLER"
-                    or query_data.get("criteria") != "CATEGORY"
-                    or not isinstance(payload.get("content"), list)):
-                raise InvalidStateError("Mercado Libre response did not match the requested category", details={"reason": "invalid_response", "http_status": status})
-        if kind == "highlights" and not _highlight_rows(payload):
-            return {"http_status": status, "reason": "no_entries", "data": _sanitize(payload, kind, limit), "missing_fields": []}
-        data = _sanitize(payload, kind, limit)
+        data = _sanitize(payload, kind)
         return {"http_status": status, "reason": None, "data": data,
                 "missing_fields": _missing(kind, data)}
 
-    def _get(self, path: str, headers: dict[str, str]) -> tuple[Any, int]:
+    def _get(self, path: str) -> tuple[Any, int]:
         # Paths are formed only from a validated fixed identifier; no URL passthrough.
         url = _ROOT + path
         try:
-            exchange = self._transport.request("GET", url, headers=headers, body_bytes=None, timeout_seconds=15.0)
+            exchange = self._transport.request("GET", url, headers={"Accept": "application/json"}, body_bytes=None, timeout_seconds=15.0)
         except Exception as exc:
             failure_status = getattr(exc, "status", None)
             if isinstance(failure_status, int) and not isinstance(failure_status, bool) and 100 <= failure_status <= 599:
@@ -147,27 +116,15 @@ def _http_reason(status: int) -> str:
     return {404: "not_found", 429: "rate_limited"}.get(status, "http_error")
 
 
-def _sanitize(value: Any, kind: str, limit: int) -> Any:
-    if kind == "highlights":
-        rows = _highlight_rows(value)
-        if not isinstance(rows, list):
-            return []
-        safe_rows = [_sanitize_row(row) for row in rows[:limit] if isinstance(row, dict)]
-        if isinstance(value, dict):
-            result = {"content": safe_rows}
-            if "id" in value and _safe_scalar(value["id"]): result["id"] = value["id"]
-            if isinstance(value.get("query_data"), dict):
-                result["query_data"] = {key: value["query_data"][key] for key in ("id", "highlight_type", "criteria")
-                                         if key in value["query_data"] and _safe_scalar(value["query_data"][key])}
-            return result
-        return safe_rows
+def _sanitize(value: Any, kind: str) -> Any:
     if not isinstance(value, dict):
         return None
-    result = {key: value[key] for key in _SCALARS if key in value and _safe_scalar(value[key])}
+    fields = _CATEGORY_FIELDS if kind == "category" else _PRODUCT_FIELDS
+    result = {key: value[key] for key in fields if key in value and _safe_scalar(value[key])}
     if kind == "category" and isinstance(value.get("path_from_root"), list):
         result["path_from_root"] = [{key: step[key] for key in ("id", "name") if key in step and _safe_scalar(step[key])}
                                     for step in value["path_from_root"][:20] if isinstance(step, dict)]
-    if kind in {"item", "product"}:
+    if kind == "product":
         pictures = value.get("pictures")
         if isinstance(pictures, list):
             result["pictures"] = [_safe_url(pic.get("secure_url", pic.get("url")), picture=True)
@@ -185,25 +142,7 @@ def _sanitize(value: Any, kind: str, limit: int) -> Any:
         winner = value["buy_box_winner"]
         result["buy_box_winner"] = {key: winner[key] for key in ("id", "price", "currency_id", "currency", "category_id")
                                      if key in winner and _safe_scalar(winner[key])}
-    if kind == "highlights":
-        return result
     return result
-
-
-def _sanitize_row(row: dict[str, Any]) -> dict[str, Any]:
-    result = {key: row[key] for key in ("id", "rank", "position", "type") if key in row and _safe_scalar(row[key])}
-    if "query_data" in row and isinstance(row["query_data"], dict):
-        result["query_data"] = {key: row["query_data"][key] for key in ("id", "price", "currency_id", "currency", "category_id", "highlight_type", "criteria")
-                                 if key in row["query_data"] and _safe_scalar(row["query_data"][key])}
-    return result
-
-
-def _highlight_rows(value: Any) -> list[Any]:
-    if isinstance(value, list): return value
-    if isinstance(value, dict):
-        for key in ("content", "results"):
-            if isinstance(value.get(key), list): return value[key]
-    return []
 
 
 def _safe_scalar(value: Any) -> bool:
@@ -232,12 +171,8 @@ def _safe_url(value: Any, *, picture: bool) -> str | None:
 
 
 def _missing(kind: str, data: Any) -> list[str]:
-    required = {"category": ("id", "name", "path_from_root"), "highlights": ("content",),
-                "item": ("id", "title", "price", "currency_id", "category_id", "pictures", "permalink"),
+    required = {"category": ("id", "name", "path_from_root"),
                 "product": ("id", "name", "buy_box_winner", "pictures", "permalink")}.get(kind, ())
-    if kind == "highlights":
-        rows = data.get("content", []) if isinstance(data, dict) else []
-        return sorted({field for field in ("id", "type", "position") if any(_missing_value(row.get(field)) for row in rows)})
     obj = data if isinstance(data, dict) else {}
     return [field for field in required if field not in obj or _missing_value(obj.get(field))]
 

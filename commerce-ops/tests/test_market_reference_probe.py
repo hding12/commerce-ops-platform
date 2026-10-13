@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -8,7 +7,12 @@ from commerce_ops.application.channel.accounts import Channel, ChannelAccount, C
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError
 from commerce_ops.application.market_reference_probe import MarketReferenceProbeService
-from commerce_ops.infrastructure.market_reference_probe import MercadoMarketReferenceProbe, _NoRedirect
+from commerce_ops.cli.market_reference_probe import build_parser
+from commerce_ops.infrastructure.market_reference_probe import (
+    MercadoMarketReferenceProbe,
+    SafeMarketTransport,
+    _NoRedirect,
+)
 
 
 ACCOUNT = ChannelAccount(Channel.MERCADO_LIBRE, "local-shop", "synthetic", "synthetic-ref", ChannelAccountStatus.ENABLED,
@@ -20,16 +24,11 @@ class Accounts:
     def get_account(self, key): return self.account if key == "local-shop" else None
 
 
-class Resolver:
-    def token_for(self, ref):
-        assert ref == "synthetic-ref"
-        return "synthetic-access-token"
-
-
 class Router:
     def __init__(self, responses): self.responses, self.calls = list(responses), []
     def request(self, method, url, *, headers, body_bytes, timeout_seconds):
-        self.calls.append((method, url, dict(headers), body_bytes))
+        self.calls.append((method, url, dict(headers), body_bytes, timeout_seconds))
+        assert "Authorization" not in headers and "Cookie" not in headers
         result = self.responses.pop(0)
         if isinstance(result, Exception): raise result
         status, payload = result
@@ -38,7 +37,7 @@ class Router:
 
 def service(responses, account=ACCOUNT):
     router = Router(responses)
-    gateway = MercadoMarketReferenceProbe(token_provider=Resolver(), transport=router)
+    gateway = MercadoMarketReferenceProbe(transport=router)
     return MarketReferenceProbeService(accounts=Accounts(account), gateway=gateway), router
 
 
@@ -46,22 +45,28 @@ def ctx(caps=(Capability.ADMIN,), source=Source.CLI):
     return ExecutionContext("operator", source, frozenset(caps))
 
 
-def me(): return (200, {"id": "123456", "site_id": "MLC"})
+def test_cli_only_offers_public_category_and_product_kinds():
+    parser = build_parser()
+    kind_action = next(action for action in parser._actions if action.dest == "kind")
+    assert tuple(kind_action.choices) == ("category", "product")
+    assert not any(action.dest == "limit" for action in parser._actions)
 
 
-@pytest.mark.parametrize("context,key,kind,resource,limit,error", [
-    (ctx((Capability.READ,)), "local-shop", "item", "MLC123", 1, PermissionDeniedError),
-    (ctx(source=Source.WEB), "local-shop", "item", "MLC123", 1, PermissionDeniedError),
-    (ctx(), "missing", "item", "MLC123", 1, NotFoundError),
-    (ctx(), "local-shop", "item", "https://evil/MLC123", 1, InvalidArgumentError),
-    (ctx(), "local-shop", "product", "UP123", 1, InvalidArgumentError),
-    (ctx(), "local-shop", "product", "MLCU123", 1, InvalidArgumentError),
-    (ctx(), "local-shop", "item", "MLC123", 0, InvalidArgumentError),
-    (ctx(), "local-shop", "item", "MLC123", 21, InvalidArgumentError),
+@pytest.mark.parametrize("context,key,kind,resource,error", [
+    (ctx((Capability.READ,)), "local-shop", "category", "MLC123", PermissionDeniedError),
+    (ctx(source=Source.WEB), "local-shop", "category", "MLC123", PermissionDeniedError),
+    (ExecutionContext("machine:operator", Source.CLI, frozenset({Capability.ADMIN})), "local-shop", "category", "MLC123", PermissionDeniedError),
+    (ctx(), "missing", "category", "MLC123", NotFoundError),
+    (ctx(), "local-shop", "item", "MLC123", InvalidArgumentError),
+    (ctx(), "local-shop", "highlights", "MLC123", InvalidArgumentError),
+    (ctx(), "local-shop", "category", "https://evil/MLC123", InvalidArgumentError),
+    (ctx(), "local-shop", "product", "UP123", InvalidArgumentError),
+    (ctx(), "local-shop", "product", "MLCU123", InvalidArgumentError),
+    (ctx(), "local-shop", "product", "MLC1/../../users/me", InvalidArgumentError),
 ])
-def test_application_rejects_auth_account_path_user_product_and_bounds_before_network(context, key, kind, resource, limit, error):
+def test_application_rejects_auth_account_unsupported_kind_and_path_before_network(context, key, kind, resource, error):
     app, router = service([])
-    with pytest.raises(error): app.query(context, key, kind, resource_id=resource, limit=limit)
+    with pytest.raises(error): app.query(context, key, kind, resource_id=resource)
     assert router.calls == []
 
 
@@ -70,99 +75,101 @@ def test_disabled_or_wrong_channel_account_is_rejected():
     app, router = service([], disabled)
     with pytest.raises(NotFoundError): app.query(ctx(), "local-shop", "category", resource_id="MLC1")
     assert router.calls == []
+    wrong = ChannelAccount(Channel.PARIS, "local-shop", "synthetic", "synthetic-ref", ChannelAccountStatus.ENABLED)
+    app, router = service([], wrong)
+    with pytest.raises(NotFoundError): app.query(ctx(), "local-shop", "product", resource_id="MLC1")
+    assert router.calls == []
 
 
-def test_fixed_get_paths_account_identity_and_item_ownership():
-    app, router = service([me(), (200, {"id": "MLC123", "seller_id": "123456", "site_id": "MLC", "title": "Camisa", "price": 10})])
-    result = app.query(ctx(), "local-shop", "item", resource_id="MLC123")
-    assert [urlsplit(call[1]).path for call in router.calls] == ["/users/me", "/items/MLC123"]
-    assert all(call[0] == "GET" and call[3] is None for call in router.calls)
-    assert result["data"]["title"] == "Camisa" and "seller_id" not in result["data"]
-    competitor, competitor_router = service([me(), (200, {"id": "MLC123", "seller_id": "999999", "site_id": "MLC", "title": "Other seller"})])
-    competitor_result = competitor.query(ctx(), "local-shop", "item", resource_id="MLC123")
-    assert competitor_result["data"]["title"] == "Other seller" and "seller_id" not in competitor_result["data"]
-    assert len(competitor_router.calls) == 2
-
-
-def test_highlights_preserve_mixed_rank_types_and_sanitize_query_data():
-    payload = {"query_data": {"id": "MLC1", "highlight_type": "BEST_SELLER", "criteria": "CATEGORY"}, "content": [
-        {"id": "MLC11", "type": "ITEM", "position": 1, "rank": 1, "query_data": {"id": "MLC11", "price": 12, "category_id": "MLC1", "seller_id": "secret"}, "seller_id": "secret"},
-        {"id": "MLC22", "type": "PRODUCT", "position": 2, "query_data": {"id": "MLC22", "currency_id": "CLP"}},
-        {"id": "MLC33", "type": "USER_PRODUCT", "position": 3, "query_data": {"id": "MLC33", "price": 20}, "item_id": "must-not-infer"},
-    ]}
-    app, router = service([me(), (200, payload)])
-    result = app.query(ctx(), "local-shop", "highlights", resource_id="MLC1", limit=3)
-    assert [row["type"] for row in result["data"]["content"]] == ["ITEM", "PRODUCT", "USER_PRODUCT"]
-    assert result["data"]["content"][2]["id"] == "MLC33" and "item_id" not in result["data"]["content"][2]
-    assert result["data"]["query_data"] == {"id": "MLC1", "highlight_type": "BEST_SELLER", "criteria": "CATEGORY"}
+@pytest.mark.parametrize("kind,payload,expected_path", [
+    ("category", {"id": "MLC123", "name": "Ropa", "path_from_root": [{"id": "MLC1", "name": "Root"}, {"id": "MLC123", "name": "Ropa"}], "seller_id": "omit"}, "/categories/MLC123"),
+    ("product", {"id": "MLC234", "name": "Product", "seller_id": "omit", "pictures": [{"url": "https://http2.mlstatic.com/p.jpg"}, {"url": "http://http2.mlstatic.com/no.jpg"}], "permalink": "https://www.mercadolibre.cl/item/MLC234", "buy_box_winner": {"id": "MLC999", "price": 20, "currency_id": "CLP", "category_id": "MLC123", "seller_id": "omit"}}, "/products/MLC234"),
+])
+def test_public_get_uses_one_fixed_request_without_credentials_and_sanitizes(kind, payload, expected_path):
+    app, router = service([(200, payload)])
+    resource_id = payload["id"]
+    result = app.query(ctx(), "local-shop", kind, resource_id=resource_id)
+    assert len(router.calls) == 1
+    method, url, headers, body, timeout = router.calls[0]
+    assert method == "GET" and urlsplit(url).netloc == "api.mercadolibre.com"
+    assert urlsplit(url).path == expected_path and body is None and timeout == 15.0
+    assert headers == {"Accept": "application/json"}
+    assert result["http_status"] == 200 and result["reason"] is None
     assert "seller_id" not in json.dumps(result)
-    assert len(router.calls) == 2
+    if kind == "product":
+        assert result["data"]["pictures"] == ["https://http2.mlstatic.com/p.jpg"]
+        assert result["data"]["permalink"] == "https://www.mercadolibre.cl/item/MLC234"
+        assert result["data"]["buy_box_winner"] == {"id": "MLC999", "price": 20, "currency_id": "CLP", "category_id": "MLC123"}
 
 
-def test_whitelist_validates_public_urls_and_product_winner_subset():
-    payload = {"id": "MLC3", "name": "Product", "seller_id": "secret", "price": 1,
-               "pictures": [{"secure_url": "http://http2.mlstatic.com/a.jpg"},
-                            {"url": "https://http2.mlstatic.com/b.jpg"},
-                            {"url": "https://attacker.example/a.jpg"}],
-               "permalink": "https://evilmercadolibre.cl/item",
-               "buy_box_winner": {"id": "MLC4", "price": 2, "currency_id": "CLP", "category_id": "MLC1", "seller_id": "secret"}}
-    app, _ = service([me(), (200, payload)])
-    result = app.query(ctx(), "local-shop", "product", resource_id="MLC3")
-    data = result["data"]
-    assert data["pictures"] == ["https://http2.mlstatic.com/b.jpg"]
-    assert "permalink" not in data
-    assert data["buy_box_winner"] == {"id": "MLC4", "price": 2, "currency_id": "CLP", "category_id": "MLC1"}
-    assert "secret" not in json.dumps(result)
+@pytest.mark.parametrize("status", [401, 403])
+def test_unauthorized_public_endpoint_is_unavailable_without_fallback_or_retry(status):
+    app, router = service([(status, {"message": "private details", "access_token": "secret"})])
+    with pytest.raises(PermissionDeniedError) as error:
+        app.query(ctx(), "local-shop", "category", resource_id="MLC1")
+    assert error.value.details["http_status"] == status
+    assert len(router.calls) == 1
+    assert "private details" not in str(error.value) and "secret" not in str(error.value)
 
 
-@pytest.mark.parametrize("status,reason", [(401, "permission"), (403, "permission"), (404, "not_found"), (429, "rate_limited"), (500, "http_error")])
-def test_status_failures_are_safe_and_preserved(status, reason):
-    app, router = service([me(), (status, {"message": "private details", "access_token": "secret"})])
-    if status in (401, 403):
-        with pytest.raises(PermissionDeniedError) as error: app.query(ctx(), "local-shop", "category", resource_id="MLC1")
-        assert error.value.details["http_status"] == status
-    else:
-        result = app.query(ctx(), "local-shop", "category", resource_id="MLC1")
-        assert result["http_status"] == status and result["reason"] == reason and result["data"] is None
-        assert "private details" not in json.dumps(result) and "secret" not in json.dumps(result)
-    assert len(router.calls) == 2 and all(call[0] == "GET" for call in router.calls)
+@pytest.mark.parametrize("status,reason", [(404, "not_found"), (429, "rate_limited"), (500, "http_error")])
+def test_safe_http_failures_keep_status_without_raw_body_or_retry(status, reason):
+    app, router = service([(status, {"message": "private details", "access_token": "secret"})])
+    result = app.query(ctx(), "local-shop", "product", resource_id="MLC8")
+    assert result["http_status"] == status and result["reason"] == reason and result["data"] is None
+    assert "private details" not in json.dumps(result) and "secret" not in json.dumps(result)
+    assert len(router.calls) == 1
 
 
-def test_identity_mismatch_and_transport_failure_are_sanitized_without_retry():
-    app, router = service([(200, {"id": "999999", "site_id": "MLC"})])
+def test_response_identity_mismatch_and_transport_failure_are_sanitized_without_retry():
+    app, router = service([(200, {"id": "MLC2", "name": "wrong"})])
     with pytest.raises(InvalidStateError) as error: app.query(ctx(), "local-shop", "category", resource_id="MLC1")
-    assert error.value.details["reason"] == "account_identity_mismatch" and len(router.calls) == 1
-    app, router = service([me(), RuntimeError("secret token and raw endpoint")])
+    assert error.value.details["reason"] == "invalid_response" and len(router.calls) == 1
+    app, router = service([RuntimeError("secret token and raw endpoint")])
     with pytest.raises(InvalidStateError) as error: app.query(ctx(), "local-shop", "category", resource_id="MLC1")
     assert error.value.details["reason"] == "request_failed"
     assert "secret" not in str(error.value) and "raw endpoint" not in str(error.value)
-    assert len(router.calls) == 2
+    assert len(router.calls) == 1
 
 
-def test_highlights_category_envelope_and_empty_results_are_explicit():
-    payload = {"query_data": {"id": "MLC1", "highlight_type": "BEST_SELLER", "criteria": "CATEGORY", "secret": "omit"},
-               "content": [{"id": "MLC22", "type": "USER_PRODUCT", "position": 1,
-                            "query_data": {"id": "MLC22", "highlight_type": "BEST_SELLER", "criteria": "CATEGORY"}}]}
-    app, _ = service([me(), (200, payload)])
-    result = app.query(ctx(), "local-shop", "highlights", resource_id="MLC1", limit=1)
-    assert result["data"]["query_data"] == {"id": "MLC1", "highlight_type": "BEST_SELLER", "criteria": "CATEGORY"}
-    assert result["data"]["content"][0]["type"] == "USER_PRODUCT"
-    assert result["missing_fields"] == [] and "secret" not in json.dumps(result)
-    empty, _ = service([me(), (200, {"query_data": {"id": "MLC1", "highlight_type": "BEST_SELLER", "criteria": "CATEGORY"}, "content": []})])
-    empty_result = empty.query(ctx(), "local-shop", "highlights", resource_id="MLC1")
-    assert empty_result["reason"] == "no_entries" and empty_result["missing_fields"] == []
+def test_transport_rejects_authorization_cookie_and_nonfixed_paths_before_open(monkeypatch):
+    calls = []
+    monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: calls.append(handlers))
+    transport = SafeMarketTransport()
+    for url, headers in [
+        ("https://api.mercadolibre.com/categories/MLC12", {"Accept": "application/json", "Authorization": "Bearer x"}),
+        ("https://api.mercadolibre.com/products/MLC12", {"Accept": "application/json", "Cookie": "session=x"}),
+        ("https://api.mercadolibre.com/users/me", {"Accept": "application/json"}),
+        ("https://api.mercadolibre.com.evil/categories/MLC12", {"Accept": "application/json"}),
+    ]:
+        with pytest.raises(ValueError):
+            transport.request("GET", url, headers=headers, body_bytes=None, timeout_seconds=1)
+    assert calls == []
 
 
-def test_transport_http_failure_status_is_kept_without_raw_body_or_retry():
-    class HttpFailure(Exception):
-        def __init__(self): self.status, self.body = 404, b'{"secret":"hidden"}'
-    app, router = service([me(), HttpFailure()])
-    result = app.query(ctx(), "local-shop", "category", resource_id="MLC1")
-    assert result["http_status"] == 404 and result["reason"] == "not_found"
-    assert len(router.calls) == 2 and "hidden" not in json.dumps(result)
-
-
-def test_redirect_handler_refuses_redirects():
-    handler = _NoRedirect()
-    request = object()
-    assert handler.redirect_request(request, object(), 302, "Found", {}, "https://attacker.invalid/") is None
+def test_transport_caps_response_read_and_redirect_handler_refuses_redirects(monkeypatch):
+    observed = {}
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def read(self, size):
+            observed["size"] = size
+            return b"{}"
+    class Opener:
+        def open(self, request, timeout):
+            observed["request"] = request
+            observed["timeout"] = timeout
+            return Response()
+    def build_opener(*handlers):
+        observed["handlers"] = handlers
+        return Opener()
+    monkeypatch.setattr("urllib.request.build_opener", build_opener)
+    transport = SafeMarketTransport()
+    status, body = transport.request("GET", "https://api.mercadolibre.com/categories/MLC12",
+                                     headers={"Accept": "application/json"}, body_bytes=None,
+                                     timeout_seconds=2)
+    assert (status, body) == (200, b"{}")
+    assert observed["size"] == 2 * 1024 * 1024 + 1
+    assert _NoRedirect in observed["handlers"]
+    assert _NoRedirect().redirect_request(object(), object(), 302, "Found", {}, "https://attacker.invalid/") is None

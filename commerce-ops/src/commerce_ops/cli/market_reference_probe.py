@@ -23,9 +23,8 @@ class CommandContext:
 def build_parser(*, prog: str = "commerce-ops market-reference-probe") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description="Admin 专用 Mercado Libre 公共市场参考只读探针")
     parser.add_argument("--account-key", required=True, help="本地已启用的 Mercado Libre 账号键")
-    parser.add_argument("--kind", required=True, choices=("category", "highlights", "item", "product"))
-    parser.add_argument("--resource-id", required=True, help="MLC 数字 category/item/product ID")
-    parser.add_argument("--limit", type=int, default=10, help="highlights 最多返回条数（1..20）")
+    parser.add_argument("--kind", required=True, choices=("category", "product"))
+    parser.add_argument("--resource-id", required=True, help="MLC 数字 category/product ID")
     return parser
 
 
@@ -35,13 +34,10 @@ def build_default_context(*, config: Any | None = None) -> CommandContext:
     authorization = SystemOperatorAuthorization()
     authorization.require_system_operator()
     from commerce_ops.cli.bootstrap import open_runtime, resolve_config
-    from commerce_ops.cli.channel_composition import _default_credential_resolver
-    from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
     from commerce_ops.infrastructure.market_reference_probe import MercadoMarketReferenceProbe, SafeMarketTransport
 
     runtime = open_runtime(config if config is not None else resolve_config())
-    resolver = _default_credential_resolver(runtime)
-    gateway = MercadoMarketReferenceProbe(token_provider=MercadoStringTokenProvider(resolver), transport=SafeMarketTransport())
+    gateway = MercadoMarketReferenceProbe(transport=SafeMarketTransport())
     return CommandContext(MarketReferenceProbeService(accounts=runtime.channel_store, gateway=gateway),
                           authorization, authorization.principal_username)
 
@@ -55,7 +51,7 @@ def run(argv: Sequence[str] | None = None, *, context: CommandContext | None = N
         selected = context if context is not None else build_default_context()
         selected.authorization.require_system_operator()
         result = selected.service.query(ExecutionContext(selected.actor(), Source.CLI, frozenset({Capability.ADMIN})),
-                                        ns.account_key, ns.kind, resource_id=ns.resource_id, limit=ns.limit)
+                                        ns.account_key, ns.kind, resource_id=ns.resource_id)
         sys.stdout.write(json.dumps({"schema_version": 1, "kind": "mercado-market-reference-probe", **result},
                                     ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n")
         return int(ExitCode.OK)
