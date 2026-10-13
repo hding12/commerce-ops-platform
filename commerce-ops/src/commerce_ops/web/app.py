@@ -271,6 +271,14 @@ def _validate_channel_composition(
                 "reason": "dependency_invalid",
             },
         )
+    category_recommendation = channel_services.category_recommendation
+    if category_recommendation is not None:
+        from .api.channel import ChannelCategoryRecommendationService
+        if not isinstance(category_recommendation, ChannelCategoryRecommendationService):
+            raise ConfigurationError(
+                "channel_services.category_recommendation must satisfy ChannelCategoryRecommendationService",
+                details={"field": "channel_services.category_recommendation", "reason": "dependency_invalid"},
+            )
     size_grid_management = channel_services.size_grid_management
     if size_grid_management is not None and not isinstance(size_grid_management, SizeGridService):
         raise ConfigurationError(
@@ -813,6 +821,7 @@ def create_app(
                 ai=channel_services.ai,
                 media_preparation=channel_services.media_preparation,
                 optional_attributes=channel_services.optional_attributes,
+                category_recommendation=channel_services.category_recommendation,
                 size_grid_management=channel_services.size_grid_management,
                 external_listing_associations=channel_services.external_listing_associations,
                 clock=channel_services.clock,

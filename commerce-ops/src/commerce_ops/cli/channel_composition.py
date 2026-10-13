@@ -380,6 +380,46 @@ def _build_optional_attribute_service(
     )
 
 
+def _build_category_recommendation_service(
+    runtime: "Runtime", *, catalog: object, profile: object, resolver: object,
+    ai_transport: object | None, run_id_factory: Callable[[object], str],
+    clock_now: Callable[[], object],
+) -> object:
+    """AI 类目推荐复用统一 AI core、冻结 profile 和文本事实投影。"""
+    from commerce_ops.application.ai import ProfileSnapshot
+    from commerce_ops.application.channel.category_recommendation import (
+        ChannelCategoryRecommendationService,
+    )
+    from commerce_ops.application.contracts.errors import ConfigurationError
+
+    if not isinstance(profile, ProfileSnapshot):
+        raise ConfigurationError(
+            "category recommendation profile must be a frozen ProfileSnapshot",
+            details={"field": "category_recommendation_profile", "reason": "dependency_invalid"},
+        )
+    task_profile = ProfileSnapshot(
+        profile_key="channel-category-recommendation",
+        task_type="channel-category-recommendation",
+        provider_kind=profile.provider_kind,
+        base_url=profile.base_url,
+        model=profile.model,
+        prompt_version="category-recommendation.v1",
+        schema_version="category-recommendation.v1",
+        capabilities=profile.capabilities,
+        parameters=profile.parameters,
+        credential_ref=profile.credential_ref,
+    )
+
+    return ChannelCategoryRecommendationService(
+        ai=_build_ai_core(resolver=resolver, ai_transport=ai_transport),
+        profile=task_profile,
+        catalog=catalog,
+        inputs=_build_optional_attribute_input(runtime),
+        run_id_factory=run_id_factory,
+        clock=clock_now,
+    )
+
+
 def _build_channel_account_reader(runtime: "Runtime") -> object:
     """真实只读账号 Reader（``ChannelAccountReader`` 包装 ``runtime.channel_store``）。
 
@@ -791,6 +831,16 @@ def build_channel_api_services(
             clock_now=clock_now,
         )
 
+        category_recommendation = _build_category_recommendation_service(
+            runtime,
+            catalog=read_services,
+            profile=(optional_attribute_profile if optional_attribute_profile is not None else ai_profile),
+            resolver=resolver,
+            ai_transport=ai_transport,
+            run_id_factory=default_run_id_factory,
+            clock_now=clock_now,
+        )
+
         # 尺码表管理复用同一 Mercado Adapter、账号 reader、SQLite 与正式维护门禁。
         # adapter 尚未实现窄接口时整组关闭；不会以旧的静态 SizeGridResult 猜新品类。
         from commerce_ops.application.channel.accounts import Channel
@@ -854,6 +904,7 @@ def build_channel_api_services(
             ai=ai,
             media_preparation=media_preparation,
             optional_attributes=optional_attributes,
+            category_recommendation=category_recommendation,
             external_listing_associations=external_listing_associations,
             size_grid_management=size_grid_management,
             clock=resolved_clock,
@@ -891,6 +942,7 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
     from commerce_ops.web.api.channel import (
         ChannelAccountCheckService,
         ChannelAiSuggestionService,
+        ChannelCategoryRecommendationService,
         ChannelCatalogService,
         ChannelClock,
         ChannelCommandProtocol,
@@ -944,6 +996,14 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
                 "reason": "dependency_invalid",
             },
         )
+    category_recommendation = getattr(bundle, "category_recommendation", None)
+    if category_recommendation is not None:
+        from commerce_ops.web.api.channel import ChannelCategoryRecommendationService
+        if not isinstance(category_recommendation, ChannelCategoryRecommendationService):
+            raise ConfigurationError(
+                "channel_services.category_recommendation must satisfy ChannelCategoryRecommendationService",
+                details={"field": "channel_services.category_recommendation", "reason": "dependency_invalid"},
+            )
     size_grid_management = getattr(bundle, "size_grid_management", None)
     if size_grid_management is not None:
         from commerce_ops.web.api.size_grids import SizeGridService

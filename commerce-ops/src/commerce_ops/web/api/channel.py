@@ -201,6 +201,7 @@ CATEGORY_ATTRIBUTES_PATH: Final[str] = "/categories/{category_id}/attributes"
 SIZE_GRIDS_PATH: Final[str] = "/categories/{category_id}/size-grids"
 #: AI 类目搜索词建议端点相对路径。
 AI_SUGGESTIONS_PATH: Final[str] = "/ai/suggestions"
+AI_CATEGORY_RECOMMENDATION_PATH: Final[str] = "/ai/category-recommendation"
 #: AI 官方可选属性建议端点相对路径（S7-01af；只读建议，不写任何状态）。
 AI_OPTIONAL_ATTRIBUTES_PATH: Final[str] = "/ai/optional-attributes"
 AI_ATTRIBUTE_EVIDENCE_PATH: Final[str] = "/ai/attribute-evidence-preview"
@@ -588,6 +589,13 @@ class _AiSuggestionBody(_StrictBody):
     current: str | None = Field(default=None, max_length=_MAX_AI_CURRENT)
 
 
+class _CategoryRecommendationBody(_StrictBody):
+    channel_account_key: _Opaque
+    product_key: _Opaque
+    source_revision_id: _Opaque
+    search_term: str = Field(min_length=1, max_length=200)
+
+
 class _OptionalAttributesBody(_StrictBody):
     """AI 官方可选属性建议请求（S7-01af；身份 token + 可选主图版本/补充描述）。
 
@@ -644,6 +652,7 @@ _DRAFT_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanDraftBody)
 _CLONE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ClonePlanBody)
 _PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
 _AI_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AiSuggestionBody)
+_CATEGORY_RECOMMENDATION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_CategoryRecommendationBody)
 _OPTIONAL_ATTRIBUTES_ADAPTER: TypeAdapter[Any] = TypeAdapter(_OptionalAttributesBody)
 _ATTRIBUTE_EVIDENCE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AttributeEvidenceBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
@@ -961,6 +970,12 @@ class ChannelAiSuggestionService(Protocol):
         self, account: ChannelAccount, current: str,
     ) -> tuple[str, ...]:
         """返回该账号上下文下的类目搜索词建议文本（每项非空、长度 ≤ 200）。"""
+
+
+@runtime_checkable
+class ChannelCategoryRecommendationService(Protocol):
+    def recommend(self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
+                  source_revision_id: str, search_term: str) -> dict[str, Any]: ...
 
 
 @runtime_checkable
@@ -2033,6 +2048,31 @@ def _execute_ai_suggestions(
     return _json_data({"suggestions": cleaned})
 
 
+def _execute_category_recommendation(
+    query_service: ChannelQueryProtocol,
+    service: ChannelCategoryRecommendationService | None,
+    *, payload: dict[str, Any], ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    _require_ai_invoke(ctx)
+    body = _parse_body(_CATEGORY_RECOMMENDATION_ADAPTER, payload)
+    if not isinstance(body, _CategoryRecommendationBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if service is None:
+        raise ConfigurationError(
+            "the channel category recommendation service is not configured",
+            details={"field": "category_recommendation", "reason": _REASON_DEPENDENCY_INVALID},
+        )
+    account = _require_account_row(query_service, ctx, body.channel_account_key)
+    result = service.recommend(
+        account, ctx, product_key=body.product_key,
+        source_revision_id=body.source_revision_id, search_term=body.search_term,
+    )
+    if not isinstance(result, dict):
+        raise _invalid_state()
+    return _json_data(result)
+
+
 def _execute_optional_attributes(
     query_service: ChannelQueryProtocol,
     optional_service: ChannelOptionalAttributeService | None,
@@ -2503,6 +2543,7 @@ def create_channel_router(
     ai: object,
     media_preparation: object,
     optional_attributes: object | None = None,
+    category_recommendation: object | None = None,
     size_grid_management: object | None = None,
     external_listing_associations: object | None = None,
     clock: object | None = None,
@@ -2577,7 +2618,10 @@ def create_channel_router(
         raise _invalid(
             "optional_attributes", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID
         )
+    if category_recommendation is not None and not isinstance(category_recommendation, ChannelCategoryRecommendationService):
+        raise _invalid("category_recommendation", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
     optional_service: ChannelOptionalAttributeService | None = optional_attributes
+    category_recommendation_service: ChannelCategoryRecommendationService | None = category_recommendation
 
     router = APIRouter(prefix=API_PREFIX)
 
@@ -2707,6 +2751,15 @@ def create_channel_router(
             query_service, ai_service, payload=payload, ctx=ctx,
         )
 
+    @router.post(AI_CATEGORY_RECOMMENDATION_PATH, name="channel:ai_category_recommendation")
+    def channel_ai_category_recommendation(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_category_recommendation(
+            query_service, category_recommendation_service, payload=payload, ctx=ctx,
+        )
+
     @router.post(AI_ATTRIBUTE_EVIDENCE_PATH, name="channel:ai_attribute_evidence")
     def channel_ai_attribute_evidence(
         payload: dict[str, Any] = Body(...),
@@ -2820,6 +2873,7 @@ __all__ = [
     "CATEGORY_ATTRIBUTES_PATH",
     "SIZE_GRIDS_PATH",
     "AI_SUGGESTIONS_PATH",
+    "AI_CATEGORY_RECOMMENDATION_PATH",
     "AI_OPTIONAL_ATTRIBUTES_PATH",
     "PLAN_PATH",
     "PLANS_PATH",

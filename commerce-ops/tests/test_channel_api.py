@@ -1323,6 +1323,19 @@ class FakeAi:
         return ("calzas deportivas mujer", "calzas running compresion")
 
 
+class FakeCategoryRecommendation:
+    def __init__(self) -> None:
+        self.calls: list[tuple[ChannelAccount, ExecutionContext, dict[str, str]]] = []
+
+    def recommend(self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
+                  source_revision_id: str, search_term: str) -> dict[str, Any]:
+        self.calls.append((account, context, {"product_key": product_key,
+                            "source_revision_id": source_revision_id, "search_term": search_term}))
+        return {"source_revision_id": source_revision_id, "candidates": [],
+                "recommendation": {"recommended_category_id": None, "reason": "没有已验证候选。",
+                                   "uncertainties": ["请人工选择。"]}, "ai_run": None}
+
+
 class FakeChecks:
     """计划校验执行服务（默认全部通过；可注入 final_preflight 失败）。"""
 
@@ -1515,6 +1528,7 @@ class _Harness:
         self.catalog = FakeCatalog()
         self.plan_checks = FakeChecks()
         self.ai = FakeAi()
+        self.category_recommendation = FakeCategoryRecommendation()
         self.composer = FakeComposer()
         self.clock = FakeClock()
         self.media = FakeMediaPreparation()
@@ -1535,6 +1549,7 @@ class _Harness:
                 payload_composer=self.composer,
                 ai=self.ai,
                 media_preparation=self.media,
+                category_recommendation=self.category_recommendation,
                 clock=self.clock,
             )
         )
@@ -2248,6 +2263,38 @@ def test_ai_suggestions_kind_strict_and_body_boundaries() -> None:
             assert resp.status_code == 400, body
     assert harness.ai.calls == []
     assert len(harness.commands.write_calls) == before
+
+
+def test_category_recommendation_requires_ai_capability_and_uses_strict_body():
+    harness = make_harness()
+    body = {"channel_account_key": ACCOUNT, "product_key": PRODUCT,
+            "source_revision_id": "rev-1", "search_term": "calza"}
+    with harness.client("alice") as client:
+        denied = client.post(f"{API_PREFIX}/ai/category-recommendation", json=body,
+                             headers=harness.write_headers("alice", idem="cat-rec-viewer"))
+    assert_error_json(denied, code="forbidden", reason="ai_invoke_required")
+    assert harness.category_recommendation.calls == []
+
+    with harness.client("bob") as client:
+        ok = client.post(f"{API_PREFIX}/ai/category-recommendation", json=body,
+                         headers=harness.write_headers("bob", idem="cat-rec-editor"))
+        invalid = client.post(f"{API_PREFIX}/ai/category-recommendation", json={**body, "extra": "ignored?"},
+                              headers=harness.write_headers("bob", idem="cat-rec-extra"))
+        spoofed = client.post(
+            f"{API_PREFIX}/ai/category-recommendation",
+            json={**body, "candidates": [{"category_id": "FORGED"}], "facts": {"description": "inject"}},
+            headers=harness.write_headers("bob", idem="cat-rec-spoof"),
+        )
+        unknown_account = client.post(
+            f"{API_PREFIX}/ai/category-recommendation", json={**body, "channel_account_key": "unknown"},
+            headers=harness.write_headers("bob", idem="cat-rec-account"),
+        )
+    assert ok.status_code == 200
+    assert ok.json()["data"]["source_revision_id"] == "rev-1"
+    assert len(harness.category_recommendation.calls) == 1
+    assert invalid.status_code == 400
+    assert spoofed.status_code == 400
+    assert unknown_account.status_code == 404
 
 
 # ---------------------------------------------------------------------------

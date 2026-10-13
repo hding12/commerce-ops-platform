@@ -155,6 +155,8 @@ class ChannelApiServices:
     media_preparation: ChannelMediaPreparationService | None = None
     #: S7-01af：官方可选属性 VLM 建议服务（**可选**；None → 仅新端点安全拒绝）。
     optional_attributes: ChannelOptionalAttributeService | None = None
+    #: AI 官方类目推荐（只返回候选建议；None 时新端点安全拒绝）。
+    category_recommendation: object | None = None
     #: 受控认领外部既有 Listing；与发布记录分离，读面仅做商品级状态投影。
     external_listing_associations: object | None = None
     #: 尺码表管理 service（可选；缺省时整组 API 不挂载）。

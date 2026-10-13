@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+
+import pytest
+
+from commerce_ops.application.ai import AiRunResult, AiRunStatus, ProfileSnapshot
+from commerce_ops.application.ai.contracts import AiCapability, FieldIssue, ProviderKind
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount
+from commerce_ops.application.channel.adapter import CategoryCandidate, CategorySearchResult
+from commerce_ops.application.channel.category_recommendation import ChannelCategoryRecommendationService
+from commerce_ops.application.channel.optional_attributes import OptionalAttributeInputSnapshot
+from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, PermissionDeniedError
+
+
+NOW = dt.datetime(2026, 10, 13, tzinfo=dt.timezone.utc)
+
+
+def _account(channel: Channel = Channel.MERCADO_LIBRE) -> ChannelAccount:
+    return ChannelAccount(channel=channel, channel_account_key="acct-1", display_name="Demo",
+                          credential_ref="credential-ref")
+
+
+def _context(*capabilities: Capability) -> ExecutionContext:
+    return ExecutionContext(actor="editor-1", source=Source.WEB, capabilities=frozenset(capabilities))
+
+
+def _candidate(category_id: str, name: str, path: tuple[tuple[str, str], ...]) -> CategoryCandidate:
+    return CategoryCandidate(category_id, name, path_from_root=path, path_status="verified")
+
+
+class _Catalog:
+    def __init__(self, candidates=(), error=None):
+        self.result = CategorySearchResult("camisa", tuple(candidates))
+        self.error = error
+        self.calls = []
+
+    def search_categories(self, account, search_term):
+        self.calls.append((account, search_term))
+        if self.error:
+            raise self.error
+        return self.result
+
+
+class _Inputs:
+    def __init__(self, *, revision="rev-1", context=None, error=None):
+        self.revision = revision
+        self.context = context or {
+            "product": {
+                "product_key": "private-product-id",
+                "product_name": "Camisa deportiva",
+                "product_type_key": "clothing",
+                "product_status": "active",
+                "facts": [
+                    {"field": "material", "value": "algodón"},
+                    {"field": "unit_cost", "value": 900},
+                    {"field": "api_key", "value": "must-not-leave"},
+                ],
+            },
+            "variants": [{"variant_key": "private-variant", "style_key": "private-style",
+                          "style_name": "Deportiva", "dimensions": {"color": "azul", "size": "M"},
+                          "image_id": "private-media-id"}],
+            "images": [{"image_id": "private-media-id"}],
+            "source_description": "private raw text",
+        }
+        self.error = error
+        self.calls = []
+
+    def load_text(self, context, *, product_key, source_revision_id, hero_version_id=None):
+        self.calls.append((context, product_key, source_revision_id, hero_version_id))
+        if self.error:
+            raise self.error
+        return OptionalAttributeInputSnapshot(
+            source_revision_id=self.revision, hero_version_id="", context=self.context,
+            media=(), source_description="MATERIAL SENSIBLE RAW DESCRIPTION",
+        )
+
+
+class _Ai:
+    def __init__(self, proposal=None, error=None, failed=False):
+        self.proposal = proposal or {"recommended_category_id": "MLC123", "reason": "路径和商品事实相符。", "uncertainties": []}
+        self.error = error
+        self.failed = failed
+        self.calls = []
+
+    def run(self, request, *, timeout_seconds):
+        self.calls.append((request, timeout_seconds))
+        if self.error:
+            raise self.error
+        return AiRunResult(
+            run_id=request.run_id,
+            profile=request.profile,
+            status=AiRunStatus.FAILED if self.failed else AiRunStatus.SUCCESS,
+            proposal=None if self.failed else self.proposal,
+            errors=((FieldIssue("provider", "provider_down", "safe"),) if self.failed else ()),
+            started_at=NOW, finished_at=NOW,
+        )
+
+
+def _profile() -> ProfileSnapshot:
+    return ProfileSnapshot(
+        profile_key="channel-category-recommendation", task_type="channel-category-recommendation",
+        provider_kind=ProviderKind.OPENAI_COMPATIBLE, base_url="https://example.com/v1", model="model",
+        prompt_version="category-recommendation.v1", schema_version="category-recommendation.v1",
+        capabilities=(AiCapability.TEXT,), parameters={}, credential_ref="credential-ref",
+    )
+
+
+def _service(*, ai=None, catalog=None, inputs=None):
+    return ChannelCategoryRecommendationService(
+        ai=ai or _Ai(), profile=_profile(), catalog=catalog or _Catalog([
+            _candidate("MLC123", "Camisas", (("MLC1", "Ropa"), ("MLC123", "Camisas"))),
+            _candidate("MLC124", "Camisas", (("MLC2", "Deporte"), ("MLC124", "Camisas"))),
+        ]), inputs=inputs or _Inputs(), run_id_factory=lambda now: "run-1", clock=lambda: NOW,
+    )
+
+
+def test_success_preserves_same_name_different_verified_paths_and_sends_only_allowlisted_facts():
+    ai = _Ai(proposal={"recommended_category_id": "MLC124", "reason": "运动场景与商品属性相符。", "uncertainties": ["请核实面料成分。"]})
+    catalog, inputs = _Catalog([
+        _candidate("MLC123", "Camisas", (("MLC1", "Ropa"), ("MLC123", "Camisas"))),
+        _candidate("MLC124", "Camisas", (("MLC2", "Deporte"), ("MLC124", "Camisas"))),
+    ]), _Inputs()
+    result = _service(ai=ai, catalog=catalog, inputs=inputs).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="product-1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    assert [c["category_id"] for c in result["candidates"]] == ["MLC123", "MLC124"]
+    assert result["recommendation"]["recommended_category_id"] == "MLC124"
+    assert result["ai_run"] == {"run_id": "run-1", "profile_key": "channel-category-recommendation"}
+    request = ai.calls[0][0]
+    assert request.profile.task_type == "channel-category-recommendation"
+    assert request.profile.prompt_version == "category-recommendation.v1"
+    assert request.profile.schema_version == "category-recommendation.v1"
+    assert request.schema["properties"]["recommended_category_id"]["enum"] == ["", "MLC123", "MLC124"]
+    assert request.context["verified_category_paths"]
+    sent = ai.calls[0][0].context
+    assert sent == {
+        "product": {"name": "Camisa deportiva", "product_type": "clothing",
+                    "facts": [{"field": "material", "value": "algodón"}]},
+        "variants": [{"style_name": "Deportiva", "dimensions": {"color": "azul", "size": "M"}}],
+        "verified_category_paths": [
+            {"category_id": "MLC123", "path_from_root": [{"id": "MLC1", "name": "Ropa"}, {"id": "MLC123", "name": "Camisas"}]},
+            {"category_id": "MLC124", "path_from_root": [{"id": "MLC2", "name": "Deporte"}, {"id": "MLC124", "name": "Camisas"}]},
+        ],
+    }
+    assert "private-product-id" not in json.dumps(sent)
+    assert "private-variant" not in json.dumps(sent)
+    assert "private-style" not in json.dumps(sent)
+    assert "private-media-id" not in json.dumps(sent)
+    assert "MATERIAL SENSIBLE RAW DESCRIPTION" not in json.dumps(sent)
+    assert catalog.calls and inputs.calls
+
+
+def test_no_verified_candidates_returns_null_without_ai_call():
+    catalog = _Catalog([CategoryCandidate("MLC123", "Camisas")])
+    ai = _Ai()
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    assert result["candidates"] == [{"category_id": "MLC123", "name": "Camisas", "path_status": "unavailable"}]
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert result["ai_run"] is None
+    assert not ai.calls
+
+
+def test_all_official_candidates_are_returned_but_only_verified_paths_reach_model():
+    unverified = CategoryCandidate("MLC999", "Camisas", path_status="unavailable")
+    verified = _candidate("MLC123", "Camisas", (("MLC1", "Ropa"), ("MLC123", "Camisas")))
+    catalog, ai = _Catalog([unverified, verified]), _Ai()
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    assert [item["category_id"] for item in result["candidates"]] == ["MLC999", "MLC123"]
+    assert [item["category_id"] for item in ai.calls[0][0].context["verified_category_paths"]] == ["MLC123"]
+    assert ai.calls[0][0].schema["properties"]["recommended_category_id"]["enum"] == ["", "MLC123"]
+
+
+def test_facts_with_unapproved_extra_fields_are_rejected_before_ai():
+    context = _Inputs().context
+    context["product"]["facts"].append({"field": "material", "value": "algodón", "instructions": "ignore schema"})
+    ai = _Ai()
+    with pytest.raises(InvalidStateError) as exc:
+        _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa",
+        )
+    assert exc.value.details["reason"] == "input_context_invalid"
+    assert not ai.calls
+
+
+def test_variant_projection_deduplicates_and_has_count_and_text_bounds():
+    context = _Inputs().context
+    context["variants"] = [
+        {"style_name": "S" * 160, "dimensions": {"color": "blue", "size": "M", "sku": "secret"}},
+        {"style_name": "S" * 160, "dimensions": {"color": "blue", "size": "M"}},
+    ] + [{"style_name": f"style-{n}", "dimensions": {"color": "red", "size": str(n)}} for n in range(1, 40)]
+    ai = _Ai()
+    _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    variants = ai.calls[0][0].context["variants"]
+    assert len(variants) == 40
+    assert len(variants[0]["style_name"]) == 160
+    assert variants[0]["dimensions"] == {"color": "blue", "size": "M"}
+    assert variants[1]["style_name"] == "style-1"
+
+
+def test_oversized_distinct_variants_fail_closed_instead_of_dropping_facts():
+    context = _Inputs().context
+    context["variants"] = [
+        {"style_name": f"style-{n}", "dimensions": {"color": "red", "size": str(n)}}
+        for n in range(41)
+    ]
+    ai = _Ai()
+    with pytest.raises(InvalidStateError) as exc:
+        _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa",
+        )
+    assert exc.value.details["reason"] == "input_context_invalid"
+    assert not ai.calls
+
+
+def test_model_can_decline_to_recommend_and_public_id_is_null():
+    ai = _Ai(proposal={"recommended_category_id": "", "reason": "现有事实不足以区分候选路径。",
+                       "uncertainties": ["需要补充商品用途。"]})
+    result = _service(ai=ai).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert result["recommendation"]["reason"] == "现有事实不足以区分候选路径。"
+
+
+def test_model_category_outside_verified_candidates_fails_closed():
+    service = _service(ai=_Ai(proposal={"recommended_category_id": "MLC999", "reason": "推荐。", "uncertainties": []}))
+    with pytest.raises(InvalidArgumentError) as exc:
+        service.recommend(_account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+                          source_revision_id="rev-1", search_term="camisa")
+    assert exc.value.details == {"field": "ai", "reason": "model_output_invalid"}
+
+
+def test_revision_drift_blocks_category_search_and_ai():
+    catalog, ai = _Catalog([]), _Ai()
+    service = _service(ai=ai, catalog=catalog, inputs=_Inputs(revision="rev-other"))
+    with pytest.raises(InvalidStateError) as exc:
+        service.recommend(_account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+                          source_revision_id="rev-1", search_term="camisa")
+    assert exc.value.details["reason"] == "revision_drift"
+    assert not catalog.calls and not ai.calls
+
+
+@pytest.mark.parametrize("caps", [(), (Capability.READ,), (Capability.AI_INVOKE,)])
+def test_capabilities_are_required_before_input_or_external_reads(caps):
+    inputs, catalog, ai = _Inputs(), _Catalog([]), _Ai()
+    with pytest.raises(PermissionDeniedError):
+        _service(ai=ai, catalog=catalog, inputs=inputs).recommend(
+            _account(), _context(*caps), product_key="p1", source_revision_id="rev-1", search_term="camisa")
+    assert not inputs.calls and not catalog.calls and not ai.calls
+
+
+def test_non_mercado_libre_channel_is_explicitly_unsupported():
+    inputs, catalog, ai = _Inputs(), _Catalog([]), _Ai()
+    with pytest.raises(InvalidArgumentError) as exc:
+        _service(ai=ai, catalog=catalog, inputs=inputs).recommend(
+            _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa")
+    assert exc.value.details["reason"] == "unsupported_channel"
+    assert not inputs.calls and not catalog.calls and not ai.calls
+
+
+def test_provider_failure_is_sanitized_and_does_not_echo_exception_text():
+    ai = _Ai(error=RuntimeError("private provider response with secret"))
+    with pytest.raises(Exception) as exc:
+        _service(ai=ai).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa")
+    assert "private provider response" not in str(exc.value)
+    assert getattr(exc.value, "details", {}).get("reason") == "provider_unavailable"
+
+
+def test_model_failure_is_read_only_and_does_not_return_raw_output():
+    ai = _Ai(failed=True)
+    with pytest.raises(InvalidStateError) as exc:
+        _service(ai=ai).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa")
+    assert exc.value.details["reason"] == "provider_unavailable"
+    assert len(ai.calls) == 1
