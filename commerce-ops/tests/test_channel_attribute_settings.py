@@ -13,9 +13,13 @@ from commerce_ops.cli.channel_attribute_settings import (
     CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION,
     CHANNEL_ATTRIBUTE_AI_TASK_TYPE,
     CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION,
+    CHANNEL_ATTRIBUTE_BOUND_P2_V2_PROMPT_VERSION,
     CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
+    CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE,
     CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION,
     CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION,
+    CHANNEL_ATTRIBUTE_P2_V2_PROMPT_VERSION,
+    CHANNEL_ATTRIBUTE_TEXT_V2_MODE,
     CHANNEL_ATTRIBUTE_TASK_TYPE,
     ChannelAttributeSettings,
     derive_channel_attribute_ai_profile,
@@ -78,6 +82,35 @@ def test_bound_vision_profile_uses_fixed_protocol_and_capabilities() -> None:
     assert profile.prompt_version == CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION
     assert profile.schema_version == CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION
     assert profile.model == "openai/gpt-6-luna"
+
+
+@pytest.mark.parametrize(
+    "mode,prompt_version,capabilities",
+    [
+        (CHANNEL_ATTRIBUTE_TEXT_V2_MODE, CHANNEL_ATTRIBUTE_P2_V2_PROMPT_VERSION,
+         frozenset({AiCapability.TEXT})),
+        (CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE, CHANNEL_ATTRIBUTE_BOUND_P2_V2_PROMPT_VERSION,
+         frozenset({AiCapability.TEXT, AiCapability.VISION})),
+    ],
+)
+def test_v2_context_modes_are_explicit_and_keep_their_version_pair(mode, prompt_version, capabilities):
+    settings = resolve_channel_attribute_settings({
+        CHANNEL_ATTRIBUTE_AI_MODE: mode,
+        CHANNEL_ATTRIBUTE_AI_MODEL: "openai/gpt-6-luna",
+    })
+    assert settings is not None and settings.prompt_version == prompt_version
+    profile = derive_channel_attribute_ai_profile(_base_profile(), settings)
+    assert profile.prompt_version == prompt_version
+    assert profile.capabilities == capabilities
+
+
+def test_v1_explicit_modes_keep_the_legacy_prompt_versions():
+    for mode, expected in (("text_p2", CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION),
+                           (CHANNEL_ATTRIBUTE_BOUND_VISION_MODE, CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION)):
+        settings = resolve_channel_attribute_settings({
+            CHANNEL_ATTRIBUTE_AI_MODE: mode, CHANNEL_ATTRIBUTE_AI_MODEL: "candidate-model",
+        })
+        assert settings is not None and settings.prompt_version == expected
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@
 ``text_p2`` 后，属性任务使用单独模型和固定的文本协议版本；provider、base URL、
 凭证引用与参数仍从已经校验的渠道 profile 继承；能力限定为 TEXT。
 ``bound_vision_p2`` 使用同一证据审批流程并追加经验证的绑定主图，能力为 TEXT + VISION。
+``text_p2_v2`` / ``bound_vision_p2_v2`` 显式启用受限上下文建议；缺省和既有 mode 仍为 v1。
 """
 
 from __future__ import annotations
@@ -22,10 +23,14 @@ __all__ = [
     "CHANNEL_ATTRIBUTE_AI_TASK_TYPE",
     "CHANNEL_ATTRIBUTE_TEXT_MODE",
     "CHANNEL_ATTRIBUTE_BOUND_VISION_MODE",
+    "CHANNEL_ATTRIBUTE_TEXT_V2_MODE",
+    "CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE",
     "CHANNEL_ATTRIBUTE_PROFILE_KEY",
     "CHANNEL_ATTRIBUTE_TASK_TYPE",
     "CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION",
     "CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION",
+    "CHANNEL_ATTRIBUTE_P2_V2_PROMPT_VERSION",
+    "CHANNEL_ATTRIBUTE_BOUND_P2_V2_PROMPT_VERSION",
     "CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION",
     "ChannelAttributeSettings",
     "resolve_channel_attribute_settings",
@@ -40,10 +45,14 @@ CHANNEL_ATTRIBUTE_AI_TASK_TYPE = "CHANNEL_ATTRIBUTE_AI_TASK_TYPE"
 
 CHANNEL_ATTRIBUTE_TEXT_MODE = "text_p2"
 CHANNEL_ATTRIBUTE_BOUND_VISION_MODE = "bound_vision_p2"
+CHANNEL_ATTRIBUTE_TEXT_V2_MODE = "text_p2_v2"
+CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE = "bound_vision_p2_v2"
 CHANNEL_ATTRIBUTE_PROFILE_KEY = "channel_optional_attributes_v1"
 CHANNEL_ATTRIBUTE_TASK_TYPE = "channel_optional_attribute_suggestion"
 CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION = "channel_attributes_p2_v1"
 CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION = "channel_attributes_bound_p2_v1"
+CHANNEL_ATTRIBUTE_P2_V2_PROMPT_VERSION = "channel_attributes_p2_v2"
+CHANNEL_ATTRIBUTE_BOUND_P2_V2_PROMPT_VERSION = "channel_attributes_bound_p2_v2"
 CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION = "channel_attributes_evidence_v1"
 
 _ENV_KEYS = (
@@ -86,7 +95,8 @@ def resolve_channel_attribute_settings(
         return None
 
     mode = values[CHANNEL_ATTRIBUTE_AI_MODE]
-    if mode not in (CHANNEL_ATTRIBUTE_TEXT_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_MODE):
+    if mode not in (CHANNEL_ATTRIBUTE_TEXT_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
+                    CHANNEL_ATTRIBUTE_TEXT_V2_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE):
         raise _configuration_error(CHANNEL_ATTRIBUTE_AI_MODE, "unsupported_mode")
     model = values[CHANNEL_ATTRIBUTE_AI_MODEL]
     if not isinstance(model, str) or not model.strip():
@@ -97,11 +107,7 @@ def resolve_channel_attribute_settings(
     if len(model) > 200 or any(ord(char) < 33 or ord(char) == 127 for char in model):
         raise _configuration_error(CHANNEL_ATTRIBUTE_AI_MODEL, "invalid_value")
 
-    prompt_version = (
-        CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION
-        if mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
-        else CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION
-    )
+    prompt_version = _prompt_version_for_mode(mode)
     fixed_values = (
         (CHANNEL_ATTRIBUTE_AI_PROMPT_VERSION, prompt_version),
         (CHANNEL_ATTRIBUTE_AI_SCHEMA_VERSION, CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION),
@@ -132,13 +138,10 @@ def derive_channel_attribute_ai_profile(
             "channel attribute profile settings are invalid",
             details={"field": "channel_attribute_settings", "reason": "dependency_invalid"},
         )
-    expected_prompt_version = (
-        CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION
-        if settings.mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
-        else CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION
-    )
+    expected_prompt_version = _prompt_version_for_mode(settings.mode)
     if (
-        settings.mode not in (CHANNEL_ATTRIBUTE_TEXT_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_MODE)
+        settings.mode not in (CHANNEL_ATTRIBUTE_TEXT_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
+                              CHANNEL_ATTRIBUTE_TEXT_V2_MODE, CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE)
         or settings.prompt_version != expected_prompt_version
         or settings.schema_version != CHANNEL_ATTRIBUTE_EVIDENCE_SCHEMA_VERSION
         or settings.task_type != CHANNEL_ATTRIBUTE_TASK_TYPE
@@ -158,7 +161,8 @@ def derive_channel_attribute_ai_profile(
             schema_version=settings.schema_version,
             capabilities=(
                 (AiCapability.TEXT, AiCapability.VISION)
-                if settings.mode == CHANNEL_ATTRIBUTE_BOUND_VISION_MODE
+                if settings.mode in (CHANNEL_ATTRIBUTE_BOUND_VISION_MODE,
+                                     CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE)
                 else (AiCapability.TEXT,)
             ),
             parameters=channel_profile.parameters,
@@ -178,3 +182,12 @@ def _configuration_error(env_key: str, reason: str) -> ConfigurationError:
         "渠道属性 AI Profile 配置无效",
         details={"field": "channel_attribute_settings", "env_key": env_key, "reason": reason},
     )
+
+
+def _prompt_version_for_mode(mode: str) -> str:
+    return {
+        CHANNEL_ATTRIBUTE_TEXT_MODE: CHANNEL_ATTRIBUTE_P2_PROMPT_VERSION,
+        CHANNEL_ATTRIBUTE_BOUND_VISION_MODE: CHANNEL_ATTRIBUTE_BOUND_P2_PROMPT_VERSION,
+        CHANNEL_ATTRIBUTE_TEXT_V2_MODE: CHANNEL_ATTRIBUTE_P2_V2_PROMPT_VERSION,
+        CHANNEL_ATTRIBUTE_BOUND_VISION_V2_MODE: CHANNEL_ATTRIBUTE_BOUND_P2_V2_PROMPT_VERSION,
+    }.get(mode, "")

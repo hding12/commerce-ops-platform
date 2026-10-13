@@ -119,6 +119,47 @@ class BoundProvider:
         }))
 
 
+class ContextInferenceProvider:
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, request, *, timeout_seconds):
+        self.calls.append((request, timeout_seconds))
+        context = request.context
+        ledger = context["evidence_ledger"]
+        context_rows = context.get("context_evidence", [])
+        product_rows = []
+        for item in context["request"]["product_attributes"]:
+            aid = item["attribute_id"]
+            direct = next((row for row in ledger if row["attribute_id"] == aid
+                           and row["scope"] == "product"), None)
+            if direct:
+                product_rows.append({"attribute_id": aid, "value": direct["value_or_span"],
+                    "evidence_ids": [direct["evidence_id"]], "confidence": "high",
+                    "state": "suggested", "blank_reason": ""})
+                continue
+            context_row = next((row for row in context_rows if any(
+                target["attribute_id"] == aid and target["scope"] == "product"
+                and target["variant_key"] == "" for target in row["eligible_targets"])), None)
+            if context_row:
+                value = next((candidate for candidate in item["domain"]
+                              if candidate.casefold() in context_row["value"].casefold()),
+                             item["domain"][0])
+                product_rows.append({"attribute_id": aid, "value": value,
+                    "evidence_ids": [context_row["evidence_id"]], "confidence": "medium",
+                    "state": "suggested", "blank_reason": ""})
+            else:
+                product_rows.append({"attribute_id": aid, "value": "", "evidence_ids": [],
+                    "confidence": "none", "state": "blank", "blank_reason": "no_evidence"})
+        variant_rows = [{"attribute_id": item["attribute_id"], "variant_key": item["variant_key"],
+            "value": "", "evidence_ids": [], "confidence": "none", "state": "blank",
+            "blank_reason": "no_evidence"} for item in context["request"]["variant_attributes"]]
+        return ProviderTextResponse(raw_text=json.dumps({
+            "schema_version": "attribute-advisory.v1", "product_attributes": product_rows,
+            "variant_attributes": variant_rows, "conflicts": [],
+        }))
+
+
 def _harness(source="Mujer"):
     base = _snapshot(context={
         "product": {"product_key": "p-1", "facts": []}, "variants": [],
@@ -537,28 +578,256 @@ def _bound_harness(attributes, *, source="Mujer", first_color="Rojo"):
 def test_bound_mode_sends_only_supported_visual_candidates_and_approved_short_text():
     h, _inputs, context = _bound_harness((
         CategoryAttribute("GENDER", required=True),
+        CategoryAttribute("MAIN_MATERIAL", required=True),
+        CategoryAttribute("COMPOSITION", required=True),
         CategoryAttribute("COLOR", allow_variations=True, domain=("Rojo", "Azul")),
         CategoryAttribute("PATTERN", allow_variations=True, value_type="string", allow_custom_value=True),
-        CategoryAttribute("BRAND"), CategoryAttribute("MATERIAL"),
-    ), source="Mujer; precio $999")
+        CategoryAttribute("BRAND", required=True),
+    ), source="Mujer;材质：棉;成分：聚酯; precio $999")
     preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
     assert preview["mode"] == "bound_vision"
     assert preview["visual_status"] == "ready" and preview["image_count"] == 2
-    gender = next(item["evidence_id"] for item in preview["claims"]
-                  if item["attribute_id"] == "GENDER")
+    assert {(item["attribute_id"], item["value"]) for item in preview["claims"]} == {
+        ("GENDER", "Mujer"), ("MAIN_MATERIAL", "Algodón"), ("COMPOSITION", "Poliéster"),
+    }
+    approved = tuple(item["evidence_id"] for item in preview["claims"])
     result = h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
         category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
-        approved_evidence_ids=(gender,))
+        approved_evidence_ids=approved)
     assert dict(result.attributes)["GENDER"] == "Mujer"
+    assert dict(result.attributes)["MAIN_MATERIAL"] == "Algodón"
+    assert dict(result.attributes)["COMPOSITION"] == "Poliéster"
     assert dict(dict(result.variant_attributes)["v-1"])["PATTERN"] == "Rayas"
     request = h.provider.calls[0][0]
     serialized = json.dumps(request.context, ensure_ascii=False)
     assert "source_description" not in serialized and "precio" not in serialized
     assert "style-secret" not in serialized and "p-1" not in serialized
-    assert all(item["attribute_id"] not in {"BRAND", "MATERIAL"}
+    assert all(item["attribute_id"] not in {"BRAND", "MAIN_MATERIAL", "COMPOSITION"}
                for item in request.context["visual_evidence"])
+    assert {item["attribute_id"] for item in request.context["request"]["product_attributes"]} == {
+        "GENDER", "MAIN_MATERIAL", "COMPOSITION",
+    }
     assert "图片均不随请求发送" not in request.prompt
     assert len(request.media) == 2
+
+
+def test_v2_context_inference_is_scoped_reviewed_and_keeps_unknown_required_blank():
+    from commerce_ops.application.channel.attribute_advisory import CONTEXT_TEXT_PROMPT
+
+    h, inputs, context, _ = _harness("SOURCE_DESC_PRIVATE_9f")
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Mujer polera",
+                        "facts": [{"field": "funcion", "value": "Entrenamiento"}]},
+            "variants": [],
+        }, media=(), source_description="SOURCE_DESC_PRIVATE_9f",
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True, domain=("Mujer", "Hombre")),
+        CategoryAttribute("GARMENT_TYPE", required=True, domain=("Polera", "Pantalón")),
+        CategoryAttribute("PURPOSE", required=True, domain=("Entrenamiento", "Casual")),
+        CategoryAttribute("FIT", required=True, domain=("Regular", "Slim")),
+        CategoryAttribute("BARCODE", required=True, domain=("x",)),
+        CategoryAttribute("CERTIFICATION", required=True, domain=("x",)),
+        CategoryAttribute("HEIGHT", required=True, value_type="number"),
+        CategoryAttribute("MATERIAL_VISUAL", required=True, domain=("Algodón",)),
+        CategoryAttribute("UNKNOWN_REQUIRED", required=True, domain=("x",)),
+        CategoryAttribute("MAIN_MATERIAL", required=True, domain=("Algodón",)),
+    )
+    provider = ContextInferenceProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    assert dict(result.attributes) == {
+        "GENDER": "Mujer", "GARMENT_TYPE": "Polera", "PURPOSE": "Entrenamiento",
+    }
+    assert result.review_required_attributes == ("GENDER", "GARMENT_TYPE", "PURPOSE")
+    public = result.to_public()
+    assert public["review_required_attributes"] == ["GENDER", "GARMENT_TYPE", "PURPOSE"]
+    assert public["prompt_revision"] == "channel_attributes_p2_v2"
+    assert dict(result.unfilled_attributes)["UNKNOWN_REQUIRED"] == "no_evidence"
+    assert dict(result.unfilled_attributes)["HEIGHT"] == "schema_mismatch"
+    assert dict(result.unfilled_attributes)["MATERIAL_VISUAL"] == "no_evidence"
+    request = provider.calls[0][0]
+    assert request.prompt == CONTEXT_TEXT_PROMPT
+    assert "SOURCE_DESC_PRIVATE_9f" not in json.dumps(request.context)
+    assert {item["attribute_id"] for item in request.context["request"]["product_attributes"]} == {
+        "GENDER", "GARMENT_TYPE", "PURPOSE",
+    }
+    assert all(target["attribute_id"] not in {"FIT", "BARCODE", "CERTIFICATION",
+                                                "HEIGHT", "MAIN_MATERIAL"}
+               for ref in request.context["context_evidence"]
+               for target in ref["eligible_targets"])
+
+
+def test_v2_out_of_domain_value_blanks_only_that_attribute():
+    class OneBadValueProvider(ContextInferenceProvider):
+        def complete(self, request, *, timeout_seconds):
+            response = super().complete(request, timeout_seconds=timeout_seconds)
+            payload = json.loads(response.raw_text)
+            gender = next(row for row in payload["product_attributes"]
+                          if row["attribute_id"] == "GENDER")
+            gender["value"] = "No pertenece al dominio"
+            return ProviderTextResponse(raw_text=json.dumps(payload))
+
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Mujer polera",
+                        "facts": [{"field": "funcion", "value": "Entrenamiento"}]},
+            "variants": [],
+        }, media=(), source_description=None,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True, domain=("Mujer", "Hombre")),
+        CategoryAttribute("PURPOSE", required=True, domain=("Entrenamiento", "Casual")),
+    )
+    provider = OneBadValueProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert dict(result.attributes) == {"PURPOSE": "Entrenamiento"}
+    assert dict(result.unfilled_attributes)["GENDER"] == "schema_mismatch"
+    assert result.review_required_attributes == ("PURPOSE",)
+
+
+def test_v2_bound_prompt_replaces_legacy_context_restrictions():
+    from commerce_ops.application.channel.attribute_advisory import CONTEXT_BOUND_PROMPT
+
+    assert "视觉限制：仅可依据 visual_evidence" in CONTEXT_BOUND_PROMPT
+    assert "medium 表示单一无歧义语义规范化" not in CONTEXT_BOUND_PROMPT
+    assert "除独立列出的 context_evidence 外，其他来源状态 unknown 或 confirmed=false 的派生事实不能单独支撑非空值。" \
+        in CONTEXT_BOUND_PROMPT
+    assert "受限上下文推断" in CONTEXT_BOUND_PROMPT
+
+
+def test_v2_request_includes_required_metadata_for_product_and_variant_targets():
+    h, _inputs, context = _bound_harness((
+        CategoryAttribute("GENDER", required=True, conditional_required=True,
+                          domain=("Mujer", "Hombre")),
+        CategoryAttribute("COLOR", required=True, conditional_required=True,
+                          allow_variations=True, domain=("Rojo", "Azul")),
+    ), source=None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_bound_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    request = h.provider.calls[0][0].context["request"]
+    product_gender = next(row for row in request["product_attributes"]
+                          if row["attribute_id"] == "GENDER")
+    variant_color = next(row for row in request["variant_attributes"]
+                         if row["attribute_id"] == "COLOR")
+    assert product_gender["required"] is True
+    assert product_gender["conditional_required"] is True
+    assert variant_color["required"] is True
+    assert variant_color["conditional_required"] is True
+
+
+def test_direct_material_fact_maps_by_schema_and_wins_over_context_inference():
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Mujer algodón polera",
+                        "facts": [
+                            {"field": "gender", "value": "Hombre"},
+                            {"field": "material", "value": "Poliéster"},
+                            {"field": "composition", "value": "Algodón"},
+                        ]},
+            "variants": [],
+        }, media=(), source_description=None,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True, domain=("Mujer", "Hombre")),
+        CategoryAttribute("MAIN_MATERIAL", required=True, domain=("Algodón", "Poliéster")),
+        CategoryAttribute("COMPOSITION", required=True, domain=("Algodón", "Poliéster")),
+    )
+    provider = ContextInferenceProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert preview["claims"] == []
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    assert dict(result.attributes) == {
+        "GENDER": "Hombre", "MAIN_MATERIAL": "Poliéster", "COMPOSITION": "Algodón",
+    }
+    assert result.review_required_attributes == ()
+    rows = provider.calls[0][0].context["evidence_ledger"]
+    assert {(row["attribute_id"], row["value_or_span"]) for row in rows} == {
+        ("GENDER", "Hombre"), ("MAIN_MATERIAL", "Poliéster"),
+        ("COMPOSITION", "Algodón"),
+    }
+    assert not provider.calls[0][0].context["context_evidence"]
+
+
+def test_direct_legal_numeric_fact_is_requested_without_unit_invention():
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Medida", "facts": [
+                {"field": "HEIGHT", "value": "12.5"},
+            ]},
+            "variants": [],
+        }, media=(), source_description=None,
+    )
+    h.catalog.attributes = (CategoryAttribute(
+        "HEIGHT", required=True, value_type="number", domain=("12.5",)),)
+    provider = ContextInferenceProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    assert dict(result.attributes) == {"HEIGHT": "12.5"}
+    assert result.review_required_attributes == ()
+    row = provider.calls[0][0].context["evidence_ledger"][0]
+    assert row["attribute_id"] == "HEIGHT" and row["value_or_span"] == "12.5"
+
+
+def test_material_schema_prefers_explicit_material_id_when_both_material_fields_exist():
+    h, inputs, context, _ = _harness("材质：棉")
+    h.catalog.attributes = (
+        CategoryAttribute("MATERIAL"), CategoryAttribute("MAIN_MATERIAL"),
+        CategoryAttribute("COMPOSITION"),
+    )
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    assert [claim["attribute_id"] for claim in preview["claims"]] == ["MATERIAL"]
 
 
 def test_bound_existing_color_text_does_not_block_pattern_image_evidence():

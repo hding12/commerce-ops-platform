@@ -17,6 +17,8 @@ _BAD: Final[re.Pattern[str]] = re.compile(
     r"contacto|contact|email|correo|order|pedido|buyer|comprador|token|secret|"
     r"password|credential|api[_ -]?key|cuenta|account)\b|[$€£]|价格|库存|账号|链接|凭证|订单|买家|成本|联系人|促销|折扣)"
 )
+_INTEGER_RE: Final[re.Pattern[str]] = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
+_DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MATERIALS: Final[dict[str, str]] = {
     "algodon": "Algodón", "algodón": "Algodón", "cotton": "Algodón", "棉": "Algodón",
     "poliester": "Poliéster", "poliéster": "Poliéster", "polyester": "Poliéster",
@@ -39,7 +41,7 @@ _CLAIM_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], Mapping[str, str]], ...
     ("GENDER", re.compile(r"^(?:género|genero|gender|sexo)\s*[:：]\s*(.{1,24})$", re.I), _GENDERS),
     ("GENDER", re.compile(r"^(mujer|femenino|women|woman|女款|hombre|masculino|men|man|男款|unisex|中性)$", re.I), _GENDERS),
     ("MATERIAL", re.compile(r"^(?:material|材质)\s*[:：]\s*(.{1,32})$", re.I), _MATERIALS),
-    ("COMPOSITION", re.compile(r"^(?:composición|composicion|composition)\s*[:：]\s*(.{1,32})$", re.I), _MATERIALS),
+    ("COMPOSITION", re.compile(r"^(?:composición|composicion|composition|成分)\s*[:：]\s*(.{1,32})$", re.I), _MATERIALS),
     ("COLOR", re.compile(r"^(?:color|colour|颜色)\s*[:：]?\s*(.{1,24})$", re.I), _COLORS),
     ("SIZE", re.compile(r"^(?:talla|size)\s*[:：]\s*([A-Z0-9][A-Z0-9 /-]{0,12})$", re.I), {}),
 )
@@ -97,7 +99,7 @@ def _safe_fact_value(attribute_id: str, value: object) -> str | None:
     if not isinstance(value, str) or not value or len(value) > 32 or _BAD.search(value):
         return None
     candidate = value.strip()
-    if attribute_id in {"MATERIAL", "COMPOSITION"}:
+    if attribute_id in {"MATERIAL", "MAIN_MATERIAL", "COMPOSITION"}:
         return _MATERIALS.get(candidate.casefold())
     if attribute_id == "GENDER":
         return _GENDERS.get(candidate.casefold())
@@ -110,14 +112,23 @@ def _safe_fact_value(attribute_id: str, value: object) -> str | None:
     return None
 
 
+def _safe_numeric_value(value: object, value_type: str) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 32 or _BAD.search(value):
+        return None
+    candidate = value.strip()
+    pattern = _INTEGER_RE if value_type == "integer" else _DECIMAL_RE
+    return candidate if pattern.fullmatch(candidate) else None
+
+
 def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
-           category_id: str) -> list[EvidenceClaim]:
+           category_id: str, material_attribute_id: str = "MATERIAL",
+           numeric_attribute_types: Mapping[str, str] | None = None) -> list[EvidenceClaim]:
     product = context.get("product")
     raw_facts = product.get("facts") if isinstance(product, Mapping) else None
     if isinstance(raw_facts, (str, bytes)) or not isinstance(raw_facts, Sequence):
         return []
     field_map = {
-        "material": "MATERIAL", "composition": "COMPOSITION", "gender": "GENDER",
+        "material": material_attribute_id, "composition": "COMPOSITION", "gender": "GENDER",
         "target_gender": "GENDER",
         "color": "COLOR", "colour": "COLOR", "units_per_pack": "UNITS_PER_PACK",
     }
@@ -127,9 +138,16 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
             continue
         field = fact.get("field")
         attribute_id = field_map.get(field.casefold()) if isinstance(field, str) else None
+        numeric_type = None
+        if attribute_id is None and isinstance(field, str):
+            normalized_field = field.upper()
+            numeric_type = (numeric_attribute_types or {}).get(normalized_field)
+            if numeric_type is not None:
+                attribute_id = normalized_field
         if attribute_id is None:
             continue
-        value = _safe_fact_value(attribute_id, fact.get("value"))
+        value = (_safe_numeric_value(fact.get("value"), numeric_type)
+                 if numeric_type is not None else _safe_fact_value(attribute_id, fact.get("value")))
         if value is not None:
             result.append(_claim(attribute_id, value, product_key=product_key, revision=revision,
                                  category_id=category_id, source_type="current_attribute"))
@@ -158,10 +176,14 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
 def build_evidence_preview(*, source_description: str | None, product_key: str,
                            source_revision_id: str, category_id: str,
                            context: Mapping[str, Any] | None = None,
-                           binding: object = None, issued_at: int = 0) -> EvidencePreview:
+                           binding: object = None, issued_at: int = 0,
+                           material_attribute_id: str = "MATERIAL",
+                           numeric_attribute_types: Mapping[str, str] | None = None) -> EvidencePreview:
     """固定字段映射 + 有限语法解析；不把来源正文放入 EvidencePreview。"""
     claims = _facts(context or {}, product_key=product_key,
-                    revision=source_revision_id, category_id=category_id)
+                    revision=source_revision_id, category_id=category_id,
+                    material_attribute_id=material_attribute_id,
+                    numeric_attribute_types=numeric_attribute_types)
     excluded = 0
     if source_description is not None:
         if not isinstance(source_description, str):
@@ -194,7 +216,9 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
                     normalized = normalized.upper()
                 # This allowlist accepts a sale-pack count only in the explicit phrase.
                 if normalized:
-                    claims.append(_claim(attribute_id, normalized, product_key=product_key,
+                    claim_attribute_id = (material_attribute_id
+                                          if attribute_id == "MATERIAL" else attribute_id)
+                    claims.append(_claim(claim_attribute_id, normalized, product_key=product_key,
                                          revision=source_revision_id, category_id=category_id,
                                          source_type="user_original", span=(start, start + len(raw))))
                     match_found = True
@@ -223,7 +247,9 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
                         if value:
                             normalized_claims.append((attribute_id, value))
                 for attribute_id, value in normalized_claims:
-                    claims.append(_claim(attribute_id, value, product_key=product_key,
+                    claim_attribute_id = (material_attribute_id
+                                          if attribute_id == "MATERIAL" else attribute_id)
+                    claims.append(_claim(claim_attribute_id, value, product_key=product_key,
                                          revision=source_revision_id, category_id=category_id,
                                          source_type="user_original", span=(start, start + len(raw))))
                 match_found = bool(normalized_claims)

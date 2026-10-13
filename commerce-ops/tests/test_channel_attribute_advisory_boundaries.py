@@ -2,6 +2,7 @@
 import pytest
 from commerce_ops.application.channel.adapter import CategoryAttribute
 from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
 from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
 from commerce_ops.application.contracts import InvalidArgumentError
 
@@ -122,3 +123,27 @@ def test_visual_refs_cannot_support_gender_or_override_same_subject_text():
         parse_advisory_output(data, product_attributes=[], variant_attributes=attrs,
             variant_keys=["v1"], claims=[claim("e-text", "Flores", "v1", "PATTERN")],
             visual_evidence={"ve_pattern_v1": ("PATTERN", "variant", "v1")})
+
+
+def test_product_context_evidence_cannot_be_reused_for_variant_target():
+    context_ref = AttributeContextEvidence(
+        evidence_id="cx_product_title", source_type="product_name", source_field="product_name",
+        source_scope="product", source_variant_key=None, value="Mujer polera",
+        eligible_targets=(("GENDER", "product", None),),
+    )
+    proposal = payload(
+        products=[dict(attribute_id="GENDER", value="", evidence_ids=[], confidence="none",
+                       state="blank", blank_reason="no_evidence")],
+        variants=[dict(attribute_id="GENDER", variant_key="v1", value="Mujer",
+                        evidence_ids=[context_ref.evidence_id], confidence="medium",
+                        state="suggested", blank_reason="")],
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        parse_advisory_output(
+            proposal, product_attributes=(CategoryAttribute("GENDER", domain=("Mujer", "Hombre")),),
+            variant_attributes=(CategoryAttribute("GENDER", allow_variations=True,
+                                                  domain=("Mujer", "Hombre")),),
+            variant_keys=("v1",), claims=(), variant_allowed_by_key={"v1": ("GENDER",)},
+            context_evidence={context_ref.evidence_id: context_ref},
+        )
+    assert exc.value.details["reason"] == "evidence_scope_mismatch"

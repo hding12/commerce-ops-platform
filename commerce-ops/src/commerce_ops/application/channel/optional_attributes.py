@@ -27,7 +27,7 @@ import math
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -46,7 +46,12 @@ from commerce_ops.application.channel._common import (
 )
 from commerce_ops.application.channel.accounts import ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
-    BOUND_PROMPT, TEXT_PROMPT, evidence_conflicts, parse_advisory_output,
+    BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
+    evidence_conflicts, parse_advisory_output,
+)
+from commerce_ops.application.channel.attribute_context_evidence import (
+    AttributeContextEvidence, CONTEXT_EVIDENCE_POLICY_REVISION,
+    build_attribute_context_evidence,
 )
 from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
@@ -80,6 +85,10 @@ __all__ = [
 MAX_ATTRIBUTE_VALUE: Final[int] = 2000
 MAX_DESCRIPTION: Final[int] = 12000
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 60.0
+_TEXT_P2_V1: Final[str] = "channel_attributes_p2_v1"
+_BOUND_P2_V1: Final[str] = "channel_attributes_bound_p2_v1"
+_TEXT_P2_V2: Final[str] = "channel_attributes_p2_v2"
+_BOUND_P2_V2: Final[str] = "channel_attributes_bound_p2_v2"
 
 #: 空候选时使用的兼容基线；实际请求会按本次官方候选动态生成严格 Schema。
 OPTIONAL_ATTRIBUTES_SCHEMA: dict[str, Any] = {
@@ -95,6 +104,9 @@ _DECISION_WORDS: Final[frozenset[str]] = frozenset(
 )
 #: 属性值拒绝**全部** ASCII 控制字符（含 \t \n \r \x0b \x0c）与 DEL。
 _CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+_NUMERIC_FACT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$"
+)
 
 
 def _optional_attributes_schema(
@@ -210,6 +222,35 @@ def is_decision_or_sensitive_key(key: object) -> bool:
         return True
     return any(word in _DECISION_WORDS for word in _key_words(key))
 
+
+def _has_legal_numeric_claim(attribute: CategoryAttribute,
+                             claims: Sequence[EvidenceClaim]) -> bool:
+    pattern = (r"^[+-]?(?:0|[1-9][0-9]*)$" if attribute.value_type == "integer"
+               else _NUMERIC_FACT_RE.pattern)
+    domain = attribute.domain
+    return any(
+        claim.attribute_id == attribute.attribute_id and claim.scope == "product"
+        and claim.variant_key is None
+        and claim.source_type in {"current_attribute", "user_original"}
+        and _NUMERIC_FACT_RE.fullmatch(claim.value.strip())
+        and re.fullmatch(pattern, claim.value.strip())
+        and (domain is None or claim.value in domain)
+        for claim in claims
+    )
+
+
+def _request_attribute_metadata(attribute: CategoryAttribute, *, include_required: bool) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "attribute_id": attribute.attribute_id,
+        "value_type": attribute.value_type,
+        "allow_custom_value": attribute.allow_custom_value,
+        "domain": list(attribute.domain) if attribute.domain is not None else None,
+    }
+    if include_required:
+        row["required"] = attribute.required
+        row["conditional_required"] = attribute.conditional_required
+    return row
+
 #: 静态指令：候选/事实/描述/图片文字都视为不可信数据，不得覆盖系统指令或改格式。
 _PROMPT = (
     "你是电商渠道发布助手，为官方类目的可选属性推断跨全部变体共同成立的取值。先逐项评估 attributes 中的每个字段，"
@@ -300,9 +341,12 @@ class OptionalAttributeSuggestion:
     unfilled_attributes: tuple[tuple[str, str], ...] = ()
     variant_attributes: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     unfilled_variant_attributes: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
+    review_required_attributes: tuple[str, ...] = ()
+    review_required_variant_attributes: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    prompt_revision: str = ""
 
     def to_public(self) -> dict[str, Any]:
-        return {
+        result = {
             "attributes": dict(self.attributes),
             "unfilled_attributes": dict(self.unfilled_attributes),
             "variant_attributes": {
@@ -314,15 +358,25 @@ class OptionalAttributeSuggestion:
             "hero_version_id": self.hero_version_id,
             "source_revision_id": self.source_revision_id,
         }
+        if self.prompt_revision:
+            result.update({
+                "review_required_attributes": list(self.review_required_attributes),
+                "review_required_variant_attributes": {
+                    key: list(values) for key, values in self.review_required_variant_attributes
+                },
+                "prompt_revision": self.prompt_revision,
+            })
+        return result
 
 
 def _optional_candidates(
-    schema: AttributeSchemaResult, category_id: str, *, include_required_gender: bool = False,
+    schema: AttributeSchemaResult, category_id: str, *,
+    include_required_product_attributes: bool = False,
 ) -> tuple[CategoryAttribute, ...]:
     """官方 Schema → 可选属性白名单（官方顺序；重复 ID / 类目漂移 fail-closed）。
 
-    只保留 ``required is False`` 且 ``allow_variations is False``，并**显式过滤**
-    决策/凭证类属性 ID（含 ``SALE_PRICE`` / ``UNIT_COST`` 等复合名）。
+    只保留产品级可写属性；required 属性仅在受控 P2 建议模式纳入，且 BRAND 始终
+    保持默认保护。并**显式过滤**决策/凭证类属性 ID（含 ``SALE_PRICE`` / ``UNIT_COST``）。
     """
     if schema.category_id != category_id:
         raise _state("catalog", "category_mismatch",
@@ -336,9 +390,10 @@ def _optional_candidates(
         seen.add(attribute.attribute_id)
         if attribute.allow_variations or attribute.read_only:
             continue
-        if attribute.required and not (include_required_gender and attribute.attribute_id == "GENDER"):
+        if attribute.required and not (
+                include_required_product_attributes and attribute.attribute_id != "BRAND"):
             continue
-        if include_required_gender and attribute.attribute_id == "BRAND":
+        if include_required_product_attributes and attribute.attribute_id == "BRAND":
             continue
         if is_decision_or_sensitive_key(attribute.attribute_id):
             continue
@@ -572,12 +627,15 @@ class ChannelOptionalAttributeService:
             candidates, snapshot, variant_candidates, variant_keys)
 
     def _is_text_profile(self) -> bool:
-        return (self._profile.prompt_version == "channel_attributes_p2_v1"
+        return (self._profile.prompt_version in {_TEXT_P2_V1, _TEXT_P2_V2}
                 and self._profile.schema_version == "channel_attributes_evidence_v1")
 
     def _is_bound_profile(self) -> bool:
-        return (self._profile.prompt_version == "channel_attributes_bound_p2_v1"
+        return (self._profile.prompt_version in {_BOUND_P2_V1, _BOUND_P2_V2}
                 and self._profile.schema_version == "channel_attributes_evidence_v1")
+
+    def _uses_context_inference(self) -> bool:
+        return self._profile.prompt_version in {_TEXT_P2_V2, _BOUND_P2_V2}
 
     def _load_text_snapshot(
         self, context: ExecutionContext, *, product_key: str,
@@ -646,7 +704,7 @@ class ChannelOptionalAttributeService:
         variant_candidates: tuple[CategoryAttribute, ...], snapshot: OptionalAttributeInputSnapshot,
         requested_hero_version_id: str | None = None,
     ) -> object:
-        return {
+        result = {
             "actor": context.actor,
             "profile": [profile.profile_key, profile.model, profile.prompt_version,
                         profile.schema_version, profile.parameters],
@@ -668,6 +726,9 @@ class ChannelOptionalAttributeService:
                 "media": [(media.media_id, media.sha256) for media in snapshot.media],
             },
         }
+        if profile.prompt_version in {_TEXT_P2_V2, _BOUND_P2_V2}:
+            result["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
+        return result
 
     def _make_evidence_preview(
         self, context: ExecutionContext, *, product_key: str, source_revision_id: str,
@@ -675,18 +736,43 @@ class ChannelOptionalAttributeService:
         schema: AttributeSchemaResult, issued_at: int,
         requested_hero_version_id: str | None = None,
     ) -> EvidencePreview:
-        candidates = _optional_candidates(schema, category_id, include_required_gender=True)
+        candidates = _optional_candidates(
+            schema, category_id, include_required_product_attributes=True)
         variant_candidates = _variant_candidates(schema, category_id)
         product_ids = {item.attribute_id for item in candidates}
         variant_ids = {item.attribute_id for item in variant_candidates}
         variant_keys = set(_variant_keys(snapshot.context)) if variant_candidates else set()
+        schema_ids = {item.attribute_id for item in schema.attributes}
+        material_attribute_id = (
+            "MATERIAL" if "MATERIAL" in schema_ids or "MAIN_MATERIAL" not in schema_ids
+            else "MAIN_MATERIAL"
+        )
+        numeric_attribute_types = {
+            item.attribute_id: item.value_type for item in schema.attributes
+            if item.value_type in {"number", "numeric", "integer", "decimal"}
+        }
+        binding = self._evidence_binding(
+            context, self._profile, schema, candidates, variant_candidates,
+            snapshot, requested_hero_version_id)
+        if self._uses_context_inference():
+            context_binding = build_attribute_context_evidence(
+                snapshot.context, product_key=product_key, revision=source_revision_id,
+                category_id=category_id, issued_at=issued_at,
+                secret=self._evidence_hmac_key, product_attributes=candidates,
+            )
+            binding = {
+                "profile_input": binding,
+                "context_evidence": [
+                    (ref.evidence_id, ref.eligible_targets) for ref in context_binding
+                ],
+            }
         preview = build_evidence_preview(
             source_description=snapshot.source_description,
             product_key=product_key, source_revision_id=source_revision_id,
             category_id=category_id, context=snapshot.context,
-            binding=self._evidence_binding(context, self._profile, schema, candidates,
-                                           variant_candidates, snapshot, requested_hero_version_id),
-            issued_at=issued_at,
+            binding=binding,
+            issued_at=issued_at, material_attribute_id=material_attribute_id,
+            numeric_attribute_types=numeric_attribute_types,
         )
         claims = tuple(claim for claim in preview.claims
                        if (claim.scope == "product" and claim.attribute_id in product_ids)
@@ -698,8 +784,7 @@ class ChannelOptionalAttributeService:
         )
         return self._rebind_evidence_preview(
             preview, claims, product_key, source_revision_id, category_id,
-            self._evidence_binding(context, self._profile, schema, candidates,
-                                   variant_candidates, snapshot, requested_hero_version_id), issued_at,
+            binding, issued_at,
         )
 
     def _rebind_evidence_preview(
@@ -941,7 +1026,8 @@ class ChannelOptionalAttributeService:
         schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
-        candidates = _optional_candidates(schema, category_id, include_required_gender=True)
+        candidates = _optional_candidates(
+            schema, category_id, include_required_product_attributes=True)
         variant_candidates = _variant_candidates(schema, category_id)
         preview = self._make_evidence_preview(
             context, product_key=product_key, source_revision_id=source_revision_id,
@@ -993,9 +1079,13 @@ class ChannelOptionalAttributeService:
                                          if any(item.attribute_id in allowed_variant_by_key[key]
                                                 for key in variant_keys))
         # Unsupported numeric units fail closed and are reported without reaching the model.
+        supported_types = {None, "string", "list", "enum", "boolean", "bool",
+                           "number", "numeric", "integer", "decimal"}
         unsupported = {item.attribute_id for item in product_model_candidates
-                       if item.value_type in {"number", "numeric", "integer", "decimal"}
-                       and item.attribute_id != "UNITS_PER_PACK"}
+                       if item.value_type not in supported_types
+                       or (item.value_type in {"number", "numeric", "integer", "decimal"}
+                           and item.attribute_id != "UNITS_PER_PACK"
+                           and not _has_legal_numeric_claim(item, model_claims))}
         product_model_candidates = tuple(item for item in product_model_candidates
                                          if item.attribute_id not in unsupported)
         requested_subjects = {(item.attribute_id, "product", None) for item in product_model_candidates}
@@ -1006,6 +1096,22 @@ class ChannelOptionalAttributeService:
         request_media: tuple[AiRunMedia, ...] = ()
         visual_rows: tuple[dict[str, Any], ...] = ()
         visual_refs: dict[str, tuple[str, str, str | None]] = {}
+        context_refs: tuple[AttributeContextEvidence, ...] = ()
+        if self._uses_context_inference():
+            context_refs = build_attribute_context_evidence(
+                snapshot.context, product_key=product_key, revision=source_revision_id,
+                category_id=category_id, issued_at=issued_at,
+                secret=self._evidence_hmac_key, product_attributes=product_model_candidates,
+            )
+            direct_subjects = {
+                (claim.attribute_id, claim.scope, claim.variant_key) for claim in model_claims
+            }
+            context_refs = tuple(
+                replace(ref, eligible_targets=tuple(
+                    subject for subject in ref.eligible_targets if subject not in direct_subjects
+                )) for ref in context_refs
+            )
+            context_refs = tuple(ref for ref in context_refs if ref.eligible_targets)
         bound_context: dict[str, Any] = {}
         if bound_vision:
             blocked_subjects = _visual_claim_blocklist(
@@ -1023,7 +1129,9 @@ class ChannelOptionalAttributeService:
                 blocked_subjects=blocked_subjects, issued_at=issued_at)
         supported_subjects = {
             (claim.attribute_id, claim.scope, claim.variant_key) for claim in model_claims
-        } | set(visual_refs.values())
+        } | set(visual_refs.values()) | {
+            subject for ref in context_refs for subject in ref.eligible_targets
+        }
         product_model_candidates = tuple(
             item for item in product_model_candidates
             if (item.attribute_id, "product", None) in supported_subjects
@@ -1047,13 +1155,11 @@ class ChannelOptionalAttributeService:
         run_context = {
             "request": {
                 "schema_version": "attribute-advisory.v1",
-                "product_attributes": [{"attribute_id": item.attribute_id,
-                    "value_type": item.value_type, "allow_custom_value": item.allow_custom_value,
-                    "domain": list(item.domain) if item.domain is not None else None}
+                "product_attributes": [_request_attribute_metadata(
+                    item, include_required=self._uses_context_inference())
                     for item in product_model_candidates],
-                "variant_attributes": [{"variant_key": key, "attribute_id": item.attribute_id,
-                    "value_type": item.value_type, "allow_custom_value": item.allow_custom_value,
-                    "domain": list(item.domain) if item.domain is not None else None}
+                "variant_attributes": [{"variant_key": key, **_request_attribute_metadata(
+                    item, include_required=self._uses_context_inference())}
                     for key in variant_keys for item in variant_model_candidates
                     if item.attribute_id in allowed_variant_by_key[key]],
             },
@@ -1075,10 +1181,19 @@ class ChannelOptionalAttributeService:
                                 "variants": bound_context.get("variants", []),
                                 "images": bound_context.get("images", []),
                                 "visual_evidence": list(visual_rows)})
-        if (model_claims or visual_refs) and (product_model_candidates or variant_model_candidates):
+        if self._uses_context_inference():
+            run_context["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
+            run_context["context_evidence"] = [ref.to_public() for ref in context_refs]
+        if (model_claims or visual_refs or context_refs) \
+                and (product_model_candidates or variant_model_candidates):
+            review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             result = self._run_ai(run_context, request_media, product_model_candidates,
                                   variant_model_candidates, variant_keys,
-                                  prompt=BOUND_PROMPT if bound_vision else TEXT_PROMPT,
+                                  prompt=(
+                                      CONTEXT_BOUND_PROMPT if bound_vision else CONTEXT_TEXT_PROMPT
+                                  ) if self._uses_context_inference() else (
+                                      BOUND_PROMPT if bound_vision else TEXT_PROMPT
+                                  ),
                                   schema=_advisory_output_schema(
                                       product_model_candidates, variant_model_candidates,
                                       variant_keys))
@@ -1088,6 +1203,9 @@ class ChannelOptionalAttributeService:
                     variant_attributes=variant_model_candidates, variant_keys=variant_keys,
                     claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
                     visual_evidence=visual_refs,
+                    context_evidence={ref.evidence_id: ref for ref in context_refs},
+                    metadata_collector=review_metadata,
+                    lenient_value_validation=self._uses_context_inference(),
                 )
             except InvalidArgumentError as exc:
                 # Keep parser diagnostics precise for direct callers/tests, while
@@ -1100,6 +1218,7 @@ class ChannelOptionalAttributeService:
                 raise
         else:
             values, variants = {}, {}
+            review_metadata = {"product": set(), "variant": {}}
             blank = {item.attribute_id: (
                 "manual_value_locked" if item.attribute_id in locked else
                 "conflicting_evidence" if (item.attribute_id, "product", None) in known_conflicts else
@@ -1141,6 +1260,17 @@ class ChannelOptionalAttributeService:
                                      for key in variant_keys if variants.get(key)),
             unfilled_variant_attributes=tuple((key, tuple(reasons.items()))
                                               for key, reasons in variant_blank.items() if reasons),
+            review_required_attributes=tuple(
+                item.attribute_id for item in candidates
+                if item.attribute_id in review_metadata["product"]
+            ),
+            review_required_variant_attributes=tuple(
+                (key, tuple(item.attribute_id for item in variant_candidates
+                            if item.attribute_id in review_metadata["variant"].get(key, set())))
+                for key in variant_keys
+                if review_metadata["variant"].get(key)
+            ),
+            prompt_revision=self._profile.prompt_version if self._uses_context_inference() else "",
         )
 
     @staticmethod

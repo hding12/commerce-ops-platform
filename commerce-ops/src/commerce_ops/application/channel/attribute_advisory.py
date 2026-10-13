@@ -1,13 +1,16 @@
 """P2 attribute-advisory.v1 strict text-mode output adapter."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any, Final
 
 from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
 from commerce_ops.application.contracts import InvalidArgumentError
 
-__all__ = ["BOUND_PROMPT", "TEXT_PROMPT", "TEXT_SCHEMA_VERSION", "parse_advisory_output"]
+__all__ = ["BOUND_PROMPT", "TEXT_PROMPT", "CONTEXT_BOUND_PROMPT", "CONTEXT_TEXT_PROMPT",
+           "TEXT_SCHEMA_VERSION", "parse_advisory_output"]
 
 TEXT_SCHEMA_VERSION: Final[str] = "attribute-advisory.v1"
 TEXT_PROMPT: Final[str] = (
@@ -52,6 +55,35 @@ BOUND_PROMPT: Final[str] = (
     "仅当画面直接支持且官方域允许时建议；品牌、性别、材质字段保持文本证据规则。"
     "所有变体必须使用与图片映射相同的实际 variant_key，不得借用另一变体图片。"
 )
+_CONTEXT_RULES: Final[str] = (
+    "\n\n仅对 request 已列出的 eligible 目标，才可使用 context_evidence 中列出的商品标题或正式文本事实"
+    "request 属性的 required 与 conditional_required 是官方 Schema 元数据：优先尝试为必填目标提供有依据建议；"
+    "它们不是商品事实，不得伪造、修改，也不得添加到输出 JSON。"
+    "提出有依据的定性推断。context_evidence 是独立上下文，绝不是目标属性 claim，不参与冲突计数；"
+    "必须引用该目标 eligible_targets 中列出的真实 evidence_id。此类推断 confidence 必须为 medium，"
+    "结果只作待人工确认建议。若同一目标已有 current_attribute 或已批准原文直接证据，只能按直接证据原值/合法枚举规范化处理，"
+    "不得用上下文推断覆盖。允许枚举的同义词映射只能输出官方 domain 值；没有依据时留空。"
+    "上下文只允许支持 GENDER 与本地 eligible_targets 指定的款型、设计、用途等定性字段；"
+    "不得推断材质/成分、比例、精确测量/数值、条码、认证、布尔未知、价格、成本、库存或发布决定。"
+    "上下文证据的 source_scope 和 eligible_targets 必须完全匹配当前产品级目标；不得用于变体，"
+    "不得借用其它 variant_key。原始 source_description 不在上下文中，仍只有逐条批准的短 claim 才可使用。"
+)
+def _context_prompt_base(prompt: str) -> str:
+    return (
+        prompt
+        .replace("不要按出现顺序、商品常见特征、类目、模特外貌或常识挑选。",
+                 "不要按出现顺序、商品常见特征、类目、模特外貌或常识挑选；仅可依专门列出的 eligible context_evidence 规则提出定性待确认建议。")
+        .replace("仅在事实可支持且字段格式可映射时生成西语值。",
+                 "仅在直接证据或专门许可的 context_evidence 支持且字段格式可映射时生成西语值。")
+        .replace("high 仅表示直接、无冲突证据；medium 表示单一无歧义语义规范化；无法达标时不用 low 硬填。",
+                 "high 仅表示直接、无冲突证据；medium 表示有引用的受限上下文推断或单一无歧义规范化；无法达标时不用 low 硬填。")
+        .replace("其他来源状态 unknown 或 confirmed=false 的派生事实不能单独支撑非空值。",
+                 "除独立列出的 context_evidence 外，其他来源状态 unknown 或 confirmed=false 的派生事实不能单独支撑非空值。")
+    )
+
+
+CONTEXT_TEXT_PROMPT: Final[str] = _context_prompt_base(TEXT_PROMPT) + _CONTEXT_RULES
+CONTEXT_BOUND_PROMPT: Final[str] = _context_prompt_base(BOUND_PROMPT) + _CONTEXT_RULES
 
 _BLANK_REASONS: Final[frozenset[str]] = frozenset({
     "no_evidence", "input_missing", "weak_visual_only", "conflicting_evidence",
@@ -90,6 +122,9 @@ def parse_advisory_output(
     claims: Sequence[EvidenceClaim],
     variant_allowed_by_key: Mapping[str, Sequence[str]] | None = None,
     visual_evidence: Mapping[str, tuple[str, str, str | None]] | None = None,
+    context_evidence: Mapping[str, AttributeContextEvidence] | None = None,
+    metadata_collector: MutableMapping[str, Any] | None = None,
+    lenient_value_validation: bool = False,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
     """Validate full response contract and return product/variant values + blank reasons."""
     if not isinstance(proposal, Mapping) or set(proposal) != {
@@ -98,6 +133,10 @@ def parse_advisory_output(
         raise _invalid("schema_mismatch")
     known_claims = {claim.evidence_id: claim for claim in claims}
     visual_refs = visual_evidence or {}
+    context_refs = context_evidence or {}
+    if any(eid != evidence.evidence_id or not eid.startswith("cx_")
+           or not evidence.eligible_targets for eid, evidence in context_refs.items()):
+        raise _invalid("invalid_context_evidence")
     if any(not isinstance(eid, str) or not eid.startswith("ve_")
            or not isinstance(subject, tuple) or len(subject) != 3
            or not isinstance(subject[0], str) or subject[0] not in {"COLOR", "PATTERN"}
@@ -210,16 +249,25 @@ def parse_advisory_output(
                 or any(not isinstance(eid, str) for eid in evidence_ids) \
                 or len(set(evidence_ids)) != len(evidence_ids):
             raise _invalid("invalid_suggestion")
-        if any(eid not in known_claims and eid not in visual_refs for eid in evidence_ids):
+        if any(eid not in known_claims and eid not in visual_refs and eid not in context_refs
+               for eid in evidence_ids):
             raise _invalid("unknown_evidence")
         textual_ids = [eid for eid in evidence_ids if eid in known_claims]
         visual_ids = [eid for eid in evidence_ids if eid in visual_refs]
+        context_ids = [eid for eid in evidence_ids if eid in context_refs]
         scoped = [known_claims[eid] for eid in textual_ids]
+        contextual = [context_refs[eid] for eid in context_ids]
         if textual_ids and (visual_ids or len(scoped) != len(textual_ids)
                 or any((claim.attribute_id, claim.scope, claim.variant_key) != subject for claim in scoped)
                 or value.strip().casefold() not in claim_values.get(subject, set())):
             raise _invalid("evidence_scope_mismatch")
+        if context_ids and (textual_ids or visual_ids or confidence != "medium"
+                or any(subject not in evidence.eligible_targets for evidence in contextual)
+                or any((claim.attribute_id, claim.scope, claim.variant_key) == subject
+                       for claim in claims)):
+            raise _invalid("evidence_scope_mismatch")
         if visual_ids and (textual_ids or len(set(visual_ids)) != len(visual_ids)
+                or context_ids
                 or any(visual_refs[eid] != subject for eid in visual_ids)
                 or any((claim.attribute_id, claim.scope, claim.variant_key) == subject
                        or (claim.attribute_id == aid and claim.scope == "product")
@@ -234,15 +282,40 @@ def parse_advisory_output(
             return None, "schema_mismatch"
         if value_type in {"number", "numeric", "integer", "decimal"} \
                 and aid != "UNITS_PER_PACK":
-            return None, "schema_mismatch"
+            exact_numeric_evidence = any(
+                claim.attribute_id == aid and claim.scope == scope
+                and claim.variant_key == variant_key
+                and claim.value.strip() == value.strip()
+                and claim.source_type in {"current_attribute", "user_original"}
+                for claim in claims
+            )
+            numeric_pattern = (r"^[+-]?(?:0|[1-9][0-9]*)$" if value_type == "integer"
+                               else r"^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+            if context_ids or not exact_numeric_evidence or not re.fullmatch(numeric_pattern, value.strip()):
+                return None, "schema_mismatch"
+        if context_ids and domain is not None and value not in domain:
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("schema_mismatch")
         if domain is not None and value not in domain and not (
                 value_type == "string" and getattr(attr, "allow_custom_value", False)):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
         if value_type in {"boolean", "bool"} \
                 and value.casefold() not in {"sí", "si", "no", "true", "false"}:
+            if lenient_value_validation:
+                return None, "schema_mismatch"
             raise _invalid("invalid_boolean")
         if subject in locked_conflicts or subject in model_conflicts:
             return None, "conflicting_evidence"
+        if context_ids and metadata_collector is not None:
+            if scope == "product":
+                values = metadata_collector.setdefault("product", set())
+                values.add(aid)
+            else:
+                values = metadata_collector.setdefault("variant", {}).setdefault(variant_key, set())
+                values.add(aid)
         return value.strip(), ""
 
     product_values: dict[str, str] = {}
