@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -37,18 +37,24 @@ class MercadoCostingGateway:
         price = self._price(inputs.get("price_clp"))
         category = self._identity(inputs.get("category_id"), "category_id")
         listing_type = self._identity(inputs.get("listing_type_id"), "listing_type_id")
+        shipping_inputs = dict(inputs.get("shipping")) if isinstance(inputs.get("shipping"), dict) else {}
+        for key in ("item_id", "condition"):
+            if key in inputs:
+                shipping_inputs[key] = inputs[key]
+        fee_params = {"price": price, "category_id": category, "listing_type_id": listing_type,
+                      "currency_id": "CLP"}
+        for source_key, query_key in (("mode", "shipping_mode"), ("logistic_type", "logistic_type")):
+            value = shipping_inputs.get(source_key)
+            if isinstance(value, str) and value and len(value) <= 100:
+                fee_params[query_key] = value
         try:
             fee_doc = self._get_json(
-                f"/sites/MLC/listing_prices?{urlencode({'price': price, 'category_id': category, 'listing_type_id': listing_type})}",
+                f"/sites/MLC/listing_prices?{urlencode(fee_params)}",
                 token,
             )
             listing = self._listing_fee(fee_doc, listing_type)
         except CostingGatewayError:
             listing = self._unknown("listing_fee_unavailable")
-        shipping_inputs = dict(inputs.get("shipping")) if isinstance(inputs.get("shipping"), dict) else {}
-        for key in ("item_id", "condition"):
-            if key in inputs:
-                shipping_inputs[key] = inputs[key]
         if not shipping_inputs:
             shipping = self._unknown("shipping_context_missing")
         else:
@@ -84,10 +90,11 @@ class MercadoCostingGateway:
                     if item_id is None and dimensions is None:
                         valid_context = False
                     if dimensions is not None:
-                        if not isinstance(dimensions, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[xX][0-9]+(?:\.[0-9]+)?[xX][0-9]+(?:\.[0-9]+)?,[0-9]+", dimensions) or len(dimensions) > 80:
+                        normalized_dimensions = self._dimensions(dimensions)
+                        if normalized_dimensions is None:
                             valid_context = False
                         else:
-                            params["dimensions"] = dimensions
+                            params["dimensions"] = normalized_dimensions
                     if valid_context:
                         try:
                             doc = self._get_json(
@@ -269,6 +276,33 @@ class MercadoCostingGateway:
         if not 1 <= result <= 1_000_000_000_000:
             raise MercadoCostingGatewayError("price_invalid")
         return result
+
+    @staticmethod
+    def _dimensions(value: object) -> str | None:
+        """Normalize strict cm/kg dimensions to Mercado's cm,grams representation."""
+        if isinstance(value, str):
+            return value if len(value) <= 80 and re.fullmatch(
+                r"[0-9]+(?:\.[0-9]+)?[xX][0-9]+(?:\.[0-9]+)?[xX][0-9]+(?:\.[0-9]+)?,[0-9]+", value
+            ) else None
+        if not isinstance(value, dict) or set(value) != {"length", "width", "height", "weight"}:
+            return None
+        normalized: dict[str, Decimal] = {}
+        for field in ("length", "width", "height", "weight"):
+            raw = value[field]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
+                return None
+            try:
+                number = Decimal(str(raw))
+            except (InvalidOperation, TypeError, ValueError):
+                return None
+            limit = Decimal("1000") if field == "weight" else Decimal("10000")
+            if not number.is_finite() or not Decimal(0) < number <= limit:
+                return None
+            normalized[field] = number
+        grams = int((normalized["weight"] * Decimal(1000)).to_integral_value(rounding=ROUND_CEILING))
+        dimensions = "x".join(format(normalized[field].normalize(), "f") for field in ("length", "width", "height"))
+        result = f"{dimensions},{grams}"
+        return result if len(result) <= 80 else None
 
 
 __all__ = ["MercadoCostingGateway", "MercadoCostingGatewayError"]

@@ -276,6 +276,10 @@ def test_gateway_quotes_fixed_official_gets_without_double_counting_fixed_fee_or
     assert all(method == "GET" and args["body_bytes"] is None for method, _, args in transport.calls)
     assert "/sites/MLC/listing_prices?" in transport.calls[1][1]
     assert "/users/123/shipping_options/free?" in transport.calls[2][1]
+    from urllib.parse import parse_qs, urlsplit
+    fee_query = parse_qs(urlsplit(transport.calls[1][1]).query)
+    assert fee_query == {"price": ["1000"], "category_id": ["MLC1"], "listing_type_id": ["gold_special"],
+                         "currency_id": ["CLP"], "shipping_mode": ["me2"], "logistic_type": ["drop_off"]}
 
 
 def test_gateway_accepts_direct_fee_dict_decimal_and_authoritative_shipping_context_independently():
@@ -329,11 +333,31 @@ def test_gateway_accepts_dimensions_and_does_not_quote_non_free_shipping():
                      {"coverage": {"all_country": {"list_cost": 4, "currency_id": "CLP"}}})
             return SimpleNamespace(status=200, body_bytes=json.dumps(value).encode())
     account = SimpleNamespace(credential_ref="fake-ref", config_profile={})
-    gateway = MercadoCostingGateway(Tokens(), Transport())
+    transport = Transport()
+    gateway = MercadoCostingGateway(Tokens(), transport)
     result = gateway.quote(account, {"price_clp": 1000, "category_id": "MLC1", "listing_type_id": "gold_special",
         "shipping": {"mode": "me2", "logistic_type": "drop_off", "condition": "new", "free_shipping": True,
                      "dimensions": "10x20x30,1000"}})
     assert result["shipping"]["status"] == "known"
+    from urllib.parse import parse_qs, urlsplit
+    assert parse_qs(urlsplit(transport.calls[-1]).query)["dimensions"] == ["10x20x30,1000"]
+    result = gateway.quote(account, {"price_clp": 1000, "category_id": "MLC1", "listing_type_id": "gold_special",
+        "shipping": {"mode": "me2", "logistic_type": "drop_off", "condition": "new", "free_shipping": True,
+                     "dimensions": {"length": 10, "width": "20.5", "height": 30, "weight": "1.0001"}}})
+    assert result["shipping"]["status"] == "known"
+    assert parse_qs(urlsplit(transport.calls[-1]).query)["dimensions"] == ["10x20.5x30,1001"]
+    prior_calls = len(transport.calls)
+    for dimensions in (
+        {"length": 10, "width": 20, "height": 30},
+        {"length": 10, "width": 20, "height": 30, "weight": True},
+        {"length": 10, "width": 20, "height": 30, "weight": float("inf")},
+        {"length": 10, "width": 20, "height": 30, "weight": 0},
+    ):
+        invalid = gateway.quote(account, {"price_clp": 1000, "category_id": "MLC1", "listing_type_id": "gold_special",
+            "shipping": {"mode": "me2", "logistic_type": "drop_off", "condition": "new", "free_shipping": True,
+                         "dimensions": dimensions}})
+        assert invalid["shipping"]["status"] == "unknown"
+    assert len(transport.calls) == prior_calls + 8  # each invalid request only checks /users/me and listing fee
     result = gateway.quote(account, {"price_clp": 1000, "category_id": "MLC1", "listing_type_id": "gold_special",
         "shipping": {"mode": "me2", "logistic_type": "drop_off", "condition": "new", "free_shipping": False,
                      "dimensions": "10x20x30,1000"}})
