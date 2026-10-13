@@ -52,3 +52,13 @@ POST /api/promotions/plans/{id}/reconcile body={} ->只读平台后存结果
 2. Application校验/计划/CAS/幂等/单项锁/UNKNOWN恢复；SQLite事务审计及迁移；合成并发、越权、门禁关闭、价格变化、部分失败测试。
 3. Web API与UI，服务组合、导航、迁移注册由主代理集成。
 4. 定向集成测试+真实浏览器操作：分页选品、缩略图、批量价、校验错误、Editor拒绝执行、Admin确认、重复点击、部分失败和刷新恢复、窄屏/滚动。全部临时数据+fake平台，不修改正式数据。
+
+## 2026-10-13 用户明确授权后的单条 UNKNOWN 恢复
+
+用户要求继续尝试已超时的原价折扣报名。增加仅 Admin CLI 可用的 Application 显式恢复入口，不扩 Web/机器 scope，不自动重试。仅 PRICE_DISCOUNT join；相同账号、链接、价格、日期，原计划其余行不能仍待执行。保留原 UNKNOWN 完整快照和永久审计，不把未确认的原请求伪记为失败。
+
+恢复要求距离原 claim 至少10分钟、此前只读核对仍为 candidate/原价，最新完整官方查询仍为相同状态与价格且参数有效。已生效应只读核对归档；查询失败、资格/价格变化、他人锁或版本冲突均拒绝。观察到原价不是“原请求绝对无副作用”的证明，因此还必须显式 confirm、acknowledge_unknown、用户授权原因；此例外不能用于无人确认的后台重试。
+
+在同一执行锁内完成新查询和事务恢复；事务复核Admin权限、版本、门禁及原行锁归属，保存历史/审计/幂等后仅将该行恢复为待执行并记录本次确认。重复同幂等请求不得再重置，变化请求拒绝。实际提交继续使用既有 execute_next 和写前复核，成功必须回读；再次未知仍锁定，不自动追加提交。
+
+本次核对的官方依据：[单品折扣](https://developers.mercadolibre.com.ar/es_ar/trabajar-con-imagenes/descuento-individual)、[活动管理](https://developers.mercadolibre.com.ar/es_ar/trabajar-con-imagenes/central-de-promociones)。日期按当地日历日处理；sync_requested/restore_requested均不是可重新报名状态。官方未提供超时重放幂等保证，10分钟为本地保守等待条件而非平台承诺。网关写请求使用30秒单次等待；只分类固定传输原因，不自动重发，不输出异常原文。

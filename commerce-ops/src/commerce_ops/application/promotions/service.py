@@ -407,6 +407,196 @@ class PromotionsService:
         with self._store.execution_guard(plan_id):
             return self._execute_next_locked(ctx, plan_id)
 
+    def authorize_unknown_retry(
+        self,
+        ctx: ExecutionContext,
+        plan_id: str,
+        row_id: str,
+        expected_version: int,
+        idempotency_key: str,
+        confirm: bool = False,
+        acknowledge_unknown: bool = False,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Explicitly re-prepare one unresolved PRICE_DISCOUNT join for execution."""
+        plan = self._plan(plan_id)
+        self._authorize(ctx, plan["account_key"], "execute")
+        if ctx.source is not Source.CLI or not ctx.has_capability(Capability.ADMIN):
+            raise PermissionDeniedError(
+                "Only an Admin CLI user may authorize an UNKNOWN retry",
+                details={"reason": "admin_cli_required"},
+            )
+        if confirm is not True or acknowledge_unknown is not True:
+            raise InvalidArgumentError(
+                "explicit confirmation and UNKNOWN acknowledgement are required",
+                details={"reason": "explicit_confirmation_required"},
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise InvalidArgumentError(
+                "a reason is required for UNKNOWN retry authorization",
+                details={"field": "reason", "reason": "required"},
+            )
+        reason = reason.strip()
+        if len(reason) > 500:
+            raise InvalidArgumentError(
+                "reason must not exceed 500 characters",
+                details={"field": "reason", "reason": "out_of_range"},
+            )
+        self._ident(idempotency_key, "idempotency_key")
+        if len(idempotency_key) > 160:
+            raise InvalidArgumentError(
+                "idempotency_key must not exceed 160 characters",
+                details={"field": "idempotency_key", "reason": "out_of_range"},
+            )
+        if isinstance(expected_version, bool) or not isinstance(expected_version, int):
+            raise InvalidArgumentError(
+                "expected_version must be an integer",
+                details={"field": "expected_version", "reason": "invalid_type"},
+            )
+        self._account(plan["account_key"])
+        self._write_gate.require_write_allowed(ctx, "promotions.authorize_unknown_retry")
+        fingerprint = _digest(
+            {
+                "plan": plan_id,
+                "row": row_id,
+                "action": "authorize_unknown_retry",
+                "version": expected_version,
+                "confirm": confirm,
+                "acknowledge_unknown": acknowledge_unknown,
+                "reason": reason,
+            }
+        )
+        with self._store.execution_guard(plan_id):
+            # A replay must remain idempotent after this row has advanced or finished.
+            lookup = getattr(self._store, "get_authorized_retry", None)
+            if callable(lookup):
+                prior = lookup(ctx.actor, idempotency_key, fingerprint)
+                if prior is not None:
+                    return prior
+            plan = self._plan(plan_id)
+            self._authorize(ctx, plan["account_key"], "execute")
+            row = next((r for r in plan["rows"] if r.get("row_id") == row_id), None)
+            if row is None:
+                raise NotFoundError(
+                    "promotion row was not found", details={"reason": "row_not_found"}
+                )
+            if (
+                plan.get("promotion_type") != "PRICE_DISCOUNT"
+                or plan.get("action") != "join"
+                or row.get("state") != "UNKNOWN"
+            ):
+                raise InvalidStateError(
+                    "only an UNKNOWN PRICE_DISCOUNT join can be authorized",
+                    details={"reason": "retry_not_eligible"},
+                )
+            if any(
+                r is not row and r.get("state") in {"READY", "SENDING"}
+                for r in plan["rows"]
+            ):
+                raise InvalidStateError(
+                    "other plan rows must be settled before UNKNOWN retry",
+                    details={"reason": "other_rows_pending"},
+                )
+            claimed_at = row.get("claimed_at")
+            try:
+                claimed = datetime.fromisoformat(claimed_at)
+                claimed = claimed.replace(tzinfo=timezone.utc) if claimed.tzinfo is None else claimed
+            except (TypeError, ValueError):
+                claimed = None
+            now = self._now()
+            if claimed is None or now - claimed.astimezone(timezone.utc) < timedelta(minutes=10):
+                raise InvalidStateError(
+                    "at least ten minutes must pass after the original claim",
+                    details={"reason": "unknown_wait_required"},
+                )
+            old = row.get("observed")
+            old_activity = old.get("activity") if isinstance(old, dict) else None
+            old_original_price = (
+                old.get("original_price")
+                if isinstance(old, dict)
+                else None
+            )
+            if old_original_price is None and isinstance(old_activity, dict):
+                old_original_price = old_activity.get("original_price")
+            if (
+                not isinstance(old, dict)
+                or not isinstance(old_activity, dict)
+                or str(old_activity.get("status", "")).lower()
+                != "candidate"
+                or old.get("current_price") is None
+                or old_original_price is None
+                or str(old.get("current_price")) != str(old_original_price)
+            ):
+                raise InvalidStateError(
+                    "the original observation does not meet retry evidence criteria",
+                    details={"reason": "unknown_evidence_insufficient"},
+                )
+            try:
+                account = self._account(plan["account_key"])
+                fresh = self._gateway.inspect(account, row["item_id"])
+                self._validate_item(fresh)
+                if fresh.get("item_id") != row["item_id"]:
+                    raise InvalidStateError(
+                        "inspected item identity changed",
+                        details={"reason": "item_identity_changed"},
+                    )
+                activity = self._find(
+                    fresh, plan["promotion_id"], plan["promotion_type"]
+                )
+                if activity is not None and self._participating(activity):
+                    # The original request may have succeeded; resolve it by the normal
+                    # read-only reconcile path and never submit it again in this case.
+                    return self._reconcile_locked(ctx, plan_id, only_row_id=row_id)
+                if (
+                    not isinstance(activity, dict)
+                    or str(activity.get("status", "")).lower()
+                    != "candidate"
+                    or str(fresh.get("current_price")) != str(old.get("current_price"))
+                    or str(fresh.get("current_price")) != str(fresh.get("original_price"))
+                ):
+                    raise InvalidStateError(
+                        "current item or candidate price differs from the UNKNOWN observation",
+                        details={"reason": "retry_fingerprint_changed"},
+                    )
+                proposed, clean = self._validate_parameters(
+                    "PRICE_DISCOUNT", "join", row["parameters"], fresh, activity, now
+                )
+                if (
+                    clean != row["parameters"]
+                    or activity != row["promotion"]
+                    or proposed.get("deal_price") != row.get("proposed_price")
+                    or proposed.get("top_deal_price") != row.get("proposed_top_price")
+                ):
+                    raise InvalidStateError(
+                        "promotion eligibility or parameters changed",
+                        details={"reason": "parameters_changed"},
+                    )
+            except Exception as exc:
+                if isinstance(exc, (InvalidArgumentError, InvalidStateError, NotFoundError)):
+                    raise
+                raise InvalidStateError(
+                    "the current promotion state could not be verified",
+                    details={"reason": "retry_inspection_failed"},
+                ) from exc
+            self._authorize(ctx, plan["account_key"], "execute")
+            self._write_gate.require_write_allowed(
+                ctx, "promotions.authorize_unknown_retry"
+            )
+            return self._store.authorize_unknown_retry(
+                ctx,
+                plan_id,
+                row_id,
+                expected_version=expected_version,
+                idempotency_key=idempotency_key,
+                fingerprint=fingerprint,
+                fresh_fingerprint=_fingerprint(fresh, activity),
+                observed=self._safe_observed(fresh, activity),
+                promotion=activity,
+                confirmed_at=now.isoformat(),
+                reason=reason,
+                write_gate=self._write_gate,
+            )
+
     def _execute_next_locked(
         self, ctx: ExecutionContext, plan_id: str
     ) -> dict[str, Any]:
@@ -419,6 +609,29 @@ class PromotionsService:
         if claim is None:
             return self._plan(plan_id)
         row, plan = claim["row"], claim["plan"]
+        if isinstance(row.get("retry_authorization"), dict):
+            try:
+                retry_expires = datetime.fromisoformat(plan["expires_at"])
+                retry_expires = (
+                    retry_expires.replace(tzinfo=timezone.utc)
+                    if retry_expires.tzinfo is None
+                    else retry_expires
+                )
+                retry_expired = self._now() >= retry_expires.astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError):
+                retry_expired = True
+            if retry_expired:
+                return self._store.finish_row(
+                    ctx,
+                    plan_id,
+                    row["row_id"],
+                    state="STALE",
+                    reason="UNKNOWN恢复确认已过期，请重新只读核对。",
+                    observed=row.get("observed"),
+                    now=self._now().isoformat(),
+                    release_lock=True,
+                    write_gate=self._write_gate,
+                )
         # Failures before the platform write are certain and release the durable claim.
         try:
             account = self._account(plan["account_key"])
@@ -580,11 +793,15 @@ class PromotionsService:
         with self._store.execution_guard(plan_id):
             return self._reconcile_locked(ctx, plan_id)
 
-    def _reconcile_locked(self, ctx: ExecutionContext, plan_id: str) -> dict[str, Any]:
+    def _reconcile_locked(
+        self, ctx: ExecutionContext, plan_id: str, *, only_row_id: str | None = None
+    ) -> dict[str, Any]:
         plan = self._plan(plan_id)
         self._authorize(ctx, plan["account_key"], "execute")
         self._write_gate.require_write_allowed(ctx, "promotions.reconcile")
         for row in plan["rows"]:
+            if only_row_id is not None and row["row_id"] != only_row_id:
+                continue
             if row["state"] not in {"SENDING", "UNKNOWN"}:
                 continue
             try:

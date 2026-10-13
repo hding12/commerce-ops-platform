@@ -26,6 +26,7 @@ _PROMOTION_ERROR_MESSAGES = {
     "discount_below_10_percent_difference": "折扣未达到平台要求的 10% 价差",
     "discount_below_5_percent_difference": "折扣未达到平台要求的 5% 价差",
     "error_credibility_price": "平台不认可该促销价",
+    "ERROR_CREDIBILITY_DISCOUNTED_PRICE": "平台不认可该促销价",
 }
 _ACTIVITY_FIELDS = frozenset({
     "id", "type", "name", "status", "price", "deal_price", "original_price",
@@ -252,7 +253,7 @@ class MercadoPromotionsGateway:
         try:
             exchange = self._transport.request(method, url, headers=headers,
                 body_bytes=None if body is None else json.dumps(body, separators=(",", ":")).encode(),
-                timeout_seconds=15.0)
+                timeout_seconds=30.0 if is_write else 15.0)
         except Exception as exc:
             status = getattr(exc, "status", None)
             detail, safe_code = _platform_error_detail(status, getattr(exc, "body_bytes", None))
@@ -263,9 +264,24 @@ class MercadoPromotionsGateway:
             if isinstance(status, int) and 400 <= status < 500 and status != 408:
                 raise PromotionsGatewayError(_http_error_message(status, safe_code or "http_error", detail),
                     http_status=status, reason=safe_code or "http_error", known_no_effect=True) from None
-            raise PromotionsGatewayError("Promotions request outcome is unknown",
+            transport_reason = getattr(exc, "reason", None)
+            transport_reason = getattr(transport_reason, "value", transport_reason)
+            transport_messages = {
+                "timeout": "等待平台响应超时",
+                "disconnect": "与平台的连接中断",
+                "response_lost": "平台响应丢失",
+                "malformed_response": "平台响应格式异常",
+            }
+            if not isinstance(transport_reason, str) or transport_reason not in transport_messages:
+                transport_reason = "timeout" if isinstance(exc, TimeoutError) else None
+            if isinstance(status, int):
+                message = _http_error_message(status, safe_code or "http_error", detail)
+            else:
+                message = transport_messages.get(transport_reason, "未取得平台确认响应")
+            message += "；结果待核对，请先只读核对，不要重复提交。" if is_write else "；请重新查询。"
+            raise PromotionsGatewayError(message,
                 http_status=status if isinstance(status, int) else None,
-                reason="request_outcome_unknown" if is_write else "request_failed",
+                reason=(transport_reason or "request_outcome_unknown") if is_write else "request_failed",
                 known_no_effect=False if is_write else True) from None
         status = getattr(exchange, "status", None)
         if not isinstance(status, int):
@@ -314,13 +330,13 @@ def _platform_error_detail(status: object, raw: object) -> tuple[str | None, str
             codes.append(value)
 
     # Mercado Libre uses both `key` and `code`; `error` is often a generic code.
-    for field in ("key", "code"):
+    for field in ("key", "code", "error_code"):
         add_code(payload.get(field))
     causes = payload.get("cause")
     if isinstance(causes, list):
         for cause in causes[:8]:
             if isinstance(cause, dict):
-                for field in ("key", "code"):
+                for field in ("key", "code", "error_code"):
                     add_code(cause.get(field))
     if not codes:
         add_code(payload.get("error"))

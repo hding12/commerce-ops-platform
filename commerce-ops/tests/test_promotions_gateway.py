@@ -430,3 +430,31 @@ def test_sale_price_failure_keeps_current_price_unknown_and_activity_error_is_no
     routes = default_routes(activities={})
     with pytest.raises(InvalidStateError, match="response was invalid"):
         gateway(Router(routes)).inspect(account(), "MLC123")
+
+
+@pytest.mark.parametrize("failure_reason", ["timeout", "disconnect", "response_lost", "malformed_response"])
+def test_transport_reason_is_safe_and_write_waits_thirty_seconds_once(failure_reason):
+    from mercado_ops.adapters.v2.transport import TransportFailure
+    routes = default_routes(activities={"results": [{"id": "P1", "type": "DEAL"}]})
+    routes[("POST", "/seller-promotions/items/MLC123")] = TransportFailure(failure_reason, "TOP_SECRET")
+    class TimedRouter(Router):
+        def request(self, method, url, **kwargs):
+            assert kwargs["timeout_seconds"] == (15.0 if method == "GET" else 30.0)
+            return super().request(method, url, **kwargs)
+    router = TimedRouter(routes)
+    with pytest.raises(PromotionsGatewayError) as caught:
+        gateway(router).write(account(), "MLC123", "join", {"id": "P1", "type": "DEAL"}, {"deal_price": 9000})
+    assert caught.value.safe_code == failure_reason
+    assert caught.value.known_no_effect is False
+    assert "TOP_SECRET" not in str(caught.value)
+    assert "结果待核对" in str(caught.value)
+    assert sum(call[0] == "POST" for call in router.calls) == 1
+
+
+def test_official_cause_error_code_is_retained():
+    response = Exchange({"error": "bad_request", "cause": [{"error_code": "ERROR_CREDIBILITY_DISCOUNTED_PRICE", "error_message": "private"}]}, 400)
+    with pytest.raises(PromotionsGatewayError) as caught:
+        gateway(Router({("GET", "/users/me"): response})).inspect(account(), "MLC123")
+    assert "ERROR_CREDIBILITY_DISCOUNTED_PRICE" in str(caught.value)
+    assert "平台不认可该促销价" in str(caught.value)
+    assert "private" not in str(caught.value)

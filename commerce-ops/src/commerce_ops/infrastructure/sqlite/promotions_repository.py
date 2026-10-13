@@ -168,6 +168,183 @@ class SQLitePromotionsRepository:
         finally:
             conn.close()
 
+    @staticmethod
+    def _retry_storage_key(idempotency_key: str) -> str:
+        # Schema 42 currently permits only preview/confirm operation values.
+        # Namespace the key to keep this operation isolated until a schema revision.
+        return "unknown-retry:" + idempotency_key
+
+    def get_authorized_retry(
+        self, actor: str, idempotency_key: str, fingerprint: str
+    ) -> dict[str, Any] | None:
+        conn = self._database.connect()
+        try:
+            prior = conn.execute(
+                "SELECT request_fingerprint,plan_id FROM promotions_idempotency WHERE actor=? AND idempotency_key=? AND operation='confirm'",
+                (actor, self._retry_storage_key(idempotency_key)),
+            ).fetchone()
+            if prior is None:
+                return None
+            if prior[0] != fingerprint:
+                raise ConflictError(
+                    "idempotency key was already used for a different request",
+                    details={"reason": "idempotency_conflict"},
+                )
+            return self.get_plan(prior[1])
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def authorize_unknown_retry(
+        self,
+        context: Any,
+        plan_id: str,
+        row_id: str,
+        *,
+        expected_version: int,
+        idempotency_key: str,
+        fingerprint: str,
+        fresh_fingerprint: str,
+        observed: dict[str, Any],
+        promotion: dict[str, Any],
+        confirmed_at: str,
+        reason: str,
+        write_gate: Any,
+    ) -> dict[str, Any]:
+        conn = self._database.connect()
+        storage_key = self._retry_storage_key(idempotency_key)
+        try:
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(
+                    context, "promotions.authorize_unknown_retry", conn
+                )
+                prior = conn.execute(
+                    "SELECT request_fingerprint,plan_id FROM promotions_idempotency WHERE actor=? AND idempotency_key=? AND operation='confirm'",
+                    (context.actor, storage_key),
+                ).fetchone()
+                if prior:
+                    if prior[0] != fingerprint:
+                        raise ConflictError(
+                            "idempotency key was already used for a different request",
+                            details={"reason": "idempotency_conflict"},
+                        )
+                    return self._load(conn, prior[1])
+                p = self._load(conn, plan_id)
+                if p["version"] != expected_version:
+                    raise ConflictError(
+                        "promotion plan version changed",
+                        details={"reason": "version_conflict", "current_version": p["version"]},
+                    )
+                row = next((r for r in p["rows"] if r.get("row_id") == row_id), None)
+                if row is None:
+                    raise NotFoundError(
+                        "promotion row was not found", details={"reason": "row_not_found"}
+                    )
+                if (
+                    p.get("promotion_type") != "PRICE_DISCOUNT"
+                    or p.get("action") != "join"
+                    or row.get("state") != "UNKNOWN"
+                    or any(r is not row and r.get("state") in {"READY", "SENDING"} for r in p["rows"])
+                ):
+                    raise InvalidStateError(
+                        "promotion row is not eligible for authorized retry",
+                        details={"reason": "retry_not_eligible"},
+                    )
+                lock = conn.execute(
+                    "SELECT plan_id,row_id,state FROM promotions_item_locks WHERE account_key=? AND item_id=?",
+                    (p["account_key"], row["item_id"]),
+                ).fetchone()
+                if lock is None or lock[0] != plan_id or lock[1] != row_id or lock[2] != "UNKNOWN":
+                    raise ConflictError(
+                        "the UNKNOWN row no longer owns its item lock",
+                        details={"reason": "item_lock_changed"},
+                    )
+                history = row.setdefault("retry_history", [])
+                if not isinstance(history, list):
+                    raise InvalidStateError(
+                        "the UNKNOWN retry history is invalid",
+                        details={"reason": "retry_history_invalid"},
+                    )
+                if history:
+                    raise InvalidStateError(
+                        "the authorized retry limit has been reached",
+                        details={"reason": "retry_limit"},
+                    )
+                prior_row = deepcopy(row)
+                history.append(
+                    {
+                        "authorized_at": confirmed_at,
+                        "authorized_by": context.actor,
+                        "reason": reason,
+                        "previous": prior_row,
+                    }
+                )
+                row.update(
+                    {
+                        "state": "READY",
+                        "reason": None,
+                        "observed": observed,
+                        "fingerprint": fresh_fingerprint,
+                        "promotion": promotion,
+                        "claimed_at": None,
+                        "updated_at": confirmed_at,
+                        "retry_authorization": {
+                            "confirmed_at": confirmed_at,
+                            "confirmed_by": context.actor,
+                            "reason": reason,
+                            "acknowledge_unknown": True,
+                        },
+                    }
+                )
+                p["state"] = "SENDING"
+                p["version"] += 1
+                p["confirmed_at"] = confirmed_at
+                p["confirmed_by"] = context.actor
+                p["expires_at"] = confirmed_at
+                # claim_next only accepts SENDING; the independent confirmation fields
+                # record this explicit Admin decision even if the preview expired.
+                from datetime import datetime, timedelta, timezone
+                stamp = datetime.fromisoformat(confirmed_at)
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                p["expires_at"] = (stamp + timedelta(minutes=10)).isoformat()
+                self._save(conn, p)
+                conn.execute(
+                    "DELETE FROM promotions_item_locks WHERE account_key=? AND item_id=? AND plan_id=? AND row_id=? AND state='UNKNOWN'",
+                    (p["account_key"], row["item_id"], plan_id, row_id),
+                )
+                conn.execute(
+                    "INSERT INTO promotions_idempotency(actor,idempotency_key,operation,request_fingerprint,plan_id) VALUES(?,?,'confirm',?,?)",
+                    (context.actor, storage_key, fingerprint, plan_id),
+                )
+                self._audit(
+                    conn,
+                    confirmed_at,
+                    context.actor,
+                    "authorize_unknown_retry",
+                    p,
+                    row,
+                    "READY",
+                    {
+                        "idempotency_key": idempotency_key,
+                        "request_fingerprint": fingerprint,
+                        "previous_state": "UNKNOWN",
+                        "acknowledge_unknown": True,
+                        "reason": reason,
+                        "confirmed_at": confirmed_at,
+                        "retry_count": len(history),
+                    },
+                )
+            return p
+        except (ConflictError, InvalidArgumentError, InvalidStateError, NotFoundError):
+            raise
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+
     def list_history(self, account_key: str, limit: int = 50) -> list[dict[str, Any]]:
         conn = self._database.connect()
         try:

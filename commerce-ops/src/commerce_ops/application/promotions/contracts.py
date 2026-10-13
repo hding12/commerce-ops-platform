@@ -75,3 +75,19 @@ class PromotionsStore(Protocol):
         release_lock: bool,
         write_gate: Any,
     ) -> dict[str, Any]: ...
+    def authorize_unknown_retry(
+        self,
+        context: Any,
+        plan_id: str,
+        row_id: str,
+        *,
+        expected_version: int,
+        idempotency_key: str,
+        fingerprint: str,
+        fresh_fingerprint: str,
+        observed: dict[str, Any],
+        promotion: dict[str, Any],
+        confirmed_at: str,
+        reason: str,
+        write_gate: Any,
+    ) -> dict[str, Any]: ...
