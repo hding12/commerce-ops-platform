@@ -18,6 +18,15 @@ _ROOT = "https://api.mercadolibre.com"
 _ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
 _PROMOTION_ID = re.compile(r"[A-Za-z0-9_-]{1,80}\Z")
 _MAX_CURSOR_LENGTH = 4096
+_MAX_ERROR_BODY_BYTES = 2 * 1024 * 1024
+_SAFE_ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,80}\Z")
+_PROMOTION_ERROR_MESSAGES = {
+    "buyer_discount_not_in_range": "买家折扣超出平台允许范围",
+    "best_buyer_discount_not_in_range": "最佳买家折扣超出平台允许范围",
+    "discount_below_10_percent_difference": "折扣未达到平台要求的 10% 价差",
+    "discount_below_5_percent_difference": "折扣未达到平台要求的 5% 价差",
+    "error_credibility_price": "平台不认可该促销价",
+}
 _ACTIVITY_FIELDS = frozenset({
     "id", "type", "name", "status", "price", "deal_price", "original_price",
     "top_deal_price", "min_discounted_price", "max_discounted_price",
@@ -246,12 +255,14 @@ class MercadoPromotionsGateway:
                 timeout_seconds=15.0)
         except Exception as exc:
             status = getattr(exc, "status", None)
+            detail, safe_code = _platform_error_detail(status, getattr(exc, "body_bytes", None))
             if status in (401, 403):
-                raise PromotionsGatewayError("Mercado Libre denied Promotions access", http_status=status,
-                    reason="platform_permission_denied", known_no_effect=True) from None
+                raise PromotionsGatewayError(_http_error_message(status, "platform_permission_denied", detail),
+                    http_status=status, reason=safe_code or "platform_permission_denied",
+                    known_no_effect=True) from None
             if isinstance(status, int) and 400 <= status < 500 and status != 408:
-                raise PromotionsGatewayError("Promotions request failed", http_status=status,
-                    reason="http_error", known_no_effect=True) from None
+                raise PromotionsGatewayError(_http_error_message(status, safe_code or "http_error", detail),
+                    http_status=status, reason=safe_code or "http_error", known_no_effect=True) from None
             raise PromotionsGatewayError("Promotions request outcome is unknown",
                 http_status=status if isinstance(status, int) else None,
                 reason="request_outcome_unknown" if is_write else "request_failed",
@@ -261,9 +272,9 @@ class MercadoPromotionsGateway:
             raise PromotionsGatewayError("Promotions response was invalid", http_status=None,
                 reason="response_invalid", known_no_effect=False if is_write else True)
         if not 200 <= status < 300:
-            reason = "platform_permission_denied" if status in (401, 403) else "http_error"
-            raise PromotionsGatewayError("Mercado Libre denied Promotions access" if status in (401, 403)
-                else "Promotions request failed", http_status=status, reason=reason,
+            detail, safe_code = _platform_error_detail(status, getattr(exchange, "body_bytes", None))
+            reason = safe_code or ("platform_permission_denied" if status in (401, 403) else "http_error")
+            raise PromotionsGatewayError(_http_error_message(status, reason, detail), http_status=status, reason=reason,
                 known_no_effect=(status in (401, 403) or (400 <= status < 500 and status != 408)))
         raw = getattr(exchange, "body_bytes", b"")
         if not isinstance(raw, bytes) or len(raw) > 2 * 1024 * 1024:
@@ -280,6 +291,56 @@ class MercadoPromotionsGateway:
             raise PromotionsGatewayError("Promotions response was invalid", http_status=status,
                 reason="response_invalid", known_no_effect=False if is_write else True)
         return payload, status
+
+
+def _platform_error_detail(status: object, raw: object) -> tuple[str | None, str | None]:
+    """Return bounded, allowlisted platform identifiers; never expose free text."""
+    if not isinstance(status, int) or isinstance(status, bool):
+        return None, None
+    if not isinstance(raw, bytes) or not raw or len(raw) > _MAX_ERROR_BODY_BYTES:
+        return None, None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+
+    codes: list[str] = []
+
+    def add_code(value: object) -> None:
+        if (isinstance(value, str) and _SAFE_ERROR_CODE.fullmatch(value)
+                and value not in codes and len(codes) < 3):
+            codes.append(value)
+
+    # Mercado Libre uses both `key` and `code`; `error` is often a generic code.
+    for field in ("key", "code"):
+        add_code(payload.get(field))
+    causes = payload.get("cause")
+    if isinstance(causes, list):
+        for cause in causes[:8]:
+            if isinstance(cause, dict):
+                for field in ("key", "code"):
+                    add_code(cause.get(field))
+    if not codes:
+        add_code(payload.get("error"))
+    if not codes:
+        return None, None
+
+    descriptions = [f"{code}：{_PROMOTION_ERROR_MESSAGES.get(code, '平台错误标识')}" for code in codes]
+    summary = "；".join(descriptions)
+    if len(summary) > 170:
+        summary = summary[:167] + "..."
+    return summary, codes[0]
+
+
+def _http_error_message(status: int, reason: str, detail: str | None) -> str:
+    prefix = "Mercado Libre拒绝了促销请求" if status in (401, 403) else "Mercado Libre促销请求失败"
+    message = f"{prefix}（HTTP {status}，{reason}）"
+    if detail:
+        message += f"：{detail}"
+    message += "。请按原因修正请求后重新确认。"
+    return message[:299]
 
 
 def _parse_activities(payload: object) -> tuple[list[dict[str, Any]], bool]:
@@ -420,6 +481,11 @@ def _write_request(action: str, kind: str, promotion_id: str | None, activity: d
         pass
     else:
         body.update(values)
+        if kind == "PRICE_DISCOUNT":
+            for field in ("start_date", "finish_date"):
+                value = body.get(field)
+                if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                    body[field] = value + "T00:00:00"
     method = "PUT" if action == "modify" else "POST"
     return method, params, body
 

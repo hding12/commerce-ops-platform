@@ -10,6 +10,7 @@ from commerce_ops.application.contracts.errors import InvalidStateError
 from commerce_ops.infrastructure.promotions.gateway import (
     MercadoPromotionsGateway,
     PromotionsGatewayError,
+    _write_request,
 )
 
 
@@ -228,7 +229,7 @@ def test_write_refuses_activity_fingerprint_drift_and_price_discount_null_id_is_
     assert result["http_status"] == 200
     call = next(call for call in router.calls if call[0] == "POST")
     assert call[3] == {"promotion_type": "PRICE_DISCOUNT", "deal_price": 8500,
-                       "start_date": "2026-10-12", "finish_date": "2026-10-13"}
+                       "start_date": "2026-10-12T00:00:00", "finish_date": "2026-10-13T00:00:00"}
 
 
 def test_catalog_marks_item_activity_anomaly_incomplete_and_surfaces_item_error():
@@ -287,6 +288,90 @@ def test_http_408_write_response_is_unknown():
     with pytest.raises(PromotionsGatewayError) as error:
         gateway(Router(routes)).write(account(), "MLC123", "join", {"id": "P1", "type": "DEAL"}, {"deal_price": 9000})
     assert error.value.known_no_effect is False
+
+
+def test_http_error_surfaces_allowlisted_official_key_and_safe_guidance():
+    response = Exchange({"key": "buyer_discount_not_in_range",
+                         "message": "untrusted server text"}, 400)
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(Router({("GET", "/users/me"): response})).inspect(account(), "MLC123")
+    # The first failing request is a read; its original platform reason stays visible.
+    assert "HTTP 400" in str(error.value)
+    assert "buyer_discount_not_in_range" in str(error.value)
+    assert "买家折扣超出平台允许范围" in str(error.value)
+    assert "untrusted server text" not in str(error.value)
+
+
+def test_write_http_failure_extracts_multiple_cause_codes_without_raw_message_or_secrets():
+    routes = default_routes(activities={"results": [{"id": "P1", "type": "DEAL"}]})
+    routes[("POST", "/seller-promotions/items/MLC123")] = Exchange({
+        "error": "bad_request",
+        "message": "Bearer TOP_SECRET https://private.example/path?token=abc",
+        "cause": [
+            {"code": "discount_below_10_percent_difference", "message": "private details"},
+            {"key": "error_credibility_price", "message": "sensitive message"},
+            {"code": "bad code with spaces", "message": "must be ignored"},
+        ],
+    }, 400)
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(Router(routes)).write(account(), "MLC123", "join",
+                                      {"id": "P1", "type": "DEAL"}, {"deal_price": 9000})
+    message = str(error.value)
+    assert "discount_below_10_percent_difference" in message
+    assert "error_credibility_price" in message
+    assert "折扣未达到平台要求的 10% 价差" in message
+    assert "平台不认可该促销价" in message
+    assert "TOP_SECRET" not in message and "private.example" not in message
+    assert "private details" not in message and "sensitive message" not in message
+    assert len(message) < 300
+    assert error.value.known_no_effect is True
+
+
+def test_http_error_handles_malformed_and_unknown_codes_safely():
+    malformed = Exchange({}, 400)
+    malformed.body_bytes = b"{not-json Bearer TOP_SECRET"
+    with pytest.raises(PromotionsGatewayError) as malformed_error:
+        gateway(Router({("GET", "/users/me"): malformed})).inspect(account(), "MLC123")
+    assert "HTTP 400" in str(malformed_error.value)
+    assert "TOP_SECRET" not in str(malformed_error.value)
+
+    unknown = Exchange({"error": "bad_request", "message": "don't echo this"}, 400)
+    with pytest.raises(PromotionsGatewayError) as unknown_error:
+        gateway(Router({("GET", "/users/me"): unknown})).inspect(account(), "MLC123")
+    assert "bad_request" in str(unknown_error.value)
+    assert "don't echo this" not in str(unknown_error.value)
+
+
+def test_http_failure_exception_body_surfaces_key_without_echoing_message():
+    class HttpFailure(Exception):
+        status = 400
+        body_bytes = json.dumps({"key": "best_buyer_discount_not_in_range",
+                                 "message": "TOP_SECRET raw body"}).encode()
+
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(Router({("GET", "/users/me"): HttpFailure()})).inspect(account(), "MLC123")
+    assert "best_buyer_discount_not_in_range" in str(error.value)
+    assert "最佳买家折扣超出平台允许范围" in str(error.value)
+    assert "TOP_SECRET" not in str(error.value)
+
+
+def test_price_discount_dates_are_serialized_as_midnight_without_double_suffix():
+    _, _, date_body = _write_request("join", "PRICE_DISCOUNT", None, {}, {
+        "deal_price": 9000, "start_date": "2026-10-13", "finish_date": "2026-10-26",
+    })
+    assert date_body["start_date"] == "2026-10-13T00:00:00"
+    assert date_body["finish_date"] == "2026-10-26T00:00:00"
+
+    _, _, iso_body = _write_request("join", "PRICE_DISCOUNT", None, {}, {
+        "deal_price": 9000, "start_date": "2026-10-13T08:15:00", "finish_date": "2026-10-26T08:15:00",
+    })
+    assert iso_body["start_date"] == "2026-10-13T08:15:00"
+    assert iso_body["finish_date"] == "2026-10-26T08:15:00"
+
+    _, _, deal_body = _write_request("join", "DEAL", "P1", {}, {
+        "deal_price": 9000, "start_date": "2026-10-13",
+    })
+    assert deal_body["start_date"] == "2026-10-13"
 
 
 def test_duplicate_matching_activities_are_rejected_and_preflight_is_known_no_effect():
