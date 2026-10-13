@@ -62,6 +62,7 @@ def listing(**changes):
     value = {"id": "MLC100", "seller_id": 123, "site_id": "MLC", "status": "active",
              "sub_status": [], "available_quantity": 8, "title": "Synthetic listing",
              "family_id": "FAM_1", "pictures": [{"id": "P1", "secure_url": "https://img.mlstatic.com/p1.jpg"}],
+             "family_name": "Synthetic family",
              "shipping": {"logistic_type": "cross_docking"}}
     value.update(changes)
     return value
@@ -112,8 +113,42 @@ def test_read_verifies_seller_and_returns_safe_remote_facts():
     assert result["listing_status"] == "active"
     assert result["thumbnail"] == "https://img.mlstatic.com/p1.jpg"
     assert result["family_id"] == "FAM_1"
+    assert result["family_name"] == "Synthetic family"
     assert result["fingerprint"] and result["stock_identity"]
     assert [call["method"] for call in transport.calls] == ["GET", "GET"]
+
+
+def test_stock_model_http_failure_keeps_verified_listing_projection_and_stays_read_only():
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[Exchange(503)])
+    api = gateway(transport)
+    result = api.read(account(), "MLC100")
+
+    assert result["quantity"] == 8
+    assert result["title"] == "Synthetic listing"
+    assert result["listing_status"] == "active"
+    assert result["thumbnail"] == "https://img.mlstatic.com/p1.jpg"
+    assert result["family_name"] == "Synthetic family"
+    assert result["user_product_id"] == "MLCU8"
+    assert result["reason"] == "http_error"
+    assert result["read_reason"] == "http_error"
+    assert result["read_stage"] == "related_items" and result["http_status"] == 503
+    assert result["can_write"] is False and result["fingerprint"] is None
+
+    rejected = api.write(account(), "MLC100", None, 5, "a" * 64)
+    assert rejected["status"] == "rejected"
+    assert not any(call["method"] == "PUT" for call in transport.calls)
+
+
+def test_up_stock_http_failure_reports_distinct_stage_and_keeps_metadata():
+    transport = FakeTransport(item=listing(user_product_id="MLCU8"), extra=[
+        {"paging": {"total": 1}, "results": ["MLC100"]}, Exchange(502),
+    ])
+    result = gateway(transport).read(account(), "MLC100")
+
+    assert result["quantity"] == 8 and result["thumbnail"] == "https://img.mlstatic.com/p1.jpg"
+    assert result["reason"] == "http_error" and result["http_status"] == 502
+    assert result["read_stage"] == "up_stock"
+    assert result["can_write"] is False and result["fingerprint"] is None
 
 
 @pytest.mark.parametrize("user,item,reason", [
@@ -125,6 +160,8 @@ def test_other_seller_or_site_is_rejected(user, item, reason):
     result = gateway(FakeTransport(user=user, item=item)).read(account(), "MLC100")
     assert result["quantity"] is None and result["can_write"] is False
     assert result["reason"] == reason
+    assert result["title"] is None and result["thumbnail"] is None
+    assert result["family_name"] is None and result["user_product_id"] is None
 
 
 def test_disabled_and_invalid_account_are_rejected_without_io():
@@ -149,6 +186,22 @@ def test_exact_variation_quantity_and_image_are_returned():
     result = gateway(FakeTransport(item=item)).read(account(), "MLC100", "72")
     assert result["quantity"] == 15
     assert result["thumbnail"] == "https://img.mlstatic.com/variant.jpg"
+
+
+def test_variation_thumbnail_skips_invalid_matching_picture_without_crossing_variant():
+    item = listing(
+        variations=[
+            {"id": 71, "available_quantity": 1, "picture_ids": ["BAD", "GOOD"]},
+            {"id": 72, "available_quantity": 2, "picture_ids": ["OTHER"]},
+        ],
+        pictures=[
+            {"id": "BAD", "secure_url": "http://unsafe.example/image.jpg"},
+            {"id": "GOOD", "secure_url": "https://img.mlstatic.com/good.jpg"},
+            {"id": "OTHER", "secure_url": "https://img.mlstatic.com/other.jpg"},
+        ],
+    )
+    result = gateway(FakeTransport(item=item)).read(account(), "MLC100", "71")
+    assert result["thumbnail"] == "https://img.mlstatic.com/good.jpg"
 
 
 def test_missing_variation_does_not_fall_back_to_item_quantity_or_image():

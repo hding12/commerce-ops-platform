@@ -178,6 +178,47 @@ def test_read_many_preserves_per_target_failures(tmp_path):
     assert rows[1]["quantity"] is None and rows[1]["reason_code"] == "full"
 
 
+def test_read_projects_explicit_safe_channel_metadata(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    gateway.read = lambda account, item, variation: {
+        "item_id": item, "variation_id": variation, "quantity": 8,
+        "can_write": False, "reason": "http_error", "read_reason": "http_error",
+        "read_stage": "related_items", "http_status": 503,
+        "observed_at": "2026-10-12T12:00:00+00:00", "fingerprint": None,
+        "stock_identity": None, "listing_status": "active", "title": "Synthetic listing",
+        "thumbnail": "https://img.mlstatic.com/item.jpg", "label": "Azul / M",
+        "family_id": "FAM_1", "family_name": "Synthetic family", "user_product_id": "MLCU8",
+    }
+
+    row = service.read(context("viewer", {Capability.READ}), "acct-1", [{"item_id": "MLC1", "variation_id": "1"}])["rows"][0]
+    assert row["quantity"] == 8 and row["can_write"] is False
+    assert row["title"] == "Synthetic listing" and row["thumbnail"] == "https://img.mlstatic.com/item.jpg"
+    assert row["listing_status"] == "active" and row["label"] == "Azul / M"
+    assert row["family_id"] == "FAM_1" and row["family_name"] == "Synthetic family"
+    assert row["user_product_id"] == "MLCU8"
+    assert row["reason_code"] == "http_error" and row["read_reason"] == "http_error"
+    assert row["read_stage"] == "related_items" and row["http_status"] == 503
+
+
+def test_read_drops_invalid_projection_types_and_never_enables_without_fingerprint(tmp_path):
+    service, gateway, _ = setup(tmp_path)
+    gateway.read = lambda account, item, variation: {
+        "item_id": item, "variation_id": variation, "quantity": 8,
+        "can_write": True, "reason": None, "observed_at": "2026-10-12T12:00:00+00:00",
+        "fingerprint": None, "stock_identity": "seller/site/item/variation", "listing_status": [],
+        "title": {"untrusted": "object"}, "thumbnail": "javascript:alert(1)",
+        "label": [], "family_id": {}, "family_name": True,
+        "user_product_id": "not-an-id", "read_reason": {},
+        "read_stage": "internal-detail", "http_status": True,
+    }
+
+    row = service.read(context("viewer", {Capability.READ}), "acct-1", [{"item_id": "MLC1", "variation_id": "1"}])["rows"][0]
+    assert row["quantity"] == 8 and row["can_write"] is False
+    assert row["fingerprint"] is None
+    for field in ("listing_status", "title", "thumbnail", "label", "family_id", "family_name", "user_product_id", "read_reason", "read_stage", "http_status"):
+        assert row[field] is None
+
+
 def test_app_rejects_invalid_item_variation_extra_fields_and_overflow(tmp_path):
     service, _, _ = setup(tmp_path)
     editor = context("editor", {Capability.READ, Capability.PRODUCT_WRITE}, "bad-values")

@@ -71,7 +71,10 @@ class MercadoDirectStockGateway:
         return {"item_id": row["item_id"], "variation_id": row.get("variation_id"),
                 "quantity": None, "can_write": False, "reason": "read_failed",
                 "observed_at": _now(), "fingerprint": None, "stock_identity": None,
-                "listing_status": None, "title": None, "thumbnail": None, "family_id": None, "label": None}
+                "listing_status": None, "title": None, "thumbnail": None, "family_id": None,
+                "family_name": None,
+                "user_product_id": None, "label": None, "read_reason": "read_failed",
+                "read_stage": None, "http_status": None}
 
     def _read(self, account: object, item_id: str,
               variation_id: str | None, *, include_item: bool, preload=None) -> dict[str, Any]:
@@ -89,7 +92,12 @@ class MercadoDirectStockGateway:
             "title": None,
             "thumbnail": None,
             "family_id": None,
+            "family_name": None,
+            "user_product_id": None,
             "label": None,
+            "read_reason": None,
+            "read_stage": None,
+            "http_status": None,
         }
         reason = _validate_request(account, item_id, variation_id)
         if reason:
@@ -105,18 +113,46 @@ class MercadoDirectStockGateway:
             if not _owned_mlc_item(item, item_id, seller_id):
                 result["reason"] = "item_identity_mismatch"
                 return result
+            result.update(
+                listing_status=_safe_text(item.get("status"), limit=80),
+                title=_safe_text(item.get("title"), limit=512),
+                family_id=_safe_id(item.get("family_id")),
+                family_name=_safe_text(item.get("family_name"), limit=512),
+                user_product_id=_safe_user_product_id(item.get("user_product_id")),
+            )
             stock_row = _target_stock(item, variation_id)
             if stock_row is None:
                 result["reason"] = "variation_not_found" if variation_id is not None else "item_quantity_unavailable"
+                result["read_reason"] = result["reason"]
                 return result
+            result.update(
+                thumbnail=_thumbnail_for(item, variation_id),
+                label=_variation_label(stock_row) if variation_id is not None else None,
+            )
             quantity = stock_row.get("available_quantity")
             if not _valid_quantity(quantity):
                 result["reason"] = "item_quantity_unavailable"
+                result["read_reason"] = result["reason"]
                 return result
 
-            stock_model, model_reason = self._stock_model(
-                account, item, user, seller_id, headers, variation_id
-            )
+            result["quantity"] = quantity
+            try:
+                stock_model, model_reason = self._stock_model(
+                    account, item, user, seller_id, headers, variation_id
+                )
+            except _GatewayFailure as exc:
+                status = exc.http_status if type(exc.http_status) is int and 100 <= exc.http_status <= 599 else None
+                result.update(reason=exc.reason, read_reason=exc.reason,
+                              read_stage=exc.read_stage, http_status=status)
+                if include_item:
+                    result["_item"] = item
+                return result
+            except Exception:
+                result.update(reason="read_failed", read_reason="stock_check_failed",
+                              read_stage="stock_check")
+                if include_item:
+                    result["_item"] = item
+                return result
             fingerprint_data = {
                 "item_id": item_id,
                 "variation_id": variation_id,
@@ -133,23 +169,19 @@ class MercadoDirectStockGateway:
                 "variation_ids": _variation_ids(item.get("variations")),
             }
             result.update(
-                quantity=quantity,
                 fingerprint=_fingerprint(fingerprint_data),
                 stock_identity=_fingerprint({
                     "seller_id": seller_id, "site_id": "MLC", "item_id": item_id,
                     "variation_id": variation_id,
                 }),
-                listing_status=_safe_text(item.get("status")),
-                title=_safe_text(item.get("title"), limit=512),
-                thumbnail=_thumbnail_for(item, variation_id),
-                family_id=_safe_id(item.get("family_id")),
-                label=_variation_label(stock_row) if variation_id is not None else None,
                 reason=model_reason,
+                read_reason=model_reason,
                 can_write=model_reason is None,
             )
             status = item.get("status")
             if status not in {"active", "paused"}:
-                result.update(can_write=False, reason="listing_not_writable")
+                result.update(can_write=False, reason="listing_not_writable",
+                              read_reason="listing_not_writable")
             if include_item:
                 result["_item"] = item
             return result
@@ -274,8 +306,8 @@ class MercadoDirectStockGateway:
                 return "user_product_variation", "variation_user_product_read_only"
             if not isinstance(user_product_id, str) or not _UP_ID.fullmatch(user_product_id):
                 return "unknown_user_product", "stock_model_unavailable"
-            related, _ = self._request(
-                "GET", f"/users/{seller_id}/items/search",
+            related, _ = self._read_stock_model_endpoint(
+                "related_items", "GET", f"/users/{seller_id}/items/search",
                 {"user_product_id": user_product_id}, headers,
             )
             paging = related.get("paging") if isinstance(related, dict) else None
@@ -283,8 +315,8 @@ class MercadoDirectStockGateway:
             if (not isinstance(paging, dict) or type(paging.get("total")) is not int
                     or paging["total"] != 1 or results != [item["id"]]):
                 return "shared_user_product", "shared_user_product_read_only"
-            stock, _ = self._request(
-                "GET", f"/user-products/{user_product_id}/stock", {}, headers,
+            stock, _ = self._read_stock_model_endpoint(
+                "up_stock", "GET", f"/user-products/{user_product_id}/stock", {}, headers,
                 with_headers=True,
             )
             locations = stock.get("locations") if isinstance(stock, dict) else None
@@ -338,12 +370,23 @@ class MercadoDirectStockGateway:
             return payload, getattr(exchange, "headers", {})
         return payload, status
 
+    def _read_stock_model_endpoint(self, stage: str, method: str, path: str,
+                                   params: dict[str, str], headers: dict[str, str],
+                                   *, with_headers: bool = False):
+        try:
+            return self._request(method, path, params, headers, with_headers=with_headers)
+        except _GatewayFailure as exc:
+            raise _GatewayFailure(exc.reason, http_status=exc.http_status,
+                                  read_stage=stage) from None
+
 
 class _GatewayFailure(Exception):
-    def __init__(self, reason: str, *, http_status: int | None = None) -> None:
+    def __init__(self, reason: str, *, http_status: int | None = None,
+                 read_stage: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.http_status = http_status
+        self.read_stage = read_stage
 
 
 def _validate_request(account: object, item_id: object, variation_id: object) -> str | None:
@@ -413,7 +456,9 @@ def _thumbnail_for(item: dict[str, Any], variation_id: str | None) -> str | None
     wanted = {str(value) for value in picture_ids if isinstance(value, (str, int)) and not isinstance(value, bool)}
     for picture in pictures:
         if isinstance(picture, dict) and str(picture.get("id", "")) in wanted:
-            return _safe_image_url(picture.get("secure_url"))
+            url = _safe_image_url(picture.get("secure_url"))
+            if url:
+                return url
     return None
 
 
@@ -453,6 +498,10 @@ def _safe_id(value: object) -> str | None:
     if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
         return value
     return None
+
+
+def _safe_user_product_id(value: object) -> str | None:
+    return value if isinstance(value, str) and _UP_ID.fullmatch(value) else None
 
 
 def _string_list(value: object) -> list[str]:

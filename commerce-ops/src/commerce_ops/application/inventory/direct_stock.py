@@ -7,6 +7,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from commerce_ops.application.contracts import Capability, ExecutionContext, PermissionDeniedError, Source
 from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError
@@ -14,12 +15,44 @@ from commerce_ops.application.contracts.errors import InvalidArgumentError, Inva
 _ITEM_ID = re.compile(r"MLC[0-9]{1,20}\Z")
 _VARIATION_ID = re.compile(r"[0-9]{1,20}\Z")
 _SAFE_REASON_CODE = re.compile(r"[a-zA-Z0-9_:-]{1,64}\Z")
+_SAFE_USER_PRODUCT_ID = re.compile(r"ML[A-Z]U[0-9]{1,24}\Z")
 _MAX_QUANTITY = 2_147_483_647
 _UNSET = object()
 
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _safe_projection_text(value: object, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    return normalized[:limit] or None
+
+
+def _safe_projection_id(value: object) -> str | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        value = str(value)
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value) else None
+
+
+def _safe_projection_user_product_id(value: object) -> str | None:
+    return value if isinstance(value, str) and _SAFE_USER_PRODUCT_ID.fullmatch(value) else None
+
+
+def _safe_projection_thumbnail(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    try:
+        parts = urlsplit(value)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if (parts.scheme != "https" or not host.endswith(".mlstatic.com")
+                or parts.username is not None or parts.password is not None or parts.port is not None):
+            return None
+        return value
+    except ValueError:
+        return None
 
 
 class DirectChannelStockService:
@@ -199,14 +232,36 @@ class DirectChannelStockService:
             can_write = row.get("can_write") is True and quantity is not None and stock_identity is not None and fingerprint is not None
             reason = row.get("reason")
             reason_code = reason if isinstance(reason, str) and _SAFE_REASON_CODE.fullmatch(reason) else ("channel_identity_unavailable" if not can_write and quantity is not None else None)
-            listing_status = row.get("listing_status") if isinstance(row.get("listing_status"), str) else None
-            return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": quantity, "can_write": can_write, "reason": reason_code, "reason_code": reason_code, "observed_at": row.get("observed_at"), "fingerprint": fingerprint, "stock_identity": stock_identity, "listing_status": listing_status, "title": row.get("title"), "thumbnail": row.get("thumbnail"), "label": row.get("label"), "family_id": row.get("family_id")}
+            listing_status = _safe_projection_text(row.get("listing_status"), 80)
+            read_reason = row.get("read_reason")
+            if not isinstance(read_reason, str) or not _SAFE_REASON_CODE.fullmatch(read_reason):
+                read_reason = None
+            read_stage = row.get("read_stage")
+            if read_stage not in {"stock_check", "related_items", "up_stock"}:
+                read_stage = None
+            http_status = row.get("http_status")
+            if isinstance(http_status, bool) or not isinstance(http_status, int) or not 100 <= http_status <= 599:
+                http_status = None
+            return {
+                "item_id": target["item_id"], "variation_id": target.get("variation_id"),
+                "quantity": quantity, "can_write": can_write, "reason": reason_code,
+                "reason_code": reason_code, "read_reason": read_reason,
+                "read_stage": read_stage, "http_status": http_status,
+                "observed_at": row.get("observed_at"), "fingerprint": fingerprint,
+                "stock_identity": stock_identity, "listing_status": listing_status,
+                "title": _safe_projection_text(row.get("title"), 512),
+                "thumbnail": _safe_projection_thumbnail(row.get("thumbnail")),
+                "label": _safe_projection_text(row.get("label"), 300),
+                "family_id": _safe_projection_id(row.get("family_id")),
+                "family_name": _safe_projection_text(row.get("family_name"), 512),
+                "user_product_id": _safe_projection_user_product_id(row.get("user_product_id")),
+            }
         except Exception:
             return self._read_failure(target)
 
     @staticmethod
     def _read_failure(target):
-        return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": None, "can_write": False, "reason": "channel_read_failed", "reason_code": "channel_read_failed", "observed_at": None, "fingerprint": None, "stock_identity": None, "listing_status": None, "title": None, "thumbnail": None, "label": None, "family_id": None}
+        return {"item_id": target["item_id"], "variation_id": target.get("variation_id"), "quantity": None, "can_write": False, "reason": "channel_read_failed", "reason_code": "channel_read_failed", "read_reason": None, "read_stage": None, "http_status": None, "observed_at": None, "fingerprint": None, "stock_identity": None, "listing_status": None, "title": None, "thumbnail": None, "label": None, "family_id": None, "family_name": None, "user_product_id": None}
 
     @staticmethod
     def _reject_duplicate_identity(rows):
