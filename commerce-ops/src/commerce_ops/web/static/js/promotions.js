@@ -148,7 +148,12 @@ if (root) {
   const stateLabel = (value) => stateLabels[value] || stateLabels[String(value || "").toLowerCase()] || text(value);
   const typeLabel = (value) => typeLabels[value] ? `${typeLabels[value]}（${value}）` : text(value, "未知类型");
   const clp = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
-  const costsFor = (itemId, scenario) => (costEstimates.get(String(itemId)) || []).filter((snapshot) => snapshot?.scenario === scenario);
+  const costsFor = (itemId, scenario) => {
+    const rows = (costEstimates.get(String(itemId)) || []).filter((snapshot) => snapshot?.scenario === scenario);
+    const specific = rows.filter((snapshot) => snapshot?.subject?.variation_id != null && String(snapshot.subject.variation_id) !== "");
+    // An item-level quote is not another variant; prefer precise variant evidence.
+    return specific.length ? specific : rows;
+  };
   function costEstimateText(itemId, scenario) {
     const snapshots = costsFor(itemId, scenario);
     if (!snapshots.length) return "暂无对应场景核算";
