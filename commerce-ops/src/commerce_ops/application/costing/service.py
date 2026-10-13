@@ -136,17 +136,17 @@ class CostingService:
         quote = self._quote(account, effective_inputs)
 
         components = resolved["components"]
-        known_cost = sum(
+        known_cost = sum((
             Decimal(str(row["purchase_cost"]["amount"])) * row["units"]
             for row in components if row["purchase_cost"] is not None
-        )
+        ), start=Decimal(0))
         cost_complete = bool(components) and all(row["purchase_cost"] is not None for row in components)
         cost_total = _clp(known_cost) if cost_complete else None
         custom_fees = self._custom_fees(price, rules_row.get("rules", []))
         listing, shipping = quote["listing"], quote["shipping"]
         listing_amount = _clp(Decimal(listing["amount"])) if listing["amount"] is not None else None
         shipping_amount = _clp(Decimal(shipping["amount"])) if shipping["amount"] is not None else None
-        known_fees = sum(Decimal(str(fee["amount_clp"])) for fee in custom_fees)
+        known_fees = sum((Decimal(str(fee["amount_clp"])) for fee in custom_fees), start=Decimal(0))
         if listing["amount"] is not None:
             known_fees += Decimal(listing_amount)
         if shipping["amount"] is not None:

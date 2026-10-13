@@ -488,3 +488,23 @@ def test_calculation_rechecks_account_authorization_before_commit(tmp_path, monk
                           {"price_clp": 1000}, "account-disabled")
     assert getattr(exc.value, "details", {}).get("reason") == "account_not_found"
 
+
+
+@pytest.mark.parametrize('components', [[], [{'internal_sku': 'SKU-1', 'units': 1, 'purchase_cost': None}]])
+@pytest.mark.parametrize('quote_unavailable', [False, True])
+def test_all_missing_purchase_cost_can_persist_unknown_snapshot(tmp_path, monkeypatch, components, quote_unavailable):
+    from commerce_ops.application.costing.contracts import CostingGatewayError
+    _, service, _, resolver, gateway, _, _, reader, _ = _fixture(tmp_path, monkeypatch)
+    resolver.components = components
+    if quote_unavailable:
+        def unavailable(*args):
+            raise CostingGatewayError('synthetic unavailable')
+        gateway.quote = unavailable
+    snapshot = service.calculate(reader, 'seller-ref', {'kind': 'listing', 'item_id': 'MLC123'}, {}, 'all-missing')
+    assert snapshot['cost']['known_subtotal_clp'] == 0
+    assert snapshot['cost']['total_clp'] is None
+    assert snapshot['totals']['total_clp'] is None
+    assert snapshot['totals']['gross_profit_clp'] is None
+    if quote_unavailable:
+        assert snapshot['totals']['known_subtotal_clp'] == 0
+    assert service.latest(reader, 'seller-ref', [{'kind': 'listing', 'item_id': 'MLC123'}])[0]['calculation_id'] == snapshot['calculation_id']

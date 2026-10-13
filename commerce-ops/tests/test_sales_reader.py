@@ -561,9 +561,10 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert order["order_id"] == "9007199254740993" and order["shipment_id"] == "500"
     assert order["item_rows"][0]["variation_attributes"] == [{"name": "Color", "value_name": "Azul"}]
     assert order["item_rows"][0]["picture_url"].endswith("variant.jpg")
-    assert order["sale_origin"]["discounts"]["status"] == "complete"
-    assert order["sale_origin"]["discounts"]["items"][0]["amount"] == "10"
-    assert order["sale_origin"]["discounts"]["offers"][0]["campaign"] == "SYNTHETIC-CAMPAIGN"
+    origin = service.detail(editor, "synthetic-shop", "9007199254740993")["order"]["sale_origin"]
+    assert origin["discounts"]["status"] == "complete"
+    assert origin["discounts"]["items"][0]["amount"] == "10"
+    assert origin["discounts"]["offers"][0]["campaign"] == "SYNTHETIC-CAMPAIGN"
     assert "must-not-persist" not in json.dumps(order)
 
     conn = database.connect()
