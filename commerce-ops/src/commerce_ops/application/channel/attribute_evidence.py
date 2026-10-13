@@ -96,7 +96,7 @@ def _claim(attribute_id: str, value: str, *, product_key: str, revision: str,
     )
 
 
-def _safe_fact_value(attribute_id: str, value: object) -> str | None:
+def _safe_fact_value(attribute_id: str, value: object, *, review_size_placeholders: bool = False) -> str | None:
     if not isinstance(value, str) or not value or len(value) > 32 or _BAD.search(value):
         return None
     candidate = value.strip()
@@ -110,7 +110,7 @@ def _safe_fact_value(attribute_id: str, value: object) -> str | None:
         folded = unicodedata.normalize("NFKD", candidate.casefold())
         without_marks = "".join(char for char in folded if not unicodedata.combining(char))
         normalized = re.sub(r"[\s_-]+", " ", without_marks).strip()
-        if normalized in {"one size", "onesize", "talla unica", "unica"}:
+        if review_size_placeholders and normalized in {"one size", "onesize", "talla unica", "unica"}:
             return None
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 /-]{0,12}", candidate):
             return candidate
@@ -129,7 +129,8 @@ def _safe_numeric_value(value: object, value_type: str) -> str | None:
 
 def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
            category_id: str, material_attribute_id: str = "MATERIAL",
-           numeric_attribute_types: Mapping[str, str] | None = None) -> list[EvidenceClaim]:
+           numeric_attribute_types: Mapping[str, str] | None = None,
+           review_size_placeholders: bool = False) -> list[EvidenceClaim]:
     product = context.get("product")
     raw_facts = product.get("facts") if isinstance(product, Mapping) else None
     if isinstance(raw_facts, (str, bytes)) or not isinstance(raw_facts, Sequence):
@@ -172,7 +173,7 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
             for field, raw in dimensions.items():
                 field_map = {"color": "COLOR", "colour": "COLOR", "size": "SIZE"}
                 aid = field_map.get(field.casefold()) if isinstance(field, str) else None
-                value = _safe_fact_value(aid, raw) if aid else None
+                value = _safe_fact_value(aid, raw, review_size_placeholders=review_size_placeholders) if aid else None
                 if value is not None:
                     result.append(_claim(aid, value, product_key=product_key, revision=revision,
                                          category_id=category_id, source_type="current_attribute",
@@ -185,12 +186,14 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
                            context: Mapping[str, Any] | None = None,
                            binding: object = None, issued_at: int = 0,
                            material_attribute_id: str = "MATERIAL",
-                           numeric_attribute_types: Mapping[str, str] | None = None) -> EvidencePreview:
+                           numeric_attribute_types: Mapping[str, str] | None = None,
+                           review_size_placeholders: bool = False) -> EvidencePreview:
     """固定字段映射 + 有限语法解析；不把来源正文放入 EvidencePreview。"""
     claims = _facts(context or {}, product_key=product_key,
                     revision=source_revision_id, category_id=category_id,
                     material_attribute_id=material_attribute_id,
-                    numeric_attribute_types=numeric_attribute_types)
+                    numeric_attribute_types=numeric_attribute_types,
+                    review_size_placeholders=review_size_placeholders)
     excluded = 0
     if source_description is not None:
         if not isinstance(source_description, str):

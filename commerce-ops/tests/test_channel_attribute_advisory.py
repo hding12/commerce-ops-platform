@@ -673,7 +673,8 @@ def test_v2_context_inference_is_scoped_reviewed_and_keeps_unknown_required_blan
                for target in ref["eligible_targets"])
 
 
-def test_v2_pack_qualitative_fields_are_reviewed_but_piece_count_stays_blank():
+@pytest.mark.parametrize("suggested_domain", [None, ("Pantalón", "Pollera", "Short")])
+def test_v2_pack_qualitative_fields_are_reviewed_but_piece_count_stays_blank(suggested_domain):
     class PackInferenceProvider:
         def __init__(self):
             self.calls = []
@@ -714,7 +715,7 @@ def test_v2_pack_qualitative_fields_are_reviewed_but_piece_count_stays_blank():
     )
     h.catalog.attributes = (
         CategoryAttribute("PIECES_INCLUDED", required=True, value_type="string",
-                          allow_custom_value=True),
+                          allow_custom_value=True, domain=suggested_domain),
         CategoryAttribute("IS_A_NEWBORN_SET", required=True, value_type="boolean",
                           domain=("Sí", "No")),
         CategoryAttribute("PIECES_NUMBER", required=True, value_type="number"),

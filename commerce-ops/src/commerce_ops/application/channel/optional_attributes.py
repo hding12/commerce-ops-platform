@@ -786,6 +786,7 @@ class ChannelOptionalAttributeService:
             binding=binding,
             issued_at=issued_at, material_attribute_id=material_attribute_id,
             numeric_attribute_types=numeric_attribute_types,
+            review_size_placeholders=self._uses_context_inference(),
         )
         claims = tuple(claim for claim in preview.claims
                        if (claim.scope == "product" and claim.attribute_id in product_ids)

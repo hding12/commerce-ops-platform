@@ -64,7 +64,7 @@ _CONTEXT_RULES: Final[str] = (
     "提出有依据的定性推断。context_evidence 是独立上下文，绝不是目标属性 claim，不参与冲突计数；"
     "必须引用该目标 eligible_targets 中列出的真实 evidence_id。此类推断 confidence 必须为 medium，"
     "结果只作待人工确认建议。若同一目标已有 current_attribute 或已批准原文直接证据，只能按直接证据原值/合法枚举规范化处理，"
-    "不得用上下文推断覆盖。允许枚举的同义词映射只能输出官方 domain 值；没有依据时留空。"
+    "不得用上下文推断覆盖。有限枚举的同义词映射只能输出官方 domain 值；string 且 allow_custom_value=true 时，domain 是建议值，允许有证据的自定义文本。没有依据时留空。"
     "上下文只允许支持 GENDER 与本地 eligible_targets 指定的款型、设计、用途、PIECES_INCLUDED、"
     "IS_A_NEWBORN_SET 等明确许可的定性字段；布尔值必须有明确语义依据，未知不能当 No。"
     "不得推断材质/成分、比例、精确测量/数值、条码、认证、价格、成本、库存或发布决定。"
@@ -298,7 +298,8 @@ def parse_advisory_output(
                                else r"^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
             if context_ids or not exact_numeric_evidence or not re.fullmatch(numeric_pattern, value.strip()):
                 return None, "schema_mismatch"
-        if context_ids and domain is not None and value not in domain:
+        if context_ids and domain is not None and value not in domain and not (
+                value_type == "string" and getattr(attr, "allow_custom_value", False)):
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")

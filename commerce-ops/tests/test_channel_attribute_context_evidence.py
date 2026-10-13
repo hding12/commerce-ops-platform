@@ -148,9 +148,18 @@ def test_size_placeholder_aliases_are_not_misclassified_as_direct_factual_claims
     aliases = ("one_size", "one size", "Única", "Talla única")
     preview = build_evidence_preview(
         source_description=None, product_key="product-1", source_revision_id="rev-2",
-        category_id="MLC1051", context={"variants": [
+        category_id="MLC1051", review_size_placeholders=True, context={"product": {"facts": []}, "variants": [
             {"variant_key": f"v-{index}", "dimensions": {"size": value}}
             for index, value in enumerate(aliases)
         ]},
     )
     assert not [claim for claim in preview.claims if claim.attribute_id == "SIZE"]
+
+
+def test_legacy_explicit_one_size_claim_remains_compatible():
+    from commerce_ops.application.channel.attribute_evidence import build_evidence_preview
+    preview = build_evidence_preview(source_description=None, product_key="p-1",
+        source_revision_id="r-1", category_id="MLC1051",
+        context={"product": {"facts": []}, "variants": [
+            {"variant_key": "v-1", "dimensions": {"size": "one size"}}]})
+    assert [(c.attribute_id, c.value) for c in preview.claims] == [("SIZE", "one size")]
