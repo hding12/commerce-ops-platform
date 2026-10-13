@@ -56,9 +56,9 @@ BOUND_PROMPT: Final[str] = (
     "所有变体必须使用与图片映射相同的实际 variant_key，不得借用另一变体图片。"
 )
 _CONTEXT_RULES: Final[str] = (
-    "\n\n仅对 request 已列出的 eligible 目标，才可使用 context_evidence 中列出的商品标题或正式文本事实"
-    "request 属性的 required 与 conditional_required 是官方 Schema 元数据：优先尝试为必填目标提供有依据建议；"
+    "\n\nrequest 属性的 required 与 conditional_required 是官方 Schema 元数据：优先尝试为必填目标提供有依据建议；"
     "它们不是商品事实，不得伪造、修改，也不得添加到输出 JSON。"
+    "仅对 request 已列出的 eligible 目标，才可使用 context_evidence 中列出的商品标题或正式文本事实"
     "提出有依据的定性推断。context_evidence 是独立上下文，绝不是目标属性 claim，不参与冲突计数；"
     "必须引用该目标 eligible_targets 中列出的真实 evidence_id。此类推断 confidence 必须为 medium，"
     "结果只作待人工确认建议。若同一目标已有 current_attribute 或已批准原文直接证据，只能按直接证据原值/合法枚举规范化处理，"
