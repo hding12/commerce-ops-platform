@@ -240,8 +240,22 @@
         </section>
       </div>
     </div>
+
+    {% if can_admin %}
+    <section class="section-panel block" data-costing-rules data-account-key="{{ channel_account_key }}" aria-label="店铺自定义核算规则">
+      <h2 class="block-title">成本核算规则</h2>
+      <p class="hint muted">仅管理员可编辑。百分比按当前售价计算，固定金额按每个销售单位计；此处不会自动加税率，平台费用仍单独依据官方返回数据核算。</p>
+      <div data-costing-rule-list aria-busy="true"><p class="muted">正在载入规则…</p></div>
+      <div class="button-row">
+        <button class="button button-secondary" type="button" data-costing-rule-add>添加规则</button>
+        <button class="button button-primary" type="button" data-costing-rule-save disabled>保存规则</button>
+        <span class="live-status" data-costing-rule-status role="status" aria-live="polite"></span>
+      </div>
+    </section>
+    {% endif %}
   </div>
 {% endblock %}
 {% block scripts %}
   <script type="module" src="/static/js/channel.js?v=sales-packaging-v1"></script>
+  {% if can_admin %}<script type="module" src="/static/js/costing_rules.js?v=costing-v1"></script>{% endif %}
 {% endblock %}

@@ -1,3 +1,5 @@
+import { COSTING_API, costingIdempotencyKey, costingRequest } from "./costing.js";
+
 const root = document.querySelector("[data-promotions-root]");
 
 export function createSubmissionKey() {
@@ -131,6 +133,7 @@ if (root) {
   let plan = null;
   let executing = false;
   let recoveryMissing = [];
+  const costEstimates = new Map();
   let dateDefaults = promotionDateDefaults(null, null);
 
   const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
@@ -145,6 +148,84 @@ if (root) {
   const stateLabel = (value) => stateLabels[value] || stateLabels[String(value || "").toLowerCase()] || text(value);
   const typeLabel = (value) => typeLabels[value] ? `${typeLabels[value]}（${value}）` : text(value, "未知类型");
   const clp = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
+  const costsFor = (itemId, scenario) => (costEstimates.get(String(itemId)) || []).filter((snapshot) => snapshot?.scenario === scenario);
+  function costEstimateText(itemId, scenario) {
+    const snapshots = costsFor(itemId, scenario);
+    if (!snapshots.length) return "暂无对应场景核算";
+    const completeCosts = snapshots.map((snapshot) => snapshot?.totals?.total_clp).filter((value) => Number.isInteger(value) && value >= 0);
+    const knownCosts = snapshots.map((snapshot) => snapshot?.totals?.known_subtotal_clp ?? snapshot?.cost?.known_subtotal_clp).filter((value) => Number.isInteger(value) && value >= 0);
+    const missing = snapshots.length - completeCosts.length;
+    const completeRange = completeCosts.length === 1 ? clp(completeCosts[0])
+      : completeCosts.length > 1 ? `${clp(Math.min(...completeCosts))}–${clp(Math.max(...completeCosts))}` : "完整成本未知";
+    const range = completeCosts.length ? completeRange : knownCosts.length ? `已知成本小计 ${knownCosts.length === 1 ? clp(knownCosts[0]) : `${clp(Math.min(...knownCosts))}–${clp(Math.max(...knownCosts))}`}；总成本未知` : completeRange;
+    const prices = [...new Set(snapshots.map((snapshot) => snapshot?.price_clp).filter(Number.isInteger))];
+    const priceLabel = prices.length === 1 ? ` · 对应售价 ${clp(prices[0])}` : prices.length > 1 ? ` · 核算售价 ${clp(Math.min(...prices))}–${clp(Math.max(...prices))}` : "";
+    return `${range}${snapshots.length > 1 ? `（${snapshots.length} 个 variation）` : ""}${priceLabel}${missing ? `；${missing} 项成本不完整` : ""}`;
+  }
+  function appendCostEstimate(cell, item, scenario, { allowRecalculate = false, price = null, priceParam = "deal_price", basePrice = null } = {}) {
+    const note = el("small", "", "promotion-cost-estimate");
+    const refreshNote = (candidatePrice = price) => {
+      const snapshots = costsFor(item.item_id, scenario);
+      const differs = Number.isInteger(Number(candidatePrice)) && snapshots.length > 0 && snapshots.some((snapshot) => snapshot?.price_clp !== Number(candidatePrice));
+      note.textContent = `${scenario === "regular" ? "常规价成本" : "活动价成本"}：${costEstimateText(item.item_id, scenario)}${differs ? " · 当前售价变化，需重算" : ""}`;
+    };
+    refreshNote();
+    cell.append(document.createElement("br"), note);
+    if (!allowRecalculate) return;
+    const resolvePrice = (value, row) => {
+      const raw = Number(value);
+      if (!Number.isInteger(raw) || raw < 1) return null;
+      if (priceParam === "top_deal_price" && row?.querySelector("[data-top-mode]")?.value === "discount") {
+        const original = Number(basePrice);
+        return Number.isInteger(original) && original > 0 && raw < 100 ? Math.round(original * (100 - raw) / 100) : null;
+      }
+      return raw;
+    };
+    cell.closest("tr")?.addEventListener("input", (event) => {
+      if (event.target?.matches?.(`[data-parameter="${priceParam}"]`)) refreshNote(resolvePrice(event.target.value, event.currentTarget));
+    });
+    cell.closest("tr")?.addEventListener("change", (event) => {
+      if (event.target?.matches?.("[data-top-mode]")) {
+        const value = event.currentTarget.querySelector(`[data-parameter="${priceParam}"]`)?.value;
+        if (value !== undefined) refreshNote(resolvePrice(value, event.currentTarget));
+      }
+    });
+    const button = el("button", "按当前活动价重算成本", "button button-ghost promotion-cost-recalculate"); button.type = "button";
+    button.disabled = !Number.isInteger(Number(price)) || Number(price) < 1;
+    button.addEventListener("click", () => {
+      const editedPrice = cell.closest("tr")?.querySelector(`[data-parameter="${priceParam}"]`)?.value;
+      const actualPrice = editedPrice !== undefined ? resolvePrice(editedPrice, cell.closest("tr")) : Number(price);
+      if (!Number.isInteger(actualPrice) || actualPrice < 1) { statusText("请先填写有效活动价，再核算对应成本。", "warning"); return; }
+      recalculatePromotionCost(item, actualPrice, note, button);
+    });
+    cell.append(document.createElement("br"), button);
+  }
+  async function recalculatePromotionCost(item, price, output, button) {
+    if (!account || !Number.isInteger(price) || price < 1 || button.disabled) return;
+    const itemId = String(item.item_id);
+    const previous = costEstimates.get(itemId) || [];
+    const variationIds = [...new Set(previous.map((snapshot) => snapshot?.subject?.variation_id).filter((value) => value !== undefined && value !== null && String(value) !== "").map(String))];
+    if (!variationIds.length) variationIds.push(null);
+    const accountKey = account.account_key || account.key;
+    const oldLabel = button.textContent; button.disabled = true; button.textContent = "正在核算…";
+    statusText(`正在为 ${text(item.title, itemId)} 的当前活动价核算成本；逐项成功会保留。`, "info");
+    const next = previous.filter((snapshot) => !(snapshot?.scenario === "promotion" && (snapshot?.price_clp === price)));
+    let succeeded = 0, failed = 0;
+    try {
+      for (const variationId of variationIds) {
+        try {
+          const snapshot = await costingRequest(COSTING_API.calculations(accountKey), { method: "POST", body: {
+            subject: { kind: "listing", item_id: itemId, ...(variationId ? { variation_id: variationId } : {}) },
+            inputs: { scenario: "promotion", price_clp: price }, idempotency_key: costingIdempotencyKey(),
+          } });
+          next.push(snapshot); succeeded += 1;
+        } catch { failed += 1; }
+      }
+      costEstimates.set(itemId, next);
+      output.textContent = `活动价成本：${costEstimateText(itemId, "promotion")}`;
+      statusText(failed ? `活动价成本已部分更新：${succeeded} 项成功，${failed} 项失败。` : `活动价成本已更新（${succeeded} 项）。`, failed ? "warning" : "success");
+    } finally { button.disabled = false; button.textContent = oldLabel; }
+  }
   const activityPrice = (value, activity) => activityState(activity) === "candidate" && Number(value) === 0 ? "未报名 / 未设置" : clp(value);
   const quantity = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value)) : "—";
   const stockText = (value) => {
@@ -290,9 +371,13 @@ if (root) {
         const tr = body.insertRow();
         tr.insertCell().append(productCell(item));
         const matching = (item.activities || []).find((candidate) => keyId(candidate) === activity.key) || {};
-        tr.insertCell().textContent = clp(matching.original_price ?? item.original_price);
-        tr.insertCell().textContent = activityPrice(matching.price ?? item.current_price, activity);
-        tr.insertCell().textContent = clp(matching.top_deal_price);
+        const originalCell = tr.insertCell(); originalCell.textContent = clp(matching.original_price ?? item.original_price);
+        appendCostEstimate(originalCell, item, "regular");
+        const dealPrice = matching.price ?? item.current_price;
+        const dealCell = tr.insertCell(); dealCell.textContent = activityPrice(dealPrice, activity);
+        appendCostEstimate(dealCell, item, "promotion", { allowRecalculate: true, price: Number(dealPrice) });
+        const topPriceCell = tr.insertCell(); topPriceCell.textContent = clp(matching.top_deal_price);
+        if (matching.top_deal_price !== null && matching.top_deal_price !== undefined) appendCostEstimate(topPriceCell, item, "promotion", { allowRecalculate: true, price: Number(matching.top_deal_price) });
         const subsidy = matching.meli_percentage !== undefined || matching.seller_percentage !== undefined
           ? `平台 ${text(matching.meli_percentage, "—")}% · 卖家 ${text(matching.seller_percentage, "—")}%` : "—";
         tr.insertCell().textContent = subsidy;
@@ -396,9 +481,14 @@ if (root) {
       check.setAttribute("aria-label", `选择 ${text(item.title, item.item_id)}`); tr.insertCell().append(check);
       tr.insertCell().append(productCell(item));
       const current = matchingActivity;
-      tr.insertCell().textContent = clp(current.original_price ?? item.original_price);
-      tr.insertCell().textContent = activityPrice(current.price ?? item.current_price, selectedActivity);
-      tr.insertCell().textContent = clp(current.top_deal_price);
+      const regularCell = tr.insertCell(); regularCell.textContent = clp(current.original_price ?? item.original_price);
+      appendCostEstimate(regularCell, item, "regular");
+      const proposedPrice = Object.prototype.hasOwnProperty.call(draftParameters.get(draftKey(item.item_id)) || {}, "deal_price")
+        ? draftParameters.get(draftKey(item.item_id)).deal_price : current.price ?? item.current_price;
+      const dealCell = tr.insertCell(); dealCell.textContent = activityPrice(proposedPrice, selectedActivity);
+      appendCostEstimate(dealCell, item, "promotion", { allowRecalculate: true, price: Number(proposedPrice) });
+      const topPriceCell = tr.insertCell(); topPriceCell.textContent = clp(current.top_deal_price);
+      if (current.top_deal_price !== null && current.top_deal_price !== undefined) appendCostEstimate(topPriceCell, item, "promotion", { allowRecalculate: true, price: Number(current.top_deal_price), priceParam: "top_deal_price", basePrice: Number(current.original_price ?? item.original_price) });
       tr.insertCell().textContent = current.meli_percentage !== undefined ? `平台 ${current.meli_percentage}% / 卖家 ${text(current.seller_percentage, "—")}%` : "—";
       tr.insertCell().textContent = stockText(current.stock ?? item.available_quantity ?? current.remaining_stock);
       const inputCell = tr.insertCell(); inputCell.className = "parameter-cell"; const key = draftKey(item.item_id); const draft = draftParameters.get(key) || {};
@@ -827,6 +917,23 @@ if (root) {
 
   function cursorOf(result) { return result.next_cursor ?? null; }
 
+  async function loadCostEstimates(generation, accountKey) {
+    costEstimates.clear();
+    const itemIds = [...new Set(items.map((item) => String(item.item_id || "")).filter(Boolean))];
+    for (let offset = 0; offset < itemIds.length; offset += 200) {
+      if (generation !== loadGeneration || accountKey !== (account?.account_key || account?.key)) return;
+      const chunk = itemIds.slice(offset, offset + 200);
+      try {
+        const snapshots = await costingRequest(`/api/costing/accounts/${encodeURIComponent(accountKey)}/listing-estimates`, { method: "POST", body: { item_ids: chunk } });
+        for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
+          const itemId = String(snapshot?.subject?.item_id || ""); if (!itemId) continue;
+          const existing = costEstimates.get(itemId) || []; existing.push(snapshot); costEstimates.set(itemId, existing);
+        }
+      } catch { /* Cost estimates are supplementary; promotion browsing remains available. */ }
+    }
+    if (generation === loadGeneration && accountKey === (account?.account_key || account?.key)) renderActivities();
+  }
+
   async function loadCatalog() {
     if (!account) return;
     if (loadController) loadController.abort();
@@ -872,6 +979,7 @@ if (root) {
       loadOverlayProgress.textContent = progressLabel.textContent;
       progressBar.value = complete ? 100 : progressBar.value;
       statusText(complete ? `扫描完成，共 ${items.length} 个商品。` : `仅载入 ${items.length} 个商品；全部筛选与全选已禁用。`, complete ? "success" : "warning");
+      await loadCostEstimates(generation, accountKey);
     } catch (error) {
       if (generation !== loadGeneration) return;
       if (error.name === "AbortError") statusText(`已取消加载，保留 ${items.length} 个已载入商品；“全部”选择仍不可用。`, "warning");

@@ -1,0 +1,13 @@
+.costing-controls,.costing-manual{display:flex;align-items:end;gap:.75rem;flex-wrap:wrap}
+.costing-controls .hint,.costing-manual .hint{flex-basis:100%;margin:.25rem 0}
+.costing-table{min-width:780px}
+.costing-row-title{font-weight:600}
+.costing-thumbnail{width:42px;height:42px;object-fit:cover;border-radius:6px;vertical-align:middle;margin-right:.55rem}
+.costing-estimate{min-width:12rem}
+.costing-estimate details{margin-top:.35rem}
+.costing-estimate summary{cursor:pointer;color:var(--ink-muted,#52616b)}
+.costing-components{margin:.4rem 0 0;padding-left:1.15rem;font-size:.9rem}
+.costing-warning{color:#8a4b08}
+.costing-rule-row{display:grid;grid-template-columns:minmax(9rem,1fr) minmax(8rem,.7fr) minmax(6rem,.5fr) auto;gap:.6rem;align-items:center;margin:.5rem 0}
+.costing-plan-helper{display:block;margin-top:.35rem;font-size:.88rem}
+@media(max-width:700px){.costing-rule-row{grid-template-columns:1fr 1fr}.costing-controls>*{max-width:100%}}

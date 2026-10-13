@@ -4,6 +4,7 @@
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
   <link rel="stylesheet" href="/static/css/channel.css" />
+  <link rel="stylesheet" href="/static/css/costing.css" />
 {% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑">
@@ -340,4 +341,5 @@
 {% endblock %}
 {% block scripts %}
   <script type="module" src="/static/js/channel.js?v=sales-packaging-v1"></script>
+  <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

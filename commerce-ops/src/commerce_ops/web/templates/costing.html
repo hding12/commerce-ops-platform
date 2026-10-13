@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}成本核算{% endblock %}
+{% block styles %}
+  <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
+  <link rel="stylesheet" href="/static/css/channel.css" />
+  <link rel="stylesheet" href="/static/css/costing.css" />
+{% endblock %}
+{% block content %}
+  <nav class="crumb" aria-label="面包屑">
+    <a href="/">工作台</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <a href="/channel">渠道运营</a><span class="crumb-sep" aria-hidden="true">/</span>
+    <span aria-current="page">成本核算</span>
+  </nav>
+  <main class="channel-page costing-page" data-costing-root>
+    <section class="page-head">
+      <p class="identity-kicker">渠道运营 · 成本核算</p>
+      <h1>已发布商品成本核算</h1>
+      <p class="muted">按店铺查看本地已关联商品，核算由你明确发起。缺少采购成本或平台费用时会保留已知金额并标记未完整，不会按零计算。</p>
+    </section>
+    <section class="section-panel costing-controls" aria-label="核算范围">
+      <label class="field-label" for="costing-account">渠道账号</label>
+      <select id="costing-account" data-costing-account><option value="">正在载入账号…</option></select>
+      <button class="button button-ghost" type="button" data-costing-refresh>刷新已发布商品</button>
+      <button class="button button-primary" type="button" data-costing-batch disabled>为所选商品重新核算</button>
+      <span data-costing-progress class="live-status" role="status" aria-live="polite"></span>
+      <p class="hint muted">批量核算会逐项读取官方费用；仅对你选择的商品执行。既有成本记录先通过本地读取展示，过期数据会明确标注。</p>
+    </section>
+    <section class="section-panel costing-manual" aria-label="手动商品核算">
+      <h2 class="block-title">按 Item ID 核算</h2>
+      <p class="hint muted">仅在该店铺能精确读取并验证商品归属时继续。不要用商品名称代替 Item ID。</p>
+      <label class="field-label" for="costing-item-id">Item ID</label>
+      <input id="costing-item-id" type="text" maxlength="128" autocomplete="off" placeholder="例如 MLC123456" />
+      <label class="field-label" for="costing-manual-price">售价（CLP，可留空使用渠道当前价）</label>
+      <input id="costing-manual-price" type="number" min="1" step="1" inputmode="numeric" />
+      <button class="button button-secondary" type="button" data-costing-manual>计算此商品</button>
+    </section>
+    <p class="live-status" data-costing-status role="status" aria-live="polite">请选择账号载入已发布商品。</p>
+    <div class="table-scroll">
+      <table class="data-table costing-table">
+        <thead><tr><th><input type="checkbox" aria-label="选择全部已载入商品" data-costing-select-all disabled /></th><th>已关联商品</th><th>售价 / 场景</th><th>最近成本核算</th><th>操作</th></tr></thead>
+        <tbody data-costing-rows><tr><td colspan="5" class="state-line muted">请选择账号。</td></tr></tbody>
+      </table>
+    </div>
+  </main>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/costing.js?v=costing-v1"></script>{% endblock %}
