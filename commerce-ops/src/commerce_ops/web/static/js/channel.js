@@ -705,6 +705,20 @@ export function mergeCategorySearchTerms(existingTerms = [], addedTerms = []) {
   return terms;
 }
 
+const CATEGORY_SEARCH_FAILURE_LABELS = Object.freeze({
+  search_failed: "暂未取得结果，请稍后重新查询",
+  rate_limited: "官方查询频率受限，请稍后重试",
+  credential_unavailable: "官方查询授权暂不可用，请检查本地账号配置",
+  unauthorized: "官方查询授权暂不可用",
+  forbidden: "官方查询授权暂不可用",
+  not_found: "该关键词未取得官方候选",
+  timeout: "官方查询暂时超时，请稍后重试",
+});
+
+export function categorySearchFailureMessage(reason) {
+  return typeof reason === "string" ? CATEGORY_SEARCH_FAILURE_LABELS[reason] || "查询失败" : "查询失败";
+}
+
 export function normalizeCategorySearchTerms(searchTerms = []) {
   if (!Array.isArray(searchTerms)) throw new Error("invalid search_terms");
   const terms = mergeCategorySearchTerms(searchTerms);
@@ -5643,7 +5657,7 @@ async function initPlanPage() {
         rows.forEach((row) => {
           if (!row || typeof row.search_term !== "string") return;
           const outcome = row.status === "success" ? "查询成功" : row.status === "failed" ? "查询失败" : "状态未知";
-          const reason = typeof row.reason === "string" && row.reason.trim() ? `：${row.reason.slice(0, 500)}` : "";
+          const reason = row.status === "failed" ? `：${categorySearchFailureMessage(row.reason)}` : "";
           list.append(el("li", { text: `${row.search_term} — ${outcome}${reason}` }));
         });
         searchResults.append(list);

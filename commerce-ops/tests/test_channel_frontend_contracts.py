@@ -615,6 +615,12 @@ out.categoryRecommendationBody = m.categoryRecommendationBody({
   search_terms: ["  zapatillas  ", "running", "ZAPATILLAS"],
 });
 out.categorySearchTermMerge = m.mergeCategorySearchTerms([" zapato ", "running"], ["ZAPATO", "sandalia", "" ]);
+out.categorySearchFailureMessages = [
+  m.categorySearchFailureMessage("search_failed"),
+  m.categorySearchFailureMessage("rate_limited"),
+  m.categorySearchFailureMessage("credential_unavailable"),
+  m.categorySearchFailureMessage("unrecognized_internal_code"),
+];
 out.categoryRecommendationThrows = (() => {
   const r = {};
   for (const body of [
@@ -1263,6 +1269,8 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert '暂无已取得的可核验同品参考。' in template
     assert '搜索词建议与类目建议都只作辅助，只有你确认后才应用正式类目' in template
     assert '逐词查询结果' in src and '来源关键词：' in src
+    assert 'categorySearchFailureMessage(row.reason)' in src
+    assert 'const CATEGORY_SEARCH_FAILURE_LABELS' in src
     assert '全部有效 VLM 建议词已加入下方多词框' in src
     assert 'clearAiSuggestedCategoryTerms();' in src
     assert 'clearAllCategoryRecommendationTerms();' in src
@@ -1584,6 +1592,12 @@ def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
 
 def test_js_category_recommendation_body_is_revision_bound_and_minimal(facts: dict[str, Any]) -> None:
     assert facts["categorySearchTermMerge"] == ["zapato", "running", "sandalia"]
+    assert facts["categorySearchFailureMessages"] == [
+        "暂未取得结果，请稍后重新查询",
+        "官方查询频率受限，请稍后重试",
+        "官方查询授权暂不可用，请检查本地账号配置",
+        "查询失败",
+    ]
     assert facts["categoryRecommendationBody"] == {
         "channel_account_key": "acct-1", "product_key": "prod-1",
         "source_revision_id": "rev-0001", "search_terms": ["zapatillas", "running"],
