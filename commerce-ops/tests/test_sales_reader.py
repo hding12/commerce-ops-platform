@@ -507,6 +507,14 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
                      {"id": "p-variant", "secure_url": "https://http2.mlstatic.com/variant.jpg"}],
         "variations": [{"id": 7, "picture_ids": ["p-variant", "p-first"]}],
     }
+    api_discounts = {
+        "details": [{
+            "type": "coupon",
+            "supplier": {"offer_id": "SYNTHETIC-OFFER", "meli_campaign": "SYNTHETIC-CAMPAIGN",
+                         "funding_mode": "seller"},
+            "items": [{"id": "MLC123", "quantity": 2, "amounts": {"total": 10, "seller": 4}}],
+        }],
+    }
     transport = FakeHttpTransport(responses=[
         response({"id": 7}),
         response({"paging": {"total": 1, "offset": 0}, "results": [api_order]}),
@@ -519,6 +527,9 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
         response({"id": 7}),
         response(api_shipment),
         response([{"item_id": "MLC123", "variation_id": 7, "quantity": 2}]),
+        response({"id": 7}),
+        response({"id": "9007199254740993", "seller_id": 7}),
+        response(api_discounts),
         response({"id": 7}),
         response(api_item),
     ])
@@ -534,7 +545,13 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert transport.calls[5]["headers"]["x-format-new"] == "true"
     assert transport.calls[6]["url"].endswith("/shipments/500/history")
     assert transport.calls[7]["url"].endswith("/shipments/500/sla")
-    assert transport.calls[12]["url"].endswith("/items/MLC123")
+    discounts_call = next((i for i, call in enumerate(transport.calls)
+                           if call["url"].endswith("/orders/9007199254740993/discounts")), None)
+    assert discounts_call is not None, "\n".join(
+        call["url"].split("api.mercadolibre.com")[-1] for call in transport.calls)
+    assert transport.calls[discounts_call]["method"] == "GET"
+    assert transport.calls[discounts_call + 1]["url"].endswith("/users/me")
+    assert transport.calls[discounts_call + 2]["url"].endswith("/items/MLC123")
 
     editor = contracts.ExecutionContext("editor", contracts.Source.WEB,
                                         contracts.capabilities_for_role(contracts.Role.EDITOR))
@@ -544,7 +561,17 @@ def test_sales_service_repository_reader_sync_then_query_orders_shipments_and_pi
     assert order["order_id"] == "9007199254740993" and order["shipment_id"] == "500"
     assert order["item_rows"][0]["variation_attributes"] == [{"name": "Color", "value_name": "Azul"}]
     assert order["item_rows"][0]["picture_url"].endswith("variant.jpg")
+    assert order["sale_origin"]["discounts"]["status"] == "complete"
+    assert order["sale_origin"]["discounts"]["items"][0]["amount"] == "10"
+    assert order["sale_origin"]["discounts"]["offers"][0]["campaign"] == "SYNTHETIC-CAMPAIGN"
     assert "must-not-persist" not in json.dumps(order)
+
+    conn = database.connect()
+    try:
+        raw_discount = conn.execute("SELECT payload_json FROM sales_order_discount_snapshots").fetchone()[0]
+        assert json.loads(raw_discount) == api_discounts
+    finally:
+        conn.close()
 
     shipment_page = service.shipments(editor, "synthetic-shop", date_from="2026-10-09", date_to="2026-10-09",
                                       workbench_only=True)

@@ -359,7 +359,8 @@ class SQLiteSalesRepository:
             last_success = datetime.fromisoformat(str(row[6]).replace("Z", "+00:00")) if row[6] else None
             expired = last_success is not None and checked_at - last_success > timedelta(hours=24)
             stale = failed or expired
-            return {**projected, "status": "stale" if stale else "complete", "version": int(row[1]),
+            status = "stale" if stale else projected["status"]
+            return {**projected, "status": status, "version": int(row[1]),
                     "observed_at": row[4] if failed else row[6], "last_success_at": row[6],
                     "last_error_code": row[5] if failed else None}
         except sqlite3.Error as exc:

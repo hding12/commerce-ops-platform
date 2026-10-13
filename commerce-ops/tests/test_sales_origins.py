@@ -133,6 +133,9 @@ def test_discount_projection_keeps_ambiguous_variants_at_order_level():
     assert projected["order_level"][0]["seller_amount"] is None
     assert projected["offers"][1]["type"] == "new-official-type"
     assert project_discount_evidence({"unexpected": []}, [])["status"] == "unknown"
+    malformed_details = project_discount_evidence({"details": [None, "unexpected"]}, [])
+    assert malformed_details["status"] == "unknown"
+    assert malformed_details["offers"] == []
     same_variant_twice = [{"item_id": "ITEM-2", "variation_id": "SAME"},
                           {"item_id": "ITEM-2", "variation_id": "SAME"}]
     duplicate_projection = project_discount_evidence(discounts(), same_variant_twice)
@@ -198,6 +201,23 @@ def test_discount_success_older_than_24_hours_is_stale_without_fetch_error(archi
     assert evidence["status"] == "stale"
     assert evidence["last_error_code"] is None
     assert evidence["last_success_at"] == "2026-10-11T12:00:00.000000+00:00"
+
+
+def test_invalid_discount_detail_is_archived_but_projected_unknown(archive):
+    db, repo, _ = archive
+    raw = {"details": [{"type": "coupon", "supplier": {"offer_id": "SAFE"}}, None]}
+    repo.record_order_discounts("synthetic-shop", "9001", response=raw, observed_at=NOW,
+                                context=context(), write_gate=Gate())
+    evidence = repo.get_order_discount_evidence("synthetic-shop", "9001", order()["item_rows"], now=NOW)
+    assert evidence["status"] == "unknown"
+    assert evidence["offers"] == [{"type": "coupon", "offer_id": "SAFE", "campaign": None,
+                                    "funding_mode": None}]
+    conn = db.connect()
+    try:
+        stored = conn.execute("SELECT payload_json FROM sales_order_discount_snapshots").fetchone()[0]
+        assert json.loads(stored) == raw
+    finally:
+        conn.close()
 
 
 def test_sync_refresh_uses_authorized_account_and_records_failure_without_erasing_success(archive):

@@ -24,8 +24,10 @@ def project_discount_evidence(raw: object, item_rows: object) -> dict[str, Any]:
     offers: list[dict[str, Any]] = []
     allocations: list[dict[str, Any]] = []
     order_level: list[dict[str, Any]] = []
+    invalid_detail = False
     for detail in details:
         if not isinstance(detail, Mapping):
+            invalid_detail = True
             continue
         offer_type = _safe_text(detail.get("type")) or "unknown"
         supplier = detail.get("supplier") if isinstance(detail.get("supplier"), Mapping) else {}
@@ -55,7 +57,8 @@ def project_discount_evidence(raw: object, item_rows: object) -> dict[str, Any]:
                 allocations.append(evidence)
             else:
                 order_level.append({**evidence, "reason": "item_line_ambiguous" if matches else "item_unmatched"})
-    return {"status": "complete", "offers": offers, "items": allocations, "order_level": order_level,
+    return {"status": "unknown" if invalid_detail else "complete", "offers": offers,
+            "items": allocations, "order_level": order_level,
             "observed_at": None, "last_error_code": None}
 
 
