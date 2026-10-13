@@ -104,11 +104,14 @@ const noop=()=>{};
 const args = {state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',caps:{canWrite:true},$:()=>nodeStub,apiFetch,requireObject:p=>p.data,
       paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:()=>{nextDisabled=state.step===2&&state.optionalAi.status==='loading';},
   optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
-  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,
+  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,
+  unappliedVariantSuggestions:m.unappliedVariantSuggestions,CHANNEL_API:m.CHANNEL_API,
   duplicateColorSkus:m.duplicateColorSkus,
   updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
-      attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:()=>'',attributeSemantic:()=>'',
-      attributeAllowsCustom:m.attributeAllowsCustom,attributeRequirement:m.attributeRequirement,fillText:noop,
+      attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:id=>
+        state.attributeSources[id]==='ai'?m.aiAttributeReviewLabel(state.optionalAi.reviewRequiredAttributes?.includes(id)):'来源：人工修改',
+      attributeSemantic:()=>'',
+      aiAttributeReviewLabel:m.aiAttributeReviewLabel,attributeAllowsCustom:m.attributeAllowsCustom,attributeRequirement:m.attributeRequirement,fillText:noop,
       autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
   alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
 const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose,productInputFor} =
@@ -140,8 +143,15 @@ const invalid=request({manual:true});await new Promise(setImmediate);reject({rea
 assert.equal(await invalid,false);assert.match(state.optionalAi.error,/模型返回的属性格式或证据不符合要求，未应用结果/);
 const mismatch=request({manual:true});await new Promise(setImmediate);reject({reason:'hero_version_product_mismatch'});
 assert.equal(await mismatch,false);assert.match(state.optionalAi.error,/当前商品不匹配/);
-const retry=request({manual:true});await new Promise(setImmediate);resolve({data:{attributes:{MATERIAL:'lana'}}});
+const retry=request({manual:true});await new Promise(setImmediate);resolve({data:{attributes:{MATERIAL:'lana'},
+  review_required_attributes:['MATERIAL'],prompt_revision:'p2-test'}});
 assert.equal(await retry,true);assert.equal(state.attributes.MATERIAL,'lana');assert.equal(state.attributeSources.MATERIAL,'ai');
+assert.deepEqual(state.optionalAi.reviewRequiredAttributes,['MATERIAL']);assert.equal(state.optionalAi.promptRevision,'p2-test');
+const [,suggestedInput,suggestedSource]=productInputFor(schema[0]);
+assert.equal(suggestedSource.textContent,'推断建议·待确认');
+suggestedInput.value='人工确认值';suggestedInput.events.input();
+assert.deepEqual(state.optionalAi.reviewRequiredAttributes,[],'manual edit clears review-required metadata');
+assert.equal(suggestedSource.textContent,'来源：人工修改');
 assert.equal(nextDisabled,false);
 const merged=m.mergeOptionalAttributes({schema,existing:{MATERIAL:''},sources:{MATERIAL:'manual'},suggestions:{MATERIAL:'lana'}});
 assert.equal(merged.values.MATERIAL,'');
@@ -195,7 +205,36 @@ if(out.values.A.COLOR!=='rojo - regalos'||out.values.A.SIZE!=='M'||out.values.B.
     assert result.returncode == 0, result.stderr
 
 
-def test_text_attribute_evidence_request_and_required_gender_protection(tmp_path):
+def test_unapplied_variant_suggestions_explain_sku_and_dimension_selection(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    driver = tmp_path / 'unapplied.mjs'
+    driver.write_text('''
+import * as m from './channel.mjs';
+import assert from 'node:assert/strict';
+const schema=[{attribute_id:'COLOR',allow_variations:true},{attribute_id:'SIZE',allow_variations:true}];
+const suggestions={'v-a':{COLOR:'rojo',SIZE:'M'},'v-b':{COLOR:'azul'}};
+const pending=m.unappliedVariantSuggestions({schema,dims:['COLOR'],selected:[{internal_sku:'A',variant_key:'v-a'}],
+  options:[{internal_sku:'A',variant_key:'v-a'},{internal_sku:'B',variant_key:'v-b'}],suggestions});
+assert.deepEqual(pending,[
+  {variantKey:'v-a',sku:'A',attributeId:'SIZE',value:'M',reason:'dimension_not_selected'},
+  {variantKey:'v-b',sku:'B',attributeId:'COLOR',value:'azul',reason:'sku_not_selected'},
+]);
+assert.match(m.unappliedVariantSuggestionText(pending[0]),/建议值“M”未应用/);
+assert.match(m.unappliedVariantSuggestionText(pending[0]),/尚未选为变体维度/);
+assert.match(m.unappliedVariantSuggestionText(pending[0]),/请勾选该维度/);
+assert.match(m.unappliedVariantSuggestionText(pending[1]),/SKU B 当前未选中/);
+assert.match(m.unappliedVariantSuggestionText(pending[1]),/SKU 组合（成员）/);
+assert.equal(m.aiAttributeReviewLabel(true),'推断建议·待确认');
+assert.equal(m.aiAttributeReviewLabel(false),'AI建议，请核对');
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_text_attribute_evidence_request_and_required_attribute_assistance(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
@@ -214,15 +253,18 @@ assert.equal(Object.hasOwn(request,'claims'),false);
 assert.equal(Object.hasOwn(request,'evidence'),false);
 assert.equal(request.description,null,'text mode must not send the raw description');
 const schema=[{attribute_id:'GENDER',required:true,domain:['Mujer']},
-  {attribute_id:'MATERIAL',required:false,domain:['lana']}];
+  {attribute_id:'MATERIAL',required:true,domain:['lana']},
+  {attribute_id:'BRAND',required:false,domain:['Genérica']}];
 let result=m.mergeOptionalAttributes({schema,suggestions:{GENDER:'Mujer',MATERIAL:'lana'}});
-assert.deepEqual(result.values,{MATERIAL:'lana'},'legacy vision suggestions still skip required attributes');
-result=m.mergeOptionalAttributes({schema,suggestions:{GENDER:'Mujer',MATERIAL:'lana'},includeRequiredGender:true});
-assert.deepEqual(result.values,{GENDER:'Mujer',MATERIAL:'lana'},'text research may assist required GENDER');
+assert.deepEqual(result.values,{GENDER:'Mujer',MATERIAL:'lana'},'evidence-backed suggestions may assist required attributes');
+result=m.mergeOptionalAttributes({schema,suggestions:{GENDER:'Mujer',MATERIAL:'lana',BRAND:'Genérica'}});
+assert.deepEqual(result.values,{GENDER:'Mujer',MATERIAL:'lana'},'BRAND keeps deterministic default handling even when optional');
 result=m.mergeOptionalAttributes({schema,existing:{GENDER:'',MATERIAL:'manual'},sources:{GENDER:'manual'},
-  suggestions:{GENDER:'Mujer',MATERIAL:'lana'},includeRequiredGender:true});
+  suggestions:{GENDER:'Mujer',MATERIAL:'lana'}});
 assert.equal(result.values.GENDER,'','manually cleared required value stays empty');
 assert.equal(result.values.MATERIAL,'manual','existing nonempty user value is retained');
+result=m.mergeOptionalAttributes({schema,existing:{MATERIAL:'Anterior'},sources:{MATERIAL:'ai'},suggestions:{MATERIAL:'lana'}});
+assert.equal(result.values.MATERIAL,'lana','a newer AI suggestion may replace an earlier unconfirmed AI suggestion');
 ''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -243,8 +285,10 @@ const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
 const functions=source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
   +source.slice(source.indexOf('  function optionalAiContext()'),source.indexOf('  //: 隐藏变体属性区'));
 const state={step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',category:{category_id:'c'},
-  categorySchema:[{attribute_id:'MATERIAL',required:false},{attribute_id:'GENDER',required:true},{attribute_id:'COLOR',allow_variations:true}],
-  attributes:{},attributeSources:{},autoAttributes:new Set(),variationDims:['COLOR'],variationAttributes:{},variationAttributeSources:{},
+  categorySchema:[{attribute_id:'MATERIAL',required:false},{attribute_id:'GENDER',required:true},{attribute_id:'COLOR',allow_variations:true},
+    {attribute_id:'SIZE',allow_variations:true},{attribute_id:'MAIN_MATERIAL'}],
+  attributes:{MAIN_MATERIAL:'Acrílico'},attributeSources:{MAIN_MATERIAL:'ai'},autoAttributes:new Set(),variationDims:['COLOR','SIZE'],
+  variationAttributes:{'SKU-A':{SIZE:'M'}},variationAttributeSources:{'SKU-A':{SIZE:'ai'}},
   options:[],selected:[{internal_sku:'SKU-A',variant_key:'variant-a'}],optionalAi:{status:'idle',request:0,attempted:false},
   attributeEvidence:{status:'idle',request:0}};
 const mk=(tag,attrs={},children=[])=>({tag,attrs:{...attrs},textContent:attrs.text||'',children:[...children],events:{},append(x){this.children.push(x);},
@@ -260,7 +304,8 @@ const apiFetch=async(url,opts={})=>{
 const noop=()=>{};const args={state,caps:{canWrite:true},$:()=>mk('div'),apiFetch,requireObject:p=>p.data,
   paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:noop,optionalAttributesContext:m.optionalAttributesContext,
   optionalAttributesRequest:m.optionalAttributesRequest,mergeOptionalAttributes:m.mergeOptionalAttributes,
-  mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
+  mergeVariantAttributes:m.mergeVariantAttributes,unappliedVariantSuggestions:m.unappliedVariantSuggestions,
+  CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
   usesSkuAttributes:()=>true,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{},
   attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
 const api=new Function(...Object.keys(args),functions+';return {requestOptionalAttributes,paintAttributeEvidence};')(...Object.values(args));
@@ -336,7 +381,8 @@ const apiFetch=async(url,options={})=>{
 const noop=()=>{};
 const args={state,caps:{canWrite:true},$:()=>makeNode('div'),apiFetch,requireObject:p=>p.data,paintCategoryAttributes:noop,
   paintVariationPanel:noop,paintSteps:noop,optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
-  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
+  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,
+  unappliedVariantSuggestions:m.unappliedVariantSuggestions,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
   usesSkuAttributes:()=>false,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{missing:'待补充'},
   attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
 const api=new Function(...Object.keys(args),functions+';return {requestAttributeEvidencePreview,requestOptionalAttributes,paintAttributeEvidence,attributeEvidenceContext};')(...Object.values(args));
@@ -574,14 +620,24 @@ const selected=[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',variant_key
 const schema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom:true},{attribute_id:'SIZE',allow_variations:true,domain:['M','L'],allow_custom_value:false}];
 const multiSize=m.duplicateColorSkus({A:{COLOR:'Rojo',SIZE:'M'},B:{COLOR:'rojo',SIZE:'L'},C:{COLOR:'ROJO',SIZE:'M'}},selected);
 assert.deepEqual([...multiSize].sort(),['A','C']);
-let merged=m.mergeVariantAttributes({schema,dims:['COLOR'],selected:selected.slice(0,2),suggestions:{a:{COLOR:' Rojo '},b:{COLOR:'rojo'}}});
-assert.equal(merged.values.A.COLOR,undefined);assert.equal(merged.values.B.COLOR,undefined);
+assert.deepEqual([...m.duplicateColorSkus({A:{COLOR:'Rojo',SIZE:'M'},B:{COLOR:'rojo',SIZE:'L'}},selected.slice(0,2))],[],
+  'same color remains valid when selected sizes differ');
+let merged=m.mergeVariantAttributes({schema,dims:['COLOR','SIZE'],selected:selected.slice(0,2),
+  suggestions:{a:{COLOR:' Rojo '},b:{COLOR:'rojo'}}});
+assert.equal(merged.values.A.COLOR,'Rojo','a sourced color remains available while size is missing');
+assert.equal(merged.values.B.COLOR,'rojo','duplicate detection never discards a sourced color');
 assert.equal(merged.unfilled.a.COLOR,'duplicate_color');
+assert.equal(merged.unfilled.b.COLOR,'duplicate_color');
+merged=m.mergeVariantAttributes({schema,dims:['COLOR','SIZE'],selected:selected.slice(0,2),
+  existing:{A:{SIZE:'M'},B:{SIZE:'L'}},suggestions:{a:{COLOR:'Rojo'},b:{COLOR:'rojo'}}});
+assert.equal(merged.values.A.COLOR,'Rojo');assert.equal(merged.values.B.COLOR,'rojo');
+assert.deepEqual(merged.unfilled,{},'same color with distinct filled sizes is not a duplicate');
 const strictSchema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom_value:false}];
 const strict=m.mergeVariantAttributes({schema:strictSchema,dims:['COLOR'],selected:selected.slice(0,2),suggestions:{a:{COLOR:'Rojo'},b:{COLOR:'azul'}}});
 assert.equal(strict.values.A.COLOR,'Rojo');assert.equal(strict.values.B.COLOR,undefined);
 merged=m.mergeVariantAttributes({schema,dims:['COLOR'],selected:selected.slice(0,2),existing:{A:{COLOR:'Rojo'}},sources:{A:{COLOR:'manual'}},suggestions:{b:{COLOR:'rojo'}}});
-assert.equal(merged.values.A.COLOR,'Rojo');assert.equal(merged.values.B.COLOR,undefined);
+assert.equal(merged.values.A.COLOR,'Rojo');assert.equal(merged.values.B.COLOR,'rojo');
+assert.equal(merged.unfilled.b.COLOR,'duplicate_color','manual colors stay unchanged and duplicate validation remains visible');
 const cells=[];
 function nodeFor(tag){const n={nodeType:1,tag,attrs:{},children:[],events:{},className:'',value:'',
 setAttribute(k,v){this.attrs[k]=v},removeAttribute(k){delete this.attrs[k]},append(...xs){this.children.push(...xs)},
