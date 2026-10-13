@@ -17,7 +17,7 @@ class ContentService:
         self.calls = []
 
     def accounts(self, ctx):
-        return {"accounts": [{"account_key": "account-1"}]}
+        return {"accounts": [{"channel_account_key": "account-1"}]}
 
     def read(self, ctx, account_key, item_ids):
         self.calls.append(("read", account_key, item_ids))
@@ -83,7 +83,7 @@ def test_api_accounts_catalog_and_read_use_data_envelopes():
     client = TestClient(app)
     headers = _browser_headers(app)
     assert client.get("/api/v1/channel/content/accounts", headers=headers).json() == {
-        "data": {"accounts": [{"account_key": "account-1"}]}
+        "data": {"accounts": [{"channel_account_key": "account-1"}]}
     }
     listing = client.get(
         "/api/v1/channel/content/accounts/account-1/catalog?product_key=prod-1&cursor=next",

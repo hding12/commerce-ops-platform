@@ -102,7 +102,7 @@ def test_schema43_cost_and_discount_upgrade_preserves_history_and_backup(tmp_pat
         conn.close()
     shutil.copy2(db_path, backup_path)
     monkeypatch.setattr(migrations_module, 'MIGRATIONS', real)
-    assert db.migrate() == (44, 45)
+    assert db.migrate() == tuple(m.version for m in real[43:])
     assert db.migrate() == ()
     conn = db.connect()
     try:
@@ -110,6 +110,7 @@ def test_schema43_cost_and_discount_upgrade_preserves_history_and_backup(tmp_pat
         assert conn.execute("SELECT status FROM mutation_journal WHERE mutation_id='legacy-cost-test'").fetchone()[0] == 'pending'
         assert conn.execute('SELECT count(*) FROM costing_estimates').fetchone()[0] == 0
         assert conn.execute('SELECT count(*) FROM sales_order_discount_snapshots').fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM published_content_plans').fetchone()[0] == 0
     finally:
         conn.close()
     assert db.integrity_check()[0].detail == 'ok'

@@ -87,6 +87,11 @@ export function normalizeStatus(value) {
     UNKNOWN: "结果未知",
     SUCCEEDED: "已完成",
     PENDING: "待处理",
+    RUNNING: "执行中",
+    SENDING: "正在提交",
+    STALE: "内容已变化，需重新预览",
+    UNCHANGED: "无需修改",
+    PARTIAL: "部分完成",
     PREVIEW: "待确认",
   };
   return labels[String(value || "").toUpperCase()] || (value || "状态未知");
@@ -167,7 +172,7 @@ if (root) {
         if (control.dataset.keepEnabled === "true") return;
         control.disabled = controlIsDisabled(value, control.dataset.inactive);
       });
-      if (!value) this.updateSelectionControls();
+      if (!value) { this.updateSelectionControls(); this.updateConfirmationControl(); }
     }
 
     updateSelectionControls() {
@@ -265,7 +270,9 @@ if (root) {
       for (const family of families) {
         if (filter && !family.rows.some((row) =>
           `${row.title || ""} ${row.family_name || ""}`.toLocaleLowerCase().includes(filter))) continue;
-        this.renderFamily(family);
+        if (family.rows.every((row) => row.mode !== "user_product")) {
+          for (const row of family.rows) this.renderItem(row, 0);
+        } else this.renderFamily(family);
       }
       if (!this.tbody.children.length) {
         const tr = document.createElement("tr");
@@ -281,10 +288,12 @@ if (root) {
     familyGroups() {
       const families = new Map();
       for (const row of this.rows.values()) {
-        const key = String(row.family_id || row.family_name || row.item_id);
+        const key = row.mode === "user_product"
+          ? `family:${row.family_id || `unknown:${row.user_product_id || row.item_id}`}`
+          : `traditional:${row.item_id}`;
         if (!families.has(key)) families.set(key, {
           key,
-          name: row.family_name || "未分组商品",
+          name: row.family_name || row.title || "未分组商品",
           rows: [],
         });
         families.get(key).rows.push(row);
@@ -571,6 +580,12 @@ if (root) {
       });
       label.append(checkbox, document.createTextNode(` 修改${labelText}`));
       card.append(label, control);
+      if (isTitle && row.title_editable === false) {
+        const note = document.createElement("p");
+        note.className = "muted";
+        note.textContent = row.title_reason || "当前链接名称不可修改，请重新读取或核对平台状态。";
+        card.append(note);
+      }
     }
 
     updateBulkCheckboxes() {
@@ -642,6 +657,9 @@ if (root) {
       try {
         const targets = buildPreviewTargets(this.selected, this.readRows, this.edits);
         if (!targets.length) throw new Error("请至少勾选一个可修改字段。");
+        if (targets.some((target) => ["title", "description"].some((field) => Object.hasOwn(target, field) && !target[field].trim()))) {
+          throw new Error("已勾选的标题或描述不能为空；请填写内容，或取消勾选该字段。");
+        }
         const data = await this.write(accountApiUrl(this.accountSelect.value, "/preview"), {
           targets,
           reason: this.$("[data-reason]").value.trim(),
@@ -666,7 +684,7 @@ if (root) {
         article.className = "cc-preview-row";
         const source = this.readRows.get(String(row.item_id));
         const heading = document.createElement("strong");
-        const titleLabel = source?.mode === "user_product"
+        const titleLabel = row.api_field === "family_name" || source?.mode === "user_product"
           ? "Family 共用名称（平台生成各链接标题）"
           : "标题";
         heading.textContent = `${row.item_id} · ${row.field === "title" ? titleLabel : "描述"}`;
@@ -711,7 +729,7 @@ if (root) {
 
     async confirmPlan() {
       const plan = this.currentPlan;
-      if (!canConfirmPlan(plan, this.canConfirm)) return;
+      if (!canConfirmPlan(plan, this.canConfirm, this.confirmBlocked)) return;
       this.setBusy(true);
       this.$("[data-preview-status]").textContent = "正在确认并执行…";
       const key = this.getOperationKey(this.confirmKeys, plan.plan_id);

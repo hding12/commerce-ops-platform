@@ -49,8 +49,8 @@ class _Read(_Body):
 
 class _Target(_Body):
     item_id: str = Field(pattern=_ITEM_ID)
-    title: str | None = Field(default=None, max_length=500)
-    description: str | None = Field(default=None, max_length=10000)
+    title: str | None = Field(default=None, max_length=1000)
+    description: str | None = Field(default=None, max_length=12000)
     expected_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("title", "description", mode="before")

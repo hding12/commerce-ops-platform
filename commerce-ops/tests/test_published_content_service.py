@@ -244,7 +244,7 @@ def test_read_preserves_channel_listing_status_and_accounts_shape():
     assert result["rows"][0]["status"] == "active"
     assert result["rows"][0]["read_state"] == "READY"
     accounts = service.accounts(editor)
-    assert accounts["accounts"][0] == {"account_key": "acct", "channel": "mercado_libre", "display_name": "Synthetic", "status": "enabled"}
+    assert accounts["accounts"][0] == {"channel_account_key": "acct", "channel": "mercado_libre", "display_name": "Synthetic", "status": "enabled"}
 
 
 def test_preview_batches_reads_but_confirmation_reloads_each_target():

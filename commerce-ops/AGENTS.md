@@ -57,3 +57,5 @@
 2026-10-12 用户批准独立渠道库存页面直接修改店铺可售数量，暂不联动本地库存/占用。专用 Application 窄服务保留预览、Publisher/Admin 确认、数量复核、幂等、审计及 UNKNOWN；不调用本地库存分配确认，不扩旧机器 scope。见 [合同](../plans/2026-10-12-channel-inventory.md)。
 
 2026-10-13 用户批准渠道成本核算辅助：官方佣金/物流GET报价与自定义扣款独立保存、单件实物成本按包装组成计算；店铺规则仅Admin维护，账号授权、写门禁、CAS、幂等与审计保持。已有链接可补算；活动与广告导出引用带时间/版本的预估，不冒充实际历史成本。订单优惠证据独立归档，广告归因未知不推断自然流量；旧机器权限不扩展。见 [成本与订单来源](../plans/2026-10-13-channel-costing-and-sales-origins.md)。
+
+2026-10-13 用户批准已发布标题与描述双入口及机器能力：Editor 拟定，Publisher/Admin 确认；独立 channel.content.read/draft/execute scope，旧凭证不扩权。UP 共用名称按完整 Family 预览与更新，描述逐链接处理；冻结历史发布记录，字段级指纹、持久 claim、幂等、审计和 UNKNOWN 只读核对保留，不修改商品主数据、价格、库存或图片。见 [实施合同](../plans/2026-10-13-published-content.md)。

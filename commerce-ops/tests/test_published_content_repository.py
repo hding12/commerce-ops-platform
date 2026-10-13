@@ -19,11 +19,6 @@ def setup(tmp_path):
     db = SQLiteDatabase(tmp_path / "published-content.sqlite")
     db.migrate()
     SQLiteChannelAccountRepository(db).create(ChannelAccount(Channel.MERCADO_LIBRE, "acct", "Synthetic", "fake-ref", ChannelAccountStatus.ENABLED))
-    conn = db.connect()
-    try:
-        with db.transaction(conn):
-            for statement in PUBLISHED_CONTENT_MIGRATION: conn.execute(statement)
-    finally: conn.close()
     return db, SQLitePublishedContentRepository(db)
 
 

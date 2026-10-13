@@ -17,7 +17,7 @@ _UNSET = object()
 _OBSERVATION_FIELDS = frozenset({"item_id", "mode", "title", "family_name", "description", "description_exists",
     "status", "thumbnail", "permalink", "family_id", "user_product_id", "title_scope_id", "affected_item_ids",
     "title_fingerprint", "description_fingerprint", "fingerprint", "observed_at", "title_editable",
-    "description_editable", "max_title_length"})
+    "description_editable", "max_title_length", "title_reason"})
 
 
 def _digest(value: Any) -> str:
@@ -48,12 +48,12 @@ class PublishedContentService:
         for account in self._accounts.list_accounts(ctx):
             status = getattr(account, "status", None)
             status = getattr(status, "value", status)
-            if status != "enabled":
+            if status != "enabled" or getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None)) != "mercado_libre":
                 continue
-            rows.append({"account_key": getattr(account, "account_key", None) or getattr(account, "channel_account_key", None),
+            rows.append({"channel_account_key": getattr(account, "account_key", None) or getattr(account, "channel_account_key", None),
                          "channel": getattr(getattr(account, "channel", None), "value", getattr(account, "channel", None)),
                          "display_name": getattr(account, "display_name", None), "status": status})
-        return {"accounts": [row for row in rows if row["account_key"]]}
+        return {"accounts": [row for row in rows if row["channel_account_key"]]}
 
     def preview(self, ctx: ExecutionContext, account_key: str, targets: list[dict[str, Any]], reason: str) -> dict[str, Any]:
         self._authorize(ctx, "draft")
@@ -175,6 +175,8 @@ class PublishedContentService:
         self._write_gate.require_write_allowed(ctx, "channel.write")
         with self._store.execution_guard(plan_id):
             plan = self._plan(account_key, plan_id); account = self._account(ctx, account_key)
+            if plan["status"] == "PREVIEW":
+                return plan
             for row in plan["rows"]:
                 if row["status"] not in {"SENDING", "UNKNOWN"}: continue
                 try:
