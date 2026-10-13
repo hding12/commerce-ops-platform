@@ -155,18 +155,19 @@ if (root) {
     const completeCosts = snapshots.map((snapshot) => snapshot?.totals?.total_clp).filter((value) => Number.isInteger(value) && value >= 0);
     const knownCosts = snapshots.map((snapshot) => snapshot?.totals?.known_subtotal_clp ?? snapshot?.cost?.known_subtotal_clp).filter((value) => Number.isInteger(value) && value >= 0);
     const missing = snapshots.length - completeCosts.length;
+    const stale = snapshots.some((snapshot) => snapshot?.staleness?.status === "stale");
     const completeRange = completeCosts.length === 1 ? clp(completeCosts[0])
       : completeCosts.length > 1 ? `${clp(Math.min(...completeCosts))}–${clp(Math.max(...completeCosts))}` : "完整成本未知";
     const range = completeCosts.length ? completeRange : knownCosts.length ? `已知成本小计 ${knownCosts.length === 1 ? clp(knownCosts[0]) : `${clp(Math.min(...knownCosts))}–${clp(Math.max(...knownCosts))}`}；总成本未知` : completeRange;
     const prices = [...new Set(snapshots.map((snapshot) => snapshot?.price_clp).filter(Number.isInteger))];
     const priceLabel = prices.length === 1 ? ` · 对应售价 ${clp(prices[0])}` : prices.length > 1 ? ` · 核算售价 ${clp(Math.min(...prices))}–${clp(Math.max(...prices))}` : "";
-    return `${range}${snapshots.length > 1 ? `（${snapshots.length} 个 variation）` : ""}${priceLabel}${missing ? `；${missing} 项成本不完整` : ""}`;
+    return `${range}${snapshots.length > 1 ? `（${snapshots.length} 个 variation）` : ""}${priceLabel}${missing ? `；${missing} 项成本不完整` : ""}${stale ? "；核算已过期，请重算" : ""}`;
   }
   function appendCostEstimate(cell, item, scenario, { allowRecalculate = false, price = null, priceParam = "deal_price", basePrice = null } = {}) {
     const note = el("small", "", "promotion-cost-estimate");
     const refreshNote = (candidatePrice = price) => {
       const snapshots = costsFor(item.item_id, scenario);
-      const differs = Number.isInteger(Number(candidatePrice)) && snapshots.length > 0 && snapshots.some((snapshot) => snapshot?.price_clp !== Number(candidatePrice));
+      const differs = candidatePrice !== null && candidatePrice !== "" && Number.isInteger(Number(candidatePrice)) && Number(candidatePrice) > 0 && snapshots.length > 0 && snapshots.some((snapshot) => snapshot?.price_clp !== Number(candidatePrice));
       note.textContent = `${scenario === "regular" ? "常规价成本" : "活动价成本"}：${costEstimateText(item.item_id, scenario)}${differs ? " · 当前售价变化，需重算" : ""}`;
     };
     refreshNote();
@@ -209,7 +210,7 @@ if (root) {
     const accountKey = account.account_key || account.key;
     const oldLabel = button.textContent; button.disabled = true; button.textContent = "正在核算…";
     statusText(`正在为 ${text(item.title, itemId)} 的当前活动价核算成本；逐项成功会保留。`, "info");
-    const next = previous.filter((snapshot) => !(snapshot?.scenario === "promotion" && (snapshot?.price_clp === price)));
+    let next = [...previous];
     let succeeded = 0, failed = 0;
     try {
       for (const variationId of variationIds) {
@@ -218,6 +219,7 @@ if (root) {
             subject: { kind: "listing", item_id: itemId, ...(variationId ? { variation_id: variationId } : {}) },
             inputs: { scenario: "promotion", price_clp: price }, idempotency_key: costingIdempotencyKey(),
           } });
+          next = next.filter((old) => old?.scenario !== "promotion" || String(old?.subject?.variation_id || "") !== String(snapshot?.subject?.variation_id || ""));
           next.push(snapshot); succeeded += 1;
         } catch { failed += 1; }
       }

@@ -83,7 +83,7 @@ export function costingDetails(snapshot) {
     if (!fee) continue;
     const line = document.createElement("li");
     const reason = fee?.evidence?.reason;
-    const reasonLabel = reason === "quote_unavailable" ? "暂缺官方费用报价" : reason === "missing_dimensions" || reason === "missing_weight" ? "请补充商品尺寸与重量" : "官方费用未返回";
+    const reasonLabel = reason === "quote_unavailable" ? "暂缺官方费用报价" : reason === "missing_dimensions" || reason === "missing_weight" || reason === "shipping_context_missing" || reason === "shipping_context_invalid" ? "缺少包装尺寸或物流配置，暂不能报价" : reason === "shipping_not_seller_paid" ? "买家付运费；当前接口未确认卖家承担费用" : "官方费用未返回";
     line.textContent = `${feeName === "listing" ? "销售佣金（含固定费）" : "运费"}：${Number.isInteger(fee.amount) ? clp(fee.amount) : `未知（${reasonLabel}）`}`;
     list.append(line);
   }
@@ -99,7 +99,7 @@ export function renderCostingSnapshot(host, snapshot, { staleLabel = "" } = {}) 
   const stale = snapshot?.staleness?.status;
   if (stale && !["current", "fresh", "not_stale"].includes(String(stale).toLowerCase())) {
     const note = document.createElement("p"); note.className = "costing-warning";
-    note.textContent = staleLabel || `结果可能过期（${Array.isArray(snapshot.staleness.reasons) ? snapshot.staleness.reasons.join("、") : stale}）`;
+    note.textContent = staleLabel || `结果可能过期（${Array.isArray(snapshot.staleness.reasons) ? snapshot.staleness.reasons.map((reason) => ({ rules_changed: "店铺规则已变化", source_changed: "商品或采购成本已变化", quote_expired: "官方报价已超过24小时", quote_time_unknown: "报价时间未知" })[reason] || "来源需要重新核对").join("、") : stale}）`;
     host.append(note);
   }
   const details = document.createElement("details");
@@ -142,7 +142,8 @@ function initCostingPage() {
       const title = document.createElement("span"); title.textContent = String(row.title || row.channel_inventory?.title || row.label || row.internal_sku || "已关联商品"); label.append(title);
       const identity = document.createElement("small"); identity.className = "muted"; identity.textContent = [row.external_listing_id, row.external_member_id, row.internal_sku].filter(Boolean).map(String).join(" · "); label.append(document.createElement("br"), identity); tr.insertCell().append(label);
       const priceCell = tr.insertCell(); const price = positiveClp(row.current_price ?? row.price_clp ?? row.channel_inventory?.current_price ?? row.channel_inventory?.price_clp ?? row.channel_inventory?.price);
-      priceCell.textContent = price ? clp(price) : "售价未知";
+      const savedPrice = snapshotsFor(row).find((snapshot) => snapshot.scenario === "regular")?.price_clp;
+      priceCell.textContent = price ? clp(price) : Number.isInteger(savedPrice) ? `核算售价 ${clp(savedPrice)}` : "核算后显示对应售价";
       const est = tr.insertCell(); est.className = "costing-estimate";
       const snapshots = snapshotsFor(row);
       if (snapshots.length) {
@@ -153,6 +154,7 @@ function initCostingPage() {
           const estimate = document.createElement("div"); renderCostingSnapshot(estimate, snapshot); scenarioSection.append(estimate); est.append(scenarioSection);
         }
       } else { est.textContent = row.external_member_id === undefined ? "等待核算；缺少 variation 身份时成本可能未知" : "尚无核算记录"; }
+      if (row.costError) { const error = document.createElement("p"); error.className = "costing-warning"; error.textContent = row.costError; est.append(error); }
       const action = tr.insertCell(); const btn = document.createElement("button"); btn.type = "button"; btn.className = "button button-secondary"; btn.textContent = "核算此项";
       btn.disabled = busy; btn.addEventListener("click", () => calculateOne(row, est)); action.append(btn);
     }
@@ -175,13 +177,14 @@ function initCostingPage() {
       rows = allRows.filter((row) => row.external_listing_id && row.external_member_id !== undefined);
       latestByKey.clear(); drawRows(); status.textContent = `${rows.length} 个精确关联销售项；旧核算结果正在读取。`;
       let latestFailures = 0;
-      for (let offset = 0; offset < rows.length; offset += 200) {
-        const subjects = rows.slice(offset, offset + 200).map(subjectFor);
+      const itemIds = [...new Set(rows.map((row) => String(row.external_listing_id)))];
+      for (let offset = 0; offset < itemIds.length; offset += 200) {
+        const ids = itemIds.slice(offset, offset + 200);
         try {
-          const latest = await costingRequest(COSTING_API.latest(account.value), { method: "POST", body: { subjects } });
+          const latest = await costingRequest(`/api/costing/accounts/${encodeURIComponent(account.value)}/listing-estimates`, { method: "POST", body: { item_ids: ids } });
           const snapshots = Array.isArray(latest) ? latest : Array.isArray(latest?.snapshots) ? latest.snapshots : [];
           for (const item of snapshots) { const subject = item?.subject || {}; if (subject.item_id) latestByKey.set(keyFor(subject, item.scenario || "regular"), item); }
-        } catch { latestFailures += subjects.length; }
+        } catch { latestFailures += ids.length; }
       }
       drawRows();
       if (latestFailures) status.textContent = `商品目录已载入；${latestFailures} 个商品的最近核算暂不可用，仍可单独重试。`;
@@ -196,8 +199,8 @@ function initCostingPage() {
     setBusy(true); estimate.textContent = "正在核算…"; status.textContent = `正在核算 ${String(row.external_listing_id)}，请等待…`;
     try {
       const snapshot = await costingRequest(COSTING_API.calculations(account.value), { method: "POST", body: { subject: subjectFor(row), inputs, idempotency_key: costingIdempotencyKey() } });
-      latestByKey.set(keyFor(subjectFor(row), snapshot.scenario || "regular"), snapshot); renderCostingSnapshot(estimate, snapshot); status.textContent = `${String(row.external_listing_id)} 核算完成。`;
-    } catch (error) { estimate.textContent = `无法核算：${error.message || "来源或费用暂不可用"}`; status.textContent = "核算失败；其他商品记录未受影响。"; }
+      delete row.costError; latestByKey.set(keyFor(subjectFor(row), snapshot.scenario || "regular"), snapshot); renderCostingSnapshot(estimate, snapshot); status.textContent = `${String(row.external_listing_id)} 核算完成。`;
+    } catch (error) { row.costError = `无法核算：${error.message || "来源或费用暂不可用"}`; estimate.textContent = row.costError; status.textContent = "核算失败；其他商品记录未受影响。"; }
     finally { setBusy(false); drawRows(); }
   }
   async function calculateSelected() {
@@ -213,8 +216,8 @@ function initCostingPage() {
         const snapshot = await costingRequest(COSTING_API.calculations(account.value), { method: "POST", body: {
           subject: subjectFor(row), inputs: { scenario: "regular", ...(price ? { price_clp: price } : {}) }, idempotency_key: costingIdempotencyKey(),
         } });
-        latestByKey.set(keyFor(subjectFor(row), snapshot.scenario || "regular"), snapshot); if (host) renderCostingSnapshot(host, snapshot); done += 1;
-      } catch (error) { failed += 1; if (host) host.textContent = `此项失败：${error.message || "来源未知"}`; }
+        delete row.costError; latestByKey.set(keyFor(subjectFor(row), snapshot.scenario || "regular"), snapshot); if (host) renderCostingSnapshot(host, snapshot); done += 1;
+      } catch (error) { failed += 1; row.costError = `此项失败：${error.message || "来源未知"}`; if (host) host.textContent = row.costError; }
     }
     progress.textContent = `已完成 ${done}/${selected.length}${failed ? `，${failed} 项失败` : ""}。`;
     status.textContent = failed ? "部分完成；成功结果已保留，失败项可单独重试。" : "所选商品核算完成。";
