@@ -492,6 +492,7 @@
 }
 .category-search-row .field-group { flex: 1 1 320px; }
 .button-row-nowrap { margin-top: 0; padding-bottom: var(--space-2); }
+.category-search-row .button-row-nowrap { flex-wrap: wrap; justify-content: flex-start; }
 .candidate-list {
   display: flex;
   flex-direction: column;
@@ -510,6 +511,7 @@
 }
 .candidate-item:hover { background: var(--primary-soft); }
 .candidate-item.is-selected { border-color: var(--primary); background: var(--primary-soft); }
+.candidate-item.category-candidate-recommended { border-color: var(--primary); box-shadow: inset 3px 0 var(--primary); }
 .candidate-item input { width: auto; margin-right: 4px; }
 .candidate-name { font-weight: 600; }
 .candidate-details { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -519,6 +521,22 @@
 .category-search-loading { display: inline-flex; align-items: center; gap: 8px; margin: var(--space-2) 0; color: var(--muted); }
 .category-search-loading[hidden] { display: none; }
 .category-search-spinner { width: 1rem; height: 1rem; border-width: 2px; flex: 0 0 auto; }
+.category-recommendation-badge { margin-left: auto; color: var(--primary); font-size: 0.78em; font-weight: 700; }
+.category-recommendation-result {
+  margin: var(--space-2) 0;
+  padding: var(--space-3);
+  border: 1px solid var(--primary);
+  border-radius: 8px;
+  background: var(--primary-soft);
+}
+.category-recommendation-result[hidden] { display: none; }
+.category-recommendation-title { margin: 0 0 var(--space-1); font-weight: 700; }
+.category-recommendation-path { margin: 0 0 4px; font-weight: 600; overflow-wrap: anywhere; }
+.category-recommendation-id { margin: 0 0 var(--space-2); color: var(--muted); font-size: 0.85em; }
+.category-recommendation-reason { margin: 0 0 var(--space-2); }
+.category-recommendation-uncertainties { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
+.category-recommendation-run { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+.category-recommendation-run code { overflow-wrap: anywhere; }
 
 .attributes-block { margin-top: var(--space-2); }
 .attributes-grid {

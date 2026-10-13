@@ -10,8 +10,9 @@
  *       · POST /api/v1/channel/prices                     设置渠道售价（pricing.write）
  *       · GET  /api/v1/channel/categories/search          官方类目候选（只读，渠道实时）
  *       · POST /api/v1/channel/ai/suggestions             VLM 类目搜索词建议（仅
- *         kind=category_search_term；Editor+ / ai.invoke；只产生建议文本，绝不产生
- *         正式 category_id / 标题 / 描述 / 价格 / 数量）
+ *         kind=category_search_term；只产生建议文本）
+ *       · POST /api/v1/channel/ai/category-recommendation 完整官方候选类目建议；结果
+ *         仅供人工确认，不自动写正式 category_id
  *       · GET/POST/PATCH /api/v1/channel/plans[…]/actions 草稿与确认动作
  *       · POST /api/v1/channel/submissions/{id}/actions   cancel/requeue/resubmit/
  *         reconcile
@@ -164,6 +165,7 @@ export const CHANNEL_API = {
   categorySearch: (accountKey, q) =>
     `/api/v1/channel/categories/search?channel_account_key=${encodeURIComponent(accountKey)}&q=${encodeURIComponent(q)}`,
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
+  categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`,
   optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
   attributeEvidencePreview: () => `/api/v1/channel/ai/attribute-evidence-preview`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
@@ -686,6 +688,17 @@ export function aiSuggestionBody(kind, { channel_account_key, current } = {}) {
     body.current = current;
   }
   return body;
+}
+
+/** 类目建议请求只绑定本地账号、商品 Revision 与搜索词，不携带属性或原始描述。 */
+export function categoryRecommendationBody({ channel_account_key, product_key, source_revision_id, search_term } = {}) {
+  if (!isOpaqueToken(channel_account_key)) throw new Error("invalid channel_account_key");
+  if (!isOpaqueToken(product_key)) throw new Error("invalid product_key");
+  if (!isOpaqueToken(source_revision_id)) throw new Error("invalid source_revision_id");
+  if (typeof search_term !== "string" || !search_term.trim() || search_term.trim().length > 200) {
+    throw new Error("invalid search_term");
+  }
+  return { channel_account_key, product_key, source_revision_id, search_term: search_term.trim() };
 }
 
 /** 售价写请求体：只携带用户显式输入（CLP 正整数；无内部推导）。 */
@@ -3270,6 +3283,8 @@ async function initPlanPage() {
     heroRef: "",
     category: null,            // {category_id, name}
     categorySearchBusy: false,
+    categoryRecommendationBusy: false,
+    categoryRecommendationId: "",
     categorySchema: [],        // {attribute_id, required, allow_variations, domain}
     sizeGrids: { context: "", status: "idle", grids: [], required: false, error: "" },
     originalSizeGridId: "",   // 已保存计划中的尺码表，仅此旧引用可在本地停用后保留
@@ -3299,27 +3314,62 @@ async function initPlanPage() {
   let sizeGridRequest = 0;
   let categoryRequest = 0;
   let categorySearchRequest = 0;
+  let categoryRecommendationRequest = 0;
   const $ = (id) => document.getElementById(id);
 
   function syncCategorySearchControls() {
     const input = $("category-search-input");
     const button = $("category-search-btn");
+    const suggestButton = $("category-ai-suggest");
+    const recommendButton = $("category-ai-recommend");
     const host = $("category-candidates");
     const loading = $("category-search-loading");
-    if (button) button.disabled = state.categorySearchBusy || !(input && input.value.trim());
+    const busy = state.categorySearchBusy || state.categoryRecommendationBusy;
+    if (button) button.disabled = busy || !(input && input.value.trim());
+    if (suggestButton) suggestButton.disabled = busy;
+    if (recommendButton) recommendButton.disabled = busy || !state.targetAccountKey
+      || !state.targetProductKey || !state.targetRevision || !(input && input.value.trim());
     if (loading) loading.hidden = !state.categorySearchBusy;
     if (host) {
-      if (state.categorySearchBusy) host.setAttribute("aria-busy", "true");
+      if (busy) host.setAttribute("aria-busy", "true");
       else host.removeAttribute("aria-busy");
       host.querySelectorAll("input[name='category_candidate']").forEach((node) => {
-        node.disabled = state.categorySearchBusy;
+        node.disabled = busy;
+      });
+      host.querySelectorAll("[data-category-recommendation-confirm]").forEach((node) => {
+        node.disabled = busy;
       });
     }
+  }
+
+  function invalidateCategoryRecommendation() {
+    categoryRecommendationRequest++;
+    state.categoryRecommendationBusy = false;
+    const previousRecommendationId = state.categoryRecommendationId;
+    state.categoryRecommendationId = "";
+    const loading = $("category-recommendation-loading");
+    const status = $("category-recommendation-status");
+    const result = $("category-recommendation-result");
+    if (loading) loading.hidden = true;
+    if (status) { status.hidden = true; clearNode(status); }
+    if (result) { result.hidden = true; clearNode(result); }
+    const candidates = $("category-candidates");
+    if (candidates && previousRecommendationId) {
+      candidates.querySelectorAll(".category-candidate-recommended").forEach((node) => {
+        const input = node.querySelector("input[name='category_candidate']");
+        if (input && input.value === previousRecommendationId) {
+          node.classList.remove("category-candidate-recommended");
+          node.querySelectorAll(".category-recommendation-badge").forEach((badge) => badge.remove());
+        }
+      });
+    }
+    syncCategorySearchControls();
   }
 
   function invalidateCategorySearch() {
     categorySearchRequest++;
     state.categorySearchBusy = false;
+    invalidateCategoryRecommendation();
     syncCategorySearchControls();
   }
 
@@ -3766,6 +3816,7 @@ async function initPlanPage() {
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
     state.targetAccountKey = accountKey;
+    syncCategorySearchControls();
     fillText("plan-account-label", state.targetAccount?.display_name || accountKey);
     if (isUserProduct()) {
       state.modeValue = "one_listing_per_sku";
@@ -3900,6 +3951,7 @@ async function initPlanPage() {
 
   async function onProductSelected(productKey) {
     if (!productKey || !state.targetAccount) return;
+    invalidateCategoryRecommendation();
     const account = state.targetAccount;
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
@@ -3913,6 +3965,7 @@ async function initPlanPage() {
     state.workspace = null;
     state.options = [];
     state.targetRevision = "";
+    syncCategorySearchControls();
     invalidateOptionalAi();
     // 换商品 = 商品事实改变：清理全部商品级属性状态（自动+人工）与标题/描述草稿，
     // 随后按新商品重算；避免上一商品的属性残留（“换商品要正确清理和重新计算”）。
@@ -3947,6 +4000,7 @@ async function initPlanPage() {
       //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
       //: 目录未带时回退媒体工作区活动 Revision。
       state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
+      syncCategorySearchControls();
       const restoredGridSelection = restoreSizeSelection(ws);
       state.productLoaded = true;
       fillText("plan-product-label", catalogItem.label || productKey);
@@ -5427,10 +5481,12 @@ async function initPlanPage() {
 
   // ----- 类目候选 / 属性 / VLM 建议 -----
   async function searchCategories() {
+    if (state.categoryRecommendationBusy) return;
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
     const q = ($("category-search-input").value || "").trim();
     if (!q) { setNotice("请输入类目搜索词。", "editor"); $("category-search-input").focus(); return; }
+    invalidateCategoryRecommendation();
     const request = ++categorySearchRequest;
     state.categorySearchBusy = true;
     syncCategorySearchControls();
@@ -5454,10 +5510,13 @@ async function initPlanPage() {
     }
   }
 
-  function paintCandidates(candidates, searchedAt) {
+  function paintCandidates(candidates, searchedAt, recommendedCategoryId = "") {
     const host = $("category-candidates");
     clearNode(host);
-    const title = el("p", { class: "hint muted", text: `官方候选（搜索时间 ${formatDateTime(searchedAt)}）：正式类目 ID 只从候选中选择。` });
+    const titleText = searchedAt
+      ? `官方候选（搜索时间 ${formatDateTime(searchedAt)}）：正式类目 ID 只从候选中选择。`
+      : "官方候选（本次推荐请求）：正式类目 ID 只从候选中选择。";
+    const title = el("p", { class: "hint muted", text: titleText });
     host.append(title);
     if (!Array.isArray(candidates) || candidates.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "没有匹配的官方类目，请更换搜索词后重试。" }));
@@ -5466,6 +5525,7 @@ async function initPlanPage() {
     for (const candidate of candidates) {
       if (!candidate || !isOpaqueToken(candidate.category_id)) continue;
       const isCurrent = state.category && state.category.category_id === candidate.category_id;
+      const isRecommended = candidate.category_id === recommendedCategoryId;
       const verifiedPath = candidate.path_status === "verified" && Array.isArray(candidate.path_from_root)
         && candidate.path_from_root.length > 0
         && candidate.path_from_root.every((part) => part && typeof part.name === "string" && part.name.trim());
@@ -5476,10 +5536,11 @@ async function initPlanPage() {
             : "类目路径暂未取得，请核对后选择" }),
         el("span", { class: "candidate-id mono", text: candidate.category_id }),
       ]);
-      const item = el("label", { class: "candidate-item" }, [
+      const item = el("label", { class: `candidate-item${isRecommended ? " category-candidate-recommended" : ""}` }, [
         el("input", { type: "radio", name: "category_candidate", value: candidate.category_id,
           checked: isCurrent ? true : false, disabled: state.categorySearchBusy }),
         details,
+        ...(isRecommended ? [el("span", { class: "category-recommendation-badge", text: "AI 建议 · 待确认" })] : []),
       ]);
       item.addEventListener("change", () => { if (!state.categorySearchBusy) selectCategory(candidate); });
       // 已选中的同一候选不会触发 change：点击仍需（重新）载入/绘制官方 Schema。
@@ -5487,6 +5548,120 @@ async function initPlanPage() {
       host.append(item);
     }
     syncCategorySearchControls();
+  }
+
+  function paintCategoryRecommendation(data, requestContext) {
+    const result = $("category-recommendation-result");
+    if (!result) return;
+    const recommendation = data.recommendation;
+    const candidates = data.candidates;
+    const recommendedId = recommendation.recommended_category_id;
+    const candidate = typeof recommendedId === "string"
+      ? candidates.find((item) => item && item.category_id === recommendedId) : null;
+    state.categoryRecommendationId = candidate ? candidate.category_id : "";
+    paintCandidates(candidates, "", state.categoryRecommendationId);
+    clearNode(result);
+    result.hidden = false;
+    result.append(el("p", { class: "category-recommendation-title", text: "AI 类目建议（需人工确认）" }));
+    if (!candidate) {
+      result.append(el("p", { class: "state-line muted", text: "暂无可靠推荐，请按完整路径选择。" }));
+    } else {
+      const verifiedPath = candidate.path_status === "verified" && Array.isArray(candidate.path_from_root)
+        && candidate.path_from_root.length > 0
+        && candidate.path_from_root.every((part) => part && typeof part.name === "string" && part.name.trim());
+      result.append(el("p", { class: "category-recommendation-path",
+        text: verifiedPath ? candidate.path_from_root.map((part) => part.name).join(" › ")
+          : "类目路径暂未取得，请核对后选择" }));
+      result.append(el("p", { class: "category-recommendation-id mono", text: candidate.category_id }));
+      result.append(el("p", { class: "category-recommendation-reason",
+        text: typeof recommendation.reason === "string" ? recommendation.reason : "推荐理由暂不可用，请按完整路径核对。" }));
+      const confirm = button("确认使用此类目", "button button-primary", () => {
+        if (requestContext.request !== categoryRecommendationRequest
+            || requestContext.accountKey !== state.targetAccountKey
+            || requestContext.productKey !== state.targetProductKey
+            || requestContext.revision !== state.targetRevision
+            || requestContext.searchTerm !== ($("category-search-input").value || "").trim()
+            || state.categoryRecommendationBusy) return;
+        void selectCategory(candidate);
+      }, { "data-ai-role": "1", "data-category-recommendation-confirm": "1" });
+      result.append(confirm);
+    }
+    const uncertainties = Array.isArray(recommendation.uncertainties)
+      ? recommendation.uncertainties.filter((item) => typeof item === "string" && item.trim()).slice(0, 8) : [];
+    if (uncertainties.length) {
+      result.append(el("p", { class: "hint muted", text: "待核实" }));
+      const list = el("ul", { class: "category-recommendation-uncertainties" });
+      uncertainties.forEach((item) => list.append(el("li", { text: item.slice(0, 500) })));
+      result.append(list);
+    }
+    const runId = data.ai_run && data.ai_run.run_id;
+    if (isOpaqueToken(runId)) {
+      const runRow = el("div", { class: "category-recommendation-run" }, [
+        el("code", { text: runId }),
+        button("复制 Run ID", "", async () => {
+          const status = $("category-recommendation-status");
+          try {
+            if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error("clipboard unavailable");
+            await navigator.clipboard.writeText(runId);
+            if (status) { status.hidden = false; status.textContent = "Run ID 已复制。"; }
+          } catch {
+            if (status) { status.hidden = false; status.textContent = "复制失败，请手动复制上方 Run ID。"; }
+          }
+        }, { "data-ai-role": "1" }),
+      ]);
+      result.append(runRow);
+    }
+    syncCategorySearchControls();
+  }
+
+  async function requestCategoryRecommendation() {
+    if (state.categorySearchBusy || state.categoryRecommendationBusy) return;
+    const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key) || "";
+    const productKey = state.targetProductKey || (state.planView && state.planView.product_key) || "";
+    const revision = state.targetRevision || (state.planView && state.planView.source_revision_id) || "";
+    const searchTerm = ($("category-search-input").value || "").trim();
+    let body;
+    try {
+      body = categoryRecommendationBody({ channel_account_key: accountKey, product_key: productKey,
+        source_revision_id: revision, search_term: searchTerm });
+    } catch {
+      setNotice("请先选择账号和商品，并输入类目搜索词。", "editor");
+      return;
+    }
+    const request = ++categoryRecommendationRequest;
+    const requestContext = { request, accountKey, productKey, revision, searchTerm };
+    const isCurrent = () => request === categoryRecommendationRequest
+      && accountKey === state.targetAccountKey && productKey === state.targetProductKey
+      && revision === state.targetRevision
+      && searchTerm === ($("category-search-input").value || "").trim();
+    const loading = $("category-recommendation-loading");
+    const status = $("category-recommendation-status");
+    state.categoryRecommendationBusy = true;
+    if (loading) loading.hidden = false;
+    if (status) { status.hidden = false; status.textContent = "正在分析商品事实并推荐官方类目…"; }
+    syncCategorySearchControls();
+    try {
+      const payload = await apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body });
+      if (!isCurrent()) return;
+      const data = requireObject(payload, "类目推荐");
+      if (data.source_revision_id !== revision || !Array.isArray(data.candidates)
+          || !data.recommendation || typeof data.recommendation !== "object") {
+        throw new Error("类目推荐结果与当前商品版本不匹配，请重试。");
+      }
+      paintCategoryRecommendation(data, requestContext);
+      if (status) { status.hidden = true; clearNode(status); }
+    } catch {
+      if (isCurrent() && status) {
+        status.hidden = false;
+        status.textContent = "类目推荐暂不可用；现有官方候选仍可手动选择。";
+      }
+    } finally {
+      if (request === categoryRecommendationRequest) {
+        state.categoryRecommendationBusy = false;
+        if (loading) loading.hidden = true;
+        syncCategorySearchControls();
+      }
+    }
   }
 
   // ----- 变体属性（S7-01x）：官方 allow_variations 维度选择 + 每 SKU 值 -----
@@ -6735,7 +6910,7 @@ async function initPlanPage() {
   }
 
   async function selectCategory(candidate) {
-    if (state.categorySearchBusy) return;
+    if (state.categorySearchBusy || state.categoryRecommendationBusy) return;
     const previousCategoryId = state.category ? state.category.category_id : "";
     const categoryChanged = previousCategoryId !== candidate.category_id;
     if (categoryChanged) {
@@ -6842,6 +7017,7 @@ async function initPlanPage() {
   }
 
   async function requestAiSuggestion({ auto = false } = {}) {
+    if (state.categoryRecommendationBusy || state.categorySearchBusy) return false;
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return false; }
     const current = ($("category-search-input").value || "").trim();
@@ -6889,6 +7065,7 @@ async function initPlanPage() {
   $("category-search-input").addEventListener("input", invalidateCategorySearch);
   syncCategorySearchControls();
   $("category-ai-suggest").addEventListener("click", requestAiSuggestion);
+  $("category-ai-recommend").addEventListener("click", requestCategoryRecommendation);
 
   // 第 3 步输入变化收集（只更新受影响单元格与合计，避免重建输入框打断输入）
   document.addEventListener("input", (event) => {

@@ -206,6 +206,8 @@
               <button id="category-search-btn" class="button button-ghost" type="button">搜索类目</button>
               <button id="category-ai-suggest" class="button button-ghost" type="button"
                       data-ai-role="1">VLM 建议搜索词</button>
+              <button id="category-ai-recommend" class="button button-primary" type="button"
+                      data-ai-role="1">分析并推荐类目</button>
             </div>
           </div>
           <p id="category-search-loading" class="category-search-loading" role="status"
@@ -213,6 +215,15 @@
             <span class="attribute-analysis-spinner category-search-spinner" aria-hidden="true"></span>
             <span>正在查询官方类目路径…</span>
           </p>
+          <p id="category-recommendation-loading" class="category-search-loading" role="status"
+             aria-live="polite" hidden>
+            <span class="attribute-analysis-spinner category-search-spinner" aria-hidden="true"></span>
+            <span>正在分析商品事实并推荐官方类目…</span>
+          </p>
+          <p id="category-recommendation-status" class="hint muted" role="status"
+             aria-live="polite" hidden></p>
+          <div id="category-recommendation-result" class="category-recommendation-result"
+               aria-live="polite" hidden></div>
           <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
           <div id="category-candidates" class="candidate-list" aria-label="官方类目候选">
             <p class="state-line muted">尚无候选。搜索后在此选择（正式 ID 只来自候选列表）。</p>
@@ -352,6 +363,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=category-path-v1"></script>
+  <script type="module" src="/static/js/channel.js?v=category-recommendation-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

@@ -77,6 +77,8 @@ PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-
             "plan-product-preview",
             "plan-mode-per-sku", "plan-mode-note", "plan-members-body", "plan-hero-select",
             "category-search-input", "category-search-btn", "category-search-loading", "category-ai-suggest",
+            "category-ai-recommend", "category-recommendation-loading", "category-recommendation-status",
+            "category-recommendation-result",
             "category-candidates", "category-attributes", "plan-variation-block",
             "plan-title-input", "plan-description-input",
             "plan-step3-members", "plan-review", "plan-checks", "plan-job",
@@ -608,6 +610,21 @@ out.ai = {
   throwsBadKind: (() => { try { m.aiSuggestionBody("price", {}); return false; } catch { return true; } })(),
   throwsBadAccount: (() => { try { m.aiSuggestionBody("category_search_term", { channel_account_key: "bad key" }); return false; } catch { return true; } })(),
 };
+out.categoryRecommendationBody = m.categoryRecommendationBody({
+  channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
+  search_term: "  zapatillas  ",
+});
+out.categoryRecommendationThrows = (() => {
+  const r = {};
+  for (const body of [
+    { channel_account_key: "bad key", product_key: "prod-1", source_revision_id: "rev-1", search_term: "shoe" },
+    { channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-1", search_term: " " },
+  ]) {
+    try { m.categoryRecommendationBody(body); r[`bad${Object.keys(r).length}`] = false; }
+    catch { r[`bad${Object.keys(r).length}`] = true; }
+  }
+  return r;
+})();
 const goodDraft = {
   channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
   listing_mode: "one_listing_with_variations",
@@ -1205,9 +1222,44 @@ def test_category_search_discards_stale_replies_and_blocks_candidate_selection_w
     assert 'q !== ($("category-search-input").value || "").trim()' in src
     assert 'accountKey !== state.targetAccountKey' in src
     assert 'if (request === categorySearchRequest)' in src
-    assert "node.disabled = state.categorySearchBusy" in src
-    assert "if (state.categorySearchBusy) return" in src
+    assert "node.disabled = busy" in src
+    assert "if (state.categorySearchBusy || state.categoryRecommendationBusy) return" in src
     assert 'addEventListener("input", invalidateCategorySearch)' in src
+
+
+def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> None:
+    src = _code_only()
+    assert 'categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`' in src
+    assert 'return { channel_account_key, product_key, source_revision_id, search_term: search_term.trim() }' in src
+    assert 'apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body })' in src
+    assert 'headers["X-CSRF-Token"] = readMeta("csrf-token")' in src
+    assert 'data.source_revision_id !== revision' in src
+    assert 'request !== categoryRecommendationRequest' in src
+    assert 'productKey === state.targetProductKey' in src
+    assert 'revision === state.targetRevision' in src
+    assert 'searchTerm === ($("category-search-input").value || "").trim()' in src
+    assert 'node.disabled = busy' in src
+    assert 'state.categoryRecommendationBusy' in src
+    # The recommendation renderer only writes a proposed id; category selection happens
+    # from an explicit confirmation click and uses the existing Schema/selection path.
+    paint = src[src.index("function paintCategoryRecommendation"):src.index("async function requestCategoryRecommendation")]
+    assert 'void selectCategory(candidate)' in paint
+    request = src[src.index("async function requestCategoryRecommendation"):src.index("function variationAreaEnabled")]
+    assert "selectCategory(" not in request
+    assert "evidence_preview_id" not in request and "source_description" not in request
+    assert "类目推荐暂不可用；现有官方候选仍可手动选择。" in request
+    assert "clearNode(result)" not in request
+
+    template = (Path(__file__).resolve().parents[1]
+                / "src" / "commerce_ops" / "web" / "templates" / "listing_plan.html").read_text(encoding="utf-8")
+    assert 'id="category-ai-recommend"' in template and 'data-ai-role="1">分析并推荐类目' in template
+    assert 'id="category-recommendation-loading"' in template
+    assert "正在分析商品事实并推荐官方类目…" in template
+    assert 'id="category-recommendation-result"' in template
+    assert 'id="plan-title-input"' in template and 'id="plan-description-input"' in template
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    assert ".category-candidate-recommended" in css
+    assert ".category-recommendation-result[hidden] { display: none; }" in css
 
 
 def test_channel_js_plan_init_hides_loading_status_after_ready() -> None:
@@ -1510,6 +1562,14 @@ def test_js_price_and_ai_bodies_strict(facts: dict[str, Any]) -> None:
     assert facts["ai"]["throwsDescription"] is True
     assert facts["ai"]["throwsBadKind"] is True
     assert facts["ai"]["throwsBadAccount"] is True
+
+
+def test_js_category_recommendation_body_is_revision_bound_and_minimal(facts: dict[str, Any]) -> None:
+    assert facts["categoryRecommendationBody"] == {
+        "channel_account_key": "acct-1", "product_key": "prod-1",
+        "source_revision_id": "rev-0001", "search_term": "zapatillas",
+    }
+    assert facts["categoryRecommendationThrows"] == {"bad0": True, "bad1": True}
 
 
 def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:
