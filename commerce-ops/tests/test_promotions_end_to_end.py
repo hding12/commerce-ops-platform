@@ -45,8 +45,8 @@ class Platform:
                     if 'top_deal_price' in body:self.activity['top_deal_price']=body['top_deal_price']
                     if 'stock' in body:self.activity['stock']={'remaining_stock':body['stock']}
                     if 'start_date' in body:
-                        self.activity['start_date']=body['start_date']+'T00:00:00-03:00'
-                        self.activity['finish_date']=body['finish_date']+'T23:59:59-03:00'
+                        self.activity['start_date']=body['start_date'][:10]+'T00:00:00-03:00'
+                        self.activity['finish_date']=body['finish_date'][:10]+'T23:59:59-03:00'
                 result={'price':self.activity['price']}
         elif path=='/users/me':result={'id':99,'site_id':'MLC'}
         elif path=='/items/MLC100':result={'id':'MLC100','seller_id':99,'site_id':'MLC','title':'Synthetic','status':'active','price':10000,'available_quantity':30}
