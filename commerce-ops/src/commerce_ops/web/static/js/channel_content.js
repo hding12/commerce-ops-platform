@@ -79,6 +79,30 @@ export function setText(node, value) {
   node.textContent = value == null ? "" : String(value);
 }
 
+export async function recoverPlanAfterConfirmationFailure(readPlan) {
+  try {
+    return { plan: await readPlan(), error: null };
+  } catch (error) {
+    return { plan: null, error };
+  }
+}
+
+export function requestIdFrom(response, payload) {
+  return payload?.request_id || payload?.error?.request_id
+    || payload?.error?.details?.request_id
+    || response?.headers?.get?.("x-request-id") || "";
+}
+
+export function confirmationStatusMessage(status) {
+  const normalized = String(status || "").toUpperCase();
+  if (normalized === "SUCCEEDED") return { message: "计划已完成，请查看逐项结果。", error: false };
+  if (["SENDING", "RUNNING", "PENDING"].includes(normalized)) {
+    return { message: "计划仍在处理中，请稍后读取状态。", error: false };
+  }
+  if (normalized === "UNKNOWN") return { message: "结果仍未知，请读取计划状态核对。", error: true };
+  return { message: `计划状态：${normalizeStatus(status)}，请查看逐项结果。`, error: false };
+}
+
 export function normalizeStatus(value) {
   const labels = {
     READY: "可执行",
@@ -139,7 +163,9 @@ if (root) {
       });
       const payload = await response.json().catch(() => null);
       if (!response.ok || !payload?.data) {
-        throw new Error(payload?.error?.message || "请求失败，请稍后重试。");
+        const error = new Error(payload?.error?.message || "请求失败，请稍后重试。");
+        error.requestId = requestIdFrom(response, payload);
+        throw error;
       }
       return payload.data;
     }
@@ -185,6 +211,43 @@ if (root) {
     setStatus(message, error = false) {
       this.status.textContent = message;
       this.status.classList.toggle("cc-error", error);
+    }
+
+    appendCopyButton(host, value, label = "复制 ID") {
+      if (!value) return;
+      const text = String(value);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "cc-copy button button-ghost";
+      button.textContent = label;
+      button.setAttribute("aria-label", `${label}：${text}`);
+      button.addEventListener("click", async () => {
+        try {
+          if (!globalThis.isSecureContext || !navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+          await navigator.clipboard.writeText(text);
+          this.setStatus(`${label}已复制。`);
+        } catch {
+          let selection = host.querySelector(".cc-copy-fallback");
+          if (!selection) {
+            selection = document.createElement("textarea");
+            selection.className = "cc-copy-fallback";
+            selection.setAttribute("aria-label", `${label}，可手动复制`);
+            host.append(selection);
+          }
+          selection.value = text;
+          selection.focus();
+          selection.select();
+          this.setStatus(`无法自动复制，请复制已选中的${label}。`);
+        }
+      });
+      host.append(button);
+    }
+
+    setPlanStatus(message, planId) {
+      const status = this.$("[data-preview-status]");
+      status.replaceChildren(document.createTextNode(`${message} 计划：${planId || ""} `));
+      this.appendCopyButton(status, planId, "复制计划 ID");
+      return status;
     }
 
     invalidatePreview() {
@@ -386,6 +449,8 @@ if (root) {
       const name = document.createElement("strong");
       setText(name, family.name);
       title.append(name);
+      const familyId = family.rows[0]?.family_id;
+      if (familyId) this.appendCopyButton(title, familyId, "复制 Family ID");
       const titleText = document.createElement("td");
       titleText.textContent = `${family.rows.length} 个商品项目`;
       const state = document.createElement("td");
@@ -425,6 +490,8 @@ if (root) {
       const strong = document.createElement("strong");
       setText(strong, name);
       nameCell.append(strong);
+      const upId = rows[0].user_product_id;
+      if (upId) this.appendCopyButton(nameCell, upId, "复制 UP ID");
       const titleCell = document.createElement("td");
       titleCell.textContent = "商品名称（平台自动生成各链接最终标题）";
       const stateCell = document.createElement("td");
@@ -471,6 +538,7 @@ if (root) {
       const name = document.createElement("span");
       setText(name, row.title || itemId);
       nameCell.append(name);
+      this.appendCopyButton(nameCell, itemId);
       const mode = document.createElement("span");
       mode.className = "cc-tag";
       mode.textContent = modeLabel(row.mode);
@@ -496,6 +564,7 @@ if (root) {
         const label = document.createElement("span");
         setText(label, variation.label || "变体");
         detail.append(label);
+        if (variation.id != null) this.appendCopyButton(detail, variation.id, "复制变体 ID");
         const shared = document.createElement("td");
         shared.textContent = "标题与描述随商品项目共享";
         const note = document.createElement("td");
@@ -688,6 +757,7 @@ if (root) {
           ? "Family 共用名称（平台生成各链接标题）"
           : "标题";
         heading.textContent = `${row.item_id} · ${row.field === "title" ? titleLabel : "描述"}`;
+        this.appendCopyButton(heading, row.item_id);
         const result = document.createElement("p");
         result.textContent = `结果：${normalizeStatus(row.status)}${row.reason ? ` · ${row.reason}` : ""}`;
         const affected = document.createElement("p");
@@ -708,7 +778,7 @@ if (root) {
         host.append(article);
       }
       const readyCount = (plan.rows || []).filter((row) => String(row.status).toUpperCase() === "READY").length;
-      this.$("[data-preview-status]").textContent = `${normalizeStatus(plan.status)}；可执行 ${readyCount} 项`;
+      this.setPlanStatus(`${normalizeStatus(plan.status)}；可执行 ${readyCount} 项。`, plan.plan_id);
       this.$("[data-preview-panel]").hidden = false;
       this.updateConfirmationControl(readyCount);
     }
@@ -742,11 +812,42 @@ if (root) {
         this.currentPlan = result;
         this.confirmBlocked = true;
         this.renderPlanResult(result);
-        this.$("[data-preview-status]").textContent = "确认请求已返回；请查看逐项结果。";
+        this.renderPreview(result);
+        this.setPlanStatus("确认请求已返回；请查看逐项结果。", result.plan_id);
       } catch (error) {
         this.confirmBlocked = true;
-        this.$("[data-preview-status]").textContent = `${error.message} 已保留本次请求标识；请先读取计划状态核对。`;
-        this.setStatus("确认结果待核对；请读取计划状态，不要重复确认。", true);
+        const recovery = await recoverPlanAfterConfirmationFailure(() => this.request(
+          planApiUrl(this.accountSelect.value, plan.plan_id),
+        ));
+        let status;
+        if (recovery.plan) {
+          this.currentPlan = recovery.plan;
+          this.renderPlanResult(recovery.plan);
+          this.renderPreview(recovery.plan);
+          const outcome = confirmationStatusMessage(recovery.plan.status);
+          status = this.setPlanStatus(`确认响应报错；${outcome.message}`, plan.plan_id);
+          this.setStatus(outcome.message, outcome.error);
+        } else {
+          status = this.setPlanStatus("确认响应报错，计划状态读取失败。", plan.plan_id);
+          const action = document.createElement("button");
+          action.type = "button";
+          action.className = "button button-ghost";
+          action.textContent = "读取此计划";
+          action.addEventListener("click", () => this.loadPlan(plan.plan_id));
+          status.append(document.createTextNode(" "), action);
+          this.setStatus("确认结果待核对；本次不会自动重发，请勿重复确认。", true);
+        }
+        if (error.requestId) {
+          status.append(document.createTextNode(" "));
+          this.appendCopyButton(status, error.requestId, "复制提交请求 ID");
+        }
+        if (!recovery.plan && recovery.error?.requestId) {
+          status.append(document.createTextNode(" "));
+          this.appendCopyButton(status, recovery.error.requestId, "复制读取请求 ID");
+        } else if (!recovery.plan && !recovery.error?.requestId) {
+          status.append(document.createTextNode(" "));
+          this.appendCopyButton(status, key, "复制提交标识");
+        }
       } finally {
         this.setBusy(false);
         this.updateConfirmationControl();
@@ -759,11 +860,13 @@ if (root) {
       const article = document.createElement("article");
       const heading = document.createElement("strong");
       heading.textContent = `计划 ${plan.plan_id || ""} · ${normalizeStatus(plan.status)}`;
+      this.appendCopyButton(heading, plan.plan_id, "复制计划 ID");
       article.append(heading);
       const list = document.createElement("ul");
       for (const row of plan.rows || []) {
         const item = document.createElement("li");
         item.textContent = `${row.item_id} · ${row.field || "内容"}：${normalizeStatus(row.status)}${row.reason ? ` · ${row.reason}` : ""}`;
+        this.appendCopyButton(item, row.item_id);
         list.append(item);
       }
       article.append(list);
@@ -786,6 +889,7 @@ if (root) {
           button.type = "button";
           button.className = "button button-ghost";
           button.textContent = `计划 ${plan.plan_id} · ${normalizeStatus(plan.status)}`;
+          this.appendCopyButton(article, plan.plan_id, "复制计划 ID");
           button.addEventListener("click", () => this.loadPlan(plan.plan_id));
           article.append(button);
           host.append(article);

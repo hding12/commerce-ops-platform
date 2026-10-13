@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <link rel="stylesheet" href="/static/css/channel.css" />
-  <link rel="stylesheet" href="/static/css/channel_content.css" />
+  <link rel="stylesheet" href="/static/css/channel_content.css?v=20261013-result-recovery" />
 {% endblock %}
 {% block content %}
   <nav class="crumb" aria-label="面包屑"><a href="/">工作台</a><span class="crumb-sep">/</span><a href="/channel">渠道运营</a><span class="crumb-sep">/</span><span aria-current="page">已发布标题与描述</span></nav>
@@ -26,4 +26,4 @@
     <dialog data-image-dialog aria-label="商品图片预览"><button type="button" class="button button-ghost" data-close-image>关闭</button><img alt="商品缩略图放大预览"></dialog>
   </main>
 {% endblock %}
-{% block scripts %}<script type="module" src="/static/js/channel_content.js"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/channel_content.js?v=20261013-result-recovery"></script>{% endblock %}

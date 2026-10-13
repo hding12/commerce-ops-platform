@@ -70,6 +70,8 @@
   border-radius: 1rem;
   font-size: 0.8em;
 }
+.cc-copy { margin-left: 0.4rem; padding: 0.15rem 0.45rem; font-size: 0.82em; }
+.cc-copy-fallback { display: block; max-width: 100%; margin-top: 0.3rem; font: inherit; }
 
 .cc-editor,
 .cc-preview,

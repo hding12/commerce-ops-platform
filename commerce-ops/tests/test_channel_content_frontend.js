@@ -6,10 +6,13 @@ import {
   buildPreviewTargets,
   canConfirmPlan,
   catalogPageUrl,
+  confirmationStatusMessage,
   controlIsDisabled,
   modeLabel,
   normalizeStatus,
   planApiUrl,
+  recoverPlanAfterConfirmationFailure,
+  requestIdFrom,
   safeImageUrl,
   selectableItemIds,
   setText,
@@ -82,6 +85,34 @@ test("confirmation requires a PREVIEW plan with at least one READY row", () => {
   assert.equal(canConfirmPlan({ ...ready, rows: [{ status: "BLOCKED" }] }, true), false);
   assert.equal(canConfirmPlan(ready, true, true), false);
   assert.equal(normalizeStatus("BLOCKED"), "已阻止");
+});
+
+test("confirmation recovery performs one read and returns the actual plan or read error", async () => {
+  let reads = 0;
+  const actual = { plan_id: "P-1", status: "PARTIAL", rows: [{ status: "SUCCEEDED" }, { status: "FAILED" }] };
+  const recovered = await recoverPlanAfterConfirmationFailure(async () => {
+    reads += 1;
+    return actual;
+  });
+  assert.equal(reads, 1);
+  assert.equal(recovered.plan, actual);
+  assert.equal(recovered.plan.rows[0].status, "SUCCEEDED");
+
+  const failed = await recoverPlanAfterConfirmationFailure(async () => { throw new Error("offline"); });
+  assert.equal(failed.plan, null);
+  assert.equal(failed.error.message, "offline");
+});
+
+test("request ID is taken from the API error payload or response header", () => {
+  assert.equal(requestIdFrom(null, { error: { request_id: "req-body" } }), "req-body");
+  assert.equal(requestIdFrom({ headers: { get: () => "req-header" } }, {}), "req-header");
+});
+
+test("confirmation recovery status follows the returned plan state", () => {
+  assert.deepEqual(confirmationStatusMessage("SUCCEEDED"), { message: "计划已完成，请查看逐项结果。", error: false });
+  assert.deepEqual(confirmationStatusMessage("SENDING"), { message: "计划仍在处理中，请稍后读取状态。", error: false });
+  assert.deepEqual(confirmationStatusMessage("UNKNOWN"), { message: "结果仍未知，请读取计划状态核对。", error: true });
+  assert.deepEqual(confirmationStatusMessage("PARTIAL"), { message: "计划状态：部分完成，请查看逐项结果。", error: false });
 });
 
 test("disabled conditional fields stay disabled after a busy request", () => {
