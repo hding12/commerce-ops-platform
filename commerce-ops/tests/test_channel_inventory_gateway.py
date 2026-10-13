@@ -151,6 +151,22 @@ def test_up_stock_http_failure_reports_distinct_stage_and_keeps_metadata():
     assert result["can_write"] is False and result["fingerprint"] is None
 
 
+def test_unclassified_stock_check_exception_keeps_metadata_but_not_write_fingerprint():
+    api = gateway(FakeTransport())
+
+    def fail_stock_check(*args):
+        raise RuntimeError("synthetic stock check failure")
+
+    api._stock_model = fail_stock_check
+    result = api.read(account(), "MLC100")
+
+    assert result["quantity"] == 8 and result["title"] == "Synthetic listing"
+    assert result["thumbnail"] == "https://img.mlstatic.com/p1.jpg"
+    assert result["reason"] == "read_failed" and result["read_reason"] == "stock_check_failed"
+    assert result["read_stage"] == "stock_check"
+    assert result["can_write"] is False and result["fingerprint"] is None
+
+
 @pytest.mark.parametrize("user,item,reason", [
     ({"id": 123, "site_id": "MLA", "tags": []}, listing(), "account_identity_mismatch"),
     ({"id": 123, "site_id": "MLC", "tags": []}, listing(seller_id=999), "item_identity_mismatch"),

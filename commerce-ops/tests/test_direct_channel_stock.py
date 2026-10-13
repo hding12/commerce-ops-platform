@@ -178,12 +178,13 @@ def test_read_many_preserves_per_target_failures(tmp_path):
     assert rows[1]["quantity"] is None and rows[1]["reason_code"] == "full"
 
 
-def test_read_projects_explicit_safe_channel_metadata(tmp_path):
+@pytest.mark.parametrize("read_stage", ["related_items", "up_stock", "stock_check"])
+def test_read_projects_explicit_safe_channel_metadata(tmp_path, read_stage):
     service, gateway, _ = setup(tmp_path)
     gateway.read = lambda account, item, variation: {
         "item_id": item, "variation_id": variation, "quantity": 8,
         "can_write": False, "reason": "http_error", "read_reason": "http_error",
-        "read_stage": "related_items", "http_status": 503,
+        "read_stage": read_stage, "http_status": 503,
         "observed_at": "2026-10-12T12:00:00+00:00", "fingerprint": None,
         "stock_identity": None, "listing_status": "active", "title": "Synthetic listing",
         "thumbnail": "https://img.mlstatic.com/item.jpg", "label": "Azul / M",
@@ -197,7 +198,7 @@ def test_read_projects_explicit_safe_channel_metadata(tmp_path):
     assert row["family_id"] == "FAM_1" and row["family_name"] == "Synthetic family"
     assert row["user_product_id"] == "MLCU8"
     assert row["reason_code"] == "http_error" and row["read_reason"] == "http_error"
-    assert row["read_stage"] == "related_items" and row["http_status"] == 503
+    assert row["read_stage"] == read_stage and row["http_status"] == 503
 
 
 def test_read_drops_invalid_projection_types_and_never_enables_without_fingerprint(tmp_path):
