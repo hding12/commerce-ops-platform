@@ -204,6 +204,7 @@ def _replace_product(
         styles=product.styles,
         supplementary_facts=product.supplementary_facts,
         source_description=product.source_description,
+        size_measurements=product.size_measurements,
     )
 
 
@@ -295,7 +296,10 @@ class ProductManagementPrecondition:
                 raise ConflictError("product edit changed protected identity fields", details={"reason": "management_scope_violation"})
             # The command is the only source of allowed edits; compare with a
             # safe product reconstructed from current state below in service.
-            if proposed.status is not current.status or proposed.styles != current.styles or proposed.source_description != current.source_description or proposed.supplementary_facts != current.supplementary_facts:
+            if (proposed.status is not current.status or proposed.styles != current.styles
+                    or proposed.source_description != current.source_description
+                    or proposed.supplementary_facts != current.supplementary_facts
+                    or proposed.size_measurements != current.size_measurements):
                 raise ConflictError("product edit changed protected product facts", details={"reason": "management_scope_violation"})
             if set(proposed.fields) != set(current.fields) and not (set(proposed.fields) - set(current.fields) == {"descripcion_factual"}):
                 raise ConflictError("product edit changed protected fields", details={"reason": "management_scope_violation"})

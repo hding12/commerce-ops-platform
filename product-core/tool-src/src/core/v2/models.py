@@ -54,6 +54,7 @@ from .errors import (
     ValidationFailedError,
 )
 from .fields import FieldValue, FormalText
+from .size_measurements import SizeMeasurementRecord, normalize_records
 
 #: 内部默认标识：无显式层级（单款式 / 无显式变体）时使用。
 DEFAULT_KEY: Final[str] = "DEFAULT"
@@ -635,6 +636,7 @@ class Product:
     styles: tuple[Style, ...]
     supplementary_facts: tuple[SupplementalFact, ...]
     source_description: str | None
+    size_measurements: tuple[SizeMeasurementRecord, ...]
 
     def __init__(self, product_id: str, product_key: str, name: str | FormalText,
                  *, product_type_key: str, adapter_version: str,
@@ -643,7 +645,8 @@ class Product:
                  fields: Mapping[str, FieldValue] | None = None,
                  styles: Sequence[Style] | None = None,
                  supplementary_facts: Sequence[SupplementalFact] = (),
-                 source_description: str | None = None) -> None:
+                 source_description: str | None = None,
+                 size_measurements: Sequence[SizeMeasurementRecord] = ()) -> None:
         cleaned_id = _clean_identity_token(product_id, field="product_id",
                                            max_length=_ID_MAX)
         if not isinstance(legacy_key, bool):
@@ -686,6 +689,7 @@ class Product:
                     details={"reason": "invalid_type"})
             fact_items.append(item)
         cleaned_source_description = _clean_source_description(source_description)
+        cleaned_size_measurements = normalize_records(size_measurements)
         # 声明映射：PRODUCT 作用域 INHERIT 由 _validate_structure 收集 issue。
         field_map = _build_field_map(fields, base_field="fields")
         issues = _validate_structure(field_map, tuple(style_items), fact_items,
@@ -704,6 +708,7 @@ class Product:
         object.__setattr__(self, "supplementary_facts",
                            _sorted_unique_facts(fact_items))
         object.__setattr__(self, "source_description", cleaned_source_description)
+        object.__setattr__(self, "size_measurements", cleaned_size_measurements)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(<redacted>)"
@@ -724,6 +729,7 @@ class Product:
             styles=self.styles if styles is None else styles,
             supplementary_facts=self.supplementary_facts,
             source_description=self.source_description,
+            size_measurements=self.size_measurements,
         )
 
     def transition_status(self, target: ProductStatus) -> Product:

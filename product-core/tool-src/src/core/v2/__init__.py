@@ -33,6 +33,7 @@ from . import (
     media,
     models,
     serialization,
+    size_measurements,
     values,
 )
 from .enums import (
@@ -87,6 +88,12 @@ from .serialization import (
     product_to_dict,
     product_to_json,
 )
+from .size_measurements import (
+    SizeMeasurementRecord,
+    SizeMeasurementValue,
+    records_from_public,
+    records_to_public,
+)
 from .values import (
     DecimalValue,
     DurationValue,
@@ -102,7 +109,7 @@ from .values import (
 __all__ = [
     # 子模块（便于显式访问与导入边界检查）
     "enums", "errors", "fields", "legacy_adapter", "media", "models",
-    "serialization", "values",
+    "serialization", "size_measurements", "values",
     # 枚举
     "Confidence", "DimensionKey", "EffectiveState", "FieldScope",
     "FieldState", "ItemStatus", "Locale", "ProductStatus",
@@ -115,6 +122,8 @@ __all__ = [
     "DEFAULT_KEY", "PRODUCT_STATUS_TRANSITIONS", "MediaRef", "Product",
     "SkuBasis", "SkuRef", "Style", "SupplementalFact", "Variant",
     "VariantDims", "normalize_display_name", "validate_display_names",
+    "SizeMeasurementRecord", "SizeMeasurementValue",
+    "records_from_public", "records_to_public",
     # S2-01B1 结构化值对象与 canonical 助手
     "DecimalValue", "DurationValue", "EnumValue", "IdentifierValue",
     "MeasurementValue", "MultiEnumValue", "RangeValue",

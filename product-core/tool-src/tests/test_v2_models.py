@@ -10,7 +10,7 @@ DEFAULT 规则（多 Style 最多一个 DEFAULT；legacy 单 Style 保留原 key
 from __future__ import annotations
 
 import pytest
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 from core.v2.enums import (
     Confidence,
@@ -41,6 +41,7 @@ from core.v2.models import (
     Variant,
     VariantDims,
 )
+from core.v2.size_measurements import SizeMeasurementRecord, SizeMeasurementValue
 
 
 # --------------------------------------------------------------------------
@@ -791,6 +792,17 @@ def test_product_transition_keeps_structure_and_item_status() -> None:
     assert stopped.status is ProductStatus.STOPPED
     assert stopped.styles[0].variants[0].status is ItemStatus.ACTIVE
     assert stopped.styles[0].variants[1].status is ItemStatus.ARCHIVED
+
+
+def test_product_lifecycle_retains_size_measurements() -> None:
+    facts = (SizeMeasurementRecord(
+        "record-s", ("CAL-0001-AZO-UNI",), "S", "garment",
+        (SizeMeasurementValue("bust", "Pecho", "cm", "84", "88"),),
+    ),)
+    p = replace(single_default_product(), size_measurements=facts)
+    stopped = p.transition_status(ProductStatus.STOPPING)
+    assert p.size_measurements == facts
+    assert stopped.size_measurements == facts
 
 
 def test_product_transition_preserves_identity_and_legacy() -> None:

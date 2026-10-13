@@ -42,7 +42,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
-from core.v2 import ItemStatus, MediaRef, Product, ProductStatus
+from core.v2 import (
+    ItemStatus,
+    MediaRef,
+    Product,
+    ProductStatus,
+    SizeMeasurementRecord,
+    records_to_public,
+)
 
 from ..contracts import (
     Capability,
@@ -485,6 +492,7 @@ class CatalogProductDetail:
     styles: tuple[CatalogStyleView, ...]
     source_description: str | None = None
     thumbnail_hero_version_name: str | None = None
+    size_measurements: tuple[SizeMeasurementRecord, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "product_key", clean_required_token(self.product_key, field="product_key"))
@@ -536,6 +544,14 @@ class CatalogProductDetail:
         if self.source_description is not None and not isinstance(self.source_description, str):
             raise _invalid("source_description", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
         object.__setattr__(self, "source_description", self.source_description)
+        if not isinstance(self.size_measurements, Sequence) or isinstance(
+            self.size_measurements, (str, bytes)
+        ):
+            raise _invalid("size_measurements", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+        measurements = tuple(self.size_measurements)
+        if any(not isinstance(item, SizeMeasurementRecord) for item in measurements):
+            raise _invalid("size_measurements", _REASON_VIEW_INVALID, _MSG_VIEW_INVALID)
+        object.__setattr__(self, "size_measurements", measurements)
 
     def __repr__(self) -> str:
         return _redacted_repr(self)
@@ -554,6 +570,7 @@ class CatalogProductDetail:
             "thumbnail_sha256": self.thumbnail_sha256,
             "thumbnail_hero_version_name": self.thumbnail_hero_version_name,
             "source_description": self.source_description,
+            "size_measurements": records_to_public(self.size_measurements),
             "styles": [style.to_public() for style in self.styles],
         }
 
@@ -813,6 +830,7 @@ class ProductCatalogQueryService:
                 thumbnail_sha256=thumbnail_sha256,
                 thumbnail_hero_version_name=thumbnail_name,
                 source_description=product.source_description,
+                size_measurements=product.size_measurements,
                 styles=styles,
             )
         except InvalidArgumentError as exc:

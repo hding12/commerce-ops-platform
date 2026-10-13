@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -38,6 +39,8 @@ from core.v2 import (
     MediaRef,
     Product,
     ProductStatus,
+    SizeMeasurementRecord,
+    SizeMeasurementValue,
     Style,
     Variant,
     VariantDims,
@@ -89,6 +92,16 @@ def test_media_mutation_preserves_variant_name() -> None:
     updated = set_variant_detail_media(value, "v-1", (ref(1),))
     assert updated.styles[0].variants[0].name is not None
     assert updated.styles[0].variants[0].name.value == "Rojo principal"
+
+
+def test_media_mutation_preserves_size_measurements() -> None:
+    measurements = (SizeMeasurementRecord(
+        "size-s", ("CAL-0001-AZO-UNI",), "S", "garment",
+        (SizeMeasurementValue("bust", "Pecho", "cm", "84", "88"),),
+    ),)
+    value = replace(simple_product(), size_measurements=measurements)
+    updated = set_variant_detail_media(value, "v-1", (ref(3),))
+    assert updated.size_measurements == measurements
 
 
 def style(style_id: str, style_key: str, name: str,

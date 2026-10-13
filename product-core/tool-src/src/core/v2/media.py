@@ -217,6 +217,7 @@ def _rebuilt_product(product: Product,
         styles=styles,
         supplementary_facts=product.supplementary_facts,
         source_description=product.source_description,
+        size_measurements=product.size_measurements,
     )
 
 

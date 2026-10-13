@@ -170,6 +170,7 @@ class SourceDescriptionPrecondition:
             fields=product.fields, styles=product.styles,
             supplementary_facts=product.supplementary_facts,
             source_description=proposed.source_description,
+            size_measurements=product.size_measurements,
         )
         if proposed != expected:
             raise ConflictError("source description update changed product facts",
@@ -230,7 +231,8 @@ class SourceDescriptionService:
                           legacy_key=product.legacy_key, status=product.status,
                           fields=product.fields, styles=product.styles,
                           supplementary_facts=product.supplementary_facts,
-                          source_description=command.source_description)
+                          source_description=command.source_description,
+                          size_measurements=product.size_measurements)
         idem = context.idempotency_key
         if not idem:
             raise _invalid("idempotency_key", "required", "an idempotency key is required")

@@ -48,6 +48,7 @@ from .models import (
     Variant,
     VariantDims,
 )
+from .size_measurements import records_from_public, records_to_public
 from .values import (
     STRUCTURED_VALUE_TYPES,
     structured_value_from_dict,
@@ -57,9 +58,9 @@ from .values import (
 _PRODUCT_KEYS: Final[tuple[str, ...]] = (
     "product_id", "product_key", "legacy_key", "product_type_key",
     "adapter_version", "name", "status", "fields", "styles",
-    "supplementary_facts", "source_description")
+    "supplementary_facts", "source_description", "size_measurements")
 _PRODUCT_REQUIRED_KEYS: Final[tuple[str, ...]] = tuple(
-    key for key in _PRODUCT_KEYS if key != "source_description")
+    key for key in _PRODUCT_KEYS if key not in {"source_description", "size_measurements"})
 
 #: 字段声明 key 合同（与 models 层一致）：lowercase snake_case、长度 ≤ 64。
 #: canonical 反序列化不做 trim/归一，raw_key 必须本身完整匹配；用于在拼
@@ -189,6 +190,8 @@ def product_to_dict(value: Product) -> dict[str, object]:
     # field retain byte-for-byte canonical compatibility.
     if value.source_description is not None:
         result["source_description"] = value.source_description
+    if value.size_measurements:
+        result["size_measurements"] = records_to_public(value.size_measurements)
     return result
 
 
@@ -451,6 +454,11 @@ def product_from_dict(mapping: Mapping[str, object]) -> Product:
     facts = tuple(_parse_fact(item, f"supplementary_facts[{index}]")
                   for index, item in enumerate(obj["supplementary_facts"]))
     try:
+        size_measurements = records_from_public(obj.get("size_measurements", []))
+    except InvalidArgumentError as exc:
+        _fail(exc.field or "size_measurements", "invalid_value",
+              "invalid size measurement data")
+    try:
         return Product(
             product_id=obj["product_id"],
             product_key=obj["product_key"],
@@ -463,6 +471,7 @@ def product_from_dict(mapping: Mapping[str, object]) -> Product:
             styles=styles,
             supplementary_facts=facts,
             source_description=obj.get("source_description"),
+            size_measurements=size_measurements,
         )
     except ValidationFailedError:
         raise  # 语义不变量（重复身份等）保持其聚合 issue 原样上抛

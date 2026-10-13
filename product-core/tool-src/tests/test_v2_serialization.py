@@ -10,6 +10,7 @@ S2-01B1 结构化值嵌入 Product fields 后的 canonical kind 判别与严格�
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -46,6 +47,7 @@ from core.v2.serialization import (
     product_to_dict,
     product_to_json,
 )
+from core.v2.size_measurements import SizeMeasurementRecord, SizeMeasurementValue
 from core.v2.values import (
     DecimalValue,
     DurationValue,
@@ -1144,3 +1146,23 @@ def test_unknown_key_error_never_echoes_input() -> None:
     assert nested_sensitive not in rendered2
     assert "credentials" not in rendered2
     assert any(code == "unknown_field" for _, code in issue_list(err2))
+
+
+def test_size_measurements_are_optional_and_roundtrip_canonically() -> None:
+    base = rich_product()
+    assert "size_measurements" not in product_to_dict(base)
+    records = (SizeMeasurementRecord(
+        "size-s", ("CAL-0001-AZO-UNI",), "S", "garment",
+        (SizeMeasurementValue("bust", "Pecho", "cm", "70.0", "70.00"),),
+    ),)
+    encoded = product_to_json(replace(base, size_measurements=records))
+    assert '"minimum":"70"' in encoded
+    assert '"maximum":"70"' in encoded
+    restored = product_from_json(encoded)
+    assert restored.size_measurements == records
+    assert product_to_json(restored) == encoded
+
+    malformed = product_to_dict(restored)
+    malformed["size_measurements"][0]["values"][0]["maximum"] = "NaN"
+    with pytest.raises(ValidationFailedError):
+        product_from_dict(malformed)
