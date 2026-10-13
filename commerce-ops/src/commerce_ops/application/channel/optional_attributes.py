@@ -85,6 +85,9 @@ __all__ = [
 MAX_ATTRIBUTE_VALUE: Final[int] = 2000
 MAX_DESCRIPTION: Final[int] = 12000
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 60.0
+_COUNT_ATTRIBUTES_WITHOUT_EVIDENCE_REASON: Final[frozenset[str]] = frozenset(
+    {"UNITS_PER_PACK", "PIECES_NUMBER"}
+)
 _TEXT_P2_V1: Final[str] = "channel_attributes_p2_v1"
 _BOUND_P2_V1: Final[str] = "channel_attributes_bound_p2_v1"
 _TEXT_P2_V2: Final[str] = "channel_attributes_p2_v2"
@@ -237,6 +240,13 @@ def _has_legal_numeric_claim(attribute: CategoryAttribute,
         and (domain is None or claim.value in domain)
         for claim in claims
     )
+
+
+def _unsupported_reason(attribute: CategoryAttribute) -> str:
+    if attribute.attribute_id in _COUNT_ATTRIBUTES_WITHOUT_EVIDENCE_REASON \
+            and attribute.value_type in {"number", "numeric", "integer", "decimal"}:
+        return "no_evidence"
+    return "schema_mismatch"
 
 
 def _request_attribute_metadata(attribute: CategoryAttribute, *, include_required: bool) -> dict[str, Any]:
@@ -470,10 +480,12 @@ def _visual_candidate_ids(candidates: Sequence[CategoryAttribute]) -> frozenset[
     supported_types = {None, "string", "list", "enum"}
     return frozenset(
         item.attribute_id for item in candidates
-        if item.attribute_id in {"COLOR", "PATTERN"}
+        if item.attribute_id in {"COLOR", "PATTERN", "MAIN_COLOR"}
         and item.value_type in supported_types
         and (item.value_type not in {"list", "enum"} or item.domain is not None)
         and (item.domain is not None or item.allow_custom_value)
+        and (item.attribute_id != "MAIN_COLOR"
+             or item.value_type in {"list", "enum"} and item.domain is not None)
     )
 
 
@@ -759,6 +771,7 @@ class ChannelOptionalAttributeService:
                 snapshot.context, product_key=product_key, revision=source_revision_id,
                 category_id=category_id, issued_at=issued_at,
                 secret=self._evidence_hmac_key, product_attributes=candidates,
+                variant_attributes=variant_candidates,
             )
             binding = {
                 "profile_input": binding,
@@ -1102,13 +1115,20 @@ class ChannelOptionalAttributeService:
                 snapshot.context, product_key=product_key, revision=source_revision_id,
                 category_id=category_id, issued_at=issued_at,
                 secret=self._evidence_hmac_key, product_attributes=product_model_candidates,
+                variant_attributes=variant_model_candidates,
             )
             direct_subjects = {
                 (claim.attribute_id, claim.scope, claim.variant_key) for claim in model_claims
             }
+            allowed_context_subjects = {
+                (item.attribute_id, "product", None) for item in product_model_candidates
+            } | {
+                (aid, "variant", key) for key, ids in allowed_variant_by_key.items() for aid in ids
+            }
             context_refs = tuple(
                 replace(ref, eligible_targets=tuple(
-                    subject for subject in ref.eligible_targets if subject not in direct_subjects
+                    subject for subject in ref.eligible_targets
+                    if subject in allowed_context_subjects and subject not in direct_subjects
                 )) for ref in context_refs
             )
             context_refs = tuple(ref for ref in context_refs if ref.eligible_targets)
@@ -1222,7 +1242,7 @@ class ChannelOptionalAttributeService:
             blank = {item.attribute_id: (
                 "manual_value_locked" if item.attribute_id in locked else
                 "conflicting_evidence" if (item.attribute_id, "product", None) in known_conflicts else
-                "schema_mismatch" if item.attribute_id in unsupported else "no_evidence")
+                _unsupported_reason(item) if item.attribute_id in unsupported else "no_evidence")
                 for item in candidates}
             variant_blank = {key: {item.attribute_id: (
                 "manual_value_locked" if item.attribute_id in locked_variant.get(key, set())
@@ -1236,7 +1256,7 @@ class ChannelOptionalAttributeService:
             elif (aid, "product", None) in known_conflicts:
                 blank[aid] = "conflicting_evidence"
             elif aid in unsupported:
-                blank[aid] = "schema_mismatch"
+                blank[aid] = _unsupported_reason(item)
             elif aid not in values and aid not in blank:
                 blank[aid] = "no_evidence"
         for key in variant_keys:

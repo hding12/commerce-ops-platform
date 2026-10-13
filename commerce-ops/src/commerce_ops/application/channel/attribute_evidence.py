@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Final, Mapping, Sequence
 
@@ -105,8 +106,14 @@ def _safe_fact_value(attribute_id: str, value: object) -> str | None:
         return _GENDERS.get(candidate.casefold())
     if attribute_id == "COLOR":
         return _COLORS.get(candidate.casefold())
-    if attribute_id == "SIZE" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 /-]{0,12}", candidate):
-        return candidate
+    if attribute_id == "SIZE":
+        folded = unicodedata.normalize("NFKD", candidate.casefold())
+        without_marks = "".join(char for char in folded if not unicodedata.combining(char))
+        normalized = re.sub(r"[\s_-]+", " ", without_marks).strip()
+        if normalized in {"one size", "onesize", "talla unica", "unica"}:
+            return None
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 /-]{0,12}", candidate):
+            return candidate
     if attribute_id == "UNITS_PER_PACK" and re.fullmatch(r"[1-9][0-9]?", candidate):
         return candidate
     return None

@@ -48,7 +48,9 @@ BOUND_PROMPT: Final[str] = (
     TEXT_PROMPT.replace("账户标识和图片均不随请求发送。",
                         "账户标识不随请求发送；图片只按下列视觉限制单独提供。")
     + "\n\n视觉限制：仅可依据 visual_evidence 明确列出的变体、图片与 attribute_id，"
-    "判断画面直接可见的 COLOR 或 PATTERN。图片不能证明品牌、性别、材质/成分、数量、认证、产地或其它字段。"
+    "判断画面直接可见的 COLOR、MAIN_COLOR 或 PATTERN。MAIN_COLOR 只可按其官方有限值域判断，"
+    "不得直接复制 COLOR 字段，也不得把不同组件的颜色强行合并；仅当画面支持时可选择 Multicolor。"
+    "图片不能证明品牌、性别、材质/成分、数量、认证、产地或其它字段。"
     "任何字段只要存在文本 evidence_ledger 证据，就必须仅按文本证据判断；图片不可覆盖文本、制造与文本的冲突，"
     "也不能引用图片证据填写该字段。视觉引用是本次请求的匿名图片线索，不是已确认文本 claim。"
     "视觉支持的非空字段必须把该变体与属性对应的 visual_evidence.evidence_id 放入 evidence_ids。"
@@ -63,10 +65,13 @@ _CONTEXT_RULES: Final[str] = (
     "必须引用该目标 eligible_targets 中列出的真实 evidence_id。此类推断 confidence 必须为 medium，"
     "结果只作待人工确认建议。若同一目标已有 current_attribute 或已批准原文直接证据，只能按直接证据原值/合法枚举规范化处理，"
     "不得用上下文推断覆盖。允许枚举的同义词映射只能输出官方 domain 值；没有依据时留空。"
-    "上下文只允许支持 GENDER 与本地 eligible_targets 指定的款型、设计、用途等定性字段；"
-    "不得推断材质/成分、比例、精确测量/数值、条码、认证、布尔未知、价格、成本、库存或发布决定。"
-    "上下文证据的 source_scope 和 eligible_targets 必须完全匹配当前产品级目标；不得用于变体，"
-    "不得借用其它 variant_key。原始 source_description 不在上下文中，仍只有逐条批准的短 claim 才可使用。"
+    "上下文只允许支持 GENDER 与本地 eligible_targets 指定的款型、设计、用途、PIECES_INCLUDED、"
+    "IS_A_NEWBORN_SET 等明确许可的定性字段；布尔值必须有明确语义依据，未知不能当 No。"
+    "不得推断材质/成分、比例、精确测量/数值、条码、认证、价格、成本、库存或发布决定。"
+    "产品级上下文目标必须完全匹配 eligible_targets；仅 SIZE 的 one_size/one size/Única/Talla única"
+    "占位符规范化可由精确匹配的 variant_key 级 context_evidence 支持，值只能是官方允许的 Única，"
+    "并须作 medium 置信度的待复核建议；不得借用其它 variant_key 或映射成年龄/字母尺码。"
+    "原始 source_description 不在上下文中，仍只有逐条批准的短 claim 才可使用。"
 )
 def _context_prompt_base(prompt: str) -> str:
     return (
@@ -139,7 +144,7 @@ def parse_advisory_output(
         raise _invalid("invalid_context_evidence")
     if any(not isinstance(eid, str) or not eid.startswith("ve_")
            or not isinstance(subject, tuple) or len(subject) != 3
-           or not isinstance(subject[0], str) or subject[0] not in {"COLOR", "PATTERN"}
+           or not isinstance(subject[0], str) or subject[0] not in {"COLOR", "MAIN_COLOR", "PATTERN"}
            or subject[1] != "variant"
            or not isinstance(subject[2], str)
            for eid, subject in visual_refs.items()):
