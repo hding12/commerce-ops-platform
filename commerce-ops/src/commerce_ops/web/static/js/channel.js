@@ -3269,6 +3269,7 @@ async function initPlanPage() {
     modeValue: "one_listing_with_variations",
     heroRef: "",
     category: null,            // {category_id, name}
+    categorySearchBusy: false,
     categorySchema: [],        // {attribute_id, required, allow_variations, domain}
     sizeGrids: { context: "", status: "idle", grids: [], required: false, error: "" },
     originalSizeGridId: "",   // 已保存计划中的尺码表，仅此旧引用可在本地停用后保留
@@ -3297,7 +3298,30 @@ async function initPlanPage() {
   let memberSelectionInitialized = false;
   let sizeGridRequest = 0;
   let categoryRequest = 0;
+  let categorySearchRequest = 0;
   const $ = (id) => document.getElementById(id);
+
+  function syncCategorySearchControls() {
+    const input = $("category-search-input");
+    const button = $("category-search-btn");
+    const host = $("category-candidates");
+    const loading = $("category-search-loading");
+    if (button) button.disabled = state.categorySearchBusy || !(input && input.value.trim());
+    if (loading) loading.hidden = !state.categorySearchBusy;
+    if (host) {
+      if (state.categorySearchBusy) host.setAttribute("aria-busy", "true");
+      else host.removeAttribute("aria-busy");
+      host.querySelectorAll("input[name='category_candidate']").forEach((node) => {
+        node.disabled = state.categorySearchBusy;
+      });
+    }
+  }
+
+  function invalidateCategorySearch() {
+    categorySearchRequest++;
+    state.categorySearchBusy = false;
+    syncCategorySearchControls();
+  }
 
   function setNotice(text, kind = "") {
     noticeNode.textContent = text;
@@ -3711,6 +3735,7 @@ async function initPlanPage() {
   }
 
   async function onAccountSelected(accountKey) {
+    invalidateCategorySearch();
     invalidateOptionalAi();
     state.selected = [];
     memberSelectionInitialized = false;
@@ -5406,17 +5431,26 @@ async function initPlanPage() {
     if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return; }
     const q = ($("category-search-input").value || "").trim();
     if (!q) { setNotice("请输入类目搜索词。", "editor"); $("category-search-input").focus(); return; }
-    const btn = $("category-search-btn");
-    btn.disabled = true;
+    const request = ++categorySearchRequest;
+    state.categorySearchBusy = true;
+    syncCategorySearchControls();
     clearAlert(alertNode);
     try {
       const payload = await apiFetch(CHANNEL_API.categorySearch(accountKey, q));
+      if (request !== categorySearchRequest || accountKey !== state.targetAccountKey
+          || q !== ($("category-search-input").value || "").trim()) return;
       const data = requireObject(payload, "类目候选");
       paintCandidates(data.candidates || [], data.searched_at || "");
     } catch (err) {
-      alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      if (request === categorySearchRequest && accountKey === state.targetAccountKey
+          && q === ($("category-search-input").value || "").trim()) {
+        alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+      }
     } finally {
-      btn.disabled = false;
+      if (request === categorySearchRequest) {
+        state.categorySearchBusy = false;
+        syncCategorySearchControls();
+      }
     }
   }
 
@@ -5432,17 +5466,27 @@ async function initPlanPage() {
     for (const candidate of candidates) {
       if (!candidate || !isOpaqueToken(candidate.category_id)) continue;
       const isCurrent = state.category && state.category.category_id === candidate.category_id;
-      const item = el("label", { class: "candidate-item" }, [
-        el("input", { type: "radio", name: "category_candidate", value: candidate.category_id,
-          checked: isCurrent ? true : false }),
+      const verifiedPath = candidate.path_status === "verified" && Array.isArray(candidate.path_from_root)
+        && candidate.path_from_root.length > 0
+        && candidate.path_from_root.every((part) => part && typeof part.name === "string" && part.name.trim());
+      const details = el("span", { class: "candidate-details" }, [
         el("span", { class: "candidate-name", text: candidate.name || candidate.category_id }),
+        el("span", { class: verifiedPath ? "candidate-path" : "candidate-path candidate-path-unavailable",
+          text: verifiedPath ? candidate.path_from_root.map((part) => part.name).join(" › ")
+            : "类目路径暂未取得，请核对后选择" }),
         el("span", { class: "candidate-id mono", text: candidate.category_id }),
       ]);
-      item.addEventListener("change", () => selectCategory(candidate));
+      const item = el("label", { class: "candidate-item" }, [
+        el("input", { type: "radio", name: "category_candidate", value: candidate.category_id,
+          checked: isCurrent ? true : false, disabled: state.categorySearchBusy }),
+        details,
+      ]);
+      item.addEventListener("change", () => { if (!state.categorySearchBusy) selectCategory(candidate); });
       // 已选中的同一候选不会触发 change：点击仍需（重新）载入/绘制官方 Schema。
-      item.addEventListener("click", () => selectCategory(candidate));
+      item.addEventListener("click", () => { if (!state.categorySearchBusy) selectCategory(candidate); });
       host.append(item);
     }
+    syncCategorySearchControls();
   }
 
   // ----- 变体属性（S7-01x）：官方 allow_variations 维度选择 + 每 SKU 值 -----
@@ -6691,6 +6735,7 @@ async function initPlanPage() {
   }
 
   async function selectCategory(candidate) {
+    if (state.categorySearchBusy) return;
     const previousCategoryId = state.category ? state.category.category_id : "";
     const categoryChanged = previousCategoryId !== candidate.category_id;
     if (categoryChanged) {
@@ -6841,6 +6886,8 @@ async function initPlanPage() {
   }
 
   $("category-search-btn").addEventListener("click", searchCategories);
+  $("category-search-input").addEventListener("input", invalidateCategorySearch);
+  syncCategorySearchControls();
   $("category-ai-suggest").addEventListener("click", requestAiSuggestion);
 
   // 第 3 步输入变化收集（只更新受影响单元格与合计，避免重建输入框打断输入）

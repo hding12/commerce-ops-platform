@@ -219,7 +219,7 @@ def _success_docs() -> dict[str, dict[str, Any]]:
         },
         "search_categories": {
             "search_term": "zapatos",
-            "candidates": [{"category_id": "MLC1144", "name": "Zapatos"}],
+            "candidates": [{"category_id": "MLC1144", "name": "Zapatos", "path_status": "unavailable"}],
             "searched_at": _TS,
         },
         "get_attribute_schema": {
@@ -356,6 +356,27 @@ def test_eight_port_methods_return_rebuilt_platform_dtos() -> None:
     searched = bridge.search_categories(account, "zapatos")
     assert isinstance(searched.candidates[0], CategoryCandidate)
     assert searched.searched_at.tzinfo is not None
+
+
+def test_category_path_crosses_bridge_and_legacy_candidate_defaults_unavailable() -> None:
+    docs = _success_docs()
+    docs["search_categories"] = {
+        "search_term": "zapatos",
+        "candidates": [
+            {"category_id": "MLC1144", "name": "Zapatos", "path_status": "unavailable"},
+            {"category_id": "MLC777", "name": "Botas", "path_status": "verified",
+             "path_from_root": [{"id": "MLC1", "name": "Moda"}, {"id": "MLC777", "name": "Botas"}]},
+        ],
+        "searched_at": _TS,
+    }
+    bridge = ChannelAdapterBridge(adapter=FakeOkAdapter(docs), channel=Channel.MERCADO_LIBRE)
+    result = bridge.search_categories(make_account(), "zapatos")
+    assert result.candidates[0].path_status == "unavailable"
+    assert result.candidates[0].path_from_root is None
+    assert result.candidates[1].path_status == "verified"
+    assert result.candidates[1].path_from_root == (("MLC1", "Moda"), ("MLC777", "Botas"))
+    assert result.to_public()["candidates"][1]["path_from_root"] == [
+        {"id": "MLC1", "name": "Moda"}, {"id": "MLC777", "name": "Botas"}]
 
 
 def test_inputs_passed_through_read_only_never_recompiled() -> None:

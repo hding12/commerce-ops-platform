@@ -109,6 +109,8 @@ class CategoryCandidate:
 
     category_id: str
     name: str
+    path_from_root: tuple[tuple[str, str], ...] | None = None
+    path_status: str = "unavailable"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -119,9 +121,36 @@ class CategoryCandidate:
         object.__setattr__(
             self, "name", clean_required_free_text(self.name, field="name", max_length=500)
         )
+        if self.path_status not in {"verified", "unavailable"}:
+            raise _invalid("path_status", "invalid_value", "path_status is invalid")
+        path = self.path_from_root
+        if path is not None:
+            if isinstance(path, str) or not isinstance(path, Sequence) or len(path) > 32:
+                raise _invalid("path_from_root", "invalid_type", "path_from_root must be a bounded sequence")
+            frozen_path: list[tuple[str, str]] = []
+            for entry in path:
+                if (not isinstance(entry, tuple) or len(entry) != 2
+                        or not all(isinstance(value, str) for value in entry)):
+                    raise _invalid("path_from_root", "invalid_entry", "path entries must be id/name pairs")
+                entry_id = clean_identity_token(entry[0], field="path_from_root.id")
+                entry_name = clean_required_free_text(entry[1], field="path_from_root.name", max_length=500)
+                frozen_path.append((entry_id, entry_name))
+            path = tuple(frozen_path)
+            if self.path_status != "verified" or not path:
+                raise _invalid("path_from_root", "invalid_status", "a path requires verified status")
+            if path[-1] != (self.category_id, self.name):
+                raise _invalid("path_from_root", "leaf_mismatch", "verified path leaf must match the candidate")
+            object.__setattr__(self, "path_from_root", path)
+        elif self.path_status == "verified":
+            raise _invalid("path_from_root", "missing", "verified paths require path_from_root")
 
-    def to_public(self) -> dict[str, str]:
-        return {"category_id": self.category_id, "name": self.name}
+    def to_public(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"category_id": self.category_id, "name": self.name,
+                                  "path_status": self.path_status}
+        if self.path_from_root is not None:
+            result["path_from_root"] = [{"id": entry_id, "name": entry_name}
+                                        for entry_id, entry_name in self.path_from_root]
+        return result
 
 
 @dataclass(frozen=True, slots=True)

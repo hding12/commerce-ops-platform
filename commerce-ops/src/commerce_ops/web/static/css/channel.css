@@ -500,7 +500,7 @@
 }
 .candidate-item {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   gap: 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -512,7 +512,13 @@
 .candidate-item.is-selected { border-color: var(--primary); background: var(--primary-soft); }
 .candidate-item input { width: auto; margin-right: 4px; }
 .candidate-name { font-weight: 600; }
+.candidate-details { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.candidate-path { color: var(--muted); font-size: 0.88em; line-height: 1.4; }
+.candidate-path-unavailable { color: var(--warning-text, var(--muted)); }
 .candidate-id { color: var(--muted); font-size: 0.8em; }
+.category-search-loading { display: inline-flex; align-items: center; gap: 8px; margin: var(--space-2) 0; color: var(--muted); }
+.category-search-loading[hidden] { display: none; }
+.category-search-spinner { width: 1rem; height: 1rem; border-width: 2px; flex: 0 0 auto; }
 
 .attributes-block { margin-top: var(--space-2); }
 .attributes-grid {

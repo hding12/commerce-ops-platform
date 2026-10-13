@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
-  <link rel="stylesheet" href="/static/css/channel.css?v=attribute-analysis-wait-v1" />
+  <link rel="stylesheet" href="/static/css/channel.css?v=category-path-v1" />
   <link rel="stylesheet" href="/static/css/costing.css" />
 {% endblock %}
 {% block content %}
@@ -208,6 +208,11 @@
                       data-ai-role="1">VLM 建议搜索词</button>
             </div>
           </div>
+          <p id="category-search-loading" class="category-search-loading" role="status"
+             aria-live="polite" hidden>
+            <span class="attribute-analysis-spinner category-search-spinner" aria-hidden="true"></span>
+            <span>正在查询官方类目路径…</span>
+          </p>
           <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
           <div id="category-candidates" class="candidate-list" aria-label="官方类目候选">
             <p class="state-line muted">尚无候选。搜索后在此选择（正式 ID 只来自候选列表）。</p>
@@ -347,6 +352,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=attribute-analysis-wait-v1"></script>
+  <script type="module" src="/static/js/channel.js?v=category-path-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

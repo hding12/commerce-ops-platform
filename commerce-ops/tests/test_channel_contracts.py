@@ -2064,3 +2064,23 @@ def test_channel_package_imports_only_stdlib_and_contracts() -> None:
         and not name.startswith("_")
     ]
     assert third_party == []
+
+
+def test_category_candidate_path_is_optional_verified_and_leaf_bound() -> None:
+    legacy = ch.CategoryCandidate(category_id="MLC123", name="Zapatos")
+    assert legacy.path_from_root is None
+    assert legacy.path_status == "unavailable"
+    assert legacy.to_public() == {"category_id": "MLC123", "name": "Zapatos", "path_status": "unavailable"}
+
+    verified = ch.CategoryCandidate(category_id="MLC123", name="Zapatos",
+                                    path_from_root=(("MLC1", "Moda"), ("MLC123", "Zapatos")),
+                                    path_status="verified")
+    assert verified.to_public()["path_from_root"] == [
+        {"id": "MLC1", "name": "Moda"}, {"id": "MLC123", "name": "Zapatos"}]
+    with pytest.raises(InvalidArgumentError):
+        ch.CategoryCandidate(category_id="MLC123", name="Zapatos",
+                             path_from_root=(("MLC1", "Moda"), ("MLC123", "Different")),
+                             path_status="verified")
+    with pytest.raises(InvalidArgumentError):
+        ch.CategoryCandidate(category_id="MLC123", name="Zapatos",
+                             path_from_root=(("MLC1", "Moda"),), path_status="verified")

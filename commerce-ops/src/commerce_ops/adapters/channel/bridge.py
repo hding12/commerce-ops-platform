@@ -158,9 +158,22 @@ def _rebuild_account_check_result(doc: Mapping[str, Any]) -> AccountCheckResult:
 
 
 def _rebuild_category_candidate(doc: Mapping[str, Any]) -> CategoryCandidate:
+    raw_path = doc.get("path_from_root")
+    path = None
+    if raw_path is not None:
+        if not isinstance(raw_path, (list, tuple)):
+            raise TypeError("category path must be a sequence")
+        path_entries: list[tuple[str, str]] = []
+        for item in raw_path:
+            if not isinstance(item, Mapping):
+                raise TypeError("category path entries must be objects")
+            path_entries.append((item.get("id"), item.get("name")))
+        path = tuple(path_entries)
     return CategoryCandidate(
         category_id=doc["category_id"],
         name=doc["name"],
+        path_from_root=path,
+        path_status=doc.get("path_status", "unavailable"),
     )
 
 

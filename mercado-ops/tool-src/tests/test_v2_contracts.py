@@ -17,6 +17,7 @@ from mercado_ops.adapters.v2._clean import InvalidArgumentError
 from mercado_ops.adapters.v2.contracts import (
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryCandidate,
 )
 
 
@@ -95,3 +96,21 @@ def test_attribute_schema_result_public_preserves_allow_variations() -> None:
     assert by_id["SIZE"]["allow_variations"] is True
     assert by_id["BRAND"]["allow_variations"] is False
     assert "allow_variations" in by_id["BRAND"]
+
+
+def test_category_candidate_path_is_optional_verified_and_leaf_bound() -> None:
+    legacy = CategoryCandidate(category_id="MLC123", name="Zapatos")
+    assert legacy.path_from_root is None and legacy.path_status == "unavailable"
+    assert legacy.to_public() == {"category_id": "MLC123", "name": "Zapatos", "path_status": "unavailable"}
+    verified = CategoryCandidate(category_id="MLC123", name="Zapatos",
+                                 path_from_root=(("MLC1", "Moda"), ("MLC123", "Zapatos")),
+                                 path_status="verified")
+    assert verified.to_public()["path_from_root"] == [
+        {"id": "MLC1", "name": "Moda"}, {"id": "MLC123", "name": "Zapatos"}]
+    for invalid_path in (
+        (("MLC1", "Moda"), ("MLC123", "Wrong leaf")),
+        (("MLC1", "Moda"),),
+    ):
+        with pytest.raises(InvalidArgumentError):
+            CategoryCandidate(category_id="MLC123", name="Zapatos",
+                              path_from_root=invalid_path, path_status="verified")

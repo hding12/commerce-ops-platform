@@ -76,7 +76,7 @@ PLAN_IDS = ("listing-plan", "plan-identity", "plan-status", "plan-alert", "plan-
             "plan-account-select", "plan-product-select", "plan-mode-variations",
             "plan-product-preview",
             "plan-mode-per-sku", "plan-mode-note", "plan-members-body", "plan-hero-select",
-            "category-search-input", "category-search-btn", "category-ai-suggest",
+            "category-search-input", "category-search-btn", "category-search-loading", "category-ai-suggest",
             "category-candidates", "category-attributes", "plan-variation-block",
             "plan-title-input", "plan-description-input",
             "plan-step3-members", "plan-review", "plan-checks", "plan-job",
@@ -1180,6 +1180,34 @@ def test_channel_js_ai_only_category_search_term() -> None:
     assert 'kind !== "category_search_term"' in src
     assert "VLM 只辅助类目搜索词" in src
     assert 'addEventListener("click", requestAiSuggestion)' in src
+
+
+def test_category_candidates_render_verified_breadcrumb_or_explicit_fallback() -> None:
+    src = _code_only()
+    assert 'candidate.path_status === "verified"' in src
+    assert 'candidate.path_from_root.map((part) => part.name).join(" › ")' in src
+    assert "类目路径暂未取得，请核对后选择" in src
+    assert 'text: candidate.category_id' in src
+    assert 'category-fixed-audience' in src
+    template = (Path(__file__).resolve().parents[1]
+                / "src" / "commerce_ops" / "web" / "templates" / "listing_plan.html").read_text(encoding="utf-8")
+    assert 'id="category-search-loading"' in template
+    assert "正在查询官方类目路径…" in template
+    assert 'role="status"' in template
+    css = _CSS_PATH.read_text(encoding="utf-8")
+    assert ".category-search-loading[hidden] { display: none; }" in css
+
+
+def test_category_search_discards_stale_replies_and_blocks_candidate_selection_while_busy() -> None:
+    src = _code_only()
+    assert "let categorySearchRequest = 0" in src
+    assert "request !== categorySearchRequest" in src
+    assert 'q !== ($("category-search-input").value || "").trim()' in src
+    assert 'accountKey !== state.targetAccountKey' in src
+    assert 'if (request === categorySearchRequest)' in src
+    assert "node.disabled = state.categorySearchBusy" in src
+    assert "if (state.categorySearchBusy) return" in src
+    assert 'addEventListener("input", invalidateCategorySearch)' in src
 
 
 def test_channel_js_plan_init_hides_loading_status_after_ready() -> None:

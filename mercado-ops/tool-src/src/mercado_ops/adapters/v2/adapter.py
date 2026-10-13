@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -80,6 +81,7 @@ from .transport import (
     HttpTransport,
     TransportFailure,
     TransportFailureReason,
+    UrllibJsonTransport,
 )
 
 # 与冻结 Port 的 schema 版本 token 约定（commerce-ops 侧以计划/载荷为准）。
@@ -248,23 +250,66 @@ class MercadoChannelAdapter:
         except HttpFailure as exc:
             raise self._channel_error_from_http(exc) from exc
         candidates: list[CategoryCandidate] = []
+        seen_ids: set[str] = set()
+        category_id_pattern = re.compile(re.escape(self._site_id) + r"[0-9]+\Z")
         for item in raw_candidates:
             if not isinstance(item, Mapping):
                 continue
             category_id = item.get("category_id") or item.get("id")
             name = item.get("category_name") or item.get("name")
-            if isinstance(category_id, str) and isinstance(name, str):
+            if (isinstance(category_id, str) and category_id_pattern.fullmatch(category_id)
+                    and category_id not in seen_ids and isinstance(name, str)):
                 try:
                     candidate = CategoryCandidate(category_id=category_id, name=name)
                 except Exception:
                     continue
-                if candidate.category_id.startswith(self._site_id):
-                    candidates.append(candidate)
+                candidates.append(candidate)
+                seen_ids.add(category_id)
+                if len(candidates) >= 8:
+                    break
+
+        # The default urllib transport is stateless and safe for independent GETs. Injected
+        # transports stay serial unless they explicitly use that known-safe implementation.
+        transport = self._client._transport
+        if isinstance(transport, UrllibJsonTransport) and len(candidates) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(candidates))) as pool:
+                enriched = list(pool.map(self._enrich_category_path, candidates))
+        else:
+            enriched = [self._enrich_category_path(candidate) for candidate in candidates]
         return CategorySearchResult(
             search_term=term,
-            candidates=tuple(candidates),
+            candidates=tuple(enriched),
             searched_at=utc_now(),
         )
+
+    def _enrich_category_path(self, candidate: CategoryCandidate) -> CategoryCandidate:
+        """Attach only a category path verified against that exact official detail."""
+        try:
+            category = self._client.get_category(candidate.category_id)
+            if not isinstance(category, Mapping) or str(category.get("id", "")) != candidate.category_id:
+                return candidate
+            name = category.get("name")
+            raw_path = category.get("path_from_root")
+            if not isinstance(name, str) or not isinstance(raw_path, list) or len(raw_path) > 32:
+                return candidate
+            name = clean_required_free_text(name, field="name", max_length=500)
+            pattern = re.compile(re.escape(self._site_id) + r"[0-9]+\Z")
+            path: list[tuple[str, str]] = []
+            for item in raw_path:
+                if not isinstance(item, Mapping):
+                    return candidate
+                item_id, item_name = item.get("id"), item.get("name")
+                if (not isinstance(item_id, str) or not pattern.fullmatch(item_id)
+                        or not isinstance(item_name, str)):
+                    return candidate
+                path.append((item_id, clean_required_free_text(item_name, field="path.name", max_length=500)))
+            if not path or path[-1] != (candidate.category_id, name) or len(path) > 32:
+                return candidate
+            return CategoryCandidate(category_id=candidate.category_id, name=name,
+                                     path_from_root=tuple(path), path_status="verified")
+        except Exception:
+            # A failed or malformed detail lookup does not discard an official search result.
+            return candidate
 
     def get_attribute_schema(
         self, account: ChannelAccountView, category_id: str

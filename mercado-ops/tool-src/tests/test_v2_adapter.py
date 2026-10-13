@@ -10,6 +10,9 @@ Bridge 可分类）。
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +47,7 @@ from mercado_ops.adapters.v2.contracts import (
     PlanMemberView,
 )
 from mercado_ops.adapters.v2.errors import ErrorScope
-from mercado_ops.adapters.v2.transport import HttpFailure
+from mercado_ops.adapters.v2.transport import HttpExchange, HttpFailure, UrllibJsonTransport
 from mercado_ops.adapters.v2.sanitize import (
     BODY_REDACTION_MARKER,
     sanitize_body_bytes,
@@ -532,14 +535,92 @@ class TestCheckAccount:
 
 class TestCategoryQueries:
     def test_search_categories_keeps_only_site_candidates(self) -> None:
-        transport = make_transport(responses=[(200, {}, SEARCH_CANDIDATES)])
+        transport = make_transport(responses=[
+            (200, {}, SEARCH_CANDIDATES),
+            (200, {}, {"id": "MLC412051", "name": "Ponchos", "path_from_root": [
+                {"id": "MLC5674", "name": "Vestuario y Calzado"},
+                {"id": "MLC412051", "name": "Ponchos"}]}),
+            (200, {}, {"id": "MLC111111", "name": "Chaquetas oficiales", "path_from_root": [
+                {"id": "MLC5674", "name": "Vestuario y Calzado"},
+                {"id": "MLC111111", "name": "Chaquetas oficiales"}]}),
+        ])
         adapter = make_adapter(transport)
         result = adapter.search_categories(FakeAccount(), "poncho")
         assert isinstance(result, CategorySearchResult)
         ids = [candidate.category_id for candidate in result.candidates]
         assert ids == ["MLC412051", "MLC111111"]  # MLA4084 被站点过滤
+        assert result.candidates[0].path_status == "verified"
+        assert result.candidates[0].path_from_root == (("MLC5674", "Vestuario y Calzado"), ("MLC412051", "Ponchos"))
+        assert result.candidates[1].name == "Chaquetas oficiales"
+        assert [url.split("api.mercadolibre.test", 1)[1] for url in
+                (call["url"] for call in transport.calls)] == [
+                    "/sites/MLC/domain_discovery/search?q=poncho&limit=8",
+                    "/categories/MLC412051", "/categories/MLC111111"]
         assert result.search_term == "poncho"
-        assert "q=poncho" in transport.calls[0]["url"]
+
+    def test_search_candidates_are_deduplicated_capped_and_failed_detail_is_preserved(self) -> None:
+        candidates = ([{"category_id": "MLC1", "category_name": "Same name"},
+                       {"category_id": "MLC1", "category_name": "Duplicate"},
+                       {"category_id": "MLC2/../users/me", "category_name": "Injected"}]
+                      + [{"category_id": f"MLC{i}", "category_name": "Same name"} for i in range(2, 10)])
+        details = [(500, {}, {"message": "do not expose"})]
+        details.extend((200, {}, {"id": f"MLC{i}", "name": "Same name", "path_from_root": [
+            {"id": f"MLC{i}", "name": "Same name"}]}) for i in range(2, 9))
+        transport = make_transport(responses=[(200, {}, candidates), *details])
+        result = make_adapter(transport).search_categories(FakeAccount(), "same")
+        assert [candidate.category_id for candidate in result.candidates] == [f"MLC{i}" for i in range(1, 9)]
+        assert len(transport.calls) == 9  # search + at most 8 unique official details
+        detail_paths = [call["url"].split("api.mercadolibre.test", 1)[1] for call in transport.calls[1:]]
+        assert len(set(detail_paths)) == 8
+        assert all(re.fullmatch(r"/categories/MLC[0-9]+", path) for path in detail_paths)
+        assert result.candidates[0].path_status == "unavailable"
+        assert all(candidate.path_status == "verified" for candidate in result.candidates[1:])
+
+    def test_same_names_keep_distinct_paths_and_mismatched_detail_is_unavailable(self) -> None:
+        candidates = [{"category_id": "MLC10", "name": "Botas"}, {"category_id": "MLC20", "name": "Botas"}]
+        transport = make_transport(responses=[
+            (200, {}, candidates),
+            (200, {}, {"id": "MLC10", "name": "Botas", "path_from_root": [
+                {"id": "MLC1", "name": "Calzado"}, {"id": "MLC10", "name": "Botas"}]}),
+            (200, {}, {"id": "MLC20", "name": "Botas", "path_from_root": [
+                {"id": "MLC2", "name": "Deporte"}, {"id": "MLC21", "name": "Otra hoja"}]}),
+        ])
+        result = make_adapter(transport).search_categories(FakeAccount(), "botas")
+        assert result.candidates[0].path_from_root != result.candidates[1].path_from_root
+        assert result.candidates[0].path_status == "verified"
+        assert result.candidates[1].path_status == "unavailable"
+
+    def test_default_safe_transport_bounds_detail_parallelism_to_three(self) -> None:
+        class ConcurrentFakeTransport(UrllibJsonTransport):
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.active = 0
+                self.maximum = 0
+                self.details: list[str] = []
+
+            def request(self, method, url, *, headers, body_bytes, timeout_seconds=None):
+                from urllib.parse import urlsplit
+                path = urlsplit(url).path
+                if path.endswith("/domain_discovery/search"):
+                    body = [{"id": f"MLC{i}", "name": f"Category {i}"} for i in range(1, 9)]
+                    return HttpExchange(200, {}, json.dumps(body).encode())
+                category_id = path.rsplit("/", 1)[-1]
+                with self.lock:
+                    self.active += 1
+                    self.maximum = max(self.maximum, self.active)
+                    self.details.append(category_id)
+                time.sleep(0.01)
+                with self.lock:
+                    self.active -= 1
+                body = {"id": category_id, "name": f"Category {category_id[3:]}",
+                        "path_from_root": [{"id": category_id, "name": f"Category {category_id[3:]}"}]}
+                return HttpExchange(200, {}, json.dumps(body).encode())
+
+        transport = ConcurrentFakeTransport()
+        result = make_adapter(transport).search_categories(FakeAccount(), "category")
+        assert len(result.candidates) == 8
+        assert len(transport.details) == 8
+        assert 1 < transport.maximum <= 3
 
     def test_search_categories_empty_response(self) -> None:
         transport = make_transport(responses=[(200, {}, [])])
@@ -1804,7 +1885,14 @@ class TestCredentialFailureBoundary:
 
     def test_public_category_queries_never_resolve_token_or_authorization(self) -> None:
         transport = make_transport(
-            responses=[(200, {}, SEARCH_CANDIDATES), (200, {}, ATTRIBUTES_PONCHOS)]
+            responses=[
+                (200, {}, SEARCH_CANDIDATES),
+                (200, {}, {"id": "MLC412051", "name": "Ponchos", "path_from_root": [
+                    {"id": "MLC412051", "name": "Ponchos"}]}),
+                (200, {}, {"id": "MLC111111", "name": "Chaquetas", "path_from_root": [
+                    {"id": "MLC111111", "name": "Chaquetas"}]}),
+                (200, {}, ATTRIBUTES_PONCHOS),
+            ]
         )
         provider = StubTokenProvider()
         adapter = make_adapter_with(transport, provider)
