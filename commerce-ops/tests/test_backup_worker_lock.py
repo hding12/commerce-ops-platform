@@ -30,7 +30,7 @@ def test_worker_lock_rejects_non_regular_paths(tmp_path, lock_name, kind):
         _check_source_db_directory(str(db))
 
 
-@pytest.mark.parametrize("lock_dir", ["promotions-locks", "direct-stock-locks"])
+@pytest.mark.parametrize("lock_dir", ["promotions-locks", "direct-stock-locks", "published-content-locks"])
 def test_promotions_lock_directory_allows_only_empty_digest_files(tmp_path, lock_dir):
     directory = tmp_path / 'db'
     directory.mkdir()
@@ -42,7 +42,7 @@ def test_promotions_lock_directory_allows_only_empty_digest_files(tmp_path, lock
 
 
 @pytest.mark.parametrize('kind', ['directory_symlink', 'file_instead_of_directory', 'child_symlink', 'child_directory', 'unknown_name', 'nonempty', 'hardlink'])
-@pytest.mark.parametrize("lock_dir", ["promotions-locks", "direct-stock-locks"])
+@pytest.mark.parametrize("lock_dir", ["promotions-locks", "direct-stock-locks", "published-content-locks"])
 def test_promotions_lock_directory_rejects_unexpected_content(tmp_path, kind, lock_dir):
     directory = tmp_path / 'db'
     directory.mkdir()
