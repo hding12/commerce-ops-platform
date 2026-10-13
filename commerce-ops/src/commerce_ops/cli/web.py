@@ -711,6 +711,14 @@ def serve(
     from fastapi import FastAPI
     from commerce_ops.cli.bootstrap import Runtime
     is_production_runtime = isinstance(runtime, Runtime)
+    if is_production_runtime:
+        # Published-content endpoints are composed from the same Runtime and remain
+        # available to the ordinary browser and machine route registry.
+        from commerce_ops.cli.published_content_composition import build_published_content_services
+
+        app_kwargs["published_content_service"], app_kwargs["published_content_catalog"] = (
+            build_published_content_services(runtime)
+        )
     if is_production_runtime and intake_settings is not None:
         # create_app 在注册机器 alias 时必须已经看到结构源路由；将真实 Runtime 的
         # structure service 放入同一次组合参数，确保 `/machine/v1/capabilities`

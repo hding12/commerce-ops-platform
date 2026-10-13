@@ -197,6 +197,10 @@ def test_channel_routes_mount_only_exact_shared_handlers_and_scope_filtered_sche
         csrf_secret=channel_tests.SECRET,
         trusted_proxy_hosts={"testclient"}, allowed_hosts={"machine.internal"},
         channel_services=services, machine_identity=Identity(),
+        published_content_service=SimpleNamespace(**{name: (lambda *args, **kwargs: {}) for name in (
+            "accounts", "read", "preview", "confirm", "get", "list", "reconcile",
+        )}),
+        published_content_catalog=SimpleNamespace(catalog=lambda *args, **kwargs: {}),
     )
     mounted = tuple(app.state.machine_operations)
     optional_association_operations = {

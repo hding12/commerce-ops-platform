@@ -540,6 +540,8 @@ def create_app(
     catalog_classification: Any | None = None,
     sales_packaging: Any | None = None,
     machine_identity: Any | None = None,
+    published_content_service: Any | None = None,
+    published_content_catalog: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -643,6 +645,20 @@ def create_app(
                                  details={"field": "promotions_service", "reason": "dependency_invalid"})
     if costing_service is not None and not all(callable(getattr(costing_service, name, None)) for name in ("accounts", "rules", "save_rules", "calculate", "latest", "history", "listing_estimates")):
         raise ConfigurationError("costing service is not configured", details={"field": "costing_service", "reason": "dependency_invalid"})
+    if (published_content_service is None) != (published_content_catalog is None):
+        raise ConfigurationError(
+            "published content service and catalog must be configured together",
+            details={"field": "published_content_service", "reason": "dependency_invalid"},
+        )
+    if published_content_service is not None and (
+        not all(callable(getattr(published_content_service, method, None))
+                for method in ("accounts", "read", "preview", "confirm", "get", "list", "reconcile"))
+        or not callable(getattr(published_content_catalog, "catalog", None))
+    ):
+        raise ConfigurationError(
+            "published content services are not configured",
+            details={"field": "published_content_service", "reason": "dependency_invalid"},
+        )
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
@@ -822,6 +838,9 @@ def create_app(
         from .costing_pages import create_costing_pages
         app.include_router(create_costing_router(costing_service))
         app.include_router(create_costing_pages())
+    if published_content_service is not None:
+        from .api.channel_content import create_channel_content_router
+        app.include_router(create_channel_content_router(published_content_service, published_content_catalog))
     if ads_services is not None:
         from .api.ads import create_ads_router
         from .pages.ads import create_ads_pages
