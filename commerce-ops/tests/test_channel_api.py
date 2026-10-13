@@ -1328,10 +1328,14 @@ class FakeCategoryRecommendation:
         self.calls: list[tuple[ChannelAccount, ExecutionContext, dict[str, str]]] = []
 
     def recommend(self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
-                  source_revision_id: str, search_term: str) -> dict[str, Any]:
+                  source_revision_id: str, search_term: str | None = None,
+                  search_terms: list[str] | None = None) -> dict[str, Any]:
         self.calls.append((account, context, {"product_key": product_key,
-                            "source_revision_id": source_revision_id, "search_term": search_term}))
+                            "source_revision_id": source_revision_id,
+                            "search_term": search_term or ",".join(search_terms or [])}))
+        terms = [search_term] if search_term is not None else list(search_terms or [])
         return {"source_revision_id": source_revision_id, "candidates": [],
+                "search_results": [{"search_term": term, "status": "success"} for term in terms],
                 "recommendation": {"recommended_category_id": None, "reason": "没有已验证候选。",
                                    "uncertainties": ["请人工选择。"]}, "ai_run": None}
 
@@ -2285,15 +2289,38 @@ def test_category_recommendation_requires_ai_capability_and_uses_strict_body():
             json={**body, "candidates": [{"category_id": "FORGED"}], "facts": {"description": "inject"}},
             headers=harness.write_headers("bob", idem="cat-rec-spoof"),
         )
+        multi = client.post(
+            f"{API_PREFIX}/ai/category-recommendation",
+            json={**body, "search_term": None, "search_terms": ["camisa", "deporte"]},
+            headers=harness.write_headers("bob", idem="cat-rec-multi"),
+        )
+        exclusive = client.post(
+            f"{API_PREFIX}/ai/category-recommendation",
+            json={**body, "search_terms": ["camisa"]},
+            headers=harness.write_headers("bob", idem="cat-rec-exclusive"),
+        )
+        too_many = client.post(
+            f"{API_PREFIX}/ai/category-recommendation",
+            json={**body, "search_term": None, "search_terms": [f"term-{index}" for index in range(13)]},
+            headers=harness.write_headers("bob", idem="cat-rec-too-many"),
+        )
         unknown_account = client.post(
             f"{API_PREFIX}/ai/category-recommendation", json={**body, "channel_account_key": "unknown"},
             headers=harness.write_headers("bob", idem="cat-rec-account"),
         )
     assert ok.status_code == 200
     assert ok.json()["data"]["source_revision_id"] == "rev-1"
-    assert len(harness.category_recommendation.calls) == 1
+    assert len(harness.category_recommendation.calls) == 2
+    assert harness.category_recommendation.calls[1][2]["search_term"] == "camisa,deporte"
     assert invalid.status_code == 400
     assert spoofed.status_code == 400
+    assert multi.status_code == 200
+    assert multi.json()["data"]["search_results"] == [
+        {"search_term": "camisa", "status": "success"},
+        {"search_term": "deporte", "status": "success"},
+    ]
+    assert exclusive.status_code == 400
+    assert too_many.status_code == 400
     assert unknown_account.status_code == 404
 
 

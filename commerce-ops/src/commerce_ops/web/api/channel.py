@@ -127,7 +127,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Final, Literal, Protocol, runtime_checkable
 
 from fastapi import APIRouter, Body, Depends, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
 from commerce_ops.application.contracts import (
     Capability,
@@ -593,7 +593,16 @@ class _CategoryRecommendationBody(_StrictBody):
     channel_account_key: _Opaque
     product_key: _Opaque
     source_revision_id: _Opaque
-    search_term: str = Field(min_length=1, max_length=200)
+    search_term: str | None = Field(default=None, min_length=1, max_length=200)
+    search_terms: list[str] | None = Field(default=None, min_length=1, max_length=12)
+
+    @model_validator(mode="after")
+    def _validate_search_terms(self) -> "_CategoryRecommendationBody":
+        if (self.search_term is None) == (self.search_terms is None):
+            raise ValueError("provide exactly one of search_term or search_terms")
+        if self.search_terms is not None and any(len(term) > 200 for term in self.search_terms):
+            raise ValueError("each search term must be at most 200 characters")
+        return self
 
 
 class _OptionalAttributesBody(_StrictBody):
@@ -2067,6 +2076,7 @@ def _execute_category_recommendation(
     result = service.recommend(
         account, ctx, product_key=body.product_key,
         source_revision_id=body.source_revision_id, search_term=body.search_term,
+        search_terms=body.search_terms,
     )
     if not isinstance(result, dict):
         raise _invalid_state()

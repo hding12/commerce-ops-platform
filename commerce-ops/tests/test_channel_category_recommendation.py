@@ -32,16 +32,19 @@ def _candidate(category_id: str, name: str, path: tuple[tuple[str, str], ...]) -
 
 
 class _Catalog:
-    def __init__(self, candidates=(), error=None):
+    def __init__(self, candidates=(), error=None, *, results_by_term=None, errors_by_term=None):
         self.result = CategorySearchResult("camisa", tuple(candidates))
         self.error = error
+        self.results_by_term = results_by_term or {}
+        self.errors_by_term = errors_by_term or {}
         self.calls = []
 
     def search_categories(self, account, search_term):
         self.calls.append((account, search_term))
-        if self.error:
-            raise self.error
-        return self.result
+        error = self.errors_by_term.get(search_term, self.error)
+        if error:
+            raise error
+        return self.results_by_term.get(search_term, self.result)
 
 
 class _Inputs:
@@ -142,8 +145,10 @@ def test_success_preserves_same_name_different_verified_paths_and_sends_only_all
                     "facts": [{"field": "material", "value": "algodón"}]},
         "variants": [{"style_name": "Deportiva", "dimensions": {"color": "azul", "size": "M"}}],
         "verified_category_paths": [
-            {"category_id": "MLC123", "path_from_root": [{"id": "MLC1", "name": "Ropa"}, {"id": "MLC123", "name": "Camisas"}]},
-            {"category_id": "MLC124", "path_from_root": [{"id": "MLC2", "name": "Deporte"}, {"id": "MLC124", "name": "Camisas"}]},
+            {"category_id": "MLC123", "path_from_root": [{"id": "MLC1", "name": "Ropa"}, {"id": "MLC123", "name": "Camisas"}],
+             "source_search_terms": ["camisa"]},
+            {"category_id": "MLC124", "path_from_root": [{"id": "MLC2", "name": "Deporte"}, {"id": "MLC124", "name": "Camisas"}],
+             "source_search_terms": ["camisa"]},
         ],
     }
     assert "private-product-id" not in json.dumps(sent)
@@ -161,7 +166,8 @@ def test_no_verified_candidates_returns_null_without_ai_call():
         _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
         source_revision_id="rev-1", search_term="camisa",
     )
-    assert result["candidates"] == [{"category_id": "MLC123", "name": "Camisas", "path_status": "unavailable"}]
+    assert result["candidates"] == [{"category_id": "MLC123", "name": "Camisas", "path_status": "unavailable",
+                                      "source_search_terms": ["camisa"]}]
     assert result["recommendation"]["recommended_category_id"] is None
     assert result["ai_run"] is None
     assert not ai.calls
@@ -193,29 +199,56 @@ def test_facts_with_unapproved_extra_fields_are_rejected_before_ai():
     assert not ai.calls
 
 
+def test_non_finite_numeric_facts_are_rejected_before_ai():
+    context = _Inputs().context
+    context["product"]["facts"].append({"field": "weight", "value": float("inf")})
+    ai = _Ai()
+    with pytest.raises(InvalidStateError) as exc:
+        _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa",
+        )
+    assert exc.value.details["reason"] == "input_context_invalid"
+    assert not ai.calls
+
+
 def test_variant_projection_deduplicates_and_has_count_and_text_bounds():
     context = _Inputs().context
     context["variants"] = [
         {"style_name": "S" * 160, "dimensions": {"color": "blue", "size": "M", "sku": "secret"}},
         {"style_name": "S" * 160, "dimensions": {"color": "blue", "size": "M"}},
-    ] + [{"style_name": f"style-{n}", "dimensions": {"color": "red", "size": str(n)}} for n in range(1, 40)]
+    ] + [{"style_name": f"style-{n}", "dimensions": {"color": "red", "size": str(n)}} for n in range(1, 256)]
     ai = _Ai()
     _service(ai=ai, inputs=_Inputs(context=context)).recommend(
         _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
         source_revision_id="rev-1", search_term="camisa",
     )
     variants = ai.calls[0][0].context["variants"]
-    assert len(variants) == 40
+    assert len(variants) == 256
     assert len(variants[0]["style_name"]) == 160
     assert variants[0]["dimensions"] == {"color": "blue", "size": "M"}
     assert variants[1]["style_name"] == "style-1"
+
+
+def test_common_48_sku_color_size_matrix_is_supported():
+    context = _Inputs().context
+    context["variants"] = [
+        {"style_name": "Classic", "dimensions": {"color": f"color-{color}", "size": f"size-{size}"}}
+        for color in range(12) for size in range(4)
+    ]
+    ai = _Ai()
+    _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    assert len(ai.calls[0][0].context["variants"]) == 48
 
 
 def test_oversized_distinct_variants_fail_closed_instead_of_dropping_facts():
     context = _Inputs().context
     context["variants"] = [
         {"style_name": f"style-{n}", "dimensions": {"color": "red", "size": str(n)}}
-        for n in range(41)
+        for n in range(257)
     ]
     ai = _Ai()
     with pytest.raises(InvalidStateError) as exc:
@@ -225,6 +258,104 @@ def test_oversized_distinct_variants_fail_closed_instead_of_dropping_facts():
         )
     assert exc.value.details["reason"] == "input_context_invalid"
     assert not ai.calls
+
+
+def test_all_normalized_search_terms_are_queried_and_duplicate_ids_keep_source_terms():
+    shared = _candidate("MLC123", "Camisas", (("MLC1", "Ropa"), ("MLC123", "Camisas")))
+    second = _candidate("MLC124", "Deportivo", (("MLC2", "Deporte"), ("MLC124", "Deportivo")))
+    catalog = _Catalog(results_by_term={
+        "camisa": CategorySearchResult("camisa", (shared,)),
+        "deporte": CategorySearchResult("deporte", (shared, second)),
+    })
+    ai = _Ai(proposal={"recommended_category_id": "MLC123", "reason": "商品名称和路径相符。", "uncertainties": []})
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_terms=[" camisa ", "CAMISA", "", "deporte"],
+    )
+    assert [term for _, term in catalog.calls] == ["camisa", "deporte"]
+    assert [item["search_term"] for item in result["search_results"]] == ["camisa", "deporte"]
+    assert [item["status"] for item in result["search_results"]] == ["success", "success"]
+    merged = {item["category_id"]: item for item in result["candidates"]}
+    assert merged["MLC123"]["source_search_terms"] == ["camisa", "deporte"]
+    assert merged["MLC124"]["source_search_terms"] == ["deporte"]
+    assert len(ai.calls) == 1
+
+
+def test_twelve_terms_merge_at_most_96_candidates_and_keep_each_source():
+    terms = [f"term-{i}" for i in range(12)]
+    results = {}
+    for term_index, term in enumerate(terms):
+        candidates = tuple(
+            _candidate(f"MLC{term_index * 8 + j}", f"Name-{term_index}-{j}",
+                       (("MLC1", "Root"), (f"MLC{term_index * 8 + j}", f"Name-{term_index}-{j}")))
+            for j in range(8)
+        )
+        results[term] = CategorySearchResult(term, candidates)
+    catalog = _Catalog(results_by_term=results)
+    ai = _Ai(proposal={"recommended_category_id": "MLC0", "reason": "候选路径与事实相符。", "uncertainties": []})
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_terms=terms,
+    )
+    assert len(catalog.calls) == 12
+    assert len(result["candidates"]) == 96
+    assert all(item["source_search_terms"] for item in result["candidates"])
+    assert len(ai.calls[0][0].context["verified_category_paths"]) == 96
+
+
+def test_partial_keyword_failure_is_visible_and_successes_still_reach_ai():
+    candidate = _candidate("MLC123", "Camisas", (("MLC1", "Ropa"), ("MLC123", "Camisas")))
+    catalog = _Catalog(
+        results_by_term={"camisa": CategorySearchResult("camisa", (candidate,))},
+        errors_by_term={"deporte": InvalidStateError("safe", details={"reason": "rate_limited"})},
+    )
+    result = _service(catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_terms=["camisa", "deporte"],
+    )
+    assert [item["status"] for item in result["search_results"]] == ["success", "failed"]
+    assert result["search_results"][1]["reason"] == "rate_limited"
+    assert result["candidates"][0]["source_search_terms"] == ["camisa"]
+
+
+def test_all_keyword_failures_are_visible_and_do_not_call_ai_or_retry():
+    catalog = _Catalog(errors_by_term={
+        "camisa": InvalidStateError("auth", details={"reason": "credential_unavailable"}),
+        "deporte": RuntimeError("private response"),
+    })
+    ai = _Ai()
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_terms=["camisa", "deporte"],
+    )
+    assert [term for _, term in catalog.calls] == ["camisa", "deporte"]
+    assert [item["status"] for item in result["search_results"]] == ["failed", "failed"]
+    assert [item["reason"] for item in result["search_results"]] == ["credential_unavailable", "search_failed"]
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert "private response" not in json.dumps(result)
+    assert not ai.calls
+
+
+def test_legacy_single_keyword_remains_compatible_and_exclusive_fields_validate():
+    catalog = _Catalog()
+    result = _service(catalog=catalog).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    assert [term for _, term in catalog.calls] == ["camisa"]
+    assert result["search_results"] == [{"search_term": "camisa", "status": "success"}]
+    for kwargs in (
+        {"search_term": "camisa", "search_terms": ["deporte"]},
+        {"search_terms": []},
+        {"search_terms": ["  "]},
+        {"search_terms": ["x"] * 13},
+        {"search_terms": ["x" * 201]},
+    ):
+        with pytest.raises(InvalidArgumentError):
+            _service().recommend(
+                _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+                source_revision_id="rev-1", **kwargs,
+            )
 
 
 def test_model_can_decline_to_recommend_and_public_id_is_null():
