@@ -38,7 +38,7 @@ def test_upgrade_41_preserves_history_and_migration_42_is_idempotent(tmp_path, m
     finally:
         conn.close()
     monkeypatch.setattr(migrations, "get_migrations", lambda: full)
-    assert db.migrate() == (42,)
+    assert db.migrate() == tuple(m.version for m in full if m.version > 41)
     assert db.migrate() == ()
     conn = db.connect()
     try:
