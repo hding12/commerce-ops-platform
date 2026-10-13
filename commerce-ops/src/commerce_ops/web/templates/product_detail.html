@@ -2,7 +2,7 @@
 
 {% block title %}{% if view == 'styles' %}款式与变体{% elif view == 'channels' %}渠道链接与状态{% elif view == 'sales-packaging' %}销售包装{% else %}商品资料{% endif %} · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
 {% block styles %}
-  <link rel="stylesheet" href="/static/css/catalog.css" />
+  <link rel="stylesheet" href="/static/css/catalog.css?v=20261014-size-measurements" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
   {% if view == 'channels' %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
   {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css?v=sales-packaging-v2" />{% endif %}
@@ -271,13 +271,41 @@
               {% endif %}
             </section>
 
+            <section class="profile-block size-measurements-card" data-size-measurements-card
+                     aria-labelledby="size-measurements-title">
+              <header class="profile-block-head">
+                <span class="profile-index" aria-hidden="true">04</span>
+                <div>
+                  <p class="profile-eyebrow">按尺码记录 · 不自动换算</p>
+                  <h3 id="size-measurements-title">尺码与测量</h3>
+                </div>
+              </header>
+              <p class="profile-fact-note">记录各 SKU 的人体围度、衣物成品尺寸或衣物平铺尺寸。数值按原单位保存，不做单位换算或尺码推断。</p>
+              <p class="size-measurements-status" data-size-measurements-status role="status" aria-live="polite">正在读取尺码与测量记录…</p>
+              <div class="size-measurements-records" data-size-measurements-records></div>
+              {% if can_write %}
+              <div class="size-measurements-editor" data-size-measurements-editor hidden>
+                <div class="button-row">
+                  <button type="button" class="button button-secondary" data-size-measurements-add>添加尺码记录</button>
+                </div>
+                <label class="size-measurements-reason">修改理由（必填）
+                  <input type="text" data-size-measurements-reason maxlength="2000" required>
+                </label>
+                <div class="button-row">
+                  <button type="button" class="button button-primary" data-size-measurements-save>确认并保存</button>
+                  <button type="button" class="button button-ghost" data-size-measurements-refresh hidden>获取最新版本</button>
+                </div>
+              </div>
+              {% endif %}
+            </section>
+
             <section class="profile-block classification-panel" data-product-classification
                      data-product-key="{{ detail.product_key }}"
                      data-pending-actor="{{ actor }}"
                      data-can-write="{{ '1' if can_write else '0' }}"
                      aria-labelledby="classification-title">
               <header class="profile-block-head">
-                <span class="profile-index" aria-hidden="true">04</span>
+                <span class="profile-index" aria-hidden="true">05</span>
                 <div>
                   <p class="profile-eyebrow">便于在商品库中查找</p>
                   <h3 id="classification-title">商品分类</h3>
@@ -310,7 +338,7 @@
 
             <section class="profile-actions-block" aria-labelledby="profile-actions-title">
               <div class="profile-actions-copy">
-                <span class="profile-index" aria-hidden="true">05</span>
+                <span class="profile-index" aria-hidden="true">06</span>
                 <div>
                   <p class="profile-eyebrow">运营入口</p>
                   <h3 id="profile-actions-title">下一步操作</h3>
@@ -574,6 +602,7 @@
   {% endif %}
   {% if view == 'profile' %}
   <script type="module" src="/static/js/source_description.js"></script>
+  <script type="module" src="/static/js/size_measurements.js?v=20261014-measurements"></script>
   <script type="module" src="/static/js/product_management.js"></script>
   <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
   {% endif %}

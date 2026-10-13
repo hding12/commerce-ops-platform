@@ -508,6 +508,66 @@
   font-size: 1.22rem;
   line-height: 1.25;
 }
+.size-measurements-status {
+  min-height: 1.4em;
+  margin: var(--space-1) 0;
+  color: var(--muted);
+  font-size: 0.84em;
+}
+.size-measurements-records,
+.size-measurements-editor { display: grid; gap: var(--space-2); }
+.size-measurement-record {
+  min-width: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.size-measurement-record-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-bottom: var(--space-1);
+}
+.size-measurement-record-head h4 { margin: 0; font-size: 0.94rem; }
+.size-measurement-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+.size-measurement-values { display: grid; gap: var(--space-1); margin-top: var(--space-1); }
+.size-measurement-value {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.size-measurement-field { display: grid; gap: 5px; min-width: 0; }
+.size-measurement-field > span { color: var(--muted); font-size: 0.78em; font-weight: 650; }
+.size-measurement-field input,
+.size-measurement-field select,
+.size-measurements-reason input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+}
+.size-measurement-skus select { min-height: 86px; }
+.size-measurements-reason { display: grid; gap: 6px; max-width: 520px; font-size: 0.86em; font-weight: 650; }
+.size-measurement-remove { white-space: nowrap; }
+.size-measurements-card [disabled] { opacity: 0.7; }
 .profile-stat-list {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -703,13 +763,16 @@
   .profile-fact-featured { grid-column: auto; }
   .profile-stat-value { font-size: 1.65rem; }
   .variant-media { grid-template-columns: 1fr; }
+  .size-measurement-fields { grid-template-columns: 1fr; }
+  .size-measurement-value { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* Component layout must not override native hidden state (filters/editors/recovery). */
 .catalog-browser [hidden],
 .catalog-classification-toolbar [hidden],
 .classification-panel [hidden],
-.category-editor[hidden] { display: none !important; }
+.category-editor[hidden],
+.size-measurements-editor[hidden] { display: none !important; }
 
 /* 商品管理沿用现有表单节奏，保持窄操作区与清晰键盘焦点。 */
 [data-product-management], [data-intake-notes] { margin-block: 1rem; }
