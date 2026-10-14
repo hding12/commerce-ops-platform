@@ -183,12 +183,15 @@ from ..deps import web_execution_context
 API_PREFIX: Final[str] = "/api/v1/channel"
 #: 总览端点相对路径。
 OVERVIEW_PATH: Final[str] = "/overview"
+ACCOUNTS_PATH: Final[str] = "/accounts"
+ACCOUNT_CHECK_PATH: Final[str] = "/accounts/{channel_account_key}/check"
 #: 账号详情端点相对路径（channel_account_key 来自 URL 路径）。
 ACCOUNT_PATH: Final[str] = "/accounts/{channel_account_key}"
 #: 单 Listing 详情 + 实时查询端点相对路径。
 LISTING_PATH: Final[str] = "/listings/{channel_account_key}/{listing_key}"
 # 商品工作台渠道关联（仅本地聚合，不触发任何渠道 API）。
 PRODUCT_LISTINGS_PATH: Final[str] = "/products/{product_key}/listings"
+PUBLISH_CONTEXT_PATH: Final[str] = "/products/{product_key}/publish-context/{channel_account_key}"
 # 商品卡片发布摘要（一次只读本地聚合；不触发任何渠道 API）。
 CATALOG_PUBLICATIONS_PATH: Final[str] = "/catalog-publications"
 #: 设置渠道售价端点相对路径。
@@ -1560,6 +1563,25 @@ def _execute_overview(
     return _json_data({"fetched_at": clock.now().isoformat(), "accounts": rows})
 
 
+def _execute_accounts(query_service: ChannelQueryProtocol, *, ctx: ExecutionContext) -> Response:
+    """发布入口的本地账号选择器数据；不触发渠道检查或读取账号历史。"""
+    _require_read(ctx)
+    accounts = _checked_rows(query_service.list_accounts(ctx), ChannelAccount, "account")
+    return _json_data({"accounts": [_account_public(account) for account in accounts]})
+
+
+def _execute_account_check(
+    query_service: ChannelQueryProtocol,
+    check_service: ChannelAccountCheckService,
+    *, channel_account_key: str, ctx: ExecutionContext,
+) -> Response:
+    """仅在发布入口选择账号后执行单账号检查，保留原 channel.sync 门禁。"""
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    return _json_data({"account": _project_account_row(account, _account_check(check_service, account))})
+
+
 def _execute_account_detail(
     query_service: ChannelQueryProtocol,
     *,
@@ -1723,6 +1745,81 @@ def _execute_product_listings(
             "visible_accounts": [_account_public(account) for account in accounts],
         }
     )
+
+
+def _execute_publish_context(
+    query_service: ChannelQueryProtocol,
+    *, product_key: str, channel_account_key: str, ctx: ExecutionContext,
+    association_service: object | None = None,
+) -> Response:
+    """所选商品/店铺的已发布资料来源；仅返回存在成功 Listing 的非草稿计划。"""
+    _require_read(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    method = getattr(query_service, "list_listings_for_product", None)
+    get_plan = getattr(query_service, "get_plan", None)
+    if not callable(method) or not callable(get_plan):
+        raise _invalid_state()
+    listings = _checked_rows(method(ctx, product_key), ChannelListing, "listing")
+    sources: list[dict[str, Any]] = []
+    published: list[dict[str, Any]] = []
+    source_plan_cache: dict[str, ListingPlan | None] = {}
+    for listing in listings:
+        if listing.product_key != product_key:
+            raise _invalid_state()
+        if listing.channel_account_key != channel_account_key:
+            continue
+        if listing.channel is not account.channel:
+            raise _invalid_state()
+        if not listing.external_listing_id:
+            continue
+        published_listing = _project_listing(listing)
+        published_listing["packaging_id"] = None
+        published_listing["packaging_known"] = False
+        published.append(published_listing)
+        if not listing.created_from_plan_id:
+            continue
+        if listing.created_from_plan_id in source_plan_cache:
+            plan = source_plan_cache[listing.created_from_plan_id]
+        else:
+            try:
+                plan = get_plan(ctx, listing.created_from_plan_id)
+            except NotFoundError:
+                plan = None
+            source_plan_cache[listing.created_from_plan_id] = plan
+        if plan is None:
+            continue
+        if (not isinstance(plan, ListingPlan)
+                or plan.plan_id != listing.created_from_plan_id
+                or plan.product_key != product_key
+                or plan.channel_account_key != channel_account_key
+                or plan.source_revision_id != listing.source_revision_id
+                or plan.status is ListingPlanStatus.DRAFT
+                or plan.frozen_payload is None):
+            continue
+        sources.append({"listing": _project_listing(listing), "plan": _project_plan(plan)})
+        published_listing["packaging_id"] = plan.packaging_id
+        published_listing["packaging_known"] = True
+    if association_service is not None:
+        read_associations = getattr(association_service, "list_for_product", None)
+        if not callable(read_associations):
+            raise _invalid_state()
+        external_rows = read_associations(ctx, product_key)
+        if not isinstance(external_rows, (tuple, list)) or any(not isinstance(row, dict) for row in external_rows):
+            raise _invalid_state()
+        for row in external_rows:
+            external_account = query_service.get_account(ctx, row.get("channel_account_key"))
+            if (row.get("product_key") != product_key
+                    or external_account.channel.value != "mercado_libre"
+                    or row.get("channel") != "mercado_libre"
+                    or row.get("origin") != "external_association"
+                    or row.get("created_from_plan_id") is not None
+                    or row.get("inventory_management_status") != "unreconciled"):
+                raise _invalid_state()
+            if row.get("channel_account_key") == channel_account_key and row.get("external_listing_id"):
+                is_single = row.get("units_per_sale") == 1
+                published.append(dict(row) | {"packaging_id": None, "packaging_known": is_single})
+    return _json_data({"product_key": product_key, "channel_account_key": channel_account_key,
+                       "listings": published, "sources": sources})
 
 
 def _execute_catalog_publications(
@@ -2645,6 +2742,24 @@ def create_channel_router(
             query_service, check_service, clock_provider, ctx=ctx,
         )
 
+    # ------------------------------------------------------- 发布入口：本地轻量账号列表
+
+    @router.get(ACCOUNTS_PATH, name="channel:accounts")
+    def channel_accounts(
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_accounts(query_service, ctx=ctx)
+
+    @router.get(ACCOUNT_CHECK_PATH, name="channel:account_check")
+    def channel_account_check(
+        channel_account_key: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_account_check(
+            query_service, check_service,
+            channel_account_key=_require_account_key(channel_account_key), ctx=ctx,
+        )
+
     # ------------------------------------------------------- 账号详情（只读本地运营数据；§15.5）
 
     @router.get(ACCOUNT_PATH, name="channel:account")
@@ -2685,6 +2800,18 @@ def create_channel_router(
             query_service,
             product_key=_require_product_key(product_key),
             ctx=ctx,
+            association_service=external_listing_associations,
+        )
+
+    @router.get(PUBLISH_CONTEXT_PATH, name="channel:publish_context")
+    def channel_publish_context(
+        product_key: str, channel_account_key: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_publish_context(
+            query_service,
+            product_key=_require_product_key(product_key),
+            channel_account_key=_require_account_key(channel_account_key), ctx=ctx,
             association_service=external_listing_associations,
         )
 
@@ -2874,9 +3001,12 @@ def create_channel_router(
 __all__ = [
     "API_PREFIX",
     "OVERVIEW_PATH",
+    "ACCOUNTS_PATH",
+    "ACCOUNT_CHECK_PATH",
     "ACCOUNT_PATH",
     "LISTING_PATH",
     "PRODUCT_LISTINGS_PATH",
+    "PUBLISH_CONTEXT_PATH",
     "CATALOG_PUBLICATIONS_PATH",
     "PRICES_PATH",
     "CATEGORY_SEARCH_PATH",

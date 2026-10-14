@@ -120,6 +120,8 @@ from commerce_ops.web import (
     create_app,
 )
 from commerce_ops.web.api.channel import (
+    ACCOUNTS_PATH,
+    ACCOUNT_CHECK_PATH,
     ACCOUNT_PATH,
     AI_SUGGESTIONS_PATH,
     API_PREFIX,
@@ -133,6 +135,7 @@ from commerce_ops.web.api.channel import (
     PLAN_PATH,
     PLANS_PATH,
     PRICES_PATH,
+    PUBLISH_CONTEXT_PATH,
     SUBMISSION_ACTIONS_PATH,
     ChannelAccountCheckService,
     ChannelAiSuggestionService,
@@ -197,6 +200,18 @@ def overview_url() -> str:
 
 def account_url(account: str = ACCOUNT) -> str:
     return _url(ACCOUNT_PATH, channel_account_key=account)
+
+
+def accounts_url() -> str:
+    return _url(ACCOUNTS_PATH)
+
+
+def account_check_url(account: str = ACCOUNT) -> str:
+    return _url(ACCOUNT_CHECK_PATH, channel_account_key=account)
+
+
+def publish_context_url(product: str = PRODUCT, account: str = ACCOUNT) -> str:
+    return _url(PUBLISH_CONTEXT_PATH, product_key=product, channel_account_key=account)
 
 
 def listing_url(account: str = ACCOUNT, listing: str = LISTING_1) -> str:
@@ -596,6 +611,7 @@ class FakeQuery:
 
     def get_plan(self, context: object, plan_id: object) -> ListingPlan:
         self._require_read(context)
+        self.calls.append("get_plan")
         plan = self._store.plans.get(str(plan_id))
         if plan is None:
             raise NotFoundError(
@@ -621,6 +637,14 @@ class FakeQuery:
     def list_listings_for_account(self, context: object, channel_account_key: object) -> Sequence[ChannelListing]:
         self._require_read(context)
         return tuple(self._store.listings_for(str(channel_account_key)))
+
+    def list_listings_for_product(self, context: object, product_key: object) -> Sequence[ChannelListing]:
+        self._require_read(context)
+        self.calls.append("listings_for_product")
+        return tuple(sorted(
+            (listing for listing in self._store.listings.values() if listing.product_key == str(product_key)),
+            key=lambda listing: (listing.created_at, listing.listing_key),
+        ))
 
     def list_submissions_for_listing(self, context: object, channel_account_key: object, listing_key: object) -> Sequence[Submission]:
         self._require_read(context)
@@ -1781,6 +1805,38 @@ def test_overview_shape_and_one_check_per_enabled_account() -> None:
     assert local["pending"] == 7
     assert local["jobs_running"] == 1
     assert local["submissions_total"] == 6
+
+
+def test_publish_entry_accounts_are_local_and_check_is_selected_account_only() -> None:
+    harness = make_harness()
+    with harness.client("alice") as client:
+        listed = client.get(accounts_url())
+        checked = client.get(account_check_url(ACCOUNT_PARIS))
+    assert listed.status_code == 200
+    assert {row["channel_account_key"] for row in listed.json()["data"]["accounts"]} == {
+        ACCOUNT, ACCOUNT_OFF, ACCOUNT_PARIS,
+    }
+    assert "plans" not in listed.json()["data"]
+    assert harness.checks.calls == [ACCOUNT_PARIS]
+    assert checked.status_code == 200
+    assert checked.json()["data"]["account"]["channel"] == "paris"
+    assert checked.json()["data"]["account"]["check"]["ok"] is True
+
+
+def test_publish_context_only_counts_linked_listings_and_reuses_frozen_plan() -> None:
+    harness = make_harness()
+    # 一条计划中的多 SKU 可对应多个 Listing；服务端按 plan_id 缓存一次查询。
+    harness.store.listings[(ACCOUNT, "LST-DUP")] = _listing("LST-DUP", created=23)
+    with harness.client("alice") as client:
+        response = client.get(publish_context_url())
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert len(data["listings"]) == 2
+    assert all(row["packaging_known"] is True for row in data["listings"])
+    assert len(data["sources"]) == 2  # UI 按 plan_id 合并来源
+    assert {row["plan"]["plan_id"] for row in data["sources"]} == {PLAN_CONF}
+    assert harness.queries.calls.count("listings_for_product") == 1
+    assert harness.queries.calls.count("get_plan") == 1
 
 
 def test_overview_check_failure_degrades_per_account() -> None:

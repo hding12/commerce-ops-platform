@@ -156,8 +156,13 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 //: 冻结渠道 API 相对路径构造器（身份均经 encodeURIComponent 的受控相对路径）。
 export const CHANNEL_API = {
   overview: () => `/api/v1/channel/overview`,
+  accounts: () => `/api/v1/channel/accounts`,
   account: (accountKey) =>
     `/api/v1/channel/accounts/${encodeURIComponent(accountKey)}`,
+  accountCheck: (accountKey) =>
+    `/api/v1/channel/accounts/${encodeURIComponent(accountKey)}/check`,
+  publishContext: (productKey, accountKey) =>
+    `/api/v1/channel/products/${encodeURIComponent(productKey)}/publish-context/${encodeURIComponent(accountKey)}`,
   listing: (accountKey, listingKey) =>
     `/api/v1/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(listingKey)}`,
   setPrice: () => `/api/v1/channel/prices`,
@@ -420,6 +425,49 @@ function zhLookup(map) {
 export const channelZh = zhLookup(CHANNEL_ZH);
 export const accountStatusZh = zhLookup(ACCOUNT_STATUS_ZH);
 export const lifecycleZh = zhLookup(LIFECYCLE_ZH);
+
+/** True historical source rows only; multiple listings from one plan are one source. */
+export function publishedSourceRows(context = {}) {
+  const unique = new Map();
+  for (const source of Array.isArray(context.sources) ? context.sources : []) {
+    if (source?.listing?.external_listing_id && source?.plan?.content
+        && source.plan.status !== "draft" && source.plan.frozen_payload
+        && !unique.has(source.plan.plan_id)) unique.set(source.plan.plan_id, source);
+  }
+  return [...unique.values()].sort((a, b) => String(b.listing.created_at || "").localeCompare(String(a.listing.created_at || "")));
+}
+
+/** Pick an exact package-bound main image; never substitute another package's image. */
+export function packagingHeroVersionId(packaging, singleHeroVersionId = "") {
+  return packaging ? (packaging.kind === "fixed_bundle" ? "" : (packaging.hero_version_id || ""))
+    : (singleHeroVersionId || "");
+}
+
+/** Categories for the selected packaging take precedence over other package history. */
+export function publishedCategoryIds(sources = [], packagingId = null) {
+  const matching = sources.filter((source) => (source.plan.packaging_id || null) === (packagingId || null));
+  const rows = matching.length ? matching : sources;
+  return [...new Set(rows.map((source) => source.plan.content?.category_id).filter(Boolean))];
+}
+
+/** Only adjust known packaging quantity phrases; arbitrary numbers remain untouched. */
+export function adjustPublishedText(text, fromUnits, toUnits) {
+  const original = String(text || "");
+  if (fromUnits === toUnits) return { text: original, safe: true };
+  const phrase = toUnits > 1 ? `Pack de ${toUnits} unidades` : "1 unidad";
+  if (fromUnits <= 1 && toUnits > 1) {
+    return { text: `${original.trim()}${original.trim() ? " " : ""}${phrase}`, safe: true };
+  }
+  const n = String(fromUnits);
+  const patterns = [
+    new RegExp(`\\bpack\\s+(?:de|x)\\s*${n}\\s+(?:unidades?|piezas?)\\b`, "gi"),
+    new RegExp(`\\b${n}\\s*(?:unidades?|piezas?)\\b`, "gi"),
+    new RegExp(`\\b${n}\\s*-\\s*pack\\b`, "gi"),
+  ];
+  const pattern = patterns.find((candidate) => candidate.test(original));
+  if (!pattern) return { text: original, safe: false };
+  return { text: original.replace(pattern, phrase).replace(/\s{2,}/g, " ").trim(), safe: true };
+}
 export const planStatusZh = zhLookup(PLAN_STATUS_ZH);
 export const listingModeZh = zhLookup(LISTING_MODE_ZH);
 export function planModeZh(plan) {
@@ -1302,6 +1350,7 @@ export const ATTRIBUTE_SOURCE_ZH = Object.freeze({
   default_brand: "默认品牌",
   product_code: "商品编码",
   sku_code: "SKU 编码",
+  published_listing: "历史发布资料",
   manual: "人工修改",
   missing: "待补充",
 });
@@ -3300,8 +3349,13 @@ async function initPlanPage() {
     account: null,             // 账号行（总览）
     accounts: [],
     targetAccountKey: "",      // 新建计划目标账号（与恢复计划保持同一字段）
+    accountCheckReady: false,
     accountData: null,         // GET account 视图（含 products；仅账号已有记录聚合）
     catalogItems: [],          // 全局商品目录选项（新建计划商品下拉来源）
+    publishContext: null,
+    publishingSourceId: "",
+    historicalPrefill: null,
+    productDraftBaseline: null,
     workspace: null,           // S4 media-workspace
     heroes: [],                // S4 hero-versions
     packagings: [],             // 当前商品的活动销售包装配置
@@ -3347,6 +3401,10 @@ async function initPlanPage() {
   };
 
   let memberSelectionInitialized = false;
+  let accountSelectionRequest = 0;
+  let productSelectionRequest = 0;
+  let publishingContextRequest = 0;
+  let catalogPromise = null;
   let sizeGridRequest = 0;
   let categoryRequest = 0;
   let categorySearchRequest = 0;
@@ -3640,6 +3698,234 @@ async function initPlanPage() {
     ]));
   }
 
+  function publishedSources() {
+    return publishedSourceRows(state.publishContext);
+  }
+
+  function paintPublishedContext() {
+    const host = $("plan-published-context");
+    if (!host) return;
+    clearNode(host);
+    const listings = Array.isArray(state.publishContext?.listings) ? state.publishContext.listings : [];
+    const unknownPackagingCount = listings.filter((listing) => listing.packaging_known !== true).length;
+    const sources = publishedSources();
+    host.hidden = false;
+    const summary = el("p", { class: "publish-context-summary",
+      text: state.publishContext?.unavailable
+        ? "已发布链接读取失败，当前数量未知；可继续填写发布计划。"
+        : `此店铺已有 ${listings.length} 个已发布或关联链接（仅供参考，可继续发布）${unknownPackagingCount ? `；${unknownPackagingCount} 个链接的包装来源未知` : ""}。` });
+    host.append(summary);
+    if (listings.length) {
+      const details = el("details", { class: "publish-context-links" }, [el("summary", { text: "展开已发布链接" })]);
+      const list = el("ul");
+      for (const listing of listings) {
+        const lifecycle = lifecycleZh(listing.lifecycle_status || "");
+        const link = el("a", { href: `/channel/listings/${encodeURIComponent(listing.channel_account_key)}/${encodeURIComponent(listing.listing_key)}`,
+          text: `${listing.external_listing_id} · ${lifecycle}` });
+        list.append(el("li", {}, [link]));
+      }
+      details.append(list); host.append(details);
+    }
+    if (sources.length > 1) {
+      const select = el("select", { id: "plan-published-source-select", "aria-label": "选择已发布资料来源" });
+      select.append(el("option", { value: "", text: "选择一条已发布资料作为预填来源" }));
+      for (const source of sources) {
+        const id = source.plan.plan_id;
+        const status = lifecycleZh(source.listing.lifecycle_status || "");
+        const date = String(source.plan.created_at || "").slice(0, 10);
+        select.append(el("option", { value: id, text: `历史发布资料 · ${id} · ${date} · ${status}` }));
+      }
+      select.value = state.publishingSourceId;
+      select.addEventListener("change", () => {
+        state.publishingSourceId = select.value;
+        const contextRequest = ++publishingContextRequest;
+        clearPublishedPrefill();
+        const source = sources.find((item) => item.plan.plan_id === select.value) || null;
+        if (source) void applyPublishedSource(source, productSelectionRequest, contextRequest);
+        else { paintContent(); paintCategoryAttributes($("category-attributes")); }
+      });
+      host.append(el("label", { class: "publish-source-label" }, [el("span", { text: "复用已发布内容" }), select]));
+    }
+    if (sources.length) {
+      const selectedSource = sources.find((item) => item.plan.plan_id === state.publishingSourceId)
+        || (sources.length === 1 ? sources[0] : null);
+      if (selectedSource) {
+        const date = String(selectedSource.plan.created_at || "").slice(0, 10);
+        host.append(el("p", { class: "publish-source-origin", text:
+          `预填来源：历史发布资料 · ${selectedSource.plan.plan_id} · ${date} · ${lifecycleZh(selectedSource.listing.lifecycle_status || "")}` }));
+      }
+      host.append(el("p", { class: "hint muted", text: "历史计划记录用于预填，不代表当前渠道页面内容；标题与描述请核对。" }));
+      if (sources.length > 1) host.append(el("p", { class: "hint muted", text: "店铺有多条成功发布记录，可选择历史资料来源；类目冲突时请按本次计划选择。" }));
+    }
+  }
+
+  function clearPublishedPrefill() {
+    const previous = state.historicalPrefill;
+    if (!previous) return;
+    const title = $("plan-title-input");
+    const description = $("plan-description-input");
+    if (title && previous.title && title.value === previous.title) {
+      title.value = state.productDraftBaseline?.title || ""; state.title = title.value;
+    }
+    if (description && previous.description && description.value === previous.description) {
+      description.value = state.productDraftBaseline?.description || ""; state.description = description.value;
+    }
+    for (const [id, value] of Object.entries(previous.attributes || {})) {
+      if (state.attributeSources[id] === "published_listing" && state.attributes[id] === value) {
+        delete state.attributes[id]; delete state.attributeSources[id];
+      }
+    }
+    for (const [sku, values] of Object.entries(previous.variationAttributes || {})) {
+      for (const [id, value] of Object.entries(values)) {
+        if (state.variationAttributeSources?.[sku]?.[id] === "published_listing"
+            && state.variationAttributes?.[sku]?.[id] === value) {
+          delete state.variationAttributes[sku][id];
+          delete state.variationAttributeSources[sku][id];
+        }
+      }
+    }
+    state.historicalPrefill = null;
+  }
+
+  async function resolvePublishedContext(requestId) {
+    const contextRequest = ++publishingContextRequest;
+    if (state.planView) return;
+    const sources = publishedSources();
+    if (!sources.some((source) => source.plan.plan_id === state.publishingSourceId)) state.publishingSourceId = "";
+    const categoryIds = publishedCategoryIds(sources, state.packagingId);
+    if (!state.category && !state.planView && categoryIds.length === 1) {
+      await selectCategory({ category_id: categoryIds[0], name: categoryIds[0] });
+    }
+    if (requestId !== productSelectionRequest || contextRequest !== publishingContextRequest || !state.targetProductKey) return;
+    const source = sources.find((item) => item.plan.plan_id === state.publishingSourceId)
+      || (sources.length === 1 ? sources[0] : null);
+    if (source) {
+      state.publishingSourceId = source.plan.plan_id;
+      await applyPublishedSource(source, requestId, contextRequest);
+    }
+  }
+
+  const PACKAGE_ID_ATTRIBUTES = new Set(["GTIN", "EAN", "UPC", "ISBN", "MPN", "PRODUCT_ID", "PRODUCT_IDENTIFIER", "ITEM_ID", "SELLER_SKU", "SALE_FORMAT", "UNITS_PER_PACK", "CERTIFICATION", "CERTIFICATION_NUMBER", "CERTIFICATE_NUMBER", "REGISTRATION_NUMBER"]);
+  async function applyPublishedSource(source, requestId = productSelectionRequest,
+    contextRequest = ++publishingContextRequest) {
+    if (!source?.plan?.content || !state.productLoaded) return;
+    const plan = source.plan;
+    const accountKey = state.targetAccountKey;
+    const packagingId = state.packagingId;
+    const sourcePlanId = plan.plan_id;
+    const isCurrent = () => requestId === productSelectionRequest
+      && contextRequest === publishingContextRequest
+      && state.targetAccountKey === accountKey
+      && state.targetProductKey === plan.product_key
+      && state.packagingId === packagingId
+      && state.publishingSourceId === sourcePlanId;
+    const content = plan.content;
+    const previous = state.historicalPrefill || {};
+    const currentUnits = Number(state.packagingUnits || 1);
+    const sourceUnits = Number(source.listing.members?.[0]?.units_per_sale
+      || plan.members?.[0]?.units_per_sale || 1);
+    const fixedBundle = isFixedBundle();
+    const sameFixedPackaging = fixedBundle && plan.packaging_id === state.packagingId;
+    const sourceFixed = plan.packaging_kind === "fixed_bundle"
+      || plan.members?.some((member) => member.packaging_kind === "fixed_bundle");
+    const fixedCompositionDiffers = (fixedBundle || sourceFixed)
+      && !(fixedBundle && sourceFixed && sameFixedPackaging);
+    const titleInput = $("plan-title-input");
+    const descriptionInput = $("plan-description-input");
+    let warning = "";
+    const title = adjustPublishedText(content.title, sourceUnits, currentUnits);
+    const description = adjustPublishedText(content.description, sourceUnits, currentUnits);
+    const canReplace = (input, key) => input && (!input.value.trim() || input.value === previous[key]
+      || input.value === state.productDraftBaseline?.[key]);
+    let appliedTitle = previous.title || "";
+    let appliedDescription = previous.description || "";
+    if (!fixedCompositionDiffers && canReplace(titleInput, "title")) {
+      if (title.safe) { titleInput.value = title.text; state.title = title.text; appliedTitle = title.text; }
+      else warning = "历史标题含无法安全识别的包装数量，已保留商品资料标题，请人工核对。";
+    }
+    if (fixedCompositionDiffers) {
+      const baseDescription = state.productDraftBaseline?.description || "";
+      const composition = componentDescription(selectedPackaging());
+      if (descriptionInput && (descriptionInput.value === baseDescription
+          || descriptionInput.value === previous.description || !descriptionInput.value.trim())) {
+        const composed = `${baseDescription}${baseDescription ? " " : ""}Componentes: ${composition}.`;
+        descriptionInput.value = composed;
+        state.description = composed;
+        appliedDescription = composed;
+      }
+      warning = "固定组合组成与历史发布资料不同，未复用历史标题/描述或组件尺码；请核对当前组合名称与说明。";
+    } else if (canReplace(descriptionInput, "description")) {
+      if (description.safe) { descriptionInput.value = description.text; state.description = description.text; appliedDescription = description.text; }
+      else warning = "历史描述含无法安全识别的包装数量，已保留商品资料描述，请人工核对。";
+    }
+    if (!state.category && !state.planView && content.category_id) {
+      await selectCategory({ category_id: content.category_id, name: content.category_id });
+      if (!isCurrent()) return;
+    }
+    const applicableCategory = state.category?.category_id === content.category_id;
+    if (!applicableCategory) {
+      state.historicalPrefill = { ...previous, title: appliedTitle, description: appliedDescription };
+      setNotice("历史发布资料的类目与当前选择不同；只预填标题和描述，属性与尺码映射需要按当前类目重新核对。", "editor");
+      paintContent();
+      return;
+    }
+    const suppressBundleSpecific = fixedCompositionDiffers;
+    const schemaIds = new Set((state.categorySchema || []).map((item) => item.attribute_id));
+    for (const [id, value] of Object.entries(content.attributes || {})) {
+      if (!schemaIds.has(id)) continue;
+      if ((isFixedBundle() || sourceFixed) && id === "SIZE_GRID_ID") continue;
+      if (suppressBundleSpecific && ["COLOR", "COLOR_FAMILY", "SIZE", "TALLA"].includes(id)) continue;
+      const oldValue = previous.attributes?.[id];
+      const canReplaceAttribute = !state.attributes[id] || state.attributes[id] === oldValue
+        || state.attributeSources[id] === "published_listing";
+      if (PACKAGE_ID_ATTRIBUTES.has(id) || state.attributeSources[id] === "manual" || !canReplaceAttribute) continue;
+      state.attributes[id] = value;
+      state.attributeSources[id] = "published_listing";
+    }
+    const historicalAttributes = {};
+    for (const id of Object.keys(content.attributes || {})) {
+      if (state.attributeSources[id] === "published_listing") historicalAttributes[id] = state.attributes[id];
+    }
+    const fixed = isFixedBundle() || sourceFixed;
+    const currentSkus = new Set(state.options.map((option) => option.internal_sku));
+    const mapped = {};
+    if (!fixed) {
+      for (const [sku, values] of Object.entries(content.variation_attributes || {})) {
+        if (currentSkus.has(sku)) mapped[sku] = { ...values };
+      }
+    }
+    const variationAttributes = { ...state.variationAttributes };
+    for (const [sku, values] of Object.entries(mapped)) {
+      variationAttributes[sku] = { ...(variationAttributes[sku] || {}) };
+      for (const [id, value] of Object.entries(values)) {
+        const oldValue = previous.variationAttributes?.[sku]?.[id];
+        const oldSource = state.variationAttributeSources?.[sku]?.[id];
+        if (oldSource === "manual") continue;
+        if (oldValue == null || variationAttributes[sku][id] === oldValue || oldSource === "published_listing") {
+          variationAttributes[sku][id] = value;
+        }
+      }
+    }
+    state.variationAttributes = variationAttributes;
+    state.variationAttributeSources ||= {};
+    for (const [sku, values] of Object.entries(mapped)) {
+      state.variationAttributeSources[sku] ||= {};
+      for (const id of Object.keys(values)) {
+        if (state.variationAttributeSources[sku][id] !== "manual") state.variationAttributeSources[sku][id] = "published_listing";
+      }
+    }
+    state.historicalPrefill = { ...previous, title: appliedTitle,
+      description: appliedDescription, attributes: historicalAttributes,
+      variationAttributes: Object.fromEntries(Object.entries(mapped).map(([sku, values]) => [sku, { ...values }])) };
+    if (!fixed && state.attributes.SIZE_GRID_ID && schemaIds.has("SIZE_GRID_ID")) {
+      await restoreExplicitSizeGrid();
+      if (!isCurrent()) return;
+    }
+    if (warning) setNotice(warning, "editor");
+    paintContent();
+    if (state.categorySchema.length) paintCategoryAttributes($("category-attributes"));
+  }
+
   function autoFillProductDraft(catalogItem, workspace, { force = false } = {}) {
     const facts = productFactsOf(workspace);
     const name = (typeof facts.name === "string" && facts.name)
@@ -3671,6 +3957,7 @@ async function initPlanPage() {
     }
     const categoryInput = $("category-search-input");
     if (name && categoryInput && (force || !categoryInput.value.trim())) categoryInput.value = name;
+    state.productDraftBaseline = { title: titleInput?.value || "", description: descriptionInput?.value || "" };
   }
 
   function isUserProduct() {
@@ -3686,7 +3973,7 @@ async function initPlanPage() {
 
   // ----- 第 1 步：目标 -----
   async function loadAccounts() {
-    const payload = await apiFetch(CHANNEL_API.overview());
+    const payload = await apiFetch(CHANNEL_API.accounts());
     const view = requireObject(payload, "渠道总览");
     state.accounts = Array.isArray(view.accounts) ? view.accounts : [];
   }
@@ -3711,12 +3998,16 @@ async function initPlanPage() {
 
   async function loadCatalog() {
     //: 全局商品目录（渠道无关）：新建计划商品下拉的唯一来源。
-    const payload = await apiFetch(CATALOG_API.list());
-    const data = requireData(payload, "商品目录");
-    if (!data || typeof data !== "object" || Array.isArray(data)) {
-      throw new Error(`商品目录：${LOAD_FALLBACK_TEXT}`);
+    if (!catalogPromise) {
+      catalogPromise = apiFetch(CATALOG_API.list()).then((payload) => {
+        const data = requireData(payload, "商品目录");
+        if (!data || typeof data !== "object" || Array.isArray(data)) {
+          throw new Error(`商品目录：${LOAD_FALLBACK_TEXT}`);
+        }
+        return catalogProductOptions(data.items);
+      }).catch((error) => { catalogPromise = null; throw error; });
     }
-    return catalogProductOptions(data.items);
+    return catalogPromise;
   }
 
   async function loadPackagings(productKey) {
@@ -3737,6 +4028,52 @@ async function initPlanPage() {
   }
 
   function isFixedBundle() { return state.packagingKind === "fixed_bundle"; }
+
+  function packagingHeroSha(packaging = null) {
+    if (packaging?.kind === "fixed_bundle") return SHA256_RE.test(packaging.hero_sha256 || "") ? packaging.hero_sha256 : "";
+    const heroId = packagingHeroVersionId(packaging, state.heroRef);
+    const hero = state.heroes.find((item) => item.hero_version_id === heroId && item.status === "ready");
+    return (hero?.bindings || []).find((binding) => SHA256_RE.test(binding.sha256 || ""))?.sha256 || "";
+  }
+
+  function paintPackagingCards() {
+    const host = $("plan-packaging-cards");
+    if (!host) return;
+    clearNode(host);
+    const options = [{ id: "", item: null }, ...state.packagings.map((item) => ({ id: item.packaging_id, item }))];
+    for (const option of options) {
+      const item = option.item;
+      const selected = (state.packagingId || "") === option.id;
+      const label = item?.kind === "fixed_bundle"
+        ? `固定组合 · ${item.name || `${item.units_per_sale} 件`}`
+        : item ? `${item.units_per_sale} 件装` : "单件销售";
+      const imageSha = packagingHeroSha(item);
+      const image = imageSha && state.targetProductKey
+        ? el("img", { class: "packaging-card-image", src: `/api/v1/products/${encodeURIComponent(state.targetProductKey)}/gallery/${imageSha}`, alt: "" })
+        : el("span", { class: "packaging-card-placeholder", text: item ? "未绑定主图" : "请先选主图" });
+      if (image.tagName === "IMG") image.addEventListener("error", () => {
+        image.replaceWith(el("span", { class: "packaging-card-placeholder", text: "主图暂不可用" }));
+      }, { once: true });
+      const count = (Array.isArray(state.publishContext?.listings) ? state.publishContext.listings : [])
+        .filter((listing) => listing.packaging_known === true
+          && (item ? listing.packaging_id === item.packaging_id : !listing.packaging_id)).length;
+      const details = item?.kind === "fixed_bundle"
+        ? `${item.components.length} 种 SKU · 共 ${item.units_per_sale} 件`
+        : item ? `${item.internal_skus.length} 个规格` : "1 件实物商品";
+      const radio = el("input", { type: "radio", name: "plan_packaging_card", value: option.id, checked: selected,
+        "aria-label": label, disabled: Boolean(state.planView && state.planView.status !== "draft") });
+      radio.addEventListener("change", () => {
+        const select = $("plan-packaging-select");
+        select.value = option.id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      host.append(el("label", { class: `packaging-card${selected ? " is-selected" : ""}` }, [
+        radio, image, el("span", { class: "packaging-card-copy" }, [
+          el("strong", { text: label }), el("small", { text: `${details} · 已发布 ${state.publishContext?.unavailable ? "未知" : count}` }),
+        ]),
+      ]));
+    }
+  }
 
   function componentDescription(packaging) {
     if (!packaging || !Array.isArray(packaging.components)) return "";
@@ -3764,6 +4101,7 @@ async function initPlanPage() {
       select.value = state.packagingId;
     }
     select.disabled = Boolean(state.planView && state.planView.status !== "draft");
+    paintPackagingCards();
     const hint = $("plan-packaging-hint");
     const schemaIds = new Set((Array.isArray(state.categorySchema) ? state.categorySchema : [])
       .map((item) => item && item.attribute_id).filter((id) => typeof id === "string"));
@@ -3829,6 +4167,10 @@ async function initPlanPage() {
         state.variationDims = [];
         state.variationAttributes = {};
         state.variationAttributeSources = {};
+        if (state.attributeSources.SIZE_GRID_ID === "published_listing") {
+          delete state.attributes.SIZE_GRID_ID;
+          delete state.attributeSources.SIZE_GRID_ID;
+        }
       }
       state.heroRef = fixedBundle ? "" : (packaging?.hero_version_id || "");
       state.mediaPrep = null;
@@ -3858,7 +4200,11 @@ async function initPlanPage() {
     const packaging = state.packagings.find((item) => item.packaging_id === packagingId) || null;
     if (packagingId && !packaging) { setNotice("所选销售包装已停用或更新，请刷新页面后重选。", "editor"); return; }
     if ((packaging?.packaging_id || null) === state.packagingId) return;
+    ++publishingContextRequest;
+    clearPublishedPrefill();
     applyPackagingSelection(packaging);
+    const source = publishedSources().find((item) => item.plan.plan_id === state.publishingSourceId);
+    if (source) applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest);
     setNotice(packaging
       ? packaging.kind === "fixed_bundle"
         ? `已切换为固定组合（每套 ${packaging.units_per_sale} 件）：售价与图片预览已清空，请手工填写每套售价和销售套数。`
@@ -3867,6 +4213,8 @@ async function initPlanPage() {
   }
 
   async function onAccountSelected(accountKey) {
+    const requestId = ++accountSelectionRequest;
+    ++productSelectionRequest;
     clearAllCategoryRecommendationTerms();
     invalidateCategorySearch();
     invalidateOptionalAi();
@@ -3886,8 +4234,10 @@ async function initPlanPage() {
     state.workspace = null;
     state.options = [];
     state.targetAccount = null;
+    state.accountCheckReady = false;
     state.targetAccountKey = "";
     state.targetProductKey = "";
+    state.publishContext = null;
     state.targetRevision = "";
     state.productLoaded = false;
     const productSelect = $("plan-product-select");
@@ -3895,30 +4245,55 @@ async function initPlanPage() {
     paintPackagingSelector();
     if (!accountKey) {
       populateProductSelect([]);
-      return;
+      fillText("plan-account-label", "—");
+      state.title = ""; state.description = ""; state.accountData = null;
+      $("plan-title-input").value = ""; $("plan-description-input").value = "";
+      paintContent(); paintPublishedContext();
+      return true;
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
     state.targetAccountKey = accountKey;
     syncCategorySearchControls();
     fillText("plan-account-label", state.targetAccount?.display_name || accountKey);
-    if (isUserProduct()) {
-      state.modeValue = "one_listing_per_sku";
-      $("plan-mode-variations").checked = false;
-      $("plan-mode-per-sku").checked = true;
-    }
-    updateModeLockUI();
-    state.accountData = requireObject(
-      await apiFetch(CHANNEL_API.account(accountKey)), "账号数据",
-    );
     try {
-      state.catalogItems = await loadCatalog();
+      const [checkResult, catalogItems] = await Promise.all([
+        apiFetch(CHANNEL_API.accountCheck(accountKey)).then((payload) => requireObject(payload, "账号检查")),
+        loadCatalog(),
+      ]);
+      if (requestId !== accountSelectionRequest || state.targetAccountKey !== accountKey) return false;
+      const check = checkResult.account && checkResult.account.check;
+      if (state.targetAccount?.status === "enabled"
+          && (!check || check.ok !== true
+            || (state.targetAccount.channel === "mercado_libre"
+              && !["legacy", "user_product"].includes(check.publishing_model)))) {
+        throw new Error("渠道账号检查未返回有效的发布模式，请重试或联系管理员检查账号。");
+      }
+      state.targetAccount = { ...state.targetAccount, check: check || null };
+      state.accountCheckReady = true;
+      state.catalogItems = catalogItems;
+      if (isUserProduct()) {
+        state.modeValue = "one_listing_per_sku";
+        $("plan-mode-variations").checked = false;
+        $("plan-mode-per-sku").checked = true;
+      }
+      updateModeLockUI();
     } catch (err) {
+      if (requestId !== accountSelectionRequest || state.targetAccountKey !== accountKey) return false;
       //: 未装配商品目录（部分 fixture / 部署）时给清晰中文提示，不静默禁用。
-      setNotice("商品目录加载失败：无法读取全局商品列表，请联系管理员确认商品库已接入。", "editor");
+      setNotice(err instanceof Error && err.message.includes("商品目录")
+        ? "商品目录加载失败：无法读取全局商品列表，请联系管理员确认商品库已接入。"
+        : (err instanceof Error ? err.message : "渠道账号检查失败，请重试。"), "editor");
       populateProductSelect([]);
-      return;
+      return false;
     }
+    // 账号历史价格提示在后台加载，不阻塞商品目录和商品结构。
+    apiFetch(CHANNEL_API.account(accountKey)).then((payload) => {
+      if (requestId !== accountSelectionRequest || state.targetAccountKey !== accountKey) return;
+      state.accountData = requireObject(payload, "账号数据");
+      if (state.step === 4) paintStep4();
+    }).catch(() => { /* 历史价格提示读取失败时保留手动输入能力。 */ });
     populateProductSelect(state.catalogItems);
+    return requestId === accountSelectionRequest && state.targetAccountKey === accountKey;
   }
 
   function populateProductSelect(products) {
@@ -4033,12 +4408,32 @@ async function initPlanPage() {
   window.addEventListener("pagehide", () => { rememberSizeSelection(); invalidateOptionalAi(); });
 
   async function onProductSelected(productKey) {
-    if (!productKey || !state.targetAccount) return;
-    clearAllCategoryRecommendationTerms();
+    if (!state.targetAccount) return false;
+    if (!productKey) {
+      ++productSelectionRequest; ++publishingContextRequest;
+      state.targetProductKey = ""; state.productLoaded = false; state.targetRevision = "";
+      state.workspace = null; state.options = []; state.heroes = []; state.heroRef = "";
+      state.packagings = []; state.packagingId = null; state.packagingVersion = null;
+      state.packagingKind = null; state.packagingUnits = null; state.publishContext = null;
+      state.publishingSourceId = ""; state.historicalPrefill = null; state.productDraftBaseline = null;
+      state.selected = []; state.category = null; state.categorySchema = []; state.variationDims = [];
+      resetAttributeState(); state.title = ""; state.description = "";
+      $("plan-title-input").value = ""; $("plan-description-input").value = "";
+      fillText("plan-product-label", "—"); fillText("plan-revision", "—");
+      paintPackagingSelector(); paintContent(); paintCategoryAttributes($("category-attributes")); paintSteps();
+      return true;
+    }
+    const accountKey = state.targetAccountKey;
     const account = state.targetAccount;
+    const requestId = ++productSelectionRequest;
+    clearAllCategoryRecommendationTerms();
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    state.publishContext = null;
+    state.publishingSourceId = "";
+    state.historicalPrefill = null;
+    state.productDraftBaseline = null;
     state.selected = [];
     memberSelectionInitialized = false;
     // 主图版本严格归属于商品。切换商品时必须立即清掉旧引用，避免新商品请求
@@ -4066,19 +4461,23 @@ async function initPlanPage() {
     paintPackagingSelector();
     liveStatus(live, "正在载入商品结构与主图版本…");
     try {
-      const [ws, heroes, packageResult] = await Promise.all([
+      const [ws, heroes, packageResult, publishContext] = await Promise.all([
         apiFetch(MEDIA_API.workspace(productKey)).then((p) => requireObject(p, "商品工作区")),
         apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => requireHeroVersions(p)),
         loadPackagings(productKey).then((items) => ({ items, unavailable: false }))
           .catch(() => ({ items: [], unavailable: true })),
+        apiFetch(CHANNEL_API.publishContext(productKey, accountKey)).then((p) => requireObject(p, "已发布资料"))
+          .catch(() => ({ product_key: productKey, channel_account_key: accountKey, sources: [], unavailable: true })),
       ]);
       // 用户快速连续切换商品时，较早请求可能较晚返回；旧响应不得覆盖当前商品。
-      if (state.targetProductKey !== productKey) return;
+      if (requestId !== productSelectionRequest || state.targetProductKey !== productKey
+          || state.targetAccountKey !== accountKey) return false;
       state.workspace = ws;
       state.heroes = heroes;
       state.options = skuOptionsOf(ws);
       state.packagings = packageResult.items;
       state.packagingUnavailable = packageResult.unavailable;
+      state.publishContext = publishContext;
       paintPackagingSelector();
       //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
       //: 目录未带时回退媒体工作区活动 Revision。
@@ -4092,6 +4491,7 @@ async function initPlanPage() {
       // 目录摘要缺少缩略图时，从同一 Product 的工作区首张 detail media
       // 回补受控 Gallery URL；仍没有媒体则明确显示“暂无图”，不猜测外部地址。
       paintProductPreview(catalogItem, ws);
+      paintPublishedContext();
       autoFillProductDraft(catalogItem, ws, { force: true });
       paintContent();
       // Schema 已载入时按新商品事实重新映射商品级属性（人工值已在换商品时清理）。
@@ -4103,6 +4503,9 @@ async function initPlanPage() {
       setNotice("");
       const hint = $("step-1-target");
       hint.textContent = `目标：${channelZh(account.channel)} 账号 ${account.channel_account_key} · 商品 ${productKey} · 来源 Revision ${state.targetRevision || "（未知）"}`;
+      await resolvePublishedContext(requestId);
+      if (requestId !== productSelectionRequest || state.targetProductKey !== productKey
+          || state.targetAccountKey !== accountKey) return false;
       // 进入渠道页时让现有 VLM 类目建议自动跑一次；失败只降级为可手工搜索，
       // 不阻断草稿编辑或后续确认。
       if (restoredGridSelection) {
@@ -4117,10 +4520,16 @@ async function initPlanPage() {
         }
       }
       else if (!state.planView) await requestAiSuggestion({ auto: true });
+      return true;
     } catch (err) {
+      if (requestId !== productSelectionRequest || state.targetProductKey !== productKey
+          || state.targetAccountKey !== accountKey) return false;
       state.productLoaded = false;
       setNotice((err && err.message) || "商品数据加载失败", "editor");
+      return false;
     } finally {
+      if (requestId !== productSelectionRequest || state.targetProductKey !== productKey
+          || state.targetAccountKey !== accountKey) return false;
       clearLiveStatus(live);
     }
   }
@@ -4129,6 +4538,7 @@ async function initPlanPage() {
   function paintContent() {
     paintHeroSelect();
     paintMembersTable();
+    paintPackagingCards();
   }
 
   async function openSizeExpansion() {
@@ -7607,9 +8017,10 @@ async function initPlanPage() {
     const accountSelect = $("plan-account-select");
     const loadSelectedAccount = async (accountKey) => {
       setNotice("");
-      if (!accountKey) { populateProductSelect([]); return; }
+      if (!accountKey) { await onAccountSelected(""); return; }
       try {
-        await onAccountSelected(accountKey);
+        const selected = await onAccountSelected(accountKey);
+        if (!selected || state.targetAccountKey !== accountKey) return;
         const productSelect = $("plan-product-select");
         if (preselectProduct && isOpaqueToken(preselectProduct)
             && state.catalogItems.some((p) => p.product_key === preselectProduct)) {
@@ -7625,7 +8036,6 @@ async function initPlanPage() {
     productSelect.addEventListener("change", async () => {
       setNotice("");
       const productKey = productSelect.value;
-      if (!productKey) return;
       await onProductSelected(productKey);
     });
     $("plan-packaging-select")?.addEventListener("change", (event) => onPackagingChanged(event.currentTarget.value));

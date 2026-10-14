@@ -106,10 +106,35 @@ out.env = {
   sourceZh: [
     m.ATTRIBUTE_SOURCE_ZH.product, m.ATTRIBUTE_SOURCE_ZH.default_brand,
     m.ATTRIBUTE_SOURCE_ZH.product_code, m.ATTRIBUTE_SOURCE_ZH.sku_code,
-    m.ATTRIBUTE_SOURCE_ZH.manual, m.ATTRIBUTE_SOURCE_ZH.missing,
+    m.ATTRIBUTE_SOURCE_ZH.published_listing, m.ATTRIBUTE_SOURCE_ZH.manual,
+    m.ATTRIBUTE_SOURCE_ZH.missing,
   ].join(","),
   defaultBrand: m.DEFAULT_BRAND_TEXT,
   semanticZh: Object.keys(m.ATTRIBUTE_SEMANTIC_ZH).sort().join(","),
+};
+
+out.publishingEntry = {
+  dedupedSources: m.publishedSourceRows({sources: [
+    {plan: {plan_id: "p1", status: "confirmed", content: {}, frozen_payload: {}}, listing: {external_listing_id: "a", created_at: "2026-01-02"}},
+    {plan: {plan_id: "p1", status: "confirmed", content: {}, frozen_payload: {}}, listing: {external_listing_id: "b", created_at: "2026-01-01"}},
+    {plan: {plan_id: "draft", status: "draft", content: {}, frozen_payload: {}}, listing: {external_listing_id: "c"}},
+    {plan: {plan_id: "unlinked", status: "confirmed", content: {}, frozen_payload: {}}, listing: {}},
+  ]}).map((source) => source.plan.plan_id),
+  uniqueSingleCategory: m.publishedCategoryIds([
+    {plan: {packaging_id: null, content: {category_id: "CAT-SINGLE"}}},
+    {plan: {packaging_id: "pack-2", content: {category_id: "CAT-2"}}},
+  ], null),
+  imageBindings: [
+    m.packagingHeroVersionId({packaging_id: "pack-2", kind: "multipack", hero_version_id: "hero-2"}, "hero-single"),
+    m.packagingHeroVersionId({packaging_id: "pack-missing", kind: "multipack", hero_version_id: null}, "hero-single"),
+    m.packagingHeroVersionId(null, "hero-single"),
+    m.packagingHeroVersionId({kind: "fixed_bundle", hero_version_id: "wrong", hero_sha256: "a".repeat(64)}, "hero-single"),
+  ],
+  quantities: [
+    m.adjustPublishedText("Pack de 2 unidades talla 2", 2, 3),
+    m.adjustPublishedText("Medidas 20 x 30 cm; edad 2 años", 2, 3),
+    m.adjustPublishedText("Pack x 2 piezas", 2, 1),
+  ],
 };
 
 // ---- 语义 / 值域匹配（重音不敏感） ----
@@ -315,8 +340,8 @@ def facts(tmp_path_factory: Any) -> dict[str, Any]:
 
 def test_js_sources_and_semantic_labels(facts: dict[str, Any]) -> None:
     env = facts["env"]
-    assert env["sources"] == "default_brand,manual,missing,product,product_code,sku_code"
-    assert env["sourceZh"] == "商品库,默认品牌,商品编码,SKU 编码,人工修改,待补充"
+    assert env["sources"] == "default_brand,manual,missing,product,product_code,published_listing,sku_code"
+    assert env["sourceZh"] == "商品库,默认品牌,商品编码,SKU 编码,历史发布资料,人工修改,待补充"
     assert env["defaultBrand"] == "Genérica"
     assert env["semanticZh"] == "brand,color,material,measurements,model,size"
     sem = facts["semantic"]
@@ -327,11 +352,21 @@ def test_js_sources_and_semantic_labels(facts: dict[str, Any]) -> None:
     assert sem["measures"] == "measurements" and sem["dimensions"] == "measurements"
     assert sem["color"] == "color" and sem["size"] == "size"
     assert sem["unknown"] == "" and sem["empty"] == ""
-    # 结构化 ID 不参与事实映射（否则会把尺码写进 SIZE_GRID_ID 等非法字段）。
     assert sem["grid"] == "" and sem["gridRow"] == ""
-    # 显式别名：其它含相同子串的属性不得误归语义（防 MODEL_YEAR/PACKAGE_SIZE 误填）。
     assert sem["modelYear"] == "" and sem["packageSize"] == ""
     assert sem["materialVisual"] == ""
+
+
+def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dict[str, Any]) -> None:
+    entry = facts["publishingEntry"]
+    assert entry["dedupedSources"] == ["p1"]  # 一计划多 Listing 只提供一次来源
+    assert entry["uniqueSingleCategory"] == ["CAT-SINGLE"]
+    assert entry["imageBindings"] == ["hero-2", "", "hero-single", ""]
+    assert entry["quantities"] == [
+        {"text": "Pack de 3 unidades talla 2", "safe": True},
+        {"text": "Medidas 20 x 30 cm; edad 2 años", "safe": False},
+        {"text": "1 unidad", "safe": True},
+    ]
 
 
 def test_js_domain_match_is_accent_insensitive(facts: dict[str, Any]) -> None:
@@ -499,7 +534,7 @@ def test_channel_js_resume_loads_existing_category_schema() -> None:
     # 恢复草稿（draft）在进入向导前显式按已存类目加载官方 Schema。
     assert "await selectCategory(state.category);" in src
     # 已选中的 radio 不会触发 change：候选项同时绑 click 触发同一加载。
-    assert 'item.addEventListener("click", () => selectCategory(candidate));' in src
+    assert 'item.addEventListener("click", () => { if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate); });' in src
     # 已载入/请求中的类目不重复请求；已存属性在预填中作为人工值受保护。
     assert "state.loadedCategoryId" in src
     assert "state.schemaLoadingFor" in src

@@ -1486,8 +1486,10 @@ def test_channel_js_new_plan_products_come_from_global_catalog() -> None:
     assert "export const CATALOG_API" in src
     assert "list: () => `/api/v1/products/catalog`" in src
     assert "catalogProductOptions(data.items)" in src
-    # onAccountSelected 先读账号本地聚合（账号详情合同不变），再从全局目录填充下拉。
-    assert "state.catalogItems = await loadCatalog();" in src
+    # 账号轻量检查与全局目录并行；慢账号历史聚合不是商品下拉首屏依赖。
+    assert "apiFetch(CHANNEL_API.accountCheck(accountKey))" in src
+    assert "loadCatalog()," in src
+    assert "Promise.all([" in src
     assert "商品目录暂无可选商品" in src
     assert "商品目录加载失败" in src
 

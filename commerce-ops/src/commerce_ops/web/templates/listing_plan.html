@@ -116,12 +116,14 @@
             </select>
             <p id="plan-product-hint" class="hint muted">从入库进入时会自动带入商品；仍可切换为其他正式商品。</p>
             <div id="plan-product-preview" class="product-preview" aria-live="polite" hidden></div>
+            <div id="plan-published-context" class="publish-context" aria-live="polite" hidden></div>
           </div>
           <div class="field-group plan-product-field">
             <label class="field-label" for="plan-packaging-select">销售方式</label>
-            <select id="plan-packaging-select" aria-describedby="plan-packaging-hint">
+            <select id="plan-packaging-select" class="packaging-native-select" aria-describedby="plan-packaging-hint" aria-label="销售方式">
               <option value="">单件销售</option>
             </select>
+            <div id="plan-packaging-cards" class="packaging-card-list" role="radiogroup" aria-label="选择销售方式"></div>
             <p id="plan-packaging-hint" class="hint muted">每个计划只选一种销售包装。包装件数固定；切换销售方式会清空本页售价与图片预览。</p>
           </div>
         </div>
