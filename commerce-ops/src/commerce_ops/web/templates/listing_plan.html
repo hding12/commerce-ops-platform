@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
-  <link rel="stylesheet" href="/static/css/channel.css?v=packaging-prefill-v2" />
+  <link rel="stylesheet" href="/static/css/channel.css?v=historical-prefill-v3" />
   <link rel="stylesheet" href="/static/css/costing.css" />
 {% endblock %}
 {% block content %}
@@ -380,6 +380,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=packaging-prefill-v2"></script>
+  <script type="module" src="/static/js/channel.js?v=historical-prefill-v3"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

@@ -497,23 +497,12 @@ export function defaultVariationDimsForSchema(schema = []) {
     .map((attribute) => attribute.attribute_id);
 }
 
-/** Only adjust known packaging quantity phrases; arbitrary numbers remain untouched. */
+/** Keep historical published copy unchanged across packaging choices. */
 export function adjustPublishedText(text, fromUnits, toUnits) {
   const original = String(text || "");
-  if (fromUnits === toUnits) return { text: original, safe: true };
-  const phrase = toUnits > 1 ? `Pack de ${toUnits} unidades` : "1 unidad";
-  if (fromUnits <= 1 && toUnits > 1) {
-    return { text: `${original.trim()}${original.trim() ? " " : ""}${phrase}`, safe: true };
-  }
-  const n = String(fromUnits);
-  const patterns = [
-    new RegExp(`\\bpack\\s+(?:de|x)\\s*${n}\\s+(?:unidades?|piezas?)\\b`, "gi"),
-    new RegExp(`\\b${n}\\s*(?:unidades?|piezas?)\\b`, "gi"),
-    new RegExp(`\\b${n}\\s*-\\s*pack\\b`, "gi"),
-  ];
-  const pattern = patterns.find((candidate) => candidate.test(original));
-  if (!pattern) return { text: original, safe: false };
-  return { text: original.replace(pattern, phrase).replace(/\s{2,}/g, " ").trim(), safe: true };
+  // Published copy is user-reviewed. Packaging quantity belongs to the plan
+  // identity and must not rewrite historical title or description text.
+  return { text: original, safe: true };
 }
 export const planStatusZh = zhLookup(PLAN_STATUS_ZH);
 export const listingModeZh = zhLookup(LISTING_MODE_ZH);
@@ -3920,34 +3909,21 @@ async function initPlanPage() {
       && state.publishingSourceId === sourcePlanId;
     const content = plan.content;
     const previous = state.historicalPrefill || {};
-    const currentUnits = Number(state.packagingUnits || 1);
-    const sourceUnits = Number(source.listing.members?.[0]?.units_per_sale
-      || plan.members?.[0]?.units_per_sale || 1);
-    const fixedBundle = isFixedBundle();
-    const identicalFixedPackaging = fixedBundle && sameFixedPackaging(plan, selectedPackaging());
     const sourceFixed = plan.packaging_kind === "fixed_bundle"
       || plan.members?.some((member) => member.packaging_kind === "fixed_bundle");
-    const fixedCompositionDiffers = (fixedBundle || sourceFixed)
-      && !(fixedBundle && sourceFixed && identicalFixedPackaging);
     const titleInput = $("plan-title-input");
     const descriptionInput = $("plan-description-input");
-    let warning = "";
-    const title = adjustPublishedText(content.title, sourceUnits, currentUnits);
-    const description = adjustPublishedText(content.description, sourceUnits, currentUnits);
+    const title = adjustPublishedText(content.title);
+    const description = adjustPublishedText(content.description);
     const canReplace = (input, key) => input && (!input.value.trim() || input.value === previous[key]
       || input.value === state.productDraftBaseline?.[key]);
     let appliedTitle = previous.title || "";
     let appliedDescription = previous.description || "";
-    if (!fixedCompositionDiffers && canReplace(titleInput, "title")) {
-      if (title.safe) { titleInput.value = title.text; state.title = title.text; appliedTitle = title.text; }
-      else warning = "历史标题含无法安全识别的包装数量，已保留商品资料标题，请人工核对。";
+    if (canReplace(titleInput, "title")) {
+      titleInput.value = title.text; state.title = title.text; appliedTitle = title.text;
     }
-    if (fixedCompositionDiffers) {
-      appliedTitle = ""; appliedDescription = "";
-      warning = "固定组合组成与历史发布资料不同，未复用历史标题/描述或组件尺码；请核对当前组合名称与说明。";
-    } else if (canReplace(descriptionInput, "description")) {
-      if (description.safe) { descriptionInput.value = description.text; state.description = description.text; appliedDescription = description.text; }
-      else warning = "历史描述含无法安全识别的包装数量，已保留商品资料描述，请人工核对。";
+    if (canReplace(descriptionInput, "description")) {
+      descriptionInput.value = description.text; state.description = description.text; appliedDescription = description.text;
     }
     if (!state.category && !state.planView && content.category_id) {
       await selectCategory({ category_id: content.category_id, name: content.category_id });
@@ -3960,15 +3936,16 @@ async function initPlanPage() {
       paintContent();
       return;
     }
-    const suppressBundleSpecific = fixedCompositionDiffers;
     const schemaIds = new Set((state.categorySchema || []).map((item) => item.attribute_id));
     for (const [id, value] of Object.entries(content.attributes || {})) {
       if (!schemaIds.has(id)) continue;
-      if ((isFixedBundle() || sourceFixed) && id === "SIZE_GRID_ID") continue;
-      if (suppressBundleSpecific && ["COLOR", "COLOR_FAMILY", "SIZE", "TALLA"].includes(id)) continue;
+      if ((isFixedBundle() || sourceFixed) && !sameFixedPackaging(plan, selectedPackaging())
+          && ["COLOR", "COLOR_FAMILY", "SIZE", "TALLA"].includes(id)) continue;
       const oldValue = previous.attributes?.[id];
+      const sourceKind = state.attributeSources[id];
       const canReplaceAttribute = !state.attributes[id] || state.attributes[id] === oldValue
-        || state.attributeSources[id] === "published_listing";
+        || sourceKind === "published_listing"
+        || ["product", "default_brand", "product_code", "sku_code", "missing"].includes(sourceKind);
       if (PACKAGE_ID_ATTRIBUTES.has(id) || state.attributeSources[id] === "manual" || !canReplaceAttribute) continue;
       state.attributes[id] = value;
       state.attributeSources[id] = "published_listing";
@@ -4014,7 +3991,6 @@ async function initPlanPage() {
       await restoreExplicitSizeGrid();
       if (!isCurrent()) return;
     }
-    if (warning) setNotice(warning, "editor");
     paintContent();
     if (state.categorySchema.length) paintCategoryAttributes($("category-attributes"));
   }
@@ -4631,7 +4607,7 @@ async function initPlanPage() {
           setNotice("尺码表自动恢复失败：" + (err?.message || "可稍后重试查询") + "。已保留已有行 ID。", "editor");
         }
       }
-      else if (!state.planView) await requestAiSuggestion({ auto: true });
+      else if (!state.planView && !state.category?.category_id) await requestAiSuggestion({ auto: true });
       return true;
     } catch (err) {
       if (requestId !== productSelectionRequest || state.targetProductKey !== productKey
@@ -7774,6 +7750,8 @@ async function initPlanPage() {
 
   async function requestAiSuggestion({ auto = false } = {}) {
     if (state.categoryRecommendationBusy || state.categorySearchBusy) return false;
+    const productRequest = productSelectionRequest;
+    if (auto && state.category?.category_id) return false;
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     if (!accountKey) { setNotice("请先在第 1 步选择发布账号。", "editor"); return false; }
     const current = ($("category-search-input").value || "").trim();
@@ -7785,6 +7763,10 @@ async function initPlanPage() {
     host.append(el("p", { class: "state-line muted", text: "正在请求类目搜索词建议…" }));
     try {
       const payload = await apiFetch(CHANNEL_API.aiSuggestions(), { method: "POST", body });
+      // A user may choose the category while an automatic search-term request is
+      // in flight. Do not let that delayed response restart category search then.
+      if (auto && productRequest !== productSelectionRequest) return false;
+      if (auto && state.category?.category_id) { clearNode(host); host.hidden = true; return false; }
       const data = requireObject(payload, "VLM 建议");
       const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
       clearNode(host);
@@ -7803,11 +7785,15 @@ async function initPlanPage() {
       }
       host.append(el("p", { class: "ai-note", text: "全部有效 VLM 建议词已加入下方多词框，可编辑或移除；推荐查询会与上方单词框合并去重，正式类目 ID 仍需从官方候选中确认。" }));
       if (auto) {
+        if (productRequest !== productSelectionRequest) return false;
+        if (state.category?.category_id) { clearNode(host); host.hidden = true; return false; }
         applySuggestion(suggestions[0]);
         await searchCategories();
       }
       return true;
     } catch (err) {
+      if (auto && productRequest !== productSelectionRequest) return false;
+      if (auto && state.category?.category_id) { clearNode(host); host.hidden = true; return false; }
       alertError(alertNode, (err && err.message) || "VLM 建议请求失败");
       clearNode(host);
       // 自动填充路径允许回退到商品名称直搜，避免 VLM 暂时不可用时卡死向导。

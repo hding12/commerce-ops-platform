@@ -380,7 +380,7 @@ def facts(tmp_path_factory: Any) -> dict[str, Any]:
 
 def test_js_sources_and_semantic_labels(facts: dict[str, Any]) -> None:
     env = facts["env"]
-    assert env["sources"] == "default_brand,manual,missing,product,product_code,published_listing,sku_code"
+    assert env["sources"] == "default_brand,manual,missing,packaging,product,product_code,published_listing,sku_code"
     assert env["sourceZh"] == "商品库,默认品牌,商品编码,SKU 编码,历史发布资料,人工修改,待补充"
     assert env["defaultBrand"] == "Genérica"
     assert env["semanticZh"] == "brand,color,material,measurements,model,size"
@@ -411,10 +411,30 @@ def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dic
     assert entry["fixedIdentity"] == [True, False, False]
     assert entry["variationFields"] == {"COLOR": "rojo", "SIZE_GRID_ROW_ID": "grid:row-1"}
     assert entry["quantities"] == [
-        {"text": "Pack de 3 unidades talla 2", "safe": True},
-        {"text": "Medidas 20 x 30 cm; edad 2 años", "safe": False},
-        {"text": "1 unidad", "safe": True},
+        {"text": "Pack de 2 unidades talla 2", "safe": True},
+        {"text": "Medidas 20 x 30 cm; edad 2 años", "safe": True},
+        {"text": "Pack x 2 piezas", "safe": True},
     ]
+
+
+def test_published_content_reuses_exact_copy_and_respects_manual_values() -> None:
+    src = _src()
+    assert 'const title = adjustPublishedText(content.title);' in src
+    assert 'const description = adjustPublishedText(content.description);' in src
+    assert 'sourceKind === "published_listing"' in src
+    assert '"default_brand", "product_code", "sku_code", "missing"' in src
+    assert 'state.attributeSources[id] === "manual"' in src
+    # SIZE_GRID_ID is a product-level fact and remains eligible for fixed bundles;
+    # component SIZE_GRID_ROW_ID values are still restricted to matching SKUs.
+    assert 'id === "SIZE_GRID_ID") continue' not in src
+    assert 'if (!fixed) {' in src
+
+
+def test_existing_category_skips_automatic_ai_search_and_delayed_response() -> None:
+    src = _src()
+    assert 'else if (!state.planView && !state.category?.category_id) await requestAiSuggestion({ auto: true });' in src
+    assert 'productRequest !== productSelectionRequest' in src
+    assert 'if (auto && state.category?.category_id) return false;' in src
 
 
 def test_js_domain_match_is_accent_insensitive(facts: dict[str, Any]) -> None:
