@@ -1877,6 +1877,26 @@ def test_channel_js_run_prepare_never_renders_err_message() -> None:
     assert "渠道图片准备未完成：不会自动重试" in full
 
 
+def test_channel_js_csrf_recovery_preserves_input_without_reloading() -> None:
+    src = _src()
+    start = src.index("async function apiFetch(")
+    end = src.index("function requireObject", start)
+    block = src[start:end]
+    assert "window.location.reload()" not in block
+    assert "const refreshed = await refreshCsrfToken();" in block
+    assert "请再次点击刚才的操作" in block
+    refresh_start = block.index("async function refreshCsrfToken()")
+    refresh = block[refresh_start:]
+    assert 'method: "GET"' in refresh
+    assert 'credentials: "same-origin"' in refresh
+    assert 'cache: "no-store"' in refresh
+    assert 'document.querySelector(\'meta[name="csrf-token"]\')' in refresh
+    assert "current.content = next.content;" in refresh
+    assert "new URL(response.url || window.location.href, window.location.href)" in refresh
+    assert "responseUrl.origin !== window.location.origin" in refresh
+    assert "return false;" in refresh
+
+
 def test_js_job_status_lines_explain_failure_and_unknown(facts: dict[str, Any]) -> None:
     job = facts["job"]
     assert job["blocked"]["text"] == "发布已阻断，尚未发送"

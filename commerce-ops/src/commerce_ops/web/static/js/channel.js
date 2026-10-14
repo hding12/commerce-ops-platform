@@ -2199,8 +2199,10 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
     if (method !== "GET" && payload && payload.error
         && payload.error.code === "forbidden"
         && reason && reason.indexOf("csrf") === 0) {
-      window.location.reload();
-      throw new Error("页面令牌已更新，正在刷新…");
+      const refreshed = await refreshCsrfToken();
+      throw new Error(refreshed
+        ? "页面安全令牌已更新，当前输入已保留；请再次点击刚才的操作。"
+        : "页面安全令牌更新失败，当前输入仍保留；请复制重要内容后手动刷新页面。");
     }
     //: 抛出白名单中文错误；同时携带稳定 error code/reason，供调用方做确定性分支
     //: （如 invalid_state + checks_failed）。服务端动态正文绝不进入 Error.message。
@@ -2211,6 +2213,31 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
     throw err;
   }
   return payload;
+}
+
+async function refreshCsrfToken() {
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
+  const current = document.querySelector('meta[name="csrf-token"]');
+  const previousToken = current ? current.content : "";
+  try {
+    const response = await fetch(window.location.href, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Accept": "text/html" },
+    });
+    if (!response.ok) return false;
+    const responseUrl = new URL(response.url || window.location.href, window.location.href);
+    if (responseUrl.origin !== window.location.origin) return false;
+    const html = await response.text();
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    const next = parsed.querySelector('meta[name="csrf-token"]');
+    if (!current || !next || !next.content || next.content === previousToken) return false;
+    current.content = next.content;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function requireData(payload, label) {

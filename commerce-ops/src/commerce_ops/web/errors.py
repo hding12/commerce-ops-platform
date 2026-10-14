@@ -12,6 +12,7 @@ HTTP 状态映射表为稳定常量，供中间件与异常处理器复用。
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from fastapi import Request
@@ -22,6 +23,35 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from commerce_ops.application.contracts import CommerceOpsError, ErrorCode
 
 logger = logging.getLogger("commerce_ops.web")
+_PLAN_CREATE_PATH = "/api/v1/channel/plans"
+_LOG_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,79}$")
+
+
+def _log_token(value: object) -> str:
+    """Return only stable identifier-like error metadata for restricted logs."""
+    if isinstance(value, str) and _LOG_TOKEN.fullmatch(value):
+        return value
+    return "unknown"
+
+
+def _log_channel_plan_create_error(request: Request, exc: CommerceOpsError) -> None:
+    """Log safe diagnostic tokens for plan creation without request/error bodies."""
+    if request.method != "POST" or request.url.path != _PLAN_CREATE_PATH:
+        return
+    details = exc.details
+    field = _log_token(details.get("field"))
+    reason = _log_token(details.get("reason"))
+    raw_request_id = getattr(request.state, "request_id", None)
+    request_id = raw_request_id if isinstance(raw_request_id, str) and re.fullmatch(
+        r"[a-f0-9]{32}", raw_request_id
+    ) else "unknown"
+    logger.warning(
+        "channel plan create business error code=%s field=%s reason=%s request_id=%s",
+        exc.public_code,
+        field,
+        reason,
+        request_id,
+    )
 
 # ErrorCode → HTTP 状态（稳定；新增码须由 Codex 审核后在此补映射）。
 HTTP_STATUS_BY_ERROR_CODE: dict[ErrorCode, int] = {
@@ -72,6 +102,7 @@ def register_error_handlers(app: Any) -> None:
 
     @app.exception_handler(CommerceOpsError)
     async def on_commerce_ops_error(request: Request, exc: CommerceOpsError) -> JSONResponse:
+        _log_channel_plan_create_error(request, exc)
         return error_response(
             status=http_status_for(exc.code),
             code=exc.code,

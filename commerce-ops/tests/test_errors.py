@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from commerce_ops.application.contracts.errors import (
     CommerceOpsError,
@@ -20,6 +23,7 @@ from commerce_ops.application.contracts.errors import (
     UnauthenticatedError,
     ValidationFailedError,
 )
+from commerce_ops.web.errors import register_error_handlers
 
 FROZEN_CODE_TOKENS = {
     "internal_error",
@@ -172,3 +176,48 @@ def test_error_requires_non_empty_message() -> None:
         CommerceOpsError("   ")
     with pytest.raises(TypeError):
         CommerceOpsError("m", code="not-an-error-code")  # type: ignore[arg-type]
+
+
+def test_channel_plan_create_business_error_logs_only_stable_metadata(caplog: pytest.LogCaptureFixture) -> None:
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_request_id(request, call_next):
+        request.state.request_id = "a" * 32
+        return await call_next(request)
+
+    @app.post("/api/v1/channel/plans")
+    async def create_plan():
+        raise InvalidStateError(
+            "sensitive dynamic error body",
+            details={
+                "field": "packaging_id",
+                "reason": "fixed_bundle_configuration_stale",
+                "extra": "sensitive request value",
+            },
+        )
+
+    @app.post("/api/v1/channel/other")
+    async def other_channel_write():
+        raise InvalidStateError(
+            "sensitive dynamic error body",
+            details={"field": "packaging_id", "reason": "fixed_bundle_configuration_stale"},
+        )
+
+    register_error_handlers(app)
+    with TestClient(app) as client, caplog.at_level(logging.WARNING, logger="commerce_ops.web"):
+        first = client.post("/api/v1/channel/plans", json={"user": "private"})
+        assert first.status_code == 409
+        assert "sensitive dynamic error body" in first.text  # existing API response contract
+        records = [record for record in caplog.records if record.name == "commerce_ops.web"]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert message == (
+            "channel plan create business error code=invalid_state field=packaging_id "
+            "reason=fixed_bundle_configuration_stale request_id=" + "a" * 32
+        )
+        assert "sensitive" not in message and "private" not in message
+        caplog.clear()
+        second = client.post("/api/v1/channel/other", json={"user": "private"})
+        assert second.status_code == 409
+        assert not [record for record in caplog.records if record.name == "commerce_ops.web"]
