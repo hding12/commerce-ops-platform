@@ -102,13 +102,32 @@ def test_promotions_preview_uses_strict_payload_and_forwards_only_business_field
             "rows": [{"item_id": "MLC-123", "parameters": {}, "fingerprint": "client-value"}],
             "idempotency_key": "draft-key-124",
         })
+        matching = client.post("/api/promotions/previews", headers=csrf(client), json={
+            "account_key": "ml-main", "promotion_id": "pm-1", "promotion_type": "PRICE_MATCHING", "action": "join",
+            "rows": [{"item_id": "MLC-123", "parameters": {}}],
+            "idempotency_key": "draft-key-125",
+        })
+        automatic = client.post("/api/promotions/previews", headers=csrf(client), json={
+            "account_key": "ml-main", "promotion_id": "auto-1", "promotion_type": "PRICE_MATCHING_MELI_ALL", "action": "join",
+            "rows": [{"item_id": "MLC-123", "parameters": {}}],
+            "idempotency_key": "draft-key-126",
+        })
+        unknown = client.post("/api/promotions/previews", headers=csrf(client), json={
+            "account_key": "ml-main", "promotion_id": "future-1", "promotion_type": "FUTURE_TYPE", "action": "join",
+            "rows": [{"item_id": "MLC-123", "parameters": {}}],
+            "idempotency_key": "draft-key-127",
+        })
 
     assert response.status_code == 200
+    assert matching.status_code == 200
     assert response.json()["data"]["plan_id"] == "plan-1"
     assert service.calls[0][0] == "preview"
     assert service.calls[0][2]["rows"] == [{"item_id": "MLC-123", "parameters": {"deal_price": 18000, "top_deal_price": 17000}}]
     assert malformed.status_code == 400
-    assert len(service.calls) == 1
+    assert service.calls[1][2]["promotion_type"] == "PRICE_MATCHING"
+    assert service.calls[1][2]["rows"] == [{"item_id": "MLC-123", "parameters": {}}]
+    assert automatic.status_code == unknown.status_code == 400
+    assert len(service.calls) == 2
 
 
 def test_price_discount_preview_allows_platform_activity_without_promotion_id() -> None:

@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from commerce_ops.application.contracts import ExecutionContext
+from commerce_ops.application.promotions.capabilities import WRITABLE_PROMOTION_TYPES
 
 from ..deps import web_execution_context
 
@@ -46,13 +47,15 @@ class _PreviewRow(_StrictBody):
 class _PreviewBody(_StrictBody):
     account_key: str = Field(min_length=1, max_length=256)
     promotion_id: str = Field(max_length=128)
-    promotion_type: Literal["DEAL", "SMART", "VOLUME", "LIGHTNING", "PRICE_DISCOUNT"]
+    promotion_type: str
     action: Literal["join", "modify", "exit"]
     rows: list[_PreviewRow] = Field(min_length=1, max_length=200)
     idempotency_key: str = Field(min_length=8, max_length=128)
 
     @model_validator(mode="after")
     def require_promotion_id_except_discount(self) -> "_PreviewBody":
+        if self.promotion_type not in WRITABLE_PROMOTION_TYPES:
+            raise ValueError("promotion_type is not supported for manual operations")
         if self.promotion_type != "PRICE_DISCOUNT" and not self.promotion_id:
             raise ValueError("promotion_id is required for this activity type")
         return self
