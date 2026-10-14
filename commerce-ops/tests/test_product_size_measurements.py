@@ -104,17 +104,6 @@ def test_command_accepts_domain_record_values_as_well_as_public_records():
     assert command.records == values
 
 
-def test_command_accepts_domain_record_values_as_well_as_public_records():
-    values = records_from_public([_public_record("CAL-000001-ROJO-S")])
-    command = SizeMeasurementsCommand(
-        product_key="measurements",
-        expected_revision_id="revision-1",
-        records=values,
-        change_reason="test",
-    )
-    assert command.records == values
-
-
 def test_product_snapshot_scope_is_fixed_to_size_measurements_only():
     current = _product()
     metadata = SimpleNamespace(revision_id="revision-1", product_key="measurements", media_manifest_sha256="a" * 64)
