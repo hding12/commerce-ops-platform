@@ -53,10 +53,10 @@ PROMOTION_CAPABILITIES: dict[str, dict[str, Any]] = {
         "support_reason": None,
     },
     "PRICE_MATCHING_MELI_ALL": {
-        "type_label": "Meli+ 自动价格匹配",
+        "type_label": "平台全额补贴价格匹配",
         "actions_supported": (),
         "input_rules": deepcopy(_EMPTY_RULES),
-        "support_reason": "由平台自动参加，本轮不开放写入。",
+        "support_reason": "平台自动参加，此处仅提供状态查询。",
     },
 }
 

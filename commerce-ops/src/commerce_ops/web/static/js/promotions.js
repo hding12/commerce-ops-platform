@@ -144,7 +144,10 @@ if (root) {
     return `${new Intl.DateTimeFormat("zh-CN", { timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date)} (America/Santiago)`;
   };
   const stateLabel = (value) => stateLabels[value] || stateLabels[String(value || "").toLowerCase()] || text(value);
-  const typeLabel = (value, capability = null) => `${text(capability?.type_label, text(value, "未知类型"))}（${text(value, "未知")})`;
+  const typeLabel = (value, capability = null) => {
+    const type = text(value, "未知类型");
+    return capability?.type_label ? `${capability.type_label}（${type}）` : type;
+  };
   const readOnlyReason = (activity) => activity?.support_reason || (activity?.type_label === "未知类型" ? "未知类型，只读。" : "当前活动资格不支持操作。");
   const clp = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
   const costsFor = (itemId, scenario) => {
@@ -539,7 +542,7 @@ if (root) {
         const stockLabel = range.min == null || range.max == null || item.available_quantity == null ? "缺少官方范围或库存，无法验证" : stockUpper < Number(range.min) ? `官方最低 ${quantity(range.min)}，但可用库存仅 ${quantity(item.available_quantity)}，无法满足` : `${quantity(range.min)}–${quantity(stockUpper)}（库存 ${quantity(item.available_quantity)}）`;
         inputCell.append(el("p", `本商品数量范围：${stockLabel}。`, "lightning-guidance"));
       }
-      else inputCell.textContent = selectedActivity.type === "SMART" ? "接受官方报价" : "接受活动规则";
+      else inputCell.textContent = selectedActivity.input_rules?.official_offer_only ? "接受官方报价" : "接受活动规则";
       tr.insertCell().textContent = text(item.error || current.reason || (current.min_discounted_price != null && current.max_discounted_price != null ? `允许 ${clp(current.min_discounted_price)}–${clp(current.max_discounted_price)}` : "提交时由平台校验"));
     }
     $("[data-item-count]").textContent = `${selectedItems.size} 项已选择 · ${products.length} 项已载入 · ${complete ? "账号商品扫描完整" : "当前仅为部分结果，不能全选"}`;
@@ -1073,7 +1076,7 @@ if (root) {
     if (event.target.matches("[data-parameter], [data-top-mode]")) { saveDraftValues(); discardUnconfirmedPlan(); }
   });
   itemBody.addEventListener("change", onSelectedChange);
-  $("[data-action-select]").addEventListener("change", (event) => { saveDraftValues(); discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(selectedActivity.type) || selectedAction === "exit"; $("[data-bulk-stock-controls]").hidden = selectedActivity.type !== "LIGHTNING" || selectedAction === "exit"; $("[data-reset-discount-dates]").hidden = selectedActivity.type !== "PRICE_DISCOUNT" || selectedAction === "exit"; $("[data-date-guidance]").hidden = selectedActivity.type !== "PRICE_DISCOUNT" || selectedAction === "exit"; renderSelectedItems(); });
+  $("[data-action-select]").addEventListener("change", (event) => { saveDraftValues(); discardUnconfirmedPlan(); selectedAction = event.target.value; $("[data-bulk-price-controls]").hidden = !selectedActivity.input_rules?.deal_price || selectedAction === "exit"; $("[data-bulk-stock-controls]").hidden = !selectedActivity.input_rules?.stock || selectedAction === "exit"; $("[data-reset-discount-dates]").hidden = !selectedActivity.input_rules?.dates || selectedAction === "exit"; $("[data-date-guidance]").hidden = !selectedActivity.input_rules?.dates || selectedAction === "exit"; renderSelectedItems(); });
   $("[data-preview]").addEventListener("click", preview);
   $("[data-clear-selection]").addEventListener("click", () => { selectedItems.clear(); renderSelectedItems(); });
   $("[data-confirm]").addEventListener("click", confirmPlan);

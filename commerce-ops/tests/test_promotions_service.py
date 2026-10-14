@@ -232,6 +232,20 @@ def test_price_matching_result_readback_uses_official_offer_snapshot():
     assert PromotionsService._verify(observed, plan, plan["rows"][0]) is True
 
 
+@pytest.mark.parametrize("action,parameters", [
+    ("join", {"deal_price": 8500}),
+    ("modify", {}),
+])
+def test_price_matching_rejects_manual_price_and_modify(action, parameters):
+    svc, _ = make_service([{"id": "PM-1", "type": "PRICE_MATCHING",
+                            "status": "started" if action == "modify" else "candidate",
+                            "price": 9000, "ref_id": "OFFER-1"}])
+    plan = svc.preview(ctx(), "acct-1", promotion_id="PM-1", promotion_type="PRICE_MATCHING",
+                       action=action, rows=[{"item_id": "MLC100", "parameters": parameters}],
+                       idempotency_key=f"price-matching-reject-{action}")
+    assert plan["rows"][0]["state"] == "BLOCKED"
+
+
 def test_catalog_exposes_server_clock_chile_date_defaults():
     svc, _ = make_service([])
     result = svc.catalog(ctx(), "acct-1")

@@ -21,11 +21,12 @@ class Platform:
     def __init__(self, kind):
         self.kind = kind
         self.writes = []
+        self.raise_after_write = False
         self.activity = dict(id=None if kind == 'PRICE_DISCOUNT' else 'P-MLC100', type=kind,
-            name='Synthetic offer', status='candidate', price=8000 if kind=='SMART' else 0,
+            name='Synthetic offer', status='candidate', price=8000 if kind in {'SMART', 'PRICE_MATCHING'} else 0,
             original_price=10000, min_discounted_price=2000, max_discounted_price=9500,
             suggested_discounted_price=8500, finish_date='2026-10-20T23:59:59-03:00')
-        if kind == 'SMART': self.activity.update(ref_id='CANDIDATE-MLC100-1', meli_percentage=5, seller_percentage=15)
+        if kind in {'SMART', 'PRICE_MATCHING'}: self.activity.update(ref_id='CANDIDATE-MLC100-1', meli_percentage=5, seller_percentage=15)
         if kind == 'LIGHTNING': self.activity.update(stock={'min':5,'max':30})
         if kind == 'VOLUME': self.activity.update(sub_type='BNSP', buy_quantity=5, discount_percentage=10, allow_combination=False)
 
@@ -38,7 +39,7 @@ class Platform:
                 self.activity['status']='finished';result=None
             else:
                 self.activity['status']='started'
-                if self.kind == 'SMART': self.activity.update(ref_id='OFFER-MLC100-999',offer_id='OFFER-MLC100-999')
+                if self.kind in {'SMART', 'PRICE_MATCHING'}: self.activity.update(ref_id='OFFER-MLC100-999',offer_id='OFFER-MLC100-999')
                 elif self.kind == 'VOLUME': self.activity.update(price=9000,offer_id='OFFER-MLC100-888')
                 else:
                     self.activity['price']=body['deal_price']
@@ -48,6 +49,9 @@ class Platform:
                         self.activity['start_date']=body['start_date'][:10]+'T00:00:00-03:00'
                         self.activity['finish_date']=body['finish_date'][:10]+'T23:59:59-03:00'
                 result={'price':self.activity['price']}
+            if self.raise_after_write:
+                self.raise_after_write = False
+                raise TimeoutError('synthetic response loss after write')
         elif path=='/users/me':result={'id':99,'site_id':'MLC'}
         elif path=='/items/MLC100':result={'id':'MLC100','seller_id':99,'site_id':'MLC','title':'Synthetic','status':'active','price':10000,'available_quantity':30}
         elif path=='/items/MLC100/sale_price':result={'amount':10000,'regular_amount':10000,'currency_id':'CLP'}
@@ -69,7 +73,7 @@ class Gate:
 
 @pytest.mark.parametrize('kind,parameters',[
     ('DEAL',{'deal_price':9000,'top_deal_price':8500}),
-    ('SMART',{}),('VOLUME',{}),
+    ('SMART',{}),('PRICE_MATCHING',{}),('VOLUME',{}),
     ('LIGHTNING',{'deal_price':8500,'stock':10}),
     ('PRICE_DISCOUNT',{'deal_price':9000,'top_deal_price':8500,'start_date':'2026-10-12','finish_date':'2026-10-14'}),
 ])
@@ -89,9 +93,29 @@ def test_complete_plan_roundtrip_uses_official_response_shapes(tmp_path,kind,par
     assert plan['rows'][0]['state']=='SUCCEEDED',plan['rows']
     service.execute_next(CTX,plan['plan_id'])
     assert len(remote.writes)==1
-    if kind=='SMART':assert set(remote.writes[0][2])=={'promotion_id','promotion_type','offer_id'}
+    if kind in {'SMART', 'PRICE_MATCHING'}:assert set(remote.writes[0][2])=={'promotion_id','promotion_type','offer_id'}
     if kind=='LIGHTNING':assert set(remote.writes[0][2])=={'promotion_type','deal_price','stock'}
     replay=service.preview(CTX,'test-shop',promotion_id=remote.activity['id'] or '',promotion_type=kind,action='join',rows=[{'item_id':'MLC100','parameters':parameters}],idempotency_key='preview-synthetic')
     assert replay['plan_id']==plan['plan_id']
     duplicate=service.preview(CTX,'test-shop',promotion_id=remote.activity['id'] or '',promotion_type=kind,action='join',rows=[{'item_id':'MLC100','parameters':parameters}],idempotency_key='different-preview')
     assert duplicate['rows'][0]['state']=='BLOCKED'
+
+
+def test_price_matching_timeout_is_unknown_and_read_only_reconcile_does_not_resend(tmp_path):
+    db=SQLiteDatabase(tmp_path/'timeout.sqlite');db.migrate()
+    conn=db.connect()
+    with db.transaction(conn):
+        conn.execute("INSERT INTO channel_accounts(channel_account_key,channel,display_name,status,credential_ref,config_profile,created_at) VALUES('test-shop','mercado_libre','Synthetic','enabled','invalid-test-ref','{}','2026-01-01T00:00:00.000000+00:00')")
+    conn.close()
+    remote=Platform('PRICE_MATCHING');remote.raise_after_write=True
+    gateway=MercadoPromotionsGateway(SimpleNamespace(token_for=lambda ref:'synthetic-invalid-token'),remote)
+    service=PromotionsService(Accounts(),SimpleNamespace(can_access=lambda actor,key:False),gateway,SQLitePromotionsRepository(db),Gate(),clock=lambda:NOW)
+    plan=service.preview(CTX,'test-shop',promotion_id=remote.activity['id'],promotion_type='PRICE_MATCHING',action='join',rows=[{'item_id':'MLC100','parameters':{}}],idempotency_key='pm-timeout-preview')
+    confirmed=service.confirm(CTX,plan['plan_id'],expected_version=plan['version'],idempotency_key='pm-timeout-confirm',confirm=True)
+    unknown=service.execute_next(CTX,confirmed['plan_id'])
+    assert unknown['rows'][0]['state']=='UNKNOWN'
+    assert len(remote.writes)==1
+
+    reconciled=service.reconcile(CTX,unknown['plan_id'])
+    assert reconciled['rows'][0]['state']=='SUCCEEDED'
+    assert len(remote.writes)==1

@@ -214,6 +214,23 @@ def test_price_matching_uses_only_current_official_offer_and_rejects_automatic_t
     assert error.value.known_no_effect is True
 
 
+@pytest.mark.parametrize("changed", [
+    {"price": 9100},
+    {"meli_percentage": 8},
+    {"seller_percentage": 12},
+])
+def test_price_matching_rejects_changed_official_quote_or_cost_split(changed):
+    expected = {"id": "P1", "type": "PRICE_MATCHING", "status": "candidate",
+                "price": 9250, "ref_id": "REF1", "meli_percentage": 5, "seller_percentage": 15}
+    verified = {**expected, **changed}
+    router = Router(default_routes(activities={"results": [verified]}))
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(router).write(account(), "MLC123", "join", expected, {})
+    assert error.value.safe_code == "promotion_changed"
+    assert error.value.known_no_effect is True
+    assert not any(call[0] == "POST" for call in router.calls)
+
+
 def test_write_refuses_incomplete_activity_state_and_started_lightning_exit():
     incomplete = {"results": [{"id": "P1", "type": "DEAL"}], "paging": {"total": 2}}
     router = Router(default_routes(activities=incomplete))
