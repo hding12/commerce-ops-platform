@@ -439,7 +439,8 @@ export function publishedSourceRows(context = {}) {
 }
 
 /** Pick an exact package-bound main image; never substitute another package's image. */
-export function packagingHeroVersionId(packaging, singleHeroVersionId = "") {
+export function packagingHeroVersionId(packaging, singleHeroVersionId = "", selectedPackagingId = null) {
+  if (!packaging && selectedPackagingId) return "";
   return packaging ? (packaging.kind === "fixed_bundle" ? "" : (packaging.hero_version_id || ""))
     : (singleHeroVersionId || "");
 }
@@ -4061,7 +4062,7 @@ async function initPlanPage() {
 
   function packagingHeroSha(packaging = null) {
     if (packaging?.kind === "fixed_bundle") return SHA256_RE.test(packaging.hero_sha256 || "") ? packaging.hero_sha256 : "";
-    const heroId = packagingHeroVersionId(packaging, state.heroRef);
+    const heroId = packagingHeroVersionId(packaging, state.heroRef, state.packagingId);
     const hero = state.heroes.find((item) => item.hero_version_id === heroId && item.status === "ready");
     return (hero?.bindings || []).find((binding) => SHA256_RE.test(binding.sha256 || ""))?.sha256 || "";
   }
@@ -4080,7 +4081,8 @@ async function initPlanPage() {
       const imageSha = packagingHeroSha(item);
       const image = imageSha && state.targetProductKey
         ? el("img", { class: "packaging-card-image", src: `/api/v1/products/${encodeURIComponent(state.targetProductKey)}/gallery/${imageSha}`, alt: "" })
-        : el("span", { class: "packaging-card-placeholder", text: item ? "未绑定主图" : "请先选主图" });
+        : el("span", { class: "packaging-card-placeholder", text: item ? "未绑定主图"
+          : state.packagingId ? "切回单件后预览" : "请先选主图" });
       if (image.tagName === "IMG") image.addEventListener("error", () => {
         image.replaceWith(el("span", { class: "packaging-card-placeholder", text: "主图暂不可用" }));
       }, { once: true });

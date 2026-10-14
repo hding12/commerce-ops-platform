@@ -144,6 +144,7 @@ out.publishingEntry = {
     m.packagingHeroVersionId({packaging_id: "pack-2", kind: "multipack", hero_version_id: "hero-2"}, "hero-single"),
     m.packagingHeroVersionId({packaging_id: "pack-missing", kind: "multipack", hero_version_id: null}, "hero-single"),
     m.packagingHeroVersionId(null, "hero-single"),
+    m.packagingHeroVersionId(null, "hero-single", "pack-2"),
     m.packagingHeroVersionId({kind: "fixed_bundle", hero_version_id: "wrong", hero_sha256: "a".repeat(64)}, "hero-single"),
   ],
   fixedIdentity: [
@@ -406,7 +407,7 @@ def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dic
     assert entry["restoredVariationDims"] == ["COLOR", "SIZE"]
     assert entry["dedupedSources"] == ["p1"]  # 一计划多 Listing 只提供一次来源
     assert entry["uniqueSingleCategory"] == ["CAT-SINGLE"]
-    assert entry["imageBindings"] == ["hero-2", "", "hero-single", ""]
+    assert entry["imageBindings"] == ["hero-2", "", "hero-single", "", ""]
     assert entry["fixedIdentity"] == [True, False, False]
     assert entry["variationFields"] == {"COLOR": "rojo", "SIZE_GRID_ROW_ID": "grid:row-1"}
     assert entry["quantities"] == [
