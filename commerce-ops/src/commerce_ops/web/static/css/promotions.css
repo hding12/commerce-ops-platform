@@ -1,4 +1,5 @@
 .promotions-page { display: grid; gap: 1rem; min-width: 0; }
+.promotions-page [hidden] { display: none !important; }
 .promotions-load-area { position: relative; display: grid; gap: 1rem; min-width: 0; }
 .promotions-load-overlay { display: none; position: absolute; z-index: 10; inset: 0; place-content: center; justify-items: center; gap: .8rem; min-height: 14rem; color: #164e48; background: #f7faf8eF; backdrop-filter: blur(2px); }
 .promotions-load-area[inert] .promotions-load-overlay { display: grid; }
