@@ -247,7 +247,7 @@ def test_composer_public_exports() -> None:
     assert MERCADO_PUBLISH_SCHEMA_VERSION == "mercado.publish.v1"
 
 
-def test_packaging_canonicalizes_supported_attributes_and_buyer_facing_title() -> None:
+def test_packaging_preserves_copy_and_canonicalizes_supported_attributes() -> None:
     plan = make_plan(
         "sku-a",
         "sku-b",
@@ -257,7 +257,7 @@ def test_packaging_canonicalizes_supported_attributes_and_buyer_facing_title() -
     )
     payload = compose(plan)
     attributes = doc_of(payload)["attributes"]
-    assert doc_of(payload)["title"].endswith("| Pack de 3 unidades")
+    assert doc_of(payload)["title"] == plan.content.title
     assert {item["id"]: item["value_name"] for item in attributes} == {
         "BRAND": "Generica",
         "MODEL": "Poncho Alpaca",
@@ -462,7 +462,7 @@ def test_fixed_bundle_composer_payload_publishes_through_real_mercado_adapter() 
     assert "SELLER_SKU" not in sent_attributes
 
 
-def test_packaging_unsupported_attributes_are_omitted_but_quantity_is_labeled() -> None:
+def test_packaging_unsupported_attributes_are_omitted_without_rewriting_copy() -> None:
     plan = make_plan(
         "sku-a", "sku-b", packaging_id="pack-3", packaging_version=4,
         members=(make_member("sku-a", units_per_sale=3), make_member("sku-b", units_per_sale=3)),
@@ -477,9 +477,9 @@ def test_packaging_unsupported_attributes_are_omitted_but_quantity_is_labeled() 
     attributes = {item["id"]: item["value_name"] for item in document["attributes"]}
     assert "SALE_FORMAT" not in attributes
     assert "UNITS_PER_PACK" not in attributes
-    assert document["title"].endswith("| Pack de 3 unidades")
+    assert document["title"] == plan.content.title
     from commerce_ops.application.channel.descriptions import plan_description_plain_text
-    assert "Presentación: Pack de 3 unidades." in plan_description_plain_text(plan)
+    assert plan_description_plain_text(plan) == plan.content.description
 
 
 def test_packaging_only_emits_individually_supported_attributes() -> None:
@@ -499,15 +499,16 @@ def test_packaging_only_emits_individually_supported_attributes() -> None:
     assert "UNITS_PER_PACK" not in attributes
 
 
-def test_packaging_text_conflicts_and_title_budget_fail_clearly() -> None:
+def test_packaging_text_preserves_user_copy_checks_actual_length_and_rejects_wrong_quantity() -> None:
     from commerce_ops.application.channel.packaging_text import packaging_title
 
-    assert packaging_title("Poncho | Pack de 2 unidades", 3) == "Poncho | Pack de 3 unidades"
+    assert packaging_title("Poncho | Pack de 3 unidades", 3) == "Poncho | Pack de 3 unidades"
     with pytest.raises(InvalidStateError) as conflict:
-        packaging_title("Unidad suelta", 3)
+        packaging_title("Poncho | Pack de 2 unidades", 3)
     assert reason_of(conflict.value) == "packaging_text_conflict"
+    assert packaging_title("x" * 60, 3) == "x" * 60
     with pytest.raises(InvalidStateError) as too_long:
-        packaging_title("x" * 50, 3)
+        packaging_title("x" * 61, 3)
     assert reason_of(too_long.value) == "packaging_title_too_long"
 
 

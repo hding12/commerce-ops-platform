@@ -171,8 +171,8 @@ def test_packaging_preflight_view_includes_frozen_unit_facts_without_mutating_pl
     preview = _adapter_plan(plan)
     assert preview.content.attributes["SALE_FORMAT"] == "Pack"
     assert preview.content.attributes["UNITS_PER_PACK"] == "6"
-    assert preview.content.title.endswith("| Pack de 6 unidades")
-    assert "Presentación: Pack de 6 unidades." in preview.content.description
+    assert preview.content.title == plan.content.title
+    assert preview.content.description == plan.content.description
     assert "SALE_FORMAT" not in plan.content.attributes
     assert plan.content.attributes == {"BRAND": "Generica"}
 
@@ -184,11 +184,17 @@ def test_packaging_preflight_view_includes_frozen_unit_facts_without_mutating_pl
     assert _adapter_plan(conflict).content.attributes["SALE_FORMAT"] == "Pack"
 
 
-def test_packaging_preflight_label_requires_title_budget_and_rejects_single_unit_claim() -> None:
-    too_long = default_plan(
+def test_packaging_preflight_preserves_copy_checks_actual_title_limit_and_rejects_wrong_quantity() -> None:
+    at_limit = default_plan(
         members=(make_member("sku-a", price=10990, units=6),),
-        content=dataclasses.replace(make_content(), title="x" * 50),
+        content=dataclasses.replace(make_content(), title="x" * 60),
         packaging_id="pack-6", packaging_version=2,
+    )
+    assert _adapter_plan(at_limit).content.title == "x" * 60
+
+    too_long = dataclasses.replace(
+        at_limit,
+        content=dataclasses.replace(at_limit.content, title="x" * 61),
     )
     with pytest.raises(InvalidStateError) as title_error:
         _adapter_plan(too_long)
@@ -196,7 +202,7 @@ def test_packaging_preflight_label_requires_title_budget_and_rejects_single_unit
 
     single_unit = default_plan(
         members=(make_member("sku-a", price=10990, units=6),),
-        content=dataclasses.replace(make_content(), description="Unidad suelta"),
+        content=dataclasses.replace(make_content(), description="Pack de 1 unidades"),
         packaging_id="pack-6", packaging_version=2,
     )
     with pytest.raises(InvalidStateError) as description_error:

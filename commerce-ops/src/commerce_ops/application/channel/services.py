@@ -271,19 +271,9 @@ def _strip_fixed_bundle_copy(description: str) -> str:
 def _with_fixed_bundle_copy(
     content: ListingContent, member: PlanMember, labels: Mapping[str, str],
 ) -> ListingContent:
-    base = _strip_fixed_bundle_copy(content.description).strip()
-    block = _fixed_bundle_copy_block(member, labels)
-    description = f"{base}\n\n{block}" if base else block
-    if len(description) > 20000:
-        raise InvalidArgumentError(
-            "fixed bundle composition exceeds the channel description limit",
-            details={"field": "content", "reason": "fixed_bundle_copy_too_long"},
-        )
-    return dataclasses.replace(
-        content,
-        title=packaging_title(content.title, member.units_per_sale),
-        description=description,
-    )
+    # Composition is authoritative in the package snapshot; buyer copy remains
+    # explicitly editable and optional, rather than being silently regenerated.
+    return _content_for_packaging(content, member.units_per_sale)
 
 
 def _unit_basis_proven(package: Mapping[str, object], current_revision: object) -> bool:
@@ -1731,13 +1721,6 @@ class ChannelCommandService:
             labels = self._fixed_bundle_labels_for(
                 plan.product_key, plan.source_revision_id, plan.members[0],
             )
-            block = _fixed_bundle_copy_block(plan.members[0], labels)
-            suffix = f"\n\n{block}"
-            if not plan.content.description.endswith(suffix) and plan.content.description != block:
-                raise InvalidStateError(
-                    "the reviewed fixed bundle composition copy no longer matches its source revision",
-                    details={"field": "content", "reason": "fixed_bundle_copy_stale"},
-                )
             return
         expected = {
             member.internal_sku: _packaging_seller_sku(member.internal_sku, plan.packaging_id)

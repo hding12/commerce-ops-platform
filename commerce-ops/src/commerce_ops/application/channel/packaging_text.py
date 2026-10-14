@@ -28,56 +28,30 @@ def _label_error(field: str, reason: str, message: str) -> InvalidStateError:
 
 
 def _normalize_package_mentions(value: str, units: int, *, field: str) -> str:
-    expected = f"Pack de {units} unidades"
-
-    def canonical(match: re.Match[str]) -> str:
-        return expected
-
-    normalized = _CANONICAL.sub(canonical, value)
-
-    def normalize_other(match: re.Match[str]) -> str:
+    """Validate explicit quantity claims without rewriting reviewed text."""
+    for match in _OTHER_COUNT.finditer(value):
         if int(match.group(1)) != units:
-            raise _label_error(
-                field, "packaging_text_conflict",
-                "text states a different package quantity; update it before publishing",
-            )
-        return expected
-
-    normalized = _OTHER_COUNT.sub(normalize_other, normalized)
-    if _SINGLE_UNIT.search(normalized):
-        raise _label_error(
-            field, "packaging_text_conflict",
-            "text describes a single unit; update it before publishing a multi-unit package",
-        )
-    return normalized
+            raise _label_error(field, "packaging_text_conflict",
+                               "text states a different package quantity; update it before publishing")
+    if _SINGLE_UNIT.search(value):
+        raise _label_error(field, "packaging_text_conflict",
+                           "text describes a single unit; update it before publishing a multi-unit package")
+    return value
 
 
 def packaging_title(value: str, units: int, *, max_length: int = 60) -> str:
-    """Append/repair the canonical package marker without truncating product facts."""
-    title = _normalize_package_mentions(value, units, field="title").strip()
-    marker = f"Pack de {units} unidades"
-    if marker not in title:
-        title = f"{title} | {marker}" if title else marker
+    """Keep the seller's text; package wording is an optional UI suggestion."""
+    title = _normalize_package_mentions(value, units, field="title")
     if len(title) > max_length:
-        required = len(f" | {marker}")
-        available = max_length - required
-        raise _label_error(
-            "title", "packaging_title_too_long",
-            f"the package label needs {required} characters; shorten the title to at most {available} characters",
-        )
+        raise _label_error("title", "packaging_title_too_long",
+                           f"title exceeds {max_length} characters; shorten the title")
     return title
 
 
 def packaging_description(value: str, units: int, *, max_length: int) -> str:
-    """Add a plain-text presentation line, correcting only the canonical marker."""
-    text = _normalize_package_mentions(value, units, field="description").strip()
-    marker = f"Presentación: Pack de {units} unidades."
-    if f"Pack de {units} unidades" in text:
-        return text
-    result = f"{text}\n\n{marker}" if text else marker
-    if len(result) > max_length:
-        raise _label_error(
-            "description", "packaging_description_too_long",
-            "the package presentation label exceeds the channel description limit; shorten the description",
-        )
-    return result
+    """Keep the seller's description without appending presentation copy."""
+    text = _normalize_package_mentions(value, units, field="description")
+    if len(text) > max_length:
+        raise _label_error("description", "packaging_description_too_long",
+                           "description exceeds the channel limit; shorten the description")
+    return text

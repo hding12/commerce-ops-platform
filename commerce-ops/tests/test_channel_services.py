@@ -1071,7 +1071,7 @@ def test_create_plan_draft_persists_and_replays() -> None:
         )
 
 
-def test_packaging_plan_persists_deterministic_buyer_facing_copy() -> None:
+def test_packaging_plan_preserves_user_buyer_facing_copy() -> None:
     class SalesPackaging:
         def list(self, product_key: str, context: object) -> object:
             assert product_key == "prod-1"
@@ -1107,8 +1107,8 @@ def test_packaging_plan_persists_deterministic_buyer_facing_copy() -> None:
         hero_version_refs=("hero-v1",), packaging_id="pack-6", packaging_version=3,
         created_at=t(1),
     )
-    assert draft.content.title == "Polerón Niño Azul | Pack de 6 unidades"
-    assert draft.content.description.endswith("Presentación: Pack de 6 unidades.")
+    assert draft.content.title == original.title
+    assert draft.content.description == original.description
     assert draft.to_public()["content"]["title"] == draft.content.title
     assert draft.to_public()["content"]["description"] == draft.content.description
     assert original.title == "Polerón Niño Azul"
@@ -1118,7 +1118,8 @@ def test_packaging_plan_persists_deterministic_buyer_facing_copy() -> None:
             ctx_for(Role.EDITOR), plan_id=draft.plan_id,
             packaging_id=None, packaging_version=None,
             members=(make_member("sku-1", units_per_sale=1),),
-            hero_version_refs=("hero-v1",), content=draft.content, at=t(2),
+            hero_version_refs=("hero-v1",),
+            content=dataclasses.replace(draft.content, title="Polerón | Pack de 6 unidades"), at=t(2),
         )
     assert clear_error.value.details["reason"] == "packaging_label_not_cleared"
 
@@ -1223,16 +1224,14 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path:
     assert member.components == components
     assert member.price_clp == 27990 and member.publish_quantity == 2
     assert member.hero_sha256 == hero_sha and member.detail_sha256s == (detail_sha,)
-    assert draft.content.title.endswith("Pack de 3 unidades")
-    assert "2 unidades: Chaqueta, color azul, talla M." in draft.content.description
-    assert "1 unidad: Chaqueta, color rojo, talla S." in draft.content.description
+    assert draft.content.title == request_content.title
+    assert draft.content.description == request_content.description
     assert "Pack mixto" not in draft.content.description
     assert draft.to_public()["members"][0]["price_clp"] == 27990
     command._verify_plan_packaging(draft, editor)
     current_labels["sku-blue-m"] = "Chaqueta, color azul, talla L"
-    with pytest.raises(InvalidStateError) as stale_copy:
-        command._verify_plan_packaging(draft, editor)
-    assert stale_copy.value.details["reason"] == "fixed_bundle_copy_stale"
+    # Optional buyer copy is not a second authoritative composition snapshot.
+    command._verify_plan_packaging(draft, editor)
     current_labels["sku-blue-m"] = "Chaqueta, color azul, talla M"
     assert command.create_plan_draft(
         editor, plan_id="plan-fixed-bundle", channel_account_key="ml-main-01",
@@ -1269,7 +1268,7 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path:
     assert packaging_calls == 3
 
     package.update({"active": True, "version": 4, "hero_sha256": hero_sha})
-    generated = draft.content.description.split("\n\nComposición fija seleccionada:\n", 1)[1]
+    generated = svc_mod._fixed_bundle_copy_block(member, current_labels).split("\n", 1)[1]
     edited = command.update_plan_draft(
         ctx_for(Role.EDITOR), plan_id=draft.plan_id,
         content=dataclasses.replace(
