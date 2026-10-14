@@ -3,7 +3,7 @@
 {% block styles %}
   <meta name="app-can-publish" content="{{ '1' if can_publish else '' }}" />
   <meta name="app-can-admin" content="{{ '1' if can_admin else '' }}" />
-  <link rel="stylesheet" href="/static/css/channel.css?v=category-path-v1" />
+  <link rel="stylesheet" href="/static/css/channel.css?v=packaging-copy-preview-v1" />
   <link rel="stylesheet" href="/static/css/costing.css" />
 {% endblock %}
 {% block content %}
@@ -256,15 +256,17 @@
           <h3 class="block-title">标题与描述（原语言 es-CL；入库 VLM 草稿自动带入）</h3>
           <div class="field-group">
             <label class="field-label" for="plan-title-input">标题</label>
-            <input id="plan-title-input" type="text" autocomplete="off" maxlength="500"
-                   aria-describedby="plan-title-hint" />
+            <input id="plan-title-input" type="text" autocomplete="off"
+                   aria-describedby="plan-title-hint plan-title-packaging" />
             <p id="plan-title-hint" class="hint muted">优先使用入库 VLM 草稿/正式商品字段；本页不通过 VLM 再次生成，你可直接修改后确认。</p>
+            <p id="plan-title-packaging" class="packaging-copy-hint" hidden></p>
           </div>
           <div class="field-group">
             <label class="field-label" for="plan-description-input">描述</label>
-            <textarea id="plan-description-input" rows="6" maxlength="20000"
-                      aria-describedby="plan-desc-hint"></textarea>
+            <textarea id="plan-description-input" rows="6"
+                      aria-describedby="plan-desc-hint plan-description-packaging"></textarea>
             <p id="plan-desc-hint" class="hint muted">优先使用入库 VLM 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
+            <p id="plan-description-packaging" class="packaging-copy-hint" hidden></p>
           </div>
         </div>
         </div>
@@ -378,6 +380,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=category-recommendation-v1"></script>
+  <script type="module" src="/static/js/channel.js?v=packaging-copy-preview-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

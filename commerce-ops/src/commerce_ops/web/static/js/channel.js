@@ -319,6 +319,61 @@ export function isOpaqueToken(value) {
   return typeof value === "string" && OPAQUE_TOKEN_RE.test(value);
 }
 
+const PACKAGE_TITLE_LIMIT = 60;
+const PACKAGE_DESCRIPTION_LIMIT = 20000;
+
+/** Mirror packaging_text.py for the visible, editable package copy preview. */
+export function packagingTextPreview(title, description, units, fixedBundleBlock = "", fixedBundle = false) {
+  const count = Number(units);
+  if (!Number.isInteger(count) || count < 2) {
+    return { title: String(title || ""), description: String(description || ""), titleAddition: "", descriptionAddition: "", issues: [] };
+  }
+  const marker = `Pack de ${count} unidades`;
+  let descriptionBase = String(description || "");
+  let fixedBlockChanged = false;
+  if (fixedBundleBlock && descriptionBase.endsWith(fixedBundleBlock)) {
+    descriptionBase = descriptionBase.slice(0, -fixedBundleBlock.length).replace(/\n\n$/, "");
+  } else if (fixedBundleBlock && fixedBundle && descriptionBase.includes("Composición fija seleccionada:")) {
+    fixedBlockChanged = true;
+  }
+  const canonical = (value) => String(value || "").replace(/\bPack\s+de\s+(\d+)\s+unidades\b/gi, marker);
+  const normalize = (value, field) => {
+    let text = canonical(value).trim();
+    const other = /\b(?:pack|paquete|set)\s*(?:de\s*)?(\d+)\s*(?:unidades?|piezas?|uds?)\b/gi;
+    let match;
+    while ((match = other.exec(text))) {
+      if (Number(match[1]) !== count) return { text, issue: `${field} 中的包装件数与当前选择冲突，请先修改。` };
+    }
+    text = text.replace(other, marker);
+    if (/\b(?:unidad\s+su[eé]lta|una\s+sola\s+unidad|unidad\s+individual|producto\s+individual|venta\s+unitaria|pieza\s+individual)\b/i.test(text)) {
+      return { text, issue: `${field} 仍写着单件销售，请先修改。` };
+    }
+    return { text, issue: "" };
+  };
+  const titleIssues = [];
+  const descriptionIssues = [];
+  const titleValue = normalize(title, "标题");
+  if (titleValue.issue) titleIssues.push(titleValue.issue);
+  let effectiveTitle = titleValue.text;
+  const titleAddition = effectiveTitle.includes(marker) ? "" : `${effectiveTitle ? " | " : ""}${marker}`;
+  const titleHighlight = marker;
+  effectiveTitle = `${effectiveTitle}${titleAddition}`;
+  const titleLength = Array.from(effectiveTitle).length;
+  if (titleLength > PACKAGE_TITLE_LIMIT) titleIssues.push(`包装标题共 ${titleLength} 字符，渠道上限为 ${PACKAGE_TITLE_LIMIT}；请缩短标题。`);
+
+  const descriptionValue = normalize(descriptionBase, "描述");
+  if (descriptionValue.issue) descriptionIssues.push(descriptionValue.issue);
+  let effectiveDescription = descriptionValue.text;
+  const descriptionAddition = fixedBundle || fixedBundleBlock || effectiveDescription.includes(marker)
+    ? "" : `${effectiveDescription ? "\n\n" : ""}Presentación: ${marker}.`;
+  effectiveDescription += descriptionAddition;
+  if (fixedBundleBlock && !fixedBlockChanged) effectiveDescription += `${effectiveDescription ? "\n\n" : ""}${fixedBundleBlock}`;
+  const descriptionLength = Array.from(effectiveDescription).length;
+  if (descriptionLength > PACKAGE_DESCRIPTION_LIMIT) descriptionIssues.push(`包装描述共 ${descriptionLength} 字符，渠道上限为 ${PACKAGE_DESCRIPTION_LIMIT}；请缩短描述。`);
+  return { title: effectiveTitle, description: effectiveDescription, titleAddition, titleHighlight, descriptionAddition, fixedBundleBlock, titleLength, descriptionLength,
+    fixedBlockChanged, titleIssues, descriptionIssues, issues: [...titleIssues, ...descriptionIssues] };
+}
+
 /** Bundle images are usable only when the package read model confirms the full image set. */
 export function fixedBundleMediaReady(packaging) {
   if (!packaging || packaging.kind !== "fixed_bundle"
@@ -3459,6 +3514,8 @@ async function initPlanPage() {
     variationDims: [],         // S7-01x：已选变体维度 attribute_id（全成员一致，官方顺序）
     title: "",
     description: "",
+    packagingTextPreview: null,
+    packagingTextSeed: null,
     step: 1,
     inFlight: false,
     confirmed: false,     // 已确认（幂等终态）：禁二次确认、禁继续编辑/导航
@@ -3644,6 +3701,7 @@ async function initPlanPage() {
     if (isAttributeAnalysisBusy()) return;
     const previousStep = state.step;
     state.step = step;
+    if (step === 2 && state.packagingId && !state.packagingTextSeed) seedPackagingTextPreview();
     if (previousStep === 2 && step !== 2) suspendOptionalAi();
     if (step === 3) syncStep3Rows();
     if (step === 4) paintStep4();
@@ -3657,6 +3715,8 @@ async function initPlanPage() {
   }
 
   function bindStepNav() {
+    $("plan-title-input")?.addEventListener("input", refreshPackagingTextPreview);
+    $("plan-description-input")?.addEventListener("input", refreshPackagingTextPreview);
     $("wizard-prev").addEventListener("click", () => {
       if (state.confirmed) return;
       if (state.inFlight) return; // 保存期间禁止切换步骤
@@ -4254,6 +4314,7 @@ async function initPlanPage() {
     paintContent();
     if (state.step >= 3) syncStep3Rows();
     if (state.step === 4) paintStep4();
+    seedPackagingTextPreview();
     paintSteps();
   }
 
@@ -4270,7 +4331,10 @@ async function initPlanPage() {
     clearPublishedPrefill();
     applyPackagingSelection(packaging);
     const source = publishedSources().find((item) => item.plan.plan_id === state.publishingSourceId);
-    if (source) applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest);
+    if (source) {
+      Promise.resolve(applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest))
+        .then(seedPackagingTextPreview, seedPackagingTextPreview);
+    }
     setNotice(packaging
       ? packaging.kind === "fixed_bundle"
         ? `已切换为固定组合（每套 ${packaging.units_per_sale} 件）：售价与图片预览已清空，请手工填写每套售价和销售套数。`
@@ -4973,6 +5037,7 @@ async function initPlanPage() {
   }
 
   function contentIssues() {
+    refreshPackagingTextPreview();
     const issues = [];
     if (state.selected.length === 0) issues.push("请至少选择一个成员 SKU");
     if (isFixedBundle()) {
@@ -4991,9 +5056,148 @@ async function initPlanPage() {
     const missingVariation = variationAttributeIssues();
     if (missingVariation.length > 0) issues.push(missingVariation.join("；"));
     const title = ($("plan-title-input").value || "").trim();
-    if (!title) issues.push("请填写标题");
-    if (title.length > 500) issues.push("标题最多 500 字符");
+    if (!title || (state.packagingId && title === `Pack de ${state.packagingUnits} unidades`)) issues.push("请填写标题");
+    if (state.packagingId) issues.push(...(state.packagingTextPreview?.issues || []));
+    else if (Array.from(title).length > 500) issues.push("标题最多 500 字符");
     return issues;
+  }
+
+  function fixedBundleCopyPreview() {
+    if (!isFixedBundle()) return { text: "", known: true };
+    const packaging = selectedPackaging();
+    const workspace = state.workspace;
+    if (!packaging || !workspace || workspace.revision_id !== state.targetRevision) return { text: "", known: false };
+    const variants = new Map();
+    for (const style of Array.isArray(workspace.styles) ? workspace.styles : []) {
+      for (const variant of Array.isArray(style.variants) ? style.variants : []) {
+        if (variant?.internal_sku) variants.set(variant.internal_sku, { style, variant });
+      }
+    }
+    const rows = [];
+    for (const component of packaging.components || []) {
+      const pair = variants.get(component.internal_sku);
+      const styleName = pair?.style?.name;
+      const variantName = pair?.variant?.name;
+      const dims = pair?.variant?.dimensions || {};
+      if (typeof styleName !== "string" || !styleName.trim()
+          || (variantName != null && (typeof variantName !== "string" || !variantName.trim()))) {
+        return { text: "", known: false };
+      }
+      const label = [styleName.trim().replace(/\s+/g, " ")];
+      if (typeof variantName === "string") label.push(variantName.trim().replace(/\s+/g, " "));
+      const color = dims.color;
+      const size = dims.size;
+      if (color != null) {
+        if (typeof color !== "string" || !color.trim() || color.includes("\n")) return { text: "", known: false };
+        label.push(`color ${color.trim()}`);
+      }
+      if (size != null) {
+        if (typeof size !== "string" || !size.trim() || size.includes("\n")) return { text: "", known: false };
+        const sizeAlias = size.normalize("NFKC").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+        label.push(["one_size", "onesize", "one size", "unica", "única", "talla unica", "talla única"].includes(sizeAlias)
+          ? "Talla única" : `talla ${size.trim()}`);
+      }
+      rows.push(`- ${component.quantity} ${component.quantity === 1 ? "unidad" : "unidades"}: ${label.join(", ")}.`);
+    }
+    return rows.length === packaging.components.length
+      ? { text: ["Composición fija seleccionada:", ...rows, `Total por venta: Pack de ${packaging.units_per_sale} unidades.`].join("\n"), known: true }
+      : { text: "", known: false };
+  }
+
+  function refreshPackagingTextPreview() {
+    const titleInput = $("plan-title-input");
+    const descriptionInput = $("plan-description-input");
+    if (!titleInput || !descriptionInput) return;
+    if (!state.packagingId || Number(state.packagingUnits) <= 1) {
+      state.packagingTextPreview = null;
+      updatePackagingTextHints();
+      return;
+    }
+    const fixed = fixedBundleCopyPreview();
+    const preview = packagingTextPreview(titleInput.value, descriptionInput.value, state.packagingUnits, fixed.text, isFixedBundle());
+    preview.fixedBundleKnown = fixed.known;
+    state.packagingTextPreview = preview;
+    updatePackagingTextHints();
+  }
+
+  function seedPackagingTextPreview() {
+    const titleInput = $("plan-title-input");
+    const descriptionInput = $("plan-description-input");
+    if (!titleInput || !descriptionInput) return;
+    if (!state.packagingId) {
+      const previous = state.packagingTextSeed;
+      if (previous) {
+        if (previous.titleAddition && titleInput.value.endsWith(previous.titleAddition)) {
+          titleInput.value = titleInput.value.slice(0, -previous.titleAddition.length);
+        }
+        if (previous.fixedBundleBlock && descriptionInput.value.endsWith(previous.fixedBundleBlock)) {
+          descriptionInput.value = descriptionInput.value.slice(0, -previous.fixedBundleBlock.length).replace(/\n\n$/, "");
+        }
+        if (previous.descriptionAddition && descriptionInput.value.endsWith(previous.descriptionAddition)) {
+          descriptionInput.value = descriptionInput.value.slice(0, -previous.descriptionAddition.length);
+        }
+      }
+      state.packagingTextSeed = null;
+      refreshPackagingTextPreview();
+      return;
+    }
+    const packageKey = `${state.packagingId}:${state.packagingVersion || ""}:${state.packagingUnits || ""}`;
+    if (state.packagingTextSeed?.packageKey === packageKey) { refreshPackagingTextPreview(); return; }
+    let title = titleInput.value;
+    let description = descriptionInput.value;
+    const previous = state.packagingTextSeed;
+    if (previous) {
+      if (previous.titleAddition && title.endsWith(previous.titleAddition)) title = title.slice(0, -previous.titleAddition.length);
+      if (previous.fixedBundleBlock && description.endsWith(previous.fixedBundleBlock)) {
+        description = description.slice(0, -previous.fixedBundleBlock.length).replace(/\n\n$/, "");
+      }
+      if (previous.descriptionAddition && description.endsWith(previous.descriptionAddition)) {
+        description = description.slice(0, -previous.descriptionAddition.length);
+      }
+    }
+    const fixed = fixedBundleCopyPreview();
+    const seeded = packagingTextPreview(title, description, state.packagingUnits, fixed.text, isFixedBundle());
+    titleInput.value = seeded.title;
+    descriptionInput.value = seeded.description;
+    state.packagingTextSeed = { packageKey, titleAddition: seeded.titleAddition, descriptionAddition: seeded.descriptionAddition, fixedBundleBlock: seeded.fixedBundleBlock || "" };
+    refreshPackagingTextPreview();
+  }
+
+  function updatePackagingTextHints() {
+    const preview = state.packagingTextPreview;
+    const titleHint = $("plan-title-packaging");
+    const descHint = $("plan-description-packaging");
+    if (!preview) {
+      if (titleHint) { titleHint.hidden = true; titleHint.textContent = ""; }
+      if (descHint) { descHint.hidden = true; descHint.textContent = ""; }
+      return;
+    }
+    if (titleHint) {
+      titleHint.hidden = false;
+      titleHint.classList.toggle("is-invalid", preview.titleIssues.length > 0);
+      titleHint.replaceChildren();
+      titleHint.append(document.createTextNode("系统补充："));
+      titleHint.append(el("mark", { class: "packaging-copy-added", text: preview.titleHighlight || `Pack de ${state.packagingUnits} unidades` }));
+      titleHint.append(document.createTextNode(` · 补入后 ${preview.titleLength}/${PACKAGE_TITLE_LIMIT} 字符`));
+      if (preview.titleIssues.length) titleHint.append(document.createTextNode(` · ${preview.titleIssues.join("；")}`));
+    }
+    if (descHint) {
+      descHint.hidden = false;
+      descHint.classList.toggle("is-invalid", preview.descriptionIssues.length > 0);
+      descHint.replaceChildren();
+      descHint.append(document.createTextNode("系统补充："));
+      const labels = [];
+      if (preview.descriptionAddition) labels.push(preview.descriptionAddition.trim());
+      if (preview.fixedBundleBlock) labels.push(preview.fixedBundleBlock);
+      if (labels.length) descHint.append(el("mark", { class: "packaging-copy-added", text: labels.join("\n\n") }));
+      else descHint.append(el("mark", { class: "packaging-copy-added", text: `Pack de ${state.packagingUnits} unidades` }));
+      const countLabel = isFixedBundle() && preview.fixedBundleKnown === false
+        ? ` · 当前可见 ${preview.descriptionLength}/${PACKAGE_DESCRIPTION_LIMIT} 字符；完整组合清单由保存时补入并校验长度`
+        : ` · 补入后 ${preview.descriptionLength}/${PACKAGE_DESCRIPTION_LIMIT} 字符`;
+      descHint.append(document.createTextNode(countLabel));
+      if (preview.fixedBlockChanged) descHint.append(document.createTextNode(" · 组合清单将按包装配置在保存时校验并更新"));
+      if (preview.descriptionIssues.length) descHint.append(document.createTextNode(` · ${preview.descriptionIssues.join("；")}`));
+    }
   }
 
   function requiredAttributeIssues() {
@@ -5608,6 +5812,10 @@ async function initPlanPage() {
   //: 解析为 JSON number 并在发送前做完整校验（后端严格整数合同不放宽），非法输入在此
   //: 一并前端阻断并给出中文错误。新建与恢复草稿都走这里（POST/PATCH）。
   async function ensureDraft() {
+    refreshPackagingTextPreview();
+    if (state.packagingId && state.packagingTextPreview?.issues.length) {
+      throw new Error(state.packagingTextPreview.issues.join("；"));
+    }
     const raw = collectDraftInput();
     const body = planDraftBody(raw);
     let plan;
