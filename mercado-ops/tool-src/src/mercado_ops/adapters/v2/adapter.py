@@ -626,7 +626,15 @@ class MercadoChannelAdapter:
         for finding in rules.check_account_config_listing_type(plan, account):
             items.append(self._item_from_finding(finding, fallback_check="listing_type"))
         hero_refs = getattr(plan, "hero_version_refs", None) or ()
-        if not hero_refs:
+        members = getattr(plan, "members", ())
+        fixed_bundle_plan = (
+            len(members) == 1
+            and getattr(members[0], "packaging_kind", None) == "fixed_bundle"
+        )
+        # Fixed bundles bind their own hero and detail media to the sale member;
+        # the platform Application preflight validates those immutable refs and
+        # their upload readiness. Ordinary listings still require SKU hero refs.
+        if not hero_refs and not fixed_bundle_plan:
             items.append(
                 PreflightItemResult(
                     ok=False, check="hero_version_selected", message="plan has no selected hero version"

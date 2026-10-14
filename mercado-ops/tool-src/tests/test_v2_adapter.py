@@ -962,6 +962,9 @@ class TestPreflight:
         )
         bundle_plan = default_plan(
             members=(bundle_member,),
+            # Fixed bundles bind their own hero/detail media on the member;
+            # the SKU-level hero-version list is intentionally empty.
+            hero_version_refs=(),
             account_config_snapshot={
                 "listing_type_id": "gold_pro",
                 "publishing_model": "user_product",
@@ -1145,6 +1148,37 @@ class TestPreflight:
         plan = default_plan(hero_version_refs=())
         adapter = make_adapter(_preflight_transport())
         result = adapter.preflight(FakeAccount(), plan)
+        assert not result.ok
+        assert any(item.check == "hero_version_selected" for item in result.items)
+
+    def test_empty_hero_versions_only_allowed_for_single_fixed_bundle_member(self) -> None:
+        bundle_member = FakePlanMember(
+            internal_sku=None,
+            variant_key=None,
+            price_clp=25990,
+            publish_quantity=1,
+            units_per_sale=2,
+            sale_identity="sale-pack-red",
+            packaging_kind="fixed_bundle",
+            components=(
+                {"internal_sku": "sku-red", "quantity": 1},
+                {"internal_sku": "sku-blue", "quantity": 1},
+            ),
+        )
+        ordinary_member = FakePlanMember(
+            internal_sku="sku-green",
+            variant_key="green",
+            price_clp=12000,
+            publish_quantity=1,
+        )
+        malformed_plan = default_plan(
+            members=(bundle_member, ordinary_member),
+            hero_version_refs=(),
+        )
+        adapter = make_adapter(_preflight_transport())
+
+        result = adapter.preflight(FakeAccount(), malformed_plan)
+
         assert not result.ok
         assert any(item.check == "hero_version_selected" for item in result.items)
 
