@@ -41,6 +41,18 @@ assert.equal(m.SIZE_MEASUREMENTS_PATH("product key"), "/api/v1/products/product%
 assert.deepEqual(m.normalizeSizeMeasurements(data).records, [record]);
 assert.equal(m.normalizeSizeMeasurements({{...data, records:"bad"}}), null);
 assert.equal(m.validateMeasurementRecords([record], "reason"), null);
+assert.equal(m.customMeasurementDimension("Medida de espalda"), "medida_de_espalda");
+assert.equal(m.customMeasurementDimension("Espalda"), "espalda");
+assert.equal(m.customMeasurementDimension("!!!"), "");
+assert.deepEqual(m.COMMON_MEASUREMENTS.find((item) => item.dimension === "waist"),
+  {{dimension:"waist", label_es:"Cintura", label_zh:"腰围"}});
+assert.equal(m.measurementRecordHasArchivedSku(record, options), false);
+assert.equal(m.measurementRecordHasArchivedSku(record, [{{...options[0], active:false}}]), true);
+assert.deepEqual(m.copyMeasurementRecordForActiveSku(record, "size-copy"),
+  {{...record, record_key:"size-copy", sku_refs:[]}});
+assert.equal(m.isKnownSizeMeasurementRejection(422, "sku_not_active_for_product"), true);
+assert.equal(m.isKnownSizeMeasurementRejection(503, "sku_not_active_for_product"), false);
+assert.match(m.sizeMeasurementError({{error:{{details:{{reason:"sku_not_active_for_product"}}}}}}), /复制为新活动 SKU 记录/);
 assert.match(m.validateMeasurementRecords([{{...record, sku_refs:[]}}], "reason"), /缺少 SKU/);
 assert.match(m.validateMeasurementRecords([{{...record, size_label:" "}}], "reason"), /缺少尺码/);
 assert.match(m.validateMeasurementRecords([{{...record, values:[]}}], "reason"), /至少需要一项测量/);
@@ -75,9 +87,15 @@ def test_template_and_submission_recovery_contract() -> None:
     source = JS.read_text(encoding="utf-8")
     template = TEMPLATE.read_text(encoding="utf-8")
     assert 'data-size-measurements-card' in template
-    assert 'size_measurements.js?v=20261014-measurements' in template
+    assert 'size_measurements.js?v=20261014-measurements-r2' in template
     assert all(label in template for label in ("人体围度", "衣物成品尺寸", "衣物平铺尺寸"))
     assert 'X-CSRF-Token' in source and 'Idempotency-Key' in source
     assert 'pending ||= {body:' in source
     assert 'fetch(path' in source and 'window.location' not in source
     assert '无法确认保存结果' in source and 'revision_conflict' in source
+    assert '维度标识' not in source
+    assert 'data-dimension-select' in source
+    assert '自定义测量名称（西语）' in source
+    assert '历史 SKU 记录（只读）' in source
+    assert '复制为新活动 SKU 记录' in source
+    assert 'sku_not_active_for_product' in source

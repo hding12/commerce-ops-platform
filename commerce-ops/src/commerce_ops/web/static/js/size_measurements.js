@@ -9,6 +9,24 @@ const DECIMAL_RE = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
 const TYPES = new Map([
   ["body", "人体围度"], ["garment", "衣物成品尺寸"], ["flat", "衣物平铺尺寸"],
 ]);
+export const COMMON_MEASUREMENTS = Object.freeze([
+  {dimension: "bust", label_es: "Pecho", label_zh: "胸围"},
+  {dimension: "waist", label_es: "Cintura", label_zh: "腰围"},
+  {dimension: "hip", label_es: "Cadera", label_zh: "臀围"},
+  {dimension: "shoulder", label_es: "Hombro", label_zh: "肩宽"},
+  {dimension: "length", label_es: "Largo", label_zh: "衣长"},
+  {dimension: "sleeve_length", label_es: "Largo de manga", label_zh: "袖长"},
+  {dimension: "inseam", label_es: "Entrepierna", label_zh: "内侧裤长"},
+  {dimension: "outseam", label_es: "Largo exterior", label_zh: "外侧裤长"},
+  {dimension: "chest", label_es: "Pecho", label_zh: "胸宽"},
+  {dimension: "neck", label_es: "Cuello", label_zh: "领围"},
+  {dimension: "armhole", label_es: "Sisa", label_zh: "袖窿"},
+  {dimension: "thigh", label_es: "Muslo", label_zh: "大腿围"},
+  {dimension: "rise", label_es: "Tiro", label_zh: "裤裆"},
+  {dimension: "hem", label_es: "Bajo", label_zh: "下摆"},
+  {dimension: "width", label_es: "Ancho", label_zh: "宽度"},
+]);
+const COMMON_BY_DIMENSION = new Map(COMMON_MEASUREMENTS.map((item) => [item.dimension, item]));
 const UNITS = new Set(["cm", "mm", "in"]);
 const compareDecimals = (left, right) => {
   const [leftWhole, leftFraction = ""] = left.split(".");
@@ -22,10 +40,31 @@ const compareDecimals = (left, right) => {
 };
 const KNOWN_REJECTIONS = new Set([
   "required", "invalid_type", "invalid_records", "invalid_value", "out_of_range",
+  "sku_not_active_for_product",
   "revision_conflict", "revision_chain_mismatch", "size_measurements_conflict",
   "product_write_required", "maintenance_read_only", "duplicate_idempotency_key",
   "duplicate_mutation_id", "change_reason",
 ]);
+
+export function customMeasurementDimension(label) {
+  let key = String(label || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
+  if (/^[0-9]/.test(key)) key = `custom_${key}`.slice(0, 64);
+  return /^[a-z][a-z0-9_]{0,63}$/.test(key) ? key : "";
+}
+
+export function measurementRecordHasArchivedSku(record, skuOptions) {
+  const active = new Set((skuOptions || []).filter((item) => item.active).map((item) => item.internal_sku));
+  return (record?.sku_refs || []).some((sku) => !active.has(sku));
+}
+
+export function copyMeasurementRecordForActiveSku(record, newRecordKey) {
+  return {...structuredClone(record), record_key: newRecordKey, sku_refs: []};
+}
+
+export function isKnownSizeMeasurementRejection(status, reason) {
+  return status >= 400 && status < 500 && KNOWN_REJECTIONS.has(reason);
+}
 
 export function normalizeSizeMeasurements(data) {
   if (!data || typeof data.revision_id !== "string" || !data.revision_id
@@ -157,6 +196,7 @@ export function sizeMeasurementError(payload) {
     product_write_required: "当前账号没有编辑商品的权限。",
     maintenance_read_only: "系统暂为只读，请联系管理员开启写入。",
     change_reason: "请填写修改理由。",
+    sku_not_active_for_product: "所选 SKU 已不再启用。请获取最新版本后复制为新活动 SKU 记录；当前输入已保留。",
   };
   return messages[reason] || "尺码与测量保存失败，输入已保留。请检查后重试。";
 }
@@ -176,7 +216,7 @@ async function request(path, {method = "GET", body, key} = {}) {
   catch { const error = new Error("无法确认保存结果，请使用相同内容重试。"); error.kind = "unknown"; throw error; }
   if (!response.ok || payload?.error) {
     const reason = payload?.error?.details?.reason || "";
-    const known = response.status >= 400 && response.status < 500 && KNOWN_REJECTIONS.has(reason);
+    const known = isKnownSizeMeasurementRejection(response.status, reason);
     const error = new Error(sizeMeasurementError(payload));
     error.kind = known ? "known" : "unknown";
     error.reason = reason;
@@ -232,13 +272,22 @@ export function initSizeMeasurements() {
     ];
     const skuRefs = originalRefs.filter((sku) => historic.includes(sku) || selectedRefs.has(sku));
     for (const sku of activeRefs) if (!skuRefs.includes(sku)) skuRefs.push(sku);
-    const values = Array.from(row.querySelectorAll("[data-measurement-value]")).map((line) => ({
-      dimension: line.querySelector("[data-dimension]").value.trim(),
-      label_es: line.querySelector("[data-label-es]").value.trim(),
-      unit: line.querySelector("[data-unit]").value,
-      minimum: line.querySelector("[data-minimum]").value.trim(),
-      maximum: line.querySelector("[data-maximum]").value.trim(),
-    }));
+    const values = Array.from(row.querySelectorAll("[data-measurement-value]")).map((line) => {
+      const choice = line.querySelector("[data-dimension-select]").value;
+      const common = COMMON_BY_DIMENSION.get(choice);
+      const customLabel = line.querySelector("[data-custom-label-es]")?.value.trim() || "";
+      const originalDimension = line.dataset.originalDimension || "";
+      const originalLabel = line.dataset.originalLabelEs || "";
+      const preserveUnknown = choice === "__custom__" && !COMMON_BY_DIMENSION.has(originalDimension)
+        && customLabel === originalLabel;
+      return {
+        dimension: common?.dimension || (preserveUnknown ? originalDimension : customMeasurementDimension(customLabel)),
+        label_es: common?.label_es || customLabel,
+        unit: line.querySelector("[data-unit]").value,
+        minimum: line.querySelector("[data-minimum]").value.trim(),
+        maximum: line.querySelector("[data-maximum]").value.trim(),
+      };
+    });
     return {record_key: row.dataset.recordKey, sku_refs: skuRefs,
       size_label: row.querySelector("[data-size-label]").value.trim(),
       measurement_type: row.querySelector("[data-measurement-type]").value, values};
@@ -249,17 +298,49 @@ export function initSizeMeasurements() {
     record.values.forEach((value) => {
       const line = el("div", undefined, "size-measurement-value");
       line.dataset.measurementValue = "";
+      line.dataset.originalDimension = value.dimension;
+      line.dataset.originalLabelEs = value.label_es;
       const addInput = (labelText, attr, valueText, type = "text") => {
         const label = el("label", undefined, "size-measurement-field");
         label.append(el("span", labelText));
         const input = el("input"); input.type = type; input.dataset[attr] = ""; input.value = valueText;
-        input.maxLength = attr === "dimension" ? 64 : attr === "labelEs" ? 120 : 24;
+        input.maxLength = attr === "customLabelEs" ? 120 : 24;
         if (attr === "minimum" || attr === "maximum") input.inputMode = "decimal";
         if (!editable) input.disabled = true;
         label.append(input); line.append(label);
       };
-      addInput("维度标识", "dimension", value.dimension);
-      addInput("西语测量名", "labelEs", value.label_es);
+      const dimensionLabel = el("label", undefined, "size-measurement-field");
+      dimensionLabel.append(el("span", "测量项"));
+      const dimensionSelect = el("select"); dimensionSelect.dataset.dimensionSelect = "";
+      const placeholder = el("option", "选择测量项"); placeholder.value = ""; placeholder.selected = value.dimension === "";
+      dimensionSelect.append(placeholder);
+      for (const item of COMMON_MEASUREMENTS) {
+        const option = el("option", `${item.label_zh}（${item.label_es}）`);
+        option.value = item.dimension; option.selected = item.dimension === value.dimension;
+        dimensionSelect.append(option);
+      }
+      const knownDimension = COMMON_BY_DIMENSION.has(value.dimension);
+      const customOption = el("option", knownDimension ? "自定义西语名称…" : "自定义/历史测量项（西语）");
+      customOption.value = "__custom__"; customOption.selected = value.dimension !== "" && !knownDimension;
+      dimensionSelect.append(customOption);
+      if (!editable) dimensionSelect.disabled = true;
+      dimensionLabel.append(dimensionSelect); line.append(dimensionLabel);
+      const customLabel = el("label", undefined, "size-measurement-field size-measurement-custom-label");
+      customLabel.append(el("span", "自定义测量名称（西语）"));
+      const customInput = el("input"); customInput.type = "text"; customInput.maxLength = 120;
+      customInput.dataset.customLabelEs = ""; customInput.value = value.label_es;
+      if (!editable) customInput.disabled = true;
+      customLabel.append(customInput); line.append(customLabel);
+      const commonLabel = el("span", `${value.label_es}（西语名称）`, "size-measurement-common-label");
+      commonLabel.hidden = !knownDimension; line.append(commonLabel);
+      const syncDimensionInput = () => {
+        const isCustom = dimensionSelect.value === "__custom__";
+        customLabel.hidden = !isCustom;
+        commonLabel.hidden = isCustom;
+        if (!isCustom) customInput.value = COMMON_BY_DIMENSION.get(dimensionSelect.value)?.label_es || "";
+      };
+      dimensionSelect.addEventListener("change", syncDimensionInput);
+      syncDimensionInput();
       const unitLabel = el("label", undefined, "size-measurement-field");
       unitLabel.append(el("span", "单位"));
       const unit = el("select"); unit.dataset.unit = "";
@@ -292,9 +373,9 @@ export function initSizeMeasurements() {
       row.dataset.originalRefs = JSON.stringify(record.sku_refs);
       const head = el("div", undefined, "size-measurement-record-head");
       head.append(el("h4", record.size_label || "新尺码记录"));
-      if (historic.length) head.append(el("span", "包含归档 SKU；原引用会保留", "badge badge-neutral"));
+      if (historic.length) head.append(el("span", "历史 SKU 记录（只读）", "badge badge-neutral"));
       row.append(head);
-      const editable = canWrite && !busy && !pending && !loading;
+      const editable = canWrite && historic.length === 0 && !busy && !pending && !loading;
       const skuWrap = el("label", undefined, "size-measurement-field size-measurement-skus");
       skuWrap.append(el("span", "关联活动 SKU（可多选）"));
       const select = el("select"); select.multiple = true; select.dataset.skuSelect = "";
@@ -310,9 +391,14 @@ export function initSizeMeasurements() {
       const typeSelect = el("select"); typeSelect.dataset.measurementType = "";
       for (const [typeValue, label] of TYPES) { const option = el("option", label); option.value = typeValue; option.selected = typeValue === record.measurement_type; typeSelect.append(option); }
       typeSelect.disabled = !editable; typeLabel.append(typeSelect); fields.append(typeLabel); row.append(fields);
-      if (historic.length) row.append(el("p", historic.map((sku) => labels.get(sku) || `${sku} · 历史引用`).join("；"), "hint muted"));
+      if (historic.length) {
+        row.append(el("p", `${historic.map((sku) => labels.get(sku) || `${sku} · 历史引用`).join("；")}。该记录只读；如需继续维护，请复制为新记录并选择活动 SKU。`, "hint muted"));
+      }
       renderValues(record, row, editable);
       if (editable) row.append(button("删除尺码记录", "remove-record", "button button-ghost"));
+      else if (canWrite && historic.length && !busy && !pending && !loading) {
+        row.append(button("复制为新活动 SKU 记录", "copy-record", "button button-ghost"));
+      }
       recordsNode.append(row);
     }
   };
@@ -368,6 +454,9 @@ export function initSizeMeasurements() {
     const key = row?.dataset.recordKey;
     const record = drafts.find((item) => item.record_key === key);
     if (action === "remove-record") drafts = drafts.filter((item) => item.record_key !== key);
+    if (action === "copy-record" && record && measurementRecordHasArchivedSku(record, data?.sku_options)) {
+      drafts.push(copyMeasurementRecordForActiveSku(record, `size-${createSubmissionKey()}`));
+    }
     if (action === "add-value" && record) record.values.push({dimension: "", label_es: "", unit: "cm", minimum: "", maximum: ""});
     if (action === "remove-value" && record) {
       const index = Array.from(row.querySelectorAll("[data-measurement-value]")).indexOf(event.target.closest("[data-measurement-value]"));
@@ -419,7 +508,7 @@ export function initSizeMeasurements() {
     } catch (error) {
       if (error?.kind === "known") {
         pending = null;
-        if (["revision_conflict", "revision_chain_mismatch", "size_measurements_conflict"].includes(error.reason)) {
+        if (["revision_conflict", "revision_chain_mismatch", "size_measurements_conflict", "sku_not_active_for_product"].includes(error.reason)) {
           needsRefresh = true;
           if (refreshButton) refreshButton.hidden = false;
         }

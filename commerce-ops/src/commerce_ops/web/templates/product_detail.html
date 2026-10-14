@@ -2,7 +2,7 @@
 
 {% block title %}{% if view == 'styles' %}款式与变体{% elif view == 'channels' %}渠道链接与状态{% elif view == 'sales-packaging' %}销售包装{% else %}商品资料{% endif %} · {% if detail %}{{ detail.name }}{% else %}商品{% endif %}{% endblock %}
 {% block styles %}
-  <link rel="stylesheet" href="/static/css/catalog.css?v=20261014-size-measurements" />
+  <link rel="stylesheet" href="/static/css/catalog.css?v=20261014-size-measurements-r2" />
   <link rel="stylesheet" href="/static/css/structure_editor.css" />
   {% if view == 'channels' %}<link rel="stylesheet" href="/static/css/product_channels.css" />{% endif %}
   {% if view == 'sales-packaging' %}<link rel="stylesheet" href="/static/css/sales_packaging.css?v=sales-packaging-v2" />{% endif %}
@@ -602,7 +602,7 @@
   {% endif %}
   {% if view == 'profile' %}
   <script type="module" src="/static/js/source_description.js"></script>
-  <script type="module" src="/static/js/size_measurements.js?v=20261014-measurements"></script>
+  <script type="module" src="/static/js/size_measurements.js?v=20261014-measurements-r2"></script>
   <script type="module" src="/static/js/product_management.js"></script>
   <script type="module" src="/static/js/catalog_classification.js?v=20261003-taxonomy-ui"></script>
   {% endif %}

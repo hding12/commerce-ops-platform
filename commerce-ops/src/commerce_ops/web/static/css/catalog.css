@@ -183,6 +183,9 @@
 .product-name a { color: inherit; text-decoration: none; }
 .product-name a:hover { text-decoration: underline; }
 .product-key { margin: 0; color: var(--muted); font-size: 0.82em; word-break: break-all; }
+.size-measurement-common-label { align-self: end; padding: 10px 0; color: var(--muted); font-size: 0.9em; }
+.size-measurement-custom-label[hidden],
+.size-measurement-common-label[hidden] { display: none !important; }
 .product-stats,
 .stat-list,
 .identity-stats {
