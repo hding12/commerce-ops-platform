@@ -337,7 +337,10 @@ export function initSizeMeasurements() {
         const isCustom = dimensionSelect.value === "__custom__";
         customLabel.hidden = !isCustom;
         commonLabel.hidden = isCustom;
-        if (!isCustom) customInput.value = COMMON_BY_DIMENSION.get(dimensionSelect.value)?.label_es || "";
+        if (!isCustom) {
+          customInput.value = COMMON_BY_DIMENSION.get(dimensionSelect.value)?.label_es || "";
+          commonLabel.textContent = customInput.value ? `${customInput.value}（西语名称）` : "";
+        }
       };
       dimensionSelect.addEventListener("change", syncDimensionInput);
       syncDimensionInput();
