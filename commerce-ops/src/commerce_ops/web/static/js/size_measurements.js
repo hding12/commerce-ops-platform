@@ -249,6 +249,10 @@ export function initSizeMeasurements() {
   const addButton = card.querySelector("[data-size-measurements-add]");
   const saveButton = card.querySelector("[data-size-measurements-save]");
   const refreshButton = card.querySelector("[data-size-measurements-refresh]");
+  const confirmationNode = card.querySelector("[data-size-measurements-confirmation]");
+  const confirmationText = card.querySelector("[data-size-measurements-confirmation-text]");
+  const confirmButton = card.querySelector("[data-size-measurements-confirm]");
+  const cancelConfirmationButton = card.querySelector("[data-size-measurements-cancel-confirmation]");
   const reasonInput = card.querySelector("[data-size-measurements-reason]");
   let data = null;
   let drafts = [];
@@ -258,6 +262,7 @@ export function initSizeMeasurements() {
   let needsRefresh = false;
   let rebaseConflicts = 0;
   let pending = null;
+  let confirmation = null;
   const path = SIZE_MEASUREMENTS_PATH(productKey);
 
   const getDraftsFromDom = () => Array.from(recordsNode.querySelectorAll("[data-measurement-record]")).map((row) => {
@@ -363,6 +368,20 @@ export function initSizeMeasurements() {
 
   const render = () => {
     recordsNode.replaceChildren();
+    if (confirmationNode) confirmationNode.hidden = confirmation === null;
+    if (confirmationText && confirmation) {
+      confirmationText.textContent = confirmation.message;
+    }
+    if (saveButton) {
+      saveButton.hidden = confirmation !== null;
+      saveButton.textContent = pending ? "重试同一保存请求" : "确认并保存";
+      saveButton.disabled = !data || busy || loading;
+    }
+    if (confirmButton) confirmButton.disabled = !confirmation || busy || loading;
+    if (cancelConfirmationButton) cancelConfirmationButton.disabled = !confirmation || busy || loading;
+    if (refreshButton) refreshButton.disabled = !data || pending !== null || confirmation !== null || busy || loading;
+    if (addButton) addButton.disabled = !data || busy || pending !== null || loading || confirmation !== null;
+    if (reasonInput) reasonInput.readOnly = busy || pending !== null || confirmation !== null;
     if (!data) return;
     const activeOptions = data.sku_options.filter((item) => item.active);
     const labels = new Map(data.sku_options.map((item) => [item.internal_sku,
@@ -378,7 +397,7 @@ export function initSizeMeasurements() {
       head.append(el("h4", record.size_label || "新尺码记录"));
       if (historic.length) head.append(el("span", "历史 SKU 记录（只读）", "badge badge-neutral"));
       row.append(head);
-      const editable = canWrite && historic.length === 0 && !busy && !pending && !loading;
+      const editable = canWrite && historic.length === 0 && !busy && !pending && !loading && confirmation === null;
       const skuWrap = el("label", undefined, "size-measurement-field size-measurement-skus");
       skuWrap.append(el("span", "关联活动 SKU（可多选）"));
       const select = el("select"); select.multiple = true; select.dataset.skuSelect = "";
@@ -469,7 +488,7 @@ export function initSizeMeasurements() {
   });
 
   refreshButton?.addEventListener("click", async () => {
-    if (pending || busy) return;
+    if (pending || confirmation || busy) return;
     drafts = getDraftsFromDom();
     const refreshed = await load({keepDrafts: true, rebase: true});
     if (refreshed) status.textContent = rebaseConflicts
@@ -477,19 +496,8 @@ export function initSizeMeasurements() {
       : "已获取最新版本；当前输入已与新版本合并并保留，请确认后重新保存。";
   });
 
-  saveButton?.addEventListener("click", async () => {
-    if (!canWrite || busy || loading || !data) return;
-    if (needsRefresh) { status.textContent = "请先获取最新版本；当前输入已保留。"; return; }
-    const records = getDraftsFromDom();
-    const reason = reasonInput?.value || "";
-    const validation = validateMeasurementRecords(records, reason);
-    if (validation) { status.textContent = validation; return; }
-    const confirmMessage = rebaseConflicts
-      ? `确认保存 ${records.length} 条记录？${rebaseConflicts} 条记录存在并发改动，保存将采用当前表单内容。`
-      : `确认保存 ${records.length} 条尺码测量记录？`;
-    if (!globalThis.confirm?.(confirmMessage)) return;
-    drafts = records;
-    pending ||= {body: {expected_revision_id: data.revision_id, records, change_reason: reason.trim()}, key: createSubmissionKey()};
+  const submitPending = async () => {
+    if (!pending || busy || loading) return;
     busy = true; saveButton.disabled = true; if (addButton) addButton.disabled = true;
     if (reasonInput) reasonInput.readOnly = true;
     status.textContent = "正在保存尺码与测量记录…请勿重复编辑。";
@@ -528,6 +536,43 @@ export function initSizeMeasurements() {
       if (reasonInput && !pending) reasonInput.readOnly = false;
       render();
     }
+  };
+
+  saveButton?.addEventListener("click", () => {
+    if (!canWrite || busy || loading || !data) return;
+    if (pending) { void submitPending(); return; }
+    if (needsRefresh) { status.textContent = "请先获取最新版本；当前输入已保留。"; return; }
+    const records = getDraftsFromDom();
+    const reason = reasonInput?.value || "";
+    const validation = validateMeasurementRecords(records, reason);
+    if (validation) { status.textContent = validation; return; }
+    drafts = structuredClone(records);
+    const message = rebaseConflicts
+      ? `将保存 ${records.length} 条记录；其中 ${rebaseConflicts} 条存在并发改动，继续后会以当前表单内容覆盖这些改动。`
+      : `将保存 ${records.length} 条尺码测量记录。`;
+    confirmation = {records: structuredClone(records), reason: reason.trim(), message};
+    render();
+    status.textContent = "请核对保存内容并在下方确认，或返回编辑。";
+  });
+
+  confirmButton?.addEventListener("click", () => {
+    if (!confirmation || busy || loading || pending || !data) return;
+    pending ||= {body: {
+      expected_revision_id: data.revision_id,
+      records: structuredClone(confirmation.records),
+      change_reason: confirmation.reason,
+    }, key: createSubmissionKey()};
+    drafts = structuredClone(confirmation.records);
+    confirmation = null;
+    render();
+    void submitPending();
+  });
+
+  cancelConfirmationButton?.addEventListener("click", () => {
+    if (!confirmation || busy || loading) return;
+    confirmation = null;
+    render();
+    status.textContent = "已返回编辑；尚未保存。";
   });
 
   load();

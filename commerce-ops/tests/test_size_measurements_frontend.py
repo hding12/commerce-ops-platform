@@ -87,7 +87,7 @@ def test_template_and_submission_recovery_contract() -> None:
     source = JS.read_text(encoding="utf-8")
     template = TEMPLATE.read_text(encoding="utf-8")
     assert 'data-size-measurements-card' in template
-    assert 'size_measurements.js?v=20261014-measurements-r2' in template
+    assert 'size_measurements.js?v=20261014-measurements-r3' in template
     assert all(label in template for label in ("人体围度", "衣物成品尺寸", "衣物平铺尺寸"))
     assert 'X-CSRF-Token' in source and 'Idempotency-Key' in source
     assert 'pending ||= {body:' in source
@@ -99,3 +99,8 @@ def test_template_and_submission_recovery_contract() -> None:
     assert '历史 SKU 记录（只读）' in source
     assert '复制为新活动 SKU 记录' in source
     assert 'sku_not_active_for_product' in source
+    assert 'globalThis.confirm' not in source
+    assert 'data-size-measurements-confirmation' in template
+    assert 'data-size-measurements-confirm' in template
+    assert 'data-size-measurements-cancel-confirmation' in template
+    assert 'pending ||= {body:' in source

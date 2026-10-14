@@ -186,6 +186,8 @@
 .size-measurement-common-label { align-self: end; padding: 10px 0; color: var(--muted); font-size: 0.9em; }
 .size-measurement-custom-label[hidden],
 .size-measurement-common-label[hidden] { display: none !important; }
+.size-measurements-confirmation { padding: var(--space-2); border: 1px solid var(--primary); border-radius: var(--radius-sm); background: var(--primary-soft); }
+.size-measurements-confirmation p { margin: 0 0 var(--space-2); }
 .product-stats,
 .stat-list,
 .identity-stats {
