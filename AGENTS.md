@@ -119,6 +119,10 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 - Web 改动仍必须做真实浏览器主链路验收，但不要求穷举所有视觉组合；优先覆盖用户可完成任务、错误可理解、刷新后状态正确。
 - 文档保持能实施和能运维的最小充分说明，不为普通内部实现重复撰写长篇报告。
 
+## Impeccable 交互优化（项目 skill）
+
+现有页面的可用性、层级、提示、加载/错误状态和引导优化，按需使用 [.agents/skills/impeccable/SKILL.md](.agents/skills/impeccable/SKILL.md)，仅加载对应 playbook；审查默认只读。保留现有视觉与业务约束，不安装/运行上游引擎、hooks 或注入脚本。新页面设计仍按既有 ui-ux-pro-max / frontend-design 规则；Ponytail 约束实施范围，真实浏览器负责交互验收。
+
 ## Ponytail 研发补充（项目适配版）
 
 代码实施、缺陷修复和补丁审查开始前，按需读取 [Ponytail 研发规则](agent-control/ponytail.md) 的对应部分；同一任务未变化时不重复读取。纯查询、运营操作和文档小修无需加载。此规则通过仓库文档生效，不依赖全局插件、斜杠命令或常驻 hooks；委派时只传对应规则与任务合同。现有架构、权限、隔离和分层验收要求保持优先，不以精简为由削减必要业务状态或测试。

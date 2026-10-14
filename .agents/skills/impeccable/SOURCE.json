@@ -1,0 +1,61 @@
+{
+  "repository": "https://github.com/pbakaus/impeccable",
+  "commit": "2f98774f86bc05563876643db37e6c37c322850f",
+  "upstream_version": "4.5.2",
+  "profile": "commerce-ops-prompt-only",
+  "files": {
+    "reference/critique.md": {
+      "upstream_sha256": "cb8caddbb3919e5bf7f252143b519fb16db28a244642d937b186cb89962d9201",
+      "installed_sha256": "1b69556089ee73db2df3252c10b32d91bf757bf366cb6fcfb7fa93f45e1dbe62"
+    },
+    "reference/audit.md": {
+      "upstream_sha256": "41764be7bf974b95ee469f11c496714b4b3cf2ba594c0b8f838a0742680229a9",
+      "installed_sha256": "a04dab1050110ca1a6f8eb1d95836b2a275c7e08f96edb53475663a7b4020c83"
+    },
+    "reference/distill.md": {
+      "upstream_sha256": "ea8432c90c30ecb0426662a681ead5c0941113079704e1a766cda09e85b15b4f",
+      "installed_sha256": "2fa902034c22f092ec921a9e7bf5b57f0898b2ba2b6422377200c8f8abf51308"
+    },
+    "reference/clarify.md": {
+      "upstream_sha256": "173dd66abe65633910dcb04a51f40d6ff2a793f87088f022a02fc4cad24dd133",
+      "installed_sha256": "eeb9a961cc2207252476cb1877b91294051087469e7e5e2211f751d6aaea1487"
+    },
+    "reference/harden.md": {
+      "upstream_sha256": "16ba7fca1973c5faf53dd2ca523559129c0fe9e5f8d50b645f527afa78186cd2",
+      "installed_sha256": "0edac85df5772e40378961708ef9186ece4bdd840df1dce240799c9af989c0b3"
+    },
+    "reference/onboard.md": {
+      "upstream_sha256": "ef2dde00030580ed2765cbf7be9b2ea4a6f64cb915b804fd6f6abcf38051c7b9",
+      "installed_sha256": "0fde251e064debb0a76325f4cd448e2ed63624d159d14d216dbd8433091e8720"
+    },
+    "reference/operate.md": {
+      "upstream_sha256": "a9d2203acd45ca33a13d5c68b02b23ed512425ac15f0e8438318ed124b43729d",
+      "installed_sha256": "9ee2ea7a1b8145dbba33dd046e4e9b4866296715bef010235c41893f330e9269"
+    }
+  },
+  "excluded": [
+    "scripts",
+    "agents",
+    "hooks",
+    "engine",
+    "browser injection"
+  ],
+  "changes": [
+    "Project SKILL.md replaces engine setup with direct playbook routing",
+    "Critique runtime orchestration replaced; heuristic reference retained",
+    "Audit uses code/browser evidence instead of detector",
+    "Uninstalled command referrals marked as topics",
+    "Operate missing craft-floor reference replaced with project constraints"
+  ],
+  "vetting": {
+    "date": "2026-10-15",
+    "scope": "Installed SKILL.md, seven reference documents, LICENSE and NOTICE; runtime components excluded",
+    "risk": "Medium: guidance may direct UI edits; authorization remains governed by project rules",
+    "verdict": "Approved project prompt-only profile; not an approval of upstream engine/hooks",
+    "network_at_runtime": "None required by installed profile",
+    "credential_access": "None",
+    "review": "Primary reviewed audit/distill/clarify/operate and adapted entry; bounded read-only reviewer read all 1407 lines of upstream critique/harden/onboard; primary reviewed resulting adaptations",
+    "stars_downloads": "Not used as trust evidence",
+    "verification": "File allowlist, no scripts/symlinks, local links and installed content hashes checked"
+  }
+}
