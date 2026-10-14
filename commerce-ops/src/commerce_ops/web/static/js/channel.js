@@ -473,6 +473,12 @@ export function applicableHistoricalVariationAttributes(values = {}, schema = []
   ));
 }
 
+export function defaultVariationDimsForSchema(schema = []) {
+  return (Array.isArray(schema) ? schema : [])
+    .filter((attribute) => attribute && attribute.read_only !== true && attribute.allow_variations === true)
+    .map((attribute) => attribute.attribute_id);
+}
+
 /** Only adjust known packaging quantity phrases; arbitrary numbers remain untouched. */
 export function adjustPublishedText(text, fromUnits, toUnits) {
   const original = String(text || "");
@@ -1616,10 +1622,12 @@ export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
  * 预填的属性 id 列表（下一次预填可重算，人工值不在其中）。
  */
 export function prefillChannelAttributes({
-  schema, existing, auto, mode, facts, productKey, skip,
+  schema, existing, sources: existingSources, auto, mode, facts, productKey, skip,
 } = {}) {
   const attrs = Array.isArray(schema) ? schema : [];
   const previous = existing && typeof existing === "object" ? existing : {};
+  const hasSourceMap = existingSources && typeof existingSources === "object";
+  const previousSources = hasSourceMap ? existingSources : {};
   const autoSet = new Set(Array.isArray(auto) ? auto : []);
   const skipSet = new Set(Array.isArray(skip) ? skip.map(String) : []);
   const values = {};
@@ -1632,9 +1640,15 @@ export function prefillChannelAttributes({
     if (skipSet.has(id)) continue;
     const hasPrevious = Object.prototype.hasOwnProperty.call(previous, id);
     if (hasPrevious && !autoSet.has(id)) {
-      values[id] = typeof previous[id] === "string" ? previous[id] : "";
-      sources[id] = "manual";
-      continue;
+      const priorValue = typeof previous[id] === "string" ? previous[id] : "";
+      const priorSource = previousSources[id];
+      if (!hasSourceMap || priorSource === "manual" || (priorSource && priorSource !== "missing"
+          && (priorValue.trim() || priorSource === "published_listing"))
+          || (!priorSource && priorValue.trim())) {
+        values[id] = priorValue;
+        sources[id] = priorSource || "manual";
+        continue;
+      }
     }
     const result = attributePrefillValue(attr, { mode, facts, productKey });
     values[id] = result.value;
@@ -4161,6 +4175,7 @@ async function initPlanPage() {
   }
 
   function applyPackagingSelection(packaging, { resetValues = true } = {}) {
+    const wasFixedBundle = isFixedBundle();
     state.packagingId = packaging?.packaging_id || null;
     state.packagingVersion = packaging?.version ?? null;
     state.packagingKind = packaging?.kind || null;
@@ -4187,6 +4202,8 @@ async function initPlanPage() {
           delete state.attributes.SIZE_GRID_ID;
           delete state.attributeSources.SIZE_GRID_ID;
         }
+      } else if (wasFixedBundle && usesSkuAttributes()) {
+        state.variationDims = defaultVariationDimsForSchema(state.categorySchema);
       }
       state.heroRef = fixedBundle ? "" : (packaging?.hero_version_id || "");
       state.mediaPrep = null;
@@ -4217,6 +4234,9 @@ async function initPlanPage() {
     if (packagingId && !packaging) { setNotice("所选销售包装已停用或更新，请刷新页面后重选。", "editor"); return; }
     if ((packaging?.packaging_id || null) === state.packagingId) return;
     ++publishingContextRequest;
+    // Packaging changes can replace the bound hero and therefore invalidate an
+    // in-flight evidence preview; clear its busy state before navigation unlocks.
+    invalidateOptionalAi();
     clearPublishedPrefill();
     applyPackagingSelection(packaging);
     const source = publishedSources().find((item) => item.plan.plan_id === state.publishingSourceId);
@@ -6272,6 +6292,7 @@ async function initPlanPage() {
     const result = prefillChannelAttributes({
       schema: state.categorySchema,
       existing: state.attributes,
+      sources: state.attributeSources,
       auto: Array.from(state.autoAttributes),
       mode: isUserProduct() ? "one_listing_with_variations" : state.modeValue,
       facts,

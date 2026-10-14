@@ -114,6 +114,22 @@ out.env = {
 };
 
 out.publishingEntry = {
+  sourcesSurvivePrefill: m.prefillChannelAttributes({
+    schema: [
+      {attribute_id: "MATERIAL", domain: null},
+      {attribute_id: "SIZE_GRID_ID", domain: null},
+      {attribute_id: "BRAND", domain: ["ACME"]},
+    ],
+    existing: {MATERIAL: "Seda", SIZE_GRID_ID: "", BRAND: ""},
+    sources: {MATERIAL: "published_listing", SIZE_GRID_ID: "missing", BRAND: "manual"},
+    auto: [], mode: "one_listing_per_sku", facts: {material: "Lana", marca: "ACME"}, productKey: "prod-1",
+  }),
+  restoredVariationDims: m.defaultVariationDimsForSchema([
+    {attribute_id: "COLOR", allow_variations: true},
+    {attribute_id: "SIZE", allow_variations: true},
+    {attribute_id: "BRAND", allow_variations: false},
+    {attribute_id: "READONLY", allow_variations: true, read_only: true},
+  ]),
   dedupedSources: m.publishedSourceRows({sources: [
     {plan: {plan_id: "p1", status: "confirmed", content: {}, frozen_payload: {}}, listing: {external_listing_id: "a", created_at: "2026-01-02"}},
     {plan: {plan_id: "p1", status: "confirmed", content: {}, frozen_payload: {}}, listing: {external_listing_id: "b", created_at: "2026-01-01"}},
@@ -382,6 +398,12 @@ def test_js_sources_and_semantic_labels(facts: dict[str, Any]) -> None:
 
 def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dict[str, Any]) -> None:
     entry = facts["publishingEntry"]
+    assert entry["sourcesSurvivePrefill"] == {
+        "values": {"MATERIAL": "Seda", "SIZE_GRID_ID": "", "BRAND": ""},
+        "sources": {"MATERIAL": "published_listing", "SIZE_GRID_ID": "missing", "BRAND": "manual"},
+        "auto": [],
+    }
+    assert entry["restoredVariationDims"] == ["COLOR", "SIZE"]
     assert entry["dedupedSources"] == ["p1"]  # 一计划多 Listing 只提供一次来源
     assert entry["uniqueSingleCategory"] == ["CAT-SINGLE"]
     assert entry["imageBindings"] == ["hero-2", "", "hero-single", ""]
