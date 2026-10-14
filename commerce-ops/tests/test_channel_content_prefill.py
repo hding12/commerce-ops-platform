@@ -130,6 +130,29 @@ out.publishingEntry = {
     m.packagingHeroVersionId(null, "hero-single"),
     m.packagingHeroVersionId({kind: "fixed_bundle", hero_version_id: "wrong", hero_sha256: "a".repeat(64)}, "hero-single"),
   ],
+  fixedIdentity: [
+    m.sameFixedPackaging({packaging_id: "bundle-1", packaging_version: 2, members: [{components: [
+      {internal_sku: "SKU-A", quantity: 1}, {internal_sku: "SKU-B", quantity: 2},
+    ]}]}, {packaging_id: "bundle-1", version: 2, components: [
+      {internal_sku: "SKU-B", quantity: 2}, {internal_sku: "SKU-A", quantity: 1},
+    ]}),
+    m.sameFixedPackaging({packaging_id: "bundle-1", packaging_version: 2, members: [{components: [
+      {internal_sku: "SKU-A", quantity: 1}, {internal_sku: "SKU-B", quantity: 2},
+    ]}]}, {packaging_id: "bundle-1", version: 3, components: [
+      {internal_sku: "SKU-A", quantity: 1}, {internal_sku: "SKU-B", quantity: 2},
+    ]}),
+    m.sameFixedPackaging({packaging_id: "bundle-1", packaging_version: 2, members: [{components: [
+      {internal_sku: "SKU-A", quantity: 1}, {internal_sku: "SKU-B", quantity: 2},
+    ]}]}, {packaging_id: "bundle-1", version: 2, components: [
+      {internal_sku: "SKU-A", quantity: 3},
+    ]}),
+  ],
+  variationFields: m.applicableHistoricalVariationAttributes({
+    COLOR: "rojo", GTIN: "old-code", SIZE_GRID_ROW_ID: "grid:row-1", MODEL: "M-1",
+  }, [
+    {attribute_id: "COLOR", allow_variations: true},
+    {attribute_id: "MODEL", allow_variations: false},
+  ]),
   quantities: [
     m.adjustPublishedText("Pack de 2 unidades talla 2", 2, 3),
     m.adjustPublishedText("Medidas 20 x 30 cm; edad 2 años", 2, 3),
@@ -362,6 +385,8 @@ def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dic
     assert entry["dedupedSources"] == ["p1"]  # 一计划多 Listing 只提供一次来源
     assert entry["uniqueSingleCategory"] == ["CAT-SINGLE"]
     assert entry["imageBindings"] == ["hero-2", "", "hero-single", ""]
+    assert entry["fixedIdentity"] == [True, False, False]
+    assert entry["variationFields"] == {"COLOR": "rojo", "SIZE_GRID_ROW_ID": "grid:row-1"}
     assert entry["quantities"] == [
         {"text": "Pack de 3 unidades talla 2", "safe": True},
         {"text": "Medidas 20 x 30 cm; edad 2 años", "safe": False},

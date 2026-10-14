@@ -425,6 +425,7 @@ function zhLookup(map) {
 export const channelZh = zhLookup(CHANNEL_ZH);
 export const accountStatusZh = zhLookup(ACCOUNT_STATUS_ZH);
 export const lifecycleZh = zhLookup(LIFECYCLE_ZH);
+const PACKAGE_ID_ATTRIBUTES = new Set(["GTIN", "EAN", "UPC", "ISBN", "MPN", "PRODUCT_ID", "PRODUCT_IDENTIFIER", "ITEM_ID", "SELLER_SKU", "SALE_FORMAT", "UNITS_PER_PACK", "CERTIFICATION", "CERTIFICATION_NUMBER", "CERTIFICATE_NUMBER", "REGISTRATION_NUMBER"]);
 
 /** True historical source rows only; multiple listings from one plan are one source. */
 export function publishedSourceRows(context = {}) {
@@ -448,6 +449,28 @@ export function publishedCategoryIds(sources = [], packagingId = null) {
   const matching = sources.filter((source) => (source.plan.packaging_id || null) === (packagingId || null));
   const rows = matching.length ? matching : sources;
   return [...new Set(rows.map((source) => source.plan.content?.category_id).filter(Boolean))];
+}
+
+/** Fixed-bundle identity includes the exact immutable packaging version and composition. */
+export function sameFixedPackaging(plan, packaging) {
+  if (!plan || !packaging || plan.packaging_id !== packaging.packaging_id
+      || plan.packaging_version !== packaging.version) return false;
+  const signature = (rows) => (Array.isArray(rows) ? rows : []).map((row) =>
+    `${row.internal_sku || ""}\u0000${Number(row.quantity) || 0}`
+  ).sort().join("\u0001");
+  const planComponents = plan.members?.[0]?.components;
+  return signature(planComponents) !== "" && signature(planComponents) === signature(packaging.components);
+}
+
+/** Keep historical per-SKU values only for attributes the active schema permits as variations. */
+export function applicableHistoricalVariationAttributes(values = {}, schema = []) {
+  const allowed = new Set((Array.isArray(schema) ? schema : [])
+    .filter((attribute) => attribute?.allow_variations === true && attribute.read_only !== true)
+    .map((attribute) => attribute.attribute_id));
+  allowed.add("SIZE_GRID_ROW_ID");
+  return Object.fromEntries(Object.entries(values || {}).filter(([id]) =>
+    allowed.has(id) && !PACKAGE_ID_ATTRIBUTES.has(id)
+  ));
 }
 
 /** Only adjust known packaging quantity phrases; arbitrary numbers remain untouched. */
@@ -3805,7 +3828,6 @@ async function initPlanPage() {
     }
   }
 
-  const PACKAGE_ID_ATTRIBUTES = new Set(["GTIN", "EAN", "UPC", "ISBN", "MPN", "PRODUCT_ID", "PRODUCT_IDENTIFIER", "ITEM_ID", "SELLER_SKU", "SALE_FORMAT", "UNITS_PER_PACK", "CERTIFICATION", "CERTIFICATION_NUMBER", "CERTIFICATE_NUMBER", "REGISTRATION_NUMBER"]);
   async function applyPublishedSource(source, requestId = productSelectionRequest,
     contextRequest = ++publishingContextRequest) {
     if (!source?.plan?.content || !state.productLoaded) return;
@@ -3825,11 +3847,11 @@ async function initPlanPage() {
     const sourceUnits = Number(source.listing.members?.[0]?.units_per_sale
       || plan.members?.[0]?.units_per_sale || 1);
     const fixedBundle = isFixedBundle();
-    const sameFixedPackaging = fixedBundle && plan.packaging_id === state.packagingId;
+    const identicalFixedPackaging = fixedBundle && sameFixedPackaging(plan, selectedPackaging());
     const sourceFixed = plan.packaging_kind === "fixed_bundle"
       || plan.members?.some((member) => member.packaging_kind === "fixed_bundle");
     const fixedCompositionDiffers = (fixedBundle || sourceFixed)
-      && !(fixedBundle && sourceFixed && sameFixedPackaging);
+      && !(fixedBundle && sourceFixed && identicalFixedPackaging);
     const titleInput = $("plan-title-input");
     const descriptionInput = $("plan-description-input");
     let warning = "";
@@ -3844,15 +3866,7 @@ async function initPlanPage() {
       else warning = "历史标题含无法安全识别的包装数量，已保留商品资料标题，请人工核对。";
     }
     if (fixedCompositionDiffers) {
-      const baseDescription = state.productDraftBaseline?.description || "";
-      const composition = componentDescription(selectedPackaging());
-      if (descriptionInput && (descriptionInput.value === baseDescription
-          || descriptionInput.value === previous.description || !descriptionInput.value.trim())) {
-        const composed = `${baseDescription}${baseDescription ? " " : ""}Componentes: ${composition}.`;
-        descriptionInput.value = composed;
-        state.description = composed;
-        appliedDescription = composed;
-      }
+      appliedTitle = ""; appliedDescription = "";
       warning = "固定组合组成与历史发布资料不同，未复用历史标题/描述或组件尺码；请核对当前组合名称与说明。";
     } else if (canReplace(descriptionInput, "description")) {
       if (description.safe) { descriptionInput.value = description.text; state.description = description.text; appliedDescription = description.text; }
@@ -3891,7 +3905,9 @@ async function initPlanPage() {
     const mapped = {};
     if (!fixed) {
       for (const [sku, values] of Object.entries(content.variation_attributes || {})) {
-        if (currentSkus.has(sku)) mapped[sku] = { ...values };
+        if (currentSkus.has(sku)) {
+          mapped[sku] = applicableHistoricalVariationAttributes(values, state.categorySchema);
+        }
       }
     }
     const variationAttributes = { ...state.variationAttributes };
