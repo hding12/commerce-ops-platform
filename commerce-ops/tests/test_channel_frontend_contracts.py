@@ -1890,6 +1890,7 @@ def test_channel_js_csrf_recovery_preserves_input_without_reloading() -> None:
     assert 'method: "GET"' in refresh
     assert 'credentials: "same-origin"' in refresh
     assert 'cache: "no-store"' in refresh
+    assert 'redirect: "error"' in refresh
     assert 'document.querySelector(\'meta[name="csrf-token"]\')' in refresh
     assert "current.content = next.content;" in refresh
     assert "new URL(response.url || window.location.href, window.location.href)" in refresh

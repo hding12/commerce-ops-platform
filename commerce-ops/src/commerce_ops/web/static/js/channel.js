@@ -2224,6 +2224,7 @@ async function refreshCsrfToken() {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { "Accept": "text/html" },
     });
     if (!response.ok) return false;
