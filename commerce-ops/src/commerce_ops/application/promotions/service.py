@@ -1283,17 +1283,60 @@ class PromotionsService:
         ):
             return False
         if kind in {"SMART", "PRICE_MATCHING"}:
-            return all(
-                a.get(k) == row["promotion"].get(k)
-                for k in (
-                    "price",
-                    "original_price",
-                    "discount_percentage",
-                    "meli_percentage",
-                    "seller_percentage",
-                )
-                if k in row["promotion"]
-            )
+            expected = row["promotion"]
+
+            def decimal_value(value):
+                if isinstance(value, bool) or value is None:
+                    return None
+                try:
+                    number = Decimal(str(value))
+                except (InvalidOperation, TypeError, ValueError):
+                    return None
+                return number if number.is_finite() else None
+
+            # Reconciliation confirms the observed result only; it does not authorize
+            # changing the promotion or relaxing the strict pre-write quote check.
+            expected_price = decimal_value(expected.get("price"))
+            observed_price = decimal_value(a.get("price"))
+            if (
+                expected_price is None
+                or observed_price is None
+                or expected_price <= 0
+                or observed_price <= 0
+                or observed_price != expected_price
+            ):
+                return False
+
+            for key in ("original_price", "discount_percentage"):
+                if key in expected:
+                    expected_number = decimal_value(expected.get(key))
+                    observed_number = decimal_value(a.get(key))
+                    if (
+                        expected_number is None
+                        or observed_number is None
+                        or observed_number != expected_number
+                    ):
+                        return False
+
+            for key in ("meli_percentage", "seller_percentage"):
+                if key not in expected:
+                    continue
+                expected_number = decimal_value(expected.get(key))
+                observed_number = decimal_value(a.get(key))
+                if (
+                    expected_number is None
+                    or observed_number is None
+                    or not Decimal(0) <= expected_number <= Decimal(100)
+                    or not Decimal(0) <= observed_number <= Decimal(100)
+                ):
+                    return False
+                # Mercado Libre may improve its share or reduce the seller share
+                # after joining. Any movement against the seller stays UNKNOWN.
+                if key == "meli_percentage" and observed_number < expected_number:
+                    return False
+                if key == "seller_percentage" and observed_number > expected_number:
+                    return False
+            return True
         if kind == "VOLUME":
             return all(
                 a.get(k) == row["promotion"].get(k)

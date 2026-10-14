@@ -101,13 +101,31 @@ def test_complete_plan_roundtrip_uses_official_response_shapes(tmp_path,kind,par
     assert duplicate['rows'][0]['state']=='BLOCKED'
 
 
-def test_price_matching_timeout_is_unknown_and_read_only_reconcile_does_not_resend(tmp_path):
+@pytest.mark.parametrize('change,expected_state', [
+    ({'seller_percentage': 3.2, 'meli_percentage': 0.7}, 'SUCCEEDED'),
+    ({'seller_percentage': 3.3, 'meli_percentage': 0.7}, 'SUCCEEDED'),
+    ({'seller_percentage': 3.2, 'meli_percentage': 0.8}, 'SUCCEEDED'),
+    ({'seller_percentage': 3.4}, 'UNKNOWN'),
+    ({'meli_percentage': 0.6}, 'UNKNOWN'),
+    ({'price': 4991}, 'UNKNOWN'),
+    ({'remove': 'price'}, 'UNKNOWN'),
+    ({'price': True}, 'UNKNOWN'),
+    ({'original_price': 5191}, 'UNKNOWN'),
+    ({'remove': 'seller_percentage'}, 'UNKNOWN'),
+    ({'remove': 'meli_percentage'}, 'UNKNOWN'),
+    ({'seller_percentage': float('nan')}, 'UNKNOWN'),
+    ({'meli_percentage': True}, 'UNKNOWN'),
+    ({'seller_percentage': 100.1}, 'UNKNOWN'),
+])
+def test_price_matching_timeout_reconcile_checks_only_safe_observed_changes(tmp_path,change,expected_state):
     db=SQLiteDatabase(tmp_path/'timeout.sqlite');db.migrate()
     conn=db.connect()
     with db.transaction(conn):
         conn.execute("INSERT INTO channel_accounts(channel_account_key,channel,display_name,status,credential_ref,config_profile,created_at) VALUES('test-shop','mercado_libre','Synthetic','enabled','invalid-test-ref','{}','2026-01-01T00:00:00.000000+00:00')")
     conn.close()
-    remote=Platform('PRICE_MATCHING');remote.raise_after_write=True
+    remote=Platform('PRICE_MATCHING')
+    remote.activity.update(price=4990, original_price=5190, meli_percentage=0.7, seller_percentage=3.3)
+    remote.raise_after_write=True
     gateway=MercadoPromotionsGateway(SimpleNamespace(token_for=lambda ref:'synthetic-invalid-token'),remote)
     service=PromotionsService(Accounts(),SimpleNamespace(can_access=lambda actor,key:False),gateway,SQLitePromotionsRepository(db),Gate(),clock=lambda:NOW)
     plan=service.preview(CTX,'test-shop',promotion_id=remote.activity['id'],promotion_type='PRICE_MATCHING',action='join',rows=[{'item_id':'MLC100','parameters':{}}],idempotency_key='pm-timeout-preview')
@@ -116,6 +134,14 @@ def test_price_matching_timeout_is_unknown_and_read_only_reconcile_does_not_rese
     assert unknown['rows'][0]['state']=='UNKNOWN'
     assert len(remote.writes)==1
 
+    change = dict(change)
+    remove = change.pop('remove', None)
+    remote.activity.update(change)
+    if remove:
+        remote.activity.pop(remove)
     reconciled=service.reconcile(CTX,unknown['plan_id'])
-    assert reconciled['rows'][0]['state']=='SUCCEEDED'
+    assert reconciled['rows'][0]['state']==expected_state
+    assert len(remote.writes)==1
+    reconciled_again=service.reconcile(CTX,unknown['plan_id'])
+    assert reconciled_again['rows'][0]['state']==expected_state
     assert len(remote.writes)==1
