@@ -119,3 +119,5 @@
 
 - 代理交付需含：实际修改文件与补丁、执行命令与退出码、定向/全量测试结果、越界写入检查、已知风险与未完成项、敏感路径未读取/未修改声明。
 - 本目录文档不构成最终验收；严格验收由根工作区 Codex 主代理执行。
+
+商品 `size_measurements` 是经用户确认的渠道无关尺码/测量事实：属于 Product Revision，空字段不改变旧 canonical JSON；所有 Product 复制、媒体与生命周期操作保留。人体/成衣/平铺不自动换算，新增/修改记录的活动 SKU 归属由统一 Application 同锁复核。见 [合同](../plans/2026-10-13-product-size-measurements.md)。
