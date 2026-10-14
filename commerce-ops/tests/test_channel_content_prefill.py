@@ -164,6 +164,30 @@ out.publishingEntry = {
       {internal_sku: "SKU-A", quantity: 3},
     ]}),
   ],
+  fixedBundleGrid: (() => {
+    const components = ["SKU-A", "SKU-B", "SKU-C"].map((internal_sku) => ({internal_sku, quantity: 1}));
+    const source = (overrides = {}, category = "CAT-1", gridId = "8174398", omitSku = "") => {
+      const members = components.filter(item => item.internal_sku !== omitSku);
+      const variation_attributes = Object.fromEntries(members.map(({internal_sku}) => [internal_sku,
+        {SIZE_GRID_ROW_ID: overrides[internal_sku]?.rowId || "8174398:1", SIZE: overrides[internal_sku]?.size || "M"}]));
+      return {plan: {plan_id: "plan-components", status: "confirmed", frozen_payload: {}, members,
+        content: {category_id: category, attributes: {SIZE_GRID_ID: gridId}, variation_attributes}}};
+    };
+    const same = [source()];
+    return {
+      common: m.fixedBundleSizeGridConsensus({sources: same, components, gridId: "8174398", categoryId: "CAT-1"}),
+      conflict: m.fixedBundleSizeGridConsensus({sources: [source({"SKU-C": {rowId: "8174398:2", size: "L"}})], components, gridId: "8174398", categoryId: "CAT-1"}),
+      missing: m.fixedBundleSizeGridConsensus({sources: [source({}, "CAT-1", "8174398", "SKU-C")], components, gridId: "8174398", categoryId: "CAT-1"}),
+      wrongCategory: m.fixedBundleSizeGridConsensus({sources: [source({}, "CAT-2")], components, gridId: "8174398", categoryId: "CAT-1"}),
+      wrongGrid: m.fixedBundleSizeGridConsensus({sources: [source({}, "CAT-1", "9999999")], components, gridId: "8174398", categoryId: "CAT-1"}),
+      splitPlans: m.fixedBundleSizeGridConsensus({sources: components.map(({internal_sku}) => ({plan: {
+        members: [{internal_sku}], content: {category_id: "CAT-1", attributes: {SIZE_GRID_ID: "8174398"},
+          variation_attributes: {[internal_sku]: {SIZE_GRID_ROW_ID: "8174398:1", SIZE: "M"}}},
+      }})), components, gridId: "8174398", categoryId: "CAT-1"}),
+      serialized: m.variationBodyOf({"bundle-sale-identity": {SIZE: "M", SIZE_GRID_ROW_ID: "8174398:1"}},
+        "one_listing_per_sku", [{packaging_kind: "fixed_bundle", sale_identity: "bundle-sale-identity"}]),
+    };
+  })(),
   variationFields: m.applicableHistoricalVariationAttributes({
     COLOR: "rojo", GTIN: "old-code", SIZE_GRID_ROW_ID: "grid:row-1", MODEL: "M-1",
   }, [
@@ -415,6 +439,15 @@ def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dic
         {"text": "Medidas 20 x 30 cm; edad 2 años", "safe": True},
         {"text": "Pack x 2 piezas", "safe": True},
     ]
+    assert entry["fixedBundleGrid"] == {
+        "common": {"rowId": "8174398:1", "size": "M"},
+        "conflict": None,
+        "missing": None,
+        "wrongCategory": None,
+        "wrongGrid": None,
+        "splitPlans": None,
+        "serialized": {"bundle-sale-identity": {"SIZE": "M", "SIZE_GRID_ROW_ID": "8174398:1"}},
+    }
 
 
 def test_published_content_reuses_exact_copy_and_respects_manual_values() -> None:

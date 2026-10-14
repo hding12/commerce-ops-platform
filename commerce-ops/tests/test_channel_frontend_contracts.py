@@ -405,6 +405,10 @@ def test_plan_wizard_variation_block_dom_contract() -> None:
                    "尺码表行 ID", "SIZE_GRID_ROW_ID", "data-size-grid-row-sku",
                    "该草稿/计划的组合方式已锁定"):
         assert needle in js, f"channel.js 缺少中文文案/标识：{needle}"
+    for needle in ("整套适用尺码", "fixedBundleSizeGridConsensus",
+                   "restoreFixedBundleSizeFromPublishedComponents",
+                   "publishContext(plan.product_key, plan.channel_account_key)"):
+        assert needle in js, f"fixed-bundle 尺码行恢复缺少合同标识：{needle}"
     css = _CSS_PATH.read_text(encoding="utf-8")
     for needle in ("variation-block", "variation-dim-option", "variation-table-wrap",
                    "variation-combo", "variation-dim-choice"):
@@ -1001,6 +1005,9 @@ out.variation = {
       "SKU-2": { SIZE_GRID_ROW_ID: "999:1" },
     }, twoMembers),
     noGrid: m.sizeGridRowProblemSkus("", {}, twoMembers),
+    fixedBundleMissing: m.sizeGridRowProblemSkus("8174398", {
+      "bundle-sale-identity": {},
+    }, [{sale_identity: "bundle-sale-identity", internal_sku: null}]),
   },
   userProductGrid: JSON.stringify(userProductGridBody.content.variation_attributes),
   skuText: m.skuVariationText(varBody.content.variation_attributes, "SKU-1"),
@@ -1730,6 +1737,7 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
     }
     assert var["gridRowProblemSkus"] == {
         "mixed": ["SKU-2"], "noGrid": [],
+        "fixedBundleMissing": ["bundle-sale-identity"],
     }
     # 防御性归一：空值/非字符串/坏 SKU 丢弃
     assert var["attrsOf"] == {"SKU-2": {"TALLA": "S"}}

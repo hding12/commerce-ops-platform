@@ -239,6 +239,10 @@ def test_fixed_bundle_checks_manual_price_frozen_media_and_each_component_invent
     assert harness.inventory_port.calls == ["sku-blue-m", "sku-red-s"]
     assert _adapter_plan(plan).content.title == plan.content.title
     assert _adapter_plan(plan).content.description == plan.content.description
+    for incomplete in (dataclasses.replace(member, hero_sha256=None),
+                       dataclasses.replace(member, detail_sha256s=())):
+        invalid = dataclasses.replace(plan, members=(incomplete,))
+        assert not _row_map(harness.build().run(invalid))[CHECK_HERO_SELECTED].ok
 
 
 def test_fixed_bundle_check_blocks_when_any_component_inventory_is_short() -> None:
@@ -1267,3 +1271,21 @@ def test_paris_attributes_are_not_injected_or_rewritten_for_preflight() -> None:
     seen = _seen_plan(h)
     assert dict(seen.content.attributes) == {"attr-a": "Marca de Prueba"}
     assert "MODEL" not in seen.content.attributes
+
+
+@pytest.mark.parametrize("check, expected", [
+    ("size_grid_row_missing", "请选择整套适用尺码"),
+    ("size_grid_row_invalid", "尺码表行不属于当前尺码表"),
+    ("hero_version_selected", "请检查销售包装主图"),
+])
+def test_final_preflight_known_reasons_are_actionable_without_raw_response(check, expected):
+    h = _Harness()
+    h.adapter.preflight_result = PreflightResult(
+        items=(PreflightItemResult(ok=True, check=CATEGORY_ITEM_CHECK),
+               PreflightItemResult(ok=False, check=check, message="private upstream diagnostic")),
+        performed_at=t(2),
+    )
+    row = _row_map(h.build().run(default_plan()))[CHECK_FINAL_PREFLIGHT]
+    assert not row.ok
+    assert expected in row.message
+    assert "private upstream diagnostic" not in row.message

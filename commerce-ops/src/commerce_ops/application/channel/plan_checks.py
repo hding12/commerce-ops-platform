@@ -269,6 +269,14 @@ _MSG_INVENTORY_SHORT: Final[str] = "库存不足：{ids}"
 _MSG_PREFLIGHT_ITEM: Final[str] = "渠道预检未通过：{ids}"
 _MSG_PREFLIGHT_ITEM_GENERIC: Final[str] = "渠道预检未通过，请检查计划内容后重试"
 _MSG_PREFLIGHT_UNAVAILABLE: Final[str] = "渠道预检暂不可用，请稍后重试"
+_SAFE_PREFLIGHT_MESSAGES: Final[dict[str, str]] = {
+    "size_grid_row_missing": "缺少尺码表行：固定组合请选择整套适用尺码；普通 SKU 请关联对应尺码行",
+    "size_grid_row_invalid": "尺码表行不属于当前尺码表或格式无效，请重新选择对应尺码",
+    "size_grid_missing": "缺少尺码表，请在刊登属性中选择适用尺码表",
+    "size_grid_invalid": "尺码表 ID 格式无效，请选择官方尺码表",
+    "hero_version_selected": "未找到发布主图，请检查销售包装主图或单件主图版本",
+}
+
 
 _SAFE_CATEGORY_DETAIL_RE: Final[re.Pattern[str]] = re.compile(
     r"^(required_attribute_missing|fixed_attribute_conflict|attribute_value_not_in_domain):([A-Z0-9_]+)$"
@@ -843,11 +851,14 @@ class ChannelPlanChecksService:
                         item.internal_sku for item in failed if item.internal_sku is not None
                     )
                 )
-                channel_message = (
-                    _MSG_PREFLIGHT_ITEM.format(ids=_fmt_ids(failed_skus))
-                    if failed_skus
-                    else _MSG_PREFLIGHT_ITEM_GENERIC
-                )
+                known = list(dict.fromkeys(
+                    _SAFE_PREFLIGHT_MESSAGES[item.check]
+                    for item in failed if item.check in _SAFE_PREFLIGHT_MESSAGES
+                ))
+                if any(item.check not in _SAFE_PREFLIGHT_MESSAGES for item in failed):
+                    known.append(_MSG_PREFLIGHT_ITEM.format(ids=_fmt_ids(failed_skus))
+                                 if failed_skus else _MSG_PREFLIGHT_ITEM_GENERIC)
+                channel_message = "；".join(known)
         if not short and channel_message is None:
             return PlanCheck(check=CHECK_FINAL_PREFLIGHT, ok=True, checked_at=checked_at)
         parts: list[str] = []
