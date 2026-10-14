@@ -1387,7 +1387,7 @@ def test_channel_js_media_prep_path_and_explicit_single_prepare() -> None:
     assert src.count('body: { action: "prepare" }') == 1
     # prepare 前先经既有 ensureDraft 拿真实 plan_id（新建/恢复统一）
     prep_start = src.index("async function runPrepare")
-    assert "const plan = await ensureDraft();" in src[prep_start:]
+    assert "plan = await ensureDraft();" in src[prep_start:]
     assert "plan.status !== \"draft\"" in src[prep_start:]
     # 运行中按钮禁用并明示“正在上传渠道图片”
     assert "正在上传渠道图片…" in src
@@ -1853,13 +1853,22 @@ def test_channel_js_run_prepare_never_renders_err_message() -> None:
     start = src.index("async function runPrepare")
     end = src.index("const saveDraftBtn", start)
     block = src[start:end]
-    assert "err.message" not in block
-    assert "err && err.message" not in block
+    draft_boundary = block.index('const payload = await apiFetch(CHANNEL_API.planMediaAction')
+    draft_phase = block[:draft_boundary]
+    media_phase = block[draft_boundary:]
+    # 草稿失败使用 apiFetch 已净化的中文错误，不进入媒体失败校准/提示。
+    assert "alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);" in draft_phase
+    assert "catch (err)" in draft_phase
+    assert "await fetchPlanViewOnce();" not in draft_phase
+    assert 'setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");' not in draft_phase
+    # 媒体 POST 失败仍不读取/渲染异常正文，只按安全媒体状态只读校准一次。
+    assert "err.message" not in media_phase
+    assert "err && err.message" not in media_phase
     assert "渠道图片准备未完成，请稍后重试。" not in block
     # 固定中文提示只由安全状态派生
-    assert 'setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");' in block
-    assert "await fetchPlanViewOnce();" in block
-    assert block.count("fetchPlanViewOnce") == 1
+    assert 'setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");' in media_phase
+    assert "await fetchPlanViewOnce();" in media_phase
+    assert media_phase.count("fetchPlanViewOnce") == 1
     # 白名单固定文案存在（状态机语义：人工核对/人工处理/不自动重试）
     full = _src()
     assert "mediaPrepareFailureText(media)" in full

@@ -5936,7 +5936,15 @@ async function initPlanPage() {
     setPrepareBusyUI(true);
     try {
       liveStatus(live, "正在上传渠道图片…");
-      const plan = await ensureDraft();
+      let plan;
+      try {
+        plan = await ensureDraft();
+      } catch (err) {
+        // 草稿保存发生在媒体请求之前。按现有安全 API 错误处理展示可行动提示，
+        // 不做媒体状态校准，也不把尚未发送的媒体请求报告为失败。
+        alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
+        return;
+      }
       if (!plan || plan.status !== "draft") {
         setNotice("计划已不是草稿状态（可能已被确认或取消），请刷新查看。", "editor");
         return;
