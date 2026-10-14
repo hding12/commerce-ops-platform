@@ -193,6 +193,45 @@ def test_lightning_exit_preserves_offset_and_input_rules_include_required_prices
     ]
 
 
+def test_catalog_exposes_backend_activity_capabilities_for_matching_and_read_only_types():
+    activities = [
+        {"id": "PM-1", "type": "PRICE_MATCHING", "status": "candidate"},
+        {"id": "AUTO-1", "type": "PRICE_MATCHING_MELI_ALL", "status": "candidate"},
+        {"id": "FUTURE-1", "type": "FUTURE_TYPE", "status": "candidate"},
+        {"id": "D-1", "type": "DEAL", "status": "candidate"},
+    ]
+    svc, _ = make_service(activities)
+    svc._gateway.catalog = lambda account, cursor=None, limit=20: {
+        "items": [{"item_id": "MLC123", "activities": [dict(a) for a in activities]}],
+        "next_cursor": None, "complete": True, "total": 1, "queried_at": "now", "errors": [],
+    }
+
+    result = svc.catalog(ctx(), "acct-1")
+    by_type = {a["type"]: a for a in result["items"][0]["activities"]}
+    assert by_type["PRICE_MATCHING"]["actions"] == ["join"]
+    assert by_type["PRICE_MATCHING"]["input_rules"]["official_offer_only"] is True
+    assert by_type["PRICE_MATCHING"]["type_label"]
+    assert by_type["PRICE_MATCHING"]["support_reason"] is None
+    assert by_type["PRICE_MATCHING_MELI_ALL"]["actions"] == []
+    assert by_type["PRICE_MATCHING_MELI_ALL"]["support_reason"]
+    assert by_type["FUTURE_TYPE"]["actions"] == []
+    assert by_type["FUTURE_TYPE"]["support_reason"]
+    assert by_type["DEAL"]["actions"] == ["join"]
+
+
+def test_price_matching_result_readback_uses_official_offer_snapshot():
+    svc, _ = make_service([{"id": "PM-1", "type": "PRICE_MATCHING", "status": "candidate",
+                           "price": 9000, "ref_id": "OFFER-1"}])
+    plan = svc.preview(ctx(), "acct-1", promotion_id="PM-1", promotion_type="PRICE_MATCHING",
+                       action="join", rows=[{"item_id": "MLC100", "parameters": {}}],
+                       idempotency_key="price-matching-preview")
+    assert plan["type_label"] == "价格匹配"
+    assert plan["rows"][0]["state"] == "READY"
+    observed = {"activities": [{"id": "PM-1", "type": "PRICE_MATCHING", "status": "started",
+                                "price": 9000, "ref_id": "OFFER-1"}]}
+    assert PromotionsService._verify(observed, plan, plan["rows"][0]) is True
+
+
 def test_catalog_exposes_server_clock_chile_date_defaults():
     svc, _ = make_service([])
     result = svc.catalog(ctx(), "acct-1")

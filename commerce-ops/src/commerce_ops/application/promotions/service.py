@@ -20,8 +20,12 @@ from commerce_ops.application.contracts.errors import (
     InvalidStateError,
     NotFoundError,
 )
+from commerce_ops.application.promotions.capabilities import (
+    WRITABLE_PROMOTION_TYPES,
+    activity_capability,
+)
 
-_TYPES = {"DEAL", "SMART", "VOLUME", "LIGHTNING", "PRICE_DISCOUNT"}
+_TYPES = WRITABLE_PROMOTION_TYPES
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 _CL = ZoneInfo("America/Santiago")
 
@@ -205,8 +209,8 @@ class PromotionsService:
                 continue
             for activity in item.get("activities", []):
                 if isinstance(activity, dict):
-                    activity["actions"] = self._actions(activity, now)
-                    activity["input_rules"] = self._input_rules(activity)
+                    actions = self._actions(activity, now)
+                    activity.update(activity_capability(activity.get("type"), actions))
         return data
 
     def preview(
@@ -324,6 +328,7 @@ class PromotionsService:
             "account_key": account_key,
             "promotion_id": promotion_id,
             "promotion_type": promotion_type,
+            "type_label": activity_capability(promotion_type)["type_label"],
             "action": action,
             "version": 1,
             "state": "READY" if ready else "BLOCKED",
@@ -997,50 +1002,22 @@ class PromotionsService:
     def _actions(activity, now):
         kind = activity.get("type")
         status = str(activity.get("status", "")).lower()
+        supported = activity_capability(kind)["actions_supported"]
         participating = PromotionsService._participating(activity)
-        if kind == "DEAL":
-            return (
-                ["modify", "exit"]
-                if participating
-                else (
-                    ["join"]
-                    if status in {"candidate", "eligible", "pending_start"}
-                    else []
-                )
-            )
-        if kind in {"SMART", "VOLUME", "PRICE_DISCOUNT"}:
-            return (
-                ["exit"]
-                if participating
-                else (
-                    ["join"]
-                    if status in {"candidate", "eligible", "pending_start"}
-                    else []
-                )
-            )
-        if kind == "LIGHTNING":
-            if participating:
-                return (
-                    ["exit"]
-                    if PromotionsService._time_valid(activity, kind, "exit", now)
-                    else []
-                )
-            return (
-                ["join"] if status in {"candidate", "eligible", "pending_start"} else []
-            )
+        if participating:
+            actions = [action for action in ("modify", "exit") if action in supported]
+            if "exit" in actions and kind == "LIGHTNING" and not PromotionsService._time_valid(
+                activity, kind, "exit", now
+            ):
+                actions.remove("exit")
+            return actions
+        if status in {"candidate", "eligible", "pending_start"} and "join" in supported:
+            return ["join"]
         return []
 
     @staticmethod
     def _input_rules(a):
-        kind = a.get("type")
-        return {
-            "deal_price": kind in {"DEAL", "LIGHTNING", "PRICE_DISCOUNT"},
-            "top_deal_price": kind == "DEAL",
-            "stock": kind == "LIGHTNING",
-            "dates": kind == "PRICE_DISCOUNT",
-            "official_offer_only": kind == "SMART",
-            "activity_rules_only": kind == "VOLUME",
-        }
+        return activity_capability(a.get("type"))["input_rules"]
 
     def _validate_parameters(self, kind, action, p, item, activity, now):
         if activity is None:
@@ -1209,7 +1186,7 @@ class PromotionsService:
                     )
                 clean.update(start_date=start.isoformat(), finish_date=end.isoformat())
             return clean, clean
-        if kind == "SMART":
+        if kind in {"SMART", "PRICE_MATCHING"}:
             if set(p) - {"offer_id"}:
                 raise InvalidArgumentError(
                     "SMART accepts only the official offer",
@@ -1305,7 +1282,7 @@ class PromotionsService:
             != p.get("finish_date")
         ):
             return False
-        if kind == "SMART":
+        if kind in {"SMART", "PRICE_MATCHING"}:
             return all(
                 a.get(k) == row["promotion"].get(k)
                 for k in (

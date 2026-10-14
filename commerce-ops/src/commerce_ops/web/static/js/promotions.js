@@ -112,9 +112,7 @@ if (root) {
   const loadArea = $("[data-load-area]");
   const loadOverlayProgress = $("[data-load-overlay-progress]");
   const confirmDialog = $("[data-confirm-dialog]");
-  const permittedTypes = new Set(["DEAL", "SMART", "VOLUME", "LIGHTNING", "PRICE_DISCOUNT"]);
   const stateLabels = { READY: "可执行", BLOCKED: "阻断", SENDING: "处理中", UNKNOWN: "待核对", SUCCEEDED: "成功", FAILED: "失败", SKIPPED: "已跳过", DRAFT: "草稿", CONFIRMED: "已确认", COMPLETED: "已完成", EXPIRED: "已过期", candidate: "可报名", started: "进行中", pending: "待开始", in_progress: "进行中", active: "进行中", joined: "已参加" };
-  const typeLabels = { DEAL: "优惠活动", SMART: "官方智能优惠", VOLUME: "阶梯促销", LIGHTNING: "限时闪购", PRICE_DISCOUNT: "价格折扣" };
   let accounts = [];
   let account = null;
   let items = [];
@@ -146,7 +144,8 @@ if (root) {
     return `${new Intl.DateTimeFormat("zh-CN", { timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date)} (America/Santiago)`;
   };
   const stateLabel = (value) => stateLabels[value] || stateLabels[String(value || "").toLowerCase()] || text(value);
-  const typeLabel = (value) => typeLabels[value] ? `${typeLabels[value]}（${value}）` : text(value, "未知类型");
+  const typeLabel = (value, capability = null) => `${text(capability?.type_label, text(value, "未知类型"))}（${text(value, "未知")})`;
+  const readOnlyReason = (activity) => activity?.support_reason || (activity?.type_label === "未知类型" ? "未知类型，只读。" : "当前活动资格不支持操作。");
   const clp = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? `CLP ${new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 }).format(Number(value))}` : "—";
   const costsFor = (itemId, scenario) => {
     const rows = (costEstimates.get(String(itemId)) || []).filter((snapshot) => snapshot?.scenario === scenario);
@@ -268,11 +267,9 @@ if (root) {
   const activityState = (activity) => String(activity.status || "").toLowerCase();
   const keyId = (activity) => `${activity.id || ""}::${activity.type || "UNKNOWN"}::${activity.name || ""}::${activityState(activity)}`;
   const actionList = (activity) => {
-    if (!permittedTypes.has(activity.type) || (!activity.id && activity.type !== "PRICE_DISCOUNT")) return [];
+    if (activity?.write_supported !== true || !Array.isArray(activity.actions)) return [];
     const state = activityState(activity);
-    const fallback = state === "candidate" ? ["join"]
-      : ["started", "pending", "in_progress", "active", "joined"].includes(state) && !(activity.type === "LIGHTNING" && state === "started") ? ["exit"] : [];
-    const actions = Array.isArray(activity.actions) && activity.actions.length ? activity.actions : fallback;
+    const actions = activity.actions;
     if (state === "candidate") return actions.filter((action) => action === "join");
     if (["started", "pending", "in_progress", "active", "joined"].includes(state)) {
       const allowed = actions.filter((action) => ["modify", "exit"].includes(action));
@@ -349,10 +346,12 @@ if (root) {
       const expandCell = row.insertCell();
       const expand = el("button", "＋"); expand.type = "button"; expand.dataset.expand = activity.key; expand.setAttribute("aria-label", `展开 ${text(activity.name, activity.type)} 商品`); expandCell.append(expand);
       const name = row.insertCell(); name.className = "promotion-name"; name.append(document.createTextNode(text(activity.name, "未命名活动")));
-      row.insertCell().append(el("span", typeLabel(activity.type), "state-chip"));
+      row.insertCell().append(el("span", typeLabel(activity.type, activity), "state-chip"));
       row.insertCell().append(el("span", stateLabel(activity.status), "state-chip"));
       row.insertCell().textContent = String(activity.products.length);
-      row.insertCell().textContent = [activity.start_date, activity.finish_date].filter(Boolean).map(localDateTime).join(" — ") || text(activity.min_discounted_price ? `最低 ${clp(activity.min_discounted_price)}` : activity.suggested_discounted_price ? `建议 ${clp(activity.suggested_discounted_price)}` : "按平台规则");
+      const activityDetails = row.insertCell();
+      activityDetails.textContent = [activity.start_date, activity.finish_date].filter(Boolean).map(localDateTime).join(" — ") || text(activity.min_discounted_price ? `最低 ${clp(activity.min_discounted_price)}` : activity.suggested_discounted_price ? `建议 ${clp(activity.suggested_discounted_price)}` : "按平台规则");
+      if (activity.support_reason) activityDetails.append(el("small", activity.support_reason, "state-reason"));
       const detail = activityBody.insertRow(); detail.hidden = true; detail.className = "promotion-products-row";
       const detailCell = detail.insertCell(); detailCell.colSpan = 6;
       const wrapper = el("div", undefined, "promotion-products");
@@ -407,11 +406,11 @@ if (root) {
             });
             actionCell.append(exit);
           }
-          if (!editable && !rowActions.includes("exit")) actionCell.textContent = permittedTypes.has(activity.type) ? "只读" : "未知类型，只读";
+          if (!editable && !rowActions.includes("exit")) actionCell.textContent = readOnlyReason(activity);
         } else if (rowActions.includes("join") && !matching.error && !item.error && item.activities_complete !== false) {
           const choose = document.createElement("input"); choose.type = "checkbox"; choose.dataset.chooseItem = item.item_id; choose.dataset.activityKey = activity.key;
           choose.setAttribute("aria-label", `选择报名商品 ${text(item.title, item.item_id)}`); actionCell.append(choose);
-        } else actionCell.textContent = permittedTypes.has(activity.type) ? "只读" : "未知类型，只读";
+        } else actionCell.textContent = readOnlyReason(activity);
       }
       table.append(body); wrapper.append(table); detailCell.append(wrapper);
       expand.addEventListener("click", () => { detail.hidden = !detail.hidden; expand.textContent = detail.hidden ? "＋" : "−"; expand.setAttribute("aria-expanded", String(!detail.hidden)); });
@@ -454,12 +453,12 @@ if (root) {
     const actionSelect = $("[data-action-select]"); actionSelect.replaceChildren();
     for (const action of offered) actionSelect.append(new Option(({ join: "报名", modify: "修改", exit: "退出" })[action], action));
     actionSelect.disabled = offered.length < 2;
-    $("[data-bulk-price-controls]").hidden = ["SMART", "VOLUME"].includes(activity.type) || selectedAction === "exit";
-    $("[data-bulk-stock-controls]").hidden = activity.type !== "LIGHTNING" || selectedAction === "exit";
-    $("[data-reset-discount-dates]").hidden = activity.type !== "PRICE_DISCOUNT" || selectedAction === "exit";
-    $("[data-date-guidance]").hidden = activity.type !== "PRICE_DISCOUNT" || selectedAction === "exit";
+    $("[data-bulk-price-controls]").hidden = !activity.input_rules?.deal_price || selectedAction === "exit";
+    $("[data-bulk-stock-controls]").hidden = !activity.input_rules?.stock || selectedAction === "exit";
+    $("[data-reset-discount-dates]").hidden = !activity.input_rules?.dates || selectedAction === "exit";
+    $("[data-date-guidance]").hidden = !activity.input_rules?.dates || selectedAction === "exit";
     $("[data-selected-promotion]").textContent = text(activity.name, activity.type);
-    $("[data-selected-meta]").textContent = `${typeLabel(activity.type)} · ${stateLabel(activity.status)} · ${activity.products.length} 个商品`;
+    $("[data-selected-meta]").textContent = `${typeLabel(activity.type, activity)} · ${stateLabel(activity.status)} · ${activity.products.length} 个商品`;
     editor.hidden = false;
     renderSelectedItems();
     editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -484,7 +483,7 @@ if (root) {
       const tr = itemBody.insertRow(); tr.dataset.itemId = item.item_id;
       const matchingActivity = (item.activities || []).find((candidate) => keyId(candidate) === selectedActivity.key) || {};
       const itemActions = actionList(matchingActivity);
-      const check = document.createElement("input"); check.type = "checkbox"; check.dataset.selected = item.item_id; check.checked = selectedItems.has(item.item_id); check.disabled = Boolean(item.error || matchingActivity.error) || item.activities_complete === false || !action || !itemActions.includes(action) || !permittedTypes.has(selectedActivity.type);
+      const check = document.createElement("input"); check.type = "checkbox"; check.dataset.selected = item.item_id; check.checked = selectedItems.has(item.item_id); check.disabled = Boolean(item.error || matchingActivity.error) || item.activities_complete === false || !action || !itemActions.includes(action) || matchingActivity.write_supported !== true;
       check.setAttribute("aria-label", `选择 ${text(item.title, item.item_id)}`); tr.insertCell().append(check);
       tr.insertCell().append(productCell(item));
       const current = matchingActivity;
@@ -558,7 +557,7 @@ if (root) {
   }
 
   function refreshPreviewButton() {
-    $("[data-preview]").disabled = !selectedActivity || selectedItems.size === 0 || !permittedTypes.has(selectedActivity.type) || !actionFor(selectedActivity);
+    $("[data-preview]").disabled = !selectedActivity || selectedItems.size === 0 || selectedActivity.write_supported !== true || !actionFor(selectedActivity);
   }
 
   function parameterValue(row, name) {
@@ -745,7 +744,7 @@ if (root) {
     const blockedOnly = isRepairableBlockedPlan(plan);
     const ready = rows.filter((row) => row.state === "READY").length;
     const needsReconcile = rows.some((row) => ["UNKNOWN", "SENDING"].includes(row.state));
-    $("[data-plan-summary]").textContent = `${typeLabel(plan.promotion_type)} · ${({join: "报名", modify: "修改", exit: "退出"})[plan.action] || text(plan.action)} · ${rows.length} 项；${ready} 项可执行 · ${stateLabel(plan.state)} · ${localDateTime(plan.expires_at)}`;
+    $("[data-plan-summary]").textContent = `${typeLabel(plan.promotion_type, plan)} · ${({join: "报名", modify: "修改", exit: "退出"})[plan.action] || text(plan.action)} · ${rows.length} 项；${ready} 项可执行 · ${stateLabel(plan.state)} · ${localDateTime(plan.expires_at)}`;
     planRows.replaceChildren();
     for (const row of rows) {
       const tr = planRows.insertRow(); tr.insertCell().append(productCell(row));
@@ -836,7 +835,7 @@ if (root) {
     const body = $("[data-history]"); body.replaceChildren();
     if (!rows.length) { const tr = body.insertRow(); const td = tr.insertCell(); td.colSpan = 7; td.className = "empty-row"; td.textContent = "暂无活动操作记录。"; return; }
     for (const row of rows) {
-      const tr = body.insertRow(); tr.insertCell().textContent = text(row.plan_id); tr.insertCell().textContent = `${typeLabel(row.promotion_type)} · ${text(row.promotion_id)}`;
+      const tr = body.insertRow(); tr.insertCell().textContent = text(row.plan_id); tr.insertCell().textContent = `${typeLabel(row.promotion_type, row)} · ${text(row.promotion_id)}`;
       tr.insertCell().textContent = ({join: "报名", modify: "修改", exit: "退出"})[row.action] || text(row.action); tr.insertCell().textContent = stateLabel(row.state); tr.insertCell().textContent = text(row.row_count);
       tr.insertCell().textContent = localDateTime(row.created_at); const cell = tr.insertCell();
       const button = el("button", "恢复查看", "button button-secondary"); button.type = "button"; button.addEventListener("click", () => loadPlan(row.plan_id)); cell.append(button);

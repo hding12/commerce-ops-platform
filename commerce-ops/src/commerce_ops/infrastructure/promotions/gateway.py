@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from commerce_ops.application.contracts.errors import InvalidStateError
+from commerce_ops.application.promotions.capabilities import WRITABLE_PROMOTION_TYPES
 
 _ROOT = "https://api.mercadolibre.com"
 _ITEM_ID = re.compile(r"MLC[0-9]{1,24}\Z")
@@ -48,7 +49,7 @@ _SAFE_NESTED_FIELDS = frozenset({
     "discount_meli_boosted_percentage", "discount_meli_boost_amount",
     "total_price_for_boosted_offer", "end_date",
 })
-_WRITE_TYPES = frozenset({"DEAL", "SMART", "VOLUME", "LIGHTNING", "PRICE_DISCOUNT"})
+_WRITE_TYPES = WRITABLE_PROMOTION_TYPES
 
 
 class PromotionsGatewayError(InvalidStateError):
@@ -172,7 +173,7 @@ class MercadoPromotionsGateway:
             if (verified_id, verified_type) != (promotion_id, promotion_type):
                 raise InvalidStateError("promotion identity changed", details={"reason": "promotion_not_verified"})
             _verify_activity_fingerprint(promotion, verified)
-            if promotion_type == "SMART" and action == "join":
+            if promotion_type in {"SMART", "PRICE_MATCHING"} and action == "join":
                 expected_quote, current_quote = _money(promotion.get("price")), _money(verified.get("price"))
                 if expected_quote is None or current_quote is None or expected_quote != current_quote:
                     raise InvalidStateError("official SMART quote changed or is unavailable", details={"reason": "promotion_changed"})
@@ -441,7 +442,7 @@ def _validate_parameters(action: str, kind: str, value: object) -> dict[str, Any
         raise InvalidStateError("promotion parameters are invalid", details={"reason": "invalid_parameters"})
     allowed = {
         "DEAL": {"deal_price", "top_deal_price"},
-        "SMART": set(), "VOLUME": set(), "LIGHTNING": {"deal_price", "stock"},
+        "SMART": set(), "PRICE_MATCHING": set(), "VOLUME": set(), "LIGHTNING": {"deal_price", "stock"},
         "PRICE_DISCOUNT": {"deal_price", "top_deal_price", "start_date", "finish_date"},
     }[kind]
     if set(value) - allowed:
@@ -477,7 +478,7 @@ def _write_request(action: str, kind: str, promotion_id: str | None, activity: d
             if offer_id is None:
                 raise InvalidStateError("VOLUME offer identity is unavailable", details={"reason": "offer_id_unavailable"})
             params["offer_id"] = offer_id
-        if kind == "SMART":
+        if kind in {"SMART", "PRICE_MATCHING"}:
             offer_id = _deletion_offer_id(activity)
             if offer_id is None:
                 raise InvalidStateError("SMART offer identity is unavailable", details={"reason": "offer_id_unavailable"})
@@ -486,7 +487,7 @@ def _write_request(action: str, kind: str, promotion_id: str | None, activity: d
     body: dict[str, Any] = {"promotion_type": kind}
     if kind not in {"PRICE_DISCOUNT", "LIGHTNING"}:
         body["promotion_id"] = promotion_id
-    if kind == "SMART":
+    if kind in {"SMART", "PRICE_MATCHING"}:
         offer = _safe_id(activity.get("ref_id") or activity.get("offer_id"))
         if offer is None:
             raise InvalidStateError("SMART offer identity is unavailable", details={"reason": "offer_id_unavailable"})

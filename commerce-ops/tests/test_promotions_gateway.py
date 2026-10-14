@@ -141,6 +141,10 @@ def test_inspect_verifies_configured_identity_and_item_ownership():
      {"promotion_id": "P1", "promotion_type": "SMART", "offer_id": "REF1"}, {}),
     ("SMART", "exit", {}, "DELETE", None,
      {"promotion_id": ["P1"], "promotion_type": ["SMART"], "offer_id": ["OFFER1"]}),
+    ("PRICE_MATCHING", "join", {}, "POST",
+     {"promotion_id": "P1", "promotion_type": "PRICE_MATCHING", "offer_id": "REF1"}, {}),
+    ("PRICE_MATCHING", "exit", {}, "DELETE", None,
+     {"promotion_id": ["P1"], "promotion_type": ["PRICE_MATCHING"], "offer_id": ["OFFER1"]}),
     ("VOLUME", "join", {}, "POST", {"promotion_id": "P1", "promotion_type": "VOLUME"}, {}),
     ("VOLUME", "exit", {}, "DELETE", None,
      {"promotion_id": ["P1"], "promotion_type": ["VOLUME"], "offer_id": ["OFFER1"]}),
@@ -189,6 +193,25 @@ def test_smart_quote_and_offer_are_taken_from_verified_remote_activity():
     assert call[3]["offer_id"] == "OFFICIAL_REF"
     assert "deal_price" not in call[3]
     assert set(call[3]) == {"promotion_id", "promotion_type", "offer_id"}
+
+
+def test_price_matching_uses_only_current_official_offer_and_rejects_automatic_type():
+    activity = {"id": "P1", "type": "PRICE_MATCHING", "status": "candidate",
+                "price": 9250, "ref_id": "CURRENT_OFFICIAL_REF"}
+    routes = default_routes(activities={"results": [activity]})
+    routes[("POST", "/seller-promotions/items/MLC123")] = {}
+    router = Router(routes)
+    gateway(router).write(account(), "MLC123", "join", {
+        "id": "P1", "type": "PRICE_MATCHING", "price": 9250, "ref_id": "CURRENT_OFFICIAL_REF",
+    }, {})
+    call = next(call for call in router.calls if call[0] == "POST")
+    assert call[3] == {"promotion_id": "P1", "promotion_type": "PRICE_MATCHING", "offer_id": "CURRENT_OFFICIAL_REF"}
+
+    auto = {"id": "AUTO", "type": "PRICE_MATCHING_MELI_ALL", "status": "candidate"}
+    routes = default_routes(activities={"results": [auto]})
+    with pytest.raises(PromotionsGatewayError) as error:
+        gateway(Router(routes)).write(account(), "MLC123", "join", auto, {})
+    assert error.value.known_no_effect is True
 
 
 def test_write_refuses_incomplete_activity_state_and_started_lightning_exit():
