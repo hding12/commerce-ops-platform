@@ -453,6 +453,21 @@ out.packagingText = {
   fixedFallback: ordinaryFixedSuggestion.description,
   noPackage: JSON.stringify(m.packagingCopySuggestions("Polera", 1)) === JSON.stringify({ title: "", description: "" }),
 };
+const aiPackageAttributes = m.mergeOptionalAttributes({
+  schema: [{ attribute_id: "UNITS_PER_PACK" }, { attribute_id: "SALE_FORMAT" }],
+  suggestions: { UNITS_PER_PACK: "99", SALE_FORMAT: "Unidad" },
+});
+const lockedPackageAttributes = m.packagingAttributeValues({ ...aiPackageAttributes, unitsPerSale: 4 });
+const resetPackageAttributes = m.packagingAttributeValues({ unitsPerSale: 4 });
+out.packagingAttributeAuthority = {
+  aiCannotOverrideUnits: lockedPackageAttributes.values.UNITS_PER_PACK === "4"
+    && lockedPackageAttributes.sources.UNITS_PER_PACK === "packaging",
+  aiCannotOverrideFormat: lockedPackageAttributes.values.SALE_FORMAT === "Pack"
+    && lockedPackageAttributes.sources.SALE_FORMAT === "packaging",
+  fillsAfterAttributeReset: resetPackageAttributes.values.UNITS_PER_PACK === "4"
+    && resetPackageAttributes.sources.UNITS_PER_PACK === "packaging",
+  ignoresInvalidQuantity: Object.keys(m.packagingAttributeValues({ unitsPerSale: 0 }).values).length === 0,
+};
 
 // ---- 正整数 / CLP ----
 out.parse = {
@@ -1161,6 +1176,20 @@ def test_channel_js_api_and_media_paths_controlled() -> None:
     assert 'readMeta("app-can-write")' in src
     assert 'readMeta("app-can-publish")' in src
     assert "textContent" in src
+
+
+def test_selected_packaging_remains_authoritative_after_schema_and_ai_updates(facts: dict[str, Any]) -> None:
+    assert facts["packagingAttributeAuthority"] == {
+        "aiCannotOverrideUnits": True,
+        "aiCannotOverrideFormat": True,
+        "fillsAfterAttributeReset": True,
+        "ignoresInvalidQuantity": True,
+    }
+    src = _src()
+    autofill = src[src.index("function autoFillAttributesFromProduct"):src.index("//: 清除全部商品级属性状态")]
+    ai_merge = src[src.index("const result = mergeOptionalAttributes({"):src.index("const reviewRequiredAttributes")]
+    assert "applyPackagingAttributeValues();" in autofill
+    assert "applyPackagingAttributeValues();" in ai_merge
 
 
 def test_channel_js_writes_have_idempotency_and_busy_guard() -> None:

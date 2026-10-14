@@ -1398,6 +1398,7 @@ export const ATTRIBUTE_SOURCE_ZH = Object.freeze({
   product_code: "商品编码",
   sku_code: "SKU 编码",
   published_listing: "历史发布资料",
+  packaging: "销售包装（自动确定）",
   manual: "人工修改",
   missing: "待补充",
 });
@@ -1753,6 +1754,19 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
     filled.push(id);
   }
   return { values, sources: nextSources, filled };
+}
+
+/** Selected packaging owns these category attributes, even after schema or AI state rebuilds. */
+export function packagingAttributeValues({ attributes = {}, sources = {}, unitsPerSale } = {}) {
+  const values = Object.assign({}, attributes || {});
+  const nextSources = Object.assign({}, sources || {});
+  const units = Number(unitsPerSale);
+  if (!Number.isInteger(units) || units < 1) return { values, sources: nextSources };
+  values.SALE_FORMAT = "Pack";
+  values.UNITS_PER_PACK = String(units);
+  nextSources.SALE_FORMAT = "packaging";
+  nextSources.UNITS_PER_PACK = "packaging";
+  return { values, sources: nextSources };
 }
 
 export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {} } = {}) {
@@ -4208,10 +4222,7 @@ async function initPlanPage() {
       };
     }
     if (packaging) {
-      state.attributes.SALE_FORMAT = "Pack";
-      state.attributes.UNITS_PER_PACK = String(packaging.units_per_sale);
-      state.attributeSources.SALE_FORMAT = "packaging";
-      state.attributeSources.UNITS_PER_PACK = "packaging";
+      applyPackagingAttributeValues(packaging);
       state.autoAttributes.delete("SALE_FORMAT"); state.autoAttributes.delete("UNITS_PER_PACK");
     } else if (state.packagingOriginalAttributes) {
       for (const id of ["SALE_FORMAT", "UNITS_PER_PACK"]) {
@@ -4222,6 +4233,19 @@ async function initPlanPage() {
       }
       state.packagingOriginalAttributes = null;
     }
+  }
+
+  function applyPackagingAttributeValues(packaging = selectedPackaging()) {
+    if (!packaging) return;
+    const result = packagingAttributeValues({
+      attributes: state.attributes,
+      sources: state.attributeSources,
+      unitsPerSale: packaging.units_per_sale,
+    });
+    state.attributes = result.values;
+    state.attributeSources = result.sources;
+    state.autoAttributes.delete("SALE_FORMAT");
+    state.autoAttributes.delete("UNITS_PER_PACK");
   }
 
   function applyPackagingSelection(packaging, { resetValues = true } = {}) {
@@ -6444,6 +6468,7 @@ async function initPlanPage() {
     state.attributes = result.values;
     state.attributeSources = result.sources;
     state.autoAttributes = new Set(result.auto);
+    applyPackagingAttributeValues();
     // 显式清空 MODEL 优先于任何自动预填：不从自动集合回填，也不写入商品级值。
     if (state.modelCleared) {
       delete state.attributes.MODEL;
@@ -6995,6 +7020,7 @@ async function initPlanPage() {
       });
       state.attributes = result.values;
       state.attributeSources = result.sources;
+      applyPackagingAttributeValues();
       state.optionalAi.variantAttributes = data.variant_attributes && typeof data.variant_attributes === "object"
         ? data.variant_attributes : {};
       state.optionalAi.unfilledVariant = data.unfilled_variant_attributes && typeof data.unfilled_variant_attributes === "object"
@@ -7734,6 +7760,7 @@ async function initPlanPage() {
     state.attributeSources = {};
     state.autoAttributes = new Set();
     state.modelCleared = false;
+    applyPackagingAttributeValues();
     // 采纳新搜索词 = 放弃当前类目：同时清理每 SKU 变体值并隐藏变体区（不猜值、不留脏值）。
     state.variationDims = [];
     state.variationAttributes = {};
