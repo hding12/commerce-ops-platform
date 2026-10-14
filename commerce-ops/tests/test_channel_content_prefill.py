@@ -137,9 +137,48 @@ out.publishingEntry = {
     {plan: {plan_id: "unlinked", status: "confirmed", content: {}, frozen_payload: {}}, listing: {}},
   ]}).map((source) => source.plan.plan_id),
   uniqueSingleCategory: m.publishedCategoryIds([
-    {plan: {packaging_id: null, content: {category_id: "CAT-SINGLE"}}},
-    {plan: {packaging_id: "pack-2", content: {category_id: "CAT-2"}}},
+    {plan: {packaging_id: null, units_per_sale: 1, content: {category_id: "CAT-SINGLE"}}},
+    {plan: {packaging_id: "pack-2", units_per_sale: 2, content: {category_id: "CAT-2"}}},
   ], null),
+  sourceSelection: (() => {
+    const source = (planId, packagingId, categoryId, createdAt, options = {}) => ({
+      plan: {plan_id: planId, packaging_id: packagingId, units_per_sale: options.units ?? (packagingId ? 2 : 1),
+        packaging_kind: options.kind || "multipack", members: options.fixed ? [{packaging_kind: "fixed_bundle"}] : [],
+        created_at: createdAt, content: {category_id: categoryId}},
+      listing: {created_at: createdAt},
+    });
+    const oldSingle = source("single-old", null, "CAT-A", "2026-01-01");
+    const newSingle = source("single-new", null, "CAT-A", "2026-02-01");
+    const otherBundle = source("bundle-old", "bundle-old", "CAT-A", "2026-03-01", {units: 4});
+    const currentBundle = source("bundle-current", "bundle-current", "CAT-A", "2026-04-01", {units: 3});
+    const bundleConflict = source("bundle-conflict", "bundle-current", "CAT-B", "2026-05-01", {units: 3});
+    const invalidSingles = [
+      source("not-single-fixed", null, "CAT-A", "2026-06-01", {fixed: true, kind: "fixed_bundle"}),
+      source("not-single-units", null, "CAT-A", "2026-07-01", {units: 2}),
+      {...source("not-single-mixed-members", null, "CAT-A", "2026-08-01"), plan: {
+        ...source("not-single-mixed-members", null, "CAT-A", "2026-08-01").plan,
+        members: [{units_per_sale: 1}, {units_per_sale: 2}],
+      }},
+    ];
+    const choose = (sources, packagingId, categoryId = "") =>
+      m.selectPublishedPrefillSource(sources, {packagingId, categoryId})?.plan?.plan_id || null;
+    return {
+      bundlePrefersLatestSingle: choose([oldSingle, currentBundle, newSingle], "bundle-current"),
+      exactBundleUsedWithoutSingle: choose([currentBundle, otherBundle], "bundle-current"),
+      latestSameCategorySingle: choose([oldSingle, newSingle], "new-bundle"),
+      categoryConflict: choose([oldSingle, source("single-other-category", null, "CAT-B", "2026-03-01")], "new-bundle"),
+      currentBundleCategoryConflict: choose([currentBundle, bundleConflict], "bundle-current"),
+      unrelatedBundleCannotSeedSingle: choose([otherBundle], null),
+      malformedSingletonsCannotSeed: choose(invalidSingles, "new-bundle"),
+      explicitSourceSurvivesConflict: m.selectPublishedPrefillSource([oldSingle, bundleConflict], {
+        packagingId: "bundle-current", categoryId: "CAT-A", explicitSourceId: "bundle-conflict",
+        explicitSelection: true,
+      })?.plan?.plan_id || null,
+      explicitClear: m.selectPublishedPrefillSource([oldSingle], {
+        packagingId: "bundle-current", explicitSelection: true,
+      })?.plan?.plan_id || null,
+    };
+  })(),
   imageBindings: [
     m.packagingHeroVersionId({packaging_id: "pack-2", kind: "multipack", hero_version_id: "hero-2"}, "hero-single"),
     m.packagingHeroVersionId({packaging_id: "pack-missing", kind: "multipack", hero_version_id: null}, "hero-single"),
@@ -431,6 +470,17 @@ def test_publishing_entry_helpers_keep_package_identity_and_safe_text(facts: dic
     assert entry["restoredVariationDims"] == ["COLOR", "SIZE"]
     assert entry["dedupedSources"] == ["p1"]  # 一计划多 Listing 只提供一次来源
     assert entry["uniqueSingleCategory"] == ["CAT-SINGLE"]
+    assert entry["sourceSelection"] == {
+        "bundlePrefersLatestSingle": "single-new",
+        "exactBundleUsedWithoutSingle": "bundle-current",
+        "latestSameCategorySingle": "single-new",
+        "categoryConflict": None,
+        "currentBundleCategoryConflict": None,
+        "unrelatedBundleCannotSeedSingle": None,
+        "malformedSingletonsCannotSeed": None,
+        "explicitSourceSurvivesConflict": "bundle-conflict",
+        "explicitClear": None,
+    }
     assert entry["imageBindings"] == ["hero-2", "", "hero-single", "", ""]
     assert entry["fixedIdentity"] == [True, False, False]
     assert entry["variationFields"] == {"COLOR": "rojo", "SIZE_GRID_ROW_ID": "grid:row-1"}
@@ -627,6 +677,35 @@ def test_channel_js_prefill_source_contract() -> None:
     assert "kind !== \"category_search_term\"" in src
     for token in ("innerHTML", "outerHTML", "eval(", "http://", "https://"):
         assert token not in _code_only(), token
+
+
+def test_published_source_selection_contract_preserves_explicit_and_async_guards() -> None:
+    src = _src()
+    assert "export function selectPublishedPrefillSource" in src
+    assert "function publishedSingleUnitSources" in src
+    assert "state.publishingSourceExplicit = true" in src
+    assert src.count("selectPublishedPrefillSource(sources") >= 3  # 首次加载、包装切换、来源控件
+    assert "publishingSourceExplicit ? state.publishingSourceId : \"\"" in src
+    # Historical prefill remains protected by current request/product/account/package identity.
+    for guard in ("contextRequest === publishingContextRequest", "state.targetAccountKey === accountKey",
+                  "state.targetProductKey === plan.product_key", "state.packagingId === packagingId",
+                  "state.publishingSourceId === sourcePlanId"):
+        assert guard in src
+    assert "input.value === previous[key]" in src  # 人工改写内容不被切包装覆盖
+    paint_start = src.index("function paintPublishedContext()")
+    paint_end = src.index("function clearPublishedPrefill()", paint_start)
+    paint = src[paint_start:paint_end]
+    assert paint.index("const selectedSource = selectPublishedPrefillSource") < paint.index("if (sources.length > 1)")
+    assert "if (selectedSource)" in paint
+    source_guard_start = src.index("function hasCurrentCategoryPublishedSource()")
+    source_guard_end = src.index("function paintPublishedContext()", source_guard_start)
+    source_guard = src[source_guard_start:source_guard_end]
+    assert "source?.plan?.content?.category_id === state.category.category_id" in source_guard
+    optional_start = src.index("async function requestOptionalAttributes(")
+    optional_end = src.index("async function ", optional_start + 1)
+    optional = src[optional_start:optional_end]
+    assert "if (!manual && hasCurrentCategoryPublishedSource()) return false;" in optional
+    assert "已复用匹配类目的历史发布资料，请核对；需要补充时可手动使用 AI。" in src
 
 
 def test_channel_js_resume_loads_existing_category_schema() -> None:

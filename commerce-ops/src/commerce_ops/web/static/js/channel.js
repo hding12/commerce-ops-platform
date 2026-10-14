@@ -455,6 +455,45 @@ export function publishedSourceRows(context = {}) {
   return [...unique.values()].sort((a, b) => String(b.listing.created_at || "").localeCompare(String(a.listing.created_at || "")));
 }
 
+function publishedSingleUnitSources(sources = []) {
+  return sources.filter((source) => {
+    const plan = source?.plan || {};
+    const members = Array.isArray(plan.members) ? plan.members : [];
+    const fixedBundle = plan.packaging_kind === "fixed_bundle"
+      || members.some((member) => member?.packaging_kind === "fixed_bundle");
+    const unitsAreSingle = members.length
+      ? members.every((member) => Number(member?.units_per_sale) === 1)
+      : Number(plan.units_per_sale) === 1;
+    return !plan.packaging_id && !fixedBundle && unitsAreSingle;
+  });
+}
+
+function preferredPublishedPrefillCandidates(sources = [], packagingId = null) {
+  const rows = Array.isArray(sources) ? sources : [];
+  const singles = publishedSingleUnitSources(rows);
+  if (singles.length) return singles;
+  if (!packagingId) return [];
+  return rows.filter((source) => (source?.plan?.packaging_id || null) === (packagingId || null));
+}
+
+/**
+ * Choose safe historical text evidence. Single-unit history is reusable for
+ * every sale package; exact-package history is a fallback when no single-unit
+ * source exists. Category disagreement never picks an arbitrary source.
+ */
+export function selectPublishedPrefillSource(sources = [], {
+  packagingId = null, categoryId = "", explicitSourceId = "", explicitSelection = false,
+} = {}) {
+  const rows = Array.isArray(sources) ? sources : [];
+  if (explicitSelection) return rows.find((source) => source?.plan?.plan_id === explicitSourceId) || null;
+  let candidates = preferredPublishedPrefillCandidates(rows, packagingId);
+  if (categoryId) candidates = candidates.filter((source) => source?.plan?.content?.category_id === categoryId);
+  if (!candidates.length) return null;
+  if (!categoryId && new Set(candidates.map((source) => source?.plan?.content?.category_id || "")).size !== 1) return null;
+  return [...candidates].sort((a, b) => String(b.listing?.created_at || b.plan?.created_at || "")
+    .localeCompare(String(a.listing?.created_at || a.plan?.created_at || "")))[0] || null;
+}
+
 /** Pick an exact package-bound main image; never substitute another package's image. */
 export function packagingHeroVersionId(packaging, singleHeroVersionId = "", selectedPackagingId = null) {
   if (!packaging && selectedPackagingId) return "";
@@ -462,10 +501,9 @@ export function packagingHeroVersionId(packaging, singleHeroVersionId = "", sele
     : (singleHeroVersionId || "");
 }
 
-/** Categories for the selected packaging take precedence over other package history. */
+/** Categories for preferred text history: single-unit sources first, then exact package. */
 export function publishedCategoryIds(sources = [], packagingId = null) {
-  const matching = sources.filter((source) => (source.plan.packaging_id || null) === (packagingId || null));
-  const rows = matching.length ? matching : sources;
+  const rows = preferredPublishedPrefillCandidates(sources, packagingId);
   return [...new Set(rows.map((source) => source.plan.content?.category_id).filter(Boolean))];
 }
 
@@ -3473,6 +3511,7 @@ async function initPlanPage() {
     catalogItems: [],          // 全局商品目录选项（新建计划商品下拉来源）
     publishContext: null,
     publishingSourceId: "",
+    publishingSourceExplicit: false,
     historicalPrefill: null,
     productDraftBaseline: null,
     workspace: null,           // S4 media-workspace
@@ -3824,6 +3863,12 @@ async function initPlanPage() {
     return publishedSourceRows(state.publishContext);
   }
 
+  function hasCurrentCategoryPublishedSource() {
+    if (!state.category?.category_id || !state.publishingSourceId) return false;
+    const source = publishedSources().find((item) => item.plan.plan_id === state.publishingSourceId);
+    return source?.plan?.content?.category_id === state.category.category_id;
+  }
+
   function paintPublishedContext() {
     const host = $("plan-published-context");
     if (!host) return;
@@ -3848,6 +3893,12 @@ async function initPlanPage() {
       }
       details.append(list); host.append(details);
     }
+    const selectedSource = selectPublishedPrefillSource(sources, {
+      packagingId: state.packagingId,
+      categoryId: state.category?.category_id || "",
+      explicitSourceId: state.publishingSourceExplicit ? state.publishingSourceId : "",
+      explicitSelection: state.publishingSourceExplicit,
+    });
     if (sources.length > 1) {
       const select = el("select", { id: "plan-published-source-select", "aria-label": "选择已发布资料来源" });
       select.append(el("option", { value: "", text: "选择一条已发布资料作为预填来源" }));
@@ -3857,10 +3908,12 @@ async function initPlanPage() {
         const date = String(source.plan.created_at || "").slice(0, 10);
         select.append(el("option", { value: id, text: `历史发布资料 · ${id} · ${date} · ${status}` }));
       }
-      select.value = state.publishingSourceId;
+      select.value = selectedSource?.plan?.plan_id || "";
       select.addEventListener("change", () => {
         state.publishingSourceId = select.value;
+        state.publishingSourceExplicit = true;
         const contextRequest = ++publishingContextRequest;
+        invalidateOptionalAi();
         clearPublishedPrefill();
         const source = sources.find((item) => item.plan.plan_id === select.value) || null;
         if (source) void applyPublishedSource(source, productSelectionRequest, contextRequest);
@@ -3869,8 +3922,6 @@ async function initPlanPage() {
       host.append(el("label", { class: "publish-source-label" }, [el("span", { text: "复用已发布内容" }), select]));
     }
     if (sources.length) {
-      const selectedSource = sources.find((item) => item.plan.plan_id === state.publishingSourceId)
-        || (sources.length === 1 ? sources[0] : null);
       if (selectedSource) {
         const date = String(selectedSource.plan.created_at || "").slice(0, 10);
         host.append(el("p", { class: "publish-source-origin", text:
@@ -3919,12 +3970,24 @@ async function initPlanPage() {
       await selectCategory({ category_id: categoryIds[0], name: categoryIds[0] });
     }
     if (requestId !== productSelectionRequest || contextRequest !== publishingContextRequest || !state.targetProductKey) return;
-    const source = sources.find((item) => item.plan.plan_id === state.publishingSourceId)
-      || (sources.length === 1 ? sources[0] : null);
+    if (state.publishingSourceExplicit
+        && !sources.some((source) => source.plan.plan_id === state.publishingSourceId)) {
+      state.publishingSourceId = "";
+      state.publishingSourceExplicit = false;
+    }
+    const source = selectPublishedPrefillSource(sources, {
+      packagingId: state.packagingId,
+      categoryId: state.category?.category_id || "",
+      explicitSourceId: state.publishingSourceExplicit ? state.publishingSourceId : "",
+      explicitSelection: state.publishingSourceExplicit,
+    });
     if (source) {
       state.publishingSourceId = source.plan.plan_id;
       await applyPublishedSource(source, requestId, contextRequest);
+    } else if (!state.publishingSourceExplicit) {
+      state.publishingSourceId = "";
     }
+    paintPublishedContext();
   }
 
   async function applyPublishedSource(source, requestId = productSelectionRequest,
@@ -4327,7 +4390,20 @@ async function initPlanPage() {
     invalidateOptionalAi();
     clearPublishedPrefill();
     applyPackagingSelection(packaging);
-    const source = publishedSources().find((item) => item.plan.plan_id === state.publishingSourceId);
+    const sources = publishedSources();
+    if (state.publishingSourceExplicit
+        && !sources.some((source) => source.plan.plan_id === state.publishingSourceId)) {
+      state.publishingSourceExplicit = false;
+      state.publishingSourceId = "";
+    }
+    const source = selectPublishedPrefillSource(sources, {
+      packagingId: state.packagingId,
+      categoryId: state.category?.category_id || "",
+      explicitSourceId: state.publishingSourceExplicit ? state.publishingSourceId : "",
+      explicitSelection: state.publishingSourceExplicit,
+    });
+    state.publishingSourceId = source?.plan?.plan_id || "";
+    paintPublishedContext();
     if (source) Promise.resolve(applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest))
       .then(refreshPackagingTextPreview, refreshPackagingTextPreview);
     setNotice(packaging
@@ -4363,6 +4439,9 @@ async function initPlanPage() {
     state.targetAccountKey = "";
     state.targetProductKey = "";
     state.publishContext = null;
+    state.publishingSourceId = "";
+    state.publishingSourceExplicit = false;
+    state.historicalPrefill = null;
     state.targetRevision = "";
     state.productLoaded = false;
     const productSelect = $("plan-product-select");
@@ -4540,7 +4619,8 @@ async function initPlanPage() {
       state.workspace = null; state.options = []; state.heroes = []; state.heroRef = "";
       state.packagings = []; state.packagingId = null; state.packagingVersion = null;
       state.packagingKind = null; state.packagingUnits = null; state.publishContext = null;
-      state.publishingSourceId = ""; state.historicalPrefill = null; state.productDraftBaseline = null;
+      state.publishingSourceId = ""; state.publishingSourceExplicit = false;
+      state.historicalPrefill = null; state.productDraftBaseline = null;
       state.selected = []; state.category = null; state.categorySchema = []; state.variationDims = [];
       resetAttributeState(); state.title = ""; state.description = "";
       $("plan-title-input").value = ""; $("plan-description-input").value = "";
@@ -4557,6 +4637,7 @@ async function initPlanPage() {
     state.targetProductKey = productKey;
     state.publishContext = null;
     state.publishingSourceId = "";
+    state.publishingSourceExplicit = false;
     state.historicalPrefill = null;
     state.productDraftBaseline = null;
     state.selected = [];
@@ -6746,6 +6827,8 @@ async function initPlanPage() {
         : "正在准备文本属性辅助，请等待")
       : state.optionalAi.status === "success" ? optionalAiSummaryText()
       : state.optionalAi.status === "error" ? (state.optionalAi.error || "属性辅助失败，可手动填写或重试。")
+      : hasCurrentCategoryPublishedSource()
+        ? "已复用匹配类目的历史发布资料，请核对；需要补充时可手动使用 AI。"
       : isEvidenceAttributeResearch() ? "正在准备属性辅助，也可直接手动填写。"
       : "属性辅助建议仅供参考，也可手动填写。";
     aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
@@ -6932,6 +7015,7 @@ async function initPlanPage() {
   }
 
   async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
+    if (!manual && hasCurrentCategoryPublishedSource()) return false;
     if (state.step !== 2) return false;
     if (!caps.canWrite || !state.category || !state.targetProductKey || !state.targetAccountKey) return false;
     if (state.optionalAi.status === "loading") return false;
