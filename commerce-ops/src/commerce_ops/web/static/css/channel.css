@@ -8,7 +8,6 @@
 /* hidden 属性必须胜出（本页用 hidden 显隐任务区 / 空态 / 编辑器） */
 .channel-page [hidden] { display: none !important; }
 .packaging-copy-hint { margin: .35rem 0 0; color: var(--text-muted, #667085); font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.packaging-copy-added { padding: .08rem .2rem; border-radius: .2rem; color: #704d00; background: #fff0bf; }
 .packaging-copy-hint.is-invalid { color: #a12622; }
 
 /* 键盘焦点可见（颜色非唯一信号；颜色对比沿用既有 token） */

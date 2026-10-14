@@ -442,28 +442,16 @@ _JS_FACT_SCRIPT = r"""
 import * as m from "./channel.mjs";
 
 const out = {};
-const packagePreview = m.packagingTextPreview("Polera", "Descripción", 5);
+const packagePreview = m.packagingCopySuggestions("Polera", 5);
 const packageFixedBlock = "Composición fija seleccionada:\n- 1 unidad: Polera, talla S.\n- 2 unidades: Polera, talla M.\nTotal por venta: Pack de 3 unidades.";
-const fixedPreview = m.packagingTextPreview("", "Descripción", 3, packageFixedBlock, true);
-const fixedRepeated = m.packagingTextPreview("", fixedPreview.description, 3, packageFixedBlock, true);
-const fixedEdited = m.packagingTextPreview("", `Descripción\n\n${packageFixedBlock.replace("Polera", "Top")}`, 3, packageFixedBlock, true);
-const overTitlePreview = m.packagingTextPreview("x".repeat(40), "", 5);
-const overDescriptionPreview = m.packagingTextPreview("Polera", "x".repeat(20000), 5);
-const emojiPreview = m.packagingTextPreview("😀".repeat(40), "", 5);
+const fixedPreview = m.packagingCopySuggestions("", 3, packageFixedBlock);
+const ordinaryFixedSuggestion = m.packagingCopySuggestions("", 3, "可按销售包装核对后填写固定组合清单");
 out.packagingText = {
   title: packagePreview.title,
   description: packagePreview.description,
-  titleCount: Array.from(packagePreview.title).length,
-  fixedTitle: fixedPreview.title,
   fixedDescription: fixedPreview.description,
-  fixedNoPresentation: !fixedPreview.description.includes("Presentación:"),
-  fixedNoDuplicate: fixedRepeated.description.split("Composición fija seleccionada:").length === 2,
-  fixedEditedNoDuplicate: fixedEdited.description.split("Composición fija seleccionada:").length === 2,
-  fixedEditedNoFrontendBlock: fixedEdited.descriptionIssues.length === 0,
-  overTitle: overTitlePreview.issues.some((issue) => issue.includes("标题")),
-  overDescription: overDescriptionPreview.issues.some((issue) => issue.includes("描述")),
-  emojiOverTitle: emojiPreview.issues.some((issue) => issue.includes("标题")),
-  fixedNoLeadingSeparator: fixedPreview.title.startsWith("Pack de 3 unidades"),
+  fixedFallback: ordinaryFixedSuggestion.description,
+  noPackage: JSON.stringify(m.packagingCopySuggestions("Polera", 1)) === JSON.stringify({ title: "", description: "" }),
 };
 
 // ---- 正整数 / CLP ----
@@ -1994,27 +1982,20 @@ def test_channel_js_hero_versions_array_parsed_in_both_load_paths() -> None:
 
 def test_packaging_errors_explain_next_step_without_server_text(facts: dict[str, Any]) -> None:
     assert "缩短" in facts["err"]["packTitle"]
-    assert "Pack de N unidades" in facts["err"]["packTitle"]
+    assert "60 字符" in facts["err"]["packTitle"]
     assert "secret" not in facts["err"]["packTitle"]
     assert "核对标题和描述" in facts["err"]["packConflict"]
     assert facts["err"]["forbiddenPack"] == facts["err"]["codeText"]
 
 
-def test_packaging_copy_preview_uses_backend_text_and_limits(facts: dict[str, Any]) -> None:
-    preview = facts["packagingText"]
-    assert preview["title"] == "Polera | Pack de 5 unidades"
-    assert preview["description"] == "Descripción\n\nPresentación: Pack de 5 unidades."
-    assert preview["titleCount"] == len(preview["title"])
-    assert preview["fixedTitle"] == "Pack de 3 unidades"
-    assert preview["fixedNoLeadingSeparator"] is True
-    assert preview["fixedNoPresentation"] is True
-    assert preview["fixedNoDuplicate"] is True
-    assert preview["fixedEditedNoDuplicate"] is True
-    assert preview["fixedEditedNoFrontendBlock"] is True
-    assert "Composición fija seleccionada:" in preview["fixedDescription"]
-    assert preview["overTitle"] is True
-    assert preview["overDescription"] is True
-    assert preview["emojiOverTitle"] is True
+def test_packaging_copy_suggestions_are_advisory_only(facts: dict[str, Any]) -> None:
+    suggestion = facts["packagingText"]
+    assert suggestion["title"] == "建议补充： | Pack de 5 unidades"
+    assert suggestion["description"] == "建议补充：Presentación: Pack de 5 unidades."
+    assert suggestion["fixedDescription"].startswith("建议补充：Composición fija seleccionada:")
+    assert "SKU" not in suggestion["fixedDescription"]
+    assert suggestion["fixedFallback"] == "建议补充：可按销售包装核对后填写固定组合清单"
+    assert suggestion["noPackage"] is True
 
 
 def test_packaging_text_fields_remain_editable_and_block_before_write() -> None:
@@ -2026,8 +2007,13 @@ def test_packaging_text_fields_remain_editable_and_block_before_write() -> None:
     assert 'id="plan-description-input" rows="6" maxlength=' not in template
     assert 'addEventListener("input", refreshPackagingTextPreview)' in src
     ensure = src[src.index("async function ensureDraft()"):src.index("function applySavedPlanContent")]
-    assert 'state.packagingTextPreview?.issues.length' in ensure
-    assert "seedPackagingTextPreview();" in src
+    assert 'state.packagingCopyIssues.length' in ensure
+    assert "seedPackagingTextPreview" not in src
+    preview = src[src.index("function refreshPackagingTextPreview()"):src.index("function requiredAttributeIssues()")]
+    assert "titleInput.value =" not in preview
+    assert "descriptionInput.value =" not in preview
+    assert "Array.from(titleInput.value).length" in preview
+    assert "Array.from(descriptionInput.value).length" in preview
     assert "innerHTML" not in src
 
 

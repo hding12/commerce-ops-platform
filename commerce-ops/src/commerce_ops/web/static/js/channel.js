@@ -322,56 +322,18 @@ export function isOpaqueToken(value) {
 const PACKAGE_TITLE_LIMIT = 60;
 const PACKAGE_DESCRIPTION_LIMIT = 20000;
 
-/** Mirror packaging_text.py for the visible, editable package copy preview. */
-export function packagingTextPreview(title, description, units, fixedBundleBlock = "", fixedBundle = false) {
+/** Advisory text only: the user decides whether to add it to either field. */
+export function packagingCopySuggestions(title, units, descriptionSuggestion = "") {
   const count = Number(units);
   if (!Number.isInteger(count) || count < 2) {
-    return { title: String(title || ""), description: String(description || ""), titleAddition: "", descriptionAddition: "", issues: [] };
+    return { title: "", description: "" };
   }
   const marker = `Pack de ${count} unidades`;
-  let descriptionBase = String(description || "");
-  let fixedBlockChanged = false;
-  if (fixedBundleBlock && descriptionBase.endsWith(fixedBundleBlock)) {
-    descriptionBase = descriptionBase.slice(0, -fixedBundleBlock.length).replace(/\n\n$/, "");
-  } else if (fixedBundleBlock && fixedBundle && descriptionBase.includes("Composición fija seleccionada:")) {
-    fixedBlockChanged = true;
-  }
-  const canonical = (value) => String(value || "").replace(/\bPack\s+de\s+(\d+)\s+unidades\b/gi, marker);
-  const normalize = (value, field) => {
-    let text = canonical(value).trim();
-    const other = /\b(?:pack|paquete|set)\s*(?:de\s*)?(\d+)\s*(?:unidades?|piezas?|uds?)\b/gi;
-    let match;
-    while ((match = other.exec(text))) {
-      if (Number(match[1]) !== count) return { text, issue: `${field} 中的包装件数与当前选择冲突，请先修改。` };
-    }
-    text = text.replace(other, marker);
-    if (/\b(?:unidad\s+su[eé]lta|una\s+sola\s+unidad|unidad\s+individual|producto\s+individual|venta\s+unitaria|pieza\s+individual)\b/i.test(text)) {
-      return { text, issue: `${field} 仍写着单件销售，请先修改。` };
-    }
-    return { text, issue: "" };
+  const titleSuffix = String(title || "").trim() ? ` | ${marker}` : marker;
+  return {
+    title: `建议补充：${titleSuffix}`,
+    description: `建议补充：${descriptionSuggestion || `Presentación: ${marker}.`}`,
   };
-  const titleIssues = [];
-  const descriptionIssues = [];
-  const titleValue = normalize(title, "标题");
-  if (titleValue.issue) titleIssues.push(titleValue.issue);
-  let effectiveTitle = titleValue.text;
-  const titleAddition = effectiveTitle.includes(marker) ? "" : `${effectiveTitle ? " | " : ""}${marker}`;
-  const titleHighlight = marker;
-  effectiveTitle = `${effectiveTitle}${titleAddition}`;
-  const titleLength = Array.from(effectiveTitle).length;
-  if (titleLength > PACKAGE_TITLE_LIMIT) titleIssues.push(`包装标题共 ${titleLength} 字符，渠道上限为 ${PACKAGE_TITLE_LIMIT}；请缩短标题。`);
-
-  const descriptionValue = normalize(descriptionBase, "描述");
-  if (descriptionValue.issue) descriptionIssues.push(descriptionValue.issue);
-  let effectiveDescription = descriptionValue.text;
-  const descriptionAddition = fixedBundle || fixedBundleBlock || effectiveDescription.includes(marker)
-    ? "" : `${effectiveDescription ? "\n\n" : ""}Presentación: ${marker}.`;
-  effectiveDescription += descriptionAddition;
-  if (fixedBundleBlock && !fixedBlockChanged) effectiveDescription += `${effectiveDescription ? "\n\n" : ""}${fixedBundleBlock}`;
-  const descriptionLength = Array.from(effectiveDescription).length;
-  if (descriptionLength > PACKAGE_DESCRIPTION_LIMIT) descriptionIssues.push(`包装描述共 ${descriptionLength} 字符，渠道上限为 ${PACKAGE_DESCRIPTION_LIMIT}；请缩短描述。`);
-  return { title: effectiveTitle, description: effectiveDescription, titleAddition, titleHighlight, descriptionAddition, fixedBundleBlock, titleLength, descriptionLength,
-    fixedBlockChanged, titleIssues, descriptionIssues, issues: [...titleIssues, ...descriptionIssues] };
 }
 
 /** Bundle images are usable only when the package read model confirms the full image set. */
@@ -2205,8 +2167,8 @@ export function errorReason(payload) {
 export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
   const code = payload && payload.error ? payload.error.code : null;
   const packagingErrors = {
-    packaging_title_too_long: "标题过长，请缩短商品名称，为“Pack de N unidades”预留空间；不会自动删减商品信息。",
-    packaging_description_too_long: "描述过长，请缩短描述，为套装数量说明预留空间。",
+    packaging_title_too_long: "包装标题超过 60 字符，请缩短到 60 字符以内。",
+    packaging_description_too_long: "包装描述超过 20,000 字符，请缩短描述。",
     packaging_text_conflict: "文案中的套装数量或单件销售说明与所选包装不一致，请核对标题和描述后重试。",
     packaging_label_not_cleared: "已切换为单件销售，请删除标题和描述中的多件装说明后保存。",
     single_unit_reconfirmation_required: "切换为单件销售后，请重新核对规格、售价、数量、主图和文案，再保存。",
@@ -3514,8 +3476,7 @@ async function initPlanPage() {
     variationDims: [],         // S7-01x：已选变体维度 attribute_id（全成员一致，官方顺序）
     title: "",
     description: "",
-    packagingTextPreview: null,
-    packagingTextSeed: null,
+    packagingCopyIssues: [],
     step: 1,
     inFlight: false,
     confirmed: false,     // 已确认（幂等终态）：禁二次确认、禁继续编辑/导航
@@ -3701,7 +3662,6 @@ async function initPlanPage() {
     if (isAttributeAnalysisBusy()) return;
     const previousStep = state.step;
     state.step = step;
-    if (step === 2 && state.packagingId && !state.packagingTextSeed) seedPackagingTextPreview();
     if (previousStep === 2 && step !== 2) suspendOptionalAi();
     if (step === 3) syncStep3Rows();
     if (step === 4) paintStep4();
@@ -4314,7 +4274,7 @@ async function initPlanPage() {
     paintContent();
     if (state.step >= 3) syncStep3Rows();
     if (state.step === 4) paintStep4();
-    seedPackagingTextPreview();
+    refreshPackagingTextPreview();
     paintSteps();
   }
 
@@ -4331,10 +4291,8 @@ async function initPlanPage() {
     clearPublishedPrefill();
     applyPackagingSelection(packaging);
     const source = publishedSources().find((item) => item.plan.plan_id === state.publishingSourceId);
-    if (source) {
-      Promise.resolve(applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest))
-        .then(seedPackagingTextPreview, seedPackagingTextPreview);
-    }
+    if (source) Promise.resolve(applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest))
+      .then(refreshPackagingTextPreview, refreshPackagingTextPreview);
     setNotice(packaging
       ? packaging.kind === "fixed_bundle"
         ? `已切换为固定组合（每套 ${packaging.units_per_sale} 件）：售价与图片预览已清空，请手工填写每套售价和销售套数。`
@@ -5056,9 +5014,8 @@ async function initPlanPage() {
     const missingVariation = variationAttributeIssues();
     if (missingVariation.length > 0) issues.push(missingVariation.join("；"));
     const title = ($("plan-title-input").value || "").trim();
-    if (!title || (state.packagingId && title === `Pack de ${state.packagingUnits} unidades`)) issues.push("请填写标题");
-    if (state.packagingId) issues.push(...(state.packagingTextPreview?.issues || []));
-    else if (Array.from(title).length > 500) issues.push("标题最多 500 字符");
+    if (!title) issues.push("请填写标题");
+    issues.push(...state.packagingCopyIssues);
     return issues;
   }
 
@@ -5108,95 +5065,34 @@ async function initPlanPage() {
     const titleInput = $("plan-title-input");
     const descriptionInput = $("plan-description-input");
     if (!titleInput || !descriptionInput) return;
-    if (!state.packagingId || Number(state.packagingUnits) <= 1) {
-      state.packagingTextPreview = null;
-      updatePackagingTextHints();
-      return;
-    }
-    const fixed = fixedBundleCopyPreview();
-    const preview = packagingTextPreview(titleInput.value, descriptionInput.value, state.packagingUnits, fixed.text, isFixedBundle());
-    preview.fixedBundleKnown = fixed.known;
-    state.packagingTextPreview = preview;
-    updatePackagingTextHints();
-  }
-
-  function seedPackagingTextPreview() {
-    const titleInput = $("plan-title-input");
-    const descriptionInput = $("plan-description-input");
-    if (!titleInput || !descriptionInput) return;
-    if (!state.packagingId) {
-      const previous = state.packagingTextSeed;
-      if (previous) {
-        if (previous.titleAddition && titleInput.value.endsWith(previous.titleAddition)) {
-          titleInput.value = titleInput.value.slice(0, -previous.titleAddition.length);
-        }
-        if (previous.fixedBundleBlock && descriptionInput.value.endsWith(previous.fixedBundleBlock)) {
-          descriptionInput.value = descriptionInput.value.slice(0, -previous.fixedBundleBlock.length).replace(/\n\n$/, "");
-        }
-        if (previous.descriptionAddition && descriptionInput.value.endsWith(previous.descriptionAddition)) {
-          descriptionInput.value = descriptionInput.value.slice(0, -previous.descriptionAddition.length);
-        }
-      }
-      state.packagingTextSeed = null;
-      refreshPackagingTextPreview();
-      return;
-    }
-    const packageKey = `${state.packagingId}:${state.packagingVersion || ""}:${state.packagingUnits || ""}`;
-    if (state.packagingTextSeed?.packageKey === packageKey) { refreshPackagingTextPreview(); return; }
-    let title = titleInput.value;
-    let description = descriptionInput.value;
-    const previous = state.packagingTextSeed;
-    if (previous) {
-      if (previous.titleAddition && title.endsWith(previous.titleAddition)) title = title.slice(0, -previous.titleAddition.length);
-      if (previous.fixedBundleBlock && description.endsWith(previous.fixedBundleBlock)) {
-        description = description.slice(0, -previous.fixedBundleBlock.length).replace(/\n\n$/, "");
-      }
-      if (previous.descriptionAddition && description.endsWith(previous.descriptionAddition)) {
-        description = description.slice(0, -previous.descriptionAddition.length);
-      }
-    }
-    const fixed = fixedBundleCopyPreview();
-    const seeded = packagingTextPreview(title, description, state.packagingUnits, fixed.text, isFixedBundle());
-    titleInput.value = seeded.title;
-    descriptionInput.value = seeded.description;
-    state.packagingTextSeed = { packageKey, titleAddition: seeded.titleAddition, descriptionAddition: seeded.descriptionAddition, fixedBundleBlock: seeded.fixedBundleBlock || "" };
-    refreshPackagingTextPreview();
-  }
-
-  function updatePackagingTextHints() {
-    const preview = state.packagingTextPreview;
+    const packagingMode = Boolean(state.packagingId && Number(state.packagingUnits) > 1);
+    const titleCount = Array.from(titleInput.value).length;
+    const descriptionCount = Array.from(descriptionInput.value).length;
+    const titleLimit = packagingMode ? PACKAGE_TITLE_LIMIT : 500;
+    const issues = [];
+    if (titleCount > titleLimit) issues.push(`标题最多 ${titleLimit} 字符`);
+    if (descriptionCount > PACKAGE_DESCRIPTION_LIMIT) issues.push(`描述最多 ${PACKAGE_DESCRIPTION_LIMIT} 字符`);
+    state.packagingCopyIssues = issues;
     const titleHint = $("plan-title-packaging");
     const descHint = $("plan-description-packaging");
-    if (!preview) {
-      if (titleHint) { titleHint.hidden = true; titleHint.textContent = ""; }
-      if (descHint) { descHint.hidden = true; descHint.textContent = ""; }
+    if (!packagingMode) {
+      if (titleHint) { titleHint.hidden = true; titleHint.textContent = ""; titleHint.classList.remove("is-invalid"); }
+      if (descHint) { descHint.hidden = true; descHint.textContent = ""; descHint.classList.remove("is-invalid"); }
       return;
     }
+    const fixed = fixedBundleCopyPreview();
+    const suggestion = packagingCopySuggestions(titleInput.value, state.packagingUnits,
+      isFixedBundle() ? (fixed.known ? fixed.text : "可按销售包装核对后填写固定组合清单")
+        : `Presentación: Pack de ${state.packagingUnits} unidades.`);
     if (titleHint) {
       titleHint.hidden = false;
-      titleHint.classList.toggle("is-invalid", preview.titleIssues.length > 0);
-      titleHint.replaceChildren();
-      titleHint.append(document.createTextNode("系统补充："));
-      titleHint.append(el("mark", { class: "packaging-copy-added", text: preview.titleHighlight || `Pack de ${state.packagingUnits} unidades` }));
-      titleHint.append(document.createTextNode(` · 补入后 ${preview.titleLength}/${PACKAGE_TITLE_LIMIT} 字符`));
-      if (preview.titleIssues.length) titleHint.append(document.createTextNode(` · ${preview.titleIssues.join("；")}`));
+      titleHint.classList.toggle("is-invalid", titleCount > titleLimit);
+      titleHint.textContent = `${suggestion.title} · 当前 ${titleCount}/${titleLimit} 字符${titleCount > titleLimit ? " · 标题超限，请缩短" : ""}`;
     }
     if (descHint) {
       descHint.hidden = false;
-      descHint.classList.toggle("is-invalid", preview.descriptionIssues.length > 0);
-      descHint.replaceChildren();
-      descHint.append(document.createTextNode("系统补充："));
-      const labels = [];
-      if (preview.descriptionAddition) labels.push(preview.descriptionAddition.trim());
-      if (preview.fixedBundleBlock) labels.push(preview.fixedBundleBlock);
-      if (labels.length) descHint.append(el("mark", { class: "packaging-copy-added", text: labels.join("\n\n") }));
-      else descHint.append(el("mark", { class: "packaging-copy-added", text: `Pack de ${state.packagingUnits} unidades` }));
-      const countLabel = isFixedBundle() && preview.fixedBundleKnown === false
-        ? ` · 当前可见 ${preview.descriptionLength}/${PACKAGE_DESCRIPTION_LIMIT} 字符；完整组合清单由保存时补入并校验长度`
-        : ` · 补入后 ${preview.descriptionLength}/${PACKAGE_DESCRIPTION_LIMIT} 字符`;
-      descHint.append(document.createTextNode(countLabel));
-      if (preview.fixedBlockChanged) descHint.append(document.createTextNode(" · 组合清单将按包装配置在保存时校验并更新"));
-      if (preview.descriptionIssues.length) descHint.append(document.createTextNode(` · ${preview.descriptionIssues.join("；")}`));
+      descHint.classList.toggle("is-invalid", descriptionCount > PACKAGE_DESCRIPTION_LIMIT);
+      descHint.textContent = `${suggestion.description} · 当前 ${descriptionCount}/${PACKAGE_DESCRIPTION_LIMIT} 字符${descriptionCount > PACKAGE_DESCRIPTION_LIMIT ? " · 描述超限，请缩短" : ""}`;
     }
   }
 
@@ -5813,8 +5709,8 @@ async function initPlanPage() {
   //: 一并前端阻断并给出中文错误。新建与恢复草稿都走这里（POST/PATCH）。
   async function ensureDraft() {
     refreshPackagingTextPreview();
-    if (state.packagingId && state.packagingTextPreview?.issues.length) {
-      throw new Error(state.packagingTextPreview.issues.join("；"));
+    if (state.packagingCopyIssues.length) {
+      throw new Error(state.packagingCopyIssues.join("；"));
     }
     const raw = collectDraftInput();
     const body = planDraftBody(raw);
