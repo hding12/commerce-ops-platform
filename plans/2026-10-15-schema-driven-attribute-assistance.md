@@ -1,6 +1,6 @@
 # 渠道属性辅助：以官方 Schema 与运营任务为准
 
-状态：实施中。用户已批准移除内部字段白名单、固定材质词表和类型排除，目标是减少人工填写；无需重新确认已有方案。
+状态：代码已完成，集成与合成浏览器验收通过；尚未部署、未执行真实模型对照。用户已批准移除内部字段白名单、固定材质词表和类型排除，目标是减少人工填写；无需重新确认已有方案。
 
 ## Impeccable critique 结论
 
@@ -24,3 +24,14 @@
 合成资料覆盖任意新增官方字段、PATTERN_NAME、自定义材质、带单位尺寸、封闭枚举非法值、人工锁定、未知条码、未授权原始描述、SKU 默认全选与手动取消/草稿恢复。真实浏览器验证填写、重绘、建议应用；不对正式库存、渠道商品或发布计划做测试写入。
 
 官方参考：https://developers.mercadolibre.com.ar/atributos （2026-10-15读取）。候选值不等于所有类型的强制枚举；number_unit 使用官方单位。
+
+## 实施与验收记录
+
+- 后端采用官方可写 Schema 全量候选；正式款式名称、商品事实与变体维度作为有范围的上下文。移除定性建议必须原文逐字相等的限制，推断标为待确认；款式名称不会直接硬写成图案。
+- 显式尺寸文本及复合尺寸可提取原数值/单位；自定义值按官方能力接收。已有商品/SKU事实直接预填，人工值与手动清空保持。SKU初次全选，建议数量区分商品级和SKU级。
+- 集成提交：后端 e982485，元数据 f9f807d；前端 3f8e9b9/c18ce3d/f7ffe5f/9a2c2e1；合成浏览器 fixture 85b4cec。无数据库迁移、权限、渠道写入或数据合同扩权。
+- 定向集成：`test_channel_attribute_advisory.py`、`test_channel_attribute_advisory_boundaries.py`、`test_channel_attribute_context_evidence.py`、`test_channel_attribute_evidence.py`、`test_channel_optional_attributes.py`、`test_channel_optional_attributes_api.py`、`test_channel_optional_attribute_input.py`、`test_channel_attribute_settings.py`、`test_channel_content_prefill.py`、`test_channel_frontend_contracts.py` 共262通过（退出0）。日志 `/private/tmp/attribute-final-tests.log`。使用显式 `/private/tmp/attribute-integration-*` data/secrets 与临时uv缓存。
+- 元数据合同及Bridge测试148通过；ML定向元数据测试11通过。`node --check` 与 `git diff --check`通过。
+- 内置真实浏览器在合成fixture验证默认全选、人工取消后重绘、SKU颜色尺码预填、图案建议、自定义Microfibra、带单位尺寸、人工清空不被AI覆盖；保存合成草稿并刷新，材质/尺寸/图案/选中SKU保持。模型响应为fake，未发布、未上传渠道图片、未改变正式库存。
+- 扩大回归发现 `test_channel_optional_attributes_frontend.py` 的18项旧提取式测试失败；在原基线6ee7628重跑同样18项失败，原因一致（旧测试缺少页面依赖变量或ES模块文件）。本轮未改写这些测试来掩盖失败。基线日志 `/private/tmp/attribute-baseline-frontend.log`，集成日志 `/private/tmp/attribute-integration-tests.log`。
+- 后续上线后仍需用真实商品执行一次属性分析，确认模型实际覆盖率；合成回归不能证明真实模型会填写所有可填字段。本轮未读取凭证正文、未复制正式媒体或订单数据作测试。
