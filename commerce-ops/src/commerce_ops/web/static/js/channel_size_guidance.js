@@ -3,6 +3,16 @@ const API = "/api/v1/channel/size-grids";
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 const DEFINITE_REJECTIONS = new Set(["unauthorized", "forbidden", "validation_failed", "invalid_state", "version_conflict", "revision_conflict", "not_found"]);
 const mounted = new WeakMap();
+const operationId = operation => operation?.operation_id || operation?.id || "";
+const MISSING_REASONS = {
+  no_confirmed_source: "商品资料中没有明确依据，请补充后再生成建议。",
+  model_omitted: "暂未生成可靠建议，请核对已有资料或手工补充。",
+  range_requires_user_choice: "已有资料是范围，但官方字段需要一个数值；请确认适用的测量值。",
+  measurement_type_requires_user_choice: "请先选择人体或成衣测量，再生成建议；无需重复录入已有数值。",
+  choose_measure_type: "测量类型不一致，请先核对人体、成衣或平铺资料。",
+  template_selection_required: "请先选择上方官方模板条件。",
+  schema_unsupported: "当前官方规则不支持自动生成，请使用高级设置核对。",
+};
 const $ = (tag, attrs = {}, children = []) => {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -110,7 +120,9 @@ function createController(host, callbacks) {
       measurementType: state.measurementType, measurementReason: state.measurementReason})); } catch { /* in-memory controls remain usable */ }
   }
   function render() {
-    if (!activeHost?.isConnected) return;
+    // The publishing page builds this subtree before attaching it. Rendering an
+    // unchanged context must also populate that new, temporarily detached host.
+    if (!activeHost) return;
     activeHost.replaceChildren();
     const section = $("section", {class: "size-guidance-card", "aria-label": "尺码表引导"});
     section.append($("h4", {text: "尺码表引导"}));
@@ -138,7 +150,7 @@ function createController(host, callbacks) {
           section.append($("p", {class: "hint", text: "当前条件没有匹配表。"}));
         }
         if (!state.required) section.append(button("此类目无需尺码表", chooseNoGrid));
-        if (state.ctx?.canWrite) section.append(button(state.status === "suggested" ? "编辑官方字段草稿" : "在本页创建尺码表", () => { if (!state.schema) void loadSchema(); else { state.status = "schema-ready"; render(); } }, state.busy, true));
+        if (state.ctx?.canWrite && !["pending", "unknown"].includes(state.operation?.status)) section.append(button(state.status === "suggested" ? "编辑官方字段草稿" : "在本页创建尺码表", () => { if (!state.schema) void loadSchema(); else { state.status = "schema-ready"; render(); } }, state.busy, true));
       }
       if (state.status === "suggesting" || state.status === "schema" || state.status === "loading") section.append($("p", {class: "hint", role: "status", text: state.status === "suggesting" ? "正在根据所选 SKU、商品事实和已确认测量资料生成草稿建议…" : "正在读取官方字段规则…"}));
       if (state.schema && ["schema-ready", "template-required", "suggested", "draft", "preview", "operation"].includes(state.status)) renderEditor(section);
@@ -196,7 +208,8 @@ function createController(host, callbacks) {
       state.schema = schemaResult.schema || schemaResult;
       state.status = "draft";
       if (draft.latest_creation_operation) { state.operation = draft.latest_creation_operation; persist(); }
-      if (state.operation?.id) await refreshOperation(false);
+      if (["pending", "unknown"].includes(state.operation?.status)) state.status = "operation";
+      if (operationId(state.operation)) await refreshOperation(false);
     } catch (error) { state.error = error.message || "无法恢复服务端草稿"; state.status = "error"; }
   }
   function pickExisting(grid) {
@@ -330,8 +343,9 @@ function createController(host, callbacks) {
     state.busy = true; state.writing = Boolean(reconcile); callbacks.onBusy?.(reconcile); render();
     try {
       let result;
-      if (state.operation.id && reconcile && state.ctx.canPublish) result = await request(`${API}/operations/${encodeURIComponent(state.operation.id)}/reconcile`, {method: "POST", body: {expected_version: state.operation.version}});
-      else if (state.operation.id) result = await request(`${API}/operations/${encodeURIComponent(state.operation.id)}`);
+      const id = operationId(state.operation);
+      if (id && reconcile && state.ctx.canPublish) result = await request(`${API}/operations/${encodeURIComponent(id)}/reconcile`, {method: "POST", body: {expected_version: state.operation.version}});
+      else if (id) result = await request(`${API}/operations/${encodeURIComponent(id)}`);
       else if (state.draft?.id) {
         const draftResult = await request(`${API}/drafts/${encodeURIComponent(state.draft.id)}`);
         const draft = draftResult.draft || draftResult;
@@ -431,7 +445,10 @@ function createController(host, callbacks) {
       table.append(box);
     });
     section.append(table);
-    if (state.missing.length) section.append($("details", {open: true}, [$("summary", {text: `需要人工补齐的项目（${state.missing.length}）`}), ...state.missing.map(item => $("p", {class: "size-guidance-error", text: `${item.internal_sku} · ${item.field_id}：${item.reason || "缺少已确认信息"}`}))]));
+    if (state.missing.length) section.append($("details", {open: true}, [$("summary", {text: `需要核对的项目（${state.missing.length}）`}), ...state.missing.map(item => {
+      const field = (state.suggested?.candidate_fields || []).find(value => value.field_id === item.field_id);
+      return $("p", {class: "size-guidance-error", text: `${item.internal_sku || "当前尺码表"} · ${field?.label || item.field_id || "测量类型"}：${MISSING_REASONS[item.reason] || "缺少可确认信息，请核对该字段。"}`});
+    })]));
     if (state.suggested?.assumptions?.length) section.append($(
       "details", {}, [$("summary", {text: `建议中的待核实假设（${state.suggested.assumptions.length}）`}), ...state.suggested.assumptions.map(item => $("p", {class: "hint", text: `${item.internal_sku} · ${item.field_id}：${item.reason}`}))]));
     if (state.suggested?.sources?.length) section.append($("p", {class: "hint", text: `建议依据 ${state.suggested.sources.length} 条可核验证据；所有字段仍由你复核，原始描述不会自动发送。`}));
@@ -464,7 +481,7 @@ function createController(host, callbacks) {
       const field = fields.get(item.field_id);
       return field && ["number_unit", "number", "integer"].includes(field.value_type);
     });
-    const details = $("details", {class: "size-guidance-measurements"}, [
+    const details = $("details", {class: "size-guidance-measurements", ...(state.measurementError || state.measurementPending ? {open: true} : {})}, [
       $("summary", {text: `将缺少的测量事实保存到商品资料（${measurable.length} 项）`}),
       $("p", {class: "hint", text: "只有你补入并确认的数值会写入商品 Revision。官方字段的起点/终点会合并成同一测量维度；单点范围请填写相同数值。原有测量记录全部保留；保存后会刷新商品、主图、包装和历史发布资料。"}),
     ]);
@@ -482,7 +499,9 @@ function createController(host, callbacks) {
       const row = $("div", {class: "size-guidance-measurement-row"});
       row.append($("strong", {text: `${item.internal_sku} · ${field.label || item.field_id}`}));
       const suggestedSize = state.suggested?.suggested_rows?.find(value => value.internal_sku === item.internal_sku)?.size_label || "";
-      const sizeLabel = $("input", {value: state.measurementDrafts[id]?.size_label || suggestedSize, maxlength: 80, placeholder: "例如 M", "aria-label": `${item.internal_sku} 真实尺码名称`, disabled: state.busy});
+      state.measurementDrafts[id] ||= {};
+      state.measurementDrafts[id].size_label ??= suggestedSize;
+      const sizeLabel = $("input", {value: state.measurementDrafts[id].size_label, maxlength: 80, placeholder: "例如 M", "aria-label": `${item.internal_sku} 真实尺码名称`, disabled: state.busy});
       sizeLabel.addEventListener("input", () => { state.measurementDrafts[id] ||= {}; state.measurementDrafts[id].size_label = sizeLabel.value.trim(); persist(); });
       row.append($("label", {class: "size-guidance-field"}, [$("span", {text: "真实尺码名称"}), sizeLabel]));
       const range = rangePart(item.field_id);
@@ -507,7 +526,11 @@ function createController(host, callbacks) {
     details.append($("label", {class: "size-guidance-field"}, [$("span", {text: "修改理由"}), reason]));
     if (state.measurementError) details.append($("p", {class: "size-guidance-error", role: "status", text: state.measurementError}));
     if (state.measurementPending) details.append($("p", {class: "size-guidance-error", role: "status", text: "保存结果未知。草稿和输入已保留；可读取最新 Revision，或使用同一请求键和内容安全重试。"}));
-    details.append(button(state.measurementPending ? "使用相同请求重试" : "确认并保存商品尺码资料", () => void saveMeasurements(measurable), state.busy || !state.ctx.canWrite || !state.measurementType || !reason.value.trim(), true));
+    const saveMeasurementsButton = button(state.measurementPending ? "使用相同请求重试" : "确认并保存商品尺码资料", () => void saveMeasurements(measurable), state.busy || !state.ctx.canWrite || !state.measurementType || !reason.value.trim(), true);
+    const updateSaveEnabled = () => { saveMeasurementsButton.disabled = state.busy || !state.ctx.canWrite || !state.measurementType || !state.measurementReason.trim(); };
+    type.addEventListener("change", updateSaveEnabled);
+    reason.addEventListener("input", updateSaveEnabled);
+    details.append(saveMeasurementsButton);
     if (state.measurementPending) details.append(button("重新读取商品资料", () => void refreshMeasurements(), state.busy));
     section.append(details);
   }

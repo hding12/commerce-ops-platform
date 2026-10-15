@@ -5859,13 +5859,20 @@ async function initPlanPage() {
       setNotice("已找到新 Revision 的本地恢复草稿，但其成员 SKU 已不在当前商品中。原草稿仍保留；请人工核对后重建成员。", "editor");
       return false;
     }
-    fromPlanView({...body, plan_id: "", status: "draft", channel: state.targetAccount?.channel || ""});
-    state.planView = null; state.planId = "";
+    const packaging = state.packagings.find(item => item.packaging_id === body.packaging_id
+      && item.version === body.packaging_version);
+    fromPlanView({...body, units_per_sale: packaging?.units_per_sale ?? null,
+      plan_id: "", status: "draft", channel: state.targetAccount?.channel || ""});
+    state.planId = "";
     state.sizeGuidanceCreateKey = typeof saved.requestKey === "string" ? saved.requestKey : "";
     state.sizeGuidancePendingBody = JSON.stringify(body);
     $("plan-title-input").value = body.content?.title || "";
     $("plan-description-input").value = body.content?.description || "";
+    // selectCategory preserves checked rows from the DOM. Populate the recovered
+    // members first so an empty pre-recovery table cannot clear their selection.
+    paintMembersTable();
     await selectCategory(state.category);
+    state.planView = null;
     paintMembersTable(); paintCategoryAttributes($("category-attributes")); paintPackagingSelector(); paintContent(); paintSteps();
     setNotice("已恢复尺码 Revision 更新后的本地计划内容。检查主图、包装与字段后保存；上次创建结果若未知，会用相同请求键安全核对。", "editor");
     return true;
@@ -6101,8 +6108,7 @@ async function initPlanPage() {
         state.planId = state.planView.plan_id;
       }
       plan = state.planView;
-      state.sizeGuidanceCreateKey = "";
-      state.sizeGuidancePendingBody = "";
+      clearSizeGuidanceRecovery(body);
     }
     // The application persists canonical packaging labels in plan.content. Reflect
     // that exact returned text in the editor and review before the user confirms;
@@ -7729,6 +7735,7 @@ async function initPlanPage() {
         else restoreFixedBundleSizeFromPublishedComponents();
         rememberSizeSelection(true);
         paintMembersTable();
+        paintVariationPanel();
         if (isFixedBundle()) {
           const attrs = state.variationAttributes[state.selected[0]?.sale_identity] || {};
           return Boolean(attrs.SIZE_GRID_ROW_ID && grid.rows?.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID));
@@ -7779,7 +7786,7 @@ async function initPlanPage() {
         state.targetRevision = revisionId || workspace.revision_id || state.targetRevision;
         if (preservedDraft) {
           const recoveryBody = {...preservedDraft, source_revision_id: state.targetRevision};
-          storeSizeGuidanceRecovery(recoveryBody, state.sizeGuidanceCreateKey || newOpaqueId());
+          storeSizeGuidanceRecovery(recoveryBody, "");
         }
         const activeSkus = new Set(state.options.map(option => option.internal_sku));
         const selectedStillValid = state.selected.every(member => member.packaging_kind === "fixed_bundle"
@@ -7807,23 +7814,14 @@ async function initPlanPage() {
           return;
         }
         if (wasSavedDraft) {
-          // 旧计划以不可变来源 Revision 保存。将当前表单内容另存为新计划，旧草稿继续保留供恢复；不把新 Revision 写回旧计划。
-          try {
-            const nextBody = planDraftBody(collectDraftInput());
-            const createKey = state.sizeGuidanceCreateKey || newOpaqueId();
-            storeSizeGuidanceRecovery(nextBody, createKey);
-            const replacement = await ensureDraft();
-            if (replacement?.plan_id) {
-              clearSizeGuidanceRecovery(nextBody);
-              setNotice(`尺码资料已保存。原草稿 ${oldPlanId} 保留；已用新 Revision ${state.targetRevision} 建立并保存新草稿，文案和成员配置已带入。`, "editor");
-              window.location.assign(`/channel/plans/${encodeURIComponent(replacement.plan_id)}`);
-              return;
-            }
-          } catch (error) {
-            setNotice(`尺码资料已保存为新 Revision ${state.targetRevision}。原草稿 ${oldPlanId} 保留；新草稿未能确认保存，当前表单已进入本地恢复链。刷新后会从新草稿入口恢复相同内容与幂等键。${error?.message || ""}`, "editor");
-            paintSteps();
-            return;
-          }
+          // The size chart is still being completed. Preserve the new-revision
+          // form locally; create its server draft only when the user saves it.
+          // No request has been sent, so this is not an UNKNOWN write to freeze.
+          storeSizeGuidanceRecovery(planDraftBody(collectDraftInput()), "");
+          setNotice(`尺码资料已保存。原草稿 ${oldPlanId} 保留；文案和成员配置已带入新版本，请继续完成尺码表后保存草稿。刷新可恢复当前内容。`, "editor");
+          fillText("plan-revision", state.targetRevision);
+          paintSteps();
+          return;
         }
         setNotice(`尺码资料已保存为新 Revision ${state.targetRevision}；商品、主图、包装和历史发布资料已重新读取。请重新核对尺码建议与渠道内容。`, "editor");
         fillText("plan-revision", state.targetRevision);
