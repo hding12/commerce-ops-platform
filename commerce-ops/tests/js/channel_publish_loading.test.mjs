@@ -25,7 +25,7 @@ test("packaging can be selected while published context is pending; next remains
   const body = extractFunction("loadPublishedContextForSelection", "\n  function populateProductSelect(");
   const load = new Function(
     "state", "publishContextLoadRequest", "productSelectionRequest", "CHANNEL_API", "apiFetch", "requireObject",
-    "paintPublishedContext", "resolvePublishedContext", "selectCategory", "restoreExplicitSizeGrid",
+    "paintPublishedContext", "paintPackagingCards", "paintSteps", "resolvePublishedContext", "selectCategory", "restoreExplicitSizeGrid",
     "clearResolvedSchemaSizeNotice", "setNotice", "requestAiSuggestion", "paintSteps",
     `${body}; return loadPublishedContextForSelection;`,
   )(
@@ -35,7 +35,7 @@ test("packaging can be selected while published context is pending; next remains
     { publishContext: () => "/context" },
     () => new Promise((resolve) => { resolveFetch = resolve; }),
     (payload) => payload,
-    () => {},
+    () => {}, () => {}, () => {},
     () => new Promise((resolve) => { resolvePrefill = resolve; }),
     async () => {}, async () => {}, () => {}, () => {}, () => {}, () => {},
   );
@@ -96,6 +96,72 @@ test("published context renders safely before an account is selected", () => {
   assert.doesNotMatch(host.children[0].text, /已有 0 个/);
 });
 
+test("packaging counts distinguish no shop, pending reads, failed reads, and verified zero", () => {
+  const start = source.indexOf("  function packagingPublishedStatus(");
+  const end = source.indexOf("\n  function paintPackagingCards(", start);
+  assert.ok(start >= 0 && end > start, "could not locate packagingPublishedStatus");
+  const status = new Function("state", `${source.slice(start, end)}; return packagingPublishedStatus;`);
+  const state = { targetAccountKey: "", accountCheckLoading: false, accountCheckReady: false,
+    targetProductKey: "product-a", publishContextReady: false, publishContext: null };
+  assert.equal(status(state)(0), "待选店铺");
+  state.targetAccountKey = "account-a";
+  state.accountCheckLoading = true;
+  assert.equal(status(state)(0), "查询中");
+  state.accountCheckLoading = false;
+  assert.equal(status(state)(0), "未知");
+  state.accountCheckReady = true;
+  state.publishContext = { unavailable: true };
+  state.publishContextReady = true;
+  assert.equal(status(state)(0), "未知");
+  state.publishContext = { unavailable: false };
+  assert.equal(status(state)(0), "0");
+});
+
+test("first-step reads expose a loading gate only while a request is active", () => {
+  const start = source.indexOf("  function isFirstStepReadPending()");
+  const end = source.indexOf("\n  function gotoStep(", start);
+  assert.ok(start >= 0 && end > start, "could not locate isFirstStepReadPending");
+  const pending = new Function("state", `${source.slice(start, end)}; return isFirstStepReadPending;`);
+  const state = { accountCheckLoading: false, productLoading: false, publishContextLoading: false };
+  assert.equal(pending(state)(), false);
+  state.productLoading = true;
+  assert.equal(pending(state)(), true);
+  state.productLoading = false;
+  state.publishContextLoading = true;
+  assert.equal(pending(state)(), true);
+  state.publishContextLoading = false;
+  assert.equal(pending(state)(), false);
+});
+
+test("published context resolver failure clears loading, keeps progression gated, and allows retry", async () => {
+  const state = {
+    accountCheckReady: true, productLoaded: true, targetProductKey: "product-a", targetAccountKey: "account-a",
+    publishContext: null, publishContextReady: false, publishContextLoading: false, publishContextFailed: false,
+    contentEditVersion: 0, pendingGridRestore: false, step: 1,
+  };
+  const body = extractFunction("loadPublishedContextForSelection", "\n  function populateProductSelect(");
+  const notices = [];
+  const load = new Function(
+    "state", "publishContextLoadRequest", "productSelectionRequest", "CHANNEL_API", "apiFetch", "requireObject",
+    "paintPublishedContext", "paintPackagingCards", "paintSteps", "resolvePublishedContext", "selectCategory",
+    "restoreExplicitSizeGrid", "clearResolvedSchemaSizeNotice", "setNotice", "requestAiSuggestion",
+    `${body}; return loadPublishedContextForSelection;`,
+  )(
+    state, 0, 4, { publishContext: () => "/context" }, async () => ({ listings: [], sources: [] }), (payload) => payload,
+    () => {}, () => {}, () => {}, async () => { throw new Error("schema read failed"); },
+    async () => {}, async () => {}, () => {}, (message) => notices.push(message), async () => {},
+  );
+
+  assert.equal(await load(4), false);
+  assert.equal(state.publishContextReady, false);
+  assert.equal(state.publishContextLoading, false);
+  assert.equal(state.publishContextFailed, true);
+  assert.match(notices.at(-1), /重新选择店铺后重试/);
+  state.publishContextFailed = false;
+  const retryState = { ...state, publishContext: null, publishContextReady: false, publishContextLoading: false };
+  assert.equal(retryState.publishContextReady, false, "retry begins gated until a fresh matching context resolves");
+});
+
 test("packaging change during real context prefill supersedes stale resolution and releases next/save", async () => {
   const state = {
     accountCheckReady: true, productLoaded: true, targetProductKey: "product-a", targetAccountKey: "account-a",
@@ -114,7 +180,7 @@ test("packaging change during real context prefill supersedes stale resolution a
   const sourceRow = { plan: { plan_id: "plan-a", content: { category_id: "category-a" } } };
   const io = { resolveFetch: null, releaseFirstCategoryLoad: null, categoryLoads: 0, apiCalls: 0 };
   const bindings = new Function(
-    "state", "io", "CHANNEL_API", "apiFetch", "requireObject", "paintPublishedContext", "publishedSources",
+    "state", "io", "CHANNEL_API", "apiFetch", "requireObject", "paintPublishedContext", "paintPackagingCards", "paintSteps", "publishedSources",
     "publishedCategoryIds", "selectPublishedPrefillSource", "selectCategory", "applyPublishedSource",
     "setNotice", "syncSelectionsFromContent", "invalidateOptionalAi", "clearPublishedPrefill",
     "applyPackagingSelection", "refreshPackagingTextPreview", "paintSteps", "restoreExplicitSizeGrid",
@@ -129,7 +195,7 @@ test("packaging change during real context prefill supersedes stale resolution a
   )(
     state, io, { publishContext: () => "/context" },
     () => { io.apiCalls++; return new Promise((resolve) => { io.resolveFetch = resolve; }); },
-    (payload) => payload, () => {}, () => [sourceRow], () => ["category-a"], () => sourceRow,
+    (payload) => payload, () => {}, () => {}, () => {}, () => [sourceRow], () => ["category-a"], () => sourceRow,
     async (category) => {
       state.category = category;
       if (++io.categoryLoads === 1) await new Promise((resolve) => { io.releaseFirstCategoryLoad = resolve; });

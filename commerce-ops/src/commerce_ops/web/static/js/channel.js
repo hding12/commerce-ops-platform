@@ -3507,7 +3507,11 @@ async function initPlanPage() {
     accounts: [],
     targetAccountKey: "",      // 新建计划目标账号（与恢复计划保持同一字段）
     accountCheckReady: false,
+    accountCheckLoading: false,
     publishContextReady: false,
+    publishContextLoading: false,
+    publishContextFailed: false,
+    productLoading: false,
     contentEditVersion: 0,
     pendingGridRestore: false,
     accountData: null,         // GET account 视图（含 products；仅账号已有记录聚合）
@@ -3722,7 +3726,8 @@ async function initPlanPage() {
     prevBtn.hidden = state.step === 1;
     nextBtn.hidden = state.step === 4;
     prevBtn.disabled = attributeBusy;
-    nextBtn.disabled = state.step === 2 && attributeBusy;
+    nextBtn.disabled = (state.step === 2 && attributeBusy)
+      || (state.step === 1 && isFirstStepReadPending());
     for (const pane of document.querySelectorAll(".wizard-pane")) {
       pane.hidden = pane.dataset.wizardPane !== String(state.step);
     }
@@ -3733,10 +3738,15 @@ async function initPlanPage() {
   }
 
   function wizardHint() {
+    if (state.step === 1 && isFirstStepReadPending()) return "正在载入发布目标所需资料，请稍候…";
     if (state.step === 1) return "确认发布目标（渠道账号 + 商品）后进入内容编辑。";
     if (state.step === 2) return "内容为原语言（es-CL）文案；正式类目 ID 与属性值由你确认。";
     if (state.step === 3) return "数值只来自你的显式输入；确认后会冻结这些数值。";
     return "";
+  }
+
+  function isFirstStepReadPending() {
+    return Boolean(state.accountCheckLoading || state.productLoading || state.publishContextLoading);
   }
 
   function gotoStep(step) {
@@ -3894,6 +3904,12 @@ async function initPlanPage() {
     const summary = el("p", { class: "publish-context-summary",
       text: !state.targetAccountKey
         ? "选择店铺后查看该账号的已发布资料。"
+        : !state.targetProductKey
+        ? "选择商品后读取该账号的已发布资料。"
+        : !state.accountCheckLoading && !state.accountCheckReady
+        ? "店铺检查未完成，已发布资料未知；请重新选择店铺后重试。"
+        : state.publishContextFailed
+        ? "已发布资料读取失败，数量未知；请重新选择店铺后重试。"
         : !state.publishContextReady
         ? "正在读取该账号的已发布资料…"
         : state.publishContext?.unavailable
@@ -4225,6 +4241,16 @@ async function initPlanPage() {
     return (hero?.bindings || []).find((binding) => SHA256_RE.test(binding.sha256 || ""))?.sha256 || "";
   }
 
+  function packagingPublishedStatus(count) {
+    if (!state.targetAccountKey) return "待选店铺";
+    if (!state.targetProductKey) return "待选商品";
+    if (!state.accountCheckLoading && !state.accountCheckReady) return "未知";
+    if (state.publishContextFailed) return "未知";
+    if (!state.publishContextReady) return "查询中";
+    if (state.publishContext?.unavailable) return "未知";
+    return String(count);
+  }
+
   function paintPackagingCards() {
     const host = $("plan-packaging-cards");
     if (!host) return;
@@ -4259,7 +4285,7 @@ async function initPlanPage() {
       });
       host.append(el("label", { class: `packaging-card${selected ? " is-selected" : ""}` }, [
         radio, image, el("span", { class: "packaging-card-copy" }, [
-          el("strong", { text: label }), el("small", { text: `${details} · 已发布 ${state.publishContext?.unavailable ? "未知" : count}` }),
+          el("strong", { text: label }), el("small", { text: `${details} · 已发布 ${packagingPublishedStatus(count)}` }),
         ]),
       ]));
     }
@@ -4456,7 +4482,10 @@ async function initPlanPage() {
     // the first step can render immediately without another workspace request.
     state.targetAccount = null;
     state.accountCheckReady = false;
+    state.accountCheckLoading = Boolean(accountKey);
     state.publishContextReady = false;
+    state.publishContextLoading = false;
+    state.publishContextFailed = false;
     state.targetAccountKey = "";
     state.publishContext = null;
     state.publishingSourceId = "";
@@ -4465,6 +4494,9 @@ async function initPlanPage() {
     const productSelect = $("plan-product-select");
     productSelect.value = state.targetProductKey || "";
     paintPackagingSelector();
+    paintPublishedContext();
+    paintContent();
+    paintSteps();
     if (!accountKey) {
       if (!state.targetProductKey) populateProductSelect([]);
       fillText("plan-account-label", "—");
@@ -4477,6 +4509,9 @@ async function initPlanPage() {
     state.targetAccountKey = accountKey;
     syncCategorySearchControls();
     fillText("plan-account-label", state.targetAccount?.display_name || accountKey);
+    paintPublishedContext();
+    paintContent();
+    paintSteps();
     try {
       const checkResult = await apiFetch(CHANNEL_API.accountCheck(accountKey)).then((payload) => requireObject(payload, "账号检查"));
       if (requestId !== accountSelectionRequest || state.targetAccountKey !== accountKey) return false;
@@ -4489,17 +4524,21 @@ async function initPlanPage() {
       }
       state.targetAccount = { ...state.targetAccount, check: check || null };
       state.accountCheckReady = true;
+      state.accountCheckLoading = false;
       if (isUserProduct()) {
         state.modeValue = "one_listing_per_sku";
         $("plan-mode-variations").checked = false;
         $("plan-mode-per-sku").checked = true;
       }
       updateModeLockUI();
+      paintSteps();
       if (state.targetProductKey && state.productLoaded) {
         void loadPublishedContextForSelection(productSelectionRequest);
       }
     } catch (err) {
       if (requestId !== accountSelectionRequest || state.targetAccountKey !== accountKey) return false;
+      state.accountCheckLoading = false;
+      paintSteps();
       //: 未装配商品目录（部分 fixture / 部署）时给清晰中文提示，不静默禁用。
       setNotice(err instanceof Error && err.message.includes("商品目录")
         ? "商品目录加载失败：无法读取全局商品列表，请联系管理员确认商品库已接入。"
@@ -4526,7 +4565,11 @@ async function initPlanPage() {
     const reusableContext = reuseContext ? state.publishContext : null;
     if (!reusableContext) state.publishContext = null;
     state.publishContextReady = false;
+    state.publishContextLoading = true;
+    state.publishContextFailed = false;
     paintPublishedContext();
+    paintPackagingCards();
+    paintSteps();
     let context = reusableContext;
     if (!context) {
       try {
@@ -4537,28 +4580,45 @@ async function initPlanPage() {
     }
     if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
         || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey || !state.accountCheckReady) return false;
-    state.publishContext = context;
-    if (editVersion === state.contentEditVersion) await resolvePublishedContext(productRequestId);
-    else paintPublishedContext();
-    if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
-        || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
-    if (state.pendingGridRestore) {
-      state.pendingGridRestore = false;
-      await selectCategory(state.category);
+    try {
+      state.publishContext = context;
+      if (editVersion === state.contentEditVersion) await resolvePublishedContext(productRequestId);
+      else paintPublishedContext();
       if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
           || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
-      try {
-        await restoreExplicitSizeGrid();
+      if (state.pendingGridRestore) {
+        state.pendingGridRestore = false;
+        await selectCategory(state.category);
         if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
             || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
-        clearResolvedSchemaSizeNotice();
-      } catch (err) {
-        setNotice("尺码表自动恢复失败：" + (err?.message || "可稍后重试查询") + "。已保留已有行 ID。", "editor");
+        try {
+          await restoreExplicitSizeGrid();
+          if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
+              || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
+          clearResolvedSchemaSizeNotice();
+        } catch (err) {
+          setNotice("尺码表自动恢复失败：" + (err?.message || "可稍后重试查询") + "。已保留已有行 ID。", "editor");
+        }
       }
+    } catch {
+      if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
+          || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
+      state.publishContextLoading = false;
+      state.publishContextReady = false;
+      state.publishContextFailed = true;
+      setNotice("已发布资料处理失败，数量未知；请重新选择店铺后重试。", "editor");
+      paintPublishedContext();
+      paintPackagingCards();
+      paintSteps();
+      return false;
     }
     if (contextRequest !== publishContextLoadRequest || productRequestId !== productSelectionRequest
         || state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
     state.publishContextReady = true;
+    state.publishContextLoading = false;
+    state.publishContextFailed = false;
+    paintPublishedContext();
+    paintPackagingCards();
     paintSteps();
     if (!state.pendingGridRestore && !state.planView && !state.category?.category_id) {
       void requestAiSuggestion({ auto: true });
@@ -4693,17 +4753,19 @@ async function initPlanPage() {
       ++productFactsSelectionRequest;
       ++productSelectionRequest; ++publishingContextRequest;
       state.targetProductKey = ""; state.productLoaded = false; state.targetRevision = "";
+      state.productLoading = false; state.publishContextLoading = false; state.pendingGridRestore = false;
       state.workspace = null; state.options = []; state.heroes = []; state.heroRef = "";
       state.packagings = []; state.packagingId = null; state.packagingVersion = null;
       state.packagingKind = null; state.packagingUnits = null; state.publishContext = null;
       state.publishContextReady = false;
+      state.publishContextFailed = false;
       state.publishingSourceId = ""; state.publishingSourceExplicit = false;
       state.historicalPrefill = null; state.productDraftBaseline = null;
       state.selected = []; state.category = null; state.categorySchema = []; state.variationDims = [];
       resetAttributeState(); state.title = ""; state.description = "";
       $("plan-title-input").value = ""; $("plan-description-input").value = "";
       fillText("plan-product-label", "—"); fillText("plan-revision", "—");
-      paintPackagingSelector(); paintContent(); paintCategoryAttributes($("category-attributes")); paintSteps();
+      paintPackagingSelector(); paintContent(); paintPublishedContext(); paintCategoryAttributes($("category-attributes")); paintSteps();
       return true;
     }
     const factsRequestId = ++productFactsSelectionRequest;
@@ -4717,6 +4779,8 @@ async function initPlanPage() {
     state.targetProductKey = productKey;
     state.publishContext = null;
     state.publishContextReady = false;
+    state.publishContextLoading = false;
+    state.publishContextFailed = false;
     state.publishingSourceId = "";
     state.publishingSourceExplicit = false;
     state.historicalPrefill = null;
@@ -4743,6 +4807,8 @@ async function initPlanPage() {
     if (descNode) descNode.value = "";
     paintProductPreview(catalogItem);
     state.productLoaded = false;
+    state.productLoading = Boolean(productKey);
+    paintSteps();
     state.packagings = []; state.packagingId = null; state.packagingVersion = null; state.packagingKind = null;
     state.packagingUnits = null; state.packagingOriginalAttributes = null; state.packagingUnavailable = false;
     paintPackagingSelector();
@@ -4775,6 +4841,7 @@ async function initPlanPage() {
       syncCategorySearchControls();
       const restoredGridSelection = restoreSizeSelection(ws);
       state.productLoaded = true;
+      state.productLoading = false;
       fillText("plan-product-label", catalogItem.label || productKey);
       fillText("plan-revision", state.targetRevision || "—");
       // 目录摘要缺少缩略图时，从同一 Product 的工作区首张 detail media
@@ -4783,6 +4850,7 @@ async function initPlanPage() {
       paintPublishedContext();
       autoFillProductDraft(catalogItem, ws, { force: true });
       paintContent();
+      paintSteps();
       // Schema 已载入时按新商品事实重新映射商品级属性（人工值已在换商品时清理）。
       if (Array.isArray(state.categorySchema) && state.categorySchema.length > 0) {
         autoFillAttributesFromProduct();
@@ -4803,7 +4871,9 @@ async function initPlanPage() {
     } catch (err) {
       if (factsRequestId !== productFactsSelectionRequest || state.targetProductKey !== productKey) return false;
       state.productLoaded = false;
+      state.productLoading = false;
       setNotice((err && err.message) || "商品数据加载失败", "editor");
+      paintSteps();
       return false;
     } finally {
       if (factsRequestId !== productFactsSelectionRequest || state.targetProductKey !== productKey) return false;
@@ -8431,6 +8501,9 @@ async function initPlanPage() {
     fillText("plan-updated", "—");
     wizard.hidden = false;
     updateModeLockUI();
+    // Packaging cards render before the asynchronous account list resolves, so
+    // bind their selector before the user can choose one.
+    $("plan-packaging-select")?.addEventListener("change", (event) => onPackagingChanged(event.currentTarget.value));
     // The product-detail entry already identifies the product. Start its
     // account-independent reads while the account list is loading.
     if (preselectProduct && isOpaqueToken(preselectProduct)) {
@@ -8494,7 +8567,6 @@ async function initPlanPage() {
         setNotice(err instanceof Error ? err.message : "商品目录加载失败，请重试。", "editor");
       } finally { button.disabled = false; }
     });
-    $("plan-packaging-select")?.addEventListener("change", (event) => onPackagingChanged(event.currentTarget.value));
     // 预选（从账号页进入）：触发一次 change 完成目标载入
     if (preselectAccount && isOpaqueToken(preselectAccount)
         && state.accounts.some((a) => a.channel_account_key === preselectAccount)) {
