@@ -80,7 +80,7 @@ ATTRIBUTE_SCHEMA = [
 
 
 def build_app(*, port: int = 8886, actor: str = "peter",
-              copy_mode: str = "success") -> tuple[Any, base.ChannelFixtureComposition]:
+              copy_mode: str = "success", price_mode: str = "success") -> tuple[Any, base.ChannelFixtureComposition]:
     """构建回环浏览器 App；返回 composition 供调用方关闭临时 SQLite。"""
     base.validate_fixture_environment()
     composition = base.build_fixture_composition()
@@ -95,6 +95,9 @@ def build_app(*, port: int = 8886, actor: str = "peter",
     @app.middleware("http")
     async def synthetic_attribute_responses(request: Request, call_next):
         path = request.url.path
+        if request.method == "POST" and path == "/api/v1/channel/prices" and price_mode == "failure":
+            return JSONResponse({"error": {"code": "fixture_price_save_failed",
+                "message": "Fixture fake price save failure; no channel or inventory write was made."}}, status_code=503)
         if request.method == "GET" and path.startswith("/api/v1/products/") and path.endswith("/sales-packagings"):
             return JSONResponse({"data": {"items": [{
                 "packaging_id": "fixture-pack-12", "version": 1, "active": True,
@@ -147,9 +150,9 @@ def build_app(*, port: int = 8886, actor: str = "peter",
 
 
 def run(*, host: str = "127.0.0.1", port: int = 8886, actor: str = "peter",
-        copy_mode: str = "success") -> None:
+        copy_mode: str = "success", price_mode: str = "success") -> None:
     host = base.validate_loopback_host(host)
-    app, composition = build_app(port=port, actor=actor, copy_mode=copy_mode)
+    app, composition = build_app(port=port, actor=actor, copy_mode=copy_mode, price_mode=price_mode)
     import uvicorn
 
     try:
@@ -165,9 +168,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--actor", default="peter", choices=sorted(base.DEMO_USERS))
     parser.add_argument("--copy-mode", default="success", choices=("success", "failure"),
                         help="listing-copy 固定合成响应模式；success/failure 均为 fake")
+    parser.add_argument("--price-mode", default="success", choices=("success", "failure"),
+                        help="渠道售价保存合成响应模式；failure 为 fake 503，不触发真实写入")
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run(host=args.host, port=args.port, actor=args.actor, copy_mode=args.copy_mode)
+    run(host=args.host, port=args.port, actor=args.actor, copy_mode=args.copy_mode,
+        price_mode=args.price_mode)

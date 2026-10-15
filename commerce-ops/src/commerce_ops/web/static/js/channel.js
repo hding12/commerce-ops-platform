@@ -494,6 +494,22 @@ export function parsePositiveInt(value) {
   return { ok: true, message: "", value: num };
 }
 
+/** Apply a valid positive integer to a selected member subset without mutating on invalid input. */
+export function applyBulkMemberInteger({ members = [], field, value, scope = "all", scopeOf = () => "" } = {}) {
+  if (field !== "price" && field !== "qty") {
+    return { ok: false, members, changed: 0, message: "仅支持批量设置售价或发布数量。" };
+  }
+  const parsed = parsePositiveInt(value);
+  if (!parsed.ok) return { ok: false, members, changed: 0, message: parsed.message };
+  let changed = 0;
+  const updated = (Array.isArray(members) ? members : []).map((member) => {
+    if (scope !== "all" && scopeOf(member) !== scope) return member;
+    changed++;
+    return { ...member, [field]: String(parsed.value) };
+  });
+  return { ok: true, members: updated, changed, value: parsed.value, message: "" };
+}
+
 /** CLP 金额展示：千分位 + “ CLP”（仅正整数；非正整数原样返回）。 */
 export function formatClp(value) {
   if (!Number.isInteger(value) || value <= 0) return String(value);
@@ -2753,6 +2769,7 @@ function el(tag, attrs = {}, children = []) {
     else if (k === "href" || k === "role" || k === "aria-label"
       || k === "aria-hidden" || k === "aria-live" || k === "aria-busy"
       || k === "aria-selected" || k === "aria-controls" || k === "aria-current"
+      || k === "aria-invalid" || k === "aria-describedby"
       || k === "title" || k === "type" || k === "colspan" || k === "name"
       || k === "for" || k === "id" || k === "tabindex" || k === "min"
       || k === "step" || k === "inputmode" || k === "autocomplete"
@@ -3892,6 +3909,8 @@ async function initPlanPage() {
     publishContextFailed: false,
     productLoading: false,
     contentEditVersion: 0,
+    priceSaveErrors: {},
+    priceSaveNotice: "",
     listingCopy: { status: "idle", request: 0, context: "", autoAttemptContext: "", error: "",
       suggestion: null, warnings: [], manuallyEdited: false, inputDisabledSnapshot: null },
     pendingGridRestore: false,
@@ -6822,7 +6841,8 @@ async function initPlanPage() {
       $("plan-step3-note").append(
         el("span", { class: "hint", text: " 发布前需保存本地渠道售价（与上表金额一致，不自动推送渠道）：" }),
         save,
-        el("span", { id: "plan-price-save-status", role: "status", "aria-live": "polite" }),
+        el("span", { id: "plan-price-save-status", role: "status", "aria-live": "polite",
+          text: state.priceSaveNotice }),
       );
     }
     const productKey = state.targetProductKey || (state.planView && state.planView.product_key);
@@ -6841,10 +6861,10 @@ async function initPlanPage() {
     if (state.inFlight || !caps.canWrite) return false;
     if (isFixedBundle()) return true; // 固定组合售价只保存在 Listing Plan，不走 SKU 价格 API。
     const status = $("plan-price-save-status");
-    const report = (message) => {
+    const report = (message, kind = "") => {
+      state.priceSaveNotice = message;
       if (status) status.textContent = message;
-      const hint = $("wizard-hint");
-      if (hint) hint.textContent = message;
+      setNotice(message, kind);
     };
     let bodies;
     try {
@@ -6856,8 +6876,18 @@ async function initPlanPage() {
         internal_sku: member.internal_sku, amount: member.price,
         note: "发布页显式保存渠道售价",
       }));
-    } catch {
-      report("请先为所有已选 SKU 填写有效的 CLP 正整数售价。");
+    } catch (err) {
+      const invalidMember = state.selected.find((member) => !parsePositiveInt(member.price).ok);
+      if (invalidMember) {
+        state.priceSaveErrors[invalidMember.internal_sku] = {
+          message: "请输入大于 0 的整数售价。", invalid: true,
+        };
+        report(`SKU ${invalidMember.internal_sku} 的售价无效，请输入大于 0 的 CLP 正整数。`, "editor");
+        syncStep3Rows();
+        document.getElementById(`member-price-${invalidMember.internal_sku}`)?.focus();
+      } else {
+        report(err?.message || "无法准备渠道售价保存请求，请检查已选 SKU。", "editor");
+      }
       return false;
     }
     state.inFlight = true;
@@ -6869,14 +6899,17 @@ async function initPlanPage() {
       for (const body of bodies) {
         await apiFetch(CHANNEL_API.setPrice(), { method: "POST", body });
         saved += 1;
+        delete state.priceSaveErrors[body.internal_sku];
       }
       report(`已保存 ${saved} 个 SKU 的渠道售价（仅本地记录），可以继续确认。`);
       return true;
     } catch (err) {
       const failedSku = bodies[saved]?.internal_sku || "";
-      report(`已保存 ${saved} / ${bodies.length} 个 SKU；保存中断，${failedSku} 保存失败：${err?.message || "请稍后重试"}。输入已保留，未自动重试。`);
-      const failedInput = document.getElementById(`member-price-${failedSku}`);
-      if (failedInput) { failedInput.setAttribute("aria-invalid", "true"); failedControl = failedInput; }
+      const message = `已保存 ${saved} / ${bodies.length} 个 SKU；${failedSku} 保存失败：${err?.message || "请稍后重试"}。售价格式有效，输入已保留，未自动重试。`;
+      state.priceSaveErrors[failedSku] = { message: `保存失败：${err?.message || "请稍后重试"}。售价格式有效，可修改后重试。`, invalid: false };
+      report(message, "editor");
+      syncStep3Rows();
+      failedControl = document.getElementById(`member-price-${failedSku}`);
       return false;
     } finally {
       state.inFlight = false;
@@ -6914,24 +6947,40 @@ async function initPlanPage() {
     for (const color of colors.keys()) scope.append(el("option", { value: color, text: `颜色：${color}` }));
     const price = el("input", { type: "number", min: "1", step: "1", inputmode: "numeric",
       placeholder: "统一售价 CLP", "aria-label": "批量售价 CLP" });
+    const quantity = el("input", { type: "number", min: "1", step: "1", inputmode: "numeric",
+      placeholder: state.packagingId ? "每个 SKU 销售套数" : "每个 SKU 发布数量",
+      "aria-label": state.packagingId ? "批量每个 SKU 销售套数" : "批量每个 SKU 发布数量" });
     const feedback = el("span", { role: "status", class: "hint", "aria-live": "polite" });
-    const apply = button("应用到表格", "", () => {
-      const parsed = parsePositiveInt(price.value);
-      if (!parsed.ok) { feedback.textContent = "请输入大于 0 的整数售价。"; price.focus(); return; }
-      let changed = 0;
-      for (const member of state.selected) {
+    const applyValue = (field, input, label) => {
+      const scopeOf = (member) => {
         const option = state.options.find(o => o.internal_sku === member.internal_sku);
-        const color = option?.dimensions?.color || option?.dimensions?.COLOR || "";
-        if (scope.value !== "all" && scope.value !== color) continue;
-        member.price = String(parsed.value);
-        const input = document.getElementById(`member-price-${member.internal_sku}`);
-        if (input) input.value = member.price;
-        changed++;
+        return option?.dimensions?.color || option?.dimensions?.COLOR || "";
+      };
+      const result = applyBulkMemberInteger({ members: state.selected, field, value: input.value,
+        scope: scope.value, scopeOf });
+      if (!result.ok) { feedback.textContent = `请输入大于 0 的整数${label}。`; input.focus(); return; }
+      state.selected = result.members;
+      for (const member of state.selected) {
+        const matching = scope.value === "all" || scopeOf(member) === scope.value;
+        if (!matching) continue;
+        const control = document.getElementById(`member-${field}-${member.sale_identity || member.internal_sku}`);
+        if (control) control.value = member[field];
+        if (field === "price") {
+          delete state.priceSaveErrors[member.internal_sku];
+          control?.removeAttribute("aria-invalid");
+          control?.removeAttribute("aria-describedby");
+          control?.closest(".numeric-cell")?.querySelector(".alert-error")?.remove();
+        }
       }
-      feedback.textContent = `已填写 ${changed} 个 SKU，请核对后保存。`;
+      feedback.textContent = `已填写 ${result.changed} 个 SKU 的${label}，请核对后保存。`;
       recalcStep3Note();
-    });
-    host.append(el("strong", { text: "批量填价" }), scope, price, apply, feedback);
+    };
+    const applyPrice = button("应用售价", "", () => applyValue("price", price, "售价"));
+    const applyQuantity = button("应用数量", "", () => applyValue("qty", quantity, "发布数量"));
+    host.append(el("strong", { text: "批量填写" }), scope,
+      el("label", { class: "field-label", text: "售价（CLP）" }), price, applyPrice,
+      el("label", { class: "field-label", text: state.packagingId ? "每个 SKU 销售套数" : "每个 SKU 发布数量" }),
+      quantity, applyQuantity, feedback);
   }
 
   function syncStep3Rows() {
@@ -6972,12 +7021,17 @@ async function initPlanPage() {
   }
 
   function numericCell(field, member, labelText, readOnly = false, rowKey = member.internal_sku) {
+    const priceError = field === "price" ? state.priceSaveErrors[member.internal_sku] : null;
     const cell = el("div", { class: "numeric-cell" }, [
       el("label", { class: "field-label", for: `member-${field}-${rowKey}`, text: labelText }),
       el("input", { type: "number", min: "1", step: "1", inputmode: "numeric",
         id: `member-${field}-${rowKey}`, value: member[field], readonly: readOnly,
-        "data-field": field, "data-sku": rowKey, autocomplete: "off" }),
+        "data-field": field, "data-sku": rowKey, autocomplete: "off",
+        "aria-invalid": priceError?.invalid ? "true" : null,
+        "aria-describedby": priceError ? `member-price-error-${rowKey}` : null }),
     ]);
+    if (priceError) cell.append(el("span", { id: `member-price-error-${rowKey}`, class: "alert alert-error",
+      role: "alert", text: priceError.message }));
     const wrap = el("td", {}, [cell]);
     return wrap;
   }
@@ -9971,6 +10025,15 @@ async function initPlanPage() {
     const member = state.selected.find((m) => (m.sale_identity || m.internal_sku) === node.dataset.sku);
     if (!member) return;
     member[node.dataset.field] = node.value;
+    if (node.dataset.field === "price") {
+      delete state.priceSaveErrors[member.internal_sku];
+      node.removeAttribute("aria-invalid");
+      node.removeAttribute("aria-describedby");
+      node.closest(".numeric-cell")?.querySelector(".alert-error")?.remove();
+      if (state.priceSaveNotice) { state.priceSaveNotice = ""; setNotice(""); }
+      const status = $("plan-price-save-status");
+      if (status) status.textContent = "";
+    }
     if (node.dataset.field === "qty" || node.dataset.field === "units") {
       updateUnitsCell(member);
     }
