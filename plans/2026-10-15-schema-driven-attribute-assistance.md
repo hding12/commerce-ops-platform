@@ -67,3 +67,12 @@
 - User Product 逐 SKU 可选空值省略，不要求所有 SKU 拥有相同可选属性集合；官方必填校验、传统变体完整性校验与生产业务门禁保持。
 - 67 项定向测试通过；真实浏览器验证默认 8 属性全选、图案与长宽回填、60 cm/手动空值连续两轮取消恢复、重算保留取消选择、可选空值进入第3步、必填 SIZE 缺失留在第2步。测试全部合成数据，无正式业务变更。
 - 部署 deccb12 两个运行态文件；基线哈希、备份、mingyue/dzk 页面与账号读取、静态哈希验收通过，Web/Worker/Caddy active。
+
+## UP 包装锁定导致辅助整体失败（f16e04f）
+
+- 实际 Application 请求复现 HTTP 400：`locked_variant_attributes / unknown_attribute`。前端按 UP hierarchy 将包装字段视为 SKU 属性，后端 AI 候选仍仅使用 `allow_variations`，导致合法包装锁定在模型调用前被拒绝。此前合成浏览器的 fake 响应没有覆盖真实 Application 入参校验。
+- 后端通过既有账号只读检查确认发布模式；仅 UP 在 AI 内部投影 CHILD_PK/CHILD_DEPENDENT/ITEM，预览、锁定、候选和证据绑定共用投影。官方 schema、发布 payload、legacy/Paris 与原始描述授权边界保持。
+- 三份定向测试 116 passed，退出0；覆盖真实服务预览→建议、锁定值、非法锁、共享测量向每 SKU 提供证据及传统模式隔离。无新增依赖或迁移。
+- 已部署 f16e04f；运行文件基线哈希、备份、页面/账号读取通过；Web/Worker/Caddy active，system status 为 write_enabled、schema46，无待恢复项。备份 `/var/lib/commerce-ops-evidence/attribute-f16e04f`。
+- 部署后通过正式 Application 执行带全部12个SKU包装锁定的真实模型辅助：HTTP200，约81.3秒；图案、长、宽均12/12返回，材质返回，包装锁未被覆盖。未保存商品或发布计划、未执行渠道发布或修改库存。
+- 本次仅后端修改；内置浏览器打开正式地址被 ERR_BLOCKED_BY_CLIENT 阻止，未声称完成本次线上页面点击验收。前端已有合成真实浏览器证据，核心入参/模型链路本次以真实 Application 请求验证；用户页面仍需重新辅助以取得新结果。
