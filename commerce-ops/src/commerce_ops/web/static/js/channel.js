@@ -6963,14 +6963,23 @@ async function initPlanPage() {
       for (const member of state.selected) {
         const matching = scope.value === "all" || scopeOf(member) === scope.value;
         if (!matching) continue;
-        const control = document.getElementById(`member-${field}-${member.sale_identity || member.internal_sku}`);
+        const rowKey = member.sale_identity || member.internal_sku;
+        const control = document.getElementById(`member-${field}-${rowKey}`);
         if (control) control.value = member[field];
+        if (field === "qty") {
+          const row = document.querySelector(`#plan-step3-members tr[data-sku="${CSS.escape(rowKey)}"]`);
+          if (row?.lastElementChild) row.lastElementChild.textContent = String(unitsFor(member) || "—");
+        }
         if (field === "price") {
           delete state.priceSaveErrors[member.internal_sku];
           control?.removeAttribute("aria-invalid");
           control?.removeAttribute("aria-describedby");
           control?.closest(".numeric-cell")?.querySelector(".alert-error")?.remove();
         }
+      }
+      if (field === "price" && state.priceSaveNotice) {
+        state.priceSaveNotice = "";
+        setNotice("");
       }
       feedback.textContent = `已填写 ${result.changed} 个 SKU 的${label}，请核对后保存。`;
       recalcStep3Note();

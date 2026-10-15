@@ -66,3 +66,14 @@ def test_price_save_failure_is_inline_persistent_and_does_not_mark_valid_amount_
     assert 'text: state.priceSaveNotice' in source, "save feedback must survive row redraw"
     assert 'report(message, "editor")' in source, "save failure is also shown in the page notice"
     assert 'node.removeAttribute("aria-invalid")' in source, "editing clears stale invalid state"
+
+
+def test_bulk_quantity_click_path_updates_each_rendered_row_and_total() -> None:
+    source = _JS.read_text(encoding="utf-8")
+    start = source.index("const applyValue = (field, input, label) => {")
+    end = source.index('const applyPrice = button("应用售价"', start)
+    apply_path = source[start:end]
+    assert 'document.querySelector(`#plan-step3-members tr[data-sku="${CSS.escape(rowKey)}"]`)' in apply_path
+    assert 'row.lastElementChild.textContent = String(unitsFor(member) || "—")' in apply_path
+    assert "recalcStep3Note();" in apply_path, "Q×N summary is recomputed after row updates"
+    assert 'state.priceSaveNotice = "";' in apply_path, "batch price edits clear stale save failures"
