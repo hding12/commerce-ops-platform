@@ -57,6 +57,7 @@ from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
 )
 from commerce_ops.application.channel.adapter import (
+    AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
 )
@@ -92,6 +93,9 @@ _TEXT_P2_V1: Final[str] = "channel_attributes_p2_v1"
 _BOUND_P2_V1: Final[str] = "channel_attributes_bound_p2_v1"
 _TEXT_P2_V2: Final[str] = "channel_attributes_p2_v2"
 _BOUND_P2_V2: Final[str] = "channel_attributes_bound_p2_v2"
+_USER_PRODUCT_VARIATION_HIERARCHIES: Final[frozenset[str]] = frozenset(
+    {"CHILD_PK", "CHILD_DEPENDENT", "ITEM"}
+)
 
 #: 空候选时使用的兼容基线；实际请求会按本次官方候选动态生成严格 Schema。
 OPTIONAL_ATTRIBUTES_SCHEMA: dict[str, Any] = {
@@ -610,9 +614,45 @@ class ChannelOptionalAttributeService:
     # ------------------------------------------------------------ 入口
 
     def _suggestion_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
+        is_user_product = False
+        if account.channel is Channel.MERCADO_LIBRE:
+            check_account = getattr(self._catalog, "check_account", None)
+            # Lightweight test/downgrade catalogs from before account-model discovery
+            # remain compatible. The production read service exposes this method, and
+            # once present it must fail closed instead of silently selecting legacy.
+            if callable(check_account):
+                try:
+                    check = check_account(account)
+                except Exception as exc:
+                    raise _state(
+                        "catalog", "account_check_failed",
+                        "the channel account model could not be verified",
+                    ) from exc
+                if not isinstance(check, AccountCheckResult) or not check.ok or not check.authorized \
+                        or check.publishing_model not in {"legacy", "user_product"}:
+                    raise _state(
+                        "catalog", "account_check_failed",
+                        "the channel account model could not be verified",
+                    )
+                is_user_product = check.publishing_model == "user_product"
+
         schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
         if account.channel is not Channel.PARIS:
-            return schema
+            if not isinstance(schema, AttributeSchemaResult) or not is_user_product:
+                return schema
+            # The UP relationship is an AI-only candidate projection. The raw official
+            # schema remains owned by the catalog/publisher. Hierarchy takes precedence
+            # when present, with legacy allow_variations fallback for missing metadata.
+            # This projection is intentionally gated by the verified account model,
+            # not by individual attribute metadata: UP schemas can omit hierarchy.
+            projected = tuple(replace(
+                item,
+                allow_variations=(item.hierarchy in _USER_PRODUCT_VARIATION_HIERARCHIES
+                                  if item.hierarchy is not None else item.allow_variations),
+            ) for item in schema.attributes)
+            return AttributeSchemaResult(category_id=schema.category_id,
+                                         attributes=projected,
+                                         retrieved_at=schema.retrieved_at)
         method = getattr(self._catalog, "variant_attribute_schema", None)
         if not callable(method):
             raise _state("catalog", "unsupported", "Paris variant attribute queries are not configured")

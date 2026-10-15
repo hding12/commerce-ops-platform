@@ -43,6 +43,7 @@ from commerce_ops.application.channel.accounts import (
     ChannelAccountStatus,
 )
 from commerce_ops.application.channel.adapter import (
+    AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
 )
@@ -775,6 +776,236 @@ def test_paris_ai_schema_rejects_ambiguous_scopes():
         harness.service._suggestion_schema(_account(channel=Channel.PARIS), "family-test")
     assert caught.value.details["reason"] == "ambiguous_scope"
     assert harness.provider.calls == []
+
+
+def test_ml_user_product_hierarchy_is_projected_for_application_preview_and_locked_suggest():
+    class UserProductCatalog(FakeCatalog):
+        def check_account(self, account):
+            return AccountCheckResult(ok=True, authorized=True, publishing_model="user_product")
+
+    class TextInputs(FakeInputs):
+        def load_text(self, context, **kwargs):
+            return self.load(context, **kwargs)
+
+    class HierarchyProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            refs = request.context["context_evidence"]
+            product_rows = [{"attribute_id": item["attribute_id"], "value": "",
+                "evidence_ids": [], "confidence": "none", "state": "blank",
+                "blank_reason": "no_evidence"}
+                for item in request.context["request"]["product_attributes"]]
+            variant_rows = []
+            for item in request.context["request"]["variant_attributes"]:
+                aid, key = item["attribute_id"], item["variant_key"]
+                scoped = lambda ref: any(
+                    target["attribute_id"] == aid and target["scope"] == "variant"
+                    and target["variant_key"] == key for target in ref["eligible_targets"]
+                )
+                if aid == "PATTERN_NAME":
+                    ref = next(ref for ref in refs if ref["source_type"] == "variant_style_name"
+                               and scoped(ref))
+                    value = "Navideño" if key == "sku-a" else "Flores"
+                elif aid in {"LENGTH", "WIDTH"}:
+                    ref = next(ref for ref in refs if ref["source_type"] == "product_measurement"
+                               and scoped(ref))
+                    value = "35 cm" if aid == "LENGTH" else "55 cm"
+                else:
+                    ref, value = None, ""
+                variant_rows.append({"attribute_id": aid, "variant_key": key,
+                    "value": value, "evidence_ids": [ref["evidence_id"]] if ref else [],
+                    "confidence": "medium" if ref else "none",
+                    "state": "suggested" if ref else "blank",
+                    "blank_reason": "" if ref else "no_evidence"})
+            return ProviderTextResponse(raw_text=json.dumps({
+                "schema_version": "attribute-advisory.v1", "product_attributes": product_rows,
+                "variant_attributes": variant_rows, "conflicts": [],
+            }))
+
+    attributes = (
+        CategoryAttribute("SALE_FORMAT", required=True, value_type="string",
+                          hierarchy="CHILD_PK"),
+        CategoryAttribute("UNITS_PER_PACK", required=True, value_type="string",
+                          hierarchy="CHILD_DEPENDENT"),
+        CategoryAttribute("PATTERN_NAME", required=True, value_type="string",
+                          hierarchy="ITEM", allow_custom_value=True),
+        CategoryAttribute("LENGTH", required=True, value_type="number_unit",
+                          hierarchy="CHILD_PK", allowed_units=("cm",)),
+        CategoryAttribute("WIDTH", required=True, value_type="number_unit",
+                          hierarchy="CHILD_PK", allowed_units=("cm",)),
+        CategoryAttribute("PARENT_PK", required=False, allow_variations=True,
+                          hierarchy="PARENT_PK"),
+        CategoryAttribute("READONLY_CHILD", required=True, read_only=True,
+                          hierarchy="CHILD_PK"),
+        CategoryAttribute("LEGACY_VARIANT", allow_variations=True),
+        CategoryAttribute("LEGACY_PRODUCT", allow_variations=False),
+    )
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "calzas-rojas", "facts": [
+                {"field": "medidas", "value": "35 x 55 cm"},
+            ]},
+            "variants": [
+                {"variant_key": "sku-a", "style_name": "Árboles y regalos navideños"},
+                {"variant_key": "sku-b", "style_name": "Flores"},
+            ],
+        }, media=(), source_description="private source text",
+    ))
+    catalog = UserProductCatalog(attributes=attributes)
+    harness = Harness(catalog=catalog, inputs=inputs)
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    provider = HierarchyProvider()
+    harness.service._ai = AiService(provider=provider)
+
+    preview = harness.service.preview_evidence(
+        _account(config_profile={"listing_type_id": "gold_special", "site_id": "MLC"}),
+        _ctx(Capability.READ, Capability.AI_INVOKE), "calzas-rojas", "rev-2", "MLC1051",
+    )
+    account = _account(config_profile={"listing_type_id": "gold_special", "site_id": "MLC"})
+    result = harness.service.suggest(
+        account, _ctx(Capability.READ, Capability.AI_INVOKE), product_key="calzas-rojas",
+        source_revision_id="rev-2", category_id="MLC1051",
+        evidence_preview_id=preview["evidence_preview_id"], approved_evidence_ids=(),
+        locked_variant_attributes={"sku-a": ("SALE_FORMAT", "UNITS_PER_PACK")},
+    )
+
+    request = provider.calls[0].context
+    requested_by_variant = {}
+    for item in request["request"]["variant_attributes"]:
+        requested_by_variant.setdefault(item["variant_key"], set()).add(item["attribute_id"])
+    assert requested_by_variant["sku-a"] == {
+        "PATTERN_NAME", "LENGTH", "WIDTH", "LEGACY_VARIANT",
+    }
+    assert requested_by_variant["sku-b"] == {
+        "PATTERN_NAME", "LENGTH", "WIDTH", "SALE_FORMAT", "UNITS_PER_PACK",
+        "LEGACY_VARIANT",
+    }
+    assert "PARENT_PK" in {item["attribute_id"] for item in request["request"]["product_attributes"]}
+    assert dict(dict(result.variant_attributes)["sku-a"]) == {
+        "PATTERN_NAME": "Navideño", "LENGTH": "35 cm", "WIDTH": "55 cm",
+    }
+    assert dict(dict(result.unfilled_variant_attributes)["sku-a"]) == {
+        "SALE_FORMAT": "manual_value_locked", "UNITS_PER_PACK": "manual_value_locked",
+        "LEGACY_VARIANT": "no_evidence",
+    }
+    # Projection is AI-only; the catalog's official schema remains untouched.
+    assert all(not item.allow_variations for item in catalog.attributes[:5])
+
+    for invalid_locks in (
+        {"unknown-sku": ("SALE_FORMAT",)},
+        {"sku-a": ("PARENT_PK",)},
+        {"sku-a": ("READONLY_CHILD",)},
+        {"sku-a": ("UNKNOWN_ATTRIBUTE",)},
+    ):
+        before = len(provider.calls)
+        with pytest.raises(InvalidArgumentError) as caught:
+            harness.service.suggest(
+                account, _ctx(Capability.READ, Capability.AI_INVOKE), product_key="calzas-rojas",
+                source_revision_id="rev-2", category_id="MLC1051",
+                evidence_preview_id=preview["evidence_preview_id"], approved_evidence_ids=(),
+                locked_variant_attributes=invalid_locks,
+            )
+        assert caught.value.details["reason"] == "unknown_attribute"
+        assert len(provider.calls) == before
+
+
+def test_ml_legacy_account_keeps_child_hierarchy_as_product_and_rejects_variant_lock():
+    class LegacyCatalog(FakeCatalog):
+        def check_account(self, account):
+            return AccountCheckResult(ok=True, authorized=True, publishing_model="legacy")
+
+    class TextInputs(FakeInputs):
+        def load_text(self, context, **kwargs):
+            return self.load(context, **kwargs)
+
+    attributes = (
+        CategoryAttribute("CHILD_ONLY_PRODUCT", allow_variations=False, hierarchy="CHILD_PK"),
+        CategoryAttribute("LEGACY_VARIANT", allow_variations=True),
+        CategoryAttribute("LEGACY_PRODUCT", allow_variations=False),
+    )
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "calzas-rojas", "facts": []},
+            "variants": [{"variant_key": "sku-a"}],
+        }, media=(), source_description=None,
+    ))
+    harness = Harness(catalog=LegacyCatalog(attributes=attributes), inputs=inputs)
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    account = _account(config_profile={"listing_type_id": "gold_special", "site_id": "MLC"})
+    schema = harness.service._suggestion_schema(_account(), "MLC1051")
+    assert schema.attributes == attributes
+    from commerce_ops.application.channel.optional_attributes import _optional_candidates, _variant_candidates
+    assert _optional_candidates(schema, "MLC1051")[0].attribute_id == "CHILD_ONLY_PRODUCT"
+    assert {item.attribute_id for item in _variant_candidates(schema, "MLC1051")} == {"LEGACY_VARIANT"}
+
+    preview = harness.service.preview_evidence(
+        account, _ctx(Capability.READ, Capability.AI_INVOKE), "calzas-rojas", "rev-2", "MLC1051",
+    )
+    with pytest.raises(InvalidArgumentError) as caught:
+        harness.service.suggest(
+            account, _ctx(Capability.READ, Capability.AI_INVOKE), product_key="calzas-rojas",
+            source_revision_id="rev-2", category_id="MLC1051",
+            evidence_preview_id=preview["evidence_preview_id"], approved_evidence_ids=(),
+            locked_variant_attributes={"sku-a": ("CHILD_ONLY_PRODUCT",)},
+        )
+    assert caught.value.details["reason"] == "unknown_attribute"
+    assert not harness.provider.calls
+
+
+@pytest.mark.parametrize("check", [
+    AccountCheckResult(ok=False, authorized=True, publishing_model="user_product"),
+    AccountCheckResult(ok=True, authorized=False, publishing_model="user_product"),
+    AccountCheckResult(ok=True, authorized=True, publishing_model=None),
+])
+def test_ml_account_model_check_failure_does_not_fall_back_to_legacy(check):
+    class UnverifiedCatalog(FakeCatalog):
+        def check_account(self, account):
+            return check
+
+    harness = Harness(catalog=UnverifiedCatalog(attributes=(
+        CategoryAttribute("UP_CHILD", allow_variations=False, hierarchy="CHILD_PK"),
+    )))
+    with pytest.raises(InvalidStateError) as caught:
+        harness.service._suggestion_schema(_account(), "MLC1051")
+    assert caught.value.details["reason"] == "account_check_failed"
+
+
+def test_ml_account_model_check_exception_is_reported_as_account_check_failed():
+    class BrokenCatalog(FakeCatalog):
+        def check_account(self, account):
+            raise RuntimeError("do not expose service details")
+
+    harness = Harness(catalog=BrokenCatalog())
+    with pytest.raises(InvalidStateError) as caught:
+        harness.service._suggestion_schema(_account(), "MLC1051")
+    assert caught.value.details["reason"] == "account_check_failed"
+    assert "service details" not in str(caught.value)
+
+
+def test_paris_hierarchy_metadata_does_not_apply_ml_projection():
+    class ParisHierarchyCatalog(FakeCatalog):
+        def variant_attribute_schema(self, account, category_id):
+            return AttributeSchemaResult(category_id=category_id, retrieved_at=T0, attributes=(
+                CategoryAttribute("PARIS_CHILD", allow_variations=False, hierarchy="CHILD_PK"),
+            ))
+
+    catalog = ParisHierarchyCatalog(attributes=(
+        CategoryAttribute("PARIS_PRODUCT", allow_variations=False),
+    ))
+    harness = Harness(catalog=catalog)
+    schema = harness.service._suggestion_schema(_account(channel=Channel.PARIS), "MLC1051")
+    assert [(item.attribute_id, item.allow_variations) for item in schema.attributes] == [
+        ("PARIS_PRODUCT", False), ("PARIS_CHILD", False),
+    ]
 
 
 def test_official_names_help_ai_but_price_fields_are_excluded():
