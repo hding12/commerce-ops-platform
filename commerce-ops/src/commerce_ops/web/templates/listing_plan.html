@@ -225,8 +225,8 @@
           </p>
           <div id="category-recommendation-result" class="category-recommendation-result"
                aria-live="polite" hidden></div>
-          <details id="category-adjustment-panel" class="category-adjustment-panel">
-            <summary>调整搜索或比较候选</summary>
+          <details id="category-adjustment-panel" class="category-adjustment-panel"{% if not can_publish %} open{% endif %}>
+            <summary>手动搜索官方类目 / 调整关键词 / 比较候选</summary>
             <div class="field-group category-recommendation-terms">
               <label class="field-label" for="category-recommendation-terms">逐词查询关键词（每行一个）</label>
               <textarea id="category-recommendation-terms" rows="3" maxlength="4096"

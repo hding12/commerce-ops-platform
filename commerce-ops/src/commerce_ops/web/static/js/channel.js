@@ -3590,6 +3590,7 @@ async function initPlanPage() {
     const recommendButton = $("category-ai-recommend");
     const host = $("category-candidates");
     const loading = $("category-search-loading");
+    const recommendationLoading = $("category-recommendation-loading");
     const busy = state.categorySearchBusy || state.categoryRecommendationBusy || state.categorySearchTermSuggestionBusy;
     const currentSummary = $("category-current-summary");
     if (currentSummary) {
@@ -3605,6 +3606,14 @@ async function initPlanPage() {
     if (input) input.disabled = busy;
     if (recommendationTerms) recommendationTerms.disabled = busy;
     if (loading) loading.hidden = !state.categorySearchBusy;
+    if (recommendationLoading) {
+      const searchingTerms = state.categorySearchTermSuggestionBusy;
+      const active = state.categoryRecommendationBusy || searchingTerms;
+      const label = recommendationLoading.querySelector("span:last-child");
+      if (label) label.textContent = searchingTerms
+        ? "正在整理搜索词建议…" : "正在分析商品事实并推荐官方类目…";
+      recommendationLoading.hidden = !active;
+    }
     if (host) {
       if (busy) host.setAttribute("aria-busy", "true");
       else host.removeAttribute("aria-busy");
@@ -3658,6 +3667,10 @@ async function initPlanPage() {
   function invalidateCategorySuggestion() {
     categorySuggestionRequest++;
     state.categorySearchTermSuggestionBusy = false;
+    const host = $("ai-suggestion-host");
+    if (host) { clearNode(host); host.hidden = true; }
+    const status = $("category-recommendation-status");
+    if (status) { status.hidden = true; clearNode(status); }
     syncCategorySearchControls();
   }
 
@@ -6531,6 +6544,7 @@ async function initPlanPage() {
   function paintCategoryRecommendation(data, requestContext) {
     const result = $("category-recommendation-result");
     if (!result) return;
+    const status = $("category-recommendation-status");
     const recommendation = data.recommendation;
     const candidates = data.candidates;
     const searchResults = $("category-recommendation-search-results");
@@ -6565,6 +6579,9 @@ async function initPlanPage() {
         ? recommendation.reason.slice(0, 1000) : "推荐理由暂不可用，请按完整路径核对。" }));
     if (!candidate) {
       result.append(el("p", { class: "state-line muted", text: "暂无可靠推荐，请按完整路径选择。" }));
+      const panel = $("category-adjustment-panel");
+      if (panel) panel.open = true;
+      if (status) { status.hidden = false; status.textContent = "暂无可靠推荐；已展开官方候选，可手动搜索或选择。"; }
     } else {
       const verifiedPath = candidate.path_status === "verified" && Array.isArray(candidate.path_from_root)
         && candidate.path_from_root.length > 0
@@ -6594,6 +6611,10 @@ async function initPlanPage() {
             && requestContext.request === categoryRecommendationRequest) {
           state.categoryRecommendationConfirmedId = candidate.category_id;
           confirm.textContent = "已使用该类目";
+          const candidateRow = $("category-candidates")?.querySelector(".category-candidate-recommended");
+          const badge = candidateRow?.querySelector(".category-recommendation-badge");
+          if (badge) badge.textContent = "已采用";
+          if (candidateRow) candidateRow.classList.add("category-recommendation-accepted");
           syncCategorySearchControls();
         } else {
           confirm.disabled = false;
@@ -6675,11 +6696,17 @@ async function initPlanPage() {
         throw new Error("类目推荐结果与当前商品版本不匹配，请重试。");
       }
       paintCategoryRecommendation(data, requestContext);
-      if (status) { status.hidden = true; clearNode(status); }
+      if (status && state.categoryRecommendationId) { status.hidden = true; clearNode(status); }
     } catch {
       if (isCurrent() && status) {
         status.hidden = false;
-        status.textContent = "类目推荐暂不可用；现有官方候选仍可手动选择。";
+        const hasCandidates = Boolean($("category-candidates")
+          ?.querySelector("input[name='category_candidate']"));
+        status.textContent = hasCandidates
+          ? "类目推荐暂不可用；现有官方候选仍可手动选择。"
+          : "类目推荐暂不可用；可调整关键词后手动搜索官方类目。";
+        const panel = $("category-adjustment-panel");
+        if (panel) panel.open = true;
       }
     } finally {
       if (request === categoryRecommendationRequest) {
@@ -8106,16 +8133,18 @@ async function initPlanPage() {
     const requestId = ++categorySuggestionRequest;
     state.categorySearchTermSuggestionBusy = true;
     syncCategorySearchControls();
+    const isCurrentRequest = () => requestId === categorySuggestionRequest
+      && accountKey === state.targetAccountKey
+      && productRequest === productSelectionRequest
+      && current === ($("category-search-input").value || "").trim()
+      && initialTerms === ($("category-recommendation-terms").value || "");
     host.hidden = false;
     clearNode(host);
     host.append(el("p", { class: "ai-suggestion-title", text: "VLM 类目搜索词建议（仅供采纳；不代填正式类目）" }));
     host.append(el("p", { class: "state-line muted", text: "正在请求类目搜索词建议…" }));
     try {
       const payload = await apiFetch(CHANNEL_API.aiSuggestions(), { method: "POST", body });
-      if (requestId !== categorySuggestionRequest || accountKey !== state.targetAccountKey
-          || productRequest !== productSelectionRequest
-          || current !== ($("category-search-input").value || "").trim()
-          || initialTerms !== ($("category-recommendation-terms").value || "")) return false;
+      if (!isCurrentRequest()) return false;
       const data = requireObject(payload, "VLM 建议");
       const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
       clearNode(host);
@@ -8136,6 +8165,7 @@ async function initPlanPage() {
       host.append(el("p", { class: "ai-note", text: "有效建议词已加入逐词查询框，可编辑或移除；每个关键词都会参与类目查询。" }));
       return true;
     } catch (err) {
+      if (!isCurrentRequest()) return false;
       alertError(alertNode, (err && err.message) || "VLM 建议请求失败");
       clearNode(host);
       host.append(el("p", { class: "state-line muted", text: "搜索词建议暂不可用；已输入的关键词仍保留，可继续分析或手动修改。" }));
@@ -8151,9 +8181,33 @@ async function initPlanPage() {
 
   async function analyzeRecommendedCategory() {
     if (state.categorySearchBusy || state.categoryRecommendationBusy || state.categorySearchTermSuggestionBusy) return;
+    const context = {
+      accountKey: state.targetAccountKey,
+      productKey: state.targetProductKey,
+      revision: state.targetRevision,
+      selectionRequest: productSelectionRequest,
+    };
+    const isCurrentContext = () => context.accountKey === state.targetAccountKey
+      && context.productKey === state.targetProductKey
+      && context.revision === state.targetRevision
+      && context.selectionRequest === productSelectionRequest;
+    const query = $("category-search-input");
+    if (!query.value.trim()) {
+      const facts = productFactsOf(state.workspace);
+      const productName = facts.name || (typeof state.workspace?.product_name === "string"
+        ? state.workspace.product_name.trim() : "");
+      if (!productName || productName.length > 200) {
+        setNotice(productName
+          ? "商品名称超过搜索词长度限制，请编辑为不超过 200 字的搜索词。"
+          : "商品名称不可用，请输入一个类目搜索词。", "editor");
+        return;
+      }
+      query.value = productName;
+    }
     const status = $("category-recommendation-status");
     if (status) { status.hidden = false; status.textContent = "正在整理搜索词建议…"; }
     await requestAiSuggestion();
+    if (!isCurrentContext()) return;
     if (state.targetAccountKey && state.targetProductKey && state.targetRevision) {
       await requestCategoryRecommendation();
     } else if (status) {

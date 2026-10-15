@@ -11,6 +11,143 @@ function extractFunction(name, nextMarker) {
   return source.slice(start, end);
 }
 
+function buildCategoryRecommendationFlow({ state, selectionRequest, apiFetch, requestRecommendation }) {
+  const suggestion = extractFunction("requestAiSuggestion", "\n  async function analyzeRecommendedCategory(");
+  const analyzerStart = source.indexOf("  async function analyzeRecommendedCategory(");
+  const analyzerEnd = source.indexOf('\n  $("category-search-btn")', analyzerStart);
+  const invalidatorStart = source.indexOf("  function invalidateCategorySuggestion(");
+  const invalidatorEnd = source.indexOf("\n  function clearCategoryCandidates(", invalidatorStart);
+  assert.ok(analyzerStart >= 0 && analyzerEnd > analyzerStart, "could not locate analyzeRecommendedCategory");
+  assert.ok(invalidatorStart >= 0 && invalidatorEnd > invalidatorStart, "could not locate invalidateCategorySuggestion");
+  const query = { value: "" };
+  const terms = { value: "" };
+  const host = { hidden: true, children: [], replaceChildren() { this.children = []; }, append(...items) { this.children.push(...items); } };
+  const status = { hidden: true, textContent: "", replaceChildren() { this.textContent = ""; } };
+  const alerts = [];
+  const notices = [];
+  const bodies = [];
+  const nodes = {
+    "category-search-input": query,
+    "category-recommendation-terms": terms,
+    "ai-suggestion-host": host,
+    "category-recommendation-status": status,
+  };
+  let productSelectionRequest = selectionRequest;
+  let categorySuggestionRequest = 0;
+  const flow = new Function(
+    "state", "$", "apiFetch", "CHANNEL_API", "aiSuggestionBody", "syncCategorySearchControls",
+    "clearNode", "el", "requireObject", "appendAiSuggestedCategoryTerms", "button", "alertNode",
+    "alertError", "setNotice", "productFactsOf", "requestCategoryRecommendation",
+    `let productSelectionRequest = ${selectionRequest};
+     let categorySuggestionRequest = 0;
+     ${source.slice(invalidatorStart, invalidatorEnd)}
+     ${suggestion}
+     ${source.slice(analyzerStart, analyzerEnd)}
+     return {
+       analyzeRecommendedCategory,
+       invalidateCategorySuggestion,
+       setSelectionRequest(value) { productSelectionRequest = value; },
+     };`,
+  )(
+    state,
+    (id) => nodes[id] || null,
+    (url, options) => { bodies.push({ url, body: options?.body }); return apiFetch(url, options); },
+    { aiSuggestions: () => "/suggestions" },
+    (_kind, body) => body,
+    () => {},
+    (node) => node?.replaceChildren?.(),
+    (tag, props = {}) => ({ tag, ...props }),
+    (value) => value,
+    (suggestions) => { terms.value = [...new Set([...terms.value.split(/\r?\n/), ...suggestions])].filter(Boolean).join("\n"); },
+    (label, _className, onClick) => ({ label, onClick }),
+    {},
+    (_node, message) => alerts.push(message),
+    (message) => notices.push(message),
+    (workspace) => ({ name: workspace?.product_facts?.find((fact) => fact.field === "name")?.value || "" }),
+    requestRecommendation,
+  );
+  flow.io = { query, terms, host, status, alerts, notices, bodies };
+  return flow;
+}
+
+test("category recommendation uses formal product name and chains all suggested terms", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a",
+    workspace: { product_facts: [{ field: "name", value: "Formal product name" }], source_description: "private raw text" },
+  };
+  let recommendationCalls = 0;
+  const flow = buildCategoryRecommendationFlow({
+    state,
+    selectionRequest: 7,
+    apiFetch: async () => ({ suggestions: ["camisa deportiva", "ropa técnica"] }),
+    requestRecommendation: async () => { recommendationCalls += 1; },
+  });
+
+  await flow.analyzeRecommendedCategory();
+
+  assert.equal(flow.io.query.value, "Formal product name");
+  assert.equal(flow.io.bodies[0].body.current, "Formal product name");
+  assert.equal(flow.io.terms.value, "camisa deportiva\nropa técnica");
+  assert.equal(recommendationCalls, 1);
+  assert.equal(flow.io.bodies.some(({ body }) => JSON.stringify(body).includes("private raw text")), false);
+});
+
+test("late category suggestion rejection after account switch cannot report error or start a recommendation", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a",
+    workspace: { product_facts: [{ field: "name", value: "Formal product name" }] },
+  };
+  let rejectSuggestion;
+  let recommendationCalls = 0;
+  const flow = buildCategoryRecommendationFlow({
+    state,
+    selectionRequest: 7,
+    apiFetch: () => new Promise((_resolve, reject) => { rejectSuggestion = reject; }),
+    requestRecommendation: async () => { recommendationCalls += 1; },
+  });
+
+  const pending = flow.analyzeRecommendedCategory();
+  state.targetAccountKey = "account-b";
+  flow.setSelectionRequest(8);
+  flow.invalidateCategorySuggestion();
+  rejectSuggestion(new Error("old account request failed"));
+  await pending;
+
+  assert.equal(recommendationCalls, 0);
+  assert.deepEqual(flow.io.alerts, []);
+  assert.equal(flow.io.host.hidden, true);
+});
+
+test("late category suggestion resolution after account switch cannot append terms or start a recommendation", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a",
+    workspace: { product_facts: [{ field: "name", value: "Formal product name" }] },
+  };
+  let resolveSuggestion;
+  let recommendationCalls = 0;
+  const flow = buildCategoryRecommendationFlow({
+    state,
+    selectionRequest: 7,
+    apiFetch: () => new Promise((resolve) => { resolveSuggestion = resolve; }),
+    requestRecommendation: async () => { recommendationCalls += 1; },
+  });
+
+  const pending = flow.analyzeRecommendedCategory();
+  state.targetAccountKey = "account-b";
+  flow.setSelectionRequest(8);
+  flow.invalidateCategorySuggestion();
+  resolveSuggestion({ suggestions: ["stale account term"] });
+  await pending;
+
+  assert.equal(recommendationCalls, 0);
+  assert.equal(flow.io.terms.value, "");
+  assert.deepEqual(flow.io.alerts, []);
+  assert.equal(flow.io.host.hidden, true);
+});
+
 test("packaging can be selected while published context is pending; next remains gated", async () => {
   const state = {
     accountCheckReady: true, productLoaded: true, targetProductKey: "product-a", targetAccountKey: "account-a",

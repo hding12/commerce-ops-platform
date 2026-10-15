@@ -1306,13 +1306,14 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert "selectCategory(" not in request
     assert "evidence_preview_id" not in request and "source_description" not in request
     assert "类目推荐暂不可用；现有官方候选仍可手动选择。" in request
+    assert "类目推荐暂不可用；可调整关键词后手动搜索官方类目。" in request
     assert "clearNode(result)" not in request
 
     template = (Path(__file__).resolve().parents[1]
                 / "src" / "commerce_ops" / "web" / "templates" / "listing_plan.html").read_text(encoding="utf-8")
     assert 'id="category-ai-recommend"' in template and 'data-ai-role="1">分析推荐类目' in template
     assert 'id="category-adjustment-panel"' in template
-    assert '<summary>调整搜索或比较候选</summary>' in template
+    assert '<summary>手动搜索官方类目 / 调整关键词 / 比较候选</summary>' in template
     assert 'id="category-current-summary"' in template
     assert 'void requestAiSuggestion({ auto: true })' not in src
     assert 'id="category-recommendation-terms"' in template

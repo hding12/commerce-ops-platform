@@ -728,6 +728,65 @@ class FixtureAiProvider:
         )
 
 
+class FixtureCategoryRecommendation:
+    """Deterministic category-card responses for browser demos; never calls a provider."""
+
+    MODES = frozenset({"success", "no-recommendation", "failure"})
+
+    def __init__(self, mode: str = "success") -> None:
+        if mode not in self.MODES:
+            raise ValueError("unsupported fixture category recommendation mode")
+        self.mode = mode
+
+    def recommend(
+        self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
+        source_revision_id: str, search_term: str | None = None,
+        search_terms: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        terms = list(search_terms or ([search_term] if search_term else []))
+        if self.mode == "failure":
+            raise InvalidArgumentError(
+                "synthetic category recommendation failure",
+                details={"field": "category_recommendation", "reason": "fixture_failure"},
+            )
+        candidates = [
+            {
+                "category_id": CATEGORY_ML,
+                "name": "Calzas y Leggings",
+                "path_from_root": [
+                    {"id": "MLC1000", "name": "Ropa"},
+                    {"id": CATEGORY_ML, "name": "Calzas y Leggings"},
+                ],
+                "path_status": "verified",
+                "source_search_terms": list(terms),
+            },
+            {
+                "category_id": CATEGORY_ML_2,
+                "name": "Polerones",
+                "path_from_root": [
+                    {"id": "MLC1000", "name": "Ropa"},
+                    {"id": CATEGORY_ML_2, "name": "Polerones"},
+                ],
+                "path_status": "verified",
+                "source_search_terms": list(terms),
+            },
+        ]
+        recommendation = {
+            "recommended_category_id": CATEGORY_ML if self.mode == "success" else None,
+            "reason": "合成演示：推荐一个官方候选，仍需人工确认。" if self.mode == "success"
+            else "合成演示：现有候选不足以区分，暂不推荐。",
+            "uncertainties": [] if self.mode == "success" else ["请展开候选列表并按完整路径人工核对。"],
+        }
+        return {
+            "source_revision_id": source_revision_id,
+            "candidates": candidates,
+            "search_results": [{"search_term": term, "status": "success"} for term in terms],
+            "recommendation": recommendation,
+            "ai_run": {"run_id": "fixture-category-run", "profile_key": "fixture-category"}
+            if self.mode == "success" else None,
+        }
+
+
 class FixturePayloadComposer:
     """fixture 专用确定性 payload 编译器（测试专用；生产默认装配不引用）。
 
@@ -1404,6 +1463,7 @@ class ChannelFixtureComposition:
     """
 
     base_dir: str | None = None
+    category_recommendation_mode: str = "success"
 
     def __post_init__(self) -> None:
         validate_fixture_environment()
@@ -1487,6 +1547,7 @@ class ChannelFixtureComposition:
             run_id_factory=lambda now: f"run-{now.strftime('%Y%m%d%H%M%S%f')}",
             clock=self.clock.now, timeout_seconds=5.0,
         )
+        self.category_recommendation = FixtureCategoryRecommendation(self.category_recommendation_mode)
         self.composer = FixturePayloadComposer()
 
         # ---- S7-01o 真实渠道图片准备链（确定性内存 repo + 合成 fake uploader）----
@@ -1638,6 +1699,7 @@ class ChannelFixtureComposition:
             plan_checks=self.plan_checks,
             payload_composer=self.composer,
             ai=self.ai,
+            category_recommendation=self.category_recommendation,
             media_preparation=self.media_preparation,
             clock=self.clock,
         )
@@ -1834,10 +1896,12 @@ def _products_view() -> dict[str, dict[str, Any]]:
 
 
 def build_fixture_composition(
-    *, base_dir: str | None = None,
+    *, base_dir: str | None = None, category_recommendation_mode: str = "success",
 ) -> ChannelFixtureComposition:
     """构造合成组合：真实临时 SQLite（迁移）→ 真实服务/Worker → 确定性 seed。"""
-    composition = ChannelFixtureComposition(base_dir=base_dir)
+    composition = ChannelFixtureComposition(
+        base_dir=base_dir, category_recommendation_mode=category_recommendation_mode,
+    )
     atexit.register(composition.close)
     return composition
 
@@ -1937,12 +2001,12 @@ def start_fake_worker_thread(
 
 def run_fixture_server(
     *, host: str = "127.0.0.1", port: int = 8879, actor: str = "peter",
-    with_fake_worker: bool = False,
+    with_fake_worker: bool = False, category_recommendation_mode: str = "success",
 ) -> None:
     """启动合成渠道运营 Web 服务（仅回环；真实临时 SQLite；真实 Worker 可选）。"""
     validate_fixture_environment()
     host = validate_loopback_host(host)
-    composition = build_fixture_composition()
+    composition = build_fixture_composition(category_recommendation_mode=category_recommendation_mode)
     app = build_fixture_app(
         composition,
         allowed_hosts={
@@ -1977,6 +2041,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--with-fake-worker", action="store_true",
         help="后台线程循环真实 ChannelWorker.run_once（确认后的 Job 被真实执行）",
     )
+    parser.add_argument(
+        "--category-recommendation-mode", choices=sorted(FixtureCategoryRecommendation.MODES),
+        default="success", help="类目卡片演示：推荐成功、无可靠推荐或服务失败",
+    )
     return parser.parse_args(argv)
 
 
@@ -1985,4 +2053,5 @@ if __name__ == "__main__":
     run_fixture_server(
         host=_args.host, port=_args.port, actor=_args.actor,
         with_fake_worker=_args.with_fake_worker,
+        category_recommendation_mode=_args.category_recommendation_mode,
     )
