@@ -576,12 +576,14 @@ class ChannelOptionalAttributeService:
     """
 
     __slots__ = ("_ai", "_profile", "_catalog", "_inputs",
-                 "_run_id_factory", "_clock", "_timeout_seconds", "_evidence_hmac_key")
+                 "_run_id_factory", "_clock", "_timeout_seconds", "_evidence_hmac_key",
+                 "_copy_service")
 
     def __init__(
         self, *, ai: object, profile: object, catalog: object, inputs: object,
         run_id_factory: object, clock: object,
         timeout_seconds: object = DEFAULT_TIMEOUT_SECONDS,
+        copy_service: object | None = None,
     ) -> None:
         if ai is None or not callable(getattr(ai, "run", None)):
             raise _invalid("ai", "invalid_type",
@@ -610,6 +612,19 @@ class ChannelOptionalAttributeService:
         self._clock: Callable[[], datetime] = clock  # type: ignore[assignment]
         self._timeout_seconds: float = float(timeout_seconds)
         self._evidence_hmac_key = secrets.token_bytes(32)
+        self._copy_service = copy_service
+
+    def suggest_copy(
+        self, account: ChannelAccount, context: ExecutionContext, **kwargs: object,
+    ) -> object:
+        """Delegate the independent, text-only listing-copy suggestion service."""
+        method = getattr(self._copy_service, "suggest", None)
+        if not callable(method):
+            raise ConfigurationError(
+                "the channel listing copy assistance service is not configured",
+                details={"field": "listing_copy", "reason": "dependency_invalid"},
+            )
+        return method(account, context, **kwargs)
 
     # ------------------------------------------------------------ 入口
 

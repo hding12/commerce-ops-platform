@@ -396,8 +396,38 @@ def _build_optional_attribute_service(
     ``inputs`` = 同上 product-core/主图/媒体只读 Adapter；构造零 IO、零凭证解析、
     零媒体读取、零网络（远端调用只在实际 ``suggest`` 时发生，恰一次）。
     """
+    from commerce_ops.application.ai import ProfileSnapshot
+    from commerce_ops.application.channel.listing_copy import ChannelListingCopyService
     from commerce_ops.application.channel.optional_attributes import (
         ChannelOptionalAttributeService,
+    )
+    from commerce_ops.cli.inventory_composition import _SkuRegistryAllocationGate
+    from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
+
+    copy_profile = None
+    if isinstance(profile, ProfileSnapshot):
+        copy_profile = ProfileSnapshot(
+            profile_key="channel-listing-copy",
+            task_type="channel-listing-copy",
+            provider_kind=profile.provider_kind, base_url=profile.base_url,
+            model=profile.model, prompt_version="listing-copy.es-cl.v1",
+            schema_version="listing-copy.v1", capabilities=profile.capabilities,
+            parameters=profile.parameters, credential_ref=profile.credential_ref,
+        )
+    copy_service = (
+        ChannelListingCopyService(
+            ai=_build_ai_core(resolver=resolver, ai_transport=ai_transport),
+            profile=copy_profile,
+            catalog=catalog,
+            inputs=_build_optional_attribute_input(runtime, include_source_description=False),
+            packaging=getattr(runtime, "sales_packaging", None),
+            sku_assignments=SQLiteSkuRegistryRepository(
+                runtime.database, clock=clock_now,
+                write_guard=_SkuRegistryAllocationGate(runtime),
+            ),
+            run_id_factory=run_id_factory,
+            clock=clock_now,
+        ) if copy_profile is not None else None
     )
 
     return ChannelOptionalAttributeService(
@@ -407,6 +437,7 @@ def _build_optional_attribute_service(
         inputs=_build_optional_attribute_input(runtime),
         run_id_factory=run_id_factory,
         clock=clock_now,
+        copy_service=copy_service,
     )
 
 

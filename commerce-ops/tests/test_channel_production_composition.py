@@ -457,6 +457,13 @@ def test_production_composition_object_graph_from_runtime(tmp_path) -> None:
     assert bundle.commands._store is runtime.channel_store
     assert bundle.commands._write_gate is runtime.maintenance_gate
 
+    # Listing copy uses the same account/catalog/AI wiring but a text-only formal
+    # projection; packaging lookup and SKU resolution are read-only dependencies.
+    from commerce_ops.application.channel.listing_copy import ChannelListingCopyService
+    assert isinstance(bundle.optional_attributes._copy_service, ChannelListingCopyService)
+    assert bundle.optional_attributes._copy_service._inputs._source_descriptions is None
+    assert bundle.optional_attributes._copy_service._packaging is runtime.sales_packaging
+
     # —— account_checks/catalog/live_queries = 同一 ChannelReadServices ——
     assert bundle.account_checks is bundle.live_queries
     assert bundle.live_queries is bundle.catalog

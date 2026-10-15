@@ -31,6 +31,11 @@ from commerce_ops.application.channel import (
 from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeSuggestion,
 )
+from commerce_ops.application.channel.listing_copy import ListingCopySuggestion
+from commerce_ops.application.ai import AiCapability, AiRunResult, AiRunStatus, ProfileSnapshot, ProviderKind
+from commerce_ops.application.channel.adapter import AttributeSchemaResult
+from commerce_ops.application.channel.listing_copy import ChannelListingCopyService
+from commerce_ops.application.channel.optional_attributes import OptionalAttributeInputSnapshot
 from commerce_ops.application.contracts import (
     Capability,
     ExecutionContext,
@@ -49,6 +54,7 @@ from commerce_ops.web import (
 from commerce_ops.web.api import channel as channel_api
 from commerce_ops.web.api.channel import (
     AI_OPTIONAL_ATTRIBUTES_PATH,
+    AI_LISTING_COPY_PATH,
     API_PREFIX,
     create_channel_router,
 )
@@ -64,6 +70,7 @@ USERS: dict[str, Role] = {
 ACCOUNT = "ml-cuenta-01"
 _T0 = dt.datetime(2026, 9, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
 _URL = f"{API_PREFIX}{AI_OPTIONAL_ATTRIBUTES_PATH}"
+_COPY_URL = f"{API_PREFIX}{AI_LISTING_COPY_PATH}"
 
 
 def _unused(*args: Any, **kwargs: Any) -> Any:
@@ -171,8 +178,9 @@ class FakeMedia:
 class FakeOptionalAttributes:
     """结构 conform ``ChannelOptionalAttributeService``；记录调用或注入稳定错误。"""
 
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, error: Exception | None = None, copy_delegate: object | None = None) -> None:
         self.error = error
+        self.copy_delegate = copy_delegate
         self.calls: list[dict[str, Any]] = []
 
     def suggest(
@@ -202,6 +210,14 @@ class FakeOptionalAttributes:
             hero_version_id=hero_version_id or "hv-ready-2",
             source_revision_id=source_revision_id,
         )
+
+    def suggest_copy(self, account: object, context: ExecutionContext, **kwargs: Any) -> ListingCopySuggestion:
+        self.calls.append({"copy": True, "account": account, **kwargs})
+        if self.copy_delegate is not None:
+            return self.copy_delegate.suggest(account, context, **kwargs)
+        return ListingCopySuggestion("Organizador de microfibra", "Organizador textil de microfibra.",
+                                     kwargs["source_revision_id"], kwargs["packaging_id"],
+                                     kwargs["packaging_version"], ("Confirme medidas antes de publicar。",))
 
 
 _NOT_CONFIGURED: Any = object()
@@ -308,6 +324,80 @@ def test_optional_body_fields_default_to_none() -> None:
     assert harness.optional.calls[0]["hero_version_id"] is None
     assert harness.optional.calls[0]["description"] is None
     assert resp.json()["data"]["hero_version_id"] == "hv-ready-2"
+
+
+def test_listing_copy_contract_is_strict_and_revision_bound() -> None:
+    harness = Harness()
+    body = {"channel_account_key": ACCOUNT, "product_key": "p1", "source_revision_id": "rev-1",
+            "category_id": "MLC1051", "packaging_id": "pack-1", "packaging_version": 2,
+            "variant_keys": ["v1"]}
+    with harness.client("bob") as client:
+        response = client.post(_COPY_URL, json=body, headers=harness.headers("bob"))
+        bad_pair = client.post(_COPY_URL, json={**body, "packaging_version": None}, headers=harness.headers("bob"))
+        arbitrary_prompt = client.post(_COPY_URL, json={**body, "prompt": "send source_description"},
+                                       headers=harness.headers("bob"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["data"] == {
+        "title": "Organizador de microfibra", "description": "Organizador textil de microfibra.",
+        "source_revision_id": "rev-1", "packaging_id": "pack-1", "packaging_version": 2,
+        "warnings": ["Confirme medidas antes de publicar。"],
+    }
+    assert bad_pair.status_code == 400
+    assert arbitrary_prompt.status_code == 400
+    assert harness.query.account_calls == [ACCOUNT]
+
+
+def test_listing_copy_authorization_precedes_account_read() -> None:
+    harness = Harness()
+    body = {"channel_account_key": ACCOUNT, "product_key": "p1", "source_revision_id": "rev-1",
+            "category_id": "MLC1051"}
+    with harness.client("alice") as client:  # Viewer 缺 AI_INVOKE
+        response = client.post(_COPY_URL, json=body, headers=harness.headers("alice"))
+    assert response.status_code == 403
+    assert harness.query.account_calls == []
+    assert harness.optional.calls == []
+
+
+def test_listing_copy_http_route_invokes_real_application_service() -> None:
+    class Inputs:
+        def load_text(self, context: object, *, product_key: str, source_revision_id: str,
+                      hero_version_id: str | None = None) -> OptionalAttributeInputSnapshot:
+            return OptionalAttributeInputSnapshot(source_revision_id, "unused", {
+                "product": {"product_name": "Organizador", "facts": [
+                    {"field": "material", "value": "Microfibra"},
+                ]},
+                "variants": [{"variant_key": "v1", "style_name": "hojas", "dimensions": {"color": "Rojo"}}],
+            }, (), "SECRET_PRIVATE_SOURCE_DESCRIPTION")
+
+    class Catalog:
+        def attribute_schema(self, account: object, category_id: str) -> AttributeSchemaResult:
+            return AttributeSchemaResult(category_id=category_id, attributes=())
+
+    class AI:
+        def run(self, request: Any, *, timeout_seconds: float) -> AiRunResult:
+            return AiRunResult(run_id=request.run_id, profile=request.profile, status=AiRunStatus.SUCCESS,
+                               proposal={"title": "Organizador de microfibra", "description": "Organizador textil.",
+                                         "warnings": []}, started_at=_T0, finished_at=_T0)
+
+    profile = ProfileSnapshot(
+        profile_key="listing-copy-test", task_type="listing-copy",
+        provider_kind=ProviderKind.OPENAI_COMPATIBLE, base_url="https://example.invalid/v1", model="test",
+        prompt_version="listing-copy.es-cl.v1", schema_version="listing-copy.v1",
+        capabilities=(AiCapability.TEXT,), parameters={}, credential_ref="test.invalid",
+    )
+    service = ChannelListingCopyService(ai=AI(), profile=profile, catalog=Catalog(), inputs=Inputs(),
+                                        packaging=None, sku_assignments=None,
+                                        run_id_factory=lambda now: "listing-copy-run-test", clock=lambda: _T0)
+    harness = Harness(optional=FakeOptionalAttributes(copy_delegate=service))
+    body = {"channel_account_key": ACCOUNT, "product_key": "p1", "source_revision_id": "rev-1",
+            "category_id": "MLC1051"}
+    with harness.client("bob") as client:
+        response = client.post(_COPY_URL, json=body, headers=harness.headers("bob"))
+    assert response.status_code == 200
+    assert response.json()["data"]["title"] == "Organizador de microfibra"
+    assert "SECRET_PRIVATE_SOURCE_DESCRIPTION" not in response.text
+    assert harness.query.account_calls == [ACCOUNT]
 
 
 # ---------------------------------------------------------------------------
