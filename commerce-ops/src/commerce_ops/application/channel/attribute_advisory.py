@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any, Final
 
@@ -24,8 +25,9 @@ TEXT_PROMPT: Final[str] = (
     "不要按出现顺序、商品常见特征、类目、模特外貌或常识挑选。\n"
     "5. 仅在事实可支持且字段格式可映射时生成西语值。视觉证据限于对应图片直接可见内容；材质成分、纤维比例、精确数值、"
     "产地、认证、洗护、孕妇适用不能由常识或图片外观推断。布尔未知留空，不能当 No。按 Schema 的 value_type 与 allow_custom_value"
-    "区分候选域：list 字段必须使用 Schema 允许值；string 字段在 allow_custom_value=true 时建议列表不是穷举，但输出仍须有证据；"
-    "allow_custom_value=false 时禁止域外值。\n"
+    "区分候选域：Schema 的 allow_custom_value=true 时允许有证据的域外值；false 时必须保留官方 domain。"
+    "number_unit 只可使用明确正式资料中已出现的数值和单位，不得换算或补造数值；允许单位按 allowed_units 校验。"
+    "value_labels 仅用于把正式标签映射到对应官方值 ID。\n"
     "6. 将每个结论链接到证据。high 仅表示直接、无冲突证据；medium 表示单一无歧义语义规范化；无法达标时不用 low 硬填。\n"
     "UNITS_PER_PACK 只在证据明确说明每个可售包装的实际件数时填写；促销/价格或图片中展示数量不是销售单位证据，且不能与库存单位或 units_per_sale 混淆。\n\n"
     "同一颜色的不同尺码可以重复 COLOR；不要为满足唯一性添加无依据的图案、颜色或编号。\n\n"
@@ -38,7 +40,8 @@ TEXT_PROMPT: Final[str] = (
     "冲突对象另列 scope、variant_key 与双方 evidence_id，产品级冲突的 variant_key 使用空字符串，"
     "变体级冲突使用请求中的实际 variant_key。空值原因必须区分 no_evidence、input_missing、weak_visual_only、conflicting_evidence、not_applicable、"
     "schema_mismatch、manual_value_locked。输出不得含价格、成本、库存、发布决定或任何清单外字段。\n\n"
-    "实施边界补充：本次 request 只含经本地确定性抽取并经用户批准的短属性 claims 和受限现有事实；source_description 原文、内部路径、商品/修订数据库 ID、"
+    "实施边界补充：本次 request 只含经本地确定性抽取并经用户批准的短属性 claims、经安全过滤的正式商品事实/款式/变体上下文；"
+    "source_description 原文、内部路径、商品/修订数据库 ID、"
     "账户标识和图片均不随请求发送。"
     "已有 current_attribute 是商品当前记录值，作者与历史 lineage 未知、confirmed=false；仅可复制原值或在无冲突时作单一明确的官方枚举规范化，"
     "不得标作人工确认，也不得据此扩写新事实。其他来源状态 unknown 或 confirmed=false 的派生事实不能单独支撑非空值。"
@@ -47,14 +50,16 @@ TEXT_PROMPT: Final[str] = (
 BOUND_PROMPT: Final[str] = (
     TEXT_PROMPT.replace("账户标识和图片均不随请求发送。",
                         "账户标识不随请求发送；图片只按下列视觉限制单独提供。")
-    + "\n\n视觉限制：仅可依据 visual_evidence 明确列出的变体、图片与 attribute_id，"
-    "判断画面直接可见的 COLOR、MAIN_COLOR 或 PATTERN。MAIN_COLOR 只可按其官方有限值域判断，"
-    "不得直接复制 COLOR 字段，也不得把不同组件的颜色强行合并；仅当画面支持时可选择 Multicolor。"
-    "图片不能证明品牌、性别、材质/成分、数量、认证、产地或其它字段。"
+    + "\n\n视觉限制：仅可依据 visual_evidence 明确列出的 scope、变体/商品、图片与 attribute_id，"
+    "判断对应商品/变体图片直接可见且该官方属性确实能由画面支持的内容。"
+    "visual_evidence 的候选覆盖官方可写 schema 字段，不代表每个字段都能凭图作答；不得推断材质/成分/纤维比例、"
+    "任何精确数值或单位、条码、认证、产地、品牌、数量或画面不能直接证明的事实。"
+    "MAIN_COLOR 只可按其官方有限值域判断，不得直接复制 COLOR 字段，也不得把不同组件的颜色强行合并；仅当画面支持时可选择 Multicolor。"
+    "图片不能证明品牌、性别、材质/成分、数量、认证、产地或其它非视觉事实。"
     "任何字段只要存在文本 evidence_ledger 证据，就必须仅按文本证据判断；图片不可覆盖文本、制造与文本的冲突，"
     "也不能引用图片证据填写该字段。视觉引用是本次请求的匿名图片线索，不是已确认文本 claim。"
-    "视觉支持的非空字段必须把该变体与属性对应的 visual_evidence.evidence_id 放入 evidence_ids。"
-    "仅当画面直接支持且官方域允许时建议；品牌、性别、材质字段保持文本证据规则。"
+    "视觉支持的非空字段必须把该商品/变体与属性对应的 visual_evidence.evidence_id 放入 evidence_ids。"
+    "仅当画面直接支持且官方域允许时建议；schema 字段 ID 或名称本身不是视觉证据。"
     "所有变体必须使用与图片映射相同的实际 variant_key，不得借用另一变体图片。"
 )
 _CONTEXT_RULES: Final[str] = (
@@ -64,13 +69,17 @@ _CONTEXT_RULES: Final[str] = (
     "提出有依据的定性推断。context_evidence 是独立上下文，绝不是目标属性 claim，不参与冲突计数；"
     "必须引用该目标 eligible_targets 中列出的真实 evidence_id。此类推断 confidence 必须为 medium，"
     "结果只作待人工确认建议。若同一目标已有 current_attribute 或已批准原文直接证据，只能按直接证据原值/合法枚举规范化处理，"
-    "不得用上下文推断覆盖。有限枚举的同义词映射只能输出官方 domain 值；string 且 allow_custom_value=true 时，domain 是建议值，允许有证据的自定义文本。没有依据时留空。"
-    "上下文只允许支持 GENDER 与本地 eligible_targets 指定的款型、设计、用途、PIECES_INCLUDED、"
-    "IS_A_NEWBORN_SET 等明确许可的定性字段；布尔值必须有明确语义依据，未知不能当 No。"
-    "不得推断材质/成分、比例、精确测量/数值、条码、认证、价格、成本、库存或发布决定。"
-    "产品级上下文目标必须完全匹配 eligible_targets；仅 SIZE 的 one_size/one size/Única/Talla única"
-    "占位符规范化可由精确匹配的 variant_key 级 context_evidence 支持，值只能是官方允许的 Única，"
-    "并须作 medium 置信度的待复核建议；不得借用其它 variant_key 或映射成年龄/字母尺码。"
+    "不得用上下文推断覆盖。allow_custom_value=true 时允许有证据的域外值；false 时必须输出官方 domain 值。value_labels 可用于正式标签与官方值 ID 的映射。没有依据时留空。"
+    "上下文中列出的每条正式商品事实、款式名称和变体维度都可针对该行 eligible_targets 提供依据，"
+    "不按属性 ID/名称白名单预先排除候选；根据引用事实原文判断是否支持该值，不能把不相关上下文当作依据。"
+    "布尔值必须有明确语义依据，未知不能当 No。不得推断比例、条码、认证、价格、成本、库存或发布决定。"
+    "number_unit 精确测量只有在明确正式资料包含原数值和单位时才可提出 medium 待复核建议；"
+    "允许从一个明确的复合测量文本中选出其中原样存在的数字与单位，例如 35 x 55 cm 可提出 35 cm 或 55 cm；"
+    "优先按原文明确的长宽对应；仅有 AxB 时可按常见尺寸书写约定提出 medium 待确认建议，"
+    "必须复用原数值和单位，不换算或生成新数值。"
+    "产品级和变体级上下文目标都必须完全匹配 eligible_targets；上下文适用范围必须与输出行的"
+    "scope/variant_key 完全一致，不得借用其它变体证据。SIZE 的 one_size/one size/Única/Talla única"
+    "占位符仍只能在精确 variant_key 范围内规范化成官方允许的 Única，不得映射成年龄/字母尺码。"
     "原始 source_description 不在上下文中，仍只有逐条批准的短 claim 才可使用。"
 )
 def _context_prompt_base(prompt: str) -> str:
@@ -102,6 +111,76 @@ def _invalid(reason: str) -> InvalidArgumentError:
         "the attribute advisory response does not match the evidence contract",
         details={"field": "attribute_advisory", "reason": reason},
     )
+
+
+def _visual_evidence_allowed(attribute: object) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", f"{getattr(attribute, 'attribute_id', '')} "
+                         f"{getattr(attribute, 'name', '') or ''}".casefold()))
+    forbidden = {"material", "composition", "fiber", "fibre", "barcode", "gtin", "ean",
+                 "upc", "isbn", "certification", "certificate", "origin", "country",
+                 "gender", "age", "height", "width", "depth", "length", "weight",
+                 "capacity", "volume", "dimension", "measure", "size"}
+    return not bool(words & forbidden) and getattr(attribute, "value_type", None) not in {
+        "number", "numeric", "integer", "decimal", "number_unit",
+    }
+
+
+def _numeric_unit_value_matches(attribute: object, value: str) -> bool:
+    match = re.fullmatch(r"([+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?)\s+([^\s]+)", value.strip())
+    if not match:
+        return False
+    allowed = getattr(attribute, "allowed_units", None)
+    return not allowed or match.group(2) in allowed
+
+
+def _measurement_context_supports(value: str, evidence: Sequence[AttributeContextEvidence]) -> bool:
+    candidate = value.strip().casefold()
+    for item in evidence:
+        if item.source_type not in {"product_measurement", "product_fact", "variant_dimension"}:
+            continue
+        if candidate in _explicit_number_unit_pairs(item.value):
+            return True
+    return False
+
+
+def _explicit_number_unit_pairs(value: str) -> set[str]:
+    text = value.strip()
+    pairs = {f"{match.group(1)} {match.group(2)}".casefold() for match in re.finditer(
+        r"(?<![a-z0-9.])([+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?)\s+([a-z]+)\b",
+        text, flags=re.IGNORECASE,
+    )}
+    composite = re.search(
+        r"(?<![a-z0-9.])([0-9]+(?:\.[0-9]+)?)\s*(?:x|×|by)\s*"
+        r"([0-9]+(?:\.[0-9]+)?)\s*([a-z]+)\b", text, flags=re.IGNORECASE,
+    )
+    if composite:
+        pairs.update({f"{composite.group(1)} {composite.group(3)}".casefold(),
+                      f"{composite.group(2)} {composite.group(3)}".casefold()})
+    return pairs
+
+
+def _context_value_supports(attribute: object, value: str,
+                            evidence: Sequence[AttributeContextEvidence]) -> bool:
+    """Allow reviewed qualitative inference; keep identifiers and measurements exact."""
+    if not evidence:
+        return False
+    value_type = getattr(attribute, "value_type", None)
+    if value_type == "number_unit":
+        return _measurement_context_supports(value, evidence)
+    words = set(re.split(r"[^a-z0-9]+", f"{getattr(attribute, 'attribute_id', '')} "
+                         f"{getattr(attribute, 'name', '') or ''}".casefold()))
+    precision_fields = {"barcode", "gtin", "ean", "upc", "isbn", "certification", "certificate"}
+    normalized_value = _fold_text(value)
+    if words & precision_fields:
+        return any(item.source_type != "product_name"
+                   and normalized_value == _fold_text(item.value) for item in evidence)
+    return True
+
+
+def _fold_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(character for character in normalized
+                   if not unicodedata.combining(character))
 
 
 def _rows(value: object, field: str) -> list[Mapping[str, Any]]:
@@ -142,11 +221,15 @@ def parse_advisory_output(
     if any(eid != evidence.evidence_id or not eid.startswith("cx_")
            or not evidence.eligible_targets for eid, evidence in context_refs.items()):
         raise _invalid("invalid_context_evidence")
+    all_attributes = tuple(product_attributes) + tuple(variant_attributes)
     if any(not isinstance(eid, str) or not eid.startswith("ve_")
            or not isinstance(subject, tuple) or len(subject) != 3
-           or not isinstance(subject[0], str) or subject[0] not in {"COLOR", "MAIN_COLOR", "PATTERN"}
-           or subject[1] != "variant"
-           or not isinstance(subject[2], str)
+           or not isinstance(subject[0], str)
+           or subject[1] not in {"product", "variant"}
+           or (subject[1] == "product" and subject[2] is not None)
+           or (subject[1] == "variant" and not isinstance(subject[2], str))
+           or not any(getattr(item, "attribute_id", None) == subject[0]
+                      for item in all_attributes)
            for eid, subject in visual_refs.items()):
         raise _invalid("invalid_visual_evidence")
     claim_values: dict[tuple[str, str, str | None], set[str]] = {}
@@ -246,10 +329,11 @@ def parse_advisory_output(
             if subject in locked_conflicts or subject in model_conflicts:
                 return None, "conflicting_evidence"
             return None, str(reason)
+        max_length = getattr(attr, "value_max_length", None) or 2000
         if state != "suggested" or reason != "" \
                 or not isinstance(confidence, str) or confidence not in {"high", "medium"} \
                 or not isinstance(value, str) or not value.strip() \
-                or len(value.strip()) > 2000 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value) \
+                or len(value.strip()) > max_length or any(ord(c) < 0x20 or ord(c) == 0x7f for c in value) \
                 or not isinstance(evidence_ids, list) or not evidence_ids or len(evidence_ids) > 200 \
                 or any(not isinstance(eid, str) for eid in evidence_ids) \
                 or len(set(evidence_ids)) != len(evidence_ids):
@@ -280,13 +364,16 @@ def parse_advisory_output(
             raise _invalid("evidence_scope_mismatch")
         value_type = getattr(attr, "value_type", None)
         domain = getattr(attr, "domain", None)
+        if visual_ids and not _visual_evidence_allowed(attr):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("schema_mismatch")
         if value_type not in {None, "string", "list", "enum", "boolean", "bool",
-                              "number", "numeric", "integer", "decimal"}:
+                              "number", "numeric", "integer", "decimal", "number_unit"}:
             return None, "schema_mismatch"
         if value_type in {"list", "enum"} and domain is None:
             return None, "schema_mismatch"
-        if value_type in {"number", "numeric", "integer", "decimal"} \
-                and aid != "UNITS_PER_PACK":
+        if value_type in {"number", "numeric", "integer", "decimal", "number_unit"}:
             exact_numeric_evidence = any(
                 claim.attribute_id == aid and claim.scope == scope
                 and claim.variant_key == variant_key
@@ -296,15 +383,28 @@ def parse_advisory_output(
             )
             numeric_pattern = (r"^[+-]?(?:0|[1-9][0-9]*)$" if value_type == "integer"
                                else r"^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
-            if context_ids or not exact_numeric_evidence or not re.fullmatch(numeric_pattern, value.strip()):
+            valid_numeric = (_numeric_unit_value_matches(attr, value) if value_type == "number_unit"
+                             else re.fullmatch(numeric_pattern, value.strip()) is not None)
+            valid_measurement_context = (
+                value_type == "number_unit" and context_ids and confidence == "medium"
+                and all(item.source_type in {"product_measurement", "product_fact", "variant_dimension"}
+                        for item in contextual)
+                and _measurement_context_supports(value, contextual)
+            )
+            if ((context_ids and not valid_measurement_context)
+                    or (not exact_numeric_evidence and not valid_measurement_context)
+                    or not valid_numeric):
                 return None, "schema_mismatch"
-        if context_ids and domain is not None and value not in domain and not (
-                value_type == "string" and getattr(attr, "allow_custom_value", False)):
+        if context_ids and not _context_value_supports(attr, value, contextual):
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
-        if domain is not None and value not in domain and not (
-                value_type == "string" and getattr(attr, "allow_custom_value", False)):
+        if context_ids and domain is not None and value not in domain and not getattr(
+                attr, "allow_custom_value", False):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("schema_mismatch")
+        if domain is not None and value not in domain and not getattr(attr, "allow_custom_value", False):
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")

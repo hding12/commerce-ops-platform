@@ -30,7 +30,7 @@ def _build(context, attributes=None):
     )
 
 
-def test_context_evidence_targets_are_qualitative_scoped_and_policy_versioned():
+def test_context_evidence_targets_every_writable_field_and_is_policy_versioned():
     refs = _build({
         "product": {
             "product_name": "Mujer polera deportiva",
@@ -45,20 +45,19 @@ def test_context_evidence_targets_are_qualitative_scoped_and_policy_versioned():
     })
     by_field = {ref.source_field: ref for ref in refs}
     assert by_field["product_name"].source_scope == "product"
-    assert set(by_field["product_name"].eligible_targets) == {
-        ("DESIGN", "product", None), ("GENDER", "product", None),
-        ("GARMENT_TYPE", "product", None), ("PURPOSE", "product", None),
-    }
-    assert set(by_field["funcion"].eligible_targets) == {("PURPOSE", "product", None)}
-    assert set(by_field["diseño"].eligible_targets) == {("DESIGN", "product", None)}
-    assert not {"categoria", "material"}.intersection(by_field)
+    all_targets = {(item.attribute_id, "product", None) for item in _attrs()}
+    assert set(by_field["product_name"].eligible_targets) == all_targets
+    assert set(by_field["funcion"].eligible_targets) == all_targets
+    assert set(by_field["diseño"].eligible_targets) == all_targets
+    assert set(by_field["categoria"].eligible_targets) == all_targets
+    assert set(by_field["material"].eligible_targets) == all_targets
     assert all(ref.source_variant_key is None for ref in refs)
     assert all(scope == "product" and key is None
                for ref in refs for _, scope, key in ref.eligible_targets)
-    assert CONTEXT_EVIDENCE_POLICY_REVISION == "attribute-context-eligibility-v2"
+    assert CONTEXT_EVIDENCE_POLICY_REVISION == "attribute-context-eligibility-v3"
 
 
-def test_context_evidence_never_targets_material_visual_measurements_or_unsafe_title():
+def test_unsafe_title_is_filtered_but_other_official_candidates_remain_targetable():
     attrs = (
         CategoryAttribute("GENDER", domain=("Mujer", "Hombre")),
         CategoryAttribute("MATERIAL_VISUAL", domain=("Algodón",)),
@@ -70,17 +69,21 @@ def test_context_evidence_never_targets_material_visual_measurements_or_unsafe_t
         "product": {"product_name": "Mujer polera precio $999",
                     "facts": [{"field": "diseño", "value": "Rayas"}]},
     }, attrs)
-    assert refs == ()
+    assert len(refs) == 1 and refs[0].source_type == "product_fact"
+    assert {aid for aid, _, _ in refs[0].eligible_targets} == {
+        "GENDER", "MATERIAL_VISUAL", "HEIGHT", "BARCODE", "CERTIFICATION",
+    }
 
 
-def test_unknown_required_field_without_context_policy_has_no_inference_ref():
+def test_unknown_required_field_can_receive_scoped_context_evidence():
     refs = _build({"product": {"product_name": "Mujer polera", "facts": []}}, (
         CategoryAttribute("UNKNOWN_REQUIRED", required=True, domain=("A", "B")),
     ))
-    assert refs == ()
+    assert len(refs) == 1
+    assert refs[0].eligible_targets == (("UNKNOWN_REQUIRED", "product", None),)
 
 
-def test_pack_fields_require_explicit_allowlisted_schema_and_formal_sources():
+def test_formal_context_is_available_to_all_schema_fields_but_not_source_description():
     attrs = (
         CategoryAttribute("PIECES_INCLUDED", value_type="string", allow_custom_value=True),
         CategoryAttribute("IS_A_NEWBORN_SET", value_type="boolean", domain=("Sí", "No")),
@@ -97,7 +100,8 @@ def test_pack_fields_require_explicit_allowlisted_schema_and_formal_sources():
         ],
     }}, attrs)
     by_field = {ref.source_field: ref for ref in refs}
-    expected = {"PIECES_INCLUDED", "IS_A_NEWBORN_SET"}
+    expected = {"PIECES_INCLUDED", "IS_A_NEWBORN_SET", "MODEL", "BAD_BOOLEAN",
+                "PIECES_INCLUDED_BAD"}
     assert set(by_field["product_name"].eligible_targets) == {
         (attribute_id, "product", None) for attribute_id in expected
     }
@@ -108,10 +112,7 @@ def test_pack_fields_require_explicit_allowlisted_schema_and_formal_sources():
         (attribute_id, "product", None) for attribute_id in expected
     }
     assert "source_description" not in by_field
-    assert all("MODEL" not in {aid for aid, _, _ in ref.eligible_targets} for ref in refs)
-    assert all("BAD_BOOLEAN" not in {aid for aid, _, _ in ref.eligible_targets} for ref in refs)
-    assert all("PIECES_INCLUDED_BAD" not in {aid for aid, _, _ in ref.eligible_targets}
-               for ref in refs)
+    assert all({aid for aid, _, _ in ref.eligible_targets} == expected for ref in refs)
 
 
 def test_one_size_placeholder_context_is_exact_variant_scoped_and_domain_checked():

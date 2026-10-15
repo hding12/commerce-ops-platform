@@ -138,13 +138,22 @@ class ContextInferenceProvider:
                     "evidence_ids": [direct["evidence_id"]], "confidence": "high",
                     "state": "suggested", "blank_reason": ""})
                 continue
-            context_row = next((row for row in context_rows if any(
+            context_candidates = [row for row in context_rows if any(
                 target["attribute_id"] == aid and target["scope"] == "product"
-                and target["variant_key"] == "" for target in row["eligible_targets"])), None)
-            if context_row:
-                value = next((candidate for candidate in item["domain"]
-                              if candidate.casefold() in context_row["value"].casefold()),
-                             item["domain"][0])
+                and target["variant_key"] == "" for target in row["eligible_targets"])]
+            context_pair = next(((row, candidate) for row in context_candidates
+                                 for candidate in (item.get("domain") or ())
+                                 if candidate.casefold() in row["value"].casefold()), None)
+            if context_pair:
+                context_row, value = context_pair
+            elif context_candidates and item.get("allow_custom_value") \
+                    and item.get("value_type") in {None, "string"}:
+                context_row = next((row for row in context_candidates
+                                    if row["source_type"] != "product_name"), None)
+                value = context_row["value"] if context_row else None
+            else:
+                context_row, value = None, None
+            if context_row and value:
                 product_rows.append({"attribute_id": aid, "value": value,
                     "evidence_ids": [context_row["evidence_id"]], "confidence": "medium",
                     "state": "suggested", "blank_reason": ""})
@@ -205,6 +214,12 @@ def _candidates(h):
     return [item.attribute_id for item in h.catalog.attributes
             if not item.required and not item.allow_variations and not item.read_only
             and item.attribute_id not in {"PRICE", "SALE_PRICE", "UNIT_COST"}]
+
+
+def _all_product_candidates(h):
+    return [item.attribute_id for item in h.catalog.attributes
+            if not item.allow_variations and not item.read_only
+            and item.attribute_id not in {"BRAND", "PRICE", "SALE_PRICE", "UNIT_COST"}]
 
 
 def test_advisory_schema_limits_rows_to_request_candidates_without_empty_enums():
@@ -292,7 +307,7 @@ def test_text_preview_requires_explicit_approval_and_keeps_source_local():
     assert preview["claims"][0]["attribute_id"] == "GENDER"
     assert h.provider.calls == []
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER"], claim_id)
+    payload = _payload(_all_product_candidates(h), claim_id)
     result = _suggest(h, context, preview, claim_id, payload)
     assert dict(result.attributes)["GENDER"] == "Mujer"
     assert inputs.text_calls
@@ -305,7 +320,7 @@ def test_text_preview_requires_explicit_approval_and_keeps_source_local():
 def test_text_advisory_rejects_bad_contract_after_valid_preview():
     h, _, context, preview = _harness()
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload = _payload(_all_product_candidates(h), claim_id)
     payload["top"] = True
     h.provider.raw_text = json.dumps(payload)
     with pytest.raises(InvalidArgumentError) as error:
@@ -326,7 +341,7 @@ def test_text_advisory_rejects_bad_contract_after_valid_preview():
 def test_rejects_unknown_fields_and_evidence_with_current_preview(row_mutation):
     h, _, context, preview = _harness()
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload = _payload(_all_product_candidates(h), claim_id)
     payload["product_attributes"] = row_mutation(payload["product_attributes"], claim_id)
     h.provider.raw_text = json.dumps(payload)
     with pytest.raises(InvalidArgumentError) as error:
@@ -391,13 +406,19 @@ def test_current_attribute_is_local_allowlisted_evidence_without_human_provenanc
         category_id="MLC1051", context=input_context,
     ).claims[0]
     assert preview["claims"] == []
-    payload = _payload(["MATERIAL"], current.evidence_id,
+    payload = _payload(_all_product_candidates(h), current.evidence_id,
                        gender=None)
     payload["product_attributes"][0] = {
-        "attribute_id": "MATERIAL", "value": "Algodón",
+        "attribute_id": "GENDER", "value": "", "evidence_ids": [],
+        "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
+    }
+    material_row = next(row for row in payload["product_attributes"]
+                        if row["attribute_id"] == "MATERIAL")
+    material_row.update({
+        "value": "Algodón",
         "evidence_ids": [current.evidence_id], "confidence": "high",
         "state": "suggested", "blank_reason": "",
-    }
+    })
     h.provider.raw_text = json.dumps(payload)
     result = h.service.suggest(
         _account(), context, product_key="p-1", source_revision_id="rev-2",
@@ -419,7 +440,7 @@ def test_brand_stays_out_of_text_model_candidate_allowlist():
     h.catalog.attributes = (*h.catalog.attributes, CategoryAttribute("BRAND"))
     preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER"], claim_id)
+    payload = _payload(_all_product_candidates(h), claim_id)
     h.provider.raw_text = json.dumps(payload)
     h.service.suggest(
         _account(), context, product_key="p-1", source_revision_id="rev-2",
@@ -449,7 +470,7 @@ def test_malformed_nested_model_fields_fail_with_contract_error():
 def test_semantically_invalid_suggestion_is_safely_classified_without_retry():
     h, _inputs, context, preview = _harness()
     claim_id = preview["claims"][0]["evidence_id"]
-    payload = _payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id)
+    payload = _payload(_all_product_candidates(h), claim_id)
     row = payload["product_attributes"][0]
     row.update(value="PRIVATE_SENTINEL", confidence="none")
     h.provider.raw_text = json.dumps(payload)
@@ -465,7 +486,7 @@ def test_semantically_invalid_suggestion_is_safely_classified_without_retry():
 def test_preview_is_actor_bound_and_expires():
     h, _, context, preview = _harness()
     claim_id = preview["claims"][0]["evidence_id"]
-    h.provider.raw_text = json.dumps(_payload(["GENDER", "MLC-MATERIAL", "MLC-FIT"], claim_id))
+    h.provider.raw_text = json.dumps(_payload(_all_product_candidates(h), claim_id))
     other_actor = _ctx(Capability.READ, Capability.AI_INVOKE)
     object.__setattr__(other_actor, "actor", "another-editor")
     with pytest.raises(InvalidArgumentError, match="evidence preview"):
@@ -521,7 +542,7 @@ def test_product_wide_color_does_not_become_variant_evidence():
     assert h.provider.calls == []
 
 
-def test_only_unsupported_numeric_evidence_skips_model_call():
+def test_unmatched_numeric_fact_stays_blank_without_model_call():
     h, _, context, _ = _harness("材质：棉")
     h.catalog.attributes = (CategoryAttribute("MATERIAL", value_type="number"),
                             CategoryAttribute("GENDER", required=True))
@@ -532,7 +553,7 @@ def test_only_unsupported_numeric_evidence_skips_model_call():
         approved_evidence_ids=tuple(c["evidence_id"] for c in preview["claims"]),
     )
     assert h.provider.calls == []
-    assert dict(result.unfilled_attributes)["MATERIAL"] == "schema_mismatch"
+    assert dict(result.unfilled_attributes)["MATERIAL"] == "no_evidence"
 
 
 def test_known_conflict_is_excluded_before_model_without_blocking_gender():
@@ -551,7 +572,7 @@ def test_known_conflict_is_excluded_before_model_without_blocking_gender():
     assert all(c['attribute_id']=='GENDER' for c in request['evidence_ledger'])
 
 
-def test_model_request_only_contains_exactly_supported_product_subjects():
+def test_model_request_contains_every_writable_product_candidate():
     unsupported_ids = (
         "CASING_TYPE", "INCLUDES_INNER_STRAPS", "SUITCASE_SIZE", "WITH_TSA_PADLOCK",
         "WHEELS_COUNT", "CLOSURE_TYPE", "HANDLE_TYPE", "WATER_RESISTANT",
@@ -576,7 +597,9 @@ def test_model_request_only_contains_exactly_supported_product_subjects():
     )
 
     request_context = provider.calls[0][0].context
-    assert [item["attribute_id"] for item in request_context["request"]["product_attributes"]] == ["COLOR"]
+    assert [item["attribute_id"] for item in request_context["request"]["product_attributes"]] == [
+        "GENDER", "COLOR", "MAIN_COLOR", *unsupported_ids,
+    ]
     assert [(claim["attribute_id"], claim["scope"], claim["variant_key"])
             for claim in request_context["evidence_ledger"]] == [("COLOR", "product", None)]
     assert dict(result.attributes) == {"COLOR": "Negro"}
@@ -695,20 +718,17 @@ def test_v2_context_inference_is_scoped_reviewed_and_keeps_unknown_required_blan
     assert public["review_required_attributes"] == ["GENDER", "GARMENT_TYPE", "PURPOSE"]
     assert public["prompt_revision"] == "channel_attributes_p2_v2"
     assert dict(result.unfilled_attributes)["UNKNOWN_REQUIRED"] == "no_evidence"
-    assert dict(result.unfilled_attributes)["HEIGHT"] == "schema_mismatch"
+    assert dict(result.unfilled_attributes)["HEIGHT"] == "no_evidence"
     assert dict(result.unfilled_attributes)["PIECES_NUMBER"] == "no_evidence"
     assert dict(result.unfilled_attributes)["MATERIAL_VISUAL"] == "no_evidence"
     request = provider.calls[0][0]
     assert request.prompt == CONTEXT_TEXT_PROMPT
     assert "SOURCE_DESC_PRIVATE_9f" not in json.dumps(request.context)
     assert {item["attribute_id"] for item in request.context["request"]["product_attributes"]} == {
-        "GENDER", "GARMENT_TYPE", "PURPOSE",
+        item.attribute_id for item in h.catalog.attributes
+        if not item.allow_variations and not item.read_only and item.attribute_id != "BRAND"
     }
-    assert "PIECES_NUMBER" not in {
-        item["attribute_id"] for item in request.context["request"]["product_attributes"]
-    }
-    assert all(target["attribute_id"] not in {"FIT", "BARCODE", "CERTIFICATION",
-                                                "HEIGHT", "MAIN_MATERIAL"}
+    assert all(target["attribute_id"] in {item.attribute_id for item in h.catalog.attributes}
                for ref in request.context["context_evidence"]
                for target in ref["eligible_targets"])
 
@@ -725,6 +745,11 @@ def test_v2_pack_qualitative_fields_are_reviewed_but_piece_count_stays_blank(sug
             evidence = request.context["context_evidence"]
             for attribute in request.context["request"]["product_attributes"]:
                 aid = attribute["attribute_id"]
+                if aid not in {"PIECES_INCLUDED", "IS_A_NEWBORN_SET"}:
+                    rows.append({"attribute_id": aid, "value": "", "evidence_ids": [],
+                                 "confidence": "none", "state": "blank",
+                                 "blank_reason": "no_evidence"})
+                    continue
                 source = "estructura" if aid == "PIECES_INCLUDED" else "categoria"
                 ref = next(row for row in evidence if row["source_field"] == source)
                 rows.append({
@@ -775,7 +800,7 @@ def test_v2_pack_qualitative_fields_are_reviewed_but_piece_count_stays_blank(sug
     assert result.review_required_attributes == ("PIECES_INCLUDED", "IS_A_NEWBORN_SET")
     assert dict(result.unfilled_attributes)["PIECES_NUMBER"] == "no_evidence"
     request = provider.calls[0][0]
-    assert "PIECES_NUMBER" not in {
+    assert "PIECES_NUMBER" in {
         item["attribute_id"] for item in request.context["request"]["product_attributes"]
     }
     assert "private description is not sent" not in json.dumps(request.context)
@@ -795,6 +820,12 @@ def test_v2_one_size_is_reviewable_per_variant_and_cannot_override_a_lock():
                 ref = next((row for row in context_refs if any(
                     item["attribute_id"] == aid and item["scope"] == "variant"
                     and item["variant_key"] == key for item in row["eligible_targets"])), None)
+                if aid == "SIZE":
+                    ref = next((row for row in context_refs
+                                if row["source_type"] == "variant_size_placeholder"
+                                and any(item["attribute_id"] == aid and item["scope"] == "variant"
+                                        and item["variant_key"] == key
+                                        for item in row["eligible_targets"])), None)
                 rows.append({
                     "attribute_id": aid, "variant_key": key,
                     "value": "Única" if ref else "",
@@ -834,7 +865,8 @@ def test_v2_one_size_is_reviewable_per_variant_and_cannot_override_a_lock():
         category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
         approved_evidence_ids=(),
     )
-    assert dict(dict(suggested.variant_attributes)["v-one"]) == {"SIZE": "Única"}
+    assert dict(suggested.variant_attributes).get("v-one") == (("SIZE", "Única"),), \
+        (suggested.to_public(), provider.calls[0][0].context["context_evidence"])
     assert dict(suggested.review_required_variant_attributes)["v-one"] == ("SIZE",)
     assert dict(dict(suggested.unfilled_variant_attributes)["v-medium"])["SIZE"] == "no_evidence"
     assert provider.calls[0][0].context["context_evidence"][0]["eligible_targets"] == [
@@ -892,6 +924,153 @@ def test_v2_out_of_domain_value_blanks_only_that_attribute():
     assert result.review_required_attributes == ("PURPOSE",)
 
 
+def test_v2_arbitrary_schema_fields_and_unit_metadata_are_evidence_driven():
+    class SchemaEvidenceProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            refs = request.context["context_evidence"]
+            ledger = request.context["evidence_ledger"]
+            rows = []
+            for attr in request.context["request"]["product_attributes"]:
+                aid = attr["attribute_id"]
+                if aid == "MATERIAL":
+                    direct = next(row for row in ledger if row["attribute_id"] == aid)
+                    value, refs_used, confidence, state, reason = (
+                        direct["value_or_span"], [direct["evidence_id"]], "high", "suggested", "")
+                elif aid == "FINISH_TYPE":
+                    ref = next(row for row in refs if row["source_field"] == "acabado")
+                    value, refs_used, confidence, state, reason = (
+                        "Suave", [ref["evidence_id"]], "medium", "suggested", "")
+                elif aid == "PACKAGE_WIDTH":
+                    ref = next(row for row in refs if row["source_type"] == "product_fact"
+                               and row["source_field"] == "medidas")
+                    value, refs_used, confidence, state, reason = (
+                        "35 cm", [ref["evidence_id"]], "medium", "suggested", "")
+                elif aid == "CLOSED_FINISH":
+                    ref = next(row for row in refs if row["source_field"] == "acabado")
+                    value, refs_used, confidence, state, reason = (
+                        "Fuera del dominio", [ref["evidence_id"]], "medium", "suggested", "")
+                else:
+                    value, refs_used, confidence, state, reason = "", [], "none", "blank", "no_evidence"
+                rows.append({"attribute_id": aid, "value": value, "evidence_ids": refs_used,
+                             "confidence": confidence, "state": state, "blank_reason": reason})
+            return ProviderTextResponse(raw_text=json.dumps({
+                "schema_version": "attribute-advisory.v1", "product_attributes": rows,
+                "variant_attributes": [], "conflicts": [],
+            }))
+
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    private_source = "SOURCE_DESCRIPTION_PRIVATE_32b8"
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Cobertor", "facts": [
+                {"field": "material", "value": "Microfibra"},
+                {"field": "acabado", "value": "柔软包边"},
+                {"field": "medidas", "value": "35 x 55cm"},
+                {"field": "source_description", "value": private_source},
+            ]}, "variants": [],
+        }, media=(), source_description=private_source,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("FINISH_TYPE", required=True, name="Tipo de acabado",
+                          value_type="string", allow_custom_value=True),
+        CategoryAttribute("HANGING_LOOP", required=True, name="Colgador",
+                          value_type="string", allow_custom_value=True),
+        CategoryAttribute("MATERIAL", required=True, name="Material", value_type="string",
+                          allow_custom_value=True),
+        CategoryAttribute("PACKAGE_WIDTH", required=True, name="Ancho del paquete",
+                          value_type="number_unit", allowed_units=("cm",), default_unit="cm"),
+        CategoryAttribute("CLOSED_FINISH", required=True, name="Acabado cerrado",
+                          value_type="enum", domain=("Mate", "Brillante"), allow_custom_value=False),
+    )
+    provider = SchemaEvidenceProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert dict(result.attributes) == {
+        "FINISH_TYPE": "Suave", "MATERIAL": "Microfibra", "PACKAGE_WIDTH": "35 cm",
+    }
+    assert dict(result.unfilled_attributes)["CLOSED_FINISH"] == "schema_mismatch"
+    assert dict(result.unfilled_attributes)["HANGING_LOOP"] == "no_evidence"
+    assert set(row["attribute_id"] for row in provider.calls[0].context["request"]["product_attributes"]) == {
+        "FINISH_TYPE", "HANGING_LOOP", "MATERIAL", "PACKAGE_WIDTH", "CLOSED_FINISH",
+    }
+    assert "allowed_units" in next(row for row in provider.calls[0].context["request"]["product_attributes"]
+                                   if row["attribute_id"] == "PACKAGE_WIDTH")
+    sent = json.dumps(provider.calls[0].context, ensure_ascii=False)
+    assert private_source not in sent
+    assert "source_description" not in sent
+
+
+def test_v2_custom_values_can_be_semantically_extracted_from_formal_text_facts():
+    class TextFactInferenceProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            refs = request.context["context_evidence"]
+            rows = []
+            for attr in request.context["request"]["product_attributes"]:
+                material = attr["attribute_id"] == "MATERIAL"
+                ref = next(row for row in refs if row["source_field"] == (
+                    "descripcion" if material else "acabado"))
+                value = "Microfibra" if material else "Borde suave"
+                rows.append({"attribute_id": attr["attribute_id"], "value": value,
+                    "evidence_ids": [ref["evidence_id"]], "confidence": "medium",
+                    "state": "suggested", "blank_reason": ""})
+            return ProviderTextResponse(raw_text=json.dumps({
+                "schema_version": "attribute-advisory.v1", "product_attributes": rows,
+                "variant_attributes": [], "conflicts": [],
+            }))
+
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    private_source = "PRIVATE_RAW_SOURCE_589e"
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "facts": [
+                {"field": "descripcion", "value": "Tela de microfibra con borde cosido"},
+                {"field": "acabado", "value": "柔软包边"},
+            ]}, "variants": [],
+        }, media=(), source_description=private_source,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("MATERIAL", required=True, name="Material", value_type="string",
+                          allow_custom_value=True),
+        CategoryAttribute("FINISH_TYPE", required=True, name="Tipo de acabado", value_type="string",
+                          allow_custom_value=True),
+    )
+    provider = TextFactInferenceProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    assert dict(result.attributes) == {"MATERIAL": "Microfibra", "FINISH_TYPE": "Borde suave"}
+    assert result.review_required_attributes == ("MATERIAL", "FINISH_TYPE")
+    serialized = json.dumps(provider.calls[0].context, ensure_ascii=False)
+    assert private_source not in serialized
+    assert "source_description" not in serialized
+
+
 def test_v2_bound_prompt_replaces_legacy_context_restrictions():
     from commerce_ops.application.channel.attribute_advisory import CONTEXT_BOUND_PROMPT
 
@@ -913,7 +1092,7 @@ def test_visual_main_color_requires_an_official_finite_enum():
         CategoryAttribute("COLOR", value_type="string", allow_variations=True,
                           allow_custom_value=True),
     )
-    assert _visual_candidate_ids(candidates) == frozenset({"MAIN_COLOR", "COLOR"})
+    assert _visual_candidate_ids(candidates) == frozenset({"MAIN_COLOR", "MAIN_COLOR_FREE", "COLOR"})
 
 
 def test_v2_request_includes_required_metadata_for_product_and_variant_targets():
@@ -1068,6 +1247,7 @@ def test_variant_request_keeps_subjects_scoped_per_variant_after_locks():
 def test_bound_pattern_image_triggers_model_when_text_ledger_is_empty():
     h, _inputs, context = _bound_harness((
         CategoryAttribute("PATTERN", allow_variations=True, value_type="string", allow_custom_value=True),
+        CategoryAttribute("SURFACE_FINISH", value_type="string", allow_custom_value=True),
     ), source=None, first_color=None)
     preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
     result = h.service.suggest(_account(), context, product_key="p-1", source_revision_id="rev-2",
@@ -1076,6 +1256,8 @@ def test_bound_pattern_image_triggers_model_when_text_ledger_is_empty():
     request = h.provider.calls[0][0]
     assert request.context["evidence_ledger"] == []
     assert request.context["visual_evidence"]
+    assert any(row["attribute_id"] == "SURFACE_FINISH" and row["scope"] == "product"
+               for row in request.context["visual_evidence"])
     assert dict(dict(result.variant_attributes)["v-1"])["PATTERN"] == "Rayas"
 
 

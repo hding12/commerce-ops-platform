@@ -127,10 +127,46 @@ def _safe_numeric_value(value: object, value_type: str) -> str | None:
     return candidate if pattern.fullmatch(candidate) else None
 
 
+def _normalized_field(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.casefold()).strip("_")
+
+
+def _schema_value(attribute: object, value: object) -> str | None:
+    """Keep only explicit, safe values that match an official attribute contract."""
+    if not isinstance(value, str) or not value or len(value) > 240 or _BAD.search(value):
+        return None
+    candidate = value.strip()
+    value_type = getattr(attribute, "value_type", None)
+    domain = getattr(attribute, "domain", None)
+    if value_type in {"number", "numeric", "integer", "decimal"}:
+        numeric = _safe_numeric_value(candidate, value_type)
+        return numeric if numeric is not None and (domain is None or numeric in domain) else None
+    if value_type == "number_unit":
+        match = re.fullmatch(r"([+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?)\s+([^\s]+)", candidate)
+        if not match:
+            return None
+        allowed = getattr(attribute, "allowed_units", None)
+        if allowed and match.group(2) not in allowed:
+            return None
+        return candidate
+    if domain is not None and not getattr(attribute, "allow_custom_value", False):
+        if candidate in domain:
+            return candidate
+        for label in getattr(attribute, "value_labels", None) or ():
+            if label.label.casefold() == candidate.casefold() and label.value_id in domain:
+                return label.value_id
+        return None
+    if value_type in {None, "string", "list", "enum", "boolean", "bool"} or getattr(
+            attribute, "allow_custom_value", False):
+        return candidate
+    return None
+
+
 def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
            category_id: str, material_attribute_id: str = "MATERIAL",
            numeric_attribute_types: Mapping[str, str] | None = None,
-           review_size_placeholders: bool = False) -> list[EvidenceClaim]:
+           review_size_placeholders: bool = False,
+           attribute_specs: Sequence[object] = ()) -> list[EvidenceClaim]:
     product = context.get("product")
     raw_facts = product.get("facts") if isinstance(product, Mapping) else None
     if isinstance(raw_facts, (str, bytes)) or not isinstance(raw_facts, Sequence):
@@ -140,6 +176,17 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
         "target_gender": "GENDER",
         "color": "COLOR", "colour": "COLOR", "units_per_pack": "UNITS_PER_PACK",
     }
+    specs_by_field: dict[str, object] = {}
+    specs_by_id: dict[str, object] = {}
+    for attribute in attribute_specs:
+        aid = getattr(attribute, "attribute_id", None)
+        if not isinstance(aid, str):
+            continue
+        specs_by_id[aid.casefold()] = attribute
+        specs_by_field[_normalized_field(aid)] = attribute
+        name = getattr(attribute, "name", None)
+        if isinstance(name, str):
+            specs_by_field.setdefault(_normalized_field(name), attribute)
     result = []
     for fact in raw_facts:
         if not isinstance(fact, Mapping):
@@ -148,14 +195,28 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
         attribute_id = field_map.get(field.casefold()) if isinstance(field, str) else None
         numeric_type = None
         if attribute_id is None and isinstance(field, str):
-            normalized_field = field.upper()
-            numeric_type = (numeric_attribute_types or {}).get(normalized_field)
-            if numeric_type is not None:
-                attribute_id = normalized_field
+            normalized_field = _normalized_field(field)
+            spec = specs_by_field.get(normalized_field)
+            if spec is not None:
+                attribute_id = getattr(spec, "attribute_id")
+            else:
+                normalized_id = field.upper()
+                numeric_type = (numeric_attribute_types or {}).get(normalized_id)
+                if numeric_type is not None:
+                    attribute_id = normalized_id
         if attribute_id is None:
             continue
-        value = (_safe_numeric_value(fact.get("value"), numeric_type)
-                 if numeric_type is not None else _safe_fact_value(attribute_id, fact.get("value")))
+        spec = specs_by_id.get(attribute_id.casefold())
+        if spec is not None:
+            raw_value = fact.get("value")
+            mapped_value = _safe_fact_value(attribute_id, raw_value)
+            if mapped_value is None:
+                if attribute_id != material_attribute_id or getattr(spec, "allow_custom_value", False):
+                    mapped_value = raw_value
+            value = _schema_value(spec, mapped_value)
+        else:
+            value = (_safe_numeric_value(fact.get("value"), numeric_type)
+                     if numeric_type is not None else _safe_fact_value(attribute_id, fact.get("value")))
         if value is not None:
             result.append(_claim(attribute_id, value, product_key=product_key, revision=revision,
                                  category_id=category_id, source_type="current_attribute"))
@@ -173,7 +234,19 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
             for field, raw in dimensions.items():
                 field_map = {"color": "COLOR", "colour": "COLOR", "size": "SIZE"}
                 aid = field_map.get(field.casefold()) if isinstance(field, str) else None
-                value = _safe_fact_value(aid, raw, review_size_placeholders=review_size_placeholders) if aid else None
+                spec = specs_by_field.get(_normalized_field(field)) if isinstance(field, str) else None
+                if aid == "SIZE" and review_size_placeholders:
+                    folded = unicodedata.normalize("NFKD", raw.strip().casefold()) \
+                        if isinstance(raw, str) else ""
+                    folded = "".join(char for char in folded if not unicodedata.combining(char))
+                    if re.sub(r"[\s_-]+", " ", folded).strip() in {
+                            "one size", "onesize", "talla unica", "unica"}:
+                        continue
+                if spec is not None:
+                    aid = getattr(spec, "attribute_id")
+                    value = _schema_value(spec, raw)
+                else:
+                    value = _safe_fact_value(aid, raw, review_size_placeholders=review_size_placeholders) if aid else None
                 if value is not None:
                     result.append(_claim(aid, value, product_key=product_key, revision=revision,
                                          category_id=category_id, source_type="current_attribute",
@@ -187,13 +260,15 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
                            binding: object = None, issued_at: int = 0,
                            material_attribute_id: str = "MATERIAL",
                            numeric_attribute_types: Mapping[str, str] | None = None,
-                           review_size_placeholders: bool = False) -> EvidencePreview:
+                           review_size_placeholders: bool = False,
+                           attribute_specs: Sequence[object] = ()) -> EvidencePreview:
     """固定字段映射 + 有限语法解析；不把来源正文放入 EvidencePreview。"""
     claims = _facts(context or {}, product_key=product_key,
                     revision=source_revision_id, category_id=category_id,
                     material_attribute_id=material_attribute_id,
                     numeric_attribute_types=numeric_attribute_types,
-                    review_size_placeholders=review_size_placeholders)
+                    review_size_placeholders=review_size_placeholders,
+                    attribute_specs=attribute_specs)
     excluded = 0
     if source_description is not None:
         if not isinstance(source_description, str):
@@ -222,9 +297,19 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
                     continue
                 raw_value = match.group(1) if pattern.groups else text
                 normalized = values.get(raw_value.strip().casefold()) if values else raw_value.strip()
+                spec_id = material_attribute_id if attribute_id == "MATERIAL" else attribute_id
+                spec = next((item for item in attribute_specs
+                             if getattr(item, "attribute_id", None) == spec_id), None)
+                # An official custom-value schema may use a material unknown to the
+                # former built-in vocabulary. Preserve the explicitly approved short span.
+                if spec is not None and getattr(spec, "allow_custom_value", False) \
+                        and attribute_id == "MATERIAL":
+                    normalized = raw_value.strip()
                 if attribute_id == "SIZE" and normalized and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 /-]{0,12}", normalized):
                     normalized = normalized.upper()
                 # This allowlist accepts a sale-pack count only in the explicit phrase.
+                if spec is not None:
+                    normalized = _schema_value(spec, normalized)
                 if normalized:
                     claim_attribute_id = (material_attribute_id
                                           if attribute_id == "MATERIAL" else attribute_id)

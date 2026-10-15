@@ -228,6 +228,15 @@ def is_decision_or_sensitive_key(key: object) -> bool:
 
 def _has_legal_numeric_claim(attribute: CategoryAttribute,
                              claims: Sequence[EvidenceClaim]) -> bool:
+    if attribute.value_type == "number_unit":
+        allowed = getattr(attribute, "allowed_units", None)
+        return any(
+            claim.attribute_id == attribute.attribute_id
+            and claim.source_type in {"current_attribute", "user_original"}
+            and re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\s+[^\s]+", claim.value.strip())
+            and (not allowed or claim.value.strip().rsplit(" ", 1)[-1] in allowed)
+            for claim in claims
+        )
     pattern = (r"^[+-]?(?:0|[1-9][0-9]*)$" if attribute.value_type == "integer"
                else _NUMERIC_FACT_RE.pattern)
     domain = attribute.domain
@@ -270,6 +279,10 @@ def _request_attribute_metadata(attribute: CategoryAttribute, *, include_require
         row["name"] = attribute.name
     if attribute.value_labels is not None:
         row["value_labels"] = [item.to_public() for item in attribute.value_labels]
+    for key in ("allowed_units", "default_unit", "value_max_length"):
+        value = getattr(attribute, key, None)
+        if value is not None:
+            row[key] = list(value) if key == "allowed_units" else value
     if include_required:
         row["required"] = attribute.required
         row["conditional_required"] = attribute.conditional_required
@@ -490,47 +503,65 @@ def _visual_claim_blocklist(snapshot: OptionalAttributeInputSnapshot, *,
 
 
 def _visual_candidate_ids(candidates: Sequence[CategoryAttribute]) -> frozenset[str]:
-    """Restrict image-backed candidates to existing, schema-supported visible fields."""
-    supported_types = {None, "string", "list", "enum"}
-    return frozenset(
-        item.attribute_id for item in candidates
-        if item.attribute_id in {"COLOR", "PATTERN", "MAIN_COLOR"}
-        and item.value_type in supported_types
-        and (item.value_type not in {"list", "enum"} or item.domain is not None)
-        and (item.domain is not None or item.allow_custom_value)
-        and (item.attribute_id != "MAIN_COLOR"
-             or item.value_type in {"list", "enum"} and item.domain is not None)
+    """Expose the entire writable schema; the model and validator decide image suitability."""
+    return frozenset(item.attribute_id for item in candidates)
+
+
+def _safe_model_product_context(context: Mapping[str, Any]) -> dict[str, Any]:
+    """Expose only filtered formal product/style/variant facts, without internal IDs."""
+    bad_value = re.compile(
+        r"(?i)(?:https?://|www\.|@|[$€£]|\b(?:price|precio|cost|costo|stock|inventory|"
+        r"token|secret|password|credential|api[_ -]?key|email|correo|phone|buyer|order)\b|"
+        r"价格|库存|成本|凭证|账号|买家|联系人|订单)"
     )
 
+    def safe_text(value: object, *, limit: int = 240) -> str | None:
+        if not isinstance(value, str):
+            return None
+        value = value.strip()
+        if not value or len(value) > limit or _CONTROL_RE.search(value) or bad_value.search(value):
+            return None
+        return value
 
-def _variant_size_map(context: Mapping[str, Any]) -> dict[str, str | None]:
-    """Return only explicit SKU size facts for duplicate-color validation.
-
-    ``dimensions.size`` is authoritative when present. This helper does not
-    infer a size from images, names, or any other dimension.
-    """
+    product = context.get("product")
+    safe_product: dict[str, Any] = {}
+    if isinstance(product, Mapping):
+        name = safe_text(product.get("product_name"))
+        if name:
+            safe_product["product_name"] = name
+        facts = []
+        rows = product.get("facts")
+        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                field = row.get("field")
+                value = safe_text(row.get("value"))
+                if isinstance(field, str) and "_".join(_key_words(field)) not in {
+                        "source_description", "raw_description", "source_text"} \
+                        and not is_decision_or_sensitive_key(field) and value:
+                    facts.append({"field": field, "value": value})
+        safe_product["facts"] = facts
+    safe_variants = []
     variants = context.get("variants")
-    if isinstance(variants, (str, bytes)) or not isinstance(variants, Sequence):
-        return {}
-    result: dict[str, str | None] = {}
-    for variant in variants:
-        if not isinstance(variant, Mapping):
-            continue
-        try:
-            key = clean_identity_token(variant.get("variant_key"), field="variant_key")
-        except CommerceOpsError:
-            continue
-        dimensions = variant.get("dimensions")
-        if not isinstance(dimensions, Mapping):
-            result[key] = None
-            continue
-        size: object = None
-        for dimension_key, dimension_value in dimensions.items():
-            if isinstance(dimension_key, str) and dimension_key.casefold() == "size":
-                size = dimension_value
-                break
-        result[key] = size.strip() if isinstance(size, str) and size.strip() else None
-    return result
+    if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)):
+        for row in variants:
+            if not isinstance(row, Mapping):
+                continue
+            clean: dict[str, Any] = {}
+            style_name = safe_text(row.get("style_name"))
+            if style_name:
+                clean["style_name"] = style_name
+            dimensions = row.get("dimensions")
+            if isinstance(dimensions, Mapping):
+                safe_dimensions = {}
+                for field, raw in dimensions.items():
+                    value = safe_text(raw)
+                    if isinstance(field, str) and not is_decision_or_sensitive_key(field) and value:
+                        safe_dimensions[field] = value
+                clean["dimensions"] = safe_dimensions
+            safe_variants.append(clean)
+    return {"product": safe_product, "variants": safe_variants}
 
 
 class ChannelOptionalAttributeService:
@@ -792,7 +823,7 @@ class ChannelOptionalAttributeService:
         )
         numeric_attribute_types = {
             item.attribute_id: item.value_type for item in schema.attributes
-            if item.value_type in {"number", "numeric", "integer", "decimal"}
+            if item.value_type in {"number", "numeric", "integer", "decimal", "number_unit"}
         }
         binding = self._evidence_binding(
             context, self._profile, schema, candidates, variant_candidates,
@@ -818,6 +849,7 @@ class ChannelOptionalAttributeService:
             issued_at=issued_at, material_attribute_id=material_attribute_id,
             numeric_attribute_types=numeric_attribute_types,
             review_size_placeholders=self._uses_context_inference(),
+            attribute_specs=candidates + variant_candidates,
         )
         claims = tuple(claim for claim in preview.claims
                        if (claim.scope == "product" and claim.attribute_id in product_ids)
@@ -847,20 +879,19 @@ class ChannelOptionalAttributeService:
     def _visual_projection(
         self, snapshot: OptionalAttributeInputSnapshot, *,
         allowed_by_variant: Mapping[str, Sequence[str]],
+        allowed_product: Sequence[str] = (),
         visual_candidate_ids: frozenset[str],
         blocked_subjects: set[tuple[str, str, str | None]], issued_at: int,
     ) -> tuple[dict[str, Any], tuple[AiRunMedia, ...], tuple[dict[str, Any], ...],
                dict[str, tuple[str, str, str | None]]]:
-        """Build anonymous, binding-scoped visual evidence for COLOR/PATTERN only."""
+        """Build anonymous, binding-scoped visual evidence for visible schema attributes."""
         context = snapshot.context
         raw_images, raw_variants = context.get("images"), context.get("variants")
         if not snapshot.media or not isinstance(raw_images, Sequence) or isinstance(raw_images, (str, bytes)) \
                 or not isinstance(raw_variants, Sequence) or isinstance(raw_variants, (str, bytes)):
             projected = dict(context)
-            product = context.get("product")
-            if isinstance(product, Mapping):
-                projected["product"] = {key: value for key, value in product.items()
-                                        if key != "product_key"}
+            safe_context = _safe_model_product_context(context)
+            projected["product"] = safe_context["product"]
             if isinstance(raw_variants, Sequence) and not isinstance(raw_variants, (str, bytes)):
                 safe_variants = []
                 for row in raw_variants:
@@ -940,14 +971,40 @@ class ChannelOptionalAttributeService:
                 visual_refs[evidence_id] = (aid, "variant", key)
                 visual_rows.append({"evidence_id": evidence_id,
                                     "image_position": target_image["position"],
+                                    "scope": "variant",
                                     "variant_key": key, "attribute_id": aid})
+
+        product_ids = tuple(aid for aid in allowed_product if aid in visual_candidate_ids
+                            and (aid, "product", None) not in blocked_subjects)
+        if product_ids:
+            for original_image_id, (_position, media, _keys) in by_image.items():
+                if original_image_id not in image_ref:
+                    image_ref[original_image_id] = "vi_" + hmac.new(
+                        self._evidence_hmac_key,
+                        json.dumps([issued_at, snapshot.hero_version_id, media.sha256],
+                                   separators=(",", ":")).encode(), hashlib.sha256,
+                    ).hexdigest()[:24]
+                    media_rows.append(media)
+                    image_rows.append({"position": len(image_rows) + 1,
+                                       "image_id": image_ref[original_image_id], "variant_keys": []})
+                image_position = next(row["position"] for row in image_rows
+                                      if row["image_id"] == image_ref[original_image_id])
+                for aid in product_ids:
+                    evidence_id = "ve_" + hmac.new(
+                        self._evidence_hmac_key,
+                        json.dumps([issued_at, snapshot.hero_version_id, media.sha256,
+                                    "product", aid], separators=(",", ":")).encode(), hashlib.sha256,
+                    ).hexdigest()[:24]
+                    visual_refs[evidence_id] = (aid, "product", None)
+                    visual_rows.append({"evidence_id": evidence_id,
+                                        "image_position": image_position,
+                                        "scope": "product", "variant_key": "",
+                                        "attribute_id": aid})
 
         projected = dict(context)
         projected["images"] = image_rows
-        product = context.get("product")
-        if isinstance(product, Mapping):
-            projected["product"] = {key: value for key, value in product.items()
-                                    if key != "product_key"}
+        safe_context = _safe_model_product_context(context)
+        projected["product"] = safe_context["product"]
         safe_variants = []
         for row in raw_variants:
             if not isinstance(row, Mapping):
@@ -1000,14 +1057,18 @@ class ChannelOptionalAttributeService:
         )
         image_count = 0
         if self._is_bound_profile() and visual_status == "ready":
+            product_candidates = _optional_candidates(
+                schema, category, include_required_product_attributes=True)
             variant_candidates = _variant_candidates(schema, category)
-            visual_ids = tuple(_visual_candidate_ids(variant_candidates))
+            visual_ids = _visual_candidate_ids(variant_candidates)
+            product_visual_ids = tuple(_visual_candidate_ids(product_candidates))
             keys = _variant_keys(snapshot.context) if variant_candidates else ()
             blocked = _visual_claim_blocklist(snapshot, product_key=key, revision=revision,
                                               category_id=category)
             _projected, media, _visual_rows, _refs = self._visual_projection(
                 snapshot, allowed_by_variant={key: visual_ids for key in keys},
-                visual_candidate_ids=frozenset(visual_ids),
+                allowed_product=product_visual_ids,
+                visual_candidate_ids=visual_ids | frozenset(product_visual_ids),
                 blocked_subjects=blocked, issued_at=issued_at)
             image_count = len(media)
             if image_count == 0:
@@ -1190,16 +1251,13 @@ class ChannelOptionalAttributeService:
         variant_model_candidates = tuple(item for item in variant_candidates
                                          if any(item.attribute_id in allowed_variant_by_key[key]
                                                 for key in variant_keys))
-        # Unsupported numeric units fail closed and are reported without reaching the model.
+        # The official writable schema defines the candidate set. Unsupported or
+        # evidence-free values remain visible to the model as blankable candidates;
+        # the output parser still rejects values the current schema cannot validate.
         supported_types = {None, "string", "list", "enum", "boolean", "bool",
-                           "number", "numeric", "integer", "decimal"}
+                           "number", "numeric", "integer", "decimal", "number_unit"}
         unsupported = {item.attribute_id for item in product_model_candidates
-                       if item.value_type not in supported_types
-                       or (item.value_type in {"number", "numeric", "integer", "decimal"}
-                           and item.attribute_id != "UNITS_PER_PACK"
-                           and not _has_legal_numeric_claim(item, model_claims))}
-        product_model_candidates = tuple(item for item in product_model_candidates
-                                         if item.attribute_id not in unsupported)
+                       if item.value_type not in supported_types}
         requested_subjects = {(item.attribute_id, "product", None) for item in product_model_candidates}
         requested_subjects.update((aid, "variant", key)
                                   for key, ids in allowed_variant_by_key.items() for aid in ids)
@@ -1244,25 +1302,10 @@ class ChannelOptionalAttributeService:
                                     for key, ids in locked_variant.items() for aid in ids)
             bound_context, request_media, visual_rows, visual_refs = self._visual_projection(
                 snapshot, allowed_by_variant=allowed_variant_by_key,
-                visual_candidate_ids=_visual_candidate_ids(variant_candidates),
+                allowed_product=tuple(item.attribute_id for item in product_model_candidates),
+                visual_candidate_ids=(_visual_candidate_ids(variant_candidates)
+                                      | _visual_candidate_ids(product_model_candidates)),
                 blocked_subjects=blocked_subjects, issued_at=issued_at)
-        supported_subjects = {
-            (claim.attribute_id, claim.scope, claim.variant_key) for claim in model_claims
-        } | set(visual_refs.values()) | {
-            subject for ref in context_refs for subject in ref.eligible_targets
-        }
-        product_model_candidates = tuple(
-            item for item in product_model_candidates
-            if (item.attribute_id, "product", None) in supported_subjects
-        )
-        allowed_variant_by_key = {
-            key: tuple(aid for aid in ids if (aid, "variant", key) in supported_subjects)
-            for key, ids in allowed_variant_by_key.items()
-        }
-        variant_model_candidates = tuple(
-            item for item in variant_candidates
-            if any(item.attribute_id in allowed_variant_by_key[key] for key in variant_keys)
-        )
         requested_subjects = {(item.attribute_id, "product", None)
                               for item in product_model_candidates}
         requested_subjects.update((aid, "variant", key)
@@ -1300,6 +1343,8 @@ class ChannelOptionalAttributeService:
                                 "variants": bound_context.get("variants", []),
                                 "images": bound_context.get("images", []),
                                 "visual_evidence": list(visual_rows)})
+        else:
+            run_context["product_context"] = _safe_model_product_context(snapshot.context)
         if self._uses_context_inference():
             run_context["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
             run_context["context_evidence"] = [ref.to_public() for ref in context_refs]
@@ -1515,40 +1560,6 @@ class ChannelOptionalAttributeService:
                         variant_pairs.append((key, tuple(valid)))
                     if missing:
                         variant_unfilled.append((key, tuple(missing)))
-                # 同一 Listing 的 COLOR 必须能区分同色同尺码 SKU；仅大小写/空白差异也视为重复。
-                # 尺码优先取真实 dimensions.size，缺失时才使用模型返回的 SIZE。
-                size_facts = _variant_size_map(snapshot.context)
-                suggested_sizes = {
-                    key: next((value for attr_id, value in values if attr_id == "SIZE"), None)
-                    for key, values in variant_pairs
-                }
-                color_groups: dict[tuple[str, str | None], list[str]] = {}
-                for key, values in variant_pairs:
-                    for attr_id, value in values:
-                        if attr_id == "COLOR":
-                            normalized = re.sub(r"\s+", " ", value.strip()).casefold()
-                            size = size_facts.get(key)
-                            if size is None:
-                                size = suggested_sizes.get(key)
-                            normalized_size = (
-                                re.sub(r"\s+", " ", size.strip()).casefold()
-                                if isinstance(size, str) and size.strip() else None
-                            )
-                            color_groups.setdefault((normalized, normalized_size), []).append(key)
-                duplicate_keys = {
-                    key for keys in color_groups.values() if len(keys) > 1 for key in keys
-                }
-                if duplicate_keys:
-                    cleaned_pairs = []
-                    for key, values in variant_pairs:
-                        if key not in duplicate_keys:
-                            cleaned_pairs.append((key, values))
-                            continue
-                        kept = tuple((attr_id, value) for attr_id, value in values if attr_id != "COLOR")
-                        if kept:
-                            cleaned_pairs.append((key, kept))
-                        variant_unfilled.append((key, (("COLOR", "duplicate_color"),)))
-                    variant_pairs = cleaned_pairs
         merged_unfilled: dict[str, dict[str, str]] = {}
         for key, reasons in variant_unfilled:
             merged_unfilled.setdefault(key, {}).update(dict(reasons))

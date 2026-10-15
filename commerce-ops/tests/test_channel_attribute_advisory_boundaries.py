@@ -42,7 +42,10 @@ def test_same_color_sizes_and_reordered_output_are_valid():
     assert values == {'v-s': {'COLOR':'rojo'}, 'v-m': {'COLOR':'rojo'}}
 
 
-@pytest.mark.parametrize('value_type,custom,accepted', [('list',True,False), ('string',True,True), ('string',False,False)])
+@pytest.mark.parametrize('value_type,custom,accepted', [
+    ('list',True,True), ('string',True,True),
+    ('string',False,False), ('list',False,False),
+])
 def test_custom_string_and_official_list_have_distinct_rules(value_type, custom, accepted):
     attr = CategoryAttribute('COLOR', domain=('Rojo',), value_type=value_type, allow_custom_value=custom)
     data = payload(products=[row('Beige','e-beige')])
@@ -147,3 +150,36 @@ def test_product_context_evidence_cannot_be_reused_for_variant_target():
             context_evidence={context_ref.evidence_id: context_ref},
         )
     assert exc.value.details["reason"] == "evidence_scope_mismatch"
+
+
+def test_unfamiliar_official_visual_attribute_is_schema_addressable():
+    attr = CategoryAttribute("SURFACE_FINISH", value_type="string", allow_custom_value=True)
+    data = payload(products=[row("Brillante", "ve_finish", attribute="SURFACE_FINISH")])
+    values, _, _, _ = parse_advisory_output(
+        data, product_attributes=[attr], variant_attributes=[], variant_keys=[], claims=[],
+        visual_evidence={"ve_finish": ("SURFACE_FINISH", "product", None)},
+    )
+    assert values == {"SURFACE_FINISH": "Brillante"}
+
+
+def test_number_unit_accepts_exact_measurement_from_general_fact_context():
+    attr = CategoryAttribute("PACKAGE_WIDTH", value_type="number_unit", allowed_units=("cm",))
+    evidence = AttributeContextEvidence(
+        "cx_largo", "product_fact", "largo", "product", None, "Largo: 82 cm",
+        (("PACKAGE_WIDTH", "product", None),),
+    )
+    data = payload(products=[dict(attribute_id="PACKAGE_WIDTH", value="82 cm",
+        evidence_ids=["cx_largo"], confidence="medium", state="suggested", blank_reason="")])
+    values, _, _, _ = parse_advisory_output(
+        data, product_attributes=[attr], variant_attributes=[], variant_keys=[], claims=[],
+        context_evidence={"cx_largo": evidence},
+    )
+    assert values == {"PACKAGE_WIDTH": "82 cm"}
+
+    fabricated = payload(products=[dict(attribute_id="PACKAGE_WIDTH", value="83 cm",
+        evidence_ids=["cx_largo"], confidence="medium", state="suggested", blank_reason="")])
+    values, missing, _, _ = parse_advisory_output(
+        fabricated, product_attributes=[attr], variant_attributes=[], variant_keys=[], claims=[],
+        context_evidence={"cx_largo": evidence}, lenient_value_validation=True,
+    )
+    assert values == {} and missing == {"PACKAGE_WIDTH": "schema_mismatch"}
