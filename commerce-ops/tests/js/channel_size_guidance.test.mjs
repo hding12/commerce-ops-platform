@@ -3,11 +3,13 @@ import test from "node:test";
 
 class Element {
   constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.isConnected = true; this.value = ""; this.disabled = false; }
-  setAttribute(name, value) { this.attrs[name] = String(value); }
+  setAttribute(name, value) { this.attrs[name] = String(value); if (name === "value") this.value = String(value); }
+  set className(value) { this.attrs.class = String(value); }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
-  addEventListener(name, callback) { this.listeners[name] = callback; }
-  click() { this.listeners.click?.({currentTarget: this}); }
+  addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
+  dispatch(name, event = {}) { for (const callback of this.listeners[name] || []) callback({currentTarget: this, ...event}); }
+  click() { this.dispatch("click"); }
   set textContent(value) { this.attrs.text = String(value); this.children = []; }
   get textContent() { return [this.attrs.text || "", ...this.children.map(child => child?.textContent || "")].join(" "); }
 }
@@ -22,7 +24,7 @@ const byText = (root, text) => find(root, node => node.tagName === "BUTTON" && n
 const context = (product = "product-1") => ({account: "account-1", product, revision: "revision-1", category: "category-1",
   attributes: {GENDER: "female"}, schemaFingerprint: "fingerprint-1", skus: ["sku-1"], canWrite: true, canPublish: true});
 
-async function setup(suggestResponse) {
+async function setup(suggestResponse, setupOptions = {}) {
   const root = new Element("main");
   const host = new Element("div");
   const calls = [];
@@ -31,13 +33,26 @@ async function setup(suggestResponse) {
     getElementById: () => root,
     querySelector: () => ({content: "synthetic-csrf"}),
   };
-  globalThis.sessionStorage = {values: new Map(), getItem(key) { return this.values.get(key) || null; },
+  globalThis.sessionStorage = {values: new Map(Object.entries(setupOptions.storageSeed || {})), getItem(key) { return this.values.get(key) || null; },
     setItem(key, value) { this.values.set(key, value); }, removeItem(key) { this.values.delete(key); }};
   globalThis.fetch = async (url, options = {}) => {
     calls.push({url: String(url), options});
     let data;
-    if (String(url).includes("size-measurements")) data = {revision_id: "revision-1", records: []};
+    if (String(url).includes("size-measurements") && setupOptions.measurementPost && options.method === "POST") {
+      data = {revision_id: "revision-2", records: JSON.parse(options.body).records};
+    }
+    else if (String(url).includes("size-measurements")) data = {revision_id: "revision-1", records: []};
     else if (String(url).includes("/categories/")) data = {required: true, grids: []};
+    else if (String(url).includes("/operations/") && String(url).endsWith("/reconcile")) {
+      data = {operation: {operation_id: "operation-17", version: 5, status: "unknown"}};
+    }
+    else if (String(url).includes("/operations/")) {
+      data = {operation: {operation_id: "operation-17", version: 4, status: "unknown"}};
+    }
+    else if (String(url).endsWith("/drafts/draft-1")) {
+      data = {draft: {id: "draft-1", channel_account_key: "account-1", category_id: "category-1",
+        rows: [], template_attributes: {}, latest_creation_operation: {operation_id: "operation-17", version: 4, status: "unknown"}}};
+    }
     else if (String(url).includes("/schema")) data = {supported: true, schema_fingerprint: "fingerprint-1",
       row_fields: [{id: "SIZE", label: "Talla", value_type: "string", required: true},
         {id: "WIDTH", label: "Ancho", value_type: "number", required: true}], template_attributes: [],
@@ -115,7 +130,7 @@ test("suggestion includes measurement type only after an explicit user choice", 
   for (let i = 0; i < 5; i++) await sleep();
   const explicitSelect = find(explicit.host, node => node.tagName === "SELECT" && node.attrs["aria-label"] === "测量方式");
   explicitSelect.value = "CLOTHING_MEASURE";
-  explicitSelect.listeners.change();
+  explicitSelect.dispatch("change");
   byText(explicit.host, "读取商品事实建议").click();
   for (let i = 0; i < 5; i++) await sleep();
   const confirmed = explicit.calls.filter(call => call.url.endsWith("/suggest")).at(-1);
@@ -149,8 +164,66 @@ test("measurement save unlocks after confirming type and entering a range", asyn
   const save = byText(host, "确认并保存商品尺码资料");
   assert.ok(type && minimum && maximum && save);
   assert.equal(save.disabled, true);
-  type.value = "body"; type.listeners.change();
-  minimum.value = "90"; minimum.listeners.input();
-  maximum.value = "100"; maximum.listeners.input();
+  type.value = "body"; type.dispatch("change");
+  minimum.value = "90"; minimum.dispatch("input");
+  maximum.value = "100"; maximum.dispatch("input");
   assert.equal(save.disabled, false);
+});
+
+const operationSignature = "account-1|product-1|revision-1|category-1|female||fingerprint-1|sku-1";
+const operationStorageKey = "commerce-size-guidance:account-1:product-1:revision-1:category-1";
+const missingWidthResponse = {product_key: "product-1", revision_id: "revision-1", category_id: "category-1",
+  schema_fingerprint: "fingerprint-1", supported: true,
+  candidate_fields: [{field_id: "WIDTH", label: "Ancho", value_type: "number", required: true, units: ["cm"]}],
+  suggested_rows: [{internal_sku: "sku-1", size_label: "M", values: {}}],
+  missing: [{internal_sku: "sku-1", field_id: "WIDTH", reason: "no_confirmed_source"}], assumptions: [], sources: []};
+
+test("suggested size M is stored as the measurement size label and reaches the POST", async () => {
+  const {host, calls} = await setup(missingWidthResponse, {measurementPost: true});
+  byText(host, "在本页创建尺码表").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  byText(host, "读取商品事实建议").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const type = find(host, node => node.tagName === "SELECT" && node.attrs["aria-label"] === "确认测量类型");
+  const minimum = find(host, node => node.tagName === "INPUT" && node.attrs["aria-label"] === "sku-1 Ancho 测量下限");
+  const maximum = find(host, node => node.tagName === "INPUT" && node.attrs["aria-label"] === "sku-1 Ancho 测量上限");
+  const save = byText(host, "确认并保存商品尺码资料");
+  assert.equal(find(host, node => node.tagName === "INPUT" && node.attrs["aria-label"] === "sku-1 真实尺码名称").value, "M");
+  type.value = "body"; type.dispatch("change");
+  minimum.value = "90"; minimum.dispatch("input");
+  maximum.value = "100"; maximum.dispatch("input");
+  assert.equal(save.disabled, false);
+  save.click();
+  for (let i = 0; i < 8; i++) await sleep();
+  const post = calls.find(call => call.url.endsWith("/size-measurements") && call.options.method === "POST");
+  assert.ok(post, "valid suggested size M should submit without retyping its label");
+  const payload = JSON.parse(post.options.body);
+  assert.equal(payload.records[0].size_label, "M");
+  assert.equal(payload.records[0].measurement_type, "body");
+});
+
+test("measurement validation error expands its details for the operator", async () => {
+  const {host} = await setup(missingWidthResponse);
+  byText(host, "在本页创建尺码表").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  byText(host, "读取商品事实建议").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const type = find(host, node => node.tagName === "SELECT" && node.attrs["aria-label"] === "确认测量类型");
+  type.value = "body"; type.dispatch("change");
+  byText(host, "确认并保存商品尺码资料").click();
+  const details = find(host, node => node.tagName === "DETAILS" && node.attrs.class === "size-guidance-measurements");
+  assert.match(host.textContent, /有效且下限不大于上限/);
+  assert.equal(details.attrs.open, "true");
+});
+
+test("UNKNOWN operation_id reconciles by ID and never republishes", async () => {
+  const seed = {[operationStorageKey]: JSON.stringify({signature: operationSignature, draftId: "draft-1"})};
+  const {host, calls} = await setup(null, {storageSeed: seed});
+  for (let i = 0; i < 10; i++) await sleep();
+  const reconcile = byText(host, "只读核对结果");
+  assert.ok(reconcile);
+  reconcile.click();
+  for (let i = 0; i < 5; i++) await sleep();
+  assert.ok(calls.some(call => call.url.endsWith("/operations/operation-17/reconcile") && call.options.method === "POST"));
+  assert.equal(calls.some(call => call.url.endsWith("/drafts/draft-1/publish") && call.options.method === "POST"), false);
 });

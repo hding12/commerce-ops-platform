@@ -30,3 +30,5 @@
 最终 Python 定向测试 127 passed、2 个既有弃用警告；范围为 frontend_contracts、size_grid_guidance、attribute_advisory、channel_composition。日志位于 /private/tmp/publish-guidance-acceptance/pytest-final.log。浏览器使用本任务临时数据根和 fake 渠道/模型，未调用真实模型、未写正式商品或渠道。测量保存的完整 Revision 行为仍由既有 Application 校验承担。
 
 浏览器发现并修复：脱离 DOM 的重挂载空白、默认尺码未进入保存数据、测量保存按钮不解锁、提前保存不完整计划导致误锁、恢复后 SKU/包装/属性丢失、operation_id 未识别导致只读核对未执行。生产安全边界未变化。
+
+最终 Node 定向回归 18/18 通过（channel_publish_loading、channel_size_guidance），退出码 0；日志 /private/tmp/publish-guidance-acceptance/node-final.log。测试补丁来自 aed9d21，主代理修正测试配置变量遮蔽后复核。
