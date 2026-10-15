@@ -54,7 +54,51 @@ def test_context_evidence_targets_every_writable_field_and_is_policy_versioned()
     assert all(ref.source_variant_key is None for ref in refs)
     assert all(scope == "product" and key is None
                for ref in refs for _, scope, key in ref.eligible_targets)
-    assert CONTEXT_EVIDENCE_POLICY_REVISION == "attribute-context-eligibility-v3"
+    assert CONTEXT_EVIDENCE_POLICY_REVISION == "attribute-context-eligibility-v4"
+
+
+def test_shared_product_facts_and_measurements_target_each_exact_variant_candidate():
+    product_attributes = ()
+    variant_attributes = (
+        CategoryAttribute("LENGTH", allow_variations=True, value_type="number_unit",
+                          allowed_units=("cm",)),
+        CategoryAttribute("WIDTH", allow_variations=True, value_type="number_unit",
+                          allowed_units=("cm",)),
+        CategoryAttribute("MATERIAL", allow_variations=True, value_type="string",
+                          allow_custom_value=True),
+        CategoryAttribute("FINISH_TYPE", allow_variations=True, value_type="string",
+                          allow_custom_value=True),
+    )
+    context = {"product": {"product_name": "Funda", "facts": [
+        {"field": "material", "value": "Microfibra"},
+        {"field": "medidas", "value": "35 x 55 cm"},
+    ]}, "variants": [
+        {"variant_key": "v-a", "style_name": "Flores", "dimensions": {"color": "Rojo"}},
+        {"variant_key": "v-b", "style_name": "Rayas", "dimensions": {"color": "Azul"}},
+    ]}
+    refs = build_attribute_context_evidence(
+        context, product_key="product-1", revision="rev-2", category_id="MLC1051",
+        issued_at=100, secret=b"synthetic-test-key", product_attributes=product_attributes,
+        variant_attributes=variant_attributes,
+    )
+    measurement = next(ref for ref in refs if ref.source_type == "product_measurement")
+    assert set(measurement.eligible_targets) == {
+        ("LENGTH", "variant", "v-a"), ("WIDTH", "variant", "v-a"),
+        ("LENGTH", "variant", "v-b"), ("WIDTH", "variant", "v-b"),
+    }
+    material = next(ref for ref in refs if ref.source_field == "material")
+    assert set(material.eligible_targets) == {
+        ("LENGTH", "variant", "v-a"), ("WIDTH", "variant", "v-a"),
+        ("MATERIAL", "variant", "v-a"), ("FINISH_TYPE", "variant", "v-a"),
+        ("LENGTH", "variant", "v-b"), ("WIDTH", "variant", "v-b"),
+        ("MATERIAL", "variant", "v-b"), ("FINISH_TYPE", "variant", "v-b"),
+    }
+    style_a = next(ref for ref in refs if ref.source_type == "variant_style_name"
+                   and ref.source_variant_key == "v-a")
+    assert set(style_a.eligible_targets) == {
+        (aid, "variant", "v-a") for aid in ("LENGTH", "WIDTH", "MATERIAL", "FINISH_TYPE")
+    }
+    assert all(key != "v-b" for _, _, key in style_a.eligible_targets)
 
 
 def test_unsafe_title_is_filtered_but_other_official_candidates_remain_targetable():

@@ -1081,6 +1081,185 @@ def test_v2_bound_prompt_replaces_legacy_context_restrictions():
     assert "受限上下文推断" in CONTEXT_BOUND_PROMPT
 
 
+def test_shared_product_context_supports_variant_schema_and_preserves_repeated_color_and_locks():
+    class SharedVariantContextProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            refs = request.context["context_evidence"]
+            rows = []
+            for target in request.context["request"]["variant_attributes"]:
+                aid, key = target["attribute_id"], target["variant_key"]
+                eligible = lambda ref: any(
+                    item["attribute_id"] == aid and item["scope"] == "variant"
+                    and item["variant_key"] == key for item in ref["eligible_targets"]
+                )
+                if aid in {"LENGTH", "WIDTH"}:
+                    ref = next(ref for ref in refs if ref["source_type"] == "product_measurement"
+                               and eligible(ref))
+                    value = "35 cm" if aid == "LENGTH" else "55 cm"
+                elif aid == "MATERIAL":
+                    ref = next(ref for ref in refs if ref["source_field"] == "material"
+                               and eligible(ref))
+                    value = "Microfibra"
+                elif aid == "PATTERN_NAME":
+                    ref = next(ref for ref in refs if ref["source_type"] == "variant_style_name"
+                               and eligible(ref))
+                    value = "Navideño" if key == "v-a" else "Floral"
+                elif aid == "COLOR":
+                    claim = next(row for row in request.context["evidence_ledger"]
+                                 if row["attribute_id"] == "COLOR" and row["scope"] == "variant"
+                                 and row["variant_key"] == key)
+                    ref, value = claim, claim["value_or_span"]
+                else:
+                    ref, value = None, ""
+                rows.append({"attribute_id": aid, "variant_key": key, "value": value,
+                    "evidence_ids": [item["evidence_id"] for item in ref] if isinstance(ref, list)
+                        else [ref["evidence_id"]] if ref else [],
+                    "confidence": "high" if aid == "COLOR" and ref else "medium" if ref else "none",
+                    "state": "suggested" if ref else "blank",
+                    "blank_reason": "" if ref else "no_evidence"})
+            return ProviderTextResponse(raw_text=json.dumps({
+                "schema_version": "attribute-advisory.v1", "product_attributes": [],
+                "variant_attributes": rows, "conflicts": [],
+            }))
+
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    private_source = "PRIVATE_RAW_SOURCE_SHARED_VARIANT_4f9a"
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Funda", "facts": [
+                {"field": "material", "value": "Microfibra"},
+                {"field": "medidas", "value": "35 x 55 cm"},
+                {"field": "source_description", "value": private_source},
+            ]},
+            "variants": [
+                {"variant_key": "v-a", "style_name": "Árboles y regalos navideños",
+                 "dimensions": {"color": "Rojo"}},
+                {"variant_key": "v-b", "style_name": "Flores",
+                 "dimensions": {"color": "Rojo"}},
+            ],
+        }, media=(), source_description=private_source,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("LENGTH", required=True, allow_variations=True,
+                          value_type="number_unit", allowed_units=("cm",)),
+        CategoryAttribute("WIDTH", required=True, allow_variations=True,
+                          value_type="number_unit", allowed_units=("cm",)),
+        CategoryAttribute("MATERIAL", required=True, allow_variations=True,
+                          value_type="string", allow_custom_value=True),
+        CategoryAttribute("PATTERN_NAME", required=True, allow_variations=True,
+                          value_type="string", allow_custom_value=True),
+        CategoryAttribute("COLOR", required=True, allow_variations=True,
+                          value_type="string", allow_custom_value=True),
+    )
+    provider = SharedVariantContextProvider()
+    h.service._ai = AiService(provider=provider)
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(), locked_variant_attributes={"v-b": ("PATTERN_NAME",)},
+    )
+
+    assert dict(dict(result.variant_attributes)["v-a"]) == {
+        "LENGTH": "35 cm", "WIDTH": "55 cm", "MATERIAL": "Microfibra",
+        "PATTERN_NAME": "Navideño", "COLOR": "Rojo",
+    }
+    assert dict(dict(result.variant_attributes)["v-b"]) == {
+        "LENGTH": "35 cm", "WIDTH": "55 cm", "MATERIAL": "Microfibra",
+        "COLOR": "Rojo",
+    }
+    assert dict(dict(result.unfilled_variant_attributes)["v-b"])["PATTERN_NAME"] == "manual_value_locked"
+    request = provider.calls[0]
+    measurement = next(ref for ref in request.context["context_evidence"]
+                       if ref["source_type"] == "product_measurement")
+    assert {tuple((target["attribute_id"], target["scope"], target["variant_key"])
+                  for target in measurement["eligible_targets"])} == {
+        (("LENGTH", "variant", "v-a"), ("WIDTH", "variant", "v-a"),
+         ("LENGTH", "variant", "v-b"), ("WIDTH", "variant", "v-b")),
+    }
+    sent = json.dumps(request.context, ensure_ascii=False)
+    assert private_source not in sent and "source_description" not in sent
+
+
+def test_context_refs_stay_bound_to_exact_variant_and_requested_keys():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
+
+    pattern = CategoryAttribute("PATTERN_NAME", allow_variations=True,
+                                value_type="string", allow_custom_value=True)
+    ref = AttributeContextEvidence(
+        evidence_id="cx_style_v-a", source_type="variant_style_name", source_field="style_name",
+        source_scope="variant", source_variant_key="v-a", value="Flores",
+        eligible_targets=(("PATTERN_NAME", "variant", "v-a"),),
+    )
+
+    def row(key, value="", refs=()):
+        return {"attribute_id": "PATTERN_NAME", "variant_key": key, "value": value,
+                "evidence_ids": list(refs), "confidence": "medium" if value else "none",
+                "state": "suggested" if value else "blank",
+                "blank_reason": "" if value else "no_evidence"}
+
+    with pytest.raises(InvalidArgumentError) as error:
+        parse_advisory_output({
+            "schema_version": "attribute-advisory.v1", "product_attributes": [],
+            "variant_attributes": [row("v-a"), row("v-b", "Floral", ("cx_style_v-a",))],
+            "conflicts": [],
+        }, product_attributes=(), variant_attributes=(pattern,), variant_keys=("v-a", "v-b"),
+           claims=(), context_evidence={ref.evidence_id: ref})
+    assert error.value.details["reason"] == "evidence_scope_mismatch"
+
+    with pytest.raises(InvalidArgumentError) as extra_error:
+        parse_advisory_output({
+            "schema_version": "attribute-advisory.v1", "product_attributes": [],
+            "variant_attributes":[row("v-a"), row("v-b"), row("v-unrequested")], "conflicts": [],
+        }, product_attributes=(), variant_attributes=(pattern,), variant_keys=("v-a", "v-b"),
+           claims=(), context_evidence={ref.evidence_id: ref})
+    assert extra_error.value.details["reason"] == "unknown_or_missing_variant"
+
+
+def test_shared_variant_measurement_keeps_exact_original_numbers_and_units():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
+
+    length = CategoryAttribute("LENGTH", allow_variations=True, value_type="number_unit",
+                               allowed_units=("cm",))
+    ref = AttributeContextEvidence(
+        evidence_id="cx_measure", source_type="product_measurement", source_field="medidas",
+        source_scope="product", source_variant_key=None, value="35 x 55 cm",
+        eligible_targets=(("LENGTH", "variant", "v-a"), ("LENGTH", "variant", "v-b")),
+    )
+    parsed = parse_advisory_output({
+        "schema_version": "attribute-advisory.v1", "product_attributes": [],
+        "variant_attributes": [{"attribute_id": "LENGTH", "variant_key": "v-a",
+            "value": "36 cm", "evidence_ids": ["cx_measure"], "confidence": "medium",
+            "state": "suggested", "blank_reason": ""}], "conflicts": [],
+    }, product_attributes=(), variant_attributes=(length,), variant_keys=("v-a",), claims=(),
+       context_evidence={ref.evidence_id: ref}, lenient_value_validation=True)
+    assert parsed[2] == {}
+    assert parsed[3] == {"v-a": {"LENGTH": "schema_mismatch"}}
+
+
+def test_context_prompts_explain_pattern_extraction_and_non_unique_color_values():
+    from commerce_ops.application.channel.attribute_advisory import (
+        CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
+    )
+
+    for prompt in (CONTEXT_TEXT_PROMPT, CONTEXT_BOUND_PROMPT):
+        assert "普通款式编号、任意标签或不含图案语义的款式名不算图案证据" in prompt
+        assert "COLOR 必须忠实于同一变体的正式颜色事实" in prompt
+        assert "图案/主题应填入官方图案属性" in prompt
+        assert "不同尺码或变体可以重复相同 COLOR" in prompt
+        assert "source_scope=product 的共享正式资料可以支持其 eligible_targets 中列出的变体" in prompt
+
+
 def test_visual_main_color_requires_an_official_finite_enum():
     from commerce_ops.application.channel.optional_attributes import _visual_candidate_ids
 

@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-CONTEXT_EVIDENCE_POLICY_REVISION = "attribute-context-eligibility-v3"
+CONTEXT_EVIDENCE_POLICY_REVISION = "attribute-context-eligibility-v4"
 
 _MAX_CONTEXT_VALUE = 240
 _BAD_CONTEXT = re.compile(
@@ -76,11 +76,42 @@ def build_attribute_context_evidence(
         if _is_measurement_target(item)
     }
     product_targets = tuple((aid, "product", None) for aid in sorted(eligible))
+    variants = context.get("variants")
+    variant_rows = tuple(
+        row for row in variants
+        if isinstance(row, Mapping)
+        and isinstance(row.get("variant_key"), str)
+        and 0 < len(row["variant_key"]) <= 160
+    ) if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)) else ()
+    variant_eligible = {
+        getattr(item, "attribute_id", ""): item for item in variant_attributes
+        if _is_variant_target(item)
+    }
+    variant_measurements = {
+        getattr(item, "attribute_id", ""): item for item in variant_attributes
+        if _is_measurement_target(item)
+    }
+    variant_targets_by_key = {
+        row["variant_key"]: tuple((aid, "variant", row["variant_key"])
+                                  for aid in sorted(variant_eligible))
+        for row in variant_rows
+    }
+    # Product facts are shared product-level evidence. They may support each
+    # requested variant candidate, but the target remains bound to an exact key.
+    variant_targets = tuple(target for targets in variant_targets_by_key.values()
+                            for target in targets)
+    shared_targets = product_targets + variant_targets
+    numeric_targets = tuple(
+        (aid, "product", None) for aid in sorted(numeric_eligible)
+    ) + tuple(
+        (aid, "variant", row["variant_key"])
+        for row in variant_rows for aid in sorted(variant_measurements)
+    )
     sources: list[tuple[str, str, str, str, str,
                         tuple[tuple[str, str, str | None], ...]]] = []
     name = _safe_context_value(product.get("product_name"))
-    if name is not None and product_targets:
-        sources.append(("product_name", "product_name", "product", "", name, product_targets))
+    if name is not None and shared_targets:
+        sources.append(("product_name", "product_name", "product", "", name, shared_targets))
     facts = product.get("facts")
     if isinstance(facts, Sequence) and not isinstance(facts, (str, bytes)):
         for fact in facts:
@@ -93,8 +124,8 @@ def build_attribute_context_evidence(
             value = _safe_context_value(fact.get("value"))
             if value is None:
                 continue
-            if product_targets:
-                sources.append(("product_fact", field.casefold(), "product", "", value, product_targets))
+            if shared_targets:
+                sources.append(("product_fact", field.casefold(), "product", "", value, shared_targets))
             # Preserve explicit composite measurements as reviewable evidence. The model
             # may select an exact number/unit pair for a current number_unit schema field.
             raw_measurement = fact.get("value")
@@ -103,9 +134,11 @@ def build_attribute_context_evidence(
             if match:
                 unit = match.group(3)
                 measurement_targets = tuple(
-                    (aid, "product", None) for aid, item in sorted(numeric_eligible.items())
-                    if not getattr(item, "allowed_units", None)
-                    or unit in getattr(item, "allowed_units", ())
+                    target for target in numeric_targets
+                    if not getattr((numeric_eligible if target[1] == "product"
+                                    else variant_measurements).get(target[0]), "allowed_units", None)
+                    or unit in getattr((numeric_eligible if target[1] == "product"
+                                        else variant_measurements).get(target[0]), "allowed_units", ())
                 )
                 measurement_value = f"{match.group(1)} x {match.group(2)} {unit}"
                 if measurement_targets:
@@ -120,19 +153,10 @@ def build_attribute_context_evidence(
         and _size_placeholder_target_allowed(item)
         for item in variant_attributes
     )
-    variants = context.get("variants")
-    if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)):
-        variant_targets = tuple(
-            (getattr(item, "attribute_id"), "variant", None)
-            for item in variant_attributes if _is_variant_target(item)
-        )
-        for variant in variants:
-            if not isinstance(variant, Mapping):
-                continue
-            variant_key = variant.get("variant_key")
-            if not isinstance(variant_key, str) or not variant_key or len(variant_key) > 160:
-                continue
-            scoped_targets = tuple((aid, scope, variant_key) for aid, scope, _ in variant_targets)
+    if variant_rows:
+        for variant in variant_rows:
+            variant_key = variant["variant_key"]
+            scoped_targets = variant_targets_by_key[variant_key]
             style_name = _safe_context_value(variant.get("style_name"))
             if style_name is not None and scoped_targets:
                 sources.append(("variant_style_name", "style_name", "variant", variant_key,
