@@ -161,6 +161,8 @@ class ChannelApiServices:
     external_listing_associations: object | None = None
     #: 尺码表管理 service（可选；缺省时整组 API 不挂载）。
     size_grid_management: object | None = None
+    #: 发布页按已确认商品事实生成可人工确认的尺码表建议（只读；缺省时端点不挂载）。
+    size_grid_guidance: object | None = None
     clock: ChannelClock | None = None
 
 

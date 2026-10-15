@@ -995,6 +995,95 @@ class ChannelOptionalAttributeService:
                if self._is_bound_profile() else {}),
         }
 
+    def _evidence_preview_issued_at(self, evidence_preview_id: object) -> int:
+        if not isinstance(evidence_preview_id, str) or not evidence_preview_id:
+            raise _invalid("evidence_preview_id", "evidence_preview_required", "a current evidence preview is required")
+        try:
+            _, timestamp, _ = evidence_preview_id.split("_", 2)
+            issued_at = int(timestamp)
+        except (ValueError, AttributeError):
+            raise _invalid("evidence_preview_id", "evidence_preview_mismatch", "the evidence preview is invalid") from None
+        now = int(self._clock().timestamp())
+        if issued_at > now or now - issued_at > 15 * 60:
+            raise _invalid("evidence_preview_id", "evidence_preview_expired", "the evidence preview has expired")
+        return issued_at
+
+    def _verified_selected_original_claims(
+        self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
+        source_revision_id: str, category_id: str, evidence_preview_id: object,
+        approved_evidence_ids: object, hero_version_id: object = None,
+        bound_vision: bool | None = None,
+        snapshot: OptionalAttributeInputSnapshot | None = None,
+        schema: AttributeSchemaResult | None = None,
+        issued_at: int | None = None,
+    ) -> tuple[EvidencePreview, tuple[EvidenceClaim, ...], int]:
+        """Shared signed-preview/TTL/revision/scope validation for approved source claims."""
+        if isinstance(approved_evidence_ids, (str, bytes)) or not isinstance(approved_evidence_ids, Sequence):
+            raise _invalid("approved_evidence_ids", "invalid_type", "approved evidence ids must be a sequence")
+        if (len(approved_evidence_ids) > 200
+                or any(not isinstance(item, str) for item in approved_evidence_ids)
+                or len(set(approved_evidence_ids)) != len(approved_evidence_ids)):
+            raise _invalid("approved_evidence_ids", "invalid_value", "approved evidence ids must be unique strings")
+        issued_at = self._evidence_preview_issued_at(evidence_preview_id) if issued_at is None else issued_at
+        if snapshot is None:
+            is_bound = self._is_bound_profile() if bound_vision is None else bound_vision
+            if is_bound:
+                hero_ref = clean_optional_identity_token(hero_version_id, field="hero_version_id")
+                snapshot, _visual_status, _visual_reason = self._load_bound_snapshot(
+                    context, product_key=product_key, source_revision_id=source_revision_id,
+                    hero_version_id=hero_ref)
+            elif self._is_text_profile():
+                snapshot = self._load_text_snapshot(context, product_key=product_key,
+                                                    source_revision_id=source_revision_id)
+            else:
+                raise _invalid("evidence_preview_id", "evidence_preview_unsupported", "this profile does not support source evidence")
+        if schema is None:
+            schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
+        if not isinstance(schema, AttributeSchemaResult):
+            raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
+        preview = self._make_evidence_preview(
+            context, product_key=product_key, source_revision_id=source_revision_id,
+            category_id=category_id, snapshot=snapshot, schema=schema, issued_at=issued_at,
+            requested_hero_version_id=hero_version_id if (self._is_bound_profile() if bound_vision is None else bound_vision) else None,
+        )
+        if not hmac.compare_digest(preview.preview_id, evidence_preview_id):
+            raise _invalid("evidence_preview_id", "evidence_preview_mismatch", "the evidence preview no longer matches the current source")
+        original = {claim.evidence_id: claim for claim in preview.claims if claim.source_type == "user_original"}
+        if any(item not in original for item in approved_evidence_ids):
+            raise _invalid("approved_evidence_ids", "unknown_evidence", "an approved evidence id is not part of this preview")
+        return preview, tuple(original[item] for item in approved_evidence_ids), issued_at
+
+    def selected_evidence_claims(
+        self, account: ChannelAccount, context: ExecutionContext, *, product_key: object,
+        source_revision_id: object, category_id: object, evidence_preview_id: object,
+        approved_evidence_ids: object, hero_version_id: object = None,
+    ) -> tuple[dict[str, str], ...]:
+        """Revalidate and return only explicitly approved original short claims.
+
+        This narrow read-only port lets another user-confirmed assistance flow reuse
+        the same signed preview, scope, revision, category, allowlist and TTL checks
+        without invoking this service's AI or exposing the full source description.
+        """
+        if not isinstance(account, ChannelAccount):
+            raise _invalid("account", "invalid_type", "account must be a ChannelAccount")
+        self._require_capabilities(context)
+        key = clean_identity_token(product_key, field="product_key")
+        revision = clean_identity_token(source_revision_id, field="source_revision_id")
+        category = clean_identity_token(category_id, field="category_id")
+        if isinstance(approved_evidence_ids, (str, bytes)) or not isinstance(approved_evidence_ids, Sequence) or not approved_evidence_ids:
+            raise _invalid("approved_evidence_ids", "invalid_value", "approved evidence ids must be unique strings")
+        preview, selected, _issued_at = self._verified_selected_original_claims(
+            account, context, product_key=key, source_revision_id=revision,
+            category_id=category, evidence_preview_id=evidence_preview_id,
+            approved_evidence_ids=approved_evidence_ids, hero_version_id=hero_version_id,
+        )
+        return tuple({
+            "evidence_id": claim.evidence_id,
+            "attribute_id": claim.attribute_id,
+            "value": claim.value,
+            "label": claim.label,
+        } for claim in selected)
+
     def _suggest_text(
         self, account: ChannelAccount, context: ExecutionContext, *, product_key: str,
         source_revision_id: str, category_id: str, evidence_preview_id: object,
@@ -1002,24 +1091,7 @@ class ChannelOptionalAttributeService:
         locked_variant_attributes: object,
         bound_vision: bool = False, hero_version_id: str | None = None,
     ) -> OptionalAttributeSuggestion:
-        if not isinstance(evidence_preview_id, str) or not evidence_preview_id:
-            raise _invalid("evidence_preview_id", "evidence_preview_required",
-                           "a current evidence preview is required")
-        if isinstance(approved_evidence_ids, (str, bytes)) or not isinstance(approved_evidence_ids, Sequence):
-            raise _invalid("approved_evidence_ids", "invalid_type", "approved evidence ids must be a sequence")
-        if len(approved_evidence_ids) > 200 or any(not isinstance(item, str) for item in approved_evidence_ids) \
-                or len(set(approved_evidence_ids)) != len(approved_evidence_ids):
-            raise _invalid("approved_evidence_ids", "invalid_value", "approved evidence ids must be unique strings")
-        try:
-            _, timestamp, _ = evidence_preview_id.split("_", 2)
-            issued_at = int(timestamp)
-        except (ValueError, AttributeError):
-            raise _invalid("evidence_preview_id", "evidence_preview_mismatch",
-                           "the evidence preview is invalid") from None
-        now = int(self._clock().timestamp())
-        if issued_at > now or now - issued_at > 15 * 60:
-            raise _invalid("evidence_preview_id", "evidence_preview_expired",
-                           "the evidence preview has expired")
+        issued_at = self._evidence_preview_issued_at(evidence_preview_id)
         if isinstance(locked_attributes, (str, bytes)) or not isinstance(locked_attributes, Sequence) \
                 or any(not isinstance(item, str) for item in locked_attributes):
             raise _invalid("locked_attributes", "invalid_type", "locked attributes must be a sequence")
@@ -1043,18 +1115,12 @@ class ChannelOptionalAttributeService:
         candidates = _optional_candidates(
             schema, category_id, include_required_product_attributes=True)
         variant_candidates = _variant_candidates(schema, category_id)
-        preview = self._make_evidence_preview(
-            context, product_key=product_key, source_revision_id=source_revision_id,
-            category_id=category_id, snapshot=snapshot, schema=schema, issued_at=issued_at,
-            requested_hero_version_id=hero_version_id if bound_vision else None,
+        preview, approved_claim_tuple, issued_at = self._verified_selected_original_claims(
+            account, context, product_key=product_key, source_revision_id=source_revision_id,
+            category_id=category_id, evidence_preview_id=evidence_preview_id,
+            approved_evidence_ids=approved_evidence_ids, hero_version_id=hero_version_id,
+            bound_vision=bound_vision, snapshot=snapshot, schema=schema, issued_at=issued_at,
         )
-        if not hmac.compare_digest(preview.preview_id, evidence_preview_id):
-            raise _invalid("evidence_preview_id", "evidence_preview_mismatch",
-                           "the evidence preview no longer matches the current source")
-        original_ids = {claim.evidence_id for claim in preview.claims if claim.source_type == "user_original"}
-        if any(item not in original_ids for item in approved_evidence_ids):
-            raise _invalid("approved_evidence_ids", "unknown_evidence",
-                           "an approved evidence id is not part of this preview")
         locked = set(locked_attributes)
         candidate_ids = {item.attribute_id for item in candidates}
         schema_ids = {item.attribute_id for item in schema.attributes}
@@ -1067,8 +1133,7 @@ class ChannelOptionalAttributeService:
                 raise _invalid("locked_variant_attributes", "unknown_attribute",
                                "a locked variant attribute is not in the current schema")
         locked_variant = {key: set(ids) for key, ids in locked_variant_attributes.items()}
-        approved_claims = [claim for claim in preview.claims
-                           if claim.source_type == "user_original" and claim.evidence_id in approved_evidence_ids]
+        approved_claims = list(approved_claim_tuple)
         approved_values = {(claim.attribute_id, claim.scope, claim.variant_key, claim.value.casefold())
                            for claim in approved_claims}
         send_claims = tuple(

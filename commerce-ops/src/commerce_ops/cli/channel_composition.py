@@ -301,7 +301,7 @@ def _build_ai_service(
     )
 
 
-def _build_optional_attribute_input(runtime: "Runtime") -> object:
+def _build_optional_attribute_input(runtime: "Runtime", *, include_source_description: bool = True) -> object:
     """真实可选属性输入投影 Adapter（只读：workspace + hero 版本 + 内容寻址媒体）。
 
     复用既有只读链路（不重复解析 product.json / media-manifest.json）：
@@ -337,7 +337,37 @@ def _build_optional_attribute_input(runtime: "Runtime") -> object:
         workspace=workspace,
         heroes=runtime.hero_versions,
         media=media_source,
-        source_descriptions=_build_source_description_service(runtime),
+        source_descriptions=_build_source_description_service(runtime) if include_source_description else None,
+    )
+
+
+def _build_size_grid_guidance_service(
+    runtime: "Runtime", *, account_reader: object, size_grid_management: object,
+    optional_attributes: object, profile: object, resolver: object,
+    ai_transport: object | None, clock_now: Callable[[], object],
+) -> object:
+    """Compose a read-only size-grid suggestion service over existing ports."""
+    from commerce_ops.application.ai import ProfileSnapshot
+    from commerce_ops.application.channel.size_grid_guidance import ChannelSizeGridGuidanceService
+    from commerce_ops.cli.size_measurements_composition import build_size_measurements_service
+
+    if not isinstance(profile, ProfileSnapshot):
+        raise TypeError("size-grid guidance requires a frozen AI profile")
+    profile = ProfileSnapshot(
+        profile_key="channel-size-grid-guidance",
+        task_type="channel-size-grid-guidance",
+        provider_kind=profile.provider_kind, base_url=profile.base_url,
+        model=profile.model, prompt_version="size-grid-guidance.v1",
+        schema_version="size-grid-guidance.v1", capabilities=profile.capabilities,
+        parameters=profile.parameters, credential_ref=profile.credential_ref,
+    )
+    return ChannelSizeGridGuidanceService(
+        ai=_build_ai_core(resolver=resolver, ai_transport=ai_transport),
+        profile=profile, accounts=account_reader,
+        inputs=_build_optional_attribute_input(runtime, include_source_description=False),
+        measurements=build_size_measurements_service(runtime), grids=size_grid_management,
+        revisions=runtime.revision_metadata_repository, evidence=optional_attributes,
+        run_id_factory=default_run_id_factory, clock=clock_now,
     )
 
 
@@ -862,6 +892,14 @@ def build_channel_api_services(
                 callable(getattr(mercado_grid_adapter, method, None)) for method in required_grid_methods
             ) else None
         )
+        size_grid_guidance = (
+            _build_size_grid_guidance_service(
+                runtime, account_reader=query, size_grid_management=size_grid_management,
+                optional_attributes=optional_attributes,
+                profile=(optional_attribute_profile if optional_attribute_profile is not None else ai_profile),
+                resolver=resolver, ai_transport=ai_transport, clock_now=clock_now,
+            ) if size_grid_management is not None else None
+        )
 
         # 外部既有商品认领：窄的 GET reader + 独立 provenance repository；确认不创建
         # ChannelListing/Submission，也不触碰 inventory allocations / ledger。
@@ -907,6 +945,7 @@ def build_channel_api_services(
             category_recommendation=category_recommendation,
             external_listing_associations=external_listing_associations,
             size_grid_management=size_grid_management,
+            size_grid_guidance=size_grid_guidance,
             clock=resolved_clock,
         )
     except Exception as exc:  # noqa: BLE001 - 依赖结构违约统一 fail-closed
@@ -953,6 +992,7 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
         ChannelQueryProtocol,
         PlanPayloadComposer,
     )
+    from commerce_ops.web.api.size_grid_guidance import SizeGridGuidanceApiService
 
     fields: tuple[tuple[str, type[Any]], ...] = (
         ("query", ChannelQueryProtocol),
@@ -974,6 +1014,12 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
                     "reason": "dependency_invalid",
                 },
             )
+    size_guidance = getattr(bundle, "size_grid_guidance", None)
+    if size_guidance is not None and not isinstance(size_guidance, SizeGridGuidanceApiService):
+        raise ConfigurationError(
+            "channel_services.size_grid_guidance must satisfy SizeGridGuidanceApiService",
+            details={"field": "channel_services.size_grid_guidance", "reason": "dependency_invalid"},
+        )
     clock = getattr(bundle, "clock", None)
     if clock is not None and not isinstance(clock, ChannelClock):
         raise ConfigurationError(

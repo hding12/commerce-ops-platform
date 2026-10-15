@@ -247,6 +247,46 @@ def _suggest(h, context, preview, claim_id, payload):
     )
 
 
+def test_selected_evidence_claims_revalidates_revision_category_and_ttl():
+    h, _inputs, context, preview = _harness("Mujer")
+    claim_id = preview["claims"][0]["evidence_id"]
+    claims = h.service.selected_evidence_claims(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(claim_id,),
+    )
+    assert len(claims) == 1
+    assert {key: claims[0][key] for key in ("evidence_id", "attribute_id", "value")} == {
+        "evidence_id": claim_id, "attribute_id": "GENDER", "value": "Mujer",
+    }
+
+    with pytest.raises((InvalidArgumentError, InvalidStateError)) as wrong_binding:
+        h.service.selected_evidence_claims(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1052", evidence_preview_id=preview["evidence_preview_id"],
+            approved_evidence_ids=(claim_id,),
+        )
+    assert wrong_binding.value.details["reason"] in {"evidence_preview_mismatch", "category_mismatch"}
+
+    expired = preview["evidence_preview_id"].split("_", 2)
+    expired_id = f"{expired[0]}_1_{expired[2]}"
+    with pytest.raises(InvalidArgumentError) as expired_error:
+        h.service.selected_evidence_claims(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=expired_id,
+            approved_evidence_ids=(claim_id,),
+        )
+    assert expired_error.value.details["reason"] == "evidence_preview_expired"
+
+    with pytest.raises(InvalidArgumentError) as unknown_id:
+        h.service.selected_evidence_claims(
+            _account(), context, product_key="p-1", source_revision_id="rev-2",
+            category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+            approved_evidence_ids=("ev-not-in-preview",),
+        )
+    assert unknown_id.value.details["reason"] == "unknown_evidence"
+
+
 def test_text_preview_requires_explicit_approval_and_keeps_source_local():
     h, inputs, context, preview = _harness("Mujer")
     assert preview["claims"][0]["attribute_id"] == "GENDER"

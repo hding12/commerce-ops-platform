@@ -30,7 +30,7 @@ from commerce_ops.application.channel import (
     ChannelAccount,
     ChannelAccountStatus,
 )
-from commerce_ops.application.contracts import Role
+from commerce_ops.application.contracts import Capability, Role
 from commerce_ops.cli.channel_composition import build_channel_api_services
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.web import (
@@ -155,6 +155,10 @@ def test_real_assembly_wires_optional_attributes_with_zero_side_effects(tmp_path
     assert isinstance(bundle, ChannelApiServices)
     assert isinstance(bundle.optional_attributes, WebOptionalAttributeService)
     assert isinstance(bundle.optional_attributes, ApplicationOptionalAttributeService)
+    from commerce_ops.application.channel.size_grid_guidance import ChannelSizeGridGuidanceService
+    from commerce_ops.web.api.size_grid_guidance import SizeGridGuidanceApiService
+    assert isinstance(bundle.size_grid_guidance, ChannelSizeGridGuidanceService)
+    assert isinstance(bundle.size_grid_guidance, SizeGridGuidanceApiService)
     # 构造零凭证解析 / 零网络调用。
     assert resolver.calls == []
     assert transport.calls == []
@@ -169,6 +173,7 @@ def test_real_assembly_wires_optional_attributes_with_zero_side_effects(tmp_path
     )
     paths = set(app.openapi()["paths"])
     assert f"{API_PREFIX}{AI_OPTIONAL_ATTRIBUTES_PATH}" in paths
+    assert "/api/v1/channel/size-grid-guidance/suggest" in paths
 
 
 def test_bundle_without_optional_attributes_keeps_old_fixture_compatible(tmp_path) -> None:
@@ -235,12 +240,92 @@ def test_real_assembly_api_reports_missing_revision_without_credentials_or_netwo
                 "Origin": "http://testserver",
             },
         )
+        guidance = client.post(
+            "/api/v1/channel/size-grid-guidance/suggest",
+            json={"channel_account_key": _ACCOUNT_KEY, "product_key": "missing-product",
+                  "expected_revision_id": "rev-missing", "category_id": "MLC1051",
+                  "template_attributes": {"GENDER": "female"}, "selected_skus": ["SKU-1"]},
+            headers={
+                X_AUTHENTICATED_USER: "bob",
+                X_CSRF_TOKEN: app.state.csrf.issue(actor="bob", host="testserver"),
+                X_IDEMPOTENCY_KEY: "size-grid-guidance-compose-1",
+                "Origin": "http://testserver",
+            },
+        )
 
     # 真实 Application 链路在权威商品 Revision 缺失时稳定 404，不做任何远端/凭证调用。
     assert resp.status_code == 404
+    assert guidance.status_code == 409
+    assert guidance.json()["error"]["details"]["reason"] == "revision_conflict"
     error = resp.json()["error"]
     assert error["code"] == "not_found"
     assert error["details"]["reason"] == "product_missing"
     assert resolver.calls == []
     assert transport.calls == []
     assert str(tmp_path) not in resp.text
+
+
+def test_size_grid_guidance_api_validates_body_and_requires_ai_capability(tmp_path) -> None:
+    runtime = _open_root(tmp_path)
+    bundle = _bundle(runtime, _RecordingResolver(), _FakeTransport())
+
+    class _GuidanceStub:
+        def __init__(self) -> None:
+            self.calls: list[tuple[object, dict[str, object]]] = []
+
+        def suggest(self, context: object, **kwargs: object) -> dict[str, object]:
+            self.calls.append((context, kwargs))
+            return {"candidate_fields": [], "missing": [], "sources": []}
+
+    guidance_stub = _GuidanceStub()
+    app = create_app(
+        resolve_user_role=FixedUserAccessResolver(
+            {"editor": Role.EDITOR, "viewer": Role.VIEWER}
+        ),
+        csrf_secret=_SECRET,
+        trusted_proxy_hosts={"testclient", "127.0.0.1"},
+        allowed_hosts={"testserver"},
+        channel_services=dataclasses.replace(bundle, size_grid_guidance=guidance_stub),
+    )
+    url = "/api/v1/channel/size-grid-guidance/suggest"
+    body = {
+        "channel_account_key": _ACCOUNT_KEY,
+        "product_key": "synthetic-product",
+        "expected_revision_id": "rev-synthetic-1",
+        "category_id": "MLC1051",
+        "template_attributes": {"GENDER": "female"},
+        "selected_skus": ["SKU-1"],
+    }
+
+    def _headers(actor: str, key: str) -> dict[str, str]:
+        return {
+            X_AUTHENTICATED_USER: actor,
+            X_CSRF_TOKEN: app.state.csrf.issue(actor=actor, host="testserver"),
+            X_IDEMPOTENCY_KEY: key,
+            "Origin": "http://testserver",
+        }
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        valid = client.post(url, json=body, headers=_headers("editor", "size-valid-1"))
+        # Client-authored facts/schema are prohibited; callers may only select bounded IDs.
+        injected = client.post(
+            url,
+            json={**body, "facts": [{"value": "fabricated"}], "schema": {"fields": []}},
+            headers=_headers("editor", "size-injected-1"),
+        )
+        unauthorized = client.post(
+            url, json=body, headers=_headers("viewer", "size-viewer-1")
+        )
+
+    assert valid.status_code == 200
+    assert valid.json()["data"]["candidate_fields"] == []
+    assert len(guidance_stub.calls) == 1
+    context, kwargs = guidance_stub.calls[0]
+    assert context.has_capability(Capability.READ)
+    assert context.has_capability(Capability.AI_INVOKE)
+    assert kwargs["selected_skus"] == ["SKU-1"]
+    assert injected.status_code == 400
+    assert injected.json()["error"]["details"]["reason"] == "request_invalid"
+    assert unauthorized.status_code == 403
+    assert unauthorized.json()["error"]["details"]["reason"] == "ai_invoke_required"
+    assert len(guidance_stub.calls) == 1

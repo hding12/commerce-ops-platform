@@ -170,6 +170,7 @@ from .api.size_measurements import (
     SizeMeasurementsApiService,
     create_size_measurements_router,
 )
+from .api.size_grid_guidance import create_size_grid_guidance_router
 from .api.catalog_classification import create_catalog_classification_router
 from .api.sales_packaging import create_sales_packaging_router
 from .errors import register_error_handlers
@@ -851,6 +852,9 @@ def create_app(
             attach_external_listing_associations(app, channel_services.external_listing_associations)
         if channel_services.size_grid_management is not None:
             app.include_router(create_size_grids_router(channel_services.size_grid_management))
+        size_grid_guidance = getattr(channel_services, "size_grid_guidance", None)
+        if size_grid_guidance is not None:
+            app.include_router(create_size_grid_guidance_router(size_grid_guidance))
     if sales_services is not None:
         from .api.sales import create_sales_router
         from .pages.sales import create_sales_pages
