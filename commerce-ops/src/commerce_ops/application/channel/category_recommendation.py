@@ -30,7 +30,8 @@ MAX_SEARCH_TERMS = 12
 MAX_CANDIDATES = 8
 MAX_MERGED_CANDIDATES = 96
 MAX_PARIS_FAMILIES = 12
-MAX_PARIS_FAMILY_CATALOG = 500
+MAX_PARIS_FAMILY_CATALOG = 10_000
+MAX_PARIS_FAMILY_BATCH = 500
 MAX_PARIS_CATEGORIES = 96
 MAX_REASON = 500
 MAX_UNCERTAINTIES = 8
@@ -472,24 +473,72 @@ class ChannelCategoryRecommendationService:
             catalog_candidates = ()
             catalog_status = "failed"
             catalog_failure = _search_failure_reason(exc)
-        families_truncated = len(catalog_candidates) > MAX_PARIS_FAMILY_CATALOG
+        catalog_limit_reached = len(catalog_candidates) > MAX_PARIS_FAMILY_CATALOG
         official_families = [
             {"family_id": item.category_id, "family_name": item.name}
             for item in catalog_candidates[:MAX_PARIS_FAMILY_CATALOG]
         ]
+        if len({item["family_id"] for item in official_families}) != len(official_families):
+            raise InvalidStateError("the official family catalog is ambiguous", details={"reason": "catalog_result_ambiguous"})
         searches.append({"search_term": "", "status": catalog_status,
                          "reason": catalog_failure if catalog_status == "failed" else None,
                          "candidate_count": len(official_families)})
         selected_family_ids: tuple[str, ...] = ()
+        family_selection_batches: list[dict[str, Any]] = []
         family_selection: dict[str, Any] = {"status": "skipped", "selected_count": 0,
                                             "selected_family_ids": []}
-        if catalog_status == "success" and official_families:
-            selected_family_ids, family_selection = self._select_paris_families(
-                snapshot, official_families, requested_terms,
-            )
+        if catalog_limit_reached:
+            family_selection = {"status": "failed", "selected_count": 0,
+                                "selected_family_ids": [], "reason": "catalog_limit_reached"}
+        elif catalog_status == "success" and official_families:
+            selected_ids: list[str] = []
+            batch_failed = False
+            for offset in range(0, len(official_families), MAX_PARIS_FAMILY_BATCH):
+                batch_index = offset // MAX_PARIS_FAMILY_BATCH
+                batch = official_families[offset:offset + MAX_PARIS_FAMILY_BATCH]
+                batch_ids, batch_result = self._select_paris_families(snapshot, batch, requested_terms)
+                family_selection_batches.append({"batch_index": batch_index,
+                                                 "family_count": len(batch),
+                                                 "status": batch_result["status"],
+                                                 "selected_count": len(batch_ids)})
+                if batch_result["status"] == "failed":
+                    batch_failed = True
+                    continue
+                for family_id in batch_ids:
+                    if family_id not in selected_ids:
+                        selected_ids.append(family_id)
+
+            if batch_failed:
+                family_selection = {"status": "failed", "selected_count": len(selected_ids),
+                                    "selected_family_ids": selected_ids,
+                                    "failed_batches": sum(item["status"] == "failed" for item in family_selection_batches)}
+            elif selected_ids and len(official_families) > MAX_PARIS_FAMILY_BATCH:
+                # Re-rank the shortlists from every batch. This both caps the
+                # leaf-tree reads and restores global relevance order.
+                finalist_rows = [item for item in official_families if item["family_id"] in set(selected_ids)]
+                ranked_ids, rank_result = self._select_paris_families(snapshot, finalist_rows, requested_terms)
+                family_selection_batches.append({"batch_index": "final", "family_count": len(finalist_rows),
+                                                 "status": rank_result["status"],
+                                                 "selected_count": len(ranked_ids)})
+                if rank_result["status"] == "failed":
+                    family_selection = {"status": "failed", "selected_count": 0,
+                                        "selected_family_ids": [], "reason": "final_selection_failed"}
+                else:
+                    selected_family_ids = ranked_ids
+                    family_selection = {"status": "success" if ranked_ids else "no_match",
+                                        "selected_count": len(ranked_ids),
+                                        "selected_family_ids": list(ranked_ids),
+                                        "final_ranked": True}
+            else:
+                selected_family_ids = tuple(selected_ids[:MAX_PARIS_FAMILIES])
+                family_selection = {"status": "success" if selected_family_ids else "no_match",
+                                    "selected_count": len(selected_family_ids),
+                                    "selected_family_ids": list(selected_family_ids),
+                                    "final_ranked": False}
         families = {
             item["family_id"]: {**item, "source_search_terms": list(requested_terms[:4])}
-            for item in official_families if item["family_id"] in selected_family_ids
+            for family_id in selected_family_ids
+            for item in official_families if item["family_id"] == family_id
         }
 
         leaves: list[dict[str, Any]] = []
@@ -536,7 +585,7 @@ class ChannelCategoryRecommendationService:
                                         "status": "success", "candidate_count": family_leaf_count})
 
         omissions = {"family_catalog_limit": MAX_PARIS_FAMILY_CATALOG,
-                     "family_catalog_truncated": families_truncated,
+                     "family_catalog_truncated": catalog_limit_reached,
                      "family_selection_limit": MAX_PARIS_FAMILIES,
                      "family_selection_truncated": family_selection["selected_count"] >= MAX_PARIS_FAMILIES,
                      "leaf_limit": MAX_PARIS_CATEGORIES,
@@ -545,14 +594,23 @@ class ChannelCategoryRecommendationService:
                      "family_selection_failed": family_selection["status"] == "failed"}
         if not leaves:
             all_failed = bool(searches) and all(item["status"] == "failed" for item in searches)
-            reason = ("官方family查询失败，暂时无法推荐。" if all_failed else
-                      "官方family清单中没有可推荐的family或可发布leaf，暂时无法推荐。")
+            if all_failed:
+                reason = "官方family清单查询失败，暂时无法推荐。"
+            elif family_selection["status"] == "failed":
+                reason = "官方family自动筛选未能完整完成，暂时无法推荐。"
+            elif not selected_family_ids:
+                reason = "官方family清单中没有适用候选，暂时无法推荐。"
+            elif tree_failures:
+                reason = "部分官方family分类树读取失败，当前没有可靠leaf可推荐。"
+            else:
+                reason = "已选family没有返回可发布leaf，暂时无法推荐。"
             return {
                 "source_revision_id": revision,
                 "candidates": [],
                 "search_results": searches,
                 "family_tree_results": family_tree_results,
                 "family_selection": family_selection,
+                "family_selection_batches": family_selection_batches,
                 "recommendation": {"recommended_family_id": None, "recommended_family_name": None,
                                    "recommended_category_id": None, "reason": reason,
                                    "uncertainties": ["请核实商品分类事实，或扩大搜索词后重试。"]},
@@ -608,6 +666,7 @@ class ChannelCategoryRecommendationService:
         return {"source_revision_id": revision, "candidates": leaves, "search_results": searches,
                 "family_tree_results": family_tree_results,
                 "family_selection": family_selection,
+                "family_selection_batches": family_selection_batches,
                 "recommendation": recommendation,
                 "ai_run": {"run_id": result.run_id, "profile_key": self._profile.profile_key},
                 "omissions": omissions}

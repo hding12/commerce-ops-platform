@@ -95,10 +95,11 @@ class _Inputs:
 
 
 class _Ai:
-    def __init__(self, proposal=None, error=None, failed=False):
+    def __init__(self, proposal=None, error=None, failed=False, family_choice=None):
         self.proposal = proposal or {"recommended_category_id": "MLC123", "reason": "路径和商品事实相符。", "uncertainties": []}
         self.error = error
         self.failed = failed
+        self.family_choice = family_choice
         self.calls = []
 
     def run(self, request, *, timeout_seconds):
@@ -108,7 +109,14 @@ class _Ai:
         proposal = self.proposal
         if "official_paris_families" in request.context:
             families = request.context["official_paris_families"]
-            proposal = {"family_ids": [families[0]["family_id"]] if families else []}
+            if callable(self.family_choice):
+                selected = self.family_choice(families)
+            elif self.family_choice is not None:
+                selected = [family_id for family_id in self.family_choice
+                            if family_id in {item["family_id"] for item in families}]
+            else:
+                selected = [families[0]["family_id"]] if families else []
+            proposal = {"family_ids": selected}
         return AiRunResult(
             run_id=request.run_id,
             profile=request.profile,
@@ -209,6 +217,50 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
     assert "private-media-id" not in json.dumps(sent)
     assert "MATERIAL SENSIBLE RAW DESCRIPTION" not in json.dumps(sent)
     assert catalog.calls and inputs.calls
+
+
+def test_paris_family_selection_order_controls_tree_reads_and_leaf_candidate_order():
+    families = [CategoryCandidate("FAM_A", "Alfombras"), CategoryCandidate("FAM_B", "Hogar")]
+    trees = {
+        "FAM_A": CategoryTreeResult("FAM_A", (CategoryTreeNode("CAT_A", "Alfombra", "Hogar / Alfombra", True),)),
+        "FAM_B": CategoryTreeResult("FAM_B", (CategoryTreeNode("CAT_B", "Hogar", "Hogar", True),)),
+    }
+    catalog = _ParisCatalog(families, trees)
+    ai = _Ai(
+        proposal={"recommended_category_id": "candidate_1", "reason": "官方分类路径与商品用途相符。", "uncertainties": []},
+        family_choice=["FAM_B", "FAM_A"],
+    )
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="cobertor",
+    )
+    assert result["family_selection"]["selected_family_ids"] == ["FAM_B", "FAM_A"]
+    assert [call[1] for call in catalog.tree_calls] == ["FAM_B", "FAM_A"]
+    assert [item["family_id"] for item in result["candidates"]] == ["FAM_B", "FAM_A"]
+
+
+def test_paris_family_after_first_batch_remains_reachable_and_is_globally_ranked():
+    families = [CategoryCandidate(f"FAM_{index:03}", f"Family {index:03}") for index in range(500)]
+    families.append(CategoryCandidate("FAM_TARGET", "Alfombras"))
+    catalog = _ParisCatalog(families, {
+        "FAM_TARGET": CategoryTreeResult("FAM_TARGET", (
+            CategoryTreeNode("CAT_TARGET", "Alfombra de baño", "Hogar / Alfombra de baño", True),
+        )),
+    })
+    ai = _Ai(
+        proposal={"recommended_category_id": "candidate_1", "reason": "官方leaf路径与商品用途相符。", "uncertainties": []},
+        family_choice=lambda batch: ["FAM_TARGET"] if any(item["family_id"] == "FAM_TARGET" for item in batch) else [],
+    )
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="felpudo",
+    )
+    assert len(catalog.calls) == 1 and catalog.calls[0][1] == ""
+    assert result["family_selection"]["selected_family_ids"] == ["FAM_TARGET"]
+    assert result["recommendation"]["recommended_family_id"] == "FAM_TARGET"
+    assert [call[1] for call in catalog.tree_calls] == ["FAM_TARGET"]
+    assert [entry["family_count"] for entry in result["family_selection_batches"]] == [500, 1, 1]
+    assert len(ai.calls) == 4  # two batch selectors, one global rank, one leaf recommendation
 
 
 def test_paris_returns_null_without_ai_when_official_tree_has_no_verified_selectable_path():
