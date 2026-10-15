@@ -65,6 +65,8 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategorySearchResult,
+    CategoryTreeResult,
+    ParisPricingOptionsResult,
     ListingStatusResult,
     SizeGridResult,
 )
@@ -339,6 +341,59 @@ class ChannelReadServices:
         """web ``ChannelCatalogService`` 结构兼容入口；语义与 ``get_attribute_schema``
         相同（每次恰调用一次 Adapter，失败转稳定 ``CommerceOpsError``）。"""
         return self.get_attribute_schema(account, category_id)
+
+    def pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+        """按账号读取官方价格类型和店铺价格标识。"""
+        result = self._paris_catalog_read(account, None, "get_pricing_options")
+        if not isinstance(result, ParisPricingOptionsResult):
+            raise InvalidStateError(
+                "channel pricing query returned an invalid result",
+                details={"field": "paris_pricing", "reason": "invalid_result"},
+            )
+        return result
+
+    def category_tree(
+        self, account: ChannelAccount, family_id: str
+    ) -> CategoryTreeResult:
+        """读取 Paris 家族下的真实类目树；不回退为家族 ID。"""
+        result = self._paris_catalog_read(account, family_id, "get_category_tree")
+        if not isinstance(result, CategoryTreeResult) or result.family_id != family_id:
+            raise InvalidStateError(
+                "channel category tree returned an invalid result",
+                details={"field": "family_id", "reason": "invalid_result"},
+            )
+        return result
+
+    def variant_attribute_schema(
+        self, account: ChannelAccount, family_id: str
+    ) -> AttributeSchemaResult:
+        """变体属性与商品属性分开读取，保留平台作用域。"""
+        result = self._paris_catalog_read(account, family_id, "get_variant_attribute_schema")
+        if not isinstance(result, AttributeSchemaResult) or result.category_id != family_id:
+            raise InvalidStateError(
+                "channel variant schema returned an invalid result",
+                details={"field": "family_id", "reason": "invalid_result"},
+            )
+        return result
+
+    def _paris_catalog_read(self, account: ChannelAccount, family_id: str | None, method_name: str):
+        if account.channel is not Channel.PARIS:
+            raise ConfigurationError(
+                "the selected channel does not expose Paris classification",
+                details={"field": "channel", "reason": "unsupported"},
+            )
+        method = getattr(self._bridge_for(account.channel), method_name, None)
+        if not callable(method):
+            raise ConfigurationError(
+                "the selected channel does not expose this classification query",
+                details={"field": "category", "reason": "unsupported"},
+            )
+        try:
+            return method(account) if family_id is None else method(account, family_id)
+        except ChannelBridgeError as exc:
+            raise _catalog_error(exc.channel_error) from exc
+        except ChannelBridgeTransportError as exc:
+            raise _catalog_transport_error() from exc
 
     def size_grid_schema(
         self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None

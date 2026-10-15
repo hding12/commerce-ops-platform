@@ -1321,3 +1321,96 @@ def test_query_alias_still_enforces_request_identity_guards() -> None:
         service.query(make_account(), listing)
     assert excinfo.value.details == {"field": "listing", "reason": "channel_mismatch"}
     assert adapter.calls == [] and store.put_calls == [] and store.get_calls == []
+
+
+class FakeParisCatalogAdapter(FakeReadAdapter):
+    def get_category_tree(self, account, family_id):
+        return self._ok("get_category_tree", (account, family_id))
+
+    def get_variant_attribute_schema(self, account, family_id):
+        return self._ok("get_variant_attribute_schema", (account, family_id))
+
+    def get_pricing_options(self, account):
+        return self._ok("get_pricing_options", (account,))
+
+
+def paris_catalog_fixture():
+    docs = _read_docs()
+    docs.update({
+        "get_category_tree": {"family_id": "family-test", "categories": [
+            {"category_id": "category-test", "name": "Alfombras", "path": "Hogar > Alfombras",
+             "is_selectable": True}], "retrieved_at": _TS},
+        "get_variant_attribute_schema": {"category_id": "family-test", "attributes": [], "retrieved_at": _TS},
+        "get_pricing_options": {"stores": [{"id": "store-test", "name": "Paris"}],
+            "price_types": [{"id": "price-test", "name": "Normal"}], "retrieved_at": _TS},
+    })
+    adapter = FakeParisCatalogAdapter(docs)
+    service = make_service({Channel.PARIS: make_bridge(adapter, Channel.PARIS)})
+    return service, adapter, docs
+
+
+@pytest.mark.parametrize("method", ["category_tree", "variant_attribute_schema", "pricing_options"])
+def test_paris_catalog_reads_use_account_and_never_write(method):
+    service, adapter, _ = paris_catalog_fixture()
+    account = make_account(Channel.PARIS, "paris-test")
+    args = (account,) if method == "pricing_options" else (account, "family-test")
+    result = getattr(service, method)(*args)
+    assert result.retrieved_at == _AWARE
+    assert len(adapter.calls) == 1
+    assert adapter.calls[0][1] == args
+
+
+@pytest.mark.parametrize("method", ["category_tree", "variant_attribute_schema", "pricing_options"])
+def test_paris_catalog_rejects_other_channel_before_adapter(method):
+    service, adapter, _ = paris_catalog_fixture()
+    args = (make_account(),) if method == "pricing_options" else (make_account(), "family-test")
+    with pytest.raises(ConfigurationError):
+        getattr(service, method)(*args)
+    assert adapter.calls == []
+
+
+@pytest.mark.parametrize("method,remote,field", [
+    ("category_tree", "get_category_tree", "family_id"),
+    ("variant_attribute_schema", "get_variant_attribute_schema", "category_id"),
+])
+def test_paris_catalog_rejects_family_drift(method, remote, field):
+    service, adapter, docs = paris_catalog_fixture()
+    docs[remote][field] = "wrong-family"
+    with pytest.raises(InvalidStateError):
+        getattr(service, method)(make_account(Channel.PARIS, "paris-test"), "family-test")
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["categories", "variant_attributes", "pricing"])
+def test_paris_catalog_api_uses_shared_gates_and_real_read_service(operation):
+    from types import SimpleNamespace
+    import json
+    from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+    from commerce_ops.application.contracts.errors import PermissionDeniedError
+    from commerce_ops.web.api.channel import _execute_paris_catalog_read, _execute_paris_pricing_options
+    service, adapter, _ = paris_catalog_fixture()
+    account = make_account(Channel.PARIS, "paris-test")
+    queries = []
+    def get_account(ctx, key):
+        queries.append(key)
+        return account
+    query = SimpleNamespace(get_account=get_account)
+    def run(ctx, catalog=service):
+        kwargs = dict(channel_account_key="paris-test", ctx=ctx)
+        if operation == "pricing":
+            return _execute_paris_pricing_options(query, catalog, **kwargs)
+        return _execute_paris_catalog_read(query, catalog, family_id="family-test", operation=operation, **kwargs)
+    with pytest.raises(PermissionDeniedError):
+        run(ExecutionContext(actor="viewer", source=Source.WEB, capabilities=frozenset({Capability.READ})))
+    assert not queries and not adapter.calls
+    ctx = ExecutionContext(actor="viewer", source=Source.WEB,
+                           capabilities=frozenset({Capability.READ, Capability.CHANNEL_SYNC}))
+    response = run(ctx)
+    assert response.status_code == 200
+    assert "data" in json.loads(response.body)
+    with pytest.raises(ConfigurationError) as caught:
+        run(ctx, SimpleNamespace())
+    assert caught.value.details["reason"] == "unsupported"
+    account = make_account()
+    with pytest.raises(InvalidArgumentError):
+        run(ctx)

@@ -746,3 +746,45 @@ def test_construction_rejects_non_conforming_dependencies(overrides: dict[str, A
     kwargs.update(overrides)
     with pytest.raises(InvalidArgumentError):
         ChannelOptionalAttributeService(**kwargs)
+
+
+class ParisScopedCatalog(FakeCatalog):
+    def __init__(self, *, overlap=False):
+        super().__init__(category_id="family-test", attributes=(
+            CategoryAttribute(attribute_id="material-test", name="Material", required=None),))
+        self.overlap = overlap
+
+    def variant_attribute_schema(self, account, category_id):
+        return AttributeSchemaResult(category_id=category_id, retrieved_at=T0, attributes=(
+            CategoryAttribute(attribute_id="material-test" if self.overlap else "color-test",
+                              name="Color", required=None, allow_variations=True),))
+
+
+def test_paris_ai_schema_combines_real_scopes_without_calling_model():
+    harness = Harness(catalog=ParisScopedCatalog())
+    schema = harness.service._suggestion_schema(_account(channel=Channel.PARIS), "family-test")
+    assert [(a.attribute_id, a.allow_variations) for a in schema.attributes] == [
+        ("material-test", False), ("color-test", True)]
+    assert harness.provider.calls == []
+
+
+def test_paris_ai_schema_rejects_ambiguous_scopes():
+    harness = Harness(catalog=ParisScopedCatalog(overlap=True))
+    with pytest.raises(InvalidStateError) as caught:
+        harness.service._suggestion_schema(_account(channel=Channel.PARIS), "family-test")
+    assert caught.value.details["reason"] == "ambiguous_scope"
+    assert harness.provider.calls == []
+
+
+def test_official_names_help_ai_but_price_fields_are_excluded():
+    from commerce_ops.application.channel.optional_attributes import (
+        _optional_candidates, _request_attribute_metadata,
+    )
+    material = CategoryAttribute(attribute_id="uuid-material", name="Material", required=None)
+    price = CategoryAttribute(attribute_id="uuid-price", name="Precio de venta", required=None)
+    schema = AttributeSchemaResult(category_id="family-test", retrieved_at=T0,
+                                   attributes=(material, price))
+    assert _optional_candidates(schema, "family-test") == (material,)
+    row = _request_attribute_metadata(material, include_required=True)
+    assert row["name"] == "Material"
+    assert row["required"] is None

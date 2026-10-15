@@ -44,7 +44,7 @@ from commerce_ops.application.channel._common import (
     clean_optional_free_text,
     clean_optional_identity_token,
 )
-from commerce_ops.application.channel.accounts import ChannelAccount
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
     evidence_conflicts, parse_advisory_output,
@@ -249,6 +249,16 @@ def _unsupported_reason(attribute: CategoryAttribute) -> str:
     return "schema_mismatch"
 
 
+def _is_decision_attribute(attribute: CategoryAttribute) -> bool:
+    if is_decision_or_sensitive_key(attribute.attribute_id):
+        return True
+    name = attribute.name
+    if name is None:
+        return False
+    return is_decision_or_sensitive_key(name) or bool(
+        set(_key_words(name)) & {"precio", "precios", "costo", "coste", "inventario", "existencias"})
+
+
 def _request_attribute_metadata(attribute: CategoryAttribute, *, include_required: bool) -> dict[str, Any]:
     row: dict[str, Any] = {
         "attribute_id": attribute.attribute_id,
@@ -256,6 +266,10 @@ def _request_attribute_metadata(attribute: CategoryAttribute, *, include_require
         "allow_custom_value": attribute.allow_custom_value,
         "domain": list(attribute.domain) if attribute.domain is not None else None,
     }
+    if attribute.name is not None:
+        row["name"] = attribute.name
+    if attribute.value_labels is not None:
+        row["value_labels"] = [item.to_public() for item in attribute.value_labels]
     if include_required:
         row["required"] = attribute.required
         row["conditional_required"] = attribute.conditional_required
@@ -405,7 +419,7 @@ def _optional_candidates(
             continue
         if include_required_product_attributes and attribute.attribute_id == "BRAND":
             continue
-        if is_decision_or_sensitive_key(attribute.attribute_id):
+        if _is_decision_attribute(attribute):
             continue
         candidates.append(attribute)
     return tuple(candidates)
@@ -426,7 +440,7 @@ def _variant_candidates(
         seen.add(attribute.attribute_id)
         if not attribute.allow_variations or attribute.read_only:
             continue
-        if is_decision_or_sensitive_key(attribute.attribute_id):
+        if _is_decision_attribute(attribute):
             continue
         candidates.append(attribute)
     return tuple(candidates)
@@ -564,6 +578,23 @@ class ChannelOptionalAttributeService:
 
     # ------------------------------------------------------------ 入口
 
+    def _suggestion_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
+        schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
+        if account.channel is not Channel.PARIS:
+            return schema
+        method = getattr(self._catalog, "variant_attribute_schema", None)
+        if not callable(method):
+            raise _state("catalog", "unsupported", "Paris variant attribute queries are not configured")
+        variants = self._call(method, account, category_id, field="catalog")
+        if not isinstance(schema, AttributeSchemaResult) or not isinstance(variants, AttributeSchemaResult) \
+                or schema.category_id != category_id or variants.category_id != category_id:
+            raise _state("catalog", "category_mismatch", "Paris schemas do not match the selected family")
+        if {item.attribute_id for item in schema.attributes} & {item.attribute_id for item in variants.attributes}:
+            raise _state("catalog", "ambiguous_scope", "Paris attribute scopes overlap and require review")
+        return AttributeSchemaResult(category_id=category_id,
+                                     attributes=schema.attributes + variants.attributes,
+                                     retrieved_at=min(schema.retrieved_at, variants.retrieved_at))
+
     def suggest(
         self, account: ChannelAccount, context: ExecutionContext, *,
         product_key: object, source_revision_id: object, category_id: object,
@@ -605,7 +636,7 @@ class ChannelOptionalAttributeService:
         if hero_ref is not None and snapshot.hero_version_id != hero_ref:
             raise _state("inputs", "hero_version_drift",
                          "the projected hero version does not match the requested version")
-        schema = self._call(self._catalog.attribute_schema, account, category, field="catalog")
+        schema = self._suggestion_schema(account, category)
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result",
                          "the official attribute schema service returned an invalid value")
@@ -958,7 +989,7 @@ class ChannelOptionalAttributeService:
         else:
             return {"mode": "vision", "source_revision_id": revision,
                     "evidence_preview_id": "", "claims": [], "excluded_count": 0}
-        schema = self._call(self._catalog.attribute_schema, account, category, field="catalog")
+        schema = self._suggestion_schema(account, category)
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
         issued_at = int(self._clock().timestamp())
@@ -1038,7 +1069,7 @@ class ChannelOptionalAttributeService:
             else:
                 raise _invalid("evidence_preview_id", "evidence_preview_unsupported", "this profile does not support source evidence")
         if schema is None:
-            schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
+            schema = self._suggestion_schema(account, category_id)
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
         preview = self._make_evidence_preview(
@@ -1111,7 +1142,7 @@ class ChannelOptionalAttributeService:
         else:
             snapshot = self._load_text_snapshot(context, product_key=product_key,
                                                 source_revision_id=source_revision_id)
-        schema = self._call(self._catalog.attribute_schema, account, category_id, field="catalog")
+        schema = self._suggestion_schema(account, category_id)
         if not isinstance(schema, AttributeSchemaResult):
             raise _state("catalog", "invalid_result", "the official attribute schema service returned an invalid value")
         candidates = _optional_candidates(
