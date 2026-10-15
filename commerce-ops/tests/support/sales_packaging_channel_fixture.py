@@ -313,7 +313,6 @@ def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool 
         media_services=composition.media_bundle(),
         sales_packaging=packagings,
     )
-    app = channel_fixture.demo_identity_app(app, actor=actor)
     if read_delay_seconds > 0:
         @app.middleware("http")
         async def delay_account_dependent_reads(request, call_next):
@@ -321,6 +320,7 @@ def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool 
             if path.endswith("/check") or "/publish-context/" in path:
                 await asyncio.sleep(read_delay_seconds)
             return await call_next(request)
+    app = channel_fixture.demo_identity_app(app, actor=actor)
     return composition, app
 
 

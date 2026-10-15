@@ -24,7 +24,7 @@ test("packaging can be selected while published context is pending; next remains
   let resolvePrefill;
   const body = extractFunction("loadPublishedContextForSelection", "\n  function populateProductSelect(");
   const load = new Function(
-    "state", "publishingContextRequest", "productSelectionRequest", "CHANNEL_API", "apiFetch", "requireObject",
+    "state", "publishContextLoadRequest", "productSelectionRequest", "CHANNEL_API", "apiFetch", "requireObject",
     "paintPublishedContext", "resolvePublishedContext", "selectCategory", "restoreExplicitSizeGrid",
     "clearResolvedSchemaSizeNotice", "setNotice", "requestAiSuggestion", "paintSteps",
     `${body}; return loadPublishedContextForSelection;`,
@@ -69,5 +69,109 @@ test("only a successfully applied matching packaging source skips automatic attr
   assert.equal(check(state, () => [sourceRow])(), true, "successful matching packaging prefill can skip automatic AI");
   state.historicalPrefill = null;
   assert.equal(check(state, () => [sourceRow])(), false, "a merely available historical source is not enough");
+});
+
+test("published context renders safely before an account is selected", () => {
+  const start = source.indexOf("  function paintPublishedContext()");
+  const end = source.indexOf("\n  function clearPublishedPrefill(", start);
+  assert.ok(start >= 0 && end > start, "could not locate paintPublishedContext");
+  const host = { children: [], append(node) { this.children.push(node); } };
+  const state = { targetAccountKey: "", publishContext: null, publishContextReady: false };
+  const body = source.slice(start, end);
+  const paint = new Function(
+    "state", "$", "clearNode", "el", "publishedSources", "lifecycleZh", "selectPublishedPrefillSource",
+    `${body}; return paintPublishedContext;`,
+  )(
+    state,
+    (id) => id === "plan-published-context" ? host : null,
+    (node) => { node.children = []; },
+    (tag, props) => ({ tag, ...props }),
+    () => [],
+    (value) => value,
+    () => null,
+  );
+
+  assert.doesNotThrow(paint);
+  assert.match(host.children[0].text, /选择店铺后查看/);
+  assert.doesNotMatch(host.children[0].text, /已有 0 个/);
+});
+
+test("packaging change during real context prefill supersedes stale resolution and releases next/save", async () => {
+  const state = {
+    accountCheckReady: true, productLoaded: true, targetProductKey: "product-a", targetAccountKey: "account-a",
+    targetAccount: { channel_account_key: "account-a" }, packagingId: "package-old",
+    packagings: [{ packaging_id: "package-new", units_per_sale: 3 }], publishContext: null,
+    publishContextReady: false, contentEditVersion: 0, pendingGridRestore: false, planView: null,
+    category: null, publishingSourceId: "", publishingSourceExplicit: false, historicalPrefill: null,
+    step: 1, planId: "",
+  };
+  const resolverStart = source.indexOf("  async function resolvePublishedContext(");
+  const resolverEnd = source.indexOf("\n  async function applyPublishedSource(", resolverStart);
+  const loaderStart = source.indexOf("  async function loadPublishedContextForSelection(");
+  const loaderEnd = source.indexOf("\n  function populateProductSelect(", loaderStart);
+  const packagingStart = source.indexOf("  function onPackagingChanged(");
+  const packagingEnd = source.indexOf("\n  async function onAccountSelected(", packagingStart);
+  const sourceRow = { plan: { plan_id: "plan-a", content: { category_id: "category-a" } } };
+  const io = { resolveFetch: null, releaseFirstCategoryLoad: null, categoryLoads: 0, apiCalls: 0 };
+  const bindings = new Function(
+    "state", "io", "CHANNEL_API", "apiFetch", "requireObject", "paintPublishedContext", "publishedSources",
+    "publishedCategoryIds", "selectPublishedPrefillSource", "selectCategory", "applyPublishedSource",
+    "setNotice", "syncSelectionsFromContent", "invalidateOptionalAi", "clearPublishedPrefill",
+    "applyPackagingSelection", "refreshPackagingTextPreview", "paintSteps", "restoreExplicitSizeGrid",
+    "clearResolvedSchemaSizeNotice", "requestAiSuggestion",
+    `let publishingContextRequest = 0;
+     let publishContextLoadRequest = 0;
+     const productSelectionRequest = 7;
+     ${source.slice(resolverStart, resolverEnd)}
+     ${source.slice(loaderStart, loaderEnd)}
+     ${source.slice(packagingStart, packagingEnd)}
+     return {loadPublishedContextForSelection, onPackagingChanged};`,
+  )(
+    state, io, { publishContext: () => "/context" },
+    () => { io.apiCalls++; return new Promise((resolve) => { io.resolveFetch = resolve; }); },
+    (payload) => payload, () => {}, () => [sourceRow], () => ["category-a"], () => sourceRow,
+    async (category) => {
+      state.category = category;
+      if (++io.categoryLoads === 1) await new Promise((resolve) => { io.releaseFirstCategoryLoad = resolve; });
+    },
+    async () => { state.historicalPrefill = { title: "prefilled" }; },
+    () => {}, // setNotice
+    () => {}, // syncSelectionsFromContent
+    () => {}, // invalidateOptionalAi
+    () => { state.historicalPrefill = null; }, // clearPublishedPrefill
+    (packaging) => { state.packagingId = packaging?.packaging_id || null; },
+    () => {}, // refreshPackagingTextPreview
+    () => {}, // paintSteps
+    async () => {}, // restoreExplicitSizeGrid
+    () => {}, // clearResolvedSchemaSizeNotice
+    async () => {}, // requestAiSuggestion
+  );
+  const firstLoad = bindings.loadPublishedContextForSelection(7);
+  io.resolveFetch({ listings: [], sources: [sourceRow] });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(typeof io.releaseFirstCategoryLoad, "function", "the real resolver is waiting on category schema");
+  assert.equal(state.publishContextReady, false);
+
+  const stepStart = source.indexOf("  function currentStepIssue()");
+  const stepEnd = source.indexOf("\n  function ensureContentPainted", stepStart);
+  const currentStepIssue = new Function("state", `${source.slice(stepStart, stepEnd)}; return currentStepIssue;`)(state);
+  assert.match(currentStepIssue(), /正在读取该账号的已发布资料/);
+  const draftStart = source.indexOf("  async function ensureDraft()");
+  const draftEnd = source.indexOf("\n  function applySavedPlanContent", draftStart);
+  const ensureDraft = new Function("state", "currentStepIssue", `${source.slice(draftStart, draftEnd)}; return ensureDraft;`)(
+    state, currentStepIssue,
+  );
+  await assert.rejects(ensureDraft(), /正在读取该账号的已发布资料/);
+
+  bindings.onPackagingChanged("package-new");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(state.packagingId, "package-new");
+  assert.equal(io.apiCalls, 1, "the pending context payload is reused for the new package selection");
+  assert.equal(state.publishContextReady, true, "the latest package resolution releases progression");
+  assert.equal(currentStepIssue(), "");
+  io.releaseFirstCategoryLoad();
+  await firstLoad;
+  assert.equal(state.publishContextReady, true, "the stale category response cannot close the gate again");
 });
 
