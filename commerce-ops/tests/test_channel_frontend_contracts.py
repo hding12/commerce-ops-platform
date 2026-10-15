@@ -1130,17 +1130,18 @@ assert.deepEqual(m.initializeDefaultMemberSelection({selected:[],options,initial
 
 const schema=[{attribute_id:'MATERIAL',domain:['Microfibra','Algodón'],allow_custom_value:false},
   {attribute_id:'MAIN_MATERIAL',domain:['Microfibra'],allow_custom_value:false},
+  {attribute_id:'COMPOSITION',domain:['Algodón'],allow_custom_value:true},
   {attribute_id:'MODEL_YEAR',domain:['2025'],allow_custom_value:true},
   {attribute_id:'MEASURE',value_type:'number_unit',domain:['82 cm'],allow_custom_value:false,value_max_length:32}];
 const filled=m.prefillChannelAttributes({schema,existing:{},auto:[],facts:{material:'microfibra',model_year:'2026'},mode:'one_listing_per_sku'});
 assert.equal(filled.values.MATERIAL,'Microfibra','material facts map to the official canonical value');
 assert.equal(filled.values.MAIN_MATERIAL,'Microfibra','known official material aliases do not block legal values');
-assert.equal(Object.hasOwn(filled.values,'COMPOSITION'),false,'composition is not inferred from an unrelated material fact');
+assert.equal(filled.values.COMPOSITION,'','composition is not inferred from an unrelated material fact');
 assert.equal(filled.values.MODEL_YEAR,'2026','official allow_custom_value permits an out-of-domain fact');
-assert.equal(m.attributeUsesEditableText(schema[2]),true,'allow_custom_value keeps a domain-backed attribute editable');
-assert.equal(m.attributeUsesEditableText(schema[3]),false,'official allow_custom_value=false remains authoritative for number_unit');
-assert.equal(m.attributeUsesEditableText({...schema[3],allow_custom_value:true}),true,'an explicitly custom number_unit remains editable');
-assert.equal(m.attributeTextMaxLength(schema[3]),32,'official maximum length is honored');
+assert.equal(m.attributeUsesEditableText(schema[3]),true,'allow_custom_value keeps a domain-backed attribute editable');
+assert.equal(m.attributeUsesEditableText(schema[4]),false,'official allow_custom_value=false remains authoritative for number_unit');
+assert.equal(m.attributeUsesEditableText({...schema[4],allow_custom_value:true}),true,'an explicitly custom number_unit remains editable');
+assert.equal(m.attributeTextMaxLength(schema[4]),32,'official maximum length is honored');
 assert.equal(m.attributeTextMaxLength({value_max_length:5000}),2000,'UI length limits stay within its existing safety cap');
 assert.equal(m.attributeLabelText({attribute_id:'PATTERN_NAME',name:'Patrón'}),'Patrón PATTERN_NAME（可选）',
   'unknown semantic IDs use the official name and ID');
