@@ -39,6 +39,8 @@
 from __future__ import annotations
 
 import json
+import random
+import time
 import unicodedata
 import uuid
 from enum import Enum
@@ -233,7 +235,7 @@ def extract_error_identifier(body_bytes: bytes) -> str | None:
 
 
 class MeliClient:
-    """Meli REST 薄客户端（注入传输与 token provider；无自动重试）。"""
+    """Meli REST client; only the explicit item-validation 429 path retries."""
 
     def __init__(
         self,
@@ -264,14 +266,32 @@ class MeliClient:
         return doc
 
     def validate_item(self, *, credential_ref: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Run Mercado's pre-publish item validation without creating an item."""
+        """Run Mercado's pre-publish validator; only explicit 429s are retried."""
+        retry_attempts = 0
+        retry_delays = (1.0, 2.0, 4.0)
+        retry_wait_budget = 8.0
+        request_payload = dict(payload)
         try:
-            doc = self._request_json(
-                "POST", "/items/validate", auth_required=True,
-                credential_ref=credential_ref, body_doc=dict(payload), allow_empty_204=True,
-            )
+            while True:
+                try:
+                    doc = self._request_json(
+                        "POST", "/items/validate", auth_required=True,
+                        credential_ref=credential_ref, body_doc=request_payload,
+                        allow_empty_204=True,
+                    )
+                    break
+                except HttpFailure as exc:
+                    if exc.status != 429 or retry_attempts >= len(retry_delays):
+                        return self._validation_http_failure(exc, retry_attempts)
+                    delay = retry_delays[retry_attempts] + random.uniform(0.0, 0.25)
+                    if delay > retry_wait_budget:
+                        return self._validation_http_failure(exc, retry_attempts)
+                    time.sleep(delay)
+                    retry_wait_budget -= delay
+                    retry_attempts += 1
             if doc is None:  # this endpoint's documented 204 No Content success only
-                return {"ok": True, "warnings": [], "http_status": 204}
+                return {"ok": True, "warnings": [], "http_status": 204,
+                        "retry_attempts": retry_attempts}
             if not isinstance(doc, dict):
                 raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "validation response was not an object")
             if doc.get("error") or doc.get("cause"):
@@ -287,36 +307,39 @@ class MeliClient:
                     if identifier is not None:
                         failure["identifier"] = identifier
                     return failure
-            return {"ok": True, "warnings": []}
+            return {"ok": True, "warnings": [], "retry_attempts": retry_attempts}
         except HttpFailure as exc:
-            failure = {
-                "ok": False,
-                "http_status": exc.status,
-                "exception_type": "HttpFailure",
-                "cause_codes": list(extract_error_cause_codes(exc.body_bytes)),
-            }
-            identifier = extract_error_identifier(exc.body_bytes)
-            if identifier is not None:
-                failure["identifier"] = identifier
-            if exc.status != 400:
-                return failure
-            parsed = _decoded_error_document(exc.body_bytes)
-            causes = parsed.get("cause") if isinstance(parsed, dict) else None
-            if not isinstance(causes, list) or not causes:
-                return failure
-            codes: list[str] = []
-            for cause in causes:
-                if not isinstance(cause, dict) or cause.get("type") != "warning":
-                    return failure
-                code = cause.get("code")
-                if not isinstance(code, str) or not is_identifier_shaped(code.strip()):
-                    return failure
-                codes.append(code.strip())
-            return {"ok": True, "warnings": codes[:8], "http_status": 400,
-                    "exception_type": "HttpFailure"}
+            return self._validation_http_failure(exc, retry_attempts)
         except TransportFailure as exc:
             return {"ok": False, "reason": exc.reason.value,
-                    "exception_type": "TransportFailure"}
+                    "exception_type": "TransportFailure", "retry_attempts": retry_attempts}
+
+    @staticmethod
+    def _validation_http_failure(exc: HttpFailure, retry_attempts: int) -> dict[str, Any]:
+        failure: dict[str, Any] = {
+            "ok": False, "http_status": exc.status, "exception_type": "HttpFailure",
+            "cause_codes": list(extract_error_cause_codes(exc.body_bytes)),
+            "retry_attempts": retry_attempts,
+        }
+        identifier = extract_error_identifier(exc.body_bytes)
+        if identifier is not None:
+            failure["identifier"] = identifier
+        if exc.status != 400:
+            return failure
+        parsed = _decoded_error_document(exc.body_bytes)
+        causes = parsed.get("cause") if isinstance(parsed, dict) else None
+        if not isinstance(causes, list) or not causes:
+            return failure
+        codes: list[str] = []
+        for cause in causes:
+            if not isinstance(cause, dict) or cause.get("type") != "warning":
+                return failure
+            code = cause.get("code")
+            if not isinstance(code, str) or not is_identifier_shaped(code.strip()):
+                return failure
+            codes.append(code.strip())
+        return {"ok": True, "warnings": codes[:8], "http_status": 400,
+                "exception_type": "HttpFailure", "retry_attempts": retry_attempts}
 
     def search_categories(self, search_term: str) -> list[dict[str, Any]]:
         from urllib.parse import quote

@@ -2651,10 +2651,36 @@ export function officialValidationMessage(payload) {
   const error = payload && payload.error;
   const details = error && error.details;
   if (!details || details.reason !== "official_validation_failed") return "";
-  const codes = (Array.isArray(details.cause_codes) ? details.cause_codes : [])
+  const failures = Array.isArray(details.validation_failures) ? details.validation_failures.slice(0, 8) : [];
+  const statusCodes = failures
+    .map((failure) => failure && failure.http_status)
+    .filter((status) => Number.isInteger(status) && status >= 100 && status <= 599);
+  if (Number.isInteger(details.http_status) && details.http_status >= 100 && details.http_status <= 599) {
+    statusCodes.push(details.http_status);
+  }
+  const skus = [...new Set(failures.flatMap((failure) => {
+    const values = [];
+    if (typeof failure?.internal_sku === "string") values.push(failure.internal_sku);
+    if (Array.isArray(failure?.internal_skus)) values.push(...failure.internal_skus);
+    return values.filter((sku) => typeof sku === "string" && sku.length > 0 && sku.length <= 80
+      && !/[\u0000-\u001f\u007f]/.test(sku));
+  }))].slice(0, 3);
+  const skuLabel = skus.length ? `（SKU：${skus.join("、")}）` : "";
+  const failureCodes = failures.flatMap((failure) => Array.isArray(failure?.cause_codes) ? failure.cause_codes : []);
+  const codes = [...(Array.isArray(details.cause_codes) ? details.cause_codes : []), ...failureCodes]
     .filter((code) => typeof code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,159}$/.test(code))
+    .filter((code, index, all) => all.indexOf(code) === index)
     .slice(0, 8);
-  return `官方发布前校验未通过${codes.length ? "：" + codes.join("、") : "，请检查账号与类目配置"}。尚未创建发布任务，请修正后再确认。`;
+  if (statusCodes.includes(429)) {
+    return `官方校验触发请求限流，系统已等待并重试但仍未通过${skuLabel}。尚未创建发布任务，请稍后再次确认，无需修改账号或类目。`;
+  }
+  if (statusCodes.includes(403)) {
+    return `官方校验未获账号授权${skuLabel}。尚未创建发布任务，请检查该店铺的授权状态后再确认。`;
+  }
+  if (failures.some((failure) => failure?.reason === "timeout")) {
+    return `官方校验暂不可用${skuLabel}。尚未创建发布任务，请稍后重试。`;
+  }
+  return `官方发布前校验未通过${codes.length ? "：" + codes.join("、") : ""}${skuLabel}。尚未创建发布任务。${codes.length ? "请依据诊断码核对对应字段后再确认。" : "当前没有可识别的字段诊断码，请稍后核对后重试。"}`;
 }
 
 async function apiFetch(path, { method = "GET", body, idempotency } = {}) {

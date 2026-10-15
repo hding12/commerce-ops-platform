@@ -103,6 +103,27 @@ other:m.officialValidationMessage({error:{details:{reason:'other',cause_codes:['
     assert result['other'] == ''
 
 
+def test_official_validation_message_explains_rate_limit_authorization_and_timeout(tmp_path):
+    src = JS.read_text()
+    helper = src[src.index('export function officialValidationMessage'):src.index('\nasync function apiFetch')]
+    helper = helper.replace('export function', 'function')
+    result = run_js(tmp_path, helper + '''
+console.log(JSON.stringify({
+rate:officialValidationMessage({error:{message:'raw secret',details:{reason:'official_validation_failed',validation_failures:[{internal_sku:'sku-a',http_status:429,cause_codes:[]}]}}}),
+forbidden:officialValidationMessage({error:{details:{reason:'official_validation_failed',validation_failures:[{internal_sku:'sku-b',http_status:403}]}}}),
+timeout:officialValidationMessage({error:{details:{reason:'official_validation_failed',validation_failures:[{internal_sku:'sku-c',reason:'timeout'}]}}})}));
+''')
+    assert '429' in result['rate'] or '限流' in result['rate']
+    assert 'SKU：sku-a' in result['rate']
+    assert '稍后再次确认' in result['rate']
+    assert '无需修改账号或类目' in result['rate']
+    assert '账号授权' in result['forbidden']
+    assert 'sku-b' in result['forbidden']
+    assert '暂不可用' in result['timeout']
+    assert 'sku-c' in result['timeout']
+    assert 'raw secret' not in result['rate']
+
+
 def test_plan_model_label_uses_frozen_capability(tmp_path):
     (tmp_path / 'channel.mjs').write_text(JS.read_text())
     result = run_js(tmp_path, """
