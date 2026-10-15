@@ -1204,6 +1204,46 @@ assert.equal(protectedPrefill.sources['SKU-A'].COLOR,'manual');
 assert.equal(protectedPrefill.sources['SKU-A'].SIZE,'ai');
 assert.equal(protectedPrefill.sources['SKU-A'].PATTERN_NAME,'ai');
 
+const userProductSchema=[
+  {attribute_id:'PATTERN_NAME',hierarchy:'CHILD_PK',allow_variations:false,domain:['Rayas','Lunares'],allow_custom_value:true},
+  {attribute_id:'LENGTH',hierarchy:'CHILD_DEPENDENT',allow_variations:false,value_type:'number_unit',allow_custom_value:true},
+  {attribute_id:'SALE_FORMAT',hierarchy:'CHILD_PK',allow_variations:false,domain:['Pack','Unidad'],allow_custom_value:false},
+  {attribute_id:'UNITS_PER_PACK',hierarchy:'CHILD_PK',allow_variations:false,value_type:'number_unit',allow_custom_value:true},
+  {attribute_id:'ITEM_FACT',hierarchy:'ITEM',allow_variations:false,allow_custom_value:true},
+];
+const userProductSelected=[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}];
+const userPrefill=m.prefillVariantAttributesFromDimensions({schema:userProductSchema,dims:['LENGTH'],selected:userProductSelected,
+  options:userProductSelected.map((item)=>({...item,dimensions:{LENGTH:'55 cm'}})),userProduct:true});
+assert.deepEqual(userPrefill.values,{'SKU-A':{LENGTH:'55 cm'},'SKU-B':{LENGTH:'55 cm'}},
+  'User Product CHILD_DEPENDENT dimensions prefill despite allow_variations=false');
+assert.deepEqual(m.prefillVariantAttributesFromDimensions({schema:userProductSchema,dims:['LENGTH'],selected:userProductSelected,
+  options:userProductSelected.map((item)=>({...item,dimensions:{LENGTH:'55 cm'}}))}).values,{},
+  'traditional mode does not use hierarchy-only dimension facts');
+const userPattern=m.mergeVariantAttributes({schema:userProductSchema,dims:['PATTERN_NAME'],selected:userProductSelected,
+  suggestions:{a:{PATTERN_NAME:'Rayas'},b:{PATTERN_NAME:'Lunares'}},userProduct:true});
+assert.deepEqual(userPattern.values,{'SKU-A':{PATTERN_NAME:'Rayas'},'SKU-B':{PATTERN_NAME:'Lunares'}},
+  'User Product CHILD_PK per-SKU AI suggestions apply even when allow_variations is false');
+assert.deepEqual(m.mergeVariantAttributes({schema:userProductSchema,dims:['PATTERN_NAME'],selected:userProductSelected,
+  suggestions:{a:{PATTERN_NAME:'Rayas'},b:{PATTERN_NAME:'Lunares'}}}).filled,[],
+  'legacy accounts do not gain User Product hierarchy dimensions');
+assert.deepEqual(m.unappliedVariantSuggestions({schema:userProductSchema,dims:['PATTERN_NAME'],selected:userProductSelected,
+  suggestions:{a:{PATTERN_NAME:'Rayas'},b:{PATTERN_NAME:'Lunares'}},userProduct:true}),[],
+  'valid User Product hierarchy suggestions are not left pending');
+const sharedLength=m.mergeSharedAttributeToVariants({attributeId:'LENGTH',value:'55 cm',source:'ai',selected:userProductSelected,
+  existing:{'SKU-A':{LENGTH:'old manual'},'SKU-B':{LENGTH:''}},
+  sources:{'SKU-A':{LENGTH:'manual'},'SKU-B':{LENGTH:'manual'}}});
+assert.deepEqual(sharedLength.values,{'SKU-A':{LENGTH:'old manual'},'SKU-B':{LENGTH:''}},
+  'shared product suggestions preserve manual SKU values and explicit clears');
+assert.deepEqual(sharedLength.conflicts.map((item)=>item.sku),['SKU-A','SKU-B'],
+  'a differing manual SKU value or explicit clear is surfaced for review');
+const packageRows=m.mergeSharedAttributeToVariants({attributeId:'UNITS_PER_PACK',value:'12',source:'packaging',
+  selected:userProductSelected,existing:{'SKU-A':{UNITS_PER_PACK:'99'},'SKU-B':{UNITS_PER_PACK:'4'}},
+  sources:{'SKU-A':{UNITS_PER_PACK:'ai'},'SKU-B':{UNITS_PER_PACK:'manual'}},authoritative:true});
+assert.deepEqual(packageRows.values,{'SKU-A':{UNITS_PER_PACK:'12'},'SKU-B':{UNITS_PER_PACK:'4'}},
+  'fixed packaging values replace model values but preserve conflicting manual SKU values');
+assert.deepEqual(packageRows.conflicts.map((item)=>item.sku),['SKU-B'],
+  'packaging/manual conflicts are reported rather than silently overwritten');
+
 const merged=m.mergeOptionalAttributes({schema:[schema[0],schema[2],schema[3]],suggestions:{
   MATERIAL:'microfibra',MODEL_YEAR:'2030',MEASURE:'83 cm'}});
 assert.deepEqual(merged.values,{MATERIAL:'Microfibra',MODEL_YEAR:'2030'},
@@ -1258,6 +1298,16 @@ assert.deepEqual([...m.duplicateColorSkus(patternRows,[{internal_sku:'A'},{inter
     assert "const editableText = attributeUsesEditableText(attr);" in src
     assert "const editableText = attributeUsesEditableText(schema);" in src
     assert "memberSelectionInitialized = true;" in src[src.index("  function fromPlanView("):src.index("  async function initResume(")]
+    request_body = src[src.index("  async function requestOptionalAttributes("):src.index("  //: 隐藏变体属性区")]
+    loading_index = request_body.index("const requestId = state.optionalAi.request;")
+    guarded_render_index = request_body.index("try {", loading_index)
+    assert request_body.index("paintCategoryAttributes($(\"category-attributes\"));", guarded_render_index) > guarded_render_index
+    assert request_body.index("applyVariantAiSuggestions();", guarded_render_index) > guarded_render_index
+    assert "for (const id of state.variationDims)" in request_body
+    assert "mergeSharedAttributeToVariants({" in request_body
+    unfilled_body = request_body[request_body.index("const unfilled = {};"):request_body.index("const filledProduct =")]
+    assert "state.variationDims.includes(attr.attribute_id)" in unfilled_body
+    assert "variantEligibleSet.has(attr)" not in unfilled_body
 
 
 def _code_only() -> str:

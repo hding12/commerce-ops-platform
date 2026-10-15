@@ -31,28 +31,50 @@ CATEGORY_ID = base.CATEGORY_ML
 ATTRIBUTE_SCHEMA = [
     {
         "attribute_id": "MATERIAL", "name": "Material", "required": False,
-        "allow_variations": False, "value_type": "string", "allow_custom_value": True,
+        "hierarchy": "ITEM", "allow_variations": False,
+        "value_type": "string", "allow_custom_value": True,
         "domain": ["Algodón", "Poliéster"],
     },
     {
         "attribute_id": "PATTERN_NAME", "name": "Patrón", "required": False,
-        "allow_variations": True, "value_type": "string", "allow_custom_value": True,
+        "hierarchy": "CHILD_PK", "allow_variations": False,
+        "value_type": "string", "allow_custom_value": True,
         "domain": ["Rayas", "Lunares"],
     },
     {
         "attribute_id": "LENGTH", "name": "Largo", "required": False,
-        "allow_variations": True, "value_type": "number_unit", "allow_custom_value": True,
+        "hierarchy": "CHILD_DEPENDENT", "allow_variations": False,
+        "value_type": "number_unit", "allow_custom_value": True,
+        "domain": None, "allowed_units": ["cm"], "default_unit": "cm", "value_max_length": 32,
+    },
+    {
+        "attribute_id": "WIDTH", "name": "Ancho", "required": False,
+        "hierarchy": "CHILD_DEPENDENT", "allow_variations": False,
+        "value_type": "number_unit", "allow_custom_value": True,
         "domain": None, "allowed_units": ["cm"], "default_unit": "cm", "value_max_length": 32,
     },
     {
         "attribute_id": "COLOR", "name": "Color", "required": True,
-        "allow_variations": True, "value_type": "string", "allow_custom_value": True,
+        "hierarchy": "CHILD_PK", "allow_variations": False,
+        "value_type": "string", "allow_custom_value": True,
         "domain": ["Rojo", "Azul", "Negro"],
     },
     {
         "attribute_id": "SIZE", "name": "Talla", "required": True,
-        "allow_variations": True, "value_type": "enum", "allow_custom_value": False,
+        "hierarchy": "CHILD_DEPENDENT", "allow_variations": False,
+        "value_type": "enum", "allow_custom_value": False,
         "domain": ["S", "M", "L"],
+    },
+    {
+        "attribute_id": "SALE_FORMAT", "name": "Formato de venta", "required": False,
+        "hierarchy": "CHILD_PK", "allow_variations": False,
+        "value_type": "string", "allow_custom_value": False, "domain": ["Pack", "Unidad"],
+    },
+    {
+        "attribute_id": "UNITS_PER_PACK", "name": "Unidades por pack", "required": False,
+        "hierarchy": "CHILD_PK", "allow_variations": False,
+        "value_type": "number_unit", "allow_custom_value": True,
+        "domain": None, "allowed_units": [], "default_unit": None, "value_max_length": 8,
     },
 ]
 
@@ -72,6 +94,12 @@ def build_app(*, port: int = 8886, actor: str = "peter") -> tuple[Any, base.Chan
     @app.middleware("http")
     async def synthetic_attribute_responses(request: Request, call_next):
         path = request.url.path
+        if request.method == "GET" and path.startswith("/api/v1/products/") and path.endswith("/sales-packagings"):
+            return JSONResponse({"data": {"items": [{
+                "packaging_id": "fixture-pack-12", "version": 1, "active": True,
+                "kind": "uniform", "units_per_sale": 12,
+                "internal_skus": [base.SKU_STD, base.SKU_ROJ], "hero_version_id": "",
+            }]}})
         if request.method == "GET" and path.endswith(f"/categories/{CATEGORY_ID}/attributes"):
             return JSONResponse({"data": {
                 "category_id": CATEGORY_ID,
@@ -88,13 +116,13 @@ def build_app(*, port: int = 8886, actor: str = "peter") -> tuple[Any, base.Chan
             }})
         if request.method == "POST" and path == "/api/v1/channel/ai/optional-attributes":
             return JSONResponse({"data": {
-                "attributes": {"MATERIAL": "Algodón"},
+                "attributes": {"SALE_FORMAT": "Unidad", "LENGTH": "55 cm", "WIDTH": "35 cm"},
                 "variant_attributes": {
-                    "STD": {"PATTERN_NAME": "Rayas", "COLOR": "Rojo rayas", "LENGTH": "82 cm"},
-                    "ROJ": {"PATTERN_NAME": "Lunares", "COLOR": "Rojo lunares", "LENGTH": "82 cm"},
+                    "STD": {"PATTERN_NAME": "Rayas", "COLOR": "Rojo rayas"},
+                    "ROJ": {"PATTERN_NAME": "Lunares", "COLOR": "Rojo lunares"},
                 },
                 "unfilled_attributes": {}, "unfilled_variant_attributes": {},
-                "review_required_attributes": ["MATERIAL", "LENGTH"],
+                "review_required_attributes": ["LENGTH", "WIDTH"],
                 "review_required_variant_attributes": {"STD": ["PATTERN_NAME"], "ROJ": ["PATTERN_NAME"]},
                 "prompt_revision": "fake-attribute-assist-v1",
                 "fixture_notice": "合成 fake AI 响应；未调用模型服务。",

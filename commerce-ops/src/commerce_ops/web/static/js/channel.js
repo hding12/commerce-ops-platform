@@ -1942,9 +1942,49 @@ export function packagingAttributeValues({ attributes = {}, sources = {}, unitsP
   return { values, sources: nextSources };
 }
 
+/** Copy a shared product value into selected SKU rows when the operator makes it a SKU dimension. */
+export function mergeSharedAttributeToVariants({
+  attributeId, value = "", source = "product", selected = [], existing = {}, sources = {},
+  authoritative = false,
+} = {}) {
+  const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
+  const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
+  const shared = typeof value === "string" ? value.trim() : "";
+  const conflicts = [];
+  const applied = [];
+  for (const item of Array.isArray(selected) ? selected : []) {
+    const sku = item?.internal_sku;
+    if (!sku) continue;
+    if (!shared && source !== "manual") continue;
+    const row = values[sku] || (values[sku] = {});
+    const sourceRow = nextSources[sku] || (nextSources[sku] = {});
+    const current = typeof row[attributeId] === "string" ? row[attributeId].trim() : "";
+    const currentSource = sourceRow[attributeId];
+    if (currentSource === "manual" || currentSource === "published_listing") {
+      if (current !== shared) conflicts.push({ sku, attributeId, value: current, suggested: shared });
+      continue;
+    }
+    if (current === shared && !(authoritative && currentSource !== source)) continue;
+    if (current && current !== shared && !(authoritative && ["ai", "product", "packaging", "product_style"].includes(currentSource))) {
+      conflicts.push({ sku, attributeId, value: current, suggested: shared });
+      continue;
+    }
+    if (current && current !== shared && !authoritative) {
+      conflicts.push({ sku, attributeId, value: current, suggested: shared });
+      continue;
+    }
+    if (shared) row[attributeId] = shared;
+    else delete row[attributeId];
+    sourceRow[attributeId] = source;
+    if (current !== shared) applied.push({ sku, attributeId, value: shared });
+    if (!Object.keys(row).length) delete values[sku];
+  }
+  return { values, sources: nextSources, conflicts, applied };
+}
+
 /** 将 SKU 的正式 dimensions 投影到已选官方变体维度；不从 SKU/variant_key 猜属性。 */
 export function prefillVariantAttributesFromDimensions({
-  schema = [], dims = [], selected = [], options = [], existing = {}, sources = {},
+  schema = [], dims = [], selected = [], options = [], existing = {}, sources = {}, userProduct = false,
 } = {}) {
   const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
@@ -1961,7 +2001,7 @@ export function prefillVariantAttributesFromDimensions({
     const sourceRow = nextSources[sku] || (nextSources[sku] = {});
     for (const id of Array.isArray(dims) ? dims : []) {
       const attr = byId.get(id);
-      if (!attr || attr.read_only === true || attr.allow_variations !== true || id === "SIZE_GRID_ROW_ID") continue;
+      if (!attr || attr.read_only === true || !variationCapableAttrs([attr], userProduct).length || id === "SIZE_GRID_ROW_ID") continue;
       const protectedSource = sourceRow[id];
       const current = typeof row[id] === "string" ? row[id].trim() : "";
       if (protectedSource === "manual" || protectedSource === "published_listing"
@@ -2019,7 +2059,7 @@ export function prefillVariantAttributesFromDimensions({
   return { values, sources: nextSources };
 }
 
-export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {} } = {}) {
+export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {}, userProduct = false } = {}) {
   const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const filled = [];
@@ -2031,7 +2071,7 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
     const sourceRow = nextSources[item.internal_sku] || (nextSources[item.internal_sku] = {});
     for (const id of Array.isArray(dims) ? dims : []) {
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
-      if (!attr || attr.read_only === true || !attr.allow_variations || !value || sourceRow[id] === "manual"
+      if (!attr || attr.read_only === true || !variationCapableAttrs([attr], userProduct).length || !value || sourceRow[id] === "manual"
           || (sourceRow[id] !== "ai" && (row[id] || "").trim()
             && !(id === "COLOR" && sourceRow[id] === "product" && attributeAllowsCustom(attr)))) continue;
       let acceptedValue = value;
@@ -2063,7 +2103,7 @@ export function optionalAttributeSummaryText({ source = "文本辅助", productC
 }
 
 /** 说明不能自动应用的逐 SKU 建议，调用方据此提示人工下一步。 */
-export function unappliedVariantSuggestions({ schema = [], dims = [], selected = [], options = [], suggestions = {} } = {}) {
+export function unappliedVariantSuggestions({ schema = [], dims = [], selected = [], options = [], suggestions = {}, userProduct = false } = {}) {
   const byId = new Map((Array.isArray(schema) ? schema : []).map((item) => [item.attribute_id, item]));
   const selectedKeys = new Set((Array.isArray(selected) ? selected : []).map((item) => item && item.variant_key).filter(Boolean));
   const skuByKey = new Map((Array.isArray(options) ? options : []).map((item) => [item && item.variant_key, item && item.internal_sku]));
@@ -2076,7 +2116,7 @@ export function unappliedVariantSuggestions({ schema = [], dims = [], selected =
       let reason;
       if (!selectedKeys.has(key)) reason = "sku_not_selected";
       else if (!Array.isArray(dims) || !dims.includes(id)) reason = "dimension_not_selected";
-      else if (!attr || attr.read_only === true || !attr.allow_variations) reason = "attribute_not_variation";
+      else if (!attr || attr.read_only === true || !variationCapableAttrs([attr], userProduct).length) reason = "attribute_not_variation";
       else if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length
           && !matchDomainValue(attr.domain, raw.trim())) reason = "value_outside_domain";
       if (reason) pending.push({ variantKey: key, sku: skuByKey.get(key) || "", attributeId: id, value: raw.trim(), reason });
@@ -5041,7 +5081,9 @@ async function initPlanPage() {
       : hasPackageAttributes
         ? "包装方式由此配置固定；类目提供的 SALE_FORMAT / UNITS_PER_PACK 将使用确定值，AI 不会覆盖。发布内容也会明确标记销售套数。"
         : "当前类目未提供包装属性；发布内容会明确标记 Pack de N unidades，不会发送不支持的属性。平台预检仍会核对实际发布要求。";
-    if (hint) hint.textContent = state.packagingUnavailable
+    if (hint) hint.textContent = state.packagingAttributeConflicts?.length
+      ? `包装固定值与 ${state.packagingAttributeConflicts.map((item) => `${item.sku ? `${item.sku} 的 ` : ""}${item.attributeId}`).join("、")} 人工值冲突；SKU 人工值未覆盖，商品级值按所选包装固定值显示，请核对。`
+      : state.packagingUnavailable
       ? "销售包装暂时无法读取；当前只能按单件销售继续。"
       : state.packagingId && state.packagings.some((item) => item.packaging_id === state.packagingId && item.version !== state.packagingVersion)
         ? "此草稿引用的包装版本已更新。请切换到单件或其他包装，再按当前配置重新选择；原售价与图片预览会清空。"
@@ -5073,6 +5115,12 @@ async function initPlanPage() {
 
   function applyPackagingAttributeValues(packaging = selectedPackaging()) {
     if (!packaging) return;
+    const units = Number(packaging.units_per_sale);
+    const fixedValues = Number.isInteger(units) && units >= 1
+      ? { SALE_FORMAT: "Pack", UNITS_PER_PACK: String(units) } : {};
+    const productConflicts = Object.entries(fixedValues)
+      .filter(([id, value]) => state.attributeSources[id] === "manual" && state.attributes[id] !== value)
+      .map(([attributeId, value]) => ({ sku: "", attributeId, value: state.attributes[attributeId] || "", suggested: value }));
     const result = packagingAttributeValues({
       attributes: state.attributes,
       sources: state.attributeSources,
@@ -5082,6 +5130,22 @@ async function initPlanPage() {
     state.attributeSources = result.sources;
     state.autoAttributes.delete("SALE_FORMAT");
     state.autoAttributes.delete("UNITS_PER_PACK");
+    state.packagingAttributeConflicts = productConflicts;
+    if (isUserProduct()) {
+      for (const id of ["SALE_FORMAT", "UNITS_PER_PACK"]) {
+        const attr = state.categorySchema.find((item) => item.attribute_id === id);
+        if (!attr || !state.variationDims.includes(id)
+            || !variationCapableAttrs([attr], true).length) continue;
+        const synced = mergeSharedAttributeToVariants({
+          attributeId: id, value: state.attributes[id], source: "packaging", selected: state.selected,
+          existing: state.variationAttributes, sources: state.variationAttributeSources, authoritative: true,
+        });
+        state.variationAttributes = synced.values;
+        state.variationAttributeSources = synced.sources;
+        state.packagingAttributeConflicts.push(...synced.conflicts);
+      }
+    }
+    paintPackagingSelector();
   }
 
   function applyPackagingSelection(packaging, { resetValues = true } = {}) {
@@ -7603,6 +7667,7 @@ async function initPlanPage() {
         options: state.options,
         existing: state.variationAttributes,
         sources: state.variationAttributeSources,
+        userProduct: isUserProduct(),
       });
       state.variationAttributes = variation.values;
       state.variationAttributeSources = variation.sources;
@@ -8086,7 +8151,7 @@ async function initPlanPage() {
       ? state.variantDimensionChoices.excluded : [];
     for (const attr of state.categorySchema) {
       const id = attr.attribute_id;
-      if (!attr.allow_variations || attr.read_only || state.variationDims.includes(id)
+      if (!variationCapableAttrs([attr], isUserProduct()).length || attr.read_only || state.variationDims.includes(id)
           || excluded.includes(id) || state.attributeSources[id] === "manual"
           || (state.attributes[id] || "").trim() || !selected.length) continue;
       if (selected.every((item) => {
@@ -8097,17 +8162,17 @@ async function initPlanPage() {
     }
     const result = mergeVariantAttributes({ schema: state.categorySchema, dims: state.variationDims,
       selected, existing: state.variationAttributes, sources: state.variationAttributeSources,
-      suggestions: state.optionalAi.variantAttributes || {} });
+      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct() });
     state.variationAttributes = result.values;
     state.variationAttributeSources = result.sources;
     state.optionalAi.unappliedVariant = unappliedVariantSuggestions({ schema: state.categorySchema,
       dims: state.variationDims, selected, options: state.options,
-      suggestions: state.optionalAi.variantAttributes || {} });
+      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct() });
     for (const [key, row] of Object.entries(result.unfilled || {})) {
       state.optionalAi.unfilledVariant[key] = Object.assign({}, state.optionalAi.unfilledVariant[key], row);
     }
     if (state.step === 2 && state.categorySchema.length) paintVariationPanel();
-    return result.filled.length;
+    return { count: result.filled.length, applied: result.filled };
   }
 
   async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
@@ -8156,10 +8221,11 @@ async function initPlanPage() {
       syncAttributeAnalysisBusy();
       return false;
     }
+    const variantEligibleSet = new Set(variationCapableAttrs(state.categorySchema, isUserProduct()));
     const eligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((attr) => attr.read_only !== true && attr.attribute_id !== "BRAND" && !attr.allow_variations);
+      .filter((attr) => attr.read_only !== true && attr.attribute_id !== "BRAND" && !variantEligibleSet.has(attr));
     const variantEligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
-      .filter((attr) => attr.read_only !== true && attr.allow_variations === true);
+      .filter((attr) => variantEligibleSet.has(attr));
     if (!textResearch && ((eligible.length === 0 && variantEligible.length === 0)
         || (variantEligible.length === 0 && eligible.every((attr) => {
       const value = state.attributes[attr.attribute_id];
@@ -8180,10 +8246,10 @@ async function initPlanPage() {
     state.optionalAi = { ...state.optionalAi, status: "loading", context, request: state.optionalAi.request + 1, attempted: true,
       autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: "" };
     const requestId = state.optionalAi.request;
-    paintCategoryAttributes($("category-attributes"));
-    applyVariantAiSuggestions();
-    paintSteps();
     try {
+      paintCategoryAttributes($("category-attributes"));
+      applyVariantAiSuggestions();
+      paintSteps();
       const description = $("plan-description-input") ? $("plan-description-input").value : state.description;
       const payload = await apiFetch(CHANNEL_API.optionalAttributes(), {
         method: "POST",
@@ -8219,6 +8285,29 @@ async function initPlanPage() {
       state.attributes = result.values;
       state.attributeSources = result.sources;
       applyPackagingAttributeValues();
+      const sharedVariantApplied = new Set();
+      const variationCapable = new Set(variationCapableAttrs(state.categorySchema, isUserProduct()));
+      for (const id of state.variationDims) {
+        const attr = state.categorySchema.find((item) => item.attribute_id === id);
+        if (!attr || !variationCapable.has(attr)) continue;
+        const sharedValue = typeof state.attributes[id] === "string" ? state.attributes[id] : "";
+        const sharedSource = state.attributeSources[id] || (sharedValue.trim() ? "ai" : "");
+        if (!sharedSource) continue;
+        const synced = mergeSharedAttributeToVariants({
+          attributeId: id, value: sharedValue, source: sharedSource, selected: state.selected,
+          existing: state.variationAttributes, sources: state.variationAttributeSources,
+        });
+        state.variationAttributes = synced.values;
+        state.variationAttributeSources = synced.sources;
+        if (sharedSource === "ai") for (const item of synced.applied) {
+          sharedVariantApplied.add(`${item.sku}\u0000${item.attributeId}`);
+        }
+        if (synced.conflicts.length) setNotice(
+          `属性 ${id} 的商品级建议未覆盖已有 SKU 值（${synced.conflicts.map((item) => item.sku).join("、")}），请核对。`, "editor");
+        delete state.attributes[id];
+        delete state.attributeSources[id];
+        state.autoAttributes.delete(id);
+      }
       state.optionalAi.variantAttributes = data.variant_attributes && typeof data.variant_attributes === "object"
         ? data.variant_attributes : {};
       state.optionalAi.unfilledVariant = data.unfilled_variant_attributes && typeof data.unfilled_variant_attributes === "object"
@@ -8231,12 +8320,15 @@ async function initPlanPage() {
         ? Object.fromEntries(Object.entries(data.review_required_variant_attributes).filter(([key, ids]) => typeof key === "string"
           && Array.isArray(ids)).map(([key, ids]) => [key, [...new Set(ids.filter((id) => typeof id === "string"
             && state.categorySchema.some((attr) => attr.attribute_id === id)))]]).filter(([, ids]) => ids.length)) : {};
-      const filledVariant = applyVariantAiSuggestions();
+      const variantMerge = applyVariantAiSuggestions();
+      const filledVariantKeys = new Set(sharedVariantApplied);
+      for (const item of variantMerge.applied) filledVariantKeys.add(`${item.sku}\u0000${item.attributeId}`);
+      const filledVariant = filledVariantKeys.size;
       const unfilled = {};
       const rawUnfilled = data.unfilled_attributes && typeof data.unfilled_attributes === "object"
         ? data.unfilled_attributes : {};
       for (const attr of (Array.isArray(state.categorySchema) ? state.categorySchema : [])) {
-        if (attr.attribute_id === "BRAND" || attr.allow_variations || (state.attributes[attr.attribute_id] || "").trim()
+        if (attr.attribute_id === "BRAND" || state.variationDims.includes(attr.attribute_id) || (state.attributes[attr.attribute_id] || "").trim()
             || state.attributeSources[attr.attribute_id] === "manual") continue;
         const reason = rawUnfilled[attr.attribute_id];
         if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
@@ -8283,8 +8375,14 @@ async function initPlanPage() {
       state.optionalAi = { ...state.optionalAi, status: "error", context, request: requestId, attempted: true,
         autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: reason || genericError };
       state.attributeAnalysisBusy = false;
-      paintCategoryAttributes($("category-attributes"));
-      paintSteps();
+      try {
+        syncAttributeAnalysisBusy();
+        paintCategoryAttributes($("category-attributes"));
+        paintSteps();
+      } catch (_) {
+        state.optionalAi = { ...state.optionalAi, status: "error",
+          error: `${state.optionalAi.error}（界面更新失败，请刷新后检查当前填写状态）` };
+      }
       return false;
     }
   }
@@ -8679,7 +8777,7 @@ async function initPlanPage() {
     host.hidden = false;
     state.optionalAi.unappliedVariant = unappliedVariantSuggestions({ schema: state.categorySchema,
       dims: state.variationDims, selected: state.selected, options: state.options,
-      suggestions: state.optionalAi.variantAttributes || {} });
+      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct() });
     host.append(el("h4", { class: "block-subtitle", text: isUserProduct() ? "SKU 属性 · 规格与商品信息" : "规格与尺码 · 每个 SKU 一行" }));
     const unapplied = Array.isArray(state.optionalAi.unappliedVariant) ? state.optionalAi.unappliedVariant : [];
     for (const item of unapplied) {
@@ -8937,16 +9035,25 @@ async function initPlanPage() {
           options: state.options,
           existing: state.variationAttributes,
           sources: state.variationAttributeSources,
+          userProduct: isUserProduct(),
         });
         state.variationAttributes = variation.values;
         state.variationAttributeSources = variation.sources;
       }
-      applyVariantAiSuggestions();
-      // 选中为变体维度：不得同时写入商品级 attributes（值由每个 SKU 表格填写）。
-      if (typeof state.attributes[id] === "string" && state.attributes[id].trim()) {
-        delete state.attributes[id];
-        setNotice(`属性 ${id} 已作为变体维度：其商品级值已清除（不自动代填），请为每个 SKU 分别填写。`, "editor");
+      const sharedValue = typeof state.attributes[id] === "string" ? state.attributes[id] : "";
+      const sharedSource = state.attributeSources[id] || (sharedValue.trim() ? "product" : "");
+      if (sharedSource) {
+        const shared = mergeSharedAttributeToVariants({
+          attributeId: id, value: sharedValue, source: sharedSource, selected: state.selected,
+          existing: state.variationAttributes, sources: state.variationAttributeSources,
+        });
+        state.variationAttributes = shared.values;
+        state.variationAttributeSources = shared.sources;
+        if (shared.conflicts.length) setNotice(
+          `属性 ${id} 的商品级值未覆盖已有 SKU 值（${shared.conflicts.map((item) => item.sku).join("、")}），请核对。`, "editor");
       }
+      applyVariantAiSuggestions();
+      // 选中 SKU 维度后，将共享商品值转入空 SKU 行，再清除商品级字段。
       delete state.attributes[id];
       delete state.attributeSources[id];
       state.autoAttributes.delete(id);
