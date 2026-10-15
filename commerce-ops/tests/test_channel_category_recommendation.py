@@ -184,7 +184,8 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
         [family],
         {"FAM_ALFOMBRAS": CategoryTreeResult("FAM_ALFOMBRAS", (
             CategoryTreeNode("CAT_PARENT", "Hogar", "Hogar", False),
-            CategoryTreeNode("CAT_MAT", "Alfombra de baño", "Hogar / Alfombra de baño", True),
+            CategoryTreeNode("CAT_MAT", "Alfombra de baño", "Alfombras < Alfombras De Cocina", True),
+            CategoryTreeNode("CAT_MALETA", "Maletas Talla L", "Maletería < Maletas Rígidas Talla L", True),
             CategoryTreeNode("CAT_UNKNOWN", "Otro", "Hogar / Otro", None),
         ))},
     )
@@ -192,16 +193,21 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
         "product": {"product_name": "Felpudo de entrada", "product_type_key": "felpudo", "facts": []},
         "variants": [],
     })
-    ai = _Ai(proposal={"recommended_category_id": "candidate_1", "reason": "官方路径与地垫用途相符。", "uncertainties": []})
+    ai = _Ai(proposal={"recommended_category_id": "CAT_MAT", "reason": "官方路径与地垫用途相符。", "uncertainties": []})
     result = _service(ai=ai, catalog=catalog, inputs=inputs).recommend(
         _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
         product_key="product-1", source_revision_id="rev-1", search_term="felpudo",
     )
     assert result["recommendation"]["recommended_family_id"] == "FAM_ALFOMBRAS"
     assert result["recommendation"]["recommended_category_id"] == "CAT_MAT"
+    assert ai.calls[1][0].schema["properties"]["recommended_category_id"]["enum"] == ["", "CAT_MAT", "CAT_MALETA"]
     assert result["candidates"] == [{
         "family_id": "FAM_ALFOMBRAS", "family_name": "Alfombras", "category_id": "CAT_MAT",
-        "category_name": "Alfombra de baño", "official_path": "Hogar / Alfombra de baño",
+        "category_name": "Alfombra de baño", "official_path": "Alfombras < Alfombras De Cocina",
+        "path_status": "unavailable", "source_search_terms": ["felpudo"],
+    }, {
+        "family_id": "FAM_ALFOMBRAS", "family_name": "Alfombras", "category_id": "CAT_MALETA",
+        "category_name": "Maletas Talla L", "official_path": "Maletería < Maletas Rígidas Talla L",
         "path_status": "unavailable", "source_search_terms": ["felpudo"],
     }]
     assert len(catalog.calls) == 1 and catalog.calls[0][1] == ""
@@ -210,7 +216,7 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
     assert ai.calls[0][0].schema["properties"]["family_ids"]["items"]["enum"] == ["FAM_ALFOMBRAS"]
     sent = ai.calls[1][0].context
     assert "source_description" not in sent
-    assert sent["verified_paris_categories"][0]["official_path"] == "Hogar / Alfombra de baño"
+    assert sent["verified_paris_categories"][0]["official_path"] == "Alfombras < Alfombras De Cocina"
     assert "private-product-id" not in json.dumps(sent)
     assert "private-variant" not in json.dumps(sent)
     assert "private-style" not in json.dumps(sent)
@@ -227,7 +233,7 @@ def test_paris_family_selection_order_controls_tree_reads_and_leaf_candidate_ord
     }
     catalog = _ParisCatalog(families, trees)
     ai = _Ai(
-        proposal={"recommended_category_id": "candidate_1", "reason": "官方分类路径与商品用途相符。", "uncertainties": []},
+        proposal={"recommended_category_id": "CAT_B", "reason": "官方分类路径与商品用途相符。", "uncertainties": []},
         family_choice=["FAM_B", "FAM_A"],
     )
     result = _service(ai=ai, catalog=catalog).recommend(
@@ -248,7 +254,7 @@ def test_paris_family_after_first_batch_remains_reachable_and_is_globally_ranked
         )),
     })
     ai = _Ai(
-        proposal={"recommended_category_id": "candidate_1", "reason": "官方leaf路径与商品用途相符。", "uncertainties": []},
+        proposal={"recommended_category_id": "CAT_TARGET", "reason": "官方leaf路径与商品用途相符。", "uncertainties": []},
         family_choice=lambda batch: ["FAM_TARGET"] if any(item["family_id"] == "FAM_TARGET" for item in batch) else [],
     )
     result = _service(ai=ai, catalog=catalog).recommend(
@@ -263,12 +269,12 @@ def test_paris_family_after_first_batch_remains_reachable_and_is_globally_ranked
     assert len(ai.calls) == 4  # two batch selectors, one global rank, one leaf recommendation
 
 
-def test_paris_returns_null_without_ai_when_official_tree_has_no_verified_selectable_path():
+def test_paris_returns_null_without_ai_when_official_tree_has_no_selectable_categories():
     catalog = _ParisCatalog(
         [_candidate("FAM_UNKNOWN", "Unknown", (("FAM_UNKNOWN", "Unknown"),))],
         {"FAM_UNKNOWN": CategoryTreeResult("FAM_UNKNOWN", (
             CategoryTreeNode("CAT_UNKNOWN", "Unknown", "Unknown", None),
-            CategoryTreeNode("CAT_BAD_PATH", "Leaf", "Different / Name", True),
+            CategoryTreeNode("CAT_NOT_SELECTABLE", "Leaf", "Different < Name", False),
         ))},
     )
     ai = _Ai()
@@ -282,6 +288,33 @@ def test_paris_returns_null_without_ai_when_official_tree_has_no_verified_select
     assert result["omissions"]["family_selection_limit"] == 12
     assert result["family_tree_results"][0]["candidate_count"] == 0
     assert len(ai.calls) == 1
+
+
+def test_paris_excludes_duplicate_category_ids_from_ai_candidates_but_keeps_official_ui_candidates():
+    catalog = _ParisCatalog(
+        [CategoryCandidate("FAM_A", "Alfombras"), CategoryCandidate("FAM_B", "Maletería")],
+        {
+            "FAM_A": CategoryTreeResult("FAM_A", (
+                CategoryTreeNode("CAT_DUP", "Alfombra", "Alfombras < Alfombras De Cocina", True),
+            )),
+            "FAM_B": CategoryTreeResult("FAM_B", (
+                CategoryTreeNode("CAT_DUP", "Maleta", "Maletería < Maletas Rígidas Talla L", True),
+                CategoryTreeNode("CAT_UNIQUE", "Maleta", "Maletería < Maletas De Viaje", True),
+            )),
+        },
+    )
+    ai = _Ai(proposal={"recommended_category_id": "CAT_UNIQUE", "reason": "官方路径与商品用途相符。", "uncertainties": []},
+             family_choice=["FAM_A", "FAM_B"])
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="maleta",
+    )
+    leaf_request = ai.calls[-1][0]
+    assert leaf_request.schema["properties"]["recommended_category_id"]["enum"] == ["", "CAT_UNIQUE"]
+    assert [item["category_id"] for item in leaf_request.context["verified_paris_categories"]] == ["CAT_UNIQUE"]
+    assert [item["category_id"] for item in result["candidates"]] == ["CAT_DUP", "CAT_DUP", "CAT_UNIQUE"]
+    assert result["recommendation"]["recommended_family_id"] == "FAM_B"
+    assert result["recommendation"]["recommended_category_id"] == "CAT_UNIQUE"
 
 
 def test_no_verified_candidates_returns_null_without_ai_call():
