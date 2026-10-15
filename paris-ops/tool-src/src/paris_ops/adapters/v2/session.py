@@ -41,11 +41,20 @@ class PublicClient(Protocol):
     def get_families(self, limit: int = 500, offset: int = 0) -> ApiResult:
         """GET /v2/families — 官方类目（family）实时查询。"""
 
-    def get_family_attributes(self, family_id: str) -> ApiResult:
+    def get_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
         """GET /v2/attributes/product/family/{familyId} — 官方属性 Schema。"""
 
-    def get_categories(self, family_id: str) -> ApiResult:
+    def get_variant_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        """GET /v2/attributes/variant/family/{familyId} — 官方变体轴 Schema。"""
+
+    def get_categories(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
         """GET /v2/categories/family/{familyId} — family 下类别树（编译映射用）。"""
+
+    def get_store_prices(self) -> ApiResult:
+        """GET /v2/store-prices — pricing store IDs and names."""
+
+    def get_price_types(self) -> ApiResult:
+        """GET /v2/price-types — price type IDs and names."""
 
     def get_stock_by_sku(self, sku: str) -> ApiResult:
         """GET /v2/stock/sku/{sku} — 单 SKU 库存只读查询。"""

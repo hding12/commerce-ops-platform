@@ -47,8 +47,13 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryAttributeValueLabel,
     CategoryCandidate,
     CategorySearchResult,
+    CategoryTreeNode,
+    CategoryTreeResult,
+    ParisPricingOption,
+    ParisPricingOptionsResult,
     SizeGrid,
     SizeGridResult,
     SizeGridRow,
@@ -188,6 +193,43 @@ def _rebuild_category_search_result(doc: Mapping[str, Any]) -> CategorySearchRes
     )
 
 
+def _rebuild_category_tree_result(doc: Mapping[str, Any]) -> CategoryTreeResult:
+    categories = doc.get("categories") or ()
+    if isinstance(categories, str) or not isinstance(categories, (list, tuple)):
+        raise TypeError("channel category tree categories must be a sequence")
+    rebuilt = []
+    for item in categories:
+        if not isinstance(item, Mapping):
+            raise TypeError("channel category tree node must be an object")
+        rebuilt.append(CategoryTreeNode(
+            category_id=item["category_id"],
+            name=item["name"],
+            path=item.get("path"),
+            is_selectable=item.get("is_selectable"),
+        ))
+    return CategoryTreeResult(
+        family_id=doc["family_id"],
+        categories=tuple(rebuilt),
+        retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
+    )
+
+
+def _rebuild_paris_pricing_options_result(doc: Mapping[str, Any]) -> ParisPricingOptionsResult:
+    def options(field: str) -> tuple[ParisPricingOption, ...]:
+        values = doc.get(field) or ()
+        if isinstance(values, str) or not isinstance(values, (list, tuple)):
+            raise TypeError(f"channel pricing {field} must be a sequence")
+        if any(not isinstance(item, Mapping) for item in values):
+            raise TypeError(f"channel pricing {field} item must be an object")
+        return tuple(ParisPricingOption(id=item["id"], name=item["name"]) for item in values)
+
+    return ParisPricingOptionsResult(
+        stores=options("stores"),
+        price_types=options("price_types"),
+        retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
+    )
+
+
 def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
     """逐字段重建平台 ``CategoryAttribute``（含变体维度事实逐项保留）。
 
@@ -198,6 +240,12 @@ def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
     return CategoryAttribute(
         attribute_id=doc["attribute_id"],
         required=doc.get("required", False),
+        name=doc.get("name"),
+        value_labels=(
+            tuple(CategoryAttributeValueLabel(value_id=item["value_id"], label=item["label"])
+                  for item in doc["value_labels"])
+            if doc.get("value_labels") is not None else None
+        ),
         conditional_required=doc.get("conditional_required", False),
         allow_variations=doc.get("allow_variations", False),
         read_only=doc.get("read_only", False),
@@ -325,7 +373,10 @@ def _rebuild_description_write_result(doc: Mapping[str, Any]) -> DescriptionWrit
 _SUCCESS_REBUILDERS: Mapping[str, Callable[[Mapping[str, Any]], Any]] = {
     "check_account": _rebuild_account_check_result,
     "search_categories": _rebuild_category_search_result,
+    "get_category_tree": _rebuild_category_tree_result,
     "get_attribute_schema": _rebuild_attribute_schema_result,
+    "get_variant_attribute_schema": _rebuild_attribute_schema_result,
+    "get_pricing_options": _rebuild_paris_pricing_options_result,
     "get_size_grid_schema": _rebuild_size_grid_result,
     "preflight": _rebuild_preflight_result,
     "publish": _rebuild_listing_publish_result,
@@ -511,8 +562,26 @@ class ChannelAdapterBridge:
     def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
         return self._run("search_categories", account, search_term)
 
+    def get_category_tree(self, account: ChannelAccount, family_id: str) -> CategoryTreeResult:
+        method = getattr(self._adapter, "get_category_tree", None)
+        if not callable(method):
+            raise _invalid("channel adapter does not implement category tree query", field="adapter", reason="missing_method")
+        return self._run("get_category_tree", account, family_id)
+
     def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
         return self._run("get_attribute_schema", account, category_id)
+
+    def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> AttributeSchemaResult:
+        method = getattr(self._adapter, "get_variant_attribute_schema", None)
+        if not callable(method):
+            raise _invalid("channel adapter does not implement variant attribute schema query", field="adapter", reason="missing_method")
+        return self._run("get_variant_attribute_schema", account, family_id)
+
+    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+        method = getattr(self._adapter, "get_pricing_options", None)
+        if not callable(method):
+            raise _invalid("channel adapter does not implement pricing options query", field="adapter", reason="missing_method")
+        return self._run("get_pricing_options", account)
 
     def get_size_grid_schema(self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None) -> SizeGridResult:
         method = getattr(self._adapter, "get_size_grid_schema", None)

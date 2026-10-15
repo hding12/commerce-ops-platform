@@ -78,6 +78,8 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategorySearchResult,
+    CategoryTreeResult,
+    ParisPricingOptionsResult,
     ListingPublishResult,
     ListingStatusResult,
     ListingUpdateResult,
@@ -362,10 +364,19 @@ class ParisAccountRouter:
     def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
         return self._execute("search_categories", account, search_term)
 
+    def get_category_tree(self, account: ChannelAccount, family_id: str) -> CategoryTreeResult:
+        return self._execute("get_category_tree", account, family_id)
+
     def get_attribute_schema(
         self, account: ChannelAccount, category_id: str
     ) -> AttributeSchemaResult:
         return self._execute("get_attribute_schema", account, category_id)
+
+    def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> AttributeSchemaResult:
+        return self._execute("get_variant_attribute_schema", account, family_id)
+
+    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+        return self._execute("get_pricing_options", account)
 
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
         return self._execute("preflight", account, plan)

@@ -111,22 +111,82 @@ def family_ids(data: Any) -> set[str]:
 
 
 def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
-    """family 属性 Schema 解析 → ``[{attribute_id, required, ...}]``（保持顺序）。
+    """解析官方 attributes 单页，保留名称、类型、枚举 ID 与标签。
 
-    ``required`` 只在响应显式给出 JSON true 时成立（不做自由文本猜测）；响应无
-    id 的条目跳过。值域（domain）不在 family 属性端点返回，置空由调用方处理。
+    OpenAPI 未声明 requiredness；仅保留显式布尔字段，否则是 None。完整分页由
+    Adapter 根据 paging.total 校验。
     """
+    entries = data if isinstance(data, list) else data.get("results") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
     items: list[dict[str, Any]] = []
-    for entry in _unwrap_list_container(data):
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         attribute_id = _identity(entry.get("id"))
         if not attribute_id:
             continue
-        required = entry.get("required", entry.get("isRequired", entry.get("mandatory", False)))
-        items.append({"attribute_id": attribute_id, "required": required is True})
+        required = entry.get("required", entry.get("isRequired"))
+        if required is not None and not isinstance(required, bool):
+            required = None
+        raw_options = entry.get("attributeOptions")
+        domain = None
+        value_labels = None
+        if raw_options is not None:
+            if not isinstance(raw_options, list):
+                raise ValueError("attributeOptions must be a list")
+            domain, value_labels = [], []
+            for option in raw_options:
+                if not isinstance(option, dict):
+                    raise ValueError("attribute option must be an object")
+                option_id = _identity(option.get("id"))
+                option_name = option.get("name")
+                if not option_id or not isinstance(option_name, str) or not option_name.strip():
+                    raise ValueError("attribute option identity and name are required")
+                domain.append(option_id)
+                value_labels.append({"value_id": option_id, "label": option_name.strip()})
+        name, attr_type = entry.get("name"), entry.get("type")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            name = None
+        if attr_type is not None and (not isinstance(attr_type, str) or not attr_type.strip()):
+            attr_type = None
+        normalized_type = attr_type.strip().lower() if isinstance(attr_type, str) else None
+        # Empty options on a known finite selector means it has no usable values.
+        # Keep domain=None to preserve the shared DTO invariant; mark it effectively
+        # unavailable and preserve the raw type so callers cannot present free input.
+        unavailable = raw_options == [] and normalized_type in {"option", "list", "multi_select"}
+        if raw_options == [] and normalized_type in {"text", "string", "textarea", "richtext", "rich_text"}:
+            domain = value_labels = None
+        if unavailable:
+            domain = value_labels = None
+        items.append({
+            "attribute_id": attribute_id, "required": required,
+            "name": name.strip() if isinstance(name, str) else None,
+            "value_type": attr_type.strip() if isinstance(attr_type, str) else None,
+            "domain": domain, "value_labels": value_labels, "read_only": unavailable,
+        })
     return items
 
+
+def category_tree_items(data: Any) -> list[dict[str, Any]]:
+    """解析官方 categories 单页 results[{id,name,path,isSelectable}]。"""
+    entries = data if isinstance(data, list) else data.get("results") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("category results must be a list")
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("category result must be an object")
+        category_id, name = _identity(entry.get("id")), entry.get("name")
+        path, selectable = entry.get("path"), entry.get("isSelectable")
+        if not category_id or not isinstance(name, str) or not name.strip():
+            raise ValueError("category identity and name are required")
+        if path is not None and not isinstance(path, str):
+            raise ValueError("category path must be a string")
+        if selectable is not None and not isinstance(selectable, bool):
+            raise ValueError("category isSelectable must be a bool")
+        result.append({"category_id": category_id, "name": name.strip(), "path": path, "is_selectable": selectable})
+    return result
 
 def parse_product_view(data: Any) -> dict[str, Any]:
     """公共 ``GET /v2/products/{id}`` 读回的统一归一视图（纯解析）。
@@ -135,7 +195,7 @@ def parse_product_view(data: Any) -> dict[str, Any]:
     ``variants``（可能位于 product 对象内）。返回：
     ``{external_id, status, approval, variants: [...]}``，每个 variant 归一为
     ``{external_id, sku, status, approval, media_count, quantity}``
-    （缺失字段为 None/0，不做默认猜测；sku 取 skuSeller/sku/skuId/id 首个非空）。
+    （缺失字段为 None/0，不做默认猜测；sku 取 skuSeller/sellerSku/sku/skuId/id 首个非空）。
     """
     root: dict[str, Any] = {}
     if isinstance(data, dict):
@@ -167,6 +227,7 @@ def parse_product_view(data: Any) -> dict[str, Any]:
 def _normalize_variant(entry: dict[str, Any]) -> dict[str, Any]:
     sku = _identity(
         entry.get("skuSeller")
+        or entry.get("sellerSku")
         or entry.get("sku")
         or entry.get("skuId")
         or entry.get("id")

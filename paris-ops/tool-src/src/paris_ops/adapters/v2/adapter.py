@@ -43,8 +43,13 @@ from .contracts import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryAttributeValueLabel,
     CategoryCandidate,
     CategorySearchResult,
+    CategoryTreeNode,
+    CategoryTreeResult,
+    ParisPricingOption,
+    ParisPricingOptionsResult,
     ChannelAccount,
     ChannelError,
     ChannelFailureKind,
@@ -57,6 +62,7 @@ from .contracts import (
     ListingUpdateResult,
     PreflightItemResult,
     PreflightResult,
+    clean_identity_token,
     is_enabled_status,
     is_paris_channel,
     utc_now,
@@ -64,6 +70,7 @@ from .contracts import (
 from .errors import ParisChannelFailure, ParisTransportError
 from .parse import (
     attribute_schema_items,
+    category_tree_items,
     extract_product_external_id,
     family_candidates,
     family_ids,
@@ -81,11 +88,19 @@ from .session import ParisSession
 # ---------------------------------------------------------------------------
 
 # 冻结载荷的 Paris schema token（与 ListingPlan.schema_version 一致；新增须审核）。
-SCHEMA_PUBLISH = "paris.publish.v1"      # POST /v2/products（建品）
+SCHEMA_PUBLISH = "paris.publish.v1"      # POST /v2/products（旧建品）
+SCHEMA_PUBLISH_V2 = "paris.publish.v2"   # POST /v2/products（含明确Paris分类/定价）
 SCHEMA_PUBLIC_UPDATE = "paris.update.v1"  # PATCH /v2/products/{id}（内容/价格更新）
 SCHEMA_BFF_PATCH = "paris.bff_patch.v1"   # PATCH /api/products/{id}（补图/修图 full-context）
 
-_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH})
+_FAMILY_PAGE_SIZE = 500
+_MAX_FAMILY_PAGES = 20
+_MAX_FAMILIES = _FAMILY_PAGE_SIZE * _MAX_FAMILY_PAGES
+_SCHEMA_PAGE_SIZE = 100
+_MAX_SCHEMA_PAGES = 100
+_MAX_SCHEMA_ITEMS = _SCHEMA_PAGE_SIZE * _MAX_SCHEMA_PAGES
+
+_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH})
 
 # 渠道状态/审核 token 集（与 parse 模块一致）。
 _APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
@@ -109,6 +124,9 @@ _MSG = {
     "multi_sku_media": "channel media patch touches more than one sku",
     "category_not_found": "official category does not exist",
     "empty_attribute_schema": "official category exposes no attributes",
+    "unknown_requiredness": "official category requiredness is incomplete",
+    "invalid_category_tree": "official category tree could not be interpreted",
+    "family_pagination_incomplete": "official family list could not be read completely",
     "bff_capability_missing": "bff client is required for this payload",
     "account_mismatch": "account does not match the listing",
     "account_disabled": "channel account is disabled",
@@ -533,6 +551,82 @@ class ParisV2Adapter:
 
     # -- 类目/属性实时查询 --------------------------------------------------
 
+    def _get_all_families(self) -> list[dict[str, Any]]:
+        """读取有界 family 分页；不把重复/不完整页静默当成完整列表。"""
+        collected: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        offset = 0
+        total: int | None = None
+        for _page_number in range(_MAX_FAMILY_PAGES):
+            result = self._call(
+                lambda offset=offset: self._public().get_families(
+                    limit=_FAMILY_PAGE_SIZE, offset=offset
+                ),
+                method="GET",
+                path=f"/v2/families?limit={_FAMILY_PAGE_SIZE}&offset={offset}",
+            )
+            self._channel_failure(result, not_found_allowed=False)
+            data = result.data
+            if isinstance(data, list):
+                page = data
+                page_total = None
+            elif isinstance(data, dict):
+                page = data.get("results", data.get("data"))
+                page_total = data.get("total", data.get("totalCount", data.get("total_count")))
+                if isinstance(page, dict):
+                    nested = page
+                    page = nested.get("results", nested.get("data"))
+                    page_total = nested.get("total", nested.get("totalCount", nested.get("total_count", page_total)))
+            else:
+                page, page_total = None, None
+            if not isinstance(page, list):
+                self._raise_family_pagination()
+            if page_total is not None:
+                if isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0:
+                    self._raise_family_pagination()
+                if total is not None and total != page_total:
+                    self._raise_family_pagination()
+                total = page_total
+            if not page:
+                if total is not None and offset < total:
+                    self._raise_family_pagination()
+                # The OpenAPI family response has no total/paging metadata; an empty
+                # follow-up page is the only documented-compatible terminal signal.
+                return collected
+            if len(page) > _FAMILY_PAGE_SIZE:
+                self._raise_family_pagination()
+            page_ids: set[str] = set()
+            for entry in page:
+                if not isinstance(entry, dict):
+                    self._raise_family_pagination()
+                family_id = entry.get("id") or entry.get("familyId")
+                if not isinstance(family_id, str) or not family_id.strip() or family_id != family_id.strip():
+                    self._raise_family_pagination()
+                if family_id in seen_ids or family_id in page_ids:
+                    self._raise_family_pagination()
+                page_ids.add(family_id)
+            collected.extend(page)
+            seen_ids.update(page_ids)
+            offset += len(page)
+            if len(collected) > _MAX_FAMILIES:
+                self._raise_family_pagination()
+            if total is not None:
+                if offset >= total:
+                    return collected
+                if len(page) < _FAMILY_PAGE_SIZE:
+                    self._raise_family_pagination()
+            elif len(page) < _FAMILY_PAGE_SIZE:
+                return collected
+        self._raise_family_pagination()
+
+    @staticmethod
+    def _raise_family_pagination() -> None:
+        raise _raise_channel(
+            kind=ChannelFailureKind.LISTING,
+            message=_MSG["family_pagination_incomplete"],
+            code="family_pagination_incomplete",
+        )
+
     def search_categories(
         self, account: ChannelAccount, search_term: str
     ) -> CategorySearchResult:
@@ -543,13 +637,7 @@ class ParisV2Adapter:
         """
         self._guard_identity(account)
         term_text = search_term if isinstance(search_term, str) else ""
-        result = self._call(
-            lambda: self._public().get_families(limit=500, offset=0),
-            method="GET",
-            path="/v2/families?limit=500&offset=0",
-        )
-        self._channel_failure(result, not_found_allowed=False)
-        data = result.data if result.ok else None
+        data = self._get_all_families()
         candidates = tuple(
             CategoryCandidate(category_id=category_id, name=name)
             for category_id, name in family_candidates(data, term_text)
@@ -560,132 +648,288 @@ class ParisV2Adapter:
             searched_at=utc_now(),
         )
 
-    def get_attribute_schema(
-        self, account: ChannelAccount, category_id: str
-    ) -> AttributeSchemaResult:
-        """目标类目（family）的官方属性 Schema 实时查询。
-
-        ``category_id`` 必须是官方 families 中存在且带属性 Schema 的 id：查询失败、
-        空 Schema（family 无属性）→ 确定性局部错误（阻止确认、不自动重试）。
-        """
+    def get_category_tree(self, account: ChannelAccount, family_id: str) -> CategoryTreeResult:
+        """读取 family 下完整 categories 分页，逐项保留官方 path/isSelectable。"""
         self._guard_identity(account)
-        result = self._call(
-            lambda: self._public().get_family_attributes(category_id),
-            method="GET",
-            path=f"/v2/attributes/product/family/{category_id}",
-        )
-        self._channel_failure(result, not_found_allowed=False)
-        data = result.data if result.ok else None
-        items = attribute_schema_items(data)
+        family_id = clean_identity_token(family_id, field="family_id")
+        collected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        total: int | None = None
+        offset = 0
+        for _ in range(_MAX_SCHEMA_PAGES):
+            result = self._call(
+                lambda offset=offset: self._public().get_categories(family_id, limit=_SCHEMA_PAGE_SIZE, offset=offset),
+                method="GET", path=f"/v2/categories/family/{family_id}?limit={_SCHEMA_PAGE_SIZE}&offset={offset}",
+            )
+            self._channel_failure(result, not_found_allowed=False)
+            try:
+                page = category_tree_items(result.data)
+                paging = result.data.get("paging") if isinstance(result.data, dict) else None
+                page_total = paging.get("total") if isinstance(paging, dict) else None
+                if page_total is not None and (isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0):
+                    raise ValueError("invalid category total")
+                if page_total is not None and total is not None and page_total != total:
+                    raise ValueError("category total changed")
+                total = page_total if page_total is not None else total
+                if not page:
+                    if total is None or offset >= total:
+                        break
+                    raise ValueError("category page ended before total")
+                if len(page) > _SCHEMA_PAGE_SIZE:
+                    raise ValueError("category page exceeds limit")
+                for item in page:
+                    if item["category_id"] in seen:
+                        raise ValueError("duplicate category id")
+                    seen.add(item["category_id"])
+                    collected.append(item)
+                offset += len(page)
+                if total is not None:
+                    if offset >= total:
+                        if offset != total:
+                            raise ValueError("category count exceeds total")
+                        break
+                    if len(page) < _SCHEMA_PAGE_SIZE:
+                        raise ValueError("category page ended before total")
+                elif len(page) < _SCHEMA_PAGE_SIZE:
+                    break
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_category_tree") from exc
+        else:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="category_pagination_limit")
+        if not collected:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="empty_category_tree")
+        nodes = tuple(CategoryTreeNode(**item) for item in collected)
+        return CategoryTreeResult(family_id=family_id, categories=nodes, retrieved_at=utc_now())
+
+    def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
+        """查询 family 的 product attributes schema，完整读取官方分页。"""
+        self._guard_identity(account)
+        category_id = clean_identity_token(category_id, field="family_id")
+        items = self._get_attribute_items(category_id, variant=False)
         if not items:
-            raise _raise_channel(
-                kind=ChannelFailureKind.LISTING,
-                message=_MSG["empty_attribute_schema"],
-                code="empty_attribute_schema",
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["empty_attribute_schema"], code="empty_attribute_schema")
+        return AttributeSchemaResult(category_id=category_id, attributes=tuple(self._category_attribute(item, allow_variations=False) for item in items), retrieved_at=utc_now())
+
+    def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> AttributeSchemaResult:
+        """查询 family 的独立 variant attributes schema；变体事实来自该端点。"""
+        self._guard_identity(account)
+        family_id = clean_identity_token(family_id, field="family_id")
+        items = self._get_attribute_items(family_id, variant=True)
+        if not items:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["empty_attribute_schema"], code="empty_variant_attribute_schema")
+        return AttributeSchemaResult(category_id=family_id, attributes=tuple(self._category_attribute(item, allow_variations=True) for item in items), retrieved_at=utc_now())
+
+    def _get_attribute_items(self, family_id: str, *, variant: bool) -> list[dict[str, Any]]:
+        endpoint = "variant" if variant else "product"
+        method_name = "get_variant_family_attributes" if variant else "get_family_attributes"
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        total: int | None = None
+        offset = 0
+        for _ in range(_MAX_SCHEMA_PAGES):
+            result = self._call(
+                lambda offset=offset: getattr(self._public(), method_name)(family_id, limit=_SCHEMA_PAGE_SIZE, offset=offset),
+                method="GET", path=f"/v2/attributes/{endpoint}/family/{family_id}?limit={_SCHEMA_PAGE_SIZE}&offset={offset}",
             )
-        # Paris family 属性端点响应目前不含「可作为变体维度」的官方事实，恒定 False
-        #（不猜测；渠道日后提供该事实时再接入）。
-        attributes = tuple(
-            CategoryAttribute(
-                attribute_id=item["attribute_id"],
-                required=item["required"],
-                domain=None,
-                allow_variations=False,
-            )
-            for item in items
+            self._channel_failure(result, not_found_allowed=False)
+            data = result.data
+            paging = data.get("paging") if isinstance(data, dict) else None
+            if not isinstance(paging, dict):
+                self._raise_attribute_pagination()
+            page_total, page_limit, page_offset = paging.get("total"), paging.get("limit"), paging.get("offset")
+            if (isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0
+                    or isinstance(page_limit, bool) or page_limit != _SCHEMA_PAGE_SIZE
+                    or isinstance(page_offset, bool) or page_offset != offset):
+                self._raise_attribute_pagination()
+            if total is not None and total != page_total:
+                self._raise_attribute_pagination()
+            total = page_total
+            try:
+                page = attribute_schema_items(data)
+            except (TypeError, ValueError):
+                self._raise_attribute_pagination()
+            raw_results = data.get("results")
+            if not isinstance(raw_results, list) or len(page) != len(raw_results) or len(page) > _SCHEMA_PAGE_SIZE:
+                self._raise_attribute_pagination()
+            for item in page:
+                if item["attribute_id"] in seen:
+                    self._raise_attribute_pagination()
+                seen.add(item["attribute_id"])
+                items.append(item)
+            offset += len(page)
+            if len(items) > _MAX_SCHEMA_ITEMS:
+                self._raise_attribute_pagination()
+            if offset >= total:
+                if offset != total:
+                    self._raise_attribute_pagination()
+                return items
+            if not page or len(page) < _SCHEMA_PAGE_SIZE:
+                self._raise_attribute_pagination()
+        self._raise_attribute_pagination()
+
+    @staticmethod
+    def _raise_attribute_pagination() -> None:
+        raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="attribute_pagination_incomplete")
+
+    @staticmethod
+    def _attribute_value_is_valid(attribute: CategoryAttribute, value: str) -> bool:
+        if attribute.read_only:
+            return False
+        value_type = (attribute.value_type or "").strip().lower()
+        finite_type = value_type in {"option", "list", "multi_select"}
+        if finite_type and attribute.domain is None:
+            return False
+        if attribute.domain is not None:
+            return value in attribute.domain
+        if value_type in {"number", "decimal", "float"}:
+            try:
+                from decimal import Decimal, InvalidOperation
+                Decimal(value)
+                return True
+            except (InvalidOperation, ValueError):
+                return False
+        if value_type in {"integer", "int"}:
+            return value.isascii() and value.lstrip("+-").isdigit() and value not in {"+", "-"}
+        if value_type in {"boolean", "bool"}:
+            return value.lower() in {"true", "false"}
+        return True
+
+    @staticmethod
+    def _category_attribute(item: Mapping[str, Any], *, allow_variations: bool) -> CategoryAttribute:
+        labels = item.get("value_labels")
+        return CategoryAttribute(
+            attribute_id=item["attribute_id"], required=item.get("required"), name=item.get("name"),
+            value_type=item.get("value_type"), domain=tuple(item["domain"]) if item.get("domain") is not None else None,
+            value_labels=tuple(CategoryAttributeValueLabel(value_id=label["value_id"], label=label["label"]) for label in labels) if labels is not None else None,
+            read_only=bool(item.get("read_only", False)),
+            allow_variations=allow_variations,
         )
-        return AttributeSchemaResult(
-            category_id=category_id,
-            attributes=attributes,
-            retrieved_at=utc_now(),
-        )
+
+    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+        """Read the official store-price and price-type choices used by new Paris plans."""
+        self._guard_identity(account)
+        stores_result = self._call(lambda: self._public().get_store_prices(), method="GET", path="/v2/store-prices")
+        self._channel_failure(stores_result, not_found_allowed=False)
+        prices_result = self._call(lambda: self._public().get_price_types(), method="GET", path="/v2/price-types")
+        self._channel_failure(prices_result, not_found_allowed=False)
+        store_data = stores_result.data
+        price_data = prices_result.data
+        if not isinstance(store_data, list) or not isinstance(price_data, dict) or not isinstance(price_data.get("results"), list):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options")
+        def parse_options(data: list[Any]) -> tuple[ParisPricingOption, ...]:
+            result = []
+            for item in data:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("name"), str):
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options")
+                result.append(ParisPricingOption(id=item["id"], name=item["name"]))
+            return tuple(result)
+        try:
+            return ParisPricingOptionsResult(stores=parse_options(store_data), price_types=parse_options(price_data["results"]), retrieved_at=utc_now())
+        except (TypeError, ValueError) as exc:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options") from exc
 
     # -- Preflight ---------------------------------------------------------
 
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
-        """最终 Preflight：实时校验账号能力/目标类目存在性与必填属性覆盖。
-
-        每次调用都实时查询一次目标类目与必填属性；查询失败（渠道错误/传输不确定）
-        直接抛分类异常（阻止确认、不自动重试）。单项失败返回 ``ok=False`` item：
-        ``account`` / ``category_exists`` / ``category_schema`` / ``required_attributes``。
-        本方法不做任何写操作、不决定组合/售价/库存。
-        """
+        """实时校验 Paris family/category、属性元数据和新计划定价身份。"""
         self._guard_identity(account, listing=None)
-        if (
-            not is_paris_channel(plan.channel)
-            or plan.channel_account_key != account.channel_account_key
-        ):
-            raise _raise_channel(
-                kind=ChannelFailureKind.ACCOUNT,
-                message=_MSG["account_mismatch"],
-                code="account_mismatch",
-            )
+        if not is_paris_channel(plan.channel) or plan.channel_account_key != account.channel_account_key:
+            raise _raise_channel(kind=ChannelFailureKind.ACCOUNT, message=_MSG["account_mismatch"], code="account_mismatch")
         items: list[PreflightItemResult] = []
-        if not self._account_enabled(account):
-            items.append(
-                PreflightItemResult(
-                    ok=False,
-                    check="account",
-                    message="channel account is disabled",
-                )
-            )
+        enabled = self._account_enabled(account)
+        items.append(PreflightItemResult(ok=enabled, check="account", message=None if enabled else "channel account is disabled"))
+        content = plan.content
+        family_id = content.category_id
+        classification = getattr(content, "paris_classification", None)
+        pricing = getattr(content, "paris_pricing", None)
+        schema_v2 = getattr(plan, "schema_version", None) == "paris.publish.v2" or classification is not None or pricing is not None
+        if classification is not None:
+            family_id = getattr(classification, "family_id", None) or family_id
+            leaf_category_id = getattr(classification, "category_id", None)
         else:
-            items.append(PreflightItemResult(ok=True, check="account"))
+            leaf_category_id = None
 
-        category_id = plan.content.category_id
-        # 1) 目标类目实时存在性
-        families_result = self._call(
-            lambda: self._public().get_families(limit=500, offset=0),
-            method="GET",
-            path="/v2/families?limit=500&offset=0",
-        )
-        self._channel_failure(families_result, not_found_allowed=False)
-        known_ids = family_ids(families_result.data if families_result.ok else None)
-        if category_id not in known_ids:
-            items.append(
-                PreflightItemResult(
-                    ok=False,
-                    check="category_exists",
-                    message="official category does not exist",
-                )
-            )
+        known_ids = family_ids(self._get_all_families())
+        if family_id not in known_ids:
+            items.append(PreflightItemResult(ok=False, check="category_exists", message="official family does not exist"))
+            items.append(PreflightItemResult(ok=False, check="category_schema", message="official family schema is unavailable"))
+            items.append(PreflightItemResult(ok=False, check="required_attributes", message="required attributes cannot be verified"))
             return PreflightResult(items=tuple(items))
+        if leaf_category_id is not None:
+            try:
+                tree = self.get_category_tree(account, family_id)
+                selected = next((node for node in tree.categories if node.category_id == leaf_category_id), None)
+                category_ok = selected is not None and selected.is_selectable is True
+            except ParisChannelFailure:
+                raise
+            if not category_ok:
+                items.append(PreflightItemResult(ok=False, check="category_exists", message="selected category is not selectable in this family"))
+                items.append(PreflightItemResult(ok=False, check="category_schema", message="official family schema is unavailable"))
+                items.append(PreflightItemResult(ok=False, check="required_attributes", message="required attributes cannot be verified"))
+                return PreflightResult(items=tuple(items))
         items.append(PreflightItemResult(ok=True, check="category_exists"))
 
-        # 2) 必填属性 Schema 实时查询与覆盖
-        schema_result = self._call(
-            lambda: self._public().get_family_attributes(category_id),
-            method="GET",
-            path=f"/v2/attributes/product/family/{category_id}",
-        )
-        self._channel_failure(schema_result, not_found_allowed=False)
-        schema_items = attribute_schema_items(schema_result.data if schema_result.ok else None)
-        if not schema_items:
-            items.append(
-                PreflightItemResult(
-                    ok=False,
-                    check="category_schema",
-                    message="official category exposes no attributes",
-                )
-            )
-            return PreflightResult(items=tuple(items))
-        items.append(PreflightItemResult(ok=True, check="category_schema"))
+        product_schema = self.get_attribute_schema(account, family_id)
+        product_by_id = {attr.attribute_id: attr for attr in product_schema.attributes}
+        attrs = dict(content.attributes or {})
+        description = getattr(content, "description", "") or ""
+        description_id = getattr(content, "paris_description_attribute_id", None)
+        description_error = False
+        if description.strip() and description_id:
+            attr = product_by_id.get(description_id)
+            text_types = {"text"}
+            if attr is None or attr.domain is not None or attr.read_only or (attr.value_type or "").lower() not in text_types:
+                description_error = True
+            elif description_id in attrs and attrs[description_id] != description:
+                description_error = True
+            else:
+                attrs[description_id] = description
+        invalid_product = description_error
+        for attr_id, value in attrs.items():
+            attr = product_by_id.get(attr_id)
+            if attr is None or not self._attribute_value_is_valid(attr, value):
+                invalid_product = True
+        required_known = all(attr.required is not None for attr in product_schema.attributes)
+        schema_ok = not invalid_product
+        schema_message = "official API does not declare complete requiredness; verify required fields before confirmation" if not required_known else None
+        items.append(PreflightItemResult(ok=schema_ok, check="category_schema", message=None if not schema_ok else schema_message))
+        provided = set(attrs)
+        missing_product = [attr.attribute_id for attr in product_schema.attributes if attr.required is True and attr.attribute_id not in provided]
+        items.append(PreflightItemResult(ok=not missing_product, check="required_attributes", message=None if not missing_product else "required official attributes are missing from the plan"))
 
-        provided = set(plan.content.attributes.keys()) if plan.content.attributes else set()
-        missing_required = sorted(
-            item["attribute_id"] for item in schema_items
-            if item["required"] and item["attribute_id"] not in provided
-        )
-        if missing_required:
-            items.append(
-                PreflightItemResult(
-                    ok=False,
-                    check="required_attributes",
-                    message="required official attributes are missing from the plan",
-                )
-            )
-        else:
-            items.append(PreflightItemResult(ok=True, check="required_attributes"))
+        variation_values = getattr(content, "variation_attributes", None) or {}
+        if schema_v2 or variation_values:
+            variant_schema = self.get_variant_attribute_schema(account, family_id)
+            variant_by_id = {attr.attribute_id: attr for attr in variant_schema.attributes}
+            members = getattr(plan, "members", ()) or ()
+            member_keys = {getattr(member, "sale_key", None) or getattr(member, "internal_sku", None) for member in members}
+            invalid_variants = set(variation_values) - member_keys
+            missing_required_variants = False
+            for member in members:
+                key = getattr(member, "sale_key", None) or getattr(member, "internal_sku", None)
+                values = variation_values.get(key, {})
+                if not isinstance(values, Mapping):
+                    invalid_variants.add(key)
+                    continue
+                for attr_id, value in values.items():
+                    attr = variant_by_id.get(attr_id)
+                    if attr is None or attr.allow_variations is not True or not self._attribute_value_is_valid(attr, value):
+                        invalid_variants.add(key)
+                if any(attr.required is True and attr.attribute_id not in values for attr in variant_schema.attributes):
+                    missing_required_variants = True
+            if any(attr.required is None for attr in variant_schema.attributes):
+                items.append(PreflightItemResult(ok=True, check="category_schema", message="official API does not declare complete variant requiredness; verify required axes before confirmation"))
+            items.append(PreflightItemResult(ok=not invalid_variants and not missing_required_variants, check="required_attributes", message=None if not invalid_variants and not missing_required_variants else "variant attributes are invalid or required values are missing"))
+
+        if schema_v2:
+            if classification is None or pricing is None:
+                items.append(PreflightItemResult(ok=False, check="category_schema", message="Paris classification and pricing are required for a v2 plan"))
+            if pricing is not None:
+                options = self.get_pricing_options(account)
+                store_id = getattr(pricing, "store_price_id", None)
+                price_type_id = getattr(pricing, "price_type_id", None)
+                valid_pricing = store_id in {item.id for item in options.stores} and price_type_id in {item.id for item in options.price_types}
+                items.append(PreflightItemResult(ok=valid_pricing, check="pricing_options", message=None if valid_pricing else "Paris pricing option is unknown"))
         return PreflightResult(items=tuple(items))
 
     # -- publish -----------------------------------------------------------
@@ -714,7 +958,9 @@ class ParisV2Adapter:
                 message=_MSG["already_published"],
                 code="already_published",
             )
-        self._require_schema(payload, SCHEMA_PUBLISH)
+        self._require_schema(payload, expected=None)
+        if payload.payload_schema_version not in {SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2}:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["unsupported_schema"], code="schema_mismatch")
         doc = self._parse_doc(payload)
         if not isinstance(doc.get("product"), dict) or not isinstance(doc.get("variants"), list) \
                 or not doc.get("variants"):
@@ -844,7 +1090,7 @@ class ParisV2Adapter:
         if schema == SCHEMA_BFF_PATCH:
             return self._update_bff(account, listing, external_id, doc, payload, member_skus)
         # SCHEMA_PUBLIC_UPDATE（SCHEMA_PUBLISH 不允许走 update）
-        if schema == SCHEMA_PUBLISH:
+        if schema in {SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2}:
             raise _raise_channel(
                 kind=ChannelFailureKind.LISTING,
                 message=_MSG["unsupported_schema"],

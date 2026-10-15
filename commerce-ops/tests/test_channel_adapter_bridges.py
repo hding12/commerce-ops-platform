@@ -41,8 +41,10 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryAttributeValueLabel,
     CategoryCandidate,
     CategorySearchResult,
+    CategoryTreeResult,
     ListingPublishResult,
     ListingStatusResult,
     ListingUpdateResult,
@@ -222,6 +224,13 @@ def _success_docs() -> dict[str, dict[str, Any]]:
             "candidates": [{"category_id": "MLC1144", "name": "Zapatos", "path_status": "unavailable"}],
             "searched_at": _TS,
         },
+        "get_category_tree": {
+            "family_id": "family-1",
+            "categories": [{"category_id": "leaf-1", "name": "Leaf", "parent_category_id": "parent-1",
+                            "path_from_root": [{"id": "parent-1", "name": "Parent"}, {"id": "leaf-1", "name": "Leaf"}],
+                            "is_leaf": True}],
+            "retrieved_at": _TS,
+        },
         "get_attribute_schema": {
             "category_id": "MLC1144",
             "attributes": [
@@ -287,8 +296,14 @@ class FakeOkAdapter:
     def search_categories(self, account: ChannelAccount, search_term: str) -> ChannelResult:
         return self._ok("search_categories", (account, search_term))
 
+    def get_category_tree(self, account: ChannelAccount, family_id: str) -> ChannelResult:
+        return self._ok("get_category_tree", (account, family_id))
+
     def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> ChannelResult:
         return self._ok("get_attribute_schema", (account, category_id))
+
+    def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> ChannelResult:
+        return self._ok("get_variant_attribute_schema", (account, family_id))
 
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> ChannelResult:
         return self._ok("preflight", (account, plan))

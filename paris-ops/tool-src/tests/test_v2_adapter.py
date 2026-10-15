@@ -31,6 +31,7 @@ from paris_ops.adapters.v2.adapter import (
     SCHEMA_BFF_PATCH,
     SCHEMA_PUBLIC_UPDATE,
     SCHEMA_PUBLISH,
+    SCHEMA_PUBLISH_V2,
     ParisAdapterPolicy,
     ParisV2Adapter,
 )
@@ -56,6 +57,7 @@ from paris_ops.adapters.v2.contracts import (
     sanitize_body,
 )
 from paris_ops.adapters.v2.errors import ParisChannelFailure, ParisTransportError
+from paris_ops.adapters.v2.parse import parse_product_view
 from paris_ops.adapters.v2.session import ParisSession
 
 from commerce_ops.application.channel.accounts import (
@@ -99,6 +101,10 @@ def _business200(data: dict, error: str) -> ApiResult:
         raw_body=json.dumps(data),
         error=error,
     )
+
+
+def _attribute_page(results: list[dict], *, total: int | None = None, offset: int = 0, limit: int = 100) -> dict:
+    return {"paging": {"total": len(results) if total is None else total, "limit": limit, "offset": offset}, "links": [], "results": results}
 
 
 def _http(status: int, data: dict | None = None, error: str | None = None) -> ApiResult:
@@ -168,11 +174,20 @@ class FakePublic:
     def get_families(self, limit: int = 500, offset: int = 0) -> ApiResult:
         return self._answer("get_families", limit, offset)
 
-    def get_family_attributes(self, family_id: str) -> ApiResult:
-        return self._answer("get_family_attributes", family_id)
+    def get_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        return self._answer("get_family_attributes", family_id, limit, offset)
 
-    def get_categories(self, family_id: str) -> ApiResult:
-        return self._answer("get_categories", family_id)
+    def get_variant_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        return self._answer("get_variant_family_attributes", family_id, limit, offset)
+
+    def get_categories(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        return self._answer("get_categories", family_id, limit, offset)
+
+    def get_store_prices(self) -> ApiResult:
+        return self._answer("get_store_prices")
+
+    def get_price_types(self) -> ApiResult:
+        return self._answer("get_price_types")
 
     def get_stock_by_sku(self, sku: str) -> ApiResult:
         return self._answer("get_stock_by_sku", sku)
@@ -495,12 +510,10 @@ def test_get_attribute_schema_required_flags():
     public = FakePublic()
     public.enqueue(
         "get_family_attributes",
-        _ok({
-            "results": [
+        _ok(_attribute_page([
                 {"id": ATTR_MARCA, "name": "Marca", "required": True},
                 {"id": ATTR_MATERIAL, "name": "Material", "required": False},
-            ]
-        }),
+            ])),
     )
     result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
     assert isinstance(result, AttributeSchemaResult)
@@ -517,9 +530,120 @@ def test_get_attribute_schema_required_flags():
     assert result.retrieved_at is not None
 
 
+def test_schema_preserves_explicit_metadata_and_unknown_requiredness():
+    public = FakePublic()
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "name": "Marca", "type": "option", "attributeOptions": [{"id": "opt-1", "name": "Uno"}, {"id": "opt-2", "name": "Dos"}]},
+        {"id": ATTR_MATERIAL, "name": "Material"},
+    ])))
+    result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    by_id = {item.attribute_id: item for item in result.attributes}
+    assert by_id[ATTR_MARCA].name == "Marca"
+    assert by_id[ATTR_MARCA].value_type == "option"
+    assert by_id[ATTR_MARCA].domain == ("opt-1", "opt-2")
+    assert by_id[ATTR_MARCA].value_labels[0].to_public() == {"value_id": "opt-1", "label": "Uno"}
+    assert by_id[ATTR_MATERIAL].required is None
+
+
+def test_get_variant_attribute_schema_is_independent_and_uses_variant_endpoint():
+    public = FakePublic()
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([
+        {"id": "axis-size", "name": "Talla"},
+        {"id": "axis-color", "name": "Color"},
+    ])))
+    result = make_adapter(public).get_variant_attribute_schema(make_account(), FAMILY_ID)
+    assert result.category_id == FAMILY_ID
+    assert [(item.attribute_id, item.name, item.required, item.allow_variations) for item in result.attributes] == [
+        ("axis-size", "Talla", None, True),
+        ("axis-color", "Color", None, True),
+    ]
+    assert public.calls_named("get_family_attributes") == []
+
+
+def test_get_category_tree_preserves_official_path_and_selectability():
+    public = FakePublic()
+    public.enqueue("get_categories", _ok({"results": [
+        {"id": "cat-root", "name": "Tecnología", "path": "Tecnología", "isSelectable": False},
+        {"id": "cat-leaf", "name": "Monitores", "path": "Tecnología / Monitores", "isSelectable": True},
+    ]}))
+    result = make_adapter(public).get_category_tree(make_account(), FAMILY_ID)
+    assert result.family_id == FAMILY_ID
+    assert [item.category_id for item in result.categories] == ["cat-root", "cat-leaf"]
+    assert result.categories[0].is_selectable is False
+    assert result.categories[1].is_selectable is True
+    assert result.categories[1].path == "Tecnología / Monitores"
+
+
+def test_get_category_tree_flat_projection_keeps_selection_unknown_when_absent():
+    public = FakePublic()
+    public.enqueue("get_categories", _ok({"results": [{"id": "cat-1", "name": "Unknown", "path": "Unknown"}]}))
+    node = make_adapter(public).get_category_tree(make_account(), FAMILY_ID).categories[0]
+    assert node.path == "Unknown"
+    assert node.is_selectable is None
+
+def test_family_pagination_detects_repeated_pages_and_preserves_all_families():
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": "fam-a", "name": "A"}]}))
+    result = make_adapter(public).search_categories(make_account(), "")
+    assert [candidate.category_id for candidate in result.candidates] == ["fam-a"]
+    assert public.calls_named("get_families") == [((500, 0), {})]
+
+
+def test_family_pagination_accepts_empty_terminal_page_without_total():
+    public = FakePublic()
+    first = [{"id": f"fam-{index}", "name": f"Family {index}"} for index in range(500)]
+    public.enqueue("get_families", _ok({"results": first}))
+    public.enqueue("get_families", _ok(_attribute_page([])))
+    result = make_adapter(public).search_categories(make_account(), "")
+    assert len(result.candidates) == 500
+    assert len(public.calls_named("get_families")) == 2
+
+
+def test_attribute_schema_follows_paging_total_and_preserves_option_ids():
+    public = FakePublic()
+    first = [{"id": f"a-{i}", "name": f"Attribute {i}", "type": "text"} for i in range(100)]
+    second = [{"id": "a-last", "name": "Final", "type": "list", "attributeOptions": [{"id": "opt-1", "name": "Uno"}]}]
+    public.enqueue("get_family_attributes", _ok(_attribute_page(first, total=101)), _ok(_attribute_page(second, total=101, offset=100)))
+    result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    assert len(result.attributes) == 101
+    assert [call[0][2] for call in public.calls_named("get_family_attributes")] == [0, 100]
+    assert result.attributes[-1].domain == ("opt-1",)
+    assert result.attributes[-1].value_labels[0].label == "Uno"
+
+
+def test_attribute_schema_rejects_truncated_page_against_total():
+    public = FakePublic()
+    rows = [{"id": f"a-{i}", "name": f"Attribute {i}"} for i in range(99)]
+    public.enqueue("get_family_attributes", _ok(_attribute_page(rows, total=100)))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    assert excinfo.value.code == "attribute_pagination_incomplete"
+
+
+def test_empty_options_are_not_reinterpreted_as_free_text():
+    public = FakePublic()
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": "empty-list", "name": "Unavailable", "type": "list", "attributeOptions": []},
+        {"id": "free-text", "name": "Details", "type": "text", "attributeOptions": []},
+    ])))
+    result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+    unavailable, free_text = result.attributes
+    assert unavailable.domain is None and unavailable.read_only is True and unavailable.allow_custom_value is False
+    assert free_text.domain is None and free_text.read_only is False
+
+
+def test_pricing_options_reads_official_top_array_and_results_shapes():
+    public = FakePublic()
+    public.enqueue("get_store_prices", _ok([{"id": "store-price-1", "name": "Tienda"}]))
+    public.enqueue("get_price_types", _ok({"results": [{"id": "price-type-1", "name": "Normal"}]}))
+    result = make_adapter(public).get_pricing_options(make_account())
+    assert result.to_public()["stores"] == [{"id": "store-price-1", "name": "Tienda"}]
+    assert result.to_public()["price_types"] == [{"id": "price-type-1", "name": "Normal"}]
+
+
 def test_get_attribute_schema_empty_blocks_confirm():
     public = FakePublic()
-    public.enqueue("get_family_attributes", _ok({"results": []}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([])))
     with pytest.raises(ParisChannelFailure) as excinfo:
         make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
     assert excinfo.value.code == "empty_attribute_schema"
@@ -545,7 +669,7 @@ def test_preflight_all_ok():
     )
     public.enqueue(
         "get_family_attributes",
-        _ok({"results": [{"id": ATTR_MARCA, "name": "Marca", "required": True}]}),
+        _ok(_attribute_page([{"id": ATTR_MARCA, "name": "Marca", "required": True}])),
     )
     result = make_adapter(public).preflight(make_account(), make_plan())
     assert isinstance(result, PreflightResult)
@@ -564,7 +688,7 @@ def test_preflight_unknown_category_fails_item_without_automatic_retry():
     result = make_adapter(public).preflight(make_account(), make_plan())
     assert result.ok is False
     failed = result.failed_items
-    assert [item.check for item in failed] == ["category_exists"]
+    assert [item.check for item in failed] == ["category_exists", "category_schema", "required_attributes"]
     # 类目不存在 → 不再继续查询属性 Schema（不自动重试）
     assert public.calls_named("get_family_attributes") == []
 
@@ -577,10 +701,10 @@ def test_preflight_missing_required_attribute_fails():
     )
     public.enqueue(
         "get_family_attributes",
-        _ok({"results": [
+        _ok(_attribute_page([
             {"id": ATTR_MARCA, "required": True},
             {"id": ATTR_MATERIAL, "required": True},
-        ]}),
+        ])),
     )
     # plan 只提供 ATTR_MARCA → ATTR_MATERIAL 缺失
     result = make_adapter(public).preflight(make_account(), make_plan())
@@ -596,7 +720,7 @@ def test_preflight_disabled_account_fails_item():
     )
     public.enqueue(
         "get_family_attributes",
-        _ok({"results": [{"id": ATTR_MARCA, "required": True}]}),
+        _ok(_attribute_page([{"id": ATTR_MARCA, "required": True}])),
     )
     result = make_adapter(public).preflight(make_disabled_account(), make_plan())
     assert result.ok is False
@@ -632,6 +756,18 @@ def test_publish_success_with_external_ids_and_approved_status():
     sent = public.calls_named("create_product")[0][0][0]
     assert sent["product"]["sellerSku"] == "PCS-TEST-PRODUCT-001"
     assert len(sent["variants"]) == 2
+
+
+def test_publish_v2_schema_is_accepted_and_legacy_seller_sku_is_reconciled():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok({"id": "1000123", "variants": [
+        {"id": "2000001", "sellerSku": "SKU-1"},
+        {"id": "2000002", "sellerSku": "SKU-2"},
+    ]}))
+    result = make_adapter(public).publish(make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"), SCHEMA_PUBLISH_V2))
+    assert result.external_variant_ids == {"m1": "2000001", "m2": "2000002"}
+    assert parse_product_view({"variants": [{"skuSeller": "seller-v2"}]})["variants"][0]["sku"] == "seller-v2"
 
 
 def test_publish_read_back_delay_then_found_is_deterministic():

@@ -42,6 +42,10 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategorySearchResult,
+    CategoryTreeNode,
+    CategoryTreeResult,
+    ParisPricingOption,
+    ParisPricingOptionsResult,
     ChannelAdapter,
     ListingPublishResult,
     ListingStatusResult,
@@ -298,11 +302,25 @@ class RecordingParisAdapter:
         self._record("search_categories", account, search_term)
         return CategorySearchResult(search_term=search_term, candidates=())
 
+    def get_category_tree(self, account: ChannelAccount, family_id: str) -> CategoryTreeResult:
+        self._record("get_category_tree", account, family_id)
+        return CategoryTreeResult(family_id=family_id, categories=(
+            CategoryTreeNode(category_id="leaf-1", name="Leaf", path="Parent / Leaf", is_selectable=True),
+        ))
+
     def get_attribute_schema(
         self, account: ChannelAccount, category_id: str
     ) -> AttributeSchemaResult:
         self._record("get_attribute_schema", account, category_id)
         return AttributeSchemaResult(category_id=category_id, attributes=())
+
+    def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> AttributeSchemaResult:
+        self._record("get_variant_attribute_schema", account, family_id)
+        return AttributeSchemaResult(category_id=family_id, attributes=())
+
+    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+        self._record("get_pricing_options", account)
+        return ParisPricingOptionsResult(stores=(ParisPricingOption(id="store-1", name="Store"),), price_types=())
 
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
         self._record("preflight", account, plan)
@@ -394,6 +412,11 @@ def test_router_dispatches_all_eight_methods_per_call_with_independent_build() -
     assert isinstance(router.check_account(account), AccountCheckResult)
     assert isinstance(router.search_categories(account, "zapatos"), CategorySearchResult)
     assert isinstance(router.get_attribute_schema(account, "cat-1001"), AttributeSchemaResult)
+    tree = router.get_category_tree(account, "family-1001")
+    assert isinstance(tree, CategoryTreeResult)
+    assert tree.categories[0].category_id == "leaf-1"
+    assert isinstance(router.get_variant_attribute_schema(account, "family-1001"), AttributeSchemaResult)
+    assert isinstance(router.get_pricing_options(account), ParisPricingOptionsResult)
     assert isinstance(router.preflight(account, plan), PreflightResult)
     publish_result = router.publish(account, listing, payload)
     assert isinstance(publish_result, ListingPublishResult)
@@ -406,9 +429,9 @@ def test_router_dispatches_all_eight_methods_per_call_with_independent_build() -
     assert isinstance(read_result, ListingStatusResult)
 
     # 每次方法调用 = 一次独立 session 构造 + 一次独立 adapter 构造（无缓存）。
-    assert len(session_rec.sessions) == 8
-    assert len(adapter_rec.adapters) == 8
-    assert len({id(s) for s in session_rec.sessions}) == 8
+    assert len(session_rec.sessions) == 11
+    assert len(adapter_rec.adapters) == 11
+    assert len({id(s) for s in session_rec.sessions}) == 11
     # 每次构造使用同一账号的 credential_ref 与 config_profile 端点。
     for kwargs in session_rec.kwargs:
         assert kwargs["credential_ref"] == "pa_a"
@@ -421,6 +444,9 @@ def test_router_dispatches_all_eight_methods_per_call_with_independent_build() -
         "check_account",
         "search_categories",
         "get_attribute_schema",
+        "get_category_tree",
+        "get_variant_attribute_schema",
+        "get_pricing_options",
         "preflight",
         "publish",
         "update",
@@ -428,11 +454,11 @@ def test_router_dispatches_all_eight_methods_per_call_with_independent_build() -
         "read_listing",
     ]
     assert adapter_rec.adapters[0].calls[0][1] is account
-    assert adapter_rec.adapters[3].calls[0][1] is account
-    assert adapter_rec.adapters[3].calls[0][2] is plan
-    assert adapter_rec.adapters[4].calls[0][2] is listing
-    assert adapter_rec.adapters[4].calls[0][3] is payload
-    assert adapter_rec.adapters[7].calls[0][1] is account
+    assert adapter_rec.adapters[6].calls[0][1] is account
+    assert adapter_rec.adapters[6].calls[0][2] is plan
+    assert adapter_rec.adapters[7].calls[0][2] is listing
+    assert adapter_rec.adapters[7].calls[0][3] is payload
+    assert adapter_rec.adapters[10].calls[0][1] is account
 
 
 def test_resolver_failure_propagates_before_any_adapter_build() -> None:

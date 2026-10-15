@@ -467,6 +467,7 @@ class ChannelError:
     code: str | None = None
     details: Mapping[str, Any] | None = None
     occurred_at: datetime | None = None
+    no_remote_side_effect: bool = False
 
     def __post_init__(self) -> None:
         kind = parse_failure_kind(self.kind)
@@ -500,6 +501,9 @@ class ChannelError:
             if self.occurred_at is not None
             else utc_now()
         )
+        if not isinstance(self.no_remote_side_effect, bool):
+            raise _invalid("no_remote_side_effect", "not_a_bool", "no_remote_side_effect must be a bool")
+        object.__setattr__(self, "no_remote_side_effect", self.no_remote_side_effect)
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "message", message)
         object.__setattr__(self, "code", code)
@@ -524,6 +528,7 @@ class ChannelError:
             "message": self.message,
             "details": dict(self.details),
             "occurred_at": to_iso8601(self.occurred_at),
+            "no_remote_side_effect": self.no_remote_side_effect,
         }
 
 
@@ -595,6 +600,8 @@ class CategoryCandidate:
 
     category_id: str
     name: str
+    path_from_root: tuple[tuple[str, str], ...] | None = None
+    path_status: str = "unavailable"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -605,9 +612,129 @@ class CategoryCandidate:
         object.__setattr__(
             self, "name", clean_required_free_text(self.name, field="name", max_length=500)
         )
+        if self.path_status not in {"verified", "unavailable"}:
+            raise _invalid("path_status", "invalid_value", "path_status is invalid")
+        path = self.path_from_root
+        if path is not None:
+            if isinstance(path, str) or not isinstance(path, Sequence) or len(path) > 32:
+                raise _invalid("path_from_root", "invalid_type", "path_from_root must be a bounded sequence")
+            path = tuple((clean_identity_token(item[0], field="path_from_root.id"), clean_required_free_text(item[1], field="path_from_root.name", max_length=500)) for item in path)
+            if not path or self.path_status != "verified" or path[-1] != (self.category_id, self.name):
+                raise _invalid("path_from_root", "invalid_status", "a verified path must end at the candidate")
+            object.__setattr__(self, "path_from_root", path)
+        elif self.path_status == "verified":
+            raise _invalid("path_from_root", "missing", "verified paths require path_from_root")
+
+    def to_public(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"category_id": self.category_id, "name": self.name, "path_status": self.path_status}
+        if self.path_from_root is not None:
+            result["path_from_root"] = [{"category_id": item_id, "name": item_name} for item_id, item_name in self.path_from_root]
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryTreeNode:
+    """官方分页 category 结果；``path`` 与 ``is_selectable`` 原样保留。"""
+
+    category_id: str
+    name: str
+    path: str | None = None
+    is_selectable: bool | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "category_id", clean_identity_token(self.category_id, field="category_id"))
+        object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
+        if self.path is not None:
+            object.__setattr__(self, "path", clean_required_free_text(self.path, field="path", max_length=2000))
+        if self.is_selectable is not None and not isinstance(self.is_selectable, bool):
+            raise _invalid("is_selectable", "not_a_bool", "is_selectable must be a bool or None")
+
+    def to_public(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"category_id": self.category_id, "name": self.name}
+        if self.path is not None:
+            result["path"] = self.path
+        if self.is_selectable is not None:
+            result["is_selectable"] = self.is_selectable
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryTreeResult:
+    """Paris family 查询得到的 category 树；family 与 category 身份分开保存。"""
+
+    family_id: str
+    categories: tuple[CategoryTreeNode, ...]
+    retrieved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "family_id", clean_identity_token(self.family_id, field="family_id"))
+        if isinstance(self.categories, (str, bytes)) or not isinstance(self.categories, Sequence):
+            raise _invalid("categories", "invalid_type", "categories must be a sequence")
+        categories = tuple(self.categories)
+        if any(not isinstance(item, CategoryTreeNode) for item in categories):
+            raise _invalid("categories", "invalid_node", "categories must contain CategoryTreeNode")
+        if len({item.category_id for item in categories}) != len(categories):
+            raise _invalid("categories", "duplicate_id", "category ids must be unique")
+        object.__setattr__(self, "categories", categories)
+        object.__setattr__(self, "retrieved_at", ensure_aware_datetime(self.retrieved_at, field="retrieved_at") if self.retrieved_at is not None else utc_now())
+
+    def to_public(self) -> dict[str, Any]:
+        return {"family_id": self.family_id, "categories": [item.to_public() for item in self.categories], "retrieved_at": to_iso8601(self.retrieved_at)}
+
+
+@dataclass(frozen=True, slots=True)
+class ParisPricingOption:
+    """One official Paris pricing identity and its display name."""
+
+    id: str
+    name: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", clean_identity_token(self.id, field="id"))
+        object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
 
     def to_public(self) -> dict[str, str]:
-        return {"category_id": self.category_id, "name": self.name}
+        return {"id": self.id, "name": self.name}
+
+
+@dataclass(frozen=True, slots=True)
+class ParisPricingOptionsResult:
+    """Official store-price and price-type choices for Paris publish forms."""
+
+    stores: tuple[ParisPricingOption, ...]
+    price_types: tuple[ParisPricingOption, ...]
+    retrieved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        for field_name in ("stores", "price_types"):
+            values = getattr(self, field_name)
+            if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+                raise _invalid(field_name, "invalid_type", f"{field_name} must be a sequence")
+            values = tuple(values)
+            if any(not isinstance(item, ParisPricingOption) for item in values):
+                raise _invalid(field_name, "invalid_item", f"{field_name} must contain ParisPricingOption")
+            if len({item.id for item in values}) != len(values):
+                raise _invalid(field_name, "duplicate_id", f"{field_name} ids must be unique")
+            object.__setattr__(self, field_name, values)
+        object.__setattr__(self, "retrieved_at", ensure_aware_datetime(self.retrieved_at, field="retrieved_at") if self.retrieved_at is not None else utc_now())
+
+    def to_public(self) -> dict[str, Any]:
+        return {"stores": [item.to_public() for item in self.stores], "price_types": [item.to_public() for item in self.price_types], "retrieved_at": to_iso8601(self.retrieved_at)}
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryAttributeValueLabel:
+    """官方属性值 ID 与显示标签的对应；不替代 ``domain`` 中的 ID。"""
+
+    value_id: str
+    label: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "value_id", clean_identity_token(self.value_id, field="value_id"))
+        object.__setattr__(self, "label", clean_required_free_text(self.label, field="label", max_length=500))
+
+    def to_public(self) -> dict[str, str]:
+        return {"value_id": self.value_id, "label": self.label}
 
 
 @dataclass(frozen=True, slots=True)
@@ -684,7 +811,7 @@ class CategoryAttribute:
     """
 
     attribute_id: str
-    required: bool = False
+    required: bool | None = False
     domain: tuple[str, ...] | None = None
     allow_variations: bool = False
     conditional_required: bool = False
@@ -692,6 +819,8 @@ class CategoryAttribute:
     allow_custom_value: bool = False
     read_only: bool = False
     hierarchy: str | None = None
+    name: str | None = None
+    value_labels: tuple[CategoryAttributeValueLabel, ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -699,8 +828,10 @@ class CategoryAttribute:
             "attribute_id",
             clean_identity_token(self.attribute_id, field="attribute_id"),
         )
-        if not isinstance(self.required, bool):
-            raise _invalid("required", "not_a_bool", "required must be a bool")
+        if self.required is not None and not isinstance(self.required, bool):
+            raise _invalid("required", "not_a_bool", "required must be a bool or None")
+        if self.name is not None:
+            object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
         if not isinstance(self.allow_variations, bool):
             raise _invalid(
                 "allow_variations", "not_a_bool", "allow_variations must be a bool"
@@ -734,6 +865,15 @@ class CategoryAttribute:
                     "hierarchy", "invalid_value", "hierarchy must be an official hierarchy token"
                 )
         object.__setattr__(self, "domain", _normalize_domain_items(self.domain))
+        if self.value_labels is not None:
+            if isinstance(self.value_labels, (str, bytes)) or not isinstance(self.value_labels, Sequence):
+                raise _invalid("value_labels", "invalid_type", "value_labels must be a sequence or None")
+            labels = tuple(self.value_labels)
+            if any(not isinstance(item, CategoryAttributeValueLabel) for item in labels):
+                raise _invalid("value_labels", "invalid_item", "value_labels must contain CategoryAttributeValueLabel")
+            if len({item.value_id for item in labels}) != len(labels):
+                raise _invalid("value_labels", "duplicate_id", "value label ids must be unique")
+            object.__setattr__(self, "value_labels", labels)
 
     def to_public(self) -> dict[str, Any]:
         result = {
@@ -748,6 +888,10 @@ class CategoryAttribute:
         }
         if self.hierarchy is not None:
             result["hierarchy"] = self.hierarchy
+        if self.name is not None:
+            result["name"] = self.name
+        if self.value_labels is not None:
+            result["value_labels"] = [item.to_public() for item in self.value_labels]
         return result
 
 
@@ -825,6 +969,7 @@ class PreflightResult:
 
     items: tuple[PreflightItemResult, ...]
     performed_at: datetime | None = None
+    supported_packaging_attributes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.items, str) or not isinstance(self.items, Sequence):
@@ -840,6 +985,11 @@ class PreflightResult:
             if self.performed_at is not None
             else utc_now()
         )
+        supported = tuple(self.supported_packaging_attributes)
+        allowed = ("SALE_FORMAT", "UNITS_PER_PACK")
+        if any(value not in allowed for value in supported) or len(set(supported)) != len(supported):
+            raise _invalid("supported_packaging_attributes", "invalid_value", "packaging schema capabilities are invalid")
+        object.__setattr__(self, "supported_packaging_attributes", tuple(value for value in allowed if value in supported))
         object.__setattr__(self, "items", frozen)
         object.__setattr__(self, "performed_at", performed_at)
 
@@ -856,6 +1006,7 @@ class PreflightResult:
             "ok": self.ok,
             "items": [item.to_public() for item in self.items],
             "performed_at": to_iso8601(self.performed_at),
+            "supported_packaging_attributes": list(self.supported_packaging_attributes),
         }
 
 

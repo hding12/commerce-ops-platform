@@ -237,19 +237,34 @@ class PublicApiClient:
             headers=self._headers(),
         )
 
-    def get_family_attributes(self, family_id: str) -> ApiResult:
+    def get_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
         """GET /v2/attributes/product/family/{familyId}"""
         return self.http.get(
-            f"/v2/attributes/product/family/{family_id}",
+            f"/v2/attributes/product/family/{family_id}?limit={limit}&offset={offset}",
             headers=self._headers(),
         )
 
-    def get_categories(self, family_id: str) -> ApiResult:
-        """GET /v2/categories/family/{familyId}"""
+    def get_variant_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        """GET /v2/attributes/variant/family/{familyId}"""
         return self.http.get(
-            f"/v2/categories/family/{family_id}",
+            f"/v2/attributes/variant/family/{family_id}?limit={limit}&offset={offset}",
             headers=self._headers(),
         )
+
+    def get_categories(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        """GET /v2/categories/family/{familyId}"""
+        return self.http.get(
+            f"/v2/categories/family/{family_id}?limit={limit}&offset={offset}",
+            headers=self._headers(),
+        )
+
+    def get_store_prices(self) -> ApiResult:
+        """GET /v2/store-prices — available store price identities."""
+        return self.http.get("/v2/store-prices", headers=self._headers())
+
+    def get_price_types(self) -> ApiResult:
+        """GET /v2/price-types — available price type identities."""
+        return self.http.get("/v2/price-types", headers=self._headers())
 
     # ── Orders ────────────────────────────────────────────────────────
 
