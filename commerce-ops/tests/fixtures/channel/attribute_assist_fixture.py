@@ -41,7 +41,7 @@ ATTRIBUTE_SCHEMA = [
     },
     {
         "attribute_id": "LENGTH", "name": "Largo", "required": False,
-        "allow_variations": False, "value_type": "number_unit", "allow_custom_value": True,
+        "allow_variations": True, "value_type": "number_unit", "allow_custom_value": True,
         "domain": None, "allowed_units": ["cm"], "default_unit": "cm", "value_max_length": 32,
     },
     {
@@ -88,10 +88,10 @@ def build_app(*, port: int = 8886, actor: str = "peter") -> tuple[Any, base.Chan
             }})
         if request.method == "POST" and path == "/api/v1/channel/ai/optional-attributes":
             return JSONResponse({"data": {
-                "attributes": {"MATERIAL": "Algodón", "LENGTH": "82 cm"},
+                "attributes": {"MATERIAL": "Algodón"},
                 "variant_attributes": {
-                    "STD": {"PATTERN_NAME": "Rayas"},
-                    "ROJ": {"PATTERN_NAME": "Lunares"},
+                    "STD": {"PATTERN_NAME": "Rayas", "COLOR": "Rojo rayas", "LENGTH": "82 cm"},
+                    "ROJ": {"PATTERN_NAME": "Lunares", "COLOR": "Rojo lunares", "LENGTH": "82 cm"},
                 },
                 "unfilled_attributes": {}, "unfilled_variant_attributes": {},
                 "review_required_attributes": ["MATERIAL", "LENGTH"],

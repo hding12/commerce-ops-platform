@@ -1170,6 +1170,26 @@ assert.deepEqual(dimensionPrefill.values['SKU-B'],{SIZE:'L'},
   'a closed-domain mismatch stays blank while valid SKU dimensions are prefetched');
 assert.deepEqual(dimensionPrefill.sources['SKU-A'],{COLOR:'product',SIZE:'product',COLOR_PRINCIPAL:'product',MODEL_YEAR:'product'},
   'dimension prefill records 商品库 as the source');
+const colorOptions=[{internal_sku:'A',style_name:'Santa',dimensions:{color:'rojo',size:'one_size'}},
+ {internal_sku:'B',style_name:'Estrellas',dimensions:{color:'rojo',size:'one_size'}}];
+const colorSchema=[{attribute_id:'COLOR',allow_variations:true,allow_custom_value:true,domain:['Rojo']},
+ {attribute_id:'MAIN_COLOR',allow_variations:true,allow_custom_value:false,domain:['Rojo']}];
+const distinguished=m.prefillVariantAttributesFromDimensions({schema:colorSchema,dims:['COLOR','MAIN_COLOR'],
+ selected:colorOptions,options:colorOptions});
+assert.equal(distinguished.values.A.COLOR,'Rojo · Santa');
+assert.equal(distinguished.values.B.COLOR,'Rojo · Estrellas');
+assert.equal(distinguished.values.A.MAIN_COLOR,'Rojo');
+const differentSizes=colorOptions.map((o,i)=>({...o,dimensions:{color:'rojo',size:i?'L':'M'}}));
+assert.equal(m.prefillVariantAttributesFromDimensions({schema:colorSchema,dims:['COLOR'],selected:differentSizes,
+ options:differentSizes}).values.A.COLOR,'Rojo','same color at different sizes is valid');
+const refined=m.mergeVariantAttributes({schema:[{attribute_id:'COLOR',allow_variations:true,allow_custom_value:true}],
+  dims:['COLOR'],selected:[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',variant_key:'b'},{internal_sku:'C',variant_key:'c'}],
+  existing:{A:{COLOR:'Rojo'},B:{COLOR:'Mi rojo'},C:{COLOR:'Rojo publicado'}},
+  sources:{A:{COLOR:'product'},B:{COLOR:'manual'},C:{COLOR:'published_listing'}},
+  suggestions:{a:{COLOR:'Rojo Santa'},b:{COLOR:'Rojo Santa'},c:{COLOR:'Rojo Santa'}}});
+assert.equal(refined.values.A.COLOR,'Rojo Santa','custom color can refine unconfirmed product prefill');
+assert.equal(refined.values.B.COLOR,'Mi rojo','manual color is preserved');
+assert.equal(refined.values.C.COLOR,'Rojo publicado','published source is preserved');
 const protectedPrefill=m.prefillVariantAttributesFromDimensions({schema:variationSchema,
   dims:variationSchema.map(attr=>attr.attribute_id),selected:options,options:variationOptions,
   existing:{'SKU-A':{COLOR:'',SIZE:'L',PATTERN_NAME:'Rayas'}},

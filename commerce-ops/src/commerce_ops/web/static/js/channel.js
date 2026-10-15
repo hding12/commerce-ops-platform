@@ -1949,7 +1949,7 @@ export function prefillVariantAttributesFromDimensions({
   const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const byId = new Map((Array.isArray(schema) ? schema : []).map((attr) => [attr?.attribute_id, attr]));
   const optionBySku = new Map((Array.isArray(options) ? options : []).map((option) => [option?.internal_sku, option]));
-  const colorIds = new Set(["COLOR", "COLOUR", "COLOR_PRINCIPAL"]);
+  const colorIds = new Set(["COLOR", "COLOUR", "COLOR_PRINCIPAL", "MAIN_COLOR"]);
   const sizeIds = new Set(["SIZE", "TALLA"]);
   for (const item of Array.isArray(selected) ? selected : []) {
     const sku = item?.internal_sku;
@@ -1988,6 +1988,32 @@ export function prefillVariantAttributesFromDimensions({
     if (Object.keys(row).length === 0) delete values[sku];
     if (Object.keys(sourceRow).length === 0) delete nextSources[sku];
   }
+  // A custom display color may include the existing style name to distinguish
+  // equal-color/equal-size styles. Never invent a suffix or overwrite human input.
+  const color = byId.get("COLOR");
+  if (dims.includes("COLOR") && color && attributeAllowsCustom(color)) {
+    const groups = new Map();
+    for (const item of selected) {
+      const option = optionBySku.get(item.internal_sku);
+      const row = values[item.internal_sku] || {};
+      if (!option || !row.COLOR) continue;
+      const key = JSON.stringify([String(row.COLOR).trim().toLocaleLowerCase(),
+        Object.entries(option.dimensions || {}).filter(([id]) => id.toUpperCase() !== "COLOR").sort()]);
+      const group = groups.get(key) || [];
+      group.push({ item, option, row }); groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const styles = group.map(({ option }) => String(option.style_name || "").trim());
+      if (styles.some((name) => !name) || new Set(styles.map((name) => name.toLocaleLowerCase())).size !== styles.length) continue;
+      for (const { item, option, row } of group) {
+        if (nextSources[item.internal_sku]?.COLOR !== "product") continue;
+        const label = `${row.COLOR} · ${option.style_name.trim()}`;
+        if (color.value_max_length && label.length > color.value_max_length) continue;
+        row.COLOR = label;
+      }
+    }
+  }
   return { values, sources: nextSources };
 }
 
@@ -2004,7 +2030,8 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
     for (const id of Array.isArray(dims) ? dims : []) {
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
       if (!attr || attr.read_only === true || !attr.allow_variations || !value || sourceRow[id] === "manual"
-          || (sourceRow[id] !== "ai" && (row[id] || "").trim())) continue;
+          || (sourceRow[id] !== "ai" && (row[id] || "").trim()
+            && !(id === "COLOR" && sourceRow[id] === "product" && attributeAllowsCustom(attr)))) continue;
       let acceptedValue = value;
       if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length) {
         acceptedValue = matchDomainValue(attr.domain, value);
@@ -7675,8 +7702,10 @@ async function initPlanPage() {
       const sources = state.variationAttributeSources[sku] || {};
       const attrs = [];
       for (const id of state.variationDims) {
+        const attr = state.categorySchema.find((candidate) => candidate.attribute_id === id);
+        const refinableColor = id === "COLOR" && sources[id] === "product" && attr && attributeAllowsCustom(attr);
         if (sources[id] === "manual"
-            || (sources[id] !== "ai" && typeof row[id] === "string" && row[id].trim())) attrs.push(id);
+            || (!refinableColor && sources[id] !== "ai" && typeof row[id] === "string" && row[id].trim())) attrs.push(id);
       }
       if (attrs.length) locked[variantKey] = attrs;
     }
@@ -8049,6 +8078,21 @@ async function initPlanPage() {
       const node = [...document.querySelectorAll(".member-check")].find((item) => item.value === o.internal_sku);
       return node ? node.checked : true;
     });
+    // Apply complete SKU suggestions without asking the operator to select each
+    // field first. An explicit deselection in this context remains authoritative.
+    const excluded = state.variantDimensionChoices?.context === optionalAiContext()
+      ? state.variantDimensionChoices.excluded : [];
+    for (const attr of state.categorySchema) {
+      const id = attr.attribute_id;
+      if (!attr.allow_variations || attr.read_only || state.variationDims.includes(id)
+          || excluded.includes(id) || state.attributeSources[id] === "manual"
+          || (state.attributes[id] || "").trim() || !selected.length) continue;
+      if (selected.every((item) => {
+        const value = state.optionalAi.variantAttributes?.[item.variant_key]?.[id];
+        return typeof value === "string" && value.trim()
+          && (attributeAllowsCustom(attr) || !attr.domain?.length || matchDomainValue(attr.domain, value));
+      })) state.variationDims.push(id);
+    }
     const result = mergeVariantAttributes({ schema: state.categorySchema, dims: state.variationDims,
       selected, existing: state.variationAttributes, sources: state.variationAttributeSources,
       suggestions: state.optionalAi.variantAttributes || {} });
@@ -8874,6 +8918,10 @@ async function initPlanPage() {
   //: 变体维度勾选切换：与商品级属性互斥清理（不猜测、不留脏值），并重建两个区域。
   function onVariationDimToggle(attr, checked) {
     const id = attr.attribute_id;
+    const context = optionalAiContext();
+    if (state.variantDimensionChoices?.context !== context) state.variantDimensionChoices = { context, excluded: [] };
+    state.variantDimensionChoices.excluded = state.variantDimensionChoices.excluded.filter((value) => value !== id);
+    if (!checked) state.variantDimensionChoices.excluded.push(id);
     const wasDim = state.variationDims.indexOf(id) !== -1;
     if (checked && !wasDim) state.variationDims.push(id);
     if (!checked && wasDim) state.variationDims = state.variationDims.filter((d) => d !== id);
