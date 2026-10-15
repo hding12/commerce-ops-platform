@@ -560,6 +560,38 @@ def test_get_variant_attribute_schema_is_independent_and_uses_variant_endpoint()
     assert public.calls_named("get_family_attributes") == []
 
 
+def test_empty_variant_schema_is_valid_when_official_paging_total_is_zero():
+    public = FakePublic()
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([], total=0)))
+    result = make_adapter(public).get_variant_attribute_schema(make_account(), FAMILY_ID)
+    assert result.category_id == FAMILY_ID
+    assert result.attributes == ()
+
+
+def test_empty_variant_schema_still_rejects_missing_paging_contract():
+    public = FakePublic()
+    public.enqueue("get_variant_family_attributes", _ok({"results": []}))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).get_variant_attribute_schema(make_account(), FAMILY_ID)
+    assert excinfo.value.code == "attribute_pagination_incomplete"
+
+
+def test_number_attribute_rejects_non_finite_values():
+    from paris_ops.adapters.v2.contracts import CategoryAttribute
+
+    attribute = CategoryAttribute(attribute_id="numeric-attr", value_type="number")
+    assert ParisV2Adapter._attribute_value_is_valid(attribute, "12.5")
+    assert not ParisV2Adapter._attribute_value_is_valid(attribute, "NaN")
+    assert not ParisV2Adapter._attribute_value_is_valid(attribute, "Infinity")
+    assert not ParisV2Adapter._attribute_value_is_valid(attribute, "-Infinity")
+    integer = CategoryAttribute(attribute_id="integer-attr", value_type="integer")
+    boolean = CategoryAttribute(attribute_id="boolean-attr", value_type="boolean")
+    assert ParisV2Adapter._attribute_value_is_valid(integer, "42")
+    assert not ParisV2Adapter._attribute_value_is_valid(integer, "4.2")
+    assert ParisV2Adapter._attribute_value_is_valid(boolean, "true")
+    assert not ParisV2Adapter._attribute_value_is_valid(boolean, "yes")
+
+
 def test_get_category_tree_preserves_official_path_and_selectability():
     public = FakePublic()
     public.enqueue("get_categories", _ok({"results": [
@@ -625,11 +657,21 @@ def test_empty_options_are_not_reinterpreted_as_free_text():
     public.enqueue("get_family_attributes", _ok(_attribute_page([
         {"id": "empty-list", "name": "Unavailable", "type": "list", "attributeOptions": []},
         {"id": "free-text", "name": "Details", "type": "text", "attributeOptions": []},
+        {"id": "numeric", "name": "Weight", "type": "number", "attributeOptions": []},
+        {"id": "integer", "name": "Count", "type": "integer", "attributeOptions": []},
+        {"id": "boolean", "name": "Enabled", "type": "boolean", "attributeOptions": []},
+        {"id": "unknown", "name": "Other", "type": "unrecognized", "attributeOptions": []},
     ])))
     result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
-    unavailable, free_text = result.attributes
+    unavailable, free_text, numeric, integer, boolean, unknown = result.attributes
     assert unavailable.domain is None and unavailable.read_only is True and unavailable.allow_custom_value is False
     assert free_text.domain is None and free_text.read_only is False
+    assert numeric.domain is None and numeric.read_only is False
+    assert ParisV2Adapter._attribute_value_is_valid(numeric, "4.5")
+    assert integer.domain is None and integer.read_only is False
+    assert boolean.domain is None and boolean.read_only is False
+    assert unknown.domain is None and unknown.read_only is True
+    assert not ParisV2Adapter._attribute_value_is_valid(unknown, "anything")
 
 
 def test_pricing_options_reads_official_top_array_and_results_shapes():
@@ -669,7 +711,7 @@ def test_preflight_all_ok():
     )
     public.enqueue(
         "get_family_attributes",
-        _ok(_attribute_page([{"id": ATTR_MARCA, "name": "Marca", "required": True}])),
+        _ok(_attribute_page([{"id": ATTR_MARCA, "name": "Marca", "type": "text", "required": True}])),
     )
     result = make_adapter(public).preflight(make_account(), make_plan())
     assert isinstance(result, PreflightResult)
@@ -702,8 +744,8 @@ def test_preflight_missing_required_attribute_fails():
     public.enqueue(
         "get_family_attributes",
         _ok(_attribute_page([
-            {"id": ATTR_MARCA, "required": True},
-            {"id": ATTR_MATERIAL, "required": True},
+            {"id": ATTR_MARCA, "type": "text", "required": True},
+            {"id": ATTR_MATERIAL, "type": "text", "required": True},
         ])),
     )
     # plan 只提供 ATTR_MARCA → ATTR_MATERIAL 缺失

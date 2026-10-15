@@ -151,11 +151,12 @@ def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
         if attr_type is not None and (not isinstance(attr_type, str) or not attr_type.strip()):
             attr_type = None
         normalized_type = attr_type.strip().lower() if isinstance(attr_type, str) else None
-        # Empty options on a known finite selector means it has no usable values.
-        # Keep domain=None to preserve the shared DTO invariant; mark it effectively
-        # unavailable and preserve the raw type so callers cannot present free input.
-        unavailable = raw_options == [] and normalized_type in {"option", "list", "multi_select"}
-        if raw_options == [] and normalized_type in {"text", "string", "textarea", "richtext", "rich_text"}:
+        scalar_types = {"text", "string", "textarea", "richtext", "rich_text", "number", "decimal", "float", "integer", "int", "boolean", "bool"}
+        # OpenAPI documents type as a plain string (no enum). These type tokens are
+        # legacy-observed/explicitly handled; unknown tokens with no domain evidence
+        # remain unavailable instead of becoming free text.
+        unavailable = not domain and normalized_type not in scalar_types
+        if raw_options == [] and normalized_type in scalar_types:
             domain = value_labels = None
         if unavailable:
             domain = value_labels = None

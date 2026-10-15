@@ -714,9 +714,9 @@ class ParisV2Adapter:
         """查询 family 的独立 variant attributes schema；变体事实来自该端点。"""
         self._guard_identity(account)
         family_id = clean_identity_token(family_id, field="family_id")
+        # A complete paging.total=0 response is a valid family with no variant axes;
+        # malformed or incomplete paging is still rejected by _get_attribute_items.
         items = self._get_attribute_items(family_id, variant=True)
-        if not items:
-            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["empty_attribute_schema"], code="empty_variant_attribute_schema")
         return AttributeSchemaResult(category_id=family_id, attributes=tuple(self._category_attribute(item, allow_variations=True) for item in items), retrieved_at=utc_now())
 
     def _get_attribute_items(self, family_id: str, *, variant: bool) -> list[dict[str, Any]]:
@@ -777,15 +777,17 @@ class ParisV2Adapter:
             return False
         value_type = (attribute.value_type or "").strip().lower()
         finite_type = value_type in {"option", "list", "multi_select"}
+        scalar_types = {"text", "string", "textarea", "richtext", "rich_text", "number", "decimal", "float", "integer", "int", "boolean", "bool"}
         if finite_type and attribute.domain is None:
             return False
         if attribute.domain is not None:
             return value in attribute.domain
+        if value_type not in scalar_types:
+            return False
         if value_type in {"number", "decimal", "float"}:
             try:
                 from decimal import Decimal, InvalidOperation
-                Decimal(value)
-                return True
+                return Decimal(value).is_finite()
             except (InvalidOperation, ValueError):
                 return False
         if value_type in {"integer", "int"}:
