@@ -199,6 +199,20 @@
           <h3 class="block-title">类目（正式 ID 由你确认）</h3>
           <p id="category-attributes-hint" class="hint muted">先填必填项，再核对条件必填项。支持自定义的字段可直接输入西语值，也可选择官方建议。</p>
           <p id="category-current-summary" class="category-current-summary hint muted" aria-live="polite">当前尚未选择类目。</p>
+          <section id="paris-classification" class="paris-publish-section" aria-label="Paris 商品家族与具体类目" hidden>
+            <h4 class="block-subtitle">Paris 具体类目</h4>
+            <p class="hint muted">先选择官方商品家族，再从该家族的官方类目路径中选择可发布的具体类目。商品家族与具体类目会分别保存。</p>
+            <p id="paris-family-summary" class="paris-selection-summary" aria-live="polite">请选择商品家族。</p>
+            <div id="paris-categories-status" class="state-line muted" role="status" aria-live="polite">选择商品家族后载入类目。</div>
+            <div class="field-group">
+              <label class="field-label" for="paris-category-select">具体类目路径</label>
+              <select id="paris-category-select" disabled>
+                <option value="">先选择商品家族…</option>
+              </select>
+            </div>
+            <button id="paris-categories-retry" class="button button-ghost" type="button" hidden>重试载入具体类目</button>
+            <div id="paris-variant-attributes" class="paris-variant-attributes" aria-live="polite"></div>
+          </section>
           <div class="category-search-row">
             <div class="field-group">
               <label class="field-label" for="category-search-input">商品关键词</label>
@@ -271,6 +285,13 @@
             <textarea id="plan-description-input" rows="6"
                       aria-describedby="plan-desc-hint plan-description-packaging"></textarea>
             <p id="plan-desc-hint" class="hint muted">优先使用入库 VLM 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
+            <div id="paris-description-mapping" class="paris-description-mapping" hidden>
+              <label class="field-label" for="paris-description-attribute-select">Paris 描述字段</label>
+              <select id="paris-description-attribute-select" disabled>
+                <option value="">正在载入官方商品属性…</option>
+              </select>
+              <p id="paris-description-status" class="hint muted" role="status" aria-live="polite"></p>
+            </div>
             <p id="plan-description-packaging" class="packaging-copy-hint" hidden></p>
           </div>
         </div>
@@ -290,6 +311,22 @@
             （units_per_sale）。数值只来自你的显式输入与本地正式数据；VLM 不填任何价格、数量或库存。
             售价默认取自本地渠道售价（可修改，本次只作为计划内的发布售价）。</p>
         </header>
+        <section id="paris-pricing-options" class="paris-publish-section" aria-label="Paris 官方价格类型" hidden>
+          <h3 class="block-title">Paris 官方价格</h3>
+          <p class="hint muted">Paris 一个计划中的所有成员使用同一商品价格。请按官方价格类型和店铺价目选择；这里不会预设价格类型。</p>
+          <div class="paris-pricing-selectors">
+            <div class="field-group">
+              <label class="field-label" for="paris-store-price-select">店铺价目</label>
+              <select id="paris-store-price-select" disabled><option value="">正在载入…</option></select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="paris-price-type-select">价格类型</label>
+              <select id="paris-price-type-select" disabled><option value="">正在载入…</option></select>
+            </div>
+          </div>
+          <p id="paris-pricing-status" class="state-line muted" role="status" aria-live="polite"></p>
+          <button id="paris-pricing-retry" class="button button-ghost" type="button" hidden>重试载入官方价格类型</button>
+        </section>
         <table class="data-table">
           <thead>
             <tr>
@@ -385,6 +422,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=size-guidance-ui-v1"></script>
+  <script type="module" src="/static/js/channel.js?v=paris-publish-ui-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

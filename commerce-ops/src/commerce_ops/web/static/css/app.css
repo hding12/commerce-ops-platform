@@ -146,6 +146,26 @@ a { color: var(--primary); }
 .status-warning { background: var(--warn-bg); color: var(--warn); }
 .status-error { background: var(--err-bg); color: var(--err); }
 
+/* Paris 发布向导：家族类目与官方价目选择复用工作台表单基线。 */
+.paris-publish-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: var(--space-2);
+  margin: var(--space-2) 0;
+}
+.paris-publish-section > :first-child { margin-top: 0; }
+.paris-publish-section > :last-child { margin-bottom: 0; }
+.paris-selection-summary { font-weight: 600; }
+.paris-pricing-selectors { display: grid; grid-template-columns: repeat(2, minmax(220px, 1fr)); gap: var(--space-2); }
+.paris-variant-attributes { margin-top: var(--space-2); }
+.paris-description-mapping { margin-top: var(--space-1); }
+.paris-variant-dimension { border: 1px solid var(--border); border-radius: var(--radius); padding: var(--space-1) var(--space-2); margin: var(--space-1) 0; }
+.paris-variant-dimension legend { font-weight: 600; padding: 0 4px; }
+@media (max-width: 700px) {
+  .paris-pricing-selectors { grid-template-columns: 1fr; }
+}
+
 .status-list { list-style: none; margin: 0; padding: 0; }
 .status-list li {
   display: flex;
