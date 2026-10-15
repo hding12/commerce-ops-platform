@@ -3861,8 +3861,17 @@ export async function initListingPage() {
       host.append(el("p", { class: "state-line muted", text: "暂无提交记录。" }));
       return;
     }
+    const descriptionSubmissions = list.map((group) => group && group.submission)
+      .filter((sub) => sub && trackedJobRole(sub) === "description");
     for (const group of list) {
       const sub = group.submission || {};
+      const isDescription = trackedJobRole(sub) === "description";
+      const latestDescription = isDescription
+        ? latestDescriptionStep(descriptionSubmissions.filter((item) =>
+          descriptionSourceOf(item.submission_id) === descriptionSourceOf(sub.submission_id)))
+        : null;
+      const isHistoricalDescription = Boolean(latestDescription
+        && latestDescription.submission_id !== sub.submission_id);
       const jobs = Array.isArray(group.jobs) ? group.jobs : [];
       const latestAttempt = sub.latest_attempt;
       const causeCodes = latestAttempt && Array.isArray(latestAttempt.cause_codes)
@@ -3882,6 +3891,9 @@ export async function initListingPage() {
         ]),
         sub.status === "blocked" && sub.blocked_reason
           ? el("p", { class: "hint muted", text: `阻断原因：${sub.blocked_reason}` })
+          : null,
+        isHistoricalDescription
+          ? el("p", { class: "hint muted", text: "历史描述补写记录；已有更新任务，请处理最新记录。" })
           : null,
         sub.needs_review_reason
           ? el("p", { class: "hint muted", text: `复核说明：${sub.needs_review_reason}` })
@@ -3904,8 +3916,16 @@ export async function initListingPage() {
           : null,
       ]);
       const actionRow = el("div", { class: "submission-actions" });
-      for (const act of submissionActionsFor(sub.status, caps)) {
+      const submissionActions = submissionActionsFor(sub.status, caps)
+        .filter((act) => !(isDescription && act.action === "resubmit"));
+      for (const act of submissionActions) {
         actionRow.append(button(act.label, "", () => runSubmissionAction(sub, act, actionRow)));
+      }
+      if (isDescription && !isHistoricalDescription && caps.canPublish
+          && latestDescription && latestDescription.submission_id === sub.submission_id
+          && ["failed", "canceled"].includes(sub.status)) {
+        actionRow.append(el("a", { class: "button button-ghost", href: "#listing-description-state",
+          text: "预览并补齐描述" }));
       }
       if (actionRow.childNodes.length > 0) box.append(actionRow);
       host.append(box);

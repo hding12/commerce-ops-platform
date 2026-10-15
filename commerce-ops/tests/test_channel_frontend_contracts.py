@@ -453,11 +453,19 @@ async function scenario(canPublish) {
   const host=nodes.get('listing-description-state');
   const buttons=()=>host.descendants().filter(n=>n.tagName==='BUTTON');
   const findButton=text=>buttons().find(n=>n.textContent===text);
+  const submissionCards=()=>nodes.get('listing-submissions').descendants().filter(n=>n.attrs.id?.startsWith('listing-submission-'));
+  const failedCard=()=>submissionCards().find(n=>n.attrs.id==='listing-submission-publish-synthetic-1.description');
+  const links=card=>card?card.descendants().filter(n=>n.tagName==='A'):[];
   if(!canPublish) {
     assert.equal(findButton('预览并补齐描述'),undefined);
+    assert.equal(links(failedCard()).some(n=>n.textContent==='预览并补齐描述'),false);
     assert.equal(calls.filter(c=>c.path.includes('description-preview')).length,0);
     return;
   }
+  assert.equal(links(failedCard()).some(n=>n.textContent==='预览并补齐描述'&&n.attrs.href==='#listing-description-state'),true,
+    'latest failed description points to the explicit preview/backfill control');
+  assert.equal(failedCard().textContent.includes('重新提交（生成新提交记录）'),false,
+    'description failure must not expose the generic resubmit action');
   assert.ok(findButton('预览并补齐描述'),`missing preview button; alert=${nodes.get('listing-alert').textContent}; description=${host.textContent}`);
   await findButton('预览并补齐描述').listeners.click[0]();
   assert.match(host.textContent,/Descripción revisada sintética/);
@@ -471,6 +479,10 @@ async function scenario(canPublish) {
   assert.equal(calls.filter(c=>c.path.includes('listing-synthetic-1')&&!c.path.includes('description-')).length,2,
     'backfill only refreshes the existing Listing; it never republishes');
   assert.match(host.textContent,/描述补写任务已创建/);
+  assert.equal(links(failedCard()).some(n=>n.textContent==='预览并补齐描述'),false,
+    'an older failed description becomes history after a newer backfill task exists');
+  assert.match(failedCard().textContent,/已有更新任务/);
+  assert.equal(failedCard().textContent.includes('重新提交（生成新提交记录）'),false);
 }
 await scenario(true);
 await scenario(false);
