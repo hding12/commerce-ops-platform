@@ -268,7 +268,8 @@ def test_source_evidence_is_revalidated_only_when_explicitly_selected():
         def __init__(self): self.calls = []
         def selected_evidence_claims(self, account, context, **kwargs):
             self.calls.append(kwargs)
-            return ({"evidence_id": "ev-selected", "attribute_id": "COLOR", "value": "rojo", "label": "Color"},)
+            return ({"evidence_id": "ev-selected", "attribute_id": "COLOR", "value": "rojo", "label": "Color",
+                     "scope": "product", "variant_key": None},)
 
     evidence = Evidence()
     ai = _Ai({"suggestions": [], "assumptions": []})
@@ -285,3 +286,45 @@ def test_source_evidence_is_revalidated_only_when_explicitly_selected():
     with pytest.raises(InvalidArgumentError):
         service.suggest(_ctx(Capability.READ, Capability.AI_INVOKE), **_request(
             evidence_preview_id="preview-valid", approved_evidence_ids=[]))
+
+
+def test_variant_source_evidence_is_limited_to_matching_selected_skus():
+    class Evidence:
+        def selected_evidence_claims(self, account, context, **kwargs):
+            return ({"evidence_id": "ev-v1", "attribute_id": "COLOR", "value": "rojo", "label": "Color",
+                     "scope": "variant", "variant_key": "v1"},)
+
+    measurements = _Measurements(_MeasurementView(records=[]))
+    grid = _Grids()
+    grid.value["row_fields"] = [{"id": "COLOR", "name": "Color", "value_type": "string", "required": True}]
+    params = _request(selected_skus=["SKU-1", "SKU-2"], evidence_preview_id="preview-valid",
+                      approved_evidence_ids=["ev-v1"])
+    ai = _Ai({"suggestions": [], "assumptions": []})
+    result = _service(ai=ai, evidence=Evidence(), measurements=measurements, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **params)
+    evidence_sources = [item for item in ai.calls[0][0].context["sources"]
+                       if item["source"] == "approved_original_evidence"]
+    assert len(evidence_sources) == 1
+    assert evidence_sources[0]["sku_ref"] == "sku_1"
+    assert evidence_sources[0]["scope"] == "variant"
+    assert evidence_sources[0]["variant_key"] == "v1"
+    assert result["missing"] == [{"internal_sku": "SKU-1", "field_id": "COLOR", "reason": "model_omitted"},
+                                 {"internal_sku": "SKU-2", "field_id": "COLOR", "reason": "no_confirmed_source"}]
+
+    cross_variant = _service(ai=_Ai({"suggestions": [{"sku_ref": "sku_2", "field_id": "COLOR",
+        "source_id": "evidence_1_sku_1", "value": "rojo", "assumption": ""}], "assumptions": []}),
+        evidence=Evidence(), measurements=measurements, grids=grid)
+    with pytest.raises(InvalidStateError):
+        cross_variant.suggest(_ctx(Capability.READ, Capability.AI_INVOKE), **params)
+
+
+def test_unknown_selected_evidence_scope_is_rejected():
+    class Evidence:
+        def selected_evidence_claims(self, account, context, **kwargs):
+            return ({"evidence_id": "ev-unknown", "attribute_id": "COLOR", "value": "rojo", "label": "Color",
+                     "scope": "global", "variant_key": None},)
+
+    with pytest.raises(InvalidStateError):
+        _service(evidence=Evidence()).suggest(
+            _ctx(Capability.READ, Capability.AI_INVOKE),
+            **_request(evidence_preview_id="preview-valid", approved_evidence_ids=["ev-unknown"]))

@@ -1057,7 +1057,7 @@ class ChannelOptionalAttributeService:
         self, account: ChannelAccount, context: ExecutionContext, *, product_key: object,
         source_revision_id: object, category_id: object, evidence_preview_id: object,
         approved_evidence_ids: object, hero_version_id: object = None,
-    ) -> tuple[dict[str, str], ...]:
+    ) -> tuple[dict[str, Any], ...]:
         """Revalidate and return only explicitly approved original short claims.
 
         This narrow read-only port lets another user-confirmed assistance flow reuse
@@ -1082,6 +1082,8 @@ class ChannelOptionalAttributeService:
             "attribute_id": claim.attribute_id,
             "value": claim.value,
             "label": claim.label,
+            "scope": claim.scope,
+            "variant_key": claim.variant_key,
         } for claim in selected)
 
     def _suggest_text(

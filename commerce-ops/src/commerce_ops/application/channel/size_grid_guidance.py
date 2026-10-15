@@ -484,10 +484,27 @@ class ChannelSizeGridGuidanceService:
             raise _invalid("approved_evidence_ids", "required", "select at least one source evidence item")
         for index, claim in enumerate(approved_claims, start=1):
             evidence_id = claim.get("evidence_id")
-            if not isinstance(evidence_id, str):
+            scope = claim.get("scope")
+            variant_key = claim.get("variant_key")
+            if not isinstance(evidence_id, str) or scope not in {"product", "variant"}:
                 raise InvalidStateError("the selected evidence projection is invalid", details={"field": "evidence", "reason": "invalid_result"})
-            add(f"evidence_{index}", "approved_original_evidence", claim.get("value"), sku=None,
-                reference={"evidence_id": evidence_id, "field": claim.get("attribute_id")}, field=str(claim.get("attribute_id", "")))
+            if scope == "product":
+                if variant_key not in (None, ""):
+                    raise InvalidStateError("the selected evidence projection is invalid", details={"field": "evidence", "reason": "invalid_result"})
+                add(f"evidence_{index}", "approved_original_evidence", claim.get("value"), sku=None,
+                    reference={"evidence_id": evidence_id, "field": claim.get("attribute_id"), "scope": scope},
+                    field=str(claim.get("attribute_id", "")), model_metadata={"scope": scope})
+                continue
+            if not isinstance(variant_key, str) or not variant_key:
+                raise InvalidStateError("the selected evidence projection is invalid", details={"field": "evidence", "reason": "invalid_result"})
+            matching_skus = [sku for sku in skus
+                             if option_by_sku[sku].get("variant_key") == variant_key]
+            for sku in matching_skus:
+                add(f"evidence_{index}_{sku_ref[sku]}", "approved_original_evidence", claim.get("value"), sku=sku,
+                    reference={"evidence_id": evidence_id, "field": claim.get("attribute_id"),
+                               "scope": scope, "variant_key": variant_key},
+                    field=str(claim.get("attribute_id", "")),
+                    model_metadata={"scope": scope, "variant_key": variant_key})
         return sources, rows, source_map
 
     def _make_request(self, context: dict[str, Any], schema: dict[str, Any]) -> AiRunRequest:
@@ -622,6 +639,8 @@ class ChannelSizeGridGuidanceService:
                     **({"value_index": source["value_index"]} if "value_index" in source else {}),
                     **({"value_bound": source["bound"]} if "bound" in source else {}),
                     **({"evidence_id": source["evidence_id"]} if source.get("evidence_id") else {}),
+                    **({"scope": source["scope"]} if source.get("scope") else {}),
+                    **({"variant_key": source["variant_key"]} if source.get("variant_key") else {}),
                     **({"source_field": source["field"]} if source.get("field") else {}),
                 })
                 if assumption:
