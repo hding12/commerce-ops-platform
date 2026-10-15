@@ -111,9 +111,10 @@
           </div>
           <div class="field-group plan-product-field">
             <label class="field-label" for="plan-product-select">商品</label>
-            <select id="plan-product-select" aria-describedby="plan-product-hint">
+            <select id="plan-product-select" aria-describedby="plan-product-hint" disabled>
               <option value="">先选择账号…</option>
             </select>
+            <button id="plan-change-product" class="button-ghost" type="button">从商品目录选择或更换商品</button>
             <p id="plan-product-hint" class="hint muted">从入库进入时会自动带入商品；仍可切换为其他正式商品。</p>
             <div id="plan-product-preview" class="product-preview" aria-live="polite" hidden></div>
             <div id="plan-published-context" class="publish-context" aria-live="polite" hidden></div>

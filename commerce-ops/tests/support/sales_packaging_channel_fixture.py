@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import asyncio
 import hashlib
 import json
 import sys
@@ -217,7 +218,8 @@ class SyntheticFixedBundleLabels:
         return {sku: allowed[sku] for sku in internal_skus}
 
 
-def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool = False) -> tuple[Any, Any]:
+def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool = False,
+                  read_delay_seconds: float = 0) -> tuple[Any, Any]:
     channel_fixture.validate_fixture_environment()
     composition = channel_fixture.build_fixture_composition()
     packagings = SyntheticPackagingService(include_fixed_bundle=fixed_bundle)
@@ -312,6 +314,13 @@ def build_fixture(*, port: int = 8897, actor: str = "peter", fixed_bundle: bool 
         sales_packaging=packagings,
     )
     app = channel_fixture.demo_identity_app(app, actor=actor)
+    if read_delay_seconds > 0:
+        @app.middleware("http")
+        async def delay_account_dependent_reads(request, call_next):
+            path = request.url.path
+            if path.endswith("/check") or "/publish-context/" in path:
+                await asyncio.sleep(read_delay_seconds)
+            return await call_next(request)
     return composition, app
 
 
@@ -321,9 +330,14 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8897)
     parser.add_argument("--actor", choices=tuple(channel_fixture.DEMO_USERS), default="peter")
     parser.add_argument("--fixed-bundle", action="store_true", help="加入合成混合固定组合供发布计划预览")
+    parser.add_argument("--read-delay-seconds", type=float, default=0,
+                        help="仅延迟账号检查和已发布上下文 GET，供首屏异步状态浏览器验收")
     args = parser.parse_args()
     channel_fixture.validate_loopback_host(args.host)
-    composition, app = build_fixture(port=args.port, actor=args.actor, fixed_bundle=args.fixed_bundle)
+    if args.read_delay_seconds < 0:
+        parser.error("--read-delay-seconds 必须大于等于 0")
+    composition, app = build_fixture(port=args.port, actor=args.actor, fixed_bundle=args.fixed_bundle,
+                                     read_delay_seconds=args.read_delay_seconds)
     atexit.register(composition.close)
     import uvicorn
 

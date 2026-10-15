@@ -515,7 +515,11 @@ def test_published_content_reuses_exact_copy_and_respects_manual_values() -> Non
 
 def test_existing_category_skips_automatic_ai_search_and_delayed_response() -> None:
     src = _src()
-    assert 'else if (!state.planView && !state.category?.category_id) await requestAiSuggestion({ auto: true });' in src
+    # A single-item listing keeps the normal AI assistance. Only the successful
+    # packaging prefill branch suppresses its automatic request.
+    assert 'if (!state.pendingGridRestore && !state.planView && !state.category?.category_id)' in src
+    assert 'void requestAiSuggestion({ auto: true });' in src
+    assert 'if (!state.packagingId || !state.historicalPrefill' in src
     assert 'productRequest !== productSelectionRequest' in src
     assert 'if (auto && state.category?.category_id) return false;' in src
 
@@ -705,7 +709,7 @@ def test_published_source_selection_contract_preserves_explicit_and_async_guards
     optional_end = src.index("async function ", optional_start + 1)
     optional = src[optional_start:optional_end]
     assert "if (!manual && hasCurrentCategoryPublishedSource()) return false;" in optional
-    assert "已复用匹配类目的历史发布资料，请核对；需要补充时可手动使用 AI。" in src
+    assert "已复用匹配包装和类目的历史发布资料，请核对；需要补充时可手动使用 AI。" in src
 
 
 def test_channel_js_resume_loads_existing_category_schema() -> None:
