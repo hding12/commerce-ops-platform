@@ -295,6 +295,7 @@ def test_size_grid_guidance_api_validates_body_and_requires_ai_capability(tmp_pa
         "category_id": "MLC1051",
         "template_attributes": {"GENDER": "female"},
         "selected_skus": ["SKU-1"],
+        "confirmed_measure_type": "BODY_MEASURE",
     }
 
     def _headers(actor: str, key: str) -> dict[str, str]:
@@ -324,6 +325,7 @@ def test_size_grid_guidance_api_validates_body_and_requires_ai_capability(tmp_pa
     assert context.has_capability(Capability.READ)
     assert context.has_capability(Capability.AI_INVOKE)
     assert kwargs["selected_skus"] == ["SKU-1"]
+    assert kwargs["confirmed_measure_type"] == "BODY_MEASURE"
     assert injected.status_code == 400
     assert injected.json()["error"]["details"]["reason"] == "request_invalid"
     assert unauthorized.status_code == 403

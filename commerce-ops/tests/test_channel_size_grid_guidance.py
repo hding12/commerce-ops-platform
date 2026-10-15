@@ -338,13 +338,13 @@ def test_complete_unit_bearing_formal_facts_fill_exact_and_explicit_range_fields
     inputs = _Inputs()
     inputs.raw["product"]["facts"] = [{"field": "waist", "value": "70–78 cm"}]
     grid = _Grids()
-    grid.value["supported_measure_types"] = []
+    grid.value["supported_measure_types"] = ["BODY_MEASURE"]
     grid.value["row_fields"] = [{"id": "WAIST_FROM", "name": "Waist from", "value_type": "number_unit",
         "required": True, "units": ["cm"], "supported_measure_types": [], "min_value": 1, "max_value": 200}]
     ai = _Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "WAIST_FROM",
         "source_id": "fact_1_numeric_minimum", "value": "70", "assumption": ""}], "assumptions": []})
     result = _service(ai=ai, inputs=inputs, grids=grid).suggest(
-        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request(confirmed_measure_type="BODY_MEASURE"))
     assert result["suggested_rows"][0]["values"]["WAIST_FROM"] == {"value": 70, "unit": "cm"}
     source = next(item for item in ai.calls[0][0].context["sources"]
                   if item["source_id"] == "fact_1_numeric_minimum")
@@ -357,10 +357,10 @@ def test_complete_unit_bearing_formal_facts_fill_exact_and_explicit_range_fields
         "required": True, "units": ["cm"], "supported_measure_types": []}]
     exact = _service(ai=_Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "CHEST",
         "source_id": "fact_1_numeric_exact", "value": "82", "assumption": ""}], "assumptions": []}),
-        inputs=inputs, grids=grid).suggest(_ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+        inputs=inputs, grids=grid).suggest(_ctx(Capability.READ, Capability.AI_INVOKE),
+                                           **_request(confirmed_measure_type="BODY_MEASURE"))
     assert exact["suggested_rows"][0]["values"]["CHEST"] == {"value": 82, "unit": "cm"}
 
-    grid.value["row_fields"][0]["supported_measure_types"] = ["BODY_MEASURE"]
     needs_type = _service(ai=_Ai({"suggestions": [], "assumptions": []}), inputs=inputs, grids=grid).suggest(
         _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
     assert needs_type["missing"] == [{"internal_sku": "SKU-1", "field_id": "CHEST",
@@ -416,12 +416,13 @@ def test_approved_numeric_evidence_keeps_variant_scope_and_requires_schema_unit(
                      "label": "Chest", "scope": "variant", "variant_key": "v1"},)
 
     grid = _Grids()
-    grid.value["supported_measure_types"] = []
+    grid.value["supported_measure_types"] = ["BODY_MEASURE"]
     grid.value["row_fields"] = [{"id": "CHEST", "name": "Chest", "value_type": "number_unit",
         "required": True, "units": ["cm"], "supported_measure_types": []}]
     ai = _Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "CHEST",
         "source_id": "evidence_1_sku_1_numeric_exact", "value": "82", "assumption": ""}], "assumptions": []})
     params = _request(evidence_preview_id="preview-valid", approved_evidence_ids=["ev-chest"])
+    params["confirmed_measure_type"] = "BODY_MEASURE"
     result = _service(ai=ai, evidence=Evidence(), grids=grid).suggest(
         _ctx(Capability.READ, Capability.AI_INVOKE), **params)
     assert result["suggested_rows"][0]["values"]["CHEST"] == {"value": 82, "unit": "cm"}
@@ -434,3 +435,48 @@ def test_approved_numeric_evidence_keeps_variant_scope_and_requires_schema_unit(
         _ctx(Capability.READ, Capability.AI_INVOKE), **params)
     assert missing["missing"] == [{"internal_sku": "SKU-1", "field_id": "CHEST",
                                     "reason": "unit_not_supported_by_schema"}]
+
+
+def test_confirmed_measure_type_is_user_selected_schema_bound_and_never_overrides_records():
+    inputs = _Inputs()
+    inputs.raw["product"]["facts"] = [{"field": "chest", "value": "82 cm"}]
+    grid = _Grids()
+    grid.value["supported_measure_types"] = ["BODY_MEASURE", "CLOTHING_MEASURE"]
+    grid.value["row_fields"] = [{"id": "CHEST", "name": "Chest", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": ["BODY_MEASURE", "CLOTHING_MEASURE"]}]
+
+    for invalid in ("BODY", ["BODY_MEASURE"], {"type": "BODY_MEASURE"}):
+        with pytest.raises(InvalidArgumentError):
+            _service(inputs=inputs, grids=grid).suggest(
+                _ctx(Capability.READ, Capability.AI_INVOKE), **_request(confirmed_measure_type=invalid))
+
+    unsupported_grid = _Grids()
+    unsupported_grid.value["supported_measure_types"] = ["BODY_MEASURE"]
+    with pytest.raises(InvalidArgumentError) as unsupported:
+        _service(inputs=inputs, grids=unsupported_grid).suggest(
+            _ctx(Capability.READ, Capability.AI_INVOKE),
+            **_request(confirmed_measure_type="CLOTHING_MEASURE"))
+    assert unsupported.value.details["reason"] == "unsupported_by_schema"
+
+    ai = _Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "CHEST",
+        "source_id": "fact_1_numeric_exact", "value": "82", "assumption": ""}], "assumptions": []})
+    result = _service(ai=ai, inputs=inputs, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE),
+        **_request(confirmed_measure_type="BODY_MEASURE"))
+    sources = ai.calls[0][0].context["sources"]
+    fact = next(item for item in sources if item["source_id"] == "fact_1_numeric_exact")
+    assert (fact["measurement_type"], fact["measure_type_source"]) == (
+        "BODY_MEASURE", "user_confirmed_measure_type")
+    existing = next(item for item in sources if item["source_id"] == "sku_1_m_1_1_minimum")
+    assert existing["measurement_type"] == "body"
+    assert "measure_type_source" not in existing
+    assert result["suggested_rows"][0]["values"]["CHEST"] == {"value": 82, "unit": "cm"}
+    used = next(item for item in result["sources"] if item["field_id"] == "CHEST")
+    assert (used["measurement_type"], used["measure_type_source"]) == (
+        "BODY_MEASURE", "user_confirmed_measure_type")
+
+    with pytest.raises(InvalidArgumentError) as conflict:
+        _service(inputs=inputs, grids=grid).suggest(
+            _ctx(Capability.READ, Capability.AI_INVOKE),
+            **_request(confirmed_measure_type="CLOTHING_MEASURE"))
+    assert conflict.value.details["reason"] == "conflicts_with_measurements"

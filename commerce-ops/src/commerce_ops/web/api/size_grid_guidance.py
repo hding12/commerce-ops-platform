@@ -30,6 +30,7 @@ class _SuggestionBody(BaseModel):
     evidence_preview_id: str | None = Field(default=None, max_length=256)
     approved_evidence_ids: list[str] = Field(default_factory=list, max_length=200)
     hero_version_id: str | None = Field(default=None, max_length=256)
+    confirmed_measure_type: str | None = Field(default=None, max_length=32)
 
 
 def create_size_grid_guidance_router(service: SizeGridGuidanceApiService) -> APIRouter:

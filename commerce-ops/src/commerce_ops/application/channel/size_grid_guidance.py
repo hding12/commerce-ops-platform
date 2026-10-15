@@ -77,8 +77,9 @@ _PROMPT = (
     "只为已选 SKU 建议官方 row_fields 与已有事实来源之间的映射。每条 suggestion 的 sku_ref、"
     "field_id 和 source_id 必须逐字来自输入；value 必须精确等于 source 的 numeric_value（若有）"
     "或原值。number_unit 字段只能使用服务端从完整‘数字+单位’事实解析出的 numeric_value/unit，"
-    "该来源字段/标签必须明确对应官方字段，单位必须受官方 schema 支持。普通事实无人体/成衣类型，"
-    "官方字段要求该类型时不得使用普通事实。数值范围只能在字段明确"
+    "该来源字段/标签必须明确对应官方字段，单位必须受官方 schema 支持。无类型的普通事实只有在"
+    "输入显式包含 user_confirmed_measure_type 且其类型受字段 schema 支持时才可用；该确认不改变已有记录。"
+    "数值范围只能在字段明确"
     "表示下限/上限时分别选 minimum/maximum；语义无法确定时省略并在 assumptions 说明。"
     "不得转换单位、取中点、插值、推断销售尺码或创造事实；不得依据未选原文补充信息。"
     "官方枚举只能逐字返回给定 id。重要字段缺少依据时不要猜，省略并返回缺项说明。"
@@ -277,7 +278,7 @@ class ChannelSizeGridGuidanceService:
                 product_key: object, expected_revision_id: object, category_id: object,
                 template_attributes: object, selected_skus: object,
                 evidence_preview_id: object = None, approved_evidence_ids: object = (),
-                hero_version_id: object = None) -> dict[str, Any]:
+                hero_version_id: object = None, confirmed_measure_type: object = None) -> dict[str, Any]:
         if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.READ):
             raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
         if not context.has_capability(Capability.AI_INVOKE):
@@ -288,6 +289,11 @@ class ChannelSizeGridGuidanceService:
         category = _token(category_id, "category_id")
         templates = _clean_templates(template_attributes)
         hero_version = _token(hero_version_id, "hero_version_id") if hero_version_id not in (None, "") else None
+        if confirmed_measure_type is not None and (
+            not isinstance(confirmed_measure_type, str)
+            or confirmed_measure_type not in {"BODY_MEASURE", "CLOTHING_MEASURE"}
+        ):
+            raise _invalid("confirmed_measure_type", "invalid_value", "the confirmed measurement type is invalid")
         if isinstance(selected_skus, (str, bytes)) or not isinstance(selected_skus, Sequence) or not 1 <= len(selected_skus) <= MAX_SKUS:
             raise _invalid("selected_skus", "invalid_count", "select between 1 and 64 SKUs")
         sku_list = [_token(item, "selected_skus") for item in selected_skus]
@@ -335,6 +341,15 @@ class ChannelSizeGridGuidanceService:
             raise InvalidStateError("the official grid schema is too large", details={"field": "schema", "reason": "too_large"})
         if len(public_template_fields) > MAX_FIELDS:
             raise InvalidStateError("the official grid template schema is too large", details={"field": "schema", "reason": "too_large"})
+        supported_types = schema.get("supported_measure_types", [])
+        global_supported_types = supported_types if isinstance(supported_types, list) else []
+        schema_measure_types = set(global_supported_types)
+        for field in fields:
+            if isinstance(field, Mapping) and isinstance(field.get("supported_measure_types"), list):
+                schema_measure_types.update(field["supported_measure_types"])
+        if confirmed_measure_type is not None and confirmed_measure_type not in schema_measure_types:
+            raise _invalid("confirmed_measure_type", "unsupported_by_schema",
+                           "the official size grid does not support the confirmed measurement type")
         field_ids = [field["field_id"] for field in public_fields]
         if len(set(field_ids)) != len(field_ids):
             raise InvalidStateError("the official grid schema repeats a row field", details={"field": "schema", "reason": "duplicate_field"})
@@ -357,14 +372,6 @@ class ChannelSizeGridGuidanceService:
             base["missing"] = reasons
             return base
 
-        sources, rows, source_id_map = self._source_inputs(snapshot.context, measurement_data, sku_list, option_by_sku,
-            evidence_preview_id=evidence_preview_id, approved_evidence_ids=approved_evidence_ids,
-            hero_version_id=hero_version, account=account, context=context,
-            product=product, revision=revision, category=category)
-        if len(sources) > MAX_SOURCES:
-            raise _invalid("selected_skus", "too_many_sources", "selected source facts exceed the supported limit")
-        supported_types = schema.get("supported_measure_types", [])
-        global_supported_types = supported_types if isinstance(supported_types, list) else []
         measurement_types = {
             record.get("measurement_type") for record in measurement_data.get("records", [])
             if isinstance(record, Mapping) and isinstance(record.get("sku_refs"), list)
@@ -372,6 +379,17 @@ class ChannelSizeGridGuidanceService:
         }
         measurement_types.discard(None)
         mapped_types = {_OFFICIAL_MEASURE_TYPE[item] for item in measurement_types if item in _OFFICIAL_MEASURE_TYPE}
+        if confirmed_measure_type is not None and measurement_types and mapped_types != {confirmed_measure_type}:
+            raise _invalid("confirmed_measure_type", "conflicts_with_measurements",
+                           "the confirmed type conflicts with existing selected SKU measurements")
+
+        sources, rows, source_id_map = self._source_inputs(snapshot.context, measurement_data, sku_list, option_by_sku,
+            evidence_preview_id=evidence_preview_id, approved_evidence_ids=approved_evidence_ids,
+            hero_version_id=hero_version, account=account, context=context,
+            product=product, revision=revision, category=category,
+            confirmed_measure_type=confirmed_measure_type)
+        if len(sources) > MAX_SOURCES:
+            raise _invalid("selected_skus", "too_many_sources", "selected source facts exceed the supported limit")
         compatible_types = sorted(mapped_types.intersection(global_supported_types))
         base["suggested_measure_type"] = (
             compatible_types[0] if len(compatible_types) == 1 and len(measurement_types) <= 1 else None
@@ -425,7 +443,8 @@ class ChannelSizeGridGuidanceService:
                        evidence_preview_id: object, approved_evidence_ids: object,
                        hero_version_id: str | None,
                        account: ChannelAccount, context: ExecutionContext, product: str,
-                       revision: str, category: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+                       revision: str, category: str,
+                       confirmed_measure_type: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
         product_data = raw_context.get("product")
         variants = raw_context.get("variants")
         if not isinstance(product_data, Mapping) or not isinstance(variants, Sequence) or isinstance(variants, (str, bytes)):
@@ -458,12 +477,18 @@ class ChannelSizeGridGuidanceService:
                         numeric_item = {**item, "source_id": numeric_id, "unit": unit,
                                         "numeric_value": numeric_value,
                                         "bound": None if bound == "exact" else bound}
+                        if confirmed_measure_type is not None:
+                            numeric_item["measurement_type"] = confirmed_measure_type
+                            numeric_item["measure_type_source"] = "user_confirmed_measure_type"
                         sources.append(numeric_item)
                         source_map[numeric_id] = {
                             "source": source_type, "value": value, "sku": sku,
                             **reference, "numeric_value": numeric_value, "unit": unit,
                             "bound": None if bound == "exact" else bound,
                         }
+                        if confirmed_measure_type is not None:
+                            source_map[numeric_id]["measurement_type"] = confirmed_measure_type
+                            source_map[numeric_id]["measure_type_source"] = "user_confirmed_measure_type"
 
         product_name = product_data.get("product_name")
         if isinstance(product_name, str) and product_name.strip():
@@ -644,9 +669,13 @@ class ChannelSizeGridGuidanceService:
                 maximum = source.get("maximum")
                 supported_types = field.get("supported_measure_types", [])
                 if numeric_fact:
-                    # Plain product/source facts have no body-vs-garment declaration.
-                    # They are usable only when the live schema does not require one.
-                    if supported_types or global_supported_types or not _numeric_source_matches_field(source, field):
+                    measure_type = source.get("measurement_type")
+                    measure_type_source = source.get("measure_type_source")
+                    allowed_types = supported_types if supported_types else global_supported_types
+                    if (measure_type_source != "user_confirmed_measure_type"
+                            or measure_type not in {"BODY_MEASURE", "CLOTHING_MEASURE"}
+                            or measure_type not in allowed_types
+                            or not _numeric_source_matches_field(source, field)):
                         continue
                     minimum = maximum = source.get("numeric_value")
                     if source.get("bound") is not None:
@@ -726,6 +755,9 @@ class ChannelSizeGridGuidanceService:
                     **({"evidence_id": source["evidence_id"]} if source.get("evidence_id") else {}),
                     **({"scope": source["scope"]} if source.get("scope") else {}),
                     **({"variant_key": source["variant_key"]} if source.get("variant_key") else {}),
+                    **({"unit": source["unit"]} if source.get("unit") else {}),
+                    **({"measurement_type": source["measurement_type"]} if source.get("measurement_type") else {}),
+                    **({"measure_type_source": source["measure_type_source"]} if source.get("measure_type_source") else {}),
                     **({"source_field": source["field"]} if source.get("field") else {}),
                 })
                 if assumption:
@@ -766,8 +798,13 @@ class ChannelSizeGridGuidanceService:
                 return "source_not_exact_numeric"
             if any(source.get("bound") is not None for source in exact_facts) and _bound_for_field(field) is None:
                 return "range_requires_user_choice"
-            if exact_facts and (field.get("supported_measure_types") or global_supported_types):
+            if exact_facts and not any(source.get("measure_type_source") == "user_confirmed_measure_type"
+                                       for source in exact_facts):
                 return "measurement_type_requires_user_choice"
+            if exact_facts:
+                supported_types = field.get("supported_measure_types") or global_supported_types
+                if not any(source.get("measurement_type") in supported_types for source in exact_facts):
+                    return "measurement_type_not_supported_by_field"
             if exact_facts and not any(source.get("unit") in field.get("units", []) for source in exact_facts):
                 return "unit_not_supported_by_schema"
         related_sources = [source for source in scoped if field_terms & set(re.findall(
