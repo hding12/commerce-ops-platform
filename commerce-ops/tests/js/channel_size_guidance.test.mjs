@@ -121,3 +121,36 @@ test("suggestion includes measurement type only after an explicit user choice", 
   const confirmed = explicit.calls.filter(call => call.url.endsWith("/suggest")).at(-1);
   assert.equal(JSON.parse(confirmed.options.body).confirmed_measure_type, "CLOTHING_MEASURE");
 });
+
+test("same-context remount renders into a detached replacement host", async () => {
+  const {host, mount} = await setup({product_key: "product-1", revision_id: "revision-1", category_id: "category-1",
+    schema_fingerprint: "fingerprint-1", supported: true, candidate_fields: [],
+    suggested_rows: [], missing: [], assumptions: [], sources: []});
+  host.isConnected = false;
+  const replacement = new Element("div");
+  replacement.isConnected = false;
+  mount(replacement, context());
+  assert.match(replacement.textContent, /尺码表引导/);
+});
+
+test("measurement save unlocks after confirming type and entering a range", async () => {
+  const {host} = await setup({product_key: "product-1", revision_id: "revision-1", category_id: "category-1",
+    schema_fingerprint: "fingerprint-1", supported: true,
+    candidate_fields: [{field_id: "WIDTH", label: "Ancho", value_type: "number", required: true, units: ["cm"]}],
+    suggested_rows: [{internal_sku: "sku-1", size_label: "M", values: {}}],
+    missing: [{internal_sku: "sku-1", field_id: "WIDTH", reason: "no_confirmed_source"}], assumptions: [], sources: []});
+  byText(host, "在本页创建尺码表").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  byText(host, "读取商品事实建议").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const type = find(host, node => node.tagName === "SELECT" && node.attrs["aria-label"] === "确认测量类型");
+  const minimum = find(host, node => node.tagName === "INPUT" && node.attrs["aria-label"] === "sku-1 Ancho 测量下限");
+  const maximum = find(host, node => node.tagName === "INPUT" && node.attrs["aria-label"] === "sku-1 Ancho 测量上限");
+  const save = byText(host, "确认并保存商品尺码资料");
+  assert.ok(type && minimum && maximum && save);
+  assert.equal(save.disabled, true);
+  type.value = "body"; type.listeners.change();
+  minimum.value = "90"; minimum.listeners.input();
+  maximum.value = "100"; maximum.listeners.input();
+  assert.equal(save.disabled, false);
+});
