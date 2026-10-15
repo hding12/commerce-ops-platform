@@ -197,29 +197,16 @@
         <div id="plan-category-block" class="block">
           <h3 class="block-title">类目（正式 ID 由你确认）</h3>
           <p id="category-attributes-hint" class="hint muted">先填必填项，再核对条件必填项。支持自定义的字段可直接输入西语值，也可选择官方建议。</p>
+          <p id="category-current-summary" class="category-current-summary hint muted" aria-live="polite">当前尚未选择类目。</p>
           <div class="category-search-row">
             <div class="field-group">
-              <label class="field-label" for="category-search-input">搜索官方类目</label>
+              <label class="field-label" for="category-search-input">商品关键词</label>
               <input id="category-search-input" type="text" autocomplete="off" maxlength="200"
                      aria-describedby="category-search-hint" />
-              <p id="category-search-hint" class="hint muted">上方单词框用于手动搜索官方候选；下方多词框用于类目推荐的逐词查询。
-                搜索词建议与类目建议都只作辅助，只有你确认后才应用正式类目；不参与标题/描述等发布内容。</p>
+              <p id="category-search-hint" class="hint muted">可修改关键词。搜索建议与类目推荐仅供参考，确认后才应用正式类目；不参与标题、描述等发布内容。</p>
             </div>
-            <div class="button-row button-row-nowrap">
-              <button id="category-search-btn" class="button button-ghost" type="button">搜索类目</button>
-              <button id="category-ai-suggest" class="button button-ghost" type="button"
-                      data-ai-role="1">VLM 建议搜索词</button>
-              <button id="category-ai-recommend" class="button button-primary" type="button"
-                      data-ai-role="1">分析并推荐类目</button>
-            </div>
-          </div>
-          <div class="field-group category-recommendation-terms">
-            <label class="field-label" for="category-recommendation-terms">推荐查询关键词（每行一个）</label>
-            <textarea id="category-recommendation-terms" rows="3" maxlength="4096"
-                      aria-describedby="category-recommendation-terms-hint"></textarea>
-            <p id="category-recommendation-terms-hint" class="hint muted">
-              推荐会合并上方单词框与此处各行并去重；VLM 建议会全部加入这里，可逐行编辑。最多 12 个词、每词 200 字；超限时需手动删减，不会丢弃关键词。
-            </p>
+            <button id="category-ai-recommend" class="button button-primary" type="button"
+                    data-ai-role="1">分析推荐类目</button>
           </div>
           <p id="category-search-loading" class="category-search-loading" role="status"
              aria-live="polite" hidden>
@@ -233,17 +220,33 @@
           </p>
           <p id="category-recommendation-status" class="hint muted" role="status"
              aria-live="polite" hidden></p>
-          <div id="category-recommendation-search-results" class="category-recommendation-search-results"
-               aria-live="polite" hidden></div>
           <p id="category-same-product-reference" class="hint muted category-same-product-reference">
-            暂无已取得的可核验同品参考。
+            公开同款参考当前不可用；这不会阻止类目推荐或计划填写。
           </p>
           <div id="category-recommendation-result" class="category-recommendation-result"
                aria-live="polite" hidden></div>
-          <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
-          <div id="category-candidates" class="candidate-list" aria-label="官方类目候选">
-            <p class="state-line muted">尚无候选。搜索后在此选择（正式 ID 只来自候选列表）。</p>
-          </div>
+          <details id="category-adjustment-panel" class="category-adjustment-panel">
+            <summary>调整搜索或比较候选</summary>
+            <div class="field-group category-recommendation-terms">
+              <label class="field-label" for="category-recommendation-terms">逐词查询关键词（每行一个）</label>
+              <textarea id="category-recommendation-terms" rows="3" maxlength="4096"
+                        aria-describedby="category-recommendation-terms-hint"></textarea>
+              <p id="category-recommendation-terms-hint" class="hint muted">
+                推荐会合并商品关键词与此处各行并去重，最多 12 个词、每词 200 字；不会自动丢弃超限关键词。
+              </p>
+            </div>
+            <div class="button-row button-row-nowrap">
+              <button id="category-ai-suggest" class="button button-ghost" type="button"
+                      data-ai-role="1">补充搜索词建议</button>
+              <button id="category-search-btn" class="button button-ghost" type="button">搜索官方候选</button>
+            </div>
+            <div id="category-recommendation-search-results" class="category-recommendation-search-results"
+                 aria-live="polite" hidden></div>
+            <div id="ai-suggestion-host" class="ai-suggestion" aria-live="polite" hidden></div>
+            <div id="category-candidates" class="candidate-list" aria-label="官方类目候选">
+              <p class="state-line muted">尚无候选。分析推荐或手动搜索后，可在此比较官方候选。</p>
+            </div>
+          </details>
           <div id="category-attributes" class="attributes-block">
             <h4 class="block-subtitle">类目属性</h4>
             <p class="state-line muted">选中候选类目后载入官方属性 Schema。</p>

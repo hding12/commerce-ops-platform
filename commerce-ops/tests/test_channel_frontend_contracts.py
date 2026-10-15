@@ -1237,7 +1237,7 @@ def test_plan_wizard_no_ai_for_title_or_description() -> None:
                 assert "VLM 建议描述" not in text
                 # 仅剩类目搜索词的 VLM 入口与明确的「不通过 VLM」说明
                 assert 'id="category-ai-suggest"' in text
-                assert "VLM 建议搜索词" in text
+                assert "补充搜索词建议" in text
                 assert "不通过 VLM" in text
 
 
@@ -1279,7 +1279,7 @@ def test_category_search_discards_stale_replies_and_blocks_candidate_selection_w
     assert 'accountKey !== state.targetAccountKey' in src
     assert 'if (request === categorySearchRequest)' in src
     assert "node.disabled = busy" in src
-    assert "if (state.categorySearchBusy || state.categoryRecommendationBusy) return" in src
+    assert "if (state.categorySearchBusy || state.categoryRecommendationBusy || state.categorySearchTermSuggestionBusy) return" in src
     assert 'addEventListener("input", invalidateCategorySearch)' in src
 
 
@@ -1310,20 +1310,25 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
 
     template = (Path(__file__).resolve().parents[1]
                 / "src" / "commerce_ops" / "web" / "templates" / "listing_plan.html").read_text(encoding="utf-8")
-    assert 'id="category-ai-recommend"' in template and 'data-ai-role="1">分析并推荐类目' in template
+    assert 'id="category-ai-recommend"' in template and 'data-ai-role="1">分析推荐类目' in template
+    assert 'id="category-adjustment-panel"' in template
+    assert '<summary>调整搜索或比较候选</summary>' in template
+    assert 'id="category-current-summary"' in template
+    assert 'void requestAiSuggestion({ auto: true })' not in src
     assert 'id="category-recommendation-terms"' in template
     assert '最多 12 个词、每词 200 字' in template
-    assert '暂无已取得的可核验同品参考。' in template
-    assert '搜索词建议与类目建议都只作辅助，只有你确认后才应用正式类目' in template
+    assert '公开同款参考当前不可用；这不会阻止类目推荐或计划填写。' in template
+    assert '搜索建议与类目推荐仅供参考，确认后才应用正式类目' in template
     assert '逐词查询结果' in src and '来源关键词：' in src
     assert 'categorySearchFailureMessage(row.reason)' in src
     assert 'const CATEGORY_SEARCH_FAILURE_LABELS' in src
-    assert '全部有效 VLM 建议词已加入下方多词框' in src
+    assert '有效建议词已加入逐词查询框' in src
     assert 'clearAiSuggestedCategoryTerms();' in src
     assert 'clearAllCategoryRecommendationTerms();' in src
     assert 'appendAiSuggestedCategoryTerms(suggestions)' in src
-    assert 'disabled: state.categorySearchBusy || isRecommended' in src
+    assert 'disabled: state.categorySearchBusy || state.categoryRecommendationBusy || isRecommended' in src
     assert 'if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate)' in src
+    assert 'item.addEventListener("click", () => { if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate); });' not in src
     assert 'confirm.textContent = "已使用该类目"' in src
     assert 'candidate.category_id !== state.categoryRecommendationId' in src
     assert 'id="category-recommendation-loading"' in template
@@ -1333,6 +1338,7 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     css = _CSS_PATH.read_text(encoding="utf-8")
     assert ".category-candidate-recommended" in css
     assert ".category-recommendation-result[hidden] { display: none; }" in css
+    assert ".category-adjustment-panel > summary" in css
 
 
 def test_channel_js_plan_init_hides_loading_status_after_ready() -> None:

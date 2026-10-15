@@ -495,6 +495,12 @@
 .category-search-row .field-group { flex: 1 1 320px; }
 .button-row-nowrap { margin-top: 0; padding-bottom: var(--space-2); }
 .category-search-row .button-row-nowrap { flex-wrap: wrap; justify-content: flex-start; }
+.category-search-row > .button-primary { flex: 0 0 auto; margin-bottom: var(--space-2); }
+.category-current-summary { margin: var(--space-2) 0; }
+.category-current-summary.has-category { color: var(--text); font-weight: 600; }
+.category-adjustment-panel { margin-top: var(--space-2); border-top: 1px solid var(--border); padding-top: var(--space-2); }
+.category-adjustment-panel > summary { color: var(--primary); cursor: pointer; font-weight: 600; }
+.category-adjustment-panel[open] > summary { margin-bottom: var(--space-2); }
 .category-recommendation-terms { margin-top: var(--space-2); }
 .category-recommendation-terms textarea { min-height: 4.5rem; resize: vertical; }
 .candidate-list {
