@@ -167,6 +167,10 @@ export const CHANNEL_API = {
     `/api/v1/channel/products/${encodeURIComponent(productKey)}/publish-context/${encodeURIComponent(accountKey)}`,
   listing: (accountKey, listingKey) =>
     `/api/v1/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(listingKey)}`,
+  descriptionPreview: (submissionId) =>
+    `/api/v1/channel/submissions/${encodeURIComponent(submissionId)}/description-preview`,
+  descriptionBackfill: (submissionId) =>
+    `/api/v1/channel/submissions/${encodeURIComponent(submissionId)}/description-backfill`,
   setPrice: () => `/api/v1/channel/prices`,
   salesPackagings: (productKey) => `/api/v1/products/${encodeURIComponent(productKey)}/sales-packagings`,
   categorySearch: (accountKey, q) =>
@@ -2578,6 +2582,99 @@ export function jobStatusLine(job, submission = null) {
   return { tone: "neutral", text: `任务状态：${jobStatusZh(status)}`, help: "" };
 }
 
+export function trackedJobRole(submission) {
+  return submission && submission.payload
+    && submission.payload.payload_schema_version === DESCRIPTION_PAYLOAD_SCHEMA_VERSION
+    ? "description" : "publish";
+}
+
+export function trackedJobSummary(rows) {
+  const all = Array.isArray(rows) ? rows : [];
+  const render = (role, title) => {
+    let items = all.filter((row) => row.role === role);
+    if (role === "description") {
+      const latestBySource = new Map();
+      for (const row of items) {
+        const submissionId = row.submission && row.submission.submission_id;
+        const source = descriptionSourceOf(submissionId) || submissionId;
+        const previous = latestBySource.get(source);
+        const created = String(row.submission && row.submission.created_at || "");
+        const previousCreated = String(previous && previous.submission && previous.submission.created_at || "");
+        if (!previous || created > previousCreated
+            || (created === previousCreated && String(submissionId) > String(previous.submission.submission_id))) {
+          latestBySource.set(source, row);
+        }
+      }
+      items = [...latestBySource.values()];
+    }
+    const counts = { succeeded: 0, failed: 0, blocked: 0, unknown: 0, canceled: 0, running: 0 };
+    for (const row of items) {
+      const status = row.job && row.job.status;
+      if (status === "succeeded") counts.succeeded += 1;
+      else if (status === "failed") counts.failed += 1;
+      else if (status === "unknown") counts.unknown += 1;
+      else if (status === "canceled" && row.submission && row.submission.status === "blocked") counts.blocked += 1;
+      else if (status === "canceled") counts.canceled += 1;
+      else if (!row.job || !["succeeded", "failed", "unknown", "canceled"].includes(row.job.status)) counts.running += 1;
+    }
+    return `${title}：${counts.succeeded}/${items.length} 成功，${counts.failed} 失败，${counts.blocked} 阻断，${counts.unknown} 未知，${counts.canceled} 已取消，${counts.running} 处理中`;
+  };
+  return {
+    publish: render("publish", "商品创建"),
+    description: render("description", "描述补写"),
+  };
+}
+
+export function trackedJobStatusLine(job, submission = null) {
+  if (trackedJobRole(submission) !== "description") return jobStatusLine(job, submission);
+  if (!job) return { tone: "neutral", text: "描述补写状态未知", help: "商品已创建；请刷新查询补写状态。" };
+  const blocked = job.status === "canceled" && submission && submission.status === "blocked";
+  if (jobIsRunning(job.status)) {
+    return { tone: "running", text: "商品已创建，描述补写处理中", help: "描述尚未补齐；可刷新查询状态。" };
+  }
+  if (job.status === "succeeded") {
+    return { tone: "ok", text: "描述补写成功", help: "商品已创建，描述已补齐。" };
+  }
+  if (job.status === "unknown") {
+    return { tone: "warn", text: "商品已创建，描述补写结果未知（UNKNOWN）", help: "请在 Listing 详情发起只读对账确认；结果核实前系统不会重发描述。" };
+  }
+  if (blocked) {
+    return { tone: "error", text: "商品已创建，描述待补齐（发送前被阻断）", help: `${submission.blocked_reason ? submission.blocked_reason + "；" : ""}描述尚未发送；请在 Listing 详情查看阻断原因并重新检查后继续。` };
+  }
+  if (job.status === "failed") {
+    const attempt = submission && submission.latest_attempt;
+    const errorCodes = [attempt && attempt.error_code, attempt && attempt.error_kind,
+      ...(attempt && Array.isArray(attempt.cause_codes) ? attempt.cause_codes : [])];
+    const rateLimited = Number(attempt && attempt.http_status) === 429
+      || errorCodes.some((code) => code === "429" || code === "rate_limited" || code === "rate_limit");
+    return {
+      tone: "error",
+      text: "商品已创建，描述补写失败",
+      help: rateLimited
+        ? "渠道请求限流；商品已创建，描述尚未补齐。仅补写未发出的描述，可在 Listing 详情查看并处理。"
+        : "商品已创建，描述尚未补齐。可在 Listing 详情查看失败说明并处理描述补写。",
+    };
+  }
+  if (job.status === "canceled") {
+    return { tone: "neutral", text: "商品已创建，描述补写已取消", help: "描述尚未补齐；可在 Listing 详情查看并处理描述补写。" };
+  }
+  return { tone: "neutral", text: `商品已创建，描述补写状态：${jobStatusZh(job.status)}`, help: "描述尚未确认补齐；请刷新查询状态。" };
+}
+
+export function trackedJobDetailAction(job, submission = null) {
+  if (trackedJobRole(submission) !== "description") return { label: "查看该项详情", anchor: "" };
+  const submissionAnchor = submission && isOpaqueToken(submission.submission_id)
+    ? `listing-submission-${submission.submission_id}` : "listing-submissions";
+  if (job && job.status === "unknown") return { label: "核对渠道结果", anchor: submissionAnchor };
+  if (job && job.status === "canceled" && submission && submission.status === "blocked") {
+    return { label: "重新检查并继续", anchor: submissionAnchor };
+  }
+  if (job && ["failed", "canceled"].includes(job.status)) {
+    return { label: "预览并补齐描述", anchor: "listing-description-state" };
+  }
+  return { label: "查看 Listing 详情", anchor: "listing-description-state" };
+}
+
 /** 计划行动作（账号页计划面板）：{action,label,href?}。 */
 export function planActionsFor(plan, caps = {}) {
   const canWrite = !!caps.canWrite;
@@ -3617,7 +3714,7 @@ function descriptionSourceOf(submissionId) {
   return match ? match[1] : "";
 }
 
-function latestDescriptionStep(steps) {
+export function latestDescriptionStep(steps) {
   let best = null;
   for (const step of steps) {
     if (!best) { best = step; continue; }
@@ -3628,7 +3725,18 @@ function latestDescriptionStep(steps) {
   return best;
 }
 
-function renderListingDescriptionState(listing, plan, groups) {
+export function descriptionParentSubmissionOf(groups, listingKey) {
+  if (typeof listingKey !== "string" || !listingKey) return null;
+  const candidates = (Array.isArray(groups) ? groups : []).map((row) => row && row.submission)
+    .filter((sub) => sub && trackedJobRole(sub) === "publish"
+      && sub.operation === "publish" && sub.status === "succeeded" && sub.listing_key === listingKey);
+  candidates.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  return candidates[0] || null;
+}
+
+function renderListingDescriptionState(listing, plan, groups, {
+  canPublish = false, onPreviewBackfill = null, backfill = null,
+} = {}) {
   const host = document.getElementById("listing-description-state");
   if (!host) return;
   clearNode(host);
@@ -3642,14 +3750,17 @@ function renderListingDescriptionState(listing, plan, groups) {
   // 按同来源最新步骤投影：更新的步骤取代旧 failed，不被历史失败永久影响。
   const latest = latestDescriptionStep(steps);
   const status = latest ? latest.status : "";
-  if (!expected || status === "succeeded") {
+  if (!expected) {
     host.hidden = true;
     return;
   }
-  const label = status === "needs_review" ? "描述需人工复核"
-    : status === "failed" ? "描述补齐失败" : "描述待补齐";
+  const blocked = status === "blocked" || (status === "canceled" && latest && latest.status === "blocked");
+  const label = status === "succeeded" ? "描述已补齐"
+    : status === "needs_review" ? "描述需人工复核"
+      : blocked ? "描述补写被阻断"
+        : status === "unknown" ? "描述补写结果未知" : status === "failed" ? "描述补齐失败" : "描述待补齐";
   host.hidden = false;
-  host.append(el("p", {}, [el("strong", { text: `商品已创建，${label}（未全部成功）` })]));
+  host.append(el("p", {}, [el("strong", { text: `商品已创建，${label}` })]));
   host.append(el("p", {}, [
     el("span", { text: "外部 Item ID：" }),
     el("span", { class: "mono", text: itemId || "—（尚未回填）" }),
@@ -3657,8 +3768,40 @@ function renderListingDescriptionState(listing, plan, groups) {
       ? `；描述补写：${latest.submission_id}（${status}）`
       : "；尚未创建描述补写步骤。" }),
   ]));
-  host.append(el("p", { class: "hint muted",
-    text: "描述由独立步骤补写，未成功前本页不会显示全部成功。可由运营人员补齐描述后重试。" }));
+  if (status === "unknown") {
+    host.append(el("p", { class: "hint muted", text: "结果未知时只做只读对账；核实前不会重发描述。" }));
+  } else if (blocked) {
+    host.append(el("p", { class: "hint muted", text: "描述尚未发送。请查看下方提交记录的阻断原因，并使用已有可用操作处理。" }));
+  } else if (status === "succeeded") {
+    host.append(el("p", { class: "hint muted", text: "描述补写已成功；商品与 Listing 保持不变。" }));
+  } else {
+    host.append(el("p", { class: "hint muted", text: "描述由独立步骤补写；补写失败不会撤销已创建的商品或 Listing。" }));
+  }
+  const recoveryAllowed = !latest || ["failed", "canceled"].includes(latest.status);
+  if (canPublish && recoveryAllowed && !backfill?.uncertain && !backfill?.preview
+      && typeof onPreviewBackfill === "function") {
+    const parent = descriptionParentSubmissionOf(groups, listing.listing_key);
+    if (parent) {
+      const actions = el("div", { class: "submission-actions" });
+      actions.append(button(backfill && backfill.loading ? "正在读取待补描述…" : "预览并补齐描述", "",
+        () => onPreviewBackfill(parent), { disabled: Boolean(backfill && backfill.loading) }));
+      host.append(actions);
+    }
+  }
+  if (backfill && backfill.preview) {
+    const preview = backfill.preview;
+    host.append(el("div", { class: "notice-box" }, [
+      el("p", {}, [el("strong", { text: "补写前预览" })]),
+      el("p", { class: "hint muted", text: `外部 Item ID：${preview.external_listing_id || itemId || "—"}` }),
+      el("pre", { class: "listing-copy-preview", text: preview.plain_text }),
+      el("p", { class: "hint muted", text: "确认后仅补写以上描述，不会再次创建商品或发布 Listing。" }),
+      backfill.uncertain ? null : button(backfill.loading ? "正在提交…" : "确认补齐描述", "",
+        backfill.loading ? null : () => onPreviewBackfill(descriptionParentSubmissionOf(groups, listing.listing_key), true),
+        { disabled: Boolean(backfill.loading) }),
+    ]));
+  }
+  if (backfill && backfill.message) host.append(el("p", { class: "state-line muted", role: "status", text: backfill.message }));
+  if (backfill && backfill.error) host.append(el("p", { class: "state-line error", role: "alert", text: backfill.error }));
 }
 
 function renderListingPlanInfo(plan, listing) {
@@ -3690,7 +3833,7 @@ function renderListingPlanInfo(plan, listing) {
   }
 }
 
-async function initListingPage() {
+export async function initListingPage() {
   const root = document.getElementById("channel-listing");
   if (!root) return;
   const accountKey = root.dataset.accountKey;
@@ -3704,6 +3847,7 @@ async function initListingPage() {
   };
   let data = null;
   let loading = false;
+  const descriptionBackfill = { loading: false, preview: null, parentId: "", idempotencyKey: "", uncertain: false, message: "", error: "" };
   const live = document.getElementById("listing-live-status");
   const retryBtn = document.getElementById("listing-query-retry");
 
@@ -3729,13 +3873,14 @@ async function initListingPage() {
         : latestAttempt && latestAttempt.uncertain_reason
           ? `结果待确认：${latestAttempt.uncertain_reason}`
           : null;
-      const box = el("div", { class: "submission-card", "data-id": sub.submission_id }, [
+      const box = el("div", { class: "submission-card", "data-id": sub.submission_id,
+        id: isOpaqueToken(sub.submission_id) ? `listing-submission-${sub.submission_id}` : null }, [
         el("div", { class: "submission-head" }, [
           el("span", { class: "mono", text: sub.submission_id }),
           chip(submissionStatusZh(sub.status), submissionTone(sub.status)),
           el("span", { class: "muted", text: `${operationZh(sub.operation)} · ${formatDateTime(sub.updated_at || sub.created_at)}` }),
         ]),
-        sub.blocked_reason
+        sub.status === "blocked" && sub.blocked_reason
           ? el("p", { class: "hint muted", text: `阻断原因：${sub.blocked_reason}` })
           : null,
         sub.needs_review_reason
@@ -3815,7 +3960,16 @@ async function initListingPage() {
       renderMembers(data.listing ? data.listing.members : []);
       data.submissionGroups = Array.isArray(data.submissions) ? data.submissions : [];
       renderSubmissionGroups(data.submissionGroups);
-      renderListingDescriptionState(data.listing || {}, data.plan || null, data.submissionGroups);
+      const anchor = typeof window !== "undefined" ? window.location.hash.slice(1) : "";
+      const anchorTarget = anchor && document.getElementById(anchor);
+      if (anchorTarget && typeof anchorTarget.scrollIntoView === "function") {
+        anchorTarget.scrollIntoView({ block: "center" });
+      }
+      renderListingDescriptionState(data.listing || {}, data.plan || null, data.submissionGroups, {
+        canPublish: caps.canPublish,
+        onPreviewBackfill: handleDescriptionBackfill,
+        backfill: descriptionBackfill,
+      });
       clearLiveStatus(live);
     } catch (err) {
       alertError(alertNode, err && err.message ? err.message : LOAD_FALLBACK_TEXT);
@@ -3823,6 +3977,67 @@ async function initListingPage() {
     } finally {
       loading = false;
       retryBtn.disabled = false;
+    }
+  }
+
+  async function handleDescriptionBackfill(parent, confirm = false) {
+    if (!caps.canPublish || !parent || !isOpaqueToken(parent.submission_id) || descriptionBackfill.loading) return;
+    descriptionBackfill.loading = true;
+    descriptionBackfill.error = "";
+    descriptionBackfill.message = "";
+    if (data && data.listing) renderListingDescriptionState(data.listing, data.plan, data.submissionGroups, {
+      canPublish: caps.canPublish, onPreviewBackfill: handleDescriptionBackfill, backfill: descriptionBackfill,
+    });
+    try {
+      if (!confirm) {
+        const response = await apiFetch(CHANNEL_API.descriptionPreview(parent.submission_id));
+        const preview = requireObject(response, "描述补写预览");
+        const current = data && data.listing ? data.listing.external_listing_id : "";
+        if (typeof preview.plain_text !== "string" || !SHA256_RE.test(preview.description_sha256 || "")
+            || !preview.external_listing_id || (current && preview.external_listing_id !== current)) {
+          throw new Error("描述预览与当前 Listing 不匹配，请刷新后重试。");
+        }
+        descriptionBackfill.preview = preview;
+        descriptionBackfill.parentId = parent.submission_id;
+        descriptionBackfill.idempotencyKey = newOpaqueId();
+      } else {
+        const preview = descriptionBackfill.preview;
+        if (!preview || descriptionBackfill.parentId !== parent.submission_id
+            || !SHA256_RE.test(preview.description_sha256 || "")
+            || !isOpaqueToken(descriptionBackfill.idempotencyKey)) {
+          throw new Error("描述预览已失效，请重新预览。");
+        }
+        const response = await apiFetch(CHANNEL_API.descriptionBackfill(parent.submission_id), {
+          method: "POST", idempotency: descriptionBackfill.idempotencyKey,
+          body: { expected_description_sha256: preview.description_sha256 },
+        });
+        const result = requireObject(response, "描述补写");
+        if (!result.submission || !result.job || typeof result.job.job_id !== "string") throw new Error(LOAD_FALLBACK_TEXT);
+        if (data) {
+          data.submissionGroups = Array.isArray(data.submissionGroups) ? data.submissionGroups : [];
+          data.submissionGroups.unshift({ submission: result.submission, jobs: [result.job] });
+          renderSubmissionGroups(data.submissionGroups);
+        }
+        descriptionBackfill.preview = null;
+        descriptionBackfill.parentId = "";
+        descriptionBackfill.idempotencyKey = "";
+        descriptionBackfill.message = "描述补写任务已创建；商品不会重复发布。任务状态将在下方提交记录中显示。";
+        await load({ keepQuery: true });
+      }
+    } catch (err) {
+      if (confirm) {
+        descriptionBackfill.uncertain = true;
+        descriptionBackfill.message = "补写请求结果待核对，请刷新并查看该任务状态；确认前不会再次发送。";
+      } else {
+        descriptionBackfill.error = err && err.message ? err.message : LOAD_FALLBACK_TEXT;
+      }
+    } finally {
+      descriptionBackfill.loading = false;
+      if (data && data.listing) renderListingDescriptionState(data.listing, data.plan, data.submissionGroups, {
+        canPublish: caps.canPublish,
+        onPreviewBackfill: handleDescriptionBackfill,
+        backfill: descriptionBackfill,
+      });
     }
   }
 
@@ -7501,28 +7716,29 @@ async function initPlanPage() {
     if (!host) return;
     host.replaceChildren();
     for (const row of jobTracker.rows) {
-      const line = jobStatusLine(row.job, row.submission);
       const sub = row.submission || {};
+      const role = trackedJobRole(sub);
+      const line = trackedJobStatusLine(row.job, sub);
       const accountKey = sub.channel_account_key || state.targetAccountKey;
-      const isDescription = Boolean(sub.payload
-        && sub.payload.payload_schema_version === DESCRIPTION_PAYLOAD_SCHEMA_VERSION);
       const children = [
-        el("strong", { text: `${isDescription ? "描述补写 · " : ""}${sub.internal_sku ? sub.internal_sku + " · " : ""}${line.text}` }),
+        el("strong", { text: `${role === "description" ? "描述补写 · " : "商品创建 · "}${sub.internal_sku ? sub.internal_sku + " · " : ""}${line.text}` }),
         el("p", { class: "mono", text: row.job.job_id }),
         el("p", { class: "hint", text: row.error || line.help }),
       ];
-      if (sub.listing_key) children.push(el("a", {
-        href: `/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(sub.listing_key)}`,
-        text: "查看该项详情",
-      }));
+      if (sub.listing_key) {
+        const action = trackedJobDetailAction(row.job, sub);
+        const anchor = action.anchor ? `#${action.anchor}` : "";
+        children.push(el("a", {
+          href: `/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(sub.listing_key)}${anchor}`,
+          text: action.label,
+        }));
+      }
       host.append(el("div", { class: "submission-card" }, children));
     }
-    const counts = jobTracker.rows.reduce((out, row) => {
-      out[row.job.status] = (out[row.job.status] || 0) + 1; return out;
-    }, {});
-    if (jobTracker.rows.length > 1) {
-      fillText("plan-job-status", `共 ${jobTracker.rows.length} 项：成功 ${counts.succeeded || 0}，失败 ${counts.failed || 0}，阻断 ${jobTracker.rows.filter((r) => r.submission.status === "blocked").length}，结果未知 ${counts.unknown || 0}，处理中 ${jobTracker.rows.filter((r) => !jobIsTerminal(r.job)).length}`);
-      fillText("plan-job-help", "同一计划的 SKU 按渠道接口逐项提交；商品创建成功后还会继续观察描述补写子任务。成功项无需重发；失败项按各自详情处理；结果未知项先对账。系统不会自动重发。");
+    if (jobTracker.rows.length > 0) {
+      const summary = trackedJobSummary(jobTracker.rows);
+      fillText("plan-job-status", `${summary.publish}；${summary.description}`);
+      fillText("plan-job-help", "商品创建与描述补写分别统计。商品已创建后，描述失败只需处理描述补写；UNKNOWN 先只读对账，系统不会自动重发。");
     }
   }
 
@@ -7536,11 +7752,49 @@ async function initPlanPage() {
     return isOpaqueToken(submissionId) ? `${submissionId}.description.job.1` : "";
   }
 
-  async function discoverDescriptionJobs() {
-    if (jobTracker.descriptionChecked) return;
+  async function discoverDescriptionJobs({ forceListing = false } = {}) {
+    if (jobTracker.descriptionChecked && !forceListing) return;
     const primary = jobTracker.rows.filter((row) => row.role !== "description");
     if (!primary.length || !primary.every((row) => jobIsTerminal(row.job))) return;
     jobTracker.descriptionChecked = true;
+    if (forceListing) {
+      const listings = new Map();
+      for (const row of primary) {
+        const sub = row.submission || {};
+        const accountKey = sub.channel_account_key || state.targetAccountKey;
+        if (!isOpaqueToken(accountKey) || !isOpaqueToken(sub.listing_key)) continue;
+        const key = `${accountKey}\u0000${sub.listing_key}`;
+        if (!listings.has(key)) listings.set(key, { accountKey, listingKey: sub.listing_key, rows: [] });
+        listings.get(key).rows.push(row);
+      }
+      for (const listing of listings.values()) {
+        try {
+          const payload = await apiFetch(CHANNEL_API.listing(listing.accountKey, listing.listingKey));
+          const view = requireObject(payload, "Listing 提交记录");
+          const groups = Array.isArray(view.submissions) ? view.submissions : [];
+          for (const parentRow of listing.rows) {
+            const sourceId = parentRow.submission && parentRow.submission.submission_id;
+            const candidates = groups.map((group) => group && group.submission)
+              .filter((sub) => sub && trackedJobRole(sub) === "description"
+                && descriptionSourceOf(sub.submission_id) === sourceId);
+            const latest = latestDescriptionStep(candidates);
+            if (!latest) continue;
+            const group = groups.find((item) => item && item.submission
+              && item.submission.submission_id === latest.submission_id);
+            const jobs = group && Array.isArray(group.jobs) ? group.jobs : [];
+            const job = jobs.filter((item) => item && item.submission_id === latest.submission_id)
+              .sort((a, b) => String(b.updated_at || b.created_at || "").localeCompare(String(a.updated_at || a.created_at || "")))[0];
+            if (!job || !isOpaqueToken(job.job_id)) continue;
+            jobTracker.rows = jobTracker.rows.filter((row) => row.role !== "description"
+              || descriptionSourceOf(row.submission && row.submission.submission_id) !== sourceId);
+            jobTracker.rows.push({ job, submission: latest, error: "", role: "description" });
+          }
+        } catch {
+          for (const row of listing.rows) row.error = "无法读取最新描述补写记录，请稍后刷新重查。";
+        }
+      }
+      return;
+    }
     for (const row of primary) {
       const descJobId = derivedDescriptionJobId(row.job.submission_id);
       if (!isOpaqueToken(descJobId)) continue;
@@ -7548,10 +7802,11 @@ async function initPlanPage() {
       try {
         const payload = await apiFetch(CHANNEL_API.job(descJobId));
         const data = requireObject(payload, "任务状态");
-        if (data && data.job && isOpaqueToken(data.job.job_id)) {
+        if (data && data.job && isOpaqueToken(data.job.job_id)
+            && data.submission && trackedJobRole(data.submission) === "description") {
           jobTracker.rows.push({
             job: data.job,
-            submission: data.submission || row.submission || {},
+            submission: data.submission,
             error: "",
             role: "description",
           });
@@ -7568,9 +7823,10 @@ async function initPlanPage() {
     }
   }
 
-  function refreshJobOnce() {
+  function refreshJobOnce({ manual = false } = {}) {
     if (!jobTracker.rows.length) return;
     stopJobPolling();
+    let forceListingNext = manual;
     const tick = async () => {
       await Promise.all(jobTracker.rows.map(async (row) => {
         try {
@@ -7585,8 +7841,10 @@ async function initPlanPage() {
         }
       }));
       // 商品创建成功后不得停止观察：继续跟踪独立描述补写子任务。
-      await discoverDescriptionJobs();
-      const first = jobTracker.rows[0];
+      const forceListing = forceListingNext;
+      forceListingNext = false;
+      await discoverDescriptionJobs({ forceListing });
+      const first = jobTracker.rows.find((row) => row.role === "publish") || jobTracker.rows[0];
       showJobPanel(first.job, first.submission);
       renderTrackedJobs();
       if (jobTracker.rows.some((row) => row.error)) {
@@ -7607,7 +7865,7 @@ async function initPlanPage() {
       job: item,
       submission: submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {},
       error: "",
-      role: "publish",
+      role: trackedJobRole(submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {}),
     }));
     jobTracker.submissionId = (submission && submission.submission_id) || "";
     jobTracker.jobId = (job && job.job_id) || (list[0] && list[0].job_id) || "";
@@ -7615,7 +7873,7 @@ async function initPlanPage() {
     jobTracker.descriptionChecked = false;
     stopJobPolling();
     renderTrackedJobs();
-    if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce();
+    if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce({ manual: true });
   }
 
   //: 只读 GET 当前计划一次并写回权威状态（plan + media_preparation）。用于确认被
@@ -7866,7 +8124,7 @@ async function initPlanPage() {
       return;
     }
     $("plan-job-refresh").disabled = true;
-    refreshJobOnce();
+    refreshJobOnce({ manual: true });
     setTimeout(() => { $("plan-job-refresh").disabled = false; }, 800);
   });
 

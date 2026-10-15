@@ -295,8 +295,63 @@ def test_channel_plan_job_tracker_keeps_observing_description_subtask() -> None:
     assert ".description.job.1" in src
     assert "descriptionChecked" in src
     assert "描述补写 · " in src
-    # 商品创建成功后继续观察描述子任务的固定说明文案。
-    assert "还会继续观察描述补写子任务" in src
+    assert "商品创建与描述补写分别统计" in src
+
+
+def test_channel_plan_job_tracker_separates_product_and_description_outcomes(tmp_path: Path) -> None:
+    module = _copy_channel_modules(tmp_path)
+    driver = tmp_path / "description-status-contract.mjs"
+    driver.write_text(r'''import * as m from './channel.mjs';
+import assert from 'node:assert/strict';
+const publish=(status, id='publish-1', extra={})=>({job:{job_id:`job-${id}`,submission_id:id,status},
+  submission:{submission_id:id,operation:'publish',...extra}});
+const desc=(status, id='publish-1.description', extra={})=>({job:{job_id:`job-${id}`,submission_id:id,status},
+  submission:{submission_id:id,operation:'update',payload:{payload_schema_version:'mercado.item-description.v1'},
+    listing_key:'listing-1',channel_account_key:'account-1',...extra}});
+const make=(rows)=>rows.map(row=>({...row,role:m.trackedJobRole(row.submission)}));
+let rows=make([publish('succeeded'),desc('failed','publish-1.description',{latest_attempt:{http_status:429,error_kind:'http_error'}})]);
+assert.deepEqual(rows.map(r=>r.role),['publish','description']);
+let summary=m.trackedJobSummary(rows);
+assert.equal(summary.publish,'商品创建：1/1 成功，0 失败，0 阻断，0 未知，0 已取消，0 处理中');
+assert.equal(summary.description,'描述补写：0/1 成功，1 失败，0 阻断，0 未知，0 已取消，0 处理中');
+let line=m.trackedJobStatusLine(rows[1].job,rows[1].submission);
+assert.match(line.text,/商品已创建/); assert.match(line.text,/描述补写失败/);
+assert.match(line.help,/限流/); assert.match(line.help,/Listing 详情/); assert.doesNotMatch(line.text,/发布任务失败/);
+rows=make([publish('succeeded'),desc('canceled','publish-1.description',{status:'blocked',blocked_reason:'仅合成门禁'})]);
+line=m.trackedJobStatusLine(rows[1].job,rows[1].submission);
+assert.match(line.text,/商品已创建/); assert.match(line.text,/描述待补齐/); assert.match(line.help,/尚未发送/);
+rows=make([desc('unknown')]);
+line=m.trackedJobStatusLine(rows[0].job,rows[0].submission);
+assert.match(line.text,/结果未知/); assert.match(line.help,/只读对账/); assert.match(line.help,/不会重发/);
+assert.deepEqual(m.trackedJobDetailAction(rows[0].job,rows[0].submission),
+  {label:'核对渠道结果',anchor:'listing-submission-publish-1.description'});
+rows=make([publish('succeeded'),desc('failed','publish-1.description',{latest_attempt:{http_status:429,error_kind:'http_error'},created_at:'2026-10-15T01:00:00Z'}),
+  desc('succeeded','publish-1.description.2',{created_at:'2026-10-16T01:00:00Z'})]);
+summary=m.trackedJobSummary(rows);
+assert.equal(summary.publish,'商品创建：1/1 成功，0 失败，0 阻断，0 未知，0 已取消，0 处理中');
+assert.equal(summary.description,'描述补写：1/1 成功，0 失败，0 阻断，0 未知，0 已取消，0 处理中');
+const latest=m.latestDescriptionStep([
+  {submission_id:'publish-1.description',status:'failed',created_at:'2026-10-15T01:00:00Z'},
+  {submission_id:'publish-1.description.2',status:'succeeded',created_at:'2026-10-15T02:00:00Z'},
+]);
+assert.equal(latest.status,'succeeded','new success clears the current failure state while history remains queryable');
+const parent={submission_id:'publish-1',operation:'publish',status:'succeeded',listing_key:'listing-1',created_at:'2026-10-15'};
+assert.equal(m.descriptionParentSubmissionOf([{submission:parent}],'listing-1'),parent);
+assert.equal(m.descriptionParentSubmissionOf([{submission:parent}],'other-listing'),null);
+assert.equal(m.CHANNEL_API.descriptionPreview('publish/1'),'/api/v1/channel/submissions/publish%2F1/description-preview');
+assert.equal(m.CHANNEL_API.descriptionBackfill('publish/1'),'/api/v1/channel/submissions/publish%2F1/description-backfill');
+assert.deepEqual(m.trackedJobDetailAction(rows[1].job,rows[1].submission),
+  {label:'预览并补齐描述',anchor:'listing-description-state'});
+assert.deepEqual(m.trackedJobDetailAction(rows[0].job,rows[0].submission),
+  {label:'查看该项详情',anchor:''});
+rows=make([publish('succeeded'),publish('failed','publish-2'),desc('failed','publish-1.description')]);
+summary=m.trackedJobSummary(rows);
+    assert.equal(summary.publish,'商品创建：1/2 成功，1 失败，0 阻断，0 未知，0 已取消，0 处理中');
+    assert.equal(summary.description,'描述补写：0/1 成功，1 失败，0 阻断，0 未知，0 已取消，0 处理中');
+console.log(JSON.stringify({publish:summary.publish,description:summary.description}));
+''', encoding="utf-8")
+    result = subprocess.run([shutil.which("node") or "node", str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
 
 
 def test_channel_listing_description_ui_has_no_implementation_terms() -> None:
@@ -305,9 +360,125 @@ def test_channel_listing_description_ui_has_no_implementation_terms() -> None:
     start = src.index("function renderListingDescriptionState")
     end = src.index("function renderListingPlanInfo", start)
     body = src[start:end]
+    visible_literals = re.findall(r'text:\s*"([^"]*)"', body)
     for token in ("plain_text", "POST /items", "/items/", "schema", "payload"):
-        assert token not in body, token
-    assert "由独立步骤补写" in body
+        assert all(token not in literal for literal in visible_literals), token
+    assert "描述由独立步骤补写" in body
+
+
+def test_channel_listing_description_recovery_is_previewed_and_role_gated() -> None:
+    src = _src()
+    start = src.index("function renderListingDescriptionState")
+    end = src.index("function renderListingPlanInfo", start)
+    body = src[start:end]
+    assert 'button(backfill && backfill.loading ? "正在读取待补描述…" : "预览并补齐描述"' in body
+    assert 'button(backfill.loading ? "正在提交…" : "确认补齐描述"' in body
+    assert "descriptionParentSubmissionOf" in body
+    assert "unknown" in body and "只读对账" in body
+    assert 'canPublish: caps.canPublish' in src
+    assert 'expected_description_sha256: preview.description_sha256' in src
+    assert "不会再次创建商品或发布 Listing" in src
+    assert "CHANNEL_API.descriptionPreview" in src
+    assert "CHANNEL_API.descriptionBackfill" in src
+    assert 'label: "预览并补齐描述", anchor: "listing-description-state"' in src
+    assert 'label: "重新检查并继续", anchor: submissionAnchor' in src
+    assert 'label: "核对渠道结果", anchor: submissionAnchor' in src
+    assert 'id: isOpaqueToken(sub.submission_id) ? `listing-submission-${sub.submission_id}`' in src
+    assert 'anchorTarget.scrollIntoView({ block: "center" })' in src
+
+
+def test_channel_listing_description_backfill_real_dom_flow(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node unavailable")
+    module = _copy_channel_modules(tmp_path)
+    driver = tmp_path / "description-backfill-dom.mjs"
+    driver.write_text(r'''import assert from 'node:assert/strict';
+class N {
+  constructor(tag='div', text='') { this.tagName=tag.toUpperCase(); this.children=[]; this.attrs={}; this.nodeType=1; this._text=text; this.listeners={}; this.hidden=false; this.disabled=false; this.value=''; }
+  append(...nodes) { for (const n of nodes) { n.parentNode=this; this.children.push(n); } }
+  replaceChildren(...nodes) { this.children=[]; this._text=''; this.append(...nodes); }
+  set textContent(v) { this._text=String(v); this.children=[]; }
+  get textContent() { return this._text+this.children.map(n=>n.textContent).join(''); }
+  get childNodes() { return this.children; }
+  set className(v) { this.attrs.class=String(v); }
+  setAttribute(k,v) { this.attrs[k]=String(v); if(k==='id') this.id=String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener(k,fn) { (this.listeners[k] ||= []).push(fn); }
+  scrollIntoView() {}
+  focus() {}
+  descendants() { return this.children.flatMap(n=>[n,...(n.descendants?n.descendants():[])]); }
+}
+const {initListingPage}=await import('./channel.mjs');
+const listing={listing_key:'listing-synthetic-1',channel:'mercado_libre',lifecycle_status:'active',
+  listing_mode:'one_listing_per_sku',external_listing_id:'ML-SYNTH-100',created_from_plan_id:'plan-synth-1',members:[]};
+const plan={plan_id:'plan-synth-1',status:'confirmed',listing_mode:'one_listing_per_sku',members:[],content:{description:'Descripción sintética congelada'}};
+const parent={submission_id:'publish-synthetic-1',operation:'publish',status:'succeeded',listing_key:listing.listing_key,
+  channel_account_key:'account-synthetic-1',payload:{payload_schema_version:'mercado.publish.v1'},created_at:'2026-10-15T01:00:00Z'};
+const oldDesc={submission_id:'publish-synthetic-1.description',operation:'update',status:'failed',listing_key:listing.listing_key,
+  channel_account_key:'account-synthetic-1',payload:{payload_schema_version:'mercado.item-description.v1'},created_at:'2026-10-15T02:00:00Z'};
+async function scenario(canPublish) {
+  const nodes=new Map();
+  const ids=['channel-listing','listing-alert','listing-live-status','listing-query-retry','listing-identity','listing-kicker',
+    'listing-title','listing-status','listing-mode','listing-external','listing-plan-link','listing-created',
+    'listing-query-loading','listing-query-success','listing-query-failure','listing-history','listing-history-empty',
+    'listing-query-failure-text','listing-query-observed','listing-query-failed-at','listing-history-observed',
+    'listing-snapshot','listing-snapshot-stale','listing-plan-info','listing-members-body','listing-submissions',
+    'listing-description-state'];
+  for(const id of ids) nodes.set(id,new N());
+  nodes.get('channel-listing').dataset={accountKey:'account-synthetic-1',listingKey:listing.listing_key};
+  globalThis.document={getElementById:id=>nodes.get(id)||null,createElement:tag=>new N(tag),
+    createTextNode:v=>{const n=new N('#text',String(v));n.nodeType=3;return n;},
+    querySelector:q=>({content:q.includes('app-can-publish')?(canPublish?'1':'0'):q.includes('csrf-token')?'synthetic-csrf':'0'}),
+    addEventListener(){}};
+  globalThis.window={location:{hash:'',href:'http://localhost/channel/listings/account-synthetic-1/listing-synthetic-1'},history:{replaceState(){}}};
+  const calls=[]; let listingReads=0;
+  globalThis.fetch=async (path,options={})=>{
+    calls.push({path:String(path),options});
+    let payload;
+    if(String(path).includes('/description-preview')) payload={data:{publish_submission_id:parent.submission_id,plan_id:plan.plan_id,
+      channel_account_key:parent.channel_account_key,listing_key:listing.listing_key,external_listing_id:listing.external_listing_id,
+      plain_text:'Descripción revisada sintética',description_sha256:'a'.repeat(64),sequence:1}};
+    else if(String(path).includes('/description-backfill')) payload={data:{submission:{...oldDesc,submission_id:'publish-synthetic-1.description.2',status:'queued',
+        created_at:'2026-10-16T01:00:00Z'},job:{job_id:'job-description-synthetic-2',submission_id:'publish-synthetic-1.description.2',status:'pending'}}};
+    else if(String(path).includes('/listings/')) {
+      listingReads+=1;
+      const latest=listingReads>1?{...oldDesc,submission_id:'publish-synthetic-1.description.2',status:'queued',created_at:'2026-10-16T01:00:00Z'}:oldDesc;
+      payload={data:{listing,plan,query:null,submissions:[{submission:parent,jobs:[]},{submission:oldDesc,jobs:[]},
+        ...(listingReads>1?[{submission:latest,jobs:[{job_id:'job-description-synthetic-2',submission_id:latest.submission_id,status:'pending'}]}]:[])]}};
+    } else throw new Error(`unexpected fetch ${path}`);
+    return {ok:true,json:async()=>payload};
+  };
+  await initListingPage();
+  const host=nodes.get('listing-description-state');
+  const buttons=()=>host.descendants().filter(n=>n.tagName==='BUTTON');
+  const findButton=text=>buttons().find(n=>n.textContent===text);
+  if(!canPublish) {
+    assert.equal(findButton('预览并补齐描述'),undefined);
+    assert.equal(calls.filter(c=>c.path.includes('description-preview')).length,0);
+    return;
+  }
+  assert.ok(findButton('预览并补齐描述'),`missing preview button; alert=${nodes.get('listing-alert').textContent}; description=${host.textContent}`);
+  await findButton('预览并补齐描述').listeners.click[0]();
+  assert.match(host.textContent,/Descripción revisada sintética/);
+  assert.match(host.textContent,/ML-SYNTH-100/);
+  await findButton('确认补齐描述').listeners.click[0]();
+  const post=calls.find(c=>c.path.includes('description-backfill'));
+  assert.ok(post);
+  assert.equal(post.options.method,'POST');
+  assert.equal(JSON.parse(post.options.body).expected_description_sha256,'a'.repeat(64));
+  assert.ok(post.options.headers['Idempotency-Key']);
+  assert.equal(calls.filter(c=>c.path.includes('listing-synthetic-1')&&!c.path.includes('description-')).length,2,
+    'backfill only refreshes the existing Listing; it never republishes');
+  assert.match(host.textContent,/描述补写任务已创建/);
+}
+await scenario(true);
+await scenario(false);
+console.log('synthetic Listing description preview/backfill DOM flow ok');
+''', encoding="utf-8")
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "synthetic Listing description preview/backfill DOM flow ok" in result.stdout
 
 
 def test_plan_wizard_four_steps_in_fixed_order() -> None:
