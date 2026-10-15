@@ -112,6 +112,13 @@ def test_official_facts_are_projected_without_raw_description_or_internal_identi
     assert result.title == "Set de organizadores de microfibra"
     request, _ = ai.calls[0]
     assert request.media == ()
+    assert "标题最多60个字符" in request.prompt
+    assert "50-55个字符" in request.prompt
+    assert "不得包含 Markdown" in request.prompt
+    assert request.context["title_constraints"] == {
+        "maximum_characters": 60, "preferred_characters": [50, 55],
+        "plain_text_only": True, "no_markdown_or_line_breaks": True,
+    }
     assert request.context["category"] == {
         "category_id": "cat-1", "attribute_definitions": [{"attribute_id": "MATERIAL", "name": "Material"}],
     }
@@ -146,9 +153,32 @@ def test_long_formal_description_empty_values_and_boolean_facts_are_safe() -> No
 def test_no_formal_facts_are_invented_by_application_and_output_is_bounded() -> None:
     ai = AI({"title": "x" * 61, "description": "Descripción", "warnings": []})
     service, _, _ = _service(ai)
-    with pytest.raises(InvalidArgumentError):
+    with pytest.raises(InvalidArgumentError) as error:
         service.suggest(_account(), _context(Capability.READ, Capability.AI_INVOKE),
                         product_key="p1", source_revision_id="rev-1", category_id="cat-1")
+    assert error.value.details == {
+        "field": "title", "reason": "too_long", "title_length": 61, "max_length": 60,
+    }
+
+
+@pytest.mark.parametrize("title", ["**bold title**", "Título\ncon salto"])
+def test_title_markdown_and_line_breaks_are_rejected_without_echoing_content(title: str) -> None:
+    ai = AI({"title": title, "description": "Descripción", "warnings": []})
+    service, _, _ = _service(ai)
+    with pytest.raises(InvalidArgumentError) as error:
+        service.suggest(_account(), _context(Capability.READ, Capability.AI_INVOKE),
+                        product_key="p1", source_revision_id="rev-1", category_id="cat-1")
+    assert error.value.details["reason"] == "model_output_invalid"
+    assert title not in str(error.value)
+
+
+def test_spanish_warning_does_not_block_valid_listing_copy() -> None:
+    ai = AI({"title": "Organizador de microfibra", "description": "Organizador textil.",
+             "warnings": ["Confirme las medidas antes de publicar."]})
+    service, _, _ = _service(ai)
+    result = service.suggest(_account(), _context(Capability.READ, Capability.AI_INVOKE),
+                             product_key="p1", source_revision_id="rev-1", category_id="cat-1")
+    assert result.warnings == ("Confirme las medidas antes de publicar.",)
 
 
 def test_uniform_pack_uses_selected_package_variant_scope_and_not_variant_count_as_units() -> None:
