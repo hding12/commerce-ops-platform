@@ -8294,6 +8294,9 @@ async function initPlanPage() {
     insufficient_evidence: "VLM 暂无法判断，请补充信息或手动填写",
     not_returned: "VLM 未返回建议，可重试或手动填写",
     invalid_suggestion: "VLM 建议不符合官方要求，请手动填写",
+    model_output_missing: "辅助未返回该项建议，可手动补充或重试",
+    model_output_duplicate: "辅助返回了多份冲突结果，请手动确认后补充或重试",
+    model_output_invalid: "该项辅助结果未通过校验，可手动填写或重试",
   });
 
   function optionalUnfilledReason(id) {
@@ -8723,8 +8726,9 @@ async function initPlanPage() {
       const node = [...document.querySelectorAll(".member-check")].find((item) => item.value === o.internal_sku);
       return node ? node.checked : true;
     });
-    // Apply complete SKU suggestions without asking the operator to select each
-    // field first. An explicit deselection in this context remains authoritative.
+    // Show a dimension when any selected SKU has a valid suggestion. Missing
+    // per-SKU values remain visible with their reason and can be entered manually.
+    // An explicit deselection in this context remains authoritative.
     const excluded = state.variantDimensionChoices?.context === optionalAiContext()
       ? state.variantDimensionChoices.excluded : [];
     for (const attr of state.categorySchema) {
@@ -8732,7 +8736,7 @@ async function initPlanPage() {
       if (!variationCapableAttrs([attr], isUserProduct()).length || attr.read_only || state.variationDims.includes(id)
           || excluded.includes(id) || state.attributeSources[id] === "manual"
           || (state.attributes[id] || "").trim() || !selected.length) continue;
-      if (selected.every((item) => {
+      if (selected.some((item) => {
         const value = state.optionalAi.variantAttributes?.[item.variant_key]?.[id];
         return typeof value === "string" && value.trim()
           && (attributeAllowsCustom(attr) || !attr.domain?.length || matchDomainValue(attr.domain, value));

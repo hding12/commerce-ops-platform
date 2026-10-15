@@ -7,6 +7,14 @@ import pytest
 JS = Path(__file__).resolve().parents[1] / 'src/commerce_ops/web/static/js/channel.js'
 
 
+def _write_importable_channel(tmp_path):
+    source = JS.read_text().replace(
+        '"/static/js/channel_size_guidance.js?v=size-guidance-ui-v1"', '"./channel_size_guidance.mjs"')
+    (tmp_path / 'channel.mjs').write_text(source)
+    (tmp_path / 'channel_size_guidance.mjs').write_bytes(
+        (JS.parent / 'channel_size_guidance.js').read_bytes())
+
+
 def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
     """换商品不得继续提交上一商品的 hero_version_id。"""
     node = shutil.which('node')
@@ -198,7 +206,7 @@ def test_variant_suggestion_mapping_domain_and_manual_protection(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'variant.mjs'
     driver.write_text('''
 import * as m from './channel.mjs';
@@ -210,11 +218,73 @@ if(out.values.A.COLOR!=='rojo - regalos'||out.values.A.SIZE!=='M'||out.values.B.
     assert result.returncode == 0, result.stderr
 
 
+def test_partial_variant_suggestions_show_dimension_and_keep_blank_reason(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    _write_importable_channel(tmp_path)
+    source = (tmp_path / 'channel.mjs').read_text()
+    driver = tmp_path / 'partial-variant.mjs'
+    driver.write_text(r'''
+import * as m from './channel.mjs';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
+const state={selected:[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',variant_key:'b'},{internal_sku:'C',variant_key:'c'}],
+ options:[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',variant_key:'b'},{internal_sku:'C',variant_key:'c'}],
+ categorySchema:[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom_value:false}],
+ variationDims:[],variantDimensionChoices:{context:'ctx',excluded:[]},attributes:{},attributeSources:{},variationAttributes:{B:{COLOR:'manual azul'}},
+ variationAttributeSources:{B:{COLOR:'manual'}},optionalAi:{variantAttributes:{a:{COLOR:'Rojo'},b:{},c:{}},unfilledVariant:{b:{COLOR:'input_missing'},c:{COLOR:'model_output_invalid'}},reviewRequiredVariantAttributes:{}},
+ step:2,categorySchema:[]};
+state.categorySchema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom_value:false}];
+const body=source.slice(source.indexOf('  function applyVariantAiSuggestions()'),source.indexOf('  async function requestOptionalAttributes('));
+const apply=new Function('state','document','optionalAiContext','variationCapableAttrs','isUserProduct','attributeAllowsCustom','matchDomainValue','mergeVariantAttributes','unappliedVariantSuggestions','paintVariationPanel',body+';return applyVariantAiSuggestions')(
+ state,{querySelectorAll:()=>[]},()=> 'ctx',m.variationCapableAttrs,()=>false,()=>false,(domain,value)=>domain.find(x=>x.toLowerCase()===value.toLowerCase())||'',m.mergeVariantAttributes,m.unappliedVariantSuggestions,()=>{});
+state.variantDimensionChoices.excluded=['COLOR'];
+apply();
+assert.deepEqual(state.variationDims,[],'explicit dimension deselection stays authoritative');
+assert.equal(state.variationAttributes.A?.COLOR,undefined);
+state.variantDimensionChoices.excluded=[];
+const first=apply();
+assert.deepEqual(state.variationDims,['COLOR'],'one valid selected SKU suggestion makes the field visible');
+assert.equal(state.variationAttributes.A.COLOR,'Rojo');
+assert.equal(state.variationAttributes.B.COLOR,'manual azul','missing suggestion preserves manual value');
+assert.deepEqual(state.variationAttributeSources.B.COLOR,'manual');
+const second=apply();
+assert.equal(state.variationAttributes.A.COLOR,'Rojo','repeated application is stable');
+assert.equal(state.variationAttributes.B.COLOR,'manual azul');
+assert.equal(second.count,1);
+const mapSource=source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  function optionalUnfilledReason'));
+const reasons=new Function(mapSource+';return OPTIONAL_UNFILLED_ZH')();
+const cellSource=source.slice(source.indexOf('  function variationCellFor('),source.indexOf('  //: 变体维度勾选切换'));
+const nodeFor=(tag,attrs={},children=[])=>({tag,attrs:{...attrs},children:[...children],events:{},value:attrs.value||'',className:'',hidden:!!attrs.hidden,
+ append(...items){this.children.push(...items)},addEventListener(k,fn){this.events[k]=fn},setAttribute(k,v){this.attrs[k]=v},removeAttribute(k){delete this.attrs[k]}});
+const variationCellFor=new Function('state','el','isParisTarget','selectedSizeGrid','parisAttributeName','attributeShortLabel','variationValueKind','attributeUsesEditableText','attributeTextMaxLength','parisAttributeValueLabel','aiAttributeReviewLabel','ATTRIBUTE_SOURCE_ZH','OPTIONAL_UNFILLED_ZH','duplicateColorSkus','document',cellSource+';return variationCellFor')(
+ state,(tag,attrs,children)=>nodeFor(tag,attrs,children),()=>false,()=>null,()=>'',id=>id,()=> 'text',()=>true,()=>200,(_schema,v)=>v,()=>'',{},reasons,()=>new Set(),{querySelectorAll:()=>[]});
+const missingCell=variationCellFor(state.selected[2],'COLOR',state.categorySchema[0]);
+assert.match(missingCell.children.at(-1).textContent,/该项辅助结果未通过校验/);
+assert.equal(missingCell.children[0].value,'');
+missingCell.children[0].value='Azul';
+missingCell.children[0].events.input();
+assert.equal(state.variationAttributes.C.COLOR,'Azul','the operator can fill the missing SKU');
+assert.equal(state.variationAttributeSources.C.COLOR,'manual');
+apply();
+assert.equal(state.variationAttributes.C.COLOR,'Azul','later suggestion application preserves the manual repair');
+for(const reason of ['input_missing','model_output_missing','model_output_duplicate','model_output_invalid']) assert.ok(reasons[reason],`missing visible text for ${reason}`);
+assert.match(reasons.input_missing,/手动填写/);
+assert.match(reasons.model_output_missing,/手动补充|手动填写/);
+assert.match(reasons.model_output_duplicate,/冲突/);
+assert.match(reasons.model_output_invalid,/校验/);
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_unapplied_variant_suggestions_explain_sku_and_dimension_selection(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'unapplied.mjs'
     driver.write_text('''
 import * as m from './channel.mjs';
