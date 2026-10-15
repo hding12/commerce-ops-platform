@@ -1492,7 +1492,13 @@ export function attributeAllowsCustom(attr) {
 
 /** number_unit 是组合数值与单位的输入，不应被枚举下拉锁住。 */
 export function attributeUsesEditableText(attr) {
-  return attributeAllowsCustom(attr) || attr?.value_type === "number_unit";
+  return attributeAllowsCustom(attr)
+    || (attr?.allow_custom_value !== false && attr?.value_type === "number_unit");
+}
+
+export function attributeTextMaxLength(attr) {
+  const maximum = attr?.value_max_length;
+  return Number.isInteger(maximum) && maximum > 0 ? Math.min(maximum, 2000) : 2000;
 }
 
 /** 将官方 Schema 的必填语义统一为必填、条件必填、可选。 */
@@ -1583,7 +1589,7 @@ export function isPlaceholderFact(value) {
 export const ATTRIBUTE_SEMANTIC_IDS = Object.freeze({
   brand: Object.freeze(["BRAND", "MARCA"]),
   model: Object.freeze(["MODEL", "MODELO"]),
-  material: Object.freeze(["MATERIAL", "MAIN_MATERIAL", "COMPOSITION", "MATERIAL_TYPE"]),
+  material: Object.freeze(["MATERIAL", "MAIN_MATERIAL"]),
   measurements: Object.freeze(["MEDIDAS", "MEASUREMENTS", "DIMENSIONS"]),
   color: Object.freeze(["COLOR", "COLOUR", "COLOR_PRINCIPAL"]),
   size: Object.freeze(["SIZE", "TALLA"]),
@@ -1671,7 +1677,7 @@ export function productFactValue(facts, semantic) {
   return "";
 }
 
-/** 属性标签：中文语义 + 官方 ID + 必填/可选（未知语义只显示官方 ID）。 */
+/** 属性标签：中文语义优先；没有语义映射时显示官方名称与 ID。 */
 export function attributeLabelText(attr) {
   const id = attr && attr.attribute_id ? String(attr.attribute_id) : "";
   if (!id) return "";
@@ -1679,10 +1685,12 @@ export function attributeLabelText(attr) {
   const requirement = attributeRequirement(attr);
   const required = requirement === "required" ? "必填"
     : requirement === "conditional" ? "条件必填" : "可选";
-  return zh ? `${zh} ${id}（${required}）` : `${id}（${required}）`;
+  const officialName = typeof attr?.name === "string" ? attr.name.trim() : "";
+  const label = zh ? `${zh} ${id}` : officialName ? `${officialName} ${id}` : id;
+  return `${label}（${required}）`;
 }
 
-/** 短标签：中文语义 + 官方 ID（用于表格表头 / aria-label；未知语义只显示 ID）。 */
+/** 短标签：中文语义 + 官方 ID（用于表格表头 / aria-label）。 */
 export function attributeShortLabel(attributeId) {
   if (attributeId === "PANTIES_NUMBER_BY_PACK") return "每包件数";
   const id = String(attributeId == null ? "" : attributeId);
@@ -2004,14 +2012,21 @@ export function aiAttributeReviewLabel(reviewRequired = false) {
 
 export function duplicateColorSkus(rows = {}, selected = []) {
   const groups = new Map();
+  const identityOnly = new Set(["GTIN", "EAN", "UPC", "BARCODE", "SELLER_SKU", "SKU", "VARIANT_ID", "ITEM_ID"]);
+  const otherDimensions = [...new Set(Object.values(rows || {}).flatMap((row) =>
+    row && typeof row === "object" ? Object.keys(row) : []))]
+    .filter((id) => !["COLOR", "COLOUR", "COLOR_PRINCIPAL", "SIZE", "TALLA", "SIZE_GRID_ROW_ID"].includes(id.toUpperCase())
+      && !identityOnly.has(id.toUpperCase()))
+    .sort();
   for (const item of selected) {
     const value = rows[item.internal_sku] && rows[item.internal_sku].COLOR;
     if (typeof value !== "string" || !value.trim()) continue;
     const normalized = sizeSourceColorKey(value);
     const row = rows[item.internal_sku] || {};
-    // 同色多尺码是合法的 SKU 组合；只有颜色与尺码都相同才构成重复。
+    // 同色多尺码/图案是合法组合；只在所有已填选定维度都相同才提示重复。
     const size = canonicalSizeKey(row.SIZE || row.TALLA || row.SIZE_GRID_ROW_ID || "");
-    const key = `${normalized}\u001f${size}`;
+    const rest = otherDimensions.map((id) => normalizeFactToken(row[id]));
+    const key = JSON.stringify([normalized, size, rest]);
     const group = groups.get(key) || []; group.push(item.internal_sku); groups.set(key, group);
   }
   return new Set([...groups.values()].filter((group) => group.length > 1).flat());
@@ -6043,7 +6058,7 @@ async function initPlanPage() {
       ? state.attributes.SIZE_GRID_ID.trim() : "";
     if (state.variationDims.indexOf("COLOR") !== -1) {
       const duplicate = duplicateColorSkus(state.variationAttributes, state.selected);
-      if (duplicate.size) issues.push(`颜色与尺码组合重复：${[...duplicate].join("、")}，请核对规格`);
+      if (duplicate.size) issues.push(`已填写的变体规格组合重复：${[...duplicate].join("、")}，请核对规格`);
     }
     for (const member of state.selected) {
       const subject = member.sale_identity || member.internal_sku;
@@ -7669,7 +7684,7 @@ async function initPlanPage() {
       input.value = current;
     } else {
       input = el("input", { type: "text", id: `attr-${id}`, value: current, "data-attr": id,
-        autocomplete: "off", maxlength: 2000,
+        autocomplete: "off", maxlength: attributeTextMaxLength(attr),
         ...(domain && domain.length ? { list: `attr-domain-${id}` } : {}) });
     }
     const source = el("p", { class: "attr-source" + (state.attributeSources[id] === "manual" ? " attr-source-manual" : ""),
@@ -7717,6 +7732,11 @@ async function initPlanPage() {
     input.addEventListener("change", onUserEdit);
     unfilledNode.hidden = !unfilled;
     const nodes = [label, input];
+    if (attr.value_type === "number_unit" && Array.isArray(attr.allowed_units) && attr.allowed_units.length) {
+      const defaultUnit = typeof attr.default_unit === "string" && attr.default_unit.trim()
+        ? `（默认 ${attr.default_unit.trim()}）` : "";
+      nodes.push(el("small", { class: "hint muted", text: `单位：${attr.allowed_units.join("、")}${defaultUnit}` }));
+    }
     if (domain && domain.length && editableText) {
       nodes.push(el("datalist", { id: `attr-domain-${id}` }, domain.map((value) => el("option", { value }))));
     }
@@ -8709,7 +8729,7 @@ async function initPlanPage() {
       control.value = current;
     } else {
       control = el("input", { type: "text", "data-var-sku": sku, "data-var-attr": dim,
-        value: current, "aria-label": label, autocomplete: "off", maxlength: 2000,
+        value: current, "aria-label": label, autocomplete: "off", maxlength: attributeTextMaxLength(schema),
         ...(domain && domain.length ? { list: `variant-domain-${sku}-${dim}` } : {}) });
     }
     let aiReviewLabel = null;
@@ -8733,6 +8753,11 @@ async function initPlanPage() {
       updateError();
     });
     const holder = el("div", { "data-variation-cell": sku, "data-variation-dim": dim }, [control]);
+    if (schema?.value_type === "number_unit" && Array.isArray(schema.allowed_units) && schema.allowed_units.length) {
+      const defaultUnit = typeof schema.default_unit === "string" && schema.default_unit.trim()
+        ? `（默认 ${schema.default_unit.trim()}）` : "";
+      holder.append(el("small", { class: "hint muted", text: `单位：${schema.allowed_units.join("、")}${defaultUnit}` }));
+    }
     if (state.variationAttributeSources[sku]?.[dim] === "ai" && current.trim()) {
       aiReviewLabel = el("small", { class: "attr-source",
         text: aiAttributeReviewLabel(state.optionalAi.reviewRequiredVariantAttributes?.[member.variant_key]?.includes(dim)) });
@@ -8753,7 +8778,7 @@ async function initPlanPage() {
       else control.removeAttribute("aria-invalid");
       message.hidden = !mustFix && (!!value.trim() || !reason);
       message.className = mustFix ? "variation-duplicate-error" : "attr-unfilled";
-      message.textContent = mustFix ? "颜色与尺码组合重复，请核对规格，勿为区分尺码修改颜色名称" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
+      message.textContent = mustFix ? "已填写的变体规格组合重复，请核对所有规格值" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
     };
     holder.updateVariationError = updateError;
     updateError();
