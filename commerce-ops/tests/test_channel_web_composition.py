@@ -76,6 +76,8 @@ from commerce_ops.web.api.channel import (
     ChannelListingLiveQueryService,
     ChannelPlanChecksService as ChannelPlanChecksProtocol,
     ChannelQueryProtocol,
+    _ContentBody,
+    _draft_dto,
 )
 
 _FIXTURE_FILE = (
@@ -974,6 +976,28 @@ def test_fixture_variation_attributes_persist_across_save_reload_patch() -> None
         assert stored2.content.variation_attributes == stored.content.variation_attributes
     finally:
         comp.close()
+
+
+def test_paris_content_request_contract_maps_explicit_classification_pricing_and_description_attribute() -> None:
+    body = _ContentBody.model_validate({
+        "category_id": "family-1",
+        "title": "Producto sintetico",
+        "description": "Descripcion sintetica",
+        "attributes": {"COLOR": "rojo"},
+        "paris_classification": {"family_id": "family-1", "category_id": "leaf-1"},
+        "paris_pricing": {"store_price_id": "store-1", "price_type_id": "type-1"},
+        "paris_description_attribute_id": "DESC-1",
+    })
+    content = _draft_dto(body)
+    assert content.category_id == "family-1"
+    assert content.paris_classification.to_public() == {
+        "family_id": "family-1", "category_id": "leaf-1",
+    }
+    assert content.paris_pricing.to_public() == {
+        "store_price_id": "store-1", "price_type_id": "type-1",
+    }
+    assert content.paris_description_attribute_id == "DESC-1"
+    assert "paris_description_attribute_id" in content.to_public()
 
 
 def test_fixture_confirm_shortage_checks_failed_and_worker_blocked() -> None:

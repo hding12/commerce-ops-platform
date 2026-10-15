@@ -113,6 +113,7 @@ from commerce_ops.application.channel import (
 from commerce_ops.application.channel.descriptions import is_description_payload
 from commerce_ops.application.channel.fixed_bundle import components_from_public, components_to_public
 from commerce_ops.application.channel.exchange import parse_body_snapshot_kind
+from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
 from commerce_ops.application.channel.services import (
     OccupancyEffectKind,
     SkuOccupancyEffect,
@@ -1090,13 +1091,13 @@ _CONTENT_DOC_REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 _CONTENT_DOC_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"variation_attributes"} | _CONTENT_DOC_REQUIRED_KEYS
+    {"variation_attributes", "paris_classification", "paris_pricing", "paris_description_attribute_id"} | _CONTENT_DOC_REQUIRED_KEYS
 )
 
 
 def _content_doc(content: ListingContent) -> dict[str, object]:
-    """ListingContent → content_json 文档（六键；落库键序由 canonical 序列化器确定）。"""
-    return {
+    """ListingContent → content_json 文档；缺省可选字段不改变旧文档形状。"""
+    document: dict[str, object] = {
         "category_id": content.category_id,
         "title": content.title,
         "description": content.description,
@@ -1107,13 +1108,21 @@ def _content_doc(content: ListingContent) -> dict[str, object]:
             for sku, per_sku in content.variation_attributes.items()
         },
     }
+    if content.paris_classification is not None:
+        document["paris_classification"] = content.paris_classification.to_public()
+    if content.paris_pricing is not None:
+        document["paris_pricing"] = content.paris_pricing.to_public()
+    if content.paris_description_attribute_id is not None:
+        document["paris_description_attribute_id"] = content.paris_description_attribute_id
+    return document
 
 
 def _decode_content_doc(doc: object) -> ListingContent:
     """严格解码 content_json（canonical 文本已由 ``_doc_column`` 复核）。
 
-    - 接受历史**五键**文档（缺 ``variation_attributes`` → 按空映射升级）与当前
-      **六键**文档；未知键 / 缺必填键 / 坏形状一律损坏（fail-closed，不静默丢值）。
+    - 接受历史五键、含 ``variation_attributes`` 的文档，以及可选
+      ``paris_classification`` / ``paris_pricing``；缺省扩展不改写旧快照。未知键 / 缺必填键 / 坏形状
+      一律损坏（fail-closed，不静默丢值）。
     - 嵌套结构只透传 JSON 安全标量：SKU/attribute id 与值 token 语义（空白/控制
       字符/重复归一身份/值类型）与成员 SKU 引用一致性交由 ``ListingContent`` /
       ``ListingPlan`` 构造器复核（失败 → corrupt_stored_record）。
@@ -1159,6 +1168,35 @@ def _decode_content_doc(doc: object) -> ListingContent:
                     _fail()
                 per_sku_doc[raw_attribute_id] = item
             variation_attributes[raw_sku] = per_sku_doc
+    paris_classification = None
+    if "paris_classification" in mapping:
+        classification_doc = mapping["paris_classification"]
+        if not isinstance(classification_doc, Mapping) or set(classification_doc) != {
+            "family_id", "category_id"
+        }:
+            _fail()
+        if not all(isinstance(classification_doc[key], str) for key in ("family_id", "category_id")):
+            _fail()
+        paris_classification = ParisClassification(
+            family_id=classification_doc["family_id"],
+            category_id=classification_doc["category_id"],
+        )
+    paris_pricing = None
+    if "paris_pricing" in mapping:
+        pricing_doc = mapping["paris_pricing"]
+        if not isinstance(pricing_doc, Mapping) or set(pricing_doc) != {
+            "store_price_id", "price_type_id"
+        }:
+            _fail()
+        if not all(isinstance(pricing_doc[key], str) for key in ("store_price_id", "price_type_id")):
+            _fail()
+        paris_pricing = ParisPricing(
+            store_price_id=pricing_doc["store_price_id"],
+            price_type_id=pricing_doc["price_type_id"],
+        )
+    paris_description_attribute_id = mapping.get("paris_description_attribute_id")
+    if paris_description_attribute_id is not None and not isinstance(paris_description_attribute_id, str):
+        _fail()
     return ListingContent(
         category_id=mapping["category_id"],
         title=mapping["title"],
@@ -1166,6 +1204,9 @@ def _decode_content_doc(doc: object) -> ListingContent:
         attributes=attributes,
         catalog_snapshot_hash=catalog_hash,
         variation_attributes=variation_attributes,
+        paris_classification=paris_classification,
+        paris_pricing=paris_pricing,
+        paris_description_attribute_id=paris_description_attribute_id,
     )
 
 

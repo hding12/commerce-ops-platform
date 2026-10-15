@@ -440,6 +440,36 @@ def _normalize_variation_attributes(
 
 
 @dataclass(frozen=True, slots=True)
+class ParisClassification:
+    """Paris 专属的官方 family/category 选择（不与商品属性混用）。"""
+
+    family_id: str
+    category_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "family_id", clean_identity_token(self.family_id, field="family_id"))
+        object.__setattr__(self, "category_id", clean_identity_token(self.category_id, field="category_id"))
+
+    def to_public(self) -> dict[str, str]:
+        return {"family_id": self.family_id, "category_id": self.category_id}
+
+
+@dataclass(frozen=True, slots=True)
+class ParisPricing:
+    """Paris 官方 store-price 与 price-type 身份；金额仍来自计划 SKU 价格。"""
+
+    store_price_id: str
+    price_type_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "store_price_id", clean_identity_token(self.store_price_id, field="store_price_id"))
+        object.__setattr__(self, "price_type_id", clean_identity_token(self.price_type_id, field="price_type_id"))
+
+    def to_public(self) -> dict[str, str]:
+        return {"store_price_id": self.store_price_id, "price_type_id": self.price_type_id}
+
+
+@dataclass(frozen=True, slots=True)
 class ListingContent:
     """Plan 冻结的类目/内容/属性/描述（不可变；V2 12.3）。
 
@@ -465,6 +495,9 @@ class ListingContent:
     attributes: Mapping[str, str] | None = None
     catalog_snapshot_hash: str | None = None
     variation_attributes: Mapping[str, Mapping[str, str]] | None = None
+    paris_classification: ParisClassification | None = None
+    paris_pricing: ParisPricing | None = None
+    paris_description_attribute_id: str | None = None
 
     def __post_init__(self) -> None:
         category_id = clean_identity_token(self.category_id, field="category_id")
@@ -491,12 +524,37 @@ class ListingContent:
                 )
             catalog_hash = lowered
         variation_attributes = _normalize_variation_attributes(self.variation_attributes)
+        paris_classification = self.paris_classification
+        if paris_classification is not None:
+            if not isinstance(paris_classification, ParisClassification):
+                raise _invalid(
+                    "paris_classification",
+                    "invalid_classification",
+                    "paris_classification must contain official family and category ids",
+                )
+            if paris_classification.family_id != category_id:
+                raise _invalid(
+                    "paris_classification",
+                    "family_mismatch",
+                    "Paris family_id must match content.category_id",
+                )
         object.__setattr__(self, "category_id", category_id)
         object.__setattr__(self, "title", title)
         object.__setattr__(self, "description", description)
         object.__setattr__(self, "attributes", attributes)
         object.__setattr__(self, "catalog_snapshot_hash", catalog_hash)
         object.__setattr__(self, "variation_attributes", variation_attributes)
+        object.__setattr__(self, "paris_classification", paris_classification)
+        paris_pricing = self.paris_pricing
+        if paris_pricing is not None and not isinstance(paris_pricing, ParisPricing):
+            raise _invalid("paris_pricing", "invalid_pricing", "paris_pricing must contain official pricing ids")
+        object.__setattr__(self, "paris_pricing", paris_pricing)
+        description_attribute_id = self.paris_description_attribute_id
+        if description_attribute_id is not None:
+            description_attribute_id = clean_identity_token(
+                description_attribute_id, field="paris_description_attribute_id"
+            )
+        object.__setattr__(self, "paris_description_attribute_id", description_attribute_id)
 
     def to_public(self) -> dict[str, Any]:
         """确定性 JSON 安全公开结构（普通 dict；``variation_attributes`` 为普通
@@ -506,7 +564,7 @@ class ListingContent:
         草稿的 PATCH 内容模型尚未接受第六键）；本方法是 content 的完整公开投影，
         供 Web/入口在内容模型同步后直接使用。
         """
-        return {
+        result = {
             "category_id": self.category_id,
             "title": self.title,
             "description": self.description,
@@ -517,6 +575,13 @@ class ListingContent:
             },
             "catalog_snapshot_hash": self.catalog_snapshot_hash,
         }
+        if self.paris_classification is not None:
+            result["paris_classification"] = self.paris_classification.to_public()
+        if self.paris_pricing is not None:
+            result["paris_pricing"] = self.paris_pricing.to_public()
+        if self.paris_description_attribute_id is not None:
+            result["paris_description_attribute_id"] = self.paris_description_attribute_id
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1140,6 +1205,19 @@ class ListingPlan:
 
     def to_public(self) -> dict[str, Any]:
         """确定性 JSON 安全公开结构（payload 只暴露版本/长度/哈希）。"""
+        content = {
+            "category_id": self.content.category_id,
+            "title": self.content.title,
+            "description": self.content.description,
+            "attributes": dict(self.content.attributes),
+            "catalog_snapshot_hash": self.content.catalog_snapshot_hash,
+        }
+        if self.content.paris_classification is not None:
+            content["paris_classification"] = self.content.paris_classification.to_public()
+        if self.content.paris_pricing is not None:
+            content["paris_pricing"] = self.content.paris_pricing.to_public()
+        if self.content.paris_description_attribute_id is not None:
+            content["paris_description_attribute_id"] = self.content.paris_description_attribute_id
         return {
             "plan_id": self.plan_id,
             "channel": self.channel.value,
@@ -1154,13 +1232,7 @@ class ListingPlan:
             "stale": self.stale,
             "stale_reasons": list(self.stale_reasons),
             "hero_version_refs": list(self.hero_version_refs),
-            "content": {
-                "category_id": self.content.category_id,
-                "title": self.content.title,
-                "description": self.content.description,
-                "attributes": dict(self.content.attributes),
-                "catalog_snapshot_hash": self.content.catalog_snapshot_hash,
-            },
+            "content": content,
             "account_config_snapshot": dict(self.account_config_snapshot),
             "adapter_version": self.adapter_version,
             "rules_version": self.rules_version,

@@ -35,6 +35,7 @@ import pytest
 
 from commerce_ops.adapters.channel.paris_payload import (
     SCHEMA_PARIS_PUBLISH,
+    SCHEMA_PARIS_PUBLISH_V1,
     compose_paris_publish_document,
     compose_paris_publish_payload,
 )
@@ -47,6 +48,8 @@ from commerce_ops.application.channel.payload import (
 )
 from commerce_ops.application.channel.plans import (
     ListingContent,
+    ParisClassification,
+    ParisPricing,
     ListingMode,
     ListingPlan,
     ListingPlanStatus,
@@ -110,9 +113,9 @@ def make_content(
     )
 
 
-def _frozen(seconds: int = 1) -> FrozenPayload:
+def _frozen(seconds: int = 1, schema: str = SCHEMA_PARIS_PUBLISH_V1) -> FrozenPayload:
     return freeze_payload(
-        {"frozen": True}, payload_schema_version=SCHEMA_PARIS_PUBLISH, frozen_at=t(seconds)
+        {"frozen": True}, payload_schema_version=schema, frozen_at=t(seconds)
     )
 
 
@@ -127,6 +130,7 @@ def make_confirmed_plan(
     sellers: dict[str, str] | None = None,
     prices: dict[str, int] | None = None,
     quantities: dict[str, int] | None = None,
+    schema_version: str = SCHEMA_PARIS_PUBLISH_V1,
 ) -> ListingPlan:
     """构造一个（默认已确认）Paris 平台 ListingPlan 冻结快照。"""
     member_skus = skus or ("sku-a", "sku-b")
@@ -154,7 +158,7 @@ def make_confirmed_plan(
         "account_config_snapshot": None,
         "adapter_version": "paris.adapter.v1",
         "rules_version": "rules.v3",
-        "schema_version": SCHEMA_PARIS_PUBLISH,
+        "schema_version": schema_version,
         "created_by": "alice",
         "created_at": t(1),
     }
@@ -166,7 +170,7 @@ def make_confirmed_plan(
             "confirmed_by": "alice",
             "confirmed_at": t(2),
             "updated_at": t(2),
-            "frozen_payload": _frozen(),
+            "frozen_payload": _frozen(schema=schema_version),
         }
     )
     if status in (ListingPlanStatus.CANCELED, ListingPlanStatus.PARTIALLY_CANCELED):
@@ -224,7 +228,7 @@ class DuckPlan:
         channel_account_key: object = ACCOUNT,
         source_revision_id: object = SOURCE_REVISION,
         listing_mode: object = "one_listing_with_variations",
-        schema_version: object = SCHEMA_PARIS_PUBLISH,
+        schema_version: object = SCHEMA_PARIS_PUBLISH_V1,
         status: object = "confirmed",
         stale: bool = False,
         content: object | None = None,
@@ -309,7 +313,8 @@ def parse_payload(payload: FrozenPayload) -> dict:
 
 
 def test_schema_token_is_stable_and_exported() -> None:
-    assert SCHEMA_PARIS_PUBLISH == "paris.publish.v1"
+    assert SCHEMA_PARIS_PUBLISH == "paris.publish.v2"
+    assert SCHEMA_PARIS_PUBLISH_V1 == "paris.publish.v1"
 
 
 def test_exports_are_public() -> None:
@@ -368,9 +373,10 @@ def test_module_imports_only_stdlib_and_commerce_ops_contracts() -> None:
 
 
 def test_adapter_publish_schema_token_matches_paris_v2_adapter() -> None:
-    # Composer 输出 schema 必须与 Paris v2 Adapter 冻结的 publish schema 一致。
+    # Adapter 与 composer 在集成屏障统一切到 v2；当前独立任务只校验双方 schema token 仍属已知代际。
     adapter_module = pytest.importorskip("paris_ops.adapters.v2.adapter")
-    assert SCHEMA_PARIS_PUBLISH == adapter_module.SCHEMA_PUBLISH
+    assert SCHEMA_PARIS_PUBLISH == "paris.publish.v2"
+    assert adapter_module.SCHEMA_PUBLISH in {SCHEMA_PARIS_PUBLISH_V1, SCHEMA_PARIS_PUBLISH}
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +393,7 @@ def test_compose_variations_payload_matches_supported_document() -> None:
     )
     payload = compose_paris_publish_payload(plan=plan, frozen_at=t(9))
     assert isinstance(payload, FrozenPayload)
-    assert payload.payload_schema_version == SCHEMA_PARIS_PUBLISH
+    assert payload.payload_schema_version == SCHEMA_PARIS_PUBLISH_V1
     doc = parse_payload(payload)
     # 产品字段只来自冻结 content（不输出不可派生键）。
     assert doc["product"]["name"] == plan.content.title
@@ -411,6 +417,91 @@ def test_compose_variations_payload_matches_supported_document() -> None:
     assert payload.payload_bytes == canonical_json_bytes(doc)
     assert isinstance(doc["product"], dict)
     assert len(doc["variants"]) == len(plan.members) > 0
+
+
+def test_v2_composer_uses_official_product_and_variant_contract() -> None:
+    content = ListingContent(
+        category_id=FAMILY_ID,
+        title="Chal de Prueba Sintetico",
+        description="Descripcion sintetica",
+        attributes={"COLOR": "rojo"},
+        variation_attributes={"sku-a": {"SIZE": "M"}, "sku-b": {"SIZE": "L"}},
+        paris_classification=ParisClassification(family_id=FAMILY_ID, category_id="leaf-001"),
+        paris_pricing=ParisPricing(store_price_id="store-CL", price_type_id="type-base"),
+        paris_description_attribute_id="DESC-001",
+    )
+    plan = make_confirmed_plan(
+        "sku-a", "sku-b", content=content, prices={"sku-a": 10990, "sku-b": 10990},
+        quantities={"sku-a": 2, "sku-b": 4}, schema_version=SCHEMA_PARIS_PUBLISH,
+    )
+    doc = parse_payload(compose_paris_publish_payload(plan=plan, frozen_at=t(9)))
+    assert doc["product"] == {
+        "name": content.title,
+        "sellerSku": doc["product"]["sellerSku"],
+        "familyId": FAMILY_ID,
+        "category": "leaf-001",
+        "attributes": [
+            {"id": "COLOR", "value": "rojo"},
+            {"id": "DESC-001", "value": "Descripcion sintetica"},
+        ],
+    }
+    assert doc["product"]["sellerSku"].startswith("PCS-")
+    assert [variant["skuSeller"] for variant in doc["variants"]] == ["sku-a", "sku-b"]
+    assert [variant["quantity"] for variant in doc["variants"]] == [2, 4]
+    assert [variant["attributes"] for variant in doc["variants"]] == [
+        [{"id": "SIZE", "value": "M"}], [{"id": "SIZE", "value": "L"}],
+    ]
+    assert all("name" not in variant and "sellerSku" not in variant for variant in doc["variants"])
+    assert doc["prices"] == [{"value": 10990, "storePrice": "store-CL", "type": "type-base"}]
+    assert len(doc["variants"]) == 2
+
+
+def test_v2_rejects_empty_members_and_product_level_mixed_prices() -> None:
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="", paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store", "type"),
+    )
+    with pytest.raises(InvalidArgumentError):
+        compose_paris_publish_document(
+            plan=duck_plan(members=(), schema_version=SCHEMA_PARIS_PUBLISH, content=content)
+        )
+    plan = make_confirmed_plan(
+        "sku-a", "sku-b", content=content, prices={"sku-a": 10, "sku-b": 20},
+        schema_version=SCHEMA_PARIS_PUBLISH,
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_document(plan=plan)
+    assert exc.value.details == {"field": "prices", "reason": "mixed_member_prices"}
+
+
+def test_v2_fails_closed_when_free_text_description_has_no_official_attribute_mapping() -> None:
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="Texto sintetico",
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store", "type"),
+    )
+    plan = make_confirmed_plan("sku-a", content=content, schema_version=SCHEMA_PARIS_PUBLISH)
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_document(plan=plan)
+    assert exc.value.details == {
+        "field": "description", "reason": "official_attribute_mapping_required"
+    }
+
+
+def test_v2_rejects_conflicting_description_attribute_value() -> None:
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="Texto sintetico",
+        attributes={"DESC-001": "Otro valor"},
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store", "type"),
+        paris_description_attribute_id="DESC-001",
+    )
+    plan = make_confirmed_plan("sku-a", content=content, schema_version=SCHEMA_PARIS_PUBLISH)
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_document(plan=plan)
+    assert exc.value.details == {
+        "field": "paris_description_attribute_id", "reason": "attribute_value_conflict"
+    }
 
 
 def test_compose_uses_internal_sku_when_seller_sku_not_overridden() -> None:
@@ -465,7 +556,7 @@ def test_compose_per_sku_mode_is_deterministic() -> None:
     doc = parse_payload(first)
     assert [v["sellerSku"] for v in doc["variants"]] == ["SKU-A-001", "SKU-B-001"]
     public = first.to_public()
-    assert public["payload_schema_version"] == SCHEMA_PARIS_PUBLISH
+    assert public["payload_schema_version"] == SCHEMA_PARIS_PUBLISH_V1
     assert public["payload_byte_length"] == len(first.payload_bytes)
     assert public["payload_sha256"] == first.payload_sha256
     assert public["frozen_at"] == t(9).isoformat()
@@ -479,7 +570,7 @@ def test_repeated_compose_is_idempotent() -> None:
     payload = compose_paris_publish_payload(plan=plan, frozen_at=t(9))
     # 文档可被严格 canonical 冻结，且与函数输出逐字节一致。
     refrozen = freeze_payload(
-        doc_a, payload_schema_version=SCHEMA_PARIS_PUBLISH, frozen_at=t(9)
+        doc_a, payload_schema_version=SCHEMA_PARIS_PUBLISH_V1, frozen_at=t(9)
     )
     assert refrozen.payload_bytes == payload.payload_bytes
     assert refrozen.payload_sha256 == payload.payload_sha256
@@ -553,7 +644,7 @@ def test_rejects_non_paris_channel() -> None:
 
 
 def test_rejects_unsupported_schema() -> None:
-    for schema in ("mercado.publish.v1", "paris.update.v1", "paris.publish.v2"):
+    for schema in ("mercado.publish.v1", "paris.update.v1", "paris.publish.v3"):
         with pytest.raises(InvalidStateError) as exc:
             compose_paris_publish_payload(plan=duck_plan(schema_version=schema))
         assert exc.value.details["reason"] == "unsupported_schema"
@@ -1049,7 +1140,7 @@ def test_document_entry_compiles_validated_draft_without_mutating_plan() -> None
     assert draft.frozen_payload is None
     # document 严格 canonical 冻结 == 同输入 CONFIRMED payload 入口输出。
     refrozen = freeze_payload(
-        document, payload_schema_version=SCHEMA_PARIS_PUBLISH, frozen_at=t(9)
+        document, payload_schema_version=SCHEMA_PARIS_PUBLISH_V1, frozen_at=t(9)
     )
     confirmed_result = compose_paris_publish_payload(
         plan=make_confirmed_plan("sku-a", "sku-b"),

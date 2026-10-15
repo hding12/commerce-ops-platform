@@ -36,6 +36,7 @@ import threading
 import pytest
 
 import commerce_ops.application.channel as ch
+from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
 from commerce_ops.application.channel import (
     Channel,
     ChannelAccount,
@@ -1180,6 +1181,28 @@ def test_plan_six_key_content_doc_roundtrips_multi_sku_isolation(database) -> No
     assert loaded.content.variation_attributes["SKU-1"]["SIZE"] == "Talle 10"
     assert loaded.content.variation_attributes["SKU-2"]["SIZE"] == "Talle 12"
     assert loaded.content.variation_attributes["SKU-1"] != loaded.content.variation_attributes["SKU-2"]
+
+
+def test_paris_content_contract_roundtrips_and_omits_absent_optional_fields() -> None:
+    legacy = make_content()
+    legacy_doc = channel_repository_module._content_doc(legacy)
+    assert "paris_classification" not in legacy_doc
+    assert "paris_pricing" not in legacy_doc
+    assert "paris_description_attribute_id" not in legacy_doc
+    assert channel_repository_module._decode_content_doc(legacy_doc) == legacy
+
+    paris = make_content(
+        category_id="family-1",
+        paris_classification=ParisClassification("family-1", "leaf-1"),
+        paris_pricing=ParisPricing("store-1", "type-1"),
+        paris_description_attribute_id="DESC-1",
+        variation_attributes={"sale-1": {"SIZE": "M"}},
+    )
+    doc = channel_repository_module._content_doc(paris)
+    assert doc["paris_classification"] == {"family_id": "family-1", "category_id": "leaf-1"}
+    assert doc["paris_pricing"] == {"store_price_id": "store-1", "price_type_id": "type-1"}
+    assert doc["paris_description_attribute_id"] == "DESC-1"
+    assert channel_repository_module._decode_content_doc(doc) == paris
 
 
 def test_plan_content_doc_rejects_unknown_and_malformed_variation_shapes(database) -> None:

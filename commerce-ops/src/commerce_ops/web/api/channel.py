@@ -159,6 +159,7 @@ from commerce_ops.application.channel import (
     SubmissionStatus,
     SizeGridResult,
 )
+from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
 from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
     ExternalPictureMapping,
@@ -200,6 +201,9 @@ PRICES_PATH: Final[str] = "/prices"
 CATEGORY_SEARCH_PATH: Final[str] = "/categories/search"
 #: 目标类目属性 Schema 实时查询端点相对路径。
 CATEGORY_ATTRIBUTES_PATH: Final[str] = "/categories/{category_id}/attributes"
+PARIS_CATEGORIES_PATH: Final[str] = "/paris/families/{family_id}/categories"
+PARIS_VARIANT_ATTRIBUTES_PATH: Final[str] = "/paris/families/{family_id}/variant-attributes"
+PARIS_PRICING_OPTIONS_PATH: Final[str] = "/paris/pricing-options"
 #: 类目尺码表与真实行实时查询端点相对路径。
 SIZE_GRIDS_PATH: Final[str] = "/categories/{category_id}/size-grids"
 #: AI 类目搜索词建议端点相对路径。
@@ -256,7 +260,7 @@ _PLAN_SCHEMA_VERSIONS: Final[dict[str, tuple[str, str, str]]] = {
     Channel.PARIS.value: (
         "paris.adapter.v1",
         "rules.v3",
-        "paris.publish.v1",
+        "paris.publish.v2",
     ),
 }
 
@@ -527,6 +531,20 @@ class _MemberRow(_StrictBody):
     packaging_name: str | None = Field(default=None, min_length=1, max_length=500)
 
 
+class _ParisClassificationBody(_StrictBody):
+    """Paris 官方分类；``family_id`` 必须与旧字段 ``category_id`` 一致。"""
+
+    family_id: _Opaque
+    category_id: _Opaque
+
+
+class _ParisPricingBody(_StrictBody):
+    """Paris 官方查询得到的 store-price / price-type 身份。"""
+
+    store_price_id: _Opaque
+    price_type_id: _Opaque
+
+
 class _ContentBody(_StrictBody):
     """草稿内容：类目 ID 为受限身份 token（正式来源由官方候选判定）；文本为用户值。
 
@@ -547,6 +565,9 @@ class _ContentBody(_StrictBody):
         default=None, max_length=_MAX_MEMBERS,
     )
     catalog_snapshot_hash: str | None = Field(default=None, max_length=64)
+    paris_classification: _ParisClassificationBody | None = None
+    paris_pricing: _ParisPricingBody | None = None
+    paris_description_attribute_id: _Opaque | None = None
 
 
 class _PlanDraftBody(_StrictBody):
@@ -2088,6 +2109,64 @@ def _execute_category_attributes(
     return _json_data(result.to_public())
 
 
+def _execute_paris_catalog_read(
+    query_service: ChannelQueryProtocol,
+    catalog_service: ChannelCatalogService,
+    *,
+    channel_account_key: str,
+    family_id: str,
+    operation: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """Paris family taxonomy/variant schema lookup through the shared READ+sync gate."""
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    if account.channel is not Channel.PARIS:
+        raise _invalid("channel_account_key", _REASON_REQUEST_INVALID, _MSG_ACCOUNT_NOT_FOUND)
+    cleaned_family = _require_category_id(family_id)
+    method_name = {
+        "categories": "category_tree",
+        "variant_attributes": "variant_attribute_schema",
+    }[operation]
+    method = getattr(catalog_service, method_name, None)
+    if not callable(method):
+        raise ConfigurationError(
+            "the Paris catalog service does not expose this query",
+            details={"field": operation, "reason": "unsupported"},
+        )
+    result = method(account, cleaned_family)
+    to_public = getattr(result, "to_public", None)
+    if not callable(to_public):
+        raise _invalid_state()
+    return _json_data(to_public())
+
+
+def _execute_paris_pricing_options(
+    query_service: ChannelQueryProtocol,
+    catalog_service: ChannelCatalogService,
+    *,
+    channel_account_key: str,
+    ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    if account.channel is not Channel.PARIS:
+        raise _invalid("channel_account_key", _REASON_REQUEST_INVALID, _MSG_ACCOUNT_NOT_FOUND)
+    method = getattr(catalog_service, "pricing_options", None)
+    if not callable(method):
+        raise ConfigurationError(
+            "the Paris catalog service does not expose pricing options",
+            details={"field": "pricing_options", "reason": "unsupported"},
+        )
+    result = method(account)
+    to_public = getattr(result, "to_public", None)
+    if not callable(to_public):
+        raise _invalid_state()
+    return _json_data(to_public())
+
+
 def _execute_size_grids(
     query_service: ChannelQueryProtocol,
     catalog_service: ChannelCatalogService,
@@ -2259,6 +2338,23 @@ def _draft_dto(content: _ContentBody) -> ListingContent:
         attributes=dict(content.attributes),
         catalog_snapshot_hash=content.catalog_snapshot_hash,
         variation_attributes=content.variation_attributes,
+        paris_classification=(
+            ParisClassification(
+                family_id=content.paris_classification.family_id,
+                category_id=content.paris_classification.category_id,
+            )
+            if content.paris_classification is not None
+            else None
+        ),
+        paris_pricing=(
+            ParisPricing(
+                store_price_id=content.paris_pricing.store_price_id,
+                price_type_id=content.paris_pricing.price_type_id,
+            )
+            if content.paris_pricing is not None
+            else None
+        ),
+        paris_description_attribute_id=content.paris_description_attribute_id,
     )
 
 
@@ -2858,6 +2954,40 @@ def create_channel_router(
             channel_account_key=_require_account_key(channel_account_key),
             category_id=category_id,
             ctx=ctx,
+        )
+
+    @router.get(PARIS_CATEGORIES_PATH, name="channel:paris_family_categories")
+    def channel_paris_family_categories(
+        family_id: str,
+        channel_account_key: str = Query(default=""),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_paris_catalog_read(
+            query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key),
+            family_id=family_id, operation="categories", ctx=ctx,
+        )
+
+    @router.get(PARIS_VARIANT_ATTRIBUTES_PATH, name="channel:paris_variant_attributes")
+    def channel_paris_variant_attributes(
+        family_id: str,
+        channel_account_key: str = Query(default=""),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_paris_catalog_read(
+            query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key),
+            family_id=family_id, operation="variant_attributes", ctx=ctx,
+        )
+
+    @router.get(PARIS_PRICING_OPTIONS_PATH, name="channel:paris_pricing_options")
+    def channel_paris_pricing_options(
+        channel_account_key: str = Query(default=""),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_paris_pricing_options(
+            query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key), ctx=ctx,
         )
 
     @router.get(SIZE_GRIDS_PATH, name="channel:size_grids")

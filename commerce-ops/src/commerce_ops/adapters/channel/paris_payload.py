@@ -11,8 +11,8 @@
 - 两个公开入口（共享同一 ``_read_plan_snapshot`` / ``_compose_document`` 内部
   编译核心与字段映射，禁止在调用侧复制 payload 逻辑）：
 
-  - ``compose_paris_publish_payload``（既有，语义不变）：只接受 ``confirmed``
-    计划并返回 canonical ``FrozenPayload``（schema ``paris.publish.v1``）。
+  - ``compose_paris_publish_payload``：只接受 ``confirmed`` 计划并返回 canonical
+    ``FrozenPayload``；旧 v1 保持原有 body，新计划使用官方 ``paris.publish.v2``。
   - ``compose_paris_publish_document``（document 级纯入口）：只接受**已确认**或
     **确认前已校验**（``status=draft`` 且 ``validation.all_ok``）的计划并返回
     JSON-safe 文档 dict（不冻结）；供生产 PlanPayloadComposer 在确认前确定性编译
@@ -29,28 +29,14 @@
   ``CommerceOpsError``，details 只含固定 ``field``+``reason``，不回显业务值），
   **绝不返回部分 payload**。
 
-对 Paris 官方发布载荷的客观事实（据此确定可输出字段，不复制网络/错误归一逻辑）：
-
-- Paris v2 Adapter ``publish`` 只对载荷做结构读取：顶层 ``product`` 对象 + 非空
-  ``variants`` 列表，其余字段原样 ``POST /v2/products``（见
-  ``paris_ops.adapters.v2`` 实测 fixture ``publish_payload.json`` 与 Adapter
-  ``_parse_doc``/``publish`` 形状守卫）。因此本 composer 只输出**冻结快照可确定
-  派生**且与既有 fixture 字段一致的键，不发明字段。
-- 冻结快照可确定派生的建品内容：``product.name``（content title）、
-  ``product.description``（非空才输出）、``product.familyId``（content
-  category_id —— v2 Preflight 用同一 id 在官方 families 中做存在性检查）、
-  ``product.attributes``（content 属性 id→值，按 id 排序输出对象数组）；
-  ``variants[]`` 每成员一项（顺序 = 计划 member 顺序）：``sellerSku`` =
-  member 的 ``seller_sku``（未覆盖时为 ``internal_sku``，均无空白 token）、
-  ``medias`` = 提供 READY 图片映射时为 ``[{position, src}]``（src = 该成员在
-  映射中的 hero-first 有序 upload-temp HTTPS URL；position 从 1 连续递增），
-  否则为 ``[]``（显式无图 schema 兼容，见「图片纪律」）；``prices[]`` 与变体
-  同序，每项 ``{value: price_clp, type: "base", storePrice: ""}``。
-- 快照中**不存在**且本 composer **绝不猜测/派生**的字段一律不输出：商品级
-  ``sellerSku``、叶子 ``category``、``shortDescription``、变体展示名 / 变体选项
-  属性（id+option 值域）/ EAN / 库存数量（Paris 建品载荷无库存字段；库存经渠道
-  独立 stock 端点维护，Adapter 约定「创建后绝不写库存」）。上述字段属后续带完整
-  类目/变体元数据的 schema 扩展范围，须 Codex 审核新 schema 后再支持。
+Paris 官方 v2 OpenAPI 的建品 body：product 含 ``name``、``sellerSku``、
+``familyId``、``category``、``attributes[{id,value}]``；variants 含
+``skuSeller``、``attributes[{id,value}]``、``medias`` 与初始 ``quantity``；
+``prices`` 是产品级 ``[{value,storePrice,type}]``。因此新 v2 编译要求明确冻结
+family/category 与官方 store-price/type ID，且所有选中 SKU 同价；库存仅写入建品
+请求中的初始 quantity，不做后续库存写入。官方无 product description 字段，非空
+content.description 必须由用户明确映射到官方文本属性 ID 后并入 product.attributes。
+旧 v1 兼容编译保持其历史 body；已冻结历史 payload 仍按保存的字节执行。
 
 图片纪律（Paris 媒体模型 = URL，READY 映射值 = upload-temp HTTPS URL）：
 
@@ -101,12 +87,13 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from commerce_ops.application.channel.payload import FrozenPayload, freeze_payload
+from commerce_ops.application.channel.payload import FrozenPayload, canonical_json_bytes, freeze_payload
 from commerce_ops.application.channel.plans import MODEL_MODE_ATTRIBUTE_ID
 from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
@@ -115,13 +102,14 @@ from commerce_ops.application.contracts.errors import (
 
 __all__ = [
     "SCHEMA_PARIS_PUBLISH",
+    "SCHEMA_PARIS_PUBLISH_V1",
     "compose_paris_publish_document",
     "compose_paris_publish_payload",
 ]
 
-#: Paris 建品（POST /v2/products）schema token；与平台 ``ListingPlan.schema_version``
-#: 及 Paris v2 Adapter 冻结的 ``SCHEMA_PUBLISH`` 完全一致（新增 schema 须 Codex 审核）。
-SCHEMA_PARIS_PUBLISH: str = "paris.publish.v1"
+#: 旧冻结载荷继续原样执行；新确认计划采用官方建品 v2 body。
+SCHEMA_PARIS_PUBLISH_V1: str = "paris.publish.v1"
+SCHEMA_PARIS_PUBLISH: str = "paris.publish.v2"
 
 #: 商品名（title）与描述的上限，与 ListingContent 构造约束一致（防御快照漂移）。
 _TITLE_MAX = 500
@@ -220,7 +208,7 @@ def _media_url(value: object) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _read_member_discipline(member: object) -> tuple[str, str, int, int]:
+def _read_member_discipline(member: object) -> tuple[str, str, int, int, str | None, str | None]:
     """读取并校验一个计划 member 快照的发布纪律（内部 SKU / seller SKU / CLP 价 /
     publish_quantity），返回 ``(internal_sku, effective_seller_sku, price_clp,
     publish_quantity)``。违反纪律 → ``InvalidArgumentError``（稳定 reason）。
@@ -266,7 +254,9 @@ def _read_member_discipline(member: object) -> tuple[str, str, int, int]:
             "invalid_publish_quantity",
             "the publish quantity must be a positive integer",
         )
-    return internal_sku, effective, price, quantity
+    variant_key = _token_value(getattr(member, "variant_key", None))
+    sale_key = _token_value(getattr(member, "sale_key", None)) or internal_sku
+    return internal_sku, effective, price, quantity, variant_key, sale_key
 
 
 def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
@@ -292,11 +282,11 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
             "the plan channel must be paris",
         )
     schema = _token_value(getattr(plan, "schema_version", None))
-    if schema != SCHEMA_PARIS_PUBLISH:
+    if schema not in {SCHEMA_PARIS_PUBLISH_V1, SCHEMA_PARIS_PUBLISH}:
         raise _state(
             "schema_version",
             "unsupported_schema",
-            "the plan schema version must be paris.publish.v1",
+            "the plan schema version is not supported for Paris publish",
         )
     mode = _token_value(getattr(plan, "listing_mode", None))
     if mode not in ("one_listing_with_variations", "one_listing_per_sku"):
@@ -328,6 +318,48 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
         field="category_id",
         message="the plan content requires an official category id",
     )
+    paris_classification = getattr(content, "paris_classification", None)
+    if paris_classification is None:
+        family_id, paris_category_id = category_id, None
+    else:
+        if isinstance(paris_classification, Mapping):
+            raw_family_id = paris_classification.get("family_id")
+            raw_paris_category_id = paris_classification.get("category_id")
+        else:
+            raw_family_id = getattr(paris_classification, "family_id", None)
+            raw_paris_category_id = getattr(paris_classification, "category_id", None)
+        family_id = _required_token(
+            raw_family_id, field="family_id", message="the Paris classification requires a family id"
+        )
+        paris_category_id = _required_token(
+            raw_paris_category_id, field="paris_classification.category_id",
+            message="the Paris classification requires a category id",
+        )
+        if family_id != category_id:
+            raise _invalid(
+                "paris_classification", "family_mismatch",
+                "the Paris family id must match content.category_id",
+            )
+    paris_pricing = getattr(content, "paris_pricing", None)
+    if paris_pricing is None:
+        store_price_id = price_type_id = None
+    elif isinstance(paris_pricing, Mapping):
+        store_price_id = _required_token(paris_pricing.get("store_price_id"), field="paris_pricing.store_price_id", message="Paris pricing requires a store price")
+        price_type_id = _required_token(paris_pricing.get("price_type_id"), field="paris_pricing.price_type_id", message="Paris pricing requires a price type")
+    else:
+        store_price_id = _required_token(getattr(paris_pricing, "store_price_id", None), field="paris_pricing.store_price_id", message="Paris pricing requires a store price")
+        price_type_id = _required_token(getattr(paris_pricing, "price_type_id", None), field="paris_pricing.price_type_id", message="Paris pricing requires a price type")
+    if schema == SCHEMA_PARIS_PUBLISH and paris_category_id is None:
+        raise _invalid("paris_classification", "required", "Paris v2 publishing requires an official category")
+    if schema == SCHEMA_PARIS_PUBLISH and store_price_id is None:
+        raise _invalid("paris_pricing", "required", "Paris v2 publishing requires official pricing options")
+    description_attribute_id = _token_value(getattr(content, "paris_description_attribute_id", None))
+    raw_description = getattr(content, "description", None)
+    if schema == SCHEMA_PARIS_PUBLISH and isinstance(raw_description, str) and raw_description.strip() and description_attribute_id is None:
+        raise _invalid(
+            "description", "official_attribute_mapping_required",
+            "Paris v2 requires an official attribute id for a non-empty description",
+        )
     title = getattr(content, "title", None)
     if not isinstance(title, str) or not title.strip() or len(title.strip()) > _TITLE_MAX:
         raise _invalid("content", "invalid_content", "the plan content requires a product name")
@@ -360,33 +392,83 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
                 "attributes", "invalid_attribute", "attribute values must be non-empty text"
             )
         attributes[key] = item
+    if schema == SCHEMA_PARIS_PUBLISH and description_text and description_attribute_id is not None:
+        existing_description_attribute = attributes.get(description_attribute_id)
+        if existing_description_attribute is not None and existing_description_attribute != description_text:
+            raise _invalid(
+                "paris_description_attribute_id", "attribute_value_conflict",
+                "the selected description attribute already has a different value",
+            )
+        attributes[description_attribute_id] = description_text
+    raw_variation_attributes = getattr(content, "variation_attributes", None) or {}
+    if not isinstance(raw_variation_attributes, Mapping):
+        raise _invalid("variation_attributes", "invalid_content", "variation attributes must be a mapping")
     # 成员：非空、内部 SKU 不重复、每成员价格/库存/seller SKU 纪律。
     members = getattr(plan, "members", None)
     if isinstance(members, str) or not isinstance(members, Sequence) or not members:
         raise _invalid("members", "empty", "the plan must carry at least one member")
-    normalized_members: list[tuple[str, str, int, int]] = []
+    normalized_members: list[tuple[str, str, int, int, str | None, str | None]] = []
     seen: set[str] = set()
+    variation_by_sku: dict[str, dict[str, str]] = {}
+    sale_keys: set[str] = set()
     for member in members:
         if member is None or not hasattr(member, "internal_sku"):
             raise _invalid("members", "invalid_member", "plan members must be member snapshots")
-        internal_sku, effective, price, quantity = _read_member_discipline(member)
+        internal_sku, effective, price, quantity, variant_key, sale_key = _read_member_discipline(member)
         if internal_sku in seen:
             raise _invalid(
                 "members", "duplicate_sku", "internal skus must be unique within a plan"
             )
         seen.add(internal_sku)
-        normalized_members.append((internal_sku, effective, price, quantity))
+        if sale_key in sale_keys:
+            raise _invalid("members", "duplicate_sku", "sale identities must be unique within a plan")
+        sale_keys.add(sale_key)
+        per_sku = raw_variation_attributes.get(sale_key, {})
+        if not isinstance(per_sku, Mapping):
+            raise _invalid("variation_attributes", "invalid_content", "member variation attributes must be a mapping")
+        normalized_attributes: dict[str, str] = {}
+        for raw_attribute_id, raw_value in per_sku.items():
+            attribute_id = _token_value(raw_attribute_id)
+            if attribute_id is None or not isinstance(raw_value, str) or not raw_value.strip():
+                raise _invalid("variation_attributes", "invalid_attribute", "variation attributes require ids and text values")
+            normalized_attributes[attribute_id] = raw_value
+        variation_by_sku[internal_sku] = normalized_attributes
+        normalized_members.append((internal_sku, effective, price, quantity, variant_key, sale_key))
+    if set(raw_variation_attributes) - sale_keys:
+        raise _invalid("variation_attributes", "unknown_sku", "variation attributes may only reference plan members")
     return {
         "plan_id": plan_id,
         "channel_account_key": account,
         "source_revision_id": source_revision,
         "mode": mode,
         "category_id": category_id,
+        "family_id": family_id,
+        "paris_category_id": paris_category_id,
+        "schema_version": schema,
+        "product_key": _required_token(getattr(plan, "product_key", None), field="product_key", message="the plan requires a product identity") if schema == SCHEMA_PARIS_PUBLISH else _token_value(getattr(plan, "product_key", None)),
+        "store_price_id": store_price_id,
+        "price_type_id": price_type_id,
+        "description_attribute_id": description_attribute_id,
+        "packaging_id": _token_value(getattr(plan, "packaging_id", None)),
+        "packaging_version": getattr(plan, "packaging_version", None),
         "title": title_text,
         "description": description_text,
         "attributes": attributes,
+        "variation_by_sku": variation_by_sku,
         "members": normalized_members,
     }
+
+
+def _parent_seller_sku(snapshot: Mapping[str, Any]) -> str:
+    """完整计划、商品与包装身份的内容寻址 SKU；不截断且包装间不复用。"""
+    identity = {
+        "plan_id": snapshot["plan_id"],
+        "product_key": snapshot["product_key"],
+        "packaging_id": snapshot["packaging_id"],
+        "packaging_version": snapshot["packaging_version"],
+    }
+    digest = hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
+    return f"PCS-{digest}"
 
 
 # ---------------------------------------------------------------------------
@@ -546,11 +628,18 @@ def _compose_document(
         }
 
     attributes = snapshot["attributes"]
-    product: dict[str, Any] = {
-        "name": snapshot["title"],
-        "familyId": snapshot["category_id"],
-    }
-    if snapshot["description"]:
+    is_v2 = snapshot["schema_version"] == SCHEMA_PARIS_PUBLISH
+    product: dict[str, Any] = {"name": snapshot["title"]}
+    if is_v2:
+        product.update(
+            sellerSku=_parent_seller_sku(snapshot),
+            familyId=snapshot["family_id"],
+            category=snapshot["paris_category_id"],
+        )
+    else:
+        # 兼容尚未确认过的旧 v1 计划编译语义；已冻结的历史 payload 无需重编译。
+        product["familyId"] = snapshot["category_id"]
+    if snapshot["description"] and not is_v2:
         product["description"] = snapshot["description"]
     if attributes:
         product["attributes"] = [
@@ -559,7 +648,7 @@ def _compose_document(
 
     # 逐 Listing 裁剪：``internal_sku`` 只允许在 per-sku 模式引用计划内 member；
     # 缺省时保持既有整组文档语义（全部 member 作为 variants/prices）。
-    selected: list[tuple[str, str, int, int]] = []
+    selected: list[tuple[str, str, int, int, str | None, str | None]] = []
     if internal_sku is not None:
         if snapshot["mode"] != "one_listing_per_sku":
             raise _state(
@@ -585,15 +674,46 @@ def _compose_document(
         selected = list(snapshot["members"])
 
     variants: list[dict[str, Any]] = []
-    prices: list[dict[str, Any]] = []
-    for internal_sku_value, effective, price, _quantity in selected:
+    legacy_prices: list[dict[str, Any]] = []
+    selected_prices: set[int] = set()
+    for internal_sku_value, effective, price, _quantity, variant_key, _sale_key in selected:
         medias: list[dict[str, Any]] = []
         if media_by_sku is not None:
             # 覆盖校验保证每个 member 都在映射中；顺序 = 映射内 hero-first 顺序。
             for position, src in enumerate(media_by_sku[internal_sku_value], start=1):
                 medias.append({"position": position, "src": src})
-        variants.append({"sellerSku": effective, "medias": medias})
-        prices.append({"value": price, "type": "base", "storePrice": ""})
+        if is_v2:
+            variant: dict[str, Any] = {
+                "skuSeller": effective,
+                "medias": medias,
+                "quantity": _quantity,
+            }
+            variant_attributes = snapshot["variation_by_sku"][internal_sku_value]
+            if variant_attributes:
+                variant["attributes"] = [
+                    {"id": attribute_id, "value": variant_attributes[attribute_id]}
+                    for attribute_id in sorted(variant_attributes)
+                ]
+            selected_prices.add(price)
+        else:
+            variant = {"sellerSku": effective, "medias": medias}
+            legacy_prices.append({"value": price, "type": "base", "storePrice": ""})
+        variants.append(variant)
+
+    prices: list[dict[str, Any]]
+    if is_v2:
+        if len(selected_prices) != 1:
+            raise _invalid(
+                "prices", "mixed_member_prices",
+                "Paris creates one product price; all selected variants must have the same price",
+            )
+        prices = [{
+            "value": next(iter(selected_prices)),
+            "storePrice": snapshot["store_price_id"],
+            "type": snapshot["price_type_id"],
+        }]
+    else:
+        prices = legacy_prices
 
     return {
         "product": product,
@@ -642,7 +762,7 @@ def compose_paris_publish_payload(
 ) -> FrozenPayload:
     """从已确认 Paris ListingPlan 冻结快照确定性编译 canonical ``FrozenPayload``。
 
-    schema 版本恒为 ``paris.publish.v1``；同一输入重复调用产生逐字节相同载荷与
+    schema 版本跟随计划（新计划为 ``paris.publish.v2``，旧兼容计划保持 v1）；同一输入重复调用产生逐字节相同载荷与
     相同 ``payload_sha256``（幂等；``frozen_at`` 只影响冻结时间元数据）。失败
     抛稳定 ``CommerceOpsError``（同 ``compose_paris_publish_document``）。
     """
@@ -651,8 +771,9 @@ def compose_paris_publish_payload(
         picture_mapping=picture_mapping,
         status_gate=_require_confirmed_duck,
     )
+    schema = _token_value(getattr(plan, "schema_version", None))
     return freeze_payload(
         document,
-        payload_schema_version=SCHEMA_PARIS_PUBLISH,
+        payload_schema_version=schema or SCHEMA_PARIS_PUBLISH,
         frozen_at=frozen_at,
     )
