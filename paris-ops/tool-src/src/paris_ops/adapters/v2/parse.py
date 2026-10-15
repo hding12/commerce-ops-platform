@@ -97,13 +97,15 @@ def _family_search_words(value: str) -> set[str]:
 
 
 def family_candidates(data: Any, search_term: str) -> list[tuple[str, str]]:
-    """官方家族按完整词/关键词检索；精确匹配优先，再按名称词覆盖率排序。
+    """官方家族按完整词/关键词检索；精确匹配优先，再按标题词位置与覆盖率排序。
 
     支持商品标题、重音和简单复数，不生成类目、不自动确认；无命中返回空。
     空查询保留官方顺序。相同相关度也保持官方顺序。
     """
     term = _family_search_text((search_term or "").strip())
     words = _family_search_words(term)
+    ordered_words = [next(iter(_family_search_words(word)), "")
+                     for word in re.findall(r"[^\W\d_]+", term)]
     candidates: list[tuple[tuple[float, ...], str, str]] = []
     for entry in _unwrap_list_container(data):
         if not isinstance(entry, dict):
@@ -119,7 +121,10 @@ def family_candidates(data: Any, search_term: str) -> list[tuple[str, str]]:
         overlap = len(words & name_words)
         if term and not (exact or substring or overlap):
             continue
-        score = (float(exact), float(substring), overlap / max(len(name_words), 1), float(overlap))
+        first_match = next((index for index, word in enumerate(ordered_words)
+                            if word in name_words), len(ordered_words))
+        score = (float(exact), float(substring), -float(first_match),
+                 overlap / max(len(name_words), 1), float(overlap))
         candidates.append((score, category_id, name))
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [(category_id, name) for _, category_id, name in candidates]

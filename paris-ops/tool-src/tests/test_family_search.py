@@ -1,6 +1,7 @@
 from paris_ops.adapters.v2.parse import family_candidates
 
 FAMILIES = {'results': [
+    {'id': 'kitchen', 'name': 'Cocina'},
     {'id': 'rug', 'name': 'Alfombras'},
     {'id': 'grass', 'name': 'Alfombras y Pastos Sintéticos M2'},
     {'id': 'bath', 'name': 'Accesorios de Baño'},
@@ -19,4 +20,4 @@ def test_normalized_words_and_exact_identity():
 def test_unrelated_and_only_stopwords_do_not_invent_matches():
     assert family_candidates(FAMILIES, 'zapatos deportivos') == []
     assert family_candidates(FAMILIES, 'set de 2 para') == []
-    assert len(family_candidates(FAMILIES, '')) == 3
+    assert len(family_candidates(FAMILIES, '')) == 4
