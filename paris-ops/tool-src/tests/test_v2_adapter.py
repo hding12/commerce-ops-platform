@@ -21,6 +21,7 @@ import json
 import socket
 import urllib.error
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -674,6 +675,73 @@ def test_empty_options_are_not_reinterpreted_as_free_text():
     assert not ParisV2Adapter._attribute_value_is_valid(unknown, "anything")
 
 
+def test_family_attribute_validation_extracts_type_requiredness_length_and_scope():
+    public = FakePublic()
+    string_validation = {
+        "id": "validation-string", "isRequired": True, "length": 30000,
+        "attributeType": {"id": "type-string", "name": "STRING", "code": "string", "status": "ENABLED"},
+    }
+    description_validation = {
+        **string_validation, "isRequired": False, "length": 65635,
+    }
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": "description", "name": "Descripción", "type": "PRODUCT",
+         "familyAttributes": [
+             {"id": "mapping-description-a", "attributeValidation": description_validation},
+             {"id": "mapping-description-b", "attributeValidation": {
+                 **description_validation, "id": "validation-string-duplicate",
+                 "attributeType": {**description_validation["attributeType"], "id": "type-duplicate"},
+             }},
+         ]},
+        {"id": "model", "name": "Modelo", "type": "PRODUCT",
+         "familyAttributes": [{"id": "mapping-model", "attributeValidation": {
+             "id": "validation-list", "isRequired": True, "length": 0,
+             "attributeType": {"id": "type-list", "name": "LIST", "code": "list", "status": "ENABLED"},
+         }}],
+         "attributeOptions": [{"id": "mod-1", "name": "Clásico"}]},
+        {"id": "conflict", "name": "Conflicto", "type": "PRODUCT",
+         "familyAttributes": [
+             {"id": "mapping-conflict-a", "attributeValidation": string_validation},
+             {"id": "mapping-conflict-b", "attributeValidation": {
+                 **string_validation, "id": "validation-other", "isRequired": False,
+             }},
+         ]},
+    ])))
+
+    result = make_adapter(public).get_attribute_schema(make_account(), FAMILY_ID)
+
+    description, model, conflict = result.attributes
+    assert description.value_type == "string" and description.required is False
+    assert description.value_max_length == 65635 and not description.read_only
+    assert ParisV2Adapter._attribute_value_is_valid(description, "Texto libre")
+    assert model.value_type == "list" and model.required is True
+    assert model.value_max_length is None and model.domain == ("mod-1",)
+    assert model.value_labels[0].to_public() == {"value_id": "mod-1", "label": "Clásico"}
+    assert ParisV2Adapter._attribute_value_is_valid(model, "mod-1")
+    assert not ParisV2Adapter._attribute_value_is_valid(model, "Clásico")
+    assert conflict.required is None and conflict.read_only is True and conflict.domain is None
+
+
+def test_variant_family_validation_extracts_nested_enum_contract():
+    public = FakePublic()
+    validation = {
+        "id": "validation-color", "isRequired": True, "length": 0,
+        "attributeType": {"id": "type-list", "name": "LIST", "code": "list", "status": "ENABLED"},
+    }
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([
+        {"id": "color", "name": "Color", "type": "VARIANT",
+         "familyAttributes": [{"id": "mapping-color", "attributeValidation": validation}],
+         "attributeOptions": [{"id": "color-blue", "name": "Azul"}]},
+    ])))
+
+    result = make_adapter(public).get_variant_attribute_schema(make_account(), FAMILY_ID)
+
+    color = result.attributes[0]
+    assert color.required is True and color.value_type == "list"
+    assert color.domain == ("color-blue",) and color.value_labels[0].label == "Azul"
+    assert color.value_max_length is None
+
+
 def test_pricing_options_reads_official_top_array_and_results_shapes():
     public = FakePublic()
     public.enqueue("get_store_prices", _ok([{"id": "store-price-1", "name": "Tienda"}]))
@@ -752,6 +820,23 @@ def test_preflight_missing_required_attribute_fails():
     result = make_adapter(public).preflight(make_account(), make_plan())
     assert result.ok is False
     assert [item.check for item in result.failed_items] == ["required_attributes"]
+
+
+@pytest.mark.parametrize("value_type", ["text", "string", "textarea", "richtext", "rich_text"])
+def test_preflight_accepts_explicit_description_mapping_to_writable_text_attribute(value_type):
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "type": "text", "required": True},
+        {"id": "DESC-001", "name": "Descripción", "type": value_type, "required": False},
+    ])))
+    plan = make_plan()
+    plan = replace(plan, content=replace(
+        plan.content, paris_description_attribute_id="DESC-001"))
+
+    result = make_adapter(public).preflight(make_account(), plan)
+
+    assert result.ok is True
 
 
 def test_preflight_disabled_account_fails_item():

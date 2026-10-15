@@ -745,7 +745,7 @@ class ParisV2Adapter:
                 self._raise_attribute_pagination()
             total = page_total
             try:
-                page = attribute_schema_items(data)
+                page = attribute_schema_items(data, family_id=family_id)
             except (TypeError, ValueError):
                 self._raise_attribute_pagination()
             raw_results = data.get("results")
@@ -774,6 +774,8 @@ class ParisV2Adapter:
     @staticmethod
     def _attribute_value_is_valid(attribute: CategoryAttribute, value: str) -> bool:
         if attribute.read_only:
+            return False
+        if attribute.value_max_length is not None and len(value) > attribute.value_max_length:
             return False
         value_type = (attribute.value_type or "").strip().lower()
         finite_type = value_type in {"option", "list", "multi_select"}
@@ -805,6 +807,7 @@ class ParisV2Adapter:
             value_labels=tuple(CategoryAttributeValueLabel(value_id=label["value_id"], label=label["label"]) for label in labels) if labels is not None else None,
             read_only=bool(item.get("read_only", False)),
             allow_variations=allow_variations,
+            value_max_length=item.get("value_max_length"),
         )
 
     def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
@@ -879,7 +882,7 @@ class ParisV2Adapter:
         description_error = False
         if description.strip() and description_id:
             attr = product_by_id.get(description_id)
-            text_types = {"text"}
+            text_types = {"text", "string", "textarea", "richtext", "rich_text"}
             if attr is None or attr.domain is not None or attr.read_only or (attr.value_type or "").lower() not in text_types:
                 description_error = True
             elif description_id in attrs and attrs[description_id] != description:

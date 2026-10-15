@@ -821,6 +821,7 @@ class CategoryAttribute:
     hierarchy: str | None = None
     name: str | None = None
     value_labels: tuple[CategoryAttributeValueLabel, ...] | None = None
+    value_max_length: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -832,6 +833,12 @@ class CategoryAttribute:
             raise _invalid("required", "not_a_bool", "required must be a bool or None")
         if self.name is not None:
             object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
+        if self.value_max_length is not None and (
+                isinstance(self.value_max_length, bool)
+                or not isinstance(self.value_max_length, int)
+                or self.value_max_length <= 0):
+            raise _invalid("value_max_length", "invalid_value",
+                           "value_max_length must be a positive integer or None")
         if not isinstance(self.allow_variations, bool):
             raise _invalid(
                 "allow_variations", "not_a_bool", "allow_variations must be a bool"
@@ -892,6 +899,8 @@ class CategoryAttribute:
             result["name"] = self.name
         if self.value_labels is not None:
             result["value_labels"] = [item.to_public() for item in self.value_labels]
+        if self.value_max_length is not None:
+            result["value_max_length"] = self.value_max_length
         return result
 
 

@@ -26,6 +26,7 @@ import json
 import math
 import re
 import secrets
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -47,6 +48,7 @@ from commerce_ops.application.channel._common import (
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
+    PARIS_ADVISORY_PROMPT,
     evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_context_evidence import (
@@ -175,6 +177,7 @@ def _advisory_output_schema(
             "blank_reason": {"type": "string", "enum": [
                 "", "no_evidence", "input_missing", "weak_visual_only",
                 "conflicting_evidence", "not_applicable", "schema_mismatch",
+                "candidate_retrieval_incomplete",
                 "manual_value_locked",
             ]},
         },
@@ -272,17 +275,117 @@ def _is_decision_attribute(attribute: CategoryAttribute) -> bool:
         set(_key_words(name)) & {"precio", "precios", "costo", "coste", "inventario", "existencias"})
 
 
-def _request_attribute_metadata(attribute: CategoryAttribute, *, include_required: bool) -> dict[str, Any]:
+def _domain_candidate_metadata(
+    attribute: CategoryAttribute, context: Mapping[str, Any], *, limit: int = 64,
+) -> dict[str, Any] | None:
+    """Compress large official domains against safe, existing product/style facts.
+
+    The complete IDs remain in the in-memory CategoryAttribute for strict output
+    validation. This projection only limits what is sent to the model.
+    """
+    labels = attribute.value_labels
+    domain = attribute.domain
+    if labels is None:
+        if domain is None or len(domain) <= limit:
+            return None
+        return {
+            "complete": False,
+            "official_option_count": len(domain),
+            "candidate_count": limit,
+            "candidate_ids": list(domain[:limit]),
+            "unmatched_fact_tokens": True,
+        }
+    if len(labels) <= limit:
+        return None
+
+    def words(value: object) -> set[str]:
+        if not isinstance(value, str):
+            return set()
+        normalized = unicodedata.normalize("NFKD", value.casefold())
+        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+        stop_words = {"con", "del", "las", "los", "para", "por", "sin", "una", "uno",
+                      "the", "and", "for"}
+        return {token for token in re.findall(r"[a-z0-9]+", normalized)
+                if len(token) >= 3 and token not in stop_words}
+
+    basis: set[str] = set()
+    product = context.get("product")
+    if isinstance(product, Mapping):
+        basis.update(words(product.get("product_name")))
+        facts = product.get("facts")
+        if isinstance(facts, Sequence) and not isinstance(facts, (str, bytes)):
+            for fact in facts:
+                if isinstance(fact, Mapping):
+                    basis.update(words(fact.get("value")))
+    variants = context.get("variants")
+    if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)):
+        for variant in variants:
+            if isinstance(variant, Mapping):
+                basis.update(words(variant.get("style_name")))
+                dimensions = variant.get("dimensions")
+                if isinstance(dimensions, Mapping):
+                    for value in dimensions.values():
+                        basis.update(words(value))
+
+    generic_markers = {
+        "generica", "generico", "generic", "sin marca", "no aplica", "no aplicable",
+        "no corresponde", "ninguno", "ninguna", "unbranded",
+    }
+    matches: list[tuple[int, int, Any]] = []
+    fallback: list[Any] = []
+    for label in labels:
+        label_words = words(label.label)
+        normalized_label = "".join(
+            char for char in unicodedata.normalize("NFKD", label.label.casefold())
+            if not unicodedata.combining(char))
+        if label_words & generic_markers or any(
+            marker in normalized_label
+            for marker in ("generica", "generico", "sin marca", "no aplica", "no corresponde")
+        ):
+            fallback.append(label)
+        overlap = len(label_words & basis)
+        if overlap:
+            matches.append((overlap, len(matches), label))
+    # Stable tie-breaking follows the official schema order. Keep relevant
+    # candidates and legal generic/non-applicable choices even when no token hits.
+    selected_ids: set[str] = {item.value_id for item in fallback}
+    for _, _, item in sorted(matches, key=lambda pair: (-pair[0], pair[1]))[:limit]:
+        selected_ids.add(item.value_id)
+    selected = [item.to_public() for item in labels if item.value_id in selected_ids]
+    return {
+        "complete": len(selected_ids) == len(labels),
+        "official_option_count": len(labels),
+        "candidate_count": len(selected),
+        "selected_value_labels": selected,
+        "unmatched_fact_tokens": not bool(matches),
+    }
+
+
+def _request_attribute_metadata(
+    attribute: CategoryAttribute, *, include_required: bool,
+    paris: bool = False, product_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    compressed = (_domain_candidate_metadata(attribute, product_context or {})
+                  if paris else None)
     row: dict[str, Any] = {
         "attribute_id": attribute.attribute_id,
         "value_type": attribute.value_type,
         "allow_custom_value": attribute.allow_custom_value,
-        "domain": list(attribute.domain) if attribute.domain is not None else None,
+        "domain": (compressed.get("candidate_ids") or
+                   [item["value_id"] for item in compressed["selected_value_labels"]]
+                   if compressed is not None else
+                   list(attribute.domain) if attribute.domain is not None else None),
     }
     if attribute.name is not None:
         row["name"] = attribute.name
-    if attribute.value_labels is not None:
-        row["value_labels"] = [item.to_public() for item in attribute.value_labels]
+    if compressed is None:
+        if attribute.value_labels is not None:
+            row["value_labels"] = [item.to_public() for item in attribute.value_labels]
+    else:
+        selected_labels = compressed.pop("selected_value_labels", None)
+        if selected_labels is not None:
+            row["value_labels"] = selected_labels
+        row["domain_candidate_search"] = compressed
     for key in ("allowed_units", "default_unit", "value_max_length"):
         value = getattr(attribute, key, None)
         if value is not None:
@@ -1311,6 +1414,8 @@ class ChannelOptionalAttributeService:
         # the output parser still rejects values the current schema cannot validate.
         supported_types = {None, "string", "list", "enum", "boolean", "bool",
                            "number", "numeric", "integer", "decimal", "number_unit"}
+        if account.channel is Channel.PARIS:
+            supported_types.update({"text", "textarea", "richtext", "rich_text"})
         unsupported = {item.attribute_id for item in product_model_candidates
                        if item.value_type not in supported_types}
         requested_subjects = {(item.attribute_id, "product", None) for item in product_model_candidates}
@@ -1361,6 +1466,9 @@ class ChannelOptionalAttributeService:
                 visual_candidate_ids=(_visual_candidate_ids(variant_candidates)
                                       | _visual_candidate_ids(product_model_candidates)),
                 blocked_subjects=blocked_subjects, issued_at=issued_at)
+            # Paris schema semantics are carried once in request.product_attributes
+            # and request.variant_attributes; repeating full metadata per image and
+            # target would amplify large enum payloads unnecessarily.
         requested_subjects = {(item.attribute_id, "product", None)
                               for item in product_model_candidates}
         requested_subjects.update((aid, "variant", key)
@@ -1369,14 +1477,20 @@ class ChannelOptionalAttributeService:
             claim for claim in model_claims
             if (claim.attribute_id, claim.scope, claim.variant_key) in requested_subjects
         )
+        candidate_context = _safe_model_product_context(
+            bound_context if bound_vision else snapshot.context)
         run_context = {
             "request": {
                 "schema_version": "attribute-advisory.v1",
                 "product_attributes": [_request_attribute_metadata(
-                    item, include_required=self._uses_context_inference())
+                    item, include_required=(self._uses_context_inference()
+                                            or account.channel is Channel.PARIS),
+                    paris=account.channel is Channel.PARIS, product_context=candidate_context)
                     for item in product_model_candidates],
                 "variant_attributes": [{"variant_key": key, **_request_attribute_metadata(
-                    item, include_required=self._uses_context_inference())}
+                    item, include_required=(self._uses_context_inference()
+                                            or account.channel is Channel.PARIS),
+                    paris=account.channel is Channel.PARIS, product_context=candidate_context)}
                     for key in variant_keys for item in variant_model_candidates
                     if item.attribute_id in allowed_variant_by_key[key]],
             },
@@ -1408,11 +1522,12 @@ class ChannelOptionalAttributeService:
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             result = self._run_ai(run_context, request_media, product_model_candidates,
                                   variant_model_candidates, variant_keys,
-                                  prompt=(
+                                  prompt=((
                                       CONTEXT_BOUND_PROMPT if bound_vision else CONTEXT_TEXT_PROMPT
                                   ) if self._uses_context_inference() else (
                                       BOUND_PROMPT if bound_vision else TEXT_PROMPT
-                                  ),
+                                  )) + (PARIS_ADVISORY_PROMPT
+                                        if account.channel is Channel.PARIS else ""),
                                   schema=_advisory_output_schema(
                                       product_model_candidates, variant_model_candidates,
                                       variant_keys))
@@ -1425,6 +1540,7 @@ class ChannelOptionalAttributeService:
                     context_evidence={ref.evidence_id: ref for ref in context_refs},
                     metadata_collector=review_metadata,
                     lenient_value_validation=self._uses_context_inference(),
+                    paris_text_attribute_types=account.channel is Channel.PARIS,
                 )
             except InvalidArgumentError as exc:
                 # Keep parser diagnostics precise for direct callers/tests, while
@@ -1467,6 +1583,18 @@ class ChannelOptionalAttributeService:
                     target[item.attribute_id] = "conflicting_evidence"
                 elif item.attribute_id not in variants.get(key, {}) and item.attribute_id not in target:
                     target[item.attribute_id] = "no_evidence"
+        if account.channel is Channel.PARIS:
+            # Paris required-field suggestions are always advisory, including a
+            # schema-supported "not applicable" choice backed by product facts.
+            review_metadata["product"].update(
+                item.attribute_id for item in candidates
+                if item.required is True and item.attribute_id in values
+            )
+            for key in variant_keys:
+                review_metadata["variant"].setdefault(key, set()).update(
+                    item.attribute_id for item in variant_candidates
+                    if item.required is True and item.attribute_id in variants.get(key, {})
+                )
         return OptionalAttributeSuggestion(
             attributes=tuple((item.attribute_id, values[item.attribute_id])
                              for item in candidates if item.attribute_id in values),

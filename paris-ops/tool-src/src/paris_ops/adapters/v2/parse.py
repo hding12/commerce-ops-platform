@@ -142,11 +142,12 @@ def family_ids(data: Any) -> set[str]:
     return result
 
 
-def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
+def attribute_schema_items(data: Any, *, family_id: str | None = None) -> list[dict[str, Any]]:
     """解析官方 attributes 单页，保留名称、类型、枚举 ID 与标签。
 
-    OpenAPI 未声明 requiredness；仅保留显式布尔字段，否则是 None。完整分页由
-    Adapter 根据 paging.total 校验。
+    endpoint 已按 family 过滤。familyAttributes[].id 与
+    attributeValidation.id 都是映射身份；多条映射仅在 required/type/length/status
+    语义相同时合并。完整分页由 Adapter 根据 paging.total 校验。
     """
     entries = data if isinstance(data, list) else data.get("results") if isinstance(data, dict) else None
     if not isinstance(entries, list):
@@ -161,6 +162,68 @@ def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
         required = entry.get("required", entry.get("isRequired"))
         if required is not None and not isinstance(required, bool):
             required = None
+        read_only = entry.get("readOnly", entry.get("isReadOnly", False))
+        if not isinstance(read_only, bool):
+            raise ValueError("attribute readOnly must be a bool")
+        value_type_raw = entry.get("type")
+        value_max_length = None
+        attribute_enabled = True
+        family_scope_ambiguous = False
+        family_attributes = entry.get("familyAttributes")
+        if family_attributes is not None:
+            if not isinstance(family_attributes, list) or any(not isinstance(row, dict) for row in family_attributes):
+                raise ValueError("familyAttributes must be a list of objects")
+            keyed_rows = [row for row in family_attributes if _identity(row.get("id"))]
+            if len(keyed_rows) != len(family_attributes):
+                raise ValueError("family attribute identity is required")
+            # The endpoint is already queried by family. familyAttributes[].id is
+            # a mapping identity, not the family ID; attributeValidation.id is a
+            # validation identity. Multiple mappings are safe only when their
+            # effective contract agrees.
+            validation_rows = [row.get("attributeValidation") for row in family_attributes]
+            if not validation_rows:
+                family_scope_ambiguous = True
+            elif any(not isinstance(validation, dict) for validation in validation_rows):
+                family_scope_ambiguous = True
+            else:
+                def semantics(validation: dict[str, Any]) -> str:
+                    attribute_type = validation.get("attributeType")
+                    if not isinstance(attribute_type, dict):
+                        return "invalid"
+                    return json.dumps({
+                        "isRequired": validation.get("isRequired"),
+                        "length": validation.get("length"),
+                        "attributeType": {
+                            "name": attribute_type.get("name"),
+                            "code": attribute_type.get("code"),
+                            "status": attribute_type.get("status"),
+                        },
+                    }, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                canonical = {semantics(validation) for validation in validation_rows}
+                if len(canonical) != 1:
+                    family_scope_ambiguous = True
+                else:
+                    validation = validation_rows[0]
+                    required = validation.get("isRequired")
+                    if not isinstance(required, bool):
+                        required = None
+                    raw_length = validation.get("length")
+                    if (isinstance(raw_length, bool) or not isinstance(raw_length, int)
+                            or raw_length < 0):
+                        family_scope_ambiguous = True
+                    attribute_type = validation.get("attributeType")
+                    if not isinstance(attribute_type, dict):
+                        family_scope_ambiguous = True
+                    else:
+                        value_type_raw = attribute_type.get("code")
+                        if isinstance(value_type_raw, str):
+                            value_type_raw = value_type_raw.strip().lower()
+                        status = attribute_type.get("status")
+                        if status is not None:
+                            attribute_enabled = isinstance(status, str) and status.strip().upper() == "ENABLED"
+                        if (isinstance(raw_length, int) and not isinstance(raw_length, bool)
+                                and raw_length > 0):
+                            value_max_length = raw_length
         raw_options = entry.get("attributeOptions")
         domain = None
         value_labels = None
@@ -177,7 +240,7 @@ def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
                     raise ValueError("attribute option identity and name are required")
                 domain.append(option_id)
                 value_labels.append({"value_id": option_id, "label": option_name.strip()})
-        name, attr_type = entry.get("name"), entry.get("type")
+        name, attr_type = entry.get("name"), value_type_raw
         if name is not None and (not isinstance(name, str) or not name.strip()):
             name = None
         if attr_type is not None and (not isinstance(attr_type, str) or not attr_type.strip()):
@@ -187,7 +250,8 @@ def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
         # OpenAPI documents type as a plain string (no enum). These type tokens are
         # legacy-observed/explicitly handled; unknown tokens with no domain evidence
         # remain unavailable instead of becoming free text.
-        unavailable = not domain and normalized_type not in scalar_types
+        unavailable = (read_only or not attribute_enabled or family_scope_ambiguous
+                       or (not domain and normalized_type not in scalar_types))
         if raw_options == [] and normalized_type in scalar_types:
             domain = value_labels = None
         if unavailable:
@@ -197,6 +261,7 @@ def attribute_schema_items(data: Any) -> list[dict[str, Any]]:
             "name": name.strip() if isinstance(name, str) else None,
             "value_type": attr_type.strip() if isinstance(attr_type, str) else None,
             "domain": domain, "value_labels": value_labels, "read_only": unavailable,
+            "value_max_length": value_max_length,
         })
     return items
 

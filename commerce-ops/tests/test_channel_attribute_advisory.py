@@ -9,9 +9,13 @@ import pytest
 from commerce_ops.application.contracts import (
     Capability, InvalidArgumentError, InvalidStateError,
 )
-from commerce_ops.application.channel.adapter import CategoryAttribute
+from commerce_ops.application.channel.adapter import (
+    CategoryAttribute, CategoryAttributeValueLabel, AttributeSchemaResult,
+)
+from commerce_ops.application.channel.accounts import Channel
+from commerce_ops.application.channel.attribute_advisory import PARIS_ADVISORY_PROMPT
 from commerce_ops.application.channel.optional_attributes import (
-    OptionalAttributeInputSnapshot, _advisory_output_schema,
+    OptionalAttributeInputSnapshot, _advisory_output_schema, _request_attribute_metadata,
 )
 from commerce_ops.application.ai import AiRunMedia, ProviderTextResponse
 from commerce_ops.application.ai.service import AiService
@@ -117,6 +121,68 @@ class BoundProvider:
             "schema_version": "attribute-advisory.v1", "product_attributes": product_rows,
             "variant_attributes": variant_rows, "conflicts": [],
         }))
+
+
+def test_paris_large_enum_metadata_compresses_against_safe_facts_and_reports_incomplete_search():
+    labels = tuple(CategoryAttributeValueLabel(f"id-{index}", name) for index, name in enumerate((
+        "Marca sin relación", "Alfombra decorativa", "Genérica", "No aplica", "Marca alternativa",
+        *[f"Opción oficial {index}" for index in range(80)],
+    )))
+    attribute = CategoryAttribute(
+        attribute_id="BRAND", name="Marca", value_type="list",
+        domain=tuple(item.value_id for item in labels), value_labels=labels,
+    )
+    context = {"product": {"product_name": "Alfombra decorativa", "facts": []}, "variants": []}
+
+    metadata = _request_attribute_metadata(
+        attribute, include_required=True, paris=True, product_context=context)
+
+    search = metadata["domain_candidate_search"]
+    assert metadata.get("value_labels")
+    assert search["complete"] is False
+    assert search["official_option_count"] == len(labels)
+    assert search["candidate_count"] < len(labels)
+    assert {item["label"] for item in metadata["value_labels"]} >= {
+        "Alfombra decorativa", "Genérica", "No aplica"}
+    assert metadata["domain"] == [item["value_id"] for item in metadata["value_labels"]]
+    assert len(metadata["domain"]) < len(attribute.domain)
+    assert search["unmatched_fact_tokens"] is False
+    # The model projection is compressed, while the official full domain stays
+    # intact for the output parser's strict validation.
+    assert len(attribute.domain) == len(labels)
+
+    unmatched = _request_attribute_metadata(
+        attribute, include_required=True, paris=True,
+        product_context={"product": {"product_name": "Sin coincidencia"}, "variants": []})
+    assert unmatched["domain_candidate_search"]["unmatched_fact_tokens"] is True
+    assert "No aplica" in {item["label"] for item in unmatched["value_labels"]}
+    assert "candidate_retrieval_incomplete" in PARIS_ADVISORY_PROMPT
+
+    unlabeled = CategoryAttribute(
+        attribute_id="CODE", value_type="list",
+        domain=tuple(f"code-{index}" for index in range(100)),
+    )
+    unlabeled_metadata = _request_attribute_metadata(
+        unlabeled, include_required=True, paris=True, product_context={})
+    assert len(unlabeled_metadata["domain"]) == 64
+    assert unlabeled_metadata["domain_candidate_search"]["complete"] is False
+
+
+def test_candidate_retrieval_incomplete_is_a_valid_explicit_blank_diagnostic():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    parsed = parse_advisory_output({
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [{
+            "attribute_id": "BRAND", "value": "", "evidence_ids": [],
+            "confidence": "none", "state": "blank",
+            "blank_reason": "candidate_retrieval_incomplete",
+        }],
+        "variant_attributes": [], "conflicts": [],
+    }, product_attributes=(CategoryAttribute("BRAND", required=True),),
+       variant_attributes=(), variant_keys=(), claims=())
+
+    assert parsed[1] == {"BRAND": "candidate_retrieval_incomplete"}
 
 
 class ContextInferenceProvider:
@@ -235,7 +301,8 @@ def test_advisory_schema_limits_rows_to_request_candidates_without_empty_enums()
     assert variant_row["properties"]["variant_key"]["enum"] == ["variant-a", "variant-b"]
     assert product_row["properties"]["blank_reason"]["enum"] == [
         "", "no_evidence", "input_missing", "weak_visual_only", "conflicting_evidence",
-        "not_applicable", "schema_mismatch", "manual_value_locked",
+        "not_applicable", "schema_mismatch", "candidate_retrieval_incomplete",
+        "manual_value_locked",
     ]
     assert product_row["properties"]["value"]["maxLength"] == 2000
     assert product_row["properties"]["evidence_ids"]["maxItems"] == 200
@@ -672,6 +739,57 @@ def test_bound_mode_sends_only_supported_visual_candidates_and_approved_short_te
     }
     assert "图片均不随请求发送" not in request.prompt
     assert len(request.media) == 2
+
+
+def test_paris_vision_request_carries_full_schema_semantics_and_required_review_flags():
+    product = CategoryAttribute(
+        "USE_CASE", name="Uso", value_type="list", required=None,
+        domain=("daily", "sport"),
+        value_labels=(CategoryAttributeValueLabel("daily", "Diario"),
+                      CategoryAttributeValueLabel("sport", "Deportivo")),
+    )
+    variant = CategoryAttribute(
+        "COLOR", name="Color principal", value_type="list", required=True,
+        allow_variations=True, domain=("Azul", "Rojo"),
+        value_labels=(CategoryAttributeValueLabel("Azul", "Azul"),
+                      CategoryAttributeValueLabel("Rojo", "Rojo")),
+    )
+
+    class ParisCatalog:
+        def attribute_schema(self, _account, category_id):
+            return AttributeSchemaResult(category_id=category_id, attributes=(product,))
+
+        def variant_attribute_schema(self, _account, category_id):
+            return AttributeSchemaResult(category_id=category_id, attributes=(variant,))
+
+    h, _inputs, context = _bound_harness((product, variant))
+    h.catalog = ParisCatalog()
+    h.service._catalog = h.catalog
+    preview = h.service.preview_evidence(
+        _account(channel=Channel.PARIS), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(channel=Channel.PARIS), context, product_key="p-1",
+        source_revision_id="rev-2", category_id="MLC1051",
+        evidence_preview_id=preview["evidence_preview_id"], approved_evidence_ids=(),
+    )
+
+    request = h.provider.calls[0][0].context["request"]
+    assert request["product_attributes"] == [{
+        "attribute_id": "USE_CASE", "name": "Uso", "value_type": "list",
+        "allow_custom_value": False, "domain": ["daily", "sport"],
+        "value_labels": [{"value_id": "daily", "label": "Diario"},
+                         {"value_id": "sport", "label": "Deportivo"}],
+        "required": None, "conditional_required": False,
+    }]
+    assert request["variant_attributes"][0]["required"] is True
+    visual = h.provider.calls[0][0].context["visual_evidence"]
+    assert visual
+    assert {row["attribute_id"] for row in visual} == {"USE_CASE", "COLOR"}
+    assert request["product_attributes"][0]["name"] == "Uso"
+    assert request["variant_attributes"][0]["name"] == "Color principal"
+    assert result.review_required_variant_attributes == (
+        ("v-1", ("COLOR",)), ("v-2", ("COLOR",)))
+    assert "Paris 字段补充" in h.provider.calls[0][0].prompt
 
 
 def test_v2_context_inference_is_scoped_reviewed_and_keeps_unknown_required_blank():

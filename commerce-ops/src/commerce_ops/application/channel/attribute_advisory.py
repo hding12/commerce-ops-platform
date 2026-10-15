@@ -41,7 +41,7 @@ TEXT_PROMPT: Final[str] = (
     "如果有相反证据，使用 blank/conflicting_evidence，并把相关真实证据写入独立 conflicts 行。"
     "冲突对象另列 scope、variant_key 与双方 evidence_id，产品级冲突的 variant_key 使用空字符串，"
     "变体级冲突使用请求中的实际 variant_key。空值原因必须区分 no_evidence、input_missing、weak_visual_only、conflicting_evidence、not_applicable、"
-    "schema_mismatch、manual_value_locked。输出不得含价格、成本、库存、发布决定或任何清单外字段。\n\n"
+    "schema_mismatch、candidate_retrieval_incomplete、manual_value_locked。输出不得含价格、成本、库存、发布决定或任何清单外字段。\n\n"
     "实施边界补充：本次 request 只含经本地确定性抽取并经用户批准的短属性 claims、经安全过滤的正式商品事实/款式/变体上下文；"
     "source_description 原文、内部路径、商品/修订数据库 ID、"
     "账户标识和图片均不随请求发送。"
@@ -54,6 +54,8 @@ BOUND_PROMPT: Final[str] = (
                         "账户标识不随请求发送；图片只按下列视觉限制单独提供。")
     + "\n\n视觉限制：仅可依据 visual_evidence 明确列出的 scope、变体/商品、图片与 attribute_id，"
     "判断对应商品/变体图片直接可见且该官方属性确实能由画面支持的内容。"
+    "attribute_id 的字段含义应从 request 中对应scope的官方属性列表查询，不要仅凭 UUID 猜测；required 只标记必填状态，"
+    "不是商品事实或图片证据。"
     "visual_evidence 的候选覆盖官方可写 schema 字段，不代表每个字段都能凭图作答；不得推断材质/成分/纤维比例、"
     "任何精确数值或单位、条码、认证、产地、品牌、数量或画面不能直接证明的事实。"
     "MAIN_COLOR 只可按其官方有限值域判断，不得直接复制 COLOR 字段，也不得把不同组件的颜色强行合并；仅当画面支持时可选择 Multicolor。"
@@ -110,10 +112,22 @@ def _context_prompt_base(prompt: str) -> str:
 
 CONTEXT_TEXT_PROMPT: Final[str] = _context_prompt_base(TEXT_PROMPT) + _CONTEXT_RULES
 CONTEXT_BOUND_PROMPT: Final[str] = _context_prompt_base(BOUND_PROMPT) + _CONTEXT_RULES
+PARIS_ADVISORY_PROMPT: Final[str] = (
+    "\n\nParis 字段补充：request.product_attributes 与 request.variant_attributes 是完整官方可写目标，"
+    "分别表示商品级和 SKU/变体级字段；visual_evidence 的 attribute_id 必须按对应 request 列表查找语义，"
+    "不能仅凭 UUID 猜字段含义。逐项检查所有目标，不因 required 为 false 或 null 而跳过；"
+    "required=true 的字段优先尝试基于商品身份与有范围的正式事实给出建议。若事实明确表明该属性不适用，"
+    "且官方 value_labels 对应的 domain 中存在 No、No aplica 或等义选项，可选择该官方值 ID 并标为 medium 待人工复核；"
+    "不得把缺少证据解释成不适用。没有适用选项或事实冲突时留空并说明原因。"
+    "若官方域很大且 domain_candidate_search.complete=false，未列出的值并未被排除；候选检索无词元命中表示检索不足，"
+    "不能据此声称商品事实缺失或属性不适用。此时若已列出的官方通用/不适用选项也无事实支持，应以"
+    "candidate_retrieval_incomplete 留空，提示需要扩大官方候选检索。认证、品牌、产地、条码、成分比例与精确测量不得猜测或补造。"
+    "所有非空值仍必须引用符合 scope 的证据，并由用户复核；官方字段元数据本身不是商品事实。"
+)
 
 _BLANK_REASONS: Final[frozenset[str]] = frozenset({
     "no_evidence", "input_missing", "weak_visual_only", "conflicting_evidence",
-    "not_applicable", "schema_mismatch", "manual_value_locked",
+    "not_applicable", "schema_mismatch", "candidate_retrieval_incomplete", "manual_value_locked",
 })
 _CONFIDENCE: Final[frozenset[str]] = frozenset({"high", "medium", "none"})
 
@@ -221,6 +235,7 @@ def parse_advisory_output(
     context_evidence: Mapping[str, AttributeContextEvidence] | None = None,
     metadata_collector: MutableMapping[str, Any] | None = None,
     lenient_value_validation: bool = False,
+    paris_text_attribute_types: bool = False,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
     """Validate full response contract and return product/variant values + blank reasons."""
     if not isinstance(proposal, Mapping) or set(proposal) != {
@@ -407,8 +422,11 @@ def parse_advisory_output(
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
-        if value_type not in {None, "string", "list", "enum", "boolean", "bool",
-                              "number", "numeric", "integer", "decimal", "number_unit"}:
+        supported_types = {None, "string", "list", "enum", "boolean", "bool",
+                           "number", "numeric", "integer", "decimal", "number_unit"}
+        if paris_text_attribute_types:
+            supported_types.update({"text", "textarea", "richtext", "rich_text"})
+        if value_type not in supported_types:
             return None, "schema_mismatch"
         if value_type in {"list", "enum"} and domain is None:
             return None, "schema_mismatch"
