@@ -2535,6 +2535,87 @@ def test_set_price_appends_and_dedupes() -> None:
     assert store.list_price_records("ml-main-01", "sku-1")[-1].amount == 11990
 
 
+def test_packaging_price_uses_packaging_sku_validation_and_is_idempotent() -> None:
+    class SalesPackaging:
+        def __init__(self, *, sku: str = "sku-1", active: bool = True,
+                     revision: str = "rev-9") -> None:
+            self.sku, self.active, self.revision = sku, active, revision
+
+        def list(self, product_key: str, context: object) -> object:
+            assert product_key == "prod-1"
+            return {
+                "items": [{
+                    "packaging_id": "pack-6", "product_key": "prod-1", "units_per_sale": 6,
+                    "internal_skus": [self.sku], "active": self.active, "version": 3,
+                    "unit_basis_revision_id": self.revision,
+                    "basis_evidence": {
+                        "basis": "one inventory unit represents one item", "source": "user_confirmation",
+                        "actor": "alice", "product_revision_id": "rev-9",
+                        "confirmed_at": "2026-10-10T10:00:00+00:00",
+                    },
+                }],
+                "current_product_revision_id": "rev-9",
+                "unit_basis_blocked_reason": "unit_basis_unknown",
+                "unit_basis_confirmation_required": True,
+            }
+
+    store = make_store_with_account()
+    command = ChannelCommandService(
+        store=store, write_gate=AllowWriteGate(), sales_packaging=SalesPackaging(),
+    )
+    editor = ctx_for(Role.EDITOR)
+    kwargs = {
+        "channel_account_key": "ml-main-01", "internal_sku": "sku-1", "amount": 9990,
+        "occurred_at": t(5), "product_key": "prod-1", "packaging_id": "pack-6",
+    }
+    first = command.set_channel_price(editor, **kwargs)
+    replay = command.set_channel_price(editor, **kwargs)
+    assert first == replay
+    assert first.amount == 9990 and first.packaging_id == "pack-6"
+    assert store.list_price_records("ml-main-01", "sku-1") == (first,)
+    assert store.list_plans_for_account("ml-main-01") == ()
+
+
+@pytest.mark.parametrize(
+    "sales, sku",
+    [
+        ("wrong_sku", "sku-1"),
+        ("stale_revision", "sku-1"),
+        ("inactive", "sku-1"),
+    ],
+)
+def test_packaging_price_rejects_wrong_sku_and_stale_or_inactive_packaging(sales: str, sku: str) -> None:
+    class SalesPackaging:
+        def list(self, product_key: str, context: object) -> object:
+            row_sku = "sku-other" if sales == "wrong_sku" else "sku-1"
+            row_revision = "rev-8" if sales == "stale_revision" else "rev-9"
+            return {
+                "items": [{
+                    "packaging_id": "pack-6", "product_key": "prod-1", "units_per_sale": 6,
+                    "internal_skus": [row_sku], "active": sales != "inactive", "version": 3,
+                    "unit_basis_revision_id": row_revision,
+                    "basis_evidence": {
+                        "basis": "one inventory unit represents one item", "source": "user_confirmation",
+                        "actor": "alice", "product_revision_id": "rev-9",
+                        "confirmed_at": "2026-10-10T10:00:00+00:00",
+                    },
+                }],
+                "current_product_revision_id": "rev-9",
+                "unit_basis_blocked_reason": "unit_basis_unknown",
+                "unit_basis_confirmation_required": True,
+            }
+
+    store = make_store_with_account()
+    command = ChannelCommandService(store=store, write_gate=AllowWriteGate(), sales_packaging=SalesPackaging())
+    with pytest.raises(InvalidArgumentError) as error:
+        command.set_channel_price(
+            ctx_for(Role.EDITOR), channel_account_key="ml-main-01", internal_sku=sku,
+            amount=9990, occurred_at=t(5), product_key="prod-1", packaging_id="pack-6",
+        )
+    assert error.value.details["reason"] == "packaging_sku_mismatch"
+    assert store.list_price_records("ml-main-01", sku) == ()
+
+
 def test_keyed_price_command_fails_closed_without_receipt_port() -> None:
     command, _, store = service_pair()
     store.get_price_command_replay = None  # type: ignore[method-assign]

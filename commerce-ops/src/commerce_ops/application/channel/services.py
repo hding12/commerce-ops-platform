@@ -1803,11 +1803,6 @@ class ChannelCommandService:
             )
         package_key = clean_identity_token(packaging_id, field="packaging_id") if packaging_id is not None else None
         if package_key is not None:
-            if not normalized_members:
-                raise InvalidArgumentError(
-                    "a packaging plan requires at least one member",
-                    details={"field": "members", "reason": "empty"},
-                )
             if account.channel.value != "mercado_libre":
                 raise InvalidArgumentError(
                     "sales packaging is not supported for this channel",
