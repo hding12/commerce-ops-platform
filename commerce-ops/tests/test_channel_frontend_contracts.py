@@ -1346,8 +1346,14 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert 'clearAllCategoryRecommendationTerms();' in src
     assert 'appendAiSuggestedCategoryTerms(suggestions)' in src
     assert 'disabled: state.categorySearchBusy || state.categoryRecommendationBusy || isRecommended' in src
-    assert 'if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate)' in src
-    assert 'item.addEventListener("click", () => { if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate); });' not in src
+    candidate_start = src.index("function paintCandidates(")
+    candidate_end = src.index("function paintCategoryRecommendation(", candidate_start)
+    candidate_renderer = src[candidate_start:candidate_end]
+    assert 'item.addEventListener("change", () =>' in candidate_renderer
+    assert 'if (state.categorySearchBusy || isRecommended) return;' in candidate_renderer
+    assert 'if (isParisTarget()) void selectParisFamily(candidate);' in candidate_renderer
+    assert 'else void selectCategory(candidate);' in candidate_renderer
+    assert 'selectCategory(candidate);' in candidate_renderer
     assert 'confirm.textContent = "已使用该类目"' in src
     assert 'candidate.category_id !== state.categoryRecommendationId' in src
     assert 'id="category-recommendation-loading"' in template

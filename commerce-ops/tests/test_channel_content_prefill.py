@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -43,6 +44,10 @@ PLAN_ID = "pln-prefill-0001"
 _JS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
+)
+_SIZE_GUIDANCE_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "channel_size_guidance.js"
 )
 _CSS_PATH = (
     Path(__file__).resolve().parents[1]
@@ -412,7 +417,14 @@ def _run_channel_js_facts(tmp_path: Path) -> dict[str, Any]:
     if node is None:
         pytest.skip("node 不可用，跳过 JS 纯函数确定性测试（真实浏览器验收由 Codex 执行）")
     copy = tmp_path / "channel.mjs"
-    copy.write_bytes(_JS_PATH.read_bytes())
+    source, replacements = re.subn(
+        r'(["\'])/static/js/channel_size_guidance\.js(?:\?[^"\']*)?\1',
+        '"./channel_size_guidance.mjs"',
+        _JS_PATH.read_text(encoding="utf-8"),
+    )
+    assert replacements == 1, "channel.js 必须只引用一个尺码引导模块"
+    copy.write_text(source, encoding="utf-8")
+    shutil.copyfile(_SIZE_GUIDANCE_JS_PATH, tmp_path / "channel_size_guidance.mjs")
     driver = tmp_path / "driver.mjs"
     driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
     import os
@@ -513,15 +525,16 @@ def test_published_content_reuses_exact_copy_and_respects_manual_values() -> Non
     assert 'if (!fixed) {' in src
 
 
-def test_existing_category_skips_automatic_ai_search_and_delayed_response() -> None:
+def test_existing_category_skips_automatic_attribute_ai_and_recommendation_is_explicit() -> None:
     src = _src()
-    # A single-item listing keeps the normal AI assistance. Only the successful
-    # packaging prefill branch suppresses its automatic request.
-    assert 'if (!state.pendingGridRestore && !state.planView && !state.category?.category_id)' in src
-    assert 'void requestAiSuggestion({ auto: true });' in src
-    assert 'if (!state.packagingId || !state.historicalPrefill' in src
-    assert 'productRequest !== productSelectionRequest' in src
-    assert 'if (auto && state.category?.category_id) return false;' in src
+    # A matching published source suppresses only automatic attribute assistance;
+    # manual requests remain available. Category recommendations stay user-triggered.
+    assert 'if (!manual && hasCurrentCategoryPublishedSource()) return false;' in src
+    assert 'source?.plan?.content?.category_id === state.category.category_id' in src
+    assert '$("category-ai-recommend").addEventListener("click", analyzeRecommendedCategory)' in src
+    assert 'void analyzeRecommendedCategory();' not in src
+    assert 'productRequest === productSelectionRequest' in src
+    assert 'await selectCategory(state.category);' in src
 
 
 def test_js_domain_match_is_accent_insensitive(facts: dict[str, Any]) -> None:
@@ -717,8 +730,14 @@ def test_channel_js_resume_loads_existing_category_schema() -> None:
     src = _src()
     # 恢复草稿（draft）在进入向导前显式按已存类目加载官方 Schema。
     assert "await selectCategory(state.category);" in src
-    # 已选中的 radio 不会触发 change：候选项同时绑 click 触发同一加载。
-    assert 'item.addEventListener("click", () => { if (!state.categorySearchBusy && !isRecommended) selectCategory(candidate); });' in src
+    # 候选通过 radio change 明确应用；Paris 家族走自己的具体类目加载链。
+    paint_start = src.index("function paintCandidates(")
+    paint_end = src.index("function paintCategoryRecommendation(", paint_start)
+    paint_candidates = src[paint_start:paint_end]
+    assert 'item.addEventListener("change", () =>' in paint_candidates
+    assert 'if (isParisTarget()) void selectParisFamily(candidate);' in paint_candidates
+    assert 'else void selectCategory(candidate);' in paint_candidates
+    assert 'selectCategory(candidate);' in paint_candidates
     # 已载入/请求中的类目不重复请求；已存属性在预填中作为人工值受保护。
     assert "state.loadedCategoryId" in src
     assert "state.schemaLoadingFor" in src
@@ -726,9 +745,10 @@ def test_channel_js_resume_loads_existing_category_schema() -> None:
 
 
 def test_channel_js_no_dependency_added() -> None:
-    """不新增依赖：前端模块没有新增 import（唯一模块导入面保持不变）。"""
+    """不新增依赖：只保留原有内部尺码引导模块 import。"""
     src = _src()
-    assert "import " not in src.split("\n", 1)[1], "channel.js 不应新增模块导入"
+    imports = [item.strip() for item in re.findall(r"(?m)^import\s+[^\n]+;\s*$", src)]
+    assert imports == ['import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";']
     assert "require(" not in _code_only()
 
 
