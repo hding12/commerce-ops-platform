@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -76,15 +78,33 @@ def _identity(value: Any) -> str:
     return ""
 
 
-def family_candidates(data: Any, search_term: str) -> list[tuple[str, str]]:
-    """官方 families 结果按 term 过滤为 ``(category_id, name)`` 候选（保持顺序）。
+_FAMILY_SEARCH_STOPWORDS = frozenset({
+    "de", "del", "la", "las", "el", "los", "y", "para", "con", "sin", "en",
+    "un", "una", "unos", "unas", "set", "pack", "unidad", "unidades",
+})
 
-    Paris 的官方「类目」第一层 = family（root taxonomy，带官方 id 与名称）；
-    嵌套叶子 category 属编译映射事实，不在 AI 搜索面。term 为空时返回全部；
-    无 id/无名称的条目跳过。匹配对 family id 与 name 均大小写不敏感子串匹配。
+
+def _family_search_text(value: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
+                   if not unicodedata.combining(char))
+
+
+def _family_search_words(value: str) -> set[str]:
+    # Conservative Spanish plural folding for candidate discovery only, never IDs.
+    return {word[:-1] if len(word) > 4 and word.endswith("s") else word
+            for word in re.findall(r"[^\W\d_]+", value)
+            if len(word) > 2 and word not in _FAMILY_SEARCH_STOPWORDS}
+
+
+def family_candidates(data: Any, search_term: str) -> list[tuple[str, str]]:
+    """官方家族按完整词/关键词检索；精确匹配优先，再按名称词覆盖率排序。
+
+    支持商品标题、重音和简单复数，不生成类目、不自动确认；无命中返回空。
+    空查询保留官方顺序。相同相关度也保持官方顺序。
     """
-    term = (search_term or "").strip().lower()
-    candidates: list[tuple[str, str]] = []
+    term = _family_search_text((search_term or "").strip())
+    words = _family_search_words(term)
+    candidates: list[tuple[tuple[float, ...], str, str]] = []
     for entry in _unwrap_list_container(data):
         if not isinstance(entry, dict):
             continue
@@ -92,10 +112,17 @@ def family_candidates(data: Any, search_term: str) -> list[tuple[str, str]]:
         name = _identity(entry.get("name") or entry.get("label") or entry.get("description"))
         if not category_id or not name:
             continue
-        if term and term not in category_id.lower() and term not in name.lower():
+        normalized_name = _family_search_text(name)
+        name_words = _family_search_words(normalized_name)
+        exact = term == category_id.casefold() or term == normalized_name
+        substring = bool(term) and (term in category_id.casefold() or term in normalized_name)
+        overlap = len(words & name_words)
+        if term and not (exact or substring or overlap):
             continue
-        candidates.append((category_id, name))
-    return candidates
+        score = (float(exact), float(substring), overlap / max(len(name_words), 1), float(overlap))
+        candidates.append((score, category_id, name))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [(category_id, name) for _, category_id, name in candidates]
 
 
 def family_ids(data: Any) -> set[str]:

@@ -51,9 +51,16 @@ def build_app(*, port: int = 8897, pricing_mode: str = "multiple") -> Any:
         if query.get("channel_account_key") != channel.ACCOUNT_PARIS:
             return await call_next(request)
         if path == "/api/v1/channel/categories/search":
+            from paris_ops.adapters.v2.parse import family_candidates
+            families = {"results": [
+                {"id": FAMILY_APPAREL, "name": "Ropa deportiva"},
+                {"id": FAMILY_HOME, "name": "Accesorios para el hogar"},
+                {"id": "synthetic-rugs", "name": "Alfombras"},
+                {"id": "synthetic-grass", "name": "Alfombras y Pastos Sintéticos M2"},
+            ]}
             return _json_response({"candidates": [
-                {"category_id": FAMILY_APPAREL, "name": "Ropa deportiva"},
-                {"category_id": FAMILY_HOME, "name": "Accesorios para el hogar"},
+                {"category_id": key, "name": name}
+                for key, name in family_candidates(families, query.get("q", ""))
             ], "searched_at": "2026-10-15T00:00:00Z"})
         if path == f"/api/v1/channel/families/{FAMILY_APPAREL}/categories" \
                 or path == f"/api/v1/channel/paris/families/{FAMILY_APPAREL}/categories":
