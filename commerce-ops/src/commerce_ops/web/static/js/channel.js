@@ -1547,6 +1547,7 @@ export const PRODUCT_FACT_ALIASES = Object.freeze({
 /** 属性填充来源 → 固定中文提示（来源只说明“值从哪来”，不代表渠道已接受）。 */
 export const ATTRIBUTE_SOURCE_ZH = Object.freeze({
   product: "商品库",
+  product_style: "商品库颜色与款式（可修改）",
   default_brand: "默认品牌",
   product_code: "商品编码",
   sku_code: "SKU 编码",
@@ -2011,6 +2012,7 @@ export function prefillVariantAttributesFromDimensions({
         const label = `${row.COLOR} · ${option.style_name.trim()}`;
         if (color.value_max_length && label.length > color.value_max_length) continue;
         row.COLOR = label;
+        nextSources[item.internal_sku].COLOR = "product_style";
       }
     }
   }
@@ -8889,8 +8891,8 @@ async function initPlanPage() {
       aiReviewLabel = el("small", { class: "attr-source",
         text: aiAttributeReviewLabel(state.optionalAi.reviewRequiredVariantAttributes?.[member.variant_key]?.includes(dim)) });
       holder.append(aiReviewLabel);
-    } else if (state.variationAttributeSources[sku]?.[dim] === "product" && current.trim()) {
-      sourceLabel = el("small", { class: "attr-source", text: `来源：${ATTRIBUTE_SOURCE_ZH.product}` });
+    } else if (["product", "product_style"].includes(state.variationAttributeSources[sku]?.[dim]) && current.trim()) {
+      sourceLabel = el("small", { class: "attr-source", text: `来源：${ATTRIBUTE_SOURCE_ZH[state.variationAttributeSources[sku][dim]]}` });
       holder.append(sourceLabel);
     }
     if (domain && domain.length && editableText) {

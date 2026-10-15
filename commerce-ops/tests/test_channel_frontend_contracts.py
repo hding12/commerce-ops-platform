@@ -1179,6 +1179,10 @@ const distinguished=m.prefillVariantAttributesFromDimensions({schema:colorSchema
 assert.equal(distinguished.values.A.COLOR,'Rojo · Santa');
 assert.equal(distinguished.values.B.COLOR,'Rojo · Estrellas');
 assert.equal(distinguished.values.A.MAIN_COLOR,'Rojo');
+assert.equal(m.mergeVariantAttributes({schema:colorSchema,dims:['COLOR'],selected:[{internal_sku:'A',variant_key:'a'}],
+ existing:distinguished.values,sources:distinguished.sources,suggestions:{a:{COLOR:'Rojo'}}}).values.A.COLOR,
+ 'Rojo · Santa','AI cannot undo a factual distinguishing style label');
+
 const differentSizes=colorOptions.map((o,i)=>({...o,dimensions:{color:'rojo',size:i?'L':'M'}}));
 assert.equal(m.prefillVariantAttributesFromDimensions({schema:colorSchema,dims:['COLOR'],selected:differentSizes,
  options:differentSizes}).values.A.COLOR,'Rojo','same color at different sizes is valid');
