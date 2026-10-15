@@ -398,8 +398,8 @@ def test_plan_wizard_variation_block_dom_contract() -> None:
     """S7-01x：第 2 步类目区“商品级属性 / 变体属性（每 SKU 值）”分块 DOM 合同。
 
     #plan-variation-block 固定存在于类目块内且缺省 hidden（由 JS 在官方 Schema 载入
-    后绘制）；组合方式说明含 allow_variations/变体维度语义；channel.js 源码提供中文
-    「作为变体维度」入口与每 SKU 填写说明，且明确不自动选择、不自动代填。低层
+    后绘制）；组合方式说明含 allow_variations 语义；channel.js 源码提供中文
+    按 SKU 填写入口和默认勾选/可选字段说明。低层
     HTML/源码断言；真实点击/输入/刷新由 Codex 浏览器验收。
     """
     app = build_app()
@@ -418,9 +418,9 @@ def test_plan_wizard_variation_block_dom_contract() -> None:
         # 组合方式锁定提示容器（创建后不可改；JS 控制文本）
         assert 'id="plan-mode-note"' in text
     js = _JS_PATH.read_text(encoding="utf-8")
-    for needle in ("作为变体维度", "变体属性（每 SKU 值）", "allow_variations",
-                   "variation_attributes", "不自动选择维度", "不自动代填",
-                   "每个维度每个 SKU 均必填", "只能选择官方西语值",
+    for needle in ("按 SKU 填写", "变体属性（每 SKU 值）", "allow_variations",
+                   "variation_attributes", "默认勾选", "取消后保留本次编辑值",
+                   "可选字段可留空", "每个 SKU 都需填写", "只能选择官方西语值",
                    "尺码表行 ID", "SIZE_GRID_ROW_ID", "data-size-grid-row-sku",
                    "该草稿/计划的组合方式已锁定"):
         assert needle in js, f"channel.js 缺少中文文案/标识：{needle}"
@@ -973,6 +973,16 @@ const userProductGridBody = m.planDraftBody(Object.assign({}, varGoodDraft, {
     },
   }),
 }));
+const userProductPartialBody = m.planDraftBody(Object.assign({}, varGoodDraft, {
+  publishing_model: "user_product",
+  listing_mode: "one_listing_per_sku",
+  content: Object.assign({}, varGoodDraft.content, {
+    variation_attributes: {
+      "SKU-1": { LENGTH: "55 cm", OPTIONAL_NOTE: "" },
+      "SKU-2": { PATTERN_NAME: "Rayas" },
+    },
+  }),
+}));
 const varContentPatch = (variation_attributes) => m.planDraftBody(Object.assign({}, varGoodDraft, {
   content: Object.assign({}, varGoodDraft.content, { variation_attributes }),
 }));
@@ -1001,6 +1011,45 @@ out.variation = {
     }, [{ internal_sku: "SKU-1" }, { internal_sku: "SKU-2" }])],
   },
   capable: m.variationCapableAttrs(varSchema).map((a) => a.attribute_id).join(","),
+  selection: {
+    userProduct: m.defaultVariationDimsForSchema([
+      { attribute_id: "PATTERN_NAME", hierarchy: "CHILD_PK", allow_variations: false },
+      { attribute_id: "LENGTH", hierarchy: "CHILD_DEPENDENT", allow_variations: false },
+      { attribute_id: "ITEM_FACT", hierarchy: "ITEM", allow_variations: false },
+      { attribute_id: "PARENT", hierarchy: "PARENT", allow_variations: true },
+      { attribute_id: "SIZE_GRID_ROW_ID", hierarchy: "CHILD_PK", allow_variations: true },
+      { attribute_id: "LOCKED", hierarchy: "CHILD_PK", read_only: true },
+    ], true).join(","),
+    legacy: m.defaultVariationDimsForSchema([
+      { attribute_id: "COLOR", allow_variations: true },
+      { attribute_id: "LENGTH", hierarchy: "CHILD_DEPENDENT", allow_variations: false },
+      { attribute_id: "READ_ONLY", allow_variations: true, read_only: true },
+    ]).join(","),
+    optionalRequired: m.variationAttributeValueRequired({ required: false }, { userProduct: true }),
+    officialRequired: m.variationAttributeValueRequired({ required: true }, { userProduct: true }),
+    legacyOptional: m.variationAttributeValueRequired({ required: false }),
+  },
+  selectionCache: (() => {
+    const selected = [{ internal_sku: "SKU-1" }, { internal_sku: "SKU-2" }];
+    let state = { values: { "SKU-1": { LENGTH: "55 cm" }, "SKU-2": { LENGTH: "" } },
+      sources: { "SKU-1": { LENGTH: "manual" }, "SKU-2": { LENGTH: "manual" } }, cache: {} };
+    const firstOff = m.toggleVariationAttributeValue({ attributeId: "LENGTH", checked: false,
+      selected, existing: state.values, sources: state.sources, cache: state.cache });
+    const firstOn = m.toggleVariationAttributeValue({ attributeId: "LENGTH", checked: true,
+      selected, existing: firstOff.values, sources: firstOff.sources, cache: firstOff.cache });
+    const secondOff = m.toggleVariationAttributeValue({ attributeId: "LENGTH", checked: false,
+      selected, existing: firstOn.values, sources: firstOn.sources, cache: firstOn.cache });
+    const secondOn = m.toggleVariationAttributeValue({ attributeId: "LENGTH", checked: true,
+      selected, existing: secondOff.values, sources: secondOff.sources, cache: secondOff.cache });
+    return {
+      excludedPayload: JSON.stringify(m.nonEmptyVariationAttributes(firstOff.values["SKU-1"] || {})),
+      first: JSON.stringify(firstOn.values),
+      second: JSON.stringify(secondOn.values),
+      sources: JSON.stringify(secondOn.sources),
+      scopeReset: Object.keys(m.scopedVariationAttributeCache({ scope: "account/product/revision/category/mode/package", values: firstOff.cache },
+        "other-scope").values).length === 0,
+    };
+  })(),
   kind: {
     official: m.variationValueKind(varSchema[0]),
     free: m.variationValueKind(varSchema[2]),
@@ -1029,6 +1078,7 @@ out.variation = {
     }, [{sale_identity: "bundle-sale-identity", internal_sku: null}]),
   },
   userProductGrid: JSON.stringify(userProductGridBody.content.variation_attributes),
+  userProductPartial: JSON.stringify(userProductPartialBody.content.variation_attributes),
   skuText: m.skuVariationText(varBody.content.variation_attributes, "SKU-1"),
   values: JSON.stringify(varBody.content.variation_attributes),
   empty: JSON.stringify(m.planDraftBody(goodDraft).content.variation_attributes),
@@ -2000,6 +2050,24 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
         "SKU-1": {"SIZE_GRID_ROW_ID": "8174398:1"},
         "SKU-2": {"SIZE_GRID_ROW_ID": "8174398:1"},
     }
+    assert json.loads(var["userProductPartial"]) == {
+        "SKU-1": {"LENGTH": "55 cm"},
+        "SKU-2": {"PATTERN_NAME": "Rayas"},
+    }
+    assert var["selection"] == {
+        "userProduct": "PATTERN_NAME,LENGTH,ITEM_FACT",
+        "legacy": "COLOR",
+        "optionalRequired": False,
+        "officialRequired": True,
+        "legacyOptional": True,
+    }
+    assert var["selectionCache"] == {
+        "excludedPayload": "{}",
+        "first": '{"SKU-1":{"LENGTH":"55 cm"},"SKU-2":{"LENGTH":""}}',
+        "second": '{"SKU-1":{"LENGTH":"55 cm"},"SKU-2":{"LENGTH":""}}',
+        "sources": '{"SKU-1":{"LENGTH":"manual"},"SKU-2":{"LENGTH":"manual"}}',
+        "scopeReset": True,
+    }
     # 复查摘要：只在 one_listing_with_variations 且存在值时输出每 SKU 变体行
     assert var["review"] == [{"label": "变体属性（SKU-1）", "value": "COLOR=rojo"}]
     assert var["reviewPerSku"] == []
@@ -2008,8 +2076,9 @@ def test_js_variation_attributes_pure_facts(facts: dict[str, Any]) -> None:
 def test_js_variation_draft_body_strict_and_no_guess(facts: dict[str, Any]) -> None:
     """S7-01x：planDraftBody 对每 SKU 变体组合的严格性与“禁止猜测”纪律。
 
-    同一计划全部 SKU 必须使用完全相同的维度集合且每 SKU 每维度必填；拒绝未选成员
-    SKU、控制字符、空值、非文本值与跨 SKU 不统一维度。写请求体只含用户决定字段
+    传统变体组合要求全部 SKU 使用完全相同的维度集合且每 SKU 每维度必填；User Product
+    可按 SKU 省略可选字段。拒绝未选成员 SKU、控制字符、空值、非文本值与传统组合中的
+    跨 SKU 不统一维度。写请求体只含用户决定字段
     （无 VLM/无 secret），变体值只能来自用户显式选择/填写（本测试不构造任何猜测源）。"""
     var = facts["variation"]
     throws = var["throws"]
