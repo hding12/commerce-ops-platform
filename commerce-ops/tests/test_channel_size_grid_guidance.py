@@ -220,10 +220,14 @@ def test_authorization_revision_schema_and_sku_boundaries_fail_closed():
 
 def test_model_cannot_invent_numeric_values_or_use_unknown_skus_or_unknown_fields():
     base = {"sku_ref": "sku_1", "field_id": "CHEST", "source_id": "sku_1_m_1_1_minimum", "value": "83", "assumption": ""}
-    for item in (base, {**base, "value": "82", "source_id": "fact_1"}, {**base, "value": "82", "sku_ref": "sku_unknown"}):
+    for item in (base, {**base, "value": "82", "sku_ref": "sku_unknown"}):
         with pytest.raises(InvalidStateError):
             _service(proposal={"suggestions": [item], "assumptions": []}).suggest(
                 _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    unverified = _service(proposal={"suggestions": [{**base, "value": "82", "source_id": "fact_1"}],
+                                    "assumptions": []}).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert unverified["suggested_rows"][0]["values"] == {}
     for key, malformed in (("sku_ref", ["sku_1"]), ("field_id", {"id": "CHEST"}), ("source_id", ["fact_name"])):
         with pytest.raises(InvalidStateError):
             _service(proposal={"suggestions": [{**base, key: malformed}], "assumptions": []}).suggest(
@@ -328,3 +332,105 @@ def test_unknown_selected_evidence_scope_is_rejected():
         _service(evidence=Evidence()).suggest(
             _ctx(Capability.READ, Capability.AI_INVOKE),
             **_request(evidence_preview_id="preview-valid", approved_evidence_ids=["ev-unknown"]))
+
+
+def test_complete_unit_bearing_formal_facts_fill_exact_and_explicit_range_fields():
+    inputs = _Inputs()
+    inputs.raw["product"]["facts"] = [{"field": "waist", "value": "70–78 cm"}]
+    grid = _Grids()
+    grid.value["supported_measure_types"] = []
+    grid.value["row_fields"] = [{"id": "WAIST_FROM", "name": "Waist from", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": [], "min_value": 1, "max_value": 200}]
+    ai = _Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "WAIST_FROM",
+        "source_id": "fact_1_numeric_minimum", "value": "70", "assumption": ""}], "assumptions": []})
+    result = _service(ai=ai, inputs=inputs, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert result["suggested_rows"][0]["values"]["WAIST_FROM"] == {"value": 70, "unit": "cm"}
+    source = next(item for item in ai.calls[0][0].context["sources"]
+                  if item["source_id"] == "fact_1_numeric_minimum")
+    assert source["source"] == "formal_product_fact"
+    assert source["value"] == "70–78 cm"
+    assert (source["numeric_value"], source["unit"], source["bound"]) == ("70", "cm", "minimum")
+
+    inputs.raw["product"]["facts"] = [{"field": "chest", "value": "82 cm"}]
+    grid.value["row_fields"] = [{"id": "CHEST", "name": "Chest", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": []}]
+    exact = _service(ai=_Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "CHEST",
+        "source_id": "fact_1_numeric_exact", "value": "82", "assumption": ""}], "assumptions": []}),
+        inputs=inputs, grids=grid).suggest(_ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert exact["suggested_rows"][0]["values"]["CHEST"] == {"value": 82, "unit": "cm"}
+
+    grid.value["row_fields"][0]["supported_measure_types"] = ["BODY_MEASURE"]
+    needs_type = _service(ai=_Ai({"suggestions": [], "assumptions": []}), inputs=inputs, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert needs_type["missing"] == [{"internal_sku": "SKU-1", "field_id": "CHEST",
+                                       "reason": "measurement_type_requires_user_choice"}]
+
+
+@pytest.mark.parametrize("fact_value", ["about 82 cm", "82", "cotton 82 cm"])
+def test_prose_or_unitless_numbers_cannot_become_measurements(fact_value):
+    inputs = _Inputs()
+    inputs.raw["product"]["facts"] = [{"field": "chest", "value": fact_value}]
+    grid = _Grids()
+    grid.value["row_fields"] = [{"id": "CHEST", "name": "Chest", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": []}]
+    ai = _Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "CHEST",
+        "source_id": "fact_1", "value": fact_value, "assumption": ""}], "assumptions": []})
+    result = _service(ai=ai, inputs=inputs, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert result["suggested_rows"][0]["values"] == {}
+    assert result["missing"] == [{"internal_sku": "SKU-1", "field_id": "CHEST",
+                                   "reason": "source_not_exact_numeric"}]
+
+
+def test_exact_numeric_source_requires_explicit_field_semantic_match():
+    inputs = _Inputs()
+    inputs.raw["product"]["facts"] = [{"field": "material", "value": "82 cm"}]
+    grid = _Grids()
+    grid.value["supported_measure_types"] = []
+    grid.value["row_fields"] = [{"id": "CHEST", "name": "Chest", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": []}]
+    result = _service(ai=_Ai({"suggestions": [], "assumptions": []}), inputs=inputs, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert result["missing"] == [{"internal_sku": "SKU-1", "field_id": "CHEST",
+                                   "reason": "no_confirmed_source"}]
+
+
+def test_explicit_numeric_range_stays_missing_when_field_has_no_endpoint_semantics():
+    inputs = _Inputs()
+    inputs.raw["product"]["facts"] = [{"field": "waist", "value": "70–78 cm"}]
+    grid = _Grids()
+    grid.value["supported_measure_types"] = []
+    grid.value["row_fields"] = [{"id": "WAIST", "name": "Waist", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": []}]
+    result = _service(ai=_Ai({"suggestions": [], "assumptions": []}), inputs=inputs, grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **_request())
+    assert result["missing"] == [{"internal_sku": "SKU-1", "field_id": "WAIST",
+                                   "reason": "range_requires_user_choice"}]
+
+
+def test_approved_numeric_evidence_keeps_variant_scope_and_requires_schema_unit():
+    class Evidence:
+        def selected_evidence_claims(self, account, context, **kwargs):
+            return ({"evidence_id": "ev-chest", "attribute_id": "CHEST", "value": "82 cm",
+                     "label": "Chest", "scope": "variant", "variant_key": "v1"},)
+
+    grid = _Grids()
+    grid.value["supported_measure_types"] = []
+    grid.value["row_fields"] = [{"id": "CHEST", "name": "Chest", "value_type": "number_unit",
+        "required": True, "units": ["cm"], "supported_measure_types": []}]
+    ai = _Ai({"suggestions": [{"sku_ref": "sku_1", "field_id": "CHEST",
+        "source_id": "evidence_1_sku_1_numeric_exact", "value": "82", "assumption": ""}], "assumptions": []})
+    params = _request(evidence_preview_id="preview-valid", approved_evidence_ids=["ev-chest"])
+    result = _service(ai=ai, evidence=Evidence(), grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **params)
+    assert result["suggested_rows"][0]["values"]["CHEST"] == {"value": 82, "unit": "cm"}
+    used = next(item for item in result["sources"] if item["field_id"] == "CHEST")
+    assert (used["source"], used["scope"], used["variant_key"]) == (
+        "approved_original_evidence", "variant", "v1")
+
+    grid.value["row_fields"][0]["units"] = ["in"]
+    missing = _service(ai=_Ai({"suggestions": [], "assumptions": []}), evidence=Evidence(), grids=grid).suggest(
+        _ctx(Capability.READ, Capability.AI_INVOKE), **params)
+    assert missing["missing"] == [{"internal_sku": "SKU-1", "field_id": "CHEST",
+                                    "reason": "unit_not_supported_by_schema"}]
