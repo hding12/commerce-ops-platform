@@ -1560,9 +1560,9 @@ export function attributeRequirement(attr) {
   return "optional";
 }
 
-/** Only legacy Mercado variation combinations require every selected field; User Product/Paris follow official requirements. */
-export function variationAttributeValueRequired(attr, { userProduct = false, paris = false } = {}) {
-  return !userProduct && !paris || attributeRequirement(attr) === "required";
+/** Legacy variation combinations require every selected field; User Product follows official required metadata. */
+export function variationAttributeValueRequired(attr, { userProduct = false } = {}) {
+  return !userProduct || attributeRequirement(attr) === "required";
 }
 
 /* ---------------------------------------------------------------------------
