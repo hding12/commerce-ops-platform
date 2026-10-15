@@ -1994,6 +1994,7 @@ export function prefillVariantAttributesFromDimensions({
 export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {} } = {}) {
   const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
+  const filled = [];
   const byId = new Map((Array.isArray(schema) ? schema : []).map((a) => [a.attribute_id, a]));
   for (const item of Array.isArray(selected) ? selected : []) {
     const key = item && item.variant_key;
@@ -2010,6 +2011,7 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
         if (!acceptedValue) continue;
       }
       row[id] = acceptedValue; sourceRow[id] = "ai";
+      filled.push({ sku: item.internal_sku, attributeId: id });
     }
   }
   const duplicate = duplicateColorSkus(values, selected);
@@ -2018,7 +2020,17 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
     const key = item.variant_key || "";
     (unfilled[key] || (unfilled[key] = {})).COLOR = "duplicate_color";
   }
-  return { values, sources: nextSources, unfilled };
+  return { values, sources: nextSources, unfilled, filled };
+}
+
+/** 属性辅助结果按真正合并成功的商品级与 SKU 级值分别汇总。 */
+export function optionalAttributeSummaryText({ source = "文本辅助", productCount = 0, variantCount = 0, pending = 0 } = {}) {
+  const product = Number.isInteger(productCount) && productCount > 0 ? productCount : 0;
+  const variant = Number.isInteger(variantCount) && variantCount > 0 ? variantCount : 0;
+  const waiting = Number.isInteger(pending) && pending > 0 ? pending : 0;
+  if (waiting > 0) return `${source}已填商品级属性 ${product} 项、SKU 规格属性 ${variant} 项，待补 ${waiting} 项（请复核）`;
+  if (product + variant > 0) return `${source}已填商品级属性 ${product} 项、SKU 规格属性 ${variant} 项（请核对）`;
+  return `${source}未找到可补充的属性建议。`;
 }
 
 /** 说明不能自动应用的逐 SKU 建议，调用方据此提示人工下一步。 */
@@ -7621,8 +7633,11 @@ async function initPlanPage() {
     const source = isEvidenceAttributeResearch()
       ? (state.attributeEvidence.mode === "bound_vision" ? "文本＋主图辅助" : "文本辅助")
       : "VLM";
-    if (pending > 0) return `${source}已填 ${state.optionalAi.filled || 0} 项，待补 ${pending} 项（请复核）`;
-    return state.optionalAi.filled > 0 ? `${source}已填 ${state.optionalAi.filled} 项属性建议（请核对）` : `${source}未找到可补充的属性建议。`;
+    return optionalAttributeSummaryText({ source,
+      productCount: state.optionalAi.filled || 0,
+      variantCount: state.optionalAi.filledVariant || 0,
+      pending,
+    });
   }
 
   function attributeEvidenceContext() {
@@ -8046,6 +8061,7 @@ async function initPlanPage() {
       state.optionalAi.unfilledVariant[key] = Object.assign({}, state.optionalAi.unfilledVariant[key], row);
     }
     if (state.step === 2 && state.categorySchema.length) paintVariationPanel();
+    return result.filled.length;
   }
 
   async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
@@ -8169,7 +8185,7 @@ async function initPlanPage() {
         ? Object.fromEntries(Object.entries(data.review_required_variant_attributes).filter(([key, ids]) => typeof key === "string"
           && Array.isArray(ids)).map(([key, ids]) => [key, [...new Set(ids.filter((id) => typeof id === "string"
             && state.categorySchema.some((attr) => attr.attribute_id === id)))]]).filter(([, ids]) => ids.length)) : {};
-      applyVariantAiSuggestions();
+      const filledVariant = applyVariantAiSuggestions();
       const unfilled = {};
       const rawUnfilled = data.unfilled_attributes && typeof data.unfilled_attributes === "object"
         ? data.unfilled_attributes : {};
@@ -8179,8 +8195,10 @@ async function initPlanPage() {
         const reason = rawUnfilled[attr.attribute_id];
         if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
       }
+      const filledProduct = result.filled.filter((id) => state.attributeSources[id] === "ai"
+        && state.attributes[id] === result.values[id]);
       state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "",
-        autoAttemptContext: state.optionalAi.autoAttemptContext || "", filled: result.filled.length, unfilled,
+        autoAttemptContext: state.optionalAi.autoAttemptContext || "", filled: filledProduct.length, filledVariant, unfilled,
         variantAttributes: state.optionalAi.variantAttributes || {},
         unfilledVariant: state.optionalAi.unfilledVariant || {},
         reviewRequiredAttributes, reviewRequiredVariantAttributes,

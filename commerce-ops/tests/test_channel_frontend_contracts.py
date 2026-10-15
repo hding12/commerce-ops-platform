@@ -1184,6 +1184,7 @@ const merged=m.mergeOptionalAttributes({schema:[schema[0],schema[2],schema[3]],s
   MATERIAL:'microfibra',MODEL_YEAR:'2030',MEASURE:'83 cm'}});
 assert.deepEqual(merged.values,{MATERIAL:'Microfibra',MODEL_YEAR:'2030'},
   'suggestions normalize legal official values and allow custom values; a closed number_unit domain still validates');
+assert.deepEqual(merged.filled,['MATERIAL','MODEL_YEAR'],'product merge reports only suggestions that were actually applied');
 const factual=m.mergeOptionalAttributes({schema:[schema[0]],existing:{MATERIAL:'Algodón'},
   sources:{MATERIAL:'product'},suggestions:{MATERIAL:'Microfibra'}});
 assert.equal(factual.values.MATERIAL,'Algodón','known product facts remain protected from a later model suggestion');
@@ -1197,10 +1198,27 @@ const variants=m.mergeVariantAttributes({schema:[{attribute_id:'MATERIAL',allow_
   domain:['Microfibra'],allow_custom_value:false}],dims:['MATERIAL'],
   selected:[{internal_sku:'SKU-A',variant_key:'a'}],suggestions:{a:{MATERIAL:'microfibra'}}});
 assert.equal(variants.values['SKU-A'].MATERIAL,'Microfibra','SKU suggestions use the canonical legal domain value');
+assert.deepEqual(variants.filled,[{sku:'SKU-A',attributeId:'MATERIAL'}],'variant merge reports applied SKU attributes');
 assert.deepEqual(m.unappliedVariantSuggestions({schema:[{attribute_id:'MATERIAL',allow_variations:true,
   domain:['Microfibra'],allow_custom_value:false}],dims:['MATERIAL'],selected:[{variant_key:'a'}],
   options:[{variant_key:'a',internal_sku:'SKU-A'}],suggestions:{a:{MATERIAL:'microfibra'}}}),[],
   'legal canonical values are not reported as unapplied');
+const appliedVariantCounts=m.mergeVariantAttributes({schema:[{attribute_id:'PATTERN_NAME',allow_variations:true,
+  domain:['Rayas'],allow_custom_value:true}],dims:['PATTERN_NAME'],
+  selected:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],
+  suggestions:{a:{PATTERN_NAME:'Rayas'},b:{PATTERN_NAME:'Rayas'}}});
+assert.equal(appliedVariantCounts.filled.length,2,'two accepted SKU suggestions count separately');
+const lockedVariantCounts=m.mergeVariantAttributes({schema:[{attribute_id:'PATTERN_NAME',allow_variations:true,
+  domain:['Rayas'],allow_custom_value:true}],dims:['PATTERN_NAME'],
+  selected:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],
+  existing:{'SKU-A':{PATTERN_NAME:'Rayas'},'SKU-B':{PATTERN_NAME:''}},
+  sources:{'SKU-A':{PATTERN_NAME:'product'},'SKU-B':{PATTERN_NAME:'manual'}},
+  suggestions:{a:{PATTERN_NAME:'Rayas'},b:{PATTERN_NAME:'Rayas'}}});
+assert.deepEqual(lockedVariantCounts.filled,[],'locked or manually cleared SKU values do not count as applied suggestions');
+assert.equal(m.optionalAttributeSummaryText({source:'文本辅助',productCount:1,variantCount:2}),
+  '文本辅助已填商品级属性 1 项、SKU 规格属性 2 项（请核对）');
+assert.equal(m.optionalAttributeSummaryText({source:'文本辅助',productCount:0,variantCount:1,pending:2}),
+  '文本辅助已填商品级属性 0 项、SKU 规格属性 1 项，待补 2 项（请复核）');
 const patternRows={A:{COLOR:'Negro',SIZE:'M',PATTERN_NAME:'Rayas',GTIN:'100'},
   B:{COLOR:'Negro',SIZE:'M',PATTERN_NAME:'Lunares',GTIN:'200'},
   C:{COLOR:'Negro',SIZE:'M',PATTERN_NAME:'Rayas',GTIN:'300'}};
