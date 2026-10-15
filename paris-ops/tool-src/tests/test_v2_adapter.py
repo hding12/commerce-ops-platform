@@ -593,6 +593,23 @@ def test_number_attribute_rejects_non_finite_values():
     assert not ParisV2Adapter._attribute_value_is_valid(boolean, "yes")
 
 
+def test_paris_string_attributes_without_domain_allow_evidence_backed_free_text():
+    free_text = ParisV2Adapter._category_attribute(
+        {"attribute_id": "attr-description", "name": "Descripción", "value_type": "STRING",
+         "domain": None}, allow_variations=False)
+    finite = ParisV2Adapter._category_attribute(
+        {"attribute_id": "attr-color", "name": "Color", "value_type": "LIST",
+         "domain": ["blue"], "value_labels": [{"value_id": "blue", "label": "Azul"}]},
+        allow_variations=True)
+
+    assert free_text.allow_custom_value is True
+    assert free_text.domain is None
+    assert free_text.value_type == "STRING"
+    assert finite.allow_custom_value is False
+    assert finite.domain == ("blue",)
+    assert finite.allow_variations is True
+
+
 def test_get_category_tree_preserves_official_path_and_selectability():
     public = FakePublic()
     public.enqueue("get_categories", _ok({"results": [
@@ -605,6 +622,23 @@ def test_get_category_tree_preserves_official_path_and_selectability():
     assert result.categories[0].is_selectable is False
     assert result.categories[1].is_selectable is True
     assert result.categories[1].path == "Tecnología / Monitores"
+
+
+def test_get_category_tree_accepts_complete_unpaged_results_over_page_size():
+    public = FakePublic()
+    nodes = [
+        {"id": f"cat-{index}", "name": f"Category {index}", "path": f"Root / Category {index}",
+         "isSelectable": index % 2 == 0}
+        for index in range(165)
+    ]
+    public.enqueue("get_categories", _ok({"results": nodes}))
+
+    result = make_adapter(public).get_category_tree(make_account(), FAMILY_ID)
+
+    assert len(result.categories) == 165
+    assert result.categories[-1].category_id == "cat-164"
+    assert result.categories[-1].is_selectable is True
+    assert len(public.calls_named("get_categories")) == 1
 
 
 def test_get_category_tree_flat_projection_keeps_selection_unknown_when_absent():

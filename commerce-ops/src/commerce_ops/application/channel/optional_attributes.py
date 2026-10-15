@@ -265,6 +265,43 @@ def _unsupported_reason(attribute: CategoryAttribute) -> str:
     return "schema_mismatch"
 
 
+_OUTPUT_REPAIR_CODES: Final[frozenset[str]] = frozenset({
+    "invalid_type", "value_not_allowed", "missing_required_field",
+})
+_OUTPUT_REPAIR_PATH: Final[re.Pattern[str]] = re.compile(
+    r"(?:product_attributes|variant_attributes)\[\d{1,4}\]\."
+    r"(?:attribute_id|variant_key|value|evidence_ids|confidence|state|blank_reason)"
+    r"(?:\[\d{1,4}\])?"
+)
+_PARIS_DOMAIN_COMPRESSION_THRESHOLD: Final[int] = 1000
+_PARIS_DOMAIN_CANDIDATE_LIMIT: Final[int] = 64
+
+
+def _safe_output_repair_issues(errors: Sequence[object]) -> tuple[tuple[str, str], ...]:
+    """Expose only bounded, known JSON-schema paths/codes to Paris repair prompts."""
+    if not errors or len(errors) > 12:
+        return ()
+    safe: list[tuple[str, str]] = []
+    for issue in errors:
+        field = getattr(issue, "field", None)
+        code = getattr(issue, "code", None)
+        if (not isinstance(field, str) or _OUTPUT_REPAIR_PATH.fullmatch(field) is None
+                or code not in _OUTPUT_REPAIR_CODES):
+            return ()
+        safe.append((field, code))
+    return tuple(safe)
+
+
+def _checked_ai_run_result(result: object, request: AiRunRequest) -> AiRunResult:
+    if not isinstance(result, AiRunResult):
+        raise ConfigurationError("the ai service returned an invalid result",
+                                 details={"field": "ai", "reason": "invalid_result"})
+    if result.run_id != request.run_id or result.profile.profile_key != request.profile.profile_key:
+        raise ConfigurationError("the ai service returned a mismatched result",
+                                 details={"field": "ai", "reason": "result_mismatch"})
+    return result
+
+
 def _is_decision_attribute(attribute: CategoryAttribute) -> bool:
     if is_decision_or_sensitive_key(attribute.attribute_id):
         return True
@@ -276,7 +313,7 @@ def _is_decision_attribute(attribute: CategoryAttribute) -> bool:
 
 
 def _domain_candidate_metadata(
-    attribute: CategoryAttribute, context: Mapping[str, Any], *, limit: int = 64,
+    attribute: CategoryAttribute, context: Mapping[str, Any], *, limit: int = _PARIS_DOMAIN_CANDIDATE_LIMIT,
 ) -> dict[str, Any] | None:
     """Compress large official domains against safe, existing product/style facts.
 
@@ -286,7 +323,7 @@ def _domain_candidate_metadata(
     labels = attribute.value_labels
     domain = attribute.domain
     if labels is None:
-        if domain is None or len(domain) <= limit:
+        if domain is None or len(domain) <= _PARIS_DOMAIN_COMPRESSION_THRESHOLD:
             return None
         return {
             "complete": False,
@@ -295,7 +332,7 @@ def _domain_candidate_metadata(
             "candidate_ids": list(domain[:limit]),
             "unmatched_fact_tokens": True,
         }
-    if len(labels) <= limit:
+    if len(labels) <= _PARIS_DOMAIN_COMPRESSION_THRESHOLD:
         return None
 
     def words(value: object) -> set[str]:
@@ -1530,7 +1567,8 @@ class ChannelOptionalAttributeService:
                                         if account.channel is Channel.PARIS else ""),
                                   schema=_advisory_output_schema(
                                       product_model_candidates, variant_model_candidates,
-                                      variant_keys))
+                                      variant_keys),
+                                  retry_output_schema_once=(account.channel is Channel.PARIS))
             try:
                 values, blank, variants, variant_blank = parse_advisory_output(
                     result, product_attributes=product_model_candidates,
@@ -1648,8 +1686,9 @@ class ChannelOptionalAttributeService:
         variant_candidates: tuple[CategoryAttribute, ...] = (),
         variant_keys: tuple[str, ...] = (),
         *, prompt: str | None = None, schema: dict[str, Any] | None = None,
+        retry_output_schema_once: bool = False,
     ) -> object:
-        """构造并执行恰一次 AI run；provider 失败转稳定 ``provider_unavailable``。"""
+        """执行一次 AI run；Paris 新路径仅对安全 Schema 错误完整重生成一次。"""
         try:
             request = AiRunRequest(
                 run_id=self._run_id_factory(self._clock()),
@@ -1662,15 +1701,43 @@ class ChannelOptionalAttributeService:
             raise ConfigurationError("failed to build the ai run request",
                                      details={"field": "ai", "reason": "request_invalid"}) from exc
         try:
-            result = self._ai.run(request, timeout_seconds=self._timeout_seconds)
+            result = _checked_ai_run_result(
+                self._ai.run(request, timeout_seconds=self._timeout_seconds), request)
         except CommerceOpsError:
             raise
         except Exception as exc:
             raise ConfigurationError("the ai service failed unexpectedly",
                                      details={"field": "ai", "reason": "ai_run_failed"}) from exc
-        if not isinstance(result, AiRunResult):
-            raise ConfigurationError("the ai service returned an invalid result",
-                                     details={"field": "ai", "reason": "invalid_result"})
+        if result.status is not AiRunStatus.SUCCESS and retry_output_schema_once:
+            repair_issues = _safe_output_repair_issues(result.errors)
+            if repair_issues:
+                repair_prompt = (
+                    request.prompt
+                    + "\n\n格式纠错：上一次输出未通过结构校验。请仅根据本请求中原有的事实、"
+                    "官方 schema 和媒体，重新生成完整的全部商品与 SKU 属性行；不要沿用或假设"
+                    "上次任何一行有效。只修复这些格式问题："
+                    + "; ".join(f"{field} ({code})" for field, code in repair_issues)
+                    + "。置信度只能使用 high、medium 或 none；证据不足时按合同留空。"
+                )
+                try:
+                    repair_run_id = self._run_id_factory(self._clock())
+                    if repair_run_id == request.run_id:
+                        raise ValueError("run id factory did not issue a fresh id")
+                    repair_request = AiRunRequest(
+                        run_id=repair_run_id, profile=request.profile, prompt=repair_prompt,
+                        context=request.context, schema=request.schema, media=request.media,
+                    )
+                    result = _checked_ai_run_result(
+                        self._ai.run(repair_request, timeout_seconds=self._timeout_seconds),
+                        repair_request,
+                    )
+                except CommerceOpsError:
+                    raise
+                except Exception as exc:
+                    raise ConfigurationError(
+                        "failed to build the ai output repair request",
+                        details={"field": "ai", "reason": "request_invalid"},
+                    ) from exc
         if result.status is not AiRunStatus.SUCCESS:
             if any(getattr(issue, "field", None) != "provider" for issue in result.errors):
                 raise _invalid(

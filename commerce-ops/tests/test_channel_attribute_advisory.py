@@ -7,7 +7,7 @@ import hashlib
 import pytest
 
 from commerce_ops.application.contracts import (
-    Capability, InvalidArgumentError, InvalidStateError,
+    Capability, ConfigurationError, InvalidArgumentError, InvalidStateError,
 )
 from commerce_ops.application.channel.adapter import (
     CategoryAttribute, CategoryAttributeValueLabel, AttributeSchemaResult,
@@ -17,7 +17,9 @@ from commerce_ops.application.channel.attribute_advisory import PARIS_ADVISORY_P
 from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeInputSnapshot, _advisory_output_schema, _request_attribute_metadata,
 )
-from commerce_ops.application.ai import AiRunMedia, ProviderTextResponse
+from commerce_ops.application.ai import (
+    AiRunMedia, AiRunResult, ProviderTextResponse, ProviderTransportError,
+)
 from commerce_ops.application.ai.service import AiService
 from test_channel_optional_attributes import (
     Harness, _catalog_attributes, _ctx, _profile, _snapshot, _account, FakeCatalog, FakeInputs,
@@ -126,7 +128,7 @@ class BoundProvider:
 def test_paris_large_enum_metadata_compresses_against_safe_facts_and_reports_incomplete_search():
     labels = tuple(CategoryAttributeValueLabel(f"id-{index}", name) for index, name in enumerate((
         "Marca sin relación", "Alfombra decorativa", "Genérica", "No aplica", "Marca alternativa",
-        *[f"Opción oficial {index}" for index in range(80)],
+        *[f"Opción sin relación {index}" for index in range(2000)],
     )))
     attribute = CategoryAttribute(
         attribute_id="BRAND", name="Marca", value_type="list",
@@ -158,9 +160,18 @@ def test_paris_large_enum_metadata_compresses_against_safe_facts_and_reports_inc
     assert "No aplica" in {item["label"] for item in unmatched["value_labels"]}
     assert "candidate_retrieval_incomplete" in PARIS_ADVISORY_PROMPT
 
+    ordinary = CategoryAttribute(
+        attribute_id="COLOR", value_type="list",
+        domain=tuple(f"color-{index}" for index in range(100)),
+    )
+    ordinary_metadata = _request_attribute_metadata(
+        ordinary, include_required=True, paris=True, product_context={})
+    assert "domain_candidate_search" not in ordinary_metadata
+    assert len(ordinary_metadata["domain"]) == 100
+
     unlabeled = CategoryAttribute(
         attribute_id="CODE", value_type="list",
-        domain=tuple(f"code-{index}" for index in range(100)),
+        domain=tuple(f"code-{index}" for index in range(1005)),
     )
     unlabeled_metadata = _request_attribute_metadata(
         unlabeled, include_required=True, paris=True, product_context={})
@@ -1681,3 +1692,150 @@ def test_bound_missing_hero_falls_back_to_text_but_identity_errors_fail_closed()
         h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
     assert error.value.details["reason"] == "revision_drift"
     assert not any(kind == "text" for kind, _kwargs in drift.calls)
+
+
+def _minimal_advisory_payload(confidence: str) -> str:
+    return json.dumps({
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [{
+            "attribute_id": "COLOR", "value": "", "evidence_ids": [],
+            "confidence": confidence, "state": "blank", "blank_reason": "no_evidence",
+        }],
+        "variant_attributes": [], "conflicts": [],
+    })
+
+
+def test_paris_output_schema_error_gets_one_safe_full_repair_attempt():
+    class RepairingProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            raw = (_minimal_advisory_payload("PRIVATE_SENTINEL") if len(self.calls) == 1
+                   else _minimal_advisory_payload("none"))
+            return ProviderTextResponse(raw_text=raw)
+
+    h = Harness()
+    provider = RepairingProvider()
+    h.service._ai = AiService(provider=provider)
+    attribute = CategoryAttribute("COLOR")
+    schema = _advisory_output_schema((attribute,), (), ())
+    proposal = h.service._run_ai(
+        {"request": {"product_attributes": [{"attribute_id": "COLOR"}]}}, (), (attribute,),
+        prompt="synthetic Paris prompt", schema=schema, retry_output_schema_once=True,
+    )
+
+    assert proposal["product_attributes"][0]["confidence"] == "none"
+    assert len(provider.calls) == 2
+    first, second = provider.calls
+    assert first.run_id != second.run_id
+    assert first.context == second.context
+    assert first.schema == second.schema
+    assert first.media == second.media
+    assert "product_attributes[0].confidence (value_not_allowed)" in second.prompt
+    assert "PRIVATE_SENTINEL" not in second.prompt
+    assert "重新生成完整的全部商品与 SKU 属性行" in second.prompt
+
+
+def test_paris_output_repair_does_not_retry_provider_failures():
+    class FailedProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            raise ProviderTransportError("synthetic transport detail")
+
+    h = Harness()
+    provider = FailedProvider()
+    h.service._ai = AiService(provider=provider)
+    attribute = CategoryAttribute("COLOR")
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service._run_ai(
+            {}, (), (attribute,), schema=_advisory_output_schema((attribute,), (), ()),
+            retry_output_schema_once=True,
+        )
+    assert error.value.details["reason"] == "provider_unavailable"
+    assert len(provider.calls) == 1
+
+
+def test_paris_invalid_repair_remains_fail_closed_after_exactly_one_retry():
+    class InvalidProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            return ProviderTextResponse(raw_text=_minimal_advisory_payload("PRIVATE_SENTINEL"))
+
+    h = Harness()
+    provider = InvalidProvider()
+    h.service._ai = AiService(provider=provider)
+    attribute = CategoryAttribute("COLOR")
+    with pytest.raises(InvalidArgumentError) as error:
+        h.service._run_ai(
+            {}, (), (attribute,), schema=_advisory_output_schema((attribute,), (), ()),
+            retry_output_schema_once=True,
+        )
+    assert error.value.details["reason"] == "model_output_invalid"
+    assert len(provider.calls) == 2
+    assert provider.calls[0].run_id != provider.calls[1].run_id
+    assert "PRIVATE_SENTINEL" not in str(error.value)
+
+
+@pytest.mark.parametrize("mismatch", ["run_id", "profile_key", "result_type"])
+def test_paris_rejects_result_not_bound_to_current_request(mismatch):
+    class MismatchedService:
+        def run(self, request, *, timeout_seconds):
+            if mismatch == "result_type":
+                return {"status": "success"}
+            return AiRunResult(
+                run_id=("wrong-run-id" if mismatch == "run_id" else request.run_id),
+                profile=(_profile(profile_key="other-profile")
+                         if mismatch == "profile_key" else request.profile),
+                status="success",
+                proposal=json.loads(_minimal_advisory_payload("none")),
+            )
+
+    h = Harness()
+    h.service._ai = MismatchedService()
+    attribute = CategoryAttribute("COLOR")
+    with pytest.raises(ConfigurationError) as error:
+        h.service._run_ai(
+            {}, (), (attribute,), schema=_advisory_output_schema((attribute,), (), ()),
+        )
+    assert error.value.details["reason"] == (
+        "invalid_result" if mismatch == "result_type" else "result_mismatch")
+
+
+def test_paris_rejects_mismatched_repair_result_run_id():
+    class InvalidThenWrongRunIdService:
+        def __init__(self):
+            self.calls = []
+            self.first = AiService(provider=type("Provider", (), {
+                "complete": lambda _self, request, *, timeout_seconds:
+                    ProviderTextResponse(raw_text=_minimal_advisory_payload("PRIVATE_SENTINEL"))
+            })())
+
+        def run(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            if len(self.calls) == 1:
+                return self.first.run(request, timeout_seconds=timeout_seconds)
+            return AiRunResult(
+                run_id="wrong-repair-run-id", profile=request.profile, status="success",
+                proposal=json.loads(_minimal_advisory_payload("none")),
+            )
+
+    h = Harness()
+    ai = InvalidThenWrongRunIdService()
+    h.service._ai = ai
+    attribute = CategoryAttribute("COLOR")
+    with pytest.raises(ConfigurationError) as error:
+        h.service._run_ai(
+            {}, (), (attribute,), schema=_advisory_output_schema((attribute,), (), ()),
+            retry_output_schema_once=True,
+        )
+    assert error.value.details["reason"] == "result_mismatch"
+    assert len(ai.calls) == 2
+    assert ai.calls[0].run_id != ai.calls[1].run_id

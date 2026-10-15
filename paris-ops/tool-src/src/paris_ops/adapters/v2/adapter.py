@@ -649,16 +649,49 @@ class ParisV2Adapter:
         )
 
     def get_category_tree(self, account: ChannelAccount, family_id: str) -> CategoryTreeResult:
-        """读取 family 下完整 categories 分页，逐项保留官方 path/isSelectable。"""
+        """读取 family 下完整 categories 列表/分页，保留官方 path/isSelectable。"""
         self._guard_identity(account)
         family_id = clean_identity_token(family_id, field="family_id")
         collected: list[dict[str, Any]] = []
         seen: set[str] = set()
+
+        # The public family categories endpoint may return one complete results
+        # array without paging metadata (including arrays larger than one page).
+        # Treat it as complete, but keep the global bound and duplicate checks.
+        initial = self._call(
+            lambda: self._public().get_categories(
+                family_id, limit=_SCHEMA_PAGE_SIZE, offset=0),
+            method="GET", path=f"/v2/categories/family/{family_id}?limit={_SCHEMA_PAGE_SIZE}&offset=0",
+        )
+        self._channel_failure(initial, not_found_allowed=False)
+        initial_data = initial.data
+        has_paging_field = isinstance(initial_data, dict) and "paging" in initial_data
+        if not has_paging_field:
+            try:
+                complete = category_tree_items(initial_data)
+                if len(complete) > _MAX_SCHEMA_ITEMS:
+                    raise ValueError("category tree exceeds limit")
+                for item in complete:
+                    if item["category_id"] in seen:
+                        raise ValueError("duplicate category id")
+                    seen.add(item["category_id"])
+                    collected.append(item)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_category_tree") from exc
+            if not collected:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="empty_category_tree")
+            return CategoryTreeResult(
+                family_id=family_id, categories=tuple(CategoryTreeNode(**item) for item in collected),
+                retrieved_at=utc_now(),
+            )
+
         total: int | None = None
         offset = 0
-        for _ in range(_MAX_SCHEMA_PAGES):
+        for page_index in range(_MAX_SCHEMA_PAGES):
             result = self._call(
-                lambda offset=offset: self._public().get_categories(family_id, limit=_SCHEMA_PAGE_SIZE, offset=offset),
+                lambda offset=offset, first=initial, page_index=page_index: (
+                    first if page_index == 0 else self._public().get_categories(
+                        family_id, limit=_SCHEMA_PAGE_SIZE, offset=offset)),
                 method="GET", path=f"/v2/categories/family/{family_id}?limit={_SCHEMA_PAGE_SIZE}&offset={offset}",
             )
             self._channel_failure(result, not_found_allowed=False)
@@ -801,11 +834,17 @@ class ParisV2Adapter:
     @staticmethod
     def _category_attribute(item: Mapping[str, Any], *, allow_variations: bool) -> CategoryAttribute:
         labels = item.get("value_labels")
+        value_type = item.get("value_type")
+        domain = tuple(item["domain"]) if item.get("domain") is not None else None
+        free_text_types = {"string", "text", "textarea", "richtext", "rich_text"}
         return CategoryAttribute(
             attribute_id=item["attribute_id"], required=item.get("required"), name=item.get("name"),
-            value_type=item.get("value_type"), domain=tuple(item["domain"]) if item.get("domain") is not None else None,
+            value_type=value_type, domain=domain,
             value_labels=tuple(CategoryAttributeValueLabel(value_id=label["value_id"], label=label["label"]) for label in labels) if labels is not None else None,
             read_only=bool(item.get("read_only", False)),
+            allow_custom_value=(isinstance(value_type, str)
+                                and value_type.casefold() in free_text_types
+                                and domain is None),
             allow_variations=allow_variations,
             value_max_length=item.get("value_max_length"),
         )

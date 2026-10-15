@@ -114,14 +114,22 @@ CONTEXT_TEXT_PROMPT: Final[str] = _context_prompt_base(TEXT_PROMPT) + _CONTEXT_R
 CONTEXT_BOUND_PROMPT: Final[str] = _context_prompt_base(BOUND_PROMPT) + _CONTEXT_RULES
 PARIS_ADVISORY_PROMPT: Final[str] = (
     "\n\nParis 字段补充：request.product_attributes 与 request.variant_attributes 是完整官方可写目标，"
-    "分别表示商品级和 SKU/变体级字段；visual_evidence 的 attribute_id 必须按对应 request 列表查找语义，"
-    "不能仅凭 UUID 猜字段含义。逐项检查所有目标，不因 required 为 false 或 null 而跳过；"
+    "分别表示商品级和 SKU/变体级字段；variant_attributes 中每个 variant_key 与属性构成一个独立目标，"
+    "必须逐 SKU 为每个目标恰好输出一行。visual_evidence 的 attribute_id 必须按对应 request 列表查找"
+    "官方 name、value_type、domain/value_labels 和 scope，不能仅凭 UUID 猜字段含义。"
+    "逐项检查所有目标，不因 required 为 false 或 null 而跳过；"
     "required=true 的字段优先尝试基于商品身份与有范围的正式事实给出建议。若事实明确表明该属性不适用，"
     "且官方 value_labels 对应的 domain 中存在 No、No aplica 或等义选项，可选择该官方值 ID 并标为 medium 待人工复核；"
     "不得把缺少证据解释成不适用。没有适用选项或事实冲突时留空并说明原因。"
+    "context_evidence 与其他合规证据一样可以按 eligible_targets 用于语义判断，即使字段 ID/名称与事实"
+    "没有逐字对应；商品级事实可支持每个适用 SKU，但 SKU 专属事实不得跨 SKU。若 value_type 是 string/text"
+    "且 domain 为 null、allow_custom_value 为 true，可用有证据支持的自由文本。正式事实包含多个尺寸或规格时，"
+    "自由文本应保留每个原值和单位，不得挑第一项、取平均或伪造统一值；若官方类型要求单个数值而事实无法"
+    "唯一映射，应报告 conflicting_evidence，不得报告 no_evidence。"
     "若官方域很大且 domain_candidate_search.complete=false，未列出的值并未被排除；候选检索无词元命中表示检索不足，"
     "不能据此声称商品事实缺失或属性不适用。此时若已列出的官方通用/不适用选项也无事实支持，应以"
-    "candidate_retrieval_incomplete 留空，提示需要扩大官方候选检索。认证、品牌、产地、条码、成分比例与精确测量不得猜测或补造。"
+    "candidate_retrieval_incomplete 留空，表示系统需继续扩大官方候选检索；不要要求用户补充商品事实或自行"
+    "编造未提供的官方 ID。认证、品牌、产地、条码、成分比例与精确测量不得猜测或补造。"
     "所有非空值仍必须引用符合 scope 的证据，并由用户复核；官方字段元数据本身不是商品事实。"
 )
 
