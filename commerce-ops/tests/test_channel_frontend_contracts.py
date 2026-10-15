@@ -96,6 +96,25 @@ _CSS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "css" / "channel.css"
 )
+_SIZE_GUIDANCE_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "channel_size_guidance.js"
+)
+
+
+def _copy_channel_modules(tmp_path: Path) -> Path:
+    """复制被测 ES modules，并把浏览器静态 URL 指向同目录真实模块副本。"""
+    module = tmp_path / "channel.mjs"
+    source = _JS_PATH.read_text(encoding="utf-8")
+    source, replacements = re.subn(
+        r'(["\'])/static/js/channel_size_guidance\.js(?:\?[^"\']*)?\1',
+        '"./channel_size_guidance.mjs"',
+        source,
+    )
+    assert replacements == 1, "channel.js 必须只引用一个尺码引导模块"
+    module.write_text(source, encoding="utf-8")
+    (tmp_path / "channel_size_guidance.mjs").write_bytes(_SIZE_GUIDANCE_JS_PATH.read_bytes())
+    return module
 
 
 def _resolver() -> FixedUserAccessResolver:
@@ -1054,8 +1073,7 @@ def _run_channel_js_facts(tmp_path: Path) -> dict[str, Any]:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node 不可用，跳过 JS 纯函数确定性测试（真实浏览器验收由 Codex 执行）")
-    copy = tmp_path / "channel.mjs"
-    copy.write_bytes(_JS_PATH.read_bytes())
+    _copy_channel_modules(tmp_path)
     driver = tmp_path / "driver.mjs"
     driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
     proc = subprocess.run(
@@ -1128,8 +1146,8 @@ def test_channel_listing_not_found_moderation_dom_contract(tmp_path: Path) -> No
     node = shutil.which("node")
     if node is None:
         pytest.skip("node 不可用，跳过 channel.js DOM 合同（真实浏览器验收由 Codex 执行）")
-    module = tmp_path / "channel.mjs"
-    module.write_text(_JS_PATH.read_text(encoding="utf-8") + "\nexport { renderSnapshot };\n", encoding="utf-8")
+    module = _copy_channel_modules(tmp_path)
+    module.write_text(module.read_text(encoding="utf-8") + "\nexport { renderSnapshot };\n", encoding="utf-8")
     driver = r'''
 import assert from "node:assert/strict";
 class N {
@@ -1219,7 +1237,7 @@ def test_channel_js_plan_save_normalizes_through_plan_draft_body() -> None:
     assert "const raw = collectDraftInput();" in src
     assert "const body = planDraftBody(raw);" in src
     # POST（新建）与 PATCH（恢复草稿）都发送归一化后的 body，而非原始 draft。
-    assert ('const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body });' in src)
+    assert re.search(r'const payload = await apiFetch\(CHANNEL_API\.plans\(\), \{\s*method: "POST", body,', src)
     assert ('const payload = await apiFetch(CHANNEL_API.plan(state.planId), { method: "PATCH", body });' in src)
     assert "body: draft" not in src, "不得把 collectDraftInput 原始输出直接当请求体发送"
 

@@ -40,7 +40,8 @@ async function setup(suggestResponse) {
     else if (String(url).includes("/categories/")) data = {required: true, grids: []};
     else if (String(url).includes("/schema")) data = {supported: true, schema_fingerprint: "fingerprint-1",
       row_fields: [{id: "SIZE", label: "Talla", value_type: "string", required: true},
-        {id: "WIDTH", label: "Ancho", value_type: "number", required: true}], template_attributes: []};
+        {id: "WIDTH", label: "Ancho", value_type: "number", required: true}], template_attributes: [],
+      supported_measure_types: ["BODY_MEASURE", "CLOTHING_MEASURE"]};
     else if (String(url).endsWith("/suggest")) data = suggestResponse;
     else throw new Error(`unexpected request ${url}`);
     return {ok: true, status: 200, json: async () => ({data})};
@@ -93,4 +94,30 @@ test("a late suggestion from the previous product does not replace the current v
   for (let i = 0; i < 6; i++) await sleep();
   assert.equal(host.textContent.includes("OLD"), false);
   assert.equal(next.textContent.includes("OLD"), false);
+});
+
+test("suggestion includes measurement type only after an explicit user choice", async () => {
+  const suggested = {product_key: "product-1", revision_id: "revision-1", category_id: "category-1",
+    schema_fingerprint: "fingerprint-1", supported: true, candidate_fields: [], suggested_measure_type: "body",
+    suggested_rows: [], missing: [], assumptions: [], sources: []};
+  const {host, calls} = await setup(suggested);
+  byText(host, "在本页创建尺码表").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const measureSelect = find(host, node => node.tagName === "SELECT" && node.attrs["aria-label"] === "测量方式");
+  assert.ok(measureSelect);
+  byText(host, "读取商品事实建议").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const unconfirmed = calls.filter(call => call.url.endsWith("/suggest")).at(-1);
+  assert.equal("confirmed_measure_type" in JSON.parse(unconfirmed.options.body), false);
+
+  const explicit = await setup(suggested);
+  byText(explicit.host, "在本页创建尺码表").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const explicitSelect = find(explicit.host, node => node.tagName === "SELECT" && node.attrs["aria-label"] === "测量方式");
+  explicitSelect.value = "CLOTHING_MEASURE";
+  explicitSelect.listeners.change();
+  byText(explicit.host, "读取商品事实建议").click();
+  for (let i = 0; i < 5; i++) await sleep();
+  const confirmed = explicit.calls.filter(call => call.url.endsWith("/suggest")).at(-1);
+  assert.equal(JSON.parse(confirmed.options.body).confirmed_measure_type, "CLOTHING_MEASURE");
 });

@@ -226,6 +226,9 @@ function createController(host, callbacks) {
       const payload = {channel_account_key: ctx.account, product_key: ctx.product,
         expected_revision_id: ctx.revision, category_id: ctx.category,
         template_attributes: state.template, selected_skus: [...ctx.skus]};
+      if (["BODY_MEASURE", "CLOTHING_MEASURE"].includes(state.measureType)) {
+        payload.confirmed_measure_type = state.measureType;
+      }
       if (ctx.evidence?.previewId && ctx.evidence.approvedIds?.length) {
         payload.evidence_preview_id = ctx.evidence.previewId;
         payload.approved_evidence_ids = [...ctx.evidence.approvedIds];
