@@ -224,6 +224,8 @@ PLAN_ACTIONS_PATH: Final[str] = "/plans/{plan_id}/actions"
 MEDIA_ACTIONS_PATH: Final[str] = "/plans/{plan_id}/media/actions"
 #: Submission 动作端点相对路径。
 SUBMISSION_ACTIONS_PATH: Final[str] = "/submissions/{submission_id}/actions"
+DESCRIPTION_PREVIEW_PATH: Final[str] = "/submissions/{submission_id}/description-preview"
+DESCRIPTION_BACKFILL_PATH: Final[str] = "/submissions/{submission_id}/description-backfill"
 #: Job 状态轮询端点相对路径。
 JOB_PATH: Final[str] = "/jobs/{job_id}"
 
@@ -699,6 +701,12 @@ class _SubmissionActionBody(_StrictBody):
     reason: str | None = Field(default=None, max_length=_MAX_REASON)
 
 
+class _DescriptionBackfillBody(_StrictBody):
+    """描述补写仅接受预览返回的 SHA-256，不提供通用渠道字段透传。"""
+
+    expected_description_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$")]
+
+
 _DRAFT_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanDraftBody)
 _CLONE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ClonePlanBody)
 _PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
@@ -710,6 +718,7 @@ _ATTRIBUTE_EVIDENCE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AttributeEvidenceBo
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
 _MEDIA_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaActionBody)
 _SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
+_DESCRIPTION_BACKFILL_ADAPTER: TypeAdapter[Any] = TypeAdapter(_DescriptionBackfillBody)
 
 
 def _parse_body(adapter: TypeAdapter[Any], raw: dict[str, Any]) -> BaseModel:
@@ -2770,6 +2779,58 @@ def _execute_submission_action(
     )
 
 
+def _execute_description_preview(
+    command_service: ChannelCommandProtocol,
+    *,
+    submission_id: str,
+    ctx: ExecutionContext,
+) -> Response:
+    """只通过 Application 描述补齐预览校验成功发布来源及账号归属。"""
+    _require_read(ctx)
+    preview = command_service.preview_description_backfill(
+        ctx, publish_submission_id=submission_id,
+    )
+    to_public = getattr(preview, "to_public", None)
+    if not callable(to_public):
+        raise _invalid_state()
+    public = to_public()
+    if not isinstance(public, Mapping):
+        raise _invalid_state()
+    return _json_data(dict(public))
+
+
+def _execute_description_backfill(
+    command_service: ChannelCommandProtocol,
+    *,
+    submission_id: str,
+    payload: dict[str, Any],
+    ctx: ExecutionContext,
+) -> Response:
+    """窄确认入口：仅接受当前预览哈希，由 Application 执行校验与幂等写入。"""
+    _require_read(ctx)
+    body = _parse_body(_DESCRIPTION_BACKFILL_ADAPTER, payload)
+    if not isinstance(body, _DescriptionBackfillBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+        raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                          Capability.CHANNEL_PUBLISH.value)
+    if not isinstance(ctx.idempotency_key, str) or not ctx.idempotency_key:
+        raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING, _MSG_KEY_REQUIRED)
+    result = command_service.backfill_description(
+        ctx,
+        publish_submission_id=submission_id,
+        expected_description_sha256=body.expected_description_sha256,
+    )
+    submission = getattr(result, "submission", None)
+    job = getattr(result, "job", None)
+    if not isinstance(submission, Submission) or not isinstance(job, Job):
+        raise _invalid_state()
+    return _json_data({
+        "submission": _project_submission(submission),
+        "job": _project_job(job),
+    })
+
+
 def _execute_get_job(
     query_service: ChannelQueryProtocol, *, job_id: str, ctx: ExecutionContext,
 ) -> Response:
@@ -3173,6 +3234,30 @@ def create_channel_router(
             submission_id=_require_submission_id(submission_id), payload=payload, ctx=ctx,
         )
 
+    @router.get(DESCRIPTION_PREVIEW_PATH, name="channel:description_preview")
+    def channel_description_preview(
+        submission_id: str,
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_description_preview(
+            command_service,
+            submission_id=_require_submission_id(submission_id),
+            ctx=ctx,
+        )
+
+    @router.post(DESCRIPTION_BACKFILL_PATH, name="channel:description_backfill")
+    def channel_description_backfill(
+        submission_id: str,
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_description_backfill(
+            command_service,
+            submission_id=_require_submission_id(submission_id),
+            payload=payload,
+            ctx=ctx,
+        )
+
     # ------------------------------------------------------- Job 状态轮询
 
     @router.get(JOB_PATH, name="channel:job")
@@ -3210,6 +3295,8 @@ __all__ = [
     "PLAN_ACTIONS_PATH",
     "MEDIA_ACTIONS_PATH",
     "SUBMISSION_ACTIONS_PATH",
+    "DESCRIPTION_PREVIEW_PATH",
+    "DESCRIPTION_BACKFILL_PATH",
     "JOB_PATH",
     "ChannelQueryProtocol",
     "ChannelCommandProtocol",
