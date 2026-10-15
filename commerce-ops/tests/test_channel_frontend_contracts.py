@@ -1145,8 +1145,40 @@ assert.equal(m.attributeTextMaxLength(schema[4]),32,'official maximum length is 
 assert.equal(m.attributeTextMaxLength({value_max_length:5000}),2000,'UI length limits stay within its existing safety cap');
 assert.equal(m.attributeLabelText({attribute_id:'PATTERN_NAME',name:'Patrón'}),'Patrón PATTERN_NAME（可选）',
   'unknown semantic IDs use the official name and ID');
+assert.equal(m.attributeShortLabel('PATTERN_NAME',{attribute_id:'PATTERN_NAME',name:'Patrón'}),'Patrón PATTERN_NAME',
+  'short variation labels can include the official name while keeping the ID');
 assert.equal(m.attributeUsesEditableText({attribute_id:'COLOR',domain:['rojo'],allow_custom_value:false}),false,
   'closed official enumerations remain restricted');
+
+const variationSchema=[
+  {attribute_id:'COLOR',allow_variations:true,domain:['Rojo','Azul'],allow_custom_value:false},
+  {attribute_id:'SIZE',allow_variations:true,domain:['S','M','L'],allow_custom_value:false},
+  {attribute_id:'COLOR_PRINCIPAL',allow_variations:true,domain:['Rojo'],allow_custom_value:false},
+  {attribute_id:'PATTERN_NAME',allow_variations:true,domain:['Rayas'],allow_custom_value:true},
+  {attribute_id:'MODEL_YEAR',allow_variations:true,domain:['2025'],allow_custom_value:true},
+  {attribute_id:'SIZE_GRID_ROW_ID',allow_variations:true,allow_custom_value:true},
+];
+const variationOptions=[
+  {internal_sku:'SKU-A',variant_key:'rayas-M',dimensions:{color:'rojo',size:'m',color_principal:'ROJO',model_year:'2026',size_grid_row_id:'99:1'}},
+  {internal_sku:'SKU-B',variant_key:'sin-patron-L',dimensions:{color:'Verde',size:'L'}},
+];
+const dimensionPrefill=m.prefillVariantAttributesFromDimensions({schema:variationSchema,
+  dims:variationSchema.map(attr=>attr.attribute_id),selected:options,options:variationOptions});
+assert.deepEqual(dimensionPrefill.values['SKU-A'],{COLOR:'Rojo',SIZE:'M',COLOR_PRINCIPAL:'Rojo',MODEL_YEAR:'2026'},
+  'SKU dimensions canonicalize closed values and permit official custom values without guessing grid row or pattern');
+assert.deepEqual(dimensionPrefill.values['SKU-B'],{SIZE:'L'},
+  'a closed-domain mismatch stays blank while valid SKU dimensions are prefetched');
+assert.deepEqual(dimensionPrefill.sources['SKU-A'],{COLOR:'product',SIZE:'product',COLOR_PRINCIPAL:'product',MODEL_YEAR:'product'},
+  'dimension prefill records 商品库 as the source');
+const protectedPrefill=m.prefillVariantAttributesFromDimensions({schema:variationSchema,
+  dims:variationSchema.map(attr=>attr.attribute_id),selected:options,options:variationOptions,
+  existing:{'SKU-A':{COLOR:'',SIZE:'L',PATTERN_NAME:'Rayas'}},
+  sources:{'SKU-A':{COLOR:'manual',SIZE:'ai',PATTERN_NAME:'ai'}}});
+assert.deepEqual(protectedPrefill.values['SKU-A'],{COLOR:'',SIZE:'L',PATTERN_NAME:'Rayas',COLOR_PRINCIPAL:'Rojo',MODEL_YEAR:'2026'},
+  'manual clear and filled AI values remain protected while missing facts can be prefetched');
+assert.equal(protectedPrefill.sources['SKU-A'].COLOR,'manual');
+assert.equal(protectedPrefill.sources['SKU-A'].SIZE,'ai');
+assert.equal(protectedPrefill.sources['SKU-A'].PATTERN_NAME,'ai');
 
 const merged=m.mergeOptionalAttributes({schema:[schema[0],schema[2],schema[3]],suggestions:{
   MATERIAL:'microfibra',MODEL_YEAR:'2030',MEASURE:'83 cm'}});

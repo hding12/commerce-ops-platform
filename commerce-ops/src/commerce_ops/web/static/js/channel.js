@@ -1691,12 +1691,13 @@ export function attributeLabelText(attr) {
 }
 
 /** 短标签：中文语义 + 官方 ID（用于表格表头 / aria-label）。 */
-export function attributeShortLabel(attributeId) {
-  if (attributeId === "PANTIES_NUMBER_BY_PACK") return "每包件数";
-  const id = String(attributeId == null ? "" : attributeId);
+export function attributeShortLabel(attributeId, attribute = null) {
+  const id = String(attribute?.attribute_id || attributeId || "");
+  if (id === "PANTIES_NUMBER_BY_PACK") return "每包件数";
   if (!id) return "";
   const zh = ({ SIZE_GRID_ID: "尺码表 ID", SIZE_GRID_ROW_ID: "尺码表行 ID" })[id] || ATTRIBUTE_SEMANTIC_ZH[attributeSemantic(id)] || "";
-  return zh ? `${zh} ${id}` : id;
+  const officialName = typeof attribute?.name === "string" ? attribute.name.trim() : "";
+  return zh ? `${zh} ${id}` : officialName ? `${officialName} ${id}` : id;
 }
 
 /** MODEL 的确定性取值计划（纯函数；只计算计划，不写任何值）。
@@ -1937,6 +1938,56 @@ export function packagingAttributeValues({ attributes = {}, sources = {}, unitsP
   values.UNITS_PER_PACK = String(units);
   nextSources.SALE_FORMAT = "packaging";
   nextSources.UNITS_PER_PACK = "packaging";
+  return { values, sources: nextSources };
+}
+
+/** 将 SKU 的正式 dimensions 投影到已选官方变体维度；不从 SKU/variant_key 猜属性。 */
+export function prefillVariantAttributesFromDimensions({
+  schema = [], dims = [], selected = [], options = [], existing = {}, sources = {},
+} = {}) {
+  const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
+  const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
+  const byId = new Map((Array.isArray(schema) ? schema : []).map((attr) => [attr?.attribute_id, attr]));
+  const optionBySku = new Map((Array.isArray(options) ? options : []).map((option) => [option?.internal_sku, option]));
+  const colorIds = new Set(["COLOR", "COLOUR", "COLOR_PRINCIPAL"]);
+  const sizeIds = new Set(["SIZE", "TALLA"]);
+  for (const item of Array.isArray(selected) ? selected : []) {
+    const sku = item?.internal_sku;
+    if (!sku) continue;
+    const option = optionBySku.get(sku);
+    const dimensions = option?.dimensions && typeof option.dimensions === "object" ? option.dimensions : {};
+    const row = values[sku] || (values[sku] = {});
+    const sourceRow = nextSources[sku] || (nextSources[sku] = {});
+    for (const id of Array.isArray(dims) ? dims : []) {
+      const attr = byId.get(id);
+      if (!attr || attr.read_only === true || attr.allow_variations !== true || id === "SIZE_GRID_ROW_ID") continue;
+      const protectedSource = sourceRow[id];
+      const current = typeof row[id] === "string" ? row[id].trim() : "";
+      if (protectedSource === "manual" || protectedSource === "published_listing"
+          || (current && protectedSource !== "product")) continue;
+
+      const upperId = String(id).trim().toUpperCase();
+      const direct = Object.keys(dimensions).find((key) => String(key).trim().toUpperCase() === upperId);
+      const aliases = colorIds.has(upperId) ? ["color"] : sizeIds.has(upperId) ? ["size"] : [];
+      const dimensionKey = direct || aliases.find((key) => Object.prototype.hasOwnProperty.call(dimensions, key));
+      const raw = dimensionKey ? dimensions[dimensionKey] : "";
+      const fact = typeof raw === "string" && !isPlaceholderFact(raw) ? raw.trim() : "";
+      let accepted = "";
+      if (fact) {
+        const domain = Array.isArray(attr.domain) ? attr.domain : [];
+        accepted = domain.length ? (matchDomainValue(domain, fact) || (attributeAllowsCustom(attr) ? fact : "")) : fact;
+      }
+      if (accepted) {
+        row[id] = accepted;
+        sourceRow[id] = "product";
+      } else if (protectedSource === "product") {
+        delete row[id];
+        delete sourceRow[id];
+      }
+    }
+    if (Object.keys(row).length === 0) delete values[sku];
+    if (Object.keys(sourceRow).length === 0) delete nextSources[sku];
+  }
   return { values, sources: nextSources };
 }
 
@@ -7503,6 +7554,18 @@ async function initPlanPage() {
     state.attributes = result.values;
     state.attributeSources = result.sources;
     state.autoAttributes = new Set(result.auto);
+    if (!isParisTarget() && usesSkuAttributes()) {
+      const variation = prefillVariantAttributesFromDimensions({
+        schema: state.categorySchema,
+        dims: state.variationDims,
+        selected: state.selected,
+        options: state.options,
+        existing: state.variationAttributes,
+        sources: state.variationAttributeSources,
+      });
+      state.variationAttributes = variation.values;
+      state.variationAttributeSources = variation.sources;
+    }
     applyPackagingAttributeValues();
     // 显式清空 MODEL 优先于任何自动预填：不从自动集合回填，也不写入商品级值。
     if (state.modelCleared) {
@@ -8583,13 +8646,13 @@ async function initPlanPage() {
       const domain = Array.isArray(attr.domain) && attr.domain.length > 0;
       const box = el("input", {
         type: "checkbox", id: `dim-${id}`, name: "variation_dim", value: id,
-        checked, "data-dim": id, "aria-label": `把 ${attributeShortLabel(id)} 作为变体维度`,
+        checked, "data-dim": id, "aria-label": `把 ${attributeShortLabel(id, attr)} 作为变体维度`,
       });
       const metaText = (attributeRequirement(attr) === "required" ? "必填；" : attributeRequirement(attr) === "conditional" ? "条件必填；" : "可选；")
         + (domain ? (attributeAllowsCustom(attr) ? "可选建议值或自行输入" : "请选择官方值") : "填写西语值");
       const option = el("label", { class: "variation-dim-option" }, [
         box,
-        el("span", { class: "variation-dim-name", text: attributeShortLabel(id) }),
+        el("span", { class: "variation-dim-name", text: attributeShortLabel(id, attr) }),
         el("span", { class: "variation-dim-meta", text: metaText }),
         el("span", { class: "variation-dim-choice", text: checked ? "已作为变体维度" : "作为变体维度" }),
       ]);
@@ -8626,7 +8689,7 @@ async function initPlanPage() {
     const headRow = el("tr", {}, [
       el("th", { scope: "col", text: "内部 SKU" }),
       el("th", { scope: "col", text: "规格" }),
-      ...state.variationDims.map((d) => el("th", { scope: "col", text: attributeShortLabel(d) })),
+      ...state.variationDims.map((d) => el("th", { scope: "col", text: attributeShortLabel(d, byId.get(d)) })),
       ...(gridId ? [el("th", { scope: "col", text: "对应尺码（必填）" })] : []),
     ]);
     head.append(headRow);
@@ -8707,7 +8770,7 @@ async function initPlanPage() {
     const sku = member.internal_sku;
     const row = state.variationAttributes[sku] || {};
     const current = typeof row[dim] === "string" ? row[dim] : "";
-    const label = `SKU ${sku} 的变体属性 ${isParisTarget() ? parisAttributeName(schema) : attributeShortLabel(dim)} 值`;
+    const label = `SKU ${sku} 的变体属性 ${isParisTarget() ? parisAttributeName(schema) : attributeShortLabel(dim, schema)} 值`;
     const chartRow = dim === "SIZE" ? selectedSizeGrid()?.rows.find(item => item.row_id === row.SIZE_GRID_ROW_ID) : null;
     if (chartRow?.size) {
       const holder = el("div", {}, [el("input", {type:"text", value:chartRow.size, readOnly:true,
@@ -8733,6 +8796,7 @@ async function initPlanPage() {
         ...(domain && domain.length ? { list: `variant-domain-${sku}-${dim}` } : {}) });
     }
     let aiReviewLabel = null;
+    let sourceLabel = null;
     control.addEventListener("input", () => {
       const innerRow = state.variationAttributes[sku]
         || (state.variationAttributes[sku] = {});
@@ -8743,6 +8807,7 @@ async function initPlanPage() {
       const reviewRow = state.optionalAi.reviewRequiredVariantAttributes[member.variant_key] || [];
       state.optionalAi.reviewRequiredVariantAttributes[member.variant_key] = reviewRow.filter((item) => item !== dim);
       if (aiReviewLabel) aiReviewLabel.textContent = "人工修改";
+      if (sourceLabel) sourceLabel.textContent = "人工修改";
       if (state.optionalAi.unfilledVariant && state.optionalAi.unfilledVariant[member.variant_key || ""]) {
         delete state.optionalAi.unfilledVariant[member.variant_key || ""][dim];
       }
@@ -8762,6 +8827,9 @@ async function initPlanPage() {
       aiReviewLabel = el("small", { class: "attr-source",
         text: aiAttributeReviewLabel(state.optionalAi.reviewRequiredVariantAttributes?.[member.variant_key]?.includes(dim)) });
       holder.append(aiReviewLabel);
+    } else if (state.variationAttributeSources[sku]?.[dim] === "product" && current.trim()) {
+      sourceLabel = el("small", { class: "attr-source", text: `来源：${ATTRIBUTE_SOURCE_ZH.product}` });
+      holder.append(sourceLabel);
     }
     if (domain && domain.length && editableText) {
       holder.append(el("datalist", { id: `variant-domain-${sku}-${dim}` }, domain.map((value) => el("option", { value }))));
@@ -8793,6 +8861,18 @@ async function initPlanPage() {
     if (!checked && wasDim) state.variationDims = state.variationDims.filter((d) => d !== id);
     if (checked) {
       syncSelectionsFromContent();
+      if (!isParisTarget()) {
+        const variation = prefillVariantAttributesFromDimensions({
+          schema: state.categorySchema,
+          dims: state.variationDims,
+          selected: state.selected,
+          options: state.options,
+          existing: state.variationAttributes,
+          sources: state.variationAttributeSources,
+        });
+        state.variationAttributes = variation.values;
+        state.variationAttributeSources = variation.sources;
+      }
       applyVariantAiSuggestions();
       // 选中为变体维度：不得同时写入商品级 attributes（值由每个 SKU 表格填写）。
       if (typeof state.attributes[id] === "string" && state.attributes[id].trim()) {
