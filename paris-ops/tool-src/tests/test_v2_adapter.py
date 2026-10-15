@@ -812,6 +812,25 @@ def test_publish_v2_schema_is_accepted_and_legacy_seller_sku_is_reconciled():
     assert parse_product_view({"variants": [{"skuSeller": "seller-v2"}]})["variants"][0]["sku"] == "seller-v2"
 
 
+def test_publish_v2_preserves_frozen_variant_quantities_and_identity():
+    public = FakePublic()
+    document = _load_fixture("publish_payload.json")
+    for index, variant in enumerate(document["variants"]):
+        variant["skuSeller"] = variant.pop("sellerSku")
+        variant["quantity"] = index + 2
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok({"id": "1000123", "variants": [
+        {"id": "2000001", "skuSeller": "SKU-1"},
+        {"id": "2000002", "skuSeller": "SKU-2"},
+    ]}))
+    result = make_adapter(public).publish(
+        make_account(), make_listing(), _freeze(document, SCHEMA_PUBLISH_V2))
+    calls = public.calls_named("create_product")
+    assert len(calls) == 1
+    assert calls[0][0][0] == document
+    assert result.external_variant_ids == {"m1": "2000001", "m2": "2000002"}
+
+
 def test_publish_read_back_delay_then_found_is_deterministic():
     public = FakePublic()
     public.enqueue("create_product", _ok({"productId": "1000123"}))
@@ -937,9 +956,11 @@ def test_publish_timeout_is_transport_uncertain():
     public.enqueue("create_product", socket.timeout("timed out"))
     with pytest.raises(ParisTransportError) as excinfo:
         make_adapter(public).publish(
-            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+            make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"), SCHEMA_PUBLISH_V2)
         )
     assert excinfo.value.reason == "timeout"
+
+    assert len(public.calls_named("create_product")) == 1
 
 
 def test_publish_response_parse_failure_maps_unknown_transport():
