@@ -270,6 +270,33 @@ test("first-step reads expose a loading gate only while a request is active", ()
   assert.equal(pending(state)(), false);
 });
 
+test("attribute evidence failure releases wizard navigation when busy state clears", () => {
+  const start = source.indexOf("  function syncAttributeAnalysisBusy()");
+  const end = source.indexOf("\n  function paintSteps()", start);
+  assert.ok(start >= 0 && end > start, "could not locate syncAttributeAnalysisBusy");
+  const previous = { disabled: false };
+  const next = { disabled: false };
+  const state = { step: 2, attributeAnalysisBusy: true, optionalAi: { status: "idle" },
+    attributeEvidence: { status: "loading" }, schemaLoadingFor: "" };
+  const sync = new Function("state", "$", "isAttributeAnalysisBusy", "isFirstStepReadPending",
+    `${source.slice(start, end)}; return syncAttributeAnalysisBusy;`)(
+    state,
+    (id) => ({ "wizard-prev": previous, "wizard-next": next }[id] || null),
+    () => state.attributeAnalysisBusy || state.optionalAi.status === "loading"
+      || state.attributeEvidence.status === "loading" || Boolean(state.schemaLoadingFor),
+    () => false,
+  );
+  sync();
+  assert.equal(previous.disabled, true);
+  assert.equal(next.disabled, true);
+
+  state.attributeAnalysisBusy = false;
+  state.attributeEvidence = { status: "error" };
+  sync();
+  assert.equal(previous.disabled, false);
+  assert.equal(next.disabled, false);
+});
+
 test("published context resolver failure clears loading, keeps progression gated, and allows retry", async () => {
   const state = {
     accountCheckReady: true, productLoaded: true, targetProductKey: "product-a", targetAccountKey: "account-a",

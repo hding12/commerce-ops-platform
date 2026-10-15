@@ -4261,6 +4261,13 @@ async function initPlanPage() {
         ? "AI 正在分析商品属性，发布内容已锁定，请等待…"
         : "正在准备属性证据预览，发布内容已锁定，请等待…";
     }
+    // Evidence-preview failures can return before the next full wizard repaint.
+    // Keep navigation in sync with the released busy state immediately.
+    const prevBtn = $("wizard-prev");
+    const nextBtn = $("wizard-next");
+    if (prevBtn) prevBtn.disabled = busy;
+    if (nextBtn) nextBtn.disabled = (state.step === 2 && busy)
+      || (state.step === 1 && isFirstStepReadPending());
   }
 
   function paintSteps() {
