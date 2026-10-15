@@ -272,19 +272,19 @@
         </div>
 
         <div class="block">
-          <h3 class="block-title">标题与描述（原语言 es-CL；入库 VLM 草稿自动带入）</h3>
+          <h3 class="block-title">标题与描述（es-CL，可核对编辑）</h3>
           <div class="field-group">
             <label class="field-label" for="plan-title-input">标题</label>
             <input id="plan-title-input" type="text" autocomplete="off"
-                   aria-describedby="plan-title-hint plan-title-packaging" />
-            <p id="plan-title-hint" class="hint muted">优先使用入库 VLM 草稿/正式商品字段；本页不通过 VLM 再次生成，你可直接修改后确认。</p>
+                   aria-describedby="plan-title-hint plan-title-packaging plan-copy-status" />
+            <p id="plan-title-hint" class="hint muted">核对面向买家的搜索词与商品事实；AI 草稿可直接编辑。</p>
             <p id="plan-title-packaging" class="packaging-copy-hint" hidden></p>
           </div>
           <div class="field-group">
             <label class="field-label" for="plan-description-input">描述</label>
             <textarea id="plan-description-input" rows="6"
-                      aria-describedby="plan-desc-hint plan-description-packaging"></textarea>
-            <p id="plan-desc-hint" class="hint muted">优先使用入库 VLM 草稿并补齐 SKU 规格；你可直接修改后确认。</p>
+                      aria-describedby="plan-desc-hint plan-description-packaging plan-copy-status"></textarea>
+            <p id="plan-desc-hint" class="hint muted">描述应准确说明商品事实与所选规格；保存前请核对。</p>
             <div id="paris-description-mapping" class="paris-description-mapping" hidden>
               <label class="field-label" for="paris-description-attribute-select">Paris 描述字段</label>
               <select id="paris-description-attribute-select" disabled>
@@ -293,6 +293,11 @@
               <p id="paris-description-status" class="hint muted" role="status" aria-live="polite"></p>
             </div>
             <p id="plan-description-packaging" class="packaging-copy-hint" hidden></p>
+          </div>
+          <div class="listing-copy-assist" aria-label="AI 文案辅助">
+            <button id="plan-copy-optimize" type="button" class="button button-ghost">优化文案建议</button>
+            <div id="plan-copy-status" class="hint muted" role="status" aria-live="polite" aria-atomic="true"></div>
+            <div id="plan-copy-suggestion" class="listing-copy-suggestion" hidden></div>
           </div>
         </div>
         </div>
@@ -422,6 +427,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=attribute-ui-assist-v4"></script>
+  <script type="module" src="/static/js/channel.js?v=listing-copy-ui-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

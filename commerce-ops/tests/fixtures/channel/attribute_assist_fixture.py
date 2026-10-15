@@ -1,6 +1,6 @@
 """属性辅助 UI 合成 fixture（复用渠道浏览器 fixture；仅供真实浏览器验收）。
 
-启动：
+启动（文案响应为固定 fake；不调用模型，不保存文案）：
 
     uv run --project commerce-ops python \\
         commerce-ops/tests/fixtures/channel/attribute_assist_fixture.py --port 8886
@@ -79,7 +79,8 @@ ATTRIBUTE_SCHEMA = [
 ]
 
 
-def build_app(*, port: int = 8886, actor: str = "peter") -> tuple[Any, base.ChannelFixtureComposition]:
+def build_app(*, port: int = 8886, actor: str = "peter",
+              copy_mode: str = "success") -> tuple[Any, base.ChannelFixtureComposition]:
     """构建回环浏览器 App；返回 composition 供调用方关闭临时 SQLite。"""
     base.validate_fixture_environment()
     composition = base.build_fixture_composition()
@@ -127,14 +128,28 @@ def build_app(*, port: int = 8886, actor: str = "peter") -> tuple[Any, base.Chan
                 "prompt_revision": "fake-attribute-assist-v1",
                 "fixture_notice": "合成 fake AI 响应；未调用模型服务。",
             }})
+        if request.method == "POST" and path == "/api/v1/channel/ai/listing-copy":
+            payload = await request.json()
+            if copy_mode == "failure":
+                return JSONResponse({"error": {"code": "fixture_unavailable",
+                    "message": "Fixture fake listing-copy failure; no provider was called."}}, status_code=503)
+            return JSONResponse({"data": {
+                "title": "Calzas deportivas de prueba por SKU",
+                "description": "Descripción sintética para verificar la propuesta editable; no describe datos reales.",
+                "source_revision_id": payload.get("source_revision_id", ""),
+                "packaging_id": payload.get("packaging_id"),
+                "packaging_version": payload.get("packaging_version"),
+                "warnings": ["Fixture: respuesta AI sintética; no llama al proveedor ni guarda cambios."],
+            }})
         return await call_next(request)
 
     return base.demo_identity_app(app, actor=actor), composition
 
 
-def run(*, host: str = "127.0.0.1", port: int = 8886, actor: str = "peter") -> None:
+def run(*, host: str = "127.0.0.1", port: int = 8886, actor: str = "peter",
+        copy_mode: str = "success") -> None:
     host = base.validate_loopback_host(host)
-    app, composition = build_app(port=port, actor=actor)
+    app, composition = build_app(port=port, actor=actor, copy_mode=copy_mode)
     import uvicorn
 
     try:
@@ -148,9 +163,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1", choices=sorted(base.LOOPBACK_HOSTS))
     parser.add_argument("--port", type=int, default=8886)
     parser.add_argument("--actor", default="peter", choices=sorted(base.DEMO_USERS))
+    parser.add_argument("--copy-mode", default="success", choices=("success", "failure"),
+                        help="listing-copy 固定合成响应模式；success/failure 均为 fake")
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run(host=args.host, port=args.port, actor=args.actor)
+    run(host=args.host, port=args.port, actor=args.actor, copy_mode=args.copy_mode)

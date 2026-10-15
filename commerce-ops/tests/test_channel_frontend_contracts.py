@@ -1506,8 +1506,8 @@ def test_channel_js_plan_save_normalizes_through_plan_draft_body() -> None:
     assert "body: draft" not in src, "不得把 collectDraftInput 原始输出直接当请求体发送"
 
 
-def test_plan_wizard_no_ai_for_title_or_description() -> None:
-    """Codex 冻结决策：VLM 只辅助类目搜索词；标题/描述不提供任何 VLM 触发。"""
+def test_plan_wizard_offers_listing_copy_assist_without_vlm_warning() -> None:
+    """类目搜索词与文案辅助分开；文案仅基于正式事实给可编辑草稿。"""
     app = build_app()
     for user in ("bob", "peter"):
         with client_for(app, user) as client:
@@ -1517,10 +1517,12 @@ def test_plan_wizard_no_ai_for_title_or_description() -> None:
                 assert 'id="content-ai-description"' not in text
                 assert "VLM 建议标题" not in text
                 assert "VLM 建议描述" not in text
-                # 仅剩类目搜索词的 VLM 入口与明确的「不通过 VLM」说明
+                # 类目搜索词仍可辅助；文案入口单独说明，不显示已过时的禁用提示。
                 assert 'id="category-ai-suggest"' in text
                 assert "补充搜索词建议" in text
-                assert "不通过 VLM" in text
+                assert 'id="plan-copy-optimize"' in text
+                assert "AI 草稿可直接编辑" in text
+                assert "不通过 VLM" not in text
 
 
 def test_channel_js_ai_only_category_search_term() -> None:

@@ -237,6 +237,14 @@ input:disabled, textarea:disabled, select:disabled { opacity: 0.6; cursor: not-a
 .notice-readonly { border-left: 4px solid var(--warn); }
 .notice p { margin: 0; }
 
+/* 渠道文案建议：复用页面已有 spinner，保持状态轻量且可见。 */
+.listing-copy-assist { display: grid; justify-items: start; gap: var(--space-1); }
+.listing-copy-assist[aria-busy="true"] { color: var(--muted); }
+.listing-copy-spinner { display: inline-block; width: 1rem; height: 1rem; border-width: 2px; vertical-align: middle; margin-right: .4rem; }
+.listing-copy-suggestion { max-width: 48rem; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.listing-copy-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.listing-copy-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+
 /* 页脚 */
 .site-footer {
   border-top: 1px solid var(--border);

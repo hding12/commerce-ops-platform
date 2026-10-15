@@ -133,7 +133,7 @@
  *         Publisher/Admin 显示确认发布/重提/取消（后端 Capability 仍为权威）。
  *   - 角色/能力取自 base.html meta（app-can-write / app-can-publish / app-role）；
  *     VLM 只辅助类目搜索词（kind=category_search_term）且建议只可被用户采纳；标题/描述
- *     等发布内容来自正式商品数据与用户编辑，不经 VLM；正式 category_id / 价格 / 数量 /
+ *     可用独立事实型 listing-copy 建议并由用户核对编辑；正式 category_id / 价格 / 数量 /
  *     发布决定一律由用户决定。
  *   - 写请求串行单飞、带每次用户意图唯一 Idempotency-Key 与 X-CSRF-Token；提交中明确
  *     提示并禁用按钮，防重复提交；不展示 secret 或原始响应（错误只走白名单中文映射 +
@@ -180,6 +180,7 @@ export const CHANNEL_API = {
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
   categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`,
   optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
+  listingCopy: () => `/api/v1/channel/ai/listing-copy`,
   attributeEvidencePreview: () => `/api/v1/channel/ai/attribute-evidence-preview`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
   plans: () => `/api/v1/channel/plans`,
@@ -191,6 +192,65 @@ export const CHANNEL_API = {
     `/api/v1/channel/submissions/${encodeURIComponent(submissionId)}/actions`,
   job: (jobId) => `/api/v1/channel/jobs/${encodeURIComponent(jobId)}`,
 };
+
+export function listingCopyRequestBody({ channel_account_key, product_key, source_revision_id,
+  category_id, packaging_id = null, packaging_version = null, variant_keys = [] } = {}) {
+  for (const [label, value] of Object.entries({ channel_account_key, product_key, source_revision_id, category_id })) {
+    if (!isOpaqueToken(value)) throw new Error(`${label} 格式不正确`);
+  }
+  if (packaging_id != null && !isOpaqueToken(packaging_id)) throw new Error("packaging_id 格式不正确");
+  if (packaging_version != null && (!Number.isInteger(packaging_version) || packaging_version < 1)) {
+    throw new Error("packaging_version 格式不正确");
+  }
+  if (!Array.isArray(variant_keys) || variant_keys.some((key) => !isOpaqueToken(key))) {
+    throw new Error("variant_keys 格式不正确");
+  }
+  return { channel_account_key, product_key, source_revision_id, category_id,
+    packaging_id, packaging_version, variant_keys: [...new Set(variant_keys)] };
+}
+
+export function listingCopyContextKey(context = {}) {
+  const variants = Array.isArray(context.variant_keys) ? [...new Set(context.variant_keys)].sort() : [];
+  return JSON.stringify([context.channel_account_key || "", context.product_key || "",
+    context.source_revision_id || "", context.category_id || "", context.packaging_id || null,
+    context.packaging_version ?? null, variants]);
+}
+
+export function listingCopyAutoEligible({ newPlan = false, categoryReady = false, historyReady = false,
+  historyReused = false, manuallyEdited = false, attempted = false } = {}) {
+  return newPlan && categoryReady && historyReady && !historyReused && !manuallyEdited && !attempted;
+}
+
+export function listingCopyResponseIsCurrent({ requestedContext, currentContext, requestedEditVersion,
+  currentEditVersion } = {}) {
+  return requestedContext === currentContext && requestedEditVersion === currentEditVersion;
+}
+
+export function listingCopyAutomaticApplyAllowed({ requestedContext, currentContext, requestedEditVersion,
+  currentEditVersion, manuallyEdited = false } = {}) {
+  return !manuallyEdited && listingCopyResponseIsCurrent({ requestedContext, currentContext,
+    requestedEditVersion, currentEditVersion });
+}
+
+export function listingCopyResultOf(value, context) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || typeof value.title !== "string" || !value.title.trim()
+      || typeof value.description !== "string"
+      || value.source_revision_id !== context.source_revision_id
+      || (value.packaging_id ?? null) !== (context.packaging_id ?? null)
+      || (value.packaging_version ?? null) !== (context.packaging_version ?? null)) {
+    throw new Error("AI 文案响应与当前商品或包装不匹配，请重新生成");
+  }
+  return {
+    title: value.title,
+    description: value.description,
+    source_revision_id: value.source_revision_id,
+    packaging_id: value.packaging_id ?? null,
+    packaging_version: value.packaging_version ?? null,
+    warnings: Array.isArray(value.warnings)
+      ? value.warnings.filter((warning) => typeof warning === "string").slice(0, 8).map((warning) => warning.slice(0, 500)) : [],
+  };
+}
 
 //: S4 媒体只读端点（主图版本 / 商品工作区；与 media.js 同路径）。
 export const MEDIA_API = {
@@ -3832,6 +3892,8 @@ async function initPlanPage() {
     publishContextFailed: false,
     productLoading: false,
     contentEditVersion: 0,
+    listingCopy: { status: "idle", request: 0, context: "", autoAttemptContext: "", error: "",
+      suggestion: null, warnings: [], manuallyEdited: false, inputDisabledSnapshot: null },
     pendingGridRestore: false,
     sizeGuidanceCreateKey: "",
     sizeGuidancePendingBody: "",
@@ -4249,7 +4311,7 @@ async function initPlanPage() {
     paintSteps();
     syncCategorySearchControls();
     if (state.parisVariantStatus === "success" && state.loadedCategoryId === state.category?.category_id
-        && state.step === 2) void requestOptionalAttributes();
+        && state.step === 2) void startOptionalAttributeAnalysis();
   }
 
   async function selectParisFamily(candidate) {
@@ -4497,6 +4559,10 @@ async function initPlanPage() {
     noticeNode.className = "notice" + (kind ? ` notice-${kind}` : "");
   }
 
+  function isListingCopyBusy() {
+    return state.listingCopy.status === "loading";
+  }
+
   function isAttributeAnalysisBusy() {
     return state.attributeAnalysisBusy === true || state.optionalAi.status === "loading"
       || state.attributeEvidence.status === "loading" || Boolean(state.schemaLoadingFor);
@@ -4523,8 +4589,9 @@ async function initPlanPage() {
     // Keep navigation in sync with the released busy state immediately.
     const prevBtn = $("wizard-prev");
     const nextBtn = $("wizard-next");
-    if (prevBtn) prevBtn.disabled = busy;
-    if (nextBtn) nextBtn.disabled = (state.step === 2 && busy)
+    if (prevBtn) prevBtn.disabled = busy || isListingCopyBusy();
+    if (nextBtn) nextBtn.disabled = ((state.step === 1 || state.step === 2)
+      && (busy || isListingCopyBusy()))
       || (state.step === 1 && isFirstStepReadPending());
   }
 
@@ -4541,8 +4608,9 @@ async function initPlanPage() {
     const attributeBusy = isAttributeAnalysisBusy();
     prevBtn.hidden = state.step === 1;
     nextBtn.hidden = state.step === 4;
-    prevBtn.disabled = attributeBusy;
-    nextBtn.disabled = (state.step === 2 && attributeBusy)
+    prevBtn.disabled = attributeBusy || isListingCopyBusy();
+    nextBtn.disabled = ((state.step === 1 || state.step === 2)
+      && (attributeBusy || isListingCopyBusy()))
       || (state.step === 1 && isFirstStepReadPending());
     for (const pane of document.querySelectorAll(".wizard-pane")) {
       pane.hidden = pane.dataset.wizardPane !== String(state.step);
@@ -4566,7 +4634,7 @@ async function initPlanPage() {
   }
 
   function gotoStep(step) {
-    if (isAttributeAnalysisBusy()) return;
+    if (isAttributeAnalysisBusy() || isListingCopyBusy()) return;
     const previousStep = state.step;
     state.step = step;
     if (previousStep === 2 && step !== 2) suspendOptionalAi();
@@ -4575,21 +4643,25 @@ async function initPlanPage() {
     if (step === 2) {
       ensureContentPainted();
       // VLM 建议在后台运行，不阻塞导航或人工填写。
-      if (state.categorySchema.length > 0) void requestOptionalAttributes();
+      if (state.categorySchema.length > 0) void startOptionalAttributeAnalysis();
     }
     paintSteps();
+    if (step === 2) void maybeAutoGenerateListingCopy();
     document.querySelector(".wizard-pane").scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
   function bindStepNav() {
     $("plan-title-input")?.addEventListener("input", () => {
       state.contentEditVersion++;
+      state.listingCopy.manuallyEdited = true;
       refreshPackagingTextPreview();
     });
     $("plan-description-input")?.addEventListener("input", () => {
       state.contentEditVersion++;
+      state.listingCopy.manuallyEdited = true;
       refreshPackagingTextPreview();
     });
+    $("plan-copy-optimize")?.addEventListener("click", () => { void requestListingCopy({ manual: true }); });
     $("wizard-prev").addEventListener("click", () => {
       if (state.confirmed) return;
       if (state.inFlight) return; // 保存期间禁止切换步骤
@@ -4599,7 +4671,7 @@ async function initPlanPage() {
     $("wizard-next").addEventListener("click", async () => {
       if (state.confirmed) return;
       if (state.inFlight) return; // 保存期间禁止重复操作
-      if (isAttributeAnalysisBusy()) return;
+      if (isAttributeAnalysisBusy() || isListingCopyBusy()) return;
       // 默认勾选也必须在校验前收集，不能依赖用户触发 change。
       if (state.step === 2) syncSelectionsFromContent();
       const issue = currentStepIssue();
@@ -4760,6 +4832,7 @@ async function initPlanPage() {
       }
       select.value = selectedSource?.plan?.plan_id || "";
       select.addEventListener("change", () => {
+        invalidateListingCopyForContentSourceChange();
         state.publishingSourceId = select.value;
         state.publishingSourceExplicit = true;
         const contextRequest = ++publishingContextRequest;
@@ -5260,6 +5333,7 @@ async function initPlanPage() {
     if (Array.isArray(state.categorySchema) && state.categorySchema.length) autoFillAttributesFromProduct();
     if (state.step === 2) paintCategoryAttributes($("category-attributes"));
     paintContent();
+    invalidateStaleListingCopy();
     if (state.step >= 3) syncStep3Rows();
     if (state.step === 4) paintStep4();
     refreshPackagingTextPreview();
@@ -5278,6 +5352,7 @@ async function initPlanPage() {
     invalidateOptionalAi();
     clearPublishedPrefill();
     applyPackagingSelection(packaging);
+    invalidateStaleListingCopy();
     const sources = publishedSources();
     if (state.publishingSourceExplicit
         && !sources.some((source) => source.plan.plan_id === state.publishingSourceId)) {
@@ -5295,7 +5370,8 @@ async function initPlanPage() {
     if (!state.publishContextReady && state.accountCheckReady && state.productLoaded) {
       void loadPublishedContextForSelection(productSelectionRequest, { reuseContext: !!state.publishContext });
     } else if (source) Promise.resolve(applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest))
-      .then(refreshPackagingTextPreview, refreshPackagingTextPreview);
+      .then(() => { refreshPackagingTextPreview(); void maybeAutoGenerateListingCopy(); }, refreshPackagingTextPreview);
+    else void maybeAutoGenerateListingCopy();
     setNotice(packaging
       ? packaging.kind === "fixed_bundle"
         ? `已切换为固定组合（每套 ${packaging.units_per_sale} 件）：售价与图片预览已清空，请手工填写每套售价和销售套数。`
@@ -5316,6 +5392,7 @@ async function initPlanPage() {
     invalidateCategorySearch();
     clearCategoryCandidates();
     invalidateOptionalAi();
+    resetListingCopyForNewTarget();
     state.selected = [];
     memberSelectionInitialized = false;
     state.category = null;
@@ -5483,6 +5560,7 @@ async function initPlanPage() {
     paintPublishedContext();
     paintPackagingCards();
     paintSteps();
+    void maybeAutoGenerateListingCopy();
     return true;
   }
 
@@ -5616,6 +5694,7 @@ async function initPlanPage() {
       invalidateCategorySuggestion();
       clearCategoryCandidates();
       state.targetProductKey = ""; state.productLoaded = false; state.targetRevision = "";
+      resetListingCopyForNewTarget();
       state.productLoading = false; state.publishContextLoading = false; state.pendingGridRestore = false;
       state.workspace = null; state.options = []; state.heroes = []; state.heroRef = "";
       state.packagings = []; state.packagingId = null; state.packagingVersion = null;
@@ -5644,6 +5723,7 @@ async function initPlanPage() {
     const catalogItem = (state.catalogItems || [])
       .find((p) => p.product_key === productKey) || {};
     state.targetProductKey = productKey;
+    resetListingCopyForNewTarget();
     state.publishContext = null;
     state.publishContextReady = false;
     state.publishContextLoading = false;
@@ -5758,6 +5838,295 @@ async function initPlanPage() {
     paintHeroSelect();
     paintMembersTable();
     paintPackagingCards();
+    paintListingCopyAssist();
+  }
+
+  function listingCopyContextBody() {
+    const variantKeys = isFixedBundle() ? [] : state.selected
+      .map((member) => member.variant_key).filter((key) => typeof key === "string" && key.trim());
+    return listingCopyRequestBody({
+      channel_account_key: state.targetAccountKey,
+      product_key: state.targetProductKey,
+      source_revision_id: state.targetRevision,
+      category_id: state.category?.category_id || "",
+      packaging_id: state.packagingId || null,
+      packaging_version: state.packagingVersion ?? null,
+      variant_keys: variantKeys,
+    });
+  }
+
+  function listingCopyCategoryReady() {
+    return Boolean(state.category?.category_id
+      && state.loadedCategoryId === state.category.category_id
+      && !state.schemaLoadingFor
+      && (!isParisTarget() || state.parisVariantStatus === "success"));
+  }
+
+  function listingCopyHistoryPending() {
+    return !state.planView && state.mode === "new" && Boolean(state.targetAccountKey && state.targetProductKey)
+      && !state.publishContextReady && !state.publishContextFailed;
+  }
+
+  function startOptionalAttributeAnalysis(options = {}) {
+    return requestOptionalAttributes(options).finally(() => {
+      void maybeAutoGenerateListingCopy();
+    });
+  }
+
+  function historicalCopyReused() {
+    if (state.publishingSourceId) return true;
+    return Boolean(state.historicalPrefill
+      && (state.historicalPrefill.title || state.historicalPrefill.description));
+  }
+
+  function releaseListingCopyInputLock() {
+    const snapshot = state.listingCopy.inputDisabledSnapshot;
+    if (!snapshot) return;
+    const title = $("plan-title-input");
+    const description = $("plan-description-input");
+    if (title) title.disabled = snapshot.title;
+    if (description) description.disabled = snapshot.description;
+    const sourceSelect = $("plan-published-source-select");
+    if (sourceSelect) sourceSelect.disabled = snapshot.source;
+    state.listingCopy.inputDisabledSnapshot = null;
+  }
+
+  function paintListingCopyAssist() {
+    const buttonNode = $("plan-copy-optimize");
+    const statusNode = $("plan-copy-status");
+    const suggestionNode = $("plan-copy-suggestion");
+    if (!buttonNode || !statusNode || !suggestionNode) return;
+    const editable = caps.canWrite && !state.confirmed
+      && (!state.planView || state.planView.status === "draft");
+    buttonNode.disabled = !editable || !listingCopyCategoryReady() || listingCopyHistoryPending()
+      || isListingCopyBusy() || isAttributeAnalysisBusy();
+    buttonNode.textContent = state.listingCopy.status === "error" ? "重试文案建议" : "优化文案建议";
+    buttonNode.setAttribute("aria-label", isListingCopyBusy() ? "正在生成文案建议" : "优化标题与描述建议");
+    const title = $("plan-title-input");
+    const description = $("plan-description-input");
+    if (isListingCopyBusy() && !state.listingCopy.inputDisabledSnapshot) {
+      state.listingCopy.inputDisabledSnapshot = {
+        title: title?.disabled || false, description: description?.disabled || false,
+        source: $("plan-published-source-select")?.disabled || false,
+      };
+      if (title) title.disabled = true;
+      if (description) description.disabled = true;
+      const sourceSelect = $("plan-published-source-select");
+      if (sourceSelect) sourceSelect.disabled = true;
+    } else if (!isListingCopyBusy()) releaseListingCopyInputLock();
+    const statusText = isListingCopyBusy()
+      ? "正在根据商品事实、类目和所选 SKU 生成文案…标题与描述暂不可编辑。"
+      : state.listingCopy.error || (state.listingCopy.status === "success"
+        ? state.listingCopy.suggestion
+          ? "AI 建议已生成；先核对，再选择是否应用，不会自动替换现有文案。"
+          : state.listingCopy.applied ? "来源：AI 草稿 · 请核对后保存。" : "文案建议已处理。"
+        : listingCopyHistoryPending()
+          ? "正在读取历史文案，完成后可生成建议；按当前销售包装生成，未选包装时按单件。"
+          : "按当前销售包装生成；未选包装时按单件。仅提供 AI 草稿，不会自动保存或发布；历史文案优先保留。");
+    statusNode.className = `hint ${state.listingCopy.status === "error" ? "attr-unfilled" : "muted"}`;
+    statusNode.replaceChildren();
+    if (isListingCopyBusy()) {
+      statusNode.append(el("span", { class: "attribute-analysis-spinner listing-copy-spinner", "aria-hidden": "true" }));
+    }
+    statusNode.append(document.createTextNode(statusText));
+    if (state.listingCopy.warnings.length) {
+      const warnings = el("ul", { class: "listing-copy-warnings" }, state.listingCopy.warnings.map((warning) => el("li", { text: warning })));
+      statusNode.append(warnings);
+    }
+    suggestionNode.replaceChildren();
+    suggestionNode.hidden = !state.listingCopy.suggestion;
+    if (state.listingCopy.suggestion) {
+      const suggestion = state.listingCopy.suggestion;
+      suggestionNode.append(el("p", { class: "hint", text: "建议标题" }),
+        el("p", { class: "listing-copy-preview", text: suggestion.title }),
+        el("p", { class: "hint", text: "建议描述" }),
+        el("p", { class: "listing-copy-preview", text: suggestion.description }));
+      const actions = el("div", { class: "listing-copy-actions" });
+      actions.append(button("应用 AI 草稿", "button button-primary button-small", () => applyListingCopySuggestion()),
+        button("保留当前文案", "button button-ghost button-small", () => {
+          state.listingCopy.suggestion = null;
+          state.listingCopy.error = "";
+          paintListingCopyAssist();
+        }));
+      suggestionNode.append(actions);
+    }
+    const group = buttonNode.closest(".listing-copy-assist");
+    if (group) {
+      if (isListingCopyBusy()) group.setAttribute("aria-busy", "true");
+      else group.removeAttribute("aria-busy");
+    }
+  }
+
+  function invalidateStaleListingCopy() {
+    if (!state.listingCopy.context) return;
+    let currentContext;
+    try { currentContext = listingCopyContextKey(listingCopyContextBody()); } catch { currentContext = ""; }
+    if (currentContext === state.listingCopy.context) return;
+    if (!isListingCopyBusy() && !state.listingCopy.suggestion) return;
+    state.listingCopy.request++;
+    state.listingCopy.status = "idle";
+    state.listingCopy.suggestion = null;
+    state.listingCopy.error = "商品、包装或 SKU 选择已变化；旧建议已丢弃，现有文案保留。可重新生成。";
+    releaseListingCopyInputLock();
+    paintListingCopyAssist();
+    const next = $("wizard-next");
+    if (next && state.step === 2) next.disabled = isAttributeAnalysisBusy();
+  }
+
+  function invalidateListingCopyForContentSourceChange() {
+    if (!isListingCopyBusy() && !state.listingCopy.suggestion) return;
+    state.listingCopy.request++;
+    state.listingCopy.status = "idle";
+    state.listingCopy.suggestion = null;
+    state.listingCopy.error = "历史文案来源已变化；旧建议已丢弃，当前内容保留。可重新生成。";
+    releaseListingCopyInputLock();
+    paintListingCopyAssist();
+    paintSteps();
+  }
+
+  function resetListingCopyForNewTarget() {
+    state.listingCopy.request++;
+    state.listingCopy.status = "idle";
+    state.listingCopy.context = "";
+    state.listingCopy.autoAttemptContext = "";
+    state.listingCopy.error = "";
+    state.listingCopy.suggestion = null;
+    state.listingCopy.warnings = [];
+    state.listingCopy.applied = false;
+    state.listingCopy.manuallyEdited = false;
+    releaseListingCopyInputLock();
+    paintListingCopyAssist();
+  }
+
+  function applyListingCopySuggestion() {
+    const suggestion = state.listingCopy.suggestion;
+    if (!suggestion || isListingCopyBusy()) return;
+    let currentContext = "";
+    try { currentContext = listingCopyContextKey(listingCopyContextBody()); } catch { /* stale context */ }
+    if (!listingCopyResponseIsCurrent({ requestedContext: suggestion.context,
+      currentContext, requestedEditVersion: suggestion.editVersion,
+      currentEditVersion: state.contentEditVersion })) {
+      state.listingCopy.suggestion = null;
+      state.listingCopy.status = "idle";
+      state.listingCopy.error = "商品、包装、类目、SKU 或文案已变化；旧建议已丢弃，当前文案保留。可重新生成。";
+      paintListingCopyAssist();
+      return;
+    }
+    const title = $("plan-title-input");
+    const description = $("plan-description-input");
+    if (!title || !description || state.confirmed || state.inFlight) return;
+    title.value = suggestion.title;
+    description.value = suggestion.description;
+    state.title = suggestion.title;
+    state.description = suggestion.description;
+    state.contentEditVersion++;
+    state.listingCopy.suggestion = null;
+    state.listingCopy.applied = true;
+    state.listingCopy.error = "";
+    refreshPackagingTextPreview();
+    paintListingCopyAssist();
+  }
+
+  function maybeAutoGenerateListingCopy() {
+    let context;
+    try { context = listingCopyContextBody(); } catch { return false; }
+    const contextKey = listingCopyContextKey(context);
+    const historyReady = state.publishContextReady && !state.publishContextFailed
+      && state.publishContext?.unavailable !== true;
+    const eligible = listingCopyAutoEligible({
+      newPlan: !state.planView && state.mode === "new",
+      categoryReady: listingCopyCategoryReady() && state.step === 2,
+      historyReady,
+      historyReused: historicalCopyReused(),
+      manuallyEdited: state.listingCopy.manuallyEdited,
+      attempted: state.listingCopy.autoAttemptContext === contextKey,
+    });
+    if (!eligible || isListingCopyBusy() || isAttributeAnalysisBusy()) return false;
+    state.listingCopy.autoAttemptContext = contextKey;
+    return requestListingCopy({ automatic: true, context });
+  }
+
+  async function requestListingCopy({ manual = false, automatic = false, context = null } = {}) {
+    if (!manual && !automatic) return false;
+    if (isListingCopyBusy() || isAttributeAnalysisBusy() || !listingCopyCategoryReady() || listingCopyHistoryPending()
+        || !caps.canWrite || state.confirmed || state.inFlight
+        || (state.planView && state.planView.status !== "draft")) return false;
+    let requestContext;
+    try { requestContext = context || listingCopyContextBody(); }
+    catch (err) {
+      state.listingCopy.status = "error";
+      state.listingCopy.error = err?.message || "文案建议所需商品信息不完整。";
+      paintListingCopyAssist();
+      return false;
+    }
+    const contextKey = listingCopyContextKey(requestContext);
+    const requestId = ++state.listingCopy.request;
+    const editVersion = state.contentEditVersion;
+    state.listingCopy.context = contextKey;
+    state.listingCopy.status = "loading";
+    state.listingCopy.error = "";
+    state.listingCopy.suggestion = null;
+    state.listingCopy.warnings = [];
+    state.listingCopy.applied = false;
+    paintListingCopyAssist();
+    paintSteps();
+    try {
+      const response = await apiFetch(CHANNEL_API.listingCopy(), { method: "POST", body: requestContext });
+      if (requestId !== state.listingCopy.request) return false;
+      const currentContext = listingCopyContextKey(listingCopyContextBody());
+      if (!listingCopyResponseIsCurrent({ requestedContext: contextKey, currentContext,
+        requestedEditVersion: editVersion, currentEditVersion: state.contentEditVersion })) {
+        state.listingCopy.status = "idle";
+        state.listingCopy.error = "商品、包装、类目或文案已变化；旧建议已丢弃，现有文案保留。可重新生成。";
+        releaseListingCopyInputLock();
+        paintListingCopyAssist();
+        paintSteps();
+        return false;
+      }
+      const payload = requireObject(response, "AI 文案");
+      const result = listingCopyResultOf(payload, requestContext);
+      state.listingCopy.warnings = result.warnings;
+      if (automatic) {
+        const title = $("plan-title-input");
+        const description = $("plan-description-input");
+        const currentRequestContext = listingCopyContextKey(listingCopyContextBody());
+        if (!title || !description || !listingCopyAutomaticApplyAllowed({
+          requestedContext: contextKey, currentContext: currentRequestContext,
+          requestedEditVersion: editVersion, currentEditVersion: state.contentEditVersion,
+          manuallyEdited: state.listingCopy.manuallyEdited,
+        })) {
+          state.listingCopy.status = "idle";
+          state.listingCopy.error = "文案已人工修改，AI 结果已丢弃并保留当前内容。";
+          releaseListingCopyInputLock();
+          paintListingCopyAssist();
+          paintSteps();
+          return false;
+        }
+        title.value = result.title;
+        description.value = result.description;
+        state.title = result.title;
+        state.description = result.description;
+        state.listingCopy.applied = true;
+        refreshPackagingTextPreview();
+      } else {
+        state.listingCopy.suggestion = { title: result.title, description: result.description,
+          context: contextKey, editVersion };
+      }
+      state.listingCopy.status = "success";
+      state.listingCopy.error = "";
+      paintListingCopyAssist();
+      paintSteps();
+      return true;
+    } catch (err) {
+      if (requestId !== state.listingCopy.request) return false;
+      state.listingCopy.status = "error";
+      state.listingCopy.error = err?.message || "文案建议失败；现有文案已保留，可点击重试。";
+      state.listingCopy.suggestion = null;
+      releaseListingCopyInputLock();
+      paintListingCopyAssist();
+      paintSteps();
+      return false;
+    }
   }
 
   async function openSizeExpansion() {
@@ -6380,6 +6749,7 @@ async function initPlanPage() {
       state.heroRef = "";
       state.title = ($("plan-title-input").value || "").trim() || state.title;
       state.description = ($("plan-description-input").value || "").trim() || state.description;
+      invalidateStaleListingCopy();
       return;
     }
     const checked = new Set();
@@ -6413,6 +6783,7 @@ async function initPlanPage() {
     reconcileVariationState();
     rememberSizeSelection();
     applyVariantAiSuggestions();
+    invalidateStaleListingCopy();
     // 成员集合变化会影响逐 Listing MODEL 计划提示（每 SKU 编码）；仅刷新提示文本。
     updateModeLockUI();
   }
@@ -7938,7 +8309,7 @@ async function initPlanPage() {
           box.append(el("label", { class: "attribute-evidence-claim" }, [checkbox, el("span", { text })]));
         }
         box.append(button("确认并辅助填写", "button-primary", () => {
-          void requestOptionalAttributes({ manual: true, approvedEvidenceIds: Object.keys(research.selected).filter((id) => research.selected[id]) });
+          void startOptionalAttributeAnalysis({ manual: true, approvedEvidenceIds: Object.keys(research.selected).filter((id) => research.selected[id]) });
         }));
       } else {
         box.append(el("p", { class: "state-line muted", text: boundVision
@@ -7951,7 +8322,7 @@ async function initPlanPage() {
         ? (research.imageCount > 0 ? "不选原始描述短证据，仅用商品资料与主图" : "不选原始描述短证据，仅用商品资料")
         : "仅使用商品资料";
       box.append(button(sourceOnlyLabel, "button-ghost",
-        () => { void requestOptionalAttributes({ manual: true, approvedEvidenceIds: [] }); }));
+        () => { void startOptionalAttributeAnalysis({ manual: true, approvedEvidenceIds: [] }); }));
     }
     host.append(box);
   }
@@ -8092,7 +8463,7 @@ async function initPlanPage() {
         ? (state.attributeEvidence.mode === "text" ? "仅用商品资料重试" : `${evidenceAssistanceLabel()}重试`)
         : "重试";
       aiStatus.append(button(retryLabel, "button-ghost optional-ai-retry",
-        () => requestOptionalAttributes({ manual: true })));
+        () => startOptionalAttributeAnalysis({ manual: true })));
     }
     host.append(aiStatus);
     const fixedAudience = fixedCategoryAudienceNotice(state.categorySchema);
@@ -9359,6 +9730,7 @@ async function initPlanPage() {
       if (!state.planView) state.variationSelectionInitialized = false;
     }
     state.category = { category_id: candidate.category_id, name: candidate.name || "" };
+    invalidateStaleListingCopy();
     syncCategorySearchControls();
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
     const host = $("category-attributes");
@@ -9371,6 +9743,7 @@ async function initPlanPage() {
       paintCategoryAttributes(host);
       paintPackagingSelector();
       updateModeLockUI();
+      void maybeAutoGenerateListingCopy();
       return;
     }
     // 防并发：同一类目正在请求时不重复发请求（change + click 双事件）。
@@ -9421,7 +9794,8 @@ async function initPlanPage() {
       paintCategoryAttributes(host);
       paintPackagingSelector();
       updateModeLockUI();
-      if (state.step === 2) void requestOptionalAttributes();
+      if (state.step === 2) void startOptionalAttributeAnalysis();
+      void maybeAutoGenerateListingCopy();
       if (cleared.length > 0) {
         setNotice(`官方属性 Schema 已更新：${cleared.join("、")} 不再适用的每 SKU 变体值已清除（不自动代填），请重新填写。`, "editor");
       } else if (categoryChanged) {
@@ -9436,6 +9810,7 @@ async function initPlanPage() {
     } finally {
       if (state.schemaLoadingFor === candidate.category_id) state.schemaLoadingFor = "";
       syncAttributeAnalysisBusy();
+      void maybeAutoGenerateListingCopy();
     }
   }
 
@@ -9633,7 +10008,7 @@ async function initPlanPage() {
       invalidateOptionalAi();
       if (state.step === 2 && state.category && state.categorySchema.length > 0) {
         paintCategoryAttributes($("category-attributes"));
-        void requestOptionalAttributes();
+        void startOptionalAttributeAnalysis();
       }
     }
   });
