@@ -1014,6 +1014,26 @@ export function planDraftBody({
   const description = typeof content.description === "string"
     ? content.description.trim().slice(0, 20000)
     : "";
+  const parisClassification = content.paris_classification;
+  if (parisClassification !== undefined && parisClassification !== null) {
+    if (!parisClassification || typeof parisClassification !== "object"
+        || !isOpaqueToken(parisClassification.family_id)
+        || parisClassification.family_id !== content.category_id
+        || !isOpaqueToken(parisClassification.category_id)) {
+      throw new Error("Paris 商品家族与具体类目不匹配");
+    }
+  }
+  const parisPricing = content.paris_pricing;
+  if (parisPricing !== undefined && parisPricing !== null
+      && (!parisPricing || typeof parisPricing !== "object"
+        || !isOpaqueToken(parisPricing.store_price_id) || !isOpaqueToken(parisPricing.price_type_id))) {
+    throw new Error("Paris 店铺价目与价格类型必须同时选择");
+  }
+  const parisDescriptionAttributeId = content.paris_description_attribute_id;
+  if (parisDescriptionAttributeId !== undefined && parisDescriptionAttributeId !== null
+      && !isOpaqueToken(parisDescriptionAttributeId)) {
+    throw new Error("Paris 描述字段无效");
+  }
   const attributes = {};
   if (content.attributes && typeof content.attributes === "object") {
     for (const [key, value] of Object.entries(content.attributes)) {
@@ -1027,8 +1047,9 @@ export function planDraftBody({
   // ---- 每 SKU 变体属性组合（S7-01x）----
   // 只有 one_listing_with_variations 模式携带变体组合；one_listing_per_sku 模式不要求
   // 变体组合（保持商品级填写语义），草稿中残留的每 SKU 变体值不进入写请求体。
+  const isParisContent = parisClassification !== undefined && parisClassification !== null;
   const variationAttributes = variationBodyOf(
-    content.variation_attributes, listing_mode, memberRows, publishing_model,
+    content.variation_attributes, listing_mode, memberRows, publishing_model, isParisContent,
   );
   const body = {
     channel_account_key,
@@ -1038,6 +1059,15 @@ export function planDraftBody({
     members: memberRows,
     content: {
       category_id: content.category_id,
+      ...(isParisContent ? { paris_classification: {
+        family_id: parisClassification.family_id,
+        category_id: parisClassification.category_id,
+      } } : {}),
+      ...(parisPricing ? { paris_pricing: {
+        store_price_id: parisPricing.store_price_id,
+        price_type_id: parisPricing.price_type_id,
+      } } : {}),
+      ...(parisDescriptionAttributeId ? { paris_description_attribute_id: parisDescriptionAttributeId } : {}),
       title,
       description,
       attributes,
@@ -1075,11 +1105,12 @@ export function planDraftBody({
  * 为规范映射：只保留已选成员 SKU、非空 trim 值、无控制字符、值长度 ≤2000。若某成员
  * 有组合而其它成员缺维度或值，抛中文错误（不自动补、不猜值）；unknown SKU 抛错。
  */
-export function variationBodyOf(rawVariation, listingMode, memberRows, publishingModel = null) {
+export function variationBodyOf(rawVariation, listingMode, memberRows, publishingModel = null, preservePerSku = false) {
   const fixedBundle = Array.isArray(memberRows) && memberRows.some((m) => m?.packaging_kind === "fixed_bundle");
   const skus = (Array.isArray(memberRows) ? memberRows : []).map((m) =>
     m?.packaging_kind === "fixed_bundle" ? m.sale_identity : m.internal_sku);
-  if (listingMode !== "one_listing_with_variations" && publishingModel !== "user_product" && !fixedBundle) return {};
+  if (listingMode !== "one_listing_with_variations" && publishingModel !== "user_product"
+      && !fixedBundle && !preservePerSku) return {};
   if (rawVariation == null) return {};
   if (typeof rawVariation !== "object" || Array.isArray(rawVariation)) {
     throw new Error("变体属性格式不正确");
