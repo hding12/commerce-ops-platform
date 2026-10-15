@@ -8,7 +8,9 @@ import pytest
 from commerce_ops.application.ai import AiRunResult, AiRunStatus, ProfileSnapshot
 from commerce_ops.application.ai.contracts import AiCapability, FieldIssue, ProviderKind
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
-from commerce_ops.application.channel.adapter import CategoryCandidate, CategorySearchResult
+from commerce_ops.application.channel.adapter import (
+    CategoryCandidate, CategorySearchResult, CategoryTreeNode, CategoryTreeResult,
+)
 from commerce_ops.application.channel.category_recommendation import ChannelCategoryRecommendationService
 from commerce_ops.application.channel.optional_attributes import OptionalAttributeInputSnapshot
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
@@ -45,6 +47,17 @@ class _Catalog:
         if error:
             raise error
         return self.results_by_term.get(search_term, self.result)
+
+
+class _ParisCatalog(_Catalog):
+    def __init__(self, candidates, trees, **kwargs):
+        super().__init__(candidates, **kwargs)
+        self.trees = trees
+        self.tree_calls = []
+
+    def category_tree(self, account, family_id):
+        self.tree_calls.append((account, family_id))
+        return self.trees[family_id]
 
 
 class _Inputs:
@@ -92,11 +105,15 @@ class _Ai:
         self.calls.append((request, timeout_seconds))
         if self.error:
             raise self.error
+        proposal = self.proposal
+        if "official_paris_families" in request.context:
+            families = request.context["official_paris_families"]
+            proposal = {"family_ids": [families[0]["family_id"]] if families else []}
         return AiRunResult(
             run_id=request.run_id,
             profile=request.profile,
             status=AiRunStatus.FAILED if self.failed else AiRunStatus.SUCCESS,
-            proposal=None if self.failed else self.proposal,
+            proposal=None if self.failed else proposal,
             errors=((FieldIssue("provider", "provider_down", "safe"),) if self.failed else ()),
             started_at=NOW, finished_at=NOW,
         )
@@ -151,12 +168,68 @@ def test_success_preserves_same_name_different_verified_paths_and_sends_only_all
              "source_search_terms": ["camisa"]},
         ],
     }
+
+
+def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_uses_controlled_type_hint():
+    family = _candidate("FAM_ALFOMBRAS", "Alfombras", (("FAM_ALFOMBRAS", "Alfombras"),))
+    catalog = _ParisCatalog(
+        [family],
+        {"FAM_ALFOMBRAS": CategoryTreeResult("FAM_ALFOMBRAS", (
+            CategoryTreeNode("CAT_PARENT", "Hogar", "Hogar", False),
+            CategoryTreeNode("CAT_MAT", "Alfombra de baño", "Hogar / Alfombra de baño", True),
+            CategoryTreeNode("CAT_UNKNOWN", "Otro", "Hogar / Otro", None),
+        ))},
+    )
+    inputs = _Inputs(context={
+        "product": {"product_name": "Felpudo de entrada", "product_type_key": "felpudo", "facts": []},
+        "variants": [],
+    })
+    ai = _Ai(proposal={"recommended_category_id": "candidate_1", "reason": "官方路径与地垫用途相符。", "uncertainties": []})
+    result = _service(ai=ai, catalog=catalog, inputs=inputs).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="felpudo",
+    )
+    assert result["recommendation"]["recommended_family_id"] == "FAM_ALFOMBRAS"
+    assert result["recommendation"]["recommended_category_id"] == "CAT_MAT"
+    assert result["candidates"] == [{
+        "family_id": "FAM_ALFOMBRAS", "family_name": "Alfombras", "category_id": "CAT_MAT",
+        "category_name": "Alfombra de baño", "official_path": "Hogar / Alfombra de baño",
+        "path_status": "unavailable", "source_search_terms": ["felpudo"],
+    }]
+    assert len(catalog.calls) == 1 and catalog.calls[0][1] == ""
+    assert [call[1] for call in catalog.tree_calls] == ["FAM_ALFOMBRAS"]
+    assert result["family_selection"]["selected_family_ids"] == ["FAM_ALFOMBRAS"]
+    assert ai.calls[0][0].schema["properties"]["family_ids"]["items"]["enum"] == ["FAM_ALFOMBRAS"]
+    sent = ai.calls[1][0].context
+    assert "source_description" not in sent
+    assert sent["verified_paris_categories"][0]["official_path"] == "Hogar / Alfombra de baño"
     assert "private-product-id" not in json.dumps(sent)
     assert "private-variant" not in json.dumps(sent)
     assert "private-style" not in json.dumps(sent)
     assert "private-media-id" not in json.dumps(sent)
     assert "MATERIAL SENSIBLE RAW DESCRIPTION" not in json.dumps(sent)
     assert catalog.calls and inputs.calls
+
+
+def test_paris_returns_null_without_ai_when_official_tree_has_no_verified_selectable_path():
+    catalog = _ParisCatalog(
+        [_candidate("FAM_UNKNOWN", "Unknown", (("FAM_UNKNOWN", "Unknown"),))],
+        {"FAM_UNKNOWN": CategoryTreeResult("FAM_UNKNOWN", (
+            CategoryTreeNode("CAT_UNKNOWN", "Unknown", "Unknown", None),
+            CategoryTreeNode("CAT_BAD_PATH", "Leaf", "Different / Name", True),
+        ))},
+    )
+    ai = _Ai()
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="unknown",
+    )
+    assert result["candidates"] == []
+    assert result["recommendation"]["recommended_family_id"] is None
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert result["omissions"]["family_selection_limit"] == 12
+    assert result["family_tree_results"][0]["candidate_count"] == 0
+    assert len(ai.calls) == 1
 
 
 def test_no_verified_candidates_returns_null_without_ai_call():
@@ -396,14 +469,14 @@ def test_capabilities_are_required_before_input_or_external_reads(caps):
     assert not inputs.calls and not catalog.calls and not ai.calls
 
 
-def test_non_mercado_libre_channel_is_explicitly_unsupported():
+def test_paris_requires_a_catalog_with_family_tree_support():
     inputs, catalog, ai = _Inputs(), _Catalog([]), _Ai()
-    with pytest.raises(InvalidArgumentError) as exc:
+    with pytest.raises(Exception) as exc:
         _service(ai=ai, catalog=catalog, inputs=inputs).recommend(
             _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
             source_revision_id="rev-1", search_term="camisa")
-    assert exc.value.details["reason"] == "unsupported_channel"
-    assert not inputs.calls and not catalog.calls and not ai.calls
+    assert getattr(exc.value, "details", None) == {"field": "catalog", "reason": "dependency_failure"}
+    assert len(inputs.calls) == 1 and not catalog.calls and not ai.calls
 
 
 def test_provider_failure_is_sanitized_and_does_not_echo_exception_text():
