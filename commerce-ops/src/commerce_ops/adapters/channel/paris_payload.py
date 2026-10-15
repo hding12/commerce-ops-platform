@@ -459,7 +459,9 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
     }
 
 
-def _parent_seller_sku(snapshot: Mapping[str, Any]) -> str:
+def _parent_seller_sku(
+    snapshot: Mapping[str, Any], *, listing_member_identity: Mapping[str, str] | None = None,
+) -> str:
     """完整计划、商品与包装身份的内容寻址 SKU；不截断且包装间不复用。"""
     identity = {
         "plan_id": snapshot["plan_id"],
@@ -467,6 +469,8 @@ def _parent_seller_sku(snapshot: Mapping[str, Any]) -> str:
         "packaging_id": snapshot["packaging_id"],
         "packaging_version": snapshot["packaging_version"],
     }
+    if listing_member_identity is not None:
+        identity["listing_member"] = dict(listing_member_identity)
     digest = hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
     return f"PCS-{digest}"
 
@@ -627,25 +631,6 @@ def _compose_document(
             for sku, urls in pictures_by_sku.items()
         }
 
-    attributes = snapshot["attributes"]
-    is_v2 = snapshot["schema_version"] == SCHEMA_PARIS_PUBLISH
-    product: dict[str, Any] = {"name": snapshot["title"]}
-    if is_v2:
-        product.update(
-            sellerSku=_parent_seller_sku(snapshot),
-            familyId=snapshot["family_id"],
-            category=snapshot["paris_category_id"],
-        )
-    else:
-        # 兼容尚未确认过的旧 v1 计划编译语义；已冻结的历史 payload 无需重编译。
-        product["familyId"] = snapshot["category_id"]
-    if snapshot["description"] and not is_v2:
-        product["description"] = snapshot["description"]
-    if attributes:
-        product["attributes"] = [
-            {"id": key, "value": attributes[key]} for key in sorted(attributes)
-        ]
-
     # 逐 Listing 裁剪：``internal_sku`` 只允许在 per-sku 模式引用计划内 member；
     # 缺省时保持既有整组文档语义（全部 member 作为 variants/prices）。
     selected: list[tuple[str, str, int, int, str | None, str | None]] = []
@@ -672,6 +657,34 @@ def _compose_document(
             )
     else:
         selected = list(snapshot["members"])
+
+    attributes = snapshot["attributes"]
+    is_v2 = snapshot["schema_version"] == SCHEMA_PARIS_PUBLISH
+    selected_member_identity = None
+    if is_v2 and internal_sku is not None:
+        selected_member = selected[0]
+        selected_member_identity = {
+            "sale_key": selected_member[5],
+            "sku_seller": selected_member[1],
+        }
+    product: dict[str, Any] = {"name": snapshot["title"]}
+    if is_v2:
+        product.update(
+            sellerSku=_parent_seller_sku(
+                snapshot, listing_member_identity=selected_member_identity,
+            ),
+            familyId=snapshot["family_id"],
+            category=snapshot["paris_category_id"],
+        )
+    else:
+        # 兼容尚未确认过的旧 v1 计划编译语义；已冻结的历史 payload 无需重编译。
+        product["familyId"] = snapshot["category_id"]
+    if snapshot["description"] and not is_v2:
+        product["description"] = snapshot["description"]
+    if attributes:
+        product["attributes"] = [
+            {"id": key, "value": attributes[key]} for key in sorted(attributes)
+        ]
 
     variants: list[dict[str, Any]] = []
     legacy_prices: list[dict[str, Any]] = []

@@ -474,6 +474,30 @@ def test_v2_rejects_empty_members_and_product_level_mixed_prices() -> None:
     assert exc.value.details == {"field": "prices", "reason": "mixed_member_prices"}
 
 
+def test_v2_per_sku_parent_seller_sku_includes_selected_listing_identity() -> None:
+    content = ListingContent(
+        category_id=FAMILY_ID,
+        title="Synthetic",
+        description="",
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store", "type"),
+    )
+    plan = make_confirmed_plan(
+        "sku-a", "sku-b", content=content, mode=ListingMode.ONE_LISTING_PER_SKU,
+        sellers={"sku-a": "SELLER-A", "sku-b": "SELLER-B"},
+        schema_version=SCHEMA_PARIS_PUBLISH,
+    )
+    first_a = compose_paris_publish_document(plan=plan, internal_sku="sku-a")
+    second_a = compose_paris_publish_document(plan=plan, internal_sku="sku-a")
+    doc_b = compose_paris_publish_document(plan=plan, internal_sku="sku-b")
+    parent_a = first_a["product"]["sellerSku"]
+    parent_b = doc_b["product"]["sellerSku"]
+    assert parent_a != parent_b
+    assert parent_a == second_a["product"]["sellerSku"]
+    assert [row["skuSeller"] for row in first_a["variants"]] == ["SELLER-A"]
+    assert [row["skuSeller"] for row in doc_b["variants"]] == ["SELLER-B"]
+
+
 def test_v2_fails_closed_when_free_text_description_has_no_official_attribute_mapping() -> None:
     content = ListingContent(
         category_id=FAMILY_ID, title="Synthetic", description="Texto sintetico",
