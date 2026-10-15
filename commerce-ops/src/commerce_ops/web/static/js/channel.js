@@ -143,6 +143,8 @@
  *     初始化在文件末尾以 ``typeof document`` 守卫。
  */
 
+import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";
+
 /* ---------------------------------------------------------------------------
  * 冻结常量与中文映射
  * ------------------------------------------------------------------------- */
@@ -3514,6 +3516,9 @@ async function initPlanPage() {
     productLoading: false,
     contentEditVersion: 0,
     pendingGridRestore: false,
+    sizeGuidanceCreateKey: "",
+    sizeGuidancePendingBody: "",
+    sizeGuidanceInFlight: false,
     accountData: null,         // GET account 视图（含 products；仅账号已有记录聚合）
     catalogItems: [],          // 全局商品目录选项（新建计划商品下拉来源）
     publishContext: null,
@@ -5818,6 +5823,54 @@ async function initPlanPage() {
     };
   }
 
+  function sizeGuidanceRecoveryStorageKey(accountKey, productKey, revisionId) {
+    return `commerce-size-guidance-plan:${accountKey}:${productKey}:${revisionId}`;
+  }
+
+  function storeSizeGuidanceRecovery(body, requestKey) {
+    const storageKey = sizeGuidanceRecoveryStorageKey(body.channel_account_key, body.product_key, body.source_revision_id);
+    state.sizeGuidanceCreateKey = requestKey;
+    state.sizeGuidancePendingBody = JSON.stringify(body);
+    try { sessionStorage.setItem(storageKey, JSON.stringify({body, requestKey})); } catch { /* live form stays available */ }
+    const url = new URL("/channel/plans/new", window.location.origin);
+    url.searchParams.set("channel_account_key", body.channel_account_key);
+    url.searchParams.set("product_key", body.product_key);
+    window.history.replaceState({}, "", url.pathname + url.search);
+  }
+
+  function clearSizeGuidanceRecovery(body) {
+    try { sessionStorage.removeItem(sizeGuidanceRecoveryStorageKey(body.channel_account_key, body.product_key, body.source_revision_id)); } catch { /* server draft remains authoritative */ }
+    state.sizeGuidanceCreateKey = "";
+    state.sizeGuidancePendingBody = "";
+  }
+
+  async function restoreSizeGuidanceRecovery() {
+    const key = sizeGuidanceRecoveryStorageKey(state.targetAccountKey, state.targetProductKey, state.targetRevision);
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem(key) || "null"); } catch { saved = null; }
+    const body = saved?.body;
+    if (!body || body.source_revision_id !== state.targetRevision || body.product_key !== state.targetProductKey
+        || body.channel_account_key !== state.targetAccountKey || !Array.isArray(body.members)) return false;
+    const activeSkus = new Set(state.options.map(option => option.internal_sku));
+    const validMembers = body.members.every(member => member.packaging_kind === "fixed_bundle"
+      ? Array.isArray(member.components) && member.components.every(component => activeSkus.has(component.internal_sku))
+      : activeSkus.has(member.internal_sku));
+    if (!validMembers) {
+      setNotice("已找到新 Revision 的本地恢复草稿，但其成员 SKU 已不在当前商品中。原草稿仍保留；请人工核对后重建成员。", "editor");
+      return false;
+    }
+    fromPlanView({...body, plan_id: "", status: "draft", channel: state.targetAccount?.channel || ""});
+    state.planView = null; state.planId = "";
+    state.sizeGuidanceCreateKey = typeof saved.requestKey === "string" ? saved.requestKey : "";
+    state.sizeGuidancePendingBody = JSON.stringify(body);
+    $("plan-title-input").value = body.content?.title || "";
+    $("plan-description-input").value = body.content?.description || "";
+    await selectCategory(state.category);
+    paintMembersTable(); paintCategoryAttributes($("category-attributes")); paintPackagingSelector(); paintContent(); paintSteps();
+    setNotice("已恢复尺码 Revision 更新后的本地计划内容。检查主图、包装与字段后保存；上次创建结果若未知，会用相同请求键安全核对。", "editor");
+    return true;
+  }
+
   function paintStep4() {
     const reviewHost = $("plan-review");
     clearNode(reviewHost);
@@ -6036,13 +6089,20 @@ async function initPlanPage() {
       state.planView = data.plan || null;
       plan = data.plan;
     } else {
-      const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body });
+      const serializedBody = JSON.stringify(body);
+      if (state.sizeGuidanceCreateKey && state.sizeGuidancePendingBody && serializedBody !== state.sizeGuidancePendingBody) {
+        throw new Error("新草稿创建结果尚待核对；请先用完全相同的内容恢复请求，确认草稿后再编辑。");
+      }
+      const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body,
+        idempotency: serializedBody === state.sizeGuidancePendingBody ? state.sizeGuidanceCreateKey : undefined });
       const data = requireObject(payload, "计划创建");
       state.planView = data.plan || null;
       if (state.planView && isOpaqueToken(state.planView.plan_id)) {
         state.planId = state.planView.plan_id;
       }
       plan = state.planView;
+      state.sizeGuidanceCreateKey = "";
+      state.sizeGuidancePendingBody = "";
     }
     // The application persists canonical packaging labels in plan.content. Reflect
     // that exact returned text in the editor and review before the user confirms;
@@ -7056,9 +7116,10 @@ async function initPlanPage() {
     }
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) {
       host.append(el("p", { class: "state-line muted", text: "该类目无额外属性要求。" }));
+      host.append(renderSizeGridBlock());
     } else {
       const gridAttrs = productGridAttrs().filter(attr => attr.attribute_id !== "SIZE_GRID_ID");
-      if (state.categorySchema.some(attr => attr.attribute_id === "SIZE_GRID_ID")) host.append(renderSizeGridBlock());
+      host.append(renderSizeGridBlock());
       if (gridAttrs.length === 0) {
         host.append(el("p", { class: "state-line muted", text: "所选属性已全部作为变体维度（按 SKU 填写），无单独商品级属性。" }));
       } else {
@@ -7529,7 +7590,7 @@ async function initPlanPage() {
     const manageLink = el("a", { href: manageUrl.pathname + manageUrl.search, text: "管理或新建尺码表" });
     manageLink.addEventListener("click", event => { if (!saveSizeGridNavigation()) event.preventDefault(); });
     host.append(el("p", { class: "hint" }, [manageLink]));
-    host.append(el("div", { class: "field-group" }, productInputFor({ ...attr, required: !!required })));
+    if (attr) host.append(el("div", { class: "field-group" }, productInputFor({ ...attr, required: !!required })));
     const load = button(state.sizeGrids.status === "loading" ? "正在查询…" : "查询尺码表", "button-ghost", () => { void loadSizeGrids(); });
     load.setAttribute("data-grid-query", "");
     load.disabled = state.sizeGrids.status === "loading";
@@ -7615,6 +7676,167 @@ async function initPlanPage() {
         sizeGridRowCellFor(state.selected[0], gridId),
       ]));
     }
+    const guidanceHost = el("div", { class: "size-guidance-mount" });
+    host.append(guidanceHost);
+    mountChannelSizeGuidance(guidanceHost, {
+      account: state.targetAccountKey || (state.planView && state.planView.channel_account_key) || "",
+      product: state.targetProductKey || (state.planView && state.planView.product_key) || "",
+      revision: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
+      category: state.category?.category_id || "",
+      // 固定组合的 sale identity 不是实物 SKU，暂不把组件集合当单一尺码建议对象。
+      skus: isFixedBundle() ? [] : state.selected.map(member => member.internal_sku).filter(Boolean),
+      fixedBundle: isFixedBundle(),
+      attributes: {...state.attributes}, originalSizeGridId: state.originalSizeGridId,
+      schema: state.categorySchema,
+      schemaFingerprint: JSON.stringify(state.categorySchema.map(attr => [attr.attribute_id, attr.required, attr.domain || null])),
+      evidence: isEvidenceAttributeResearch() && state.attributeEvidence.status === "ready"
+        ? {previewId: state.attributeEvidence.previewId,
+          approvedIds: Object.entries(state.attributeEvidence.selected || {}).filter(([, selected]) => selected).map(([id]) => id),
+          heroVersionId: state.attributeEvidence.mode === "bound_vision" ? state.attributeEvidence.heroVersionId : ""}
+        : null,
+      canWrite: caps.canWrite && !state.confirmed && !state.inFlight,
+      canPublish: caps.canPublish && !state.confirmed && !state.inFlight,
+    }, {
+      onRender: guidance => {
+        state.sizeGrids.required = guidance.required === true;
+        const controls = document.querySelectorAll("#plan-wizard input, #plan-wizard select, #plan-wizard textarea, #plan-wizard button");
+        for (const control of controls) {
+          if (guidance.writing) {
+            if (control.dataset.sizeGuidanceDisabled === undefined) control.dataset.sizeGuidanceDisabled = control.disabled ? "1" : "0";
+            control.disabled = true;
+          } else if (control.dataset.sizeGuidanceDisabled !== undefined) {
+            control.disabled = control.dataset.sizeGuidanceDisabled === "1";
+            delete control.dataset.sizeGuidanceDisabled;
+          }
+        }
+      },
+      onBusy: busy => {
+        state.sizeGuidanceInFlight = Boolean(busy);
+        for (const selector of ["plan-account-select", "plan-product-select"]) {
+          const input = $(selector);
+          if (input) input.disabled = Boolean(busy) || state.mode === "resume" || input.dataset.locked === "1";
+        }
+      },
+      onGridSelected: grid => {
+        const gridId = grid.grid_id || grid.id;
+        if (!gridId || !state.category?.category_id) return;
+        state.sizeGrids = {context: sizeGridContext(), status: "success", grids: [grid], required: state.sizeGrids.required, error: ""};
+        state.attributes.SIZE_GRID_ID = gridId;
+        state.attributeSources.SIZE_GRID_ID = "manual";
+        state.originalSizeGridId = gridId;
+        if (!isFixedBundle()) matchSizeGridRows({grid, selected: state.selected, options: state.options,
+          variationAttributes: state.variationAttributes, variationAttributeSources: state.variationAttributeSources});
+        else restoreFixedBundleSizeFromPublishedComponents();
+        rememberSizeSelection(true);
+        paintMembersTable();
+        if (isFixedBundle()) {
+          const attrs = state.variationAttributes[state.selected[0]?.sale_identity] || {};
+          return Boolean(attrs.SIZE_GRID_ROW_ID && grid.rows?.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID));
+        }
+        return state.selected.length > 0 && state.selected.every(member => {
+          const attrs = state.variationAttributes[member.internal_sku] || {};
+          return grid.rows?.some(row => row.row_id === attrs.SIZE_GRID_ROW_ID && sizeGridRowSizeMatches(row, attrs.SIZE));
+        });
+      },
+      onNoGrid: () => { if (!state.originalSizeGridId) state.attributes.SIZE_GRID_ID = ""; },
+      onRevisionChanged: async revisionId => {
+        const productKey = state.targetProductKey;
+        const accountKey = state.targetAccountKey;
+        const wasSavedDraft = Boolean(state.planView?.plan_id && state.planView.status === "draft");
+        const oldPlanId = wasSavedDraft ? state.planView.plan_id : "";
+        const preservedDraft = wasSavedDraft ? planDraftBody(collectDraftInput()) : null;
+        const requestId = ++productFactsSelectionRequest;
+        const selectionRequest = ++productSelectionRequest;
+        ++publishingContextRequest; ++publishContextLoadRequest;
+        ++categoryRequest; ++categorySearchRequest; ++categoryRecommendationRequest; ++sizeGridRequest;
+        productFactsPromises.delete(productKey);
+        invalidateOptionalAi(); clearAllCategoryRecommendationTerms();
+        if (wasSavedDraft) {
+          state.planId = "";
+          state.planView = null;
+        }
+        state.contentEditVersion += 1;
+        const [workspace, heroes, packagings] = await Promise.all([
+          apiFetch(MEDIA_API.workspace(productKey)).then(payload => requireObject(payload, "商品工作区")),
+          apiFetch(MEDIA_API.heroVersions(productKey)).then(payload => requireHeroVersions(payload)),
+          loadPackagings(productKey),
+        ]);
+        if (requestId !== productFactsSelectionRequest || productKey !== state.targetProductKey
+            || accountKey !== state.targetAccountKey) return;
+        if (workspace.revision_id !== revisionId) {
+          state.productLoaded = false;
+          state.publishContextReady = false;
+          state.sizeGuidanceNeedsReload = true;
+          setNotice(`测量保存返回 Revision ${revisionId}，但商品工作区已变为 ${workspace.revision_id || "未知"}。可能有并发商品变更；已停止创建新计划，请重新读取商品资料。原计划 ${oldPlanId || "（无）"} 保留。`, "editor");
+          paintSteps();
+          return;
+        }
+        state.workspace = workspace;
+        state.heroes = heroes;
+        state.options = skuOptionsOf(workspace);
+        state.packagings = packagings;
+        state.productLoaded = true;
+        state.targetRevision = revisionId || workspace.revision_id || state.targetRevision;
+        if (preservedDraft) {
+          const recoveryBody = {...preservedDraft, source_revision_id: state.targetRevision};
+          storeSizeGuidanceRecovery(recoveryBody, state.sizeGuidanceCreateKey || newOpaqueId());
+        }
+        const activeSkus = new Set(state.options.map(option => option.internal_sku));
+        const selectedStillValid = state.selected.every(member => member.packaging_kind === "fixed_bundle"
+          ? Array.isArray(member.components) && member.components.every(component => activeSkus.has(component.internal_sku))
+          : activeSkus.has(member.internal_sku));
+        if (!selectedStillValid) {
+          setNotice(`尺码资料已保存为新 Revision ${state.targetRevision}，但所选成员中有 SKU 已不在当前商品工作区。原计划 ${oldPlanId || "（无）"} 保留；请人工刷新成员后再建新计划。`, "editor");
+          paintMembersTable(); paintSteps();
+          return;
+        }
+        state.publishContext = null;
+        const contextRefresh = loadPublishedContextForSelection(selectionRequest);
+        // Refresh the historical source list without letting its old text or attributes overwrite
+        // the user's current form after the measurement revision changes.
+        state.contentEditVersion += 1;
+        await contextRefresh;
+        const heroAvailable = !state.heroRef || heroes.some(hero =>
+          (hero.version_id || hero.hero_version_id || hero.id) === state.heroRef);
+        const selectedPackaging = state.packagings.find(item => item.packaging_id === state.packagingId);
+        const packagingAvailable = !state.packagingId || (selectedPackaging && selectedPackaging.version === state.packagingVersion);
+        paintPackagingSelector();
+        paintPublishedContext();
+        if (!heroAvailable || !packagingAvailable) {
+          setNotice(`商品测量资料已保存为新 Revision ${state.targetRevision}。${!heroAvailable ? "当前主图版本不再可用；请明确重选。" : ""}${!packagingAvailable ? "销售包装版本已变化；请明确复核后再建立新计划。" : ""}原计划 ${oldPlanId || ""} 已保留。`, "editor");
+          return;
+        }
+        if (wasSavedDraft) {
+          // 旧计划以不可变来源 Revision 保存。将当前表单内容另存为新计划，旧草稿继续保留供恢复；不把新 Revision 写回旧计划。
+          try {
+            const nextBody = planDraftBody(collectDraftInput());
+            const createKey = state.sizeGuidanceCreateKey || newOpaqueId();
+            storeSizeGuidanceRecovery(nextBody, createKey);
+            const replacement = await ensureDraft();
+            if (replacement?.plan_id) {
+              clearSizeGuidanceRecovery(nextBody);
+              setNotice(`尺码资料已保存。原草稿 ${oldPlanId} 保留；已用新 Revision ${state.targetRevision} 建立并保存新草稿，文案和成员配置已带入。`, "editor");
+              window.location.assign(`/channel/plans/${encodeURIComponent(replacement.plan_id)}`);
+              return;
+            }
+          } catch (error) {
+            setNotice(`尺码资料已保存为新 Revision ${state.targetRevision}。原草稿 ${oldPlanId} 保留；新草稿未能确认保存，当前表单已进入本地恢复链。刷新后会从新草稿入口恢复相同内容与幂等键。${error?.message || ""}`, "editor");
+            paintSteps();
+            return;
+          }
+        }
+        setNotice(`尺码资料已保存为新 Revision ${state.targetRevision}；商品、主图、包装和历史发布资料已重新读取。请重新核对尺码建议与渠道内容。`, "editor");
+        fillText("plan-revision", state.targetRevision);
+        paintSteps();
+      },
+    });
+    const advanced = el("details", { class: "size-grid-advanced" }, [
+      el("summary", { text: "高级尺码设置 · ID、独立管理与 SKU 配置" }),
+    ]);
+    for (const child of [...host.childNodes]) {
+      if (child !== guidanceHost) advanced.append(child);
+    }
+    host.replaceChildren(guidanceHost, advanced);
     return host;
   }
 
@@ -8008,6 +8230,10 @@ async function initPlanPage() {
   }
 
   async function selectCategory(candidate) {
+    if (state.sizeGuidanceInFlight && candidate.category_id !== state.category?.category_id) {
+      setNotice("尺码表写入正在处理中，完成或核对后再切换类目。", "editor");
+      return;
+    }
     if (state.categorySearchBusy || state.categoryRecommendationBusy || state.categorySearchTermSuggestionBusy) return;
     if (state.categoryRecommendationId && candidate.category_id !== state.categoryRecommendationId) {
       invalidateCategoryRecommendation();
@@ -8637,6 +8863,11 @@ async function initPlanPage() {
     }
     const accountSelect = $("plan-account-select");
     const loadSelectedAccount = async (accountKey) => {
+      if (state.sizeGuidanceInFlight && accountKey !== state.targetAccountKey) {
+        accountSelect.value = state.targetAccountKey;
+        setNotice("尺码表或新草稿写入正在处理中，完成或核对后再切换账号。", "editor");
+        return;
+      }
       setNotice("");
       if (!accountKey) { await onAccountSelected(""); return; }
       try {
@@ -8644,10 +8875,11 @@ async function initPlanPage() {
         const knownProduct = state.targetProductKey || (preselectProduct && isOpaqueToken(preselectProduct) ? preselectProduct : "");
         if (knownProduct) {
           ensureKnownProductOption(knownProduct);
-          if (!state.productLoaded) void onProductSelected(knownProduct);
+          if (!state.productLoaded) await onProductSelected(knownProduct);
         }
         const selected = await accountPromise;
         if (!selected || state.targetAccountKey !== accountKey) return;
+        await restoreSizeGuidanceRecovery();
       } catch (err) {
         alertError(alertNode, (err && err.message) || "账号数据加载失败");
       }
@@ -8655,9 +8887,15 @@ async function initPlanPage() {
     accountSelect.addEventListener("change", async () => loadSelectedAccount(accountSelect.value));
     const productSelect = $("plan-product-select");
     productSelect.addEventListener("change", async () => {
+      if (state.sizeGuidanceInFlight && productSelect.value !== state.targetProductKey) {
+        productSelect.value = state.targetProductKey;
+        setNotice("尺码表或新草稿写入正在处理中，完成或核对后再切换商品。", "editor");
+        return;
+      }
       setNotice("");
       const productKey = productSelect.value;
       await onProductSelected(productKey);
+      await restoreSizeGuidanceRecovery();
     });
     $("plan-change-product")?.addEventListener("click", async () => {
       const button = $("plan-change-product");
