@@ -866,6 +866,20 @@ out.categoryRecommendationThrows = (() => {
   }
   return r;
 })();
+const parisBrand = { attribute_id: "brand-uuid", name: "Marca", domain: ["brand-1", "brand-2", "brand-3"],
+  value_labels: [{ value_id: "brand-1", label: "Genérica" }, { value_id: "brand-2", label: "Casa Norte" },
+    { value_id: "brand-3", label: "Casa Sur" }] };
+out.parisSchemaValues = {
+  labelMapsToOfficialId: m.matchAttributeDomainValue(parisBrand, "casa norte") === "brand-2",
+  defaultBrandMapsToOfficialId: m.matchAttributeDomainValue(parisBrand, "generica") === "brand-1",
+  searchFiltersAndCaps: JSON.stringify(m.searchParisAttributeValues(parisBrand, "casa", 1))
+    === JSON.stringify([{ value_id: "brand-2", label: "Casa Norte" }]),
+  hugeDomainIsCapped: m.searchParisAttributeValues({ ...parisBrand,
+    domain: Array.from({ length: 1000 }, (_, i) => `id-${i}`),
+    value_labels: Array.from({ length: 1000 }, (_, i) => ({ value_id: `id-${i}`, label: `Marca ${i}` })) }, "marca", 500).length === 50,
+  aiLabelMapsToId: m.mergeOptionalAttributes({ schema: [parisBrand], suggestions: { "brand-uuid": "Casa Sur" } })
+    .values["brand-uuid"] === "brand-3",
+};
 const goodDraft = {
   channel_account_key: "acct-1", product_key: "prod-1", source_revision_id: "rev-0001",
   listing_mode: "one_listing_with_variations",
@@ -1794,16 +1808,35 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert 'clearAiSuggestedCategoryTerms();' in src
     assert 'clearAllCategoryRecommendationTerms();' in src
     assert 'appendAiSuggestedCategoryTerms(suggestions)' in src
-    assert 'disabled: state.categorySearchBusy || state.categoryRecommendationBusy || isRecommended' in src
+    assert 'disabled: state.categorySearchBusy || state.categoryRecommendationBusy || isRecommended || isParisLeaf' in src
     candidate_start = src.index("function paintCandidates(")
     candidate_end = src.index("function paintCategoryRecommendation(", candidate_start)
     candidate_renderer = src[candidate_start:candidate_end]
     assert 'item.addEventListener("change", () =>' in candidate_renderer
-    assert 'if (state.categorySearchBusy || isRecommended) return;' in candidate_renderer
+    assert 'if (state.categorySearchBusy || isRecommended || isParisLeaf) return;' in candidate_renderer
     assert 'if (isParisTarget()) void selectParisFamily(candidate);' in candidate_renderer
     assert 'else void selectCategory(candidate);' in candidate_renderer
     assert 'selectCategory(candidate);' in candidate_renderer
-    assert 'confirm.textContent = "已使用该类目"' in src
+    assert 'confirm.textContent = paris ? "家族与类目已采用" : "已使用该类目"' in src
+    assert "async function confirmParisRecommendation(candidate)" in src
+    assert 'item?.category_id === candidate.category_id' in src
+    assert 'item.is_selectable === true' in src
+    assert 'selection.status === "failed"' in src
+    assert 'omissions.family_catalog_truncated' in src
+    assert 'omissions.family_selection_truncated' in src
+    assert 'omissions.leaf_limit_reached' in src
+    assert 'omissions.tree_failures' in src
+    assert 'state.parisVariantSelectionInitialized' in src
+    assert 'function prefillParisVariantFacts()' in src
+    assert 'function prefillParisBrand()' in src
+    assert 'attr.allow_variations !== false' in src
+    assert 'searchParisAttributeValues(attr, input.value, 25)' in src
+    assert 'candidate_retrieval_incomplete: "官方选项匹配未完成，可重试"' in src
+    assert 'const longDescription = descriptions.filter((attr) => /^descripcion larga(?: emocional)?$/iu.test(parisFactName(attr.name)))' in src
+    assert 'if (typeof productBrand === "string" && productBrand.trim() && !mappedProductBrand)' in src
+    assert 'state.parisDescriptionAttributeId = preferredDescription.attribute_id' in src
+    assert 'parisProductSchema.find((item) => item && item.read_only !== true' in src
+    assert 'if (isParisTarget()) return;' not in request
     assert 'candidate.category_id !== state.categoryRecommendationId' in src
     assert 'id="category-recommendation-loading"' in template
     assert "正在分析商品事实并推荐官方类目…" in template
@@ -2133,6 +2166,13 @@ def test_js_category_recommendation_body_is_revision_bound_and_minimal(facts: di
         "source_revision_id": "rev-0001", "search_terms": ["zapatillas", "running"],
     }
     assert facts["categoryRecommendationThrows"] == {"bad0": True, "bad1": True, "bad2": True, "bad3": True}
+    assert facts["parisSchemaValues"] == {
+        "labelMapsToOfficialId": True,
+        "defaultBrandMapsToOfficialId": True,
+        "searchFiltersAndCaps": True,
+        "hugeDomainIsCapped": True,
+        "aiLabelMapsToId": True,
+    }
 
 
 def test_js_plan_draft_body_whitelist(facts: dict[str, Any]) -> None:

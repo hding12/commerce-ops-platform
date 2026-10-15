@@ -526,6 +526,40 @@ export function parisProductSchemaWithoutMappedDescription(schema, descriptionAt
     !descriptionAttributeId || attr?.attribute_id !== descriptionAttributeId);
 }
 
+/** Paris official domains can be very large (for example, thousands of brands).
+ * Return only a small, label-backed window for an accessible local search picker. */
+export function searchParisAttributeValues(attr, query = "", limit = 25) {
+  const domain = Array.isArray(attr?.domain) ? attr.domain : [];
+  const labels = new Map((Array.isArray(attr?.value_labels) ? attr.value_labels : [])
+    .filter((item) => typeof item?.value_id === "string" && typeof item?.label === "string")
+    .map((item) => [item.value_id, item.label]));
+  const needle = String(query || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase().trim();
+  const cap = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 50)) : 25;
+  const matches = [];
+  for (const valueId of domain) {
+    if (typeof valueId !== "string") continue;
+    const label = labels.get(valueId);
+    if (!label) continue;
+    const normalized = label.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
+    if (needle && !normalized.includes(needle)) continue;
+    matches.push({ value_id: valueId, label });
+    if (matches.length >= cap) break;
+  }
+  return matches;
+}
+
+export function matchAttributeDomainValue(attr, rawValue) {
+  if (!Array.isArray(attr?.domain)) return "";
+  const direct = matchDomainValue(attr.domain, rawValue);
+  if (direct) return direct;
+  const target = normalizeFactToken(rawValue);
+  if (!target) return "";
+  const row = (Array.isArray(attr.value_labels) ? attr.value_labels : [])
+    .find((item) => typeof item?.value_id === "string" && attr.domain.includes(item.value_id)
+      && typeof item.label === "string" && normalizeFactToken(item.label) === target);
+  return row?.value_id || "";
+}
+
 /** Paris only requires equal member prices when all members share one listing. */
 export function parisMemberPricesMismatch(members, listingMode) {
   if (listingMode !== "one_listing_with_variations") return false;
@@ -2057,7 +2091,7 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
         || attr.allow_variations || !value) continue;
     let acceptedValue = value;
     if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length > 0) {
-      acceptedValue = matchDomainValue(attr.domain, value);
+      acceptedValue = matchAttributeDomainValue(attr, value);
       if (!acceptedValue) continue;
     }
     if (nextSources[id] !== "ai" && typeof values[id] === "string" && values[id].trim()) continue;
@@ -2216,7 +2250,7 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
             && !(id === "COLOR" && sourceRow[id] === "product" && attributeAllowsCustom(attr)))) continue;
       let acceptedValue = value;
       if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length) {
-        acceptedValue = matchDomainValue(attr.domain, value);
+        acceptedValue = matchAttributeDomainValue(attr, value);
         if (!acceptedValue) continue;
       }
       row[id] = acceptedValue; sourceRow[id] = "ai";
@@ -4208,6 +4242,7 @@ async function initPlanPage() {
     parisVariantSchema: [],
     parisVariantStatus: "idle",
     parisVariantError: "",
+    parisVariantSelectionInitialized: false,
     parisDescriptionAttributeId: "",
     parisPricing: { status: "idle", stores: [], priceTypes: [], storePriceId: "", priceTypeId: "", error: "" },
     categorySearchBusy: false,
@@ -4279,8 +4314,115 @@ async function initPlanPage() {
     return typeof label === "string" && label.trim() ? label.trim() : "官方选项（名称暂不可用）";
   }
 
+  function parisFactName(value) {
+    return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .toLocaleLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  function parisVariantFactKey(attr, dimensions) {
+    const officialName = parisFactName(attr?.name);
+    const keys = Object.keys(dimensions || {});
+    const exact = keys.find((key) => parisFactName(key) === officialName);
+    if (exact) return exact;
+    if (/\b(color|colour|color principal|main color|colou?r)\b/.test(officialName)) {
+      return keys.find((key) => ["color", "colour"].includes(parisFactName(key))) || "";
+    }
+    if (/\b(size|talla|tamano)\b/.test(officialName)) {
+      return keys.find((key) => ["size", "talla", "tamano"].includes(parisFactName(key))) || "";
+    }
+    return "";
+  }
+
+  function parisFactValue(attr, raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "";
+    const fact = parisFactName(raw);
+    const labels = Array.isArray(attr?.value_labels) ? attr.value_labels : [];
+    const match = labels.find((entry) => typeof entry?.value_id === "string"
+      && typeof entry?.label === "string" && parisFactName(entry.label) === fact);
+    if (match && Array.isArray(attr.domain) && attr.domain.includes(match.value_id)) return match.value_id;
+    if (Array.isArray(attr.domain) && attr.domain.includes(raw.trim())) return raw.trim();
+    return !Array.isArray(attr?.domain) || attr.domain.length === 0 ? raw.trim() : "";
+  }
+
+  function parisProductFactForAttribute(attr, facts) {
+    const name = parisFactName(attr?.name);
+    const semantic = /\b(brand|marca)\b/.test(name) ? "brand"
+      : /\b(model|modelo)\b/.test(name) ? "model"
+        : /\b(material|composicion)\b/.test(name) ? "material"
+          : /\b(medidas|dimensiones|measurements)\b/.test(name) ? "measurements"
+            : /\b(color|colour|color principal)\b/.test(name) ? "color"
+              : /\b(size|talla|tamano)\b/.test(name) ? "size" : "";
+    if (semantic) return productFactValue(facts, semantic);
+    const exactKey = Object.keys(facts || {}).find((key) => parisFactName(key) === name);
+    return exactKey ? facts[exactKey] : "";
+  }
+
+  function prefillParisProductFacts() {
+    const facts = productFactsOf(state.workspace);
+    for (const attr of state.parisProductSchema) {
+      const id = attr?.attribute_id;
+      if (typeof id !== "string" || attr.read_only === true || id === state.parisDescriptionAttributeId
+          || state.attributeSources[id] === "manual" || state.attributeSources[id] === "published_listing"
+          || ((state.attributes[id] || "").trim() && state.attributeSources[id] !== "product"
+            && state.attributeSources[id] !== "default_brand")) continue;
+      const fact = parisProductFactForAttribute(attr, facts);
+      const value = parisFactValue(attr, fact);
+      if (!value) continue;
+      state.attributes[id] = value;
+      state.attributeSources[id] = "product";
+    }
+  }
+
+  function prefillParisVariantFacts() {
+    const schema = Array.isArray(state.parisVariantSchema) ? state.parisVariantSchema : [];
+    for (const member of state.selected) {
+      const sku = member.sale_identity || member.internal_sku;
+      const option = state.options.find((row) => row.internal_sku === member.internal_sku) || {};
+      const dimensions = option.dimensions && typeof option.dimensions === "object" ? option.dimensions : {};
+      const row = state.variationAttributes[sku] || (state.variationAttributes[sku] = {});
+      const sources = state.variationAttributeSources[sku] || (state.variationAttributeSources[sku] = {});
+      for (const id of state.variationDims) {
+        const attr = schema.find((item) => item?.attribute_id === id);
+        if (!attr || attr.read_only === true || sources[id] === "manual"
+            || ((row[id] || "").trim() && sources[id] !== "product")) continue;
+        const key = parisVariantFactKey(attr, dimensions);
+        const value = key ? parisFactValue(attr, dimensions[key]) : "";
+        if (value) { row[id] = value; sources[id] = "product"; }
+        else if (sources[id] === "product") { delete row[id]; delete sources[id]; }
+      }
+      if (!Object.keys(row).length) delete state.variationAttributes[sku];
+      if (!Object.keys(sources).length) delete state.variationAttributeSources[sku];
+    }
+  }
+
+  function prefillParisBrand() {
+    const attr = state.parisProductSchema.find((item) => item && item.read_only !== true
+      && /^(brand|marca)$/iu.test(String(item.name || "").trim()));
+    if (!attr) return;
+    const id = attr.attribute_id;
+    if (state.attributeSources[id] === "manual" || state.attributeSources[id] === "published_listing"
+        || ((state.attributes[id] || "").trim() && state.attributeSources[id] !== "default_brand")) return;
+    const facts = productFactsOf(state.workspace);
+    const productBrand = parisProductFactForAttribute(attr, facts);
+    const mappedProductBrand = parisFactValue(attr, productBrand);
+    if (typeof productBrand === "string" && productBrand.trim() && !mappedProductBrand) {
+      if (state.attributeSources[id] === "default_brand") {
+        delete state.attributes[id];
+        delete state.attributeSources[id];
+      }
+      return;
+    }
+    const value = mappedProductBrand || parisFactValue(attr, "Genérica")
+      || parisFactValue(attr, "Genérico") || parisFactValue(attr, "Generic");
+    if (value) {
+      state.attributes[id] = value;
+      state.attributeSources[id] = productBrand && parisFactValue(attr, productBrand) === value
+        ? "product" : "default_brand";
+    }
+  }
+
   function parisAttributeRequirementText(attr) {
-    if (isParisTarget() && typeof attr?.required !== "boolean") return "官方未标注必填规则，请核对";
+    if (isParisTarget() && typeof attr?.required !== "boolean") return "";
     const requirement = attributeRequirement(attr);
     return requirement === "required" ? "必填" : requirement === "conditional" ? "条件必填" : "可选";
   }
@@ -4288,7 +4430,8 @@ async function initPlanPage() {
   function parisDescriptionCandidates() {
     return state.parisProductSchema.filter((attr) => {
       const type = String(attr?.value_type || attr?.type || "").trim().toLocaleLowerCase();
-      return typeof attr?.attribute_id === "string" && type === "text"
+      return typeof attr?.attribute_id === "string"
+        && ["text", "string", "textarea", "richtext", "rich_text"].includes(type)
         && attr.read_only !== true && attr.domain == null;
     });
   }
@@ -4299,11 +4442,22 @@ async function initPlanPage() {
     const status = $("paris-description-status");
     if (section) section.hidden = !isParisTarget();
     if (!isParisTarget() || !select) return;
+    const label = section?.querySelector(`label[for="${select.id}"]`);
+    if (label) label.hidden = true;
+    select.hidden = true;
     const ready = state.category?.category_id && state.loadedCategoryId === state.category.category_id;
     const candidates = parisDescriptionCandidates();
-    if (!state.parisDescriptionAttributeId && ready) {
-      const exact = candidates.filter((attr) => /^(descripción|descripcion)$/iu.test(String(attr.name || "").trim()));
-      if (exact.length === 1) state.parisDescriptionAttributeId = exact[0].attribute_id;
+    const descriptions = candidates.filter((attr) => /^descripcion(?: (?:larga(?: emocional)?|emocional|corta))?$/iu.test(parisFactName(attr.name)));
+    const longDescription = descriptions.filter((attr) => /^descripcion larga(?: emocional)?$/iu.test(parisFactName(attr.name)));
+    const preferredDescription = longDescription.length === 1 ? longDescription[0]
+      : descriptions.filter((attr) => /^descripcion corta$/iu.test(parisFactName(attr.name))).length === 1
+        ? descriptions.find((attr) => /^descripcion corta$/iu.test(parisFactName(attr.name)))
+        : descriptions.length === 1 ? descriptions[0] : null;
+    if (ready && preferredDescription && !candidates.some((attr) => attr.attribute_id === state.parisDescriptionAttributeId)) {
+      state.parisDescriptionAttributeId = preferredDescription.attribute_id;
+    } else if (ready && (!state.parisDescriptionAttributeId
+        || !candidates.some((attr) => attr.attribute_id === state.parisDescriptionAttributeId))) {
+      state.parisDescriptionAttributeId = "";
     }
     const selectedValid = candidates.some((attr) => attr.attribute_id === state.parisDescriptionAttributeId);
     clearNode(select);
@@ -4320,10 +4474,10 @@ async function initPlanPage() {
     select.disabled = !ready || candidates.length === 0;
     if (status) {
       status.className = selectedValid ? "hint muted" : "hint attr-unfilled";
-      status.textContent = !ready ? "选择商品家族并载入官方商品属性后，选择文本类型的描述字段。"
-        : candidates.length === 0 ? "官方商品属性中没有可用的文本描述字段；无法提交非空描述。"
-          : selectedValid ? `描述将写入官方属性 ${parisAttributeName(candidates.find((attr) => attr.attribute_id === state.parisDescriptionAttributeId))}；无需在下方属性区重复填写。`
-            : "请选择一个官方文本属性作为 Paris 描述字段。";
+      status.textContent = !ready ? "选择商品家族并载入官方商品属性后，系统会自动匹配可写的描述字段。"
+        : selectedValid ? `描述将自动映射到官方字段“${parisAttributeName(candidates.find((attr) => attr.attribute_id === state.parisDescriptionAttributeId))}”。`
+          : descriptions.length > 1 ? "官方 schema 有多个可写描述字段，暂未能唯一匹配；请联系管理员核对类目 schema。"
+            : "官方 schema 未提供可确认的可写描述字段；非空描述暂不能随计划提交。";
     }
   }
 
@@ -4395,10 +4549,14 @@ async function initPlanPage() {
       host.append(el("p", { class: "state-line muted", text: "选择商品家族后载入官方变体属性。" }));
       return;
     }
+    prefillParisVariantFacts();
     if (!state.parisVariantSchema.length) {
       host.append(el("p", { class: "state-line muted", text: "官方未返回该家族的变体属性；没有可配置的变体字段。" }));
       return;
     }
+    const unknownRequirementCount = state.parisVariantSchema.filter((attr) => typeof attr?.required !== "boolean").length;
+    if (unknownRequirementCount) host.append(el("p", { class: "hint muted", role: "note",
+      text: `官方未标明 ${unknownRequirementCount} 项变体属性的必填规则；请按商品事实与渠道要求整体核对。` }));
     host.append(el("p", { class: "hint muted", text: "勾选要用于区分 SKU 的官方属性。所选属性需要为每个已选 SKU 分别填写；官方未提供的必填规则会单独标明。" }));
     const list = el("div", { class: "paris-variant-dimensions" });
     for (const attr of state.parisVariantSchema) {
@@ -4414,7 +4572,7 @@ async function initPlanPage() {
         checkbox,
         el("span", { class: "variation-dim-name", text: parisAttributeName(attr) }),
         el("span", { class: "variation-dim-meta", text: readOnly ? "官方暂无可选值"
-          : `${parisAttributeRequirementText(attr)} · ${Array.isArray(attr.domain) && attr.domain.length ? "官方选项" : "填写官方值"}` }),
+          : `${typeof attr.required === "boolean" ? `${parisAttributeRequirementText(attr)} · ` : ""}${Array.isArray(attr.domain) && attr.domain.length ? "官方选项" : "填写官方值"}` }),
         el("span", { class: "variation-dim-choice", text: readOnly ? "只读"
           : required ? "官方必填 · 按 SKU 填写" : checked ? "用于区分 SKU" : "选择后逐 SKU 填写" }),
       ]));
@@ -4569,14 +4727,16 @@ async function initPlanPage() {
       state.categorySchema = [...state.parisProductSchema, ...state.parisVariantSchema];
       state.parisVariantStatus = "success";
       const validIds = new Set(state.parisVariantSchema
-        .filter((attr) => attr && attr.read_only !== true)
+        .filter((attr) => attr && attr.read_only !== true && attr.allow_variations !== false)
         .map((attr) => attr.attribute_id).filter(Boolean));
-      state.variationDims = state.variationDims.filter((id) => validIds.has(id));
+      state.variationDims = state.parisVariantSelectionInitialized
+        ? state.variationDims.filter((id) => validIds.has(id)) : [...validIds];
       const requiredIds = state.parisVariantSchema
         .filter((attr) => attr && attr.read_only !== true && attr.required === true
           && attr.allow_variations !== false)
         .map((attr) => attr.attribute_id).filter(Boolean);
       state.variationDims = [...new Set([...state.variationDims, ...requiredIds])];
+      state.parisVariantSelectionInitialized = true;
       for (const values of Object.values(state.variationAttributes)) {
         if (!values || typeof values !== "object") continue;
         for (const id of Object.keys(values)) if (!validIds.has(id)) delete values[id];
@@ -4609,6 +4769,7 @@ async function initPlanPage() {
     state.parisVariantError = "";
     if (changed) {
       state.variationDims = [];
+      state.parisVariantSelectionInitialized = false;
       state.variationAttributes = {};
       state.variationAttributeSources = {};
       state.categorySchema = [];
@@ -4664,8 +4825,9 @@ async function initPlanPage() {
       ? "搜索结果是官方商品家族。选择家族后，再选择其下官方标记为可发布的具体类目。"
       : "可修改关键词。搜索建议与类目推荐仅供参考，确认后才应用正式类目；不参与标题、描述等发布内容。";
     if (searchButton) searchButton.textContent = paris ? "搜索商品家族" : "搜索官方候选";
-    if (recommendationButton) recommendationButton.hidden = paris;
-    if (recommendationTermsGroup) recommendationTermsGroup.hidden = paris;
+    if (recommendationButton) recommendationButton.textContent = paris ? "推荐 Paris 家族与类目" : "分析推荐类目";
+    if (recommendationButton) recommendationButton.hidden = false;
+    if (recommendationTermsGroup) recommendationTermsGroup.hidden = false;
     if (adjustmentSummary && paris) adjustmentSummary.textContent = "搜索 Paris 官方商品家族";
     if (adjustmentPanel && paris && !state.category) adjustmentPanel.open = true;
     for (const id of ["category-recommendation-loading", "category-recommendation-status",
@@ -4673,8 +4835,7 @@ async function initPlanPage() {
       "category-recommendation-search-results"]) {
       const node = $(id);
       if (!node) continue;
-      if (paris) node.hidden = true;
-      else if (id === "category-same-product-reference") node.hidden = false;
+      if (id === "category-same-product-reference") node.hidden = false;
       else if (id === "category-recommendation-loading") {
         node.hidden = !(state.categoryRecommendationBusy || state.categorySearchTermSuggestionBusy);
       } else if (id === "category-recommendation-status") {
@@ -4718,10 +4879,13 @@ async function initPlanPage() {
     if (loading) loading.hidden = !state.categorySearchBusy;
     if (recommendationLoading) {
       const searchingTerms = state.categorySearchTermSuggestionBusy;
-      const active = state.categoryRecommendationBusy || searchingTerms;
+      const selectingParisFamily = isParisTarget()
+        && (state.parisCategoriesStatus === "loading" || state.parisVariantStatus === "loading");
+      const active = state.categoryRecommendationBusy || selectingParisFamily || searchingTerms;
       const label = recommendationLoading.querySelector("span:last-child");
-      if (label) label.textContent = searchingTerms
-        ? "正在整理搜索词建议…" : "正在分析商品事实并推荐官方类目…";
+      if (label) label.textContent = searchingTerms ? "正在整理搜索词建议…"
+        : selectingParisFamily ? "正在核对官方家族与具体类目并载入属性…"
+          : "正在分析商品事实并推荐官方类目…";
       recommendationLoading.hidden = !active;
     }
     if (host) {
@@ -5685,6 +5849,7 @@ async function initPlanPage() {
     state.parisVariantSchema = [];
     state.parisVariantStatus = "idle";
     state.parisVariantError = "";
+    state.parisVariantSelectionInitialized = false;
     state.parisPricing = { status: "idle", stores: [], priceTypes: [], storePriceId: "", priceTypeId: "", error: "", retrievedAt: "" };
     paintParisCategories();
     paintParisVariantAttributes();
@@ -5984,6 +6149,7 @@ async function initPlanPage() {
       state.publishingSourceId = ""; state.publishingSourceExplicit = false;
       state.historicalPrefill = null; state.productDraftBaseline = null;
       state.selected = []; state.category = null; state.categorySchema = []; state.variationDims = [];
+      state.parisVariantSelectionInitialized = false;
       state.loadedCategoryId = ""; state.schemaLoadingFor = ""; categoryRequest++;
       syncCategorySearchControls();
       resetAttributeState(); state.title = ""; state.description = "";
@@ -6807,8 +6973,8 @@ async function initPlanPage() {
       const description = ($("plan-description-input").value || "").trim();
       if (description && !parisDescriptionCandidates().some((attr) => attr.attribute_id === state.parisDescriptionAttributeId)) {
         issues.push(parisDescriptionCandidates().length
-          ? "请选择 Paris 官方文本属性作为描述字段"
-          : "官方商品属性中没有可用的文本描述字段，无法提交非空描述");
+          ? "Paris 官方描述字段尚未能自动匹配，非空描述暂不能提交"
+          : "官方商品属性中没有可确认的可写描述字段，非空描述暂不能提交");
       }
     }
     const missingAttrs = requiredAttributeIssues();
@@ -8196,14 +8362,19 @@ async function initPlanPage() {
     }
     for (const candidate of candidates) {
       if (!candidate || !isOpaqueToken(candidate.category_id)) continue;
-      const isCurrent = state.category && state.category.category_id === candidate.category_id;
+      const isParisLeaf = paris && isOpaqueToken(candidate.family_id);
+      const isCurrent = state.category && state.category.category_id === (isParisLeaf ? candidate.family_id : candidate.category_id)
+        && (!isParisLeaf || state.parisClassification?.category_id === candidate.category_id);
       const isRecommended = candidate.category_id === recommendedCategoryId;
       const verifiedPath = candidate.path_status === "verified" && Array.isArray(candidate.path_from_root)
         && candidate.path_from_root.length > 0
         && candidate.path_from_root.every((part) => part && typeof part.name === "string" && part.name.trim());
       const details = el("span", { class: "candidate-details" }, [
-        el("span", { class: "candidate-name", text: candidate.name || (paris ? "未命名官方商品家族" : candidate.category_id) }),
-        ...(!paris ? [el("span", { class: verifiedPath ? "candidate-path" : "candidate-path candidate-path-unavailable",
+        el("span", { class: "candidate-name", text: isParisLeaf
+          ? `${candidate.family_name || "Paris 商品家族"} · ${candidate.category_name || candidate.category_id}`
+          : candidate.name || (paris ? "未命名官方商品家族" : candidate.category_id) }),
+        ...(isParisLeaf ? [el("span", { class: "candidate-path", text: candidate.official_path || "官方路径暂未提供" })]
+          : !paris ? [el("span", { class: verifiedPath ? "candidate-path" : "candidate-path candidate-path-unavailable",
           text: verifiedPath ? candidate.path_from_root.map((part) => part.name).join(" › ")
             : "类目路径暂未取得，请核对后选择" }),
           el("span", { class: "candidate-id mono", text: candidate.category_id })] : []),
@@ -8215,12 +8386,12 @@ async function initPlanPage() {
       const item = el("label", { class: `candidate-item${isRecommended ? " category-candidate-recommended" : ""}` }, [
         el("input", { type: "radio", name: "category_candidate", value: candidate.category_id,
           checked: isCurrent ? true : false,
-          disabled: state.categorySearchBusy || state.categoryRecommendationBusy || isRecommended }),
+          disabled: state.categorySearchBusy || state.categoryRecommendationBusy || isRecommended || isParisLeaf }),
         details,
         ...(isRecommended ? [el("span", { class: "category-recommendation-badge", text: "AI 建议 · 待确认" })] : []),
       ]);
       item.addEventListener("change", () => {
-        if (state.categorySearchBusy || isRecommended) return;
+        if (state.categorySearchBusy || isRecommended || isParisLeaf) return;
         if (isParisTarget()) void selectParisFamily(candidate);
         else void selectCategory(candidate);
       });
@@ -8239,19 +8410,34 @@ async function initPlanPage() {
     if (searchResults) {
       clearNode(searchResults);
       searchResults.hidden = false;
-      searchResults.append(el("strong", { text: "逐词查询结果" }));
-      const rows = Array.isArray(data.search_results) ? data.search_results : [];
-      if (rows.length === 0) {
-        searchResults.append(el("p", { class: "hint muted", text: "服务未返回逐词查询状态。" }));
+      if (isParisTarget()) {
+        const selection = data.family_selection && typeof data.family_selection === "object" ? data.family_selection : {};
+        const selectedCount = Number.isInteger(selection.selected_count) ? selection.selected_count : 0;
+        const trees = Array.isArray(data.family_tree_results) ? data.family_tree_results : [];
+        const loadedLeaves = trees.reduce((sum, row) => sum + (Number.isInteger(row?.candidate_count) ? row.candidate_count : 0), 0);
+        const failedTrees = trees.filter((row) => row?.status === "failed").length;
+        searchResults.append(el("strong", { text: "官方家族与类目读取" }));
+        searchResults.append(el("p", { class: "hint muted", text: selection.status === "failed"
+          ? "官方商品家族清单读取失败；当前推荐结果不可用于确认。"
+          : selection.status === "no_match" ? "官方清单中没有与当前商品匹配的家族。"
+            : selection.status === "skipped" ? "没有可用于查询官方家族的有效关键词。"
+              : `已读取官方家族，并选择 ${selectedCount} 个家族核对具体类目；${loadedLeaves} 个具体类目候选已返回。`
+          + (failedTrees ? ` ${failedTrees} 个家族的类目树读取失败。` : "") }));
       } else {
-        const list = el("ul");
-        rows.forEach((row) => {
-          if (!row || typeof row.search_term !== "string") return;
-          const outcome = row.status === "success" ? "查询成功" : row.status === "failed" ? "查询失败" : "状态未知";
-          const reason = row.status === "failed" ? `：${categorySearchFailureMessage(row.reason)}` : "";
-          list.append(el("li", { text: `${row.search_term} — ${outcome}${reason}` }));
-        });
-        searchResults.append(list);
+        searchResults.append(el("strong", { text: "逐词查询结果" }));
+        const rows = Array.isArray(data.search_results) ? data.search_results : [];
+        if (rows.length === 0) {
+          searchResults.append(el("p", { class: "hint muted", text: "服务未返回逐词查询状态。" }));
+        } else {
+          const list = el("ul");
+          rows.forEach((row) => {
+            if (!row || typeof row.search_term !== "string") return;
+            const outcome = row.status === "success" ? "查询成功" : row.status === "failed" ? "查询失败" : "状态未知";
+            const reason = row.status === "failed" ? `：${categorySearchFailureMessage(row.reason)}` : "";
+            list.append(el("li", { text: `${row.search_term} — ${outcome}${reason}` }));
+          });
+          searchResults.append(list);
+        }
       }
     }
     const recommendedId = recommendation.recommended_category_id;
@@ -8271,14 +8457,18 @@ async function initPlanPage() {
       if (panel) panel.open = true;
       if (status) { status.hidden = false; status.textContent = "暂无可靠推荐；已展开官方候选，可手动搜索或选择。"; }
     } else {
+      const paris = isParisTarget();
       const verifiedPath = candidate.path_status === "verified" && Array.isArray(candidate.path_from_root)
         && candidate.path_from_root.length > 0
         && candidate.path_from_root.every((part) => part && typeof part.name === "string" && part.name.trim());
       result.append(el("p", { class: "category-recommendation-path",
-        text: verifiedPath ? candidate.path_from_root.map((part) => part.name).join(" › ")
-          : "类目路径暂未取得，请核对后选择" }));
-      result.append(el("p", { class: "category-recommendation-id mono", text: candidate.category_id }));
-      const confirm = button("确认使用此类目", "button button-primary", async (event) => {
+        text: paris
+          ? `${candidate.family_name || "Paris 商品家族"} · ${candidate.official_path || candidate.category_name || "官方具体类目"}`
+          : verifiedPath ? candidate.path_from_root.map((part) => part.name).join(" › ")
+            : "类目路径暂未取得，请核对后选择" }));
+      result.append(el("p", { class: "category-recommendation-id mono",
+        text: paris ? `家族 ${candidate.family_id} · 具体类目 ${candidate.category_id}` : candidate.category_id }));
+      const confirm = button(paris ? "确认家族与具体类目" : "确认使用此类目", "button button-primary", async (event) => {
         if (confirm.disabled || state.categoryRecommendationConfirmedId === candidate.category_id) return;
         if (requestContext.request !== categoryRecommendationRequest
             || requestContext.accountKey !== state.targetAccountKey
@@ -8293,12 +8483,14 @@ async function initPlanPage() {
             || state.categoryRecommendationBusy) return;
         confirm.disabled = true;
         confirm.textContent = "正在应用类目…";
-        await selectCategory(candidate);
-        if (state.category?.category_id === candidate.category_id
-            && state.loadedCategoryId === candidate.category_id
+        const applied = paris ? await confirmParisRecommendation(candidate) : (await selectCategory(candidate), true);
+        const selectedId = paris ? candidate.family_id : candidate.category_id;
+        if (applied && state.category?.category_id === selectedId
+            && state.loadedCategoryId === selectedId
+            && (!paris || state.parisClassification?.category_id === candidate.category_id)
             && requestContext.request === categoryRecommendationRequest) {
           state.categoryRecommendationConfirmedId = candidate.category_id;
-          confirm.textContent = "已使用该类目";
+          confirm.textContent = paris ? "家族与类目已采用" : "已使用该类目";
           const candidateRow = $("category-candidates")?.querySelector(".category-candidate-recommended");
           const badge = candidateRow?.querySelector(".category-recommendation-badge");
           if (badge) badge.textContent = "已采用";
@@ -8318,6 +8510,22 @@ async function initPlanPage() {
       const list = el("ul", { class: "category-recommendation-uncertainties" });
       uncertainties.forEach((item) => list.append(el("li", { text: item.slice(0, 500) })));
       result.append(list);
+    }
+    if (isParisTarget()) {
+      const omissions = data.omissions && typeof data.omissions === "object" ? data.omissions : {};
+      const treeResults = Array.isArray(data.family_tree_results) ? data.family_tree_results : [];
+      const failedTrees = Number.isInteger(omissions.tree_failures) ? omissions.tree_failures
+        : treeResults.filter((row) => row?.status === "failed").length;
+      const limited = omissions.family_catalog_truncated === true || omissions.family_selection_truncated === true
+        || omissions.leaf_limit_reached === true || failedTrees > 0 || omissions.family_selection_failed === true;
+      if (limited) {
+        result.append(el("p", { class: "hint muted", role: "note", text:
+          `推荐范围有未完成部分：${failedTrees ? `${failedTrees} 个家族树读取失败；` : ""}`
+          + `${omissions.family_catalog_truncated === true ? `家族目录达到 ${omissions.family_catalog_limit || 500} 项上限；` : ""}`
+          + `${omissions.family_selection_truncated === true ? `家族推荐达到 ${omissions.family_selection_limit || 12} 项上限；` : ""}`
+          + `${omissions.leaf_limit_reached === true ? `每个家族最多读取 ${omissions.leaf_limit || 96} 个具体类目；` : ""}`
+          + `${omissions.family_selection_failed === true ? "家族推荐清单读取失败；" : ""}请展开查询状态并手动核对。` }));
+      }
     }
     const runId = data.ai_run && data.ai_run.run_id;
     if (isOpaqueToken(runId)) {
@@ -8340,7 +8548,6 @@ async function initPlanPage() {
   }
 
   async function requestCategoryRecommendation() {
-    if (isParisTarget()) return;
     if (state.categorySearchBusy || state.categoryRecommendationBusy || state.categorySearchTermSuggestionBusy) return;
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key) || "";
     const productKey = state.targetProductKey || (state.planView && state.planView.product_key) || "";
@@ -8384,6 +8591,16 @@ async function initPlanPage() {
           || !data.recommendation || typeof data.recommendation !== "object") {
         throw new Error("类目推荐结果与当前商品版本不匹配，请重试。");
       }
+      if (isParisTarget()) {
+        const recommendation = data.recommendation;
+        const familyId = recommendation.recommended_family_id;
+        const leafId = recommendation.recommended_category_id;
+        if ((familyId == null) !== (leafId == null)
+            || (familyId != null && (!isOpaqueToken(familyId) || !isOpaqueToken(leafId)
+              || !data.candidates.some((item) => item?.family_id === familyId && item?.category_id === leafId)))) {
+          throw new Error("Paris 推荐的家族与具体类目不匹配，请重试。");
+        }
+      }
       paintCategoryRecommendation(data, requestContext);
       if (status && state.categoryRecommendationId) { status.hidden = true; clearNode(status); }
     } catch {
@@ -8404,6 +8621,20 @@ async function initPlanPage() {
         syncCategorySearchControls();
       }
     }
+  }
+
+  async function confirmParisRecommendation(candidate) {
+    if (!candidate || !isOpaqueToken(candidate.family_id) || !isOpaqueToken(candidate.category_id)) return false;
+    await selectParisFamily({ category_id: candidate.family_id, name: candidate.family_name || "" });
+    const leaf = state.parisCategories.find((item) => item?.category_id === candidate.category_id
+      && item.is_selectable === true);
+    if (!leaf || state.category?.category_id !== candidate.family_id
+        || state.parisCategoriesStatus !== "success") {
+      setNotice("推荐的 Paris 具体类目未能在当前官方家族中复核，请重新推荐或手动选择。", "editor");
+      return false;
+    }
+    selectParisClassification(leaf.category_id);
+    return state.parisClassification?.category_id === leaf.category_id;
   }
 
   // ----- 变体属性（S7-01x）：官方 allow_variations 维度选择 + 每 SKU 值 -----
@@ -8478,7 +8709,9 @@ async function initPlanPage() {
     state.attributeSources = result.sources;
     state.autoAttributes = new Set(result.auto);
     transferSelectedProductAttributesToVariants();
-    if (!isParisTarget() && usesSkuAttributes()) {
+    if (isParisTarget()) {
+      prefillParisVariantFacts();
+    } else if (usesSkuAttributes()) {
       const variation = prefillVariantAttributesFromDimensions({
         schema: state.categorySchema,
         dims: state.variationDims,
@@ -8575,6 +8808,7 @@ async function initPlanPage() {
     model_output_missing: "辅助未返回该项建议，可手动补充或重试",
     model_output_duplicate: "辅助返回了多份冲突结果，请手动确认后补充或重试",
     model_output_invalid: "该项辅助结果未通过校验，可手动填写或重试",
+    candidate_retrieval_incomplete: "官方选项匹配未完成，可重试",
   });
 
   function optionalUnfilledReason(id) {
@@ -8703,13 +8937,41 @@ async function initPlanPage() {
     const id = attr.attribute_id;
     const current = state.attributes[id] || "";
     const labelText = isParisTarget()
-      ? `${parisAttributeName(attr)} · ${parisAttributeRequirementText(attr)}`
+      ? `${parisAttributeName(attr)}${typeof attr.required === "boolean" ? ` · ${parisAttributeRequirementText(attr)}` : ""}`
       : attributeLabelText(attr);
     const label = el("label", { class: "field-label", for: `attr-${id}`, text: labelText });
     const domain = variationValueKind(attr) === "official" ? attr.domain : null;
     let input;
+    let domainPicker = null;
     const editableText = attributeUsesEditableText(attr);
-    if (domain && domain.length > 0 && !editableText) {
+    if (isParisTarget() && domain && domain.length > 500 && !editableText) {
+      const currentLabel = current ? parisAttributeValueLabel(attr, current) : "";
+      input = el("input", { type: "search", id: `attr-${id}`, value: currentLabel,
+        autocomplete: "off", "aria-label": `${parisAttributeName(attr)} 官方选项搜索` });
+      domainPicker = el("div", { class: "paris-domain-picker" }, [input]);
+      const results = el("div", { class: "paris-domain-results", role: "listbox",
+        "aria-label": `${parisAttributeName(attr)} 官方选项` });
+      const paintMatches = () => {
+        clearNode(results);
+        const matches = searchParisAttributeValues(attr, input.value, 25);
+        if (!matches.length) {
+          results.append(el("p", { class: "hint muted", text: "没有匹配的官方选项，请更换搜索词。" }));
+          return;
+        }
+        for (const match of matches) {
+          const option = button(match.label, "button button-ghost paris-domain-option", () => {
+            state.attributes[id] = match.value_id;
+            state.attributeSources[id] = "manual";
+            state.optionalAi.reviewRequiredAttributes = (state.optionalAi.reviewRequiredAttributes || []).filter((item) => item !== id);
+            paintCategoryAttributes($("category-attributes"));
+          }, { role: "option", "aria-selected": String(match.value_id === current) });
+          results.append(option);
+        }
+      };
+      input.addEventListener("input", paintMatches);
+      input.addEventListener("focus", paintMatches);
+      domainPicker.append(results);
+    } else if (domain && domain.length > 0 && !editableText) {
       input = el("select", { id: `attr-${id}`, "data-attr": id }, [
         el("option", { value: "", text: "— 请选择 —" }),
         ...domain.map((d) => el("option", { value: d, text: isParisTarget() ? parisAttributeValueLabel(attr, d) : d })),
@@ -8761,10 +9023,12 @@ async function initPlanPage() {
       source.textContent = attributeSourceText(id);
       source.className = "attr-source attr-source-manual";
     };
-    input.addEventListener("input", onUserEdit);
-    input.addEventListener("change", onUserEdit);
+    if (!domainPicker) {
+      input.addEventListener("input", onUserEdit);
+      input.addEventListener("change", onUserEdit);
+    }
     unfilledNode.hidden = !unfilled;
-    const nodes = [label, input];
+    const nodes = [label, domainPicker || input];
     if (attr.value_type === "number_unit" && Array.isArray(attr.allowed_units) && attr.allowed_units.length) {
       const defaultUnit = typeof attr.default_unit === "string" && attr.default_unit.trim()
         ? `（默认 ${attr.default_unit.trim()}）` : "";
@@ -8871,7 +9135,8 @@ async function initPlanPage() {
           host.append(el("div", { class: "attributes-grid" }, conditional.map(cell)));
         }
         if (unknown.length > 0) {
-          host.append(el("p", { class: "attributes-group-title conditional-title", text: "必填规则未知 · 请核对官方要求" }));
+          host.append(el("p", { class: "attributes-group-title conditional-title", role: "note",
+            text: `官方未标明 ${unknown.length} 项商品属性的必填规则；请整体核对这些字段是否适用于商品。` }));
           host.append(el("div", { class: "attributes-grid" }, unknown.map(cell)));
         }
         if (optionalKnown.length > 0) {
@@ -10160,6 +10425,10 @@ async function initPlanPage() {
         initializeVariationAttributeSelection();
       }
       autoFillAttributesFromProduct();
+      if (isParisTarget()) {
+        prefillParisProductFacts();
+        prefillParisBrand();
+      }
       // Schema 已更新：清理不再有效的变体值（同一类目重选时保留仍有效值；不代填）。
       const cleared = isParisTarget() ? [] : reconcileVariationToSchema();
       paintCategoryAttributes(host);
@@ -10205,6 +10474,7 @@ async function initPlanPage() {
     applyPackagingAttributeValues();
     // 采纳新搜索词 = 放弃当前类目：同时清理每 SKU 变体值并隐藏变体区（不猜值、不留脏值）。
     state.variationDims = [];
+    state.parisVariantSelectionInitialized = false;
     state.variationAttributes = {};
     state.variationAttributeSources = {};
     paintVariationPanel();
@@ -10465,6 +10735,7 @@ async function initPlanPage() {
     // S7-01x：以服务端为权威恢复每 SKU 变体属性组合（不自动选择维度、不做任何猜测）。
     const memberSkus = state.selected.map((m) => m.internal_sku);
     const loadedVariation = variationAttrsOf(plan.content && plan.content.variation_attributes);
+    state.parisVariantSelectionInitialized = true;
     if (isFixedBundle()) {
       // 固定组合没有 physical SKU 变体行，但仍可能携带平台对整套销售成员要求的
       // 属性。按 sale_identity 单独恢复，避免刷新后保存草稿时静默丢掉合法属性。
