@@ -1829,6 +1829,9 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert 'state.parisVariantSelectionInitialized' in src
     assert 'function prefillParisVariantFacts()' in src
     assert 'function prefillParisBrand()' in src
+    assert 'function parisSkuVariationText(attrs, sku)' in src
+    assert 'parisSkuVariationText(body.content.variation_attributes, member.internal_sku)' in src
+    assert 'skuVariationText(body.content.variation_attributes, member.internal_sku)' in src
     assert 'attr.allow_variations !== false' in src
     assert 'searchParisAttributeValues(attr, input.value, 25)' in src
     assert 'candidate_retrieval_incomplete: "官方选项匹配未完成，可重试"' in src

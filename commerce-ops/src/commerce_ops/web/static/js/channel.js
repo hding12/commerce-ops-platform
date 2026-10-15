@@ -4314,6 +4314,18 @@ async function initPlanPage() {
     return typeof label === "string" && label.trim() ? label.trim() : "官方选项（名称暂不可用）";
   }
 
+  function parisSkuVariationText(attrs, sku) {
+    const row = attrs && attrs[sku];
+    if (!row || typeof row !== "object") return "";
+    return Object.entries(row).map(([id, value]) => {
+      const attr = state.parisVariantSchema.find((item) => item?.attribute_id === id);
+      const name = attr ? parisAttributeName(attr) : "官方属性（当前 schema 未提供）";
+      const displayValue = Array.isArray(attr?.domain) && attr.domain.includes(value)
+        ? parisAttributeValueLabel(attr, value) : String(value);
+      return `${name}=${displayValue}`;
+    }).join("、");
+  }
+
   function parisFactName(value) {
     return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
       .toLocaleLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -7667,9 +7679,9 @@ async function initPlanPage() {
         : ` MODEL: ${modelValue || "（待补充）"}（${modelSource}）`;
       item.append(el("span", { class: "effective-model", text: modelText }));
       // S7-01x：第 4 步摘要显示该 SKU 的变体属性组合（每 SKU 值；无则不加）。
-      const combo = fixedMember ? "" : skuVariationText(
-        body.content.variation_attributes, member.internal_sku,
-      );
+      const combo = fixedMember ? "" : isParisTarget()
+        ? parisSkuVariationText(body.content.variation_attributes, member.internal_sku)
+        : skuVariationText(body.content.variation_attributes, member.internal_sku);
       if (combo) {
         item.append(el("span", { class: "variation-combo", text: combo }));
       }
