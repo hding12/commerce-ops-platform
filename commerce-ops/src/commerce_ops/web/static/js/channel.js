@@ -1177,6 +1177,29 @@ export function variationValueKind(attr) {
     ? "official" : "free";
 }
 
+/** 新建计划首次绘制时，把默认全选写入状态；已初始化/草稿选择保持原样。 */
+export function initializeDefaultMemberSelection({
+  selected = [], options = [], initialized = false, defaultPriceFor = () => "", units = 1,
+} = {}) {
+  const current = Array.isArray(selected) ? selected : [];
+  const candidates = Array.isArray(options) ? options : [];
+  if (initialized || current.length > 0 || candidates.length === 0) {
+    return { selected: current, initialized: Boolean(initialized || current.length > 0), defaulted: false };
+  }
+  return {
+    selected: candidates.map((option) => ({
+      internal_sku: option.internal_sku,
+      variant_key: option.variant_key,
+      variant_id: option.variant_id,
+      price: defaultPriceFor(option.internal_sku),
+      qty: "1",
+      units: String(units || 1),
+    })),
+    initialized: true,
+    defaulted: true,
+  };
+}
+
 /** Schema 中的取值规则：官方值域不等于强制下拉。
  * 新版渠道 Schema 可通过 allow_custom/customizable 声明允许自定义值；COLOR
  * 保持向后兼容。未声明时默认官方枚举，避免把受限字段误放开。
@@ -1467,6 +1490,11 @@ export function attributeAllowsCustom(attr) {
     || attributeSemantic(attr.attribute_id) === "color";
 }
 
+/** number_unit 是组合数值与单位的输入，不应被枚举下拉锁住。 */
+export function attributeUsesEditableText(attr) {
+  return attributeAllowsCustom(attr) || attr?.value_type === "number_unit";
+}
+
 /** 将官方 Schema 的必填语义统一为必填、条件必填、可选。 */
 export function attributeRequirement(attr) {
   if (!attr || typeof attr !== "object") return "optional";
@@ -1555,7 +1583,7 @@ export function isPlaceholderFact(value) {
 export const ATTRIBUTE_SEMANTIC_IDS = Object.freeze({
   brand: Object.freeze(["BRAND", "MARCA"]),
   model: Object.freeze(["MODEL", "MODELO"]),
-  material: Object.freeze(["MATERIAL"]),
+  material: Object.freeze(["MATERIAL", "MAIN_MATERIAL", "COMPOSITION", "MATERIAL_TYPE"]),
   measurements: Object.freeze(["MEDIDAS", "MEASUREMENTS", "DIMENSIONS"]),
   color: Object.freeze(["COLOR", "COLOUR", "COLOR_PRINCIPAL"]),
   size: Object.freeze(["SIZE", "TALLA"]),
@@ -1704,8 +1732,18 @@ export function channelModelPlan({ mode, productKey, members, facts } = {}) {
 /** 单属性预填：官方值域命中才写入官方值；无值域写自由文本；否则留空“待补充”。 */
 export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
   const semantic = attributeSemantic(attr && attr.attribute_id);
-  if (!semantic) return { value: "", source: "missing", auto: false };
-  const domain = Array.isArray(attr.domain) ? attr.domain : [];
+  const domain = Array.isArray(attr?.domain) ? attr.domain : [];
+  if (!semantic) {
+    // Exact official-ID ↔ fact-key correspondence is deterministic and does not
+    // infer meaning from an internal alias list or an ID substring.
+    const key = typeof attr?.attribute_id === "string" ? attr.attribute_id.trim().toLowerCase() : "";
+    const fact = key && typeof facts?.[key] === "string" ? facts[key].trim() : "";
+    if (!fact || isPlaceholderFact(fact)) return { value: "", source: "missing", auto: false };
+    const hit = matchDomainValue(domain, fact);
+    if (hit) return { value: hit, source: "product", auto: true };
+    if (attributeAllowsCustom(attr)) return { value: fact, source: "product", auto: true };
+    return { value: "", source: "missing", auto: true };
+  }
   const fact = productFactValue(facts, semantic);
   const official = (value) => matchDomainValue(domain, value);
   if (semantic === "brand") {
@@ -1726,8 +1764,9 @@ export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
     if (fact) {
       if (domain.length === 0) return { value: fact, source: "product", auto: true };
       const hit = official(fact);
-      return hit ? { value: hit, source: "product", auto: true }
-        : { value: "", source: "missing", auto: true };
+      if (hit) return { value: hit, source: "product", auto: true };
+      if (attributeAllowsCustom(attr)) return { value: fact, source: "product", auto: true };
+      return { value: "", source: "missing", auto: true };
     }
     if (mode === "one_listing_with_variations") {
       // 合并 Listing 的商品编码；官方值域存在时 product_key 一般不在值域内 → 留空。
@@ -1743,8 +1782,9 @@ export function attributePrefillValue(attr, { mode, facts, productKey } = {}) {
   if (!fact) return { value: "", source: "missing", auto: false };
   if (domain.length === 0) return { value: fact, source: "product", auto: true };
   const hit = official(fact);
-  return hit ? { value: hit, source: "product", auto: true }
-    : { value: "", source: "missing", auto: true };
+  if (hit) return { value: hit, source: "product", auto: true };
+  if (attributeAllowsCustom(attr)) return { value: fact, source: "product", auto: true };
+  return { value: "", source: "missing", auto: true };
 }
 
 /** 商品事实 + 已有属性 → 预填结果（确定性纯函数；保护人工值）。
@@ -1865,10 +1905,14 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
     const value = typeof raw === "string" ? raw.trim() : "";
     if (!attr || attr.read_only === true || id === "BRAND"
         || attr.allow_variations || !value) continue;
-    if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length > 0 && !attr.domain.includes(value)) continue;
+    let acceptedValue = value;
+    if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length > 0) {
+      acceptedValue = matchDomainValue(attr.domain, value);
+      if (!acceptedValue) continue;
+    }
     if (nextSources[id] !== "ai" && typeof values[id] === "string" && values[id].trim()) continue;
     if (nextSources[id] === "manual") continue;
-    values[id] = value;
+    values[id] = acceptedValue;
     nextSources[id] = "ai";
     filled.push(id);
   }
@@ -1901,8 +1945,12 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
       if (!attr || attr.read_only === true || !attr.allow_variations || !value || sourceRow[id] === "manual"
           || (sourceRow[id] !== "ai" && (row[id] || "").trim())) continue;
-      if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length && !attr.domain.includes(value)) continue;
-      row[id] = value; sourceRow[id] = "ai";
+      let acceptedValue = value;
+      if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length) {
+        acceptedValue = matchDomainValue(attr.domain, value);
+        if (!acceptedValue) continue;
+      }
+      row[id] = acceptedValue; sourceRow[id] = "ai";
     }
   }
   const duplicate = duplicateColorSkus(values, selected);
@@ -1929,7 +1977,8 @@ export function unappliedVariantSuggestions({ schema = [], dims = [], selected =
       if (!selectedKeys.has(key)) reason = "sku_not_selected";
       else if (!Array.isArray(dims) || !dims.includes(id)) reason = "dimension_not_selected";
       else if (!attr || attr.read_only === true || !attr.allow_variations) reason = "attribute_not_variation";
-      else if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length && !attr.domain.includes(raw.trim())) reason = "value_outside_domain";
+      else if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length
+          && !matchDomainValue(attr.domain, raw.trim())) reason = "value_outside_domain";
       if (reason) pending.push({ variantKey: key, sku: skuByKey.get(key) || "", attributeId: id, value: raw.trim(), reason });
     }
   }
@@ -5715,9 +5764,17 @@ async function initPlanPage() {
       group.items.push(option);
       groups.set(key, group);
     }
-    const defaultSelectAll = !memberSelectionInitialized && state.selected.length === 0;
-    const selectedForConflict = defaultSelectAll ? state.options : state.selected;
-    memberSelectionInitialized = true;
+    const selection = initializeDefaultMemberSelection({
+      selected: state.selected,
+      options: state.options,
+      initialized: memberSelectionInitialized,
+      defaultPriceFor,
+      units: state.packagingUnits,
+    });
+    state.selected = selection.selected;
+    const defaultSelectAll = selection.defaulted;
+    memberSelectionInitialized = selection.initialized;
+    const selectedForConflict = state.selected;
     for (const group of groups.values()) {
       const groupId = `sku-group-${[...groups.values()].indexOf(group)}`;
       const conflicts = selectedEquivalentSizeGroups(group.items, selectedForConflict, state.variationAttributes);
@@ -7603,8 +7660,8 @@ async function initPlanPage() {
     const label = el("label", { class: "field-label", for: `attr-${id}`, text: labelText });
     const domain = variationValueKind(attr) === "official" ? attr.domain : null;
     let input;
-    const custom = attributeAllowsCustom(attr);
-    if (domain && domain.length > 0 && !custom) {
+    const editableText = attributeUsesEditableText(attr);
+    if (domain && domain.length > 0 && !editableText) {
       input = el("select", { id: `attr-${id}`, "data-attr": id }, [
         el("option", { value: "", text: "— 请选择 —" }),
         ...domain.map((d) => el("option", { value: d, text: isParisTarget() ? parisAttributeValueLabel(attr, d) : d })),
@@ -7660,10 +7717,10 @@ async function initPlanPage() {
     input.addEventListener("change", onUserEdit);
     unfilledNode.hidden = !unfilled;
     const nodes = [label, input];
-    if (domain && domain.length && custom) {
+    if (domain && domain.length && editableText) {
       nodes.push(el("datalist", { id: `attr-domain-${id}` }, domain.map((value) => el("option", { value }))));
     }
-    if (custom && domain?.length) nodes.push(el("small", { class: "hint muted", text: "可选建议值，也可直接输入" }));
+    if (editableText && domain?.length) nodes.push(el("small", { class: "hint muted", text: "可选建议值，也可直接输入" }));
     nodes.push(source, unfilledNode);
     return nodes;
   }
@@ -8642,7 +8699,8 @@ async function initPlanPage() {
     }
     const domain = schema && variationValueKind(schema) === "official" ? schema.domain : null;
     let control;
-    if (domain && domain.length > 0 && !attributeAllowsCustom(schema)) {
+    const editableText = attributeUsesEditableText(schema);
+    if (domain && domain.length > 0 && !editableText) {
       control = el("select", { "data-var-sku": sku, "data-var-attr": dim, "aria-label": label }, [
         el("option", { value: "", text: "— 请选择官方值 —" }),
         ...domain.map((d) => el("option", { value: d,
@@ -8680,7 +8738,7 @@ async function initPlanPage() {
         text: aiAttributeReviewLabel(state.optionalAi.reviewRequiredVariantAttributes?.[member.variant_key]?.includes(dim)) });
       holder.append(aiReviewLabel);
     }
-    if (domain && domain.length && attributeAllowsCustom(schema)) {
+    if (domain && domain.length && editableText) {
       holder.append(el("datalist", { id: `variant-domain-${sku}-${dim}` }, domain.map((value) => el("option", { value }))));
     }
     const message = el("p", { "data-variation-message": "", hidden: true });
@@ -9198,6 +9256,8 @@ async function initPlanPage() {
       qty: String(m.publish_quantity),
       units: String(m.units_per_sale),
     }));
+    // A restored draft owns its member set even when it currently has no rows.
+    memberSelectionInitialized = true;
     state.heroRef = (plan.hero_version_refs || [])[0] || "";
     state.category = plan.content ? { category_id: plan.content.category_id, name: plan.content.category_id } : null;
     state.parisClassification = plan.content?.paris_classification

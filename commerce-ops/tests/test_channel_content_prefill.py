@@ -96,6 +96,82 @@ def _code_only() -> str:
     return src
 
 
+def test_default_members_and_attribute_assistance_merge_are_stable(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    source = _JS_PATH.read_text(encoding="utf-8").replace(
+        "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1", "./channel_size_guidance.mjs"
+    )
+    (tmp_path / "channel.mjs").write_text(source, encoding="utf-8")
+    (tmp_path / "channel_size_guidance.mjs").write_bytes(
+        (_JS_PATH.parent / "channel_size_guidance.js").read_bytes()
+    )
+    driver = tmp_path / "attribute-ui-assist.mjs"
+    driver.write_text(r'''
+import * as m from './channel.mjs';
+import assert from 'node:assert/strict';
+
+const options=[{internal_sku:'SKU-A',variant_key:'a',variant_id:'v-a'},
+  {internal_sku:'SKU-B',variant_key:'b',variant_id:'v-b'}];
+const first=m.initializeDefaultMemberSelection({options,initialized:false,defaultPriceFor:sku=>sku==='SKU-A'?'100':''});
+assert.equal(first.defaulted,true);
+assert.equal(first.initialized,true);
+assert.deepEqual(first.selected.map(item=>item.internal_sku),['SKU-A','SKU-B']);
+assert.equal(first.selected[0].price,'100');
+assert.deepEqual(m.initializeDefaultMemberSelection({selected:first.selected,options,initialized:first.initialized}).selected,
+  first.selected,'a second render preserves the initial selection');
+const cancelled=m.initializeDefaultMemberSelection({selected:[],options,initialized:true});
+assert.deepEqual(cancelled,{selected:[],initialized:true,defaulted:false},'manual full cancellation is not reselected');
+const restored=m.initializeDefaultMemberSelection({selected:[{internal_sku:'SKU-B',price:'250'}],options,initialized:true});
+assert.deepEqual(restored.selected,[{internal_sku:'SKU-B',price:'250'}],'saved draft membership and prices survive rendering');
+assert.deepEqual(m.initializeDefaultMemberSelection({selected:[],options,initialized:false}).selected.map(x=>x.internal_sku),
+  ['SKU-A','SKU-B'],'reset for a different product gets the new default');
+
+const schema=[{attribute_id:'MATERIAL',domain:['Microfibra','Algodón'],allow_custom_value:false},
+  {attribute_id:'MAIN_MATERIAL',domain:['Microfibra'],allow_custom_value:false},
+  {attribute_id:'MODEL_YEAR',domain:['2025'],allow_custom_value:true},
+  {attribute_id:'MEASURE',value_type:'number_unit',domain:['82 cm'],allow_custom_value:false}];
+const filled=m.prefillChannelAttributes({schema,existing:{},auto:[],facts:{material:'microfibra',model_year:'2026'},mode:'one_listing_per_sku'});
+assert.equal(filled.values.MATERIAL,'Microfibra','material facts map to the official canonical value');
+assert.equal(filled.values.MAIN_MATERIAL,'Microfibra','known official material aliases do not block legal values');
+assert.equal(filled.values.MODEL_YEAR,'2026','official allow_custom_value permits an out-of-domain fact');
+assert.equal(m.attributeUsesEditableText(schema[2]),true,'allow_custom_value keeps a domain-backed attribute editable');
+assert.equal(m.attributeUsesEditableText(schema[3]),true,'number_unit remains an editable input');
+assert.equal(m.attributeUsesEditableText({attribute_id:'COLOR',domain:['rojo'],allow_custom_value:false}),false,
+  'closed official enumerations remain restricted');
+
+const merged=m.mergeOptionalAttributes({schema:[schema[0],schema[2],schema[3]],suggestions:{
+  MATERIAL:'microfibra',MODEL_YEAR:'2030',MEASURE:'83 cm'}});
+assert.deepEqual(merged.values,{MATERIAL:'Microfibra',MODEL_YEAR:'2030'},
+  'suggestions normalize legal official values and allow custom values; a closed number_unit domain still validates');
+const factual=m.mergeOptionalAttributes({schema:[schema[0]],existing:{MATERIAL:'Algodón'},
+  sources:{MATERIAL:'product'},suggestions:{MATERIAL:'Microfibra'}});
+assert.equal(factual.values.MATERIAL,'Algodón','known product facts remain protected from a later model suggestion');
+const emptyPrefill=m.mergeOptionalAttributes({schema:[schema[0]],existing:{MATERIAL:''},
+  sources:{MATERIAL:'missing'},suggestions:{MATERIAL:'Microfibra'}});
+assert.equal(emptyPrefill.values.MATERIAL,'Microfibra','a missing deterministic prefill does not lock out an evidence suggestion');
+const customUnit=m.mergeOptionalAttributes({schema:[{attribute_id:'MEASURE',value_type:'number_unit',domain:['82 cm'],allow_custom_value:true}],
+  suggestions:{MEASURE:'83 cm'}});
+assert.deepEqual(customUnit.values,{MEASURE:'83 cm'});
+const variants=m.mergeVariantAttributes({schema:[{attribute_id:'MATERIAL',allow_variations:true,
+  domain:['Microfibra'],allow_custom_value:false}],dims:['MATERIAL'],
+  selected:[{internal_sku:'SKU-A',variant_key:'a'}],suggestions:{a:{MATERIAL:'microfibra'}}});
+assert.equal(variants.values['SKU-A'].MATERIAL,'Microfibra','SKU suggestions use the canonical legal domain value');
+assert.deepEqual(m.unappliedVariantSuggestions({schema:[{attribute_id:'MATERIAL',allow_variations:true,
+  domain:['Microfibra'],allow_custom_value:false}],dims:['MATERIAL'],selected:[{variant_key:'a'}],
+  options:[{variant_key:'a',internal_sku:'SKU-A'}],suggestions:{a:{MATERIAL:'microfibra'}}}),[],
+  'legal canonical values are not reported as unapplied');
+''', encoding="utf-8")
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+    src = _JS_PATH.read_text(encoding="utf-8")
+    assert "const editableText = attributeUsesEditableText(attr);" in src
+    assert "const editableText = attributeUsesEditableText(schema);" in src
+    assert "memberSelectionInitialized = true;" in src[src.index("  function fromPlanView("):src.index("  async function initResume(")]
+
+
 # ---------------------------------------------------------------------------
 # Node 驱动：channel.js 纯函数事实
 # ---------------------------------------------------------------------------
