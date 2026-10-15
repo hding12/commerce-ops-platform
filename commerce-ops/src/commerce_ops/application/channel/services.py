@@ -2265,6 +2265,167 @@ class ChannelCommandService:
 
     # ------------------------------------------------------------ 确认并发布
 
+    def validate_official_payloads(
+        self,
+        context: object,
+        *,
+        plan_id: object,
+        payload_document: object | None = None,
+        payloads: object | None = None,
+    ) -> tuple[Mapping[str, object], ...]:
+        """Read-only official preflight for the exact payload set of a current draft.
+
+        Requires READ + CHANNEL_SYNC. It loads and validates the stored plan and
+        package snapshot, then runs the same official validator used by confirm;
+        it never changes plan, submission, listing, job, or inventory state.
+        """
+        if not isinstance(context, ExecutionContext):
+            raise _invalid("context", _REASON_REQUEST_INVALID, _MSG_CONTEXT_TYPE)
+        if not context.has_capability(Capability.READ):
+            raise PermissionDeniedError(
+                "actor lacks the read capability", details={"reason": _REASON_READ_REQUIRED},
+            )
+        if not context.has_capability(Capability.CHANNEL_SYNC):
+            raise PermissionDeniedError(
+                "actor lacks the channel sync capability", details={"reason": _REASON_SYNC_REQUIRED},
+            )
+        key = clean_identity_token(plan_id, field="plan_id")
+        plan = self._store.get_plan(key)
+        if plan is None:
+            raise NotFoundError("the listing plan does not exist", details={
+                "field": "plan_id", "reason": _REASON_NOT_FOUND,
+            })
+        if not isinstance(plan, ListingPlan):
+            raise _state("store", _REASON_STORE_INVALID, "the store returned an invalid plan row")
+        if plan.channel.value != "mercado_libre" or plan.status is not ListingPlanStatus.DRAFT:
+            raise InvalidStateError("official validation is only available for Mercado Libre draft plans", details={
+                "field": "plan_id", "reason": "official_validation_not_applicable",
+            })
+        self._verify_plan_packaging(plan, context)
+        entries = _resolve_confirm_entries(
+            plan, payload_document=payload_document, payloads=payloads,
+        )
+        _validate_packaging_payloads(plan, entries)
+        self._validate_user_product_payloads(plan, entries)
+        account = self._require_account(plan.channel_account_key)
+        return self._official_validation_results(plan, entries, account)
+
+    @staticmethod
+    def _validate_user_product_payloads(
+        plan: ListingPlan, entries: Sequence[ListingPayload],
+    ) -> None:
+        if plan.account_config_snapshot.get("publishing_model") != "user_product":
+            return
+        for entry in entries:
+            document = entry.document
+            if (
+                not isinstance(document, Mapping)
+                or not isinstance(document.get("family_name"), str)
+                or "title" in document
+                or document.get("variations")
+            ):
+                raise InvalidArgumentError(
+                    "user product plans require family_name single-item payloads",
+                    details={"field": "payloads", "reason": "publishing_model_conflict"},
+                )
+
+    def _official_validation_results(
+        self, plan: ListingPlan, entries: Sequence[ListingPayload], account: ChannelAccount,
+        *, stop_on_failure: bool = False,
+    ) -> tuple[Mapping[str, object], ...]:
+        """Shared confirm/diagnostic validator adapter; only bounded identifiers escape."""
+        validator = self._payload_validator
+        if validator is None:
+            return tuple(self._validation_row(plan, entry, ok=False, reason="official_validation_unavailable")
+                         for entry in entries)
+        family_validator = getattr(validator, "validate_family", None)
+        if plan.account_config_snapshot.get("publishing_model") == "user_product":
+            if not callable(family_validator):
+                return tuple(self._validation_row(
+                    plan, entry, ok=False, reason="family_validation_unavailable",
+                    cause_codes=("family.validation_unavailable",),
+                ) for entry in entries)
+            try:
+                family_validator(account, [entry.document for entry in entries])
+            except Exception as exc:  # noqa: BLE001 - extract a bounded safe diagnostic
+                safe = self._safe_validation_exception(exc)
+                return tuple(self._validation_row(plan, entry, ok=False, **safe) for entry in entries)
+        rows: list[Mapping[str, object]] = []
+        for entry in entries:
+            try:
+                result = validator.validate(account, entry.document)
+            except Exception as exc:  # noqa: BLE001 - no exception text/body leaves this boundary
+                rows.append(self._validation_row(
+                    plan, entry, ok=False, **self._safe_validation_exception(exc),
+                ))
+                if stop_on_failure:
+                    break
+                continue
+            if not isinstance(result, Mapping):
+                rows.append(self._validation_row(plan, entry, ok=False, reason="invalid_validation_result"))
+                if stop_on_failure:
+                    break
+                continue
+            fields = self._safe_validation_result(result)
+            rows.append(self._validation_row(plan, entry, **fields))
+            if stop_on_failure and fields.get("ok") is not True:
+                break
+        return tuple(rows)
+
+    @staticmethod
+    def _safe_validation_result(result: Mapping[str, object]) -> dict[str, object]:
+        ok = result.get("ok") is True
+        fields: dict[str, object] = {"ok": ok}
+        for key in ("reason", "identifier", "exception_type"):
+            value = result.get(key)
+            if isinstance(value, str) and value.isascii() and 0 < len(value) <= 100 \
+                    and all(ch.isalnum() or ch in "._-" for ch in value):
+                fields[key] = value
+        status = result.get("http_status")
+        if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+            fields["http_status"] = status
+        raw_codes = result.get("cause_codes")
+        if isinstance(raw_codes, (list, tuple)):
+            codes = [code for code in raw_codes if isinstance(code, str) and code.isascii()
+                     and 0 < len(code) <= 160 and code[0].isalpha()
+                     and all(ch.isalnum() or ch in "._-" for ch in code)][:8]
+            fields["cause_codes"] = codes
+        raw_warnings = result.get("warnings")
+        if isinstance(raw_warnings, (list, tuple)):
+            warnings = [code for code in raw_warnings if isinstance(code, str) and code.isascii()
+                        and 0 < len(code) <= 160 and code[0].isalpha()
+                        and all(ch.isalnum() or ch in "._-" for ch in code)][:8]
+            fields["warnings"] = warnings
+        if not ok and "reason" not in fields:
+            fields["reason"] = "official_validation_failed"
+        return fields
+
+    @staticmethod
+    def _safe_validation_exception(exc: Exception) -> dict[str, object]:
+        details = getattr(exc, "details", None)
+        safe: dict[str, object] = {"reason": "official_validation_exception"}
+        if isinstance(details, Mapping):
+            safe.update(ChannelCommandService._safe_validation_result({"ok": False, **details}))
+        safe.pop("ok", None)
+        name = type(exc).__name__
+        if name.isascii() and name.isidentifier() and len(name) <= 80:
+            safe["exception_type"] = name
+        return safe
+
+    @staticmethod
+    def _validation_row(
+        plan: ListingPlan, entry: ListingPayload, *, ok: bool,
+        **diagnostics: object,
+    ) -> Mapping[str, object]:
+        row: dict[str, object] = {
+            "internal_sku": entry.internal_sku,
+            "internal_skus": ([entry.internal_sku] if entry.internal_sku is not None
+                              else [member.internal_sku for member in plan.members]),
+            "ok": ok,
+        }
+        row.update(diagnostics)
+        return row
+
     def confirm_plan(
         self,
         context: object,
@@ -2346,44 +2507,26 @@ class ChannelCommandService:
             payloads=payloads,
         )
         _validate_packaging_payloads(plan, entries)
-        if plan.account_config_snapshot.get("publishing_model") == "user_product":
-            for entry in entries:
-                document = entry.document
-                if (
-                    not isinstance(document, Mapping)
-                    or not isinstance(document.get("family_name"), str)
-                    or "title" in document
-                    or document.get("variations")
-                ):
-                    raise InvalidArgumentError(
-                        "user product plans require family_name single-item payloads",
-                        details={"field": "payloads", "reason": "publishing_model_conflict"},
-                    )
+        self._validate_user_product_payloads(plan, entries)
         if self._payload_validator is not None and plan.status is ListingPlanStatus.DRAFT and plan.channel.value == "mercado_libre":
             account = self._require_account(plan.channel_account_key)
-            if plan.account_config_snapshot.get("publishing_model") == "user_product":
-                family_validator = getattr(self._payload_validator, "validate_family", None)
-                if not callable(family_validator):
-                    raise InvalidArgumentError("family validation is unavailable", details={"reason": "official_validation_failed", "cause_codes": ["family.validation_unavailable"]})
-                family_validator(account, [entry.document for entry in entries])
-            for entry in entries:
-                try:
-                    validation = self._payload_validator.validate(account, entry.document)
-                except Exception as exc:  # noqa: BLE001 - validation is fail-closed
-                    raise InvalidArgumentError(
-                        "the channel rejected the payload validation request",
-                        details={"field": "payloads", "reason": "official_validation_failed"},
-                    ) from exc
-                if not isinstance(validation, Mapping) or validation.get("ok") is not True:
-                    raw_codes = validation.get("cause_codes", ()) if isinstance(validation, Mapping) else ()
-                    cause_codes = [
-                        code for code in raw_codes
-                        if isinstance(code, str) and len(code) <= 160 and code and code.isascii() and code[0].isalpha() and all(ch.isalnum() or ch in "._-" for ch in code)
-                    ][:8] if isinstance(raw_codes, (list, tuple)) else []
-                    raise InvalidArgumentError(
-                        "the channel payload validation failed",
-                        details={"field": "payloads", "reason": "official_validation_failed", "cause_codes": cause_codes},
-                    )
+            results = self._official_validation_results(
+                plan, entries, account, stop_on_failure=True,
+            )
+            if any(result.get("ok") is not True for result in results):
+                cause_codes = list(dict.fromkeys(
+                    code for result in results
+                    for code in result.get("cause_codes", ())
+                    if isinstance(code, str)
+                ))[:8]
+                raise InvalidArgumentError(
+                    "the channel payload validation failed",
+                    details={
+                        "field": "payloads", "reason": "official_validation_failed",
+                        "validation_failures": [dict(result) for result in results if result.get("ok") is not True][:8],
+                        "cause_codes": cause_codes,
+                    },
+                )
         # 整组 → 确定性 canonical 计划冻结清单（幂等/hash 锚点；单 Listing 时即
         # 该 Listing 文档本身，保持既有冻结 hash 语义）。
         manifest_document = compose_plan_freeze_document(entries)

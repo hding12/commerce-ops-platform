@@ -268,8 +268,10 @@ class MeliClient:
         try:
             doc = self._request_json(
                 "POST", "/items/validate", auth_required=True,
-                credential_ref=credential_ref, body_doc=dict(payload),
+                credential_ref=credential_ref, body_doc=dict(payload), allow_empty_204=True,
             )
+            if doc is None:  # this endpoint's documented 204 No Content success only
+                return {"ok": True, "warnings": [], "http_status": 204}
             if not isinstance(doc, dict):
                 raise TransportFailure(TransportFailureReason.MALFORMED_RESPONSE, "validation response was not an object")
             if doc.get("error") or doc.get("cause"):
@@ -277,24 +279,44 @@ class MeliClient:
                 if not isinstance(causes, list) or not causes or any(
                     not isinstance(item, dict) or item.get("type") != "warning" or not isinstance(item.get("code"), str) or not is_identifier_shaped(item["code"]) for item in causes
                 ):
-                    return {"ok": False, "cause_codes": list(extract_error_cause_codes(json.dumps(doc).encode()))}
+                    body_bytes = json.dumps(doc).encode()
+                    failure = {"ok": False, "reason": "official_validation_failed",
+                               "exception_type": "OfficialValidationResponse",
+                               "cause_codes": list(extract_error_cause_codes(body_bytes))}
+                    identifier = extract_error_identifier(body_bytes)
+                    if identifier is not None:
+                        failure["identifier"] = identifier
+                    return failure
             return {"ok": True, "warnings": []}
         except HttpFailure as exc:
+            failure = {
+                "ok": False,
+                "http_status": exc.status,
+                "exception_type": "HttpFailure",
+                "cause_codes": list(extract_error_cause_codes(exc.body_bytes)),
+            }
+            identifier = extract_error_identifier(exc.body_bytes)
+            if identifier is not None:
+                failure["identifier"] = identifier
             if exc.status != 400:
-                raise
+                return failure
             parsed = _decoded_error_document(exc.body_bytes)
             causes = parsed.get("cause") if isinstance(parsed, dict) else None
             if not isinstance(causes, list) or not causes:
-                return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
+                return failure
             codes: list[str] = []
             for cause in causes:
                 if not isinstance(cause, dict) or cause.get("type") != "warning":
-                    return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
+                    return failure
                 code = cause.get("code")
                 if not isinstance(code, str) or not is_identifier_shaped(code.strip()):
-                    return {"ok": False, "cause_codes": list(extract_error_cause_codes(exc.body_bytes))}
+                    return failure
                 codes.append(code.strip())
-            return {"ok": True, "warnings": codes[:8]}
+            return {"ok": True, "warnings": codes[:8], "http_status": 400,
+                    "exception_type": "HttpFailure"}
+        except TransportFailure as exc:
+            return {"ok": False, "reason": exc.reason.value,
+                    "exception_type": "TransportFailure"}
 
     def search_categories(self, search_term: str) -> list[dict[str, Any]]:
         from urllib.parse import quote
@@ -677,6 +699,7 @@ class MeliClient:
         auth_required: bool = False,
         credential_ref: str | None = None,
         body_doc: Any = None,
+        allow_empty_204: bool = False,
     ) -> Any:
         url = self._api_base_url + path
         headers: dict[str, str] = {
@@ -693,6 +716,8 @@ class MeliClient:
         exchange = self._transport.request(
             method, url, headers=headers, body_bytes=body_bytes
         )
+        if allow_empty_204 and exchange.status == 204 and not exchange.body_bytes:
+            return None
         return self._decode_json(exchange, method=method)
 
     def _resolve_token(self, credential_ref: str) -> str:

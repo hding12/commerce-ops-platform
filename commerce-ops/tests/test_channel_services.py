@@ -2820,3 +2820,134 @@ def test_disabled_managed_grid_is_checked_in_plan_write_transaction(tmp_path) ->
         channel_store.save_plan(unmanaged, size_grid_guard=allow_unmanaged)
     assert checked == [True]
     assert channel_store.get_plan(unmanaged.plan_id) is None
+
+
+def test_official_validation_diagnostic_is_read_only_and_scopes_failures_to_plan_skus() -> None:
+    class Validator:
+        def __init__(self):
+            self.calls = []
+
+        def validate(self, account, document):
+            self.calls.append((account.channel_account_key, document))
+            return {
+                "ok": False, "http_status": 403, "exception_type": "HttpFailure",
+                "identifier": "req_123", "cause_codes": ["invalid_payload"],
+                "debug": "secret response body",
+            }
+
+    store = make_store_with_account()
+    validator = Validator()
+    command = ChannelCommandService(
+        store=store, write_gate=AllowWriteGate(), payload_validator=validator,
+    )
+    editor = ctx_with_capabilities(
+        Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
+        Capability.CHANNEL_PUBLISH,
+    )
+    members = (make_member("sku-a"), make_member("sku-b"))
+    plan = create_validated_draft(
+        command, editor, plan_id="official-diag", mode=ch.ListingMode.ONE_LISTING_PER_SKU,
+        members=members,
+    )
+    before = store.get_plan(plan.plan_id)
+    payloads = ch.ComposedPlanPayloads(items=(
+        ch.ListingPayload(internal_sku="sku-a", document={"title": "Item A"}),
+        ch.ListingPayload(internal_sku="sku-b", document={"title": "Item B"}),
+    ))
+    reader = ctx_with_capabilities(Capability.READ, Capability.CHANNEL_SYNC)
+
+    result = command.validate_official_payloads(reader, plan_id=plan.plan_id, payloads=payloads)
+
+    assert [row["internal_sku"] for row in result] == ["sku-a", "sku-b"]
+    assert all(row["internal_skus"] == [row["internal_sku"]] for row in result)
+    assert all(row["http_status"] == 403 for row in result)
+    assert all(row["cause_codes"] == ["invalid_payload"] for row in result)
+    assert all(row["identifier"] == "req_123" for row in result)
+    assert "secret response body" not in repr(result)
+    assert len(validator.calls) == 2
+    assert store.get_plan(plan.plan_id) == before
+    assert store.list_submissions_for_plan(plan.plan_id) == ()
+    assert store.list_jobs_for_account(plan.channel_account_key) == ()
+
+
+def test_official_validation_diagnostic_requires_sync_before_calling_validator() -> None:
+    class Validator:
+        called = False
+
+        def validate(self, account, document):
+            self.called = True
+            return {"ok": True}
+
+    store = make_store_with_account()
+    validator = Validator()
+    command = ChannelCommandService(
+        store=store, write_gate=AllowWriteGate(), payload_validator=validator,
+    )
+    editor = ctx_with_capabilities(
+        Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
+    )
+    plan = create_validated_draft(command, editor, plan_id="official-diag-cap")
+    reader = ctx_with_capabilities(Capability.READ)
+    with pytest.raises(PermissionDeniedError):
+        command.validate_official_payloads(
+            reader, plan_id=plan.plan_id, payload_document={"title": "Item"},
+        )
+    assert validator.called is False
+    assert store.get_plan(plan.plan_id) == plan
+
+
+def test_official_validation_user_product_family_exception_is_sanitized() -> None:
+    class FamilyValidator:
+        def validate_family(self, account, documents):
+            error = RuntimeError("secret response body")
+            error.details = {"http_status": 503, "cause_codes": ["family.unavailable"]}
+            raise error
+
+        def validate(self, account, document):
+            raise AssertionError("item validator must not run after family failure")
+
+    store = make_store_with_account()
+    command = ChannelCommandService(
+        store=store, write_gate=AllowWriteGate(), payload_validator=FamilyValidator(),
+    )
+    writer = ctx_with_capabilities(
+        Capability.READ, Capability.PRODUCT_WRITE, Capability.PRICING_WRITE,
+    )
+    plan = create_validated_draft(command, writer, plan_id="official-diag-family")
+    user_product_plan = dataclasses.replace(
+        plan, account_config_snapshot={"publishing_model": "user_product"},
+    )
+    store.save_plan(user_product_plan)
+    reader = ctx_with_capabilities(Capability.READ, Capability.CHANNEL_SYNC)
+    result = command.validate_official_payloads(
+        reader, plan_id=plan.plan_id, payload_document={"family_name": "Family"},
+    )
+    assert result[0]["exception_type"] == "RuntimeError"
+    assert result[0]["http_status"] == 503
+    assert result[0]["cause_codes"] == ["family.unavailable"]
+    assert "secret response body" not in repr(result)
+
+
+def test_confirm_reuses_official_validation_and_accepts_204_success() -> None:
+    class Validator:
+        calls = 0
+
+        def validate(self, account, document):
+            self.calls += 1
+            return {"ok": True, "warnings": [], "http_status": 204}
+
+    store = make_store_with_account()
+    validator = Validator()
+    command = ChannelCommandService(
+        store=store, write_gate=AllowWriteGate(), payload_validator=validator,
+    )
+    publisher = ctx_with_capabilities(
+        Capability.READ, Capability.PRODUCT_WRITE, Capability.CHANNEL_PUBLISH,
+    )
+    draft = create_validated_draft(command, publisher, plan_id="confirm-204")
+    result = command.confirm_plan(
+        publisher, plan_id=draft.plan_id,
+        payload_document=_legacy_confirm_doc(draft.members), at=t(5),
+    )
+    assert result.plan.status is ch.ListingPlanStatus.CONFIRMED
+    assert validator.calls == 1
