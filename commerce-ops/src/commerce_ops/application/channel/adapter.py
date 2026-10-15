@@ -319,6 +319,9 @@ class CategoryAttribute:
     hierarchy: str | None = None
     name: str | None = None
     value_labels: tuple[CategoryAttributeValueLabel, ...] | None = None
+    allowed_units: tuple[str, ...] | None = None
+    default_unit: str | None = None
+    value_max_length: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -363,6 +366,11 @@ class CategoryAttribute:
             if len({item.value_id for item in labels}) != len(labels):
                 raise _invalid("value_labels", "duplicate_id", "value label ids must be unique")
             object.__setattr__(self, "value_labels", labels)
+        object.__setattr__(self, "allowed_units", _normalize_domain_items(self.allowed_units, field="allowed_units"))
+        if self.default_unit is not None:
+            object.__setattr__(self, "default_unit", clean_required_free_text(self.default_unit, field="default_unit", max_length=100))
+        if self.value_max_length is not None and (isinstance(self.value_max_length, bool) or not isinstance(self.value_max_length, int) or self.value_max_length <= 0):
+            raise _invalid("value_max_length", "invalid_value", "value_max_length must be a positive integer or None")
 
     def to_public(self) -> dict[str, Any]:
         result = {
@@ -381,10 +389,16 @@ class CategoryAttribute:
             result["name"] = self.name
         if self.value_labels is not None:
             result["value_labels"] = [item.to_public() for item in self.value_labels]
+        if self.allowed_units is not None:
+            result["allowed_units"] = list(self.allowed_units)
+        if self.default_unit is not None:
+            result["default_unit"] = self.default_unit
+        if self.value_max_length is not None:
+            result["value_max_length"] = self.value_max_length
         return result
 
 
-def _normalize_domain_items(value: Any) -> tuple[str, ...] | None:
+def _normalize_domain_items(value: Any, *, field: str = "domain") -> tuple[str, ...] | None:
     """严格归一属性值域：None 表示自由值；序列必须非空且逐项为原样非空字符串。
 
     拒绝 bool/int/None/空串/纯空白串/含控制字符/带首尾空白/重复项；不做类型
@@ -393,35 +407,35 @@ def _normalize_domain_items(value: Any) -> tuple[str, ...] | None:
     if value is None:
         return None
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise _invalid("domain", "not_a_sequence", "domain must be a sequence or None")
+        raise _invalid(field, "not_a_sequence", f"{field} must be a sequence or None")
     items = tuple(value)
     if not items:
-        raise _invalid("domain", "empty", "domain must not be empty when provided")
+        raise _invalid(field, "empty", f"{field} must not be empty when provided")
     normalized: list[str] = []
     seen: set[str] = set()
     for item in items:
         if isinstance(item, bool) or not isinstance(item, str):
             raise _invalid(
-                "domain",
+                field,
                 "not_a_string",
-                "domain values must be plain strings",
+                f"{field} values must be plain strings",
             )
         if not item:
-            raise _invalid("domain", "empty_value", "domain values must not be empty")
+            raise _invalid(field, "empty_value", f"{field} values must not be empty")
         if item != item.strip() or not item.strip():
             raise _invalid(
-                "domain",
+                field,
                 "invalid_value",
-                "domain values must not carry leading/trailing whitespace",
+                f"{field} values must not carry leading/trailing whitespace",
             )
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in item):
             raise _invalid(
-                "domain",
+                field,
                 "control_characters",
-                "domain values must not contain control characters",
+                f"{field} values must not contain control characters",
             )
         if item in seen:
-            raise _invalid("domain", "duplicate_value", "domain values must not repeat")
+            raise _invalid(field, "duplicate_value", f"{field} values must not repeat")
         seen.add(item)
         normalized.append(item)
     return tuple(normalized)

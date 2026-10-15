@@ -2029,6 +2029,39 @@ def test_attribute_schema_preserves_custom_value_contract() -> None:
     assert attribute.to_public()["allow_custom_value"] is True
 
 
+def test_attribute_schema_preserves_official_metadata_without_changing_domain() -> None:
+    transport = make_transport(responses=[(200, {}, [{
+        "id": "LENGTH", "name": "Largo", "value_type": "number_unit",
+        "tags": {"allow_custom_value": True},
+        "values": [{"id": "SHORT", "name": "Corto"}],
+        "allowed_units": [{"id": "cm", "name": "cm"}, {"id": "mm", "name": "mm"}],
+        "default_unit": "cm", "value_max_length": 24,
+    }, {
+        "id": "WIDTH", "name": " ", "value_type": "number_unit",
+        "allowed_units": [{"name": "missing id"}], "default_unit": [], "value_max_length": True,
+    }])])
+    attributes = make_adapter(transport).get_attribute_schema(FakeAccount(), "MLC158467").attributes
+    attribute = attributes[0]
+    assert attribute.name == "Largo"
+    assert attribute.domain == ("Corto",)
+    assert [item.to_public() for item in attribute.value_labels] == [
+        {"value_id": "SHORT", "label": "Corto"}
+    ]
+    assert attribute.allowed_units == ("cm", "mm")
+    assert attribute.default_unit == "cm"
+    assert attribute.value_max_length == 24
+    public = attribute.to_public()
+    assert public["domain"] == ["Corto"]
+    assert public["allowed_units"] == ["cm", "mm"]
+    assert public["value_max_length"] == 24
+    # 坏可选字段被忽略，核心类目属性仍在结果中。
+    assert attributes[1].attribute_id == "WIDTH"
+    assert attributes[1].name is None
+    assert attributes[1].allowed_units is None
+    assert attributes[1].default_unit is None
+    assert attributes[1].value_max_length is None
+
+
 @pytest.mark.parametrize("wrong", [{"domain_id": "SHOES"}, {"site_id": "MLA"}])
 def test_size_grid_query_rejects_other_context(wrong) -> None:
     chart = {"id": "123", "domain_id": "T_SHIRTS", "site_id": "MLC", "names": {"MLC": "Fixture"}, "rows": [], **wrong}

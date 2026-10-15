@@ -47,6 +47,7 @@ from .contracts import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryAttributeValueLabel,
     CategoryCandidate,
     CategorySearchResult,
     ChannelAccountView,
@@ -350,6 +351,65 @@ class MercadoChannelAdapter:
                 and (tags.get("conditional_required") is True or tags.get("new_required") is True)
             )
             domain = rules.attribute_domain_names(attribute)
+            raw_values = attribute.get("values")
+            value_labels = None
+            if isinstance(raw_values, list):
+                labels_list: list[CategoryAttributeValueLabel] = []
+                for value in raw_values:
+                    if not isinstance(value, Mapping):
+                        continue
+                    value_id, label = value.get("id"), value.get("name")
+                    if not isinstance(value_id, str) or not isinstance(label, str):
+                        continue
+                    try:
+                        parsed_label = CategoryAttributeValueLabel(value_id=value_id, label=label)
+                    except Exception:
+                        continue
+                    if all(item.value_id != parsed_label.value_id for item in labels_list):
+                        labels_list.append(parsed_label)
+                labels = tuple(labels_list)
+                value_labels = labels or None
+            raw_units = attribute.get("allowed_units")
+            allowed_units = None
+            if isinstance(raw_units, list) and raw_units:
+                # Mercado official shape: [{"id": "cm", "name": "cm"}, ...].
+                # The stable unit code is the schema value; labels are not guessed.
+                unit_ids = tuple(
+                    unit.get("id") for unit in raw_units
+                    if isinstance(unit, Mapping) and isinstance(unit.get("id"), str)
+                )
+                if len(unit_ids) == len(raw_units):
+                    try:
+                        # Validate optional metadata independently so malformed unit
+                        # records cannot discard the otherwise usable attribute.
+                        allowed_units = CategoryAttribute(
+                            attribute_id=attr_id, allowed_units=unit_ids
+                        ).allowed_units
+                    except Exception:
+                        allowed_units = None
+            default_unit = attribute.get("default_unit")
+            value_max_length = attribute.get("value_max_length")
+            name = attribute.get("name")
+            if isinstance(name, str):
+                try:
+                    # Use the DTO validator without allowing malformed optional name
+                    # metadata to remove the core attribute from the schema.
+                    name = CategoryAttribute(attribute_id=attr_id, name=name).name
+                except Exception:
+                    name = None
+            else:
+                name = None
+            if not isinstance(default_unit, str) or not default_unit.strip():
+                default_unit = None
+            else:
+                try:
+                    default_unit = CategoryAttribute(
+                        attribute_id=attr_id, default_unit=default_unit
+                    ).default_unit
+                except Exception:
+                    default_unit = None
+            if isinstance(value_max_length, bool) or not isinstance(value_max_length, int) or value_max_length <= 0:
+                value_max_length = None
             value_type = attribute.get("value_type")
             allow_custom_value = rules.attribute_allows_custom_value(attribute)
             try:
@@ -364,6 +424,11 @@ class MercadoChannelAdapter:
                         allow_variations=attr_id in variation_capable_ids,
                         read_only=attr_id in read_only_ids,
                         hierarchy=(attribute.get("hierarchy") if isinstance(attribute.get("hierarchy"), str) and attribute.get("hierarchy") else None),
+                        name=name,
+                        value_labels=value_labels,
+                        allowed_units=allowed_units,
+                        default_unit=default_unit if isinstance(default_unit, str) else None,
+                        value_max_length=(value_max_length if isinstance(value_max_length, int) and not isinstance(value_max_length, bool) else None),
                     )
                 )
             except Exception:

@@ -183,6 +183,21 @@ class CategorySearchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class CategoryAttributeValueLabel:
+    """官方属性值 ID 与显示名称；不改变 ``domain`` 的历史语义。"""
+
+    value_id: str
+    label: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "value_id", clean_identity_token(self.value_id, field="value_id"))
+        object.__setattr__(self, "label", clean_required_free_text(self.label, field="label", max_length=500))
+
+    def to_public(self) -> dict[str, str]:
+        return {"value_id": self.value_id, "label": self.label}
+
+
+@dataclass(frozen=True, slots=True)
 class CategoryAttribute:
     """官方类目属性（必填性 + 官方值域 + 官方变体维度事实；镜像 S6-01）。
 
@@ -204,6 +219,11 @@ class CategoryAttribute:
     allow_variations: bool = False
     read_only: bool = False
     hierarchy: str | None = None
+    name: str | None = None
+    value_labels: tuple[CategoryAttributeValueLabel, ...] | None = None
+    allowed_units: tuple[str, ...] | None = None
+    default_unit: str | None = None
+    value_max_length: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -235,6 +255,22 @@ class CategoryAttribute:
             if not isinstance(self.hierarchy, str) or not self.hierarchy or not self.hierarchy.isascii() or not all(c.isupper() or c == "_" for c in self.hierarchy):
                 raise _invalid("hierarchy", "invalid_value", "hierarchy must be an official hierarchy token")
         object.__setattr__(self, "domain", _normalize_domain_items(self.domain))
+        if self.name is not None:
+            object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
+        if self.value_labels is not None:
+            if isinstance(self.value_labels, (str, bytes)) or not isinstance(self.value_labels, Sequence):
+                raise _invalid("value_labels", "invalid_type", "value_labels must be a sequence or None")
+            labels = tuple(self.value_labels)
+            if any(not isinstance(item, CategoryAttributeValueLabel) for item in labels):
+                raise _invalid("value_labels", "invalid_item", "value_labels must contain CategoryAttributeValueLabel")
+            if len({item.value_id for item in labels}) != len(labels):
+                raise _invalid("value_labels", "duplicate_id", "value label ids must be unique")
+            object.__setattr__(self, "value_labels", labels)
+        object.__setattr__(self, "allowed_units", _normalize_domain_items(self.allowed_units, field="allowed_units"))
+        if self.default_unit is not None:
+            object.__setattr__(self, "default_unit", clean_required_free_text(self.default_unit, field="default_unit", max_length=100))
+        if self.value_max_length is not None and (isinstance(self.value_max_length, bool) or not isinstance(self.value_max_length, int) or self.value_max_length <= 0):
+            raise _invalid("value_max_length", "invalid_value", "value_max_length must be a positive integer or None")
 
     def to_public(self) -> dict[str, Any]:
         result = {
@@ -249,34 +285,44 @@ class CategoryAttribute:
         }
         if self.hierarchy is not None:
             result["hierarchy"] = self.hierarchy
+        if self.name is not None:
+            result["name"] = self.name
+        if self.value_labels is not None:
+            result["value_labels"] = [item.to_public() for item in self.value_labels]
+        if self.allowed_units is not None:
+            result["allowed_units"] = list(self.allowed_units)
+        if self.default_unit is not None:
+            result["default_unit"] = self.default_unit
+        if self.value_max_length is not None:
+            result["value_max_length"] = self.value_max_length
         return result
 
 
-def _normalize_domain_items(value: Any) -> tuple[str, ...] | None:
+def _normalize_domain_items(value: Any, *, field: str = "domain") -> tuple[str, ...] | None:
     """严格归一属性值域（镜像 S6-01）：None=自由值；序列必须非空且逐项为原样
     非空字符串；拒绝 bool/int/None/空串/纯空白/控制字符/首尾空白/重复项。"""
     if value is None:
         return None
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise _invalid("domain", "not_a_sequence", "domain must be a sequence or None")
+        raise _invalid(field, "not_a_sequence", f"{field} must be a sequence or None")
     items = tuple(value)
     if not items:
-        raise _invalid("domain", "empty", "domain must not be empty when provided")
+        raise _invalid(field, "empty", f"{field} must not be empty when provided")
     normalized: list[str] = []
     seen: set[str] = set()
     for item in items:
         if isinstance(item, bool) or not isinstance(item, str):
-            raise _invalid("domain", "not_a_string", "domain values must be plain strings")
+            raise _invalid(field, "not_a_string", f"{field} values must be plain strings")
         if not item:
-            raise _invalid("domain", "empty_value", "domain values must not be empty")
+            raise _invalid(field, "empty_value", f"{field} values must not be empty")
         if item != item.strip() or not item.strip():
             raise _invalid(
-                "domain", "invalid_value", "domain values must not carry leading/trailing whitespace"
+                field, "invalid_value", f"{field} values must not carry leading/trailing whitespace"
             )
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in item):
-            raise _invalid("domain", "control_characters", "domain values must not contain control characters")
+            raise _invalid(field, "control_characters", f"{field} values must not contain control characters")
         if item in seen:
-            raise _invalid("domain", "duplicate_value", "domain values must not repeat")
+            raise _invalid(field, "duplicate_value", f"{field} values must not repeat")
         seen.add(item)
         normalized.append(item)
     return tuple(normalized)

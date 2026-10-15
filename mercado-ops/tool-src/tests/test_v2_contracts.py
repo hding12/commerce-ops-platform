@@ -17,6 +17,7 @@ from mercado_ops.adapters.v2._clean import InvalidArgumentError
 from mercado_ops.adapters.v2.contracts import (
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryAttributeValueLabel,
     CategoryCandidate,
 )
 
@@ -77,6 +78,25 @@ def test_category_attribute_read_only_is_strict_and_public() -> None:
             CategoryAttribute(attribute_id="A", read_only=bad)  # type: ignore[arg-type]
         assert excinfo.value.details["field"] == "read_only"
         assert excinfo.value.details["reason"] == "not_a_bool"
+
+
+def test_category_attribute_metadata_is_optional_and_strict() -> None:
+    # 缺失新字段维持旧公开结构；有官方数据时保留原样字段。
+    legacy = CategoryAttribute(attribute_id="A")
+    assert legacy.name is None and legacy.allowed_units is None
+    assert "allowed_units" not in legacy.to_public()
+    attribute = CategoryAttribute(
+        attribute_id="LENGTH", name="Largo",
+        value_labels=(CategoryAttributeValueLabel(value_id="SHORT", label="Corto"),),
+        allowed_units=["cm", "mm"], default_unit="cm", value_max_length=24,
+    )
+    assert attribute.to_public()["allowed_units"] == ["cm", "mm"]
+    assert attribute.to_public()["value_labels"] == [{"value_id": "SHORT", "label": "Corto"}]
+    for field, value in (("allowed_units", "cm"), ("allowed_units", ["cm", 1]),
+                         ("default_unit", 1), ("value_max_length", True),
+                         ("value_max_length", 0), ("value_max_length", "24")):
+        with pytest.raises(InvalidArgumentError):
+            CategoryAttribute(attribute_id="A", **{field: value})
 
 
 def test_attribute_schema_result_public_preserves_allow_variations() -> None:

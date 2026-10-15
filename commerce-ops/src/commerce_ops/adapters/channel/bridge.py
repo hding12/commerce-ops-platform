@@ -246,6 +246,9 @@ def _rebuild_category_attribute(doc: Mapping[str, Any]) -> CategoryAttribute:
                   for item in doc["value_labels"])
             if doc.get("value_labels") is not None else None
         ),
+        allowed_units=doc.get("allowed_units"),
+        default_unit=doc.get("default_unit"),
+        value_max_length=doc.get("value_max_length"),
         conditional_required=doc.get("conditional_required", False),
         allow_variations=doc.get("allow_variations", False),
         read_only=doc.get("read_only", False),

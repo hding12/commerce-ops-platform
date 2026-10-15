@@ -2019,6 +2019,23 @@ def test_category_attribute_allow_variations_backward_compatible_bool() -> None:
             ch.CategoryAttribute(attribute_id="A", read_only=bad)  # type: ignore[arg-type]
 
 
+def test_category_attribute_official_unit_metadata_is_optional_and_strict() -> None:
+    assert ch.CategoryAttribute(attribute_id="A").allowed_units is None
+    attribute = ch.CategoryAttribute(
+        attribute_id="LENGTH", name="Largo", allowed_units=["cm", "mm"],
+        default_unit="cm", value_max_length=24,
+    )
+    assert attribute.allowed_units == ("cm", "mm")
+    assert attribute.to_public()["allowed_units"] == ["cm", "mm"]
+    assert attribute.to_public()["default_unit"] == "cm"
+    assert attribute.to_public()["value_max_length"] == 24
+    for field, value in (("allowed_units", "cm"), ("allowed_units", ["cm", 1]),
+                         ("default_unit", 1), ("value_max_length", True),
+                         ("value_max_length", 0), ("value_max_length", "24")):
+        with pytest.raises(InvalidArgumentError):
+            ch.CategoryAttribute(attribute_id="A", **{field: value})
+
+
 def test_submission_terminal_methods_do_not_take_unused_time_argument() -> None:
     # succeed/fail/mark_unknown 时间以 attempt 为准：不接受额外 at 参数（防静默忽略）。
     import inspect

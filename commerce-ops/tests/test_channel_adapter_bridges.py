@@ -554,6 +554,13 @@ def test_mercado_allow_variations_reaches_platform_public_json() -> None:
             "tags": {"required": True, "read_only": True, "fixed": True},
             "values": [{"id": "2230284", "name": "Nuevo"}],
         },
+        {
+            "id": "LENGTH", "name": "Largo", "value_type": "number_unit",
+            "tags": {"required": False, "allow_custom_value": True},
+            "values": [{"id": "SHORT", "name": "Corto"}],
+            "allowed_units": [{"id": "cm", "name": "cm"}, {"id": "mm", "name": "mm"}],
+            "default_unit": "cm", "value_max_length": 24,
+        },
     ]
     adapter = mercado_v2.MercadoChannelAdapter(
         transport=FakeHttpTransport(responses=[(200, {}, official_attributes)]),
@@ -572,6 +579,12 @@ def test_mercado_allow_variations_reaches_platform_public_json() -> None:
     assert by_id["ITEM_CONDITION"]["allow_variations"] is False
     assert by_id["SIZE"]["required"] is True
     assert by_id["COLOR"]["domain"] == ["Rojo"]
+    assert by_id["LENGTH"]["name"] == "Largo"
+    assert by_id["LENGTH"]["domain"] == ["Corto"]
+    assert by_id["LENGTH"]["value_labels"] == [{"value_id": "SHORT", "label": "Corto"}]
+    assert by_id["LENGTH"]["allowed_units"] == ["cm", "mm"]
+    assert by_id["LENGTH"]["default_unit"] == "cm"
+    assert by_id["LENGTH"]["value_max_length"] == 24
 
 
 # ---------------------------------------------------------------------------
