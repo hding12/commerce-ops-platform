@@ -924,6 +924,44 @@ def test_v2_out_of_domain_value_blanks_only_that_attribute():
     assert result.review_required_attributes == ("PURPOSE",)
 
 
+def test_v2_missing_model_row_is_reported_and_keeps_valid_review_metadata():
+    class MissingGenderProvider(ContextInferenceProvider):
+        def complete(self, request, *, timeout_seconds):
+            response = super().complete(request, timeout_seconds=timeout_seconds)
+            payload = json.loads(response.raw_text)
+            payload["product_attributes"] = [row for row in payload["product_attributes"]
+                                               if row["attribute_id"] != "GENDER"]
+            return ProviderTextResponse(raw_text=json.dumps(payload))
+
+    h, inputs, context, _ = _harness(None)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Mujer polera",
+                        "facts": [{"field": "funcion", "value": "Entrenamiento"}]},
+            "variants": [],
+        }, media=(), source_description=None,
+    )
+    h.catalog.attributes = (
+        CategoryAttribute("GENDER", required=True, domain=("Mujer", "Hombre")),
+        CategoryAttribute("PURPOSE", required=True, domain=("Entrenamiento", "Casual")),
+    )
+    h.service._ai = AiService(provider=MissingGenderProvider())
+    preview = h.service.preview_evidence(_account(), context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        _account(), context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert dict(result.attributes) == {"PURPOSE": "Entrenamiento"}
+    assert dict(result.unfilled_attributes)["GENDER"] == "model_output_missing"
+    assert result.review_required_attributes == ("PURPOSE",)
+
+
 def test_v2_arbitrary_schema_fields_and_unit_metadata_are_evidence_driven():
     class SchemaEvidenceProvider:
         def __init__(self):

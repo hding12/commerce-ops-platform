@@ -30,6 +30,8 @@ TEXT_PROMPT: Final[str] = (
     "value_labels 仅用于把正式标签映射到对应官方值 ID。\n"
     "6. 将每个结论链接到证据。high 仅表示直接、无冲突证据；medium 表示单一无歧义语义规范化；无法达标时不用 low 硬填。\n"
     "UNITS_PER_PACK 只在证据明确说明每个可售包装的实际件数时填写；促销/价格或图片中展示数量不是销售单位证据，且不能与库存单位或 units_per_sale 混淆。\n\n"
+    "逐一尝试 request 列出的每个目标；没有足够依据时留空并给出准确 blank_reason。普通单项属性值允许在多个 SKU 重复，"
+    "不对任何单一字段强求唯一；系统只会校验完整规格组合的唯一性。\n\n"
     "同一颜色的不同尺码可以重复 COLOR；不要为满足唯一性添加无依据的图案、颜色或编号。\n\n"
     "返回合同规定的 JSON：product_attributes 中每个产品级字段各一条记录，variant_attributes 中每个实际 variant_key 的变体级字段各一条记录；"
     "字段对象包含 attribute_id、value、evidence_ids、confidence、state、blank_reason，变体字段另含 variant_key。数组决定 scope，不要添加 Schema 未声明的键。"
@@ -87,6 +89,10 @@ _CONTEXT_RULES: Final[str] = (
     "相同 source_variant_key 的目标，不得借用其它变体证据。SIZE 的 one_size/one size/Única/Talla única"
     "占位符仍只能在精确 variant_key 范围内规范化成官方允许的 Única，不得映射成年龄/字母尺码。"
     "原始 source_description 不在上下文中，仍只有逐条批准的短 claim 才可使用。"
+    "每个目标的建议只选择一条证据路径：优先使用该目标明确列出的 evidence_ledger 直接证据；没有同目标直接证据时，"
+    "再按事实类型从 eligible_targets 明确列出的 context_evidence 或与目标完全匹配的 visual_evidence 中选择一类。"
+    "单行不得混用证据路径；"
+    "共享商品级 context_evidence 可在其 eligible_targets 内的多个目标重复引用同一 evidence_id 与有依据的值。"
 )
 def _context_prompt_base(prompt: str) -> str:
     return (
@@ -248,15 +254,20 @@ def parse_advisory_output(
     expected_prod = [getattr(item, "attribute_id") for item in product_attributes]
     if any(not isinstance(row.get("attribute_id"), str) for row in prod_rows):
         raise _invalid("unknown_or_missing_attribute")
-    product_row_map = {row.get("attribute_id"): row for row in prod_rows}
-    if len(prod_rows) != len(expected_prod) or len(product_row_map) != len(prod_rows) \
-            or set(product_row_map) != set(expected_prod):
+    product_rows_by_id: dict[str, list[Mapping[str, Any]]] = {}
+    for row in prod_rows:
+        aid = row.get("attribute_id")
+        if aid not in expected_prod:
+            raise _invalid("unknown_or_missing_attribute")
+        product_rows_by_id.setdefault(aid, []).append(row)
+    if not lenient_value_validation and (len(prod_rows) != len(expected_prod)
+            or any(len(rows) != 1 for rows in product_rows_by_id.values())
+            or set(product_rows_by_id) != set(expected_prod)):
         raise _invalid("unknown_or_missing_attribute")
     variant_rows = _rows(proposal["variant_attributes"], "variant_attributes")
     if any(not isinstance(row.get("variant_key"), str)
            or not isinstance(row.get("attribute_id"), str) for row in variant_rows):
         raise _invalid("unknown_or_missing_variant")
-    variant_row_map = {(row.get("variant_key"), row.get("attribute_id")): row for row in variant_rows}
     available_variant_ids = {getattr(item, "attribute_id"): item for item in variant_attributes}
     allowed_variant_ids = variant_allowed_by_key or {
         key: tuple(available_variant_ids) for key in variant_keys
@@ -267,48 +278,70 @@ def parse_advisory_output(
     if any(aid not in allowed_variant_ids.get(key, ())
            for aid, scope, key in visual_refs.values() if scope == "variant"):
         raise _invalid("invalid_visual_evidence")
-    expected_variants = [(key, aid) for key in variant_keys for aid in allowed_variant_ids[key]]
     returned_variants = [(row.get("variant_key"), row.get("attribute_id")) for row in variant_rows]
-    if len(returned_variants) != len(expected_variants) or len(set(returned_variants)) != len(expected_variants) \
-            or set(returned_variants) != set(expected_variants):
+    expected_variants = {(key, aid) for key in variant_keys for aid in allowed_variant_ids[key]}
+    if any(target not in expected_variants for target in returned_variants):
+        raise _invalid("unknown_or_missing_variant")
+    variant_rows_by_target: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for row in variant_rows:
+        target = (row["variant_key"], row["attribute_id"])
+        variant_rows_by_target.setdefault(target, []).append(row)
+    if not lenient_value_validation and (len(returned_variants) != len(expected_variants)
+            or any(len(rows) != 1 for rows in variant_rows_by_target.values())
+            or set(variant_rows_by_target) != expected_variants):
         raise _invalid("unknown_or_missing_variant")
     conflict_rows = _rows(proposal["conflicts"], "conflicts")
     model_conflicts: set[tuple[str, str, str | None]] = set()
+    invalid_model_conflicts: set[tuple[str, str, str | None]] = set()
+
+    def recognizable_conflict_subject(row: Mapping[str, Any]) -> tuple[str, str, str | None] | None:
+        aid, scope, variant_key = row.get("attribute_id"), row.get("scope"), row.get("variant_key")
+        if scope == "product" and variant_key == "" and any(
+                getattr(item, "attribute_id") == aid for item in product_attributes):
+            return aid, scope, None
+        if scope == "variant" and variant_key in variant_keys \
+                and aid in allowed_variant_ids.get(variant_key, ()):
+            return aid, scope, variant_key
+        return None
+
     for row in conflict_rows:
-        if set(row) != {"attribute_id", "scope", "variant_key", "evidence_ids",
-                        "state", "resolution_needed"}:
-            raise _invalid("malformed_conflict")
-        scope = row.get("scope")
-        variant_key = row.get("variant_key")
-        subject = (row.get("attribute_id"), scope,
-                   None if scope == "product" and variant_key == "" else variant_key)
-        if not isinstance(scope, str) or scope not in {"product", "variant"} \
-                or row.get("state") != "unresolved" \
-                or row.get("resolution_needed") != "user_confirmation" \
-                or not isinstance(row.get("evidence_ids"), list) \
-                or len(row["evidence_ids"]) < 2 \
-                or len(row["evidence_ids"]) > 200 \
-                or any(not isinstance(eid, str) or eid not in known_claims for eid in row["evidence_ids"]):
-            raise _invalid("malformed_conflict")
-        if scope == "product" and variant_key != "":
-            raise _invalid("invalid_conflict_scope")
-        if scope == "variant" and variant_key not in variant_keys:
-            raise _invalid("invalid_conflict_scope")
-        if not isinstance(row.get("attribute_id"), str) or not any(
-                getattr(item, "attribute_id") == row["attribute_id"]
-                for item in (product_attributes if scope == "product" else variant_attributes)):
-            raise _invalid("unknown_conflict_attribute")
-        conflict_claims = [known_claims[eid] for eid in row["evidence_ids"]]
-        scoped_conflict_claims = [claim for claim in conflict_claims
-                                  if claim.attribute_id == row["attribute_id"] and claim.scope == scope
-                                  and claim.variant_key == subject[2]]
-        if len(scoped_conflict_claims) != len(conflict_claims) \
-                or len({claim.evidence_id for claim in scoped_conflict_claims}) < 2 \
-                or len({claim.value.strip().casefold() for claim in scoped_conflict_claims}) < 2:
-            raise _invalid("invalid_conflict_evidence")
-        if subject in model_conflicts:
-            raise _invalid("duplicate_conflict")
-        model_conflicts.add(subject)
+        subject = recognizable_conflict_subject(row)
+        try:
+            if set(row) != {"attribute_id", "scope", "variant_key", "evidence_ids",
+                            "state", "resolution_needed"}:
+                raise _invalid("malformed_conflict")
+            scope = row.get("scope")
+            variant_key = row.get("variant_key")
+            if not isinstance(scope, str) or scope not in {"product", "variant"} \
+                    or row.get("state") != "unresolved" \
+                    or row.get("resolution_needed") != "user_confirmation" \
+                    or not isinstance(row.get("evidence_ids"), list) \
+                    or len(row["evidence_ids"]) < 2 \
+                    or len(row["evidence_ids"]) > 200 \
+                    or any(not isinstance(eid, str) or eid not in known_claims
+                           for eid in row["evidence_ids"]):
+                raise _invalid("malformed_conflict")
+            if scope == "product" and variant_key != "":
+                raise _invalid("invalid_conflict_scope")
+            if scope == "variant" and variant_key not in variant_keys:
+                raise _invalid("invalid_conflict_scope")
+            if subject is None:
+                raise _invalid("unknown_conflict_attribute")
+            conflict_claims = [known_claims[eid] for eid in row["evidence_ids"]]
+            scoped_conflict_claims = [claim for claim in conflict_claims
+                                      if claim.attribute_id == row["attribute_id"] and claim.scope == scope
+                                      and claim.variant_key == subject[2]]
+            if len(scoped_conflict_claims) != len(conflict_claims) \
+                    or len({claim.evidence_id for claim in scoped_conflict_claims}) < 2 \
+                    or len({claim.value.strip().casefold() for claim in scoped_conflict_claims}) < 2:
+                raise _invalid("invalid_conflict_evidence")
+            if subject in model_conflicts:
+                raise _invalid("duplicate_conflict")
+            model_conflicts.add(subject)
+        except InvalidArgumentError:
+            if not lenient_value_validation or subject is None:
+                raise
+            invalid_model_conflicts.add(subject)
 
     def value_for(row: Mapping[str, Any], attr: object, scope: str,
                   variant_key: str | None = None) -> tuple[str | None, str]:
@@ -433,21 +466,49 @@ def parse_advisory_output(
     product_values: dict[str, str] = {}
     product_missing: dict[str, str] = {}
     for attr in product_attributes:
-        row = product_row_map[getattr(attr, "attribute_id")]
-        result, reason = value_for(row, attr, "product")
+        aid = getattr(attr, "attribute_id")
+        if lenient_value_validation and (aid, "product", None) in invalid_model_conflicts:
+            product_missing[aid] = "model_output_invalid"
+            continue
+        rows = product_rows_by_id.get(aid, [])
+        if lenient_value_validation and len(rows) != 1:
+            product_missing[aid] = "model_output_duplicate" if rows else "model_output_missing"
+            continue
+        row = rows[0]
+        try:
+            result, reason = value_for(row, attr, "product")
+        except InvalidArgumentError:
+            if not lenient_value_validation:
+                raise
+            product_missing[aid] = "model_output_invalid"
+            continue
         if result is None:
-            product_missing[getattr(attr, "attribute_id")] = reason
+            product_missing[aid] = reason
         else:
-            product_values[getattr(attr, "attribute_id")] = result
+            product_values[aid] = result
     variant_values: dict[str, dict[str, str]] = {}
     variant_missing: dict[str, dict[str, str]] = {}
     for key in variant_keys:
         for attribute_id in allowed_variant_ids[key]:
             attr = available_variant_ids[attribute_id]
-            row = variant_row_map[(key, attribute_id)]
-            result, reason = value_for(row, attr, "variant", key)
+            if lenient_value_validation and (attribute_id, "variant", key) in invalid_model_conflicts:
+                variant_missing.setdefault(key, {})[attribute_id] = "model_output_invalid"
+                continue
+            rows = variant_rows_by_target.get((key, attribute_id), [])
+            if lenient_value_validation and len(rows) != 1:
+                variant_missing.setdefault(key, {})[attribute_id] = (
+                    "model_output_duplicate" if rows else "model_output_missing")
+                continue
+            row = rows[0]
+            try:
+                result, reason = value_for(row, attr, "variant", key)
+            except InvalidArgumentError:
+                if not lenient_value_validation:
+                    raise
+                variant_missing.setdefault(key, {})[attribute_id] = "model_output_invalid"
+                continue
             if result is None:
-                variant_missing.setdefault(key, {})[getattr(attr, "attribute_id")] = reason
+                variant_missing.setdefault(key, {})[attribute_id] = reason
             else:
-                variant_values.setdefault(key, {})[getattr(attr, "attribute_id")] = result
+                variant_values.setdefault(key, {})[attribute_id] = result
     return product_values, product_missing, variant_values, variant_missing

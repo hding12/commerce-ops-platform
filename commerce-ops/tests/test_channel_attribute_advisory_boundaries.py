@@ -183,3 +183,122 @@ def test_number_unit_accepts_exact_measurement_from_general_fact_context():
         context_evidence={"cx_largo": evidence}, lenient_value_validation=True,
     )
     assert values == {} and missing == {"PACKAGE_WIDTH": "schema_mismatch"}
+
+
+def test_lenient_mode_preserves_valid_rows_and_reports_missing_target():
+    attrs = [CategoryAttribute("SURFACE_FINISH", value_type="string", allow_custom_value=True),
+             CategoryAttribute("FASTENER_TYPE", value_type="string", allow_custom_value=True)]
+    claims = [claim("e-finish", "Brillante", attribute="SURFACE_FINISH")]
+    parsed = parse_advisory_output(payload(products=[row("Brillante", "e-finish",
+                                                           attribute="SURFACE_FINISH")]),
+        product_attributes=attrs, variant_attributes=[], variant_keys=[], claims=claims,
+        lenient_value_validation=True)
+
+    assert parsed[0] == {"SURFACE_FINISH": "Brillante"}
+    assert parsed[1] == {"FASTENER_TYPE": "model_output_missing"}
+
+
+def test_lenient_mode_blanks_repeated_ordinary_attribute_without_dropping_others():
+    attrs = [CategoryAttribute("SURFACE_FINISH", value_type="string", allow_custom_value=True),
+             CategoryAttribute("FASTENER_TYPE", value_type="string", allow_custom_value=True)]
+    claims = [claim("e-finish", "Brillante", attribute="SURFACE_FINISH"),
+              claim("e-fastener", "Botón", attribute="FASTENER_TYPE")]
+    parsed = parse_advisory_output(payload(products=[
+        row("Brillante", "e-finish", attribute="SURFACE_FINISH"),
+        row("Botón", "e-fastener", attribute="FASTENER_TYPE"),
+        row("Cierre", "e-fastener", attribute="FASTENER_TYPE"),
+    ]), product_attributes=attrs, variant_attributes=[], variant_keys=[], claims=claims,
+        lenient_value_validation=True)
+
+    assert parsed[0] == {"SURFACE_FINISH": "Brillante"}
+    assert parsed[1] == {"FASTENER_TYPE": "model_output_duplicate"}
+
+
+def test_lenient_mode_blanks_illegal_or_wrong_scope_rows_without_losing_valid_rows():
+    attr = CategoryAttribute("FASTENER_TYPE", domain=("Botón",), allow_custom_value=False)
+    finish = CategoryAttribute("SURFACE_FINISH", value_type="string", allow_custom_value=True)
+    parsed = parse_advisory_output(payload(products=[
+            row("Cierre", "e-fastener", attribute="FASTENER_TYPE"),
+            row("Brillante", "e-forged", attribute="SURFACE_FINISH"),
+        ]), product_attributes=[attr, finish], variant_attributes=[], variant_keys=[],
+        claims=[claim("e-fastener", "Cierre", attribute="FASTENER_TYPE"),
+               claim("e-real-finish", "Brillante", attribute="SURFACE_FINISH")],
+        lenient_value_validation=True)
+    assert parsed[:2] == ({}, {"FASTENER_TYPE": "schema_mismatch",
+                               "SURFACE_FINISH": "model_output_invalid"})
+
+    wrong_scope = CategoryAttribute("COLOR", allow_variations=True,
+                                    value_type="string", allow_custom_value=True)
+    variant_proposal = payload(variants=[row("Rojo", "e-other", "v-a", "COLOR"),
+        dict(attribute_id="COLOR", variant_key="v-b", value="Azul",
+             evidence_ids=["e-b"], confidence="high", state="suggested", blank_reason="")])
+    variant_parsed = parse_advisory_output(variant_proposal, product_attributes=[],
+        variant_attributes=[wrong_scope], variant_keys=["v-a", "v-b"],
+        claims=[claim("e-other", "Rojo", attribute="COLOR"),
+                claim("e-b", "Azul", "v-b", "COLOR")], lenient_value_validation=True)
+    assert variant_parsed[2] == {"v-b": {"COLOR": "Azul"}}
+    assert variant_parsed[3] == {"v-a": {"COLOR": "model_output_invalid"}}
+
+
+def test_legacy_strict_mode_still_rejects_missing_target_row():
+    attrs = [CategoryAttribute("SURFACE_FINISH", value_type="string", allow_custom_value=True),
+             CategoryAttribute("FASTENER_TYPE", value_type="string", allow_custom_value=True)]
+    with pytest.raises(InvalidArgumentError) as error:
+        parse_advisory_output(payload(products=[row("Brillante", "e-finish",
+                                                       attribute="SURFACE_FINISH")]),
+            product_attributes=attrs, variant_attributes=[], variant_keys=[],
+            claims=[claim("e-finish", "Brillante", attribute="SURFACE_FINISH")])
+    assert error.value.details["reason"] == "unknown_or_missing_attribute"
+
+
+def test_partial_output_keeps_context_review_metadata_for_valid_rows_only():
+    pattern = CategoryAttribute("PATTERN_NAME", value_type="string", allow_custom_value=True)
+    gender = CategoryAttribute("GENDER", domain=("Mujer", "Hombre"))
+    ref = AttributeContextEvidence(
+        "cx_pattern", "product_fact", "tema", "product", None, "Flores",
+        (("PATTERN_NAME", "product", None),),
+    )
+    review = {"product": set(), "variant": {}}
+    parsed = parse_advisory_output(payload(products=[{
+            "attribute_id": "PATTERN_NAME", "value": "Flores", "evidence_ids": ["cx_pattern"],
+            "confidence": "medium", "state": "suggested", "blank_reason": "",
+        }]), product_attributes=[pattern, gender], variant_attributes=[], variant_keys=[],
+        claims=[], context_evidence={"cx_pattern": ref}, metadata_collector=review,
+        lenient_value_validation=True)
+
+    assert parsed[0] == {"PATTERN_NAME": "Flores"}
+    assert parsed[1] == {"GENDER": "model_output_missing"}
+    assert review == {"product": {"PATTERN_NAME"}, "variant": {}}
+
+
+def test_invalid_recognizable_conflict_blanks_only_its_target():
+    color = CategoryAttribute("COLOR", domain=("Rojo", "Azul"))
+    pattern = CategoryAttribute("PATTERN", value_type="string", allow_custom_value=True)
+    claims = [claim("e-red", "Rojo"), claim("e-blue", "Azul"),
+              claim("e-pattern", "Rayas", attribute="PATTERN")]
+    proposal = payload(products=[row("Rojo", "e-red"),
+                                 row("Rayas", "e-pattern", attribute="PATTERN")], conflicts=[{
+        "attribute_id": "COLOR", "scope": "product", "variant_key": "",
+        "evidence_ids": ["e-red", "e-unavailable"], "state": "unresolved",
+        "resolution_needed": "user_confirmation",
+    }])
+
+    parsed = parse_advisory_output(proposal, product_attributes=[color, pattern],
+        variant_attributes=[], variant_keys=[], claims=claims, lenient_value_validation=True)
+
+    assert parsed[:2] == ({"PATTERN": "Rayas"}, {"COLOR": "model_output_invalid"})
+
+    proposal["conflicts"][0]["attribute_id"] = "UNKNOWN"
+    with pytest.raises(InvalidArgumentError):
+        parse_advisory_output(proposal, product_attributes=[color, pattern],
+            variant_attributes=[], variant_keys=[], claims=claims, lenient_value_validation=True)
+
+
+def test_prompts_request_full_targets_and_do_not_require_single_field_uniqueness():
+    from commerce_ops.application.channel.attribute_advisory import CONTEXT_TEXT_PROMPT
+
+    assert "逐一尝试 request 列出的每个目标" in CONTEXT_TEXT_PROMPT
+    assert "不对任何单一字段强求唯一" in CONTEXT_TEXT_PROMPT
+    assert "eligible_targets 内的多个目标重复引用同一 evidence_id" in CONTEXT_TEXT_PROMPT
+    assert "每个目标的建议只选择一条证据路径" in CONTEXT_TEXT_PROMPT
+    assert "context_evidence 或与目标完全匹配的 visual_evidence" in CONTEXT_TEXT_PROMPT
