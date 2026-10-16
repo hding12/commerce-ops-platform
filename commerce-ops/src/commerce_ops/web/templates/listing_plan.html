@@ -199,20 +199,6 @@
           <h3 class="block-title">类目（正式 ID 由你确认）</h3>
           <p id="category-attributes-hint" class="hint muted">先填必填项，再核对条件必填项。支持自定义的字段可直接输入西语值，也可选择官方建议。</p>
           <p id="category-current-summary" class="category-current-summary hint muted" aria-live="polite">当前尚未选择类目。</p>
-          <section id="paris-classification" class="paris-publish-section" aria-label="Paris 商品家族与具体类目" hidden>
-            <h4 class="block-subtitle">Paris 具体类目</h4>
-            <p class="hint muted">先选择官方商品家族，再从该家族的官方类目路径中选择可发布的具体类目。商品家族与具体类目会分别保存。</p>
-            <p id="paris-family-summary" class="paris-selection-summary" aria-live="polite">请选择商品家族。</p>
-            <div id="paris-categories-status" class="state-line muted" role="status" aria-live="polite">选择商品家族后载入类目。</div>
-            <div class="field-group">
-              <label class="field-label" for="paris-category-select">具体类目路径</label>
-              <select id="paris-category-select" disabled>
-                <option value="">先选择商品家族…</option>
-              </select>
-            </div>
-            <button id="paris-categories-retry" class="button button-ghost" type="button" hidden>重试载入具体类目</button>
-            <div id="paris-variant-attributes" class="paris-variant-attributes" aria-live="polite"></div>
-          </section>
           <div class="category-search-row">
             <div class="field-group">
               <label class="field-label" for="category-search-input">商品关键词</label>
@@ -240,6 +226,34 @@
           </p>
           <div id="category-recommendation-result" class="category-recommendation-result"
                aria-live="polite" hidden></div>
+          <section id="paris-classification" class="paris-publish-section" aria-label="Paris 商品家族与具体类目" hidden>
+            <h4 class="block-subtitle">Paris 商品家族与具体类目</h4>
+            <p class="hint muted">先选官方商品家族，再确认该家族可发布的具体类目；两者分别保存。</p>
+            <details id="paris-family-picker" class="paris-family-picker" open>
+              <summary id="paris-family-picker-summary">选择官方商品家族</summary>
+              <label class="field-label" for="paris-family-search">搜索家族候选</label>
+              <input id="paris-family-search" type="search" autocomplete="off" maxlength="200"
+                     aria-describedby="paris-family-search-hint" />
+              <p id="paris-family-search-hint" class="hint muted">输入名称筛选已查询的官方家族；按 Tab 聚焦候选，按 Enter 选择。</p>
+              <div id="paris-family-options" class="paris-family-options" role="group" aria-label="官方商品家族候选">
+                <p class="state-line muted">先分析推荐或手动搜索官方类目。</p>
+              </div>
+            </details>
+            <p id="paris-family-summary" class="paris-selection-summary" aria-live="polite">请选择商品家族。</p>
+            <div id="paris-categories-status" class="state-line muted" role="status" aria-live="polite">选择商品家族后载入类目。</div>
+            <div class="field-group">
+              <label class="field-label" for="paris-category-select">具体类目路径</label>
+              <select id="paris-category-select" disabled>
+                <option value="">先选择商品家族…</option>
+              </select>
+            </div>
+            <button id="paris-categories-retry" class="button button-ghost" type="button" hidden>重试载入具体类目</button>
+            <div id="paris-category-next-step" class="paris-category-next-step" hidden>
+              <strong>下一步：审核类目辅助结果</strong>
+              <p class="hint muted">核对自动填写的属性、标题和描述；若正在分析，请等待状态完成后再审阅。</p>
+              <button id="paris-review-category-assistance" class="button button-ghost" type="button">核对辅助填写</button>
+            </div>
+          </section>
           <details id="category-adjustment-panel" class="category-adjustment-panel"{% if not can_publish %} open{% endif %}>
             <summary>手动搜索官方类目 / 调整关键词 / 比较候选</summary>
             <div class="field-group category-recommendation-terms">
@@ -266,6 +280,7 @@
             <h4 class="block-subtitle">类目属性</h4>
             <p class="state-line muted">选中候选类目后载入官方属性 Schema。</p>
           </div>
+          <div id="paris-variant-attributes" class="paris-variant-attributes" aria-live="polite" hidden></div>
           <div id="plan-variation-block" class="attributes-block variation-block"
                aria-label="变体属性（每 SKU 值）" hidden>
           </div>

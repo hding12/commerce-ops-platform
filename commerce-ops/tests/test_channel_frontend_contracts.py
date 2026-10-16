@@ -1812,11 +1812,25 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     candidate_start = src.index("function paintCandidates(")
     candidate_end = src.index("function paintCategoryRecommendation(", candidate_start)
     candidate_renderer = src[candidate_start:candidate_end]
+    assert 'if (isParisTarget()) {\n      paintParisFamilyOptions(candidates, searchedAt, recommendedCategoryId);\n      return;' in candidate_renderer
     assert 'item.addEventListener("change", () =>' in candidate_renderer
     assert 'if (state.categorySearchBusy || isRecommended || isParisLeaf) return;' in candidate_renderer
-    assert 'if (isParisTarget()) void selectParisFamily(candidate);' in candidate_renderer
     assert 'else void selectCategory(candidate);' in candidate_renderer
     assert 'selectCategory(candidate);' in candidate_renderer
+    paris_picker = src[src.index("function paintParisFamilyOptions("):src.index("function syncParisCategoryControls(")]
+    assert '"paris-family-option"' in paris_picker
+    assert 'void selectParisFamily(family)' in paris_picker
+    assert 'family.leaves.length' in paris_picker
+    assert 'parisFamilyCandidateRows = rows;' in paris_picker
+    assert 'parisFamilyCandidateRows, parisFamilyCandidateSearchTime, state.categoryRecommendationId' in src
+    assert 'function focusParisCategoryAssistance()' in src
+    focus = src[src.index("function focusParisCategoryAssistance("):src.index("function paintParisFamilyOptions(")]
+    assert 'const target = $("category-attributes") || $("plan-category-block")' in focus
+    assert 'selectable.length === 1' in src and '唯一可发布具体类目已自动选中' in src
+    assert 'selectableCount > 1 && !category ? " 请选择下方具体类目以继续。"' in src
+    assert 'productAttributes.hidden = paris && !state.parisClassification' in src
+    assert 'variantAttributes.hidden = !paris || !state.parisClassification' in src
+    assert 'state.parisCategoriesStatus === "loading" ? " is-loading"' in src
     assert 'confirm.textContent = paris ? "家族与类目已采用" : "已使用该类目"' in src
     assert "async function confirmParisRecommendation(candidate)" in src
     assert 'item?.category_id === candidate.category_id' in src
@@ -1844,11 +1858,22 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert 'id="category-recommendation-loading"' in template
     assert "正在分析商品事实并推荐官方类目…" in template
     assert 'id="category-recommendation-result"' in template
+    assert 'id="paris-family-picker"' in template and 'id="paris-family-search"' in template
+    assert 'id="paris-family-options"' in template and 'id="paris-category-next-step"' in template
+    assert '下一步：审核类目辅助结果' in template
+    assert '核对自动填写的属性、标题和描述' in template
+    assert '核对辅助填写' in template
+    assert template.index('id="paris-variant-attributes"') > template.index('id="category-attributes"')
+    assert template.index('id="category-recommendation-result"') < template.index('id="paris-classification"')
     assert 'id="plan-title-input"' in template and 'id="plan-description-input"' in template
     css = _CSS_PATH.read_text(encoding="utf-8")
     assert ".category-candidate-recommended" in css
     assert ".category-recommendation-result[hidden] { display: none; }" in css
     assert ".category-adjustment-panel > summary" in css
+    app_css = (Path(__file__).resolve().parents[1]
+               / "src" / "commerce_ops" / "web" / "static" / "css" / "app.css").read_text(encoding="utf-8")
+    assert ".paris-family-options {" in app_css and "max-height: 15rem;" in app_css and "overflow-y: auto;" in app_css
+    assert "#paris-categories-status.is-loading::before" in app_css
 
 
 def test_channel_js_plan_init_hides_loading_status_after_ready() -> None:

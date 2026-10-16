@@ -4294,6 +4294,9 @@ async function initPlanPage() {
   let parisCategoryTreeRequest = 0;
   let parisVariantRequest = 0;
   let parisPricingRequest = 0;
+  let parisFamilyCandidates = [];
+  let parisFamilyCandidateRows = [];
+  let parisFamilyCandidateSearchTime = "";
   let categoryRecommendationRequest = 0;
   let categorySuggestionRequest = 0;
   const $ = (id) => document.getElementById(id);
@@ -4524,15 +4527,28 @@ async function initPlanPage() {
     const retry = $("paris-categories-retry");
     const summary = $("paris-family-summary");
     const category = state.parisClassification;
+    const picker = $("paris-family-picker");
+    const pickerSummary = $("paris-family-picker-summary");
+    const nextStep = $("paris-category-next-step");
+    const selectableCount = state.parisCategories.filter((item) => item?.is_selectable === true).length;
+    if (pickerSummary) pickerSummary.textContent = state.category?.category_id
+      ? `已选家族：${state.category.name || state.category.category_id} · 更换家族`
+      : "选择官方商品家族";
+    if (picker && category) picker.open = false;
+    if (nextStep) nextStep.hidden = !category;
     if (summary) summary.textContent = state.category?.category_id
       ? `商品家族：${state.category.name || "已保存家族"}${category ? ` · 具体类目：${category.path || category.name}` : " · 尚未选择具体类目"}`
       : "请选择商品家族。";
     if (status) {
-      status.className = state.parisCategoriesStatus === "error" ? "state-line attr-unfilled" : "state-line muted";
+      status.className = `state-line ${state.parisCategoriesStatus === "error" ? "attr-unfilled" : "muted"}`
+        + (state.parisCategoriesStatus === "loading" ? " is-loading" : "");
       status.textContent = state.parisCategoriesStatus === "loading" ? "正在读取该家族的官方具体类目…"
         : state.parisCategoriesStatus === "error" ? `具体类目读取失败：${state.parisCategoriesError || "暂不可用"}。可重试；家族搜索和商品资料会保留。`
-          : state.parisCategoriesStatus === "success"
+        : state.parisCategoriesStatus === "success"
             ? `已读取 ${state.parisCategories.length} 个官方类目${state.parisCategoriesRetrievedAt ? ` · ${formatDateTime(state.parisCategoriesRetrievedAt)}` : ""}。`
+              + (selectableCount === 1
+                ? " 唯一可发布具体类目已自动选中，请核对后继续。" : "")
+              + (selectableCount > 1 && !category ? " 请选择下方具体类目以继续。" : "")
             : "选择商品家族后载入类目。";
     }
     if (retry) retry.hidden = state.parisCategoriesStatus !== "error";
@@ -4565,7 +4581,8 @@ async function initPlanPage() {
     const host = $("paris-variant-attributes");
     if (!host) return;
     clearNode(host);
-    if (!isParisTarget() || !state.category) return;
+    host.hidden = !isParisTarget() || !state.parisClassification;
+    if (host.hidden || !state.category) return;
     host.append(el("h4", { class: "block-subtitle", text: "变体属性（按 SKU 填写）" }));
     if (state.parisVariantStatus === "loading") {
       host.append(el("p", { class: "state-line muted", role: "status", text: "正在读取该家族的官方变体属性…" }));
@@ -4729,6 +4746,14 @@ async function initPlanPage() {
       } else if (savedCategoryId) {
         state.parisClassification = null;
         setNotice("已保存的 Paris 具体类目不在当前家族可发布类目中，已清除选择；请重新选择官方可发布类目。", "editor");
+      } else {
+        const selectable = state.parisCategories.filter((item) => item && item.is_selectable === true
+          && typeof item.category_id === "string" && item.category_id.trim());
+        if (selectable.length === 1) {
+          state.parisClassification = { category_id: selectable[0].category_id,
+            name: typeof selectable[0].name === "string" ? selectable[0].name : "",
+            path: typeof selectable[0].path === "string" ? selectable[0].path : "" };
+        }
       }
     } catch (err) {
       if (!parisFamilyContextCurrent(request, familyId, accountKey) || treeRequest !== parisCategoryTreeRequest) return;
@@ -4736,6 +4761,10 @@ async function initPlanPage() {
       state.parisCategoriesError = err?.message || "暂不可用";
     }
     paintParisCategories();
+    if (state.parisClassification) {
+      paintCategoryAttributes($("category-attributes"));
+      paintParisVariantAttributes();
+    }
     paintSteps();
     syncCategorySearchControls();
   }
@@ -4836,7 +4865,74 @@ async function initPlanPage() {
       path: typeof option.path === "string" ? option.path : "",
     };
     paintParisCategories();
+    paintCategoryAttributes($("category-attributes"));
+    paintParisVariantAttributes();
     paintSteps();
+    syncCategorySearchControls();
+  }
+
+  function focusParisCategoryAssistance() {
+    const target = $("category-attributes") || $("plan-category-block");
+    if (!target) return;
+    target.setAttribute("tabindex", "-1");
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.focus({ preventScroll: true });
+  }
+
+  function paintParisFamilyOptions(candidates, searchedAt = "", recommendedCategoryId = "") {
+    const host = $("paris-family-options");
+    if (!host) return;
+    const rows = Array.isArray(candidates) ? candidates : [];
+    parisFamilyCandidateRows = rows;
+    const families = new Map();
+    for (const row of rows) {
+      if (!row || !isOpaqueToken(row.category_id)) continue;
+      const familyId = isOpaqueToken(row.family_id) ? row.family_id : row.category_id;
+      const familyName = isOpaqueToken(row.family_id)
+        ? (row.family_name || "Paris 商品家族") : (row.name || "Paris 商品家族");
+      const current = families.get(familyId) || { category_id: familyId, name: familyName, leaves: [], recommended: false };
+      if (isOpaqueToken(row.family_id) && isOpaqueToken(row.category_id)) {
+        current.leaves.push(row);
+        if (row.category_id === recommendedCategoryId) current.recommended = true;
+      }
+      families.set(familyId, current);
+    }
+    parisFamilyCandidates = [...families.values()];
+    parisFamilyCandidateSearchTime = searchedAt;
+    const input = $("paris-family-search");
+    const query = (input?.value || "").trim().toLocaleLowerCase();
+    const visible = parisFamilyCandidates.filter((family) => !query
+      || `${family.name} ${family.category_id}`.toLocaleLowerCase().includes(query));
+    clearNode(host);
+    if (!parisFamilyCandidates.length) {
+      host.append(el("p", { class: "state-line muted", text: "暂无家族候选。请分析推荐或手动搜索官方类目。" }));
+      return;
+    }
+    if (!visible.length) {
+      host.append(el("p", { class: "state-line muted", text: "没有匹配的家族，请更换搜索词。" }));
+      return;
+    }
+    const count = el("p", { class: "hint muted paris-family-count", role: "status", text:
+      `${searchedAt ? `搜索时间 ${formatDateTime(searchedAt)} · ` : ""}显示 ${visible.length} / ${parisFamilyCandidates.length} 个官方家族` });
+    host.append(count);
+    for (const family of visible) {
+      const selected = state.category?.category_id === family.category_id;
+      const leafHint = family.leaves.length
+        ? `推荐结果含 ${family.leaves.length} 个具体类目` : "选择后读取该家族的具体类目";
+      const option = button(`${family.name} · ${leafHint}`, "paris-family-option", () => {
+        if (state.categorySearchBusy || state.categoryRecommendationBusy) return;
+        const picker = $("paris-family-picker");
+        if (picker) picker.open = false;
+        if (family.recommended) {
+          const panel = $("category-adjustment-panel");
+          if (panel) panel.open = false;
+        }
+        void selectParisFamily(family);
+      }, { "aria-pressed": selected ? "true" : "false", "data-paris-family-id": family.category_id });
+      if (family.recommended) option.classList.add("category-candidate-recommended");
+      host.append(option);
+    }
+    syncCategorySearchControls();
   }
 
   function syncParisCategoryControls() {
@@ -4852,6 +4948,10 @@ async function initPlanPage() {
     const adjustmentPanel = $("category-adjustment-panel");
     const familyPanel = $("paris-classification");
     if (familyPanel) familyPanel.hidden = !paris;
+    const productAttributes = $("category-attributes");
+    if (productAttributes) productAttributes.hidden = paris && !state.parisClassification;
+    const variantAttributes = $("paris-variant-attributes");
+    if (variantAttributes) variantAttributes.hidden = !paris || !state.parisClassification;
     if (familySearchLabel) familySearchLabel.textContent = paris ? "官方商品家族关键词" : "商品关键词";
     if (searchHint) searchHint.textContent = paris
       ? "搜索结果是官方商品家族。选择家族后，再选择其下官方标记为可发布的具体类目。"
@@ -4930,6 +5030,12 @@ async function initPlanPage() {
         node.disabled = busy || state.categoryRecommendationConfirmedId === state.categoryRecommendationId;
       });
     }
+    const parisOptions = $("paris-family-options");
+    if (parisOptions) {
+      if (busy) parisOptions.setAttribute("aria-busy", "true");
+      else parisOptions.removeAttribute("aria-busy");
+      parisOptions.querySelectorAll(".paris-family-option").forEach((node) => { node.disabled = busy; });
+    }
     const result = $("category-recommendation-result");
     if (result) result.querySelectorAll("[data-category-recommendation-confirm]").forEach((node) => {
       node.disabled = busy || state.categoryRecommendationConfirmedId === state.categoryRecommendationId;
@@ -4983,9 +5089,14 @@ async function initPlanPage() {
 
   function clearCategoryCandidates() {
     const host = $("category-candidates");
-    if (!host) return;
-    clearNode(host);
-    host.append(el("p", { class: "state-line muted", text: "尚无候选。分析推荐或手动搜索后，可在此比较官方候选。" }));
+    if (host) {
+      clearNode(host);
+      host.append(el("p", { class: "state-line muted", text: "尚无候选。分析推荐或手动搜索后，可在此比较官方候选。" }));
+    }
+    if (isParisTarget()) {
+      parisFamilyCandidateRows = [];
+      paintParisFamilyOptions([], "");
+    }
   }
 
   function clearAiSuggestedCategoryTerms() {
@@ -8392,13 +8503,15 @@ async function initPlanPage() {
 
   function paintCandidates(candidates, searchedAt, recommendedCategoryId = "") {
     const host = $("category-candidates");
+    if (isParisTarget()) {
+      paintParisFamilyOptions(candidates, searchedAt, recommendedCategoryId);
+      return;
+    }
     clearNode(host);
     const paris = isParisTarget();
     const titleText = searchedAt
-      ? paris ? `官方商品家族（搜索时间 ${formatDateTime(searchedAt)}）：选择家族后再选具体类目。`
-        : `官方候选（搜索时间 ${formatDateTime(searchedAt)}）：正式类目 ID 只从候选中选择。`
-      : paris ? "官方商品家族：选择一个家族后，再选择该家族的具体类目。"
-        : "官方候选（本次推荐请求）：正式类目 ID 只从候选中选择。";
+      ? `官方候选（搜索时间 ${formatDateTime(searchedAt)}）：正式类目 ID 只从候选中选择。`
+      : "官方候选（本次推荐请求）：正式类目 ID 只从候选中选择。";
     const title = el("p", { class: "hint muted", text: titleText });
     host.append(title);
     if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -8536,7 +8649,8 @@ async function initPlanPage() {
             && requestContext.request === categoryRecommendationRequest) {
           state.categoryRecommendationConfirmedId = candidate.category_id;
           confirm.textContent = paris ? "家族与类目已采用" : "已使用该类目";
-          const candidateRow = $("category-candidates")?.querySelector(".category-candidate-recommended");
+      const candidateHost = paris ? $("paris-family-options") : $("category-candidates");
+      const candidateRow = candidateHost?.querySelector(".category-candidate-recommended");
           const badge = candidateRow?.querySelector(".category-recommendation-badge");
           if (badge) badge.textContent = "已采用";
           if (candidateRow) candidateRow.classList.add("category-recommendation-accepted");
@@ -10630,6 +10744,10 @@ async function initPlanPage() {
   $("category-ai-suggest").addEventListener("click", requestAiSuggestion);
   $("category-ai-recommend").addEventListener("click", analyzeRecommendedCategory);
   $("paris-category-select")?.addEventListener("change", (event) => selectParisClassification(event.target.value));
+  $("paris-family-search")?.addEventListener("input", () => {
+    paintParisFamilyOptions(parisFamilyCandidateRows, parisFamilyCandidateSearchTime, state.categoryRecommendationId);
+  });
+  $("paris-review-category-assistance")?.addEventListener("click", focusParisCategoryAssistance);
   $("paris-categories-retry")?.addEventListener("click", () => { void loadParisCategories(); });
   $("paris-pricing-retry")?.addEventListener("click", () => { void loadParisPricingOptions(); });
   $("paris-store-price-select")?.addEventListener("change", (event) => {
