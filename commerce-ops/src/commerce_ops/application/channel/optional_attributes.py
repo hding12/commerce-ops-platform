@@ -55,7 +55,10 @@ from commerce_ops.application.channel.attribute_context_evidence import (
     AttributeContextEvidence, CONTEXT_EVIDENCE_POLICY_REVISION,
     build_attribute_context_evidence,
 )
-from commerce_ops.application.channel.paris_advisory_batches import partition_paris_advisory_context
+from commerce_ops.application.channel.paris_advisory_batches import (
+    partition_paris_advisory_context,
+    scope_paris_advisory_media,
+)
 from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
 )
@@ -1878,7 +1881,8 @@ class ChannelOptionalAttributeService:
         """Generate bounded target batches, retaining the normal final evidence validator."""
         merged: dict[str, Any] = {"schema_version": "attribute-advisory.v1",
                                  "product_attributes": [], "variant_attributes": [], "conflicts": []}
-        for batch in partition_paris_advisory_context(context):
+        for raw_batch in partition_paris_advisory_context(context):
+            batch, batch_media = scope_paris_advisory_media(raw_batch, media)
             request = batch["request"]
             product_ids = {row["attribute_id"] for row in request["product_attributes"]}
             variant_targets = {(row["attribute_id"], row["variant_key"])
@@ -1888,7 +1892,7 @@ class ChannelOptionalAttributeService:
             products = tuple(attr for attr in product_candidates if attr.attribute_id in product_ids)
             variants = tuple(attr for attr in variant_candidates if attr.attribute_id in variant_ids)
             proposal = self._run_ai(
-                batch, media, products, variants, keys,
+                batch, batch_media, products, variants, keys,
                 prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
                                                          if repair_pass else ""),
                 schema=_advisory_output_schema(products, variants, keys),

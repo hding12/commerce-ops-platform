@@ -4,6 +4,7 @@ import pytest
 
 from commerce_ops.application.channel.paris_advisory_batches import (
     partition_paris_advisory_context,
+    scope_paris_advisory_media,
 )
 
 
@@ -33,7 +34,7 @@ def _context():
         ],
         "visual_evidence": [
             {"evidence_id": "visual-00", "attribute_id": "COLOR",
-             "scope": "variant", "variant_key": "sku-00"},
+             "scope": "variant", "variant_key": "sku-00", "image_position": 1},
             {"evidence_id": "visual-other", "attribute_id": "COLOR",
              "scope": "variant", "variant_key": "sku-other"},
         ],
@@ -55,7 +56,7 @@ def _context():
             {"variant_key": key, "dimensions": {"size": str(index)}}
             for index, key in enumerate(variants)
         ],
-        "images": [{"position": 1, "variant_keys": variants}],
+        "images": [{"position": 1, "image_id": "img-1", "variant_keys": variants}],
         "product_context": {"product": {"product_name": "synthetic item"}},
     }
 
@@ -141,6 +142,79 @@ def test_partition_does_not_mutate_input_and_preserves_original_context():
     assert context == before
 
 
+def test_media_scope_selects_only_batch_images_deduplicates_shared_references_and_reindexes():
+    context = {
+        "request": {"product_attributes": [], "variant_attributes": [
+            {"attribute_id": "COLOR", "variant_key": "sku-a"},
+            {"attribute_id": "SIZE", "variant_key": "sku-a"},
+            {"attribute_id": "COLOR", "variant_key": "sku-b"},
+        ]},
+        "visual_evidence": [
+            {"evidence_id": "e-a-color", "attribute_id": "COLOR", "scope": "variant",
+             "variant_key": "sku-a", "image_position": 2},
+            {"evidence_id": "e-a-size", "attribute_id": "SIZE", "scope": "variant",
+             "variant_key": "sku-a", "image_position": 2},
+            {"evidence_id": "e-b-color", "attribute_id": "COLOR", "scope": "variant",
+             "variant_key": "sku-b", "image_position": 1},
+        ],
+        "images": [
+            {"position": 1, "image_id": "img-b", "variant_keys": ["sku-b"]},
+            {"position": 2, "image_id": "img-a", "variant_keys": ["sku-a"]},
+        ],
+        "variants": [
+            {"variant_key": "sku-a", "image_id": "img-a", "dimensions": {"size": "S"}},
+            {"variant_key": "sku-b", "image_id": "img-b", "dimensions": {"size": "M"}},
+        ],
+    }
+    original = deepcopy(context)
+    media = ("media-b", "media-a")
+    batches = partition_paris_advisory_context(context, target_limit=2)
+    first_source = deepcopy(context)
+    first_source["visual_evidence"] = first_source["visual_evidence"][:2]
+    first, first_media = scope_paris_advisory_media(first_source, media)
+    second, second_media = scope_paris_advisory_media(batches[1], media)
+
+    assert first_media == ("media-a",)
+    assert first["images"] == [{"position": 1, "image_id": "img-a", "variant_keys": ["sku-a"]}]
+    assert {row["evidence_id"] for row in first["visual_evidence"]} == {"e-a-color", "e-a-size"}
+    assert {row["image_position"] for row in first["visual_evidence"]} == {1}
+    assert first["variants"][0]["image_id"] == "img-a"
+    assert "image_id" not in first["variants"][1]
+    assert second_media == ("media-b",)
+    assert second["images"][0]["image_id"] == "img-b"
+    assert context == original
+
+
+def test_media_scope_without_visual_refs_passes_no_images_or_media_but_keeps_text_facts():
+    context = {
+        "request": {"product_attributes": [{"attribute_id": "MATERIAL"}], "variant_attributes": []},
+        "visual_evidence": [],
+        "images": [{"position": 1, "image_id": "img-1", "variant_keys": ["sku-a"]}],
+        "variants": [{"variant_key": "sku-a", "image_id": "img-1", "dimensions": {"size": "S"}}],
+        "product": {"facts": [{"field": "material", "value": "cotton"}]},
+        "evidence_ledger": [{"evidence_id": "text-1", "value": "cotton"}],
+    }
+    batch, media = scope_paris_advisory_media(context, ("media-1",))
+    assert media == ()
+    assert batch["images"] == []
+    assert batch["visual_evidence"] == []
+    assert "image_id" not in batch["variants"][0]
+    assert batch["product"] == context["product"]
+    assert batch["evidence_ledger"] == context["evidence_ledger"]
+
+
+@pytest.mark.parametrize("bad_position", [0, -1, 2, True, "1", None])
+def test_media_scope_rejects_invalid_visual_positions(bad_position):
+    context = {
+        "request": {"product_attributes": [{"attribute_id": "MATERIAL"}], "variant_attributes": []},
+        "visual_evidence": [{"evidence_id": "e", "image_position": bad_position}],
+        "images": [{"position": 1, "image_id": "img-1", "variant_keys": []}],
+        "variants": [],
+    }
+    with pytest.raises(ValueError, match="image position"):
+        scope_paris_advisory_media(context, ("media-1",))
+
+
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
 def test_target_limit_must_be_a_positive_integer(limit):
     with pytest.raises(ValueError):
@@ -193,6 +267,50 @@ def test_service_batches_aggregate_only_requested_targets(monkeypatch):
     assert calls == [(16, 0), (1, 0), (0, 12)]
     assert len(result['product_attributes']) == 17
     assert len(result['variant_attributes']) == 12
+
+
+def test_service_passes_only_each_batch_visual_media_to_ai(monkeypatch):
+    from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
+    from commerce_ops.application.channel.adapter import CategoryAttribute
+    service = object.__new__(ChannelOptionalAttributeService)
+    products = tuple(CategoryAttribute(attribute_id=f'P{i}', required=False) for i in range(17))
+    context = {
+        'request': {'product_attributes': [{'attribute_id': a.attribute_id} for a in products],
+                    'variant_attributes': []},
+        'visual_evidence': [
+            {'evidence_id': 'e-first', 'attribute_id': 'P0', 'scope': 'product',
+             'variant_key': '', 'image_position': 2},
+            {'evidence_id': 'e-last', 'attribute_id': 'P16', 'scope': 'product',
+             'variant_key': '', 'image_position': 1},
+        ],
+        'images': [
+            {'position': 1, 'image_id': 'img-first', 'variant_keys': []},
+            {'position': 2, 'image_id': 'img-last', 'variant_keys': []},
+        ],
+        'variants': [],
+    }
+    calls = []
+
+    def run(self, batch, media, pc, vc, keys, **kwargs):
+        calls.append((batch, media))
+        return {'schema_version': 'attribute-advisory.v1',
+                'product_attributes': list(batch['request']['product_attributes']),
+                'variant_attributes': [], 'conflicts': []}
+
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', run)
+    service._run_paris_advisory(context, ('media-first', 'media-last'), products, ())
+
+    assert len(calls) == 2
+    first_batch, first_media = calls[0]
+    last_batch, last_media = calls[1]
+    assert first_media == ('media-last',)
+    assert first_batch['images'] == [{'position': 1, 'image_id': 'img-last', 'variant_keys': []}]
+    assert first_batch['visual_evidence'][0]['evidence_id'] == 'e-first'
+    assert first_batch['visual_evidence'][0]['image_position'] == 1
+    assert last_media == ('media-first',)
+    assert last_batch['images'] == [{'position': 1, 'image_id': 'img-first', 'variant_keys': []}]
+    assert last_batch['visual_evidence'][0]['evidence_id'] == 'e-last'
+    assert last_batch['visual_evidence'][0]['image_position'] == 1
 
 
 def test_service_rejects_cross_batch_output(monkeypatch):

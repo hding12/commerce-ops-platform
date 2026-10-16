@@ -39,6 +39,97 @@ def partition_paris_advisory_context(
     return tuple(batches)
 
 
+def scope_paris_advisory_media(
+    context: Mapping[str, Any], media: Sequence[Any],
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    """Keep only media referenced by this batch's visual evidence.
+
+    Positions are the 1-based positions used by the advisory projection and
+    map to the same offset in ``media``. Inconsistent mappings fail closed so
+    that a batch can never silently receive a different image.
+    """
+    batch = deepcopy(dict(context))
+    images = batch.get("images", ())
+    visual = batch.get("visual_evidence", ())
+    variants = batch.get("variants", ())
+    if not isinstance(images, Sequence) or isinstance(images, (str, bytes)):
+        raise ValueError("context.images must be a sequence")
+    if not isinstance(visual, Sequence) or isinstance(visual, (str, bytes)):
+        raise ValueError("context.visual_evidence must be a sequence")
+    if not isinstance(variants, Sequence) or isinstance(variants, (str, bytes)):
+        raise ValueError("context.variants must be a sequence")
+    if len(images) != len(media):
+        raise ValueError("context image/media mapping is inconsistent")
+
+    image_by_position: dict[int, Mapping[str, Any]] = {}
+    position_by_image_id: dict[str, int] = {}
+    keys_by_image_id: dict[str, set[str]] = {}
+    for expected_position, image in enumerate(images, 1):
+        if not isinstance(image, Mapping) or image.get("position") != expected_position:
+            raise ValueError("context image positions are inconsistent")
+        image_id = image.get("image_id")
+        if not isinstance(image_id, str) or not image_id or image_id in position_by_image_id:
+            raise ValueError("context image identities are inconsistent")
+        variant_keys = image.get("variant_keys", ())
+        if not isinstance(variant_keys, Sequence) or isinstance(variant_keys, (str, bytes)) \
+                or any(not isinstance(key, str) or not key for key in variant_keys) \
+                or len(set(variant_keys)) != len(variant_keys):
+            raise ValueError("context image variant bindings are inconsistent")
+        image_by_position[expected_position] = image
+        position_by_image_id[image_id] = expected_position
+        keys_by_image_id[image_id] = set(variant_keys)
+
+    selected_positions: list[int] = []
+    for row in visual:
+        if not isinstance(row, Mapping):
+            raise ValueError("visual evidence rows must be mappings")
+        position = row.get("image_position")
+        if isinstance(position, bool) or not isinstance(position, int) or position not in image_by_position:
+            raise ValueError("visual evidence image position is inconsistent")
+        if row.get("scope") == "variant":
+            variant_key = row.get("variant_key")
+            image_id = image_by_position[position].get("image_id")
+            if not isinstance(variant_key, str) or variant_key not in keys_by_image_id[image_id]:
+                raise ValueError("visual evidence variant binding is inconsistent")
+        if position not in selected_positions:
+            selected_positions.append(position)
+
+    position_map = {old: new for new, old in enumerate(selected_positions, 1)}
+    selected_images: list[dict[str, Any]] = []
+    for old_position in selected_positions:
+        image = dict(image_by_position[old_position])
+        image["position"] = position_map[old_position]
+        selected_images.append(image)
+    batch["images"] = selected_images
+    scoped_visual: list[dict[str, Any]] = []
+    for row in visual:
+        copied = dict(row)
+        copied["image_position"] = position_map[row["image_position"]]
+        scoped_visual.append(copied)
+    batch["visual_evidence"] = scoped_visual
+    scoped_variants: list[dict[str, Any]] = []
+    selected_ids = {image["image_id"] for image in selected_images}
+    seen_variant_keys: set[str] = set()
+    for row in variants:
+        if not isinstance(row, Mapping):
+            raise ValueError("variant rows must be mappings")
+        copied = dict(row)
+        variant_key = copied.get("variant_key")
+        if not isinstance(variant_key, str) or not variant_key or variant_key in seen_variant_keys:
+            raise ValueError("variant identities are inconsistent")
+        seen_variant_keys.add(variant_key)
+        image_id = copied.get("image_id")
+        if image_id is not None and image_id not in position_by_image_id:
+            raise ValueError("variant image identity is inconsistent")
+        if image_id is not None and variant_key not in keys_by_image_id[image_id]:
+            raise ValueError("variant image binding is inconsistent")
+        if image_id is not None and image_id not in selected_ids:
+            copied.pop("image_id", None)
+        scoped_variants.append(copied)
+    batch["variants"] = scoped_variants
+    return batch, tuple(media[position - 1] for position in selected_positions)
+
+
 def _rows(value: object, field: str) -> tuple[Mapping[str, Any], ...]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         raise ValueError(f"context.request.{field} must be a sequence")
