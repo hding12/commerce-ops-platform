@@ -5973,7 +5973,10 @@ async function initPlanPage() {
     const previousStep = state.step;
     state.step = step;
     if (previousStep === 2 && step !== 2) suspendOptionalAi();
-    if (step === 3) syncStep3Rows();
+    if (step === 3) {
+      syncStep3Rows();
+      paintParisPricingOptions();
+    }
     if (step === 4) paintStep4();
     if (step === 2) {
       ensureContentPainted();
@@ -6680,6 +6683,7 @@ async function initPlanPage() {
     paintContent();
     invalidateStaleListingCopy();
     if (state.step >= 3) syncStep3Rows();
+    if (state.step >= 3) paintParisPricingOptions();
     if (state.step === 4) paintStep4();
     refreshPackagingTextPreview();
     paintSteps();

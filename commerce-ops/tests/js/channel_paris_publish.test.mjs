@@ -417,6 +417,12 @@ test("local and server draft restoration repaint Paris pricing controls from res
   assert.match(serverRestore.slice(serverState, serverPaint),
     /selectedStorePriceIds: \[\.\.\.new Set\(\[storePriceId, \.\.\.additionalStorePriceIds\]/,
     "reopening a legacy plan selects only its stored primary site");
+
+  const gotoStart = source.indexOf("  function gotoStep(step, { restoring = false } = {}) {");
+  const gotoEnd = source.indexOf("\n  function bindStepNav()", gotoStart);
+  const goto = source.slice(gotoStart, gotoEnd);
+  assert.match(goto, /if \(step === 3\) \{\s*syncStep3Rows\(\);\s*paintParisPricingOptions\(\);/,
+    "entering step three renders extra-site inputs for the current selected SKU set");
 });
 
 test("Paris policy defaults keep provenance through merge, SKU sharing, UI label, recovery, and leaf invalidation", async () => {
