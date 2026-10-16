@@ -583,3 +583,29 @@ def test_patch_timeout_reports_unknown_and_is_not_retried(
     assert "结果未知" in stderr
     assert "相同幂等键" in stderr
     assert len(service.requests) == 1
+
+
+def test_category_schema_response_has_bounded_larger_read_limit(service, monkeypatch):
+    monkeypatch.setattr(ops_client, "_MAX_RESPONSE_BYTES", 64)
+    monkeypatch.setattr(ops_client, "_MAX_CATEGORY_SCHEMA_BYTES", 256, raising=False)
+    service.response_body = {"data": "x" * 100}
+    client = ops_client._HttpClient(f"http://127.0.0.1:{service.server_port}", "synthetic-token")
+    path = "/machine/v1/channel/categories/synthetic-family/attributes"
+    assert client.request("GET", path) == service.response_body
+    service.response_body = {"data": "x" * 256}
+    with pytest.raises(ops_client._ClientError, match="超过大小限制"):
+        client.request("GET", path)
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/machine/v1/channel/categories/synthetic-family/attributes"),
+    ("GET", "/machine/v1/products"),
+    ("GET", "/machine/v1/channel/categories/synthetic-family/attributes/extra"),
+])
+def test_larger_schema_limit_does_not_expand_other_operations(service, monkeypatch, method, path):
+    monkeypatch.setattr(ops_client, "_MAX_RESPONSE_BYTES", 64)
+    monkeypatch.setattr(ops_client, "_MAX_CATEGORY_SCHEMA_BYTES", 256, raising=False)
+    service.response_body = {"data": "x" * 100}
+    client = ops_client._HttpClient(f"http://127.0.0.1:{service.server_port}", "synthetic-token")
+    with pytest.raises(ops_client._ClientError, match="超过大小限制"):
+        client.request(method, path)

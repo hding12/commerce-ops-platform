@@ -19,6 +19,7 @@ from typing import Any
 
 _MAX_TOKEN_BYTES = 4096
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_CATEGORY_SCHEMA_BYTES = 16 * 1024 * 1024
 _MAX_MEDIA_BYTES = 20 * 1024 * 1024
 _MAX_INPUT_BYTES = 1024 * 1024
 _TIMEOUT_SECONDS = 20
@@ -270,6 +271,13 @@ class _HttpClient:
                 body: object | None = None, idempotency_key: str | None = None,
                 timeout: float | None = None, expect_media: bool = False,
                 allowed_content_types: tuple[str, ...] = ()) -> object:
+        # Paris official attribute domains can exceed the ordinary JSON limit.
+        # Keep the larger bound exclusive to this registered, read-only resource.
+        schema_read = method == "GET" and re.fullmatch(
+            r"/machine/v1/channel/categories/[A-Za-z0-9][A-Za-z0-9._-]{0,255}/attributes", path,
+        ) is not None
+        max_bytes = (_MAX_MEDIA_BYTES if expect_media else
+                     _MAX_CATEGORY_SCHEMA_BYTES if schema_read else _MAX_RESPONSE_BYTES)
         url = self.base_url + path
         if query is not None:
             url += "?" + urllib.parse.urlencode(query)
@@ -285,7 +293,6 @@ class _HttpClient:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
         try:
             with opener.open(request, timeout=_TIMEOUT_SECONDS if timeout is None else timeout) as response:
-                max_bytes = _MAX_MEDIA_BYTES if expect_media else _MAX_RESPONSE_BYTES
                 raw = response.read(max_bytes + 1)
                 content_type = response.headers.get_content_type().lower()
                 declared_length = response.headers.get("Content-Length")
@@ -307,7 +314,6 @@ class _HttpClient:
             if method in {"POST", "PATCH"}:
                 message += "写入结果未知；请用相同幂等键核对，不会自动重发。"
             raise _ClientError(message) from None
-        max_bytes = _MAX_MEDIA_BYTES if expect_media else _MAX_RESPONSE_BYTES
         if len(raw) > max_bytes:
             message = "服务响应超过大小限制。"
             if method in {"POST", "PATCH"}:
