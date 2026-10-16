@@ -313,7 +313,7 @@ def test_service_passes_only_each_batch_visual_media_to_ai(monkeypatch):
     assert last_batch['visual_evidence'][0]['image_position'] == 1
 
 
-def test_service_rejects_cross_batch_output(monkeypatch):
+def test_service_discards_cross_batch_output_and_keeps_later_valid_batch(monkeypatch):
     import pytest
     from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
     from commerce_ops.application.channel.adapter import CategoryAttribute
@@ -322,8 +322,50 @@ def test_service_rejects_cross_batch_output(monkeypatch):
     products = tuple(CategoryAttribute(attribute_id=f'P{i}', required=False) for i in range(17))
     context = {'request': {'product_attributes': [{'attribute_id': a.attribute_id} for a in products],
                           'variant_attributes': []}}
-    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', lambda *args, **kwargs: {
-        'schema_version': 'attribute-advisory.v1', 'product_attributes': [{'attribute_id': 'P16'}],
-        'variant_attributes': [], 'conflicts': []})
-    with pytest.raises(InvalidArgumentError):
+    calls = []
+
+    def run(self, batch, media, pc, vc, keys, **kwargs):
+        calls.append(tuple(item.attribute_id for item in pc))
+        if len(calls) == 1:
+            return {'schema_version': 'attribute-advisory.v1',
+                    'product_attributes': [{'attribute_id': 'P16'}],
+                    'variant_attributes': [], 'conflicts': []}
+        return {'schema_version': 'attribute-advisory.v1',
+                'product_attributes': list(batch['request']['product_attributes']),
+                'variant_attributes': [], 'conflicts': []}
+
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', run)
+    failed_targets = set()
+    result = service._run_paris_advisory(context, (), products, (), failed_targets=failed_targets)
+
+    assert calls == [tuple(f'P{i}' for i in range(16)), ('P16',)]
+    assert [row['attribute_id'] for row in result['product_attributes']] == ['P16']
+    assert failed_targets == {('product', f'P{i}', '') for i in range(16)}
+
+
+def test_service_keeps_failed_batches_explicit_and_propagates_configuration_errors(monkeypatch):
+    from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
+    from commerce_ops.application.channel.adapter import CategoryAttribute
+    from commerce_ops.application.contracts import ConfigurationError, InvalidArgumentError
+
+    service = object.__new__(ChannelOptionalAttributeService)
+    products = (CategoryAttribute(attribute_id='P0', required=False),)
+    context = {'request': {'product_attributes': [{'attribute_id': 'P0'}],
+                          'variant_attributes': []}}
+    failed_targets = set()
+
+    def invalid(*args, **kwargs):
+        raise InvalidArgumentError('synthetic model output failure',
+                                   details={'field': 'ai', 'reason': 'model_output_invalid'})
+
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', invalid)
+    result = service._run_paris_advisory(context, (), products, (), failed_targets=failed_targets)
+    assert result['product_attributes'] == []
+    assert failed_targets == {('product', 'P0', '')}
+
+    def unavailable(*args, **kwargs):
+        raise ConfigurationError('synthetic dependency failure')
+
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', unavailable)
+    with pytest.raises(ConfigurationError):
         service._run_paris_advisory(context, (), products, ())

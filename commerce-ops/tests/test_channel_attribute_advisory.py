@@ -1503,6 +1503,118 @@ def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failur
     assert all(row["variant_key"] == "sku-b" for row in repair_evidence)
 
 
+def test_paris_failed_batch_repairs_only_its_targets_and_retains_successful_sibling(monkeypatch):
+    calls = []
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append(run_context)
+        if len(calls) == 1:
+            raise InvalidArgumentError("synthetic malformed completion", details={
+                "field": "ai", "reason": "model_output_invalid"})
+        evidence_by_target = {
+            (row["variant_key"], row["attribute_id"]): row
+            for row in run_context["evidence_ledger"]
+            if row["scope"] == "variant"
+        }
+        rows = []
+        for target in run_context["request"]["variant_attributes"]:
+            claim = evidence_by_target[(target["variant_key"], target["attribute_id"])]
+            rows.append({
+                "attribute_id": target["attribute_id"],
+                "variant_key": target["variant_key"],
+                "value": claim["value_or_span"],
+                "evidence_ids": [claim["evidence_id"]],
+                "confidence": "high", "state": "suggested", "blank_reason": "",
+            })
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+                "variant_attributes": rows, "conflicts": []}
+
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
+            "variants": [
+                {"variant_key": f"sku-{index:02d}",
+                 "dimensions": {"color": f"Color {index:02d}"}}
+                for index in range(17)
+            ],
+        }, media=(), source_description=None,
+    ))
+    variant_attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        allow_variations=True,
+    )
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(variant_attribute,))
+    h = Harness(catalog=catalog, inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    context, account = _ctx(Capability.READ, Capability.AI_INVOKE), _account(channel=Channel.PARIS)
+    preview = h.service.preview_evidence(account, context, "p-1", "rev-2", "MLC1051")
+
+    result = h.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert len(calls) == 3
+    assert {row["variant_key"] for row in calls[0]["request"]["variant_attributes"]} == {
+        f"sku-{index:02d}" for index in range(16)
+    }
+    assert {row["variant_key"] for row in calls[1]["request"]["variant_attributes"]} == {"sku-16"}
+    assert {row["variant_key"] for row in calls[2]["request"]["variant_attributes"]} == {
+        f"sku-{index:02d}" for index in range(16)
+    }
+    assert dict(result.variant_attributes)["sku-16"] == (("COLOR", "Color 16"),)
+    assert len(result.variant_attributes) == 17
+
+
+def test_paris_failed_initial_and_repair_batches_remain_model_output_invalid(monkeypatch):
+    calls = []
+
+    def run_ai(self, *args, **kwargs):
+        calls.append(args[0])
+        raise InvalidArgumentError("synthetic malformed completion", details={
+            "field": "ai", "reason": "model_output_invalid"})
+
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
+            "variants": [{"variant_key": "sku-1", "dimensions": {"color": "Rojo"}}],
+        }, media=(), source_description=None,
+    ))
+    variant_attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        allow_variations=True,
+    )
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(variant_attribute,))
+    h = Harness(catalog=catalog, inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    context, account = _ctx(Capability.READ, Capability.AI_INVOKE), _account(channel=Channel.PARIS)
+    preview = h.service.preview_evidence(account, context, "p-1", "rev-2", "MLC1051")
+
+    result = h.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert len(calls) == 2
+    assert dict(dict(result.unfilled_variant_attributes)["sku-1"]) == {
+        "COLOR": "model_output_invalid",
+    }
+
+
 @pytest.mark.parametrize("repair_failure", ["provider", "result_mismatch"])
 def test_paris_completion_failure_keeps_first_pass_or_propagates_integrity_error(
     monkeypatch, repair_failure,

@@ -1662,8 +1662,10 @@ class ChannelOptionalAttributeService:
                 and (product_model_candidates or variant_model_candidates):
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             if account.channel is Channel.PARIS:
+                failed_batch_targets: set[tuple[str, str, str]] = set()
                 result = self._run_paris_advisory(
-                    run_context, request_media, product_model_candidates, variant_model_candidates)
+                    run_context, request_media, product_model_candidates, variant_model_candidates,
+                    failed_targets=failed_batch_targets)
             else:
                 result = self._run_ai(run_context, request_media, product_model_candidates,
                                       variant_model_candidates, variant_keys,
@@ -1694,6 +1696,11 @@ class ChannelOptionalAttributeService:
                     ) from None
                 raise
             if account.channel is Channel.PARIS:
+                for scope, aid, variant_key in failed_batch_targets:
+                    if scope == "product" and aid not in values:
+                        blank[aid] = "model_output_invalid"
+                    elif scope == "variant" and aid not in variants.get(variant_key, {}):
+                        variant_blank.setdefault(variant_key, {})[aid] = "model_output_invalid"
                 repair_product_ids = {
                     aid for aid, reason in blank.items()
                     if reason in _PARIS_REPAIRABLE_BLANK_REASONS
@@ -1877,6 +1884,7 @@ class ChannelOptionalAttributeService:
         product_candidates: tuple[CategoryAttribute, ...],
         variant_candidates: tuple[CategoryAttribute, ...],
         *, retry_output_schema_once: bool = True, repair_pass: bool = False,
+        failed_targets: set[tuple[str, str, str]] | None = None,
     ) -> dict[str, Any]:
         """Generate bounded target batches, retaining the normal final evidence validator."""
         merged: dict[str, Any] = {"schema_version": "attribute-advisory.v1",
@@ -1891,31 +1899,43 @@ class ChannelOptionalAttributeService:
             keys = tuple(dict.fromkeys(row["variant_key"] for row in request["variant_attributes"]))
             products = tuple(attr for attr in product_candidates if attr.attribute_id in product_ids)
             variants = tuple(attr for attr in variant_candidates if attr.attribute_id in variant_ids)
-            proposal = self._run_ai(
-                batch, batch_media, products, variants, keys,
-                prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
-                                                         if repair_pass else ""),
-                schema=_advisory_output_schema(products, variants, keys),
-                retry_output_schema_once=retry_output_schema_once)
-            if not isinstance(proposal, Mapping) or proposal.get("schema_version") != merged["schema_version"]:
-                raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
-            for field in ("product_attributes", "variant_attributes", "conflicts"):
-                rows = proposal.get(field)
-                if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+            try:
+                proposal = self._run_ai(
+                    batch, batch_media, products, variants, keys,
+                    prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
+                                                             if repair_pass else ""),
+                    schema=_advisory_output_schema(products, variants, keys),
+                    retry_output_schema_once=retry_output_schema_once)
+                if not isinstance(proposal, Mapping) or proposal.get("schema_version") != merged["schema_version"]:
                     raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
-                for row in rows:
-                    aid = row.get("attribute_id")
-                    if field == "product_attributes":
-                        allowed = aid in product_ids
-                    elif field == "variant_attributes":
-                        allowed = (aid, row.get("variant_key")) in variant_targets
-                    else:
-                        allowed = ((row.get("scope") == "product" and aid in product_ids
-                                    and row.get("variant_key") in (None, ""))
-                                   or (row.get("scope") == "variant"
-                                       and (aid, row.get("variant_key")) in variant_targets))
-                    if not allowed:
+                batch_rows: dict[str, list[Mapping[str, Any]]] = {}
+                for field in ("product_attributes", "variant_attributes", "conflicts"):
+                    rows = proposal.get(field)
+                    if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
                         raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
+                    batch_rows[field] = rows
+                    for row in rows:
+                        aid = row.get("attribute_id")
+                        if field == "product_attributes":
+                            allowed = aid in product_ids
+                        elif field == "variant_attributes":
+                            allowed = (aid, row.get("variant_key")) in variant_targets
+                        else:
+                            allowed = ((row.get("scope") == "product" and aid in product_ids
+                                        and row.get("variant_key") in (None, ""))
+                                       or (row.get("scope") == "variant"
+                                           and (aid, row.get("variant_key")) in variant_targets))
+                        if not allowed:
+                            raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
+            except InvalidArgumentError as exc:
+                if not (exc.details.get("field") == "ai"
+                        and exc.details.get("reason") == "model_output_invalid"):
+                    raise
+                if failed_targets is not None:
+                    failed_targets.update(("product", aid, "") for aid in product_ids)
+                    failed_targets.update(("variant", aid, key) for aid, key in variant_targets)
+                continue
+            for field, rows in batch_rows.items():
                 merged[field].extend(rows)
         return merged
 
