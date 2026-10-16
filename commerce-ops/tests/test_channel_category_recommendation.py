@@ -216,6 +216,12 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
     assert [call[1] for call in catalog.tree_calls] == ["FAM_ALFOMBRAS"]
     assert result["family_selection"]["selected_family_ids"] == ["FAM_ALFOMBRAS"]
     assert ai.calls[0][0].schema["properties"]["family_ids"]["items"]["enum"] == ["FAM_ALFOMBRAS"]
+    family_prompt = ai.calls[0][0].prompt
+    assert "不要求与商品名称或商品词逐字相同" in family_prompt
+    assert "功能、所属体系、穿着/使用场景" in family_prompt
+    assert "不要只按年龄或配件等单一词面挑唯一family" in family_prompt
+    assert "可保留多个合理候选" in family_prompt
+    assert "明显无关的family" in family_prompt
     sent = ai.calls[1][0].context
     assert "source_description" not in sent
     assert sent["verified_paris_categories"][0]["official_path"] == "Alfombras < Alfombras De Cocina"
