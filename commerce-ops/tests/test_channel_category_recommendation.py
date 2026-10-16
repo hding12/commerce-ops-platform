@@ -95,18 +95,19 @@ class _Inputs:
 
 
 class _Ai:
-    def __init__(self, proposal=None, error=None, failed=False, family_choice=None):
+    def __init__(self, proposal=None, error=None, failed=False, family_choice=None, failed_on_call=None):
         self.proposal = proposal or {"recommended_category_id": "MLC123", "reason": "路径和商品事实相符。", "uncertainties": []}
         self.error = error
         self.failed = failed
         self.family_choice = family_choice
+        self.failed_on_call = failed_on_call
         self.calls = []
 
     def run(self, request, *, timeout_seconds):
         self.calls.append((request, timeout_seconds))
         if self.error:
             raise self.error
-        proposal = self.proposal
+        proposal = self.proposal(request) if callable(self.proposal) else self.proposal
         if "official_paris_families" in request.context:
             families = request.context["official_paris_families"]
             if callable(self.family_choice):
@@ -120,9 +121,10 @@ class _Ai:
         return AiRunResult(
             run_id=request.run_id,
             profile=request.profile,
-            status=AiRunStatus.FAILED if self.failed else AiRunStatus.SUCCESS,
-            proposal=None if self.failed else proposal,
-            errors=((FieldIssue("provider", "provider_down", "safe"),) if self.failed else ()),
+            status=AiRunStatus.FAILED if self.failed or len(self.calls) == self.failed_on_call else AiRunStatus.SUCCESS,
+            proposal=None if self.failed or len(self.calls) == self.failed_on_call else proposal,
+            errors=((FieldIssue("provider", "provider_down", "safe"),)
+                    if self.failed or len(self.calls) == self.failed_on_call else ()),
             started_at=NOW, finished_at=NOW,
         )
 
@@ -223,6 +225,106 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
     assert "private-media-id" not in json.dumps(sent)
     assert "MATERIAL SENSIBLE RAW DESCRIPTION" not in json.dumps(sent)
     assert catalog.calls and inputs.calls
+
+
+def test_paris_leaf_after_candidate_96_is_reached_and_globally_recommended():
+    leaf_nodes = tuple(
+        CategoryTreeNode(f"CAT_{index:03}", f"Leaf {index:03}", f"Sombreros < Leaf {index:03}", True)
+        for index in range(165)
+    )
+    catalog = _ParisCatalog(
+        [CategoryCandidate("FAM_SOMBREROS", "Sombreros")],
+        {"FAM_SOMBREROS": CategoryTreeResult("FAM_SOMBREROS", leaf_nodes)},
+    )
+    target_id = "CAT_164"
+    ai = _Ai(
+        proposal=lambda request: {
+            "recommended_category_id": target_id if target_id in {
+                item["category_id"] for item in request.context.get("verified_paris_categories", [])
+            } else "",
+            "reason": "官方帽子分类路径与商品类型相符。",
+            "uncertainties": [],
+        },
+    )
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="sombrero",
+    )
+
+    leaf_requests = [request for request, _ in ai.calls
+                     if "verified_paris_categories" in request.context]
+    assert [len(request.context["verified_paris_categories"]) for request in leaf_requests] == [96, 69, 1]
+    assert [len(request.schema["properties"]["recommended_category_id"]["enum"]) - 1
+            for request in leaf_requests] == [96, 69, 1]
+    assert len(result["candidates"]) == 165
+    assert result["family_tree_results"][0]["candidate_count"] == 165
+    assert result["omissions"]["leaf_limit"] == 96
+    assert result["omissions"]["leaf_limit_reached"] is False
+    assert result["recommendation"]["recommended_family_id"] == "FAM_SOMBREROS"
+    assert result["recommendation"]["recommended_category_id"] == target_id
+    assert result["ai_run"]["run_id"] == "run-1"
+
+
+def test_paris_leaf_batch_failure_returns_explicit_no_recommendation_without_truncating_candidates():
+    tree = CategoryTreeResult("FAM_LARGE", tuple(
+        CategoryTreeNode(f"CAT_{index:03}", f"Leaf {index:03}", f"Ropa < Leaf {index:03}", True)
+        for index in range(100)
+    ))
+    catalog = _ParisCatalog([CategoryCandidate("FAM_LARGE", "Ropa")], {"FAM_LARGE": tree})
+    ai = _Ai(failed_on_call=2)
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="ropa",
+    )
+    assert len(result["candidates"]) == 100
+    assert result["family_tree_results"][0]["candidate_count"] == 100
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert "分批推荐未能完整完成" in result["recommendation"]["reason"]
+    assert result["ai_run"] is None
+    assert result["omissions"]["leaf_limit_reached"] is False
+
+
+def test_paris_empty_leaf_recommendation_rescans_untried_official_families_once():
+    families = [CategoryCandidate("FAM_WRONG", "General Home"), CategoryCandidate("FAM_RIGHT", "Calcetines")]
+    catalog = _ParisCatalog(families, {
+        "FAM_WRONG": CategoryTreeResult("FAM_WRONG", (
+            CategoryTreeNode("CAT_NOT_SOCKS", "Decoración", "Hogar < Decoración", True),
+        )),
+        "FAM_RIGHT": CategoryTreeResult("FAM_RIGHT", (
+            CategoryTreeNode("CAT_BABY_SOCKS", "Calcetines Bebé", "Ropa Interior y Pijamas < Calcetines Bebé", True),
+        )),
+    })
+    ai = _Ai(
+        proposal=lambda request: {
+            "recommended_category_id": "CAT_BABY_SOCKS" if any(
+                item["category_id"] == "CAT_BABY_SOCKS"
+                for item in request.context.get("verified_paris_categories", [])
+            ) else "",
+            "reason": "官方leaf路径与婴儿袜商品类型相符。",
+            "uncertainties": [],
+        },
+        family_choice=lambda rows: ["FAM_WRONG"] if any(
+            item["family_id"] == "FAM_WRONG" for item in rows
+        ) else ["FAM_RIGHT"],
+    )
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="calcetines bebe",
+    )
+
+    retry_family_requests = [request for request, _ in ai.calls
+                             if "prior_family_attempt" in request.context]
+    assert len(retry_family_requests) == 1
+    retry_request = retry_family_requests[0]
+    assert retry_request.context["prior_family_attempt"]["attempted_families"] == [
+        {"family_id": "FAM_WRONG", "family_name": "General Home"}
+    ]
+    assert [item["family_id"] for item in retry_request.context["official_paris_families"]] == ["FAM_RIGHT"]
+    assert [call[1] for call in catalog.tree_calls] == ["FAM_WRONG", "FAM_RIGHT"]
+    assert result["family_selection"]["selected_family_ids"] == ["FAM_WRONG", "FAM_RIGHT"]
+    assert result["recommendation"]["recommended_family_id"] == "FAM_RIGHT"
+    assert result["recommendation"]["recommended_category_id"] == "CAT_BABY_SOCKS"
+    assert [item["category_id"] for item in result["candidates"]] == ["CAT_NOT_SOCKS", "CAT_BABY_SOCKS"]
 
 
 def test_paris_family_selection_order_controls_tree_reads_and_leaf_candidate_order():
