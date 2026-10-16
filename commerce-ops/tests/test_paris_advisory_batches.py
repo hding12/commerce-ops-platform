@@ -369,3 +369,27 @@ def test_service_keeps_failed_batches_explicit_and_propagates_configuration_erro
     monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', unavailable)
     with pytest.raises(ConfigurationError):
         service._run_paris_advisory(context, (), products, ())
+
+
+def test_provider_failure_retains_success_and_does_not_send_remaining_batches(monkeypatch):
+    from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
+    from commerce_ops.application.channel.adapter import CategoryAttribute
+    from commerce_ops.application.contracts import InvalidArgumentError
+    service = object.__new__(ChannelOptionalAttributeService)
+    products = tuple(CategoryAttribute(attribute_id=f'P{i}', required=False) for i in range(33))
+    context = {'request': {'product_attributes': [{'attribute_id': a.attribute_id} for a in products],
+                           'variant_attributes': []}}
+    calls = []
+    def run(self, batch, *args, **kwargs):
+        calls.append(batch)
+        if len(calls) == 2:
+            raise InvalidArgumentError('synthetic outage', details={'field': 'ai', 'reason': 'provider_unavailable'})
+        return {'schema_version': 'attribute-advisory.v1',
+                'product_attributes': list(batch['request']['product_attributes']),
+                'variant_attributes': [], 'conflicts': []}
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', run)
+    missing = set()
+    result = service._run_paris_advisory(context, (), products, (), unavailable_targets=missing)
+    assert len(calls) == 2
+    assert len(result['product_attributes']) == 16
+    assert missing == {('product', f'P{i}', '') for i in range(16, 33)}

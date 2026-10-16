@@ -8968,6 +8968,7 @@ async function initPlanPage() {
     model_output_duplicate: "辅助返回了多份冲突结果，请手动确认后补充或重试",
     model_output_invalid: "该项辅助结果未通过校验，可手动填写或重试",
     candidate_retrieval_incomplete: "官方选项匹配未完成，可重试",
+    provider_unavailable: "辅助服务暂不可用，已保留其他填写结果；可稍后重试",
   });
 
   function optionalUnfilledReason(id) {

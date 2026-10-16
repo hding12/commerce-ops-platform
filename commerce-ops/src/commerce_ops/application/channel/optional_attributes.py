@@ -1806,9 +1806,10 @@ class ChannelOptionalAttributeService:
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             if account.channel is Channel.PARIS:
                 failed_batch_targets: set[tuple[str, str, str]] = set()
+                unavailable_targets: set[tuple[str, str, str]] = set()
                 result = self._run_paris_advisory(
                     run_context, request_media, product_model_candidates, variant_model_candidates,
-                    failed_targets=failed_batch_targets)
+                    failed_targets=failed_batch_targets, unavailable_targets=unavailable_targets)
             else:
                 result = self._run_ai(run_context, request_media, product_model_candidates,
                                       variant_model_candidates, variant_keys,
@@ -1844,6 +1845,11 @@ class ChannelOptionalAttributeService:
                         blank[aid] = "model_output_invalid"
                     elif scope == "variant" and aid not in variants.get(variant_key, {}):
                         variant_blank.setdefault(variant_key, {})[aid] = "model_output_invalid"
+                for scope, aid, variant_key in unavailable_targets:
+                    if scope == "product" and aid not in values:
+                        blank[aid] = "provider_unavailable"
+                    elif scope == "variant" and aid not in variants.get(variant_key, {}):
+                        variant_blank.setdefault(variant_key, {})[aid] = "provider_unavailable"
                 repair_product_ids = {
                     aid for aid, reason in blank.items()
                     if ((reason in _PARIS_REPAIRABLE_BLANK_REASONS
@@ -1874,7 +1880,7 @@ class ChannelOptionalAttributeService:
                             next(item for item in variant_model_candidates
                                  if item.attribute_id == aid))))
                 }
-                if repair_product_ids or repair_variant_targets:
+                if (repair_product_ids or repair_variant_targets) and not unavailable_targets:
                     first_blank = dict(blank)
                     first_variant_blank = {key: dict(items) for key, items in variant_blank.items()}
                     first_review_metadata = {
@@ -2075,10 +2081,12 @@ class ChannelOptionalAttributeService:
         variant_candidates: tuple[CategoryAttribute, ...],
         *, retry_output_schema_once: bool = True, repair_pass: bool = False,
         failed_targets: set[tuple[str, str, str]] | None = None,
+        unavailable_targets: set[tuple[str, str, str]] | None = None,
     ) -> dict[str, Any]:
         """Generate bounded target batches, retaining the normal final evidence validator."""
         merged: dict[str, Any] = {"schema_version": "attribute-advisory.v1",
                                  "product_attributes": [], "variant_attributes": [], "conflicts": []}
+        provider_failed = False
         for raw_batch in partition_paris_advisory_context(context):
             batch, batch_media = scope_paris_advisory_media(raw_batch, media)
             request = batch["request"]
@@ -2090,6 +2098,8 @@ class ChannelOptionalAttributeService:
             products = tuple(attr for attr in product_candidates if attr.attribute_id in product_ids)
             variants = tuple(attr for attr in variant_candidates if attr.attribute_id in variant_ids)
             try:
+                if provider_failed:
+                    raise _invalid("ai", "provider_unavailable", "AI assistance is temporarily unavailable.")
                 proposal = self._run_ai(
                     batch, batch_media, products, variants, keys,
                     prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
@@ -2118,6 +2128,13 @@ class ChannelOptionalAttributeService:
                         if not allowed:
                             raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
             except InvalidArgumentError as exc:
+                if exc.details.get("field") == "ai" and exc.details.get("reason") == "provider_unavailable":
+                    if unavailable_targets is None:
+                        raise
+                    provider_failed = True
+                    unavailable_targets.update(("product", aid, "") for aid in product_ids)
+                    unavailable_targets.update(("variant", aid, key) for aid, key in variant_targets)
+                    continue
                 if not (exc.details.get("field") == "ai"
                         and exc.details.get("reason") == "model_output_invalid"):
                     raise
