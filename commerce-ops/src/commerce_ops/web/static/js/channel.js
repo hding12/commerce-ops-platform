@@ -4352,7 +4352,8 @@ async function initPlanPage() {
     if (sizeAxis && ["one size", "onesize", "talla unica", "unica"].includes(fact)) fact = "unica";
     const labels = Array.isArray(attr?.value_labels) ? attr.value_labels : [];
     const matches = labels.filter((entry) => typeof entry?.value_id === "string"
-      && typeof entry?.label === "string" && parisFactName(entry.label) === fact);
+      && typeof entry?.label === "string" && (sizeAxis && ["unica", "talla unica"].includes(parisFactName(entry.label))
+        ? "unica" : parisFactName(entry.label)) === fact);
     if (matches.length === 1 && Array.isArray(attr.domain) && attr.domain.includes(matches[0].value_id)) return matches[0].value_id;
     if (Array.isArray(attr.domain) && attr.domain.includes(raw.trim())) return raw.trim();
     return !Array.isArray(attr?.domain) || attr.domain.length === 0 ? raw.trim() : "";

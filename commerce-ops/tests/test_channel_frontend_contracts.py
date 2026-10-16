@@ -2631,6 +2631,7 @@ def test_paris_prefill_unique_size_preserves_official_identity(tmp_path):
     script.write_text("const assert = require('node:assert/strict');\n" + functions + """
 const attr={name:'Talla',allow_variations:true,domain:['size-uuid'],value_labels:[{value_id:'size-uuid',label:'Única'}]};
 assert.equal(parisFactValue(attr,'one_size'),'size-uuid');
+assert.equal(parisFactValue({...attr,value_labels:[{value_id:'size-uuid',label:'Talla Única'}]},'one_size'),'size-uuid');
 assert.equal(parisFactValue({...attr,name:'Talla Maleta'},'one_size'),'');
 assert.equal(parisFactValue({...attr,allow_variations:false},'one_size'),'');
 assert.equal(parisFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]},'one_size'),'');

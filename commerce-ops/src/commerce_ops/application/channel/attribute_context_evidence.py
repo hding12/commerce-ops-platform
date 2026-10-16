@@ -257,7 +257,7 @@ def _size_placeholder_target_allowed(attribute: object) -> bool:
     if not labels:
         return False
     matches = [label for label in labels
-               if _normalized_size_placeholder(getattr(label, "label", None)) == "unica"]
+               if _normalized_size_placeholder(getattr(label, "label", None)) in {"unica", "talla unica"}]
     if len(matches) != 1:
         return False
     label_id = getattr(matches[0], "value_id", None)

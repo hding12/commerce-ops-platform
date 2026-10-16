@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from commerce_ops.application.channel.adapter import CategoryAttribute, CategoryAttributeValueLabel
 from commerce_ops.application.channel.attribute_context_evidence import (
     CONTEXT_EVIDENCE_POLICY_REVISION,
@@ -220,7 +222,8 @@ def test_paris_uuid_size_axes_receive_exact_variant_scoped_placeholder_targets()
     }
 
 
-def test_paris_uuid_size_placeholder_uses_unique_official_label_for_domain_id():
+@pytest.mark.parametrize("official_label", ["Única", "Talla Única"])
+def test_paris_uuid_size_placeholder_uses_unique_official_label_for_domain_id(official_label):
     from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
 
     talla_id = "7bb60a8d-3c51-4bf8-9e57-1f99ab257a00"
@@ -228,7 +231,7 @@ def test_paris_uuid_size_placeholder_uses_unique_official_label_for_domain_id():
     attribute = CategoryAttribute(
         talla_id, name="Talla", value_type="list", allow_variations=True,
         domain=(unica_id, "size-medium-uuid"),
-        value_labels=(CategoryAttributeValueLabel(unica_id, "Única"),
+        value_labels=(CategoryAttributeValueLabel(unica_id, official_label),
                       CategoryAttributeValueLabel("size-medium-uuid", "Mediana")),
     )
     context = {"product": {"product_name": "Camiseta"}, "variants": [
@@ -249,7 +252,7 @@ def test_paris_uuid_size_placeholder_uses_unique_official_label_for_domain_id():
     parsed = parse_advisory_output(
         {"schema_version": "attribute-advisory.v1", "product_attributes": [],
          "variant_attributes": [{
-             "attribute_id": talla_id, "variant_key": "v-one", "value": "Única",
+             "attribute_id": talla_id, "variant_key": "v-one", "value": official_label,
              "evidence_ids": [evidence.evidence_id], "confidence": "medium",
              "state": "suggested", "blank_reason": "",
          }], "conflicts": []},
