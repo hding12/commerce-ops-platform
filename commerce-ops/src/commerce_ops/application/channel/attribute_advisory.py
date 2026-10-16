@@ -251,11 +251,97 @@ def _measurement_axis(attribute: object) -> int | None:
     text = _fold_text(f"{getattr(attribute, 'attribute_id', '')} "
                       f"{getattr(attribute, 'name', '') or ''}")
     words = set(re.split(r"[^a-z0-9]+", text))
-    if words & {"largo", "longitud", "length", "long"}:
+    has_length = bool(words & {"largo", "longitud", "length", "long"})
+    has_width = bool(words & {"ancho", "anchura", "width", "breadth"})
+    if has_length == has_width:
+        return None
+    if has_length:
         return 0
-    if words & {"ancho", "anchura", "width", "breadth"}:
-        return 1
+    return 1
+
+
+def _measurement_axis_label(value: str) -> int | None:
+    words = set(re.split(r"[^a-z0-9]+", _fold_text(value)))
+    has_length = bool(words & {"largo", "longitud", "length", "long"})
+    has_width = bool(words & {"ancho", "anchura", "width", "breadth"})
+    if has_length == has_width:
+        return None
+    return 0 if has_length else 1
+
+
+def _measurement_axis_order(value: str) -> tuple[int, int] | None:
+    matches = [(match.start(), match.end(), _measurement_axis_label(match.group(0)))
+               for match in re.finditer(
+        r"(?i)(?<![a-z0-9])(?:largo|longitud|length|long|ancho|anchura|width|breadth)(?![a-z0-9])",
+        value,
+    )]
+    if len(matches) == 2 and {matches[0][2], matches[1][2]} == {0, 1}:
+        separator = re.sub(r"[_\s]+", "", value[matches[0][1]:matches[1][0]].casefold())
+        if separator in {"x", "×", "by", "por"}:
+            return matches[0][2], matches[1][2]
     return None
+
+
+def _measurement_text_key(value: str) -> str:
+    text = " ".join(_fold_text(value).split())
+    return re.sub(r"(?<=\d)\s+(?=[a-z])", "", text)
+
+
+def _is_paris_dimension_text_attribute(attribute: object) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", _fold_text(
+        f"{getattr(attribute, 'attribute_id', '')} {getattr(attribute, 'name', '') or ''}")))
+    has_length = bool(words & {"largo", "longitud", "length", "long"})
+    has_width = bool(words & {"ancho", "anchura", "width", "breadth"})
+    return (has_length and has_width) or bool(words & {
+        "dimension", "dimensions", "medida", "medidas", "measurement", "measurements",
+    })
+
+
+def _paris_full_composite_text_supports(
+    value: str, evidence: Sequence[AttributeContextEvidence],
+) -> bool:
+    supported = {
+        axes for item in evidence
+        if item.source_type in {"product_measurement", "product_fact", "variant_dimension"}
+        for axes in _explicit_measurement_axes(item.value)
+    }
+    if not supported:
+        return True
+    proposed = set(_explicit_measurement_axes(value))
+    return proposed == supported
+
+
+def _paris_axis_string_context_supports(
+    attribute: object, value: str, evidence: Sequence[AttributeContextEvidence],
+) -> bool:
+    """Require explicit axis provenance for Paris free-text length/width targets."""
+    target_axis = _measurement_axis(attribute)
+    if target_axis is None:
+        return True
+    supported_values: set[str] = set()
+    for item in evidence:
+        if item.source_type not in {"product_measurement", "product_fact", "variant_dimension"}:
+            continue
+        field_axis = _measurement_axis_label(item.source_field)
+        order = _measurement_axis_order(item.source_field)
+        if field_axis == target_axis:
+            # An explicitly named Largo/Ancho field can carry a scalar axis value.
+            if not _explicit_measurement_axes(item.value):
+                supported_values.add(_measurement_text_key(item.value))
+            continue
+        if order is not None:
+            for axes in _explicit_measurement_axes(item.value):
+                supported_values.add(_measurement_text_key(axes[order.index(target_axis)]))
+        for label_match in re.finditer(
+            r"(?i)(?<![a-z0-9])(?:largo|longitud|length|long|ancho|anchura|width|breadth)"
+            r"(?![a-z0-9])\s*(?:[:=]\s*)?([+-]?(?:\d+(?:\.\d+)?)\s*[a-z]+)",
+            item.value,
+        ):
+            label = item.value[label_match.start():label_match.start(1)]
+            if _measurement_axis_label(label) == target_axis:
+                supported_values.add(_measurement_text_key(label_match.group(1)))
+    candidate = _measurement_text_key(value)
+    return len(supported_values) == 1 and candidate in supported_values
 
 
 def _explicit_measurement_axes(value: str) -> tuple[tuple[str, str], ...]:
@@ -787,6 +873,16 @@ def parse_advisory_output(
                     or (not exact_numeric_evidence and not valid_measurement_context)
                     or not valid_numeric):
                 return None, "schema_mismatch"
+        if (context_ids and paris_text_attribute_types
+                and value_type in {"string", "text", "textarea", "richtext", "rich_text"}
+                and ((_measurement_axis(attr) is not None
+                      and not _paris_axis_string_context_supports(attr, value, contextual))
+                     or (_measurement_axis(attr) is None
+                         and _is_paris_dimension_text_attribute(attr)
+                         and not _paris_full_composite_text_supports(value, contextual)))):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("schema_mismatch")
         if context_ids and not _context_value_supports(attr, value, contextual):
             if lenient_value_validation:
                 return None, "schema_mismatch"
