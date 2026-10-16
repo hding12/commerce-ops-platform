@@ -2181,12 +2181,12 @@ def test_paris_composite_measurements_keep_axis_order_and_reject_ambiguous_sizes
     width = CategoryAttribute("ANCHO", name="Ancho", value_type="number_unit",
                               allowed_units=("cm",))
     first = AttributeContextEvidence(
-        evidence_id="cx_measure_1", source_type="product_measurement", source_field="dimensiones",
+        evidence_id="cx_measure_1", source_type="product_measurement", source_field="largo x ancho",
         source_scope="product", source_variant_key=None, value="40 x 60 cm",
         eligible_targets=(("LARGO", "product", None), ("ANCHO", "product", None)),
     )
     second = AttributeContextEvidence(
-        evidence_id="cx_measure_2", source_type="product_measurement", source_field="dimensiones",
+        evidence_id="cx_measure_2", source_type="product_measurement", source_field="largo x ancho",
         source_scope="product", source_variant_key=None, value="40 x 120 cm",
         eligible_targets=(("LARGO", "product", None), ("ANCHO", "product", None)),
     )

@@ -227,18 +227,6 @@ def _measurement_context_supports(
     value: str, evidence: Sequence[AttributeContextEvidence], attribute: object | None = None,
 ) -> bool:
     candidate = value.strip().casefold()
-    axis = _measurement_axis(attribute) if attribute is not None else None
-    composites = [axes for item in evidence
-                  if item.source_type in {"product_measurement", "product_fact", "variant_dimension"}
-                  for axes in _explicit_measurement_axes(item.value)]
-    if composites:
-        # A composite measurement has ordered axes. Refuse to treat its first
-        # number as evidence for both LENGTH and WIDTH, or to collapse distinct
-        # products/sizes into an arbitrary scalar.
-        if axis is None:
-            return False
-        axis_values = {axes[axis] for axes in composites}
-        return len(axis_values) == 1 and candidate == next(iter(axis_values))
     for item in evidence:
         if item.source_type not in {"product_measurement", "product_fact", "variant_dimension"}:
             continue
@@ -874,7 +862,7 @@ def parse_advisory_output(
                     or not valid_numeric):
                 return None, "schema_mismatch"
         if (context_ids and paris_text_attribute_types
-                and value_type in {"string", "text", "textarea", "richtext", "rich_text"}
+                and value_type in {"number_unit", "string", "text", "textarea", "richtext", "rich_text"}
                 and ((_measurement_axis(attr) is not None
                       and not _paris_axis_string_context_supports(attr, value, contextual))
                      or (_measurement_axis(attr) is None
