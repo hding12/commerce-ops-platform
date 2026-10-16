@@ -251,6 +251,46 @@ def test_candidate_retrieval_incomplete_is_a_valid_explicit_blank_diagnostic():
     assert parsed[1] == {"BRAND": "candidate_retrieval_incomplete"}
 
 
+def test_paris_candidate_repair_expands_only_complete_official_domains_up_to_limit():
+    from commerce_ops.application.channel.optional_attributes import (
+        _PARIS_DOMAIN_REPAIR_LIMIT,
+    )
+
+    labels = tuple(CategoryAttributeValueLabel(f"id-{index}", f"Opción {index}")
+                   for index in range(289))
+    attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="list", allow_variations=True,
+        domain=tuple(label.value_id for label in labels), value_labels=labels,
+    )
+    expanded = _request_attribute_metadata(
+        attribute, include_required=True, paris=True, expand_domain_for_repair=True,
+    )
+
+    assert len(expanded["domain"]) == len(labels) <= _PARIS_DOMAIN_REPAIR_LIMIT
+    assert expanded["domain"] == [label.value_id for label in labels]
+    assert expanded["value_labels"] == [label.to_public() for label in labels]
+    assert expanded["domain_candidate_search"] == {
+        "complete": True, "official_option_count": len(labels),
+        "candidate_count": len(labels), "unmatched_fact_tokens": False,
+    }
+
+    too_large_labels = tuple(
+        CategoryAttributeValueLabel(f"large-{index}", f"Opción {index}")
+        for index in range(1756)
+    )
+    too_large = CategoryAttribute(
+        "COLOR", name="Color", value_type="list", allow_variations=True,
+        domain=tuple(label.value_id for label in too_large_labels), value_labels=too_large_labels,
+    )
+    unchanged = _request_attribute_metadata(
+        too_large, include_required=True, paris=True,
+        product_context={"product": {"product_name": "Opción"}},
+        expand_domain_for_repair=True,
+    )
+    assert len(unchanged["domain"]) == 64
+    assert unchanged["domain_candidate_search"]["complete"] is False
+
+
 class ContextInferenceProvider:
     def __init__(self):
         self.calls = []
@@ -1613,6 +1653,89 @@ def test_paris_failed_initial_and_repair_batches_remain_model_output_invalid(mon
     assert dict(dict(result.unfilled_variant_attributes)["sku-1"]) == {
         "COLOR": "model_output_invalid",
     }
+
+
+@pytest.mark.parametrize("option_count", [289, 1756])
+def test_paris_candidate_incomplete_expands_only_bounded_target_enum_once(monkeypatch, option_count):
+    labels = (CategoryAttributeValueLabel("color-red", "Rojo"),) + tuple(
+        CategoryAttributeValueLabel(f"color-{index}", f"Opción {index}")
+        for index in range(option_count - 1)
+    )
+    variant_attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="list", allow_variations=True,
+        domain=tuple(label.value_id for label in labels), value_labels=labels,
+    )
+    calls = []
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append(run_context)
+        rows = []
+        for target in run_context["request"]["variant_attributes"]:
+            key, aid = target["variant_key"], target["attribute_id"]
+            if len(calls) == 1 and key == "sku-a":
+                rows.append({"attribute_id": aid, "variant_key": key, "value": "",
+                             "evidence_ids": [], "confidence": "none", "state": "blank",
+                             "blank_reason": "candidate_retrieval_incomplete"})
+                continue
+            claim = next(row for row in run_context["evidence_ledger"]
+                         if row["attribute_id"] == aid and row["scope"] == "variant"
+                         and row["variant_key"] == key)
+            rows.append({"attribute_id": aid, "variant_key": key, "value": "Rojo",
+                         "evidence_ids": [claim["evidence_id"]], "confidence": "high",
+                         "state": "suggested", "blank_reason": ""})
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+                "variant_attributes": rows, "conflicts": []}
+
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Sombrero", "facts": []},
+            "variants": [
+                {"variant_key": key, "dimensions": {"color": "Rojo"}}
+                for key in ("sku-a", "sku-b")
+            ],
+        }, media=(), source_description=None,
+    ))
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(variant_attribute,))
+    h = Harness(catalog=catalog, inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    context, account = _ctx(Capability.READ, Capability.AI_INVOKE), _account(channel=Channel.PARIS)
+    preview = h.service.preview_evidence(account, context, "p-1", "rev-2", "MLC1051")
+
+    result = h.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    if option_count <= 512:
+        assert len(calls) == 2
+        assert [(row["variant_key"], row["attribute_id"])
+                for row in calls[1]["request"]["variant_attributes"]] == [("sku-a", "COLOR")]
+        expanded = calls[1]["request"]["variant_attributes"][0]
+        assert expanded["domain"] == [label.value_id for label in labels]
+        assert expanded["value_labels"] == [label.to_public() for label in labels]
+        assert expanded["domain_candidate_search"] == {
+            "complete": True, "official_option_count": option_count,
+            "candidate_count": option_count, "unmatched_fact_tokens": False,
+        }
+        assert dict(result.variant_attributes) == {
+            "sku-a": (("COLOR", "color-red"),),
+            "sku-b": (("COLOR", "color-red"),),
+        }
+    else:
+        assert len(calls) == 1
+        assert len(calls[0]["request"]["variant_attributes"][0]["domain"]) <= 64
+        assert calls[0]["request"]["variant_attributes"][0]["domain_candidate_search"]["complete"] is False
+        assert dict(result.variant_attributes) == {"sku-b": (("COLOR", "color-red"),)}
+        assert dict(dict(result.unfilled_variant_attributes)["sku-a"]) == {
+            "COLOR": "candidate_retrieval_incomplete",
+        }
 
 
 @pytest.mark.parametrize("repair_failure", ["provider", "result_mismatch"])

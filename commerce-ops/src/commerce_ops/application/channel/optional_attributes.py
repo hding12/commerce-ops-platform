@@ -279,6 +279,7 @@ _OUTPUT_REPAIR_PATH: Final[re.Pattern[str]] = re.compile(
 )
 _PARIS_DOMAIN_COMPRESSION_THRESHOLD: Final[int] = 1000
 _PARIS_DOMAIN_CANDIDATE_LIMIT: Final[int] = 64
+_PARIS_DOMAIN_REPAIR_LIMIT: Final[int] = 512
 _PARIS_REPAIRABLE_BLANK_REASONS: Final[frozenset[str]] = frozenset({
     "model_output_invalid", "model_output_missing", "model_output_duplicate",
 })
@@ -452,12 +453,42 @@ def _domain_candidate_metadata(
     }
 
 
+def _has_bounded_paris_domain(attribute: CategoryAttribute) -> bool:
+    domain_ids, labels = attribute.domain, attribute.value_labels
+    official_ids = tuple(item.value_id for item in labels) if labels is not None else domain_ids
+    if not official_ids or len(official_ids) > _PARIS_DOMAIN_REPAIR_LIMIT:
+        return False
+    return (domain_ids is None or labels is None
+            or (len(domain_ids) == len(labels)
+                and set(domain_ids) == {item.value_id for item in labels}))
+
+
 def _request_attribute_metadata(
     attribute: CategoryAttribute, *, include_required: bool,
     paris: bool = False, product_context: Mapping[str, Any] | None = None,
+    expand_domain_for_repair: bool = False,
 ) -> dict[str, Any]:
     compressed = (_domain_candidate_metadata(attribute, product_context or {})
                   if paris else None)
+    if paris and expand_domain_for_repair:
+        domain_ids = attribute.domain
+        labels = attribute.value_labels
+        official_ids = (tuple(item.value_id for item in labels) if labels is not None
+                        else domain_ids)
+        aligned = (domain_ids is None or labels is None
+                   or (len(domain_ids) == len(labels)
+                       and set(domain_ids) == {item.value_id for item in labels}))
+        if (official_ids and len(official_ids) <= _PARIS_DOMAIN_REPAIR_LIMIT and aligned):
+            compressed = {
+                "complete": True,
+                "official_option_count": len(official_ids),
+                "candidate_count": len(official_ids),
+                "unmatched_fact_tokens": False,
+            }
+            if labels is None:
+                compressed["candidate_ids"] = list(domain_ids or official_ids)
+            else:
+                compressed["selected_value_labels"] = [item.to_public() for item in labels]
     row: dict[str, Any] = {
         "attribute_id": attribute.attribute_id,
         "value_type": attribute.value_type,
@@ -1704,12 +1735,20 @@ class ChannelOptionalAttributeService:
                 repair_product_ids = {
                     aid for aid, reason in blank.items()
                     if reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                    or (reason == "candidate_retrieval_incomplete"
+                        and _has_bounded_paris_domain(
+                            next(item for item in product_model_candidates
+                                 if item.attribute_id == aid)))
                 }
                 repair_variant_targets = {
                     (key, aid)
                     for key, reasons in variant_blank.items()
                     for aid, reason in reasons.items()
                     if reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                    or (reason == "candidate_retrieval_incomplete"
+                        and _has_bounded_paris_domain(
+                            next(item for item in variant_model_candidates
+                                 if item.attribute_id == aid)))
                 }
                 if repair_product_ids or repair_variant_targets:
                     first_blank = dict(blank)
@@ -1720,14 +1759,41 @@ class ChannelOptionalAttributeService:
                     }
                     repair_context = dict(run_context)
                     repair_request = dict(run_context["request"])
-                    repair_request["product_attributes"] = [
-                        row for row in run_context["request"]["product_attributes"]
-                        if row["attribute_id"] in repair_product_ids
-                    ]
-                    repair_request["variant_attributes"] = [
-                        row for row in run_context["request"]["variant_attributes"]
-                        if (row["variant_key"], row["attribute_id"]) in repair_variant_targets
-                    ]
+                    expand_product_ids = {
+                        aid for aid in repair_product_ids
+                        if blank.get(aid) == "candidate_retrieval_incomplete"
+                    }
+                    expand_variant_targets = {
+                        target for target in repair_variant_targets
+                        if variant_blank.get(target[0], {}).get(target[1])
+                        == "candidate_retrieval_incomplete"
+                    }
+                    product_by_id = {item.attribute_id: item for item in product_model_candidates}
+                    variant_by_id = {item.attribute_id: item for item in variant_model_candidates}
+                    repair_request["product_attributes"] = []
+                    for row in run_context["request"]["product_attributes"]:
+                        aid = row["attribute_id"]
+                        if aid not in repair_product_ids:
+                            continue
+                        repair_request["product_attributes"].append(
+                            _request_attribute_metadata(
+                                product_by_id[aid], include_required=True, paris=True,
+                                product_context=candidate_context,
+                                expand_domain_for_repair=aid in expand_product_ids,
+                            ))
+                    repair_request["variant_attributes"] = []
+                    for row in run_context["request"]["variant_attributes"]:
+                        target = row["variant_key"], row["attribute_id"]
+                        if target not in repair_variant_targets:
+                            continue
+                        repair_request["variant_attributes"].append({
+                            "variant_key": target[0],
+                            **_request_attribute_metadata(
+                                variant_by_id[target[1]], include_required=True, paris=True,
+                                product_context=candidate_context,
+                                expand_domain_for_repair=target in expand_variant_targets,
+                            ),
+                        })
                     repair_context["request"] = repair_request
                     repair_products = tuple(
                         item for item in product_model_candidates
