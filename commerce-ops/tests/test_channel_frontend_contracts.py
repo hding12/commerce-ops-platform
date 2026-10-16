@@ -2661,3 +2661,24 @@ state.planView=null; paris=false; maybeAutoRecommendParisCategory(); assert.equa
 """)
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_paris_pack_unitario_uses_current_packaging_and_official_options(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    source = _src()
+    helpers = source[source.index("  function parisFactName("):source.index("  function parisProductFactForAttribute(")]
+    helpers += source[source.index("  function parisPackagingFactValue("):source.index("  function prefillParisProductFacts(")]
+    script = tmp_path / "paris-pack-format.cjs"
+    script.write_text("const assert = require('node:assert/strict'); const state={packagingId:'',packagingUnits:null};\n" + helpers + """
+const attr={name:'Pack-Unitario',domain:['single-id','pack-id'],value_labels:[{value_id:'single-id',label:'Unitario'},{value_id:'pack-id',label:'Pack'}]};
+assert.equal(parisPackagingFactValue(attr),'single-id');
+state.packagingId='P'; state.packagingUnits=3; assert.equal(parisPackagingFactValue(attr),'pack-id');
+state.packagingUnits=null; assert.equal(parisPackagingFactValue(attr),'');
+state.packagingUnits=3; assert.equal(parisPackagingFactValue({...attr,name:'Cantidad de unidades'}),'');
+assert.equal(parisPackagingFactValue({...attr,domain:[]}),'');
+assert.equal(parisPackagingFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]}),'');
+""")
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

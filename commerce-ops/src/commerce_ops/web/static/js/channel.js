@@ -4371,10 +4371,27 @@ async function initPlanPage() {
     return exactKey ? facts[exactKey] : "";
   }
 
+  function parisPackagingFactValue(attr) {
+    if (parisFactName(attr?.name) !== "pack unitario") return "";
+    const units = state.packagingId ? Number(state.packagingUnits) : 1;
+    if (!Number.isSafeInteger(units) || units < 1 || !Array.isArray(attr?.domain)) return "";
+    const value = parisFactValue(attr, units === 1 ? "Unitario" : "Pack");
+    return attr.domain.includes(value) ? value : "";
+  }
+
   function prefillParisProductFacts() {
     const facts = productFactsOf(state.workspace);
     for (const attr of state.parisProductSchema) {
       const id = attr?.attribute_id;
+      if (typeof id === "string" && attr.read_only !== true
+          && state.attributeSources[id] !== "manual" && state.attributeSources[id] !== "published_listing") {
+        const packagingValue = parisPackagingFactValue(attr);
+        if (packagingValue) {
+          state.attributes[id] = packagingValue;
+          state.attributeSources[id] = "packaging";
+          continue;
+        }
+      }
       if (typeof id !== "string" || attr.read_only === true || id === state.parisDescriptionAttributeId
           || state.attributeSources[id] === "manual" || state.attributeSources[id] === "published_listing"
           || ((state.attributes[id] || "").trim() && state.attributeSources[id] !== "product"
