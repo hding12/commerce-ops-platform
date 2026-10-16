@@ -1145,12 +1145,12 @@ def test_paris_vision_request_carries_full_schema_semantics_and_required_review_
                          {"value_id": "sport", "label": "Deportivo"}],
         "required": None, "conditional_required": False,
     }]
-    assert len(h.provider.calls) == 2
+    assert len(h.provider.calls) == 3
     variant_request = h.provider.calls[1][0].context["request"]
     assert request["variant_attributes"] == []
     assert variant_request["product_attributes"] == []
     assert variant_request["variant_attributes"][0]["required"] is True
-    for call, _ in h.provider.calls:
+    for call, _ in h.provider.calls[:2]:
         expected = {row["attribute_id"] for scope in ("product_attributes", "variant_attributes")
                     for row in call.context["request"][scope]}
         assert {row["attribute_id"] for row in call.context["visual_evidence"]} == expected
@@ -1451,7 +1451,7 @@ def test_v2_missing_model_row_is_reported_and_keeps_valid_review_metadata():
 
 @pytest.mark.parametrize(
     "failure_mode", ["missing", "invalid", "duplicate", "no_evidence", "schema_mismatch"])
-def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failure_mode):
+def test_paris_repairs_structural_or_evidence_backed_variant_blanks_once(monkeypatch, failure_mode):
     calls = []
 
     def run_ai(self, run_context, media, products, variants, keys, **kwargs):
@@ -1523,12 +1523,6 @@ def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failur
         approved_evidence_ids=(),
     )
 
-    if failure_mode in {"no_evidence", "schema_mismatch"}:
-        assert dict(result.variant_attributes) == {"sku-a": (("STYLE", "Casual"),)}
-        expected_reason = "no_evidence" if failure_mode == "no_evidence" else "schema_mismatch"
-        assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["STYLE"] == expected_reason
-        assert len(calls) == 1
-        return
     assert dict(result.variant_attributes) == {
         "sku-a": (("STYLE", "Casual"),), "sku-b": (("STYLE", "Formal"),),
     }
@@ -1837,7 +1831,7 @@ def test_v2_arbitrary_schema_fields_and_unit_metadata_are_evidence_driven():
                     ref = next(row for row in refs if row["source_type"] == "product_fact"
                                and row["source_field"] == "medidas")
                     value, refs_used, confidence, state, reason = (
-                        "35 cm", [ref["evidence_id"]], "medium", "suggested", "")
+                        "55 cm", [ref["evidence_id"]], "medium", "suggested", "")
                 elif aid == "CLOSED_FINISH":
                     ref = next(row for row in refs if row["source_field"] == "acabado")
                     value, refs_used, confidence, state, reason = (
@@ -1889,7 +1883,7 @@ def test_v2_arbitrary_schema_fields_and_unit_metadata_are_evidence_driven():
     )
 
     assert dict(result.attributes) == {
-        "FINISH_TYPE": "Suave", "MATERIAL": "Microfibra", "PACKAGE_WIDTH": "35 cm",
+        "FINISH_TYPE": "Suave", "MATERIAL": "Microfibra", "PACKAGE_WIDTH": "55 cm",
     }
     assert dict(result.unfilled_attributes)["CLOSED_FINISH"] == "schema_mismatch"
     assert dict(result.unfilled_attributes)["HANGING_LOOP"] == "no_evidence"
@@ -2178,6 +2172,93 @@ def test_shared_variant_measurement_keeps_exact_original_numbers_and_units():
     assert parsed[3] == {"v-a": {"LENGTH": "schema_mismatch"}}
 
 
+def test_paris_composite_measurements_keep_axis_order_and_reject_ambiguous_sizes():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
+
+    length = CategoryAttribute("LARGO", name="Largo", value_type="number_unit",
+                               allowed_units=("cm",))
+    width = CategoryAttribute("ANCHO", name="Ancho", value_type="number_unit",
+                              allowed_units=("cm",))
+    first = AttributeContextEvidence(
+        evidence_id="cx_measure_1", source_type="product_measurement", source_field="dimensiones",
+        source_scope="product", source_variant_key=None, value="40 x 60 cm",
+        eligible_targets=(("LARGO", "product", None), ("ANCHO", "product", None)),
+    )
+    second = AttributeContextEvidence(
+        evidence_id="cx_measure_2", source_type="product_measurement", source_field="dimensiones",
+        source_scope="product", source_variant_key=None, value="40 x 120 cm",
+        eligible_targets=(("LARGO", "product", None), ("ANCHO", "product", None)),
+    )
+
+    def parse(attribute, value, refs):
+        result = parse_advisory_output({
+            "schema_version": "attribute-advisory.v1",
+            "product_attributes": [{"attribute_id": attribute.attribute_id, "value": value,
+                "evidence_ids": [ref.evidence_id for ref in refs], "confidence": "medium",
+                "state": "suggested", "blank_reason": ""}],
+            "variant_attributes": [], "conflicts": [],
+        }, product_attributes=(attribute,), variant_attributes=(), variant_keys=(), claims=(),
+           context_evidence={ref.evidence_id: ref for ref in refs},
+           lenient_value_validation=True, paris_text_attribute_types=True)
+        return result[0], result[1]
+
+    assert parse(length, "40 cm", (first,))[0] == {"LARGO": "40 cm"}
+    assert parse(width, "40 cm", (first,))[1] == {"ANCHO": "schema_mismatch"}
+    assert parse(width, "60 cm", (first,))[0] == {"ANCHO": "60 cm"}
+    assert parse(width, "60 cm", (first, second))[1] == {"ANCHO": "schema_mismatch"}
+
+
+def test_paris_p2_uses_only_explicit_description_as_context_evidence():
+    class DescriptionProvider:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            ref = next(row for row in request.context["context_evidence"]
+                       if row["source_field"] == "description")
+            return ProviderTextResponse(raw_text=json.dumps({
+                "schema_version": "attribute-advisory.v1",
+                "product_attributes": [{"attribute_id": "COLOR", "value": "rojo-id",
+                    "evidence_ids": [ref["evidence_id"]], "confidence": "medium",
+                    "state": "suggested", "blank_reason": ""}],
+                "variant_attributes": [], "conflicts": [],
+            }))
+
+    h, inputs, context, _ = _harness("PRIVATE_SOURCE_DESCRIPTION_NOT_ALLOWED")
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    h.catalog.attributes = (CategoryAttribute(
+        "COLOR", value_type="enum", domain=("rojo-id", "azul-id"),
+        value_labels=(CategoryAttributeValueLabel("rojo-id", "Rojo"),
+                      CategoryAttributeValueLabel("azul-id", "Azul"))),)
+    h.catalog.variant_attribute_schema = lambda _account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=())
+    inputs.snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Alfombra", "facts": []},
+            "variants": [],
+        }, media=(), source_description="PRIVATE_SOURCE_DESCRIPTION_NOT_ALLOWED",
+    )
+    provider = DescriptionProvider()
+    h.service._ai = AiService(provider=provider)
+    account = _account(channel=Channel.PARIS)
+    preview = h.service.preview_evidence(account, context, "p-1", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(), description="Rojo",
+    )
+
+    assert dict(result.attributes) == {"COLOR": "rojo-id"}, (result.to_public(), provider.calls[0].context)
+    sent = json.dumps(provider.calls[0].context, ensure_ascii=False)
+    assert "Rojo" in sent and "PRIVATE_SOURCE_DESCRIPTION_NOT_ALLOWED" not in sent
+    assert "source_description" not in sent
+
+
 def test_context_prompts_explain_pattern_extraction_and_non_unique_color_values():
     from commerce_ops.application.channel.attribute_advisory import (
         CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
@@ -2274,7 +2355,13 @@ def test_direct_material_fact_maps_by_schema_and_wins_over_context_inference():
         ("GENDER", "Hombre"), ("MAIN_MATERIAL", "Poliéster"),
         ("COMPOSITION", "Algodón"),
     }
-    assert not provider.calls[0][0].context["context_evidence"]
+    retained = provider.calls[0][0].context["context_evidence"]
+    assert retained
+    direct_values = {}
+    for row in rows:
+        direct_values.setdefault(row["attribute_id"], set()).add(row["value_or_span"].casefold())
+    assert all(row["value"].casefold() in direct_values[target["attribute_id"]]
+               for row in retained for target in row["eligible_targets"])
 
 
 def test_direct_legal_numeric_fact_is_requested_without_unit_invention():

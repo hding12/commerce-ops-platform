@@ -223,14 +223,50 @@ def _numeric_unit_value_matches(attribute: object, value: str) -> bool:
     return not allowed or match.group(2) in allowed
 
 
-def _measurement_context_supports(value: str, evidence: Sequence[AttributeContextEvidence]) -> bool:
+def _measurement_context_supports(
+    value: str, evidence: Sequence[AttributeContextEvidence], attribute: object | None = None,
+) -> bool:
     candidate = value.strip().casefold()
+    axis = _measurement_axis(attribute) if attribute is not None else None
+    composites = [axes for item in evidence
+                  if item.source_type in {"product_measurement", "product_fact", "variant_dimension"}
+                  for axes in _explicit_measurement_axes(item.value)]
+    if composites:
+        # A composite measurement has ordered axes. Refuse to treat its first
+        # number as evidence for both LENGTH and WIDTH, or to collapse distinct
+        # products/sizes into an arbitrary scalar.
+        if axis is None:
+            return False
+        axis_values = {axes[axis] for axes in composites}
+        return len(axis_values) == 1 and candidate == next(iter(axis_values))
     for item in evidence:
         if item.source_type not in {"product_measurement", "product_fact", "variant_dimension"}:
             continue
         if candidate in _explicit_number_unit_pairs(item.value):
             return True
     return False
+
+
+def _measurement_axis(attribute: object) -> int | None:
+    text = _fold_text(f"{getattr(attribute, 'attribute_id', '')} "
+                      f"{getattr(attribute, 'name', '') or ''}")
+    words = set(re.split(r"[^a-z0-9]+", text))
+    if words & {"largo", "longitud", "length", "long"}:
+        return 0
+    if words & {"ancho", "anchura", "width", "breadth"}:
+        return 1
+    return None
+
+
+def _explicit_measurement_axes(value: str) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (f"{match.group(1)} {match.group(3)}".casefold(),
+         f"{match.group(2)} {match.group(3)}".casefold())
+        for match in re.finditer(
+            r"(?<![a-z0-9.])([0-9]+(?:\.[0-9]+)?)\s*(?:x|×|by)\s*"
+            r"([0-9]+(?:\.[0-9]+)?)\s*([a-z]+)\b", value, flags=re.IGNORECASE,
+        )
+    )
 
 
 def _explicit_number_unit_pairs(value: str) -> set[str]:
@@ -256,7 +292,7 @@ def _context_value_supports(attribute: object, value: str,
         return False
     value_type = getattr(attribute, "value_type", None)
     if value_type == "number_unit":
-        return _measurement_context_supports(value, evidence)
+        return _measurement_context_supports(value, evidence, attribute)
     words = set(re.split(r"[^a-z0-9]+", f"{getattr(attribute, 'attribute_id', '')} "
                          f"{getattr(attribute, 'name', '') or ''}".casefold()))
     precision_fields = {"barcode", "gtin", "ean", "upc", "isbn", "certification", "certificate"}
@@ -694,6 +730,7 @@ def parse_advisory_output(
         if context_ids and (textual_ids or visual_ids or confidence != "medium"
                 or any(subject not in evidence.eligible_targets for evidence in contextual)
                 or any((claim.attribute_id, claim.scope, claim.variant_key) == subject
+                       and claim.value.strip().casefold() != value.strip().casefold()
                        for claim in claims)):
             raise _invalid("evidence_scope_mismatch")
         if paris_color and context_ids and not any(
@@ -744,7 +781,7 @@ def parse_advisory_output(
                 value_type == "number_unit" and context_ids and confidence == "medium"
                 and all(item.source_type in {"product_measurement", "product_fact", "variant_dimension"}
                         for item in contextual)
-                and _measurement_context_supports(value, contextual)
+                and _measurement_context_supports(value, contextual, attr)
             )
             if ((context_ids and not valid_measurement_context)
                     or (not exact_numeric_evidence and not valid_measurement_context)

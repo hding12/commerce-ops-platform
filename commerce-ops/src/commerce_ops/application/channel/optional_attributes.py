@@ -269,6 +269,36 @@ def _unsupported_reason(attribute: CategoryAttribute) -> str:
     return "schema_mismatch"
 
 
+def _target_has_eligible_evidence(
+    attribute: CategoryAttribute, scope: str, variant_key: str | None,
+    claims: Sequence[EvidenceClaim], context_refs: Sequence[AttributeContextEvidence],
+    visual_refs: Mapping[str, tuple[str, str, str | None]],
+) -> bool:
+    attribute_id = attribute.attribute_id
+    target = (attribute_id, scope, variant_key)
+    if any((claim.attribute_id, claim.scope, claim.variant_key) == target for claim in claims):
+        return True
+    if not _context_target_inference_allowed(attribute):
+        return False
+    return any(target in ref.eligible_targets for ref in context_refs) \
+        or any(subject == target for subject in visual_refs.values())
+
+
+def _context_target_inference_allowed(attribute: CategoryAttribute) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", _fold_attribute_text(
+        f"{attribute.attribute_id} {attribute.name or ''}")))
+    return not bool(words & {
+        "brand", "marca", "manufacturer", "fabricante", "origin", "origen",
+        "country", "pais", "barcode", "gtin", "ean", "upc", "isbn",
+        "certification", "certificate", "certificacion",
+    })
+
+
+def _fold_attribute_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
 _OUTPUT_REPAIR_CODES: Final[frozenset[str]] = frozenset({
     "invalid_type", "value_not_allowed", "missing_required_field",
 })
@@ -282,6 +312,7 @@ _PARIS_DOMAIN_CANDIDATE_LIMIT: Final[int] = 64
 _PARIS_DOMAIN_REPAIR_LIMIT: Final[int] = 512
 _PARIS_REPAIRABLE_BLANK_REASONS: Final[frozenset[str]] = frozenset({
     "model_output_invalid", "model_output_missing", "model_output_duplicate",
+    "no_evidence", "input_missing", "schema_mismatch",
 })
 _PARIS_TARGET_REPAIR_INSTRUCTIONS: Final[str] = (
     "\n\n本次是一次有界补齐：只为本请求列出的目标各输出一行；请求外的字段和 SKU 不得重写。"
@@ -871,6 +902,26 @@ def _safe_model_product_context(context: Mapping[str, Any]) -> dict[str, Any]:
     return {"product": safe_product, "variants": safe_variants}
 
 
+def _with_explicit_description(
+    context: Mapping[str, Any], description: str | None,
+) -> Mapping[str, Any]:
+    """Add only the explicitly supplied current description to safe formal facts."""
+    if description is None:
+        return context
+    product = context.get("product")
+    if not isinstance(product, Mapping):
+        return context
+    enriched = dict(context)
+    enriched_product = dict(product)
+    facts = product.get("facts")
+    enriched_facts = list(facts) if isinstance(facts, Sequence) \
+        and not isinstance(facts, (str, bytes)) else []
+    enriched_facts.append({"field": "description", "value": description})
+    enriched_product["facts"] = enriched_facts
+    enriched["product"] = enriched_product
+    return enriched
+
+
 class ChannelOptionalAttributeService:
     """渠道发布可选属性 VLM 建议服务（只读；见模块 docstring）。
 
@@ -1010,6 +1061,7 @@ class ChannelOptionalAttributeService:
                 locked_attributes=locked_attributes,
                 locked_variant_attributes=locked_variant_attributes,
                 bound_vision=self._is_bound_profile(), hero_version_id=hero_ref,
+                description=user_description,
             )
 
         snapshot = self._call(
@@ -1550,6 +1602,7 @@ class ChannelOptionalAttributeService:
         approved_evidence_ids: object, locked_attributes: object,
         locked_variant_attributes: object,
         bound_vision: bool = False, hero_version_id: str | None = None,
+        description: str | None = None,
     ) -> OptionalAttributeSuggestion:
         issued_at = self._evidence_preview_issued_at(evidence_preview_id)
         if isinstance(locked_attributes, (str, bytes)) or not isinstance(locked_attributes, Sequence) \
@@ -1635,25 +1688,35 @@ class ChannelOptionalAttributeService:
         visual_rows: tuple[dict[str, Any], ...] = ()
         visual_refs: dict[str, tuple[str, str, str | None]] = {}
         context_refs: tuple[AttributeContextEvidence, ...] = ()
+        model_product_context: Mapping[str, Any] = snapshot.context
         if self._uses_context_inference():
+            model_product_context = _with_explicit_description(snapshot.context, description)
             context_refs = build_attribute_context_evidence(
-                snapshot.context, product_key=product_key, revision=source_revision_id,
+                model_product_context, product_key=product_key, revision=source_revision_id,
                 category_id=category_id, issued_at=issued_at,
                 secret=self._evidence_hmac_key, product_attributes=product_model_candidates,
                 variant_attributes=variant_model_candidates,
             )
-            direct_subjects = {
-                (claim.attribute_id, claim.scope, claim.variant_key) for claim in model_claims
-            }
             allowed_context_subjects = {
                 (item.attribute_id, "product", None) for item in product_model_candidates
+                if _context_target_inference_allowed(item)
             } | {
-                (aid, "variant", key) for key, ids in allowed_variant_by_key.items() for aid in ids
+                (item.attribute_id, "variant", key)
+                for key, ids in allowed_variant_by_key.items()
+                for item in variant_model_candidates
+                if item.attribute_id in ids and _context_target_inference_allowed(item)
             }
+            claims_by_subject: dict[tuple[str, str, str | None], set[str]] = {}
+            for claim in model_claims:
+                claims_by_subject.setdefault(
+                    (claim.attribute_id, claim.scope, claim.variant_key), set()).add(
+                        claim.value.strip().casefold())
             context_refs = tuple(
                 replace(ref, eligible_targets=tuple(
                     subject for subject in ref.eligible_targets
-                    if subject in allowed_context_subjects and subject not in direct_subjects
+                    if subject in allowed_context_subjects
+                    and (not claims_by_subject.get(subject)
+                         or ref.value.strip().casefold() in claims_by_subject[subject])
                 )) for ref in context_refs
             )
             context_refs = tuple(ref for ref in context_refs if ref.eligible_targets)
@@ -1734,7 +1797,7 @@ class ChannelOptionalAttributeService:
                                 "images": bound_context.get("images", []),
                                 "visual_evidence": list(visual_rows)})
         else:
-            run_context["product_context"] = _safe_model_product_context(snapshot.context)
+            run_context["product_context"] = _safe_model_product_context(model_product_context)
         if self._uses_context_inference():
             run_context["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
             run_context["context_evidence"] = [ref.to_public() for ref in context_refs]
@@ -1783,21 +1846,33 @@ class ChannelOptionalAttributeService:
                         variant_blank.setdefault(variant_key, {})[aid] = "model_output_invalid"
                 repair_product_ids = {
                     aid for aid, reason in blank.items()
-                    if reason in _PARIS_REPAIRABLE_BLANK_REASONS
-                    or (reason == "candidate_retrieval_incomplete"
+                    if ((reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                         and aid not in locked
+                         and (aid, "product", None) not in known_conflicts
+                         and _target_has_eligible_evidence(
+                             next(item for item in product_model_candidates
+                                  if item.attribute_id == aid),
+                             "product", None, model_claims, context_refs, visual_refs))
+                        or (reason == "candidate_retrieval_incomplete"
                         and _has_bounded_paris_domain(
                             next(item for item in product_model_candidates
-                                 if item.attribute_id == aid)))
+                                 if item.attribute_id == aid))))
                 }
                 repair_variant_targets = {
                     (key, aid)
                     for key, reasons in variant_blank.items()
                     for aid, reason in reasons.items()
-                    if reason in _PARIS_REPAIRABLE_BLANK_REASONS
-                    or (reason == "candidate_retrieval_incomplete"
+                    if ((reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                         and aid not in locked_variant.get(key, set())
+                         and (aid, "variant", key) not in known_conflicts
+                         and _target_has_eligible_evidence(
+                             next(item for item in variant_model_candidates
+                                  if item.attribute_id == aid),
+                             "variant", key, model_claims, context_refs, visual_refs))
+                        or (reason == "candidate_retrieval_incomplete"
                         and _has_bounded_paris_domain(
                             next(item for item in variant_model_candidates
-                                 if item.attribute_id == aid)))
+                                 if item.attribute_id == aid))))
                 }
                 if repair_product_ids or repair_variant_targets:
                     first_blank = dict(blank)
