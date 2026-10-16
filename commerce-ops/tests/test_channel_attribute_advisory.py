@@ -2390,3 +2390,26 @@ def test_paris_trailing_explanation_regenerates_once_without_echoing_it():
     assert len(provider.calls) == 2
     assert "response (trailing_content)" in provider.calls[1].prompt
     assert "PRIVATE_TRAILING_SENTINEL" not in provider.calls[1].prompt
+
+
+@pytest.mark.parametrize("paris,eligible,accepted", [(True,True,True),(False,True,False),(True,False,False)])
+def test_paris_context_overconfidence_is_downgraded_without_widening_scope(paris, eligible, accepted):
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
+    attr = CategoryAttribute("DESIGN", name="Diseño", value_type="string", allow_variations=True)
+    ref = AttributeContextEvidence(evidence_id="cx_fact", source_type="variant_dimension",
+        source_field="pattern", source_scope="variant", source_variant_key="v1",
+        value="rayas", eligible_targets=(("DESIGN", "variant", "v1" if eligible else "other"),))
+    metadata = {}
+    parsed = parse_advisory_output({"schema_version":"attribute-advisory.v1", "product_attributes":[],
+        "variant_attributes":[{"attribute_id":"DESIGN","variant_key":"v1","value":"Rayas",
+            "evidence_ids":["cx_fact"],"confidence":"high","state":"suggested","blank_reason":""}],
+        "conflicts":[]}, product_attributes=(), variant_attributes=(attr,), variant_keys=("v1",),
+        claims=(), context_evidence={ref.evidence_id:ref}, lenient_value_validation=True,
+        paris_text_attribute_types=paris, metadata_collector=metadata)
+    if accepted:
+        assert parsed[2] == {"v1":{"DESIGN":"Rayas"}}
+        assert metadata["variant"]["v1"] == {"DESIGN"}
+    else:
+        assert parsed[2] == {}
+        assert parsed[3]["v1"]["DESIGN"] == "model_output_invalid"

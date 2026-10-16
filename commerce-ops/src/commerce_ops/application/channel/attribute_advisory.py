@@ -539,6 +539,10 @@ def parse_advisory_output(
         context_ids = [eid for eid in evidence_ids if eid in context_refs]
         scoped = [known_claims[eid] for eid in textual_ids]
         contextual = [context_refs[eid] for eid in context_ids]
+        # Paris context suggestions are always reviewed. A model's overconfident
+        # label cannot promote them to facts or force a second model request.
+        if paris_text_attribute_types and context_ids and confidence == "high":
+            confidence = "medium"
         current_attribute_enum_mapping = False
         exact_claim_support = (
             value.strip().casefold() in claim_values.get(subject, set())
