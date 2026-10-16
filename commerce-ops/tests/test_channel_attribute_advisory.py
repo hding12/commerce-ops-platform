@@ -15,7 +15,7 @@ from commerce_ops.application.channel.adapter import (
 from commerce_ops.application.channel.accounts import Channel
 from commerce_ops.application.channel.attribute_advisory import PARIS_ADVISORY_PROMPT
 from commerce_ops.application.channel.optional_attributes import (
-    OptionalAttributeInputSnapshot, _advisory_output_schema, _request_attribute_metadata,
+    OptionalAttributeInputSnapshot, _advisory_output_schema, _request_attribute_metadata, _variant_keys,
 )
 from commerce_ops.application.ai import (
     AiRunMedia, AiRunResult, ProviderTextResponse, ProviderTransportError,
@@ -1545,6 +1545,48 @@ def test_context_refs_stay_bound_to_exact_variant_and_requested_keys():
         }, product_attributes=(), variant_attributes=(pattern,), variant_keys=("v-a", "v-b"),
            claims=(), context_evidence={ref.evidence_id: ref})
     assert extra_error.value.details["reason"] == "unknown_or_missing_variant"
+
+
+def test_internal_space_variant_key_stays_exact_in_evidence_scope_and_parsed_output():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_context_evidence import (
+        build_attribute_context_evidence,
+    )
+
+    variant_key = "legacy black size M"
+    attribute = CategoryAttribute(
+        "COLOR", allow_variations=True, value_type="string", allow_custom_value=True,
+    )
+    context = {
+        "product": {"product_name": "Cojín sintético", "facts": []},
+        "variants": [{
+            "variant_key": variant_key,
+            "style_name": "Azul marino",
+            "dimensions": {"color": "Azul marino"},
+        }],
+    }
+    keys = _variant_keys(context)
+    assert keys == (variant_key,)
+    refs = build_attribute_context_evidence(
+        context, product_key="synthetic-product", revision="synthetic-revision",
+        category_id="synthetic-category", issued_at=1, secret=b"synthetic-secret",
+        product_attributes=(), variant_attributes=(attribute,),
+    )
+    ref = next(item for item in refs if item.source_field == "dimensions.color")
+    assert ref.eligible_targets == (("COLOR", "variant", variant_key),)
+
+    parsed = parse_advisory_output({
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [],
+        "variant_attributes": [{
+            "attribute_id": "COLOR", "variant_key": variant_key, "value": "Azul marino",
+            "evidence_ids": [ref.evidence_id], "confidence": "medium",
+            "state": "suggested", "blank_reason": "",
+        }],
+        "conflicts": [],
+    }, product_attributes=(), variant_attributes=(attribute,), variant_keys=keys,
+       claims=(), context_evidence={ref.evidence_id: ref}, lenient_value_validation=True)
+    assert parsed[2] == {variant_key: {"COLOR": "Azul marino"}}
 
 
 def test_shared_variant_measurement_keeps_exact_original_numbers_and_units():

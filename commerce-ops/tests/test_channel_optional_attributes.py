@@ -54,6 +54,7 @@ from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeInputSnapshot,
     OptionalAttributeSuggestion,
     is_decision_or_sensitive_key,
+    _variant_keys,
 )
 from commerce_ops.application.contracts import (
     Capability,
@@ -460,6 +461,33 @@ def test_duplicate_variant_colors_are_preserved_for_existing_publish_validation(
         ("v-c", (("COLOR", "Azul"),)),
     )
     assert result.unfilled_variant_attributes == ()
+
+
+def test_variant_keys_preserve_internal_spaces_without_normalizing_distinct_ids() -> None:
+    keys = _variant_keys({"variants": [
+        {"variant_key": "legacy black size M"},
+        {"variant_key": "legacy-black-size-M"},
+    ]})
+    assert keys == ("legacy black size M", "legacy-black-size-M")
+
+
+@pytest.mark.parametrize("key", [
+    None, 7, "", "   ", " leading", "trailing ", "\tkey", "key\n", "key\x00", "key\x7f",
+])
+def test_variant_keys_reject_invalid_type_blank_control_and_outer_whitespace(key: object) -> None:
+    with pytest.raises(InvalidStateError) as caught:
+        _variant_keys({"variants": [{"variant_key": key}]})
+    assert caught.value.details["field"] == "inputs"
+    assert caught.value.details["reason"] == "invalid_variants"
+
+
+def test_variant_keys_reject_exact_duplicates_with_internal_spaces() -> None:
+    with pytest.raises(InvalidStateError) as caught:
+        _variant_keys({"variants": [
+            {"variant_key": "legacy black size M"},
+            {"variant_key": "legacy black size M"},
+        ]})
+    assert caught.value.details["reason"] == "duplicate_variant"
 
 
 def test_same_color_different_explicit_sizes_are_kept() -> None:

@@ -654,13 +654,15 @@ def _variant_keys(context: Mapping[str, Any]) -> tuple[str, ...]:
         if not isinstance(variant, Mapping):
             raise _state("inputs", "invalid_variants", "the projected variants are invalid")
         key = variant.get("variant_key")
-        try:
-            cleaned = clean_identity_token(key, field="variant_key")
-        except CommerceOpsError as exc:
-            raise _state("inputs", "invalid_variants", "the projected variants are invalid") from exc
-        if cleaned in result:
+        # variant_key is a stable Product identity token, not a whitespace-free
+        # operation token. Legacy keys may contain internal spaces; preserve the
+        # exact value so evidence and returned variant scope stay bound to it.
+        if (not isinstance(key, str) or not key or key != key.strip()
+                or _CONTROL_RE.search(key)):
+            raise _state("inputs", "invalid_variants", "the projected variants are invalid")
+        if key in result:
             raise _state("inputs", "duplicate_variant", "the projected variants contain duplicate keys")
-        result.append(cleaned)
+        result.append(key)
     return tuple(result)
 
 
