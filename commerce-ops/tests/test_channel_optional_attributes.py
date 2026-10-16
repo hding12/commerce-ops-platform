@@ -57,8 +57,11 @@ from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeInputSnapshot,
     OptionalAttributeSuggestion,
     is_decision_or_sensitive_key,
+    _apply_paris_policy_defaults,
+    _paris_policy_default_value,
     _variant_keys,
 )
+from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
 from commerce_ops.application.contracts import (
     Capability,
     ConfigurationError,
@@ -508,6 +511,185 @@ def test_paris_model_no_evidence_stays_blank_for_explicit_variant_color(
     # explicit model blank when the model repeats its blank response.
     assert len(harness.provider.calls) >= 2
     assert all("SIZE" not in dict(items) for _key, items in result.variant_attributes)
+
+
+def test_paris_approved_defaults_use_only_official_values_and_remain_reviewable():
+    material = CategoryAttribute(
+        "MATERIAL", name="Material", value_type="list", domain=("polyester-id", "cotton-id"),
+        value_labels=(CategoryAttributeValueLabel("polyester-id", "Poliéster"),
+                      CategoryAttributeValueLabel("cotton-id", "Algodón")),
+    )
+    washable = CategoryAttribute(
+        "WASHABLE", name="Producto Lavable", value_type="list", domain=("yes-id", "no-id"),
+        value_labels=(CategoryAttributeValueLabel("yes-id", "Sí"),
+                      CategoryAttributeValueLabel("no-id", "No")),
+    )
+    origin = CategoryAttribute(
+        "ORIGIN", name="Origen", value_type="list", domain=("imported-id", "local-id"),
+        value_labels=(CategoryAttributeValueLabel("imported-id", "Importado"),
+                      CategoryAttributeValueLabel("local-id", "Nacional")),
+    )
+    composition = CategoryAttribute(
+        "COMPOSITION", name="Composición Material", value_type="string", allow_custom_value=True,
+    )
+    packaging = CategoryAttribute(
+        "PACKAGING", name="Embalaje", value_type="text", allow_custom_value=True,
+    )
+    warranty = CategoryAttribute(
+        "SUPPLIER_WARRANTY", name="Garantía Proveedor", value_type="string", allow_custom_value=True,
+    )
+    fabrication_country = CategoryAttribute(
+        "FABRICATION_COUNTRY", name="País de Fabricación", value_type="list",
+        domain=("cl",), value_labels=(CategoryAttributeValueLabel("cl", "Chile"),),
+    )
+    packaging_dimensions = CategoryAttribute(
+        "PACKAGING_DIMENSIONS", name="Dimensiones del Embalaje", value_type="string",
+        allow_custom_value=True,
+    )
+    numeric_warranty = CategoryAttribute(
+        "WARRANTY_NUMBER", name="Garantía Proveedor", value_type="number_unit",
+        allowed_units=("meses",),
+    )
+    unavailable_material = CategoryAttribute(
+        "MATERIAL_NO_MATCH", name="Material", value_type="list", domain=("cotton-id",),
+        value_labels=(CategoryAttributeValueLabel("cotton-id", "Algodón"),),
+    )
+    origin_country_text = CategoryAttribute(
+        "ORIGIN_COUNTRY", name="País de Origen", value_type="string", allow_custom_value=True,
+    )
+    readonly_material = CategoryAttribute(
+        "READONLY_MATERIAL", name="Material", value_type="string", allow_custom_value=True,
+        read_only=True,
+    )
+    attrs = (material, washable, origin, composition, packaging, warranty,
+             fabrication_country, packaging_dimensions, numeric_warranty,
+             unavailable_material, origin_country_text, readonly_material)
+
+    assert [_paris_policy_default_value(item) for item in attrs] == [
+        "polyester-id", "no-id", "imported-id", "Poliéster",
+        "Presentación del producto según las imágenes y la descripción", "6 meses",
+        None, None, None, None, None, None,
+    ]
+    values: dict[str, str] = {}
+    blank = {item.attribute_id: "no_evidence" for item in attrs}
+    locked = {"COMPOSITION"}
+    conflicts = {("WASHABLE", "product", None)}
+    facts = [
+        {"field": "informacion_desconocida", "value": "Conflicto de material: lana vs algodón"},
+    ]
+    defaults = _apply_paris_policy_defaults(
+        attrs, values, blank, locked=locked, known_conflicts=conflicts,
+        claims=(), facts=facts,
+    )
+    assert defaults == ("ORIGIN", "PACKAGING", "SUPPLIER_WARRANTY")
+    assert values == {
+        "ORIGIN": "imported-id",
+        "PACKAGING": "Presentación del producto según las imágenes y la descripción",
+        "SUPPLIER_WARRANTY": "6 meses",
+    }
+    assert blank == {
+        "MATERIAL": "no_evidence", "WASHABLE": "no_evidence",
+        "COMPOSITION": "no_evidence", "FABRICATION_COUNTRY": "no_evidence",
+        "PACKAGING_DIMENSIONS": "no_evidence", "WARRANTY_NUMBER": "no_evidence",
+        "MATERIAL_NO_MATCH": "no_evidence", "ORIGIN_COUNTRY": "no_evidence",
+        "READONLY_MATERIAL": "no_evidence",
+    }
+    # An explicit, valid model value wins, while a formal placeholder is not
+    # treated as evidence that blocks the user-approved default.
+    existing_values = {"MATERIAL": "cotton-id"}
+    assert _apply_paris_policy_defaults(
+        (material,), existing_values, {}, locked=set(), known_conflicts=set(), claims=(),
+        facts=({"field": "material", "value": "No especificado"},),
+    ) == ()
+    assert existing_values == {"MATERIAL": "cotton-id"}
+    claim = EvidenceClaim(
+        evidence_id="synthetic-evidence", attribute_id="MATERIAL", value="Algodón",
+        label="Material: Algodón", scope="product", source_type="current_attribute",
+    )
+    claim_values: dict[str, str] = {}
+    claim_blank = {"MATERIAL": "no_evidence"}
+    assert _apply_paris_policy_defaults(
+        (material,), claim_values, claim_blank, locked=set(), known_conflicts=set(),
+        claims=(claim,), facts=(),
+    ) == ()
+    assert claim_values == {} and claim_blank == {"MATERIAL": "no_evidence"}
+    public = OptionalAttributeSuggestion(
+        attributes=tuple(values.items()), hero_version_id="hero", source_revision_id="rev",
+        defaulted_attributes=defaults,
+    ).to_public()
+    assert public["defaulted_attributes"] == ["ORIGIN", "PACKAGING", "SUPPLIER_WARRANTY"]
+
+
+@pytest.mark.parametrize("channel,expected_default", [
+    (Channel.PARIS, "polyester-id"),
+    (Channel.MERCADO_LIBRE, None),
+])
+def test_policy_defaults_are_paris_only_and_tagged_in_service_result(channel, expected_default):
+    material = CategoryAttribute(
+        "MATERIAL", name="Material", value_type="list", domain=("polyester-id", "cotton-id"),
+        value_labels=(CategoryAttributeValueLabel("polyester-id", "Poliéster"),
+                      CategoryAttributeValueLabel("cotton-id", "Algodón")),
+    )
+    variant_material = CategoryAttribute(
+        "VARIANT_MATERIAL", name="Material", value_type="list", allow_variations=True,
+        domain=("polyester-id", "cotton-id"),
+        value_labels=(CategoryAttributeValueLabel("polyester-id", "Poliéster"),
+                      CategoryAttributeValueLabel("cotton-id", "Algodón")),
+    )
+
+    class ParisPolicyCatalog(FakeCatalog):
+        def variant_attribute_schema(self, account, category_id):
+            return AttributeSchemaResult(category_id=category_id, attributes=(variant_material,))
+
+    catalog = ParisPolicyCatalog(attributes=(material,))
+    harness = Harness(
+        catalog=catalog,
+        inputs=FakeInputs(_snapshot(context={
+            "product": {"product_key": "synthetic-textile", "facts": []},
+            "variants": [{"variant_key": "v-1"}],
+        }, media=())),
+        raw_text=json.dumps({
+            "schema_version": "attribute-advisory.v1",
+            "product_attributes": [{
+                "attribute_id": "MATERIAL", "value": "", "evidence_ids": [],
+                "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
+            }],
+            "variant_attributes": [{
+                "attribute_id": "VARIANT_MATERIAL", "variant_key": "v-1", "value": "",
+                "evidence_ids": [], "confidence": "none", "state": "blank",
+                "blank_reason": "no_evidence",
+            }],
+            "conflicts": [],
+        }),
+    )
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    account = _account(channel=channel)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = harness.service.preview_evidence(account, context, "synthetic-textile", "rev-2", "MLC1051")
+    result = harness.service.suggest(
+        account, context, product_key="synthetic-textile", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+    values = dict(result.attributes)
+    if expected_default is None:
+        assert values == {}
+        assert result.defaulted_attributes == ()
+        assert result.defaulted_variant_attributes == ()
+    else:
+        assert values == {"MATERIAL": expected_default}
+        assert result.defaulted_attributes == ("MATERIAL",)
+        assert result.review_required_attributes == ("MATERIAL",)
+        assert result.to_public()["defaulted_attributes"] == ["MATERIAL"]
+        assert result.variant_attributes == (("v-1", (("VARIANT_MATERIAL", expected_default),)),)
+        assert result.defaulted_variant_attributes == (("v-1", ("VARIANT_MATERIAL",)),)
+        assert result.review_required_variant_attributes == (("v-1", ("VARIANT_MATERIAL",)),)
+        assert result.to_public()["defaulted_variant_attributes"] == {
+            "v-1": ["VARIANT_MATERIAL"],
+        }
 
 
 def test_empty_proposal_is_allowed_and_forbidden_fields_are_dropped() -> None:

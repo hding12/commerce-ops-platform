@@ -388,6 +388,165 @@ def _fold_attribute_text(value: str) -> str:
     return "".join(char for char in normalized if not unicodedata.combining(char))
 
 
+_PARIS_TEXT_DEFAULTS: Final[dict[str, str]] = {
+    "material": "Poliéster",
+    "packaging": "Presentación del producto según las imágenes y la descripción",
+    "origin": "Importado",
+    "supplier_warranty": "6 meses",
+    "washable": "No",
+}
+_PARIS_TEXT_VALUE_TYPES: Final[frozenset[str]] = frozenset({
+    "string", "text", "textarea", "richtext", "rich_text",
+})
+_PARIS_PACKAGING_DIMENSION_WORDS: Final[frozenset[str]] = frozenset({
+    "dimension", "dimensions", "dimensiones", "largo", "ancho", "alto",
+    "longitud", "anchura", "altura", "length", "width", "height", "size",
+    "tamaño", "peso", "weight", "volumen", "volume",
+})
+
+
+def _paris_default_kind(attribute: CategoryAttribute) -> str | None:
+    """Classify only the user-approved Paris fallback semantics by official name/code."""
+    if attribute.read_only:
+        return None
+    text = _fold_attribute_text(f"{attribute.attribute_id} {attribute.name or ''}")
+    words = set(re.findall(r"[a-z0-9]+", text))
+    if words & {"certificate", "certification", "certificacion", "barcode", "gtin", "ean", "upc", "isbn"}:
+        return None
+    if ("garantia" in words or "warranty" in words) and (
+            words & {"proveedor", "supplier", "provider"}):
+        return "supplier_warranty"
+    if words & {"lavable", "washable", "washability"}:
+        return "washable"
+    if words & {"origen", "origin"}:
+        if words & {"fabricacion", "manufactura", "manufacturing", "fabrication", "made",
+                    "pais", "country", "countries", "nacionalidad", "nationality"}:
+            return None
+        return "origin"
+    if words & {"material", "materiales", "composition", "composicion", "fibra", "fiber"}:
+        if words & {"visual", "texture", "textura", "apariencia", "pattern", "patron"}:
+            return None
+        return "material"
+    if words & {"embalaje", "packaging", "package"}:
+        if words & _PARIS_PACKAGING_DIMENSION_WORDS:
+            return None
+        if attribute.value_type in _PARIS_TEXT_VALUE_TYPES:
+            return "packaging"
+    return None
+
+
+def _paris_policy_default_value(attribute: CategoryAttribute) -> str | None:
+    kind = _paris_default_kind(attribute)
+    if kind is None:
+        return None
+    candidate = _PARIS_TEXT_DEFAULTS[kind]
+    if attribute.value_type in {"number", "numeric", "integer", "decimal", "number_unit"}:
+        return None
+    if attribute.domain is not None:
+        # Finite Paris domains always resolve to an existing official ID; never
+        # return the human label or synthesize a substitute when no unique match exists.
+        canonical = _canonical_official_domain_value(attribute, candidate)
+        if canonical not in attribute.domain:
+            return None
+        candidate = canonical
+    elif attribute.value_type not in _PARIS_TEXT_VALUE_TYPES or not attribute.allow_custom_value:
+        return None
+    if len(candidate) > (attribute.value_max_length or MAX_ATTRIBUTE_VALUE):
+        return None
+    try:
+        return _clean_value(candidate)
+    except InvalidArgumentError:
+        return None
+
+
+def _paris_has_bound_target_fact(
+    attribute: CategoryAttribute, facts: object, claims: Sequence[EvidenceClaim], *,
+    scope: str = "product", variant_key: str | None = None,
+) -> bool:
+    if any(claim.attribute_id == attribute.attribute_id
+           and (claim.scope == "product" and claim.variant_key is None
+                or claim.scope == scope and claim.variant_key == variant_key)
+           and isinstance(claim.value, str) and claim.value.strip()
+           for claim in claims):
+        return True
+    kind = _paris_default_kind(attribute)
+    if kind is None or isinstance(facts, (str, bytes)) or not isinstance(facts, Sequence):
+        return False
+    for fact in facts:
+        if not isinstance(fact, Mapping):
+            continue
+        field = fact.get("field")
+        value = fact.get("value")
+        if not isinstance(field, str) or not isinstance(value, str) or not value.strip():
+            continue
+        normalized_value = " ".join(_fold_attribute_text(value).split())
+        if normalized_value in {
+                "no especificado", "no especificada", "desconocido", "desconocida",
+                "unknown", "not specified", "unspecified", "not provided", "no informado",
+                "no informada", "n a", "na", "sin informacion", "sin datos", "未提供"}:
+            continue
+        normalized = _fold_attribute_text(field)
+        field_words = set(re.findall(r"[a-z0-9]+", normalized))
+        value_words = set(re.findall(r"[a-z0-9]+", _fold_attribute_text(value)))
+        if ("informacion" in field_words and "desconocida" in field_words) \
+                or ("unknown" in field_words and "information" in field_words) \
+                or ("unknown" in field_words and "info" in field_words):
+            conflict_markers = {"conflicto", "conflict", "contradiccion", "contradiction"}
+            semantic_markers = {
+                "material": {"material", "materiales", "composicion", "composition", "fibra"},
+                "packaging": {"embalaje", "packaging", "package"},
+                "origin": {"origen", "origin", "procedencia"},
+                "washable": {"lavable", "washable"},
+                "supplier_warranty": {"garantia", "warranty", "proveedor", "supplier"},
+            }
+            if value_words & conflict_markers and value_words & semantic_markers.get(kind, set()):
+                return True
+        if kind == "material" and field_words & {
+                "material", "materiales", "composition", "composicion", "fibra", "fiber"}:
+            if not field_words & {"visual", "texture", "textura", "apariencia", "pattern", "patron"}:
+                return True
+        elif kind == "packaging" and field_words & {"embalaje", "packaging", "package"} \
+                and not field_words & _PARIS_PACKAGING_DIMENSION_WORDS:
+            return True
+        elif kind == "origin" and field_words & {"origen", "origin"} \
+                and not field_words & {"fabricacion", "manufactura", "manufacturing", "fabrication", "made"}:
+            return True
+        elif kind == "washable" and field_words & {"lavable", "washable", "washability"}:
+            return True
+        elif kind == "supplier_warranty" and field_words & {"garantia", "warranty"} \
+                and field_words & {"proveedor", "supplier", "provider"}:
+            return True
+    return False
+
+
+def _apply_paris_policy_defaults(
+    attributes: Sequence[CategoryAttribute], values: dict[str, str], blank: dict[str, str], *,
+    locked: set[str], known_conflicts: set[tuple[str, str, str | None]],
+    claims: Sequence[EvidenceClaim], facts: object, scope: str = "product",
+    variant_key: str | None = None,
+) -> tuple[str, ...]:
+    """Apply only authorized absence defaults; preserve facts, model values, locks and conflicts."""
+    defaulted: list[str] = []
+    for attribute in attributes:
+        aid = attribute.attribute_id
+        if aid in values or aid in locked \
+                or (aid, scope, variant_key) in known_conflicts \
+                or scope == "variant" and (aid, "product", None) in known_conflicts:
+            continue
+        if blank.get(aid) in {"manual_value_locked", "conflicting_evidence", "not_applicable"}:
+            continue
+        if _paris_has_bound_target_fact(
+                attribute, facts, claims, scope=scope, variant_key=variant_key):
+            continue
+        value = _paris_policy_default_value(attribute)
+        if value is None:
+            continue
+        values[aid] = value
+        blank.pop(aid, None)
+        defaulted.append(aid)
+    return tuple(defaulted)
+
+
 _OUTPUT_REPAIR_CODES: Final[frozenset[str]] = frozenset({
     "invalid_type", "value_not_allowed", "missing_required_field",
 })
@@ -785,6 +944,8 @@ class OptionalAttributeSuggestion:
     review_required_attributes: tuple[str, ...] = ()
     review_required_variant_attributes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     prompt_revision: str = ""
+    defaulted_attributes: tuple[str, ...] = ()
+    defaulted_variant_attributes: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def to_public(self) -> dict[str, Any]:
         result = {
@@ -807,6 +968,12 @@ class OptionalAttributeSuggestion:
                 },
                 "prompt_revision": self.prompt_revision,
             })
+        if self.defaulted_attributes:
+            result["defaulted_attributes"] = list(self.defaulted_attributes)
+        if self.defaulted_variant_attributes:
+            result["defaulted_variant_attributes"] = {
+                key: list(values) for key, values in self.defaulted_variant_attributes
+            }
         return result
 
 
@@ -2225,7 +2392,40 @@ class ChannelOptionalAttributeService:
                     target[item.attribute_id] = "conflicting_evidence"
                 elif item.attribute_id not in variants.get(key, {}) and item.attribute_id not in target:
                     target[item.attribute_id] = "no_evidence"
+        defaulted_attributes: tuple[str, ...] = ()
+        defaulted_variant_attributes: list[tuple[str, tuple[str, ...]]] = []
         if account.channel is Channel.PARIS:
+            product_context = snapshot.context.get("product")
+            product_facts = product_context.get("facts") if isinstance(product_context, Mapping) else ()
+            defaulted_attributes = _apply_paris_policy_defaults(
+                candidates, values, blank, locked=locked, known_conflicts=known_conflicts,
+                claims=model_claims, facts=product_facts,
+            )
+            for key in variant_keys:
+                variant_row = next((row for row in snapshot.context.get("variants", ())
+                                    if isinstance(row, Mapping) and row.get("variant_key") == key), None) \
+                    if isinstance(snapshot.context.get("variants", ()), Sequence) else None
+                dimensions = variant_row.get("dimensions") if isinstance(variant_row, Mapping) else None
+                variant_facts = list(product_facts) if isinstance(product_facts, Sequence) \
+                    and not isinstance(product_facts, (str, bytes)) else []
+                if isinstance(dimensions, Mapping):
+                    variant_facts.extend(
+                        {"field": field_name, "value": value}
+                        for field_name, value in dimensions.items()
+                        if isinstance(field_name, str) and isinstance(value, str)
+                    )
+                variant_values = variants.setdefault(key, {})
+                variant_blanks = variant_blank.setdefault(key, {})
+                defaulted = _apply_paris_policy_defaults(
+                    variant_candidates, variant_values, variant_blanks,
+                    locked=locked_variant.get(key, set()), known_conflicts=known_conflicts,
+                    claims=model_claims, facts=variant_facts, scope="variant", variant_key=key,
+                )
+                if defaulted:
+                    defaulted_variant_attributes.append((key, defaulted))
+                    review_metadata["variant"].setdefault(key, set()).update(defaulted)
+            if defaulted_attributes:
+                review_metadata["product"].update(defaulted_attributes)
             # Paris required-field suggestions are always advisory, including a
             # schema-supported "not applicable" choice backed by product facts.
             review_metadata["product"].update(
@@ -2259,6 +2459,8 @@ class ChannelOptionalAttributeService:
                 for key in variant_keys
                 if review_metadata["variant"].get(key)
             ),
+            defaulted_attributes=defaulted_attributes,
+            defaulted_variant_attributes=tuple(defaulted_variant_attributes),
             prompt_revision=self._profile.prompt_version if self._uses_context_inference() else "",
         )
 
