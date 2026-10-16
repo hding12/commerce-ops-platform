@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from commerce_ops.application.channel.adapter import CategoryAttribute
+from commerce_ops.application.channel.adapter import CategoryAttribute, CategoryAttributeValueLabel
 from commerce_ops.application.channel.attribute_context_evidence import (
     CONTEXT_EVIDENCE_POLICY_REVISION,
     build_attribute_context_evidence,
@@ -218,6 +218,73 @@ def test_paris_uuid_size_axes_receive_exact_variant_scoped_placeholder_targets()
         ("v-alias", "Única", ((talla_id, "variant", "v-alias"),
                                 (size_id, "variant", "v-alias"))),
     }
+
+
+def test_paris_uuid_size_placeholder_uses_unique_official_label_for_domain_id():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    talla_id = "7bb60a8d-3c51-4bf8-9e57-1f99ab257a00"
+    unica_id = "size-one-option-uuid"
+    attribute = CategoryAttribute(
+        talla_id, name="Talla", value_type="list", allow_variations=True,
+        domain=(unica_id, "size-medium-uuid"),
+        value_labels=(CategoryAttributeValueLabel(unica_id, "Única"),
+                      CategoryAttributeValueLabel("size-medium-uuid", "Mediana")),
+    )
+    context = {"product": {"product_name": "Camiseta"}, "variants": [
+        {"variant_key": "v-one", "dimensions": {"size": "one_size"}},
+    ]}
+
+    refs = build_attribute_context_evidence(
+        context, product_key="p-1", revision="rev-2", category_id="family-1",
+        issued_at=100, secret=b"synthetic-test-key", product_attributes=(),
+        variant_attributes=(attribute,),
+    )
+    size_refs = [ref for ref in refs if ref.source_type == "variant_size_placeholder"]
+    assert len(size_refs) == 1
+    evidence = size_refs[0]
+    assert evidence.value == "Única"
+    assert evidence.eligible_targets == ((talla_id, "variant", "v-one"),)
+
+    parsed = parse_advisory_output(
+        {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+         "variant_attributes": [{
+             "attribute_id": talla_id, "variant_key": "v-one", "value": "Única",
+             "evidence_ids": [evidence.evidence_id], "confidence": "medium",
+             "state": "suggested", "blank_reason": "",
+         }], "conflicts": []},
+        product_attributes=(), variant_attributes=(attribute,), variant_keys=("v-one",),
+        claims=(), context_evidence={evidence.evidence_id: evidence},
+        lenient_value_validation=True, paris_text_attribute_types=True,
+    )
+    assert parsed[2] == {"v-one": {talla_id: unica_id}}
+    assert parsed[3] == {}
+
+
+def test_paris_uuid_size_placeholder_rejects_ambiguous_or_out_of_domain_labels():
+    talla_id = "7bb60a8d-3c51-4bf8-9e57-1f99ab257a00"
+    variants = ({"variant_key": "v-one", "dimensions": {"size": "one_size"}},)
+    context = {"product": {"product_name": "Camiseta"}, "variants": variants}
+    invalid_attributes = (
+        CategoryAttribute(
+            talla_id, name="Talla", value_type="list", allow_variations=True,
+            domain=("size-one-option-uuid", "size-unique-option-uuid"),
+            value_labels=(CategoryAttributeValueLabel("size-one-option-uuid", "Única"),
+                          CategoryAttributeValueLabel("size-unique-option-uuid", "Unica")),
+        ),
+        CategoryAttribute(
+            talla_id, name="Talla", value_type="list", allow_variations=True,
+            domain=("size-medium-uuid",),
+            value_labels=(CategoryAttributeValueLabel("size-one-option-uuid", "Única"),),
+        ),
+    )
+    for attribute in invalid_attributes:
+        refs = build_attribute_context_evidence(
+            context, product_key="p-1", revision="rev-2", category_id="family-1",
+            issued_at=100, secret=b"synthetic-test-key", product_attributes=(),
+            variant_attributes=(attribute,),
+        )
+        assert not any(ref.source_type == "variant_size_placeholder" for ref in refs)
 
 
 def test_size_placeholder_aliases_are_not_misclassified_as_direct_factual_claims():

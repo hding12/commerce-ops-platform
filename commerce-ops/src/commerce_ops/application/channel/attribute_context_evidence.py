@@ -247,7 +247,24 @@ def _size_placeholder_target_allowed(attribute: object) -> bool:
         return False
     if domain is None:
         return value_type == "string" and bool(getattr(attribute, "allow_custom_value", False))
-    return any(isinstance(value, str) and value == "Única" for value in domain)
+    if any(isinstance(value, str) and value == "Única" for value in domain):
+        return True
+
+    # Paris domains commonly contain UUIDs while the official display value lives
+    # in value_labels. Permit the placeholder only when one exact normalized
+    # "Única" label resolves uniquely to an ID in this attribute's domain.
+    labels = getattr(attribute, "value_labels", None)
+    if not labels:
+        return False
+    matches = [label for label in labels
+               if _normalized_size_placeholder(getattr(label, "label", None)) == "unica"]
+    if len(matches) != 1:
+        return False
+    label_id = getattr(matches[0], "value_id", None)
+    if not isinstance(label_id, str):
+        return False
+    return sum(isinstance(value, str) and value.casefold() == label_id.casefold()
+               for value in domain) == 1
 
 
 def _is_size_axis_attribute(attribute: object) -> bool:
