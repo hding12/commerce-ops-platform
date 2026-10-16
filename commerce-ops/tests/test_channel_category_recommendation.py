@@ -222,6 +222,12 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
     assert "不要只按年龄或配件等单一词面挑唯一family" in family_prompt
     assert "可保留多个合理候选" in family_prompt
     assert "明显无关的family" in family_prompt
+    leaf_prompt = ai.calls[1][0].prompt
+    assert "family是上位收纳分组" in leaf_prompt
+    assert "最终应在提供的可发布leaf中判断具体商品类别" in leaf_prompt
+    assert "仍应推荐最相符的官方leaf，不要仅因词面不一致或family名称宽泛而空拒" in leaf_prompt
+    assert "确无合理适用leaf或正式商品事实不足以区分候选时才返回空字符串" in leaf_prompt
+    assert "不得编造family或category身份" in leaf_prompt
     sent = ai.calls[1][0].context
     assert "source_description" not in sent
     assert sent["verified_paris_categories"][0]["official_path"] == "Alfombras < Alfombras De Cocina"
@@ -231,6 +237,40 @@ def test_paris_recommendation_resolves_family_to_official_selectable_leaf_and_us
     assert "private-media-id" not in json.dumps(sent)
     assert "MATERIAL SENSIBLE RAW DESCRIPTION" not in json.dumps(sent)
     assert catalog.calls and inputs.calls
+
+
+def test_paris_leaf_recommendation_can_decline_when_no_official_candidate_is_suitable():
+    family = CategoryCandidate("FAM_HOME", "Hogar")
+    catalog = _ParisCatalog([family], {
+        "FAM_HOME": CategoryTreeResult("FAM_HOME", (
+            CategoryTreeNode("CAT_DECOR", "Decoración", "Hogar < Decoración", True),
+        )),
+    })
+    ai = _Ai(proposal={"recommended_category_id": "", "reason": "提供的leaf均不符合商品事实。", "uncertainties": []})
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="producto sin relacion",
+    )
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert result["recommendation"]["recommended_family_id"] is None
+    assert ai.calls[-1][0].schema["properties"]["recommended_category_id"]["enum"] == ["", "CAT_DECOR"]
+
+
+def test_paris_tree_with_no_selectable_candidates_still_returns_null_without_leaf_ai_call():
+    catalog = _ParisCatalog([CategoryCandidate("FAM_EMPTY", "Empty")], {
+        "FAM_EMPTY": CategoryTreeResult("FAM_EMPTY", (
+            CategoryTreeNode("CAT_PARENT", "Parent", "Ropa < Parent", False),
+        )),
+    })
+    ai = _Ai()
+    result = _service(ai=ai, catalog=catalog).recommend(
+        _account(Channel.PARIS), _context(Capability.READ, Capability.AI_INVOKE),
+        product_key="product-1", source_revision_id="rev-1", search_term="item",
+    )
+    assert result["recommendation"]["recommended_category_id"] is None
+    assert result["recommendation"]["recommended_family_id"] is None
+    assert result["candidates"] == []
+    assert len(ai.calls) == 1  # family selection only; no official leaf was available
 
 
 def test_paris_leaf_after_candidate_96_is_reached_and_globally_recommended():
