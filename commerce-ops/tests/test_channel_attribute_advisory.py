@@ -13,7 +13,7 @@ from commerce_ops.application.channel.adapter import (
     CategoryAttribute, CategoryAttributeValueLabel, AttributeSchemaResult,
 )
 from commerce_ops.application.channel.accounts import Channel
-from commerce_ops.application.channel.attribute_advisory import PARIS_ADVISORY_PROMPT
+from commerce_ops.application.channel.attribute_advisory import PARIS_COMPLETE_ADVISORY_PROMPT
 from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeInputSnapshot, _advisory_output_schema, _request_attribute_metadata, _variant_keys,
 )
@@ -158,7 +158,7 @@ def test_paris_large_enum_metadata_compresses_against_safe_facts_and_reports_inc
         product_context={"product": {"product_name": "Sin coincidencia"}, "variants": []})
     assert unmatched["domain_candidate_search"]["unmatched_fact_tokens"] is True
     assert "No aplica" in {item["label"] for item in unmatched["value_labels"]}
-    assert "candidate_retrieval_incomplete" in PARIS_ADVISORY_PROMPT
+    assert "candidate_retrieval_incomplete" in PARIS_COMPLETE_ADVISORY_PROMPT
 
     ordinary = CategoryAttribute(
         attribute_id="COLOR", value_type="list",
@@ -1244,6 +1244,175 @@ def test_v2_missing_model_row_is_reported_and_keeps_valid_review_metadata():
     assert dict(result.attributes) == {"PURPOSE": "Entrenamiento"}
     assert dict(result.unfilled_attributes)["GENDER"] == "model_output_missing"
     assert result.review_required_attributes == ("PURPOSE",)
+
+
+@pytest.mark.parametrize(
+    "failure_mode", ["missing", "invalid", "duplicate", "no_evidence", "schema_mismatch"])
+def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failure_mode):
+    calls = []
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append((run_context, kwargs))
+        variant_rows = []
+        for target in run_context["request"]["variant_attributes"]:
+            key, aid = target["variant_key"], target["attribute_id"]
+            if len(calls) == 1 and key == "sku-b":
+                if failure_mode == "missing":
+                    continue
+                if failure_mode == "invalid":
+                    variant_rows.append({"attribute_id": aid, "variant_key": key,
+                                         "value": "Azul", "evidence_ids": [],
+                                         "confidence": "none", "state": "blank"})
+                    continue
+            evidence = next(
+                row for row in run_context["evidence_ledger"]
+                if row["attribute_id"] == aid and row["scope"] == "variant"
+                and row["variant_key"] == key
+            )
+            row = {
+                "attribute_id": aid, "variant_key": key, "value": evidence["value_or_span"],
+                "evidence_ids": [evidence["evidence_id"]], "confidence": "medium",
+                "state": "suggested", "blank_reason": "",
+            }
+            if len(calls) == 1 and key == "sku-b" and failure_mode in {"no_evidence", "schema_mismatch"}:
+                row = {"attribute_id": aid, "variant_key": key, "value": "",
+                       "evidence_ids": [], "confidence": "none", "state": "blank",
+                       "blank_reason": failure_mode}
+            variant_rows.append(row)
+            if len(calls) == 1 and key == "sku-b" and failure_mode == "duplicate":
+                variant_rows.append(dict(row))
+        return {
+            "schema_version": "attribute-advisory.v1", "product_attributes": [],
+            "variant_attributes": variant_rows, "conflicts": [],
+        }
+
+    context_data = {
+        "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
+        "variants": [
+            {"variant_key": "sku-a", "dimensions": {"color": "Rojo"}},
+            {"variant_key": "sku-b", "dimensions": {"color": "Azul"}},
+        ],
+    }
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context=context_data,
+        media=(), source_description=None,
+    ))
+    variant_attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        allow_variations=True,
+    )
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(variant_attribute,))
+    h = Harness(catalog=catalog, inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    account = _account(channel=Channel.PARIS)
+    preview = h.service.preview_evidence(account, context, "p-1", "rev-2", "MLC1051")
+
+    result = h.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    if failure_mode in {"no_evidence", "schema_mismatch"}:
+        assert dict(result.variant_attributes) == {"sku-a": (("COLOR", "Rojo"),)}
+        expected_reason = "no_evidence" if failure_mode == "no_evidence" else "schema_mismatch"
+        assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["COLOR"] == expected_reason
+        assert len(calls) == 1
+        return
+    assert dict(result.variant_attributes) == {
+        "sku-a": (("COLOR", "Rojo"),), "sku-b": (("COLOR", "Azul"),),
+    }
+    assert len(calls) == 2
+    first, repair = calls
+    assert {row["variant_key"] for row in repair[0]["request"]["variant_attributes"]} == {"sku-b"}
+    assert "只为本请求列出的目标各输出一行" in repair[1]["prompt"]
+    assert repair[1]["retry_output_schema_once"] is False
+    repair_evidence = repair[0]["evidence_ledger"]
+    first_sku_b_evidence = [row for row in first[0]["evidence_ledger"]
+                            if row["scope"] == "variant" and row["variant_key"] == "sku-b"]
+    assert repair_evidence == first_sku_b_evidence
+    assert all(row["variant_key"] == "sku-b" for row in repair_evidence)
+
+
+@pytest.mark.parametrize("repair_failure", ["provider", "result_mismatch"])
+def test_paris_completion_failure_keeps_first_pass_or_propagates_integrity_error(
+    monkeypatch, repair_failure,
+):
+    calls = []
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append((run_context, kwargs))
+        if len(calls) == 2:
+            if repair_failure == "result_mismatch":
+                raise ConfigurationError("mismatched AI result", details={
+                    "field": "ai", "reason": "result_mismatch"})
+            raise InvalidArgumentError("AI unavailable", details={
+                "field": "ai", "reason": "provider_unavailable"})
+        variant_rows = []
+        for target in run_context["request"]["variant_attributes"]:
+            if target["variant_key"] == "sku-b":
+                continue
+            evidence = run_context["evidence_ledger"][0]
+            variant_rows.append({
+                "attribute_id": target["attribute_id"], "variant_key": target["variant_key"],
+                "value": evidence["value_or_span"], "evidence_ids": [evidence["evidence_id"]],
+                "confidence": "high", "state": "suggested", "blank_reason": "",
+            })
+        return {
+            "schema_version": "attribute-advisory.v1", "product_attributes": [],
+            "variant_attributes": variant_rows, "conflicts": [],
+        }
+
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
+            "variants": [
+                {"variant_key": "sku-a", "dimensions": {"color": "Rojo"}},
+                {"variant_key": "sku-b", "dimensions": {"color": "Azul"}},
+            ],
+        }, media=(), source_description=None,
+    ))
+    variant_attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        allow_variations=True,
+    )
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(variant_attribute,))
+    h = Harness(catalog=catalog, inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    context, account = _ctx(Capability.READ, Capability.AI_INVOKE), _account(channel=Channel.PARIS)
+    preview = h.service.preview_evidence(account, context, "p-1", "rev-2", "MLC1051")
+
+    if repair_failure == "result_mismatch":
+        with pytest.raises(ConfigurationError):
+            h.service.suggest(
+                account, context, product_key="p-1", source_revision_id="rev-2",
+                category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+                approved_evidence_ids=(),
+            )
+        assert len(calls) == 2
+        return
+    result = h.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert dict(result.variant_attributes) == {"sku-a": (("COLOR", "Rojo"),)}
+    assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["COLOR"] == "model_output_missing"
+    assert len(calls) == 2
 
 
 def test_v2_arbitrary_schema_fields_and_unit_metadata_are_evidence_driven():

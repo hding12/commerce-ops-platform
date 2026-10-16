@@ -153,6 +153,27 @@ def test_empty_targets_return_no_batches():
     }) == ()
 
 
+def test_repair_merge_replaces_only_failed_targets_and_keeps_valid_first_rows():
+    from commerce_ops.application.channel.optional_attributes import _merge_paris_advisory_repair
+
+    first_good = {"attribute_id": "COLOR", "variant_key": "sku-a", "value": "Rojo"}
+    first_duplicate = {"attribute_id": "COLOR", "variant_key": "sku-b", "value": "invalid-1"}
+    first_duplicate_again = {"attribute_id": "COLOR", "variant_key": "sku-b", "value": "invalid-2"}
+    repair_good = {"attribute_id": "COLOR", "variant_key": "sku-b", "value": "Azul"}
+    unauthorized_rewrite = {"attribute_id": "COLOR", "variant_key": "sku-a", "value": "Negro"}
+
+    merged = _merge_paris_advisory_repair(
+        {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+         "variant_attributes": [first_good, first_duplicate, first_duplicate_again], "conflicts": []},
+        {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+         "variant_attributes": [repair_good, unauthorized_rewrite], "conflicts": []},
+        product_targets=set(), variant_targets={("sku-b", "COLOR")},
+    )
+
+    assert merged["variant_attributes"] == [first_good, repair_good]
+
+
+
 def test_service_batches_aggregate_only_requested_targets(monkeypatch):
     from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
     from commerce_ops.application.channel.adapter import CategoryAttribute

@@ -276,6 +276,15 @@ _OUTPUT_REPAIR_PATH: Final[re.Pattern[str]] = re.compile(
 )
 _PARIS_DOMAIN_COMPRESSION_THRESHOLD: Final[int] = 1000
 _PARIS_DOMAIN_CANDIDATE_LIMIT: Final[int] = 64
+_PARIS_REPAIRABLE_BLANK_REASONS: Final[frozenset[str]] = frozenset({
+    "model_output_invalid", "model_output_missing", "model_output_duplicate",
+})
+_PARIS_TARGET_REPAIR_INSTRUCTIONS: Final[str] = (
+    "\n\n本次是一次有界补齐：只为本请求列出的目标各输出一行；请求外的字段和 SKU 不得重写。"
+    "只使用本请求中 eligible_targets 明确包含当前目标的证据；引用 context_evidence 时 confidence 必须为 medium，"
+    "且证据的 eligible_targets 必须包含完全相同的属性 ID、scope 与 variant_key。"
+    "留空时除 conflicting_evidence 外 evidence_ids 必须为空数组；不得编造或跨 SKU 借用证据。"
+)
 
 
 def _safe_output_repair_issues(errors: Sequence[object]) -> tuple[tuple[str, str], ...]:
@@ -504,6 +513,54 @@ def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
 
 def _state(field: str, reason: str, message: str) -> InvalidStateError:
     return InvalidStateError(message, details={"field": field, "reason": reason})
+
+
+def _merge_paris_advisory_repair(
+    first: Mapping[str, Any], repair: Mapping[str, Any], *,
+    product_targets: set[str], variant_targets: set[tuple[str, str]],
+) -> dict[str, Any]:
+    """Replace only failed target rows; preserve every first-pass sibling row."""
+    merged: dict[str, Any] = {
+        "schema_version": first.get("schema_version"),
+        "product_attributes": [],
+        "variant_attributes": [],
+        "conflicts": [],
+    }
+    for row in first.get("product_attributes", ()):
+        if not isinstance(row, Mapping) or row.get("attribute_id") not in product_targets:
+            merged["product_attributes"].append(row)
+    for row in repair.get("product_attributes", ()):
+        if isinstance(row, Mapping) and row.get("attribute_id") in product_targets:
+            merged["product_attributes"].append(row)
+
+    for row in first.get("variant_attributes", ()):
+        target = (row.get("variant_key"), row.get("attribute_id")) if isinstance(row, Mapping) else None
+        if target not in variant_targets:
+            merged["variant_attributes"].append(row)
+    for row in repair.get("variant_attributes", ()):
+        target = (row.get("variant_key"), row.get("attribute_id")) if isinstance(row, Mapping) else None
+        if target in variant_targets:
+            merged["variant_attributes"].append(row)
+
+    def conflict_target(row: object) -> tuple[str, str] | str | None:
+        if not isinstance(row, Mapping):
+            return None
+        attribute_id, scope, variant_key = row.get("attribute_id"), row.get("scope"), row.get("variant_key")
+        if scope == "product" and variant_key in (None, ""):
+            return attribute_id if isinstance(attribute_id, str) else None
+        if scope == "variant" and isinstance(attribute_id, str) and isinstance(variant_key, str):
+            return variant_key, attribute_id
+        return None
+
+    for row in first.get("conflicts", ()):
+        target = conflict_target(row)
+        if target not in product_targets and target not in variant_targets:
+            merged["conflicts"].append(row)
+    for row in repair.get("conflicts", ()):
+        target = conflict_target(row)
+        if target in product_targets or target in variant_targets:
+            merged["conflicts"].append(row)
+    return merged
 
 
 def _clean_value(value: object) -> str:
@@ -1633,6 +1690,94 @@ class ChannelOptionalAttributeService:
                         "The model returned attribute suggestions that failed validation.",
                     ) from None
                 raise
+            if account.channel is Channel.PARIS:
+                repair_product_ids = {
+                    aid for aid, reason in blank.items()
+                    if reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                }
+                repair_variant_targets = {
+                    (key, aid)
+                    for key, reasons in variant_blank.items()
+                    for aid, reason in reasons.items()
+                    if reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                }
+                if repair_product_ids or repair_variant_targets:
+                    first_blank = dict(blank)
+                    first_variant_blank = {key: dict(items) for key, items in variant_blank.items()}
+                    first_review_metadata = {
+                        "product": set(review_metadata["product"]),
+                        "variant": {key: set(items) for key, items in review_metadata["variant"].items()},
+                    }
+                    repair_context = dict(run_context)
+                    repair_request = dict(run_context["request"])
+                    repair_request["product_attributes"] = [
+                        row for row in run_context["request"]["product_attributes"]
+                        if row["attribute_id"] in repair_product_ids
+                    ]
+                    repair_request["variant_attributes"] = [
+                        row for row in run_context["request"]["variant_attributes"]
+                        if (row["variant_key"], row["attribute_id"]) in repair_variant_targets
+                    ]
+                    repair_context["request"] = repair_request
+                    repair_products = tuple(
+                        item for item in product_model_candidates
+                        if item.attribute_id in repair_product_ids
+                    )
+                    repair_variant_ids = {aid for _, aid in repair_variant_targets}
+                    repair_variants = tuple(
+                        item for item in variant_model_candidates
+                        if item.attribute_id in repair_variant_ids
+                    )
+                    try:
+                        repair_result = self._run_paris_advisory(
+                            repair_context, request_media, repair_products, repair_variants,
+                            retry_output_schema_once=False, repair_pass=True,
+                        )
+                    except InvalidArgumentError as exc:
+                        # A failed completion is advisory. Keep the first pass,
+                        # including its per-target failure reasons; authorization,
+                        # configuration and result-integrity errors still escape.
+                        if not (exc.details.get("field") == "ai" and exc.details.get("reason")
+                                in {"model_output_invalid", "provider_unavailable"}):
+                            raise
+                    else:
+                        combined_result = _merge_paris_advisory_repair(
+                            result, repair_result,
+                            product_targets=repair_product_ids,
+                            variant_targets=repair_variant_targets,
+                        )
+                        repair_metadata: dict[str, Any] = {"product": set(), "variant": {}}
+                        try:
+                            repaired_values = parse_advisory_output(
+                                combined_result, product_attributes=product_model_candidates,
+                                variant_attributes=variant_model_candidates, variant_keys=variant_keys,
+                                claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
+                                visual_evidence=visual_refs,
+                                context_evidence={ref.evidence_id: ref for ref in context_refs},
+                                metadata_collector=repair_metadata,
+                                lenient_value_validation=self._uses_context_inference(),
+                                paris_text_attribute_types=True,
+                            )
+                        except InvalidArgumentError as exc:
+                            if exc.details.get("field") != "attribute_advisory":
+                                raise
+                        else:
+                            values, blank, variants, variant_blank = repaired_values
+                            review_metadata = repair_metadata
+                            # Keep the original explanation when a completion did
+                            # not yield a fully valid row for its target.
+                            for aid in repair_product_ids:
+                                if aid not in values:
+                                    blank[aid] = first_blank.get(aid, "model_output_missing")
+                            for key, aid in repair_variant_targets:
+                                if aid not in variants.get(key, {}):
+                                    variant_blank.setdefault(key, {})[aid] = first_variant_blank.get(
+                                        key, {}).get(aid, "model_output_missing")
+                            # The final parser should include the original pass's
+                            # review flags for retained rows as well as repaired ones.
+                            review_metadata["product"].update(first_review_metadata["product"])
+                            for key, items in first_review_metadata["variant"].items():
+                                review_metadata["variant"].setdefault(key, set()).update(items)
         else:
             values, variants = {}, {}
             review_metadata = {"product": set(), "variant": {}}
@@ -1728,6 +1873,7 @@ class ChannelOptionalAttributeService:
         self, context: dict[str, Any], media: tuple[AiRunMedia, ...],
         product_candidates: tuple[CategoryAttribute, ...],
         variant_candidates: tuple[CategoryAttribute, ...],
+        *, retry_output_schema_once: bool = True, repair_pass: bool = False,
     ) -> dict[str, Any]:
         """Generate bounded target batches, retaining the normal final evidence validator."""
         merged: dict[str, Any] = {"schema_version": "attribute-advisory.v1",
@@ -1742,8 +1888,11 @@ class ChannelOptionalAttributeService:
             products = tuple(attr for attr in product_candidates if attr.attribute_id in product_ids)
             variants = tuple(attr for attr in variant_candidates if attr.attribute_id in variant_ids)
             proposal = self._run_ai(
-                batch, media, products, variants, keys, prompt=PARIS_COMPLETE_ADVISORY_PROMPT,
-                schema=_advisory_output_schema(products, variants, keys), retry_output_schema_once=True)
+                batch, media, products, variants, keys,
+                prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
+                                                         if repair_pass else ""),
+                schema=_advisory_output_schema(products, variants, keys),
+                retry_output_schema_once=retry_output_schema_once)
             if not isinstance(proposal, Mapping) or proposal.get("schema_version") != merged["schema_version"]:
                 raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
             for field in ("product_attributes", "variant_attributes", "conflicts"):
