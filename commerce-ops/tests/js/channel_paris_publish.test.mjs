@@ -52,6 +52,61 @@ test("Paris description attribute is excluded from the duplicate product attribu
   assert.deepEqual(parisProductSchemaWithoutMappedDescription(schema, null), schema);
 });
 
+test("Paris model color can replace product prefill by official schema identity while manual and enum rules remain", async () => {
+  const { isParisOfficialColorAttribute, lockedVariantAttributeIds, mergeVariantAttributes } = await loadChannelModule();
+  const colorId = "pdf5-color-opaque-id";
+  const sizeId = "pdf5-size-opaque-id";
+  const schema = [
+    { attribute_id: colorId, name: "Color", allow_variations: true, domain: ["Rojo", "Azul"] },
+    { attribute_id: sizeId, name: "Talla", allow_variations: true, domain: ["S", "M"] },
+  ];
+  const selected = [
+    { internal_sku: "sku-product", variant_key: "product" },
+    { internal_sku: "sku-manual", variant_key: "manual" },
+    { internal_sku: "sku-invalid", variant_key: "invalid" },
+  ];
+  assert.equal(isParisOfficialColorAttribute(schema[0]), true);
+  assert.equal(isParisOfficialColorAttribute({ attribute_id: "COLOR", name: "Talla" }), false);
+  assert.deepEqual(lockedVariantAttributeIds({ schema, dims: [colorId, sizeId], selected: selected.slice(0, 1),
+    values: { "sku-product": { [colorId]: "Rojo", [sizeId]: "M" } },
+    sources: { "sku-product": { [colorId]: "product", [sizeId]: "product" } }, paris: true }),
+  { product: [sizeId] }, "Paris product-prefilled Color is unlocked but product-prefilled size stays locked");
+  assert.deepEqual(lockedVariantAttributeIds({ schema, dims: [colorId], selected: [selected[1]],
+    values: { "sku-manual": { [colorId]: "Rojo" } }, sources: { "sku-manual": { [colorId]: "manual" } }, paris: true }),
+  { manual: [colorId] }, "manual Color remains locked");
+  assert.deepEqual(lockedVariantAttributeIds({ schema, dims: [colorId], selected: [selected[0]],
+    values: { "sku-product": { [colorId]: "Rojo" } }, sources: { "sku-product": { [colorId]: "product" } }, paris: false }),
+  { product: [colorId] }, "an opaque official Color ID does not change non-Paris locking");
+  assert.deepEqual(lockedVariantAttributeIds({ schema: [{ attribute_id: "COLOR", name: "Color", allow_custom_value: true }],
+    dims: ["COLOR"], selected: [selected[0]], values: { "sku-product": { COLOR: "Rojo" } },
+    sources: { "sku-product": { COLOR: "product" } }, paris: false }), {},
+  "Mercado Libre customizable product Color keeps its existing refinement behavior");
+  assert.deepEqual(lockedVariantAttributeIds({ schema, dims: [colorId], selected: [selected[0]],
+    values: { "sku-product": { [colorId]: "Rojo" } }, sources: { "sku-product": { [colorId]: "inherited" } }, paris: true }),
+  { product: [colorId] }, "Paris only unlocks a product-prefilled Color, not other inherited sources");
+
+  const merged = mergeVariantAttributes({ schema, dims: [colorId, sizeId], selected,
+    existing: { "sku-product": { [colorId]: "Rojo", [sizeId]: "M" }, "sku-manual": { [colorId]: "Rojo" },
+      "sku-invalid": { [colorId]: "Rojo" } },
+    sources: { "sku-product": { [colorId]: "product", [sizeId]: "product" },
+      "sku-manual": { [colorId]: "manual" }, "sku-invalid": { [colorId]: "product" } },
+    suggestions: { product: { [colorId]: "Azul", [sizeId]: "S" }, manual: { [colorId]: "Azul" },
+      invalid: { [colorId]: "Verde" } }, parisOfficialColorIds: [colorId] });
+  assert.equal(merged.values["sku-product"][colorId], "Azul");
+  assert.equal(merged.sources["sku-product"][colorId], "ai", "model output remains marked for review");
+  assert.equal(merged.values["sku-product"][sizeId], "M", "Paris color exception does not change size semantics");
+  assert.equal(merged.values["sku-manual"][colorId], "Rojo", "manual input is never replaced");
+  assert.equal(merged.values["sku-invalid"][colorId], "Rojo", "official enum validation still rejects unknown values");
+  const mlMerge = mergeVariantAttributes({ schema, dims: [colorId], selected: [selected[0]],
+    existing: { "sku-product": { [colorId]: "Rojo" } }, sources: { "sku-product": { [colorId]: "product" } },
+    suggestions: { product: { [colorId]: "Azul" } } });
+  assert.equal(mlMerge.values["sku-product"][colorId], "Rojo", "Paris product-color override is opt-in and does not alter ML merge behavior");
+  const reanalysis = mergeVariantAttributes({ schema, dims: [colorId], selected: [selected[0]],
+    existing: merged.values, sources: merged.sources, suggestions: { product: { [colorId]: "Rojo" } },
+    parisOfficialColorIds: [colorId] });
+  assert.equal(reanalysis.values["sku-product"][colorId], "Rojo", "a later model result can update a prior reviewed AI suggestion");
+});
+
 test("optional AI context and request carry Paris leaf without changing Mercado Libre payloads", () => {
   const base = { channelAccountKey: "account-a", productKey: "product-a", sourceRevisionId: "revision-a",
     categoryId: "family-a", heroVersionId: "hero-a" };

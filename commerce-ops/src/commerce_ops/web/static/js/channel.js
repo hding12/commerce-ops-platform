@@ -1761,6 +1761,33 @@ export function attributeAllowsCustom(attr) {
     || attributeSemantic(attr.attribute_id) === "color";
 }
 
+/** Identify Paris' official Color field from schema metadata, never from its opaque ID. */
+export function isParisOfficialColorAttribute(attr) {
+  const name = String(attr?.name || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return ["color", "colour", "color principal", "main color", "main colour"].includes(name);
+}
+
+export function lockedVariantAttributeIds({ schema = [], dims = [], selected = [], values = {}, sources = {}, paris = false } = {}) {
+  const byId = new Map((Array.isArray(schema) ? schema : []).map((attr) => [attr.attribute_id, attr]));
+  const locked = {};
+  for (const item of Array.isArray(selected) ? selected : []) {
+    if (!item?.variant_key) continue;
+    const row = values[item.internal_sku] || {};
+    const sourceRow = sources[item.internal_sku] || {};
+    const attrs = [];
+    for (const id of Array.isArray(dims) ? dims : []) {
+      const attr = byId.get(id);
+      const refinableColor = (paris && isParisOfficialColorAttribute(attr) && sourceRow[id] === "product")
+        || (!paris && id === "COLOR" && sourceRow[id] === "product" && attr && attributeAllowsCustom(attr));
+      if (sourceRow[id] === "manual"
+          || (!refinableColor && sourceRow[id] !== "ai" && typeof row[id] === "string" && row[id].trim())) attrs.push(id);
+    }
+    if (attrs.length) locked[item.variant_key] = attrs;
+  }
+  return locked;
+}
+
 /** number_unit 是组合数值与单位的输入，不应被枚举下拉锁住。 */
 export function attributeUsesEditableText(attr) {
   return attributeAllowsCustom(attr)
@@ -2374,11 +2401,12 @@ export function prefillVariantAttributesFromDimensions({
 }
 
 export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {}, userProduct = false,
-  defaultedVariantAttributes = {} } = {}) {
+  defaultedVariantAttributes = {}, parisOfficialColorIds = [] } = {}) {
   const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const filled = [];
   const byId = new Map((Array.isArray(schema) ? schema : []).map((a) => [a.attribute_id, a]));
+  const replaceableParisColorIds = new Set(Array.isArray(parisOfficialColorIds) ? parisOfficialColorIds : []);
   for (const item of Array.isArray(selected) ? selected : []) {
     const key = item && item.variant_key;
     if (!key || !suggestions[key]) continue;
@@ -2388,9 +2416,12 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
       const isPolicyDefault = Array.isArray(defaultedVariantAttributes?.[key])
         && defaultedVariantAttributes[key].includes(id);
+      const canReplaceParisProductColor = sourceRow[id] === "product" && replaceableParisColorIds.has(id)
+        && isParisOfficialColorAttribute(attr);
       if (isPolicyDefault && typeof row[id] === "string" && row[id].trim()) continue;
       if (!attr || attr.read_only === true || !variationCapableAttrs([attr], userProduct).length || !value || sourceRow[id] === "manual"
           || (sourceRow[id] !== "ai" && (row[id] || "").trim()
+            && !canReplaceParisProductColor
             && !(id === "COLOR" && sourceRow[id] === "product" && attributeAllowsCustom(attr)))) continue;
       let acceptedValue = value;
       if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length) {
@@ -9473,23 +9504,9 @@ async function initPlanPage() {
   }
 
   function lockedVariantAttributeValues() {
-    const locked = {};
-    for (const item of Array.isArray(state.selected) ? state.selected : []) {
-      const sku = item.internal_sku;
-      const variantKey = item.variant_key;
-      if (!variantKey) continue;
-      const row = state.variationAttributes[sku] || {};
-      const sources = state.variationAttributeSources[sku] || {};
-      const attrs = [];
-      for (const id of state.variationDims) {
-        const attr = state.categorySchema.find((candidate) => candidate.attribute_id === id);
-        const refinableColor = id === "COLOR" && sources[id] === "product" && attr && attributeAllowsCustom(attr);
-        if (sources[id] === "manual"
-            || (!refinableColor && sources[id] !== "ai" && typeof row[id] === "string" && row[id].trim())) attrs.push(id);
-      }
-      if (attrs.length) locked[variantKey] = attrs;
-    }
-    return locked;
+    return lockedVariantAttributeIds({ schema: state.categorySchema, dims: state.variationDims,
+      selected: state.selected, values: state.variationAttributes, sources: state.variationAttributeSources,
+      paris: isParisTarget() });
   }
 
   function paintAttributeEvidence(host) {
@@ -9909,7 +9926,9 @@ async function initPlanPage() {
     }
     const result = mergeVariantAttributes({ schema: state.categorySchema, dims: state.variationDims,
       selected, existing: state.variationAttributes, sources: state.variationAttributeSources,
-      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct(), defaultedVariantAttributes });
+      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct(), defaultedVariantAttributes,
+      parisOfficialColorIds: isParisTarget() ? state.categorySchema.filter(isParisOfficialColorAttribute)
+        .map((attr) => attr.attribute_id) : [] });
     state.variationAttributes = result.values;
     state.variationAttributeSources = result.sources;
     state.optionalAi.unappliedVariant = unappliedVariantSuggestions({ schema: state.categorySchema,
