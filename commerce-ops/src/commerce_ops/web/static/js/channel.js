@@ -2054,7 +2054,7 @@ export function sizeGridRowProblemSkus(gridId, rows = {}, members = []) {
 }
 
 export function optionalAttributesRequest({
-  channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId = "", description = "",
+  channelAccountKey, productKey, sourceRevisionId, categoryId, parisCategoryId = "", heroVersionId = "", description = "",
   evidencePreviewId = "", approvedEvidenceIds = [], lockedAttributes = [], lockedVariantAttributes = {},
 } = {}) {
   const clean = (value) => typeof value === "string" ? value.trim() : "";
@@ -2067,6 +2067,7 @@ export function optionalAttributesRequest({
     product_key: clean(productKey),
     source_revision_id: clean(sourceRevisionId),
     category_id: clean(categoryId),
+    ...(clean(parisCategoryId) ? { paris_category_id: clean(parisCategoryId) } : {}),
     hero_version_id: clean(heroVersionId) || null,
     description: clean(description).slice(0, 12000) || null,
     ...(clean(evidencePreviewId) ? {
@@ -2076,6 +2077,33 @@ export function optionalAttributesRequest({
       locked_variant_attributes: variantLocks,
     } : {}),
   };
+}
+
+/** Clear optional AI values when Paris leaf scope changes, keeping operator and product values. */
+export function clearAiSourcedAttributeValues({
+  attributes = {}, attributeSources = {}, variationAttributes = {}, variationAttributeSources = {},
+} = {}) {
+  const nextAttributes = { ...(attributes || {}) };
+  const nextAttributeSources = { ...(attributeSources || {}) };
+  const clearRow = (values, sources) => {
+    for (const [id, source] of Object.entries(sources)) {
+      if (source !== "ai") continue;
+      delete values[id];
+      delete sources[id];
+    }
+  };
+  clearRow(nextAttributes, nextAttributeSources);
+  const nextVariationAttributes = Object.fromEntries(Object.entries(variationAttributes || {})
+    .map(([sku, row]) => [sku, { ...(row || {}) }]));
+  const nextVariationAttributeSources = Object.fromEntries(Object.entries(variationAttributeSources || {})
+    .map(([sku, row]) => [sku, { ...(row || {}) }]));
+  for (const [sku, sources] of Object.entries(nextVariationAttributeSources)) {
+    clearRow(nextVariationAttributes[sku] || (nextVariationAttributes[sku] = {}), sources);
+    if (!Object.keys(nextVariationAttributes[sku]).length) delete nextVariationAttributes[sku];
+    if (!Object.keys(sources).length) delete nextVariationAttributeSources[sku];
+  }
+  return { attributes: nextAttributes, attributeSources: nextAttributeSources,
+    variationAttributes: nextVariationAttributes, variationAttributeSources: nextVariationAttributeSources };
 }
 
 /** 将 AI 建议合并到现有属性：人工/确定性已有值、变体维度和值域外值一律保留/忽略。 */
@@ -2267,12 +2295,14 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
 }
 
 /** 属性辅助结果按真正合并成功的商品级与 SKU 级值分别汇总。 */
-export function optionalAttributeSummaryText({ source = "文本辅助", productCount = 0, variantCount = 0, pending = 0 } = {}) {
+export function optionalAttributeSummaryText({ source = "文本辅助", productCount = 0, variantCount = 0, pending = 0,
+  newSuggestion = false } = {}) {
   const product = Number.isInteger(productCount) && productCount > 0 ? productCount : 0;
   const variant = Number.isInteger(variantCount) && variantCount > 0 ? variantCount : 0;
   const waiting = Number.isInteger(pending) && pending > 0 ? pending : 0;
-  if (waiting > 0) return `${source}已填商品级属性 ${product} 项、SKU 规格属性 ${variant} 项，待补 ${waiting} 项（请复核）`;
-  if (product + variant > 0) return `${source}已填商品级属性 ${product} 项、SKU 规格属性 ${variant} 项（请核对）`;
+  const countLabel = newSuggestion ? "本次建议填入" : "已填";
+  if (waiting > 0) return `${source}${countLabel}商品级属性 ${product} 项、SKU 规格属性 ${variant} 项，待补 ${waiting} 项（请复核）`;
+  if (product + variant > 0) return `${source}${countLabel}商品级属性 ${product} 项、SKU 规格属性 ${variant} 项（请核对）`;
   return `${source}未找到可补充的属性建议。`;
 }
 
@@ -2338,8 +2368,12 @@ export function duplicateColorSkus(rows = {}, selected = []) {
   return new Set([...groups.values()].filter((group) => group.length > 1).flat());
 }
 
-export function optionalAttributesContext({ channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId } = {}) {
-  return [channelAccountKey, productKey, sourceRevisionId, categoryId, heroVersionId || ""]
+export function optionalAttributesContext({ channelAccountKey, productKey, sourceRevisionId, categoryId,
+  parisCategoryId, heroVersionId } = {}) {
+  const values = [channelAccountKey, productKey, sourceRevisionId, categoryId];
+  if (typeof parisCategoryId === "string" && parisCategoryId.trim()) values.push(parisCategoryId);
+  values.push(heroVersionId || "");
+  return values
     .map((value) => typeof value === "string" ? value : "")
     .join("\u001f");
 }
@@ -4854,11 +4888,26 @@ async function initPlanPage() {
     paintParisVariantAttributes();
     paintSteps();
     syncCategorySearchControls();
+    if (state.parisClassification && state.parisVariantStatus === "success"
+        && state.loadedCategoryId === state.category?.category_id && state.step === 2) {
+      void startOptionalAttributeAnalysis();
+    }
   }
 
   function selectParisClassification(categoryId) {
     const option = state.parisCategories.find((item) => item?.category_id === categoryId && item.is_selectable === true);
     if (!option) return;
+    const changed = state.parisClassification?.category_id !== option.category_id;
+    if (changed) {
+      const current = clearAiSourcedAttributeValues({ attributes: state.attributes,
+        attributeSources: state.attributeSources, variationAttributes: state.variationAttributes,
+        variationAttributeSources: state.variationAttributeSources });
+      state.attributes = current.attributes;
+      state.attributeSources = current.attributeSources;
+      state.variationAttributes = current.variationAttributes;
+      state.variationAttributeSources = current.variationAttributeSources;
+      invalidateOptionalAi();
+    }
     state.parisClassification = {
       category_id: option.category_id,
       name: typeof option.name === "string" ? option.name : "",
@@ -4869,6 +4918,8 @@ async function initPlanPage() {
     paintParisVariantAttributes();
     paintSteps();
     syncCategorySearchControls();
+    if (changed && state.step === 2 && state.loadedCategoryId === state.category?.category_id
+        && state.parisVariantStatus === "success") void startOptionalAttributeAnalysis();
   }
 
   function focusParisCategoryAssistance() {
@@ -8984,6 +9035,7 @@ async function initPlanPage() {
       productCount: state.optionalAi.filled || 0,
       variantCount: state.optionalAi.filledVariant || 0,
       pending,
+      newSuggestion: isParisTarget(),
     });
   }
 
@@ -9321,6 +9373,7 @@ async function initPlanPage() {
       productKey: state.targetProductKey || (state.planView && state.planView.product_key) || "",
       sourceRevisionId: state.targetRevision || (state.planView && state.planView.source_revision_id) || "",
       categoryId: state.category && state.category.category_id,
+      parisCategoryId: isParisTarget() ? state.parisClassification?.category_id : undefined,
       heroVersionId: state.heroRef,
     });
   }
@@ -9461,7 +9514,7 @@ async function initPlanPage() {
   }
 
   async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
-    if (isParisTarget() && (state.parisVariantStatus !== "success"
+    if (isParisTarget() && (!state.parisClassification?.category_id || state.parisVariantStatus !== "success"
         || state.loadedCategoryId !== state.category?.category_id)) return;
     if (!manual && hasCurrentCategoryPublishedSource()) return false;
     if (state.step !== 2) return false;
@@ -9543,6 +9596,7 @@ async function initPlanPage() {
           productKey: state.targetProductKey,
           sourceRevisionId: state.targetRevision,
           categoryId: state.category.category_id,
+          parisCategoryId: isParisTarget() ? state.parisClassification?.category_id : "",
           heroVersionId: state.heroRef,
           description: textResearch ? "" : description,
           evidencePreviewId: textResearch ? state.attributeEvidence.previewId : "",
