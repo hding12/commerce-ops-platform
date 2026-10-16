@@ -88,10 +88,10 @@ test("changing Paris leaf clears old AI values, preserves manual values, and inv
   const selector = source.slice(source.indexOf("  function selectParisClassification("),
     source.indexOf("\n  function focusParisCategoryAssistance()"));
   let analysisStarted = 0;
-  const selectParisClassification = new Function("state", "clearAiSourcedAttributeValues", "invalidateOptionalAi",
+  const selectParisClassification = new Function("state", "publishRecoveryContextChanged", "clearAiSourcedAttributeValues", "invalidateOptionalAi",
     "paintParisCategories", "paintCategoryAttributes", "$", "paintParisVariantAttributes", "paintSteps",
     "syncCategorySearchControls", "startOptionalAttributeAnalysis",
-    `${selector}; return selectParisClassification;`)(state, clearAiSourcedAttributeValues, invalidateOptionalAi,
+    `${selector}; return selectParisClassification;`)(state, (value) => { value.localRecoveryRestored = false; return true; }, clearAiSourcedAttributeValues, invalidateOptionalAi,
     () => {}, () => {}, () => ({}), () => {}, () => {}, () => {}, () => { analysisStarted += 1; });
 
   selectParisClassification("leaf-b");
@@ -215,4 +215,20 @@ test("browser recovery snapshot round-trips only editable publish fields and is 
   const fixedBundle = sanitizePublishRecoverySnapshot({ version: 1, selected: [{ sale_identity: "pack-a-v3", price: "30000", qty: "2", units: "3" }] });
   assert.equal(fixedBundle.selected[0].sale_identity, "pack-a-v3");
   assert.equal(fixedBundle.selected[0].internal_sku, "");
+});
+
+test("automatic AI stays suppressed while restoration applies and resumes after a user context change", async () => {
+  const { publishRecoveryBlocksAutomaticAi, publishRecoveryContextChanged, publishRecoveryMayPersist } = await loadChannelModule();
+  const restoring = { recoveryApplying: true, localRecoveryRestored: true };
+  assert.equal(publishRecoveryBlocksAutomaticAi(restoring), true);
+  assert.equal(publishRecoveryContextChanged(restoring), false);
+  assert.equal(restoring.localRecoveryRestored, true);
+  const restored = { recoveryApplying: false, localRecoveryRestored: true };
+  assert.equal(publishRecoveryBlocksAutomaticAi(restored), true);
+  assert.equal(publishRecoveryContextChanged(restored), true);
+  assert.equal(publishRecoveryBlocksAutomaticAi(restored), false);
+  const persistable = { mode: "new", hasPlan: false, confirmed: false, canWrite: true,
+    productLoaded: true, accountReady: true, revisionId: "revision-a" };
+  assert.equal(publishRecoveryMayPersist({ ...persistable, restoreSettled: false }), false);
+  assert.equal(publishRecoveryMayPersist({ ...persistable, restoreSettled: true }), true);
 });

@@ -247,6 +247,22 @@ export function publishRecoverySnapshotMatches(snapshot, identity = {}) {
     && safe.packagingVersion === (identity.packagingVersion ?? null));
 }
 
+export function publishRecoveryBlocksAutomaticAi(state = {}) {
+  return Boolean(state.recoveryApplying || state.localRecoveryRestored);
+}
+
+export function publishRecoveryContextChanged(state = {}) {
+  if (state.recoveryApplying) return false;
+  state.localRecoveryRestored = false;
+  return true;
+}
+
+export function publishRecoveryMayPersist({ restoreSettled = false, mode = "new", hasPlan = false,
+  confirmed = false, canWrite = false, productLoaded = false, accountReady = false, revisionId = "" } = {}) {
+  return restoreSettled && mode === "new" && !hasPlan && !confirmed && canWrite
+    && productLoaded && accountReady && Boolean(revisionId);
+}
+
 //: 冻结渠道 API 相对路径构造器（身份均经 encodeURIComponent 的受控相对路径）。
 export const CHANNEL_API = {
   overview: () => `/api/v1/channel/overview`,
@@ -4416,6 +4432,7 @@ async function initPlanPage() {
   let recoveryStatusNode = null;
   let recoveryCleared = false;
   let recoveryStaleBlocked = false;
+  let recoveryRestoreSettled = false;
 
   function setRecoveryStatus(message, { clearable = false } = {}) {
     if (!recoveryStatusNode) {
@@ -4473,9 +4490,10 @@ async function initPlanPage() {
   }
 
   function persistPublishRecovery() {
-    if (state.mode !== "new" || state.planView || state.planId || state.confirmed || !caps.canWrite
+    if (!publishRecoveryMayPersist({ restoreSettled: recoveryRestoreSettled, mode: state.mode,
+      hasPlan: Boolean(state.planView || state.planId), confirmed: state.confirmed, canWrite: caps.canWrite,
+      productLoaded: state.productLoaded, accountReady: state.accountCheckReady, revisionId: state.targetRevision })
         || state.recoveryApplying || recoveryCleared || recoveryStaleBlocked
-        || !state.productLoaded || !state.accountCheckReady || !state.targetRevision
         || !recoveryActor || !state.targetAccountKey || !state.targetProductKey) return false;
     const snapshot = recoverySnapshot();
     const key = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
@@ -4652,6 +4670,12 @@ async function initPlanPage() {
       setRecoveryStatus("浏览器本地草稿无法应用到当前资料，未恢复未验证字段。", { clearable: true });
       return false;
     } finally { state.recoveryApplying = false; }
+  }
+
+  async function restorePublishRecoverySettled() {
+    recoveryRestoreSettled = false;
+    try { return await restorePublishRecovery(); }
+    finally { recoveryRestoreSettled = true; }
   }
 
   let accountSelectionRequest = 0;
@@ -5193,6 +5217,7 @@ async function initPlanPage() {
     if (!candidate || !isOpaqueToken(candidate.category_id)) return;
     schedulePublishRecovery(true);
     const changed = state.category?.category_id !== candidate.category_id;
+    if (changed) publishRecoveryContextChanged(state);
     const request = ++parisFamilyRequest;
     if (changed) state.parisClassification = null;
     state.parisCategories = [];
@@ -5240,6 +5265,7 @@ async function initPlanPage() {
     if (!option) return;
     const changed = state.parisClassification?.category_id !== option.category_id;
     if (changed) {
+      publishRecoveryContextChanged(state);
       const current = clearAiSourcedAttributeValues({ attributes: state.attributes,
         attributeSources: state.attributeSources, variationAttributes: state.variationAttributes,
         variationAttributeSources: state.variationAttributeSources });
@@ -5615,7 +5641,7 @@ async function initPlanPage() {
   const parisAutoCategoryAttempts = new Set();
   function maybeAutoRecommendParisCategory() {
     if (!isParisTarget() || state.mode !== "new" || state.planView || state.category
-        || state.recoveryApplying || state.localRecoveryRestored
+        || publishRecoveryBlocksAutomaticAi(state)
         || !state.targetAccountKey || !state.targetProductKey || !state.targetRevision) return;
     const key = JSON.stringify([state.targetAccountKey, state.targetProductKey, state.targetRevision]);
     if (parisAutoCategoryAttempts.has(key)) return;
@@ -6346,6 +6372,7 @@ async function initPlanPage() {
     const packaging = state.packagings.find((item) => item.packaging_id === packagingId) || null;
     if (packagingId && !packaging) { setNotice("所选销售包装已停用或更新，请刷新页面后重选。", "editor"); return; }
     if ((packaging?.packaging_id || null) === state.packagingId) return;
+    publishRecoveryContextChanged(state);
     ++publishingContextRequest;
     // Packaging changes can replace the bound hero and therefore invalidate an
     // in-flight evidence preview; clear its busy state before navigation unlocks.
@@ -6372,6 +6399,7 @@ async function initPlanPage() {
     } else if (source) Promise.resolve(applyPublishedSource(source, productSelectionRequest, ++publishingContextRequest))
       .then(() => { refreshPackagingTextPreview(); void maybeAutoGenerateListingCopy(); }, refreshPackagingTextPreview);
     else void maybeAutoGenerateListingCopy();
+    if (state.step === 2 && state.categorySchema.length > 0) void startOptionalAttributeAnalysis();
     setNotice(packaging
       ? packaging.kind === "fixed_bundle"
         ? `已切换为固定组合（每套 ${packaging.units_per_sale} 件）：售价与图片预览已清空，请手工填写每套售价和销售套数。`
@@ -6382,6 +6410,7 @@ async function initPlanPage() {
 
   async function onAccountSelected(accountKey) {
     const requestId = ++accountSelectionRequest;
+    recoveryRestoreSettled = false;
     state.localRecoveryRestored = false;
     recoveryAttemptedFor = "";
     recoveryCleared = false;
@@ -6725,6 +6754,7 @@ async function initPlanPage() {
       return true;
     }
     const factsRequestId = ++productFactsSelectionRequest;
+    recoveryRestoreSettled = false;
     state.localRecoveryRestored = false;
     recoveryAttemptedFor = "";
     recoveryCleared = false;
@@ -7044,7 +7074,7 @@ async function initPlanPage() {
   }
 
   function maybeAutoGenerateListingCopy() {
-    if (state.recoveryApplying || state.localRecoveryRestored) return false;
+    if (publishRecoveryBlocksAutomaticAi(state)) return false;
     let context;
     try { context = listingCopyContextBody(); } catch { return false; }
     const contextKey = listingCopyContextKey(context);
@@ -9880,7 +9910,7 @@ async function initPlanPage() {
   }
 
   async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
-    if (!manual && (state.recoveryApplying || state.localRecoveryRestored)) return false;
+    if (!manual && publishRecoveryBlocksAutomaticAi(state)) return false;
     if (isParisTarget() && (!state.parisClassification?.category_id || state.parisVariantStatus !== "success"
         || state.loadedCategoryId !== state.category?.category_id)) return;
     if (!manual && hasCurrentCategoryPublishedSource()) return false;
@@ -10942,6 +10972,7 @@ async function initPlanPage() {
     const previousCategoryId = state.category ? state.category.category_id : "";
     const categoryChanged = previousCategoryId !== candidate.category_id;
     if (categoryChanged) {
+      publishRecoveryContextChanged(state);
       invalidateOptionalAi();
       state.sizeGrids = { context: "", status: "idle", grids: [], required: false, error: "" };
       state.variationAttributeCache = null;
@@ -11240,6 +11271,7 @@ async function initPlanPage() {
     }
     if (node.id === "plan-hero-select") {
       syncSelectionsFromContent();
+      publishRecoveryContextChanged(state);
       state.heroRef = node.value || "";
       paintMembersTable();
       invalidateOptionalAi();
@@ -11640,7 +11672,11 @@ async function initPlanPage() {
         return;
       }
       setNotice("");
-      if (!accountKey) { await onAccountSelected(""); return; }
+      if (!accountKey) {
+        try { await onAccountSelected(""); }
+        finally { recoveryRestoreSettled = true; }
+        return;
+      }
       try {
         const accountPromise = onAccountSelected(accountKey);
         const knownProduct = state.targetProductKey || (preselectProduct && isOpaqueToken(preselectProduct) ? preselectProduct : "");
@@ -11653,10 +11689,14 @@ async function initPlanPage() {
         if (state.productLoaded && !state.publishContextReady) {
           await loadPublishedContextForSelection(productSelectionRequest);
         }
-        await restoreSizeGuidanceRecovery();
-        await restorePublishRecovery();
+        try { await restoreSizeGuidanceRecovery(); }
+        finally { await restorePublishRecoverySettled(); }
       } catch (err) {
         alertError(alertNode, (err && err.message) || "账号数据加载失败");
+      } finally {
+        // Failed account/product reads are settled too; persist still requires
+        // fresh account, product, and revision facts below.
+        recoveryRestoreSettled = true;
       }
     };
     accountSelect.addEventListener("change", async () => loadSelectedAccount(accountSelect.value));
@@ -11669,12 +11709,16 @@ async function initPlanPage() {
       }
       setNotice("");
       const productKey = productSelect.value;
-      await onProductSelected(productKey);
-      if (state.accountCheckReady && state.productLoaded && !state.publishContextReady) {
-        await loadPublishedContextForSelection(productSelectionRequest);
+      try {
+        await onProductSelected(productKey);
+        if (state.accountCheckReady && state.productLoaded && !state.publishContextReady) {
+          await loadPublishedContextForSelection(productSelectionRequest);
+        }
+        try { await restoreSizeGuidanceRecovery(); }
+        finally { await restorePublishRecoverySettled(); }
+      } finally {
+        recoveryRestoreSettled = true;
       }
-      await restoreSizeGuidanceRecovery();
-      await restorePublishRecovery();
     });
     $("plan-change-product")?.addEventListener("click", async () => {
       const button = $("plan-change-product");
