@@ -2638,3 +2638,26 @@ assert.equal(parisFactValue(attr,'M'),'');
 """)
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_paris_recommendation_auto_starts_once_per_new_target(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    source = _src()
+    helper = source[source.index("  const parisAutoCategoryAttempts"):source.index("  function gotoStep(")]
+    script = tmp_path / "paris-auto-category.cjs"
+    script.write_text("const assert = require('node:assert/strict');\n" + """
+let paris=true, calls=0;
+const isParisTarget=()=>paris;
+const analyzeRecommendedCategory=()=>{calls++;};
+const state={mode:'new',planView:null,category:null,targetAccountKey:'A',targetProductKey:'P',targetRevision:'R'};
+""" + helper + """
+maybeAutoRecommendParisCategory(); maybeAutoRecommendParisCategory(); assert.equal(calls,1);
+state.targetRevision='R2'; maybeAutoRecommendParisCategory(); assert.equal(calls,2);
+state.category={category_id:'C'}; state.targetRevision='R3'; maybeAutoRecommendParisCategory(); assert.equal(calls,2);
+state.category=null; state.planView={}; maybeAutoRecommendParisCategory(); assert.equal(calls,2);
+state.planView=null; paris=false; maybeAutoRecommendParisCategory(); assert.equal(calls,2);
+""")
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

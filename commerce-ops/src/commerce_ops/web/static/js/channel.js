@@ -4880,7 +4880,7 @@ async function initPlanPage() {
       ? `当前商品家族：${state.category.name || "已选官方商品家族"}`
           : `当前已选类目：${state.category.name || state.category.category_id} · ${state.category.category_id}`)
         : isParisTarget()
-          ? "Paris 发布先搜索并选择商品家族，再选择其下官方可发布的具体类目。"
+          ? "系统将推荐 Paris 商品家族与具体类目，请核对后确认。"
           : "当前尚未选择类目。";
       currentSummary.classList.toggle("has-category", Boolean(state.category?.category_id));
     }
@@ -5091,6 +5091,16 @@ async function initPlanPage() {
     return Boolean(state.accountCheckLoading || state.productLoading || state.publishContextLoading);
   }
 
+  const parisAutoCategoryAttempts = new Set();
+  function maybeAutoRecommendParisCategory() {
+    if (!isParisTarget() || state.mode !== "new" || state.planView || state.category
+        || !state.targetAccountKey || !state.targetProductKey || !state.targetRevision) return;
+    const key = JSON.stringify([state.targetAccountKey, state.targetProductKey, state.targetRevision]);
+    if (parisAutoCategoryAttempts.has(key)) return;
+    parisAutoCategoryAttempts.add(key);
+    void analyzeRecommendedCategory();
+  }
+
   function gotoStep(step) {
     if (isAttributeAnalysisBusy() || isListingCopyBusy()) return;
     const previousStep = state.step;
@@ -5104,7 +5114,10 @@ async function initPlanPage() {
       if (state.categorySchema.length > 0) void startOptionalAttributeAnalysis();
     }
     paintSteps();
-    if (step === 2) void maybeAutoGenerateListingCopy();
+    if (step === 2) {
+      maybeAutoRecommendParisCategory();
+      void maybeAutoGenerateListingCopy();
+    }
     document.querySelector(".wizard-pane").scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
