@@ -160,7 +160,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const PUBLISH_RECOVERY_VERSION = 1;
 const PUBLISH_RECOVERY_SOURCE_ALLOWLIST = new Set([
   "product", "product_style", "default_brand", "product_code", "sku_code",
-  "published_listing", "packaging", "manual", "ai",
+  "published_listing", "packaging", "manual", "ai", "paris_policy_default",
 ]);
 const recoveryToken = (value) => typeof value === "string" && value.length <= 256 ? value : "";
 const recoveryText = (value, limit = 4000) => typeof value === "string" ? value.slice(0, limit) : "";
@@ -1829,6 +1829,7 @@ export const ATTRIBUTE_SOURCE_ZH = Object.freeze({
   sku_code: "SKU 编码",
   published_listing: "历史发布资料",
   packaging: "销售包装（自动确定）",
+  paris_policy_default: "已确认默认规则 · 请审核",
   manual: "人工修改",
   missing: "待补充",
 });
@@ -2187,7 +2188,7 @@ export function optionalAttributesRequest({
   };
 }
 
-/** Clear optional AI values when Paris leaf scope changes, keeping operator and product values. */
+/** Clear AI and Paris policy-default values when leaf scope changes, keeping operator/product facts. */
 export function clearAiSourcedAttributeValues({
   attributes = {}, attributeSources = {}, variationAttributes = {}, variationAttributeSources = {},
 } = {}) {
@@ -2195,7 +2196,7 @@ export function clearAiSourcedAttributeValues({
   const nextAttributeSources = { ...(attributeSources || {}) };
   const clearRow = (values, sources) => {
     for (const [id, source] of Object.entries(sources)) {
-      if (source !== "ai") continue;
+      if (source !== "ai" && source !== "paris_policy_default") continue;
       delete values[id];
       delete sources[id];
     }
@@ -2215,16 +2216,19 @@ export function clearAiSourcedAttributeValues({
 }
 
 /** 将 AI 建议合并到现有属性：人工/确定性已有值、变体维度和值域外值一律保留/忽略。 */
-export function mergeOptionalAttributes({ schema = [], existing = {}, sources = {}, suggestions = {} } = {}) {
+export function mergeOptionalAttributes({ schema = [], existing = {}, sources = {}, suggestions = {}, defaultedAttributes = [] } = {}) {
   const values = Object.assign({}, existing || {});
   const nextSources = Object.assign({}, sources || {});
   const filled = [];
+  const defaulted = new Set(Array.isArray(defaultedAttributes) ? defaultedAttributes : []);
   const byId = new Map((Array.isArray(schema) ? schema : []).map((item) => [item.attribute_id, item]));
   for (const [id, raw] of Object.entries(suggestions || {})) {
     const attr = byId.get(id);
     const value = typeof raw === "string" ? raw.trim() : "";
     if (!attr || attr.read_only === true || id === "BRAND"
         || attr.allow_variations || !value) continue;
+    const isPolicyDefault = defaulted.has(id);
+    if (isPolicyDefault && typeof values[id] === "string" && values[id].trim()) continue;
     let acceptedValue = value;
     if (!attributeAllowsCustom(attr) && Array.isArray(attr.domain) && attr.domain.length > 0) {
       acceptedValue = matchAttributeDomainValue(attr, value);
@@ -2233,7 +2237,7 @@ export function mergeOptionalAttributes({ schema = [], existing = {}, sources = 
     if (nextSources[id] !== "ai" && typeof values[id] === "string" && values[id].trim()) continue;
     if (nextSources[id] === "manual") continue;
     values[id] = acceptedValue;
-    nextSources[id] = "ai";
+    nextSources[id] = isPolicyDefault ? "paris_policy_default" : "ai";
     filled.push(id);
   }
   return { values, sources: nextSources, filled };
@@ -2369,7 +2373,8 @@ export function prefillVariantAttributesFromDimensions({
   return { values, sources: nextSources };
 }
 
-export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {}, userProduct = false } = {}) {
+export function mergeVariantAttributes({ schema = [], dims = [], selected = [], existing = {}, sources = {}, suggestions = {}, userProduct = false,
+  defaultedVariantAttributes = {} } = {}) {
   const values = Object.fromEntries(Object.entries(existing || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const nextSources = Object.fromEntries(Object.entries(sources || {}).map(([sku, row]) => [sku, Object.assign({}, row)]));
   const filled = [];
@@ -2381,6 +2386,9 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
     const sourceRow = nextSources[item.internal_sku] || (nextSources[item.internal_sku] = {});
     for (const id of Array.isArray(dims) ? dims : []) {
       const attr = byId.get(id); const value = typeof suggestions[key][id] === "string" ? suggestions[key][id].trim() : "";
+      const isPolicyDefault = Array.isArray(defaultedVariantAttributes?.[key])
+        && defaultedVariantAttributes[key].includes(id);
+      if (isPolicyDefault && typeof row[id] === "string" && row[id].trim()) continue;
       if (!attr || attr.read_only === true || !variationCapableAttrs([attr], userProduct).length || !value || sourceRow[id] === "manual"
           || (sourceRow[id] !== "ai" && (row[id] || "").trim()
             && !(id === "COLOR" && sourceRow[id] === "product" && attributeAllowsCustom(attr)))) continue;
@@ -2389,7 +2397,7 @@ export function mergeVariantAttributes({ schema = [], dims = [], selected = [], 
         acceptedValue = matchAttributeDomainValue(attr, value);
         if (!acceptedValue) continue;
       }
-      row[id] = acceptedValue; sourceRow[id] = "ai";
+      row[id] = acceptedValue; sourceRow[id] = isPolicyDefault ? "paris_policy_default" : "ai";
       filled.push({ sku: item.internal_sku, attributeId: id });
     }
   }
@@ -9397,6 +9405,7 @@ async function initPlanPage() {
       ? (state.attributeEvidence.mode === "bound_vision" ? "文本＋主图辅助建议" : "文本辅助建议")
       : "VLM 建议";
     const hasValue = typeof state.attributes[id] === "string" && state.attributes[id].trim();
+    if (token === "paris_policy_default" && hasValue) return ATTRIBUTE_SOURCE_ZH.paris_policy_default;
     if (token === "ai" && hasValue && state.optionalAi.reviewRequiredAttributes?.includes(id)) return aiAttributeReviewLabel(true);
     return token === "ai" && hasValue ? `来源：${aiLabel} · ${aiAttributeReviewLabel()}`
       : `来源：${ATTRIBUTE_SOURCE_ZH[token] || ATTRIBUTE_SOURCE_ZH.missing}`;
@@ -9874,7 +9883,7 @@ async function initPlanPage() {
     }
   }
 
-  function applyVariantAiSuggestions() {
+  function applyVariantAiSuggestions({ defaultedVariantAttributes = {} } = {}) {
     state.optionalAi.unfilledVariant = state.optionalAi.unfilledVariant || {};
     const selected = state.selected.length ? state.selected : state.options.filter((o) => {
       const node = [...document.querySelectorAll(".member-check")].find((item) => item.value === o.internal_sku);
@@ -9898,7 +9907,7 @@ async function initPlanPage() {
     }
     const result = mergeVariantAttributes({ schema: state.categorySchema, dims: state.variationDims,
       selected, existing: state.variationAttributes, sources: state.variationAttributeSources,
-      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct() });
+      suggestions: state.optionalAi.variantAttributes || {}, userProduct: isUserProduct(), defaultedVariantAttributes });
     state.variationAttributes = result.values;
     state.variationAttributeSources = result.sources;
     state.optionalAi.unappliedVariant = unappliedVariantSuggestions({ schema: state.categorySchema,
@@ -10019,6 +10028,7 @@ async function initPlanPage() {
         existing: state.attributes,
         sources: state.attributeSources,
         suggestions: data.attributes || data.optional_attributes || {},
+        defaultedAttributes: data.defaulted_attributes,
       });
       state.attributes = result.values;
       state.attributeSources = result.sources;
@@ -10037,7 +10047,7 @@ async function initPlanPage() {
         });
         state.variationAttributes = synced.values;
         state.variationAttributeSources = synced.sources;
-        if (sharedSource === "ai") for (const item of synced.applied) {
+        if (sharedSource === "ai" || sharedSource === "paris_policy_default") for (const item of synced.applied) {
           sharedVariantApplied.add(`${item.sku}\u0000${item.attributeId}`);
         }
         if (synced.conflicts.length) setNotice(
@@ -10058,7 +10068,7 @@ async function initPlanPage() {
         ? Object.fromEntries(Object.entries(data.review_required_variant_attributes).filter(([key, ids]) => typeof key === "string"
           && Array.isArray(ids)).map(([key, ids]) => [key, [...new Set(ids.filter((id) => typeof id === "string"
             && state.categorySchema.some((attr) => attr.attribute_id === id)))]]).filter(([, ids]) => ids.length)) : {};
-      const variantMerge = applyVariantAiSuggestions();
+      const variantMerge = applyVariantAiSuggestions({ defaultedVariantAttributes: data.defaulted_variant_attributes || {} });
       const filledVariantKeys = new Set(sharedVariantApplied);
       for (const item of variantMerge.applied) filledVariantKeys.add(`${item.sku}\u0000${item.attributeId}`);
       const filledVariant = filledVariantKeys.size;
@@ -10071,7 +10081,7 @@ async function initPlanPage() {
         const reason = rawUnfilled[attr.attribute_id];
         if (OPTIONAL_UNFILLED_ZH[reason]) unfilled[attr.attribute_id] = reason;
       }
-      const filledProduct = result.filled.filter((id) => state.attributeSources[id] === "ai"
+      const filledProduct = result.filled.filter((id) => ["ai", "paris_policy_default"].includes(state.attributeSources[id])
         && state.attributes[id] === result.values[id]);
       state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "",
         autoAttemptContext: state.optionalAi.autoAttemptContext || "", filled: filledProduct.length, filledVariant, unfilled,
@@ -10683,6 +10693,9 @@ async function initPlanPage() {
         el("small", {class:"hint muted", text:"尺码由右侧所选尺码表行确定"})]);
       if (state.variationAttributeSources[sku]?.[dim] === "ai" && typeof row[dim] === "string" && row[dim].trim()) holder.append(el("small", { class: "attr-source",
         text: aiAttributeReviewLabel(state.optionalAi.reviewRequiredVariantAttributes?.[member.variant_key]?.includes(dim)) }));
+      else if (state.variationAttributeSources[sku]?.[dim] === "paris_policy_default"
+          && typeof row[dim] === "string" && row[dim].trim()) holder.append(el("small", { class: "attr-source",
+        text: ATTRIBUTE_SOURCE_ZH.paris_policy_default }));
       return holder;
     }
     const domain = schema && variationValueKind(schema) === "official" ? schema.domain : null;
@@ -10732,6 +10745,9 @@ async function initPlanPage() {
       aiReviewLabel = el("small", { class: "attr-source",
         text: aiAttributeReviewLabel(state.optionalAi.reviewRequiredVariantAttributes?.[member.variant_key]?.includes(dim)) });
       holder.append(aiReviewLabel);
+    } else if (state.variationAttributeSources[sku]?.[dim] === "paris_policy_default" && current.trim()) {
+      sourceLabel = el("small", { class: "attr-source", text: ATTRIBUTE_SOURCE_ZH.paris_policy_default });
+      holder.append(sourceLabel);
     } else if (["product", "product_style"].includes(state.variationAttributeSources[sku]?.[dim]) && current.trim()) {
       sourceLabel = el("small", { class: "attr-source", text: `来源：${ATTRIBUTE_SOURCE_ZH[state.variationAttributeSources[sku][dim]]}` });
       holder.append(sourceLabel);

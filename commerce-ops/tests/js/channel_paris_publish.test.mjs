@@ -290,3 +290,76 @@ test("recovery repaints the saved wizard step even while background work is busy
   assert.match(source.slice(source.indexOf("state.step = saved.step;"), source.indexOf("setRecoveryStatus(\"已从此浏览器恢复")),
     /gotoStep\(state\.step, \{ restoring: true \}\)/);
 });
+
+test("Paris policy defaults keep provenance through merge, SKU sharing, UI label, recovery, and leaf invalidation", async () => {
+  const { ATTRIBUTE_SOURCE_ZH, mergeOptionalAttributes, mergeVariantAttributes,
+    mergeSharedAttributeToVariants, clearAiSourcedAttributeValues, sanitizePublishRecoverySnapshot } = await loadChannelModule();
+  assert.equal(ATTRIBUTE_SOURCE_ZH.paris_policy_default, "已确认默认规则 · 请审核");
+  assert.match(source, /defaultedAttributes:\s*data\.defaulted_attributes/);
+  assert.match(source, /applyVariantAiSuggestions\(\{\s*defaultedVariantAttributes:\s*data\.defaulted_variant_attributes/);
+  assert.match(source, /\["ai", "paris_policy_default"\]\.includes\(state\.attributeSources\[id\]\)/);
+
+  const product = mergeOptionalAttributes({
+    schema: [
+      { attribute_id: "MATERIAL", allow_variations: false, domain: ["Poliéster"] },
+      { attribute_id: "WASHABLE", allow_variations: false, domain: ["No", "Sí"] },
+      { attribute_id: "MANUAL", allow_variations: false },
+      { attribute_id: "EXISTING", allow_variations: false },
+      { attribute_id: "OLD_AI", allow_variations: false },
+    ],
+    existing: { MANUAL: "operador", EXISTING: "actual", OLD_AI: "ai anterior" },
+    sources: { MANUAL: "manual", EXISTING: "product", OLD_AI: "ai" },
+    suggestions: { MATERIAL: "Poliéster", WASHABLE: "No", MANUAL: "default", EXISTING: "reemplazo", OLD_AI: "default" },
+    defaultedAttributes: ["MATERIAL", "WASHABLE", "MANUAL", "EXISTING", "OLD_AI"],
+  });
+  assert.deepEqual(product.values, { MANUAL: "operador", EXISTING: "actual", OLD_AI: "ai anterior",
+    MATERIAL: "Poliéster", WASHABLE: "No" });
+  assert.deepEqual(product.sources, { MANUAL: "manual", EXISTING: "product",
+    OLD_AI: "ai", MATERIAL: "paris_policy_default", WASHABLE: "paris_policy_default" });
+  assert.deepEqual(product.filled, ["MATERIAL", "WASHABLE"]);
+
+  const selected = [{ internal_sku: "sku-a", variant_key: "red" }, { internal_sku: "sku-b", variant_key: "blue" },
+    { internal_sku: "sku-c", variant_key: "green" }];
+  const variant = mergeVariantAttributes({
+    schema: [{ attribute_id: "COLOR", allow_variations: true, domain: ["Rojo", "Azul"] }], dims: ["COLOR"], selected,
+    existing: { "sku-a": { COLOR: "manual-color" }, "sku-b": { COLOR: "Azul" }, "sku-c": { COLOR: "Rojo anterior" } },
+    sources: { "sku-a": { COLOR: "manual" }, "sku-b": { COLOR: "product" }, "sku-c": { COLOR: "ai" } },
+    suggestions: { red: { COLOR: "Rojo" }, blue: { COLOR: "Azul" }, green: { COLOR: "Rojo" } },
+    defaultedVariantAttributes: { red: ["COLOR"], blue: ["COLOR"], green: ["COLOR"] },
+  });
+  assert.deepEqual(variant.values, { "sku-a": { COLOR: "manual-color" }, "sku-b": { COLOR: "Azul" },
+    "sku-c": { COLOR: "Rojo anterior" } });
+  assert.deepEqual(variant.sources, { "sku-a": { COLOR: "manual" }, "sku-b": { COLOR: "product" }, "sku-c": { COLOR: "ai" } });
+  const filledVariant = mergeVariantAttributes({
+    schema: [{ attribute_id: "COLOR", allow_variations: true, domain: ["Rojo"] }], dims: ["COLOR"],
+    selected: [selected[0]], suggestions: { red: { COLOR: "Rojo" } },
+    defaultedVariantAttributes: { red: ["COLOR"] },
+  });
+  assert.equal(filledVariant.values["sku-a"].COLOR, "Rojo");
+  assert.equal(filledVariant.sources["sku-a"].COLOR, "paris_policy_default");
+  assert.deepEqual(filledVariant.filled, [{ sku: "sku-a", attributeId: "COLOR" }]);
+  const shared = mergeSharedAttributeToVariants({ attributeId: "MATERIAL", value: "Poliéster",
+    source: "paris_policy_default", selected: [selected[0]] });
+  assert.equal(shared.values["sku-a"].MATERIAL, "Poliéster");
+  assert.equal(shared.sources["sku-a"].MATERIAL, "paris_policy_default");
+
+  const snapshot = sanitizePublishRecoverySnapshot({ version: 1,
+    accountKey: "account-a", productKey: "product-a", revisionId: "revision-a",
+    categoryAttributes: { MATERIAL: "Poliéster" }, attributeSources: { MATERIAL: "paris_policy_default" },
+    variationAttributes: { "sku-a": { COLOR: "Rojo" } },
+    variationAttributeSources: { "sku-a": { COLOR: "paris_policy_default" } },
+  });
+  assert.equal(snapshot.attributeSources.MATERIAL, "paris_policy_default");
+  assert.equal(snapshot.variationAttributeSources["sku-a"].COLOR, "paris_policy_default");
+
+  const cleared = clearAiSourcedAttributeValues({
+    attributes: { MATERIAL: "Poliéster", HUMAN: "preserve" },
+    attributeSources: { MATERIAL: "paris_policy_default", HUMAN: "manual" },
+    variationAttributes: { "sku-a": { COLOR: "Rojo", SIZE: "M" } },
+    variationAttributeSources: { "sku-a": { COLOR: "paris_policy_default", SIZE: "manual" } },
+  });
+  assert.deepEqual(cleared.attributes, { HUMAN: "preserve" });
+  assert.deepEqual(cleared.attributeSources, { HUMAN: "manual" });
+  assert.deepEqual(cleared.variationAttributes, { "sku-a": { SIZE: "M" } });
+  assert.deepEqual(cleared.variationAttributeSources, { "sku-a": { SIZE: "manual" } });
+});
