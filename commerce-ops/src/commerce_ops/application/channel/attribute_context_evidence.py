@@ -146,13 +146,10 @@ def build_attribute_context_evidence(
                                     measurement_value, measurement_targets))
     # `one_size` and its display aliases describe a size placeholder, not an age/letter size.
     # Keep the normalization variant-scoped and reviewable; finite schemas must contain Única.
-    has_size_target = any(
-        getattr(item, "attribute_id", None) == "SIZE"
-        and getattr(item, "allow_variations", False)
-        and not getattr(item, "read_only", False)
-        and _size_placeholder_target_allowed(item)
-        for item in variant_attributes
-    )
+    size_attribute_ids = tuple(sorted(
+        attribute_id for attribute_id, item in variant_eligible.items()
+        if _is_size_axis_attribute(item) and _size_placeholder_target_allowed(item)
+    ))
     if variant_rows:
         for variant in variant_rows:
             variant_key = variant["variant_key"]
@@ -170,14 +167,16 @@ def build_attribute_context_evidence(
                     if value is not None:
                         sources.append(("variant_dimension", f"dimensions.{field.casefold()}",
                                         "variant", variant_key, value, scoped_targets))
-            if not has_size_target or not isinstance(dimensions, Mapping):
+            if not size_attribute_ids or not isinstance(dimensions, Mapping):
                 continue
             raw_size = next((value for field, value in dimensions.items()
                              if isinstance(field, str) and field.casefold() == "size"), None)
             if _normalized_size_placeholder(raw_size) not in _SIZE_PLACEHOLDERS:
                 continue
             sources.append(("variant_size_placeholder", "dimensions.size", "variant",
-                            variant_key, "Única", (("SIZE", "variant", variant_key),)))
+                            variant_key, "Única",
+                            tuple((attribute_id, "variant", variant_key)
+                                  for attribute_id in size_attribute_ids)))
     result = []
     for source_type, field, source_scope, variant_key, value, source_targets in sources:
         packed = json.dumps(
@@ -249,6 +248,18 @@ def _size_placeholder_target_allowed(attribute: object) -> bool:
     if domain is None:
         return value_type == "string" and bool(getattr(attribute, "allow_custom_value", False))
     return any(isinstance(value, str) and value == "Única" for value in domain)
+
+
+def _is_size_axis_attribute(attribute: object) -> bool:
+    """Recognize exact size-axis labels while retaining legacy ML ``SIZE`` schemas."""
+    attribute_id = getattr(attribute, "attribute_id", None)
+    name = getattr(attribute, "name", None)
+    normalized_name = _normalized_size_placeholder(name)
+    if normalized_name in {"size", "talla"}:
+        return True
+    # Older ML schemas/tests expose SIZE without a display name. A supplied label
+    # takes precedence so unrelated names such as "Talla Maleta" never qualify.
+    return attribute_id == "SIZE" and name is None
 
 
 def _safe_context_value(value: object) -> str | None:

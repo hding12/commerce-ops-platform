@@ -187,6 +187,39 @@ def test_one_size_placeholder_context_is_exact_variant_scoped_and_domain_checked
     assert not any(ref.source_type == "variant_size_placeholder" for ref in enum_refs)
 
 
+def test_paris_uuid_size_axes_receive_exact_variant_scoped_placeholder_targets():
+    talla_id = "7bb60a8d-3c51-4bf8-9e57-1f99ab257a00"
+    size_id = "9a722856-c0bd-4958-b4b8-b6a28ebce37e"
+    paris_size_axes = (
+        CategoryAttribute(talla_id, name="Talla", value_type="list", allow_variations=True,
+                          domain=("S", "M", "Única")),
+        CategoryAttribute(size_id, name="Size", value_type="enum", allow_variations=True,
+                          domain=("XS", "M", "Única")),
+        CategoryAttribute("60e6bb32-43d4-4e02-bbaa-0d5b47a5e108", name="Talla Maleta",
+                          value_type="list", allow_variations=False,
+                          domain=("S", "M", "Única")),
+    )
+    context = {"product": {"product_name": "Camiseta"}, "variants": [
+        {"variant_key": "v-one", "dimensions": {"size": "one_size"}},
+        {"variant_key": "v-alias", "dimensions": {"size": "Talla única"}},
+        {"variant_key": "v-medium", "dimensions": {"size": "M"}},
+    ]}
+
+    refs = build_attribute_context_evidence(
+        context, product_key="p-1", revision="rev-2", category_id="family-1",
+        issued_at=100, secret=b"synthetic-test-key", product_attributes=(),
+        variant_attributes=paris_size_axes,
+    )
+    size_refs = [ref for ref in refs if ref.source_type == "variant_size_placeholder"]
+
+    assert {(ref.source_variant_key, ref.value, ref.eligible_targets) for ref in size_refs} == {
+        ("v-one", "Única", ((talla_id, "variant", "v-one"),
+                              (size_id, "variant", "v-one"))),
+        ("v-alias", "Única", ((talla_id, "variant", "v-alias"),
+                                (size_id, "variant", "v-alias"))),
+    }
+
+
 def test_size_placeholder_aliases_are_not_misclassified_as_direct_factual_claims():
     from commerce_ops.application.channel.attribute_evidence import build_evidence_preview
 
