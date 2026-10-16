@@ -232,3 +232,61 @@ test("automatic AI stays suppressed while restoration applies and resumes after 
   assert.equal(publishRecoveryMayPersist({ ...persistable, restoreSettled: false }), false);
   assert.equal(publishRecoveryMayPersist({ ...persistable, restoreSettled: true }), true);
 });
+
+test("recovery repaints the saved wizard step even while background work is busy", async () => {
+  const start = source.indexOf("  function paintSteps() {");
+  const end = source.indexOf("\n  function wizardHint()", start);
+  assert.ok(start >= 0 && end > start, "actual paintSteps implementation is present");
+  const paintSteps = new Function("state", "WIZARD_STEPS", "document", "$", "caps",
+    "isAttributeAnalysisBusy", "isListingCopyBusy", "wizardHint", "syncAttributeAnalysisBusy",
+    `${source.slice(start, end)}; return paintSteps;`);
+  const gotoStart = source.indexOf("  function gotoStep(step, { restoring = false } = {}) {");
+  const gotoEnd = source.indexOf("\n  function bindStepNav()", gotoStart);
+  assert.ok(gotoStart >= 0 && gotoEnd > gotoStart, "actual gotoStep implementation is present");
+
+  const makeNode = (step = "") => ({
+    dataset: step ? { wizardPane: String(step) } : {}, attributes: {}, classList: { toggle() {} },
+    hidden: false, disabled: false, textContent: "", value: "",
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    scrollIntoView() {},
+  });
+  const steps = [1, 2, 3, 4].map((step) => ({ step, title: `step ${step}` }));
+  const panes = [1, 2, 3, 4].map(makeNode);
+  const stepNodes = new Map(steps.map(({ step }) => [step, makeNode()]));
+  const prev = makeNode(), next = makeNode(), hint = makeNode();
+  const documentStub = {
+    querySelector(selector) {
+      const stepMatch = selector.match(/data-wizard-step="(\d+)"/);
+      if (stepMatch) return stepNodes.get(Number(stepMatch[1]));
+      if (selector === ".wizard-pane") return panes[0];
+      return null;
+    },
+    querySelectorAll(selector) { return selector === ".wizard-pane" ? panes : []; },
+  };
+  const $ = (id) => ({ "wizard-prev": prev, "wizard-next": next, "wizard-hint": hint })[id] || makeNode();
+  const state = { step: 1, categorySchema: [], category: { category_id: "family-a" },
+    localRecoveryRestored: true, recoveryApplying: false };
+  const busy = () => true;
+  const paint = paintSteps(state, steps, documentStub, $, { canWrite: true }, busy, busy,
+    () => "hint", () => {});
+  let paintedContent = 0, scheduled = 0;
+  const gotoStep = new Function("state", "isAttributeAnalysisBusy", "isListingCopyBusy",
+    "suspendOptionalAi", "syncStep3Rows", "paintStep4", "ensureContentPainted", "startOptionalAttributeAnalysis",
+    "schedulePublishRecovery", "paintSteps", "maybeAutoRecommendParisCategory", "maybeAutoGenerateListingCopy", "document",
+    `${source.slice(gotoStart, gotoEnd)}; return gotoStep;`)(state, busy, busy, () => {}, () => {}, () => {},
+      () => { paintedContent++; }, () => {}, () => { scheduled++; }, paint, () => {}, () => {}, documentStub);
+
+  gotoStep(2); // Unforced navigation remains guarded while a busy indicator is active.
+  assert.equal(state.step, 1);
+  assert.equal(panes[0].hidden, false);
+  gotoStep(2, { restoring: true });
+  assert.equal(state.step, 2);
+  assert.equal(panes[0].hidden, true);
+  assert.equal(panes[1].hidden, false);
+  assert.equal(paintedContent, 1);
+  assert.equal(scheduled, 1);
+  assert.equal(next.disabled, true, "restored pane remains safely locked until background work settles");
+  assert.match(source.slice(source.indexOf("state.step = saved.step;"), source.indexOf("setRecoveryStatus(\"已从此浏览器恢复")),
+    /gotoStep\(state\.step, \{ restoring: true \}\)/);
+});

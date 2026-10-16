@@ -4663,7 +4663,9 @@ async function initPlanPage() {
       }
       paintContent();
       paintCategoryAttributes($("category-attributes"));
-      gotoStep(state.step);
+      // 恢复应用的是已保存的视图，不是一次用户导航。类目/AI/文案请求若仍在收尾，
+      // 普通 gotoStep 会因 busy guard 静默返回，导致 state.step 已恢复但页面仍显示第 1 步。
+      gotoStep(state.step, { restoring: true });
       setRecoveryStatus("已从此浏览器恢复未提交的填写内容；权限、商品与类目资料已重新读取。", { clearable: true });
       return true;
     } catch {
@@ -5649,8 +5651,8 @@ async function initPlanPage() {
     void analyzeRecommendedCategory();
   }
 
-  function gotoStep(step) {
-    if (isAttributeAnalysisBusy() || isListingCopyBusy()) return;
+  function gotoStep(step, { restoring = false } = {}) {
+    if (!restoring && (isAttributeAnalysisBusy() || isListingCopyBusy())) return;
     const previousStep = state.step;
     state.step = step;
     if (previousStep === 2 && step !== 2) suspendOptionalAi();
