@@ -47,6 +47,8 @@ from commerce_ops.application.channel.adapter import (
     AttributeSchemaResult,
     CategoryAttribute,
     CategoryAttributeValueLabel,
+    CategoryTreeNode,
+    CategoryTreeResult,
 )
 from commerce_ops.application.channel.optional_attributes import (
     MAX_ATTRIBUTE_VALUE,
@@ -173,12 +175,23 @@ class FakeCatalog:
         category_id: str = "MLC1051",
         result: object | None = None,
         error: Exception | None = None,
+        tree_result: CategoryTreeResult | None = None,
     ) -> None:
         self.attributes = attributes if attributes is not None else _catalog_attributes()
         self.category_id = category_id
         self.result = result
         self.error = error
         self.calls: list[tuple[Any, str]] = []
+        self.tree_result = tree_result
+        self.tree_calls: list[tuple[Any, str]] = []
+
+    def category_tree(self, account: object, family_id: str) -> CategoryTreeResult:
+        self.tree_calls.append((account, family_id))
+        if self.tree_result is not None:
+            return self.tree_result
+        return CategoryTreeResult(family_id, (
+            CategoryTreeNode("LEAF-1", "Accesorios", "Moda > Accesorios", True),
+        ))
 
     def attribute_schema(self, account: object, category_id: str) -> Any:
         self.calls.append((account, category_id))
@@ -250,6 +263,7 @@ class Harness:
         provider_error: Exception | None = None,
         catalog: object | None = None,
         inputs: object | None = None,
+        profile: ProfileSnapshot | None = None,
     ) -> None:
         self.provider = RecordingProvider(raw_text=raw_text, error=provider_error)
         self.catalog = catalog if catalog is not None else FakeCatalog()
@@ -267,14 +281,15 @@ class Harness:
 
         self.service = ChannelOptionalAttributeService(
             ai=AiService(provider=self.provider),
-            profile=_profile(),
+            profile=profile or _profile(),
             catalog=self.catalog,
             inputs=self.inputs,
             run_id_factory=run_id_factory,
             clock=clock,
         )
 
-    def suggest(self, **overrides: object) -> OptionalAttributeSuggestion:
+    def suggest(self, *, account: ChannelAccount | None = None,
+                **overrides: object) -> OptionalAttributeSuggestion:
         params: dict[str, object] = {
             "product_key": "calzas-rojas",
             "source_revision_id": "rev-2",
@@ -282,7 +297,7 @@ class Harness:
         }
         params.update(overrides)
         return self.service.suggest(
-            _account(),
+            account or _account(),
             _ctx(Capability.READ, Capability.AI_INVOKE),
             **params,  # type: ignore[arg-type]
         )
@@ -328,7 +343,6 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
         "hero_version_id": "hv-ready-2",
     }]
     assert harness.catalog.calls[0][1] == "MLC1051"
-
     context = request.context
     assert context["description"] == "Tela liviana para verano"
     assert context["product"]["facts"] == [{"field": "material", "value": "Algodón"}]
@@ -359,6 +373,56 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert _REQUIRED not in serialized and context["variant_attributes"][0]["attributes"][0]["attribute_id"] == _VARIATION
     assert "acct-ml-001" not in serialized and "cred-ml-primary" not in serialized
     assert "credential_ref" not in serialized and "config_profile" not in serialized
+
+
+def test_paris_leaf_is_verified_and_added_to_model_context(monkeypatch) -> None:
+    tree = CategoryTreeResult("MLC1051", (
+        CategoryTreeNode("LEAF-1", "Accesorios", "Moda > Accesorios", True),
+    ))
+    catalog = FakeCatalog(tree_result=tree)
+    harness = Harness(catalog=catalog, inputs=FakeInputs(_snapshot(media=())), profile=_profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    ))
+    observed: list[dict[str, Any]] = []
+
+    def capture(self, context, media, product_candidates, variant_candidates, **kwargs):
+        observed.append(context)
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+                "variant_attributes": [], "conflicts": []}
+
+    monkeypatch.setattr(ChannelOptionalAttributeService, "_run_paris_advisory", capture)
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = harness.service.preview_evidence(account, context, "calzas-rojas", "rev-2", "MLC1051")
+    harness.service.suggest(
+        account, context, product_key="calzas-rojas", source_revision_id="rev-2",
+        category_id="MLC1051", paris_category_id="LEAF-1",
+        evidence_preview_id=preview["evidence_preview_id"], approved_evidence_ids=(),
+    )
+
+    assert catalog.tree_calls[0][1] == "MLC1051"
+    assert observed[0]["paris_category_context"] == {
+        "family_id": "MLC1051",
+        "selected_leaf": {"category_id": "LEAF-1", "name": "Accesorios",
+                          "official_path": "Moda > Accesorios"},
+    }
+
+
+@pytest.mark.parametrize("tree,leaf,reason", [
+    (CategoryTreeResult("MLC9999", (CategoryTreeNode(
+        "LEAF-1", "Accesorios", "Moda > Accesorios", True),)), "LEAF-1", "category_mismatch"),
+    (CategoryTreeResult("MLC1051", (CategoryTreeNode(
+        "LEAF-1", "Accesorios", "Moda > Accesorios", False),)), "LEAF-1", "leaf_mismatch"),
+    (CategoryTreeResult("MLC1051", (CategoryTreeNode(
+        "LEAF-1", "Accesorios", "Moda > Accesorios", True),)), "OTHER", "leaf_mismatch"),
+])
+def test_paris_leaf_requires_matching_selectable_official_tree(tree, leaf, reason):
+    harness = Harness(catalog=FakeCatalog(tree_result=tree))
+    with pytest.raises((InvalidArgumentError, InvalidStateError)) as exc:
+        harness.suggest(account=_account(channel=Channel.PARIS), paris_category_id=leaf)
+    assert exc.value.details.get("reason") == reason
+    assert not harness.provider.calls
 
 
 @pytest.mark.parametrize(

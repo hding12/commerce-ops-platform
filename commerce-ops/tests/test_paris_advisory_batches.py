@@ -156,6 +156,21 @@ def test_variant_batches_keep_only_related_skus_and_preserve_other_context():
     assert all(batch["product_context"] == context["product_context"] for batch in batches)
 
 
+def test_paris_category_context_survives_every_target_batch():
+    context = _context()
+    context["paris_category_context"] = {
+        "family_id": "family-1",
+        "selected_leaf": {"category_id": "leaf-1", "name": "Textil",
+                          "official_path": "Hogar > Textil"},
+    }
+
+    batches = partition_paris_advisory_context(context)
+
+    assert len(batches) > 1
+    assert all(batch["paris_category_context"] == context["paris_category_context"]
+               for batch in batches)
+
+
 def test_partition_does_not_mutate_input_and_preserves_original_context():
     context = _context()
     before = deepcopy(context)

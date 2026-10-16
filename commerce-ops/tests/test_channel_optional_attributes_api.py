@@ -81,9 +81,9 @@ def _empty(*args: Any, **kwargs: Any) -> Sequence[Any]:
     return ()
 
 
-def _account() -> ChannelAccount:
+def _account(channel: Channel = Channel.MERCADO_LIBRE) -> ChannelAccount:
     return ChannelAccount(
-        channel=Channel.MERCADO_LIBRE,
+        channel=channel,
         channel_account_key=ACCOUNT,
         display_name="Cuenta Demo",
         credential_ref="cred-ml-primary",
@@ -96,12 +96,13 @@ def _account() -> ChannelAccount:
 class FakeQuery:
     """结构 conform ``ChannelQueryProtocol``（只实现 ``get_account``）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, channel: Channel = Channel.MERCADO_LIBRE) -> None:
         self.account_calls: list[str] = []
+        self.channel = channel
 
     def get_account(self, context: object, channel_account_key: object) -> ChannelAccount:
         self.account_calls.append(str(channel_account_key))
-        return _account()
+        return _account(self.channel)
 
     list_accounts = _unused
     get_plan = _unused
@@ -224,8 +225,9 @@ _NOT_CONFIGURED: Any = object()
 
 
 class Harness:
-    def __init__(self, *, optional: Any = _NOT_CONFIGURED) -> None:
-        self.query = FakeQuery()
+    def __init__(self, *, optional: Any = _NOT_CONFIGURED,
+                 channel: Channel = Channel.MERCADO_LIBRE) -> None:
+        self.query = FakeQuery(channel)
         self.commands = FakeCommands()
         self.optional = FakeOptionalAttributes() if optional is _NOT_CONFIGURED else optional
         self.app = create_app(
@@ -573,6 +575,30 @@ def test_evidence_approval_passes_only_ids_and_locks():
     assert response.status_code == 200, response.text
     assert fake.calls[0]["approved_evidence_ids"] == ["e-1"]
     assert fake.calls[0]["locked_variant_attributes"] == {"v-1": ["COLOR"]}
+
+
+def test_paris_leaf_is_optional_compatible_and_forwarded_only_when_supplied():
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake, channel=Channel.PARIS)
+    with harness.client("bob") as client:
+        response = client.post(_URL, json=_body(paris_category_id="LEAF-1"),
+                               headers=harness.headers("bob"))
+        omitted = client.post(_URL, json=_body(), headers=harness.headers("bob"))
+    assert response.status_code == 200, response.text
+    assert fake.calls[0]["paris_category_id"] == "LEAF-1"
+    assert omitted.status_code == 200, omitted.text
+    assert "paris_category_id" not in fake.calls[1]
+
+
+def test_paris_leaf_is_rejected_for_non_paris_account():
+    fake = FakeEvidenceAttributes()
+    harness = Harness(optional=fake)
+    with harness.client("bob") as client:
+        response = client.post(_URL, json=_body(paris_category_id="LEAF-1"),
+                               headers=harness.headers("bob"))
+    assert response.status_code == 400, response.text
+    _error(response, code="invalid_argument", reason="unsupported_channel")
+    assert not fake.calls
 
 
 @pytest.mark.parametrize("extra", [{"claims": [{"value": "secret"}]},

@@ -67,6 +67,7 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryTreeResult,
 )
 from commerce_ops.application.contracts import Capability, ExecutionContext
 from commerce_ops.application.contracts.errors import (
@@ -1132,6 +1133,7 @@ class ChannelOptionalAttributeService:
     def suggest(
         self, account: ChannelAccount, context: ExecutionContext, *,
         product_key: object, source_revision_id: object, category_id: object,
+        paris_category_id: object = None,
         hero_version_id: object = None, description: object = None,
         evidence_preview_id: object = None, approved_evidence_ids: object = (),
         locked_attributes: object = (), locked_variant_attributes: object = None,
@@ -1143,6 +1145,28 @@ class ChannelOptionalAttributeService:
         key = clean_identity_token(product_key, field="product_key")
         revision = clean_identity_token(source_revision_id, field="source_revision_id")
         category = clean_identity_token(category_id, field="category_id")
+        paris_leaf = clean_optional_identity_token(paris_category_id, field="paris_category_id")
+        paris_category_context: dict[str, Any] | None = None
+        if paris_leaf is not None:
+            if account.channel is not Channel.PARIS:
+                raise _invalid("paris_category_id", "unsupported_channel",
+                               "a Paris leaf category can only be used with a Paris account")
+            category_tree = getattr(self._catalog, "category_tree", None)
+            if not callable(category_tree):
+                raise _state("catalog", "unsupported", "Paris category tree queries are not configured")
+            tree = self._call(category_tree, account, category, field="catalog")
+            if not isinstance(tree, CategoryTreeResult) or tree.family_id != category:
+                raise _state("catalog", "category_mismatch", "the Paris category tree does not match the selected family")
+            leaf = next((item for item in tree.categories if item.category_id == paris_leaf), None)
+            if (leaf is None or leaf.is_selectable is not True or not isinstance(leaf.path, str)
+                    or not leaf.path.strip() or len(leaf.path) > 2000):
+                raise _invalid("paris_category_id", "leaf_mismatch",
+                               "the selected Paris category is not a selectable leaf in this family")
+            paris_category_context = {
+                "family_id": tree.family_id,
+                "selected_leaf": {"category_id": leaf.category_id, "name": leaf.name,
+                                  "official_path": leaf.path},
+            }
         hero_ref = clean_optional_identity_token(hero_version_id, field="hero_version_id")
         user_description = clean_optional_free_text(
             description, field="description", max_length=MAX_DESCRIPTION)
@@ -1151,6 +1175,7 @@ class ChannelOptionalAttributeService:
             return self._suggest_text(
                 account, context, product_key=key, source_revision_id=revision,
                 category_id=category, evidence_preview_id=evidence_preview_id,
+                paris_category_context=paris_category_context,
                 approved_evidence_ids=approved_evidence_ids,
                 locked_attributes=locked_attributes,
                 locked_variant_attributes=locked_variant_attributes,
@@ -1179,6 +1204,8 @@ class ChannelOptionalAttributeService:
         variant_candidates = _variant_candidates(schema, category)
         variant_keys = _variant_keys(snapshot.context) if variant_candidates else ()
         run_context = dict(snapshot.context)
+        if paris_category_context is not None:
+            run_context["paris_category_context"] = paris_category_context
         run_context["attributes"] = [
             {"attribute_id": item.attribute_id,
              "domain": list(item.domain) if item.domain is not None else None}
@@ -1704,6 +1731,7 @@ class ChannelOptionalAttributeService:
         locked_variant_attributes: object,
         bound_vision: bool = False, hero_version_id: str | None = None,
         description: str | None = None,
+        paris_category_context: Mapping[str, Any] | None = None,
     ) -> OptionalAttributeSuggestion:
         issued_at = self._evidence_preview_issued_at(evidence_preview_id)
         if isinstance(locked_attributes, (str, bytes)) or not isinstance(locked_attributes, Sequence) \
@@ -1893,6 +1921,8 @@ class ChannelOptionalAttributeService:
                 "model_id": None,
             } for claim in model_claims],
         }
+        if paris_category_context is not None:
+            run_context["paris_category_context"] = dict(paris_category_context)
         if bound_vision:
             run_context.update({"product": bound_context.get("product", {}),
                                 "variants": bound_context.get("variants", []),

@@ -1011,6 +1011,9 @@ def test_paris_current_attribute_semantic_enum_mapping_is_medium_and_reviewable(
     assert "medium 待确认映射" in PARIS_COMPLETE_ADVISORY_PROMPT
     assert "品牌/商标、标识/编码、认证/证书、产地、尺码" in PARIS_COMPLETE_ADVISORY_PROMPT
     assert "不表示已确认事实" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "paris_category_context" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "最合理的官方选项供人审核" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "不得只取最大值或只留一个组成" in PARIS_COMPLETE_ADVISORY_PROMPT
 
 
 def test_paris_current_attribute_semantic_enum_mapping_rejects_high_confidence():

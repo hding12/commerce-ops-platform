@@ -645,6 +645,7 @@ class _OptionalAttributesBody(_StrictBody):
     product_key: _Opaque
     source_revision_id: _Opaque
     category_id: _Opaque
+    paris_category_id: _Opaque | None = None
     hero_version_id: _Opaque | None = None
     description: str | None = Field(default=None, max_length=_MAX_OPTIONAL_DESCRIPTION)
     evidence_preview_id: _Opaque | None = None
@@ -1058,6 +1059,7 @@ class ChannelOptionalAttributeService(Protocol):
         product_key: str,
         source_revision_id: str,
         category_id: str,
+        paris_category_id: str | None = None,
         hero_version_id: str | None = None,
         description: str | None = None,
         evidence_preview_id: str | None = None,
@@ -2313,6 +2315,11 @@ def _execute_optional_attributes(
             details={"field": "optional_attributes", "reason": _REASON_DEPENDENCY_INVALID},
         )
     account = _require_account_row(query_service, ctx, body.channel_account_key)
+    if body.paris_category_id is not None and account.channel is not Channel.PARIS:
+        raise _invalid(
+            "paris_category_id", "unsupported_channel",
+            "a Paris leaf category can only be used with a Paris account",
+        )
     # Preserve older injected services for requests without the new protocol.
     evidence_options: dict[str, Any] = {}
     for field in ("evidence_preview_id", "approved_evidence_ids", "locked_attributes", "locked_variant_attributes"):
@@ -2327,6 +2334,8 @@ def _execute_optional_attributes(
         hero_version_id=body.hero_version_id,
         description=body.description,
         **evidence_options,
+        **({"paris_category_id": body.paris_category_id}
+           if "paris_category_id" in body.model_fields_set else {}),
     )
     if not isinstance(result, OptionalAttributeSuggestion):
         raise _invalid_state()
