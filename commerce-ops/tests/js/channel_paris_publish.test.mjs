@@ -296,7 +296,7 @@ test("Paris policy defaults keep provenance through merge, SKU sharing, UI label
     mergeSharedAttributeToVariants, clearAiSourcedAttributeValues, sanitizePublishRecoverySnapshot } = await loadChannelModule();
   assert.equal(ATTRIBUTE_SOURCE_ZH.paris_policy_default, "已确认默认规则 · 请审核");
   assert.match(source, /defaultedAttributes:\s*data\.defaulted_attributes/);
-  assert.match(source, /applyVariantAiSuggestions\(\{\s*defaultedVariantAttributes:\s*data\.defaulted_variant_attributes/);
+  assert.match(source, /state\.optionalAi\.defaultedVariantAttributes = data\.defaulted_variant_attributes/);
   assert.match(source, /\["ai", "paris_policy_default"\]\.includes\(state\.attributeSources\[id\]\)/);
 
   const product = mergeOptionalAttributes({
@@ -362,4 +362,23 @@ test("Paris policy defaults keep provenance through merge, SKU sharing, UI label
   assert.deepEqual(cleared.attributeSources, { HUMAN: "manual" });
   assert.deepEqual(cleared.variationAttributes, { "sku-a": { SIZE: "M" } });
   assert.deepEqual(cleared.variationAttributeSources, { "sku-a": { SIZE: "manual" } });
+});
+
+test("subsequent dimension replays use the current response default metadata", () => {
+  const applyStart = source.indexOf("  function applyVariantAiSuggestions() {");
+  const applyEnd = source.indexOf("\n  async function requestOptionalAttributes", applyStart);
+  assert.ok(applyStart >= 0 && applyEnd > applyStart);
+  assert.match(source.slice(applyStart, applyEnd),
+    /const defaultedVariantAttributes = state\.optionalAi\.defaultedVariantAttributes \|\| \{\}/);
+
+  const responseStart = source.indexOf("state.optionalAi.defaultedVariantAttributes = data.defaulted_variant_attributes");
+  const responseEnd = source.indexOf("const variantMerge = applyVariantAiSuggestions();", responseStart);
+  assert.ok(responseStart >= 0 && responseEnd > responseStart,
+    "the response default map is stored before initial application");
+  const successStart = source.indexOf("state.optionalAi = { status: \"success\", context, request: requestId", responseEnd);
+  assert.ok(successStart >= 0);
+  assert.match(source.slice(successStart, source.indexOf("};", successStart)),
+    /defaultedVariantAttributes: state\.optionalAi\.defaultedVariantAttributes \|\| \{\}/);
+  assert.match(source.slice(source.indexOf("function invalidateOptionalAi()"), applyStart),
+    /defaultedVariantAttributes: \{\}/, "context invalidation clears stale per-response metadata");
 });

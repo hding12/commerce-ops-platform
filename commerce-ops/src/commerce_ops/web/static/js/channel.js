@@ -4410,6 +4410,7 @@ async function initPlanPage() {
     attributeSources: {},      // {attribute_id: 来源 token（商品库/默认品牌/…）}
     autoAttributes: new Set(), // 本次自动预填的属性 id（人工值不在此集合）
     optionalAi: { status: "idle", context: "", request: 0, attempted: false, error: "", variantAttributes: {}, unfilledVariant: {},
+      defaultedVariantAttributes: {},
       reviewRequiredAttributes: [], reviewRequiredVariantAttributes: {}, promptRevision: "", unappliedVariant: [] },
     attributeEvidence: { status: "idle", mode: "", context: "", request: 0, previewId: "", claims: [], excludedCount: 0, selected: {}, error: "", imageCount: 0, visualStatus: "", visualReason: "", heroVersionId: "" },
     attributeAnalysisBusy: false,
@@ -9789,7 +9790,7 @@ async function initPlanPage() {
     state.attributeAnalysisBusy = false;
     state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
       attempted: false, autoAttemptContext: "", error: "", reviewRequiredAttributes: [],
-      reviewRequiredVariantAttributes: {}, promptRevision: "", unappliedVariant: [] };
+      reviewRequiredVariantAttributes: {}, defaultedVariantAttributes: {}, promptRevision: "", unappliedVariant: [] };
     state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
       previewId: "", claims: [], excludedCount: 0, selected: {}, error: "" };
     syncAttributeAnalysisBusy();
@@ -9883,7 +9884,8 @@ async function initPlanPage() {
     }
   }
 
-  function applyVariantAiSuggestions({ defaultedVariantAttributes = {} } = {}) {
+  function applyVariantAiSuggestions() {
+    const defaultedVariantAttributes = state.optionalAi.defaultedVariantAttributes || {};
     state.optionalAi.unfilledVariant = state.optionalAi.unfilledVariant || {};
     const selected = state.selected.length ? state.selected : state.options.filter((o) => {
       const node = [...document.querySelectorAll(".member-check")].find((item) => item.value === o.internal_sku);
@@ -9978,7 +9980,8 @@ async function initPlanPage() {
       return (typeof value === "string" && value.trim()) || state.attributeSources[attr.attribute_id] === "manual";
     })))) {
       state.optionalAi = { status: "success", context: optionalAiContext(), request: state.optionalAi.request,
-        attempted: true, error: "", filled: 0 };
+        attempted: true, error: "", filled: 0,
+        defaultedVariantAttributes: state.optionalAi.defaultedVariantAttributes || {} };
       state.attributeAnalysisBusy = false;
       syncAttributeAnalysisBusy();
       paintCategoryAttributes($("category-attributes"));
@@ -10060,6 +10063,9 @@ async function initPlanPage() {
         ? data.variant_attributes : {};
       state.optionalAi.unfilledVariant = data.unfilled_variant_attributes && typeof data.unfilled_variant_attributes === "object"
         ? data.unfilled_variant_attributes : {};
+      state.optionalAi.defaultedVariantAttributes = data.defaulted_variant_attributes
+        && typeof data.defaulted_variant_attributes === "object" && !Array.isArray(data.defaulted_variant_attributes)
+        ? data.defaulted_variant_attributes : {};
       const reviewRequiredAttributes = Array.isArray(data.review_required_attributes)
         ? [...new Set(data.review_required_attributes.filter((id) => typeof id === "string"
           && state.categorySchema.some((attr) => attr.attribute_id === id)))] : [];
@@ -10068,7 +10074,7 @@ async function initPlanPage() {
         ? Object.fromEntries(Object.entries(data.review_required_variant_attributes).filter(([key, ids]) => typeof key === "string"
           && Array.isArray(ids)).map(([key, ids]) => [key, [...new Set(ids.filter((id) => typeof id === "string"
             && state.categorySchema.some((attr) => attr.attribute_id === id)))]]).filter(([, ids]) => ids.length)) : {};
-      const variantMerge = applyVariantAiSuggestions({ defaultedVariantAttributes: data.defaulted_variant_attributes || {} });
+      const variantMerge = applyVariantAiSuggestions();
       const filledVariantKeys = new Set(sharedVariantApplied);
       for (const item of variantMerge.applied) filledVariantKeys.add(`${item.sku}\u0000${item.attributeId}`);
       const filledVariant = filledVariantKeys.size;
@@ -10087,6 +10093,7 @@ async function initPlanPage() {
         autoAttemptContext: state.optionalAi.autoAttemptContext || "", filled: filledProduct.length, filledVariant, unfilled,
         variantAttributes: state.optionalAi.variantAttributes || {},
         unfilledVariant: state.optionalAi.unfilledVariant || {},
+        defaultedVariantAttributes: state.optionalAi.defaultedVariantAttributes || {},
         reviewRequiredAttributes, reviewRequiredVariantAttributes,
         promptRevision: typeof data.prompt_revision === "string" ? data.prompt_revision : "",
         unappliedVariant: state.optionalAi.unappliedVariant || [] };
