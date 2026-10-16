@@ -1014,6 +1014,42 @@ def test_paris_current_attribute_semantic_enum_mapping_is_medium_and_reviewable(
     assert "paris_category_context" in PARIS_COMPLETE_ADVISORY_PROMPT
     assert "最合理的官方选项供人审核" in PARIS_COMPLETE_ADVISORY_PROMPT
     assert "不得只取最大值或只留一个组成" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "普通商品建议字段（如材质/材料类别、包装类型或材料、可洗护属性）" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "不要仅因缺少该证明而留空" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "不得编造精确成分百分比或纤维比例" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "证书、条码、原产国家/地区和其他精确数值也不得编造" in PARIS_COMPLETE_ADVISORY_PROMPT
+    assert "不得猜造品牌、材质成分" not in PARIS_COMPLETE_ADVISORY_PROMPT
+
+
+def test_paris_material_recommendation_uses_official_option_and_omitted_origin_stays_missing():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    material = CategoryAttribute(
+        "material-uuid", name="Composición Material", value_type="list",
+        domain=("cotton-id", "polyester-id"),
+        value_labels=(CategoryAttributeValueLabel("cotton-id", "Algodón"),
+                      CategoryAttributeValueLabel("polyester-id", "Poliéster")),
+    )
+    origin = CategoryAttribute(
+        "origin-uuid", name="Origen", value_type="list", domain=("local-id", "imported-id"),
+        value_labels=(CategoryAttributeValueLabel("local-id", "Nacional"),
+                      CategoryAttributeValueLabel("imported-id", "Importado")),
+    )
+    metadata = {"product": set(), "variant": {}}
+    parsed = parse_advisory_output({
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [{
+            "attribute_id": material.attribute_id, "value": "cotton-id", "evidence_ids": [],
+            "confidence": "medium", "state": "suggested", "blank_reason": "",
+        }],
+        "variant_attributes": [], "conflicts": [],
+    }, product_attributes=(material, origin), variant_attributes=(), variant_keys=(), claims=(),
+        lenient_value_validation=True, paris_text_attribute_types=True,
+        paris_reviewed_inference=True, metadata_collector=metadata)
+
+    assert parsed[0] == {"material-uuid": "cotton-id"}
+    assert parsed[1] == {"origin-uuid": "model_output_missing"}
+    assert metadata["product"] == {"material-uuid"}
 
 
 def test_paris_current_attribute_semantic_enum_mapping_rejects_high_confidence():
@@ -1867,6 +1903,8 @@ def test_paris_repairs_structural_or_evidence_backed_variant_blanks_once(monkeyp
     first, repair = calls
     assert {row["variant_key"] for row in repair[0]["request"]["variant_attributes"]} == {"sku-b"}
     assert "只为本请求列出的目标各输出一行" in repair[1]["prompt"]
+    assert "若上一轮对某目标没有输出行，本轮必须显式输出该目标的一行" in repair[1]["prompt"]
+    assert "普通材质/包装类别或材料/可洗护属性不应仅因缺少直接书面证明而留空" in repair[1]["prompt"]
     assert repair[1]["retry_output_schema_once"] is False
     repair_evidence = repair[0]["evidence_ledger"]
     first_sku_b_evidence = [row for row in first[0]["evidence_ledger"]
