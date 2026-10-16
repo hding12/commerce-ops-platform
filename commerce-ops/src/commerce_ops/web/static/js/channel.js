@@ -155,6 +155,98 @@ export const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 export const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
+// Browser-local publish recovery uses explicit, bounded fields only. These
+// helpers are pure so the stored contract can be checked without a browser.
+const PUBLISH_RECOVERY_VERSION = 1;
+const PUBLISH_RECOVERY_SOURCE_ALLOWLIST = new Set([
+  "product", "product_style", "default_brand", "product_code", "sku_code",
+  "published_listing", "packaging", "manual", "ai",
+]);
+const recoveryToken = (value) => typeof value === "string" && value.length <= 256 ? value : "";
+const recoveryText = (value, limit = 4000) => typeof value === "string" ? value.slice(0, limit) : "";
+const recoveryMap = (value, limit = 160) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).slice(0, limit)
+    .filter(([key, item]) => typeof key === "string" && key.length <= 128 && typeof item === "string")
+    .map(([key, item]) => [key, item.slice(0, 1000)]));
+};
+
+export function publishRecoveryStorageKey({ actor, accountKey, productKey, packagingId = "", planId = "", revisionId = "" } = {}) {
+  if (![actor, accountKey, productKey].every((value) => typeof value === "string" && value.trim())) return "";
+  return `commerce-ops:publish-recovery:v1:${[actor, accountKey, productKey, packagingId || "single", planId || "new", revisionId || "unknown-revision"]
+    .map((part) => encodeURIComponent(String(part))).join(":")}`;
+}
+
+export function publishRecoveryTargetKey(actor, productKey) {
+  if (![actor, productKey].every((value) => typeof value === "string" && value.trim())) return "";
+  return `commerce-ops:publish-recovery-target:v1:${encodeURIComponent(actor)}:${encodeURIComponent(productKey)}`;
+}
+
+export function sanitizePublishRecoverySnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  if (snapshot.version !== PUBLISH_RECOVERY_VERSION) return null;
+  const selected = Array.isArray(snapshot.selected) ? snapshot.selected.slice(0, 300).map((member) => ({
+    internal_sku: recoveryToken(member?.internal_sku),
+    sale_identity: recoveryToken(member?.sale_identity),
+    variant_key: recoveryToken(member?.variant_key),
+    variant_id: recoveryToken(member?.variant_id),
+    price: recoveryText(member?.price, 32),
+    qty: recoveryText(member?.qty, 32),
+    units: recoveryText(member?.units, 32),
+    seller_sku: recoveryText(member?.seller_sku, 256),
+  })).filter((member) => member.internal_sku || member.sale_identity) : [];
+  const sources = (value) => Object.fromEntries(Object.entries(recoveryMap(value))
+    .filter(([, source]) => PUBLISH_RECOVERY_SOURCE_ALLOWLIST.has(source)));
+  const variationAttributes = {};
+  for (const [sku, attrs] of Object.entries(snapshot.variationAttributes || {}).slice(0, 300)) {
+    if (typeof sku === "string" && sku.length <= 256) variationAttributes[sku] = recoveryMap(attrs, 120);
+  }
+  const variationAttributeSources = {};
+  for (const [sku, attrs] of Object.entries(snapshot.variationAttributeSources || {}).slice(0, 300)) {
+    if (typeof sku === "string" && sku.length <= 256) variationAttributeSources[sku] = sources(attrs);
+  }
+  return {
+    version: PUBLISH_RECOVERY_VERSION,
+    accountKey: recoveryToken(snapshot.accountKey), productKey: recoveryToken(snapshot.productKey),
+    packagingId: recoveryToken(snapshot.packagingId), packagingVersion: Number.isInteger(snapshot.packagingVersion) ? snapshot.packagingVersion : null,
+    revisionId: recoveryToken(snapshot.revisionId), category: snapshot.category && typeof snapshot.category === "object"
+      ? { category_id: recoveryToken(snapshot.category.category_id), name: recoveryText(snapshot.category.name, 300) } : null,
+    parisClassification: snapshot.parisClassification && typeof snapshot.parisClassification === "object"
+      ? { category_id: recoveryToken(snapshot.parisClassification.category_id), name: recoveryText(snapshot.parisClassification.name, 300), path: recoveryText(snapshot.parisClassification.path, 1000) } : null,
+    selected, modeValue: snapshot.modeValue === "one_listing_per_sku" ? "one_listing_per_sku" : "one_listing_with_variations",
+    categoryAttributes: recoveryMap(snapshot.categoryAttributes), attributeSources: sources(snapshot.attributeSources),
+    variationAttributes, variationAttributeSources,
+    variationDims: Array.isArray(snapshot.variationDims) ? snapshot.variationDims.slice(0, 120).map((v) => recoveryToken(v)).filter(Boolean) : [],
+    heroRef: recoveryToken(snapshot.heroRef),
+    parisDescriptionAttributeId: recoveryToken(snapshot.parisDescriptionAttributeId),
+    parisPricing: snapshot.parisPricing && typeof snapshot.parisPricing === "object" ? {
+      storePriceId: recoveryToken(snapshot.parisPricing.storePriceId),
+      priceTypeId: recoveryToken(snapshot.parisPricing.priceTypeId),
+    } : { storePriceId: "", priceTypeId: "" },
+    reviewRequiredAttributes: Array.isArray(snapshot.reviewRequiredAttributes)
+      ? snapshot.reviewRequiredAttributes.slice(0, 120).map(recoveryToken).filter(Boolean) : [],
+    reviewRequiredVariantAttributes: Object.fromEntries(Object.entries(snapshot.reviewRequiredVariantAttributes || {}).slice(0, 300)
+      .filter(([key, values]) => typeof key === "string" && key.length <= 256 && Array.isArray(values))
+      .map(([key, values]) => [key, values.slice(0, 120).map(recoveryToken).filter(Boolean)])),
+    title: recoveryText(snapshot.title), description: recoveryText(snapshot.description, 10000),
+    listingCopySuggestion: snapshot.listingCopySuggestion && typeof snapshot.listingCopySuggestion === "object"
+      ? { title: recoveryText(snapshot.listingCopySuggestion.title),
+        description: recoveryText(snapshot.listingCopySuggestion.description, 10000),
+        context: recoveryText(snapshot.listingCopySuggestion.context, 2000),
+        editVersion: Number.isInteger(snapshot.listingCopySuggestion.editVersion) ? snapshot.listingCopySuggestion.editVersion : 0 } : null,
+    step: Number.isInteger(snapshot.step) ? Math.max(1, Math.min(4, snapshot.step)) : 1,
+    modelCleared: snapshot.modelCleared === true,
+  };
+}
+
+export function publishRecoverySnapshotMatches(snapshot, identity = {}) {
+  const safe = sanitizePublishRecoverySnapshot(snapshot);
+  return Boolean(safe && safe.version === PUBLISH_RECOVERY_VERSION
+    && safe.accountKey === identity.accountKey && safe.productKey === identity.productKey
+    && safe.revisionId === identity.revisionId && safe.packagingId === (identity.packagingId || "")
+    && safe.packagingVersion === (identity.packagingVersion ?? null));
+}
+
 //: 冻结渠道 API 相对路径构造器（身份均经 encodeURIComponent 的受控相对路径）。
 export const CHANNEL_API = {
   overview: () => `/api/v1/channel/overview`,
@@ -4311,9 +4403,257 @@ async function initPlanPage() {
     confirmed: false,     // 已确认（幂等终态）：禁二次确认、禁继续编辑/导航
     mediaPrep: null,      // 渠道图片准备安全状态（服务端 GET / prepare 响应权威）
     mediaBusy: false,     // prepare 运行中：按钮禁用并明示“正在上传渠道图片”
+    recoveryApplying: false,
+    localRecoveryRestored: false,
   };
 
   let memberSelectionInitialized = false;
+  const recoveryActor = readMeta("app-actor").trim();
+  let recoveryTimer = null;
+  let recoveryAttemptedFor = "";
+  let recoveryStorageKey = "";
+  let recoveryPointerKey = "";
+  let recoveryStatusNode = null;
+  let recoveryCleared = false;
+  let recoveryStaleBlocked = false;
+
+  function setRecoveryStatus(message, { clearable = false } = {}) {
+    if (!recoveryStatusNode) {
+      recoveryStatusNode = document.createElement("div");
+      recoveryStatusNode.className = "hint";
+      recoveryStatusNode.setAttribute("role", "status");
+      recoveryStatusNode.hidden = true;
+      noticeNode?.insertAdjacentElement("afterend", recoveryStatusNode);
+    }
+    clearNode(recoveryStatusNode);
+    recoveryStatusNode.hidden = !message;
+    if (!message) return;
+    recoveryStatusNode.append(document.createTextNode(message));
+    if (clearable) {
+      const clearButton = el("button", { type: "button", class: "button button-secondary", text: "清除此浏览器草稿" });
+      clearButton.addEventListener("click", () => clearPublishRecovery(true));
+      recoveryStatusNode.append(document.createTextNode(" "), clearButton);
+    }
+  }
+
+  function readRecoveryTarget(productKey = preselectProduct) {
+    const key = publishRecoveryTargetKey(recoveryActor, productKey);
+    if (!key) return null;
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const value = JSON.parse(raw);
+      return value && value.version === PUBLISH_RECOVERY_VERSION
+        && typeof value.accountKey === "string" && typeof value.packagingId === "string"
+        && typeof value.revisionId === "string" ? value : null;
+    } catch {
+      setRecoveryStatus("浏览器本地草稿索引不可用；本次不会恢复旧内容。");
+      return null;
+    }
+  }
+
+  function recoverySnapshot() {
+    return sanitizePublishRecoverySnapshot({
+      version: PUBLISH_RECOVERY_VERSION,
+      accountKey: state.targetAccountKey, productKey: state.targetProductKey,
+      packagingId: state.packagingId || "", packagingVersion: state.packagingVersion,
+      revisionId: state.targetRevision, category: state.category,
+      parisClassification: state.parisClassification, selected: state.selected,
+      heroRef: state.heroRef, parisDescriptionAttributeId: state.parisDescriptionAttributeId,
+      parisPricing: state.parisPricing,
+      reviewRequiredAttributes: state.optionalAi.reviewRequiredAttributes,
+      reviewRequiredVariantAttributes: state.optionalAi.reviewRequiredVariantAttributes,
+      modeValue: state.modeValue, categoryAttributes: state.attributes, attributeSources: state.attributeSources,
+      variationAttributes: state.variationAttributes, variationAttributeSources: state.variationAttributeSources,
+      variationDims: state.variationDims, title: $("plan-title-input")?.value ?? state.title,
+      description: $("plan-description-input")?.value ?? state.description,
+      listingCopySuggestion: state.listingCopy.suggestion, step: state.step,
+      modelCleared: state.modelCleared,
+    });
+  }
+
+  function persistPublishRecovery() {
+    if (state.mode !== "new" || state.planView || state.planId || state.confirmed || !caps.canWrite
+        || state.recoveryApplying || recoveryCleared || recoveryStaleBlocked
+        || !state.productLoaded || !state.accountCheckReady || !state.targetRevision
+        || !recoveryActor || !state.targetAccountKey || !state.targetProductKey) return false;
+    const snapshot = recoverySnapshot();
+    const key = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
+      productKey: state.targetProductKey, packagingId: state.packagingId || "", revisionId: state.targetRevision });
+    const pointer = publishRecoveryTargetKey(recoveryActor, state.targetProductKey);
+    if (!key || !pointer) return false;
+    try {
+      localStorage.setItem(key, JSON.stringify(snapshot));
+      localStorage.setItem(pointer, JSON.stringify({ version: PUBLISH_RECOVERY_VERSION,
+        accountKey: state.targetAccountKey, packagingId: state.packagingId || "", revisionId: state.targetRevision }));
+      recoveryStorageKey = key;
+      recoveryPointerKey = pointer;
+      setRecoveryStatus("此浏览器已自动保存未提交的填写内容。", { clearable: true });
+      return true;
+    } catch {
+      setRecoveryStatus("浏览器存储不可用，刷新后无法恢复本次填写内容。", { clearable: false });
+      return false;
+    }
+  }
+
+  function schedulePublishRecovery(userEdit = false) {
+    if (state.recoveryApplying) return;
+    if (userEdit) { recoveryCleared = false; recoveryStaleBlocked = false; }
+    if (recoveryCleared || recoveryStaleBlocked) return;
+    if (recoveryTimer) clearTimeout(recoveryTimer);
+    recoveryTimer = setTimeout(() => { recoveryTimer = null; persistPublishRecovery(); }, 350);
+  }
+
+  function clearPublishRecovery(showStatus = false) {
+    if (recoveryTimer) clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+    recoveryCleared = true;
+    const pointer = recoveryPointerKey || publishRecoveryTargetKey(recoveryActor, state.targetProductKey || preselectProduct);
+    const key = recoveryStorageKey || publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
+      productKey: state.targetProductKey, packagingId: state.packagingId || "", revisionId: state.targetRevision });
+    try {
+      if (key) localStorage.removeItem(key);
+      if (pointer) localStorage.removeItem(pointer);
+    } catch { /* Storage may be disabled; the server save remains authoritative. */ }
+    recoveryStorageKey = "";
+    recoveryPointerKey = "";
+    if (showStatus) setRecoveryStatus("已清除此浏览器本地草稿。", { clearable: false });
+    else setRecoveryStatus("");
+  }
+
+  async function restorePublishRecovery() {
+    if (state.mode !== "new" || !caps.canWrite || state.planView || state.planId || state.confirmed
+        || !recoveryActor || !state.productLoaded || !state.accountCheckReady || !state.targetAccountKey
+        || !state.targetProductKey) return false;
+    const pointerKey = publishRecoveryTargetKey(recoveryActor, state.targetProductKey);
+    const pointer = readRecoveryTarget(state.targetProductKey);
+    if (!pointer || pointer.accountKey !== state.targetAccountKey) return false;
+    if (pointer.revisionId !== state.targetRevision) {
+      recoveryStaleBlocked = true;
+      recoveryPointerKey = pointerKey;
+      recoveryStorageKey = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
+        productKey: state.targetProductKey, packagingId: pointer.packagingId || "", revisionId: pointer.revisionId });
+      setRecoveryStatus("商品版本已变化，旧浏览器草稿已保留但未恢复。请重新核对当前商品内容。", { clearable: true });
+      return false;
+    }
+    const key = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
+      productKey: state.targetProductKey, packagingId: pointer.packagingId || "", revisionId: pointer.revisionId });
+    if (!key || recoveryAttemptedFor === key) return false;
+    recoveryAttemptedFor = key;
+    let saved;
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return false;
+      saved = sanitizePublishRecoverySnapshot(JSON.parse(raw));
+    } catch {
+      setRecoveryStatus("浏览器本地草稿损坏，未恢复任何内容。", { clearable: true });
+      recoveryStorageKey = key; recoveryPointerKey = pointerKey;
+      return false;
+    }
+    if (!saved || saved.version !== PUBLISH_RECOVERY_VERSION || saved.accountKey !== state.targetAccountKey
+        || saved.productKey !== state.targetProductKey) {
+      setRecoveryStatus("浏览器本地草稿身份不匹配，未恢复任何内容。", { clearable: true });
+      recoveryStorageKey = key; recoveryPointerKey = pointerKey;
+      return false;
+    }
+    if (saved.revisionId !== state.targetRevision) {
+      setRecoveryStatus("商品版本已变化，旧浏览器草稿未恢复。请重新核对当前商品内容。", { clearable: true });
+      recoveryStorageKey = key; recoveryPointerKey = pointerKey;
+      return false;
+    }
+    const packaging = state.packagings.find((item) => item.packaging_id === saved.packagingId
+      && item.version === saved.packagingVersion);
+    if (saved.packagingId && !packaging) {
+      setRecoveryStatus("销售包装已更新或停用，旧浏览器草稿未恢复。", { clearable: true });
+      recoveryStorageKey = key; recoveryPointerKey = pointerKey;
+      return false;
+    }
+    if (isParisTarget() && state.parisPricing.status !== "success") await loadParisPricingOptions();
+    recoveryStorageKey = key;
+    recoveryPointerKey = pointerKey;
+    state.recoveryApplying = true;
+    try {
+      if (packaging) applyPackagingSelection(packaging);
+      const availableSkus = new Set(state.options.map((item) => item.internal_sku));
+      if (isFixedBundle()) {
+        const savedMember = saved.selected.find((member) => member.sale_identity === state.selected[0]?.sale_identity);
+        if (savedMember) state.selected = [{ ...state.selected[0], price: savedMember.price,
+          qty: savedMember.qty || "1", units: String(state.packagingUnits || savedMember.units || "1"),
+          seller_sku: savedMember.seller_sku }];
+      } else {
+        state.selected = saved.selected.filter((member) => availableSkus.has(member.internal_sku));
+      }
+      state.modeValue = isFixedBundle() ? "one_listing_per_sku" : saved.modeValue;
+      if (saved.heroRef && !isFixedBundle()) {
+        const hero = state.heroes.find((item) => item.hero_version_id === saved.heroRef && item.status === "ready");
+        const packageHero = packaging?.hero_version_id || "";
+        if (hero && (!packageHero || packageHero === saved.heroRef)) state.heroRef = saved.heroRef;
+      }
+      if (saved.category?.category_id && isOpaqueToken(saved.category.category_id)) {
+        await selectCategory(saved.category);
+        if (state.loadedCategoryId !== saved.category.category_id) throw new Error("当前官方类目结构未能确认");
+        if (saved.parisClassification?.category_id && isParisTarget()) {
+          if (!state.parisCategories.some((item) => item.category_id === saved.parisClassification.category_id && item.is_selectable === true)) {
+            throw new Error("当前 Paris 叶子类目不可用");
+          }
+          selectParisClassification(saved.parisClassification.category_id);
+        }
+        const schemaIds = new Set(state.categorySchema.map((item) => item.attribute_id));
+        if (saved.parisDescriptionAttributeId && isParisTarget()
+            && parisDescriptionCandidates().some((item) => item.attribute_id === saved.parisDescriptionAttributeId)) {
+          state.parisDescriptionAttributeId = saved.parisDescriptionAttributeId;
+        }
+        state.attributes = Object.fromEntries(Object.entries(saved.categoryAttributes).filter(([id]) => schemaIds.has(id)));
+        state.attributeSources = Object.fromEntries(Object.entries(saved.attributeSources).filter(([id]) => schemaIds.has(id)));
+        const variationIds = new Set(state.categorySchema.filter((item) => item.allow_variations === true).map((item) => item.attribute_id));
+        state.variationAttributes = Object.fromEntries(Object.entries(saved.variationAttributes).map(([sku, attrs]) => [sku,
+          Object.fromEntries(Object.entries(attrs).filter(([id]) => variationIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
+        state.variationAttributeSources = Object.fromEntries(Object.entries(saved.variationAttributeSources).map(([sku, attrs]) => [sku,
+          Object.fromEntries(Object.entries(attrs).filter(([id]) => variationIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
+        state.variationDims = saved.variationDims.filter((id) => variationIds.has(id));
+        state.optionalAi.reviewRequiredAttributes = saved.reviewRequiredAttributes.filter((id) => schemaIds.has(id));
+        state.optionalAi.reviewRequiredVariantAttributes = Object.fromEntries(Object.entries(saved.reviewRequiredVariantAttributes)
+          .map(([key, ids]) => [key, ids.filter((id) => variationIds.has(id))]).filter(([, ids]) => ids.length));
+      }
+      if (isParisTarget()) {
+        const storePriceId = state.parisPricing.stores.some((row) => row.id === saved.parisPricing.storePriceId)
+          ? saved.parisPricing.storePriceId : state.parisPricing.storePriceId;
+        const priceTypeId = state.parisPricing.priceTypes.some((row) => row.id === saved.parisPricing.priceTypeId)
+          ? saved.parisPricing.priceTypeId : state.parisPricing.priceTypeId;
+        state.parisPricing.storePriceId = storePriceId;
+        state.parisPricing.priceTypeId = priceTypeId;
+      }
+      state.title = saved.title; state.description = saved.description; state.modelCleared = saved.modelCleared;
+      $("plan-title-input").value = state.title;
+      $("plan-description-input").value = state.description;
+      $("plan-mode-variations").checked = state.modeValue === "one_listing_with_variations";
+      $("plan-mode-per-sku").checked = state.modeValue === "one_listing_per_sku";
+      if (saved.listingCopySuggestion?.context && state.category) {
+        try {
+          const listingContextKey = listingCopyContextKey(listingCopyContextBody());
+          if (saved.listingCopySuggestion.context === listingContextKey) state.listingCopy.suggestion = saved.listingCopySuggestion;
+        } catch { /* Ignore a suggestion whose current context cannot be reconstructed. */ }
+      }
+      memberSelectionInitialized = state.selected.length > 0;
+      state.localRecoveryRestored = true;
+      state.step = saved.step;
+      if (state.step === 2) {
+        ensureContentPainted();
+        for (const input of document.querySelectorAll(".member-check")) {
+          input.checked = state.selected.some((member) => member.internal_sku === input.value);
+        }
+      }
+      paintContent();
+      paintCategoryAttributes($("category-attributes"));
+      gotoStep(state.step);
+      setRecoveryStatus("已从此浏览器恢复未提交的填写内容；权限、商品与类目资料已重新读取。", { clearable: true });
+      return true;
+    } catch {
+      setRecoveryStatus("浏览器本地草稿无法应用到当前资料，未恢复未验证字段。", { clearable: true });
+      return false;
+    } finally { state.recoveryApplying = false; }
+  }
+
   let accountSelectionRequest = 0;
   let productSelectionRequest = 0;
   let productFactsSelectionRequest = 0;
@@ -4851,6 +5191,7 @@ async function initPlanPage() {
 
   async function selectParisFamily(candidate) {
     if (!candidate || !isOpaqueToken(candidate.category_id)) return;
+    schedulePublishRecovery(true);
     const changed = state.category?.category_id !== candidate.category_id;
     const request = ++parisFamilyRequest;
     if (changed) state.parisClassification = null;
@@ -5274,6 +5615,7 @@ async function initPlanPage() {
   const parisAutoCategoryAttempts = new Set();
   function maybeAutoRecommendParisCategory() {
     if (!isParisTarget() || state.mode !== "new" || state.planView || state.category
+        || state.recoveryApplying || state.localRecoveryRestored
         || !state.targetAccountKey || !state.targetProductKey || !state.targetRevision) return;
     const key = JSON.stringify([state.targetAccountKey, state.targetProductKey, state.targetRevision]);
     if (parisAutoCategoryAttempts.has(key)) return;
@@ -5293,6 +5635,7 @@ async function initPlanPage() {
       // VLM 建议在后台运行，不阻塞导航或人工填写。
       if (state.categorySchema.length > 0) void startOptionalAttributeAnalysis();
     }
+    schedulePublishRecovery();
     paintSteps();
     if (step === 2) {
       maybeAutoRecommendParisCategory();
@@ -5311,6 +5654,12 @@ async function initPlanPage() {
       state.contentEditVersion++;
       state.listingCopy.manuallyEdited = true;
       refreshPackagingTextPreview();
+    });
+    document.addEventListener("input", (event) => {
+      if (event.target?.matches?.("#plan-title-input, #plan-description-input, [data-field], [data-sku], [data-attr], [data-var-sku][data-var-attr]")) schedulePublishRecovery(true);
+    });
+    document.addEventListener("change", (event) => {
+      if (event.target?.matches?.(".member-check, #plan-hero-select, #plan-mode-variations, #plan-mode-per-sku, #paris-category-select, #paris-description-attribute-select, #paris-store-price-select, #paris-price-type-select, [data-field], [data-sku], [data-attr], [data-var-sku][data-var-attr], [data-paris-dim]")) schedulePublishRecovery(true);
     });
     $("plan-copy-optimize")?.addEventListener("click", () => { void requestListingCopy({ manual: true }); });
     $("wizard-prev").addEventListener("click", () => {
@@ -6028,10 +6377,15 @@ async function initPlanPage() {
         ? `已切换为固定组合（每套 ${packaging.units_per_sale} 件）：售价与图片预览已清空，请手工填写每套售价和销售套数。`
         : `已切换为 ${packaging.units_per_sale} 件装：售价和预览已清空，请重新选择 SKU、主图并手工填写包装售价与销售套数。`
       : "已切换为单件销售：原包装售价和预览已清空，请重新核对 SKU、主图、售价与数量。", "editor");
+    schedulePublishRecovery(true);
   }
 
   async function onAccountSelected(accountKey) {
     const requestId = ++accountSelectionRequest;
+    state.localRecoveryRestored = false;
+    recoveryAttemptedFor = "";
+    recoveryCleared = false;
+    recoveryStaleBlocked = false;
     ++parisFamilyRequest;
     ++parisCategoryTreeRequest;
     ++parisVariantRequest;
@@ -6266,7 +6620,7 @@ async function initPlanPage() {
     } catch { setNotice("浏览器暂时无法保存当前编辑内容，请先保存发布草稿后再打开尺码管理。", "editor"); return false; }
   }
   async function restoreSizeGridNavigation() {
-    if (isParisTarget()) return;
+    if (isParisTarget() || state.localRecoveryRestored) return;
     let saved;
     try { saved = JSON.parse(sessionStorage.getItem(sizeGridNavigationKey()) || "null"); } catch { return; }
     if (!saved) return;
@@ -6337,7 +6691,12 @@ async function initPlanPage() {
     } catch { /* 损坏的本地草稿不覆盖服务端商品。 */ }
   }
 
-  window.addEventListener("pagehide", () => { rememberSizeSelection(); invalidateOptionalAi(); });
+  window.addEventListener("pagehide", () => {
+    rememberSizeSelection();
+    if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+    persistPublishRecovery();
+    invalidateOptionalAi();
+  });
 
   async function onProductSelected(productKey) {
     if (!productKey) {
@@ -6366,6 +6725,10 @@ async function initPlanPage() {
       return true;
     }
     const factsRequestId = ++productFactsSelectionRequest;
+    state.localRecoveryRestored = false;
+    recoveryAttemptedFor = "";
+    recoveryCleared = false;
+    recoveryStaleBlocked = false;
     const accountKey = state.targetAccountKey;
     const requestId = ++productSelectionRequest;
     invalidateCategorySuggestion();
@@ -6681,6 +7044,7 @@ async function initPlanPage() {
   }
 
   function maybeAutoGenerateListingCopy() {
+    if (state.recoveryApplying || state.localRecoveryRestored) return false;
     let context;
     try { context = listingCopyContextBody(); } catch { return false; }
     const contextKey = listingCopyContextKey(context);
@@ -6767,6 +7131,7 @@ async function initPlanPage() {
       }
       state.listingCopy.status = "success";
       state.listingCopy.error = "";
+      if (automatic && state.listingCopy.applied) schedulePublishRecovery();
       paintListingCopyAssist();
       paintSteps();
       return true;
@@ -8066,6 +8431,7 @@ async function initPlanPage() {
       $("plan-mode-per-sku").checked = state.modeValue === "one_listing_per_sku";
       updateModeLockUI();
     }
+    clearPublishRecovery(false);
     return plan;
   }
 
@@ -9514,6 +9880,7 @@ async function initPlanPage() {
   }
 
   async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
+    if (!manual && (state.recoveryApplying || state.localRecoveryRestored)) return false;
     if (isParisTarget() && (!state.parisClassification?.category_id || state.parisVariantStatus !== "success"
         || state.loadedCategoryId !== state.category?.category_id)) return;
     if (!manual && hasCurrentCategoryPublishedSource()) return false;
@@ -9684,6 +10051,7 @@ async function initPlanPage() {
       state.attributeAnalysisBusy = false;
       paintCategoryAttributes($("category-attributes"));
       paintSteps();
+      schedulePublishRecovery();
       return true;
     } catch (err) {
       if (requestId !== state.optionalAi.request) return false;
@@ -10580,6 +10948,7 @@ async function initPlanPage() {
       if (!state.planView) state.variationSelectionInitialized = false;
     }
     state.category = { category_id: candidate.category_id, name: candidate.name || "" };
+    schedulePublishRecovery(true);
     invalidateStaleListingCopy();
     syncCategorySearchControls();
     const accountKey = state.targetAccountKey || (state.planView && state.planView.channel_account_key);
@@ -11281,7 +11650,11 @@ async function initPlanPage() {
         }
         const selected = await accountPromise;
         if (!selected || state.targetAccountKey !== accountKey) return;
+        if (state.productLoaded && !state.publishContextReady) {
+          await loadPublishedContextForSelection(productSelectionRequest);
+        }
         await restoreSizeGuidanceRecovery();
+        await restorePublishRecovery();
       } catch (err) {
         alertError(alertNode, (err && err.message) || "账号数据加载失败");
       }
@@ -11297,7 +11670,11 @@ async function initPlanPage() {
       setNotice("");
       const productKey = productSelect.value;
       await onProductSelected(productKey);
+      if (state.accountCheckReady && state.productLoaded && !state.publishContextReady) {
+        await loadPublishedContextForSelection(productSelectionRequest);
+      }
       await restoreSizeGuidanceRecovery();
+      await restorePublishRecovery();
     });
     $("plan-change-product")?.addEventListener("click", async () => {
       const button = $("plan-change-product");
@@ -11320,10 +11697,13 @@ async function initPlanPage() {
     } else if (preselectProduct && isOpaqueToken(preselectProduct)) {
       // 入库直达场景：只有一个启用账号时连账号也自动带入；多个账号只保留
       // 一次账号选择，选中后同样自动锁定商品上下文。
+      const savedTarget = readRecoveryTarget(preselectProduct);
+      const savedAccount = savedTarget && state.accounts.find((a) => a.channel_account_key === savedTarget.accountKey);
       const enabled = state.accounts.filter((a) => a.status === "enabled");
-      if (enabled.length === 1) {
-        accountSelect.value = enabled[0].channel_account_key;
-        await loadSelectedAccount(enabled[0].channel_account_key);
+      const account = savedAccount || (enabled.length === 1 ? enabled[0] : null);
+      if (account) {
+        accountSelect.value = account.channel_account_key;
+        await loadSelectedAccount(account.channel_account_key);
       }
     }
   }

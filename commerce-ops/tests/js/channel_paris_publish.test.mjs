@@ -159,3 +159,60 @@ test("Paris classification, pricing, description mapping, and per-SKU attributes
   assert.equal(Object.hasOwn(legacyMl.content, "paris_pricing"), false);
   assert.deepEqual(legacyMl.content.variation_attributes, {});
 });
+
+test("browser recovery snapshot round-trips only editable publish fields and is identity/revision scoped", async () => {
+  const { sanitizePublishRecoverySnapshot, publishRecoverySnapshotMatches,
+    publishRecoveryStorageKey, publishRecoveryTargetKey } = await loadChannelModule();
+  const input = {
+    version: 1, accountKey: "account-a", productKey: "product-a", packagingId: "pack-a",
+    packagingVersion: 3, revisionId: "revision-a", category: { category_id: "family-a", name: "Family" },
+    parisClassification: { category_id: "leaf-a", name: "Leaf", path: "Family / Leaf" },
+    selected: [{ internal_sku: "sku-a", variant_key: "red", variant_id: "variant-a", price: "12000", qty: "2", units: "1",
+      secret: "must-drop" }], modeValue: "one_listing_with_variations",
+    categoryAttributes: { MATERIAL: "Cotton", INJECTED: { raw: "drop" } },
+    attributeSources: { MATERIAL: "ai", INTERNAL: "not-allowed" },
+    variationAttributes: { "sku-a": { COLOR: "Rojo" } },
+    variationAttributeSources: { "sku-a": { COLOR: "manual" } },
+    variationDims: ["COLOR"], title: "Synthetic title", description: "Synthetic description", step: 3,
+    listingCopySuggestion: { title: "Suggested title", description: "Suggested description", context: "safe-context", editVersion: 2,
+      rawPrompt: "drop" },
+    modelCleared: true, heroRef: "hero-a", parisDescriptionAttributeId: "description-a",
+    parisPricing: { storePriceId: "store-a", priceTypeId: "type-a", status: "success", retrievedAt: "do-not-store" },
+    reviewRequiredAttributes: ["MATERIAL"], reviewRequiredVariantAttributes: { red: ["COLOR"] },
+    permission: { canPublish: true },
+    rawEvidence: "do-not-store", evidencePreviewId: "do-not-store", mediaPrep: { overall_ready: true },
+    confirmed: true, credential: "do-not-store",
+  };
+  const restored = sanitizePublishRecoverySnapshot(JSON.parse(JSON.stringify(input)));
+  assert.deepEqual(restored, {
+    version: 1, accountKey: "account-a", productKey: "product-a", packagingId: "pack-a", packagingVersion: 3,
+    revisionId: "revision-a", category: { category_id: "family-a", name: "Family" },
+    parisClassification: { category_id: "leaf-a", name: "Leaf", path: "Family / Leaf" },
+    selected: [{ internal_sku: "sku-a", sale_identity: "", variant_key: "red", variant_id: "variant-a", price: "12000", qty: "2", units: "1", seller_sku: "" }],
+    modeValue: "one_listing_with_variations", categoryAttributes: { MATERIAL: "Cotton" }, attributeSources: { MATERIAL: "ai" },
+    variationAttributes: { "sku-a": { COLOR: "Rojo" } }, variationAttributeSources: { "sku-a": { COLOR: "manual" } },
+    heroRef: "hero-a", parisDescriptionAttributeId: "description-a", parisPricing: { storePriceId: "store-a", priceTypeId: "type-a" },
+    reviewRequiredAttributes: ["MATERIAL"], reviewRequiredVariantAttributes: { red: ["COLOR"] },
+    variationDims: ["COLOR"], title: "Synthetic title", description: "Synthetic description",
+    listingCopySuggestion: { title: "Suggested title", description: "Suggested description", context: "safe-context", editVersion: 2 },
+    step: 3, modelCleared: true,
+  });
+  const identity = { accountKey: "account-a", productKey: "product-a", revisionId: "revision-a", packagingId: "pack-a", packagingVersion: 3 };
+  assert.equal(publishRecoverySnapshotMatches(restored, identity), true);
+  assert.equal(publishRecoverySnapshotMatches(restored, { ...identity, revisionId: "revision-b" }), false);
+  assert.equal(publishRecoverySnapshotMatches(restored, { ...identity, accountKey: "account-b" }), false);
+  assert.equal(publishRecoverySnapshotMatches(restored, { ...identity, packagingVersion: 4 }), false);
+  const keyIdentity = { accountKey: "account-a", productKey: "product-a", packagingId: "pack-a", revisionId: "revision-a" };
+  assert.notEqual(publishRecoveryStorageKey({ actor: "user-a", ...keyIdentity }),
+    publishRecoveryStorageKey({ actor: "user-b", ...keyIdentity }));
+  assert.notEqual(publishRecoveryStorageKey({ actor: "user-a", ...keyIdentity }),
+    publishRecoveryStorageKey({ actor: "user-a", ...keyIdentity, accountKey: "account-b" }));
+  assert.notEqual(publishRecoveryStorageKey({ actor: "user-a", ...keyIdentity }),
+    publishRecoveryStorageKey({ actor: "user-a", ...keyIdentity, revisionId: "revision-b" }));
+  assert.equal(publishRecoveryTargetKey("", "product-a"), "");
+  assert.equal(publishRecoveryStorageKey({ actor: "user-a", accountKey: "", productKey: "product-a" }), "");
+  assert.equal(sanitizePublishRecoverySnapshot({ ...input, version: 99 }), null);
+  const fixedBundle = sanitizePublishRecoverySnapshot({ version: 1, selected: [{ sale_identity: "pack-a-v3", price: "30000", qty: "2", units: "3" }] });
+  assert.equal(fixedBundle.selected[0].sale_identity, "pack-a-v3");
+  assert.equal(fixedBundle.selected[0].internal_sku, "");
+});
