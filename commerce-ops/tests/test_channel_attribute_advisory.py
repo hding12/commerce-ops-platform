@@ -706,22 +706,22 @@ def test_paris_current_attribute_semantic_enum_mapping_is_medium_and_reviewable(
     from commerce_ops.application.channel.attribute_advisory import PARIS_COMPLETE_ADVISORY_PROMPT
 
     attribute = CategoryAttribute(
-        "paris-color-uuid", name="Color", value_type="list", allow_custom_value=False,
-        allow_variations=True, domain=("color-red-uuid", "color-blue-uuid"),
-        value_labels=(CategoryAttributeValueLabel("color-red-uuid", "Rojo"),
-                      CategoryAttributeValueLabel("color-blue-uuid", "Azul")),
+        "paris-style-uuid", name="Style", value_type="list", allow_custom_value=False,
+        allow_variations=True, domain=("style-casual-uuid", "style-formal-uuid"),
+        value_labels=(CategoryAttributeValueLabel("style-casual-uuid", "Casual"),
+                      CategoryAttributeValueLabel("style-formal-uuid", "Formal")),
     )
-    claim = EvidenceClaim("ve_current_color", attribute.attribute_id, "rojo_oscuro",
+    claim = EvidenceClaim("ve_current_style", attribute.attribute_id, "uso diario",
                           "current_attribute", scope="variant", variant_key="v-1",
                           source_type="current_attribute")
     metadata = {"product": set(), "variant": {}}
 
     result = _parse_direct_variant_enum(
-        attribute, (claim,), value="COLOR-RED-UUID", evidence_ids=(claim.evidence_id,),
+        attribute, (claim,), value="STYLE-CASUAL-UUID", evidence_ids=(claim.evidence_id,),
         confidence="medium", metadata_collector=metadata,
     )
 
-    assert result[2] == {"v-1": {attribute.attribute_id: "color-red-uuid"}}
+    assert result[2] == {"v-1": {attribute.attribute_id: "style-casual-uuid"}}
     assert result[3] == {}
     assert metadata["variant"] == {"v-1": {attribute.attribute_id}}
     assert "medium 待确认映射" in PARIS_COMPLETE_ADVISORY_PROMPT
@@ -892,7 +892,8 @@ def test_mercado_libre_direct_claim_domain_value_still_parses_without_label_mapp
                           scope="variant", variant_key="v-1")
 
     result = _parse_direct_variant_enum(
-        attribute, (claim,), value="Rojo", evidence_ids=(claim.evidence_id,), lenient=False)
+        attribute, (claim,), value="Rojo", evidence_ids=(claim.evidence_id,),
+        lenient=False, paris=False)
 
     assert result[2] == {"v-1": {"COLOR": "Rojo"}}
 
@@ -1125,7 +1126,7 @@ def test_paris_vision_request_carries_full_schema_semantics_and_required_review_
         def variant_attribute_schema(self, _account, category_id):
             return AttributeSchemaResult(category_id=category_id, attributes=(variant,))
 
-    h, _inputs, context = _bound_harness((product, variant))
+    h, _inputs, context = _bound_harness((product, variant), first_color=None)
     h.catalog = ParisCatalog()
     h.service._catalog = h.catalog
     preview = h.service.preview_evidence(
@@ -1491,8 +1492,8 @@ def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failur
     context_data = {
         "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
         "variants": [
-            {"variant_key": "sku-a", "dimensions": {"color": "Rojo"}},
-            {"variant_key": "sku-b", "dimensions": {"color": "Azul"}},
+            {"variant_key": "sku-a", "dimensions": {"style": "Casual"}},
+            {"variant_key": "sku-b", "dimensions": {"style": "Formal"}},
         ],
     }
     inputs = TextInputs(OptionalAttributeInputSnapshot(
@@ -1500,7 +1501,7 @@ def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failur
         media=(), source_description=None,
     ))
     variant_attribute = CategoryAttribute(
-        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        "STYLE", name="Style", value_type="string", allow_custom_value=True,
         allow_variations=True,
     )
     catalog = FakeCatalog(attributes=())
@@ -1523,13 +1524,13 @@ def test_paris_repairs_only_structural_variant_failures_once(monkeypatch, failur
     )
 
     if failure_mode in {"no_evidence", "schema_mismatch"}:
-        assert dict(result.variant_attributes) == {"sku-a": (("COLOR", "Rojo"),)}
+        assert dict(result.variant_attributes) == {"sku-a": (("STYLE", "Casual"),)}
         expected_reason = "no_evidence" if failure_mode == "no_evidence" else "schema_mismatch"
-        assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["COLOR"] == expected_reason
+        assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["STYLE"] == expected_reason
         assert len(calls) == 1
         return
     assert dict(result.variant_attributes) == {
-        "sku-a": (("COLOR", "Rojo"),), "sku-b": (("COLOR", "Azul"),),
+        "sku-a": (("STYLE", "Casual"),), "sku-b": (("STYLE", "Formal"),),
     }
     assert len(calls) == 2
     first, repair = calls
@@ -1574,13 +1575,13 @@ def test_paris_failed_batch_repairs_only_its_targets_and_retains_successful_sibl
             "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
             "variants": [
                 {"variant_key": f"sku-{index:02d}",
-                 "dimensions": {"color": f"Color {index:02d}"}}
+                 "dimensions": {"style": f"Style {index:02d}"}}
                 for index in range(17)
             ],
         }, media=(), source_description=None,
     ))
     variant_attribute = CategoryAttribute(
-        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        "STYLE", name="Style", value_type="string", allow_custom_value=True,
         allow_variations=True,
     )
     catalog = FakeCatalog(attributes=())
@@ -1609,7 +1610,7 @@ def test_paris_failed_batch_repairs_only_its_targets_and_retains_successful_sibl
     assert {row["variant_key"] for row in calls[2]["request"]["variant_attributes"]} == {
         f"sku-{index:02d}" for index in range(16)
     }
-    assert dict(result.variant_attributes)["sku-16"] == (("COLOR", "Color 16"),)
+    assert dict(result.variant_attributes)["sku-16"] == (("STYLE", "Style 16"),)
     assert len(result.variant_attributes) == 17
 
 
@@ -1624,11 +1625,11 @@ def test_paris_failed_initial_and_repair_batches_remain_model_output_invalid(mon
     inputs = TextInputs(OptionalAttributeInputSnapshot(
         source_revision_id="rev-2", hero_version_id="", context={
             "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
-            "variants": [{"variant_key": "sku-1", "dimensions": {"color": "Rojo"}}],
+            "variants": [{"variant_key": "sku-1", "dimensions": {"style": "Casual"}}],
         }, media=(), source_description=None,
     ))
     variant_attribute = CategoryAttribute(
-        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        "STYLE", name="Style", value_type="string", allow_custom_value=True,
         allow_variations=True,
     )
     catalog = FakeCatalog(attributes=())
@@ -1651,7 +1652,7 @@ def test_paris_failed_initial_and_repair_batches_remain_model_output_invalid(mon
 
     assert len(calls) == 2
     assert dict(dict(result.unfilled_variant_attributes)["sku-1"]) == {
-        "COLOR": "model_output_invalid",
+        "STYLE": "model_output_invalid",
     }
 
 
@@ -1771,13 +1772,13 @@ def test_paris_completion_failure_keeps_first_pass_or_propagates_integrity_error
         source_revision_id="rev-2", hero_version_id="", context={
             "product": {"product_key": "p-1", "product_name": "Prenda", "facts": []},
             "variants": [
-                {"variant_key": "sku-a", "dimensions": {"color": "Rojo"}},
-                {"variant_key": "sku-b", "dimensions": {"color": "Azul"}},
+                {"variant_key": "sku-a", "dimensions": {"style": "Casual"}},
+                {"variant_key": "sku-b", "dimensions": {"style": "Formal"}},
             ],
         }, media=(), source_description=None,
     ))
     variant_attribute = CategoryAttribute(
-        "COLOR", name="Color", value_type="string", allow_custom_value=True,
+        "STYLE", name="Style", value_type="string", allow_custom_value=True,
         allow_variations=True,
     )
     catalog = FakeCatalog(attributes=())
@@ -1807,8 +1808,8 @@ def test_paris_completion_failure_keeps_first_pass_or_propagates_integrity_error
         approved_evidence_ids=(),
     )
 
-    assert dict(result.variant_attributes) == {"sku-a": (("COLOR", "Rojo"),)}
-    assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["COLOR"] == "model_output_missing"
+    assert dict(result.variant_attributes) == {"sku-a": (("STYLE", "Casual"),)}
+    assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["STYLE"] == "model_output_missing"
     assert len(calls) == 2
 
 

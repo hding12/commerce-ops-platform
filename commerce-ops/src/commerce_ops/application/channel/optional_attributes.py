@@ -48,7 +48,7 @@ from commerce_ops.application.channel._common import (
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
-    PARIS_COMPLETE_ADVISORY_PROMPT,
+    PARIS_COMPLETE_ADVISORY_PROMPT, _is_paris_color_attribute, _paris_multicolor_fact,
     evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_context_evidence import (
@@ -772,13 +772,41 @@ def _without_variant_images(context: Mapping[str, Any]) -> dict[str, Any]:
 
 def _visual_claim_blocklist(snapshot: OptionalAttributeInputSnapshot, *,
                             product_key: str, revision: str,
-                            category_id: str) -> set[tuple[str, str, str | None]]:
+                            category_id: str,
+                            attribute_specs: Sequence[CategoryAttribute] = (),
+                            multicolor_color_attributes: Sequence[CategoryAttribute] = ()
+                            ) -> set[tuple[str, str, str | None]]:
     """Keep image evidence from overriding any locally recognized text/fact claim."""
     all_claims = build_evidence_preview(
         source_description=snapshot.source_description, product_key=product_key,
         source_revision_id=revision, category_id=category_id, context=snapshot.context,
+        attribute_specs=attribute_specs,
     ).claims
-    return {(claim.attribute_id, claim.scope, claim.variant_key) for claim in all_claims}
+    multicolor_subjects = _paris_multicolor_visual_subjects(
+        all_claims, multicolor_color_attributes)
+    return {(claim.attribute_id, claim.scope, claim.variant_key) for claim in all_claims
+            if (claim.attribute_id, claim.scope, claim.variant_key) not in multicolor_subjects}
+
+
+def _paris_multicolor_visual_subjects(
+        claims: Sequence[EvidenceClaim], color_attributes: Sequence[CategoryAttribute]
+        ) -> set[tuple[str, str, str | None]]:
+    """Permit image lookup only for an explicit, unconflicted multicolor SKU fact."""
+    color_attribute_ids = {item.attribute_id for item in color_attributes}
+    attributes_by_id = {item.attribute_id: item for item in color_attributes}
+    by_subject: dict[tuple[str, str, str | None], list[EvidenceClaim]] = {}
+    for claim in claims:
+        if claim.attribute_id not in color_attribute_ids or claim.scope != "variant":
+            continue
+        subject = (claim.attribute_id, claim.scope, claim.variant_key)
+        by_subject.setdefault(subject, []).append(claim)
+    return {
+        subject for subject, subject_claims in by_subject.items()
+        if subject_claims and all(claim.source_type == "current_attribute"
+                                  and _paris_multicolor_fact(
+                                      claim.value, attributes_by_id.get(claim.attribute_id))
+                                  for claim in subject_claims)
+    }
 
 
 def _visual_candidate_ids(candidates: Sequence[CategoryAttribute]) -> frozenset[str]:
@@ -1393,8 +1421,16 @@ class ChannelOptionalAttributeService:
             visual_ids = _visual_candidate_ids(variant_candidates)
             product_visual_ids = tuple(_visual_candidate_ids(product_candidates))
             keys = _variant_keys(snapshot.context) if variant_candidates else ()
+            paris_color_ids = (frozenset(item.attribute_id for item in
+                                         (*product_candidates, *variant_candidates)
+                                         if _is_paris_color_attribute(item))
+                               if account.channel is Channel.PARIS else frozenset())
             blocked = _visual_claim_blocklist(snapshot, product_key=key, revision=revision,
-                                              category_id=category)
+                                              category_id=category,
+                                              attribute_specs=(*product_candidates, *variant_candidates),
+                                              multicolor_color_attributes=tuple(
+                                                  item for item in (*product_candidates, *variant_candidates)
+                                                  if item.attribute_id in paris_color_ids))
             _projected, media, _visual_rows, _refs = self._visual_projection(
                 snapshot, allowed_by_variant={key: visual_ids for key in keys},
                 allowed_product=product_visual_ids,
@@ -1623,11 +1659,24 @@ class ChannelOptionalAttributeService:
             context_refs = tuple(ref for ref in context_refs if ref.eligible_targets)
         bound_context: dict[str, Any] = {}
         if bound_vision:
+            paris_color_ids = (frozenset(item.attribute_id for item in
+                                         (*product_model_candidates, *variant_model_candidates)
+                                         if _is_paris_color_attribute(item))
+                               if account.channel is Channel.PARIS else frozenset())
             blocked_subjects = _visual_claim_blocklist(
                 snapshot, product_key=product_key, revision=source_revision_id,
-                category_id=category_id)
+                category_id=category_id,
+                attribute_specs=(*product_model_candidates, *variant_model_candidates),
+                multicolor_color_attributes=tuple(
+                    item for item in (*product_model_candidates, *variant_model_candidates)
+                    if item.attribute_id in paris_color_ids))
+            multicolor_subjects = _paris_multicolor_visual_subjects(
+                preview.claims, tuple(item for item in
+                                      (*product_model_candidates, *variant_model_candidates)
+                                      if item.attribute_id in paris_color_ids))
             blocked_subjects.update({
                 (claim.attribute_id, claim.scope, claim.variant_key) for claim in preview.claims
+                if (claim.attribute_id, claim.scope, claim.variant_key) not in multicolor_subjects
             })
             blocked_subjects.update((aid, "product", None) for aid in locked)
             blocked_subjects.update((aid, "variant", key)

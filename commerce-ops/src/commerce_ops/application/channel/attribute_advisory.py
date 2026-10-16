@@ -146,6 +146,14 @@ PARIS_COMPLETE_ADVISORY_PROMPT: Final[str] = (
     "必须比较官方标签并确认语义确实相符；若多个选项可能成立、不能确定或资料不足，留空，不得随意挑一个官方值。"
     "此语义映射不得用于品牌/商标、标识/编码、认证/证书、产地、尺码或任何数值/测量字段；这些字段仅能原样复制或按精确官方标签映射。"
     "每项语义映射都必须进入人工复核，不表示已确认事实。"
+    "颜色另有更严格规则：单一纯色只能映射到与同目标正式颜色事实完全相同的官方 value_label；"
+    "不得把深浅、色调或近似颜色归并到另一个颜色（例如深红不能改成普通红）。"
+    "“Mix”“Multicolor”等多色事实本身不说明主色，不能仅凭该词挑选一个颜色。"
+    "没有明确颜色文本时，可依据绑定到同一目标的图像识别清晰可见的纯色；"
+    "若图像明显展示多色，且其中有可辨认的主色，可建议最接近的官方主色 ID，confidence 必须为 medium 并待人工复核。"
+    "同样的图像规则适用于明确的多色 current_attribute；单独的 Mix/Multicolor 文字仍不能决定主色。"
+    "已有明确纯色文本时，图片不得覆盖或改写；不得使用其他 SKU 的图像或颜色事实。"
+    "颜色无论 allow_custom_value 如何都必须使用有唯一官方标签的 domain ID；没有精确标签或图像主色依据时留空。"
     "已批准原文 claim 可直接支持其记录值。存在未解决相反证据时留空并列出真实冲突证据。"
     "没有合格的目标直接证据时，才可从 context_evidence 提出有事实依据的语义映射；"
     "必须引用该证据 eligible_targets 中包含的目标，并且 context 建议的 confidence 必须为 medium。"
@@ -296,6 +304,37 @@ def _canonical_official_domain_value(attribute: object, value: str) -> str | Non
     return domain_matches[0] if len(domain_matches) == 1 else None
 
 
+def _canonical_paris_color_domain_value(attribute: object, value: str) -> str | None:
+    """Normalize only spelling separators around an exact official color label."""
+    domain = getattr(attribute, "domain", None)
+    if domain is None:
+        return None
+    id_matches = [item for item in domain if isinstance(item, str)
+                  and item.casefold() == value.strip().casefold()]
+    if len(id_matches) == 1:
+        return id_matches[0]
+    if id_matches:
+        return None
+
+    def label_key(text: str) -> str:
+        return " ".join(_fold_text(text).replace("_", " ").replace("-", " ").split())
+
+    target = label_key(value)
+    labels = getattr(attribute, "value_labels", None)
+    if not target or not labels:
+        return None
+    matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
+               and label_key(item.label) == target]
+    if len(matches) != 1:
+        return None
+    value_id = getattr(matches[0], "value_id", None)
+    if not isinstance(value_id, str):
+        return None
+    domain_matches = [item for item in domain if isinstance(item, str)
+                      and item.casefold() == value_id.casefold()]
+    return domain_matches[0] if len(domain_matches) == 1 else None
+
+
 _PARIS_SENSITIVE_ENUM_INFERENCE_WORDS: Final[frozenset[str]] = frozenset({
     "brand", "brands", "marca", "marcas", "trademark", "trademarks", "comercial",
     "barcode", "barcodes", "codigo", "codigos", "code", "codes", "identifier",
@@ -325,6 +364,8 @@ def _paris_current_attribute_enum_target_is_safe(attribute: object, raw_value: s
     ))
     if words & _PARIS_SENSITIVE_ENUM_INFERENCE_WORDS:
         return False
+    if _is_paris_color_attribute(attribute):
+        return False
     domain = getattr(attribute, "domain", ())
     ids = [item for item in domain if isinstance(item, str) and item.casefold() == raw_value.casefold()]
     if len(ids) != 1:
@@ -348,6 +389,64 @@ def _paris_current_attribute_enum_target_is_safe(attribute: object, raw_value: s
         and " ".join(_fold_text(item.label).split()) == label_key
     }
     return label_ids == {value_id.casefold()}
+
+
+def _is_paris_color_attribute(attribute: object) -> bool:
+    words = set(re.findall(
+        r"[a-z0-9]+", _fold_text(
+            f"{getattr(attribute, 'attribute_id', '')} {getattr(attribute, 'name', '') or ''}"
+        ),
+    ))
+    return bool(words & {"color", "colour", "colorfamily", "colorprincipal", "maincolor"})
+
+
+def _paris_multicolor_fact(value: str, attribute: object | None = None) -> bool:
+    candidates = [value]
+    if attribute is not None:
+        canonical_id = _canonical_paris_color_domain_value(attribute, value)
+        if canonical_id is not None:
+            labels = getattr(attribute, "value_labels", None) or ()
+            candidates.extend(
+                item.label for item in labels
+                if getattr(item, "value_id", None) == canonical_id
+                and isinstance(getattr(item, "label", None), str)
+            )
+    multicolor_labels = {
+        "mix", "mixed", "mixto", "mixta", "combinado", "combinada",
+        "multicolor", "multi color", "varios colores", "varias colores",
+        "mezcla de colores", "mezcla colores",
+    }
+    return any(" ".join(_fold_text(item).replace("_", " ").replace("-", " ").split())
+               in multicolor_labels for item in candidates)
+
+
+def _paris_color_option_is_official(attribute: object, value: str) -> bool:
+    """Require a domain ID with one unambiguous official color label."""
+    domain = getattr(attribute, "domain", None)
+    if domain is None:
+        return False
+    ids = [item for item in domain if isinstance(item, str) and item.casefold() == value.casefold()]
+    if len(ids) != 1:
+        return False
+    labels = getattr(attribute, "value_labels", None)
+    if not labels:
+        return False
+    value_id = ids[0]
+    matching = [item for item in labels
+                if isinstance(getattr(item, "value_id", None), str)
+                and item.value_id.casefold() == value_id.casefold()
+                and isinstance(getattr(item, "label", None), str)
+                and item.label.strip()]
+    if len(matching) != 1:
+        return False
+
+    def label_key(text: str) -> str:
+        return " ".join(_fold_text(text).replace("_", " ").replace("-", " ").split())
+
+    key = label_key(matching[0].label)
+    return sum(1 for item in labels
+               if isinstance(getattr(item, "label", None), str)
+               and label_key(item.label) == key) == 1
 
 
 def _rows(value: object, field: str) -> list[Mapping[str, Any]]:
@@ -508,6 +607,7 @@ def parse_advisory_output(
         value, evidence_ids = row.get("value"), row.get("evidence_ids")
         confidence, state, reason = row.get("confidence"), row.get("state"), row.get("blank_reason")
         subject = (aid, scope, variant_key)
+        paris_color = paris_text_attribute_types and _is_paris_color_attribute(attr)
         if state == "blank":
             if value != "" or confidence != "none" or not isinstance(evidence_ids, list) \
                     or not isinstance(reason, str) or reason not in _BLANK_REASONS:
@@ -534,7 +634,8 @@ def parse_advisory_output(
                 or len(set(evidence_ids)) != len(evidence_ids):
             raise _invalid("invalid_suggestion")
         raw_value = value.strip()
-        canonical_value = _canonical_official_domain_value(attr, raw_value)
+        canonical_value = (_canonical_paris_color_domain_value(attr, raw_value) if paris_color
+                           else _canonical_official_domain_value(attr, raw_value))
         if canonical_value is not None:
             value = canonical_value
         if any(eid not in known_claims and eid not in visual_refs and eid not in context_refs
@@ -545,6 +646,17 @@ def parse_advisory_output(
         context_ids = [eid for eid in evidence_ids if eid in context_refs]
         scoped = [known_claims[eid] for eid in textual_ids]
         contextual = [context_refs[eid] for eid in context_ids]
+        same_subject_claims = [claim for claim in claims
+                               if (claim.attribute_id, claim.scope, claim.variant_key) == subject]
+        if paris_color and visual_ids and confidence == "high":
+            confidence = "medium"
+        mix_visual_exception = (
+            paris_color and bool(visual_ids) and confidence == "medium"
+            and bool(same_subject_claims)
+            and all(claim.source_type == "current_attribute"
+                    and _paris_multicolor_fact(claim.value, attr) for claim in same_subject_claims)
+            and subject not in locked_conflicts
+        )
         # Paris context suggestions are always reviewed. A model's overconfident
         # label cannot promote them to facts or force a second model request.
         if paris_text_attribute_types and context_ids and confidence == "high":
@@ -552,7 +664,8 @@ def parse_advisory_output(
         current_attribute_enum_mapping = False
         exact_claim_support = (
             value.strip().casefold() in claim_values.get(subject, set())
-            or any(_canonical_official_domain_value(attr, claim.value) == value.strip()
+            or any((_canonical_paris_color_domain_value(attr, claim.value) if paris_color
+                    else _canonical_official_domain_value(attr, claim.value)) == value.strip()
                    for claim in scoped)
         )
         if textual_ids:
@@ -583,11 +696,18 @@ def parse_advisory_output(
                 or any((claim.attribute_id, claim.scope, claim.variant_key) == subject
                        for claim in claims)):
             raise _invalid("evidence_scope_mismatch")
+        if paris_color and context_ids and not any(
+                _canonical_paris_color_domain_value(attr, item.value) == value.strip()
+                for item in contextual):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("schema_mismatch")
         if visual_ids and (textual_ids or len(set(visual_ids)) != len(visual_ids)
                 or context_ids
                 or any(visual_refs[eid] != subject for eid in visual_ids)
-                or any((claim.attribute_id, claim.scope, claim.variant_key) == subject
-                       or (claim.attribute_id == aid and claim.scope == "product")
+                or (any((claim.attribute_id, claim.scope, claim.variant_key) == subject
+                        for claim in claims) and not mix_visual_exception)
+                or any(claim.attribute_id == aid and claim.scope == "product"
                        for claim in claims)):
             raise _invalid("evidence_scope_mismatch")
         value_type = getattr(attr, "value_type", None)
@@ -604,6 +724,10 @@ def parse_advisory_output(
             return None, "schema_mismatch"
         if value_type in {"list", "enum"} and domain is None:
             return None, "schema_mismatch"
+        if paris_color and not _paris_color_option_is_official(attr, value):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("schema_mismatch")
         if value_type in {"number", "numeric", "integer", "decimal", "number_unit"}:
             exact_numeric_evidence = any(
                 claim.attribute_id == aid and claim.scope == scope
@@ -635,7 +759,7 @@ def parse_advisory_output(
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
-        if domain is not None and value not in domain and not getattr(attr, "allow_custom_value", False):
+        if domain is not None and value not in domain and (paris_color or not getattr(attr, "allow_custom_value", False)):
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
@@ -646,7 +770,8 @@ def parse_advisory_output(
             raise _invalid("invalid_boolean")
         if subject in locked_conflicts or subject in model_conflicts:
             return None, "conflicting_evidence"
-        if (context_ids or current_attribute_enum_mapping) and metadata_collector is not None:
+        if (context_ids or current_attribute_enum_mapping or (paris_color and visual_ids)) \
+                and metadata_collector is not None:
             if scope == "product":
                 values = metadata_collector.setdefault("product", set())
                 values.add(aid)
