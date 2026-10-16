@@ -835,15 +835,20 @@ def test_paris_vision_request_carries_full_schema_semantics_and_required_review_
                          {"value_id": "sport", "label": "Deportivo"}],
         "required": None, "conditional_required": False,
     }]
-    assert request["variant_attributes"][0]["required"] is True
-    visual = h.provider.calls[0][0].context["visual_evidence"]
-    assert visual
-    assert {row["attribute_id"] for row in visual} == {"USE_CASE", "COLOR"}
+    assert len(h.provider.calls) == 2
+    variant_request = h.provider.calls[1][0].context["request"]
+    assert request["variant_attributes"] == []
+    assert variant_request["product_attributes"] == []
+    assert variant_request["variant_attributes"][0]["required"] is True
+    for call, _ in h.provider.calls:
+        expected = {row["attribute_id"] for scope in ("product_attributes", "variant_attributes")
+                    for row in call.context["request"][scope]}
+        assert {row["attribute_id"] for row in call.context["visual_evidence"]} == expected
     assert request["product_attributes"][0]["name"] == "Uso"
-    assert request["variant_attributes"][0]["name"] == "Color principal"
+    assert variant_request["variant_attributes"][0]["name"] == "Color principal"
     assert result.review_required_variant_attributes == (
         ("v-1", ("COLOR",)), ("v-2", ("COLOR",)))
-    assert "Paris 字段补充" in h.provider.calls[0][0].prompt
+    assert "Paris 官方类目属性建议助手" in h.provider.calls[0][0].prompt
 
 
 def test_v2_context_inference_is_scoped_reviewed_and_keeps_unknown_required_blank():

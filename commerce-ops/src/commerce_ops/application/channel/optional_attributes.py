@@ -55,6 +55,7 @@ from commerce_ops.application.channel.attribute_context_evidence import (
     AttributeContextEvidence, CONTEXT_EVIDENCE_POLICY_REVISION,
     build_attribute_context_evidence,
 )
+from commerce_ops.application.channel.paris_advisory_batches import partition_paris_advisory_context
 from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
 )
@@ -1591,17 +1592,18 @@ class ChannelOptionalAttributeService:
         if (model_claims or visual_refs or context_refs) \
                 and (product_model_candidates or variant_model_candidates):
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
-            result = self._run_ai(run_context, request_media, product_model_candidates,
-                                  variant_model_candidates, variant_keys,
-                                  prompt=(PARIS_COMPLETE_ADVISORY_PROMPT
-                                          if account.channel is Channel.PARIS else (
-                                      (CONTEXT_BOUND_PROMPT if bound_vision else CONTEXT_TEXT_PROMPT)
-                                      if self._uses_context_inference() else (
-                                          BOUND_PROMPT if bound_vision else TEXT_PROMPT))),
-                                  schema=_advisory_output_schema(
-                                      product_model_candidates, variant_model_candidates,
-                                      variant_keys),
-                                  retry_output_schema_once=(account.channel is Channel.PARIS))
+            if account.channel is Channel.PARIS:
+                result = self._run_paris_advisory(
+                    run_context, request_media, product_model_candidates, variant_model_candidates)
+            else:
+                result = self._run_ai(run_context, request_media, product_model_candidates,
+                                      variant_model_candidates, variant_keys,
+                                      prompt=((CONTEXT_BOUND_PROMPT if bound_vision else CONTEXT_TEXT_PROMPT)
+                                              if self._uses_context_inference() else (
+                                                  BOUND_PROMPT if bound_vision else TEXT_PROMPT)),
+                                      schema=_advisory_output_schema(
+                                          product_model_candidates, variant_model_candidates,
+                                          variant_keys))
             try:
                 values, blank, variants, variant_blank = parse_advisory_output(
                     result, product_attributes=product_model_candidates,
@@ -1712,6 +1714,48 @@ class ChannelOptionalAttributeService:
             raise ConfigurationError(
                 "the optional attribute dependency failed unexpectedly",
                 details={"field": field, "reason": "dependency_failure"}) from exc
+
+    def _run_paris_advisory(
+        self, context: dict[str, Any], media: tuple[AiRunMedia, ...],
+        product_candidates: tuple[CategoryAttribute, ...],
+        variant_candidates: tuple[CategoryAttribute, ...],
+    ) -> dict[str, Any]:
+        """Generate bounded target batches, retaining the normal final evidence validator."""
+        merged: dict[str, Any] = {"schema_version": "attribute-advisory.v1",
+                                 "product_attributes": [], "variant_attributes": [], "conflicts": []}
+        for batch in partition_paris_advisory_context(context):
+            request = batch["request"]
+            product_ids = {row["attribute_id"] for row in request["product_attributes"]}
+            variant_targets = {(row["attribute_id"], row["variant_key"])
+                               for row in request["variant_attributes"]}
+            variant_ids = {aid for aid, _ in variant_targets}
+            keys = tuple(dict.fromkeys(row["variant_key"] for row in request["variant_attributes"]))
+            products = tuple(attr for attr in product_candidates if attr.attribute_id in product_ids)
+            variants = tuple(attr for attr in variant_candidates if attr.attribute_id in variant_ids)
+            proposal = self._run_ai(
+                batch, media, products, variants, keys, prompt=PARIS_COMPLETE_ADVISORY_PROMPT,
+                schema=_advisory_output_schema(products, variants, keys), retry_output_schema_once=True)
+            if not isinstance(proposal, Mapping) or proposal.get("schema_version") != merged["schema_version"]:
+                raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
+            for field in ("product_attributes", "variant_attributes", "conflicts"):
+                rows = proposal.get(field)
+                if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+                    raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
+                for row in rows:
+                    aid = row.get("attribute_id")
+                    if field == "product_attributes":
+                        allowed = aid in product_ids
+                    elif field == "variant_attributes":
+                        allowed = (aid, row.get("variant_key")) in variant_targets
+                    else:
+                        allowed = ((row.get("scope") == "product" and aid in product_ids
+                                    and row.get("variant_key") in (None, ""))
+                                   or (row.get("scope") == "variant"
+                                       and (aid, row.get("variant_key")) in variant_targets))
+                    if not allowed:
+                        raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")
+                merged[field].extend(rows)
+        return merged
 
     def _run_ai(
         self, run_context: dict[str, Any], media: tuple[AiRunMedia, ...],

@@ -151,3 +151,40 @@ def test_empty_targets_return_no_batches():
     assert partition_paris_advisory_context({
         "request": {"product_attributes": [], "variant_attributes": []}
     }) == ()
+
+
+def test_service_batches_aggregate_only_requested_targets(monkeypatch):
+    from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
+    from commerce_ops.application.channel.adapter import CategoryAttribute
+    service = object.__new__(ChannelOptionalAttributeService)
+    products = tuple(CategoryAttribute(attribute_id=f'P{i}', required=False) for i in range(17))
+    variants = (CategoryAttribute(attribute_id='COLOR', required=True, allow_variations=True),)
+    context = {'request': {'product_attributes': [{'attribute_id': a.attribute_id} for a in products],
+                          'variant_attributes': [{'attribute_id': 'COLOR', 'variant_key': f'V{i}'} for i in range(12)]}}
+    calls = []
+    def run(self, batch, media, pc, vc, keys, **kwargs):
+        calls.append((len(pc), len(keys)))
+        return {'schema_version': 'attribute-advisory.v1',
+                'product_attributes': list(batch['request']['product_attributes']),
+                'variant_attributes': list(batch['request']['variant_attributes']), 'conflicts': []}
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', run)
+    result = service._run_paris_advisory(context, (), products, variants)
+    assert calls == [(16, 0), (1, 0), (0, 12)]
+    assert len(result['product_attributes']) == 17
+    assert len(result['variant_attributes']) == 12
+
+
+def test_service_rejects_cross_batch_output(monkeypatch):
+    import pytest
+    from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
+    from commerce_ops.application.channel.adapter import CategoryAttribute
+    from commerce_ops.application.contracts import InvalidArgumentError
+    service = object.__new__(ChannelOptionalAttributeService)
+    products = tuple(CategoryAttribute(attribute_id=f'P{i}', required=False) for i in range(17))
+    context = {'request': {'product_attributes': [{'attribute_id': a.attribute_id} for a in products],
+                          'variant_attributes': []}}
+    monkeypatch.setattr(ChannelOptionalAttributeService, '_run_ai', lambda *args, **kwargs: {
+        'schema_version': 'attribute-advisory.v1', 'product_attributes': [{'attribute_id': 'P16'}],
+        'variant_attributes': [], 'conflicts': []})
+    with pytest.raises(InvalidArgumentError):
+        service._run_paris_advisory(context, (), products, ())
