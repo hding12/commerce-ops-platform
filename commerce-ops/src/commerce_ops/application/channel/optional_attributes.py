@@ -299,6 +299,70 @@ def _fold_attribute_text(value: str) -> str:
     return "".join(char for char in normalized if not unicodedata.combining(char))
 
 
+def _is_brand_attribute(attribute: CategoryAttribute) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", _fold_attribute_text(
+        f"{attribute.attribute_id} {attribute.name or ''}")))
+    return bool(words & {"brand", "marca"})
+
+
+def _official_generic_brand_value(attribute: CategoryAttribute) -> str | None:
+    """Return one exact official generic label, never a made-up custom brand."""
+    if attribute.value_type not in {"list", "enum"} or attribute.domain is None:
+        return None
+    domain_ids: dict[str, list[str]] = {}
+    for value in attribute.domain:
+        domain_ids.setdefault(value.casefold(), []).append(value)
+    labels = attribute.value_labels
+    if labels is None:
+        matches = [value for value in attribute.domain
+                   if _fold_attribute_text(value).strip() in _GENERIC_BRAND_LABELS]
+        if not matches:
+            return None
+        return min(matches, key=lambda value: (
+            0 if value == "Genérica" else 1, value.casefold(), value))
+    label_values: list[tuple[str, str]] = []
+    for label in labels:
+        normalized = _fold_attribute_text(label.label).strip()
+        matches = domain_ids.get(label.value_id.casefold(), [])
+        if normalized in _GENERIC_BRAND_LABELS and len(matches) == 1:
+            label_values.append((label.label, matches[0]))
+    if not label_values:
+        return None
+    preferred = {
+        "generica": 0, "generic": 1, "generic brand": 2, "generico": 3,
+        "marca generica": 4,
+        "marca generico": 5, "genericas": 6, "genericos": 7, "sin marca": 8,
+        "unbranded": 9, "brandless": 10, "no brand": 11, "no brand name": 12,
+        "sin marca comercial": 13, "sin marca registrada": 14,
+    }
+    return min(label_values, key=lambda pair: (
+        preferred[_fold_attribute_text(pair[0]).strip()],
+        0 if pair[0] == "Genérica" else 1,
+        pair[1].casefold(), pair[1],
+    ))[1]
+
+
+def _explicit_brand_fact_in_context(context: Mapping[str, Any], attribute: CategoryAttribute) -> bool:
+    product = context.get("product")
+    facts = product.get("facts") if isinstance(product, Mapping) else None
+    if not isinstance(facts, Sequence) or isinstance(facts, (str, bytes)):
+        return False
+    field_keys = {
+        re.sub(r"[^a-z0-9]+", "_", _fold_attribute_text(value)).strip("_")
+        for value in (attribute.attribute_id, attribute.name or "") if value
+    }
+    if _is_brand_attribute(attribute):
+        field_keys.update({"brand", "marca"})
+    return any(
+        isinstance(fact, Mapping)
+        and isinstance(fact.get("field"), str)
+        and re.sub(r"[^a-z0-9]+", "_", _fold_attribute_text(fact["field"])).strip("_")
+        in field_keys
+        and isinstance(fact.get("value"), str) and bool(fact["value"].strip())
+        for fact in facts
+    )
+
+
 _OUTPUT_REPAIR_CODES: Final[frozenset[str]] = frozenset({
     "invalid_type", "value_not_allowed", "missing_required_field",
 })
@@ -310,6 +374,12 @@ _OUTPUT_REPAIR_PATH: Final[re.Pattern[str]] = re.compile(
 _PARIS_DOMAIN_COMPRESSION_THRESHOLD: Final[int] = 1000
 _PARIS_DOMAIN_CANDIDATE_LIMIT: Final[int] = 64
 _PARIS_DOMAIN_REPAIR_LIMIT: Final[int] = 512
+_GENERIC_BRAND_LABELS: Final[frozenset[str]] = frozenset({
+    "generica", "generico", "genericas", "genericos", "generic", "generic brand",
+    "marca generica", "marca generico",
+    "sin marca", "sin marca comercial", "sin marca registrada", "unbranded", "brandless",
+    "no brand", "no brand name",
+})
 _PARIS_REPAIRABLE_BLANK_REASONS: Final[frozenset[str]] = frozenset({
     "model_output_invalid", "model_output_missing", "model_output_duplicate",
     "no_evidence", "input_missing", "schema_mismatch",
@@ -432,8 +502,11 @@ def _domain_candidate_metadata(
                         basis.update(words(normalized_value))
 
     generic_labels = {
-        "generica", "generico", "generic", "sin marca", "no aplica", "no aplicable",
-        "no corresponde", "ninguno", "ninguna", "unbranded",
+        "generica", "generico", "genericas", "genericos", "generic", "sin marca",
+        "no aplica", "no aplicable",
+        "no corresponde", "ninguno", "ninguna", "unbranded", "brandless", "no brand",
+        "no brand name", "generic brand", "marca generica", "marca generico",
+        "sin marca comercial", "sin marca registrada",
     }
     generic: list[Any] = []
     exact_matches: list[Any] = []
@@ -2017,6 +2090,21 @@ class ChannelOptionalAttributeService:
                 elif item.attribute_id not in variants.get(key, {}) and item.attribute_id not in target:
                     target[item.attribute_id] = "no_evidence"
         if account.channel is Channel.PARIS:
+            claimed_brand_attributes = {claim.attribute_id for claim in preview.claims}
+            for item in candidates:
+                if not _is_brand_attribute(item) or item.attribute_id in values \
+                        or item.attribute_id in locked \
+                        or (item.attribute_id, "product", None) in known_conflicts \
+                        or item.attribute_id in claimed_brand_attributes \
+                        or _explicit_brand_fact_in_context(snapshot.context, item):
+                    continue
+                generic_value = _official_generic_brand_value(item)
+                if generic_value is not None:
+                    # This is a user-approved business default, not an inferred
+                    # fact; retain the ordinary review flag without fabricating evidence.
+                    values[item.attribute_id] = generic_value
+                    blank.pop(item.attribute_id, None)
+                    review_metadata["product"].add(item.attribute_id)
             # Paris required-field suggestions are always advisory, including a
             # schema-supported "not applicable" choice backed by product facts.
             review_metadata["product"].update(

@@ -46,6 +46,7 @@ from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategoryAttribute,
+    CategoryAttributeValueLabel,
 )
 from commerce_ops.application.channel.optional_attributes import (
     MAX_ATTRIBUTE_VALUE,
@@ -189,6 +190,9 @@ class FakeCatalog:
             category_id=self.category_id, attributes=self.attributes,
         )
 
+    def variant_attribute_schema(self, account: object, category_id: str) -> Any:
+        return AttributeSchemaResult(category_id=category_id, attributes=())
+
 
 def _snapshot(
     *,
@@ -224,6 +228,12 @@ class FakeInputs:
         self.calls: list[dict[str, object]] = []
 
     def load(self, context: object, **kwargs: object) -> OptionalAttributeInputSnapshot:
+        self.calls.append(dict(kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.snapshot
+
+    def load_text(self, context: object, **kwargs: object) -> OptionalAttributeInputSnapshot:
         self.calls.append(dict(kwargs))
         if self.error is not None:
             raise self.error
@@ -349,6 +359,80 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     assert _REQUIRED not in serialized and context["variant_attributes"][0]["attributes"][0]["attribute_id"] == _VARIATION
     assert "acct-ml-001" not in serialized and "cred-ml-primary" not in serialized
     assert "credential_ref" not in serialized and "config_profile" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("facts", "generic_present", "expected"),
+    [([], True, "generic-es"),
+     ([{"field": "brand", "value": "Acme"}], True, None),
+     ([], False, None)],
+)
+def test_paris_brand_defaults_to_preferred_official_generic_only_when_no_brand_fact(
+        facts, generic_present, expected):
+    domain = ("acme", "generic-en", "generic-es", "generic-es-2", "no-brand") \
+        if generic_present else ("acme",)
+    labels = (
+        CategoryAttributeValueLabel("acme", "Acme"),
+        CategoryAttributeValueLabel("generic-en", "Generic"),
+        CategoryAttributeValueLabel("generic-es", "Genérica"),
+        CategoryAttributeValueLabel("generic-es-2", "GENERICA"),
+        CategoryAttributeValueLabel("no-brand", "SIN MARCA"),
+    ) if generic_present else (CategoryAttributeValueLabel("acme", "Acme"),)
+    brand = CategoryAttribute(
+        "brand-uuid", name="Marca", required=True, value_type="list",
+        allow_custom_value=not generic_present,
+        domain=domain, value_labels=labels,
+    )
+    snapshot = _snapshot(
+        context={"product": {"product_key": "p-1", "facts": facts}, "variants": []},
+        media=(),
+    )
+    harness = Harness(
+        catalog=FakeCatalog(attributes=(brand,)), inputs=FakeInputs(snapshot),
+        raw_text=json.dumps({
+            "schema_version": "attribute-advisory.v1",
+            "product_attributes": [{
+                "attribute_id": brand.attribute_id, "value": "", "evidence_ids": [],
+                "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
+            }],
+            "variant_attributes": [], "conflicts": [],
+        }),
+    )
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = harness.service.preview_evidence(
+        account, context, "p-1", "rev-2", "MLC1051")
+
+    result = harness.service.suggest(
+        account, context, product_key="p-1", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    if expected is None:
+        assert result.attributes == ()
+        assert result.unfilled_attributes == ((brand.attribute_id, "no_evidence"),)
+    else:
+        assert result.attributes == ((brand.attribute_id, expected),)
+        assert result.unfilled_attributes == ()
+        assert result.review_required_attributes == (brand.attribute_id,)
+
+
+@pytest.mark.parametrize("label", ["Generic brand", "Genericas"])
+def test_official_generic_brand_lookup_handles_very_large_domain_and_generic_labels(label):
+    from commerce_ops.application.channel.optional_attributes import _official_generic_brand_value
+
+    attribute = CategoryAttribute(
+        "brand-uuid", name="Marca", value_type="list",
+        domain=("generic-id", *[f"brand-{index}" for index in range(22_280)]),
+        value_labels=(CategoryAttributeValueLabel("generic-id", label),),
+    )
+
+    assert _official_generic_brand_value(attribute) == "generic-id"
 
 
 def test_empty_proposal_is_allowed_and_forbidden_fields_are_dropped() -> None:

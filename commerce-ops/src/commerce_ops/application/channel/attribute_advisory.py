@@ -147,7 +147,8 @@ PARIS_COMPLETE_ADVISORY_PROMPT: Final[str] = (
     "此语义映射不得用于品牌/商标、标识/编码、认证/证书、产地、尺码或任何数值/测量字段；这些字段仅能原样复制或按精确官方标签映射。"
     "每项语义映射都必须进入人工复核，不表示已确认事实。"
     "颜色另有更严格规则：单一纯色只能映射到与同目标正式颜色事实完全相同的官方 value_label；"
-    "不得把深浅、色调或近似颜色归并到另一个颜色（例如深红不能改成普通红）。"
+    "只可将固定的基础纯色英西译名对应到唯一官方标签，不得把深浅、色调或近似颜色归并到另一个颜色"
+    "（例如深红不能改成普通红）。"
     "“Mix”“Multicolor”等多色事实本身不说明主色，不能仅凭该词挑选一个颜色。"
     "没有明确颜色文本时，可依据绑定到同一目标的图像识别清晰可见的纯色；"
     "若图像明显展示多色，且其中有可辨认的主色，可建议最接近的官方主色 ID，confidence 必须为 medium 并待人工复核。"
@@ -415,7 +416,7 @@ def _canonical_official_domain_value(attribute: object, value: str) -> str | Non
 
 
 def _canonical_paris_color_domain_value(attribute: object, value: str) -> str | None:
-    """Normalize only spelling separators around an exact official color label."""
+    """Resolve exact official labels and unambiguous translations of a base hue."""
     domain = getattr(attribute, "domain", None)
     if domain is None:
         return None
@@ -427,7 +428,11 @@ def _canonical_paris_color_domain_value(attribute: object, value: str) -> str | 
         return None
 
     def label_key(text: str) -> str:
-        return " ".join(_fold_text(text).replace("_", " ").replace("-", " ").split())
+        normalized = " ".join(_fold_text(text).replace("_", " ").replace("-", " ").split())
+        # Rosa/Rosado are Spanish lexical variants for the same pink hue. Apply
+        # this token-level normalization inside shades so "rosa claro" only
+        # maps to "Rosado claro", never to plain "Rosa".
+        return re.sub(r"\brosa\b", "rosado", normalized)
 
     target = label_key(value)
     labels = getattr(attribute, "value_labels", None)
@@ -436,7 +441,28 @@ def _canonical_paris_color_domain_value(attribute: object, value: str) -> str | 
     matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
                and label_key(item.label) == target]
     if len(matches) != 1:
-        return None
+        if matches:
+            return None
+        # Translate only complete names for a basic hue. Shades and compounds
+        # (for example "rosa claro") keep their own exact meaning and never
+        # collapse to a broader official option.
+        color_groups = (
+            frozenset({"rojo", "red"}), frozenset({"azul", "blue"}),
+            frozenset({"verde", "green"}), frozenset({"negro", "black"}),
+            frozenset({"blanco", "white"}), frozenset({"gris", "gray", "grey"}),
+            frozenset({"rosa", "rosado", "pink"}),
+            frozenset({"amarillo", "yellow"}),
+            frozenset({"morado", "purple"}),
+            frozenset({"naranja", "orange"}),
+            frozenset({"marron", "brown"}), frozenset({"beige"}),
+        )
+        group = next((items for items in color_groups if target in items), None)
+        if group is None:
+            return None
+        matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
+                   and label_key(item.label) in group]
+        if len(matches) != 1:
+            return None
     value_id = getattr(matches[0], "value_id", None)
     if not isinstance(value_id, str):
         return None

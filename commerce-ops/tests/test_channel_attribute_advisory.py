@@ -205,6 +205,27 @@ def test_paris_large_enum_candidates_stay_within_limit_and_match_generic_labels_
     assert not any(label.startswith("CERRAMIENTOS SIN MARCA") for label in candidates)
 
 
+def test_paris_large_enum_candidates_prioritize_exact_generic_brand_synonyms():
+    labels = tuple(CategoryAttributeValueLabel(f"id-{index}", label) for index, label in enumerate((
+        "Marca genérica", "Generic brand", "Sin marca comercial",
+        "CERRAMIENTOS SIN MARCA modelo",
+        *[f"Opción {index}" for index in range(2000)],
+    )))
+    attribute = CategoryAttribute(
+        "BRAND", name="Marca", value_type="list",
+        domain=tuple(item.value_id for item in labels), value_labels=labels,
+    )
+
+    metadata = _request_attribute_metadata(
+        attribute, include_required=True, paris=True,
+        product_context={"product": {"product_name": "Producto", "facts": []},
+                         "variants": []})
+
+    candidates = {item["label"] for item in metadata["value_labels"]}
+    assert {"Marca genérica", "Generic brand", "Sin marca comercial"} <= candidates
+    assert not any(label.startswith("CERRAMIENTOS SIN MARCA") for label in candidates)
+
+
 def test_paris_one_size_context_keeps_official_unique_size_option_in_large_domain():
     labels = tuple(CategoryAttributeValueLabel(f"id-{index}", label) for index, label in enumerate((
         "S", "M", "L", "Talla Única", *[f"Talla {index}" for index in range(2000)],
@@ -795,6 +816,56 @@ def test_paris_current_attribute_semantic_enum_mapping_requires_unique_official_
 
     assert result[2] == {}
     assert result[3] == {"v-1": {attribute.attribute_id: "schema_mismatch"}}
+
+
+def test_paris_color_synonyms_map_only_to_unique_exact_hue_and_keep_shades_distinct():
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute(
+        "paris-color-uuid", name="Color", value_type="list", allow_custom_value=False,
+        allow_variations=True, domain=("pink-id", "red-id"),
+        value_labels=(CategoryAttributeValueLabel("pink-id", "Rosa"),
+                      CategoryAttributeValueLabel("red-id", "Rojo")),
+    )
+    claim = EvidenceClaim("ve_pink", attribute.attribute_id, "Pink", "dimensions.color",
+                          scope="variant", variant_key="v-1", source_type="current_attribute")
+
+    result = _parse_direct_variant_enum(
+        attribute, (claim,), value="Rosa", evidence_ids=(claim.evidence_id,),
+        confidence="medium",
+    )
+    assert result[2] == {"v-1": {attribute.attribute_id: "pink-id"}}
+    assert result[3] == {}
+
+    shade = EvidenceClaim("ve_pink_shade", attribute.attribute_id, "Rosa claro",
+                          "dimensions.color", scope="variant", variant_key="v-1",
+                          source_type="current_attribute")
+    shade_result = _parse_direct_variant_enum(
+        attribute, (shade,), value="Rosa", evidence_ids=(shade.evidence_id,),
+        confidence="medium",
+    )
+    assert shade_result[2] == {}
+    assert shade_result[3] == {"v-1": {attribute.attribute_id: "schema_mismatch"}}
+
+    official_shades = CategoryAttribute(
+        "paris-color-shades", name="Color", value_type="list", allow_custom_value=False,
+        allow_variations=True, domain=("pink-light", "pink-dark"),
+        value_labels=(CategoryAttributeValueLabel("pink-light", "Rosado Claro"),
+                      CategoryAttributeValueLabel("pink-dark", "Rosado Oscuro")),
+    )
+    light = EvidenceClaim("ve_light", official_shades.attribute_id, "rosa_claro",
+                          "dimensions.color", scope="variant", variant_key="v-1",
+                          source_type="current_attribute")
+    dark = EvidenceClaim("ve_dark", official_shades.attribute_id, "rosa_oscuro",
+                         "dimensions.color", scope="variant", variant_key="v-2",
+                         source_type="current_attribute")
+    light_result = _parse_direct_variant_enum(
+        official_shades, (light,), value="pink-light", evidence_ids=(light.evidence_id,))
+    dark_result = _parse_direct_variant_enum(
+        official_shades, (dark,), value="pink-dark", evidence_ids=(dark.evidence_id,),
+        variant_key="v-2")
+    assert light_result[2] == {"v-1": {official_shades.attribute_id: "pink-light"}}
+    assert dark_result[2] == {"v-2": {official_shades.attribute_id: "pink-dark"}}
 
 
 def test_paris_current_attribute_semantic_enum_mapping_rejects_missing_label_and_ml_stays_exact():
