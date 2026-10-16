@@ -926,7 +926,9 @@ def test_malformed_nested_model_fields_fail_with_contract_error():
 
 def _parse_direct_variant_enum(attribute, claims, *, value, evidence_ids, lenient=True,
                                confidence="high", variant_key="v-1", paris=True,
-                               metadata_collector=None):
+                               metadata_collector=None, visual_evidence=None,
+                               paris_reviewed_inference=False,
+                               paris_secondary_color_baselines=None, variant_keys=None):
     from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
 
     output = {
@@ -940,8 +942,12 @@ def _parse_direct_variant_enum(attribute, claims, *, value, evidence_ids, lenien
         "conflicts": [],
     }
     return parse_advisory_output(
-        output, product_attributes=(), variant_attributes=(attribute,), variant_keys=(variant_key,),
-        claims=tuple(claims), lenient_value_validation=lenient, paris_text_attribute_types=paris,
+        output, product_attributes=(), variant_attributes=(attribute,),
+        variant_keys=variant_keys or (variant_key,),
+        claims=tuple(claims), visual_evidence=visual_evidence,
+        lenient_value_validation=lenient, paris_text_attribute_types=paris,
+        paris_reviewed_inference=paris_reviewed_inference,
+        paris_secondary_color_baselines=paris_secondary_color_baselines,
         metadata_collector=metadata_collector,
     )
 
@@ -1168,6 +1174,44 @@ def test_paris_color_synonyms_map_only_to_unique_exact_hue_and_keep_shades_disti
         variant_key="v-2")
     assert light_result[2] == {"v-1": {official_shades.attribute_id: "pink-light"}}
     assert dark_result[2] == {"v-2": {official_shades.attribute_id: "pink-dark"}}
+
+
+@pytest.mark.parametrize(
+    ("value", "evidence_ids", "visual_scope", "expected_value", "expected_reason"),
+    [
+        ("blue-id", ("ve_own",), ("COLOR", "variant", "v-1"), "blue-id", None),
+        ("blue-id", ("ve_other",), ("COLOR", "variant", "v-2"), None, "schema_mismatch"),
+        ("blue-id", (), None, None, "schema_mismatch"),
+        ("red-id", ("ve_own",), ("COLOR", "variant", "v-1"), None, "weak_visual_only"),
+    ],
+)
+def test_paris_repeated_primary_color_requires_own_image_and_a_distinct_official_value(
+        value, evidence_ids, visual_scope, expected_value, expected_reason):
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute(
+        "COLOR", name="Color", value_type="list", allow_variations=True,
+        allow_custom_value=False, domain=("red-id", "blue-id"),
+        value_labels=(CategoryAttributeValueLabel("red-id", "Rojo"),
+                      CategoryAttributeValueLabel("blue-id", "Azul")),
+    )
+    claim = EvidenceClaim("ve_primary", "COLOR", "Rojo", "dimensions.color",
+                          scope="variant", variant_key="v-1", source_type="current_attribute")
+    visual_refs = ({evidence_ids[0]: visual_scope} if visual_scope is not None else {})
+    result = _parse_direct_variant_enum(
+        attribute, (claim,), value=value, evidence_ids=evidence_ids,
+        confidence="medium", visual_evidence=visual_refs, paris_reviewed_inference=True,
+        paris_secondary_color_baselines={("COLOR", "variant", "v-1"): "red-id"},
+        variant_keys=("v-1", "v-2"),
+    )
+
+    if expected_value is not None:
+        assert result[2] == {"v-1": {"COLOR": expected_value}}
+        assert result[3] == {"v-2": {"COLOR": "model_output_missing"}}
+    else:
+        assert result[2] == {}
+        assert result[3]["v-1"]["COLOR"] == expected_reason
+        assert result[3]["v-2"]["COLOR"] == "model_output_missing"
 
 
 def test_paris_current_attribute_semantic_enum_mapping_rejects_missing_label_and_ml_stays_exact():

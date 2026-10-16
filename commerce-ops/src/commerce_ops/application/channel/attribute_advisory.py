@@ -163,6 +163,14 @@ PARIS_COMPLETE_ADVISORY_PROMPT: Final[str] = (
     "conflicting_evidence、not_applicable、schema_mismatch、candidate_retrieval_incomplete、manual_value_locked）。"
     "conflicts 只列真实的未解决冲突。\n"
 )
+_PARIS_SECONDARY_COLOR_PROMPT: Final[str] = (
+    "当 paris_secondary_color_review=true 时，重复的 current_attribute Color 是各变体共同的主色；"
+    "对本批每个 Color 目标，只检查 visual_evidence 明确绑定到该 variant_key 的图片。"
+    "若该变体图片清楚显示第二主色，建议该颜色的现有官方 Color ID，并在 evidence_ids 引用该目标自己的 visual_evidence；"
+    "同款不同尺码可在图片一致时重复同一颜色，不要求去重，也不得借用其他变体图片。"
+    "若没有清晰可辨的第二主色，留空 no_evidence；不要重复主色伪装成次色建议。"
+    "多个同一目标的图片引用可以使用，但每条都必须绑定该目标。\n"
+)
 
 _BLANK_REASONS: Final[frozenset[str]] = frozenset({
     "no_evidence", "input_missing", "weak_visual_only", "conflicting_evidence",
@@ -532,6 +540,7 @@ def parse_advisory_output(
     lenient_value_validation: bool = False,
     paris_text_attribute_types: bool = False,
     paris_reviewed_inference: bool = False,
+    paris_secondary_color_baselines: Mapping[tuple[str, str, str | None], str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
     """Validate full response contract and return product/variant values + blank reasons."""
     if not isinstance(proposal, Mapping) or set(proposal) != {
@@ -540,6 +549,7 @@ def parse_advisory_output(
         raise _invalid("schema_mismatch")
     known_claims = {claim.evidence_id: claim for claim in claims}
     visual_refs = visual_evidence or {}
+    secondary_color_baselines = paris_secondary_color_baselines or {}
     context_refs = context_evidence or {}
     operator_refs = operator_policies or {}
     if any(eid != evidence.evidence_id or not eid.startswith("cx_")
@@ -597,6 +607,11 @@ def parse_advisory_output(
         raise _invalid("invalid_variant_scope")
     if any(aid not in allowed_variant_ids.get(key, ())
            for aid, scope, key in visual_refs.values() if scope == "variant"):
+        raise _invalid("invalid_visual_evidence")
+    if any(scope != "variant" or key not in variant_keys or aid not in available_variant_ids
+           or not _is_paris_color_attribute(available_variant_ids[aid])
+           or not _paris_color_option_is_official(available_variant_ids[aid], baseline)
+           for (aid, scope, key), baseline in secondary_color_baselines.items()):
         raise _invalid("invalid_visual_evidence")
     returned_variants = [(row.get("variant_key"), row.get("attribute_id")) for row in variant_rows]
     expected_variants = {(key, aid) for key in variant_keys for aid in allowed_variant_ids[key]}
@@ -715,6 +730,24 @@ def parse_advisory_output(
         operator_ids = [eid for eid in evidence_ids if eid in operator_refs]
         scoped = [known_claims[eid] for eid in textual_ids]
         contextual = [context_refs[eid] for eid in context_ids]
+        if paris_color and visual_ids and any(visual_refs[eid] != subject for eid in visual_ids):
+            if lenient_value_validation:
+                return None, "schema_mismatch"
+            raise _invalid("evidence_scope_mismatch")
+        secondary_primary = secondary_color_baselines.get(subject)
+        if paris_color and secondary_primary is not None:
+            if value.strip().casefold() == secondary_primary.casefold():
+                return None, "weak_visual_only"
+            if (not visual_ids or context_ids or operator_ids
+                    or any(eid not in known_claims and eid not in visual_refs for eid in evidence_ids)
+                    or any(
+                    (claim.attribute_id, claim.scope, claim.variant_key) != subject
+                    or claim.source_type != "current_attribute"
+                    or _canonical_paris_color_domain_value(attr, claim.value) != secondary_primary
+                    for claim in scoped)):
+                if lenient_value_validation:
+                    return None, "schema_mismatch"
+                raise _invalid("evidence_scope_mismatch")
         if operator_ids:
             policy = operator_refs[operator_ids[0]] if len(operator_ids) == 1 else {}
             allowed_values = policy.get("allowed_values", [])

@@ -48,8 +48,9 @@ from commerce_ops.application.channel._common import (
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
-    PARIS_COMPLETE_ADVISORY_PROMPT, _canonical_paris_color_domain_value,
-    _is_paris_color_attribute, _paris_multicolor_fact,
+    PARIS_COMPLETE_ADVISORY_PROMPT, _PARIS_SECONDARY_COLOR_PROMPT,
+    _canonical_paris_color_domain_value,
+    _is_paris_color_attribute, _paris_color_option_is_official, _paris_multicolor_fact,
     _canonical_official_domain_value, evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_context_evidence import (
@@ -1070,6 +1071,7 @@ def _visual_claim_blocklist(snapshot: OptionalAttributeInputSnapshot, *,
                             attribute_specs: Sequence[CategoryAttribute] = (),
                             multicolor_color_attributes: Sequence[CategoryAttribute] = (),
                             paris_color_attribute_ids: frozenset[str] = frozenset(),
+                            paris_secondary_color_subjects: set[tuple[str, str, str | None]] | None = None,
                             ) -> set[tuple[str, str, str | None]]:
     """Keep image evidence from overriding any locally recognized text/fact claim."""
     all_claims = build_evidence_preview(
@@ -1080,8 +1082,9 @@ def _visual_claim_blocklist(snapshot: OptionalAttributeInputSnapshot, *,
     ).claims
     multicolor_subjects = _paris_multicolor_visual_subjects(
         all_claims, multicolor_color_attributes)
+    allowed_visual_subjects = multicolor_subjects | (paris_secondary_color_subjects or set())
     return {(claim.attribute_id, claim.scope, claim.variant_key) for claim in all_claims
-            if (claim.attribute_id, claim.scope, claim.variant_key) not in multicolor_subjects}
+            if (claim.attribute_id, claim.scope, claim.variant_key) not in allowed_visual_subjects}
 
 
 def _paris_multicolor_visual_subjects(
@@ -1103,6 +1106,67 @@ def _paris_multicolor_visual_subjects(
                                       claim.value, attributes_by_id.get(claim.attribute_id))
                                   for claim in subject_claims)
     }
+
+
+def _paris_repeated_primary_color_values(
+        context: Mapping[str, Any], claims: Sequence[EvidenceClaim],
+        color_attributes: Sequence[CategoryAttribute],
+        ) -> dict[tuple[str, str, str | None], str]:
+    """Return targets whose every active variant has the same exact official primary color."""
+    variants = context.get("variants")
+    if not isinstance(variants, Sequence) or isinstance(variants, (str, bytes)):
+        return {}
+    variant_keys = tuple(
+        row.get("variant_key") for row in variants if isinstance(row, Mapping)
+    )
+    if len(variant_keys) < 2 or any(not isinstance(key, str) or not key for key in variant_keys) \
+            or len(set(variant_keys)) != len(variant_keys):
+        return {}
+    size_words = {"size", "sizes", "talla", "tallas", "size_name", "尺码", "尺寸"}
+    style_groups: set[tuple[object, ...]] = set()
+    for row in variants:
+        if not isinstance(row, Mapping):
+            return {}
+        style_key = row.get("style_key")
+        dimensions = row.get("dimensions")
+        non_size_dimensions = tuple(sorted(
+            (key.casefold(), str(value).strip().casefold())
+            for key, value in dimensions.items()
+            if isinstance(key, str) and key.casefold() not in size_words
+            and isinstance(value, (str, int, float)) and str(value).strip()
+        )) if isinstance(dimensions, Mapping) else ()
+        if isinstance(style_key, str) and style_key.strip():
+            style_groups.add(("style", style_key.strip(), non_size_dimensions))
+        elif non_size_dimensions:
+            style_groups.add(("dimensions", non_size_dimensions))
+        else:
+            return {}
+    if len(style_groups) < 2:
+        return {}
+
+    result: dict[tuple[str, str, str | None], str] = {}
+    for attribute in color_attributes:
+        if not _is_paris_color_attribute(attribute):
+            continue
+        official_values: list[str] = []
+        claims_by_key: dict[str, list[EvidenceClaim]] = {key: [] for key in variant_keys}
+        for claim in claims:
+            if claim.attribute_id == attribute.attribute_id and claim.scope == "variant" \
+                    and claim.variant_key in claims_by_key:
+                claims_by_key[claim.variant_key].append(claim)
+        for key in variant_keys:
+            scoped = claims_by_key[key]
+            if len(scoped) != 1 or scoped[0].source_type != "current_attribute":
+                break
+            canonical = _canonical_paris_color_domain_value(attribute, scoped[0].value)
+            if canonical is None or not _paris_color_option_is_official(attribute, canonical):
+                break
+            official_values.append(canonical)
+        if len(official_values) != len(variant_keys) or len(set(official_values)) != 1:
+            continue
+        for key in variant_keys:
+            result[(attribute.attribute_id, "variant", key)] = official_values[0]
+    return result
 
 
 def _visual_candidate_ids(candidates: Sequence[CategoryAttribute]) -> frozenset[str]:
@@ -1773,13 +1837,18 @@ class ChannelOptionalAttributeService:
                                          (*product_candidates, *variant_candidates)
                                          if _is_paris_color_attribute(item))
                                if account.channel is Channel.PARIS else frozenset())
+            secondary_color_values = _paris_repeated_primary_color_values(
+                snapshot.context, preview.claims,
+                tuple(item for item in variant_candidates
+                      if item.attribute_id in paris_color_ids))
             blocked = _visual_claim_blocklist(snapshot, product_key=key, revision=revision,
                                               category_id=category,
                                               attribute_specs=(*product_candidates, *variant_candidates),
                                               multicolor_color_attributes=tuple(
                                                   item for item in (*product_candidates, *variant_candidates)
                                                   if item.attribute_id in paris_color_ids),
-                                              paris_color_attribute_ids=paris_color_ids)
+                                              paris_color_attribute_ids=paris_color_ids,
+                                              paris_secondary_color_subjects=set(secondary_color_values))
             _projected, media, _visual_rows, _refs = self._visual_projection(
                 snapshot, allowed_by_variant={key: visual_ids for key in keys},
                 allowed_product=product_visual_ids,
@@ -2025,6 +2094,10 @@ class ChannelOptionalAttributeService:
                                          (*product_model_candidates, *variant_model_candidates)
                                          if _is_paris_color_attribute(item))
                                if account.channel is Channel.PARIS else frozenset())
+            secondary_color_values = _paris_repeated_primary_color_values(
+                snapshot.context, preview.claims,
+                tuple(item for item in variant_model_candidates
+                      if item.attribute_id in paris_color_ids))
             blocked_subjects = _visual_claim_blocklist(
                 snapshot, product_key=product_key, revision=source_revision_id,
                 category_id=category_id,
@@ -2032,7 +2105,8 @@ class ChannelOptionalAttributeService:
                 multicolor_color_attributes=tuple(
                     item for item in (*product_model_candidates, *variant_model_candidates)
                     if item.attribute_id in paris_color_ids),
-                paris_color_attribute_ids=paris_color_ids)
+                paris_color_attribute_ids=paris_color_ids,
+                paris_secondary_color_subjects=set(secondary_color_values))
             multicolor_subjects = _paris_multicolor_visual_subjects(
                 preview.claims, tuple(item for item in
                                       (*product_model_candidates, *variant_model_candidates)
@@ -2040,6 +2114,7 @@ class ChannelOptionalAttributeService:
             blocked_subjects.update({
                 (claim.attribute_id, claim.scope, claim.variant_key) for claim in preview.claims
                 if (claim.attribute_id, claim.scope, claim.variant_key) not in multicolor_subjects
+                and (claim.attribute_id, claim.scope, claim.variant_key) not in secondary_color_values
             })
             blocked_subjects.update((aid, "product", None) for aid in locked)
             blocked_subjects.update((aid, "variant", key)
@@ -2057,6 +2132,10 @@ class ChannelOptionalAttributeService:
                               for item in product_model_candidates}
         requested_subjects.update((aid, "variant", key)
                                   for key, ids in allowed_variant_by_key.items() for aid in ids)
+        paris_secondary_color_baselines = {
+            subject: value for subject, value in secondary_color_values.items()
+            if bound_vision and account.channel is Channel.PARIS and subject in requested_subjects
+        } if bound_vision else {}
         model_claims = tuple(
             claim for claim in model_claims
             if (claim.attribute_id, claim.scope, claim.variant_key) in requested_subjects
@@ -2100,6 +2179,8 @@ class ChannelOptionalAttributeService:
                                 "visual_evidence": list(visual_rows)})
         else:
             run_context["product_context"] = _safe_model_product_context(model_product_context)
+        if paris_secondary_color_baselines:
+            run_context["paris_secondary_color_review"] = True
         if self._uses_context_inference():
             run_context["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
             run_context["context_evidence"] = [ref.to_public() for ref in context_refs]
@@ -2148,6 +2229,7 @@ class ChannelOptionalAttributeService:
                                               or account.channel is Channel.PARIS),
                     paris_text_attribute_types=account.channel is Channel.PARIS,
                     paris_reviewed_inference=account.channel is Channel.PARIS,
+                    paris_secondary_color_baselines=paris_secondary_color_baselines,
                 )
             except InvalidArgumentError as exc:
                 # Keep parser diagnostics precise for direct callers/tests, while
@@ -2322,6 +2404,7 @@ class ChannelOptionalAttributeService:
                                                           or account.channel is Channel.PARIS),
                                 paris_text_attribute_types=True,
                                 paris_reviewed_inference=True,
+                                paris_secondary_color_baselines=paris_secondary_color_baselines,
                             )
                         except InvalidArgumentError as exc:
                             if exc.details.get("field") != "attribute_advisory":
@@ -2514,7 +2597,9 @@ class ChannelOptionalAttributeService:
                 proposal = self._run_ai(
                     batch, batch_media, products, variants, keys,
                     prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
-                                                             if repair_pass else ""),
+                                                             if repair_pass else "")
+                        + (_PARIS_SECONDARY_COLOR_PROMPT
+                           if batch.get("paris_secondary_color_review") is True else ""),
                     schema=_advisory_output_schema(
                         products, variants, keys, paris_reviewed_inference=True),
                     retry_output_schema_once=retry_output_schema_once)

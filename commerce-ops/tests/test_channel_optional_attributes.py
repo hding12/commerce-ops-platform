@@ -513,6 +513,155 @@ def test_paris_model_no_evidence_stays_blank_for_explicit_variant_color(
     assert all("SIZE" not in dict(items) for _key, items in result.variant_attributes)
 
 
+def test_paris_repeated_primary_color_uses_each_style_image_for_secondary_suggestion(monkeypatch):
+    color = CategoryAttribute(
+        "PARIS-COLOR-UUID", name="Color", required=True, value_type="list",
+        allow_variations=True, allow_custom_value=False, domain=("red-id", "blue-id"),
+        value_labels=(CategoryAttributeValueLabel("red-id", "Rojo"),
+                      CategoryAttributeValueLabel("blue-id", "Azul")),
+    )
+    image_bytes = (b"synthetic-image-style-a", b"synthetic-image-style-b")
+    variants, images, media = [], [], []
+    for index, (style, image) in enumerate(zip(("style-a", "style-b"), image_bytes, strict=True)):
+        key = f"sku-{index + 1}"
+        image_id = hashlib.sha256(image).hexdigest()
+        variants.append({"variant_key": key, "style_key": style, "style_name": style,
+                         "dimensions": {"color": "Rojo", "size": "Talla Única"},
+                         "image_id": image_id})
+        images.append({"position": index + 1, "image_id": image_id, "variant_keys": [key]})
+        media.append(AiRunMedia(image_id, "image/png", image_id, image))
+    snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="hero-ready",
+        context={"product": {"product_key": "synthetic", "product_name": "Alfombra",
+                              "facts": []},
+                 "variants": variants, "images": images},
+        media=tuple(media),
+    )
+
+    class BoundColorInputs(FakeInputs):
+        def __init__(self):
+            text_context = {**snapshot.context, "images": []}
+            text_context["variants"] = [
+                {field: value for field, value in row.items() if field != "image_id"}
+                for row in snapshot.context["variants"]
+            ]
+            self.snapshot = snapshot
+            self.text_snapshot = OptionalAttributeInputSnapshot(
+                source_revision_id="rev-2", hero_version_id="", context=text_context,
+                media=(),
+            )
+
+        def load(self, context, **kwargs):
+            return self.snapshot
+
+        def load_text(self, context, **kwargs):
+            return self.text_snapshot
+
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(color,))
+    harness = Harness(catalog=catalog, inputs=BoundColorInputs())
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_bound_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    calls = []
+
+    def run_ai(self, run_context, request_media, product_candidates, variant_candidates,
+               variant_keys, **kwargs):
+        calls.append((run_context, request_media, kwargs))
+        visual = run_context["visual_evidence"]
+        rows = []
+        for target in run_context["request"]["variant_attributes"]:
+            key = target["variant_key"]
+            ref = next(item for item in visual
+                       if item["attribute_id"] == color.attribute_id
+                       and item["variant_key"] == key)
+            rows.append({"attribute_id": color.attribute_id, "variant_key": key,
+                         "value": "blue-id", "evidence_ids": [ref["evidence_id"]],
+                         "confidence": "medium", "state": "suggested", "blank_reason": ""})
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+                "variant_attributes": rows, "conflicts": []}
+
+    monkeypatch.setattr(type(harness.service), "_run_ai", run_ai)
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = harness.service.preview_evidence(
+        account, context, "synthetic", "rev-2", "MLC1051", hero_version_id="hero-ready")
+    result = harness.service.suggest(
+        account, context, product_key="synthetic", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(), hero_version_id="hero-ready",
+    )
+
+    assert preview["image_count"] == 2
+    assert len(calls) == 1
+    run_context, used_media, kwargs = calls[0]
+    assert run_context["paris_secondary_color_review"] is True
+    assert "visual_evidence" in kwargs["prompt"] and "第二主色" in kwargs["prompt"]
+    assert len(used_media) == 2
+    visual = run_context["visual_evidence"]
+    assert {(row["variant_key"], row["attribute_id"]) for row in visual} == {
+        ("sku-1", color.attribute_id), ("sku-2", color.attribute_id),
+    }
+    assert dict(dict(result.variant_attributes)["sku-1"])[color.attribute_id] == "blue-id"
+    assert dict(dict(result.variant_attributes)["sku-2"])[color.attribute_id] == "blue-id"
+    assert result.review_required_variant_attributes == (
+        ("sku-1", (color.attribute_id,)), ("sku-2", (color.attribute_id,)),
+    )
+
+    locked_result = harness.service.suggest(
+        account, context, product_key="synthetic", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(), hero_version_id="hero-ready",
+        locked_variant_attributes={"sku-1": (color.attribute_id,)},
+    )
+    locked_context, _locked_media, _locked_kwargs = calls[-1]
+    assert {(row["variant_key"], row["attribute_id"])
+            for row in locked_context["visual_evidence"]} == {("sku-2", color.attribute_id)}
+    assert dict(dict(locked_result.variant_attributes)["sku-2"])[color.attribute_id] == "blue-id"
+    assert dict(dict(locked_result.unfilled_variant_attributes)["sku-1"])[color.attribute_id] \
+        == "manual_value_locked"
+
+
+def test_paris_secondary_color_review_requires_more_than_one_non_size_style_group():
+    from commerce_ops.application.channel.optional_attributes import (
+        _paris_repeated_primary_color_values,
+    )
+
+    color = CategoryAttribute(
+        "COLOR", name="Color", value_type="list", allow_variations=True,
+        domain=("red-id", "blue-id"),
+        value_labels=(CategoryAttributeValueLabel("red-id", "Rojo"),
+                      CategoryAttributeValueLabel("blue-id", "Azul")),
+    )
+    claims = tuple(EvidenceClaim(
+        f"ve-{key}", "COLOR", "Rojo", "dimensions.color", scope="variant",
+        variant_key=key, source_type="current_attribute",
+    ) for key in ("sku-s", "sku-m"))
+    same_style_sizes = {"variants": [
+        {"variant_key": "sku-s", "style_key": "style-a", "dimensions": {"size": "S"}},
+        {"variant_key": "sku-m", "style_key": "style-a", "dimensions": {"size": "M"}},
+    ]}
+    distinct_styles = {"variants": [
+        {"variant_key": "sku-s", "style_key": "style-a", "dimensions": {"size": "S"}},
+        {"variant_key": "sku-m", "style_key": "style-b", "dimensions": {"size": "M"}},
+    ]}
+
+    assert _paris_repeated_primary_color_values(same_style_sizes, claims, (color,)) == {}
+    assert _paris_repeated_primary_color_values(distinct_styles, claims, (color,)) == {
+        ("COLOR", "variant", "sku-s"): "red-id",
+        ("COLOR", "variant", "sku-m"): "red-id",
+    }
+    different_primary_claims = (
+        claims[0], EvidenceClaim("ve-sku-m", "COLOR", "Azul", "dimensions.color",
+                                 scope="variant", variant_key="sku-m",
+                                 source_type="current_attribute"),
+    )
+    assert _paris_repeated_primary_color_values(
+        distinct_styles, different_primary_claims, (color,)) == {}
+
+
 def test_paris_approved_defaults_use_only_official_values_and_remain_reviewable():
     material = CategoryAttribute(
         "MATERIAL", name="Material", value_type="list", domain=("polyester-id", "cotton-id"),
