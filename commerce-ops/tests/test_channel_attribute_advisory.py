@@ -179,6 +179,49 @@ def test_paris_large_enum_metadata_compresses_against_safe_facts_and_reports_inc
     assert unlabeled_metadata["domain_candidate_search"]["complete"] is False
 
 
+def test_paris_large_enum_candidates_stay_within_limit_and_match_generic_labels_exactly():
+    from commerce_ops.application.channel.optional_attributes import _PARIS_DOMAIN_CANDIDATE_LIMIT
+
+    labels = tuple(CategoryAttributeValueLabel(f"id-{index}", label) for index, label in enumerate((
+        *[f"CERRAMIENTOS SIN MARCA modelo {index}" for index in range(100)],
+        "Marca alternativa", "Sin marca", "Acme",
+        *[f"Opción {index}" for index in range(2000)],
+    )))
+    attribute = CategoryAttribute(
+        attribute_id="BRAND", name="Marca", value_type="list",
+        domain=tuple(item.value_id for item in labels), value_labels=labels,
+    )
+
+    metadata = _request_attribute_metadata(
+        attribute, include_required=True, paris=True,
+        product_context={"product": {"product_name": "Camiseta", "facts": [
+            {"value": "Acme"}]}, "variants": []})
+    candidates = {item["label"] for item in metadata["value_labels"]}
+
+    assert metadata["domain_candidate_search"]["candidate_count"] <= _PARIS_DOMAIN_CANDIDATE_LIMIT
+    assert len(metadata["domain"]) <= _PARIS_DOMAIN_CANDIDATE_LIMIT
+    assert "Sin marca" in candidates
+    assert "Acme" in candidates
+    assert not any(label.startswith("CERRAMIENTOS SIN MARCA") for label in candidates)
+
+
+def test_paris_one_size_context_keeps_official_unique_size_option_in_large_domain():
+    labels = tuple(CategoryAttributeValueLabel(f"id-{index}", label) for index, label in enumerate((
+        "S", "M", "L", "Talla Única", *[f"Talla {index}" for index in range(2000)],
+    )))
+    attribute = CategoryAttribute(
+        attribute_id="SIZE", name="Talla", value_type="list",
+        domain=tuple(item.value_id for item in labels), value_labels=labels,
+    )
+
+    metadata = _request_attribute_metadata(
+        attribute, include_required=True, paris=True,
+        product_context={"product": {"product_name": "Camiseta", "facts": []},
+                         "variants": [{"dimensions": {"size": "one_size"}}]})
+
+    assert "Talla Única" in {item["label"] for item in metadata["value_labels"]}
+
+
 def test_candidate_retrieval_incomplete_is_a_valid_explicit_blank_diagnostic():
     from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
 

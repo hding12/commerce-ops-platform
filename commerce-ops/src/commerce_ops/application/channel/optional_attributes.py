@@ -335,58 +335,92 @@ def _domain_candidate_metadata(
     if len(labels) <= _PARIS_DOMAIN_COMPRESSION_THRESHOLD:
         return None
 
-    def words(value: object) -> set[str]:
+    def normalize(value: object) -> str:
         if not isinstance(value, str):
-            return set()
+            return ""
         normalized = unicodedata.normalize("NFKD", value.casefold())
         normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+        return " ".join(re.findall(r"[a-z0-9]+", normalized))
+
+    def words(value: object) -> set[str]:
+        normalized = normalize(value)
         stop_words = {"con", "del", "las", "los", "para", "por", "sin", "una", "uno",
                       "the", "and", "for"}
-        return {token for token in re.findall(r"[a-z0-9]+", normalized)
+        return {token for token in normalized.split()
                 if len(token) >= 3 and token not in stop_words}
 
     basis: set[str] = set()
+    phrases: set[str] = set()
     product = context.get("product")
     if isinstance(product, Mapping):
-        basis.update(words(product.get("product_name")))
+        product_name = normalize(product.get("product_name"))
+        if product_name:
+            phrases.add(product_name)
+        basis.update(words(product_name))
         facts = product.get("facts")
         if isinstance(facts, Sequence) and not isinstance(facts, (str, bytes)):
             for fact in facts:
                 if isinstance(fact, Mapping):
-                    basis.update(words(fact.get("value")))
+                    fact_value = normalize(fact.get("value"))
+                    if fact_value:
+                        phrases.add(fact_value)
+                    basis.update(words(fact_value))
     variants = context.get("variants")
     if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)):
         for variant in variants:
             if isinstance(variant, Mapping):
-                basis.update(words(variant.get("style_name")))
+                style_name = normalize(variant.get("style_name"))
+                if style_name:
+                    phrases.add(style_name)
+                basis.update(words(style_name))
                 dimensions = variant.get("dimensions")
                 if isinstance(dimensions, Mapping):
                     for value in dimensions.values():
-                        basis.update(words(value))
+                        normalized_value = normalize(value)
+                        if normalized_value:
+                            phrases.add(normalized_value)
+                        basis.update(words(normalized_value))
 
-    generic_markers = {
+    generic_labels = {
         "generica", "generico", "generic", "sin marca", "no aplica", "no aplicable",
         "no corresponde", "ninguno", "ninguna", "unbranded",
     }
-    matches: list[tuple[int, int, Any]] = []
-    fallback: list[Any] = []
+    generic: list[Any] = []
+    exact_matches: list[Any] = []
+    token_matches: list[tuple[int, int, Any]] = []
+    is_one_size = any(
+        attribute.attribute_id == "SIZE" and normalize(value) in {
+            "one size", "one size fits all", "onesize", "one size fits", "talla unica", "unica"
+        }
+        for variant in (variants if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)) else ())
+        if isinstance(variant, Mapping)
+        for dimensions in (variant.get("dimensions"),) if isinstance(dimensions, Mapping)
+        for key, value in dimensions.items() if isinstance(key, str) and key.casefold() == "size"
+    )
+    one_size_labels: list[Any] = []
     for label in labels:
         label_words = words(label.label)
-        normalized_label = "".join(
-            char for char in unicodedata.normalize("NFKD", label.label.casefold())
-            if not unicodedata.combining(char))
-        if label_words & generic_markers or any(
-            marker in normalized_label
-            for marker in ("generica", "generico", "sin marca", "no aplica", "no corresponde")
-        ):
-            fallback.append(label)
+        normalized_label = normalize(label.label)
+        if normalized_label in generic_labels:
+            generic.append(label)
+        if is_one_size and normalized_label in {"unica", "talla unica"}:
+            one_size_labels.append(label)
+        if normalized_label and normalized_label in phrases:
+            exact_matches.append(label)
         overlap = len(label_words & basis)
         if overlap:
-            matches.append((overlap, len(matches), label))
-    # Stable tie-breaking follows the official schema order. Keep relevant
-    # candidates and legal generic/non-applicable choices even when no token hits.
-    selected_ids: set[str] = {item.value_id for item in fallback}
-    for _, _, item in sorted(matches, key=lambda pair: (-pair[0], pair[1]))[:limit]:
+            token_matches.append((overlap, len(token_matches), label))
+    # Keep the complete model projection within the cap. Reserve slots for exact
+    # official generic choices and a real official Única option before fuzzy tokens.
+    priority = generic + one_size_labels + exact_matches
+    selected_ids: set[str] = set()
+    for item in priority:
+        if len(selected_ids) >= limit:
+            break
+        selected_ids.add(item.value_id)
+    for _, _, item in sorted(token_matches, key=lambda pair: (-pair[0], pair[1])):
+        if len(selected_ids) >= limit:
+            break
         selected_ids.add(item.value_id)
     selected = [item.to_public() for item in labels if item.value_id in selected_ids]
     return {
@@ -394,7 +428,7 @@ def _domain_candidate_metadata(
         "official_option_count": len(labels),
         "candidate_count": len(selected),
         "selected_value_labels": selected,
-        "unmatched_fact_tokens": not bool(matches),
+        "unmatched_fact_tokens": not bool(token_matches),
     }
 
 
