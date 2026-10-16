@@ -252,6 +252,37 @@ def _fold_text(value: str) -> str:
                    if not unicodedata.combining(character))
 
 
+def _canonical_official_domain_value(attribute: object, value: str) -> str | None:
+    """Resolve only a unique official domain ID or value label to its canonical ID."""
+    domain = getattr(attribute, "domain", None)
+    if domain is None:
+        return None
+    value_key = value.strip().casefold()
+    id_matches = [item for item in domain if item.casefold() == value_key]
+    if len(id_matches) == 1:
+        return id_matches[0]
+    if id_matches:
+        return None
+
+    labels = getattr(attribute, "value_labels", None)
+    if not labels:
+        return None
+
+    def label_key(text: str) -> str:
+        return " ".join(_fold_text(text).split())
+
+    target = label_key(value)
+    label_matches = [item for item in labels
+                     if label_key(getattr(item, "label", "")) == target]
+    if len(label_matches) != 1:
+        return None
+    label_id = getattr(label_matches[0], "value_id", None)
+    if not isinstance(label_id, str):
+        return None
+    domain_matches = [item for item in domain if item.casefold() == label_id.casefold()]
+    return domain_matches[0] if len(domain_matches) == 1 else None
+
+
 def _rows(value: object, field: str) -> list[Mapping[str, Any]]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         raise _invalid("malformed_" + field)
@@ -435,6 +466,9 @@ def parse_advisory_output(
                 or any(not isinstance(eid, str) for eid in evidence_ids) \
                 or len(set(evidence_ids)) != len(evidence_ids):
             raise _invalid("invalid_suggestion")
+        canonical_value = _canonical_official_domain_value(attr, value)
+        if canonical_value is not None:
+            value = canonical_value
         if any(eid not in known_claims and eid not in visual_refs and eid not in context_refs
                for eid in evidence_ids):
             raise _invalid("unknown_evidence")
@@ -445,7 +479,9 @@ def parse_advisory_output(
         contextual = [context_refs[eid] for eid in context_ids]
         if textual_ids and (visual_ids or len(scoped) != len(textual_ids)
                 or any((claim.attribute_id, claim.scope, claim.variant_key) != subject for claim in scoped)
-                or value.strip().casefold() not in claim_values.get(subject, set())):
+                or (value.strip().casefold() not in claim_values.get(subject, set())
+                    and not any(_canonical_official_domain_value(attr, claim.value) == value.strip()
+                                for claim in scoped))):
             raise _invalid("evidence_scope_mismatch")
         if context_ids and (textual_ids or visual_ids or confidence != "medium"
                 or any(subject not in evidence.eligible_targets for evidence in contextual)

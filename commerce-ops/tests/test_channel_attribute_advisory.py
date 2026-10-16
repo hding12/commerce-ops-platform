@@ -600,6 +600,101 @@ def test_malformed_nested_model_fields_fail_with_contract_error():
     assert error.value.details["reason"] == "invalid_suggestion"
 
 
+def _parse_direct_variant_enum(attribute, claims, *, value, evidence_ids, lenient=True):
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    output = {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+              "variant_attributes": [{
+                  "attribute_id": attribute.attribute_id, "variant_key": "v-1", "value": value,
+                  "evidence_ids": list(evidence_ids), "confidence": "high",
+                  "state": "suggested", "blank_reason": "",
+              }], "conflicts": []}
+    return parse_advisory_output(
+        output, product_attributes=(), variant_attributes=(attribute,), variant_keys=("v-1",),
+        claims=tuple(claims), lenient_value_validation=lenient, paris_text_attribute_types=True,
+    )
+
+
+def test_direct_claim_official_enum_label_maps_to_unique_paris_uuid_value_id():
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute(
+        "paris-color-uuid", name="Color", value_type="list", allow_variations=True,
+        domain=("color-red-uuid", "color-blue-uuid"),
+        value_labels=(CategoryAttributeValueLabel("color-red-uuid", "Rojo"),
+                      CategoryAttributeValueLabel("color-blue-uuid", "Azul")),
+    )
+    claim = EvidenceClaim("ve_color", attribute.attribute_id, "RÓJO", "color",
+                          scope="variant", variant_key="v-1")
+
+    result = _parse_direct_variant_enum(
+        attribute, (claim,), value="COLOR-RED-UUID", evidence_ids=(claim.evidence_id,))
+
+    assert result[2] == {"v-1": {attribute.attribute_id: "color-red-uuid"}}
+    assert result[3] == {}
+
+
+def test_direct_enum_label_mapping_rejects_ambiguous_official_labels():
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute(
+        "paris-color-uuid", name="Color", value_type="list", allow_variations=True,
+        domain=("color-red-uuid", "paint-red-uuid"),
+        value_labels=(CategoryAttributeValueLabel("color-red-uuid", "Rojo"),
+                      CategoryAttributeValueLabel("paint-red-uuid", "RÓJO")),
+    )
+    claim = EvidenceClaim("ve_color", attribute.attribute_id, "Rojo", "color",
+                          scope="variant", variant_key="v-1")
+
+    with pytest.raises(InvalidArgumentError) as error:
+        _parse_direct_variant_enum(
+            attribute, (claim,), value="color-red-uuid", evidence_ids=(claim.evidence_id,),
+            lenient=False)
+
+    assert error.value.details["reason"] == "evidence_scope_mismatch"
+
+
+def test_direct_enum_mapping_preserves_conflicts_and_variant_scope():
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute(
+        "paris-color-uuid", name="Color", value_type="list", allow_variations=True,
+        domain=("color-red-uuid", "color-blue-uuid"),
+        value_labels=(CategoryAttributeValueLabel("color-red-uuid", "Rojo"),
+                      CategoryAttributeValueLabel("color-blue-uuid", "Azul")),
+    )
+    red = EvidenceClaim("ve_red", attribute.attribute_id, "Rojo", "color",
+                        scope="variant", variant_key="v-1")
+    blue = EvidenceClaim("ve_blue", attribute.attribute_id, "Azul", "color",
+                         scope="variant", variant_key="v-1")
+    conflicted = _parse_direct_variant_enum(
+        attribute, (red, blue), value="color-red-uuid", evidence_ids=(red.evidence_id,))
+    assert conflicted[2] == {}
+    assert conflicted[3] == {"v-1": {attribute.attribute_id: "conflicting_evidence"}}
+
+    wrong_scope_claim = EvidenceClaim("ve_other", attribute.attribute_id, "Rojo", "color",
+                                      scope="variant", variant_key="v-2")
+    with pytest.raises(InvalidArgumentError) as error:
+        _parse_direct_variant_enum(
+            attribute, (wrong_scope_claim,), value="color-red-uuid",
+            evidence_ids=(wrong_scope_claim.evidence_id,), lenient=False)
+    assert error.value.details["reason"] == "evidence_scope_mismatch"
+
+
+def test_mercado_libre_direct_claim_domain_value_still_parses_without_label_mapping():
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute("COLOR", value_type="list", allow_variations=True,
+                                  domain=("Rojo", "Azul"))
+    claim = EvidenceClaim("ve_red", "COLOR", "Rojo", "color",
+                          scope="variant", variant_key="v-1")
+
+    result = _parse_direct_variant_enum(
+        attribute, (claim,), value="Rojo", evidence_ids=(claim.evidence_id,), lenient=False)
+
+    assert result[2] == {"v-1": {"COLOR": "Rojo"}}
+
+
 def test_semantically_invalid_suggestion_is_safely_classified_without_retry():
     h, _inputs, context, preview = _harness()
     claim_id = preview["claims"][0]["evidence_id"]
