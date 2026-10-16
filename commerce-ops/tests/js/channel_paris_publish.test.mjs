@@ -191,7 +191,31 @@ test("Paris attribute counts describe this run instead of implying SKU creation"
 });
 
 test("Paris classification, pricing, description mapping, and per-SKU attributes survive draft save and restore", async () => {
-  const { planDraftBody } = await loadChannelModule();
+  const { planDraftBody, buildParisPricingPayload, defaultParisSiteSelection, normalizeParisStoreOptions } = await loadChannelModule();
+  const availableSites = normalizeParisStoreOptions([
+    { id: "store-paris", name: "Paris Ecommers", channel_id: "channel-paris" },
+    { id: "store-easy", name: "Easy CL Ecommerce" },
+    { id: "store-unknown", name: "Paris Outlet" },
+    { id: "store-easy", name: "duplicate" },
+  ]);
+  assert.deepEqual(defaultParisSiteSelection(availableSites), {
+    storePriceId: "store-paris", selectedStorePriceIds: ["store-paris", "store-easy"],
+  });
+  assert.equal(availableSites.length, 3, "unknown returned sites remain available for deliberate selection");
+  assert.equal(defaultParisSiteSelection([{ id: "store-easy", name: "Easy CL Ecommerce" }]).storePriceId, "store-easy");
+  assert.deepEqual(buildParisPricingPayload({ storePriceId: "store-paris", priceTypeId: "type-normal",
+    selectedStorePriceIds: ["store-paris", "store-easy"], samePrice: true,
+    priceOverrides: { "store-easy": { "sku-red": "99999" } },
+    members: [{ internal_sku: "sku-red" }] }), {
+    store_price_id: "store-paris", price_type_id: "type-normal", additional_store_price_ids: ["store-easy"],
+  }, "same-price payload leaves overrides out so every extra site inherits main prices");
+  assert.deepEqual(buildParisPricingPayload({ storePriceId: "store-easy", priceTypeId: "type-normal",
+    selectedStorePriceIds: ["store-paris", "store-easy"], samePrice: false,
+    priceOverrides: { "store-paris": { "sku-red": "18000", injected: "30000" }, "store-unknown": { "sku-red": "1" } },
+    members: [{ internal_sku: "sku-red" }] }), {
+    store_price_id: "store-easy", price_type_id: "type-normal", additional_store_price_ids: ["store-paris"],
+    price_overrides: { "store-paris": { "sku-red": 18000 } },
+  }, "switching primary retains the explicitly edited price on the former primary, scoped to selected members");
   const draft = {
     channel_account_key: "account-a",
     product_key: "product-a",
@@ -204,7 +228,8 @@ test("Paris classification, pricing, description mapping, and per-SKU attributes
     content: {
       category_id: "family-a",
       paris_classification: { family_id: "family-a", category_id: "leaf-a" },
-      paris_pricing: { store_price_id: "store-a", price_type_id: "type-a" },
+      paris_pricing: { store_price_id: "store-a", price_type_id: "type-a",
+        additional_store_price_ids: ["store-b"], price_overrides: { "store-b": { "sku-red": 14000 } } },
       paris_description_attribute_id: "description-a",
       title: "Synthetic product",
       description: "Synthetic description",
@@ -254,7 +279,9 @@ test("browser recovery snapshot round-trips only editable publish fields and is 
     listingCopySuggestion: { title: "Suggested title", description: "Suggested description", context: "safe-context", editVersion: 2,
       rawPrompt: "drop" },
     modelCleared: true, heroRef: "hero-a", parisDescriptionAttributeId: "description-a",
-    parisPricing: { storePriceId: "store-a", priceTypeId: "type-a", status: "success", retrievedAt: "do-not-store" },
+    parisPricing: { storePriceId: "store-a", priceTypeId: "type-a", selectedStorePriceIds: ["store-a", "store-b"],
+      siteSelectionInitialized: true, samePrice: false, priceOverrides: { "store-b": { "sku-a": "14500" } },
+      status: "success", retrievedAt: "do-not-store" },
     reviewRequiredAttributes: ["MATERIAL"], reviewRequiredVariantAttributes: { red: ["COLOR"] },
     permission: { canPublish: true },
     rawEvidence: "do-not-store", evidencePreviewId: "do-not-store", mediaPrep: { overall_ready: true },
@@ -268,7 +295,9 @@ test("browser recovery snapshot round-trips only editable publish fields and is 
     selected: [{ internal_sku: "sku-a", sale_identity: "", variant_key: "red", variant_id: "variant-a", price: "12000", qty: "2", units: "1", seller_sku: "" }],
     modeValue: "one_listing_with_variations", categoryAttributes: { MATERIAL: "Cotton" }, attributeSources: { MATERIAL: "ai" },
     variationAttributes: { "sku-a": { COLOR: "Rojo" } }, variationAttributeSources: { "sku-a": { COLOR: "manual" } },
-    heroRef: "hero-a", parisDescriptionAttributeId: "description-a", parisPricing: { storePriceId: "store-a", priceTypeId: "type-a" },
+    heroRef: "hero-a", parisDescriptionAttributeId: "description-a", parisPricing: { storePriceId: "store-a", priceTypeId: "type-a",
+      selectedStorePriceIds: ["store-a", "store-b"], siteSelectionInitialized: true, samePrice: false,
+      priceOverrides: { "store-b": { "sku-a": "14500" } } },
     reviewRequiredAttributes: ["MATERIAL"], reviewRequiredVariantAttributes: { red: ["COLOR"] },
     variationDims: ["COLOR"], title: "Synthetic title", description: "Synthetic description",
     listingCopySuggestion: { title: "Suggested title", description: "Suggested description", context: "safe-context", editVersion: 2 },

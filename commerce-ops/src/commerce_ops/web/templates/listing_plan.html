@@ -331,19 +331,25 @@
             （units_per_sale）。数值只来自你的显式输入与本地正式数据；VLM 不填任何价格、数量或库存。
             售价默认取自本地渠道售价（可修改，本次只作为计划内的发布售价）。</p>
         </header>
-        <section id="paris-pricing-options" class="paris-publish-section" aria-label="Paris 官方价格类型" hidden>
-          <h3 class="block-title">Paris 官方价格</h3>
-          <p class="hint muted">同一 Listing 的所有成员使用同一商品价格；每 SKU 独立 Listing 可分别定价。请按官方价格类型和店铺价目选择；这里不会预设价格类型。</p>
-          <div class="paris-pricing-selectors">
-            <div class="field-group">
-              <label class="field-label" for="paris-store-price-select">店铺价目</label>
-              <select id="paris-store-price-select" disabled><option value="">正在载入…</option></select>
+        <section id="paris-pricing-options" class="paris-publish-section" aria-label="Paris 账号可用站点与价格" hidden>
+          <h3 class="block-title">Paris 账号可用站点与价格</h3>
+          <p class="hint muted">只显示该账号返回的可用站点；Paris 和 Easy 默认同时选择。站点显示不代表当前类目已获准，提交后以实际关联和审核状态为准。</p>
+          <div id="paris-site-options" class="paris-pricing-selectors" role="group" aria-label="选择发布站点"></div>
+          <details class="paris-pricing-advanced">
+            <summary>高级价格设置</summary>
+            <div class="paris-pricing-selectors">
+              <div class="field-group">
+                <label class="field-label" for="paris-store-price-select">价格主站</label>
+                <select id="paris-store-price-select" disabled><option value="">正在载入…</option></select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="paris-price-type-select">价格类型</label>
+                <select id="paris-price-type-select" disabled><option value="">正在载入…</option></select>
+              </div>
             </div>
-            <div class="field-group">
-              <label class="field-label" for="paris-price-type-select">价格类型</label>
-              <select id="paris-price-type-select" disabled><option value="">正在载入…</option></select>
-            </div>
-          </div>
+          </details>
+          <label class="field-label"><input id="paris-same-price" type="checkbox" checked disabled> 各站点使用相同售价</label>
+          <div id="paris-additional-price-overrides" class="paris-pricing-selectors" hidden></div>
           <p id="paris-pricing-status" class="state-line muted" role="status" aria-live="polite"></p>
           <button id="paris-pricing-retry" class="button button-ghost" type="button" hidden>重试载入官方价格类型</button>
         </section>
@@ -442,6 +448,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=publish-local-recovery-v1"></script>
+  <script type="module" src="/static/js/channel.js?v=paris-multi-site-v1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}
