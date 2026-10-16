@@ -301,6 +301,8 @@ _PARIS_SENSITIVE_ENUM_INFERENCE_WORDS: Final[frozenset[str]] = frozenset({
     "measurements", "medida", "medidas", "dimension", "dimensiones", "length", "largo",
     "width", "ancho", "height", "alto", "depth", "profundidad", "weight", "peso",
     "volume", "volumen", "capacity", "capacidad", "diameter", "diametro",
+    "circumference", "circunferencia", "contorno", "numero", "number", "cantidad",
+    "count", "units", "unidades", "pack", "piezas", "pieces",
 })
 
 
@@ -561,7 +563,8 @@ def parse_advisory_output(
                         return None, "schema_mismatch"
                     else:
                         current_attribute_enum_mapping = True
-            directly_scoped_conflict = subject in locked_conflicts and not invalid_direct_scope
+            directly_scoped_conflict = (paris_text_attribute_types and subject in locked_conflicts
+                                        and not invalid_direct_scope)
             if (invalid_direct_scope or (not exact_claim_support and not current_attribute_enum_mapping
                                          and not directly_scoped_conflict)):
                 raise _invalid("evidence_scope_mismatch")

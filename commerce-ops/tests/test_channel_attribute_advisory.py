@@ -712,6 +712,7 @@ def test_paris_current_attribute_semantic_enum_mapping_rejects_high_confidence()
 
 @pytest.mark.parametrize("name", [
     "Marca", "Código de barras", "Certificación", "País de origen", "Talla", "Largo",
+    "Circunferencia", "Número de Piezas", "Cantidad de Unidades",
 ])
 def test_paris_current_attribute_semantic_enum_mapping_rejects_sensitive_targets(name):
     from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
