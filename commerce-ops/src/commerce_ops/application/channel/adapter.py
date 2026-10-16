@@ -245,13 +245,30 @@ class ParisPricingOption:
 
     id: str
     name: str
+    channel_id: str | None = None
+    channel_name: str | None = None
+    channel_url: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", clean_identity_token(self.id, field="id"))
         object.__setattr__(self, "name", clean_required_free_text(self.name, field="name", max_length=500))
+        for field_name in ("channel_id", "channel_name", "channel_url"):
+            value = getattr(self, field_name)
+            if value is not None:
+                if not isinstance(value, str):
+                    raise _invalid(field_name, "invalid_type", f"{field_name} must be text")
+                cleaned = clean_identity_token(value, field=field_name) if field_name == "channel_id" else value.strip()
+                if not cleaned or len(cleaned) > 1000 or any(ord(char) < 32 or ord(char) == 127 for char in cleaned):
+                    raise _invalid(field_name, "invalid_value", f"{field_name} must be safe text")
+                object.__setattr__(self, field_name, cleaned)
 
     def to_public(self) -> dict[str, str]:
-        return {"id": self.id, "name": self.name}
+        result = {"id": self.id, "name": self.name}
+        for field_name in ("channel_id", "channel_name", "channel_url"):
+            value = getattr(self, field_name)
+            if value is not None:
+                result[field_name] = value
+        return result
 
 
 @dataclass(frozen=True, slots=True)

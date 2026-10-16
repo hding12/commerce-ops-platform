@@ -456,6 +456,107 @@ def test_v2_composer_uses_official_product_and_variant_contract() -> None:
     assert len(doc["variants"]) == 2
 
 
+def test_v2_composer_emits_primary_and_additional_store_prices_once_without_changing_inventory():
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="",
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing(
+            "store-paris", "type-base", ("store-easy", "store-outlet"),
+            {"store-easy": {"sku-a": 12990, "sku-b": 12990}},
+        ),
+    )
+    plan = make_confirmed_plan(
+        "sku-a", "sku-b", content=content, prices={"sku-a": 10990, "sku-b": 10990},
+        quantities={"sku-a": 2, "sku-b": 4}, schema_version=SCHEMA_PARIS_PUBLISH,
+    )
+
+    document = compose_paris_publish_document(plan=plan)
+
+    assert document["prices"] == [
+        {"value": 10990, "storePrice": "store-paris", "type": "type-base"},
+        {"value": 12990, "storePrice": "store-easy", "type": "type-base"},
+        {"value": 10990, "storePrice": "store-outlet", "type": "type-base"},
+    ]
+    assert [item["quantity"] for item in document["variants"]] == [2, 4]
+    assert len(document["variants"]) == 2
+
+
+def test_v2_per_sku_listings_allow_distinct_extra_store_prices_and_inherit_primary_price():
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="",
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store-paris", "type-base", ("store-easy",), {"store-easy": {"sku-a": 13990}}),
+    )
+    plan = make_confirmed_plan(
+        "sku-a", "sku-b", content=content, mode=ListingMode.ONE_LISTING_PER_SKU,
+        prices={"sku-a": 10990, "sku-b": 11990}, schema_version=SCHEMA_PARIS_PUBLISH,
+    )
+
+    sku_a = compose_paris_publish_document(plan=plan, internal_sku="sku-a")
+    sku_b = compose_paris_publish_document(plan=plan, internal_sku="sku-b")
+
+    assert sku_a["prices"] == [
+        {"value": 10990, "storePrice": "store-paris", "type": "type-base"},
+        {"value": 13990, "storePrice": "store-easy", "type": "type-base"},
+    ]
+    assert sku_b["prices"] == [
+        {"value": 11990, "storePrice": "store-paris", "type": "type-base"},
+        {"value": 11990, "storePrice": "store-easy", "type": "type-base"},
+    ]
+
+
+def test_v2_multi_store_rejects_price_override_for_only_one_variant_in_shared_listing():
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="",
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store-paris", "type-base", ("store-easy",), {"store-easy": {"sku-a": 13990}}),
+    )
+    plan = make_confirmed_plan(
+        "sku-a", "sku-b", content=content, schema_version=SCHEMA_PARIS_PUBLISH,
+    )
+
+    with pytest.raises(InvalidArgumentError) as exc:
+        compose_paris_publish_document(plan=plan)
+    assert exc.value.details == {"field": "prices", "reason": "mixed_member_prices"}
+
+
+@pytest.mark.parametrize(
+    "additional,overrides",
+    [
+        (("store-easy", "store-easy"), {}),
+        (("store-paris",), {}),
+        (("store-easy",), []),
+        (("store-easy",), {"store-easy": {"sku-a": True}}),
+        (("store-easy",), {"store-easy": {"sku-a": 2_147_483_648}}),
+        ((), {"store-easy": {"sku-a": 10990}}),
+    ],
+)
+def test_paris_pricing_rejects_duplicate_primary_unknown_and_invalid_override_shapes(additional, overrides):
+    with pytest.raises(InvalidArgumentError):
+        ParisPricing("store-paris", "type-base", additional, overrides)
+
+
+def test_paris_plan_rejects_price_override_for_unknown_sale_item():
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="",
+        paris_classification=ParisClassification(FAMILY_ID, "leaf"),
+        paris_pricing=ParisPricing("store-paris", "type-base", ("store-easy",), {"store-easy": {"outside-sku": 10990}}),
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_confirmed_plan("sku-a", "sku-b", content=content, schema_version=SCHEMA_PARIS_PUBLISH)
+    assert exc.value.details == {"field": "price_overrides", "reason": "unknown_sale_key"}
+
+
+def test_paris_plan_rejects_multi_store_extension_under_legacy_schema():
+    content = ListingContent(
+        category_id=FAMILY_ID, title="Synthetic", description="",
+        paris_pricing=ParisPricing("store-paris", "type-base", ("store-easy",)),
+    )
+    with pytest.raises(InvalidArgumentError) as exc:
+        make_confirmed_plan("sku-a", "sku-b", content=content)
+    assert exc.value.details == {"field": "paris_pricing", "reason": "unsupported_schema"}
+
+
 def test_v2_rejects_empty_members_and_product_level_mixed_prices() -> None:
     content = ListingContent(
         category_id=FAMILY_ID, title="Synthetic", description="", paris_classification=ParisClassification(FAMILY_ID, "leaf"),

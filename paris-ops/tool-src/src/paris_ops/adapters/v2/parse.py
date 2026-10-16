@@ -291,9 +291,10 @@ def parse_product_view(data: Any) -> dict[str, Any]:
 
     容忍 ``{...}`` 或 ``{product: {...}}`` 嵌套；变体列表取
     ``variants``（可能位于 product 对象内）。返回：
-    ``{external_id, status, approval, variants: [...]}``，每个 variant 归一为
+    ``{external_id, status, approval, channels: [...], variants: [...]}``，每个 variant 归一为
     ``{external_id, sku, status, approval, media_count, quantity}``
     （缺失字段为 None/0，不做默认猜测；sku 取 skuSeller/sellerSku/sku/skuId/id 首个非空）。
+    ``channels`` 只保留官方 id/name/url；依 id 稳定去重，缺字段不推断关联。
     """
     root: dict[str, Any] = {}
     if isinstance(data, dict):
@@ -314,10 +315,26 @@ def parse_product_view(data: Any) -> dict[str, Any]:
             continue
         variants.append(_normalize_variant(entry))
 
+    channels: list[dict[str, str | None]] = []
+    seen_channel_ids: set[str] = set()
+    raw_channels = root.get("channels")
+    if isinstance(raw_channels, list):
+        for entry in raw_channels:
+            if not isinstance(entry, dict):
+                continue
+            channel_id = _identity(entry.get("id"))
+            name = _identity(entry.get("name")) or None
+            url = _identity(entry.get("url")) or None
+            if not channel_id or channel_id in seen_channel_ids:
+                continue
+            seen_channel_ids.add(channel_id)
+            channels.append({"id": channel_id, "name": name, "url": url})
+
     return {
         "external_id": _identity(root.get("id") or root.get("productId")),
         "status": _token_or_none(root.get("status")),
         "approval": _token_or_none(root.get("statusApproval")),
+        "channels": channels,
         "variants": variants,
     }
 

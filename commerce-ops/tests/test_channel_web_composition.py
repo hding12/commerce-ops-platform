@@ -39,6 +39,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from commerce_ops.application.channel import ListingPlan, JobStatus, SubmissionStatus
+from commerce_ops.application.channel.plans import ParisPricing
 from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
     ExternalPictureMapping,
@@ -979,13 +980,20 @@ def test_fixture_variation_attributes_persist_across_save_reload_patch() -> None
 
 
 def test_paris_content_request_contract_maps_explicit_classification_pricing_and_description_attribute() -> None:
+    assert ParisPricing("store-legacy", "type-legacy").to_public() == {
+        "store_price_id": "store-legacy", "price_type_id": "type-legacy",
+    }
     body = _ContentBody.model_validate({
         "category_id": "family-1",
         "title": "Producto sintetico",
         "description": "Descripcion sintetica",
         "attributes": {"COLOR": "rojo"},
         "paris_classification": {"family_id": "family-1", "category_id": "leaf-1"},
-        "paris_pricing": {"store_price_id": "store-1", "price_type_id": "type-1"},
+        "paris_pricing": {
+            "store_price_id": "store-1", "price_type_id": "type-1",
+            "additional_store_price_ids": ["store-2"],
+            "price_overrides": {"store-2": {"sale-1": 12990}},
+        },
         "paris_description_attribute_id": "DESC-1",
     })
     content = _draft_dto(body)
@@ -995,6 +1003,8 @@ def test_paris_content_request_contract_maps_explicit_classification_pricing_and
     }
     assert content.paris_pricing.to_public() == {
         "store_price_id": "store-1", "price_type_id": "type-1",
+        "additional_store_price_ids": ["store-2"],
+        "price_overrides": {"store-2": {"sale-1": 12990}},
     }
     assert content.paris_description_attribute_id == "DESC-1"
     assert "paris_description_attribute_id" in content.to_public()

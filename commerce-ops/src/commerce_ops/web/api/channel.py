@@ -547,6 +547,8 @@ class _ParisPricingBody(_StrictBody):
 
     store_price_id: _Opaque
     price_type_id: _Opaque
+    additional_store_price_ids: list[_Opaque] = Field(default_factory=list, max_length=32)
+    price_overrides: dict[_Opaque, dict[_Opaque, int]] = Field(default_factory=dict, max_length=32)
 
 
 class _ContentBody(_StrictBody):
@@ -2418,6 +2420,8 @@ def _draft_dto(content: _ContentBody) -> ListingContent:
             ParisPricing(
                 store_price_id=content.paris_pricing.store_price_id,
                 price_type_id=content.paris_pricing.price_type_id,
+                additional_store_price_ids=tuple(content.paris_pricing.additional_store_price_ids),
+                price_overrides=content.paris_pricing.price_overrides,
             )
             if content.paris_pricing is not None
             else None

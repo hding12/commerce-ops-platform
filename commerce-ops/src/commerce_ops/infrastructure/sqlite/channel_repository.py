@@ -1184,15 +1184,24 @@ def _decode_content_doc(doc: object) -> ListingContent:
     paris_pricing = None
     if "paris_pricing" in mapping:
         pricing_doc = mapping["paris_pricing"]
-        if not isinstance(pricing_doc, Mapping) or set(pricing_doc) != {
-            "store_price_id", "price_type_id"
-        }:
+        required_pricing_keys = {"store_price_id", "price_type_id"}
+        allowed_pricing_keys = required_pricing_keys | {"additional_store_price_ids", "price_overrides"}
+        if (not isinstance(pricing_doc, Mapping)
+                or not required_pricing_keys.issubset(pricing_doc)
+                or set(pricing_doc) - allowed_pricing_keys):
             _fail()
         if not all(isinstance(pricing_doc[key], str) for key in ("store_price_id", "price_type_id")):
+            _fail()
+        additional_ids = pricing_doc.get("additional_store_price_ids", [])
+        overrides = pricing_doc.get("price_overrides", {})
+        if (not isinstance(additional_ids, list) or not all(isinstance(item, str) for item in additional_ids)
+                or not isinstance(overrides, Mapping)):
             _fail()
         paris_pricing = ParisPricing(
             store_price_id=pricing_doc["store_price_id"],
             price_type_id=pricing_doc["price_type_id"],
+            additional_store_price_ids=tuple(additional_ids),
+            price_overrides=overrides,
         )
     paris_description_attribute_id = mapping.get("paris_description_attribute_id")
     if paris_description_attribute_id is not None and not isinstance(paris_description_attribute_id, str):

@@ -343,16 +343,54 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
     paris_pricing = getattr(content, "paris_pricing", None)
     if paris_pricing is None:
         store_price_id = price_type_id = None
+        additional_store_price_ids: tuple[str, ...] = ()
+        raw_price_overrides: Mapping[str, Any] = {}
     elif isinstance(paris_pricing, Mapping):
         store_price_id = _required_token(paris_pricing.get("store_price_id"), field="paris_pricing.store_price_id", message="Paris pricing requires a store price")
         price_type_id = _required_token(paris_pricing.get("price_type_id"), field="paris_pricing.price_type_id", message="Paris pricing requires a price type")
+        raw_additional = paris_pricing.get("additional_store_price_ids", ())
+        raw_price_overrides = paris_pricing.get("price_overrides", {})
+        if isinstance(raw_additional, (str, bytes)) or not isinstance(raw_additional, Sequence):
+            raise _invalid("additional_store_price_ids", "invalid_content", "additional stores must be a sequence")
+        additional_store_price_ids = tuple(
+            _required_token(item, field="additional_store_price_ids", message="additional stores require official ids")
+            for item in raw_additional
+        )
     else:
         store_price_id = _required_token(getattr(paris_pricing, "store_price_id", None), field="paris_pricing.store_price_id", message="Paris pricing requires a store price")
         price_type_id = _required_token(getattr(paris_pricing, "price_type_id", None), field="paris_pricing.price_type_id", message="Paris pricing requires a price type")
+        raw_additional = getattr(paris_pricing, "additional_store_price_ids", ())
+        raw_price_overrides = getattr(paris_pricing, "price_overrides", {})
+        if isinstance(raw_additional, (str, bytes)) or not isinstance(raw_additional, Sequence):
+            raise _invalid("additional_store_price_ids", "invalid_content", "additional stores must be a sequence")
+        additional_store_price_ids = tuple(
+            _required_token(item, field="additional_store_price_ids", message="additional stores require official ids")
+            for item in raw_additional
+        )
+    if len(additional_store_price_ids) != len(set(additional_store_price_ids)):
+        raise _invalid("additional_store_price_ids", "duplicate_store", "additional stores must be unique")
+    if store_price_id in additional_store_price_ids:
+        raise _invalid("additional_store_price_ids", "duplicate_primary", "additional stores must not include the primary store")
+    if not isinstance(raw_price_overrides, Mapping):
+        raise _invalid("price_overrides", "invalid_content", "price overrides must be a mapping")
+    price_overrides: dict[str, dict[str, int]] = {}
+    for raw_store_id, raw_sale_prices in raw_price_overrides.items():
+        store_id = _required_token(raw_store_id, field="price_overrides", message="price overrides require a store id")
+        if store_id not in additional_store_price_ids or not isinstance(raw_sale_prices, Mapping):
+            raise _invalid("price_overrides", "invalid_content", "price overrides must target additional stores")
+        normalized_sale_prices: dict[str, int] = {}
+        for raw_sale_key, amount in raw_sale_prices.items():
+            sale_key = _required_token(raw_sale_key, field="price_overrides", message="price overrides require a sale key")
+            if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0 or amount > 2_147_483_647:
+                raise _invalid("price_overrides", "invalid_price", "price overrides must be positive CLP integers")
+            normalized_sale_prices[sale_key] = amount
+        price_overrides[store_id] = normalized_sale_prices
     if schema == SCHEMA_PARIS_PUBLISH and paris_category_id is None:
         raise _invalid("paris_classification", "required", "Paris v2 publishing requires an official category")
     if schema == SCHEMA_PARIS_PUBLISH and store_price_id is None:
         raise _invalid("paris_pricing", "required", "Paris v2 publishing requires official pricing options")
+    if (additional_store_price_ids or raw_price_overrides) and schema != SCHEMA_PARIS_PUBLISH:
+        raise _invalid("paris_pricing", "unsupported_schema", "multi-store pricing requires a Paris v2 plan")
     description_attribute_id = _token_value(getattr(content, "paris_description_attribute_id", None))
     raw_description = getattr(content, "description", None)
     if schema == SCHEMA_PARIS_PUBLISH and isinstance(raw_description, str) and raw_description.strip() and description_attribute_id is None:
@@ -436,6 +474,10 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
         normalized_members.append((internal_sku, effective, price, quantity, variant_key, sale_key))
     if set(raw_variation_attributes) - sale_keys:
         raise _invalid("variation_attributes", "unknown_sku", "variation attributes may only reference plan members")
+    if set(price_overrides) - set(additional_store_price_ids):
+        raise _invalid("price_overrides", "unknown_store", "price overrides may only target additional stores")
+    if any(set(values) - sale_keys for values in price_overrides.values()):
+        raise _invalid("price_overrides", "unknown_sale_key", "price overrides may only reference plan members")
     return {
         "plan_id": plan_id,
         "channel_account_key": account,
@@ -448,6 +490,8 @@ def _read_plan_snapshot(plan: object, *, status_gate: Any) -> dict[str, Any]:
         "product_key": _required_token(getattr(plan, "product_key", None), field="product_key", message="the plan requires a product identity") if schema == SCHEMA_PARIS_PUBLISH else _token_value(getattr(plan, "product_key", None)),
         "store_price_id": store_price_id,
         "price_type_id": price_type_id,
+        "additional_store_price_ids": additional_store_price_ids,
+        "price_overrides": price_overrides,
         "description_attribute_id": description_attribute_id,
         "packaging_id": _token_value(getattr(plan, "packaging_id", None)),
         "packaging_version": getattr(plan, "packaging_version", None),
@@ -725,6 +769,22 @@ def _compose_document(
             "storePrice": snapshot["store_price_id"],
             "type": snapshot["price_type_id"],
         }]
+        for extra_store_id in snapshot["additional_store_price_ids"]:
+            overrides = snapshot["price_overrides"].get(extra_store_id, {})
+            site_prices = {
+                overrides.get(sale_key, price)
+                for _sku, _effective, price, _quantity, _variant_key, sale_key in selected
+            }
+            if len(site_prices) != 1:
+                raise _invalid(
+                    "prices", "mixed_member_prices",
+                    "Paris creates one product price per store; selected variants must share a price at each store",
+                )
+            prices.append({
+                "value": next(iter(site_prices)),
+                "storePrice": extra_store_id,
+                "type": snapshot["price_type_id"],
+            })
     else:
         prices = legacy_prices
 

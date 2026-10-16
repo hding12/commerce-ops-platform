@@ -1194,13 +1194,19 @@ def test_paris_content_contract_roundtrips_and_omits_absent_optional_fields() ->
     paris = make_content(
         category_id="family-1",
         paris_classification=ParisClassification("family-1", "leaf-1"),
-        paris_pricing=ParisPricing("store-1", "type-1"),
+        paris_pricing=ParisPricing(
+            "store-1", "type-1", ("store-2",), {"store-2": {"sale-1": 14990}},
+        ),
         paris_description_attribute_id="DESC-1",
         variation_attributes={"sale-1": {"SIZE": "M"}},
     )
     doc = channel_repository_module._content_doc(paris)
     assert doc["paris_classification"] == {"family_id": "family-1", "category_id": "leaf-1"}
-    assert doc["paris_pricing"] == {"store_price_id": "store-1", "price_type_id": "type-1"}
+    assert doc["paris_pricing"] == {
+        "store_price_id": "store-1", "price_type_id": "type-1",
+        "additional_store_price_ids": ["store-2"],
+        "price_overrides": {"store-2": {"sale-1": 14990}},
+    }
     assert doc["paris_description_attribute_id"] == "DESC-1"
     assert channel_repository_module._decode_content_doc(doc) == paris
 

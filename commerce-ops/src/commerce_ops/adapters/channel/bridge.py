@@ -221,7 +221,10 @@ def _rebuild_paris_pricing_options_result(doc: Mapping[str, Any]) -> ParisPricin
             raise TypeError(f"channel pricing {field} must be a sequence")
         if any(not isinstance(item, Mapping) for item in values):
             raise TypeError(f"channel pricing {field} item must be an object")
-        return tuple(ParisPricingOption(id=item["id"], name=item["name"]) for item in values)
+        return tuple(ParisPricingOption(
+            id=item["id"], name=item["name"], channel_id=item.get("channel_id"),
+            channel_name=item.get("channel_name"), channel_url=item.get("channel_url"),
+        ) for item in values)
 
     return ParisPricingOptionsResult(
         stores=options("stores"),

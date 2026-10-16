@@ -76,6 +76,7 @@ from commerce_ops.application.channel.plans import (
     ListingContent,
     ListingPlan,
     PlanMember,
+    ParisPricing,
 )
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "v2"
@@ -778,10 +779,16 @@ def test_variant_family_validation_extracts_nested_enum_contract():
 
 def test_pricing_options_reads_official_top_array_and_results_shapes():
     public = FakePublic()
-    public.enqueue("get_store_prices", _ok([{"id": "store-price-1", "name": "Tienda"}]))
+    public.enqueue("get_store_prices", _ok([{
+        "id": "store-price-1", "name": "Tienda",
+        "channel": {"id": "channel-1", "name": "Easy", "url": "https://example.invalid/easy"},
+    }]))
     public.enqueue("get_price_types", _ok({"results": [{"id": "price-type-1", "name": "Normal"}]}))
     result = make_adapter(public).get_pricing_options(make_account())
-    assert result.to_public()["stores"] == [{"id": "store-price-1", "name": "Tienda"}]
+    assert result.to_public()["stores"] == [{
+        "id": "store-price-1", "name": "Tienda", "channel_id": "channel-1",
+        "channel_name": "Easy", "channel_url": "https://example.invalid/easy",
+    }]
     assert result.to_public()["price_types"] == [{"id": "price-type-1", "name": "Normal"}]
 
 
@@ -821,6 +828,57 @@ def test_preflight_all_ok():
     assert [item.check for item in result.items] == [
         "account", "category_exists", "category_schema", "required_attributes",
     ]
+
+
+@pytest.mark.parametrize("extra_ids,type_id,expected", [
+    (("store-easy",), "type-base", True),
+    (("store-easy", "store-unknown"), "type-base", False),
+    (("store-easy",), "type-unknown", False),
+])
+def test_preflight_rechecks_every_paris_store_price_and_type(extra_ids, type_id, expected):
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "name": "Marca", "type": "text", "required": True},
+    ])))
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([])))
+    public.enqueue("get_store_prices", _ok([
+        {"id": "store-paris", "name": "Paris"}, {"id": "store-easy", "name": "Easy"},
+    ]))
+    public.enqueue("get_price_types", _ok({"results": [{"id": "type-base", "name": "Normal"}]}))
+    plan = make_plan()
+    content = replace(plan.content, paris_pricing=ParisPricing(
+        "store-paris", type_id, extra_ids,
+    ))
+    plan = replace(plan, schema_version=SCHEMA_PUBLISH_V2, content=content)
+
+    result = make_adapter(public).preflight(make_account(), plan)
+
+    pricing_check = next(item for item in result.items if item.check == "pricing_options")
+    assert pricing_check.ok is expected
+
+
+def test_preflight_rejects_different_variant_prices_for_one_store_listing():
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "name": "Marca", "type": "text", "required": True},
+    ])))
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([])))
+    public.enqueue("get_store_prices", _ok([
+        {"id": "store-paris", "name": "Paris"}, {"id": "store-easy", "name": "Easy"},
+    ]))
+    public.enqueue("get_price_types", _ok({"results": [{"id": "type-base", "name": "Normal"}]}))
+    plan = make_plan()
+    content = replace(plan.content, paris_pricing=ParisPricing(
+        "store-paris", "type-base", ("store-easy",), {"store-easy": {"internal-sku-1": 8990}},
+    ))
+    plan = replace(plan, schema_version=SCHEMA_PUBLISH_V2, content=content)
+
+    result = make_adapter(public).preflight(make_account(), plan)
+
+    pricing_check = next(item for item in result.items if item.check == "pricing_options")
+    assert pricing_check.ok is False
 
 
 def test_preflight_unknown_category_fails_item_without_automatic_retry():
@@ -1462,6 +1520,24 @@ def test_read_listing_returns_detail_observations():
     assert values["locked_variants"] == 0
     assert values["media_slots"] == 3  # 2 + 1
     assert values["stock_visible"] == "true"
+    assert "paris_channel_ids" not in values and "paris_channel_names" not in values
+
+
+def test_read_listing_preserves_known_paris_channels_without_claiming_status_per_channel():
+    public = FakePublic()
+    product = _load_fixture("product_view.json")
+    product["channels"] = [
+        {"id": "channel-paris", "name": "Paris", "url": "https://example.invalid/paris"},
+        {"id": "channel-easy", "name": "Easy", "url": "https://example.invalid/easy"},
+        {"id": "channel-paris", "name": "Paris duplicada"},
+    ]
+    public.enqueue("get_product", _ok(product))
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _stock_ok("SKU-2", 3))
+    result = make_adapter(public).read_listing(make_account(), make_listing(external_id="1000123"))
+    values = dict(result.values)
+    assert values["paris_channel_ids"] == "channel-paris, channel-easy"
+    assert values["paris_channel_names"] == "Paris, Easy"
+    assert "paris_channel_status" not in values
 
 
 # ── 脱敏与 header 白名单 ────────────────────────────────────────────────

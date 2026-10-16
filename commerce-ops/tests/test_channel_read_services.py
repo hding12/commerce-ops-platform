@@ -1341,7 +1341,8 @@ def paris_catalog_fixture():
             {"category_id": "category-test", "name": "Alfombras", "path": "Hogar > Alfombras",
              "is_selectable": True}], "retrieved_at": _TS},
         "get_variant_attribute_schema": {"category_id": "family-test", "attributes": [], "retrieved_at": _TS},
-        "get_pricing_options": {"stores": [{"id": "store-test", "name": "Paris"}],
+        "get_pricing_options": {"stores": [{"id": "store-test", "name": "Paris", "channel_id": "channel-test",
+            "channel_name": "Easy", "channel_url": "https://example.invalid/easy"}],
             "price_types": [{"id": "price-test", "name": "Normal"}], "retrieved_at": _TS},
     })
     adapter = FakeParisCatalogAdapter(docs)
@@ -1356,6 +1357,11 @@ def test_paris_catalog_reads_use_account_and_never_write(method):
     args = (account,) if method == "pricing_options" else (account, "family-test")
     result = getattr(service, method)(*args)
     assert result.retrieved_at == _AWARE
+    if method == "pricing_options":
+        assert result.stores[0].to_public() == {
+            "id": "store-test", "name": "Paris", "channel_id": "channel-test",
+            "channel_name": "Easy", "channel_url": "https://example.invalid/easy",
+        }
     assert len(adapter.calls) == 1
     assert adapter.calls[0][1] == args
 

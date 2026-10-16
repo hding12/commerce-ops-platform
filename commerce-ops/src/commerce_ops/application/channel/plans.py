@@ -460,13 +460,53 @@ class ParisPricing:
 
     store_price_id: str
     price_type_id: str
+    additional_store_price_ids: tuple[str, ...] = ()
+    price_overrides: Mapping[str, Mapping[str, int]] | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "store_price_id", clean_identity_token(self.store_price_id, field="store_price_id"))
-        object.__setattr__(self, "price_type_id", clean_identity_token(self.price_type_id, field="price_type_id"))
+        store_price_id = clean_identity_token(self.store_price_id, field="store_price_id")
+        price_type_id = clean_identity_token(self.price_type_id, field="price_type_id")
+        raw_additional = self.additional_store_price_ids
+        if isinstance(raw_additional, (str, bytes)) or not isinstance(raw_additional, Sequence):
+            raise _invalid("additional_store_price_ids", "invalid_type", "additional store price ids must be a sequence")
+        additional = tuple(clean_identity_token(item, field="additional_store_price_ids") for item in raw_additional)
+        if len(additional) != len(set(additional)):
+            raise _invalid("additional_store_price_ids", "duplicate_store", "additional store price ids must be unique")
+        if store_price_id in additional:
+            raise _invalid("additional_store_price_ids", "duplicate_primary", "additional stores must not include the primary store")
+        raw_overrides = {} if self.price_overrides is None else self.price_overrides
+        if not isinstance(raw_overrides, Mapping):
+            raise _invalid("price_overrides", "invalid_type", "price overrides must be a mapping")
+        overrides: dict[str, Mapping[str, int]] = {}
+        for raw_store_id, raw_sale_prices in raw_overrides.items():
+            store_id = clean_identity_token(raw_store_id, field="price_overrides")
+            if store_id not in additional:
+                raise _invalid("price_overrides", "unknown_store", "price overrides may only target additional stores")
+            if not isinstance(raw_sale_prices, Mapping):
+                raise _invalid("price_overrides", "invalid_type", "store price overrides must be a mapping")
+            normalized: dict[str, int] = {}
+            for raw_sale_key, amount in raw_sale_prices.items():
+                sale_key = clean_identity_token(raw_sale_key, field="price_overrides")
+                amount = validate_positive_int(amount, field="price_overrides")
+                if amount > 2_147_483_647:
+                    raise _invalid("price_overrides", "out_of_range", "price overrides must fit a positive 32-bit CLP integer")
+                normalized[sale_key] = amount
+            overrides[store_id] = MappingProxyType({key: normalized[key] for key in sorted(normalized)})
+        object.__setattr__(self, "store_price_id", store_price_id)
+        object.__setattr__(self, "price_type_id", price_type_id)
+        object.__setattr__(self, "additional_store_price_ids", additional)
+        object.__setattr__(self, "price_overrides", MappingProxyType({key: overrides[key] for key in sorted(overrides)}))
 
-    def to_public(self) -> dict[str, str]:
-        return {"store_price_id": self.store_price_id, "price_type_id": self.price_type_id}
+    def to_public(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"store_price_id": self.store_price_id, "price_type_id": self.price_type_id}
+        if self.additional_store_price_ids:
+            result["additional_store_price_ids"] = list(self.additional_store_price_ids)
+        if self.price_overrides:
+            result["price_overrides"] = {
+                store_id: dict(sale_prices)
+                for store_id, sale_prices in self.price_overrides.items()
+            }
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -770,6 +810,16 @@ class ListingPlan:
         if not isinstance(self.content, ListingContent):
             raise _invalid("content", "invalid_content", "content must be a ListingContent")
         member_sale_keys = frozenset(member.sale_key for member in members)
+        pricing = self.content.paris_pricing
+        if pricing is not None:
+            if channel is not Channel.PARIS and (pricing.additional_store_price_ids or pricing.price_overrides):
+                raise _invalid("paris_pricing", "channel_mismatch", "multi-store pricing is only supported for Paris")
+            extra_stores = frozenset(pricing.additional_store_price_ids)
+            for store_id, overrides in pricing.price_overrides.items():
+                if store_id not in extra_stores:
+                    raise _invalid("price_overrides", "unknown_store", "price overrides may only target additional stores")
+                if set(overrides) - member_sale_keys:
+                    raise _invalid("price_overrides", "unknown_sale_key", "price overrides may only reference current plan sale items")
         for sale_key in self.content.variation_attributes:
             if sale_key not in member_sale_keys:
                 is_bundle = any(
@@ -788,6 +838,9 @@ class ListingPlan:
         adapter_version = clean_identity_token(self.adapter_version, field="adapter_version")
         rules_version = clean_identity_token(self.rules_version, field="rules_version")
         schema_version = clean_identity_token(self.schema_version, field="schema_version")
+        if pricing is not None and (pricing.additional_store_price_ids or pricing.price_overrides):
+            if channel is not Channel.PARIS or schema_version != "paris.publish.v2":
+                raise _invalid("paris_pricing", "unsupported_schema", "multi-store pricing requires a Paris v2 plan")
         created_by = clean_identity_token(self.created_by, field="created_by")
         created_at = ensure_aware_datetime(self.created_at, field="created_at")
         hero_refs = _normalize_hero_refs(self.hero_version_refs)

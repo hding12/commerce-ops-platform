@@ -865,7 +865,18 @@ class ParisV2Adapter:
             for item in data:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("name"), str):
                     raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options")
-                result.append(ParisPricingOption(id=item["id"], name=item["name"]))
+                channel = item.get("channel")
+                if channel is not None and not isinstance(channel, dict):
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options")
+                channel = channel or {}
+                channel_fields = {
+                    "channel_id": channel.get("id"),
+                    "channel_name": channel.get("name"),
+                    "channel_url": channel.get("url"),
+                }
+                if any(value is not None and not isinstance(value, str) for value in channel_fields.values()):
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options")
+                result.append(ParisPricingOption(id=item["id"], name=item["name"], **channel_fields))
             return tuple(result)
         try:
             return ParisPricingOptionsResult(stores=parse_options(store_data), price_types=parse_options(price_data["results"]), retrieved_at=utc_now())
@@ -972,8 +983,32 @@ class ParisV2Adapter:
                 options = self.get_pricing_options(account)
                 store_id = getattr(pricing, "store_price_id", None)
                 price_type_id = getattr(pricing, "price_type_id", None)
-                valid_pricing = store_id in {item.id for item in options.stores} and price_type_id in {item.id for item in options.price_types}
-                items.append(PreflightItemResult(ok=valid_pricing, check="pricing_options", message=None if valid_pricing else "Paris pricing option is unknown"))
+                additional = tuple(getattr(pricing, "additional_store_price_ids", ()) or ())
+                official_store_ids = {item.id for item in options.stores}
+                selected_store_ids = (store_id, *additional)
+                valid_pricing = (
+                    len(set(selected_store_ids)) == len(selected_store_ids)
+                    and all(item in official_store_ids for item in selected_store_ids)
+                    and price_type_id in {item.id for item in options.price_types}
+                )
+                overrides = getattr(pricing, "price_overrides", {}) or {}
+                if valid_pricing and getattr(plan, "listing_mode", None) == "one_listing_with_variations":
+                    members = tuple(getattr(plan, "members", ()) or ())
+                    base_prices = {getattr(member, "price_clp", None) for member in members}
+                    valid_pricing = len(base_prices) == 1
+                    for extra_store_id in additional:
+                        site_prices = {
+                            overrides.get(extra_store_id, {}).get(
+                                getattr(member, "sale_key", None), getattr(member, "price_clp", None)
+                            )
+                            for member in members
+                        }
+                        valid_pricing = valid_pricing and len(site_prices) == 1
+                items.append(PreflightItemResult(
+                    ok=valid_pricing,
+                    check="pricing_options",
+                    message=None if valid_pricing else "Paris store pricing ids or per-listing prices are invalid",
+                ))
         return PreflightResult(items=tuple(items))
 
     # -- publish -----------------------------------------------------------
@@ -1438,6 +1473,14 @@ class ParisV2Adapter:
             approval=view["approval"], channel_status=view["status"]
         )
         values["channel_status"] = status
+        observed_channels = view.get("channels")
+        if isinstance(observed_channels, list) and observed_channels:
+            channel_ids = [item["id"] for item in observed_channels if isinstance(item, Mapping) and item.get("id")]
+            channel_names = [item["name"] for item in observed_channels if isinstance(item, Mapping) and item.get("name")]
+            if channel_ids:
+                values["paris_channel_ids"] = ", ".join(channel_ids)
+            if channel_names:
+                values["paris_channel_names"] = ", ".join(channel_names)
         variants = view["variants"]
         values["variants"] = len(variants)
         approvals = [variant["approval"] for variant in variants]
