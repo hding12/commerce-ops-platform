@@ -254,3 +254,24 @@ def test_stale_packaging_is_rejected_before_ai() -> None:
                         product_key="p1", source_revision_id="rev-1", category_id="cat-1",
                         packaging_id="pack-current", packaging_version=3)
     assert not ai.calls
+
+
+def test_legacy_variant_identity_with_spaces_is_selected_without_rewriting():
+    inputs = Inputs()
+    inputs.context["variants"][0]["variant_key"] = "legacy black M"
+    service, ai, _ = _service(inputs=inputs)
+    service.suggest(_account(), _context(Capability.READ, Capability.AI_INVOKE),
+                    product_key="p1", source_revision_id="rev-1", category_id="cat-1",
+                    variant_keys=["legacy black M"])
+    assert len(ai.calls[0][0].context["selected_variants"]) == 1
+    with pytest.raises(InvalidArgumentError):
+        service.suggest(_account(), _context(Capability.READ, Capability.AI_INVOKE),
+                        product_key="p1", source_revision_id="rev-1", category_id="cat-1",
+                        variant_keys=["legacy-black-M"])
+
+
+@pytest.mark.parametrize("key", [" legacy M", "legacy M ", "legacy\nM", "legacy\tM", ""])
+def test_listing_copy_rejects_noncanonical_variant_identity(key):
+    from commerce_ops.application.channel.listing_copy import _variant_identity
+    with pytest.raises(InvalidArgumentError):
+        _variant_identity(key)

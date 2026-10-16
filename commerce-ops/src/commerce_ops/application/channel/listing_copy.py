@@ -132,6 +132,15 @@ def _call(fn: Callable[..., Any], *args: object, field: str, **kwargs: object) -
         ) from exc
 
 
+def _variant_identity(value: object) -> str:
+    # Historical Product identities may contain internal spaces. Never rewrite
+    # them: selection, packaging membership and the projected facts share this key.
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise _invalid("variant_key", "invalid_value", "the variant identity is invalid")
+    return value
+
+
 def _identity_list(values: object) -> tuple[str, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise _state("inputs", "input_context_invalid", "the product facts projection is invalid")
@@ -141,7 +150,7 @@ def _identity_list(values: object) -> tuple[str, ...]:
     seen: set[str] = set()
     for item in values:
         try:
-            key = clean_identity_token(item, field="variant_keys")
+            key = _variant_identity(item)
         except InvalidArgumentError as exc:
             raise _invalid("variant_keys", "invalid_value", "variant keys must be unique current product variants") from exc
         if key in seen:
@@ -206,7 +215,7 @@ def _safe_projection(context: object) -> tuple[dict[str, Any], dict[str, dict[st
     for variant in variants:
         if not isinstance(variant, Mapping):
             raise _state("inputs", "input_context_invalid", "the product facts projection is invalid")
-        key = clean_identity_token(variant.get("variant_key"), field="variant_key")
+        key = _variant_identity(variant.get("variant_key"))
         if key in selected_by_key:
             raise _state("inputs", "input_context_invalid", "the product facts projection is invalid")
         projection: dict[str, Any] = {}
