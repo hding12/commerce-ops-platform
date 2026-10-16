@@ -163,6 +163,7 @@ def _advisory_output_schema(
     candidates: tuple[CategoryAttribute, ...],
     variant_candidates: tuple[CategoryAttribute, ...],
     variant_keys: tuple[str, ...],
+    *, paris_reviewed_inference: bool = False,
 ) -> dict[str, Any]:
     def string_enum(values: tuple[str, ...] | list[str]) -> dict[str, Any]:
         # Empty arrays are represented by a plain string schema; the application
@@ -177,14 +178,16 @@ def _advisory_output_schema(
             "attribute_id": string_enum(product_ids),
             "value": {"type": "string", "maxLength": MAX_ATTRIBUTE_VALUE},
             "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
-            "confidence": {"type": "string", "enum": ["high", "medium", "none"]},
-            "state": {"type": "string", "enum": ["suggested", "blank"]},
-            "blank_reason": {"type": "string", "enum": [
+            "confidence": {"type": "string", **({} if paris_reviewed_inference else
+                                                       {"enum": ["high", "medium", "none"]})},
+            "state": {"type": "string", **({} if paris_reviewed_inference else
+                                                 {"enum": ["suggested", "blank"]})},
+            "blank_reason": {"type": "string", **({} if paris_reviewed_inference else {"enum": [
                 "", "no_evidence", "input_missing", "weak_visual_only",
                 "conflicting_evidence", "not_applicable", "schema_mismatch",
                 "candidate_retrieval_incomplete",
                 "manual_value_locked",
-            ]},
+            ]})},
         },
         "required": ["attribute_id", "value", "evidence_ids", "confidence", "state", "blank_reason"],
         "additionalProperties": False,
@@ -201,8 +204,8 @@ def _advisory_output_schema(
             "scope": {"type": "string", "enum": ["product", "variant"]},
             "variant_key": string_enum(["", *variant_keys]),
             "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
-            "state": {"type": "string", "enum": ["unresolved"]},
-            "resolution_needed": {"type": "string", "enum": ["user_confirmation"]},
+            "state": {"type": "string", **({} if paris_reviewed_inference else {"enum": ["unresolved"]})},
+            "resolution_needed": {"type": "string", **({} if paris_reviewed_inference else {"enum": ["user_confirmation"]})},
         }, "required": ["attribute_id", "scope", "variant_key", "evidence_ids", "state", "resolution_needed"],
         "additionalProperties": False,
     }
@@ -401,11 +404,10 @@ _PARIS_REPAIRABLE_BLANK_REASONS: Final[frozenset[str]] = frozenset({
 })
 _PARIS_TARGET_REPAIR_INSTRUCTIONS: Final[str] = (
     "\n\n本次是一次有界补齐：只为本请求列出的目标各输出一行；请求外的字段和 SKU 不得重写。"
-    "只使用本请求中 eligible_targets 明确包含当前目标的证据；引用 context_evidence 时 confidence 必须为 medium，"
-    "且证据的 eligible_targets 必须包含完全相同的属性 ID、scope 与 variant_key。"
-    "若提供 completion_feedback，逐个重审其列出的直接证据或 operator_policy 引用；上一轮的空值原因不是最终结论，"
-    "证据/策略支持且 schema 可映射时必须由本轮模型返回建议，并引用列出的 ID。"
-    "留空时除 conflicting_evidence 外 evidence_ids 必须为空数组；不得编造或跨 SKU 借用证据。"
+    "重新检查提供的正式商品、variant、图片和属性上下文，必要时根据合理常识推理并提出供人工审核的建议。"
+    "completion_feedback列出上一轮遗漏目标、previous_reason及相关引用；逐项重新判断，但引用不是现成答案，"
+    "只为该精确属性和 SKU 提议，不跨目标套用。上一轮空值原因不是最终结论；只要本轮模型能提出满足格式和官方 domain 的建议，就应返回。"
+    "证据引用可以为空；不得跨 SKU、越过人工锁或覆盖已知冲突。"
 )
 
 
@@ -1915,7 +1917,7 @@ class ChannelOptionalAttributeService:
             operator_policies = tuple(brand_policies)
             if operator_policies:
                 run_context["operator_policy"] = list(operator_policies)
-        if (model_claims or visual_refs or context_refs or operator_policies) \
+        if (account.channel is Channel.PARIS or model_claims or visual_refs or context_refs or operator_policies) \
                 and (product_model_candidates or variant_model_candidates):
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             if account.channel is Channel.PARIS:
@@ -1942,8 +1944,10 @@ class ChannelOptionalAttributeService:
                     context_evidence={ref.evidence_id: ref for ref in context_refs},
                     operator_policies={row["policy_id"]: row for row in operator_policies},
                     metadata_collector=review_metadata,
-                    lenient_value_validation=self._uses_context_inference(),
+                    lenient_value_validation=(self._uses_context_inference()
+                                              or account.channel is Channel.PARIS),
                     paris_text_attribute_types=account.channel is Channel.PARIS,
+                    paris_reviewed_inference=account.channel is Channel.PARIS,
                 )
             except InvalidArgumentError as exc:
                 # Keep parser diagnostics precise for direct callers/tests, while
@@ -1967,39 +1971,31 @@ class ChannelOptionalAttributeService:
                         variant_blank.setdefault(variant_key, {})[aid] = "provider_unavailable"
                 repair_product_ids = {
                     aid for aid, reason in blank.items()
-                    if ((reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                    if (
+                        (reason in _PARIS_REPAIRABLE_BLANK_REASONS
                          and aid not in locked
-                         and (aid, "product", None) not in known_conflicts
-                         and _target_has_eligible_evidence(
-                             next(item for item in product_model_candidates
-                                  if item.attribute_id == aid),
-                             "product", None, model_claims, context_refs, visual_refs)
-                         or (reason in _PARIS_REPAIRABLE_BLANK_REASONS
-                             and any(row["attribute_id"] == aid for row in operator_policies)))
+                         and (aid, "product", None) not in known_conflicts)
                         or (reason == "candidate_retrieval_incomplete"
-                        and _has_bounded_paris_domain(
-                            next(item for item in product_model_candidates
-                                 if item.attribute_id == aid))))
+                            and _has_bounded_paris_domain(
+                                next(item for item in product_model_candidates
+                                     if item.attribute_id == aid)))
+                    )
                 }
                 repair_variant_targets = {
                     (key, aid)
                     for key, reasons in variant_blank.items()
                     for aid, reason in reasons.items()
-                    if ((reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                    if (
+                        (reason in _PARIS_REPAIRABLE_BLANK_REASONS
                          and aid not in locked_variant.get(key, set())
-                         and (aid, "variant", key) not in known_conflicts
-                         and _target_has_eligible_evidence(
-                             next(item for item in variant_model_candidates
-                                  if item.attribute_id == aid),
-                             "variant", key, model_claims, context_refs, visual_refs))
+                         and (aid, "variant", key) not in known_conflicts)
                         or (reason == "candidate_retrieval_incomplete"
-                        and _has_bounded_paris_domain(
-                            next(item for item in variant_model_candidates
-                                 if item.attribute_id == aid))))
+                            and _has_bounded_paris_domain(
+                                next(item for item in variant_model_candidates
+                                     if item.attribute_id == aid)))
+                    )
                 }
                 if (repair_product_ids or repair_variant_targets) and not unavailable_targets:
-                    first_blank = dict(blank)
-                    first_variant_blank = {key: dict(items) for key, items in variant_blank.items()}
                     first_review_metadata = {
                         "product": set(review_metadata["product"]),
                         "variant": {key: set(items) for key, items in review_metadata["variant"].items()},
@@ -2090,10 +2086,14 @@ class ChannelOptionalAttributeService:
                         item for item in variant_model_candidates
                         if item.attribute_id in repair_variant_ids
                     )
+                    repair_failed_targets: set[tuple[str, str, str]] = set()
+                    repair_unavailable_targets: set[tuple[str, str, str]] = set()
                     try:
                         repair_result = self._run_paris_advisory(
                             repair_context, request_media, repair_products, repair_variants,
                             retry_output_schema_once=False, repair_pass=True,
+                            failed_targets=repair_failed_targets,
+                            unavailable_targets=repair_unavailable_targets,
                         )
                     except InvalidArgumentError as exc:
                         # A failed completion is advisory. Keep the first pass,
@@ -2118,8 +2118,10 @@ class ChannelOptionalAttributeService:
                                 context_evidence={ref.evidence_id: ref for ref in context_refs},
                                 operator_policies={row["policy_id"]: row for row in operator_policies},
                                 metadata_collector=repair_metadata,
-                                lenient_value_validation=self._uses_context_inference(),
+                                lenient_value_validation=(self._uses_context_inference()
+                                                          or account.channel is Channel.PARIS),
                                 paris_text_attribute_types=True,
+                                paris_reviewed_inference=True,
                             )
                         except InvalidArgumentError as exc:
                             if exc.details.get("field") != "attribute_advisory":
@@ -2127,27 +2129,32 @@ class ChannelOptionalAttributeService:
                         else:
                             values, blank, variants, variant_blank = repaired_values
                             review_metadata = repair_metadata
-                            # Keep the original explanation when a completion did
-                            # not yield a fully valid row for its target.
+                            for scope, aid, variant_key in repair_failed_targets:
+                                if scope == "product" and aid not in values:
+                                    blank[aid] = "model_output_invalid"
+                                elif scope == "variant" and aid not in variants.get(variant_key, {}):
+                                    variant_blank.setdefault(variant_key, {})[aid] = "model_output_invalid"
+                            for scope, aid, variant_key in repair_unavailable_targets:
+                                if scope == "product" and aid not in values:
+                                    blank[aid] = "provider_unavailable"
+                                elif scope == "variant" and aid not in variants.get(variant_key, {}):
+                                    variant_blank.setdefault(variant_key, {})[aid] = "provider_unavailable"
                             for aid in repair_product_ids:
                                 if aid not in values:
                                     target_reason = blank.get(aid)
                                     blank[aid] = (
                                         "model_output_missing"
                                         if (aid, "product", None) in completion_targets
-                                        and target_reason in {"no_evidence", "input_missing", "model_output_missing"}
-                                        else (target_reason if (aid, "product", None) in completion_targets
-                                              else first_blank.get(aid, target_reason or "model_output_missing")))
+                                        and target_reason in {None, "no_evidence", "input_missing", "model_output_missing"}
+                                        else target_reason or "model_output_missing")
                             for key, aid in repair_variant_targets:
                                 if aid not in variants.get(key, {}):
                                     target_reason = variant_blank.get(key, {}).get(aid)
                                     variant_blank.setdefault(key, {})[aid] = (
                                         "model_output_missing"
                                         if (aid, "variant", key) in completion_targets
-                                        and target_reason in {"no_evidence", "input_missing", "model_output_missing"}
-                                        else (target_reason if (aid, "variant", key) in completion_targets
-                                              else first_variant_blank.get(key, {}).get(
-                                                  aid, target_reason or "model_output_missing")))
+                                        and target_reason in {None, "no_evidence", "input_missing", "model_output_missing"}
+                                        else target_reason or "model_output_missing")
                             # The final parser should include the original pass's
                             # review flags for retained rows as well as repaired ones.
                             review_metadata["product"].update(first_review_metadata["product"])
@@ -2273,7 +2280,8 @@ class ChannelOptionalAttributeService:
                     batch, batch_media, products, variants, keys,
                     prompt=PARIS_COMPLETE_ADVISORY_PROMPT + (_PARIS_TARGET_REPAIR_INSTRUCTIONS
                                                              if repair_pass else ""),
-                    schema=_advisory_output_schema(products, variants, keys),
+                    schema=_advisory_output_schema(
+                        products, variants, keys, paris_reviewed_inference=True),
                     retry_output_schema_once=retry_output_schema_once)
                 if not isinstance(proposal, Mapping) or proposal.get("schema_version") != merged["schema_version"]:
                     raise _invalid("ai", "model_output_invalid", "The model returned an invalid advisory batch.")

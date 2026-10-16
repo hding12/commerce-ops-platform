@@ -2137,7 +2137,7 @@ def test_paris_completion_failure_keeps_first_pass_or_propagates_integrity_error
     )
 
     assert dict(result.variant_attributes) == {"sku-a": (("STYLE", "Casual"),)}
-    assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["STYLE"] == "model_output_missing"
+    assert dict(dict(result.unfilled_variant_attributes)["sku-b"])["STYLE"] == "provider_unavailable"
     assert len(calls) == 2
 
 
@@ -2541,6 +2541,83 @@ def test_paris_composite_measurements_keep_axis_order_and_reject_ambiguous_sizes
     assert parse(width, "40 cm", (first,))[1] == {"ANCHO": "schema_mismatch"}
     assert parse(width, "60 cm", (first,))[0] == {"ANCHO": "60 cm"}
     assert parse(width, "60 cm", (first, second))[1] == {"ANCHO": "schema_mismatch"}
+
+
+def test_paris_reviewed_inference_keeps_valid_sibling_when_one_row_has_bad_metadata():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    color = CategoryAttribute("STYLE", name="Style", value_type="enum", domain=("casual", "formal"))
+    material = CategoryAttribute("PATTERN", name="Pattern", value_type="enum",
+                                 domain=("solid", "floral"))
+    output = {
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [
+            {"attribute_id": "PATTERN", "value": "solid", "evidence_ids": [],
+             "confidence": "medium", "state": "maybe", "blank_reason": ""},
+            {"attribute_id": "STYLE", "value": "casual", "evidence_ids": [],
+             "confidence": "high", "state": "suggested", "blank_reason": ""},
+        ],
+        "variant_attributes": [], "conflicts": [],
+    }
+    metadata = {"product": set(), "variant": {}}
+    parsed = parse_advisory_output(
+        output, product_attributes=(color, material), variant_attributes=(), variant_keys=(),
+        claims=(), lenient_value_validation=True, paris_text_attribute_types=True,
+        paris_reviewed_inference=True, metadata_collector=metadata,
+    )
+    assert parsed[0] == {"STYLE": "casual"}
+    assert parsed[1] == {"PATTERN": "model_output_invalid"}
+    assert metadata["product"] == {"STYLE"}
+
+
+def test_paris_reviewed_inference_accepts_composite_dimension_suggestion_without_internal_refs():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    length = CategoryAttribute("LARGO", name="Largo", value_type="number_unit",
+                               allowed_units=("cm",))
+    width = CategoryAttribute("ANCHO", name="Ancho", value_type="number_unit",
+                              allowed_units=("cm",))
+    parsed = parse_advisory_output({
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [
+            {"attribute_id": "LARGO", "value": "40 cm", "evidence_ids": [],
+             "confidence": "medium", "state": "suggested", "blank_reason": ""},
+            {"attribute_id": "ANCHO", "value": "60 cm", "evidence_ids": [],
+             "confidence": "medium", "state": "suggested", "blank_reason": ""},
+        ],
+        "variant_attributes": [], "conflicts": [],
+    }, product_attributes=(length, width), variant_attributes=(), variant_keys=(), claims=(),
+       lenient_value_validation=True, paris_text_attribute_types=True,
+       paris_reviewed_inference=True)
+    assert parsed[0] == {"LARGO": "40 cm", "ANCHO": "60 cm"}
+    assert parsed[1] == {}
+
+    for invalid in ("not-a-number cm", "40 in"):
+        rejected = parse_advisory_output({
+            "schema_version": "attribute-advisory.v1",
+            "product_attributes": [{"attribute_id": "LARGO", "value": invalid,
+                "evidence_ids": [], "confidence": "medium", "state": "suggested",
+                "blank_reason": ""}],
+            "variant_attributes": [], "conflicts": [],
+        }, product_attributes=(length,), variant_attributes=(), variant_keys=(), claims=(),
+           lenient_value_validation=True, paris_text_attribute_types=True,
+           paris_reviewed_inference=True)
+        assert rejected[0] == {}
+        assert rejected[1] == {"LARGO": "schema_mismatch"}
+
+
+def test_paris_reviewed_output_schema_relaxes_row_metadata_but_keeps_target_ids_strict():
+    attribute = CategoryAttribute("COLOR", value_type="enum", domain=("red", "blue"))
+    reviewed = _advisory_output_schema((attribute,), (), (), paris_reviewed_inference=True)
+    regular = _advisory_output_schema((attribute,), (), ())
+    properties = reviewed["properties"]["product_attributes"]["items"]["properties"]
+    assert "enum" not in properties["state"]
+    assert "enum" not in properties["confidence"]
+    assert "enum" not in properties["blank_reason"]
+    assert properties["attribute_id"]["enum"] == ["COLOR"]
+    assert regular["properties"]["product_attributes"]["items"]["properties"]["state"]["enum"] == [
+        "suggested", "blank",
+    ]
 
 
 def test_paris_p2_uses_only_explicit_description_as_context_evidence():
