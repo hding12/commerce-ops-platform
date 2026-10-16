@@ -362,67 +362,6 @@ def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
 
 
 @pytest.mark.parametrize(
-    ("facts", "generic_present", "expected"),
-    [([], True, "generic-es"),
-     ([{"field": "brand", "value": "Acme"}], True, None),
-     ([], False, None)],
-)
-def test_paris_brand_defaults_to_preferred_official_generic_only_when_no_brand_fact(
-        facts, generic_present, expected):
-    domain = ("acme", "generic-en", "generic-es", "generic-es-2", "no-brand") \
-        if generic_present else ("acme",)
-    labels = (
-        CategoryAttributeValueLabel("acme", "Acme"),
-        CategoryAttributeValueLabel("generic-en", "Generic"),
-        CategoryAttributeValueLabel("generic-es", "Genérica"),
-        CategoryAttributeValueLabel("generic-es-2", "GENERICA"),
-        CategoryAttributeValueLabel("no-brand", "SIN MARCA"),
-    ) if generic_present else (CategoryAttributeValueLabel("acme", "Acme"),)
-    brand = CategoryAttribute(
-        "brand-uuid", name="Marca", required=True, value_type="list",
-        allow_custom_value=not generic_present,
-        domain=domain, value_labels=labels,
-    )
-    snapshot = _snapshot(
-        context={"product": {"product_key": "p-1", "facts": facts}, "variants": []},
-        media=(),
-    )
-    harness = Harness(
-        catalog=FakeCatalog(attributes=(brand,)), inputs=FakeInputs(snapshot),
-        raw_text=json.dumps({
-            "schema_version": "attribute-advisory.v1",
-            "product_attributes": [{
-                "attribute_id": brand.attribute_id, "value": "", "evidence_ids": [],
-                "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
-            }],
-            "variant_attributes": [], "conflicts": [],
-        }),
-    )
-    harness.service._profile = _profile(
-        prompt_version="channel_attributes_p2_v2",
-        schema_version="channel_attributes_evidence_v1",
-    )
-    account = _account(channel=Channel.PARIS)
-    context = _ctx(Capability.READ, Capability.AI_INVOKE)
-    preview = harness.service.preview_evidence(
-        account, context, "p-1", "rev-2", "MLC1051")
-
-    result = harness.service.suggest(
-        account, context, product_key="p-1", source_revision_id="rev-2",
-        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
-        approved_evidence_ids=(),
-    )
-
-    if expected is None:
-        assert result.attributes == ()
-        assert result.unfilled_attributes == ((brand.attribute_id, "no_evidence"),)
-    else:
-        assert result.attributes == ((brand.attribute_id, expected),)
-        assert result.unfilled_attributes == ()
-        assert result.review_required_attributes == (brand.attribute_id,)
-
-
-@pytest.mark.parametrize(
     ("color_domain", "color_labels", "expected", "locked"),
     [
         (("pink-light", "pink-dark"),
@@ -435,10 +374,10 @@ def test_paris_brand_defaults_to_preferred_official_generic_only_when_no_brand_f
           CategoryAttributeValueLabel("pink-dark-b", "Rosa Oscuro")), None, False),
         (("pink-light", "pink-dark"),
          (CategoryAttributeValueLabel("pink-light", "Rosado Claro"),
-          CategoryAttributeValueLabel("pink-dark", "Rosado Oscuro")), None, True),
+          CategoryAttributeValueLabel("pink-dark", "Rosado Oscuro")), "pink-dark", True),
     ],
 )
-def test_paris_explicit_variant_color_is_completed_from_unique_official_fact(
+def test_paris_model_no_evidence_stays_blank_for_explicit_variant_color(
         color_domain, color_labels, expected, locked):
     color = CategoryAttribute(
         "PARIS-COLOR-UUID", name="Color", required=True, value_type="list", allow_variations=True,
@@ -490,32 +429,20 @@ def test_paris_explicit_variant_color_is_completed_from_unique_official_fact(
         locked_variant_attributes={"sku-pink": (color.attribute_id,)} if locked else None,
     )
 
-    if expected is None or locked:
-        assert all(color.attribute_id not in dict(items)
-                   for _key, items in result.variant_attributes)
-        if locked:
-            assert dict(dict(result.unfilled_variant_attributes)["sku-pink"])[
-                color.attribute_id] == "manual_value_locked"
-    else:
-        assert dict(dict(result.variant_attributes)["sku-pink"])[color.attribute_id] == expected
-        assert result.review_required_variant_attributes == (("sku-pink", (color.attribute_id,)),)
+    assert all(color.attribute_id not in dict(items)
+               for _key, items in result.variant_attributes)
+    reason = dict(dict(result.unfilled_variant_attributes)["sku-pink"])[color.attribute_id]
+    assert reason == ("manual_value_locked" if locked else "no_evidence")
+    if expected is not None and not locked:
+        ledger = harness.provider.calls[0][0].context["evidence_ledger"]
+        color_claims = [row for row in ledger if row["attribute_id"] == color.attribute_id
+                        and row["variant_key"] == "sku-pink"]
+        assert len(color_claims) == 1
+        assert color_claims[0]["value_or_span"] == expected
     # The non-color SIZE claim causes a repair pass. It must not erase the
-    # deterministic color completion when the model repeats its blank response.
+    # explicit model blank when the model repeats its blank response.
     assert len(harness.provider.calls) >= 2
     assert all("SIZE" not in dict(items) for _key, items in result.variant_attributes)
-
-
-@pytest.mark.parametrize("label", ["Generic brand", "Genericas"])
-def test_official_generic_brand_lookup_handles_very_large_domain_and_generic_labels(label):
-    from commerce_ops.application.channel.optional_attributes import _official_generic_brand_value
-
-    attribute = CategoryAttribute(
-        "brand-uuid", name="Marca", value_type="list",
-        domain=("generic-id", *[f"brand-{index}" for index in range(22_280)]),
-        value_labels=(CategoryAttributeValueLabel("generic-id", label),),
-    )
-
-    assert _official_generic_brand_value(attribute) == "generic-id"
 
 
 def test_empty_proposal_is_allowed_and_forbidden_fields_are_dropped() -> None:
