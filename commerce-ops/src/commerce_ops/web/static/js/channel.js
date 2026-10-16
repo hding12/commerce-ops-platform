@@ -2516,7 +2516,9 @@ export function duplicateColorSkus(rows = {}, selected = []) {
 }
 
 /** Paris duplicate check uses every currently selected, fully populated official dimension. */
-export function duplicateParisVariantCombinations({ schema = [], dims = [], selected = [], rows = {} } = {}) {
+export function duplicateParisVariantCombinations({ schema = [], dims = [], selected = [], rows = {},
+  listingMode = "one_listing_with_variations" } = {}) {
+  if (listingMode !== "one_listing_with_variations") return new Set();
   const byId = new Map((Array.isArray(schema) ? schema : []).map((attr) => [attr.attribute_id, attr]));
   const requestedDims = Array.isArray(dims) ? dims : [];
   const selectedDims = requestedDims.filter((id) => byId.has(id));
@@ -7760,7 +7762,7 @@ async function initPlanPage() {
       && isParisOfficialColorAttribute(state.categorySchema.find((attr) => attr.attribute_id === id)));
     if (parisColorId) {
       const duplicate = duplicateParisVariantCombinations({ schema: state.categorySchema, dims: state.variationDims,
-        selected: state.selected, rows: state.variationAttributes });
+        selected: state.selected, rows: state.variationAttributes, listingMode: state.modeValue });
       if (duplicate.size) issues.push(`颜色与尺码组合仍重复：${[...duplicate].join("、")}，请核对图片中的次主色；无法区分时需调整分组`);
     } else if (state.variationDims.indexOf("COLOR") !== -1) {
       const duplicate = duplicateColorSkus(state.variationAttributes, state.selected);
@@ -10816,7 +10818,7 @@ async function initPlanPage() {
       const parisColor = isParisTarget() && isParisOfficialColorAttribute(schema);
       const duplicate = parisColor
         ? duplicateParisVariantCombinations({ schema: state.categorySchema, dims: state.variationDims,
-          selected: state.selected, rows: state.variationAttributes }).has(sku)
+          selected: state.selected, rows: state.variationAttributes, listingMode: state.modeValue }).has(sku)
         : dim === "COLOR" && duplicateColorSkus(state.variationAttributes, state.selected).has(sku);
       const mustFix = duplicate || (!value.trim() && reason === "duplicate_color");
       holder.className = mustFix ? "variation-cell-error" : "";

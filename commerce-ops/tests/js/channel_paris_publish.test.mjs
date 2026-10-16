@@ -123,6 +123,10 @@ test("Paris duplicate detection compares complete selected official dimensions o
   assert.deepEqual([...duplicateParisVariantCombinations({ schema, dims: [colorId, sizeId], selected,
     rows: { "sku-a": { [colorId]: "Rojo" }, "sku-b": { [colorId]: "Rojo" } } })], [],
   "incomplete combinations are not treated as duplicates");
+  assert.deepEqual([...duplicateParisVariantCombinations({ schema, dims: [colorId, sizeId], selected,
+    rows: { "sku-a": { [colorId]: "Rojo", [sizeId]: "M" }, "sku-b": { [colorId]: "Rojo", [sizeId]: "M" } },
+    listingMode: "one_listing_per_sku" })], [],
+  "independent listings may reuse the same color and size combination");
 });
 
 test("optional AI context and request carry Paris leaf without changing Mercado Libre payloads", () => {
