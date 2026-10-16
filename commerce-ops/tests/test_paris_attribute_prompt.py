@@ -41,6 +41,10 @@ def test_paris_prompt_preserves_official_value_and_measurement_rules():
         "number_unit",
         "不换算、不补造",
         "仅有 AxB 时可按常见尺寸书写约定提出 medium 待确认建议",
+        "复合商品尺寸可按明确对应关系映射到官方 Largo/Length、Ancho/Width 字符串字段",
+        "若正式尺寸为 AxA，两边同值可分别支持 Largo 与 Ancho",
+        "若 AxB 数值不同且原文未标注维度对应，该建议不得当作确定映射",
+        "商品尺寸不得用于填写包装/包裹尺寸或重量字段",
         "多个正式测量可保留各原值与单位",
         "source_description 原文不属于输入",
     ):
