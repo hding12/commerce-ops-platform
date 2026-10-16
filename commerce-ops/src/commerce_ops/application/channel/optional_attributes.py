@@ -48,7 +48,7 @@ from commerce_ops.application.channel._common import (
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
-    PARIS_ADVISORY_PROMPT,
+    PARIS_COMPLETE_ADVISORY_PROMPT,
     evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_context_evidence import (
@@ -1559,12 +1559,11 @@ class ChannelOptionalAttributeService:
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             result = self._run_ai(run_context, request_media, product_model_candidates,
                                   variant_model_candidates, variant_keys,
-                                  prompt=((
-                                      CONTEXT_BOUND_PROMPT if bound_vision else CONTEXT_TEXT_PROMPT
-                                  ) if self._uses_context_inference() else (
-                                      BOUND_PROMPT if bound_vision else TEXT_PROMPT
-                                  )) + (PARIS_ADVISORY_PROMPT
-                                        if account.channel is Channel.PARIS else ""),
+                                  prompt=(PARIS_COMPLETE_ADVISORY_PROMPT
+                                          if account.channel is Channel.PARIS else (
+                                      (CONTEXT_BOUND_PROMPT if bound_vision else CONTEXT_TEXT_PROMPT)
+                                      if self._uses_context_inference() else (
+                                          BOUND_PROMPT if bound_vision else TEXT_PROMPT))),
                                   schema=_advisory_output_schema(
                                       product_model_candidates, variant_model_candidates,
                                       variant_keys),
