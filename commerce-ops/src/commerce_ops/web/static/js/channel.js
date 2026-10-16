@@ -4864,6 +4864,9 @@ async function initPlanPage() {
       }
       paintContent();
       paintCategoryAttributes($("category-attributes"));
+      // The snapshot restores state, while the controls may still reflect the
+      // pre-restore defaults from the initial options response.
+      paintParisPricingOptions();
       // 恢复应用的是已保存的视图，不是一次用户导航。类目/AI/文案请求若仍在收尾，
       // 普通 gotoStep 会因 busy guard 静默返回，导致 state.step 已恢复但页面仍显示第 1 步。
       gotoStep(state.step, { restoring: true });
@@ -11725,6 +11728,7 @@ async function initPlanPage() {
       selectedStorePriceIds: [...new Set([storePriceId, ...additionalStorePriceIds].filter(isOpaqueToken))],
       siteSelectionInitialized: Boolean(storePriceId),
       samePrice: Object.keys(priceOverrides).length === 0, priceOverrides };
+    paintParisPricingOptions();
     state.categorySchema = [];
     state.loadedCategoryId = "";
     state.schemaLoadingFor = "";

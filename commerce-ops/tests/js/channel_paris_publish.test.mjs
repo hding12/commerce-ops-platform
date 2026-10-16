@@ -397,6 +397,28 @@ test("recovery repaints the saved wizard step even while background work is busy
     /gotoStep\(state\.step, \{ restoring: true \}\)/);
 });
 
+test("local and server draft restoration repaint Paris pricing controls from restored state", async () => {
+  const localStart = source.indexOf("  async function restorePublishRecovery() {");
+  const localEnd = source.indexOf("\n  async function restorePublishRecoverySettled()", localStart);
+  const localRestore = source.slice(localStart, localEnd);
+  const localState = localRestore.indexOf("state.parisPricing = { ...state.parisPricing, storePriceId");
+  const localPaint = localRestore.indexOf("paintParisPricingOptions();", localState);
+  const localNavigation = localRestore.indexOf("gotoStep(state.step, { restoring: true });", localState);
+  assert.ok(localState >= 0 && localPaint > localState && localNavigation > localPaint,
+    "local snapshot state must repaint the site/same-price/override controls before restored navigation");
+
+  const serverStart = source.indexOf("  function fromPlanView(plan) {");
+  const serverEnd = source.indexOf("\n  async function initResume()", serverStart);
+  const serverRestore = source.slice(serverStart, serverEnd);
+  const serverState = serverRestore.indexOf("state.parisPricing = { ...state.parisPricing,");
+  const serverPaint = serverRestore.indexOf("paintParisPricingOptions();", serverState);
+  assert.ok(serverState >= 0 && serverPaint > serverState,
+    "server draft state, including legacy single-site plans, must repaint pricing controls on reopen");
+  assert.match(serverRestore.slice(serverState, serverPaint),
+    /selectedStorePriceIds: \[\.\.\.new Set\(\[storePriceId, \.\.\.additionalStorePriceIds\]/,
+    "reopening a legacy plan selects only its stored primary site");
+});
+
 test("Paris policy defaults keep provenance through merge, SKU sharing, UI label, recovery, and leaf invalidation", async () => {
   const { ATTRIBUTE_SOURCE_ZH, mergeOptionalAttributes, mergeVariantAttributes,
     mergeSharedAttributeToVariants, clearAiSourcedAttributeValues, sanitizePublishRecoverySnapshot } = await loadChannelModule();
