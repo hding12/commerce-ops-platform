@@ -11,7 +11,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Final, Mapping, Sequence
 
-__all__ = ["EvidenceClaim", "EvidencePreview", "build_evidence_preview"]
+__all__ = ["EvidenceClaim", "EvidencePreview", "build_evidence_preview",
+           "canonical_paris_color_domain_value"]
 
 _BAD: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?://|www\.|@|\b(?:precio|price|cost|costo|stock|inventario|"
@@ -162,11 +163,63 @@ def _schema_value(attribute: object, value: object) -> str | None:
     return None
 
 
+def canonical_paris_color_domain_value(attribute: object, value: str) -> str | None:
+    """Resolve a Paris color fact to one exact official ID without losing shade."""
+    domain = getattr(attribute, "domain", None)
+    if domain is None:
+        return None
+    id_matches = [item for item in domain if isinstance(item, str)
+                  and item.casefold() == value.strip().casefold()]
+    if len(id_matches) == 1:
+        return id_matches[0]
+    if id_matches:
+        return None
+
+    def label_key(text: str) -> str:
+        folded = unicodedata.normalize("NFKD", text.casefold())
+        folded = "".join(char for char in folded if not unicodedata.combining(char))
+        normalized = " ".join(folded.replace("_", " ").replace("-", " ").split())
+        return re.sub(r"\brosa\b", "rosado", normalized)
+
+    target = label_key(value)
+    labels = getattr(attribute, "value_labels", None)
+    if not target or not labels:
+        return None
+    matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
+               and label_key(item.label) == target]
+    if len(matches) != 1:
+        if matches:
+            return None
+        color_groups = (
+            frozenset({"rojo", "red"}), frozenset({"azul", "blue"}),
+            frozenset({"verde", "green"}), frozenset({"negro", "black"}),
+            frozenset({"blanco", "white"}), frozenset({"gris", "gray", "grey"}),
+            frozenset({"rosa", "rosado", "pink"}),
+            frozenset({"amarillo", "yellow"}), frozenset({"morado", "purple"}),
+            frozenset({"naranja", "orange"}), frozenset({"marron", "brown"}),
+            frozenset({"beige"}),
+        )
+        group = next((items for items in color_groups if target in items), None)
+        if group is None:
+            return None
+        matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
+                   and label_key(item.label) in group]
+        if len(matches) != 1:
+            return None
+    value_id = getattr(matches[0], "value_id", None)
+    if not isinstance(value_id, str):
+        return None
+    domain_matches = [item for item in domain if isinstance(item, str)
+                      and item.casefold() == value_id.casefold()]
+    return domain_matches[0] if len(domain_matches) == 1 else None
+
+
 def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
            category_id: str, material_attribute_id: str = "MATERIAL",
            numeric_attribute_types: Mapping[str, str] | None = None,
            review_size_placeholders: bool = False,
-           attribute_specs: Sequence[object] = ()) -> list[EvidenceClaim]:
+           attribute_specs: Sequence[object] = (),
+           paris_color_attribute_ids: frozenset[str] = frozenset()) -> list[EvidenceClaim]:
     product = context.get("product")
     raw_facts = product.get("facts") if isinstance(product, Mapping) else None
     if isinstance(raw_facts, (str, bytes)) or not isinstance(raw_facts, Sequence):
@@ -244,7 +297,9 @@ def _facts(context: Mapping[str, Any], *, product_key: str, revision: str,
                         continue
                 if spec is not None:
                     aid = getattr(spec, "attribute_id")
-                    value = _schema_value(spec, raw)
+                    value = (canonical_paris_color_domain_value(spec, raw)
+                             if aid in paris_color_attribute_ids and isinstance(raw, str)
+                             else _schema_value(spec, raw))
                 else:
                     value = _safe_fact_value(aid, raw, review_size_placeholders=review_size_placeholders) if aid else None
                 if value is not None:
@@ -261,14 +316,16 @@ def build_evidence_preview(*, source_description: str | None, product_key: str,
                            material_attribute_id: str = "MATERIAL",
                            numeric_attribute_types: Mapping[str, str] | None = None,
                            review_size_placeholders: bool = False,
-                           attribute_specs: Sequence[object] = ()) -> EvidencePreview:
+                           attribute_specs: Sequence[object] = (),
+                           paris_color_attribute_ids: frozenset[str] = frozenset()) -> EvidencePreview:
     """固定字段映射 + 有限语法解析；不把来源正文放入 EvidencePreview。"""
     claims = _facts(context or {}, product_key=product_key,
                     revision=source_revision_id, category_id=category_id,
                     material_attribute_id=material_attribute_id,
                     numeric_attribute_types=numeric_attribute_types,
                     review_size_placeholders=review_size_placeholders,
-                    attribute_specs=attribute_specs)
+                    attribute_specs=attribute_specs,
+                    paris_color_attribute_ids=paris_color_attribute_ids)
     excluded = 0
     if source_description is not None:
         if not isinstance(source_description, str):

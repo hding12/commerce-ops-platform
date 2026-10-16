@@ -422,6 +422,89 @@ def test_paris_brand_defaults_to_preferred_official_generic_only_when_no_brand_f
         assert result.review_required_attributes == (brand.attribute_id,)
 
 
+@pytest.mark.parametrize(
+    ("color_domain", "color_labels", "expected", "locked"),
+    [
+        (("pink-light", "pink-dark"),
+         (CategoryAttributeValueLabel("pink-light", "Rosado Claro"),
+          CategoryAttributeValueLabel("pink-dark", "Rosado Oscuro")), "pink-dark", False),
+        (("pink-light",),
+         (CategoryAttributeValueLabel("pink-light", "Rosado Claro"),), None, False),
+        (("pink-dark-a", "pink-dark-b"),
+         (CategoryAttributeValueLabel("pink-dark-a", "Rosado Oscuro"),
+          CategoryAttributeValueLabel("pink-dark-b", "Rosa Oscuro")), None, False),
+        (("pink-light", "pink-dark"),
+         (CategoryAttributeValueLabel("pink-light", "Rosado Claro"),
+          CategoryAttributeValueLabel("pink-dark", "Rosado Oscuro")), None, True),
+    ],
+)
+def test_paris_explicit_variant_color_is_completed_from_unique_official_fact(
+        color_domain, color_labels, expected, locked):
+    color = CategoryAttribute(
+        "PARIS-COLOR-UUID", name="Color", required=True, value_type="list", allow_variations=True,
+        domain=color_domain, value_labels=color_labels,
+    )
+    size = CategoryAttribute(
+        "SIZE", name="Talla", required=True, value_type="list", allow_variations=True,
+        domain=("M",), value_labels=(CategoryAttributeValueLabel("M", "M"),),
+    )
+
+    class ParisColorCatalog(FakeCatalog):
+        def __init__(self):
+            super().__init__(attributes=())
+
+        def variant_attribute_schema(self, account, category_id):
+            return AttributeSchemaResult(category_id=category_id, attributes=(color, size))
+
+    model_blank = lambda aid: {
+        "attribute_id": aid, "variant_key": "sku-pink", "value": "", "evidence_ids": [],
+        "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
+    }
+    harness = Harness(
+        catalog=ParisColorCatalog(),
+        inputs=FakeInputs(_snapshot(context={
+            "product": {"product_key": "synthetic-pink", "facts": []},
+            "variants": [{"variant_key": "sku-pink", "dimensions": {
+                "color": "rosa_oscuro", "size": "M",
+            }}],
+        }, media=())),
+        raw_text=json.dumps({
+            "schema_version": "attribute-advisory.v1", "product_attributes": [],
+            "variant_attributes": ([model_blank("SIZE")] if locked else
+                                   [model_blank(color.attribute_id), model_blank("SIZE")]),
+            "conflicts": [],
+        }),
+    )
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = harness.service.preview_evidence(
+        account, context, "synthetic-pink", "rev-2", "MLC1051")
+    result = harness.service.suggest(
+        account, context, product_key="synthetic-pink", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+        locked_variant_attributes={"sku-pink": (color.attribute_id,)} if locked else None,
+    )
+
+    if expected is None or locked:
+        assert all(color.attribute_id not in dict(items)
+                   for _key, items in result.variant_attributes)
+        if locked:
+            assert dict(dict(result.unfilled_variant_attributes)["sku-pink"])[
+                color.attribute_id] == "manual_value_locked"
+    else:
+        assert dict(dict(result.variant_attributes)["sku-pink"])[color.attribute_id] == expected
+        assert result.review_required_variant_attributes == (("sku-pink", (color.attribute_id,)),)
+    # The non-color SIZE claim causes a repair pass. It must not erase the
+    # deterministic color completion when the model repeats its blank response.
+    assert len(harness.provider.calls) >= 2
+    assert all("SIZE" not in dict(items) for _key, items in result.variant_attributes)
+
+
 @pytest.mark.parametrize("label", ["Generic brand", "Genericas"])
 def test_official_generic_brand_lookup_handles_very_large_domain_and_generic_labels(label):
     from commerce_ops.application.channel.optional_attributes import _official_generic_brand_value

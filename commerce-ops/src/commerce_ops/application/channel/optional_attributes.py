@@ -48,7 +48,8 @@ from commerce_ops.application.channel._common import (
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
-    PARIS_COMPLETE_ADVISORY_PROMPT, _is_paris_color_attribute, _paris_multicolor_fact,
+    PARIS_COMPLETE_ADVISORY_PROMPT, _is_paris_color_attribute,
+    _paris_color_option_is_official, _paris_multicolor_fact,
     evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_context_evidence import (
@@ -61,6 +62,7 @@ from commerce_ops.application.channel.paris_advisory_batches import (
 )
 from commerce_ops.application.channel.attribute_evidence import (
     EvidenceClaim, EvidencePreview, build_evidence_preview,
+    canonical_paris_color_domain_value,
 )
 from commerce_ops.application.channel.adapter import (
     AccountCheckResult,
@@ -878,13 +880,15 @@ def _visual_claim_blocklist(snapshot: OptionalAttributeInputSnapshot, *,
                             product_key: str, revision: str,
                             category_id: str,
                             attribute_specs: Sequence[CategoryAttribute] = (),
-                            multicolor_color_attributes: Sequence[CategoryAttribute] = ()
+                            multicolor_color_attributes: Sequence[CategoryAttribute] = (),
+                            paris_color_attribute_ids: frozenset[str] = frozenset(),
                             ) -> set[tuple[str, str, str | None]]:
     """Keep image evidence from overriding any locally recognized text/fact claim."""
     all_claims = build_evidence_preview(
         source_description=snapshot.source_description, product_key=product_key,
         source_revision_id=revision, category_id=category_id, context=snapshot.context,
         attribute_specs=attribute_specs,
+        paris_color_attribute_ids=paris_color_attribute_ids,
     ).claims
     multicolor_subjects = _paris_multicolor_visual_subjects(
         all_claims, multicolor_color_attributes)
@@ -1292,6 +1296,7 @@ class ChannelOptionalAttributeService:
         category_id: str, snapshot: OptionalAttributeInputSnapshot,
         schema: AttributeSchemaResult, issued_at: int,
         requested_hero_version_id: str | None = None,
+        paris: bool = False,
     ) -> EvidencePreview:
         candidates = _optional_candidates(
             schema, category_id, include_required_product_attributes=True)
@@ -1333,6 +1338,9 @@ class ChannelOptionalAttributeService:
             numeric_attribute_types=numeric_attribute_types,
             review_size_placeholders=self._uses_context_inference(),
             attribute_specs=candidates + variant_candidates,
+            paris_color_attribute_ids=(frozenset(
+                item.attribute_id for item in candidates + variant_candidates
+                if _is_paris_color_attribute(item)) if paris else frozenset()),
         )
         claims = tuple(claim for claim in preview.claims
                        if (claim.scope == "product" and claim.attribute_id in product_ids)
@@ -1537,6 +1545,7 @@ class ChannelOptionalAttributeService:
             context, product_key=key, source_revision_id=revision, category_id=category,
             snapshot=snapshot, schema=schema, issued_at=issued_at,
             requested_hero_version_id=hero_ref if self._is_bound_profile() else None,
+            paris=account.channel is Channel.PARIS,
         )
         image_count = 0
         if self._is_bound_profile() and visual_status == "ready":
@@ -1555,7 +1564,8 @@ class ChannelOptionalAttributeService:
                                               attribute_specs=(*product_candidates, *variant_candidates),
                                               multicolor_color_attributes=tuple(
                                                   item for item in (*product_candidates, *variant_candidates)
-                                                  if item.attribute_id in paris_color_ids))
+                                                  if item.attribute_id in paris_color_ids),
+                                              paris_color_attribute_ids=paris_color_ids)
             _projected, media, _visual_rows, _refs = self._visual_projection(
                 snapshot, allowed_by_variant={key: visual_ids for key in keys},
                 allowed_product=product_visual_ids,
@@ -1628,6 +1638,7 @@ class ChannelOptionalAttributeService:
             context, product_key=product_key, source_revision_id=source_revision_id,
             category_id=category_id, snapshot=snapshot, schema=schema, issued_at=issued_at,
             requested_hero_version_id=hero_version_id if (self._is_bound_profile() if bound_vision is None else bound_vision) else None,
+            paris=account.channel is Channel.PARIS,
         )
         if not hmac.compare_digest(preview.preview_id, evidence_preview_id):
             raise _invalid("evidence_preview_id", "evidence_preview_mismatch", "the evidence preview no longer matches the current source")
@@ -1805,7 +1816,8 @@ class ChannelOptionalAttributeService:
                 attribute_specs=(*product_model_candidates, *variant_model_candidates),
                 multicolor_color_attributes=tuple(
                     item for item in (*product_model_candidates, *variant_model_candidates)
-                    if item.attribute_id in paris_color_ids))
+                    if item.attribute_id in paris_color_ids),
+                paris_color_attribute_ids=paris_color_ids)
             multicolor_subjects = _paris_multicolor_visual_subjects(
                 preview.claims, tuple(item for item in
                                       (*product_model_candidates, *variant_model_candidates)
@@ -2057,6 +2069,38 @@ class ChannelOptionalAttributeService:
                             review_metadata["product"].update(first_review_metadata["product"])
                             for key, items in first_review_metadata["variant"].items():
                                 review_metadata["variant"].setdefault(key, set()).update(items)
+                # Explicit Paris variant color facts already pass the official-domain
+                # resolver above. Carry a unique, unconflicted fact through when the
+                # final model result leaves that target blank.
+                variant_attrs_by_id = {item.attribute_id: item for item in variant_model_candidates}
+                color_claims_by_target: dict[tuple[str, str], list[EvidenceClaim]] = {}
+                for claim in model_claims:
+                    if claim.scope == "variant" and claim.source_type == "current_attribute" \
+                            and claim.variant_key is not None:
+                        color_claims_by_target.setdefault(
+                            (claim.variant_key, claim.attribute_id), []).append(claim)
+                for key in variant_keys:
+                    for aid, attribute in variant_attrs_by_id.items():
+                        if not _is_paris_color_attribute(attribute) \
+                                or aid in locked_variant.get(key, set()) \
+                                or (aid, "variant", key) in known_conflicts \
+                                or aid in variants.get(key, {}) \
+                                or variant_blank.get(key, {}).get(aid) != "no_evidence":
+                            continue
+                        claims = color_claims_by_target.get((key, aid), [])
+                        canonical_values = {
+                            canonical_paris_color_domain_value(attribute, claim.value)
+                            for claim in claims
+                        }
+                        canonical_values.discard(None)
+                        if len(canonical_values) != 1 or not claims:
+                            continue
+                        value = next(iter(canonical_values))
+                        if not _paris_color_option_is_official(attribute, value):
+                            continue
+                        variants.setdefault(key, {})[aid] = value
+                        variant_blank.setdefault(key, {}).pop(aid, None)
+                        review_metadata["variant"].setdefault(key, set()).add(aid)
         else:
             values, variants = {}, {}
             review_metadata = {"product": set(), "variant": {}}

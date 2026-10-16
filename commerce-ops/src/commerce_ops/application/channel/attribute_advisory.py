@@ -6,7 +6,9 @@ import unicodedata
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any, Final
 
-from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+from commerce_ops.application.channel.attribute_evidence import (
+    EvidenceClaim, canonical_paris_color_domain_value as _canonical_paris_color_domain_value,
+)
 from commerce_ops.application.channel.attribute_context_evidence import AttributeContextEvidence
 from commerce_ops.application.contracts import InvalidArgumentError
 
@@ -412,62 +414,6 @@ def _canonical_official_domain_value(attribute: object, value: str) -> str | Non
     if not isinstance(label_id, str):
         return None
     domain_matches = [item for item in domain if item.casefold() == label_id.casefold()]
-    return domain_matches[0] if len(domain_matches) == 1 else None
-
-
-def _canonical_paris_color_domain_value(attribute: object, value: str) -> str | None:
-    """Resolve exact official labels and unambiguous translations of a base hue."""
-    domain = getattr(attribute, "domain", None)
-    if domain is None:
-        return None
-    id_matches = [item for item in domain if isinstance(item, str)
-                  and item.casefold() == value.strip().casefold()]
-    if len(id_matches) == 1:
-        return id_matches[0]
-    if id_matches:
-        return None
-
-    def label_key(text: str) -> str:
-        normalized = " ".join(_fold_text(text).replace("_", " ").replace("-", " ").split())
-        # Rosa/Rosado are Spanish lexical variants for the same pink hue. Apply
-        # this token-level normalization inside shades so "rosa claro" only
-        # maps to "Rosado claro", never to plain "Rosa".
-        return re.sub(r"\brosa\b", "rosado", normalized)
-
-    target = label_key(value)
-    labels = getattr(attribute, "value_labels", None)
-    if not target or not labels:
-        return None
-    matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
-               and label_key(item.label) == target]
-    if len(matches) != 1:
-        if matches:
-            return None
-        # Translate only complete names for a basic hue. Shades and compounds
-        # (for example "rosa claro") keep their own exact meaning and never
-        # collapse to a broader official option.
-        color_groups = (
-            frozenset({"rojo", "red"}), frozenset({"azul", "blue"}),
-            frozenset({"verde", "green"}), frozenset({"negro", "black"}),
-            frozenset({"blanco", "white"}), frozenset({"gris", "gray", "grey"}),
-            frozenset({"rosa", "rosado", "pink"}),
-            frozenset({"amarillo", "yellow"}),
-            frozenset({"morado", "purple"}),
-            frozenset({"naranja", "orange"}),
-            frozenset({"marron", "brown"}), frozenset({"beige"}),
-        )
-        group = next((items for items in color_groups if target in items), None)
-        if group is None:
-            return None
-        matches = [item for item in labels if isinstance(getattr(item, "label", None), str)
-                   and label_key(item.label) in group]
-        if len(matches) != 1:
-            return None
-    value_id = getattr(matches[0], "value_id", None)
-    if not isinstance(value_id, str):
-        return None
-    domain_matches = [item for item in domain if isinstance(item, str)
-                      and item.casefold() == value_id.casefold()]
     return domain_matches[0] if len(domain_matches) == 1 else None
 
 
