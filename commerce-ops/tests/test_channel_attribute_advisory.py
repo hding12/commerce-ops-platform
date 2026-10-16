@@ -210,7 +210,8 @@ def test_paris_one_size_context_keeps_official_unique_size_option_in_large_domai
         "S", "M", "L", "Talla Única", *[f"Talla {index}" for index in range(2000)],
     )))
     attribute = CategoryAttribute(
-        attribute_id="SIZE", name="Talla", value_type="list",
+        attribute_id="7bb60a8d-3c51-4bf8-9e57-1f99ab257a00", name="Talla",
+        allow_variations=True, value_type="list",
         domain=tuple(item.value_id for item in labels), value_labels=labels,
     )
 
@@ -220,6 +221,17 @@ def test_paris_one_size_context_keeps_official_unique_size_option_in_large_domai
                          "variants": [{"dimensions": {"size": "one_size"}}]})
 
     assert "Talla Única" in {item["label"] for item in metadata["value_labels"]}
+
+    non_size_variant = CategoryAttribute(
+        attribute_id="9a722856-c0bd-4958-b4b8-b6a28ebce37e", name="Talla Maleta",
+        allow_variations=False, value_type="list",
+        domain=tuple(item.value_id for item in labels), value_labels=labels,
+    )
+    non_size_metadata = _request_attribute_metadata(
+        non_size_variant, include_required=True, paris=True,
+        product_context={"product": {"product_name": "Camiseta", "facts": []},
+                         "variants": [{"dimensions": {"size": "one_size"}}]})
+    assert "Talla Única" not in {item["label"] for item in non_size_metadata["value_labels"]}
 
 
 def test_candidate_retrieval_incomplete_is_a_valid_explicit_blank_diagnostic():

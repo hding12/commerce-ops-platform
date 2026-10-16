@@ -390,7 +390,9 @@ def _domain_candidate_metadata(
     exact_matches: list[Any] = []
     token_matches: list[tuple[int, int, Any]] = []
     is_one_size = any(
-        attribute.attribute_id == "SIZE" and normalize(value) in {
+        normalize(attribute.name) in {"size", "talla"}
+        and attribute.allow_variations is True
+        and normalize(value) in {
             "one size", "one size fits all", "onesize", "one size fits", "talla unica", "unica"
         }
         for variant in (variants if isinstance(variants, Sequence) and not isinstance(variants, (str, bytes)) else ())
