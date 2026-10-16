@@ -107,6 +107,24 @@ test("Paris model color can replace product prefill by official schema identity 
   assert.equal(reanalysis.values["sku-product"][colorId], "Rojo", "a later model result can update a prior reviewed AI suggestion");
 });
 
+test("Paris duplicate detection compares complete selected official dimensions only", async () => {
+  const { duplicateParisVariantCombinations } = await loadChannelModule();
+  const colorId = "pdf5-color-opaque-id";
+  const sizeId = "pdf5-size-opaque-id";
+  const schema = [{ attribute_id: colorId, name: "Color" }, { attribute_id: sizeId, name: "Talla" }];
+  const selected = ["sku-a", "sku-b", "sku-other-size", "sku-incomplete"].map((sku) => ({ internal_sku: sku }));
+  const duplicate = duplicateParisVariantCombinations({ schema, dims: [colorId, sizeId], selected, rows: {
+    "sku-a": { [colorId]: "Rojo", [sizeId]: "M" },
+    "sku-b": { [colorId]: " rojo ", [sizeId]: "m" },
+    "sku-other-size": { [colorId]: "Rojo", [sizeId]: "L" },
+    "sku-incomplete": { [colorId]: "Rojo" },
+  } });
+  assert.deepEqual([...duplicate].sort(), ["sku-a", "sku-b"]);
+  assert.deepEqual([...duplicateParisVariantCombinations({ schema, dims: [colorId, sizeId], selected,
+    rows: { "sku-a": { [colorId]: "Rojo" }, "sku-b": { [colorId]: "Rojo" } } })], [],
+  "incomplete combinations are not treated as duplicates");
+});
+
 test("optional AI context and request carry Paris leaf without changing Mercado Libre payloads", () => {
   const base = { channelAccountKey: "account-a", productKey: "product-a", sourceRevisionId: "revision-a",
     categoryId: "family-a", heroVersionId: "hero-a" };

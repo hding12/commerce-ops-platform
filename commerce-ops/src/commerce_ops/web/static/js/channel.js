@@ -2515,6 +2515,27 @@ export function duplicateColorSkus(rows = {}, selected = []) {
   return new Set([...groups.values()].filter((group) => group.length > 1).flat());
 }
 
+/** Paris duplicate check uses every currently selected, fully populated official dimension. */
+export function duplicateParisVariantCombinations({ schema = [], dims = [], selected = [], rows = {} } = {}) {
+  const byId = new Map((Array.isArray(schema) ? schema : []).map((attr) => [attr.attribute_id, attr]));
+  const requestedDims = Array.isArray(dims) ? dims : [];
+  const selectedDims = requestedDims.filter((id) => byId.has(id));
+  if (selectedDims.length !== requestedDims.length) return new Set();
+  const colorId = selectedDims.find((id) => isParisOfficialColorAttribute(byId.get(id)));
+  if (!colorId || !selectedDims.length) return new Set();
+  const groups = new Map();
+  for (const item of Array.isArray(selected) ? selected : []) {
+    const sku = item?.sale_identity || item?.internal_sku;
+    if (!sku) continue;
+    const row = rows[sku] || (item.internal_sku ? rows[item.internal_sku] : null) || {};
+    const values = selectedDims.map((id) => normalizeFactToken(row[id]));
+    if (values.some((value) => !value)) continue;
+    const key = JSON.stringify(values);
+    const group = groups.get(key) || []; group.push(item.internal_sku || sku); groups.set(key, group);
+  }
+  return new Set([...groups.values()].filter((group) => group.length > 1).flat());
+}
+
 export function optionalAttributesContext({ channelAccountKey, productKey, sourceRevisionId, categoryId,
   parisCategoryId, heroVersionId } = {}) {
   const values = [channelAccountKey, productKey, sourceRevisionId, categoryId];
@@ -7735,7 +7756,13 @@ async function initPlanPage() {
     if (!usesSkuAttributes() && !isFixedBundle()) return issues;
     const gridId = (usesSkuAttributes() || isFixedBundle()) && typeof state.attributes.SIZE_GRID_ID === "string"
       ? state.attributes.SIZE_GRID_ID.trim() : "";
-    if (state.variationDims.indexOf("COLOR") !== -1) {
+    const parisColorId = state.variationDims.find((id) => isParisTarget()
+      && isParisOfficialColorAttribute(state.categorySchema.find((attr) => attr.attribute_id === id)));
+    if (parisColorId) {
+      const duplicate = duplicateParisVariantCombinations({ schema: state.categorySchema, dims: state.variationDims,
+        selected: state.selected, rows: state.variationAttributes });
+      if (duplicate.size) issues.push(`颜色与尺码组合仍重复：${[...duplicate].join("、")}，请核对图片中的次主色；无法区分时需调整分组`);
+    } else if (state.variationDims.indexOf("COLOR") !== -1) {
       const duplicate = duplicateColorSkus(state.variationAttributes, state.selected);
       if (duplicate.size) issues.push(`已填写的变体规格组合重复：${[...duplicate].join("、")}，请核对规格`);
     }
@@ -10786,14 +10813,20 @@ async function initPlanPage() {
     const updateError = () => {
       const value = state.variationAttributes[sku]?.[dim] || "";
       const reason = state.optionalAi.unfilledVariant?.[member.variant_key || ""]?.[dim];
-      const duplicate = dim === "COLOR" && duplicateColorSkus(state.variationAttributes, state.selected).has(sku);
+      const parisColor = isParisTarget() && isParisOfficialColorAttribute(schema);
+      const duplicate = parisColor
+        ? duplicateParisVariantCombinations({ schema: state.categorySchema, dims: state.variationDims,
+          selected: state.selected, rows: state.variationAttributes }).has(sku)
+        : dim === "COLOR" && duplicateColorSkus(state.variationAttributes, state.selected).has(sku);
       const mustFix = duplicate || (!value.trim() && reason === "duplicate_color");
       holder.className = mustFix ? "variation-cell-error" : "";
       if (mustFix) control.setAttribute("aria-invalid", "true");
       else control.removeAttribute("aria-invalid");
       message.hidden = !mustFix && (!!value.trim() || !reason);
       message.className = mustFix ? "variation-duplicate-error" : "attr-unfilled";
-      message.textContent = mustFix ? "已填写的变体规格组合重复，请核对所有规格值" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
+      message.textContent = duplicate && parisColor
+        ? "颜色与尺码组合仍重复，请核对图片中的次主色；无法区分时需调整分组"
+        : mustFix ? "已填写的变体规格组合重复，请核对所有规格值" : (OPTIONAL_UNFILLED_ZH[reason] || "请手动补充");
     };
     holder.updateVariationError = updateError;
     updateError();
