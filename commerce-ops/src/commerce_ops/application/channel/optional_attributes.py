@@ -1169,6 +1169,28 @@ def _paris_repeated_primary_color_values(
     return result
 
 
+def _attach_paris_secondary_color_baselines(
+        request_rows: list[dict[str, Any]],
+        attributes: Sequence[CategoryAttribute],
+        baselines: Mapping[tuple[str, str, str | None], str],
+        ) -> None:
+    """Annotate exact request targets with their official primary-color label."""
+    attributes_by_id = {item.attribute_id: item for item in attributes}
+    for row in request_rows:
+        target = (row.get("attribute_id"), "variant", row.get("variant_key"))
+        value_id = baselines.get(target)
+        attribute = attributes_by_id.get(target[0])
+        if value_id is None or attribute is None:
+            continue
+        labels = [item.label.strip() for item in (attribute.value_labels or ())
+                  if item.value_id.casefold() == value_id.casefold()
+                  and isinstance(item.label, str) and item.label.strip()]
+        if len(labels) == 1:
+            row["paris_secondary_color_baseline"] = {
+                "value_id": value_id, "label": labels[0],
+            }
+
+
 def _visual_candidate_ids(candidates: Sequence[CategoryAttribute]) -> frozenset[str]:
     """Expose the entire writable schema; the model and validator decide image suitability."""
     return frozenset(item.attribute_id for item in candidates)
@@ -2181,6 +2203,9 @@ class ChannelOptionalAttributeService:
             run_context["product_context"] = _safe_model_product_context(model_product_context)
         if paris_secondary_color_baselines:
             run_context["paris_secondary_color_review"] = True
+            _attach_paris_secondary_color_baselines(
+                run_context["request"]["variant_attributes"], variant_model_candidates,
+                paris_secondary_color_baselines)
         if self._uses_context_inference():
             run_context["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
             run_context["context_evidence"] = [ref.to_public() for ref in context_refs]
@@ -2359,6 +2384,10 @@ class ChannelOptionalAttributeService:
                             ),
                         })
                     repair_context["request"] = repair_request
+                    if paris_secondary_color_baselines:
+                        _attach_paris_secondary_color_baselines(
+                            repair_request["variant_attributes"], variant_model_candidates,
+                            paris_secondary_color_baselines)
                     repair_products = tuple(
                         item for item in product_model_candidates
                         if item.attribute_id in repair_product_ids

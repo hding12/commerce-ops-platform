@@ -164,9 +164,12 @@ PARIS_COMPLETE_ADVISORY_PROMPT: Final[str] = (
     "conflicts 只列真实的未解决冲突。\n"
 )
 _PARIS_SECONDARY_COLOR_PROMPT: Final[str] = (
-    "当 paris_secondary_color_review=true 时，重复的 current_attribute Color 是各变体共同的主色；"
-    "对本批每个 Color 目标，只检查 visual_evidence 明确绑定到该 variant_key 的图片。"
-    "若该变体图片清楚显示第二主色，建议该颜色的现有官方 Color ID，并在 evidence_ids 引用该目标自己的 visual_evidence；"
+    "当 paris_secondary_color_review=true 时，request.variant_attributes 中目标的"
+    "paris_secondary_color_baseline 明确给出该 SKU 当前主色的官方 ID 和标签；这个现有值是共同主色基线，"
+    "不是本次要返回的次色。此策略优先于照抄 current_attribute：逐个完成每个带此标记的 Color 目标，"
+    "保留原主色事实不变；提出不同的可见次主色是用户授权的渠道属性建议，不与原主色事实冲突。"
+    "只检查 visual_evidence 明确绑定到该 variant_key 的图片。若该变体图片清楚显示第二主色，必须选不同于基线的现有官方"
+    "Color ID，并在 evidence_ids 引用该目标自己的 visual_evidence；"
     "同款不同尺码可在图片一致时重复同一颜色，不要求去重，也不得借用其他变体图片。"
     "若没有清晰可辨的第二主色，留空 no_evidence；不要重复主色伪装成次色建议。"
     "多个同一目标的图片引用可以使用，但每条都必须绑定该目标。\n"

@@ -565,25 +565,33 @@ def test_paris_repeated_primary_color_uses_each_style_image_for_secondary_sugges
         prompt_version="channel_attributes_bound_p2_v2",
         schema_version="channel_attributes_evidence_v1",
     )
-    calls = []
+    class SecondaryColorProvider:
+        def __init__(self):
+            self.calls = []
 
-    def run_ai(self, run_context, request_media, product_candidates, variant_candidates,
-               variant_keys, **kwargs):
-        calls.append((run_context, request_media, kwargs))
-        visual = run_context["visual_evidence"]
-        rows = []
-        for target in run_context["request"]["variant_attributes"]:
-            key = target["variant_key"]
-            ref = next(item for item in visual
-                       if item["attribute_id"] == color.attribute_id
-                       and item["variant_key"] == key)
-            rows.append({"attribute_id": color.attribute_id, "variant_key": key,
-                         "value": "blue-id", "evidence_ids": [ref["evidence_id"]],
-                         "confidence": "medium", "state": "suggested", "blank_reason": ""})
-        return {"schema_version": "attribute-advisory.v1", "product_attributes": [],
-                "variant_attributes": rows, "conflicts": []}
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            run_context = request.context
+            rows = []
+            for target in run_context["request"]["variant_attributes"]:
+                key = target["variant_key"]
+                if len(self.calls) in {1, 3}:
+                    rows.append({"attribute_id": color.attribute_id, "variant_key": key,
+                                 "value": "", "evidence_ids": [], "confidence": "none",
+                                 "state": "blank", "blank_reason": "no_evidence"})
+                else:
+                    ref = next(item for item in run_context["visual_evidence"]
+                               if item["attribute_id"] == color.attribute_id
+                               and item["variant_key"] == key)
+                    rows.append({"attribute_id": color.attribute_id, "variant_key": key,
+                                 "value": "blue-id", "evidence_ids": [ref["evidence_id"]],
+                                 "confidence": "medium", "state": "suggested", "blank_reason": ""})
+            proposal = {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+                        "variant_attributes": rows, "conflicts": []}
+            return ProviderTextResponse(raw_text=json.dumps(proposal))
 
-    monkeypatch.setattr(type(harness.service), "_run_ai", run_ai)
+    provider = SecondaryColorProvider()
+    harness.service._ai = AiService(provider=provider)
     account = _account(channel=Channel.PARIS)
     context = _ctx(Capability.READ, Capability.AI_INVOKE)
     preview = harness.service.preview_evidence(
@@ -595,17 +603,24 @@ def test_paris_repeated_primary_color_uses_each_style_image_for_secondary_sugges
     )
 
     assert preview["image_count"] == 2
-    assert len(calls) == 1
-    run_context, used_media, kwargs = calls[0]
+    assert len(provider.calls) == 2
+    run_context, repair_context = (request.context for request in provider.calls)
     assert run_context["paris_secondary_color_review"] is True
-    assert "visual_evidence" in kwargs["prompt"] and "第二主色" in kwargs["prompt"]
-    assert len(used_media) == 2
+    assert "第二主色" in provider.calls[0].prompt
+    assert "paris_secondary_color_baseline" in provider.calls[1].prompt
+    assert len(provider.calls[0].media) == 2
     visual = run_context["visual_evidence"]
     assert {(row["variant_key"], row["attribute_id"]) for row in visual} == {
         ("sku-1", color.attribute_id), ("sku-2", color.attribute_id),
     }
     assert dict(dict(result.variant_attributes)["sku-1"])[color.attribute_id] == "blue-id"
     assert dict(dict(result.variant_attributes)["sku-2"])[color.attribute_id] == "blue-id"
+    for context_row in (run_context, repair_context):
+        assert {row["variant_key"]: row["paris_secondary_color_baseline"]
+                for row in context_row["request"]["variant_attributes"]} == {
+            "sku-1": {"value_id": "red-id", "label": "Rojo"},
+            "sku-2": {"value_id": "red-id", "label": "Rojo"},
+        }
     assert result.review_required_variant_attributes == (
         ("sku-1", (color.attribute_id,)), ("sku-2", (color.attribute_id,)),
     )
@@ -616,7 +631,7 @@ def test_paris_repeated_primary_color_uses_each_style_image_for_secondary_sugges
         approved_evidence_ids=(), hero_version_id="hero-ready",
         locked_variant_attributes={"sku-1": (color.attribute_id,)},
     )
-    locked_context, _locked_media, _locked_kwargs = calls[-1]
+    locked_context = provider.calls[-2].context
     assert {(row["variant_key"], row["attribute_id"])
             for row in locked_context["visual_evidence"]} == {("sku-2", color.attribute_id)}
     assert dict(dict(locked_result.variant_attributes)["sku-2"])[color.attribute_id] == "blue-id"
