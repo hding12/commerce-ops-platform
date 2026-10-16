@@ -2619,3 +2619,22 @@ def test_new_packaging_prices_are_manual_even_when_scope_has_history(tmp_path: P
     script.write_text("const assert = require('node:assert/strict');\nconst state={accountData:{prices:[{internal_sku:'S',packaging_id:null,amount:100},{internal_sku:'S',packaging_id:'pack3',amount:250}]},packagingId:''};\n" + function + "\nassert.equal(defaultPriceFor('S'),'100'); state.packagingId='pack3'; assert.equal(defaultPriceFor('S'),''); state.packagingId='pack5'; assert.equal(defaultPriceFor('S'),'');\n")
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_paris_prefill_unique_size_preserves_official_identity(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    source = _src()
+    functions = source[source.index("  function parisFactName("):source.index("  function parisProductFactForAttribute(")]
+    script = tmp_path / "paris-size-prefill.cjs"
+    script.write_text("const assert = require('node:assert/strict');\n" + functions + """
+const attr={name:'Talla',allow_variations:true,domain:['size-uuid'],value_labels:[{value_id:'size-uuid',label:'Única'}]};
+assert.equal(parisFactValue(attr,'one_size'),'size-uuid');
+assert.equal(parisFactValue({...attr,name:'Talla Maleta'},'one_size'),'');
+assert.equal(parisFactValue({...attr,allow_variations:false},'one_size'),'');
+assert.equal(parisFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]},'one_size'),'');
+assert.equal(parisFactValue(attr,'M'),'');
+""")
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

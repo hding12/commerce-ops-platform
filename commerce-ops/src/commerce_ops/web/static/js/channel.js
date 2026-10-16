@@ -4347,11 +4347,13 @@ async function initPlanPage() {
 
   function parisFactValue(attr, raw) {
     if (typeof raw !== "string" || !raw.trim()) return "";
-    const fact = parisFactName(raw);
+    let fact = parisFactName(raw);
+    const sizeAxis = attr?.allow_variations === true && ["talla", "size"].includes(parisFactName(attr.name));
+    if (sizeAxis && ["one size", "onesize", "talla unica", "unica"].includes(fact)) fact = "unica";
     const labels = Array.isArray(attr?.value_labels) ? attr.value_labels : [];
-    const match = labels.find((entry) => typeof entry?.value_id === "string"
+    const matches = labels.filter((entry) => typeof entry?.value_id === "string"
       && typeof entry?.label === "string" && parisFactName(entry.label) === fact);
-    if (match && Array.isArray(attr.domain) && attr.domain.includes(match.value_id)) return match.value_id;
+    if (matches.length === 1 && Array.isArray(attr.domain) && attr.domain.includes(matches[0].value_id)) return matches[0].value_id;
     if (Array.isArray(attr.domain) && attr.domain.includes(raw.trim())) return raw.trim();
     return !Array.isArray(attr?.domain) || attr.domain.length === 0 ? raw.trim() : "";
   }
