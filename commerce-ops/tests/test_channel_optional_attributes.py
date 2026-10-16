@@ -432,7 +432,8 @@ def test_paris_model_no_evidence_stays_blank_for_explicit_variant_color(
     assert all(color.attribute_id not in dict(items)
                for _key, items in result.variant_attributes)
     reason = dict(dict(result.unfilled_variant_attributes)["sku-pink"])[color.attribute_id]
-    assert reason == ("manual_value_locked" if locked else "no_evidence")
+    assert reason == ("manual_value_locked" if locked else
+                      "model_output_missing" if expected is not None else "no_evidence")
     if expected is not None and not locked:
         ledger = harness.provider.calls[0][0].context["evidence_ledger"]
         color_claims = [row for row in ledger if row["attribute_id"] == color.attribute_id

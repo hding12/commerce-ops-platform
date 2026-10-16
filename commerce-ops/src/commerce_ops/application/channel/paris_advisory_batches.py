@@ -193,6 +193,8 @@ def _build_batch(
     _filter_exact_evidence(batch, "evidence_ledger", targets)
     _filter_exact_evidence(batch, "visual_evidence", targets)
     _filter_context_evidence(batch, targets)
+    _filter_operator_policies(batch, targets)
+    _filter_completion_feedback(batch, targets)
     if variant_rows and isinstance(batch.get("variants"), Sequence) \
             and not isinstance(batch["variants"], (str, bytes)):
         variant_keys = {key for _, _, key in (_variant_target(row) for row in variant_rows)}
@@ -237,3 +239,29 @@ def _filter_context_evidence(
             filtered["eligible_targets"] = applicable
             filtered_rows.append(filtered)
     context["context_evidence"] = filtered_rows
+
+
+def _filter_operator_policies(
+    context: dict[str, Any], targets: set[tuple[str, str, str | None]],
+) -> None:
+    policies = context.get("operator_policy")
+    if not isinstance(policies, Sequence) or isinstance(policies, (str, bytes)):
+        return
+    context["operator_policy"] = [
+        row for row in policies
+        if isinstance(row, Mapping)
+        and _evidence_target(row) in targets
+        and row.get("source_type") == "operator_policy"
+    ]
+
+
+def _filter_completion_feedback(
+    context: dict[str, Any], targets: set[tuple[str, str, str | None]],
+) -> None:
+    feedback = context.get("completion_feedback")
+    if not isinstance(feedback, Sequence) or isinstance(feedback, (str, bytes)):
+        return
+    context["completion_feedback"] = [
+        row for row in feedback
+        if isinstance(row, Mapping) and _evidence_target(row) in targets
+    ]

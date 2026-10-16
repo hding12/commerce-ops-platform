@@ -170,9 +170,13 @@ PARIS_COMPLETE_ADVISORY_PROMPT: Final[str] = (
     "每行只选一条证据路径，不混用 ledger、context 与 visual。"
     "若提供 visual_evidence，仅可用于对应图片直接可见且确可由图像证明的事实；不得凭图推断材质/成分、品牌、产地、认证、"
     "条码、数量或精确测量，也不得用图片覆盖已有文本证据。\n\n"
+    "若本请求单独提供 operator_policy，它是明确的运营默认偏好而非商品事实；仅对其中精确列出的目标和官方候选值有效。"
+    "品牌目标可按 brand_generic_default 从该行 allowed_values 中选择官方 Generic/Genérica 类值，必须引用其 policy_id、confidence=medium，并返回其中的官方 value_id；不得将 policy 用于其他属性，不得把它说成商品已有品牌事实。没有 operator_policy 时仍不得猜品牌。\n"
+    "completion_feedback 只标记模型上一轮遗漏、且已有直接证据或获准运营策略的目标，并列出可用引用及上一轮空值原因；必须重新依据这些引用判断并由模型返回合规建议，不得由该反馈直接生成值。反馈不跨目标或 SKU。\n\n"
     "值映射：domain 非空且 allow_custom_value=false 时，只能返回 domain 中的官方值 ID；"
     "可用 value_labels 把正式标签映射到对应 ID，不得返回标签代替 ID。"
-    "allow_custom_value=true 时仍须有证据支持；文本值用简洁、准确的西班牙语。未知布尔值留空，不得猜 No。"
+    "Paris 所有 domain 非空字段，即使 allow_custom_value=true，也只能返回官方 domain ID；允许自定义仅适用于无官方 domain 的文本字段。"
+    "无 domain 的自定义文本仍须有证据支持，并用简洁、准确的西班牙语。未知布尔值留空，不得猜 No。"
     "number_unit 仅可使用明确正式资料中原样出现的数字与单位；遵守 allowed_units，不换算、不补造。"
     "明确的复合测量可拆取其中原样出现的数字和单位；优先按原文明示的维度对应，"
     "复合商品尺寸可按明确对应关系映射到官方 Largo/Length、Ancho/Width 字符串字段，保留原数字与单位。"
@@ -555,6 +559,7 @@ def parse_advisory_output(
     variant_allowed_by_key: Mapping[str, Sequence[str]] | None = None,
     visual_evidence: Mapping[str, tuple[str, str, str | None]] | None = None,
     context_evidence: Mapping[str, AttributeContextEvidence] | None = None,
+    operator_policies: Mapping[str, Mapping[str, Any]] | None = None,
     metadata_collector: MutableMapping[str, Any] | None = None,
     lenient_value_validation: bool = False,
     paris_text_attribute_types: bool = False,
@@ -567,9 +572,18 @@ def parse_advisory_output(
     known_claims = {claim.evidence_id: claim for claim in claims}
     visual_refs = visual_evidence or {}
     context_refs = context_evidence or {}
+    operator_refs = operator_policies or {}
     if any(eid != evidence.evidence_id or not eid.startswith("cx_")
            or not evidence.eligible_targets for eid, evidence in context_refs.items()):
         raise _invalid("invalid_context_evidence")
+    if any(eid != policy.get("policy_id") or not eid.startswith("op_")
+           or policy.get("source_type") != "operator_policy"
+           or policy.get("policy") != "brand_generic_default"
+           or policy.get("scope") != "product" or policy.get("variant_key") != ""
+           or not isinstance(policy.get("attribute_id"), str)
+           or not isinstance(policy.get("allowed_values"), list)
+           for eid, policy in operator_refs.items()):
+        raise _invalid("invalid_operator_policy")
     all_attributes = tuple(product_attributes) + tuple(variant_attributes)
     if any(not isinstance(eid, str) or not eid.startswith("ve_")
            or not isinstance(subject, tuple) or len(subject) != 3
@@ -721,13 +735,31 @@ def parse_advisory_output(
         if canonical_value is not None:
             value = canonical_value
         if any(eid not in known_claims and eid not in visual_refs and eid not in context_refs
+               and eid not in operator_refs
                for eid in evidence_ids):
             raise _invalid("unknown_evidence")
         textual_ids = [eid for eid in evidence_ids if eid in known_claims]
         visual_ids = [eid for eid in evidence_ids if eid in visual_refs]
         context_ids = [eid for eid in evidence_ids if eid in context_refs]
+        operator_ids = [eid for eid in evidence_ids if eid in operator_refs]
         scoped = [known_claims[eid] for eid in textual_ids]
         contextual = [context_refs[eid] for eid in context_ids]
+        if operator_ids:
+            policy = operator_refs[operator_ids[0]] if len(operator_ids) == 1 else {}
+            allowed_values = policy.get("allowed_values", [])
+            allowed_ids = {item.get("value_id") for item in allowed_values
+                           if isinstance(item, Mapping)}
+            brand_words = set(re.split(r"[^a-z0-9]+", _fold_text(
+                f"{getattr(attr, 'attribute_id', '')} {getattr(attr, 'name', '') or ''}")))
+            if (len(operator_ids) != 1 or textual_ids or visual_ids or context_ids
+                    or policy.get("attribute_id") != aid or policy.get("scope") != scope
+                    or policy.get("variant_key") != (variant_key or "")
+                    or not brand_words & {"brand", "brands", "marca", "marcas", "trademark", "trademarks"}
+                    or confidence != "medium" or raw_value not in allowed_ids
+                    or raw_value not in (getattr(attr, "domain", None) or ())):
+                if lenient_value_validation:
+                    return None, "schema_mismatch"
+                raise _invalid("invalid_operator_policy")
         same_subject_claims = [claim for claim in claims
                                if (claim.attribute_id, claim.scope, claim.variant_key) == subject]
         if paris_color and visual_ids and confidence == "high":
@@ -847,12 +879,13 @@ def parse_advisory_output(
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
-        if context_ids and domain is not None and value not in domain and not getattr(
-                attr, "allow_custom_value", False):
+        if context_ids and domain is not None and value not in domain and (
+                paris_text_attribute_types or not getattr(attr, "allow_custom_value", False)):
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
-        if domain is not None and value not in domain and (paris_color or not getattr(attr, "allow_custom_value", False)):
+        if domain is not None and value not in domain and (
+                paris_text_attribute_types or paris_color or not getattr(attr, "allow_custom_value", False)):
             if lenient_value_validation:
                 return None, "schema_mismatch"
             raise _invalid("schema_mismatch")
@@ -863,7 +896,7 @@ def parse_advisory_output(
             raise _invalid("invalid_boolean")
         if subject in locked_conflicts or subject in model_conflicts:
             return None, "conflicting_evidence"
-        if (context_ids or current_attribute_enum_mapping or (paris_color and visual_ids)) \
+        if (context_ids or operator_ids or current_attribute_enum_mapping or (paris_color and visual_ids)) \
                 and metadata_collector is not None:
             if scope == "product":
                 values = metadata_collector.setdefault("product", set())

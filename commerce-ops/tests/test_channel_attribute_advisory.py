@@ -226,6 +226,269 @@ def test_paris_large_enum_candidates_prioritize_exact_generic_brand_synonyms():
     assert not any(label.startswith("CERRAMIENTOS SIN MARCA") for label in candidates)
 
 
+def test_paris_generic_brand_policy_requires_unknown_brand_and_official_generic_candidates():
+    from commerce_ops.application.channel.optional_attributes import (
+        _generic_brand_operator_policy, _has_explicit_brand_fact,
+    )
+
+    attribute = CategoryAttribute(
+        "brand-uuid", name="Marca", value_type="list",
+        domain=("generic-id", "fake-id", "category-no-brand"),
+        value_labels=(CategoryAttributeValueLabel("generic-id", "Genérica"),
+                      CategoryAttributeValueLabel("fake-id", "Marca especial"),
+                      CategoryAttributeValueLabel("category-no-brand", "CERRAMIENTOS SIN MARCA")),
+    )
+    policy = _generic_brand_operator_policy(attribute)
+    assert policy is not None
+    assert policy["source_type"] == "operator_policy"
+    assert policy["allowed_values"] == [{"value_id": "generic-id", "label": "Genérica"}]
+    assert not _has_explicit_brand_fact(attribute, {"product": {"facts": []}}, ())
+    assert _has_explicit_brand_fact(attribute, {
+        "product": {"facts": [{"field": "brand-uuid", "value": "unmapped brand"}]},
+    }, ())
+
+
+@pytest.mark.parametrize(("policy_attribute_id", "selected_value"), [
+    ("brand-uuid", "fake-id"),
+    ("other-brand-uuid", "generic-id"),
+])
+def test_paris_operator_policy_rejects_non_generic_values_and_cross_target(
+        policy_attribute_id, selected_value):
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+
+    attribute = CategoryAttribute(
+        "brand-uuid", name="Marca", value_type="list", domain=("generic-id", "fake-id"),
+    )
+    policy = {"policy_id": "op_brand", "source_type": "operator_policy",
+              "attribute_id": policy_attribute_id, "scope": "product", "variant_key": "",
+              "policy": "brand_generic_default",
+              "allowed_values": [{"value_id": "generic-id", "label": "Genérica"}]}
+    proposal = {"schema_version": "attribute-advisory.v1", "product_attributes": [{
+        "attribute_id": "brand-uuid", "value": selected_value, "evidence_ids": ["op_brand"],
+        "confidence": "medium", "state": "suggested", "blank_reason": "",
+    }], "variant_attributes": [], "conflicts": []}
+
+    with pytest.raises(InvalidArgumentError, match="evidence contract"):
+        parse_advisory_output(
+            proposal, product_attributes=(attribute,), variant_attributes=(), variant_keys=(),
+            claims=(), operator_policies={"op_brand": policy},
+        )
+
+
+def test_paris_domain_fields_require_official_ids_even_when_custom_values_are_allowed():
+    from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+    from commerce_ops.application.channel.attribute_evidence import EvidenceClaim
+
+    attribute = CategoryAttribute(
+        "PATTERN", name="Diseño", value_type="list", allow_custom_value=True,
+        domain=("pattern-stripes-id",),
+    )
+    invented_claim = EvidenceClaim("ve-pattern-custom", "PATTERN", "invented-pattern", "synthetic")
+    official_claim = EvidenceClaim("ve-pattern-official", "PATTERN", "pattern-stripes-id", "synthetic")
+
+    def proposal(value):
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [{
+            "attribute_id": "PATTERN", "value": value, "evidence_ids": [
+                official_claim.evidence_id if value == "pattern-stripes-id" else invented_claim.evidence_id],
+            "confidence": "high", "state": "suggested", "blank_reason": "",
+        }], "variant_attributes": [], "conflicts": []}
+
+    paris = parse_advisory_output(
+        proposal("invented-pattern"), product_attributes=(attribute,), variant_attributes=(),
+        variant_keys=(), claims=(invented_claim,), lenient_value_validation=True,
+        paris_text_attribute_types=True,
+    )
+    assert paris[0] == {}
+    assert paris[1] == {"PATTERN": "schema_mismatch"}
+    official = parse_advisory_output(
+        proposal("pattern-stripes-id"), product_attributes=(attribute,), variant_attributes=(),
+        variant_keys=(), claims=(official_claim,), lenient_value_validation=True,
+        paris_text_attribute_types=True,
+    )
+    assert official[0] == {"PATTERN": "pattern-stripes-id"}
+
+    mercado_libre = parse_advisory_output(
+        proposal("invented-pattern"), product_attributes=(attribute,), variant_attributes=(),
+        variant_keys=(), claims=(invented_claim,),
+    )
+    assert mercado_libre[0] == {"PATTERN": "invented-pattern"}
+
+
+@pytest.mark.parametrize("provider_returns_value", [False, True])
+def test_paris_generic_brand_requires_model_output_and_repairs_from_policy(monkeypatch,
+                                                                          provider_returns_value):
+    calls = []
+    brand = CategoryAttribute(
+        "brand-uuid", name="Marca", required=True, value_type="list",
+        domain=("generic-id", "acme-id"),
+        value_labels=(CategoryAttributeValueLabel("generic-id", "Genérica"),
+                      CategoryAttributeValueLabel("acme-id", "Acme")),
+    )
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append((run_context, kwargs))
+        policy = run_context.get("operator_policy", [])[0]
+        should_return = provider_returns_value and len(calls) == 2
+        row = ({"attribute_id": brand.attribute_id, "value": "generic-id",
+                "evidence_ids": [policy["policy_id"]], "confidence": "medium",
+                "state": "suggested", "blank_reason": ""} if should_return else
+               {"attribute_id": brand.attribute_id, "value": "", "evidence_ids": [],
+                "confidence": "none", "state": "blank", "blank_reason": "no_evidence"})
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [row],
+                "variant_attributes": [], "conflicts": []}
+
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "synthetic", "product_name": "Producto", "facts": []},
+            "variants": [],
+        }, media=(), source_description=None,
+    ))
+    h = Harness(catalog=FakeCatalog(attributes=(brand,)), inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = h.service.preview_evidence(account, context, "synthetic", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        account, context, product_key="synthetic", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert len(calls) == 2
+    assert calls[0][0]["operator_policy"][0]["allowed_values"] == [
+        {"value_id": "generic-id", "label": "Genérica"},
+    ]
+    assert calls[1][0]["completion_feedback"] == [{
+        "attribute_id": "brand-uuid", "scope": "product", "variant_key": "",
+        "previous_reason": "no_evidence",
+        "evidence_ids": [calls[1][0]["operator_policy"][0]["policy_id"]],
+    }]
+    if provider_returns_value:
+        assert result.attributes == (("brand-uuid", "generic-id"),)
+        assert result.unfilled_attributes == ()
+    else:
+        assert result.attributes == ()
+        assert result.unfilled_attributes == (("brand-uuid", "model_output_missing"),)
+
+
+def test_paris_model_completion_returns_color_only_after_model_uses_same_variant_fact(monkeypatch):
+    calls = []
+    color = CategoryAttribute(
+        "color-uuid", name="Color", value_type="list", allow_custom_value=False,
+        allow_variations=True, domain=("pink-dark-id",),
+        value_labels=(CategoryAttributeValueLabel("pink-dark-id", "Rosado Oscuro"),),
+    )
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append((run_context, kwargs))
+        target = run_context["request"]["variant_attributes"][0]
+        row = {"attribute_id": color.attribute_id, "variant_key": target["variant_key"],
+               "value": "", "evidence_ids": [], "confidence": "none",
+               "state": "blank", "blank_reason": "no_evidence"}
+        if len(calls) == 2:
+            claim = next(item for item in run_context["evidence_ledger"]
+                         if item["attribute_id"] == color.attribute_id
+                         and item["scope"] == "variant"
+                         and item["variant_key"] == target["variant_key"])
+            row = {"attribute_id": color.attribute_id, "variant_key": target["variant_key"],
+                   "value": "pink-dark-id", "evidence_ids": [claim["evidence_id"]],
+                   "confidence": "medium", "state": "suggested", "blank_reason": ""}
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+                "variant_attributes": [row], "conflicts": []}
+
+    snapshot = OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "synthetic-pink", "product_name": "Prenda", "facts": []},
+            "variants": [{"variant_key": "sku-pink", "dimensions": {"color": "rosa_oscuro"}}],
+        }, media=(), source_description=None,
+    )
+    catalog = FakeCatalog(attributes=())
+    catalog.variant_attribute_schema = lambda account, category_id: AttributeSchemaResult(
+        category_id=category_id, attributes=(color,))
+    h = Harness(catalog=catalog, inputs=TextInputs(snapshot))
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = h.service.preview_evidence(
+        account, context, "synthetic-pink", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        account, context, product_key="synthetic-pink", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert len(calls) == 2
+    assert calls[0][0]["evidence_ledger"] == calls[1][0]["evidence_ledger"]
+    assert calls[1][0]["completion_feedback"] == [{
+        "attribute_id": "color-uuid", "scope": "variant", "variant_key": "sku-pink",
+        "previous_reason": "no_evidence",
+        "evidence_ids": [calls[1][0]["evidence_ledger"][0]["evidence_id"]],
+    }]
+    assert dict(dict(result.variant_attributes)["sku-pink"]) == {"color-uuid": "pink-dark-id"}
+
+
+def test_paris_feedback_does_not_turn_unsubstantiated_target_into_a_value(monkeypatch):
+    calls = []
+    fit = CategoryAttribute("FIT", name="Ajuste", required=True, value_type="string",
+                            allow_custom_value=True)
+    pattern = CategoryAttribute("PATTERN", name="Diseño", required=True, value_type="string",
+                                allow_custom_value=True)
+
+    def run_ai(self, run_context, media, products, variants, keys, **kwargs):
+        calls.append(run_context)
+        rows = []
+        for target in run_context["request"]["product_attributes"]:
+            aid = target["attribute_id"]
+            if aid == "FIT":
+                fit_claim = next(row for row in run_context["evidence_ledger"]
+                                 if row["attribute_id"] == "FIT")
+                rows.append({"attribute_id": "FIT", "value": "Regular",
+                             "evidence_ids": [fit_claim["evidence_id"]],
+                             "confidence": "high", "state": "suggested", "blank_reason": ""})
+            else:
+                rows.append({"attribute_id": "PATTERN", "value": "", "evidence_ids": [],
+                             "confidence": "none", "state": "blank",
+                             "blank_reason": "input_missing"})
+        return {"schema_version": "attribute-advisory.v1", "product_attributes": rows,
+                "variant_attributes": [], "conflicts": []}
+
+    inputs = TextInputs(OptionalAttributeInputSnapshot(
+        source_revision_id="rev-2", hero_version_id="", context={
+            "product": {"product_key": "synthetic", "product_name": "Producto",
+                        "facts": [{"field": "FIT", "value": "Regular"}]},
+            "variants": [],
+        }, media=(), source_description=None,
+    ))
+    h = Harness(catalog=FakeCatalog(attributes=(fit, pattern)), inputs=inputs)
+    h.service._profile = _profile(
+        prompt_version="channel_attributes_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    monkeypatch.setattr(type(h.service), "_run_ai", run_ai)
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = h.service.preview_evidence(account, context, "synthetic", "rev-2", "MLC1051")
+    result = h.service.suggest(
+        account, context, product_key="synthetic", source_revision_id="rev-2",
+        category_id="MLC1051", evidence_preview_id=preview["evidence_preview_id"],
+        approved_evidence_ids=(),
+    )
+
+    assert len(calls) == 2
+    assert all(not row["attribute_id"] == "PATTERN"
+               for row in calls[1].get("completion_feedback", []))
+    assert dict(result.attributes) == {"FIT": "Regular"}
+    assert dict(result.unfilled_attributes)["PATTERN"] == "input_missing"
+
+
 def test_paris_one_size_context_keeps_official_unique_size_option_in_large_domain():
     labels = tuple(CategoryAttributeValueLabel(f"id-{index}", label) for index, label in enumerate((
         "S", "M", "L", "Talla Única", *[f"Talla {index}" for index in range(2000)],

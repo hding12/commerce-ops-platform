@@ -120,6 +120,29 @@ def test_evidence_is_filtered_by_exact_scope_and_context_targets_are_intersected
                for batch in batches for row in batch["context_evidence"])
 
 
+def test_operator_policy_and_completion_feedback_are_clipped_to_exact_batch_target():
+    context = _context()
+    context["operator_policy"] = [
+        {"policy_id": "op-product", "source_type": "operator_policy",
+         "attribute_id": "SAME", "scope": "product", "variant_key": ""},
+        {"policy_id": "op-sku-00", "source_type": "operator_policy",
+         "attribute_id": "SAME", "scope": "variant", "variant_key": "sku-00"},
+    ]
+    context["completion_feedback"] = [
+        {"attribute_id": "SAME", "scope": "product", "variant_key": "",
+         "previous_reason": "input_missing", "evidence_ids": ["direct-product"]},
+        {"attribute_id": "SAME", "scope": "variant", "variant_key": "sku-00",
+         "previous_reason": "no_evidence", "evidence_ids": ["direct-sku-00"]},
+    ]
+
+    product_batch, first_variant_batch, _ = partition_paris_advisory_context(context)
+
+    assert [row["policy_id"] for row in product_batch["operator_policy"]] == ["op-product"]
+    assert [row["policy_id"] for row in first_variant_batch["operator_policy"]] == ["op-sku-00"]
+    assert product_batch["completion_feedback"][0]["evidence_ids"] == ["direct-product"]
+    assert first_variant_batch["completion_feedback"][0]["evidence_ids"] == ["direct-sku-00"]
+
+
 def test_variant_batches_keep_only_related_skus_and_preserve_other_context():
     context = _context()
     batches = partition_paris_advisory_context(context)

@@ -48,8 +48,9 @@ from commerce_ops.application.channel._common import (
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount
 from commerce_ops.application.channel.attribute_advisory import (
     BOUND_PROMPT, TEXT_PROMPT, CONTEXT_BOUND_PROMPT, CONTEXT_TEXT_PROMPT,
-    PARIS_COMPLETE_ADVISORY_PROMPT, _is_paris_color_attribute, _paris_multicolor_fact,
-    evidence_conflicts, parse_advisory_output,
+    PARIS_COMPLETE_ADVISORY_PROMPT, _canonical_paris_color_domain_value,
+    _is_paris_color_attribute, _paris_multicolor_fact,
+    _canonical_official_domain_value, evidence_conflicts, parse_advisory_output,
 )
 from commerce_ops.application.channel.attribute_context_evidence import (
     AttributeContextEvidence, CONTEXT_EVIDENCE_POLICY_REVISION,
@@ -284,6 +285,90 @@ def _target_has_eligible_evidence(
         or any(subject == target for subject in visual_refs.values())
 
 
+_GENERIC_BRAND_LABELS: Final[frozenset[str]] = frozenset({
+    "generica", "generico", "genericas", "genericos", "generic", "generic brand",
+    "marca generica", "marca generico", "marcas genericas", "marcas genericos",
+    "sin marca", "sin marca comercial", "sin marca registrada", "no brand",
+    "no brand name", "unbranded", "brandless",
+})
+
+
+def _is_brand_attribute(attribute: CategoryAttribute) -> bool:
+    words = set(re.split(r"[^a-z0-9]+", _fold_attribute_text(
+        f"{attribute.attribute_id} {attribute.name or ''}")))
+    return bool(words & {"brand", "brands", "marca", "marcas", "trademark", "trademarks"})
+
+
+def _has_explicit_brand_fact(
+    attribute: CategoryAttribute, context: Mapping[str, Any], claims: Sequence[EvidenceClaim],
+) -> bool:
+    if any(claim.attribute_id == attribute.attribute_id and claim.scope == "product"
+           and claim.variant_key is None and claim.value.strip() for claim in claims):
+        return True
+    product = context.get("product")
+    facts = product.get("facts") if isinstance(product, Mapping) else None
+    if not isinstance(facts, Sequence) or isinstance(facts, (str, bytes)):
+        return False
+    explicit_field_keys = {
+        " ".join(re.findall(r"[a-z0-9]+", _fold_attribute_text(value)))
+        for value in (attribute.attribute_id, attribute.name or "") if value
+    }
+    for fact in facts:
+        if not isinstance(fact, Mapping) or not isinstance(fact.get("value"), str) \
+                or not fact["value"].strip():
+            continue
+        field = fact.get("field")
+        if not isinstance(field, str):
+            continue
+        field_words = set(re.split(r"[^a-z0-9]+", _fold_attribute_text(field)))
+        normalized_field = " ".join(re.findall(r"[a-z0-9]+", _fold_attribute_text(field)))
+        if (normalized_field in explicit_field_keys
+                or field_words & {"brand", "marca", "trademark", "manufacturer", "fabricante"}):
+            return True
+    return False
+
+
+def _generic_brand_operator_policy(
+    attribute: CategoryAttribute,
+) -> dict[str, Any] | None:
+    if not _is_brand_attribute(attribute) or not attribute.domain or not attribute.value_labels:
+        return None
+    domain_ids = set(attribute.domain)
+    candidates = [
+        {"value_id": label.value_id, "label": label.label}
+        for label in attribute.value_labels
+        if label.value_id in domain_ids
+        and " ".join(re.findall(r"[a-z0-9]+", _fold_attribute_text(label.label)))
+        in _GENERIC_BRAND_LABELS
+    ]
+    if not candidates:
+        return None
+    digest = hashlib.sha256(json.dumps(
+        [attribute.attribute_id, [(row["value_id"], row["label"]) for row in candidates]],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()[:24]
+    return {
+        "policy_id": f"op_{digest}", "source_type": "operator_policy",
+        "attribute_id": attribute.attribute_id, "scope": "product", "variant_key": "",
+        "policy": "brand_generic_default",
+        "allowed_values": candidates,
+    }
+
+
+def _direct_claim_is_schema_mappable(attribute: CategoryAttribute, claim: EvidenceClaim) -> bool:
+    if claim.attribute_id != attribute.attribute_id or not claim.value.strip():
+        return False
+    if attribute.domain is not None:
+        canonical = (_canonical_paris_color_domain_value(attribute, claim.value)
+                     if _is_paris_color_attribute(attribute)
+                     else _canonical_official_domain_value(attribute, claim.value))
+        return canonical is not None and canonical in attribute.domain
+    return (attribute.allow_custom_value is True
+            and attribute.value_type in {"string", "text", "textarea", "richtext", "rich_text"}
+            and len(claim.value) <= (attribute.value_max_length or MAX_ATTRIBUTE_VALUE)
+            and not any(ord(char) < 0x20 or ord(char) == 0x7f for char in claim.value))
+
+
 def _context_target_inference_allowed(attribute: CategoryAttribute) -> bool:
     words = set(re.split(r"[^a-z0-9]+", _fold_attribute_text(
         f"{attribute.attribute_id} {attribute.name or ''}")))
@@ -318,6 +403,8 @@ _PARIS_TARGET_REPAIR_INSTRUCTIONS: Final[str] = (
     "\n\n本次是一次有界补齐：只为本请求列出的目标各输出一行；请求外的字段和 SKU 不得重写。"
     "只使用本请求中 eligible_targets 明确包含当前目标的证据；引用 context_evidence 时 confidence 必须为 medium，"
     "且证据的 eligible_targets 必须包含完全相同的属性 ID、scope 与 variant_key。"
+    "若提供 completion_feedback，逐个重审其列出的直接证据或 operator_policy 引用；上一轮的空值原因不是最终结论，"
+    "证据/策略支持且 schema 可映射时必须由本轮模型返回建议，并引用列出的 ID。"
     "留空时除 conflicting_evidence 外 evidence_ids 必须为空数组；不得编造或跨 SKU 借用证据。"
 )
 
@@ -1814,7 +1901,21 @@ class ChannelOptionalAttributeService:
         if self._uses_context_inference():
             run_context["context_evidence_policy"] = CONTEXT_EVIDENCE_POLICY_REVISION
             run_context["context_evidence"] = [ref.to_public() for ref in context_refs]
-        if (model_claims or visual_refs or context_refs) \
+        operator_policies: tuple[dict[str, Any], ...] = ()
+        if account.channel is Channel.PARIS:
+            brand_policies = []
+            for item in product_model_candidates:
+                if (not _is_brand_attribute(item)
+                        or _has_explicit_brand_fact(item, snapshot.context, model_claims)
+                        or (item.attribute_id, "product", None) in known_conflicts):
+                    continue
+                policy = _generic_brand_operator_policy(item)
+                if policy is not None:
+                    brand_policies.append(policy)
+            operator_policies = tuple(brand_policies)
+            if operator_policies:
+                run_context["operator_policy"] = list(operator_policies)
+        if (model_claims or visual_refs or context_refs or operator_policies) \
                 and (product_model_candidates or variant_model_candidates):
             review_metadata: dict[str, Any] = {"product": set(), "variant": {}}
             if account.channel is Channel.PARIS:
@@ -1839,6 +1940,7 @@ class ChannelOptionalAttributeService:
                     claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
                     visual_evidence=visual_refs,
                     context_evidence={ref.evidence_id: ref for ref in context_refs},
+                    operator_policies={row["policy_id"]: row for row in operator_policies},
                     metadata_collector=review_metadata,
                     lenient_value_validation=self._uses_context_inference(),
                     paris_text_attribute_types=account.channel is Channel.PARIS,
@@ -1871,7 +1973,9 @@ class ChannelOptionalAttributeService:
                          and _target_has_eligible_evidence(
                              next(item for item in product_model_candidates
                                   if item.attribute_id == aid),
-                             "product", None, model_claims, context_refs, visual_refs))
+                             "product", None, model_claims, context_refs, visual_refs)
+                         or (reason in _PARIS_REPAIRABLE_BLANK_REASONS
+                             and any(row["attribute_id"] == aid for row in operator_policies)))
                         or (reason == "candidate_retrieval_incomplete"
                         and _has_bounded_paris_domain(
                             next(item for item in product_model_candidates
@@ -1901,6 +2005,47 @@ class ChannelOptionalAttributeService:
                         "variant": {key: set(items) for key, items in review_metadata["variant"].items()},
                     }
                     repair_context = dict(run_context)
+                    product_by_id = {item.attribute_id: item for item in product_model_candidates}
+                    variant_by_id = {item.attribute_id: item for item in variant_model_candidates}
+                    completion_feedback: list[dict[str, Any]] = []
+                    completion_targets: set[tuple[str, str, str | None]] = set()
+                    for aid in repair_product_ids:
+                        reason = blank.get(aid)
+                        if reason not in {"no_evidence", "input_missing"}:
+                            continue
+                        target_attribute = product_by_id[aid]
+                        evidence_ids = [claim.evidence_id for claim in model_claims
+                                        if claim.attribute_id == aid and claim.scope == "product"
+                                        and claim.variant_key is None
+                                        and claim.source_type in {"current_attribute", "user_original"}
+                                        and _direct_claim_is_schema_mappable(target_attribute, claim)]
+                        policy_ids = [row["policy_id"] for row in operator_policies
+                                      if row["attribute_id"] == aid]
+                        if len(evidence_ids) == 1 or len(policy_ids) == 1:
+                            refs = evidence_ids if evidence_ids else policy_ids
+                            completion_feedback.append({
+                                "attribute_id": aid, "scope": "product", "variant_key": "",
+                                "previous_reason": reason, "evidence_ids": refs,
+                            })
+                            completion_targets.add((aid, "product", None))
+                    for key, aid in repair_variant_targets:
+                        reason = variant_blank.get(key, {}).get(aid)
+                        if reason not in {"no_evidence", "input_missing"}:
+                            continue
+                        target_attribute = variant_by_id[aid]
+                        evidence_ids = [claim.evidence_id for claim in model_claims
+                                        if claim.attribute_id == aid and claim.scope == "variant"
+                                        and claim.variant_key == key
+                                        and claim.source_type in {"current_attribute", "user_original"}
+                                        and _direct_claim_is_schema_mappable(target_attribute, claim)]
+                        if len(evidence_ids) == 1:
+                            completion_feedback.append({
+                                "attribute_id": aid, "scope": "variant", "variant_key": key,
+                                "previous_reason": reason, "evidence_ids": evidence_ids,
+                            })
+                            completion_targets.add((aid, "variant", key))
+                    if completion_feedback:
+                        repair_context["completion_feedback"] = completion_feedback
                     repair_request = dict(run_context["request"])
                     expand_product_ids = {
                         aid for aid in repair_product_ids
@@ -1911,8 +2056,6 @@ class ChannelOptionalAttributeService:
                         if variant_blank.get(target[0], {}).get(target[1])
                         == "candidate_retrieval_incomplete"
                     }
-                    product_by_id = {item.attribute_id: item for item in product_model_candidates}
-                    variant_by_id = {item.attribute_id: item for item in variant_model_candidates}
                     repair_request["product_attributes"] = []
                     for row in run_context["request"]["product_attributes"]:
                         aid = row["attribute_id"]
@@ -1973,6 +2116,7 @@ class ChannelOptionalAttributeService:
                                 claims=model_claims, variant_allowed_by_key=allowed_variant_by_key,
                                 visual_evidence=visual_refs,
                                 context_evidence={ref.evidence_id: ref for ref in context_refs},
+                                operator_policies={row["policy_id"]: row for row in operator_policies},
                                 metadata_collector=repair_metadata,
                                 lenient_value_validation=self._uses_context_inference(),
                                 paris_text_attribute_types=True,
@@ -1987,11 +2131,23 @@ class ChannelOptionalAttributeService:
                             # not yield a fully valid row for its target.
                             for aid in repair_product_ids:
                                 if aid not in values:
-                                    blank[aid] = first_blank.get(aid, "model_output_missing")
+                                    target_reason = blank.get(aid)
+                                    blank[aid] = (
+                                        "model_output_missing"
+                                        if (aid, "product", None) in completion_targets
+                                        and target_reason in {"no_evidence", "input_missing", "model_output_missing"}
+                                        else (target_reason if (aid, "product", None) in completion_targets
+                                              else first_blank.get(aid, target_reason or "model_output_missing")))
                             for key, aid in repair_variant_targets:
                                 if aid not in variants.get(key, {}):
-                                    variant_blank.setdefault(key, {})[aid] = first_variant_blank.get(
-                                        key, {}).get(aid, "model_output_missing")
+                                    target_reason = variant_blank.get(key, {}).get(aid)
+                                    variant_blank.setdefault(key, {})[aid] = (
+                                        "model_output_missing"
+                                        if (aid, "variant", key) in completion_targets
+                                        and target_reason in {"no_evidence", "input_missing", "model_output_missing"}
+                                        else (target_reason if (aid, "variant", key) in completion_targets
+                                              else first_variant_blank.get(key, {}).get(
+                                                  aid, target_reason or "model_output_missing")))
                             # The final parser should include the original pass's
                             # review flags for retained rows as well as repaired ones.
                             review_metadata["product"].update(first_review_metadata["product"])
