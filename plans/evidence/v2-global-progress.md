@@ -1,6 +1,6 @@
 # Commerce Ops Platform V2 全局进度
 
-> 更新时间：2026-10-12
+> 更新时间：2026-10-16
 >
 > 统计口径：只有子项经过 Codex 严格验收并合入 `main` 后才记为完成。Pi Session 的 `completed`、任务运行器的 `ready_for_codex_review`、测试代理报告均不直接计入完成。
 
@@ -9,7 +9,7 @@
 - Stage Gate 能力进度：`100%`（8/8 阶段通过 Barrier）。Stage 7 的运行绑定与验收报告已核验，Admin 已按用户授权正式开启写入；当前运行态以以下带日期证据为准。
 - 子项进度：`39/39`。
 - 当前阶段：Stage 7 已完成，进入上线后迭代。
-- 最新部署：2026-10-12，源码 `c664976b33ccd8b5b4938aaaa67b0fe4743e8f8d`，活动模块上线，schema41→42；Linux定向169项与安全扫描49项通过，95张原有表数据保持一致，写入已恢复。线上只读抽查存在一条平台HTTP400，保留失败提示；外网浏览器连接受阻，页面由服务器HTTP核对。[验收记录](2026-10-12-promotions-rollout.md)。
+- 最新部署：2026-10-16 11:07（上海），Paris发布辅助代码 `7f49fdb`，schema46保持不变，写入开启；543项直接回归、Chromium合成主链路、10类真实商品只读/AI验证及追加颜色专项。Web/Worker/Caddy及两名运营用户页面/账号查询通过；存在资料缺失与无精确颜色映射，不能宣称全商品字段全自动填满。[实施与验收](../2026-10-16-paris-assisted-publishing.md)。
 - 最新模型配置：2026-10-05，渠道属性 `bound_vision_p2` / `openai/gpt-6-luna`，使用固定绑定主图 P2 提示词；纯文本 `text_p2` 可回退。Intake 配置逐字不变，仍为 `qwen/qwen3.8-27b`，150000 bytes 单图压缩路径保留。
 - 代理策略：默认原生 `gpt-6-luna` 子代理；按真实依赖和互斥写集并行，不为占满并发而拆分，Codex 负责最终验收。
 - 商品分类机器访问第一版已开通；机器与界面共用业务限制，运营凭证只授予查询与归类，不授予类目树管理或其它业务能力。[能力对照](../machine-access/catalog-ui-machine-parity.md)、[操作说明](../machine-access/operations.md) 已同步。
