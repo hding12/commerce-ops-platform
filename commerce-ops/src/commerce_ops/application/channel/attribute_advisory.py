@@ -141,7 +141,11 @@ PARIS_COMPLETE_ADVISORY_PROMPT: Final[str] = (
     "才可建议该官方选项；缺少证据不等于不适用。\n\n"
     "证据规则：只使用本请求的 evidence_ledger、context_evidence 和（若提供）visual_evidence。"
     "直接证据须匹配 attribute_id、scope 与 variant_key；重复或同源改写不算独立证据。"
-    "明确的 current_attribute 只能按原值复制，或在无冲突时作单一明确的官方枚举规范化；"
+    "current_attribute 可按原值复制；对于无冲突、官方 domain 有完整 value_labels 的普通有限枚举，"
+    "若当前值的含义明确对应一个官方选项，可提出该官方值 ID 作为 medium 待确认映射，并引用同目标的 current_attribute evidence。"
+    "必须比较官方标签并确认语义确实相符；若多个选项可能成立、不能确定或资料不足，留空，不得随意挑一个官方值。"
+    "此语义映射不得用于品牌/商标、标识/编码、认证/证书、产地、尺码或任何数值/测量字段；这些字段仅能原样复制或按精确官方标签映射。"
+    "每项语义映射都必须进入人工复核，不表示已确认事实。"
     "已批准原文 claim 可直接支持其记录值。存在未解决相反证据时留空并列出真实冲突证据。"
     "没有合格的目标直接证据时，才可从 context_evidence 提出有事实依据的语义映射；"
     "必须引用该证据 eligible_targets 中包含的目标，并且 context 建议的 confidence 必须为 medium。"
@@ -284,6 +288,58 @@ def _canonical_official_domain_value(attribute: object, value: str) -> str | Non
         return None
     domain_matches = [item for item in domain if item.casefold() == label_id.casefold()]
     return domain_matches[0] if len(domain_matches) == 1 else None
+
+
+_PARIS_SENSITIVE_ENUM_INFERENCE_WORDS: Final[frozenset[str]] = frozenset({
+    "brand", "brands", "marca", "marcas", "trademark", "trademarks", "comercial",
+    "barcode", "barcodes", "codigo", "codigos", "code", "codes", "identifier",
+    "identifiers", "identificador", "identificadores", "identificacion", "ean", "gtin",
+    "upc", "isbn", "sku", "serial", "serie", "series", "reference", "referencia",
+    "model", "modelo", "certification", "certificado", "certificacion", "certificate",
+    "certificates", "origin", "origen", "procedencia", "country", "pais", "fabricacion",
+    "fabricado", "size", "talla", "measurement",
+    "measurements", "medida", "medidas", "dimension", "dimensiones", "length", "largo",
+    "width", "ancho", "height", "alto", "depth", "profundidad", "weight", "peso",
+    "volume", "volumen", "capacity", "capacidad", "diameter", "diametro",
+})
+
+
+def _paris_current_attribute_enum_target_is_safe(attribute: object, raw_value: str) -> bool:
+    """Require a unique official ID+label and a low-risk target for review-only mapping."""
+    if getattr(attribute, "value_type", None) not in {"list", "enum"} \
+            or getattr(attribute, "domain", None) is None \
+            or getattr(attribute, "allow_custom_value", None) is not False:
+        return False
+    words = set(re.findall(
+        r"[a-z0-9]+", _fold_text(
+            f"{getattr(attribute, 'attribute_id', '')} {getattr(attribute, 'name', '') or ''}"
+        ),
+    ))
+    if words & _PARIS_SENSITIVE_ENUM_INFERENCE_WORDS:
+        return False
+    domain = getattr(attribute, "domain", ())
+    ids = [item for item in domain if isinstance(item, str) and item.casefold() == raw_value.casefold()]
+    if len(ids) != 1:
+        return False
+    labels = getattr(attribute, "value_labels", None)
+    if not labels:
+        return False
+    value_id = ids[0]
+    matching = [item for item in labels
+                if isinstance(getattr(item, "value_id", None), str)
+                and item.value_id.casefold() == value_id.casefold()
+                and isinstance(getattr(item, "label", None), str)
+                and getattr(item, "label", "").strip()]
+    if len(matching) != 1:
+        return False
+    label_key = " ".join(_fold_text(matching[0].label).split())
+    label_ids = {
+        item.value_id.casefold() for item in labels
+        if isinstance(getattr(item, "label", None), str)
+        and isinstance(getattr(item, "value_id", None), str)
+        and " ".join(_fold_text(item.label).split()) == label_key
+    }
+    return label_ids == {value_id.casefold()}
 
 
 def _rows(value: object, field: str) -> list[Mapping[str, Any]]:
@@ -469,7 +525,8 @@ def parse_advisory_output(
                 or any(not isinstance(eid, str) for eid in evidence_ids) \
                 or len(set(evidence_ids)) != len(evidence_ids):
             raise _invalid("invalid_suggestion")
-        canonical_value = _canonical_official_domain_value(attr, value)
+        raw_value = value.strip()
+        canonical_value = _canonical_official_domain_value(attr, raw_value)
         if canonical_value is not None:
             value = canonical_value
         if any(eid not in known_claims and eid not in visual_refs and eid not in context_refs
@@ -480,12 +537,34 @@ def parse_advisory_output(
         context_ids = [eid for eid in evidence_ids if eid in context_refs]
         scoped = [known_claims[eid] for eid in textual_ids]
         contextual = [context_refs[eid] for eid in context_ids]
-        if textual_ids and (visual_ids or len(scoped) != len(textual_ids)
-                or any((claim.attribute_id, claim.scope, claim.variant_key) != subject for claim in scoped)
-                or (value.strip().casefold() not in claim_values.get(subject, set())
-                    and not any(_canonical_official_domain_value(attr, claim.value) == value.strip()
-                                for claim in scoped))):
-            raise _invalid("evidence_scope_mismatch")
+        current_attribute_enum_mapping = False
+        exact_claim_support = (
+            value.strip().casefold() in claim_values.get(subject, set())
+            or any(_canonical_official_domain_value(attr, claim.value) == value.strip()
+                   for claim in scoped)
+        )
+        if textual_ids:
+            invalid_direct_scope = (
+                visual_ids or len(scoped) != len(textual_ids)
+                or any((claim.attribute_id, claim.scope, claim.variant_key) != subject
+                       for claim in scoped)
+            )
+            if not invalid_direct_scope and not exact_claim_support:
+                only_current_attributes = bool(scoped) and all(
+                    claim.source_type == "current_attribute" for claim in scoped)
+                if paris_text_attribute_types and only_current_attributes:
+                    if subject in locked_conflicts:
+                        pass
+                    elif confidence != "medium" or len({claim.value.strip().casefold()
+                                                         for claim in scoped}) != 1 \
+                            or not _paris_current_attribute_enum_target_is_safe(attr, raw_value):
+                        return None, "schema_mismatch"
+                    else:
+                        current_attribute_enum_mapping = True
+            directly_scoped_conflict = subject in locked_conflicts and not invalid_direct_scope
+            if (invalid_direct_scope or (not exact_claim_support and not current_attribute_enum_mapping
+                                         and not directly_scoped_conflict)):
+                raise _invalid("evidence_scope_mismatch")
         if context_ids and (textual_ids or visual_ids or confidence != "medium"
                 or any(subject not in evidence.eligible_targets for evidence in contextual)
                 or any((claim.attribute_id, claim.scope, claim.variant_key) == subject
@@ -554,7 +633,7 @@ def parse_advisory_output(
             raise _invalid("invalid_boolean")
         if subject in locked_conflicts or subject in model_conflicts:
             return None, "conflicting_evidence"
-        if context_ids and metadata_collector is not None:
+        if (context_ids or current_attribute_enum_mapping) and metadata_collector is not None:
             if scope == "product":
                 values = metadata_collector.setdefault("product", set())
                 values.add(aid)
