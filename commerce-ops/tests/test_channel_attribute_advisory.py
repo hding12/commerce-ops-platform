@@ -1899,3 +1899,26 @@ def test_paris_rejects_mismatched_repair_result_run_id():
     assert error.value.details["reason"] == "result_mismatch"
     assert len(ai.calls) == 2
     assert ai.calls[0].run_id != ai.calls[1].run_id
+
+
+def test_paris_trailing_explanation_regenerates_once_without_echoing_it():
+    class Provider:
+        def __init__(self): self.calls = []
+        def complete(self, request, *, timeout_seconds):
+            self.calls.append(request)
+            raw = _minimal_advisory_payload("none")
+            if len(self.calls) == 1: raw += " PRIVATE_TRAILING_SENTINEL"
+            return ProviderTextResponse(raw_text=raw)
+    h = Harness()
+    provider = Provider()
+    h.service._ai = AiService(provider=provider)
+    attribute = CategoryAttribute("COLOR")
+    result = h.service._run_ai(
+        {"request": {"product_attributes": [{"attribute_id": "COLOR"}]}}, (), (attribute,),
+        prompt="synthetic Paris prompt", schema=_advisory_output_schema((attribute,), (), ()),
+        retry_output_schema_once=True,
+    )
+    assert result["product_attributes"][0]["confidence"] == "none"
+    assert len(provider.calls) == 2
+    assert "response (trailing_content)" in provider.calls[1].prompt
+    assert "PRIVATE_TRAILING_SENTINEL" not in provider.calls[1].prompt

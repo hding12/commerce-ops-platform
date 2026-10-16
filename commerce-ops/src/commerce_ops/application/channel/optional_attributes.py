@@ -286,6 +286,11 @@ def _safe_output_repair_issues(errors: Sequence[object]) -> tuple[tuple[str, str
     for issue in errors:
         field = getattr(issue, "field", None)
         code = getattr(issue, "code", None)
+        # A trailing explanation is a malformed model response, not a transport
+        # failure. Regenerate once without forwarding the untrusted response text.
+        if field == "response" and code == "trailing_content":
+            safe.append((field, code))
+            continue
         if (not isinstance(field, str) or _OUTPUT_REPAIR_PATH.fullmatch(field) is None
                 or code not in _OUTPUT_REPAIR_CODES):
             return ()
