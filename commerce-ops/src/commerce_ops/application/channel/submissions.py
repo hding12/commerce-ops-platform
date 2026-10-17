@@ -646,34 +646,12 @@ class Submission:
 
     def to_public(self) -> dict[str, Any]:
         """确定性 JSON 安全公开结构（payload 只暴露版本/长度/哈希）。"""
-        latest_attempt: dict[str, Any] | None = None
-        if self.attempts:
-            attempt = self.attempts[-1]
-            latest_attempt = {
-                "sequence": attempt.sequence,
-                "kind": attempt.kind.value,
-                "outcome": attempt.outcome.value,
-                "started_at": to_iso8601(attempt.started_at),
-                "finished_at": to_iso8601(attempt.finished_at),
-                "no_remote_side_effect": bool(
-                    attempt.error is not None and attempt.error.no_remote_side_effect
-                ),
-            }
-            if attempt.error is not None:
-                latest_attempt["error_code"] = attempt.error.code
-                http_status = attempt.error.details.get("http_status")
-                if type(http_status) is int and 100 <= http_status <= 599:
-                    latest_attempt["http_status"] = http_status
-                raw_causes = attempt.error.details.get("cause_codes", [])
-                if isinstance(raw_causes, (list, tuple)):
-                    latest_attempt["cause_codes"] = [
-                        value for value in raw_causes if isinstance(value, str)
-                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,159}", value)
-                    ][:8]
-                else:
-                    latest_attempt["cause_codes"] = []
-            elif attempt.uncertain_reason is not None:
-                latest_attempt["uncertain_reason"] = attempt.uncertain_reason.value
+        latest_attempt = _attempt_to_public(self.attempts[-1]) if self.attempts else None
+        latest_send = next(
+            (attempt for attempt in reversed(self.attempts) if attempt.kind is AttemptKind.SEND),
+            None,
+        )
+        unresolved_send = _has_unresolved_send_outcome(self)
         return {
             "submission_id": self.submission_id,
             "channel": self.channel.value,
@@ -688,6 +666,21 @@ class Submission:
             "resubmits_submission_id": self.resubmits_submission_id,
             "attempt_count": len(self.attempts),
             "latest_attempt": latest_attempt,
+            "latest_send_attempt": _attempt_to_public(latest_send) if latest_send else None,
+            "recovery": {
+                "can_reconcile": (
+                    self.status is SubmissionStatus.UNKNOWN
+                    or (
+                        self.status is SubmissionStatus.FAILED
+                        and has_ambiguous_latest_send_failure(self)
+                    )
+                ),
+                "can_resubmit": (
+                    self.status in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW)
+                    and not unresolved_send
+                    and self.payload.payload_schema_version not in _GENERIC_RESUBMIT_EXCLUDED_SCHEMAS
+                ),
+            },
             "created_by": self.created_by,
             "created_at": to_iso8601(self.created_at),
             "updated_at": to_iso8601(self.updated_at),
@@ -703,6 +696,58 @@ class Submission:
             "canceled_by": self.canceled_by,
             "canceled_at": to_iso8601(self.canceled_at) if self.canceled_at else None,
         }
+
+
+_GENERIC_RESUBMIT_EXCLUDED_SCHEMAS = frozenset({
+    "mercado.forbidden-delete.v1",
+    "paris.review_resubmit.v1",
+})
+
+
+def _has_unresolved_send_outcome(submission: Submission) -> bool:
+    """判断历史 SEND 是否仍缺少渠道无副作用证明；仅复刻本地 resubmit 门禁。"""
+    return any(
+        attempt.kind is AttemptKind.SEND
+        and (
+            attempt.outcome is AttemptOutcome.UNKNOWN
+            or (
+                attempt.outcome is AttemptOutcome.FAILED
+                and (attempt.error is None or not attempt.error.no_remote_side_effect)
+            )
+        )
+        for attempt in submission.attempts
+    )
+
+
+def _attempt_to_public(attempt: SubmissionAttempt) -> dict[str, Any]:
+    """用 allowlist 投影单次执行，避免公开 exchange 或原始 error details。"""
+    public: dict[str, Any] = {
+        "sequence": attempt.sequence,
+        "kind": attempt.kind.value,
+        "outcome": attempt.outcome.value,
+        "started_at": to_iso8601(attempt.started_at),
+        "finished_at": to_iso8601(attempt.finished_at),
+        "no_remote_side_effect": bool(
+            attempt.error is not None and attempt.error.no_remote_side_effect
+        ),
+    }
+    if attempt.error is not None:
+        public["error_code"] = attempt.error.code
+        http_status = attempt.error.details.get("http_status")
+        if type(http_status) is int and 100 <= http_status <= 599:
+            public["http_status"] = http_status
+        raw_causes = attempt.error.details.get("cause_codes", [])
+        if isinstance(raw_causes, (list, tuple)):
+            public["cause_codes"] = [
+                value for value in raw_causes
+                if isinstance(value, str)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,159}", value)
+            ][:8]
+        else:
+            public["cause_codes"] = []
+    elif attempt.uncertain_reason is not None:
+        public["uncertain_reason"] = attempt.uncertain_reason.value
+    return public
 
 
 def has_ambiguous_latest_send_failure(submission: Submission) -> bool:

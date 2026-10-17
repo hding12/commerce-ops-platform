@@ -1268,6 +1268,85 @@ def test_submission_public_latest_attempt_exposes_uncertain_reason_only() -> Non
     }
 
 
+def test_submission_public_recovery_projection_matches_local_safety_gates() -> None:
+    base = make_submission().queue(at=t(5)).send_started(at=t(6))
+
+    ambiguous = base.fail(make_attempt(
+        base,
+        outcome=ch.AttemptOutcome.FAILED,
+        error=ch.ChannelError(
+            kind=ch.ChannelFailureKind.LISTING,
+            message="request outcome is not confirmed",
+            code="internal_error",
+            details={"raw_response": "private platform body"},
+            no_remote_side_effect=False,
+        ),
+    ))
+    ambiguous_public = ambiguous.to_public()
+    assert ambiguous_public["recovery"] == {"can_reconcile": True, "can_resubmit": False}
+    # 对账失败（包括远端查询返回未找到）不会擦除原 SEND 的不确定证据。
+    reconciling = ambiguous.reconcile_start(at=t(8))
+    after_reconcile = reconciling.reconcile_failed(make_attempt(
+        reconciling,
+        kind=ch.AttemptKind.RECONCILE,
+        outcome=ch.AttemptOutcome.FAILED,
+        error=ch.ChannelError(
+            kind=ch.ChannelFailureKind.LISTING,
+            message="reconcile completed without a match",
+            code="not_found",
+        ),
+    ))
+    reconciled_public = after_reconcile.to_public()
+    assert reconciled_public["recovery"]["can_resubmit"] is False
+    assert reconciled_public["latest_send_attempt"] == ambiguous_public["latest_attempt"]
+    assert "private platform body" not in repr(reconciled_public["latest_send_attempt"])
+    assert "raw_response" not in reconciled_public["latest_send_attempt"]
+
+    proven_no_side_effect = base.fail(make_attempt(
+        base,
+        outcome=ch.AttemptOutcome.FAILED,
+        error=ch.ChannelError(
+            kind=ch.ChannelFailureKind.LISTING,
+            message="request rejected before execution",
+            code="validation_error",
+            no_remote_side_effect=True,
+        ),
+    ))
+    assert proven_no_side_effect.to_public()["recovery"] == {
+        "can_reconcile": False,
+        "can_resubmit": True,
+    }
+
+    unknown = base.mark_unknown(make_attempt(
+        base,
+        outcome=ch.AttemptOutcome.UNKNOWN,
+        uncertain_reason=ch.UncertainReason.TIMEOUT,
+    ))
+    unknown_public = unknown.to_public()
+    assert unknown_public["recovery"] == {"can_reconcile": True, "can_resubmit": False}
+    assert unknown_public["latest_send_attempt"] == unknown_public["latest_attempt"]
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ["mercado.forbidden-delete.v1", "paris.review_resubmit.v1"],
+)
+def test_submission_public_recovery_excludes_special_resubmit_payloads(schema: str) -> None:
+    base = make_submission(payload=make_payload(schema=schema)).queue(at=t(5)).send_started(at=t(6))
+    failed = base.fail(make_attempt(
+        base,
+        outcome=ch.AttemptOutcome.FAILED,
+        error=ch.ChannelError(
+            kind=ch.ChannelFailureKind.LISTING,
+            message="request rejected before execution",
+            code="validation_error",
+            no_remote_side_effect=True,
+        ),
+    ))
+
+    assert failed.to_public()["recovery"]["can_resubmit"] is False
+
+
 def test_submission_cancel_rules() -> None:
     for state in (ch.SubmissionStatus.QUEUED, ch.SubmissionStatus.BLOCKED):
         submission = make_submission()
