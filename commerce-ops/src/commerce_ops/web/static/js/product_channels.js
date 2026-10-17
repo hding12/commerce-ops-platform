@@ -47,12 +47,14 @@ if (root) {
       return url.href;
     } catch { return null; }
   };
-  const safePictureUrl = (value) => {
+  const safePictureUrl = (value, channel = "mercado_libre") => {
     if (typeof value !== "string") return null;
     try {
       const url = new URL(value);
       if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
-      if (url.hostname !== "mlstatic.com" && !url.hostname.endsWith(".mlstatic.com")) return null;
+      if (channel === "paris") {
+        if (url.hostname !== "cl-cenco-pim-static.ecomm.cencosud.com") return null;
+      } else if (url.hostname !== "mlstatic.com" && !url.hostname.endsWith(".mlstatic.com")) return null;
       return url.href;
     } catch { return null; }
   };
@@ -277,12 +279,12 @@ if (root) {
     if (info.state === "unavailable") return "图片地址未返回";
     return `${info.count} 张${info.truncated ? " · 图片列表已截断" : ""}`;
   };
-  const pictureUrlFor = (values, id) => safePictureUrl(values[`picture.${id}.url`]);
-  const showGallery = (button, ids, values, historical) => {
+  const pictureUrlFor = (values, id, channel = "mercado_libre") => safePictureUrl(values[`picture.${id}.url`], channel);
+  const showGallery = (button, ids, values, historical, { channel = "mercado_libre", title = "美客多链接图片" } = {}) => {
     closeActiveGallery?.();
     const dialog = document.createElement("dialog"); dialog.className = "product-channel-gallery";
-    dialog.setAttribute("aria-label", "美客多链接图片");
-    const heading = document.createElement("h3"); heading.textContent = historical ? "美客多链接图片 · 历史快照" : "美客多链接图片";
+    dialog.setAttribute("aria-label", title);
+    const heading = document.createElement("h3"); heading.textContent = historical ? `${title} · 历史快照` : title;
     const close = document.createElement("button"); close.type = "button"; close.setAttribute("data-gallery-close", ""); close.textContent = "关闭";
     const galleryList = document.createElement("ol"); galleryList.className = "product-channel-gallery-list";
     let closed = false;
@@ -297,9 +299,9 @@ if (root) {
     for (const [index, id] of ids.entries()) {
       const item = document.createElement("li");
       const label = document.createElement("span"); label.textContent = `图片 ${index + 1} · ${id}`; item.append(label);
-      const url = pictureUrlFor(values, id);
+      const url = pictureUrlFor(values, id, channel);
       if (url) {
-        const image = document.createElement("img"); image.src = url; image.alt = `美客多图片 ${index + 1}`; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
+        const image = document.createElement("img"); image.src = url; image.alt = `${title} ${index + 1}`; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
         image.addEventListener("error", () => { const failed = document.createElement("span"); failed.className = "product-channel-image-error"; failed.textContent = "图片加载失败"; image.replaceWith(failed); });
         item.append(image);
       } else { const missing = document.createElement("span"); missing.className = "product-channel-image-missing"; missing.textContent = "图片地址未返回"; item.append(missing); }
@@ -328,6 +330,255 @@ if (root) {
     if (hasImages) button.addEventListener("click", () => showGallery(button, info.ids, values, historical));
     section.append(button);
     return section;
+  };
+  const parisText = (values, key) => {
+    const value = values[key];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  const parisCount = (values, key) => {
+    const value = values[key];
+    return Number.isInteger(value) && value >= 0 ? value : 0;
+  };
+  const parisStatusLabel = (raw, kind, historical) => {
+    const token = typeof raw === "string" ? raw.trim() : "";
+    const normalized = token.toLowerCase();
+    const labels = kind === "approval"
+      ? { approved: "审核通过", pending: "审核中", rejected: "审核未通过" }
+      : { enabled: "已启用", disabled: "未启用", locked: "已锁定", deleted: "已删除", inactive: "未激活", suspended: "已暂停" };
+    const prefix = historical ? "历史" : "";
+    return token ? `${prefix}${labels[normalized] || "未知"}（${token}）` : `${prefix}状态未知`;
+  };
+  const parisChannels = (values) => {
+    const count = Math.min(parisCount(values, "paris.channel.count"), 20);
+    const labels = [];
+    for (let index = 0; index < count; index++) {
+      const name = parisText(values, `paris.channel.${index}.name`);
+      if (!name) continue;
+      labels.push(name === "Marketplace" ? "Paris" : name === "Marketplace_Easy" ? "Easy" : name);
+    }
+    return [...new Set(labels)];
+  };
+  const parisPictureButton = (values, prefix, countKey, truncatedKey, historical, title) => {
+    const total = parisCount(values, countKey);
+    const limit = Math.min(total, 20);
+    const imageValues = {};
+    const ids = [];
+    for (let index = 0; index < limit; index++) {
+      const safe = safePictureUrl(values[`${prefix}.${index}.url`], "paris");
+      if (!safe) continue;
+      const id = `image-${index}`;
+      imageValues[`picture.${id}.url`] = safe;
+      ids.push(id);
+    }
+    const button = document.createElement("button"); button.type = "button";
+    button.className = "product-channel-picture-button product-channel-paris-picture";
+    button.disabled = ids.length === 0;
+    button.setAttribute("aria-label", `${title}：${ids.length ? `查看 ${total} 张官方图片` : "未返回可用的官方图片"}`);
+    if (ids.length) {
+      const thumbs = document.createElement("span"); thumbs.className = "product-channel-thumbnails";
+      for (const id of ids.slice(0, 1)) {
+        const image = document.createElement("img"); image.src = imageValues[`picture.${id}.url`]; image.alt = ""; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
+        image.addEventListener("error", () => { image.replaceWith(document.createTextNode("加载失败")); });
+        thumbs.append(image);
+      }
+      button.append(thumbs);
+      const label = document.createElement("span");
+      const truncated = values[truncatedKey] === 1 || values[truncatedKey] === "1" || total > limit;
+      label.textContent = `${title} · ${truncated ? `展示前 ${limit} 张，共 ${total} 张` : `${total} 张`}${historical ? " · 历史" : ""}`;
+      button.append(label);
+      button.addEventListener("click", () => showGallery(button, ids, imageValues, historical, { channel: "paris", title }));
+    } else {
+      button.textContent = `${title} · 未返回可用的官方图片${historical ? " · 历史" : ""}`;
+    }
+    return button;
+  };
+  const parisCopyValue = (value) => {
+    const button = document.createElement("button"); button.type = "button";
+    button.className = "product-channel-copy"; button.textContent = "复制";
+    button.setAttribute("aria-label", `复制 ${value}`);
+    button.addEventListener("click", async () => {
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value);
+          button.textContent = "已复制";
+          return;
+        }
+      } catch {
+        // Older non-secure origins do not expose the Clipboard API.
+      }
+      const input = document.createElement("textarea");
+      input.value = value;
+      input.setAttribute("readonly", "");
+      input.style.position = "fixed";
+      input.style.opacity = "0";
+      document.body.append(input);
+      input.select();
+      const copied = document.execCommand?.("copy") === true;
+      input.remove();
+      button.textContent = copied ? "已复制" : "复制失败，请手动选择";
+    });
+    return button;
+  };
+  const parisStatusBadge = (raw, kind, historical, modifier = "") => {
+    const badge = document.createElement("span");
+    const rejected = kind === "approval" && typeof raw === "string" && raw.toLowerCase() === "rejected";
+    const normalized = typeof raw === "string" ? raw.toLowerCase() : "";
+    const tone = rejected ? "is-deleted" : kind === "status" && normalized === "enabled" ? "is-active"
+      : kind === "status" && ["disabled", "locked", "suspended"].includes(normalized) ? "is-disabled" : "";
+    badge.className = `product-channel-disclosure-status product-channel-paris-status${tone ? ` ${tone}` : ""}${modifier ? ` ${modifier}` : ""}`;
+    badge.textContent = parisStatusLabel(raw, kind, historical);
+    return badge;
+  };
+  const parisRejections = (values, prefix, historical, missingMessage = "官方未返回拒绝原因。") => {
+    const count = parisCount(values, `${prefix}.rejection_count`);
+    const section = document.createElement("section"); section.className = "product-channel-paris-rejections";
+    const heading = document.createElement("strong"); heading.textContent = `官方拒绝原因${historical ? " · 历史" : ""}`; section.append(heading);
+    if (!count) {
+      const missing = document.createElement("p"); missing.textContent = missingMessage; section.append(missing);
+      return section;
+    }
+    for (let index = 0; index < Math.min(count, 20); index++) {
+      const row = document.createElement("p");
+      const code = parisText(values, `${prefix}.rejection.${index}.code`);
+      const message = parisText(values, `${prefix}.rejection.${index}.message`);
+      row.textContent = [code, message].filter(Boolean).join(" · ") || "官方未返回原因正文。";
+      section.append(row);
+    }
+    if (values[`${prefix}.rejections_truncated`] === 1 || values[`${prefix}.rejections_truncated`] === "1") {
+      const note = document.createElement("p"); note.textContent = "原因列表过长，仅展示前 20 条。"; section.append(note);
+    }
+    return section;
+  };
+  const renderParisProductTree = (values, listing, historical) => {
+    const variantCount = parisCount(values, "paris.variant.count");
+    const shownCount = Math.min(variantCount, 100);
+    const rejectedVariants = Array.from({ length: shownCount }, (_, index) => index)
+      .filter((index) => parisText(values, `paris.variant.${index}.approval`)?.toLowerCase() === "rejected").length;
+    const approval = parisText(values, "paris.product.approval");
+    const status = parisText(values, "paris.product.status");
+    const name = parisText(values, "paris.product.name") || `Listing ${listing.external_listing_id || listing.listing_key}`;
+    const image = parisPictureButton(values, "paris.product.image", "paris.product.image_count", "paris.product.images_truncated", historical,
+      parisText(values, "paris.product.image_source") === "first_variant" ? "代表图 · 首个变体" : "商品图");
+    const tree = document.createElement("div"); tree.className = `product-channel-paris-tree${approval?.toLowerCase() === "rejected" || rejectedVariants ? " has-rejection" : ""}`;
+    const details = document.createElement("details"); details.className = "product-channel-paris-product";
+    retainDisclosureState(details, `paris-product:${listing.channel_account_key}/${listing.listing_key}/${listing.external_listing_id || ""}`);
+    const summary = document.createElement("summary"); summary.className = "product-channel-paris-product-summary";
+    const identity = document.createElement("span"); identity.className = "product-channel-paris-product-identity";
+    const productName = document.createElement("strong"); productName.textContent = name; identity.append(productName);
+    const externalId = parisText(values, "paris.product.external_id") || listing.external_listing_id;
+    if (externalId) { const id = document.createElement("small"); id.textContent = `商品 ID ${externalId}`; identity.append(id); }
+    const channelLabels = parisChannels(values);
+    const channelText = document.createElement("small"); channelText.textContent = channelLabels.length ? channelLabels.join(" · ") : "渠道未知"; identity.append(channelText);
+    summary.append(identity, parisStatusBadge(approval, "approval", historical), parisStatusBadge(status, "status", historical));
+    const count = document.createElement("span"); count.className = "product-channel-paris-variant-count";
+    const truncated = values["paris.variant.truncated"] === 1 || values["paris.variant.truncated"] === "1" || variantCount > shownCount;
+    count.textContent = `${variantCount} 个变体${truncated ? ` · 仅展示前 ${shownCount} 个` : ""}`; summary.append(count);
+    const packageInfo = packagingInfo(listing);
+    const saleMode = document.createElement("span");
+    saleMode.className = `product-channel-sale-mode is-${packageInfo.kind}`;
+    saleMode.textContent = packageInfo.kind === "fixed_bundle"
+      ? `${packageInfo.label} · ${packageInfo.bundle?.packaging_name || "固定组合"}`
+      : packageInfo.label;
+    summary.append(saleMode);
+    if (!approval && rejectedVariants) {
+      const childRejected = document.createElement("span"); childRejected.className = "product-channel-disclosure-status is-deleted";
+      childRejected.textContent = `含被拒绝变体 ${rejectedVariants}`; summary.append(childRejected);
+    }
+    const content = document.createElement("div"); content.className = "product-channel-paris-product-content";
+    const parentIdentity = document.createElement("dl"); parentIdentity.className = "product-channel-paris-parent-facts";
+    const parentSku = parisText(values, "paris.product.seller_sku");
+    const parentSkuFact = dlItem("父商品 Seller SKU", parentSku);
+    if (parentSku) parentSkuFact.querySelector("dd")?.append(parisCopyValue(parentSku));
+    parentIdentity.append(parentSkuFact, dlItem("Family", parisText(values, "paris.product.family_name")), dlItem("类目", parisText(values, "paris.product.category_name")));
+    content.append(parentIdentity);
+    if (packageInfo.kind === "fixed_bundle") {
+      const bundle = packageInfo.bundle;
+      const components = Array.isArray(bundle.components) ? bundle.components : [];
+      const planMember = frozenPlanMember(listing, bundle);
+      const quantity = planMember?.publish_quantity;
+      const saleFacts = document.createElement("dl"); saleFacts.className = "product-channel-paris-sale-facts";
+      saleFacts.append(
+        dlItem("销售方式", `固定组合 · 每套 ${packageInfo.units} 件`),
+        dlItem("每套组成", components.map((component) => `${component.quantity} × ${component.internal_sku}`).join("；"), "fixed-bundle-card-components"),
+        dlItem("冻结售价", planMember ? `${planMember.price_clp} CLP / 套` : null),
+        dlItem("冻结套数", quantity),
+        dlItem("冻结实际占用", Number.isInteger(quantity) && Number.isInteger(packageInfo.units) ? quantity * packageInfo.units : null),
+      );
+      content.append(saleFacts);
+    }
+    const parentRejectionCount = parisCount(values, "paris.product.rejection_count");
+    if (approval?.toLowerCase() === "rejected" || parentRejectionCount) {
+      const childHasReason = Array.from({ length: shownCount }, (_, index) => parisCount(values, `paris.variant.${index}.rejection_count`) > 0).some(Boolean);
+      const missingParentReason = childHasReason
+        ? "父商品未返回单独拒绝原因，请查看下方变体。"
+        : "官方未返回拒绝原因。";
+      content.append(parisRejections(values, "paris.product", historical, missingParentReason));
+    }
+    const table = document.createElement("div"); table.className = "product-channel-paris-variants"; table.setAttribute("role", "list");
+    for (let index = 0; index < shownCount; index++) {
+      const prefix = `paris.variant.${index}`;
+      const row = document.createElement("article"); row.className = "product-channel-paris-variant"; row.setAttribute("role", "listitem");
+      const imageButton = parisPictureButton(values, `${prefix}.image`, `${prefix}.image_count`, `${prefix}.images_truncated`, historical, `变体 ${index + 1} 图片`);
+      const identity = document.createElement("div"); identity.className = "product-channel-paris-variant-identity";
+      const variantName = parisText(values, `${prefix}.name`);
+      if (variantName) { const label = document.createElement("strong"); label.textContent = variantName; identity.append(label); }
+      const color = parisText(values, `${prefix}.color`);
+      const size = parisText(values, `${prefix}.size`);
+      const attributes = document.createElement("span"); attributes.textContent = [color && `颜色 ${color}`, size && `尺码 ${size}`].filter(Boolean).join(" · ") || "颜色／尺码未知"; identity.append(attributes);
+      const skus = document.createElement("dl"); skus.className = "product-channel-paris-skus";
+      const officialSku = parisText(values, `${prefix}.official_sku`);
+      const sellerSku = parisText(values, `${prefix}.seller_sku`);
+      const officialSkuFact = dlItem("Cencosud SKU", officialSku);
+      const sellerSkuFact = dlItem("Seller SKU", sellerSku);
+      if (officialSku) officialSkuFact.querySelector("dd")?.append(parisCopyValue(officialSku));
+      if (sellerSku) sellerSkuFact.querySelector("dd")?.append(parisCopyValue(sellerSku));
+      skus.append(officialSkuFact, sellerSkuFact);
+      const stock = document.createElement("p"); stock.className = "product-channel-paris-stock";
+      const quantity = values[`${prefix}.stock`];
+      const stockText = Number.isInteger(quantity) && quantity >= 0
+        ? `${quantity} 件` : values.stock_query_status === "unavailable" ? "查询受限 · 未知" : "未知";
+      stock.textContent = `库存 ${stockText}`;
+      const states = document.createElement("div"); states.className = "product-channel-paris-variant-statuses";
+      states.append(parisStatusBadge(parisText(values, `${prefix}.approval`), "approval", historical), parisStatusBadge(parisText(values, `${prefix}.status`), "status", historical));
+      row.append(imageButton, identity, skus, stock, states);
+      const rejectionCount = parisCount(values, `${prefix}.rejection_count`);
+      if (parisText(values, `${prefix}.approval`)?.toLowerCase() === "rejected" || rejectionCount) row.append(parisRejections(values, prefix, historical));
+      table.append(row);
+    }
+    if (truncated) { const note = document.createElement("p"); note.className = "hint"; note.textContent = `商品有 ${variantCount} 个变体；当前仅展示前 ${shownCount} 个。`; content.append(note); }
+    if (values["paris.channel.truncated"] === 1 || values["paris.channel.truncated"] === "1") {
+      const note = document.createElement("p"); note.className = "hint"; note.textContent = "官方渠道列表过长，仅展示前 20 个。"; content.append(note);
+    }
+    content.append(table); details.append(summary, content); tree.append(image, details); return tree;
+  };
+  const renderParisListing = (listing, payload) => {
+    const query = payload?.query || null;
+    const historical = !isFreshListingSnapshot(listing, payload);
+    const values = snapshotValues(query);
+    const card = document.createElement("article"); card.className = "product-channel-listing product-channel-paris-listing";
+    const heading = document.createElement("h4"); heading.className = "product-channel-paris-listing-id";
+    heading.textContent = `Listing ${listing.external_listing_id || listing.listing_key}`; card.append(heading);
+    const local = document.createElement("span"); local.className = "badge badge-neutral";
+    local.textContent = lifecycleNames[listing.lifecycle_status] || `本地状态（${listing.lifecycle_status || "unknown"}）`; card.append(local);
+    const queryState = document.createElement("p");
+    queryState.className = `product-channel-query ${query?.query_status === "succeeded" && query.snapshot ? "is-success" : "is-failure"}`;
+    if (!listing.external_listing_id) queryState.textContent = "尚未发布/未关联外部 ID，未发起渠道查询。";
+    else if (payload?.error && query?.snapshot) queryState.textContent = `实时查询失败；以下为历史快照（${formatTime(query.snapshot.observed_at)}），不代表当前渠道状态。`;
+    else if (payload?.error) queryState.textContent = "实时查询失败；没有可用历史快照。";
+    else if (!query) queryState.textContent = "账号已停用或暂未查询；未发起渠道请求。";
+    else if (query.query_status === "succeeded" && query.snapshot) queryState.textContent = `实时查询成功 · ${formatTime(query.queried_at)}`;
+    else queryState.textContent = query.snapshot_is_stale
+      ? `实时查询失败 · 以下为历史快照（${formatTime(query.snapshot?.observed_at)}），不代表当前渠道状态。`
+      : "实时查询失败 · 没有可用历史快照。";
+    card.append(queryState);
+    if (query?.snapshot) card.append(renderParisProductTree(values, listing, historical));
+    if (isFreshListingSnapshot(listing, payload) && values.stock_query_status === "unavailable") {
+      const stockNotice = document.createElement("p"); stockNotice.className = "hint";
+      stockNotice.textContent = "库存暂无法查询；各变体库存未知不代表 0 件。"; card.append(stockNotice);
+    }
+    const link = makeLink(valueOf(values, ["permalink", "url", "permalink_url"]), "paris");
+    if (link) card.append(link);
+    return card;
   };
   const makeLink = (url, channel) => {
     const href = safeUrl(url, channel);
@@ -368,6 +619,7 @@ if (root) {
     row.append(identity, renderPictures(member, listing, values, historical), facts); return row;
   };
   const renderListing = (listing, payload) => {
+    if (listing.channel === "paris") return renderParisListing(listing, payload);
     const query = payload?.query || null;
     const card = document.createElement("details"); card.className = "product-channel-listing";
     const disclosureKey = `${listing.channel_account_key}/${listing.listing_key}/${listing.external_listing_id || ""}`;

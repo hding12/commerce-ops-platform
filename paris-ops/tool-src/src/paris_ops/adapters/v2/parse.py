@@ -291,9 +291,12 @@ def parse_product_view(data: Any) -> dict[str, Any]:
 
     容忍 ``{...}`` 或 ``{product: {...}}`` 嵌套；变体列表取
     ``variants``（可能位于 product 对象内）。返回：
-    ``{external_id, status, approval, channels: [...], variants: [...]}``，每个 variant 归一为
-    ``{external_id, sku, status, approval, media_count, quantity}``
-    （缺失字段为 None/0，不做默认猜测；sku 取 skuSeller/sellerSku/sku/skuId/id 首个非空）。
+    ``{external_id, name, seller_sku, status, approval, family, category,
+    images, rejection_reasons, channels, variants}``，每个 variant 归一为
+    ``{external_id, sku, official_sku, seller_sku, status, approval,
+    media_count, images, attributes, color, size, rejection_reasons, quantity}``
+    （缺失字段为 None/0，不做默认猜测；兼容字段 ``sku`` 仍优先取 seller SKU，
+    ``official_sku`` 单独保留官方 ``sku``）。
     ``channels`` 只保留官方 id/name/url；依 id 稳定去重，缺字段不推断关联。
     """
     root: dict[str, Any] = {}
@@ -330,10 +333,30 @@ def parse_product_view(data: Any) -> dict[str, Any]:
             seen_channel_ids.add(channel_id)
             channels.append({"id": channel_id, "name": name, "url": url})
 
+    family = root.get("family") if isinstance(root.get("family"), dict) else {}
+    category = root.get("category") if isinstance(root.get("category"), dict) else {}
+    product_images = _parse_product_images(root.get("medias"))
+    product_image_source = "product" if product_images else None
+    if not product_images and variants:
+        # Paris detail payload often stores the official product images on variants.
+        product_images = list(variants[0]["images"])
+        if product_images:
+            product_image_source = "first_variant"
+
     return {
         "external_id": _identity(root.get("id") or root.get("productId")),
+        "name": _token_or_none(root.get("name")),
+        "seller_sku": _token_or_none(root.get("sellerSku")),
         "status": _token_or_none(root.get("status")),
         "approval": _token_or_none(root.get("statusApproval")),
+        "family": {"name": _token_or_none(family.get("name"))},
+        "category": {
+            "id": _identity(category.get("id")) or None,
+            "name": _token_or_none(category.get("name")),
+        },
+        "images": product_images,
+        "image_source": product_image_source,
+        "rejection_reasons": _parse_rejection_reasons(root.get("rejectionReasons")),
         "channels": channels,
         "variants": variants,
     }
@@ -355,14 +378,70 @@ def _normalize_variant(entry: dict[str, Any]) -> dict[str, Any]:
     raw_quantity = entry.get("quantity", entry.get("stock"))
     if isinstance(raw_quantity, int) and not isinstance(raw_quantity, bool):
         quantity = raw_quantity
+    attributes: list[dict[str, str]] = []
+    color = None
+    size = None
+    raw_attributes = entry.get("attributes")
+    if isinstance(raw_attributes, list):
+        for attribute in raw_attributes:
+            if not isinstance(attribute, dict):
+                continue
+            name = _token_or_none(attribute.get("name"))
+            option = _token_or_none(attribute.get("optionName"))
+            if name is None or option is None:
+                continue
+            attributes.append({"name": name, "option": option})
+            normalized_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
+            if normalized_name in {"color", "colour"}:
+                color = option
+            elif normalized_name in {"talla", "size"}:
+                size = option
+
     return {
         "external_id": _identity(entry.get("id")),
+        "name": _token_or_none(entry.get("name")),
         "sku": sku,
+        "official_sku": _token_or_none(entry.get("sku")),
+        "seller_sku": _token_or_none(entry.get("skuSeller") or entry.get("sellerSku")),
         "status": _token_or_none(entry.get("status")),
         "approval": _token_or_none(entry.get("statusApproval")),
         "media_count": media_count,
+        "images": _parse_product_images(medias),
+        "attributes": attributes,
+        "color": color,
+        "size": size,
+        "rejection_reasons": _parse_rejection_reasons(entry.get("rejectionReasons")),
         "quantity": quantity,
     }
+
+
+def _parse_product_images(value: Any) -> list[str]:
+    """保留官方图片 src，按 position 排序；URL 安全校验由展示层执行。"""
+    if not isinstance(value, list):
+        return []
+    entries = [(index, item) for index, item in enumerate(value) if isinstance(item, dict)]
+    entries.sort(key=lambda pair: (
+        pair[1].get("position") if isinstance(pair[1].get("position"), int) else 2**31,
+        pair[0],
+    ))
+    return [src for _, item in entries if (src := _identity(item.get("src")))]
+
+
+def _parse_rejection_reasons(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        reason: dict[str, str] = {}
+        for source, target in (("code", "code"), ("message", "message"), ("variantSku", "variant_sku")):
+            normalized = _token_or_none(item.get(source))
+            if normalized:
+                reason[target] = normalized
+        if reason:
+            result.append(reason)
+    return result
 
 
 def _token_or_none(value: Any) -> str | None:

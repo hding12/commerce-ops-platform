@@ -102,3 +102,47 @@
 .product-channel-moderation-evidence ul { margin: 4px 0; padding-left: 20px; }
 .product-channel-moderation-meta-list { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .product-channel-moderation-meta-list .product-channel-fact { min-width: 80px; }
+.product-channel-paris-listing { display: grid; gap: 6px; }
+.product-channel-paris-listing > .badge { justify-self: start; }
+.product-channel-paris-listing-id { margin: 0; font-size: .82em; color: var(--muted); overflow-wrap: anywhere; }
+.product-channel-paris-tree { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; align-items: start; min-width: 0; }
+.product-channel-paris-picture { align-self: start; flex-direction: column; align-items: flex-start; min-width: 0; width: 84px; max-width: 84px; padding: 5px; }
+.product-channel-paris-picture .product-channel-thumbnails { display: block; width: 68px; height: 68px; }
+.product-channel-paris-picture .product-channel-thumbnails img { display: block; width: 68px; height: 68px; object-fit: contain; }
+.product-channel-paris-product { min-width: 0; border: 1px solid var(--border); border-radius: 6px; padding: 8px; background: var(--surface); }
+.product-channel-paris-product-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; cursor: pointer; list-style: none; min-width: 0; }
+.product-channel-paris-product-summary::-webkit-details-marker { display: none; }
+.product-channel-paris-product-summary::before { content: ""; flex: 0 0 auto; width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent; border-left: 6px solid currentColor; transition: transform .12s ease; }
+.product-channel-paris-product[open] > .product-channel-paris-product-summary::before { transform: rotate(90deg); }
+.product-channel-paris-product-summary:focus-visible { outline: 3px solid rgba(15, 118, 110, .28); outline-offset: 3px; border-radius: 4px; }
+.product-channel-paris-product-identity { display: grid; gap: 2px; flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.product-channel-paris-product-identity small, .product-channel-paris-variant-identity span { color: var(--muted); font-size: .82em; }
+.product-channel-paris-variant-count { color: var(--muted); font-size: .82em; }
+.product-channel-paris-product.has-rejection, .product-channel-paris-tree.has-rejection .product-channel-paris-product { border-color: #b91c1c; }
+.product-channel-paris-product.has-rejection > .product-channel-paris-product-summary, .product-channel-paris-tree.has-rejection .product-channel-paris-product-summary { color: #991b1b; }
+.product-channel-paris-product-content { padding-top: 8px; min-width: 0; }
+.product-channel-paris-parent-facts, .product-channel-paris-skus { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 6px 0 10px; }
+.product-channel-paris-sale-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 6px 0 10px; }
+.product-channel-paris-parent-facts .product-channel-fact, .product-channel-paris-skus .product-channel-fact, .product-channel-paris-sale-facts .product-channel-fact { display: grid; grid-template-columns: 1fr; }
+.product-channel-paris-variants { display: grid; gap: 8px; min-width: 0; }
+.product-channel-paris-variant { display: grid; grid-template-columns: auto minmax(120px, 1fr) minmax(190px, 1.2fr) auto minmax(150px, 1fr); gap: 8px 12px; align-items: center; border-top: 1px dashed var(--border); padding: 10px 0; min-width: 0; }
+.product-channel-paris-variant-identity { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.product-channel-paris-stock { margin: 0; font-size: .84em; overflow-wrap: anywhere; }
+.product-channel-paris-variant-statuses { display: flex; flex-wrap: wrap; gap: 4px; }
+.product-channel-paris-rejections { grid-column: 1 / -1; padding: 7px 9px; border-left: 3px solid #b45309; background: rgba(180, 83, 9, .055); overflow-wrap: anywhere; }
+.product-channel-paris-rejections > strong { color: #92400e; }
+.product-channel-paris-rejections p { margin: 4px 0 0; }
+.product-channel-paris-no-rejection { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: .84em; }
+.product-channel-copy { margin-left: 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); padding: 2px 6px; cursor: pointer; font-size: .78em; }
+.product-channel-copy:focus-visible { outline: 3px solid rgba(15, 118, 110, .28); outline-offset: 2px; }
+@media (max-width: 900px) {
+  .product-channel-paris-variant { grid-template-columns: auto minmax(0, 1fr); }
+  .product-channel-paris-skus, .product-channel-paris-stock, .product-channel-paris-variant-statuses { grid-column: 2; }
+}
+@media (max-width: 560px) {
+  .product-channel-paris-tree { grid-template-columns: 1fr; }
+  .product-channel-paris-picture { flex-direction: row; align-items: center; width: auto; max-width: 100%; }
+  .product-channel-paris-variant { grid-template-columns: 1fr; }
+  .product-channel-paris-variant > * { grid-column: 1; }
+  .product-channel-paris-picture .product-channel-thumbnails img { width: 54px; height: 54px; }
+}

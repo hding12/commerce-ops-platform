@@ -1460,6 +1460,91 @@ def test_read_listing_keeps_product_status_when_stock_probe_is_forbidden():
     assert "stock_units" not in values
 
 
+def test_read_listing_projects_paris_parent_and_variant_tree_without_fabricating_stock():
+    public = FakePublic()
+    product = {
+        "id": "DEMO-PARIS-PRODUCT-1",
+        "name": "Chal sintético de prueba",
+        "sellerSku": "DEMO-PARENT-SELLER-SKU",
+        "statusApproval": "rejected",
+        "status": "DISABLED",
+        "family": {"name": "Accesorios"},
+        "category": {"id": "cat-synthetic", "name": "Chales"},
+        "channels": [
+            {"id": "channel-paris", "name": "Marketplace", "url": "https://paris.cl/item"},
+            {"id": "channel-easy", "name": "Marketplace_Easy", "url": "https://paris.cl/easy"},
+        ],
+        "rejectionReasons": [],
+        "variants": [
+            {
+                "id": "variant-uuid-1", "name": "Rojo talla única", "sku": "DEMO-OFFICIAL-SKU-1",
+                "skuSeller": "DEMO-SELLER-ROJO-OS", "status": "DISABLED",
+                "statusApproval": "rejected", "medias": [
+                    {"position": 2, "src": "https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/2.jpg"},
+                    {"position": 1, "src": "https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/1.jpg"},
+                ],
+                "attributes": [
+                    {"name": "Color", "optionName": "Rojo", "value": "uuid-color"},
+                    {"name": "Talla", "optionName": "Talla Única", "value": "uuid-size"},
+                ],
+                "rejectionReasons": [{"code": "AMR_medias_MIN_2", "message": "Se requieren al menos 2 medias", "variantSku": "DEMO-OFFICIAL-SKU-1"}],
+            },
+            {
+                "id": "variant-uuid-2", "name": "Azul talla única", "sku": "DEMO-OFFICIAL-SKU-2",
+                "skuSeller": "DEMO-SELLER-AZUL-OS", "status": "ENABLED",
+                "statusApproval": "approved", "medias": [], "attributes": [
+                    {"name": "Color", "optionName": "Azul", "value": "uuid-blue"},
+                ],
+            },
+        ],
+    }
+    public.enqueue("get_product", _ok(product))
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 2), _http(403))
+
+    result = make_adapter(public).read_listing(make_account(), make_listing(external_id="DEMO-PARIS-PRODUCT-1"))
+
+    values = dict(result.values)
+    assert values["paris.product.name"] == "Chal sintético de prueba"
+    assert values["paris.product.seller_sku"] == "DEMO-PARENT-SELLER-SKU"
+    assert values["paris.product.approval"] == "rejected"
+    assert values["paris.product.status"] == "DISABLED"
+    assert values["paris.channel.0.name"] == "Marketplace"
+    assert values["paris.channel.1.name"] == "Marketplace_Easy"
+    assert values["paris.variant.count"] == 2
+    assert values["paris.variant.0.official_sku"] == "DEMO-OFFICIAL-SKU-1"
+    assert values["paris.variant.0.seller_sku"] == "DEMO-SELLER-ROJO-OS"
+    assert values["paris.variant.0.color"] == "Rojo"
+    assert values["paris.variant.0.size"] == "Talla Única"
+    assert values["paris.variant.0.image.0.url"].endswith("/1.jpg")
+    assert values["paris.variant.0.rejection.0.code"] == "AMR_medias_MIN_2"
+    assert values["paris.variant.1.approval"] == "approved"
+    assert values["paris.variant.1.status"] == "ENABLED"
+    assert values["stock_query_status"] == "unavailable"
+    assert values["stock_query_error_code"] == "http_403"
+    assert "paris.variant.0.stock" not in values and "paris.variant.1.stock" not in values
+    assert "stock_units" not in values
+
+
+def test_parse_product_view_falls_back_to_first_variant_image_and_uses_attribute_labels():
+    view = parse_product_view({
+        "variants": [{
+            "id": "variant-uuid", "sku": "OFFICIAL-1", "skuSeller": "SELLER-1",
+            "medias": [{"position": 1, "src": "https://cdn.example.test/one.jpg"}],
+            "attributes": [
+                {"name": "Color", "optionName": "Rojo", "value": "color-uuid"},
+                {"name": "Talla", "optionName": "Única", "value": "size-uuid"},
+            ],
+        }],
+    })
+
+    assert view["image_source"] == "first_variant"
+    assert view["images"] == ["https://cdn.example.test/one.jpg"]
+    assert view["variants"][0]["official_sku"] == "OFFICIAL-1"
+    assert view["variants"][0]["seller_sku"] == "SELLER-1"
+    assert view["variants"][0]["color"] == "Rojo"
+    assert view["variants"][0]["size"] == "Única"
+
+
 def test_sync_status_still_fails_when_stock_probe_is_forbidden():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))

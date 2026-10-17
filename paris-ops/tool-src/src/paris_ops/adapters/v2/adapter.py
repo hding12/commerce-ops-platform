@@ -1498,6 +1498,7 @@ class ParisV2Adapter:
         values["locked_variants"] = locked
         if detail:
             values["media_slots"] = sum(variant["media_count"] for variant in variants)
+            self._project_paris_detail_values(values, view)
         # 逐 SKU 库存可见性（只读观测；传播中/不存在 → 不可见，不是失败）
         stock_visible, stock_visible_skus, stock_units, stock_error_code = self._observe_stock(
             listing, view, tolerate_failures=detail
@@ -1516,6 +1517,92 @@ class ParisV2Adapter:
             observed_at=utc_now(),
             values=values,
         )
+
+    @staticmethod
+    def _project_paris_detail_values(values: dict[str, Any], view: Mapping[str, Any]) -> None:
+        """把 Paris 商品读回投影为可持久化的 flat scalar snapshot keys。"""
+        product = (
+            ("external_id", view.get("external_id")),
+            ("name", view.get("name")),
+            ("seller_sku", view.get("seller_sku")),
+            ("status", view.get("status")),
+            ("approval", view.get("approval")),
+            ("family_name", (view.get("family") or {}).get("name")),
+            ("category_id", (view.get("category") or {}).get("id")),
+            ("category_name", (view.get("category") or {}).get("name")),
+        )
+        for key, value in product:
+            if isinstance(value, str) and value.strip():
+                values[f"paris.product.{key}"] = value.strip()
+
+        product_images = view.get("images") if isinstance(view.get("images"), list) else []
+        values["paris.product.image_count"] = len(product_images)
+        image_source = view.get("image_source")
+        if isinstance(image_source, str):
+            values["paris.product.image_source"] = image_source
+        for index, url in enumerate(product_images[:20]):
+            if isinstance(url, str) and url.strip():
+                values[f"paris.product.image.{index}.url"] = url.strip()
+        if len(product_images) > 20:
+            values["paris.product.images_truncated"] = 1
+
+        channels = view.get("channels") if isinstance(view.get("channels"), list) else []
+        values["paris.channel.count"] = len(channels)
+        if len(channels) > 20:
+            values["paris.channel.truncated"] = 1
+        for index, channel in enumerate(channels[:20]):
+            if not isinstance(channel, Mapping):
+                continue
+            for field in ("id", "name", "url"):
+                value = channel.get(field)
+                if isinstance(value, str) and value.strip():
+                    values[f"paris.channel.{index}.{field}"] = value.strip()
+
+        product_reasons = view.get("rejection_reasons") if isinstance(view.get("rejection_reasons"), list) else []
+        values["paris.product.rejection_count"] = len(product_reasons)
+        if len(product_reasons) > 20:
+            values["paris.product.rejections_truncated"] = 1
+        for index, reason in enumerate(product_reasons[:20]):
+            if not isinstance(reason, Mapping):
+                continue
+            for field in ("code", "message"):
+                value = reason.get(field)
+                if isinstance(value, str) and value.strip():
+                    values[f"paris.product.rejection.{index}.{field}"] = value.strip()
+
+        variants = view.get("variants") if isinstance(view.get("variants"), list) else []
+        values["paris.variant.count"] = len(variants)
+        if len(variants) > 100:
+            values["paris.variant.truncated"] = 1
+        for index, variant in enumerate(variants[:100]):
+            if not isinstance(variant, Mapping):
+                continue
+            prefix = f"paris.variant.{index}"
+            for field in (
+                "external_id", "name", "official_sku", "seller_sku", "status",
+                "approval", "color", "size",
+            ):
+                value = variant.get(field)
+                if isinstance(value, str) and value.strip():
+                    values[f"{prefix}.{field}"] = value.strip()
+            images = variant.get("images") if isinstance(variant.get("images"), list) else []
+            values[f"{prefix}.image_count"] = len(images)
+            for image_index, url in enumerate(images[:20]):
+                if isinstance(url, str) and url.strip():
+                    values[f"{prefix}.image.{image_index}.url"] = url.strip()
+            if len(images) > 20:
+                values[f"{prefix}.images_truncated"] = 1
+            reasons = variant.get("rejection_reasons") if isinstance(variant.get("rejection_reasons"), list) else []
+            values[f"{prefix}.rejection_count"] = len(reasons)
+            if len(reasons) > 20:
+                values[f"{prefix}.rejections_truncated"] = 1
+            for reason_index, reason in enumerate(reasons[:20]):
+                if not isinstance(reason, Mapping):
+                    continue
+                for field in ("code", "message", "variant_sku"):
+                    value = reason.get(field)
+                    if isinstance(value, str) and value.strip():
+                        values[f"{prefix}.rejection.{reason_index}.{field}"] = value.strip()
 
     def _observe_stock(
         self, listing: ChannelListing, view: Mapping[str, Any], *, tolerate_failures: bool = False

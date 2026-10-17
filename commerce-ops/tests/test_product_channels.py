@@ -220,6 +220,22 @@ const ml={listing_key:"ml-1",channel:"mercado_libre",channel_account_key:"ml",pr
 const uniform={...ml,listing_key:"ml-uniform",external_listing_id:"EXT-UNIFORM",listing_mode:"one_listing_per_sku",members:[{member_key:"uniform-1",internal_sku:"SKU-C",variant_key:"verde",seller_sku:"SELLER-C"}],frozen_plan_members:[{internal_sku:"SKU-C",variant_key:"verde",units_per_sale:3,price_clp:29990,publish_quantity:5}]};
 const deleted={...ml,listing_key:"ml-deleted",external_listing_id:"EXT-DELETED",lifecycle_status:"external_deleted",members:[{member_key:"single-old",internal_sku:"SKU-D",variant_key:"negro",seller_sku:"SELLER-D"}],frozen_plan_members:[{internal_sku:"SKU-D",variant_key:"negro",units_per_sale:1,price_clp:12990,publish_quantity:2}]};
 const paris={...ml,listing_key:"paris-1",channel:"paris",channel_account_key:"paris",external_listing_id:"EXT-PARIS",members:[{member_key:"bundle-1",internal_sku:null,variant_key:null,sale_identity:"id-v7",seller_sku:"id-v7",packaging_kind:"fixed_bundle",packaging_name:"Kit mixto",components:[{internal_sku:"SKU-A",quantity:2},{internal_sku:"SKU-B",quantity:1}]}],frozen_plan_members:[{internal_sku:null,variant_key:null,sale_identity:"id-v7",packaging_kind:"fixed_bundle",packaging_name:"Kit mixto",components:[{internal_sku:"SKU-A",quantity:2},{internal_sku:"SKU-B",quantity:1}],units_per_sale:3,price_clp:19990,publish_quantity:4}]};
+const parisValues={
+  "paris.product.external_id":"EXT-PARIS", "paris.product.name":"Chal sintético", "paris.product.seller_sku":"DEMO-PARENT-SELLER-SKU",
+  "paris.product.approval":"rejected", "paris.product.status":"DISABLED", "paris.product.image_count":1,
+  "paris.product.image.0.url":"https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/parent.jpg",
+  "paris.product.rejection_count":0, "paris.channel.count":2, "paris.channel.0.name":"Marketplace", "paris.channel.1.name":"Marketplace_Easy",
+  "paris.variant.count":2, "paris.variant.0.name":"Rojo talla única", "paris.variant.0.official_sku":"DEMO-OFFICIAL-SKU-1",
+  "paris.variant.0.seller_sku":"DEMO-SELLER-ROJO-OS", "paris.variant.0.color":"Rojo", "paris.variant.0.size":"Talla Única",
+  "paris.variant.0.status":"DISABLED", "paris.variant.0.approval":"rejected", "paris.variant.0.image_count":1,
+  "paris.variant.0.image.0.url":"https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/variant.jpg",
+  "paris.variant.0.rejection_count":1, "paris.variant.0.rejection.0.code":"AMR_medias_MIN_2",
+  "paris.variant.0.rejection.0.message":"Se requieren al menos 2 medias", "paris.variant.1.name":"Azul talla única",
+  "paris.variant.1.official_sku":"DEMO-OFFICIAL-SKU-2", "paris.variant.1.seller_sku":"DEMO-SELLER-AZUL-OS",
+  "paris.variant.1.color":"Azul", "paris.variant.1.status":"ENABLED", "paris.variant.1.approval":"approved",
+  "paris.variant.1.image_count":1, "paris.variant.1.image.0.url":"https://attacker.example/variant.jpg", "paris.variant.1.rejection_count":0,
+  stock_query_status:"unavailable", stock_query_error_code:"http_403"
+};
 const allListings=[ml,uniform,deleted,paris];
 let listingCalls=[]; let requestOptions=[]; let failNext=false; let malformedNext=false; let delayedMlResolve;
 let delayMlResponse=false;
@@ -231,7 +247,7 @@ globalThis.fetch=async (url, options={})=>{
   if (url.includes("ml-1") && delayMlResponse) { delayMlResponse=false; return new Promise((resolve)=>{ delayedMlResolve=resolve; }); }
   const row=allListings.find((item)=>url.includes(item.listing_key)) || ml;
   if (malformedNext) { malformedNext=false; return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",snapshot:null}}})}; }
-  return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:row.channel==="mercado_libre"?{channel_status:"under_review",sub_status:"forbidden",available_quantity:2,price:15990,currency_id:"CLP",sold_quantity:3,"moderation.query_status":"succeeded","moderation.observed_at":"2026-10-08T02:14:00Z","moderation.is_stale":0,"moderation.count":2,"moderation.0.code":"BRAND_NOT_AUTHORIZED","moderation.0.reason":"The seller is not authorized to sell this brand.","moderation.0.remedy":"Submit authorization.","moderation.0.evidence_count":1,"moderation.0.evidence.0.section":"brand","moderation.0.evidence.0.text":"<img src=x onerror=alert(1)>","moderation.1.code":"WRONG_CATEGORY","moderation.1.reason":"The item is in the wrong category.","moderation.1.evidence_count":1,"moderation.1.evidence.0.section":"category_id","moderation.1.evidence.0.text":"category differs",picture_ids:"PIC-GENERIC",pictures_count:1,"picture.PIC-GENERIC.url":"https://http2.mlstatic.com/D_NQ_NP_123-A.webp","variation.VAR-A.picture_ids":"PIC-A1,PIC-A2","variation.VAR-A.pictures_count":2,"picture.PIC-A1.url":"https://http2.mlstatic.com/D_NQ_NP_456-A.webp","picture.PIC-A2.url":"https://mlstatic.com/D_NQ_NP_789-A.webp","variation.VAR-A.price":14990,"variation.VAR-A.currency_id":"CLP","variation.VAR-A.available_quantity":0,"variation.VAR-A.sold_quantity":1,"variation.VAR-B.picture_ids":"PIC-B1","variation.VAR-B.pictures_count":1,"picture.PIC-B1.url":"https://img.mlstatic.com.evil.example/D_NQ_NP_654-B.webp","variation.VAR-B.price":16990,"variation.VAR-B.currency_id":"CLP","variation.VAR-B.available_quantity":4,"variation.VAR-B.sold_quantity":2}: {channel_status:"active",available_quantity:2}}}}})};
+  return {ok:true,json:async()=>({data:{listing:row,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:row.channel==="mercado_libre"?{channel_status:"under_review",sub_status:"forbidden",available_quantity:2,price:15990,currency_id:"CLP",sold_quantity:3,"moderation.query_status":"succeeded","moderation.observed_at":"2026-10-08T02:14:00Z","moderation.is_stale":0,"moderation.count":2,"moderation.0.code":"BRAND_NOT_AUTHORIZED","moderation.0.reason":"The seller is not authorized to sell this brand.","moderation.0.remedy":"Submit authorization.","moderation.0.evidence_count":1,"moderation.0.evidence.0.section":"brand","moderation.0.evidence.0.text":"<img src=x onerror=alert(1)>","moderation.1.code":"WRONG_CATEGORY","moderation.1.reason":"The item is in the wrong category.","moderation.1.evidence_count":1,"moderation.1.evidence.0.section":"category_id","moderation.1.evidence.0.text":"category differs",picture_ids:"PIC-GENERIC",pictures_count:1,"picture.PIC-GENERIC.url":"https://http2.mlstatic.com/D_NQ_NP_123-A.webp","variation.VAR-A.picture_ids":"PIC-A1,PIC-A2","variation.VAR-A.pictures_count":2,"picture.PIC-A1.url":"https://http2.mlstatic.com/D_NQ_NP_456-A.webp","picture.PIC-A2.url":"https://mlstatic.com/D_NQ_NP_789-A.webp","variation.VAR-A.price":14990,"variation.VAR-A.currency_id":"CLP","variation.VAR-A.available_quantity":0,"variation.VAR-A.sold_quantity":1,"variation.VAR-B.picture_ids":"PIC-B1","variation.VAR-B.pictures_count":1,"picture.PIC-B1.url":"https://img.mlstatic.com.evil.example/D_NQ_NP_654-B.webp","variation.VAR-B.price":16990,"variation.VAR-B.currency_id":"CLP","variation.VAR-B.available_quantity":4,"variation.VAR-B.sold_quantity":2}: parisValues}}}})};
 };
 await import("./product_channels.mjs"); await new Promise((r)=>setTimeout(r,10));
 assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,3); assert.ok(listingCalls.some((url)=>url.includes("ml-1")));
@@ -275,6 +291,17 @@ delayMlResponse=true; tabs.querySelector('[data-channel="mercado_libre"]').dispa
 tabs.querySelector('[data-channel="paris"]').dispatch("click"); await new Promise((r)=>setTimeout(r,10));
 assert.equal(listingCalls.filter((u)=>u.includes("/listings/")).length,8); assert.ok(listingCalls.at(-1).includes("paris-1"));
 assert.match(results.textContent,/EXT-PARIS/); assert.doesNotMatch(results.textContent,/EXT-ML/);
+assert.match(results.textContent,/Chal sintético/); assert.match(results.textContent,/固定组合 · Pack de 3 unidades/);
+assert.match(results.textContent,/审核未通过/); assert.match(results.textContent,/未启用/);
+assert.match(results.textContent,/父商品未返回单独拒绝原因，请查看下方变体/); assert.match(results.textContent,/AMR_medias_MIN_2 · Se requieren al menos 2 medias/);
+assert.match(results.textContent,/DEMO-OFFICIAL-SKU-1/); assert.match(results.textContent,/DEMO-SELLER-ROJO-OS/);
+assert.match(results.textContent,/颜色 Rojo · 尺码 Talla Única/); assert.match(results.textContent,/库存 查询受限 · 未知/);
+assert.doesNotMatch(results.textContent,/库存 0 件/); assert.doesNotMatch(results.textContent,/官方未返回拒绝原因/);
+assert.doesNotMatch(results.textContent,/快照未返回 Family ID|审核查询失败/);
+assert.equal(results.querySelectorAll('.product-channel-paris-picture').filter((button)=>button.querySelector('img')).length,2);
+const parisGalleryButton=results.querySelector('.product-channel-paris-picture'); parisGalleryButton.dispatch('click');
+const parisGallery=results.querySelector('.product-channel-gallery'); assert.ok(parisGallery); const parisGalleryImages=parisGallery.querySelectorAll("img"); assert.equal(parisGalleryImages.length,1); assert.equal(parisGalleryImages[0].src,"https://cl-cenco-pim-static.ecomm.cencosud.com/prd-cl/product-medias/parent.jpg");
+
 delayedMlResolve({ok:true,json:async()=>({data:{listing:ml,query:{query_status:"succeeded",queried_at:"2026-01-01T00:00:00Z",snapshot_is_stale:false,snapshot:{observed_at:"2026-01-01T00:00:00Z",values:{channel_status:"active",available_quantity:99}}}}})});
 await new Promise((r)=>setTimeout(r,10));
 assert.match(results.textContent,/EXT-PARIS/); assert.doesNotMatch(results.textContent,/EXT-ML/);
