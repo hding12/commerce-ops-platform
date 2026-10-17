@@ -24,6 +24,7 @@ duck typing 读取，结果 DTO、``ChannelError``、``UncertainReason`` 与脱�
 from __future__ import annotations
 
 import http.client
+import re
 import socket
 import time as _time
 import urllib.error
@@ -333,6 +334,11 @@ class ParisV2Adapter:
         sku_keys = self._business_error_skus(result)
         sku_hits = sorted(set(sku_keys) & set(member_skus))
 
+        # The public API documents structured validation errors for product
+        # creation. Preserve only bounded, allow-listed identifiers; raw
+        # messages may contain request or account data and are never echoed.
+        diagnostic = self._safe_validation_diagnostic(result, member_skus)
+
         if status_code in (401, 403):
             self._raise_kind(ChannelFailureKind.AUTHENTICATION, "authentication", status_code)
         if status_code == 429:
@@ -346,12 +352,77 @@ class ParisV2Adapter:
             details["http_status"] = int(status_code)
         if sku_hits:
             details["affected_skus"] = sku_hits
+        details.update(diagnostic)
         raise _raise_channel(
             kind=kind,
             message=_MSG[kind.value],
             code=code,
             details=details,
         )
+
+    @staticmethod
+    def _safe_validation_diagnostic(
+        result: ApiResult, member_skus: Sequence[str]
+    ) -> dict[str, Any]:
+        """Project documented Paris validation errors to safe bounded details."""
+        data = result.data
+        if not isinstance(data, Mapping):
+            return {}
+        raw_errors = data.get("error")
+        if not isinstance(raw_errors, (list, Mapping)):
+            raw_errors = data.get("errors")
+        root_message = data.get("message")
+        fields: list[str] = []
+        if isinstance(raw_errors, Mapping):
+            fields = [key for key, value in raw_errors.items()
+                      if isinstance(key, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", key)
+                      and isinstance(value, (str, list))][:8]
+            raw_errors = [{"type": key, "message": value if isinstance(value, str) else "; ".join(x for x in value if isinstance(x, str)) if isinstance(value, list) else ""}
+                          for key, value in raw_errors.items() if isinstance(key, str)][:8]
+        if not isinstance(raw_errors, list):
+            raw_errors = []
+        allowed_skus = set(member_skus)
+        projected: list[dict[str, str]] = []
+        for item in raw_errors[:8]:
+            if not isinstance(item, Mapping):
+                continue
+            sku = item.get("skuSeller")
+            error_type = item.get("type")
+            if isinstance(sku, str) and sku not in allowed_skus:
+                continue
+            entry: dict[str, str] = {}
+            if isinstance(sku, str) and sku in allowed_skus:
+                entry["sku_seller"] = sku[:128]
+            if isinstance(error_type, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", error_type):
+                entry["type"] = error_type
+            safe_message = ParisV2Adapter._sanitize_validation_message(item.get("message"))
+            if safe_message:
+                entry["message"] = safe_message
+            if entry:
+                projected.append(entry)
+        detail: dict[str, Any] = {}
+        if fields:
+            detail["validation_fields"] = fields
+        if projected:
+            detail["validation_errors"] = projected[:8]
+        if isinstance(root_message, list):
+            root_message = "; ".join(item for item in root_message if isinstance(item, str))
+        safe_root_message = ParisV2Adapter._sanitize_validation_message(root_message)
+        if safe_root_message:
+            detail["validation_message"] = safe_root_message
+        return detail
+
+    @staticmethod
+    def _sanitize_validation_message(value: object) -> str | None:
+        """Bound documented human-readable errors while removing common secrets."""
+        if not isinstance(value, str):
+            return None
+        message = " ".join("".join(char if char >= " " and char != "\x7f" else " " for char in value).split())
+        message = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", message)
+        message = re.sub(r"(?i)\b(token|secret|password|credential|api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", message)
+        message = re.sub(r"https?://\S+", "[url]", message, flags=re.IGNORECASE)
+        message = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", "[redacted]", message)
+        return message[:240] or None
 
     @staticmethod
     def _raise_kind(kind: ChannelFailureKind, key: str, status_code: int) -> None:
@@ -1049,6 +1120,8 @@ class ParisV2Adapter:
                 code="invalid_payload_shape",
             )
         member_skus = self._member_skus(listing)
+        product_seller_sku = doc.get("product", {}).get("sellerSku")
+        diagnostic_skus = (*member_skus, product_seller_sku) if isinstance(product_seller_sku, str) else member_skus
         result = self._call(
             lambda: self._public().create_product(doc),
             method="POST",
@@ -1056,7 +1129,7 @@ class ParisV2Adapter:
             request_headers={"content-type": "application/json"},
             request_body=payload.payload_bytes,
         )
-        self._channel_failure(result, member_skus=member_skus, not_found_allowed=False)
+        self._channel_failure(result, member_skus=diagnostic_skus, not_found_allowed=False)
         data = result.data if isinstance(result.data, dict) else {}
         external_listing_id = extract_product_external_id(data)
         if not external_listing_id:
@@ -1449,6 +1522,70 @@ class ParisV2Adapter:
         附加库存探针的明确渠道错误单独报告为 unavailable，不覆盖商品审核状态。
         """
         return self._observe_listing(account, listing, detail=True)
+
+    def search_products_by_seller_sku(self, seller_sku: str) -> Mapping[str, Any]:
+        """Bounded read-only REF_ID search; a miss is not proof of absence."""
+        if not isinstance(seller_sku, str) or not seller_sku or len(seller_sku) > 128:
+            raise InvalidArgumentError("seller SKU is invalid")
+        limit = 100
+        offset = 0
+        total: int | None = None
+        products: list[Mapping[str, Any]] = []
+        complete = False
+        for _ in range(20):
+            result = self._call(
+                lambda offset=offset: self._public().search_products({
+                    "identifier": seller_sku,
+                    "typeFilter": "REF_ID",
+                    "limit": str(limit),
+                    "offset": str(offset),
+                }),
+                method="GET",
+                path="/v2/products/search",
+            )
+            self._channel_failure(result)
+            body = result.data
+            if not isinstance(body, Mapping):
+                break
+            rows = body.get("results")
+            page_total, page_offset, page_limit = body.get("total"), body.get("offset"), body.get("limit")
+            if (not isinstance(rows, list) or isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0
+                    or isinstance(page_offset, bool) or not isinstance(page_offset, int)
+                    or isinstance(page_limit, bool) or not isinstance(page_limit, int)
+                    or page_offset != offset or page_limit <= 0 or len(rows) > page_limit
+                    or any(not isinstance(row, Mapping) for row in rows)):
+                break
+            if total is None:
+                total = page_total
+            elif total != page_total:
+                break
+            for row in rows:
+                if isinstance(row, Mapping):
+                    variants = row.get("variants")
+                    matched_variants = []
+                    if isinstance(variants, list):
+                        for variant in variants:
+                            if isinstance(variant, Mapping) and variant.get("skuSeller") == seller_sku:
+                                matched_variants.append({
+                                    key: variant.get(key) for key in
+                                    ("id", "sku", "skuSeller", "status", "statusApproval", "rejectionReasons")
+                                    if key in variant and (isinstance(variant.get(key), (str, int, bool)) or variant.get(key) is None)
+                                })
+                    parent_match = row.get("sellerSku") == seller_sku
+                    if parent_match or matched_variants:
+                        products.append({
+                            key: row.get(key) for key in
+                            ("id", "sellerSku", "name", "status", "statusApproval")
+                            if key in row and (isinstance(row.get(key), (str, int, bool)) or row.get(key) is None)
+                        } | {"matched_parent_sku": parent_match, "matched_variants": matched_variants})
+            if offset + len(rows) >= total:
+                complete = True
+                break
+            if not rows:
+                break
+            offset += len(rows)
+        return {"seller_sku": seller_sku, "products": products[:20],
+                "matches_truncated": len(products) > 20, "query_complete": complete}
 
     def _observe_listing(
         self, account: ChannelAccount, listing: ChannelListing, *, detail: bool

@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+from paris_ops.adapters.v2.adapter import ParisV2Adapter
+from paris_ops.adapters.v2.errors import ParisChannelFailure
+from paris_ops.adapters.v2.session import ParisSession
+from paris_ops.clients.http import ApiResult
+
+
+class _Public:
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls = []
+
+    def search_products(self, params):
+        self.calls.append(dict(params))
+        return self.pages.pop(0)
+
+
+def _ok(body):
+    return ApiResult(success=True, status_code=200, data=body)
+
+
+def test_ref_id_search_checks_parent_and_variant_and_reports_pagination_complete():
+    public = _Public([
+        _ok({"total": 2, "offset": 0, "limit": 1, "results": [
+            {"id": "p1", "sellerSku": "PARENT-1", "name": "Name", "variants": []},
+        ]}),
+        _ok({"total": 2, "offset": 1, "limit": 1, "results": [
+            {"id": "p2", "sellerSku": "PARENT-2", "variants": [
+                {"id": "v2", "sku": "market-2", "skuSeller": "TARGET-2", "statusApproval": "pending"},
+                {"id": "v3", "sku": "market-3", "skuSeller": "OTHER", "statusApproval": "approved"},
+            ]},
+        ]}),
+    ])
+    result = ParisV2Adapter(ParisSession(public=public)).search_products_by_seller_sku("TARGET-2")
+    assert [call["typeFilter"] for call in public.calls] == ["REF_ID", "REF_ID"]
+    assert [call["identifier"] for call in public.calls] == ["TARGET-2", "TARGET-2"]
+    assert result["query_complete"] is True
+    assert result["products"] == [{
+        "id": "p2", "sellerSku": "PARENT-2", "matched_parent_sku": False,
+        "matched_variants": [{"id": "v2", "sku": "market-2", "skuSeller": "TARGET-2",
+                              "statusApproval": "pending"}],
+    }]
+
+
+def test_http_400_projects_bounded_sanitized_structured_error():
+    adapter = ParisV2Adapter(ParisSession(public=_Public([])))
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"error": [
+                {"skuSeller": "TARGET-2", "type": "ValidationError", "message": "Campo inválido; Bearer abcdefghijklmnopqrstuvwxyz123456; secret=hidden https://example.test/path?q=private"},
+                {"skuSeller": "UNRELATED", "type": "Other", "message": "leak this"},
+            ]}),
+            member_skus=("TARGET-2",),
+        )
+    except ParisChannelFailure as exc:
+        public = exc.to_public()
+    else:
+        raise AssertionError("expected categorized Paris failure")
+    assert public["code"] == "http_400"
+    projected = public["details"]["validation_errors"][0]
+    assert projected["sku_seller"] == "TARGET-2"
+    assert projected["type"] == "ValidationError"
+    assert "Campo inválido" in projected["message"]
+    assert "hidden" not in repr(public) and "q=private" not in repr(public)
+    assert "abcdefghijklmnopqrstuvwxyz123456" not in repr(public)
