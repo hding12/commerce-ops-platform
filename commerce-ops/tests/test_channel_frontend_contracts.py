@@ -296,6 +296,7 @@ def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> 
     restore = src[src.index("function restorePlanProgress"):src.index("async function refreshPlanProgress")]
     assert "latestProgressJob(jobs)" in restore
     assert "rows.push({ job: latestProgressJob(jobs), submission: sub" in restore
+    assert "refreshJobOnce({ delay: 4000 })" in restore
     polling = src[src.index("function refreshJobOnce"):src.index("function trackJob")]
     assert "refreshPlanProgress({ manual: false, focus: false })" in polling
     assert "CHANNEL_API.job(" not in polling
@@ -316,6 +317,10 @@ def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> 
     assert "描述补写（${descriptionTotal} 项）" in src
     assert "商品创建成功 · ${countBy.pending}" in src
     assert "商品创建成功不代表描述补写也已完成" in src
+    confirm = src[src.index("async function runConfirm"):src.index("//: 确认成功后锁定向导导航")]
+    assert "await refreshPlanProgress({ manual: true, focus: false })" in confirm
+    assert "data.submissions" not in confirm
+    assert "confirmedPlan.members[index]" not in confirm
     assert 'id="plan-job-description-summary"' in (Path(__file__).resolve().parents[1]
         / "src/commerce_ops/web/templates/listing_plan.html").read_text(encoding="utf-8")
 
@@ -360,6 +365,12 @@ line=m.trackedJobStatusLine(rows[0].job,rows[0].submission);
 assert.match(line.text,/结果未知/); assert.match(line.help,/只读对账/); assert.match(line.help,/不会重发/);
 assert.deepEqual(m.trackedJobDetailAction(rows[0].job,rows[0].submission),
   {label:'核对渠道结果',anchor:'listing-submission-publish-1.description'});
+line=m.trackedJobStatusLine(publish('succeeded').job,
+  {...publish('succeeded').submission,status:'needs_review',needs_review_reason:'合成待核对'});
+assert.equal(line.tone,'warn'); assert.match(line.text,/待核对/); assert.match(line.help,/合成待核对/);
+line=m.trackedJobStatusLine(publish('succeeded').job,
+  {...publish('succeeded').submission,status:'reconciling'});
+assert.equal(line.tone,'running'); assert.match(line.text,/只读核对/);
 rows=make([publish('succeeded'),desc('failed','publish-1.description',{latest_attempt:{http_status:429,error_kind:'http_error'},created_at:'2026-10-15T01:00:00Z'}),
   desc('succeeded','publish-1.description.2',{created_at:'2026-10-16T01:00:00Z'})]);
 summary=m.trackedJobSummary(rows);

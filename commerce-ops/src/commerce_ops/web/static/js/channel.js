@@ -2999,22 +2999,42 @@ export function trackedJobSummary(rows) {
 }
 
 export function trackedJobStatusLine(job, submission = null) {
-  if (trackedJobRole(submission) !== "description") return jobStatusLine(job, submission);
-  if (!job) return { tone: "neutral", text: "描述补写状态未知", help: "商品已创建；请刷新查询补写状态。" };
-  const blocked = job.status === "canceled" && submission && submission.status === "blocked";
-  if (jobIsRunning(job.status)) {
+  const role = trackedJobRole(submission);
+  const submissionStatus = submission && submission.status;
+  if (submissionStatus === "needs_review") return {
+    tone: "warn",
+    text: role === "description" ? "商品已创建，描述补写需核对" : "发布结果待核对",
+    help: submission.needs_review_reason || "渠道结果尚未确认，请先进行只读核对。",
+  };
+  if (submissionStatus === "reconciling") return {
+    tone: "running",
+    text: role === "description" ? "商品已创建，描述补写正在核对" : "正在只读核对发布结果",
+    help: "渠道结果核对完成前请稍后刷新查看。",
+  };
+  // Submission 是进度页的持久业务状态权威来源。Job 可能只表示较早的发送阶段已
+  // 成功，但其后仍可能需要对账或人工复核；无已知 Submission 状态时才回退到 Job。
+  const statusToJob = {
+    queued: "pending", sending: "running", blocked: "canceled", succeeded: "succeeded",
+    failed: "failed", unknown: "unknown", canceled: "canceled",
+  };
+  const effectiveJob = Object.hasOwn(statusToJob, submissionStatus)
+    ? { ...(job || {}), status: statusToJob[submissionStatus] } : job;
+  if (role !== "description") return jobStatusLine(effectiveJob, submission);
+  if (!effectiveJob) return { tone: "neutral", text: "描述补写状态未知", help: "商品已创建；请刷新查询补写状态。" };
+  const blocked = effectiveJob.status === "canceled" && submission && submission.status === "blocked";
+  if (jobIsRunning(effectiveJob.status)) {
     return { tone: "running", text: "商品已创建，描述补写处理中", help: "描述尚未补齐；可刷新查询状态。" };
   }
-  if (job.status === "succeeded") {
+  if (effectiveJob.status === "succeeded") {
     return { tone: "ok", text: "描述补写成功", help: "商品已创建，描述已补齐。" };
   }
-  if (job.status === "unknown") {
+  if (effectiveJob.status === "unknown") {
     return { tone: "warn", text: "商品已创建，描述补写结果未知（UNKNOWN）", help: "请在 Listing 详情发起只读对账确认；结果核实前系统不会重发描述。" };
   }
   if (blocked) {
     return { tone: "error", text: "商品已创建，描述待补齐（发送前被阻断）", help: `${submission.blocked_reason ? submission.blocked_reason + "；" : ""}描述尚未发送；请在 Listing 详情查看阻断原因并重新检查后继续。` };
   }
-  if (job.status === "failed") {
+  if (effectiveJob.status === "failed") {
     const attempt = submission && submission.latest_attempt;
     const errorCodes = [attempt && attempt.error_code, attempt && attempt.error_kind,
       ...(attempt && Array.isArray(attempt.cause_codes) ? attempt.cause_codes : [])];
@@ -3028,10 +3048,10 @@ export function trackedJobStatusLine(job, submission = null) {
         : "商品已创建，描述尚未补齐。可在 Listing 详情查看失败说明并处理描述补写。",
     };
   }
-  if (job.status === "canceled") {
+  if (effectiveJob.status === "canceled") {
     return { tone: "neutral", text: "商品已创建，描述补写已取消", help: "描述尚未补齐；可在 Listing 详情查看并处理描述补写。" };
   }
-  return { tone: "neutral", text: `商品已创建，描述补写状态：${jobStatusZh(job.status)}`, help: "描述尚未确认补齐；请刷新查询状态。" };
+  return { tone: "neutral", text: `商品已创建，描述补写状态：${jobStatusZh(effectiveJob.status)}`, help: "描述尚未确认补齐；请刷新查询状态。" };
 }
 
 export function trackedJobDetailAction(job, submission = null) {
@@ -8868,7 +8888,7 @@ async function initPlanPage() {
     if (state.step === 4) paintStep4();
   }
 
-  //: 确认/重提后追踪的 Job：以本地计划快照低频刷新；不逐 Job 并发轮询。
+  //: 确认/重提后追踪任务：以本地计划快照低频刷新；不逐 Job 并发轮询。
   const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], filter: "all", lastUpdated: "", refreshPromise: null };
 
   function stopJobPolling() {
@@ -9068,7 +9088,7 @@ async function initPlanPage() {
       rows.find((row) => row.role === "publish")?.submission || null, { focus });
     renderTrackedJobs();
     const pending = rows.some((row) => !row.job || !jobIsTerminal(row.job));
-    if (pending && jobTracker.autoAttempts > 0) refreshJobOnce();
+    if (pending && jobTracker.autoAttempts > 0) refreshJobOnce({ delay: 4000 });
     else if (pending) $("plan-job-refresh").hidden = false;
   }
 
@@ -9172,8 +9192,6 @@ async function initPlanPage() {
         { method: "POST", body: { action: "confirm" } });
       const data = requireObject(payload, "发布确认");
       const confirmedPlan = data.plan || null;
-      const submission = data.submission || null;
-      const job = data.job || null;
       // 确认成功：服务端已返回冻结的 confirmed 计划（携带最新 validation）。立即以该
       // 服务端计划重绘页首身份/状态/更新时间（renderPlanIdentity）与校验区
       // （paintChecks 依 state.planView.validation 重建），不等用户刷新才把页首/校验区
@@ -9185,12 +9203,14 @@ async function initPlanPage() {
         paintChecks();
         setNotice("该计划已确认（确认即冻结 payload），只读复查；任务状态见下方。", "editor");
       }
-      // 确认后明确显示 Job 正在运行，避免用户误以为无响应
-      showJobPanel(job, submission, { focus: true });
-      trackJob(job, submission, data.jobs || [], (data.submissions || []).map((sub, index) => ({
-        ...sub, internal_sku: confirmedPlan && confirmedPlan.listing_mode === "one_listing_per_sku"
-          ? ((confirmedPlan.members[index] || {}).internal_sku || "") : "",
-      })));
+      // 确认响应中的 submissions/jobs 没有权威成员身份映射，不能按顺序猜 SKU。
+      // 从已确认计划的只读快照恢复精确关联及持久状态。
+      jobTracker.rows = [];
+      jobTracker.jobId = "";
+      jobTracker.submissionId = "";
+      jobTracker.lastUpdated = "";
+      showJobPanel(null, null, { focus: true });
+      await refreshPlanProgress({ manual: true, focus: false });
       $("plan-job-refresh").hidden = false;
       // 发布控件已用完：隐藏保存/确认/准备并锁定向导导航，禁止二次确认。注意不能隐藏
       // #plan-wizard：Job 面板位于向导内部，隐藏向导会让 Job 被祖先 hidden 遮住；
