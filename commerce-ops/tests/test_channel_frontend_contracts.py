@@ -1867,7 +1867,11 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert 'categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`' in src
     assert 'return { channel_account_key, product_key, source_revision_id, search_terms: normalizeCategorySearchTerms(search_terms) }' in src
     assert 'search_terms' in src and 'at most 12 search terms are supported' in src
-    assert 'apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body })' in src
+    assert 'apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body: batchBody })' in src
+    assert "function normalizeCategoryRecommendationTerms" in src
+    assert "function categoryRecommendationBatches" in src
+    assert "mergeCategoryRecommendationBatchResults(batchResults, revision, isParisTarget())" in src
+    assert "推荐不一致" in src and "部分关键词批次查询失败" in src
     assert 'headers["X-CSRF-Token"] = readMeta("csrf-token")' in src
     assert 'data.source_revision_id !== revision' in src
     assert 'request !== categoryRecommendationRequest' in src
@@ -1896,7 +1900,7 @@ def test_category_recommendation_is_revision_bound_explicit_and_stale_safe() -> 
     assert 'id="category-current-summary"' in template
     assert 'void requestAiSuggestion({ auto: true })' not in src
     assert 'id="category-recommendation-terms"' in template
-    assert '最多 12 个词、每词 200 字' in template
+    assert '每行完整短语作为一个词，系统按每批最多 12 词依次查询。每词最多 200 字。' in template
     assert '公开同款参考当前不可用；这不会阻止类目推荐或计划填写。' in template
     assert '搜索建议与类目推荐仅供参考，确认后才应用正式类目' in template
     assert '逐词查询结果' in src and '来源关键词：' in src

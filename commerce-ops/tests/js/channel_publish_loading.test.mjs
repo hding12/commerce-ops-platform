@@ -37,7 +37,7 @@ function buildCategoryRecommendationFlow({ state, selectionRequest, apiFetch, re
   const flow = new Function(
     "state", "$", "apiFetch", "CHANNEL_API", "aiSuggestionBody", "syncCategorySearchControls",
     "clearNode", "el", "requireObject", "appendAiSuggestedCategoryTerms", "button", "alertNode",
-    "alertError", "setNotice", "productFactsOf", "requestCategoryRecommendation",
+    "alertError", "setNotice", "productFactsOf", "clearAiSuggestedCategoryTerms", "requestCategoryRecommendation",
     `let productSelectionRequest = ${selectionRequest};
      let categorySuggestionRequest = 0;
      ${source.slice(invalidatorStart, invalidatorEnd)}
@@ -58,12 +58,23 @@ function buildCategoryRecommendationFlow({ state, selectionRequest, apiFetch, re
     (node) => node?.replaceChildren?.(),
     (tag, props = {}) => ({ tag, ...props }),
     (value) => value,
-    (suggestions) => { terms.value = [...new Set([...terms.value.split(/\r?\n/), ...suggestions])].filter(Boolean).join("\n"); },
+    (suggestions) => {
+      const existing = terms.value.split(/\r?\n/).filter(Boolean);
+      const seen = new Set(existing.map((item) => item.toLocaleLowerCase()));
+      const appended = suggestions.filter((item) => !seen.has(item.toLocaleLowerCase()));
+      terms.value = [...existing, ...appended].join("\n");
+      state.categoryRecommendationAiTerms = [...(state.categoryRecommendationAiTerms || []), ...appended];
+    },
     (label, _className, onClick) => ({ label, onClick }),
     {},
     (_node, message) => alerts.push(message),
     (message) => notices.push(message),
     (workspace) => ({ name: workspace?.product_facts?.find((fact) => fact.field === "name")?.value || "" }),
+    () => {
+      const tracked = new Set((state.categoryRecommendationAiTerms || []).map((item) => item.toLocaleLowerCase()));
+      terms.value = terms.value.split(/\r?\n/).filter((item) => !tracked.has(item.trim().toLocaleLowerCase())).join("\n");
+      state.categoryRecommendationAiTerms = [];
+    },
     requestRecommendation,
   );
   flow.io = { query, terms, host, status, alerts, notices, bodies };
@@ -91,6 +102,229 @@ test("category recommendation uses formal product name and chains all suggested 
   assert.equal(flow.io.terms.value, "camisa deportiva\nropa técnica");
   assert.equal(recommendationCalls, 1);
   assert.equal(flow.io.bodies.some(({ body }) => JSON.stringify(body).includes("private raw text")), false);
+});
+
+test("repeated category suggestion replaces unchanged AI terms without dropping user terms", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a",
+    categoryRecommendationAiTerms: [],
+    workspace: { product_facts: [{ field: "name", value: "Formal product name" }] },
+  };
+  let call = 0;
+  const flow = buildCategoryRecommendationFlow({
+    state,
+    selectionRequest: 7,
+    apiFetch: async () => ({ suggestions: [++call === 1 ? "first phrase" : "second phrase"] }),
+    requestRecommendation: async () => {},
+  });
+
+  await flow.analyzeRecommendedCategory();
+  flow.io.terms.value += "\nuser keyword";
+  await flow.analyzeRecommendedCategory();
+
+  assert.equal(flow.io.terms.value, "user keyword\nsecond phrase");
+  assert.deepEqual(state.categoryRecommendationAiTerms, ["second phrase"]);
+});
+
+function categoryBatchHelpers() {
+  const mergeStart = source.indexOf("export function mergeCategorySearchTerms(");
+  const mergeEnd = source.indexOf("\nconst CATEGORY_SEARCH_FAILURE_LABELS", mergeStart);
+  const helperStart = source.indexOf("function normalizeCategoryRecommendationTerms(");
+  const helperEnd = source.indexOf("\nexport function categoryRecommendationBody", helperStart);
+  assert.ok(mergeStart >= 0 && mergeEnd > mergeStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart);
+  const merge = source.slice(mergeStart, mergeEnd).replace("export function", "function");
+  const helpers = source.slice(helperStart, helperEnd);
+  return new Function(`${merge}\n${helpers}\nreturn { normalizeCategoryRecommendationTerms, categoryRecommendationBatches, mergeCategoryRecommendationBatchResults };`)();
+}
+
+function buildRecommendationRequestFlow({ state, apiFetch }) {
+  const start = source.indexOf("  async function requestCategoryRecommendation(");
+  const end = source.indexOf("\n  async function confirmParisRecommendation(", start);
+  const helperStart = source.indexOf("function normalizeCategoryRecommendationTerms(");
+  const helperEnd = source.indexOf("\nexport function categoryRecommendationBody", helperStart);
+  const mergeStart = source.indexOf("export function mergeCategorySearchTerms(");
+  const mergeEnd = source.indexOf("\nconst CATEGORY_SEARCH_FAILURE_LABELS", mergeStart);
+  assert.ok(start >= 0 && end > start, "could not locate requestCategoryRecommendation");
+  const merge = source.slice(mergeStart, mergeEnd).replace("export function", "function");
+  const helpers = source.slice(helperStart, helperEnd);
+  const request = source.slice(start, end);
+  const fields = {
+    "category-search-input": { value: "polera mujer sin mangas" },
+    "category-recommendation-terms": { value: Array.from({ length: 12 }, (_, index) => `term-${index}`).join("\n") },
+    "category-recommendation-loading": { hidden: true },
+    "category-recommendation-status": { hidden: true, textContent: "" },
+    "category-candidates": { querySelector: () => null },
+  };
+  let recommendationRequest = 0;
+  const painted = [];
+  const notices = [];
+  const run = new Function(
+    "state", "$", "apiFetch", "CHANNEL_API", "categoryRecommendationBody", "requireObject",
+    "isOpaqueToken", "isParisTarget", "paintCategoryRecommendation", "syncCategorySearchControls",
+    "setNotice", "clearNode",
+    `let categoryRecommendationRequest = 0;
+     ${merge}
+     ${helpers}
+     ${request}
+     return requestCategoryRecommendation;`,
+  )(
+    state, (id) => fields[id] || null, apiFetch,
+    { categoryRecommendation: () => "/category-recommendation" },
+    ({ channel_account_key, product_key, source_revision_id, search_terms }) => {
+      if (search_terms.length > 12) throw new Error("too many");
+      return { channel_account_key, product_key, source_revision_id, search_terms };
+    }, (payload) => payload, (value) => typeof value === "string" && value.length > 0,
+    () => false, (data) => painted.push(data), () => {}, (message) => notices.push(message),
+    (node) => { if (node) node.textContent = ""; },
+  );
+  return { run, fields, painted, notices };
+}
+
+test("category recommendation partitions every full phrase into batches of at most twelve", () => {
+  const helpers = categoryBatchHelpers();
+  const terms = helpers.normalizeCategoryRecommendationTerms([
+    "polera mujer sin mangas", ...Array.from({ length: 24 }, (_, index) => `term-${index}`),
+    " POLERA MUJER SIN MANGAS ",
+  ]);
+  const batches = helpers.categoryRecommendationBatches(terms);
+
+  assert.deepEqual(batches.map((batch) => batch.length), [12, 12, 1]);
+  assert.equal(batches.flat().length, 25);
+  assert.equal(batches.flat()[0], "polera mujer sin mangas");
+  assert.equal(batches.flat().filter((term) => term.toLocaleLowerCase() === "polera mujer sin mangas").length, 1);
+});
+
+test("category recommendation sends all user keywords serially in twelve-word requests", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a", planView: null,
+  };
+  const bodies = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const flow = buildRecommendationRequestFlow({ state, apiFetch: async (_url, { body }) => {
+    bodies.push(body);
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await Promise.resolve();
+    inFlight -= 1;
+    return { source_revision_id: "rev-a", candidates: [], search_results: body.search_terms.map((search_term) => ({ search_term, status: "success" })),
+      recommendation: { recommended_category_id: null, reason: "No verified candidates", uncertainties: [] } };
+  } });
+
+  await flow.run();
+
+  assert.deepEqual(bodies.map((body) => body.search_terms.length), [12, 1]);
+  assert.equal(bodies.flatMap((body) => body.search_terms).length, 13);
+  assert.equal(bodies[0].search_terms[0], "polera mujer sin mangas");
+  assert.equal(maxInFlight, 1);
+  assert.equal(flow.painted.length, 1);
+});
+
+test("authentication, CSRF, and network failures stop later batches and list unexecuted keywords", async () => {
+  for (const details of [
+    { code: "forbidden", reason: "ai_invoke_required", message: "当前账号无权调用类目推荐" },
+    { code: "csrf_refreshed", reason: "csrf_refreshed", message: "页面安全令牌已更新，请再次点击。" },
+    { code: "csrf_refresh_failed", reason: "csrf_refresh_failed", message: "页面安全令牌更新失败，请刷新。" },
+    { code: "http_401", reason: "http_401", message: "登录已失效，请重新登录。" },
+    { code: "http_403", reason: "http_403", message: "当前账号无权执行此操作。" },
+    { code: "network_error", reason: "network_error", message: "无法连接服务，请检查网络后重试" },
+    { code: "http_502", reason: "http_502", message: "服务暂不可用，请稍后重试。" },
+    { code: "http_503", reason: "http_503", message: "服务暂不可用，请稍后重试。" },
+    { code: "http_504", reason: "http_504", message: "服务暂不可用，请稍后重试。" },
+  ]) {
+    const state = {
+      categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+      targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a", planView: null,
+    };
+    let calls = 0;
+    const flow = buildRecommendationRequestFlow({ state, apiFetch: async () => {
+      calls += 1;
+      throw Object.assign(new Error(details.message), { code: details.code, reason: details.reason });
+    } });
+
+    await flow.run();
+
+    assert.equal(calls, 1, `${details.code} should stop later batches`);
+    assert.equal(flow.painted[0].stopped_early, true);
+    assert.deepEqual(flow.painted[0].not_run_terms, ["term-11"]);
+    assert.match(flow.fields["category-recommendation-status"].textContent, /后续 1 个关键词未执行：term-11/);
+    assert.ok(flow.fields["category-recommendation-status"].textContent.includes(details.message));
+  }
+});
+
+test("ordinary category batch errors continue and single-batch metadata stays intact", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a", planView: null,
+  };
+  let calls = 0;
+  const flow = buildRecommendationRequestFlow({ state, apiFetch: async (_url, { body }) => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error("关键词查询暂不可用"), { code: "channel_unavailable", reason: "search_failed" });
+    return { source_revision_id: "rev-a", candidates: [], search_results: body.search_terms.map((search_term) => ({ search_term, status: "success" })),
+      recommendation: { recommended_category_id: null, reason: "No verified candidates", uncertainties: [] } };
+  } });
+
+  await flow.run();
+  assert.equal(calls, 2);
+  assert.deepEqual(flow.painted[0].batch_error_messages, ["关键词查询暂不可用"]);
+
+  const singleState = { ...state, categoryRecommendationBusy: false };
+  const single = buildRecommendationRequestFlow({ state: singleState, apiFetch: async () => ({
+    source_revision_id: "rev-a", candidates: [], search_results: [{ search_term: "polera mujer sin mangas", status: "success" }],
+    recommendation: { recommended_category_id: null, reason: "No verified candidates", uncertainties: [] },
+    ai_run: { run_id: "run-123", profile_key: "category-profile" }, tracking_extension: { retained: true },
+  }) });
+  single.fields["category-recommendation-terms"].value = "";
+  await single.run();
+  assert.deepEqual(single.painted[0].ai_run, { run_id: "run-123", profile_key: "category-profile" });
+  assert.deepEqual(single.painted[0].tracking_extension, { retained: true });
+});
+
+test("late category batch after account switch cannot paint results or start another batch", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a", planView: null,
+  };
+  let calls = 0;
+  const flow = buildRecommendationRequestFlow({ state, apiFetch: async (_url, { body }) => {
+    calls += 1;
+    state.targetAccountKey = "account-b";
+    return { source_revision_id: "rev-a", candidates: [], search_results: body.search_terms.map((search_term) => ({ search_term, status: "success" })),
+      recommendation: { recommended_category_id: null, reason: "No verified candidates", uncertainties: [] } };
+  } });
+
+  await flow.run();
+
+  assert.equal(calls, 1);
+  assert.equal(flow.painted.length, 0);
+});
+
+test("category recommendation batch results merge sources and fail closed on disagreement or partial failure", () => {
+  const { mergeCategoryRecommendationBatchResults: merge } = categoryBatchHelpers();
+  const candidate = { category_id: "CAT-1", name: "Poleras", path_status: "verified",
+    path_from_root: [{ id: "ROOT", name: "Ropa" }, { id: "CAT-1", name: "Poleras" }] };
+  const success = (term, id = "CAT-1") => ({ status: "success", terms: [term], data: {
+    source_revision_id: "rev-a", candidates: [{ ...candidate, source_search_terms: [term] }],
+    search_results: [{ search_term: term, status: "success" }],
+    recommendation: { recommended_category_id: id, reason: `reason ${id}`, uncertainties: [] },
+  } });
+  const consistent = merge([success("term-a"), success("term-b")], "rev-a", false);
+  assert.equal(consistent.recommendation.recommended_category_id, "CAT-1");
+  assert.deepEqual(consistent.candidates[0].source_search_terms, ["term-a", "term-b"]);
+
+  const disagreement = merge([success("term-a"), success("term-b", "CAT-2")], "rev-a", false);
+  assert.equal(disagreement.recommendation.recommended_category_id, null);
+  assert.match(disagreement.recommendation.reason, /不一致/);
+
+  const partial = merge([success("term-a"), { status: "failed", terms: ["term-b", "term-c"] }], "rev-a", false);
+  assert.equal(partial.failed_batch_count, 1);
+  assert.equal(partial.recommendation.recommended_category_id, null);
+  assert.deepEqual(partial.search_results.slice(-2).map((row) => row.status), ["failed", "failed"]);
+  assert.deepEqual(partial.candidates[0].source_search_terms, ["term-a"]);
 });
 
 test("late category suggestion rejection after account switch cannot report error or start a recommendation", async () => {

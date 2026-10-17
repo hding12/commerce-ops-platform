@@ -1267,6 +1267,199 @@ export function normalizeCategorySearchTerms(searchTerms = []) {
   return terms;
 }
 
+function normalizeCategoryRecommendationTerms(searchTerms = []) {
+  if (!Array.isArray(searchTerms)) throw new Error("invalid search_terms");
+  const terms = mergeCategorySearchTerms(searchTerms);
+  if (terms.some((term) => term.length > 200)) throw new Error("search term exceeds 200 characters");
+  if (terms.length === 0) throw new Error("at least one search term is required");
+  return terms;
+}
+
+function categoryRecommendationBatches(searchTerms, batchSize = 12) {
+  if (!Array.isArray(searchTerms) || !Number.isInteger(batchSize) || batchSize < 1) {
+    throw new Error("invalid recommendation batches");
+  }
+  const batches = [];
+  for (let index = 0; index < searchTerms.length; index += batchSize) {
+    batches.push(searchTerms.slice(index, index + batchSize));
+  }
+  return batches;
+}
+
+function categoryRecommendationRequestMustStop(error) {
+  const signals = [error?.code, error?.reason].filter((value) => typeof value === "string")
+    .map((value) => value.toLocaleLowerCase());
+  if (signals.some((value) => ["unauthorized", "forbidden", "csrf_refreshed", "csrf_refresh_failed",
+    "network_error", "http_401", "http_403", "http_502", "http_503", "http_504"].includes(value)
+    || /^http_(401|403|502|503|504)$/.test(value) || value.startsWith("csrf_"))) return true;
+  const message = typeof error?.message === "string" ? error.message : "";
+  return message.includes("安全令牌") || message.includes("无法连接服务");
+}
+
+function categoryRecommendationSafeApiMessage(error) {
+  if (typeof error?.code !== "string" && typeof error?.reason !== "string"
+      && !categoryRecommendationRequestMustStop(error)) return "";
+  const message = typeof error?.message === "string" ? error.message.trim() : "";
+  return message && message.length <= 500 ? message : "推荐请求失败，请检查账号状态后重试。";
+}
+
+function mergeCategoryRecommendationBatchResults(results, sourceRevisionId, isParis) {
+  const candidatesById = new Map();
+  const searchResults = [];
+  const recommendations = [];
+  let failedBatches = 0;
+  const familyTreeResults = new Map();
+  const selectedFamilies = new Set();
+  const familySelectionStatuses = [];
+  let familySelectionFailed = false;
+  const omissions = {};
+
+  for (const item of results) {
+    if (item?.status === "skipped") {
+      for (const term of item.terms || []) {
+        searchResults.push({ search_term: term, status: "not_run", reason: "request_stopped" });
+      }
+      continue;
+    }
+    if (!item || item.status !== "success" || !item.data) {
+      failedBatches += 1;
+      for (const term of item?.terms || []) {
+        searchResults.push({ search_term: term, status: "failed", reason: "search_failed" });
+      }
+      continue;
+    }
+    const data = item.data;
+    searchResults.push(...(Array.isArray(data.search_results) ? data.search_results : []));
+    for (const candidate of data.candidates) {
+      const key = isParis ? `${candidate.family_id}\u0000${candidate.category_id}` : candidate.category_id;
+      const previous = candidatesById.get(key);
+      if (!previous) {
+        candidatesById.set(key, { ...candidate,
+          source_search_terms: [...new Set(candidate.source_search_terms || [])] });
+        continue;
+      }
+      const stableFields = isParis
+        ? ["family_id", "family_name", "category_id", "category_name", "official_path"]
+        : ["category_id", "name"];
+      if (stableFields.some((field) => previous[field] !== candidate[field])
+          || (!isParis && previous.path_status === "verified" && candidate.path_status === "verified"
+            && JSON.stringify(previous.path_from_root) !== JSON.stringify(candidate.path_from_root))) {
+        throw new Error("conflicting category candidate across recommendation batches");
+      }
+      previous.source_search_terms = [...new Set([
+        ...(previous.source_search_terms || []), ...(candidate.source_search_terms || []),
+      ])];
+      if (!isParis && candidate.path_status === "verified") {
+        previous.path_status = "verified";
+        previous.path_from_root = candidate.path_from_root;
+      }
+    }
+    const recommendation = data.recommendation || {};
+    const id = recommendation.recommended_category_id;
+    const familyId = isParis ? recommendation.recommended_family_id : null;
+    recommendations.push({ id: typeof id === "string" && id ? id : null,
+      familyId: typeof familyId === "string" && familyId ? familyId : null,
+      reason: typeof recommendation.reason === "string" ? recommendation.reason : "",
+      uncertainties: Array.isArray(recommendation.uncertainties) ? recommendation.uncertainties : [] });
+    if (isParis) {
+      const selection = data.family_selection || {};
+      if (typeof selection.status === "string") familySelectionStatuses.push(selection.status);
+      if (selection.status === "failed") familySelectionFailed = true;
+      for (const familyIdValue of selection.selected_family_ids || []) selectedFamilies.add(familyIdValue);
+      for (const row of data.family_tree_results || []) {
+        const previous = familyTreeResults.get(row.family_id);
+        if (!previous || (previous.status === "failed" && row.status === "success")) {
+          familyTreeResults.set(row.family_id, { ...row });
+        }
+      }
+      for (const [key, value] of Object.entries(data.omissions || {})) {
+        if (typeof value === "boolean") omissions[key] = omissions[key] === true || value;
+        else if (typeof value === "number") omissions[key] = Math.max(omissions[key] || 0, value);
+      }
+    }
+  }
+
+  const candidates = [...candidatesById.values()];
+  const hasSearchFailures = searchResults.some((row) => row?.status === "failed");
+  const allBatchesSucceeded = failedBatches === 0;
+  const firstRecommendation = recommendations[0];
+  const hasParisFailures = isParis && (familySelectionFailed
+    || [...familyTreeResults.values()].some((row) => row.status === "failed")
+    || omissions.family_selection_failed === true || omissions.tree_failures > 0);
+  const recommendationsMatch = recommendations.length === results.length
+    && recommendations.every((row) => row.id === firstRecommendation?.id
+      && (!isParis || row.familyId === firstRecommendation?.familyId));
+  const recommendationsAgree = allBatchesSucceeded && !hasSearchFailures && !hasParisFailures
+    && recommendationsMatch && Boolean(firstRecommendation?.id);
+  const recommendedCandidate = recommendationsAgree && candidates.some((candidate) => isParis
+    ? candidate.category_id === firstRecommendation.id && candidate.family_id === firstRecommendation.familyId
+    : candidate.category_id === firstRecommendation.id);
+  const recommendationId = recommendedCandidate ? firstRecommendation.id : null;
+  const reason = recommendationId
+    ? [...new Set(recommendations.map((row) => row.reason).filter(Boolean))].join("；").slice(0, 1000)
+    : failedBatches || hasSearchFailures
+      ? "部分关键词批次查询失败；以下仅为部分官方结果，请手动核对候选后选择。"
+      : results.length > 1 && recommendationsMatch && !firstRecommendation?.id
+        ? "所有批次均未取得可靠推荐；已汇总官方候选，请按完整路径人工核对。"
+        : results.length > 1 && !recommendationsMatch
+        ? "分批分析得到的推荐不一致；已汇总官方候选，请按完整路径人工核对。"
+        : (firstRecommendation?.reason || "没有取得一致的类目推荐，请人工核对候选。");
+  const stopError = results.find((item) => item?.stop === true);
+  const batchErrorMessages = [...new Set(results.map((item) => item?.errorMessage)
+    .filter((message) => typeof message === "string" && message))];
+  const aggregate = {
+    source_revision_id: sourceRevisionId,
+    candidates,
+    search_results: searchResults,
+    recommendation: isParis
+      ? { recommended_family_id: recommendationId ? firstRecommendation.familyId : null,
+        recommended_family_name: recommendationId
+          ? candidates.find((candidate) => candidate.category_id === recommendationId
+            && candidate.family_id === firstRecommendation.familyId)?.family_name || null : null,
+        recommended_category_id: recommendationId, reason,
+        uncertainties: recommendationId ? [...new Set(recommendations.flatMap((row) => row.uncertainties || []))].slice(0, 8)
+          : [reason] }
+      : { recommended_category_id: recommendationId, reason,
+        uncertainties: recommendationId ? [...new Set(recommendations.flatMap((row) => row.uncertainties || []))].slice(0, 8)
+          : [reason] },
+    batch_count: results.length,
+    failed_batch_count: failedBatches,
+    stopped_early: Boolean(stopError),
+    request_error_message: stopError?.errorMessage || "",
+    not_run_count: searchResults.filter((row) => row?.status === "not_run").length,
+    not_run_terms: searchResults.filter((row) => row?.status === "not_run").map((row) => row.search_term),
+    batch_error_messages: batchErrorMessages,
+    partial_results: failedBatches > 0 || hasSearchFailures || Boolean(hasParisFailures) || Boolean(stopError),
+  };
+  if (results.length === 1 && results[0]?.status === "success") {
+    const mergedRecommendation = aggregate.recommendation;
+    Object.assign(aggregate, results[0].data);
+    aggregate.candidates = candidates;
+    aggregate.search_results = searchResults;
+    aggregate.recommendation = mergedRecommendation;
+    aggregate.batch_count = 1;
+    aggregate.failed_batch_count = 0;
+    aggregate.stopped_early = false;
+    aggregate.request_error_message = "";
+    aggregate.not_run_count = 0;
+    aggregate.not_run_terms = [];
+    aggregate.batch_error_messages = [];
+    aggregate.partial_results = Boolean(hasSearchFailures || hasParisFailures);
+  }
+  if (isParis) {
+    aggregate.family_selection = {
+      status: familySelectionFailed ? "failed"
+        : familySelectionStatuses.includes("success") ? "success"
+          : familySelectionStatuses.length && familySelectionStatuses.every((status) => status === "no_match") ? "no_match"
+            : familySelectionStatuses.includes("skipped") ? "skipped" : "success",
+      selected_family_ids: [...selectedFamilies], selected_count: selectedFamilies.size,
+    };
+    aggregate.family_tree_results = [...familyTreeResults.values()];
+    aggregate.omissions = omissions;
+  }
+  return aggregate;
+}
+
 export function categoryRecommendationBody({ channel_account_key, product_key, source_revision_id, search_terms } = {}) {
   if (!isOpaqueToken(channel_account_key)) throw new Error("invalid channel_account_key");
   if (!isOpaqueToken(product_key)) throw new Error("invalid product_key");
@@ -9672,7 +9865,8 @@ async function initPlanPage() {
           const list = el("ul");
           rows.forEach((row) => {
             if (!row || typeof row.search_term !== "string") return;
-            const outcome = row.status === "success" ? "查询成功" : row.status === "failed" ? "查询失败" : "状态未知";
+            const outcome = row.status === "success" ? "查询成功" : row.status === "failed" ? "查询失败"
+              : row.status === "not_run" ? "未执行" : "状态未知";
             const reason = row.status === "failed" ? `：${categorySearchFailureMessage(row.reason)}` : "";
             list.append(el("li", { text: `${row.search_term} — ${outcome}${reason}` }));
           });
@@ -9715,7 +9909,7 @@ async function initPlanPage() {
             || requestContext.productKey !== state.targetProductKey
             || requestContext.revision !== state.targetRevision
             || requestContext.searchTermsSignature !== (() => {
-              try { return JSON.stringify(normalizeCategorySearchTerms([
+              try { return JSON.stringify(normalizeCategoryRecommendationTerms([
                 ($("category-search-input").value || "").trim(),
                 ...($("category-recommendation-terms").value || "").split(/\r?\n/),
               ])); } catch { return ""; }
@@ -9796,15 +9990,10 @@ async function initPlanPage() {
     const searchTerm = ($("category-search-input").value || "").trim();
     const keywordText = $("category-recommendation-terms").value || "";
     let searchTerms;
-    let body;
     try {
-      searchTerms = normalizeCategorySearchTerms([searchTerm, ...keywordText.split(/\r?\n/)]);
-      body = categoryRecommendationBody({ channel_account_key: accountKey, product_key: productKey,
-        source_revision_id: revision, search_terms: searchTerms });
+      searchTerms = normalizeCategoryRecommendationTerms([searchTerm, ...keywordText.split(/\r?\n/)]);
     } catch {
-      const rawCount = [searchTerm, ...keywordText.split(/\r?\n/)].filter((term) => term.trim()).length;
-      if (rawCount > 12) setNotice("推荐查询最多支持 12 个关键词；请在多词框中手动删减后重试，不会自动丢弃关键词。", "editor");
-      else setNotice("请先选择账号和商品，并提供有效关键词（每词不超过 200 字）。", "editor");
+      setNotice("请先选择账号和商品，并提供有效关键词（每词不超过 200 字）。", "editor");
       return;
     }
     const request = ++categoryRecommendationRequest;
@@ -9814,7 +10003,7 @@ async function initPlanPage() {
       && accountKey === state.targetAccountKey && productKey === state.targetProductKey
       && revision === state.targetRevision
       && searchTermsSignature === JSON.stringify((() => {
-        try { return normalizeCategorySearchTerms([($("category-search-input").value || "").trim(),
+        try { return normalizeCategoryRecommendationTerms([($("category-search-input").value || "").trim(),
           ...($("category-recommendation-terms").value || "").split(/\r?\n/)]); }
         catch { return []; }
       })());
@@ -9825,25 +10014,66 @@ async function initPlanPage() {
     if (status) { status.hidden = false; status.textContent = "正在分析商品事实并推荐官方类目…"; }
     syncCategorySearchControls();
     try {
-      const payload = await apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body });
-      if (!isCurrent()) return;
-      const data = requireObject(payload, "类目推荐");
-      if (data.source_revision_id !== revision || !Array.isArray(data.candidates)
-          || !data.recommendation || typeof data.recommendation !== "object") {
-        throw new Error("类目推荐结果与当前商品版本不匹配，请重试。");
-      }
-      if (isParisTarget()) {
-        const recommendation = data.recommendation;
-        const familyId = recommendation.recommended_family_id;
-        const leafId = recommendation.recommended_category_id;
-        if ((familyId == null) !== (leafId == null)
-            || (familyId != null && (!isOpaqueToken(familyId) || !isOpaqueToken(leafId)
-              || !data.candidates.some((item) => item?.family_id === familyId && item?.category_id === leafId)))) {
-          throw new Error("Paris 推荐的家族与具体类目不匹配，请重试。");
+      const batches = categoryRecommendationBatches(searchTerms);
+      const batchResults = [];
+      for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+        const terms = batches[batchIndex];
+        if (!isCurrent()) return;
+        const batchBody = categoryRecommendationBody({ channel_account_key: accountKey, product_key: productKey,
+          source_revision_id: revision, search_terms: terms });
+        try {
+          const payload = await apiFetch(CHANNEL_API.categoryRecommendation(), { method: "POST", body: batchBody });
+          if (!isCurrent()) return;
+          const data = requireObject(payload, "类目推荐");
+          if (data.source_revision_id !== revision || !Array.isArray(data.candidates)
+              || !data.recommendation || typeof data.recommendation !== "object") {
+            throw new Error("category recommendation response did not match the current revision");
+          }
+          if (isParisTarget()) {
+            const recommendation = data.recommendation;
+            const familyId = recommendation.recommended_family_id;
+            const leafId = recommendation.recommended_category_id;
+            if ((familyId == null) !== (leafId == null)
+                || (familyId != null && (!isOpaqueToken(familyId) || !isOpaqueToken(leafId)
+                  || !data.candidates.some((item) => item?.family_id === familyId && item?.category_id === leafId)))) {
+              throw new Error("Paris family and category recommendation did not match");
+            }
+          }
+          batchResults.push({ status: "success", terms, data });
+        } catch (error) {
+          if (!isCurrent()) return;
+          const stop = categoryRecommendationRequestMustStop(error);
+          batchResults.push({ status: "failed", terms, stop,
+            errorMessage: categoryRecommendationSafeApiMessage(error) });
+          if (stop) {
+            for (const notRunTerms of batches.slice(batchIndex + 1)) {
+              batchResults.push({ status: "skipped", terms: notRunTerms });
+            }
+            break;
+          }
         }
       }
+      if (!isCurrent()) return;
+      const data = mergeCategoryRecommendationBatchResults(batchResults, revision, isParisTarget());
       paintCategoryRecommendation(data, requestContext);
-      if (status && state.categoryRecommendationId) { status.hidden = true; clearNode(status); }
+      if (status && state.categoryRecommendationId && !data.partial_results) {
+        if (data.batch_count > 1) {
+          status.hidden = false;
+          status.textContent = `已按 ${data.batch_count} 批查询全部关键词，并取得一致推荐；请核对后确认。`;
+        } else { status.hidden = true; clearNode(status); }
+      } else if (status && (data.batch_count > 1 || data.partial_results)) {
+        status.hidden = false;
+        status.textContent = data.stopped_early
+          ? `${data.request_error_message || "推荐请求已停止。"}`
+            + (data.not_run_count ? ` 后续 ${data.not_run_count} 个关键词未执行：${data.not_run_terms.join("、")}` : "")
+          : data.failed_batch_count
+          ? `已成功 ${data.batch_count - data.failed_batch_count} / ${data.batch_count} 批；结果不完整，请手动核对官方候选。`
+          : data.partial_results
+            ? `部分关键词或官方分类树查询失败；${data.batch_error_messages.join("；")} 请手动核对候选。`
+            : data.recommendation?.recommended_category_id == null
+              ? data.recommendation.reason
+              : "已汇总全部批次，但推荐不一致；请手动核对官方候选。";
+      }
     } catch {
       if (isCurrent() && status) {
         status.hidden = false;
@@ -11778,6 +12008,7 @@ async function initPlanPage() {
         host.append(el("p", { class: "state-line muted", text: "暂无可用建议，请稍后重试或手动输入搜索词。" }));
         return false;
       }
+      clearAiSuggestedCategoryTerms();
       appendAiSuggestedCategoryTerms(suggestions);
       clearNode(host);
       for (const text of suggestions) {
