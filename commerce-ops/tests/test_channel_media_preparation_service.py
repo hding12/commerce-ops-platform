@@ -1219,7 +1219,7 @@ def test_inspect_counts_each_state_zero_side_effects_and_is_refreshable() -> Non
     assert all(tag == "find_content" for tag, _ in repo.order)
 
 
-def test_inspect_surfaces_preflight_configuration_error_without_repository_reads() -> None:
+def test_inspect_does_not_run_uploader_preflight_and_keeps_status_readable() -> None:
     plan = make_plan("sku-a", channel=ch.Channel.PARIS)
     repo = FakeUploadRepository()
     uploader = PreflightFailureUploader()
@@ -1229,17 +1229,16 @@ def test_inspect_surfaces_preflight_configuration_error_without_repository_reads
         selection=selection_for(plan, single_sku_assets()),
     )
 
-    with pytest.raises(ConfigurationError) as exc:
-        service.inspect(plan)
+    status = service.inspect(plan)
+    unique_shas = _unique_content_shas(single_sku_assets())
 
-    assert exc.value.message == (
-        "Paris media upload requires a configured bff_base_url and PIM BFF credential"
-    )
-    assert exc.value.details == {"field": "bff", "reason": "not_configured"}
-    assert uploader.preflight_calls == [ACCOUNT]
+    assert uploader.preflight_calls == []
     assert uploader.calls == []
-    assert resolver.calls == 0
-    assert repo.order == []
+    assert resolver.calls == 1
+    assert repo.order == [("find_content", sha) for sha in unique_shas]
+    assert status.total == len(unique_shas)
+    assert status.missing == status.total
+    assert status.overall_ready is False
     assert clock.reads == 0
 
 

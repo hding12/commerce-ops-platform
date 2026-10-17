@@ -1052,6 +1052,8 @@ out.err = {
   packTitle: m.apiErrorZh({ error: { code: "invalid_state", message: "secret", details: { reason: "packaging_title_too_long" } } }),
   packConflict: m.apiErrorZh({ error: { code: "invalid_state", details: { reason: "packaging_text_conflict" } } }),
   forbiddenPack: m.apiErrorZh({ error: { code: "forbidden", details: { reason: "packaging_title_too_long" } } }),
+  bffNotConfigured: m.apiErrorZh({ error: { code: "configuration_error", message: "credential leaked", details: { field: "bff", reason: "not_configured" } } }),
+  otherConfiguration: m.apiErrorZh({ error: { code: "configuration_error", details: { field: "session", reason: "not_configured" } } }),
   unknownCode: m.apiErrorZh({ error: { code: "wat", message: "x" } }),
   reason: m.errorReason({ error: { details: { reason: "csrf_missing" } } }),
 };
@@ -2591,6 +2593,14 @@ def test_packaging_errors_explain_next_step_without_server_text(facts: dict[str,
     assert "secret" not in facts["err"]["packTitle"]
     assert "核对标题和描述" in facts["err"]["packConflict"]
     assert facts["err"]["forbiddenPack"] == facts["err"]["codeText"]
+
+
+def test_paris_bff_configuration_error_has_actionable_safe_copy(facts: dict[str, Any]) -> None:
+    assert facts["err"]["bffNotConfigured"] == (
+        "Paris 图片上传未配置，请管理员补齐上传接口与凭证；无需更换图片"
+    )
+    assert "credential leaked" not in facts["err"]["bffNotConfigured"]
+    assert facts["err"]["otherConfiguration"] == "服务配置异常，请稍后重试"
 
 
 def test_packaging_copy_suggestions_are_advisory_only(facts: dict[str, Any]) -> None:

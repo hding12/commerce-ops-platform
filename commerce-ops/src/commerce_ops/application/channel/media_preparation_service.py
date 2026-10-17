@@ -42,11 +42,11 @@
 
 S7-01k ``inspect(plan)`` 只读查询契约：
 
-- **零副作用**：先调用 uploader 可选的无副作用 ``preflight``（若存在），再只经注入
-  Repository 的**只读** ``find_content`` 逐唯一内容键读取记录并归类计数；**不
-  claim、不 settle、不上传、不写库**，uploader 的 ``upload`` / clock /
-  upload_id_factory 全程零调用（查询可随时刷新）。门禁顺序与 ``prepare`` 完全一致
-  （计划类型/stale/状态 → 解析 → selection 绑定复核）并在任何读取前 fail-fast。
+- **零副作用**：只经注入 Repository 的**只读** ``find_content`` 逐唯一内容键读取
+  记录并归类计数；**不 claim、不 settle、不上传、不写库**，uploader 的
+  ``preflight`` / ``upload`` / clock /
+  upload_id_factory 全程零调用（查询可随时刷新）。计划状态、解析和 selection 绑定
+  校验仍在 Repository 读取前 fail-fast；查询不检查上传器配置。
 - 返回不可变 ``ChannelMediaPreparationStatus``：五类安全计数（MISSING 未准备 /
   PENDING 进行中 / READY 已就绪 / FAILED 明确失败 / UNKNOWN 结果未知）与
   ``total`` = 素材唯一内容数；只有全部唯一内容 READY 才 ``overall_ready`` 并携带
@@ -240,12 +240,12 @@ class ChannelMediaPreparationService:
     def inspect(self, plan: ListingPlan) -> ChannelMediaPreparationStatus:
         """纯只读状态查询（S7-01k）：可刷新、供 Web 展示与确认前门禁，零副作用。
 
-        与 ``prepare`` 相同顺序的 fail-fast 门禁（计划类型 / stale / 状态 → 解析 →
-        selection 绑定复核），随后按 canonical 顺序逐**唯一** ``(channel_account_key,
+        计划类型 / stale / 状态 → 解析 → selection 绑定复核均在读取前 fail-fast，随后
+        按 canonical 顺序逐**唯一** ``(channel_account_key,
         sha256)`` 调用 Repository **只读** ``find_content`` 归类计数。**绝不**
-        claim / settle / 上传 / 写库：uploader 的 ``upload`` / clock /
-        upload_id_factory 全程零调用；若上传器声明可选 ``preflight``，只运行其本地
-        配置检查。只有全部唯一内容 READY 才 ``overall_ready`` 并携带编译完整的
+        claim / settle / 上传 / 写库：uploader 的 ``preflight`` / ``upload`` / clock /
+        upload_id_factory 全程零调用。只有全部唯一内容 READY 才 ``overall_ready`` 并携带
+        编译完整的
         ``ExternalPictureMapping``（与 READY 缓存下 ``prepare`` 返回一致），否则
         ``mapping`` 为 None —— 绝不返回部分映射。FAILED/UNKNOWN 只进入安全计数，
         不回显 media id / hash / 外部 id / 路径 / 原始错误；Repository 返回漂移
@@ -266,7 +266,6 @@ class ChannelMediaPreparationService:
                 "plan_not_ready",
                 "media status inspection requires a draft or confirmed plan",
             )
-        self._preflight_uploader(channel_account_key=plan.channel_account_key)
         selection = self._resolve_selection(plan)
         self._check_selection_binding(plan, selection)
         account = selection.channel_account_key

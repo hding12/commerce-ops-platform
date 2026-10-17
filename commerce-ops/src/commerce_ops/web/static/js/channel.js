@@ -3087,6 +3087,11 @@ export function errorReason(payload) {
 }
 export function apiErrorZh(payload, fallback = ERROR_FALLBACK_TEXT) {
   const code = payload && payload.error ? payload.error.code : null;
+  const details = payload && payload.error ? payload.error.details : null;
+  if (code === "configuration_error" && details
+      && details.field === "bff" && details.reason === "not_configured") {
+    return "Paris 图片上传未配置，请管理员补齐上传接口与凭证；无需更换图片";
+  }
   const packagingErrors = {
     packaging_title_too_long: "包装标题超过 60 字符，请缩短到 60 字符以内。",
     packaging_description_too_long: "包装描述超过 20,000 字符，请缩短描述。",
