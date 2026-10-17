@@ -2721,7 +2721,16 @@ export function mediaPrepOf(value) {
     failed: num(value.failed),
     unknown: num(value.unknown),
     overall_ready: value.overall_ready === true,
+    ...(typeof value.retry_token === "string" && /^[a-f0-9]{64}$/.test(value.retry_token)
+      ? { retry_token: value.retry_token, retryable_failed: Math.min(num(value.retryable_failed), num(value.failed)) }
+      : {}),
   };
+}
+
+/** 只有后端提供当前状态令牌的明确失败项可显式恢复；未知/处理中不能重发。 */
+export function mediaRetryEnabled(media) {
+  const m = mediaPrepOf(media);
+  return !!(m && m.retry_token && m.retryable_failed > 0 && m.pending === 0 && m.unknown === 0);
 }
 
 /** 主导状态 token（与后端阻断优先级一致，确定性）：
@@ -2760,6 +2769,7 @@ export function mediaPrepHintText(media) {
     case "unknown":
       return "渠道图片存在结果未知项：渠道可能已收到图片，需人工与渠道核对确认后再决定下一步（禁止自动/盲目重试）；系统不会自动重试。";
     case "failed":
+      if (mediaRetryEnabled(media)) return "修复素材或账号问题后，可重试确定失败的图片。已就绪图片不会重复上传，旧失败记录保留。";
       return "渠道图片存在确定失败项：请先人工处理（如素材或账号问题）后再重新执行「准备渠道图片」；系统不会自动重试。";
     case "pending":
       return "渠道图片准备正在进行中：请稍后刷新查看结果后再确认；不会自动重复准备。";
@@ -2791,7 +2801,7 @@ export function mediaPrepareEnabled(caps, media, { confirmed = false, busy = fal
   if (confirmed || busy) return false;
   const token = mediaPrepState(media);
   if (token === "none") return true;  // 尚无服务端状态：允许首次显式准备（新建流程）
-  return token === "missing";
+  return token === "missing" || (token === "failed" && mediaRetryEnabled(media));
 }
 
 /** 准备按钮固定中文（白名单；S7-01x）：按主导状态给动作标签，不携带服务端动态正文。
@@ -2803,7 +2813,9 @@ export function mediaPrepareLabel(media, { busy = false } = {}) {
     case "ready": return "渠道图片已就绪";
     case "pending": return "渠道图片处理中";
     case "unknown": return "结果未知，需人工核对，禁止重试";
-    case "failed": return "准备失败，需人工处理后再尝试";
+    case "failed": return mediaRetryEnabled(media)
+      ? `重试确定失败图片（${mediaPrepOf(media).retryable_failed} 张）`
+      : "准备失败，需人工处理后再尝试";
     case "missing": return "准备渠道图片";
     default: return "准备渠道图片";
   }
@@ -9264,8 +9276,68 @@ async function initPlanPage() {
   if (saveDraftBtn) saveDraftBtn.addEventListener("click", runSaveDraft);
   const confirmBtn = $("plan-confirm");
   if (confirmBtn) confirmBtn.addEventListener("click", runConfirm);
+  // 恢复只针对已保存计划；不隐式保存表单、不发布商品。令牌和幂等键绑定同一预览。
+  async function runMediaRetry(expectedToken) {
+    if (state.inFlight || state.confirmed || !caps.canPublish || !state.planId) return;
+    if (!mediaRetryEnabled(state.mediaPrep) || state.mediaPrep.retry_token !== expectedToken) {
+      setNotice("图片状态已变化，请刷新后重新核对。", "editor");
+      return;
+    }
+    const planId = state.planId;
+    state.inFlight = true;
+    state.mediaBusy = true;
+    setNotice("");
+    clearAlert(alertNode);
+    setPrepareBusyUI(true);
+    try {
+      liveStatus(live, "正在重试确定失败图片…");
+      const payload = await apiFetch(CHANNEL_API.planMediaAction(planId), {
+        method: "POST",
+        body: { action: "retry_failed", expected_retry_token: expectedToken },
+        idempotency: `media-retry:${planId}:${expectedToken}`,
+      });
+      const data = requireObject(payload, "渠道图片恢复");
+      state.mediaPrep = mediaPrepOf(data.media_preparation) || state.mediaPrep;
+      setNotice(state.mediaPrep?.overall_ready
+        ? "渠道图片已全部就绪，可以确认发布。旧失败记录已保留。"
+        : "本次重试已结束，请查看各项结果；系统不会自动继续重试。", "editor");
+    } catch (err) {
+      try { await fetchPlanViewOnce(); } catch { /* 保留当前状态，不重复发送 */ }
+      const configMissing = err?.code === "configuration_error" && err?.field === "bff" && err?.reason === "not_configured";
+      setNotice(configMissing
+        ? apiErrorZh({error: {code: err.code, details: {field: err.field, reason: err.reason}}})
+        : state.mediaPrep?.overall_ready
+          ? "回读确认图片已全部就绪，可以确认发布。"
+          : "本次恢复尚未确认完成，请刷新核对图片状态。状态已变化时需重新确认；结果未知时不可重发。", "editor");
+    } finally {
+      state.inFlight = false;
+      state.mediaBusy = false;
+      setPrepareBusyUI(false);
+      paintWriteControls();
+      clearLiveStatus(live);
+    }
+  }
+
+  function confirmMediaRetry() {
+    if (state.inFlight || state.confirmed || !caps.canPublish || !state.planId || !mediaRetryEnabled(state.mediaPrep)) return;
+    const host = $("plan-media-block");
+    if (!host || $("plan-media-retry-confirm")) return;
+    const token = state.mediaPrep.retry_token;
+    const panel = el("div", {id: "plan-media-retry-confirm", role: "group", "aria-label": "确认图片重试", class: "state-line"});
+    panel.append(el("p", {text: `将为当前已保存计划的 ${state.mediaPrep.retryable_failed} 张确定失败图片创建新上传尝试。旧记录保留，已就绪图片不重传，不提交商品发布。确认已处理导致失败的问题后继续。`}));
+    const yes = el("button", {type: "button", text: "确认重试"});
+    const no = el("button", {type: "button", text: "取消"});
+    yes.addEventListener("click", () => { panel.remove(); runMediaRetry(token); });
+    no.addEventListener("click", () => { panel.remove(); $("plan-media-prepare")?.focus(); });
+    panel.append(yes, no);
+    host.append(panel);
+    yes.focus();
+  }
   const mediaPrepareBtn = $("plan-media-prepare");
-  if (mediaPrepareBtn) mediaPrepareBtn.addEventListener("click", runPrepare);
+  if (mediaPrepareBtn) mediaPrepareBtn.addEventListener("click", () => {
+    if (mediaRetryEnabled(state.mediaPrep)) confirmMediaRetry();
+    else runPrepare();
+  });
   // 尺码表页经浏览器返回时接收服务端回读的真实 Grid/row ID；保留当前
   // Listing Plan 内存状态，不创建 SKU、不改价格或库存。
   const applySizeGridHandoff = () => {

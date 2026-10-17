@@ -1140,6 +1140,19 @@ out.media = {
   },
 };
 
+const retryMedia = { ...failedMedia, retry_token: "a".repeat(64), retryable_failed: failedMedia.failed };
+out.mediaRetry = {
+  enabled: m.mediaRetryEnabled(retryMedia),
+  publisher: m.mediaPrepareEnabled({canPublish:true}, retryMedia),
+  editor: m.mediaPrepareEnabled({canPublish:false}, retryMedia),
+  pending: m.mediaRetryEnabled({...retryMedia, pending:1}),
+  unknown: m.mediaRetryEnabled({...retryMedia, unknown:1}),
+  legacy: m.mediaRetryEnabled(failedMedia),
+  invalidToken: m.mediaRetryEnabled({...retryMedia, retry_token:"bad"}),
+  label: m.mediaPrepareLabel(retryMedia),
+  hint: m.mediaPrepHintText(retryMedia),
+};
+
 // ---- 变体属性（S7-01x）：官方 allow_variations 事实 / planDraftBody 变体归一 / ----
 const varSchema = [
   { attribute_id: "COLOR", required: true, allow_variations: true, domain: ["rojo", "azul"] },
@@ -2723,3 +2736,22 @@ assert.equal(parisPackagingFactValue({...attr,value_labels:[...attr.value_labels
 """)
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_media_retry_requires_server_preview_and_publish_role(facts):
+    retry=facts["mediaRetry"]
+    assert retry["enabled"] and retry["publisher"]
+    assert not any(retry[k] for k in ("editor","pending","unknown","legacy","invalidToken"))
+    assert "重试确定失败图片" in retry["label"]
+    assert "旧失败记录保留" in retry["hint"]
+
+
+def test_media_retry_explicit_confirmation_and_stable_intent():
+    source=_src()
+    section=source[source.index("async function runMediaRetry"):source.index("// 尺码表页经浏览器返回")]
+    assert 'action: "retry_failed"' in section
+    assert 'expected_retry_token: expectedToken' in section
+    assert 'idempotency: `media-retry:${planId}:${expectedToken}`' in section
+    assert 'text: "确认重试"' in section and 'text: "取消"' in section
+    assert "ensureDraft()" not in section
+    assert "fetchPlanViewOnce()" in section
