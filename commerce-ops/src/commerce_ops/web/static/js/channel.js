@@ -5040,11 +5040,16 @@ async function initPlanPage() {
     }
   }
 
-  function schedulePublishRecovery(userEdit = false) {
+  function schedulePublishRecovery(userEdit = false, immediate = false) {
     if (state.recoveryApplying) return;
     if (userEdit) { recoveryCleared = false; recoveryStaleBlocked = false; }
     if (recoveryCleared || recoveryStaleBlocked) return;
     if (recoveryTimer) clearTimeout(recoveryTimer);
+    if (immediate) {
+      recoveryTimer = null;
+      persistPublishRecovery();
+      return;
+    }
     recoveryTimer = setTimeout(() => { recoveryTimer = null; persistPublishRecovery(); }, 350);
   }
 
@@ -6320,12 +6325,14 @@ async function initPlanPage() {
       paintParisPricingOptions();
     }
     if (step === 4) paintStep4();
+    // Navigation changes the recovery checkpoint. Persist it before starting
+    // asynchronous analysis/copy work so a quick refresh can resume this step.
+    schedulePublishRecovery(false, true);
     if (step === 2) {
       ensureContentPainted();
       // VLM 建议在后台运行，不阻塞导航或人工填写。
       if (state.categorySchema.length > 0) void startOptionalAttributeAnalysis();
     }
-    schedulePublishRecovery();
     paintSteps();
     if (step === 2) {
       maybeAutoRecommendParisCategory();

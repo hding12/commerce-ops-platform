@@ -1325,3 +1325,33 @@ const {optionalAttributeTaskContext,optionalAttributeTaskContextMatches,findOpti
     driver.write_text(driver.read_text(encoding='utf-8').replace('__TASK_CODE__', json.dumps(identity + task_helpers)), encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_step_navigation_persists_recovery_checkpoint_before_async_analysis(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    schedule = source[source.index('  function schedulePublishRecovery('):source.index('  function clearPublishRecovery(')]
+    navigation = source[source.index('  function gotoStep('):source.index('  function bindStepNav(')]
+    driver = tmp_path / 'publish-recovery-checkpoint.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const state={step:1,recoveryApplying:false,categorySchema:[{attribute_id:'MATERIAL'}]};
+let recoveryTimer=null, recoveryCleared=false, recoveryStaleBlocked=false;
+let persistedStep=null;const calls=[];
+const persistPublishRecovery=()=>{persistedStep=state.step;calls.push('persist');};
+const setTimeout=(fn)=>{calls.push('debounce');return 1;};const clearTimeout=()=>{};
+const isAttributeAnalysisBusy=()=>false,isListingCopyBusy=()=>false;
+const syncStep3Rows=()=>{},paintParisPricingOptions=()=>{},paintStep4=()=>{};
+const ensureContentPainted=()=>{};
+const startOptionalAttributeAnalysis=()=>{calls.push('analysis');};
+const paintSteps=()=>{},maybeAutoRecommendParisCategory=()=>{},maybeAutoGenerateListingCopy=()=>{};
+const document={querySelector:()=>({scrollIntoView(){}})};
+''' + schedule + navigation + r'''
+gotoStep(2);
+assert.equal(persistedStep,2,'step 2 is stored synchronously on navigation');
+assert.deepEqual(calls,['persist','analysis'],'checkpoint is written before asynchronous analysis starts');
+''')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
