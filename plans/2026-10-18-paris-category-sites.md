@@ -11,7 +11,9 @@
 - 历史官方前端 `GET /api/categories/{id}/channel-config` 的消费代码仅取 `minPrice/maxPrice`；不能把其中一个 `channelId` 当成全部可用站点。对照读取结果也不足以证明其它站点不可用。
 - 当前公开[创建入口](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/60372.a790e5b947551d568dd5.js) → [步骤路由](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/60763.aecc3ab5578dcf4ff466.js) → [分类首步](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/24312.11331f4000dbc38cf145.js)仅维护 family/category/allowVariant；这不能证明已登录官方页面没有新版站点功能。
 - 受控只读核对：公开 v2 类目仅有 id/name/path/isSelectable；BFF 逐层到叶子的元数据增加 webCategory/allowVariant，未返回站点资格。旧公开 v1 分类查询返回 503，属于不可用，不是“没有资格”。
-- channel-config 的 Paris 上下文返回单条价格配置；Easy 上下文返回 200 空内容。未获完整性或空结果语义，不能推断站点不可发布。
+- channel-config 的默认 Paris 上下文返回单条价格配置；试验性 `brand=mkp_easy` 上下文返回 200 空内容。该 brand 的语义未获确认，不能推断站点不可发布。
+- 进一步核对[官方客户端包装器](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/17747.ad70bcd19394dd53fc97.js)及[初始化代码](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/20591.7a1f3d970c9c6449e725.js)：已有 `business_channel_id` 被作为 `businessChannel` header 传入，此时 brand 为空，否则 brand 为 mkp。公开资产没有找到该值的写入点或身份语义。没有读取浏览器存储或凭证。
+- 使用已授权账号价目返回的 Easy channel 身份作一次有界只读验证，两类目均返回 403；已停止此路线，不绕过权限，不解释为该类目不支持 Easy。当前浏览器没有可接管的官方卖家页；等待官方页面类目选择触发的请求 URL 与脱敏响应，或官方资格接口说明。
 - **未完成**：具体资格读取来源仍待已登录官方页面的请求证据或官方接口说明。未接通前不合入/部署；不能把全阻断的占位实现作为可用修复。
 
 ## 共用合同
