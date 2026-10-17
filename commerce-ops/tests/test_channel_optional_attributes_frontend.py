@@ -1190,6 +1190,14 @@ assert.equal(state.optionalAi.status,'error');
 assert.equal(nextDisabled,false);
 assert.match(state.optionalAi.error,/渠道官方属性暂时读取失败/);
 assert.equal(calls,1);
+const retry=request({manual:true});await new Promise(setImmediate);
+reject(new ReferenceError('missingHelper is not defined'));await retry;
+assert.match(state.optionalAi.error,/请求服务/);
+assert.match(state.optionalAi.error,/missingHelper is not defined/);
+const next=request({manual:true});await new Promise(setImmediate);
+reject(new Error('private response text'));await next;
+assert.match(state.optionalAi.error,/request_failed/);
+assert.doesNotMatch(state.optionalAi.error,/private response text/);
 ''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

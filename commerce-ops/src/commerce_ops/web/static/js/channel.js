@@ -10432,14 +10432,14 @@ async function initPlanPage() {
     state.optionalAi = { ...state.optionalAi, status: "loading", context, request: state.optionalAi.request + 1, attempted: true,
       autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: "" };
     const requestId = state.optionalAi.request;
+    let failureStage = "准备页面";
     try {
       paintCategoryAttributes($("category-attributes"));
       applyVariantAiSuggestions();
       paintSteps();
       const description = $("plan-description-input") ? $("plan-description-input").value : state.description;
-      const payload = await apiFetch(CHANNEL_API.optionalAttributes(), {
-        method: "POST",
-        body: optionalAttributesRequest({
+      failureStage = "准备请求";
+      const requestBody = optionalAttributesRequest({
           channelAccountKey: state.targetAccountKey,
           productKey: state.targetProductKey,
           sourceRevisionId: state.targetRevision,
@@ -10452,8 +10452,10 @@ async function initPlanPage() {
             .some((claim) => claim.evidence_id === id)) : [],
           lockedAttributes: textResearch ? lockedAttributeValues() : {},
           lockedVariantAttributes: textResearch ? lockedVariantAttributeValues() : {},
-        }),
       });
+      failureStage = "请求服务";
+      const payload = await apiFetch(CHANNEL_API.optionalAttributes(), {method: "POST", body: requestBody});
+      failureStage = "回填结果";
       if (requestId !== state.optionalAi.request) return false;
       if (state.step !== 2 || context !== optionalAiContext()) {
         state.attributeAnalysisBusy = false;
@@ -10563,11 +10565,14 @@ async function initPlanPage() {
         provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",
         model_output_invalid: "模型返回的属性格式或证据不符合要求，未应用结果；请重试或手动填写。",
       }[code];
+      const diagnostic = typeof err?.message === "string" && /^[A-Za-z_$][A-Za-z0-9_$]* is not defined$/.test(err.message)
+        ? err.message : typeof code === "string" && /^[a-z_]{1,80}$/.test(code) ? code
+        : ["TypeError", "ReferenceError", "RangeError"].includes(err?.name) ? err.name : "request_failed";
       const genericError = state.attributeEvidence.mode === "bound_vision"
         ? "文本＋主图辅助失败，可手动填写或重试。"
         : textResearch ? "文本属性辅助失败，可手动填写或重试。" : "VLM 可选属性识别失败，可手动填写。";
       state.optionalAi = { ...state.optionalAi, status: "error", context, request: requestId, attempted: true,
-        autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: reason || genericError };
+        autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: reason || `${genericError}（失败阶段：${failureStage}；错误类型：${diagnostic}）` };
       state.attributeAnalysisBusy = false;
       try {
         syncAttributeAnalysisBusy();
