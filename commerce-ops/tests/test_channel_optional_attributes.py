@@ -1311,6 +1311,147 @@ def test_paris_ai_schema_rejects_ambiguous_scopes():
     assert harness.provider.calls == []
 
 
+class RetryableParisCatalog(ParisScopedCatalog):
+    def __init__(self):
+        super().__init__()
+        self.variant_calls = 0
+        self.variant_failures: list[Exception] = []
+
+    def variant_attribute_schema(self, account, category_id):
+        self.variant_calls += 1
+        if self.variant_failures:
+            raise self.variant_failures.pop(0)
+        return super().variant_attribute_schema(account, category_id)
+
+
+def _channel_unavailable() -> InvalidStateError:
+    return InvalidStateError(
+        "channel schema is temporarily unavailable",
+        details={"field": "channel", "reason": "channel_unavailable"},
+    )
+
+
+def _paris_retry_harness() -> tuple[Harness, RetryableParisCatalog, ChannelAccount, ExecutionContext, str]:
+    catalog = RetryableParisCatalog()
+    harness = Harness(catalog=catalog, inputs=FakeInputs(_snapshot(media=())), raw_text=json.dumps({
+        "schema_version": "attribute-advisory.v1",
+        "product_attributes": [{
+            "attribute_id": "material-test", "value": "", "evidence_ids": [],
+            "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
+        }],
+        "variant_attributes": [{
+            "attribute_id": "color-test", "variant_key": "v-1", "value": "",
+            "evidence_ids": [], "confidence": "none", "state": "blank", "blank_reason": "no_evidence",
+        }],
+        "conflicts": [],
+    }))
+    harness.service._profile = _profile(
+        prompt_version="channel_attributes_bound_p2_v2",
+        schema_version="channel_attributes_evidence_v1",
+    )
+    account = _account(channel=Channel.PARIS)
+    context = _ctx(Capability.READ, Capability.AI_INVOKE)
+    preview = harness.service.preview_evidence(
+        account, context, "synthetic", "rev-2", "family-test", hero_version_id="hv-ready-2",
+    )
+    return harness, catalog, account, context, preview["evidence_preview_id"]
+
+
+def test_paris_suggest_retries_one_transient_variant_schema_failure_without_repeating_model():
+    baseline, _, baseline_account, baseline_context, baseline_preview_id = _paris_retry_harness()
+    baseline.service.suggest(
+        baseline_account, baseline_context, product_key="synthetic", source_revision_id="rev-2",
+        category_id="family-test", hero_version_id="hv-ready-2",
+        evidence_preview_id=baseline_preview_id, approved_evidence_ids=(),
+    )
+    expected_model_calls = len(baseline.provider.calls)
+
+    harness, catalog, account, context, preview_id = _paris_retry_harness()
+    calls_before_suggest = catalog.variant_calls
+    catalog.variant_failures.append(_channel_unavailable())
+
+    result = harness.service.suggest(
+        account, context, product_key="synthetic", source_revision_id="rev-2",
+        category_id="family-test", hero_version_id="hv-ready-2",
+        evidence_preview_id=preview_id, approved_evidence_ids=(),
+    )
+
+    assert catalog.variant_calls - calls_before_suggest == 2
+    assert len(harness.provider.calls) == expected_model_calls
+    assert result.source_revision_id == "rev-2"
+
+
+def test_paris_suggest_stops_after_one_retry_when_variant_schema_stays_unavailable():
+    harness, catalog, account, context, preview_id = _paris_retry_harness()
+    calls_before_suggest = catalog.variant_calls
+    catalog.variant_failures.extend([_channel_unavailable(), _channel_unavailable()])
+
+    with pytest.raises(InvalidStateError) as caught:
+        harness.service.suggest(
+            account, context, product_key="synthetic", source_revision_id="rev-2",
+            category_id="family-test", hero_version_id="hv-ready-2",
+            evidence_preview_id=preview_id, approved_evidence_ids=(),
+        )
+
+    assert caught.value.details == {"field": "channel", "reason": "channel_unavailable"}
+    assert catalog.variant_calls - calls_before_suggest == 2
+    assert harness.provider.calls == []
+
+
+def test_paris_suggest_does_not_retry_invalid_variant_schema_failure():
+    harness, catalog, account, context, preview_id = _paris_retry_harness()
+    calls_before_suggest = catalog.variant_calls
+    catalog.variant_failures.append(InvalidStateError(
+        "invalid channel schema response",
+        details={"field": "channel", "reason": "invalid_result"},
+    ))
+
+    with pytest.raises(InvalidStateError) as caught:
+        harness.service.suggest(
+            account, context, product_key="synthetic", source_revision_id="rev-2",
+            category_id="family-test", hero_version_id="hv-ready-2",
+            evidence_preview_id=preview_id, approved_evidence_ids=(),
+        )
+
+    assert caught.value.details["reason"] == "invalid_result"
+    assert catalog.variant_calls - calls_before_suggest == 1
+    assert harness.provider.calls == []
+
+
+@pytest.mark.parametrize("error", [
+    ConfigurationError("credentials unavailable", details={
+        "field": "channel", "reason": "credential_unavailable",
+    }),
+    PermissionDeniedError("account is not authorized", details={
+        "field": "channel", "reason": "forbidden",
+    }),
+])
+def test_paris_suggest_does_not_retry_authentication_or_authorization_failures(error):
+    harness, catalog, account, context, preview_id = _paris_retry_harness()
+    calls_before_suggest = catalog.variant_calls
+    catalog.variant_failures.append(error)
+
+    with pytest.raises(type(error)):
+        harness.service.suggest(
+            account, context, product_key="synthetic", source_revision_id="rev-2",
+            category_id="family-test", hero_version_id="hv-ready-2",
+            evidence_preview_id=preview_id, approved_evidence_ids=(),
+        )
+
+    assert catalog.variant_calls - calls_before_suggest == 1
+    assert harness.provider.calls == []
+
+
+def test_non_paris_suggestion_schema_does_not_read_or_retry_variant_schema():
+    catalog = RetryableParisCatalog()
+    harness = Harness(catalog=catalog)
+
+    schema = harness.service._suggestion_schema(_account(), "family-test")
+
+    assert schema.category_id == "family-test"
+    assert catalog.variant_calls == 0
+
+
 def test_ml_user_product_hierarchy_is_projected_for_application_preview_and_locked_suggest():
     class UserProductCatalog(FakeCatalog):
         def check_account(self, account):

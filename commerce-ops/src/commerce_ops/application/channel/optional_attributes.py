@@ -1376,7 +1376,15 @@ class ChannelOptionalAttributeService:
         method = getattr(self._catalog, "variant_attribute_schema", None)
         if not callable(method):
             raise _state("catalog", "unsupported", "Paris variant attribute queries are not configured")
-        variants = self._call(method, account, category_id, field="catalog")
+        try:
+            variants = self._call(method, account, category_id, field="catalog")
+        except InvalidStateError as exc:
+            if (exc.details.get("field") != "channel"
+                    or exc.details.get("reason") != "channel_unavailable"):
+                raise
+            # Paris family schemas are live reads. Retry only this normalized
+            # transient failure once; do not repeat product schema or AI work.
+            variants = self._call(method, account, category_id, field="catalog")
         if not isinstance(schema, AttributeSchemaResult) or not isinstance(variants, AttributeSchemaResult) \
                 or schema.category_id != category_id or variants.category_id != category_id:
             raise _state("catalog", "category_mismatch", "Paris schemas do not match the selected family")
