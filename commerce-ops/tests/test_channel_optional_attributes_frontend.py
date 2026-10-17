@@ -1355,3 +1355,163 @@ assert.deepEqual(calls,['persist','analysis'],'checkpoint is written before asyn
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_local_recovery_preserves_selected_skus_before_category_schema_load(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    start = source.index('  async function restorePublishRecovery() {')
+    end = source.index('\n  async function restorePublishRecoverySettled()', start)
+    driver = tmp_path / 'publish-recovery-selected-skus.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const checkboxA={value:'SKU-A',checked:true},checkboxB={value:'SKU-B',checked:true};
+const controls={'plan-title-input':{value:''},'plan-description-input':{value:''},
+  'plan-mode-variations':{checked:false},'plan-mode-per-sku':{checked:false},'category-attributes':{}};
+const $=id=>controls[id];
+const schema=[{attribute_id:'BRAND',hierarchy:'ITEM',allow_variations:false},
+  {attribute_id:'COLOR',hierarchy:'CHILD_PK',allow_variations:false},
+  {attribute_id:'SIZE',hierarchy:'CHILD_DEPENDENT',allow_variations:false},
+  {attribute_id:'MATERIAL',hierarchy:null,allow_variations:false}];
+const saved={version:1,accountKey:'account-a',productKey:'product-a',revisionId:'revision-a',
+  packagingId:'',packagingVersion:null,selected:[{internal_sku:'SKU-B',price:'120',qty:'1'}],
+  modeValue:'one_listing_with_variations',heroRef:'',category:{category_id:'category-a',name:'A'},
+  parisClassification:null,parisDescriptionAttributeId:'',parisPricing:{selectedStorePriceIds:[],storePriceId:'',priceTypeId:'',
+    siteSelectionInitialized:false,samePrice:true,priceOverrides:{}},reviewRequiredAttributes:[],
+  reviewRequiredVariantAttributes:{'SKU-B':['COLOR','SIZE']},categoryAttributes:{BRAND:'Marca'},attributeSources:{},
+  variationAttributes:{'SKU-B':{COLOR:'Rojo',SIZE:'M'}},
+  variationAttributeSources:{'SKU-B':{COLOR:'manual',SIZE:'manual'}},variationDims:['BRAND','COLOR','SIZE'],
+  title:'saved title',description:'saved description',
+  modelCleared:false,listingCopySuggestion:null,step:2};
+const state={mode:'new',planView:null,planId:'',confirmed:false,productLoaded:true,accountCheckReady:true,
+  targetAccountKey:'account-a',targetProductKey:'product-a',targetRevision:'revision-a',packagings:[],
+  options:[{internal_sku:'SKU-A'},{internal_sku:'SKU-B'}],selected:[],packagingId:null,packagingVersion:null,
+  optionalAi:{reviewRequiredAttributes:[],reviewRequiredVariantAttributes:{}},category:null,categorySchema:[],
+  loadedCategoryId:'',modeValue:'one_listing_with_variations',heroRef:'',heroes:[],variationAttributes:{},
+  variationAttributeSources:{},variationDims:[],attributes:{},attributeSources:{},listingCopy:{suggestion:null},
+  parisPricing:{status:'success',stores:[],priceTypes:[],storePriceId:'',priceTypeId:'',selectedStorePriceIds:[],
+    siteSelectionInitialized:false,samePrice:true,priceOverrides:{}},localRecoveryRestored:false,recoveryApplying:false,step:1};
+const document={querySelectorAll:selector=>selector==='.member-check'?[checkboxA,checkboxB]:[]};
+let paintedStep=null;
+const selectCategory=async category=>{
+  const checked=new Set(document.querySelectorAll('.member-check').filter(input=>input.checked).map(input=>input.value));
+  state.selected=state.options.filter(option=>checked.has(option.internal_sku));
+  state.category=category;state.categorySchema=schema;state.loadedCategoryId=category.category_id;
+};
+const isUserProduct=()=>true;
+const variationCapableAttrs=(attrs,userProduct)=>attrs.filter(attr=>attr&&attr.read_only!==true&&(userProduct
+  ? ['CHILD_PK','CHILD_DEPENDENT','ITEM'].includes(attr.hierarchy)||(!attr.hierarchy&&attr.allow_variations===true)
+  : attr.allow_variations===true));
+const recoveryActor='actor-a',preselectProduct='product-a';
+let recoveryAttemptedFor='',recoveryStorageKey='',recoveryPointerKey='';
+const recoveryCleared=false,recoveryStaleBlocked=false;
+let memberSelectionInitialized=false;
+const caps={canWrite:true};
+const PUBLISH_RECOVERY_VERSION=1;
+const recoveryTargetKey='pointer';
+const publishRecoveryTargetKey=()=>recoveryTargetKey;
+const publishRecoveryStorageKey=()=> 'snapshot';
+const readRecoveryTarget=()=>({version:1,accountKey:'account-a',packagingId:'',revisionId:'revision-a'});
+const localStorage={getItem:key=>key==='snapshot'?JSON.stringify(saved):null};
+const sanitizePublishRecoverySnapshot=value=>value;
+const recoveryToken=value=>value||'';
+const isOpaqueToken=value=>typeof value==='string'&&value.length>0;
+const isParisTarget=()=>false,isFixedBundle=()=>false;
+const applyPackagingSelection=()=>{},ensureContentPainted=()=>{};
+const paintContent=()=>{},paintCategoryAttributes=()=>{},paintParisPricingOptions=()=>{};
+const setRecoveryStatus=()=>{},listingCopyContextKey=()=>'',listingCopyContextBody=()=>({});
+const gotoStep=step=>{state.step=step;paintedStep=step;};
+const code=__RESTORE__;
+const restore=new Function('state','caps','recoveryActor','preselectProduct','recoveryAttemptedFor',
+  'recoveryStorageKey','recoveryPointerKey','recoveryCleared','recoveryStaleBlocked','recoveryTargetKey',
+  'PUBLISH_RECOVERY_VERSION','publishRecoveryTargetKey','publishRecoveryStorageKey','readRecoveryTarget','localStorage',
+  'sanitizePublishRecoverySnapshot','recoveryToken','isOpaqueToken','isParisTarget','isFixedBundle',
+  'applyPackagingSelection','ensureContentPainted','paintContent','paintCategoryAttributes',
+  'paintParisPricingOptions','setRecoveryStatus','listingCopyContextKey','listingCopyContextBody',
+  'selectCategory','gotoStep','$','document','variationCapableAttrs','isUserProduct',`${code};return restorePublishRecovery;`)
+  (state,caps,recoveryActor,preselectProduct,recoveryAttemptedFor,recoveryStorageKey,recoveryPointerKey,
+   recoveryCleared,recoveryStaleBlocked,recoveryTargetKey,PUBLISH_RECOVERY_VERSION,publishRecoveryTargetKey,publishRecoveryStorageKey,
+   readRecoveryTarget,localStorage,sanitizePublishRecoverySnapshot,recoveryToken,isOpaqueToken,isParisTarget,
+   isFixedBundle,applyPackagingSelection,ensureContentPainted,paintContent,paintCategoryAttributes,
+   paintParisPricingOptions,setRecoveryStatus,listingCopyContextKey,listingCopyContextBody,selectCategory,
+   gotoStep,$,document,variationCapableAttrs,isUserProduct);
+(async()=>{
+  assert.equal(await restore(),true);
+  assert.deepEqual(state.selected.map(item=>item.internal_sku),['SKU-B'],
+    'category schema loading must not replace the saved subset with stale initial checkboxes');
+  assert.deepEqual(state.variationDims,['BRAND','COLOR','SIZE'],
+    'User Product dimensions are restored by hierarchy even when allow_variations is false');
+  assert.deepEqual(state.variationAttributes['SKU-B'],{COLOR:'Rojo',SIZE:'M'},
+    'per-SKU values survive when the official hierarchy permits these dimensions');
+  assert.deepEqual(state.optionalAi.reviewRequiredVariantAttributes,{'SKU-B':['COLOR','SIZE']});
+  assert.equal(paintedStep,2,'the saved step is restored after required category context loads');
+})();
+'''.replace('__RESTORE__', json.dumps(source[start:end])), encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_duplicate_category_selection_waits_for_inflight_schema_load(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    start = source.index('  async function selectCategory(')
+    end = source.index('\n  function applySuggestion(', start)
+    driver = tmp_path / 'category-schema-load-race.cjs'
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const categorySchemaLoads=new Map();let apiCalls=0,resolveApi;
+const state={sizeGuidanceInFlight:false,categorySearchBusy:false,categoryRecommendationBusy:false,
+  categorySearchTermSuggestionBusy:false,categoryRecommendationId:'',category:null,planView:null,
+  targetAccountKey:'account-a',sizeGrids:{},variationAttributeCache:null,variationSelectionInitialized:false,
+  categorySchema:[],loadedCategoryId:'',schemaLoadingFor:'',variationDims:[],variationAttributes:{},
+  options:[{internal_sku:'SKU-A',variant_key:'variant-a',variant_id:'variant-a'}],selected:[],attributes:{},attributeSources:{},step:1};
+const isParisTarget=()=>false,isListingCopyBusy=()=>false;
+const publishRecoveryContextChanged=()=>{},invalidateOptionalAi=()=>{};
+let completedCheckpoint=null;
+const schedulePublishRecovery=(_userEdit,immediate)=>{if(immediate)completedCheckpoint={
+  selected:state.selected.map(item=>item.internal_sku),dims:[...state.variationDims],attrs:{...state.attributes}};};
+const invalidateStaleListingCopy=()=>{},syncCategorySearchControls=()=>{};
+const $=()=>({append(){}}),paintCategoryAttributes=()=>{},paintPackagingSelector=()=>{},updateModeLockUI=()=>{};
+const maybeAutoGenerateListingCopy=()=>{},syncAttributeAnalysisBusy=()=>{},hideVariationPanel=()=>{},clearNode=()=>{};
+const el=(_tag,attrs)=>attrs,apiFetch=()=>{apiCalls++;return new Promise(resolve=>{resolveApi=resolve;});};
+const requireObject=payload=>payload.data,usesSkuAttributes=()=>true;
+const defaultPriceFor=()=>'';
+const initializeVariationAttributeSelection=()=>{state.variationDims=['COLOR'];};
+const autoFillAttributesFromProduct=()=>{state.attributes={COLOR:'Rojo'};state.attributeSources={COLOR:'product'};};
+const prefillParisProductFacts=()=>{},prefillParisBrand=()=>{},reconcileVariationToSchema=()=>[];
+const setNotice=()=>{},alertError=(_node,error)=>{throw error;},alertNode={},button=()=>{},document={querySelectorAll:()=>[{value:'SKU-A'}]};
+const selectSource=__SELECT_CATEGORY__;
+const select=new Function('state','categorySchemaLoads','isParisTarget','isListingCopyBusy',
+  'publishRecoveryContextChanged','invalidateOptionalAi','schedulePublishRecovery','invalidateStaleListingCopy',
+  'syncCategorySearchControls','$','paintCategoryAttributes','paintPackagingSelector','updateModeLockUI',
+  'maybeAutoGenerateListingCopy','syncAttributeAnalysisBusy','hideVariationPanel','clearNode','el','apiFetch',
+  'requireObject','usesSkuAttributes','defaultPriceFor','initializeVariationAttributeSelection','autoFillAttributesFromProduct','prefillParisProductFacts',
+  'prefillParisBrand','reconcileVariationToSchema','setNotice','alertError','alertNode','button','document',
+  'let categoryRequest=0;'+selectSource+';return selectCategory;')
+  (state,categorySchemaLoads,isParisTarget,isListingCopyBusy,publishRecoveryContextChanged,invalidateOptionalAi,
+   schedulePublishRecovery,invalidateStaleListingCopy,syncCategorySearchControls,$,paintCategoryAttributes,
+   paintPackagingSelector,updateModeLockUI,maybeAutoGenerateListingCopy,syncAttributeAnalysisBusy,hideVariationPanel,
+       clearNode,el,apiFetch,requireObject,usesSkuAttributes,defaultPriceFor,initializeVariationAttributeSelection,autoFillAttributesFromProduct,prefillParisProductFacts,
+   prefillParisBrand,reconcileVariationToSchema,setNotice,alertError,alertNode,button,document);
+(async()=>{
+  const first=select({category_id:'category-a',name:'A'});
+  await new Promise(setImmediate);
+  const second=select({category_id:'category-a',name:'A'});
+  let secondSettled=false;second.then(()=>{secondSettled=true;});
+  await new Promise(setImmediate);
+  assert.equal(apiCalls,1,'parallel restore reuses the in-flight schema request');
+  assert.equal(secondSettled,false,'duplicate selection waits instead of treating loading as failure');
+  resolveApi({data:{attributes:[{attribute_id:'COLOR',hierarchy:'CHILD_PK',allow_variations:false}]}});
+  await Promise.all([first,second]);
+  assert.equal(secondSettled,true);
+  assert.equal(state.loadedCategoryId,'category-a');
+  assert.deepEqual(completedCheckpoint,{selected:['SKU-A'],dims:['COLOR'],attrs:{COLOR:'Rojo'}},
+    'schema completion replaces the provisional checkpoint with automatic SKU and product-prefill state');
+})();
+'''.replace('__SELECT_CATEGORY__', json.dumps(source[start:end])), encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

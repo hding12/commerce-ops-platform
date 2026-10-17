@@ -78,6 +78,54 @@ def test_listing_copy_request_and_stale_result_contracts(tmp_path: Path) -> None
     assert facts["manualProtects"] is True
 
 
+def test_attribute_fixture_task_routes_precede_the_production_channel_router(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(fixture.base, "demo_identity_app",
+                        lambda app, actor: captured.setdefault("app", app))
+    app, composition = fixture.build_app()
+    try:
+        routes = captured["app"].router.routes
+        fixture_positions = [index for index, route in enumerate(routes)
+                             if getattr(getattr(route, "endpoint", None), "__name__", "")
+                             in {"submit_optional_attributes_task", "get_optional_attributes_task"}]
+        production_router_position = next(index for index, route in enumerate(routes)
+                                          if type(route).__name__ == "_IncludedRouter")
+        assert len(fixture_positions) == 2
+        assert max(fixture_positions) < production_router_position, (
+            "fixture task fakes must match before create_app's provider-backed channel router"
+        )
+    finally:
+        composition.close()
+
+
+def test_attempt_channel_validation_details_are_bounded_and_rendered_as_text(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node unavailable")
+    source = _JS.read_text(encoding="utf-8")
+    start = source.index("export function attemptValidationDetails(attempt) {")
+    end = source.index("\n/** 计划复查所需的展示摘要", start)
+    driver = tmp_path / "attempt-validation-details.cjs"
+    driver.write_text(r'''
+const assert=require('node:assert/strict');
+const details=new Function(__HELPER__+';return attemptValidationDetails;')();
+const result=details({validation_message:'La solicitud no cumple el contrato.',
+  validation_fields:['content.category_id','attributes.COLOR','content.category_id'],
+  validation_errors:Array.from({length:12},(_,i)=>({
+  sku_seller:`sku-${i}`,type:'missing_field',message:'x'.repeat(500)}))});
+assert.equal(result.length,8,'the visible diagnostic list is capped at eight items');
+assert.ok(result.every(item=>item.length<=240),'each visible diagnostic is capped at 240 characters');
+assert.match(result[0],/La solicitud no cumple/);
+assert.match(result[1],/content.category_id.*attributes.COLOR/);
+assert.match(result[2],/sku-0.*missing_field/);
+'''.replace("__HELPER__", json.dumps(source[start:end].replace("export function", "function"))), encoding="utf-8")
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert source.count('attemptValidationDetails(') >= 4
+    assert 'validationDetails.map((detail) => el("p", { class: "hint muted", text: detail }))' in source
+    assert 'diagnostics.append(el("p", { class: "hint muted", text: detail }))' in source
+
+
 @pytest.mark.parametrize("mode,status", [("success", 200), ("failure", 503)])
 def test_attribute_fixture_listing_copy_response_is_synthetic_and_context_bound(mode: str, status: int) -> None:
     app, composition = fixture.build_app(copy_mode=mode)

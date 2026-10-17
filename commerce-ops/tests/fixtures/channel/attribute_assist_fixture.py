@@ -178,6 +178,19 @@ def build_app(*, port: int = 8886, actor: str = "peter",
                       methods=["POST"], include_in_schema=False)
     app.add_api_route("/api/v1/channel/ai/optional-attributes/tasks/{task_id}", get_optional_attributes_task,
                       methods=["GET"], include_in_schema=False)
+    # create_app registers the production channel router before returning. FastAPI
+    # checks routes in order, so appended fixture routes never win a duplicate
+    # path; the request reached the real provider-backed endpoint instead. Move
+    # these narrowly scoped fakes ahead of the included routers while retaining
+    # the app's middleware stack and the fixture actor/idempotency checks above.
+    fixture_routes = [route for route in app.router.routes
+                      if getattr(route, "endpoint", None) in {
+                          submit_optional_attributes_task, get_optional_attributes_task,
+                      }]
+    if len(fixture_routes) != 2:
+        raise RuntimeError("optional-attribute fixture routes were not registered")
+    app.router.routes[:] = [route for route in app.router.routes if route not in fixture_routes]
+    app.router.routes[1:1] = fixture_routes
 
     @app.middleware("http")
     async def synthetic_attribute_responses(request: Request, call_next):

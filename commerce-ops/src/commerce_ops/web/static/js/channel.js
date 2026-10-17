@@ -3045,6 +3045,27 @@ export function mediaPrepareFailureText(media) {
   }
 }
 
+/** Bounded, text-only details returned for a concrete channel validation rejection. */
+export function attemptValidationDetails(attempt) {
+  if (!attempt || typeof attempt !== "object" || Array.isArray(attempt)) return [];
+  const details = [];
+  const summary = typeof attempt.validation_message === "string" ? attempt.validation_message.trim() : "";
+  if (summary) details.push(`渠道校验：${summary.slice(0, 240)}`);
+  const fields = [...new Set((Array.isArray(attempt.validation_fields) ? attempt.validation_fields : [])
+    .filter((field) => typeof field === "string" && field.trim()).map((field) => field.trim().slice(0, 80)))].slice(0, 8);
+  if (fields.length && details.length < 8) details.push(`校验字段：${fields.join("、")}`.slice(0, 240));
+  for (const error of Array.isArray(attempt.validation_errors) ? attempt.validation_errors.slice(0, 8) : []) {
+    if (!error || typeof error !== "object" || Array.isArray(error)) continue;
+    const parts = [];
+    if (typeof error.sku_seller === "string" && error.sku_seller.trim()) parts.push(error.sku_seller.trim().slice(0, 80));
+    if (typeof error.type === "string" && error.type.trim()) parts.push(error.type.trim().slice(0, 80));
+    if (typeof error.message === "string" && error.message.trim()) parts.push(error.message.trim().slice(0, 160));
+    if (parts.length) details.push(`字段校验：${parts.join(" · ")}`.slice(0, 240));
+    if (details.length >= 8) break;
+  }
+  return details;
+}
+
 /** 计划复查所需的展示摘要（纯派生；供第 4 步与只读复查共用）。
  *
  * S7-01x：one_listing_with_variations 计划若已冻结/草稿含每 SKU 变体组合
@@ -4534,6 +4555,11 @@ export async function initListingPage() {
       if (latestSendAttempt && (!latestAttempt || latestAttempt.kind !== "send")) {
         attemptDetails.push(describeAttempt("最近 SEND", latestSendAttempt));
       }
+      const validationDetails = [
+        ...attemptValidationDetails(latestAttempt),
+        ...(latestSendAttempt && (!latestAttempt || latestAttempt.kind !== "send")
+          ? attemptValidationDetails(latestSendAttempt) : []),
+      ];
       const box = el("div", { class: "submission-card", "data-id": sub.submission_id,
         id: isOpaqueToken(sub.submission_id) ? `listing-submission-${sub.submission_id}` : null }, [
         el("div", { class: "submission-head" }, [
@@ -4551,6 +4577,7 @@ export async function initListingPage() {
           ? el("p", { class: "hint muted", text: `复核说明：${sub.needs_review_reason}` })
           : null,
         ...attemptDetails.filter(Boolean).map((detail) => el("p", { class: "hint muted", text: detail })),
+        ...validationDetails.map((detail) => el("p", { class: "hint muted", text: detail })),
         sub.status === "unknown"
           ? el("p", { class: "hint muted", text: "结果未知：系统不会自动重发，请先发起只读对账确认渠道是否存在该 Listing。" })
           : null,
@@ -5141,6 +5168,13 @@ async function initPlanPage() {
         state.selected = saved.selected.filter((member) => availableSkus.has(member.internal_sku));
       }
       state.modeValue = isFixedBundle() ? "one_listing_per_sku" : saved.modeValue;
+      ensureContentPainted();
+      if (!isFixedBundle()) {
+        const selectedSkus = new Set(state.selected.map((member) => member.internal_sku));
+        for (const input of document.querySelectorAll(".member-check")) {
+          input.checked = selectedSkus.has(input.value);
+        }
+      }
       if (saved.heroRef && !isFixedBundle()) {
         const hero = state.heroes.find((item) => item.hero_version_id === saved.heroRef && item.status === "ready");
         const packageHero = packaging?.hero_version_id || "";
@@ -5162,7 +5196,11 @@ async function initPlanPage() {
         }
         state.attributes = Object.fromEntries(Object.entries(saved.categoryAttributes).filter(([id]) => schemaIds.has(id)));
         state.attributeSources = Object.fromEntries(Object.entries(saved.attributeSources).filter(([id]) => schemaIds.has(id)));
-        const variationIds = new Set(state.categorySchema.filter((item) => item.allow_variations === true).map((item) => item.attribute_id));
+        // User Products permits SKU-level fields by hierarchy even when
+        // allow_variations is false; use the same schema predicate as the
+        // editor/default-selection path so recovery does not discard them.
+        const variationIds = new Set(variationCapableAttrs(state.categorySchema, isUserProduct())
+          .map((item) => item.attribute_id));
         state.variationAttributes = Object.fromEntries(Object.entries(saved.variationAttributes).map(([sku, attrs]) => [sku,
           Object.fromEntries(Object.entries(attrs).filter(([id]) => variationIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
         state.variationAttributeSources = Object.fromEntries(Object.entries(saved.variationAttributeSources).map(([sku, attrs]) => [sku,
@@ -5202,12 +5240,6 @@ async function initPlanPage() {
       memberSelectionInitialized = state.selected.length > 0;
       state.localRecoveryRestored = true;
       state.step = saved.step;
-      if (state.step === 2) {
-        ensureContentPainted();
-        for (const input of document.querySelectorAll(".member-check")) {
-          input.checked = state.selected.some((member) => member.internal_sku === input.value);
-        }
-      }
       paintContent();
       paintCategoryAttributes($("category-attributes"));
       // The snapshot restores state, while the controls may still reflect the
@@ -5235,6 +5267,7 @@ async function initPlanPage() {
   let productFactsSelectionRequest = 0;
   let publishingContextRequest = 0;
   let publishContextLoadRequest = 0;
+  const categorySchemaLoads = new Map();
   let catalogPromise = null;
   const productFactsPromises = new Map();
   let sizeGridRequest = 0;
@@ -9327,6 +9360,9 @@ async function initPlanPage() {
               class: "mono", text: `原因代码：${causes.join("、")}`,
             }));
           }
+          for (const detail of attemptValidationDetails(attempt)) {
+            diagnostics.append(el("p", { class: "hint muted", text: detail }));
+          }
         }
         const latestSendAttempt = sub.latest_send_attempt;
         if (latestSendAttempt && (!attempt || attempt.kind !== "send")) {
@@ -9348,6 +9384,9 @@ async function initPlanPage() {
             if (causes.length) diagnostics.append(el("p", {
               class: "mono", text: `原因代码：${causes.join("、")}`,
             }));
+          }
+          for (const detail of attemptValidationDetails(latestSendAttempt)) {
+            diagnostics.append(el("p", { class: "hint muted", text: detail }));
           }
         }
         if (line.help) diagnostics.append(el("p", { class: "hint muted", text: line.help }));
@@ -12174,8 +12213,18 @@ async function initPlanPage() {
       void maybeAutoGenerateListingCopy();
       return;
     }
+    // 恢复可能与发布资料的自动预填同时请求同一类目。等待原请求完成，
+    // 否则恢复方会把“仍在加载”误判为失败并留在第 1 步。
+    const loadKey = JSON.stringify([accountKey, candidate.category_id]);
+    if (state.schemaLoadingFor === candidate.category_id) {
+      const pending = categorySchemaLoads.get(loadKey);
+      if (pending) await pending.promise;
+      return;
+    }
     // 防并发：同一类目正在请求时不重复发请求（change + click 双事件）。
-    if (state.schemaLoadingFor === candidate.category_id) return;
+    let resolveSchemaLoad;
+    const schemaLoad = { promise: new Promise((resolve) => { resolveSchemaLoad = resolve; }) };
+    categorySchemaLoads.set(loadKey, schemaLoad);
     state.schemaLoadingFor = candidate.category_id;
     syncAttributeAnalysisBusy();
     const request = ++categoryRequest;
@@ -12233,6 +12282,11 @@ async function initPlanPage() {
       } else if (categoryChanged) {
         setNotice("类目已更新：已默认勾选可按 SKU 填写的官方属性。可取消不需要的字段。", "editor");
       }
+      // Selection schedules a checkpoint before the async schema request so a
+      // quick refresh keeps the chosen category. Once official attributes,
+      // product-prefilled values, SKU dimensions, and the member context are
+      // settled, replace that provisional checkpoint with the complete state.
+      schedulePublishRecovery(false, true);
     } catch (err) {
       if (request !== categoryRequest || state.category?.category_id !== candidate.category_id) return;
       alertError(alertNode, (err && err.message) || "属性 Schema 加载失败");
@@ -12241,6 +12295,8 @@ async function initPlanPage() {
         button("重试载入属性", "button button-ghost", () => { void selectCategory(candidate); }));
     } finally {
       if (state.schemaLoadingFor === candidate.category_id) state.schemaLoadingFor = "";
+      resolveSchemaLoad();
+      if (categorySchemaLoads.get(loadKey) === schemaLoad) categorySchemaLoads.delete(loadKey);
       syncAttributeAnalysisBusy();
       void maybeAutoGenerateListingCopy();
     }
