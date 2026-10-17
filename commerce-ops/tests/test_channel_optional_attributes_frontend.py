@@ -1198,6 +1198,12 @@ const next=request({manual:true});await new Promise(setImmediate);
 reject(new Error('private response text'));await next;
 assert.match(state.optionalAi.error,/request_failed/);
 assert.doesNotMatch(state.optionalAi.error,/private response text/);
+for (const [reason, expected] of [['csrf_refreshed', /安全令牌已更新/], ['csrf_refresh_failed', /安全令牌更新失败/], ['http_502', /HTTP 502/], ['http_503', /HTTP 503/], ['http_504', /HTTP 504/], ['network_error', /未能连接/]]) {
+  const attempt=request({manual:true});await new Promise(setImmediate);
+  reject({reason});await attempt;
+  assert.match(state.optionalAi.error,expected);
+  assert.doesNotMatch(state.optionalAi.error,/request_failed/);
+}
 ''', encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

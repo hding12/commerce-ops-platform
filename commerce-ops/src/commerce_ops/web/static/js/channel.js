@@ -3418,7 +3418,9 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
   try {
     resp = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   } catch {
-    throw new Error("无法连接服务，请检查网络后重试");
+    const err = new Error("无法连接服务，请检查网络后重试");
+    err.reason = "network_error";
+    throw err;
   }
   let payload = null;
   try {
@@ -3427,14 +3429,16 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
     /* 非 JSON 正文不解析 */
   }
   if (!resp.ok || (payload && payload.error)) {
-    const reason = errorReason(payload);
+    const reason = errorReason(payload) || ([502, 503, 504].includes(resp.status) ? `http_${resp.status}` : null);
     if (method !== "GET" && payload && payload.error
         && payload.error.code === "forbidden"
         && reason && reason.indexOf("csrf") === 0) {
       const refreshed = await refreshCsrfToken();
-      throw new Error(refreshed
+      const err = new Error(refreshed
         ? "页面安全令牌已更新，当前输入已保留；请再次点击刚才的操作。"
         : "页面安全令牌更新失败，当前输入仍保留；请复制重要内容后手动刷新页面。");
+      err.reason = refreshed ? "csrf_refreshed" : "csrf_refresh_failed";
+      throw err;
     }
     //: 抛出白名单中文错误；同时携带稳定 error code/reason，供调用方做确定性分支
     //: （如 invalid_state + checks_failed）。服务端动态正文绝不进入 Error.message。
@@ -10962,6 +10966,12 @@ async function initPlanPage() {
           selected: {}, error: "证据预览已过期或资料已变化，请重新准备并确认。" };
       }
       const reason = {
+        network_error: "浏览器未能连接属性辅助服务，已保留填写内容；请检查连接后重试。",
+        http_502: "属性辅助请求遇到网关错误（HTTP 502），尚未取得分析结果；填写内容已保留。",
+        http_503: "属性辅助服务暂不可用（HTTP 503），填写内容已保留，请稍后重试。",
+        http_504: "属性辅助请求在网关超时（HTTP 504），尚未取得分析结果；填写内容已保留。",
+        csrf_refreshed: "页面安全令牌已更新，填写内容已保留；请再次点击辅助重试。本次尚未进行模型分析。",
+        csrf_refresh_failed: "页面安全令牌更新失败，填写内容仍保留；请保存或复制当前内容后刷新页面，再进行辅助分析。",
         hero_version_unavailable: "主图版本不可用，请重新选择 READY 主图后重试。",
         hero_version_product_mismatch: "主图版本与当前商品不匹配，请重新选择主图后重试。",
         hero_binding_missing: "主图绑定不完整，请重新选择主图后重试。",
