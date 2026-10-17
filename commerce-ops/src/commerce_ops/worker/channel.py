@@ -348,6 +348,16 @@ def _is_forbidden_delete_submission(submission: Submission) -> bool:
     )
 
 
+def _is_paris_review_repair_submission(submission: Submission) -> bool:
+    """Recognize the single dedicated Paris review-repair schema, never generic UPDATE."""
+    return (
+        submission.channel is Channel.PARIS
+        and submission.operation is SubmissionOperation.UPDATE
+        and submission.payload.payload_schema_version == _PARIS_REVIEW_REPAIR_SCHEMA
+        and submission.resubmits_submission_id is not None
+    )
+
+
 def _payload_has_deleted_field(submission: Submission) -> bool:
     try:
         document = json.loads(submission.payload.payload_bytes.decode("utf-8"))
@@ -546,6 +556,7 @@ _UNCERTAIN_TOKEN_ALIASES: Mapping[str, UncertainReason] = {
 }
 
 _VALID_FAILURE_KIND_VALUES = frozenset(item.value for item in ChannelFailureKind)
+_PARIS_REVIEW_REPAIR_SCHEMA = "paris.review_resubmit.v1"
 
 
 def _as_token(value: object) -> str | None:
@@ -1356,7 +1367,22 @@ class ChannelWorker:
                 )
                 return
             listing_after = listing
-        decision = ExecutionDecision(outcome=AttemptOutcome.SUCCEEDED)
+        result_note = None
+        if _is_paris_review_repair_submission(submission):
+            observed = (result.platform_status or "").casefold()
+            if observed not in {"approved", "pending"}:
+                decision = ExecutionDecision(
+                    outcome=AttemptOutcome.UNKNOWN,
+                    uncertain_reason=UncertainReason.RESPONSE_PARSE_FAILED,
+                    note="review repair write did not return an accepted or pending review state",
+                )
+                self._finalize_send_decision(
+                    submission, job, listing_after, plan, ctx,
+                    started_at=started_at, finished_at=at, decision=decision,
+                )
+                return
+            result_note = f"paris_review_status={observed}"
+        decision = ExecutionDecision(outcome=AttemptOutcome.SUCCEEDED, note=result_note)
         self._finalize_send_decision(
             submission, job, listing_after, plan, ctx,
             started_at=started_at, finished_at=at, decision=decision,
@@ -1378,10 +1404,10 @@ class ChannelWorker:
         if decision.outcome is AttemptOutcome.SUCCEEDED:
             attempt = _build_attempt(
                 submission, AttemptKind.SEND, AttemptOutcome.SUCCEEDED,
-                started_at=started_at, finished_at=finished_at,
+                started_at=started_at, finished_at=finished_at, note=decision.note,
             )
             final_submission = submission.succeed(attempt)
-            final_job = job.succeed(at=finished_at)
+            final_job = replace(job.succeed(at=finished_at), note=decision.note)
             if _is_forbidden_delete_submission(submission):
                 effects = self._forbidden_delete_effects(submission, listing, plan)
                 listing_after = listing
@@ -1517,6 +1543,9 @@ class ChannelWorker:
         if _is_forbidden_delete_submission(submission):
             self._reconcile_forbidden_delete(submission, job, account, listing, adapter, at=at)
             return
+        if _is_paris_review_repair_submission(submission):
+            self._reconcile_paris_review_repair(submission, job, account, listing, adapter, at=at)
+            return
         try:
             result = adapter.sync_status(account, listing)
         except Exception as exc:  # noqa: BLE001
@@ -1647,6 +1676,110 @@ class ChannelWorker:
         # 404/malformed/unavailable is not success and does not release occupancy.
         self._finalize_reconcile_unknown(
             submission, job, at=at, note="deletion status could not be confirmed"
+        )
+
+    def _reconcile_paris_review_repair(
+        self, submission: Submission, job: Job, account: ChannelAccount,
+        listing: ChannelListing, adapter: ChannelAdapter, *, at: datetime,
+    ) -> None:
+        """Reconcile only from explicit media and approval evidence, never listing presence."""
+        try:
+            envelope = json.loads(submission.payload.payload_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair payload is unreadable")
+            return
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("repair"), dict) or not isinstance(envelope.get("document"), dict):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair payload lacks frozen reconciliation evidence")
+            return
+        source_id = submission.resubmits_submission_id
+        source = self._store.get_submission(source_id) if source_id else None
+        repair_meta = envelope["repair"]
+        if (not isinstance(repair_meta.get("publish_submission_id"), str)
+                or repair_meta.get("publish_submission_id") != source_id
+                or str(repair_meta.get("pre_approval", "")).casefold() != "rejected"):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair source binding is invalid")
+            return
+        read_method = getattr(adapter, "review_repair_snapshot", None)
+        if not isinstance(source, Submission) or not callable(read_method):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair read-only evidence is unavailable")
+            return
+        try:
+            snapshot = read_method(account, listing, source.payload)
+        except Exception:  # noqa: BLE001 — a failed read is not successful repair evidence
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair read-only evidence could not be read")
+            return
+        if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("document"), Mapping):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair read-only evidence is malformed")
+            return
+        observed_context = snapshot.get("frozen_document")
+        if (not isinstance(observed_context, Mapping)
+                or not isinstance(observed_context.get("document"), Mapping)):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair full BFF context is unavailable")
+            return
+        # snapshot rebuilds the exact writable projection from current BFF data;
+        # equality covers product identity/name/attributes, price windows, variant
+        # state and publish flags in addition to public media and approval below.
+        context_matches = observed_context["document"] == envelope["document"]
+        actual_variants = snapshot["document"].get("variants")
+        expected_variants = envelope["document"].get("variants")
+        if not isinstance(actual_variants, list) or not isinstance(expected_variants, list):
+            self._finalize_reconcile_unknown(submission, job, at=at, note="review repair media evidence is incomplete")
+            return
+
+        def identity(variant: object) -> str | None:
+            if not isinstance(variant, Mapping):
+                return None
+            value = variant.get("id")
+            return value if isinstance(value, str) and value else None
+
+        expected_by_id = {identity(item): item for item in expected_variants}
+        actual_by_id = {identity(item): item for item in actual_variants}
+        media_matches = (
+            None not in expected_by_id and None not in actual_by_id
+            and set(expected_by_id) == set(actual_by_id) and bool(expected_by_id)
+        )
+        if media_matches:
+            for variant_id, expected in expected_by_id.items():
+                actual = actual_by_id[variant_id]
+                expected_media = expected.get("medias") if isinstance(expected, Mapping) else None
+                actual_media = actual.get("medias") if isinstance(actual, Mapping) else None
+                if not isinstance(expected_media, list) or not isinstance(actual_media, list):
+                    media_matches = False
+                    break
+                expected_facts = sorted(
+                    (item.get("position"), item.get("src"))
+                    for item in expected_media if isinstance(item, Mapping)
+                )
+                actual_facts = sorted(
+                    (item.get("position"), item.get("src"))
+                    for item in actual_media if isinstance(item, Mapping)
+                )
+                if len(expected_facts) != len(expected_media) or expected_facts != actual_facts:
+                    media_matches = False
+                    break
+        approval = snapshot.get("approval")
+        approval = approval.casefold() if isinstance(approval, str) else None
+        if context_matches and media_matches and approval in {"approved", "pending"}:
+            note = f"paris_review_status={approval}"
+            attempt = _build_attempt(
+                submission, AttemptKind.RECONCILE, AttemptOutcome.SUCCEEDED,
+                started_at=job.started_at if job.started_at is not None else at,
+                finished_at=at, note=note,
+            )
+            self._store.finalize_execution(
+                submission=submission.reconcile_succeeded(attempt),
+                job=replace(job.succeed(at=at), note=note),
+            )
+            return
+        if context_matches and media_matches and approval == "rejected":
+            self._finalize_reconcile_unknown(
+                submission, job, at=at,
+                note="Paris still reports the listing as rejected after the one repair attempt",
+            )
+            return
+        self._finalize_reconcile_unknown(
+            submission, job, at=at,
+            note="review repair media or approval state did not provide conclusive evidence",
         )
 
     def _reconcile_description(

@@ -100,7 +100,7 @@ _SCHEMA_PAGE_SIZE = 100
 _MAX_SCHEMA_PAGES = 100
 _MAX_SCHEMA_ITEMS = _SCHEMA_PAGE_SIZE * _MAX_SCHEMA_PAGES
 
-_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH})
+_SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC_UPDATE, SCHEMA_BFF_PATCH, "paris.review_resubmit.v1"})
 
 # 渠道状态/审核 token 集（与 parse 模块一致）。
 _APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
@@ -1134,6 +1134,10 @@ class ParisV2Adapter:
 
     # -- update ------------------------------------------------------------
 
+    def review_repair_snapshot(self, account, listing, source_payload):
+        from .review_repair import snapshot
+        return snapshot(self, account, listing, source_payload)
+
     def update(
         self,
         account: ChannelAccount,
@@ -1166,6 +1170,9 @@ class ParisV2Adapter:
         doc = self._parse_doc(payload)
         member_skus = self._member_skus(listing)
 
+        if schema == "paris.review_resubmit.v1":
+            from .review_repair import update
+            return update(self, account, listing, doc)
         if schema == SCHEMA_BFF_PATCH:
             return self._update_bff(account, listing, external_id, doc, payload, member_skus)
         # SCHEMA_PUBLIC_UPDATE（SCHEMA_PUBLISH 不允许走 update）

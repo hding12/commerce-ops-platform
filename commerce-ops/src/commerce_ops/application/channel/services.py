@@ -313,6 +313,7 @@ JOB_TYPE_UPDATE: Final[str] = "channel.update"
 JOB_TYPE_RECONCILE: Final[str] = "channel.reconcile"
 JOB_TYPE_FORBIDDEN_DELETE: Final[str] = JOB_TYPE_UPDATE
 FORBIDDEN_DELETE_PAYLOAD_SCHEMA: Final[str] = "mercado.forbidden-delete.v1"
+PARIS_REVIEW_REPAIR_SCHEMA: Final[str] = "paris.review_resubmit.v1"
 
 
 def job_type_for_operation(operation: object) -> str:
@@ -3037,6 +3038,9 @@ class ChannelCommandService:
         if original.payload.payload_schema_version == FORBIDDEN_DELETE_PAYLOAD_SCHEMA:
             raise _state("submission", "forbidden_delete_requires_admin_workflow",
                          "forbidden deletion cannot use generic resubmit")
+        if original.payload.payload_schema_version == PARIS_REVIEW_REPAIR_SCHEMA:
+            raise _state("submission", "paris_review_repair_requires_admin_workflow",
+                         "Paris review repair cannot use generic resubmit")
         if original.status not in (SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW):
             raise _state("submission", _REASON_SUBMISSION_NOT_RESUBMITTABLE,
                          "resubmit requires a terminal failed or needs_review submission")

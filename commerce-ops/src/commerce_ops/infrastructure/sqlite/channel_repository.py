@@ -6020,6 +6020,112 @@ class SQLiteChannelStore:
         finally:
             conn.close()
 
+    def create_paris_review_repair_step(
+        self, submission: Submission, job: Job, audit_event: object,
+        context: object, write_gate: object,
+    ) -> bool:
+        """Atomically claim one Paris review repair using existing append-only tables.
+
+        The unique submission row is the durable one-shot claim. It is linked to a
+        successful publish, and the audit append shares the same SQLite transaction.
+        """
+        from commerce_ops.application.audit import AuditEvent
+        from commerce_ops.application.channel.paris_review_repair import PARIS_REVIEW_REPAIR_SCHEMA
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+
+        if (not isinstance(submission, Submission) or not isinstance(job, Job)
+                or not isinstance(audit_event, AuditEvent)):
+            raise TypeError("submission, job and audit event are required")
+        if (submission.channel is not Channel.PARIS
+                or submission.operation is not SubmissionOperation.UPDATE
+                or submission.payload.payload_schema_version != PARIS_REVIEW_REPAIR_SCHEMA
+                or submission.status is not SubmissionStatus.QUEUED
+                or submission.resubmits_submission_id is None
+                or job.submission_id != submission.submission_id
+                or job.status is not JobStatus.PENDING):
+            raise _invalid_state("paris_review_repair_shape_invalid")
+        if not callable(getattr(write_gate, "require_write_allowed_in_transaction", None)):
+            raise _invalid_state("paris_review_repair_write_gate_invalid")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(
+                    context, "channel.publish", conn
+                )
+                existing = _load_submission(conn, submission.submission_id)
+                if existing is not None:
+                    stored_job = _load_job(conn, job.job_id)
+                    audit_exists = conn.execute(
+                        "SELECT 1 FROM audit_events WHERE event_id = ?",
+                        (audit_event.event_id,),
+                    ).fetchone()
+                    if existing != submission or stored_job != job or audit_exists is None:
+                        raise _conflict("paris_review_repair_idempotency_drift")
+                    return False
+                source = _load_submission(conn, submission.resubmits_submission_id)
+                if (source is None or source.channel is not Channel.PARIS
+                        or source.operation is not SubmissionOperation.PUBLISH
+                        or source.status is not SubmissionStatus.SUCCEEDED
+                        or source.channel_account_key != submission.channel_account_key
+                        or source.listing_key != submission.listing_key
+                        or source.plan_id != submission.plan_id
+                        or source.source_revision_id != submission.source_revision_id):
+                    raise _conflict("paris_review_repair_source_changed")
+                source_jobs = conn.execute(
+                    "SELECT status FROM channel_jobs WHERE submission_id = ? ORDER BY job_id",
+                    (source.submission_id,),
+                ).fetchall()
+                if not source_jobs or any(row["status"] != JobStatus.SUCCEEDED.value for row in source_jobs):
+                    raise _conflict("paris_review_repair_source_jobs_changed")
+                prior = conn.execute(
+                    "SELECT 1 FROM submissions WHERE channel_account_key = ?"
+                    " AND listing_key = ? AND payload_schema = ? LIMIT 1",
+                    (submission.channel_account_key, submission.listing_key,
+                     PARIS_REVIEW_REPAIR_SCHEMA),
+                ).fetchone()
+                if prior is not None:
+                    raise _conflict("paris_review_repair_already_claimed")
+                unsettled = conn.execute(
+                    "SELECT submission_id FROM submissions WHERE channel_account_key = ?"
+                    " AND listing_key = ? AND submission_id <> ?"
+                    " AND status IN (?, ?, ?, ?, ?) LIMIT 1",
+                    (submission.channel_account_key, submission.listing_key,
+                     source.submission_id, SubmissionStatus.QUEUED.value,
+                     SubmissionStatus.SENDING.value, SubmissionStatus.UNKNOWN.value,
+                     SubmissionStatus.RECONCILING.value, SubmissionStatus.NEEDS_REVIEW.value),
+                ).fetchone()
+                if unsettled is not None:
+                    raise _conflict("paris_review_repair_listing_has_unsettled_submission")
+                bound_listing = _load_listing(
+                    conn, submission.channel_account_key, submission.listing_key
+                )
+                if (bound_listing is None or bound_listing.channel is not Channel.PARIS
+                        or bound_listing.external_listing_id is None
+                        or bound_listing.created_from_plan_id != source.plan_id
+                        or bound_listing.source_revision_id != source.source_revision_id):
+                    raise _conflict("paris_review_repair_listing_binding_changed")
+                try:
+                    frozen_envelope = json.loads(submission.payload.payload_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise _invalid_state("paris_review_repair_payload_invalid") from exc
+                frozen_product = (
+                    frozen_envelope.get("document", {}).get("product")
+                    if isinstance(frozen_envelope, dict)
+                    and isinstance(frozen_envelope.get("document"), dict) else None
+                )
+                if (not isinstance(frozen_product, dict)
+                        or frozen_product.get("id") != bound_listing.external_listing_id):
+                    raise _conflict("paris_review_repair_remote_identity_mismatch")
+                _insert_submission_row(conn, submission)
+                _insert_job_row(conn, job)
+                SQLiteAuditEventRepository(self._database).append_locked(conn, audit_event)
+                return True
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     @staticmethod
     def _append_confirmed_forbidden_delete_audit_locked(
         database: SQLiteDatabase,

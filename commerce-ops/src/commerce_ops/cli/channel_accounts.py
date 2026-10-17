@@ -171,6 +171,7 @@ class ChannelAccountCommandContext:
     actor: Callable[[], str]
     descriptions: ChannelDescriptionPort | None = None
     replacements: Any = None
+    review_repairs: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, ChannelAccountQueryPort):
@@ -410,6 +411,8 @@ def configure_channel_parser(parser: argparse.ArgumentParser) -> None:
     )
     from .channel_replacement import configure_parser as configure_replacement
     configure_replacement(actions)
+    from .channel_review_repair import configure_parser as configure_review_repair
+    configure_review_repair(actions)
     account = actions.add_parser(
         "account",
         help="渠道账户配置（list / upsert）",
@@ -564,6 +567,9 @@ def _dispatch(
     elif action == "replacement":
         from .channel_replacement import handle
         handler = handle
+    elif action == "review-repair":
+        from .channel_review_repair import handle
+        handler = handle
     else:
         handler = None
     if handler is None:
@@ -659,6 +665,7 @@ def build_context(
     audit_repository: Any = None,
     write_lock: Any = None,
     authorized_targets: tuple[tuple[str, str], ...] = (),
+    review_repairs: Any = None,
     authorization: Any,
     actor: Any,
 ) -> ChannelAccountCommandContext:
@@ -695,6 +702,7 @@ def build_context(
         actor=actor,
         descriptions=ChannelCommandService(store=store, write_gate=write_gate),
         replacements=replacement_service,
+        review_repairs=review_repairs,
     )
 
 
@@ -714,12 +722,23 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
     runtime_config = config if config is not None else resolve_config()
     runtime = open_runtime(runtime_config)
     authorization = SystemOperatorAuthorization()
+    from commerce_ops.application.channel.paris_review_repair import ParisReviewRepairService
+    from commerce_ops.cli.channel_composition import _default_credential_resolver
+    from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
+    paris_gateway = ParisAccountRouter(resolver=_default_credential_resolver(runtime))
+    review_repairs = ParisReviewRepairService(
+        store=runtime.channel_store,
+        gateway=paris_gateway,
+        write_gate=runtime.maintenance_gate,
+        audit_repository=runtime.audit_repository,
+    )
     return build_context(
         store=runtime.channel_store,
         write_gate=runtime.maintenance_gate,
         audit_repository=runtime.audit_repository,
         write_lock=runtime.lock,
         authorized_targets=resolve_replacement_targets(),
+        review_repairs=review_repairs,
         authorization=authorization,
         actor=authorization.principal_username,
     )
