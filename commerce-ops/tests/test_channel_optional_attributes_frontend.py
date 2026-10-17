@@ -1127,3 +1127,69 @@ state.variationAttributes.A.SIZE='Única';clearResolvedSchemaSizeNotice();assert
 ''')
     result=subprocess.run([node,str(driver)],capture_output=True,text=True,timeout=30)
     assert result.returncode==0,result.stderr
+
+
+def test_optional_attribute_catalog_failure_preserves_input(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    _write_importable_channel(tmp_path)
+    driver = tmp_path / 'driver.mjs'
+    driver.write_text(r'''
+// Dependencies outside the extracted page-function snippets.
+globalThis.publishRecoveryBlocksAutomaticAi=()=>false;globalThis.isParisTarget=()=>false;globalThis.hasCurrentCategoryPublishedSource=()=>false;globalThis.schedulePublishRecovery=()=>{};globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
+import * as m from './channel.mjs';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const source = fs.readFileSync(new URL('./channel.mjs', import.meta.url), 'utf8');
+const functions = source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'), source.indexOf('  //: 一个商品级属性'))
+  + source.slice(source.indexOf('  function optionalAiContext()'), source.indexOf('  //: 隐藏变体属性区'));
+const renderer = source.slice(source.indexOf('  function productInputFor('), source.indexOf('  //: 商品级属性区'));
+const select = source.slice(source.indexOf('  async function selectCategory('), source.indexOf('  function applySuggestion('));
+const schema = [{attribute_id:'MATERIAL',required:false,allow_variations:false,domain:['lana','algodón']},
+  {attribute_id:'COLOR',required:false,allow_variations:false,domain:null}];
+const state = {step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',
+  category:{category_id:'c'},categorySchema:[],attributes:{},attributeSources:{},variationDims:[],variationAttributes:[],selected:[],options:[],
+  optionalAi:{status:'idle',request:0,attempted:false},attributeEvidence:{status:'idle',request:0},autoAttributes:new Set()};
+let calls=0, resolve, reject, nextDisabled=false;
+const summary={textContent:''};
+const nodeStub={value:'descripción',append(){},querySelector:()=>summary};
+const el=(tag,attrs)=>({value:attrs.value||'',textContent:attrs.text||'',attrs:{...attrs},events:{},
+  setAttribute(k,v){this.attrs[k]=v;},removeAttribute(k){delete this.attrs[k];},
+  closest:()=>({classList:{remove(){}}}),addEventListener(k,fn){this.events[k]=fn;}});
+const apiFetch = async (url) => {
+  if (url.includes('/categories/')) return {data:{attributes:schema}};
+  if (url.includes('attribute-evidence-preview')) return {data:{mode:'vision',source_revision_id:'r'}};
+  calls++;
+  return new Promise((yes,no)=>{resolve=yes;reject=no;});
+};
+const noop=()=>{};
+const args = {state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',caps:{canWrite:true},$:()=>nodeStub,apiFetch,requireObject:p=>p.data,
+      paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:()=>{nextDisabled=state.step===2&&state.optionalAi.status==='loading';},
+  optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
+  mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,
+  unappliedVariantSuggestions:m.unappliedVariantSuggestions,CHANNEL_API:m.CHANNEL_API,
+  duplicateColorSkus:m.duplicateColorSkus, variationCapableAttrs:m.variationCapableAttrs,
+  updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
+      attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:id=>
+        state.attributeSources[id]==='ai'?m.aiAttributeReviewLabel(state.optionalAi.reviewRequiredAttributes?.includes(id)):'来源：人工修改',
+      attributeSemantic:()=>'',
+      aiAttributeReviewLabel:m.aiAttributeReviewLabel,attributeAllowsCustom:m.attributeAllowsCustom,attributeRequirement:m.attributeRequirement,fillText:noop,
+      autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
+  alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
+const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose,productInputFor} =
+  new Function(...Object.keys(args), functions+renderer+select+';return {requestOptionalAttributes,invalidateOptionalAi,selectCategory,productInputFor};')(...Object.values(args));
+assert.equal(await request(),false); assert.equal(state.optionalAi.attempted,false);
+state.categorySchema=schema;
+const first=request();
+await new Promise(setImmediate);
+assert.equal(calls,1); assert.equal(state.optionalAi.status,'loading'); assert.equal(nextDisabled,true);
+assert.equal(await request({manual:true}),false); assert.equal(calls,1);
+reject({reason:'channel_unavailable'});await first;
+assert.equal(state.optionalAi.status,'error');
+assert.equal(nextDisabled,false);
+assert.match(state.optionalAi.error,/渠道官方属性暂时读取失败/);
+assert.equal(calls,1);
+''', encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

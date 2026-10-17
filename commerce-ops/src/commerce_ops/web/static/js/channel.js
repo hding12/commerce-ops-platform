@@ -10559,6 +10559,7 @@ async function initPlanPage() {
         hero_version_product_mismatch: "主图版本与当前商品不匹配，请重新选择主图后重试。",
         hero_binding_missing: "主图绑定不完整，请重新选择主图后重试。",
         revision_drift: "商品 Revision 已变化，请刷新商品上下文后重试。",
+        channel_unavailable: "渠道官方属性暂时读取失败，分析未完成；已保留填写内容，请稍后点击辅助重试。",
         provider_unavailable: "VLM 服务暂不可用，请稍后手动重试。",
         model_output_invalid: "模型返回的属性格式或证据不符合要求，未应用结果；请重试或手动填写。",
       }[code];
