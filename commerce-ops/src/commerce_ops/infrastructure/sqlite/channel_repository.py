@@ -6130,18 +6130,28 @@ class SQLiteChannelStore:
         self, source: Submission, submission: Submission, job: Job,
         audit_event: object, context: object, write_gate: object,
     ) -> bool:
-        """Atomically claim one Admin-attested Mercado Libre publish recovery."""
+        """Atomically claim one Admin-attested Mercado Libre or Paris recovery."""
         from commerce_ops.application.audit import AuditEvent
         from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
 
         if (not isinstance(source, Submission) or not isinstance(submission, Submission)
                 or not isinstance(job, Job) or not isinstance(audit_event, AuditEvent)):
             raise TypeError("source, submission, job and audit event are required")
-        if (source.channel is not Channel.MERCADO_LIBRE
-                or source.operation is not SubmissionOperation.PUBLISH
+        if source.channel is Channel.MERCADO_LIBRE:
+            eligible_source_status = source.status is SubmissionStatus.NEEDS_REVIEW
+            expected_schema = "mercado.publish.v1"
+        elif source.channel is Channel.PARIS:
+            eligible_source_status = source.status in {
+                SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW,
+            }
+            expected_schema = "paris.publish.v2"
+        else:
+            eligible_source_status = False
+            expected_schema = ""
+        if (source.operation is not SubmissionOperation.PUBLISH
                 or source.resubmits_submission_id is not None
-                or source.status is not SubmissionStatus.NEEDS_REVIEW
-                or source.payload.payload_schema_version != "mercado.publish.v1"
+                or not eligible_source_status
+                or source.payload.payload_schema_version != expected_schema
                 or submission.channel is not source.channel
                 or submission.operation is not SubmissionOperation.PUBLISH
                 or submission.status is not SubmissionStatus.QUEUED
@@ -6196,7 +6206,7 @@ class SQLiteChannelStore:
                 ).fetchone() is not None:
                     raise _conflict("manual_publish_retry_already_claimed")
                 listing = _load_listing(conn, source.channel_account_key, source.listing_key)
-                if (listing is None or listing.channel is not Channel.MERCADO_LIBRE
+                if (listing is None or listing.channel is not source.channel
                         or listing.external_listing_id is not None
                         or listing.created_from_plan_id != source.plan_id
                         or listing.source_revision_id != source.source_revision_id):

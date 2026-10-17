@@ -1,4 +1,4 @@
-"""Admin-only, explicitly attested one-shot recovery of an ambiguous ML publish."""
+"""Admin-only, explicitly attested one-shot recovery of an ambiguous publish."""
 from __future__ import annotations
 
 import hashlib
@@ -56,7 +56,7 @@ def _latest_send_is_ambiguous(source: Submission) -> bool:
 
 
 class ManualPublishRetryService:
-    """Preview and atomically queue one operator-attested ML PUBLISH recovery."""
+    """Preview and atomically queue one operator-attested supported-channel recovery."""
 
     def __init__(self, *, store: ManualPublishRetryStore, write_gate: object) -> None:
         self._store, self._write_gate = store, write_gate
@@ -183,16 +183,29 @@ class ManualPublishRetryService:
         return source, listing
 
     def _validate_source(self, source: Submission) -> Any:
-        if (source.channel is not Channel.MERCADO_LIBRE
-                or source.operation is not SubmissionOperation.PUBLISH
+        if source.channel is Channel.MERCADO_LIBRE:
+            eligible_status = source.status is SubmissionStatus.NEEDS_REVIEW
+            expected_schema = "mercado.publish.v1"
+            label = "Mercado Libre"
+        elif source.channel is Channel.PARIS:
+            eligible_status = source.status in {
+                SubmissionStatus.FAILED, SubmissionStatus.NEEDS_REVIEW,
+            }
+            expected_schema = "paris.publish.v2"
+            label = "Paris"
+        else:  # Defensive against malformed adapters / future channels.
+            eligible_status = False
+            expected_schema = ""
+            label = "supported channel"
+        if (source.operation is not SubmissionOperation.PUBLISH
                 or source.resubmits_submission_id is not None
-                or source.status is not SubmissionStatus.NEEDS_REVIEW
-                or source.payload.payload_schema_version != "mercado.publish.v1"
+                or not eligible_status
+                or source.payload.payload_schema_version != expected_schema
                 or not _latest_send_is_ambiguous(source)):
-            raise InvalidStateError("the source is not an ambiguous Mercado Libre publish",
+            raise InvalidStateError(f"the source is not an ambiguous {label} publish",
                                     details={"reason": "source_not_ambiguous_publish"})
         listing = self._store.get_listing(source.channel_account_key, source.listing_key)
-        if (listing is None or listing.channel is not Channel.MERCADO_LIBRE
+        if (listing is None or listing.channel is not source.channel
                 or listing.external_listing_id is not None
                 or listing.created_from_plan_id != source.plan_id
                 or listing.source_revision_id != source.source_revision_id):
