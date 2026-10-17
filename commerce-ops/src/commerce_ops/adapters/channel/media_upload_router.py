@@ -236,6 +236,23 @@ class ChannelMediaUploadRouter:
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
+    def preflight(self, *, channel_account_key: str) -> None:
+        """分派上传器声明的可选本地预检能力；不触发媒体上传。
+
+        没有账号、没有匹配上传器或目标 uploader 未实现 ``preflight`` 时保持
+        no-op，兼容现有渠道。Paris 等实现可据此在 Application claim 前检查配置。
+        """
+        account_key = _clean_request_token(
+            channel_account_key, field="channel_account_key"
+        )
+        channel = self._usable_channel(account_key)
+        if channel is None:
+            return
+        uploader = self._uploaders.get(channel)
+        preflight = getattr(uploader, "preflight", None)
+        if callable(preflight):
+            preflight(channel_account_key=account_key)
+
     # -- ChannelMediaUploader Port -----------------------------------------
 
     def upload(

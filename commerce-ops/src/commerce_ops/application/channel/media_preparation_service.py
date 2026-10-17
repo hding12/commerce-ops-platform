@@ -13,6 +13,7 @@
 
 - ``prepare(plan)`` 先做计划状态门禁（非 stale，且 DRAFT 或 CONFIRMED —— 与
   ``compile_external_picture_mapping`` 编译门禁一致的 fail-fast），再由注入的
+  uploader 可选的无副作用 ``preflight`` 检查渠道配置，然后由注入的
   ``PlanMediaSelectionResolver`` 解析**完整** selection（每 member 恰好一张 hero +
   有序 detail，解析器不返回部分选择）；selection 与计划的身份/成员绑定在**任何上传
   副作用之前**复核（plan_id / source_revision_id / channel_account_key / 成员覆盖），
@@ -41,8 +42,9 @@
 
 S7-01k ``inspect(plan)`` 只读查询契约：
 
-- **零副作用**：只经注入 Repository 的**只读** ``find_content`` 逐唯一内容键读取
-  记录并归类计数；**不 claim、不 settle、不上传、不写库**，uploader / clock /
+- **零副作用**：先调用 uploader 可选的无副作用 ``preflight``（若存在），再只经注入
+  Repository 的**只读** ``find_content`` 逐唯一内容键读取记录并归类计数；**不
+  claim、不 settle、不上传、不写库**，uploader 的 ``upload`` / clock /
   upload_id_factory 全程零调用（查询可随时刷新）。门禁顺序与 ``prepare`` 完全一致
   （计划类型/stale/状态 → 解析 → selection 绑定复核）并在任何读取前 fail-fast。
 - 返回不可变 ``ChannelMediaPreparationStatus``：五类安全计数（MISSING 未准备 /
@@ -212,6 +214,7 @@ class ChannelMediaPreparationService:
                 "plan_not_ready",
                 "media preparation requires a draft or confirmed plan",
             )
+        self._preflight_uploader(channel_account_key=plan.channel_account_key)
         selection = self._resolve_selection(plan)
         self._check_selection_binding(plan, selection)
         # 逐唯一 (channel_account_key, sha256) 处理；canonical 顺序（sku 升序、
@@ -240,8 +243,9 @@ class ChannelMediaPreparationService:
         与 ``prepare`` 相同顺序的 fail-fast 门禁（计划类型 / stale / 状态 → 解析 →
         selection 绑定复核），随后按 canonical 顺序逐**唯一** ``(channel_account_key,
         sha256)`` 调用 Repository **只读** ``find_content`` 归类计数。**绝不**
-        claim / settle / 上传 / 写库：uploader / clock / upload_id_factory 全程
-        零调用。只有全部唯一内容 READY 才 ``overall_ready`` 并携带编译完整的
+        claim / settle / 上传 / 写库：uploader 的 ``upload`` / clock /
+        upload_id_factory 全程零调用；若上传器声明可选 ``preflight``，只运行其本地
+        配置检查。只有全部唯一内容 READY 才 ``overall_ready`` 并携带编译完整的
         ``ExternalPictureMapping``（与 READY 缓存下 ``prepare`` 返回一致），否则
         ``mapping`` 为 None —— 绝不返回部分映射。FAILED/UNKNOWN 只进入安全计数，
         不回显 media id / hash / 外部 id / 路径 / 原始错误；Repository 返回漂移
@@ -262,6 +266,7 @@ class ChannelMediaPreparationService:
                 "plan_not_ready",
                 "media status inspection requires a draft or confirmed plan",
             )
+        self._preflight_uploader(channel_account_key=plan.channel_account_key)
         selection = self._resolve_selection(plan)
         self._check_selection_binding(plan, selection)
         account = selection.channel_account_key
@@ -425,6 +430,25 @@ class ChannelMediaPreparationService:
         return self._settle(upload_id=upload_id, status=UploadStatus.UNKNOWN)
 
     # -- selection 绑定复核（上传副作用之前） -----------------------------------
+
+    def _preflight_uploader(self, *, channel_account_key: str) -> None:
+        """调用上传器可选的本地能力检查，确保配置错误早于媒体读取/claim。
+
+        该方法是兼容性扩展点而非 ``ChannelMediaUploader`` 必需面：现有没有
+        ``preflight`` 的上传器保持原行为。实现必须只检查本地配置，不发渠道请求。
+        """
+        preflight = getattr(self._uploader, "preflight", None)
+        if not callable(preflight):
+            return
+        try:
+            preflight(channel_account_key=channel_account_key)
+        except CommerceOpsError:
+            raise
+        except Exception:
+            raise ConfigurationError(
+                "the media uploader preflight failed",
+                details={"field": "uploader", "reason": "preflight_failure"},
+            ) from None
 
     def _check_selection_binding(
         self, plan: ListingPlan, selection: PlanMediaSelection

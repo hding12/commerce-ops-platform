@@ -27,6 +27,7 @@ import pytest
 import commerce_ops.application.channel as ch
 from commerce_ops.adapters.channel.media_upload_router import ChannelMediaUploadRouter
 from commerce_ops.application.contracts.errors import (
+    ConfigurationError,
     InvalidArgumentError,
     NotFoundError,
 )
@@ -103,6 +104,21 @@ class FakeUploader:
         return self._outcome
 
 
+class PreflightFakeUploader(FakeUploader):
+    """可选 preflight 面：本地能力检查不调用 upload。"""
+
+    def __init__(self, outcome: ch.MediaUploadOutcome) -> None:
+        super().__init__(outcome)
+        self.preflight_calls: list[str] = []
+
+    def preflight(self, *, channel_account_key: str) -> None:
+        self.preflight_calls.append(channel_account_key)
+        raise ConfigurationError(
+            "Paris media upload requires a configured bff_base_url and PIM BFF credential",
+            details={"field": "bff", "reason": "not_configured"},
+        )
+
+
 def ready_outcome(picture_id: str) -> ch.MediaUploadOutcome:
     return ch.MediaUploadOutcome(status=READY, external_picture_id=picture_id)
 
@@ -133,6 +149,34 @@ def test_constructor_accepts_both_registered_channels_and_is_zero_io() -> None:
     assert paris.calls == []
     assert "ChannelMediaUploadRouter" in repr(router)
     assert "cred-" not in repr(router)
+
+
+def test_preflight_routes_optional_capability_without_upload_and_preserves_others() -> None:
+    resolver = FakeResolver()
+    paris = account("paris-1", channel=ch.Channel.PARIS)
+    mercado = account("ml-1")
+    resolver.accounts[paris.channel_account_key] = paris
+    resolver.accounts[mercado.channel_account_key] = mercado
+    paris_uploader = PreflightFakeUploader(ready_outcome("pic-paris"))
+    mercado_uploader = FakeUploader(ready_outcome("pic-ml"))
+    router = ChannelMediaUploadRouter(
+        account_for=resolver,
+        uploaders=[
+            (ch.Channel.PARIS, paris_uploader),
+            (ch.Channel.MERCADO_LIBRE, mercado_uploader),
+        ],
+    )
+
+    with pytest.raises(ConfigurationError) as exc:
+        router.preflight(channel_account_key="paris-1")
+    assert exc.value.details == {"field": "bff", "reason": "not_configured"}
+    assert paris_uploader.preflight_calls == ["paris-1"]
+    assert paris_uploader.calls == []
+
+    # Existing uploaders without the optional method remain compatible.
+    assert router.preflight(channel_account_key="ml-1") is None
+    assert mercado_uploader.calls == []
+    assert resolver.calls == ["paris-1", "ml-1"]
 
 
 def test_constructor_accepts_mapping_form() -> None:

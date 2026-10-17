@@ -254,6 +254,21 @@ class FakeMediaUploader:
         )
 
 
+class PreflightFailureUploader(FakeMediaUploader):
+    """具有可选本地 preflight 的 fake；用于确认配置错误早于媒体 IO。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.preflight_calls: list[str] = []
+
+    def preflight(self, *, channel_account_key: str) -> None:
+        self.preflight_calls.append(channel_account_key)
+        raise ConfigurationError(
+            "Paris media upload requires a configured bff_base_url and PIM BFF credential",
+            details={"field": "bff", "reason": "not_configured"},
+        )
+
+
 def _upload_record(
     media_id: str,
     upload_id: str,
@@ -649,6 +664,26 @@ def test_prepare_blocks_stale_and_non_compilable_plans_before_any_side_effect() 
     assert resolver.calls == 0
     assert uploader.calls == []
     assert repo.order == []
+
+
+def test_prepare_preflight_failure_precedes_selection_and_media_claim() -> None:
+    plan = make_plan("sku-a", channel=ch.Channel.PARIS)
+    assets = single_sku_assets()
+    repo = FakeUploadRepository()
+    uploader = PreflightFailureUploader()
+    service, resolver, clock = make_service(
+        repo=repo, uploader=uploader, selection=selection_for(plan, assets)
+    )
+
+    with pytest.raises(ConfigurationError) as exc:
+        service.prepare(plan)
+
+    assert exc.value.details == {"field": "bff", "reason": "not_configured"}
+    assert uploader.preflight_calls == [ACCOUNT]
+    assert uploader.calls == []
+    assert resolver.calls == 0
+    assert repo.order == []
+    assert clock.reads == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1182,6 +1217,30 @@ def test_inspect_counts_each_state_zero_side_effects_and_is_refreshable() -> Non
     assert uploader.calls == []
     assert clock.reads == 0
     assert all(tag == "find_content" for tag, _ in repo.order)
+
+
+def test_inspect_surfaces_preflight_configuration_error_without_repository_reads() -> None:
+    plan = make_plan("sku-a", channel=ch.Channel.PARIS)
+    repo = FakeUploadRepository()
+    uploader = PreflightFailureUploader()
+    service, resolver, clock = make_service(
+        repo=repo,
+        uploader=uploader,
+        selection=selection_for(plan, single_sku_assets()),
+    )
+
+    with pytest.raises(ConfigurationError) as exc:
+        service.inspect(plan)
+
+    assert exc.value.message == (
+        "Paris media upload requires a configured bff_base_url and PIM BFF credential"
+    )
+    assert exc.value.details == {"field": "bff", "reason": "not_configured"}
+    assert uploader.preflight_calls == [ACCOUNT]
+    assert uploader.calls == []
+    assert resolver.calls == 0
+    assert repo.order == []
+    assert clock.reads == 0
 
 
 def test_inspect_all_ready_overall_ready_mapping_equals_prepare_cache() -> None:

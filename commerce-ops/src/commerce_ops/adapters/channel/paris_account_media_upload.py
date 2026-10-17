@@ -92,6 +92,9 @@ from .paris_media_upload import (
 
 #: 固定安全文案（本模块自有；不回显 ref / token / URL / 账号名 / 响应内容）。
 _UNUSABLE_SESSION_MESSAGE: Final = "the paris session is unusable"
+_BFF_NOT_CONFIGURED_MESSAGE: Final = (
+    "Paris media upload requires a configured bff_base_url and PIM BFF credential"
+)
 
 
 def _channel_failed() -> MediaUploadOutcome:
@@ -257,6 +260,52 @@ class ParisAccountMediaUploader:
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
+    def preflight(self, *, channel_account_key: str) -> None:
+        """确认 Paris BFF 客户端已配置；仅解析本地账号/凭证，不发网络请求。
+
+        Application 在读取媒体记录或 claim 之前可通过这个可选能力阻断配置缺失。
+        这里只检查 session/client 形状，不执行 public authenticate，也不读取图片。
+        """
+        key = _clean_request_token(channel_account_key, field="channel_account_key")
+        account = self._resolve_account_once(key)
+        if (
+            account is None
+            or not _account_is_enabled(account)
+            or _account_channel(account) is not Channel.PARIS
+        ):
+            raise ConfigurationError(
+                "the paris channel account is unavailable for media upload",
+                details={"field": "channel_account_key", "reason": "unavailable"},
+            )
+        _account_credential_ref(account)
+        resolved = resolve_paris_account(account)
+        try:
+            session = self._session_builder(
+                resolver=self._resolver,
+                credential_ref=resolved.credential_ref,
+                public_base_url=resolved.public_base_url,
+                bff_base_url=resolved.bff_base_url,
+            )
+        except ConfigurationError as exc:
+            # build_paris_session reports a stored PIM key without a configured endpoint
+            # using this stable detail pair. Reword it for a direct operator action.
+            if (
+                exc.details.get("field") == "bff_base_url"
+                and exc.details.get("reason") == "missing"
+            ):
+                raise _bff_not_configured() from None
+            raise
+
+        # Detect missing or obsolete BFF client methods before Application claims any
+        # media. Public auth is checked separately but never called by this preflight.
+        bff = getattr(session, "bff", None)
+        if bff is None or not all(
+            callable(getattr(bff, name, None))
+            for name in ("set_token", "set_seller_id", "upload_temp_media")
+        ):
+            raise _bff_not_configured()
+        self._require_session_faces(session)
+
     # -- ChannelMediaUploader Port -----------------------------------------
 
     def upload(
@@ -380,6 +429,14 @@ class ParisAccountMediaUploader:
                 details={"field": "session", "reason": "unusable"},
             )
         return bff
+
+
+def _bff_not_configured() -> ConfigurationError:
+    """Actionable safe error shared by Paris preflight failure branches."""
+    return ConfigurationError(
+        _BFF_NOT_CONFIGURED_MESSAGE,
+        details={"field": "bff", "reason": "not_configured"},
+    )
 
 
 __all__ = ["ParisAccountMediaUploader"]

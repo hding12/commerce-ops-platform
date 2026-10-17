@@ -452,6 +452,33 @@ class TestPortAndConstruction:
         assert CRED_REF_A not in repr(harness.uploader)
         assert PUBLIC_URL_A not in repr(harness.uploader)
 
+    def test_preflight_rejects_missing_bff_client_without_auth_or_media_read(self) -> None:
+        harness = Harness(
+            accounts={ACCOUNT_A: make_account()},
+            blobs=[make_blob()],
+            credential_docs={
+                CRED_REF_A: ParisCredential(public_api_key=FAKE_PUBLIC_KEY_A)
+            },
+            session_builder=FakeSessionBuilder(make_bff=False),
+        )
+
+        with pytest.raises(ConfigurationError) as exc:
+            harness.uploader.preflight(channel_account_key=ACCOUNT_A)
+
+        assert exc.value.message == (
+            "Paris media upload requires a configured bff_base_url and PIM BFF credential"
+        )
+        assert exc.value.details == {"field": "bff", "reason": "not_configured"}
+        assert harness.account_resolver.calls == [ACCOUNT_A]
+        assert harness.builder.kwargs[0]["credential_ref"] == CRED_REF_A
+        # The injected fake builder owns credential resolution in this test.
+        assert harness.credential_resolver.calls == []
+        assert harness.blob_source.calls == []
+        assert harness.builder.publics[0].calls == 0
+        assert harness.builder.bffs == []
+        assert FAKE_PUBLIC_KEY_A not in str(exc.value)
+        assert FAKE_PIM_KEY_A not in str(exc.value)
+
     def test_default_session_builder_is_the_shared_existing_builder(self) -> None:
         # session_builder 缺省 = paris_account_router 共享 default_session_builder
         # （= 既有 build_paris_session 装配点；路由与媒体上传路由共用，不漂移）。
@@ -1102,6 +1129,29 @@ class TestRealComposition:
         assert excinfo.value.details["field"] == "bff_base_url"
         assert excinfo.value.details["reason"] == "missing"
         assert harness.credential_resolver.calls == [CRED_REF_A]
+
+    def test_preflight_normalizes_stored_pim_key_without_endpoint(self) -> None:
+        pytest.importorskip("paris_ops.adapters.v2", reason="paris-ops not installed")
+        harness = Harness(
+            accounts={
+                ACCOUNT_A: make_account(profile={"public_base_url": PUBLIC_URL_A})
+            },
+            blobs=[make_blob()],
+            credential_docs={
+                CRED_REF_A: _paris_credential(
+                    FAKE_PUBLIC_KEY_A, pim_key=FAKE_PIM_KEY_A
+                )
+            },
+        )
+
+        with pytest.raises(ConfigurationError) as exc:
+            harness.uploader.preflight(channel_account_key=ACCOUNT_A)
+
+        assert exc.value.details == {"field": "bff", "reason": "not_configured"}
+        assert FAKE_PUBLIC_KEY_A not in str(exc.value)
+        assert FAKE_PIM_KEY_A not in str(exc.value)
+        assert harness.credential_resolver.calls == [CRED_REF_A]
+        assert harness.blob_source.calls == []
 
 
 class _FakeParisHttp:
