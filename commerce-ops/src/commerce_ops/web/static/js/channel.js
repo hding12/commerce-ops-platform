@@ -9063,6 +9063,28 @@ async function initPlanPage() {
             }));
           }
         }
+        const latestSendAttempt = sub.latest_send_attempt;
+        if (latestSendAttempt && (!attempt || attempt.kind !== "send")) {
+          diagnostics.append(el("p", { class: "hint muted", text: "最近 SEND" }));
+          for (const [label, value] of [["开始时间", latestSendAttempt.started_at], ["结束时间", latestSendAttempt.finished_at]]) {
+            if (typeof value === "string" && Number.isFinite(Date.parse(value))) {
+              diagnostics.append(el("p", { class: "hint muted", text: `${label}：${formatDateTime(value)}` }));
+            }
+          }
+          if (Number.isInteger(latestSendAttempt.http_status)
+              && latestSendAttempt.http_status >= 100 && latestSendAttempt.http_status <= 599) {
+            diagnostics.append(el("p", { class: "hint muted", text: `HTTP 状态：${latestSendAttempt.http_status}` }));
+          }
+          if (safeAttemptToken(latestSendAttempt.error_code)) {
+            diagnostics.append(el("p", { class: "mono", text: `错误代码：${latestSendAttempt.error_code}` }));
+          }
+          if (Array.isArray(latestSendAttempt.cause_codes)) {
+            const causes = latestSendAttempt.cause_codes.filter(safeAttemptToken).slice(0, 8);
+            if (causes.length) diagnostics.append(el("p", {
+              class: "mono", text: `原因代码：${causes.join("、")}`,
+            }));
+          }
+        }
         if (line.help) diagnostics.append(el("p", { class: "hint muted", text: line.help }));
       }
       if (diagnosticCount) card.append(diagnostics);
@@ -9075,7 +9097,7 @@ async function initPlanPage() {
         const anchor = action.anchor ? `#${action.anchor}` : "";
         card.append(el("a", {
           href: `/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(sub.listing_key)}${anchor}`,
-          text: "查看销售项详情",
+          text: action.label,
         }));
       }
       host.append(card);

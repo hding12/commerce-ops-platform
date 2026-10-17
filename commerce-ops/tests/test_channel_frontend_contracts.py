@@ -312,6 +312,8 @@ def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> 
         assert field in diagnostics
     assert "attempt.details" not in diagnostics
     assert "Number.isInteger(attempt.http_status)" in diagnostics
+    assert "const latestSendAttempt = sub.latest_send_attempt" in diagnostics
+    assert "latestSendAttempt.http_status" in diagnostics
     assert 'const title = role === "description" ? "描述补写" : "发布";' in src
     assert '${title}：${line.text}' in src
     assert "描述补写（${descriptionTotal} 项）" in src
@@ -330,6 +332,7 @@ def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> 
     assert 'submissionActionsFor(sub.status, caps, sub)' in src
     assert 'const latestSendAttempt = sub.latest_send_attempt' in src
     assert 'describeAttempt("最近 SEND", latestSendAttempt)' in src
+    assert 'text: action.label' in src
     assert 'return { label: "处理失败", anchor: submissionAnchor }' in src
     assert 'return { label: "核对结果", anchor: submissionAnchor }' in src
     assert 'const detailRow = [item.publish, item.description]' in src
