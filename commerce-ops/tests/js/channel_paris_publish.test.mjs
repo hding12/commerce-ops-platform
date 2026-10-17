@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 
 const source = fs.readFileSync(new URL("../../src/commerce_ops/web/static/js/channel.js", import.meta.url), "utf8");
+const template = fs.readFileSync(new URL("../../src/commerce_ops/web/templates/listing_plan.html", import.meta.url), "utf8");
 
 function loadExportedFunction(name) {
   const start = source.indexOf(`export function ${name}(`);
@@ -144,7 +145,8 @@ test("optional AI context and request carry Paris leaf without changing Mercado 
   assert.equal(parisRequest.paris_category_id, "leaf-b");
 });
 
-test("changing Paris leaf clears old AI values, preserves manual values, and invalidates an in-flight request", () => {
+test("changing Paris leaf clears old AI values, preserves manual values, and invalidates an in-flight request", async () => {
+  const { parisPricingEligibilityMatches } = await loadChannelModule();
   const state = {
     step: 2, loadedCategoryId: "family-a", category: { category_id: "family-a" },
     parisCategories: [{ category_id: "leaf-a", is_selectable: true, name: "A" },
@@ -155,7 +157,9 @@ test("changing Paris leaf clears old AI values, preserves manual values, and inv
     variationAttributes: { SKU_A: { AI_COLOR: "old color", MANUAL_SIZE: "M" } },
     variationAttributeSources: { SKU_A: { AI_COLOR: "ai", MANUAL_SIZE: "manual" } },
     optionalAi: { status: "loading", request: 7 },
-    attributeEvidence: { request: 3 },
+    attributeEvidence: { request: 3 }, targetAccountKey: "account-a",
+    parisPricing: { status: "success", eligibilityCategoryId: "leaf-a", eligibleChannelIds: ["channel-a"],
+      eligibleStoreIds: ["store-a"], selectedStorePriceIds: ["store-a"] },
   };
   const previousRequest = state.optionalAi.request;
   const invalidation = source.slice(source.indexOf("  function invalidateOptionalAi()"),
@@ -167,9 +171,12 @@ test("changing Paris leaf clears old AI values, preserves manual values, and inv
   let analysisStarted = 0;
   const selectParisClassification = new Function("state", "publishRecoveryContextChanged", "clearAiSourcedAttributeValues", "invalidateOptionalAi",
     "paintParisCategories", "paintCategoryAttributes", "$", "paintParisVariantAttributes", "paintSteps",
-    "syncCategorySearchControls", "startOptionalAttributeAnalysis",
+    "syncCategorySearchControls", "startOptionalAttributeAnalysis", "invalidateParisPricingEligibility",
+    "parisPricingEligibilityMatches", "loadParisPricingOptions",
     `${selector}; return selectParisClassification;`)(state, (value) => { value.localRecoveryRestored = false; return true; }, clearAiSourcedAttributeValues, invalidateOptionalAi,
-    () => {}, () => {}, () => ({}), () => {}, () => {}, () => {}, () => { analysisStarted += 1; });
+    () => {}, () => {}, () => ({}), () => {}, () => {}, () => {}, () => { analysisStarted += 1; },
+    (value) => { value.parisPricing = { ...value.parisPricing, status: "idle", eligibilityCategoryId: "", eligibleChannelIds: [], eligibleStoreIds: [] }; },
+    parisPricingEligibilityMatches, () => {});
 
   selectParisClassification("leaf-b");
   assert.equal(state.parisClassification.category_id, "leaf-b");
@@ -260,6 +267,80 @@ test("Paris classification, pricing, description mapping, and per-SKU attributes
   assert.equal(Object.hasOwn(legacyMl.content, "paris_classification"), false);
   assert.equal(Object.hasOwn(legacyMl.content, "paris_pricing"), false);
   assert.deepEqual(legacyMl.content.variation_attributes, {});
+});
+
+test("Paris site eligibility is leaf-scoped, validates channel IDs, and preserves only supported choices", async () => {
+  const { parisEligibleStoreIds, parisSiteSelectionForEligibility, parisPricingEligibilityMatches,
+    parisPricingResponseIsCurrent } = await loadChannelModule();
+  const stores = [
+    { id: "store-paris", name: "Paris Ecommers", channel_id: "channel-paris" },
+    { id: "store-easy", name: "Easy CL Ecommerce", channel_id: "channel-easy" },
+  ];
+  const both = parisEligibleStoreIds({ categoryId: "leaf-activewear", responseCategoryId: "leaf-activewear",
+    eligibleChannelIds: ["channel-paris", "channel-easy"], stores });
+  assert.deepEqual(both, ["store-paris", "store-easy"]);
+  assert.deepEqual(parisSiteSelectionForEligibility({ stores, eligibleStoreIds: both }), {
+    storePriceId: "store-paris", selectedStorePriceIds: ["store-paris", "store-easy"],
+  }, "both eligible sites default on with Paris as primary");
+  const parisOnly = parisEligibleStoreIds({ categoryId: "leaf-tops", responseCategoryId: "leaf-tops",
+    eligibleChannelIds: ["channel-paris"], stores });
+  assert.deepEqual(parisOnly, ["store-paris"]);
+  assert.deepEqual(parisSiteSelectionForEligibility({ stores, eligibleStoreIds: parisOnly,
+    selectedStorePriceIds: ["store-paris", "store-easy"], storePriceId: "store-paris",
+    siteSelectionInitialized: true }), {
+    storePriceId: "store-paris", selectedStorePriceIds: ["store-paris"],
+  }, "a newly ineligible site is pruned while the compatible manual choice remains");
+  const easyOnly = parisEligibleStoreIds({ categoryId: "leaf-tops", responseCategoryId: "leaf-tops",
+    eligibleChannelIds: ["channel-easy"], stores });
+  assert.deepEqual(parisSiteSelectionForEligibility({ stores, eligibleStoreIds: easyOnly,
+    selectedStorePriceIds: ["store-paris"], storePriceId: "store-paris", siteSelectionInitialized: true }), {
+    storePriceId: "store-easy", selectedStorePriceIds: ["store-easy"],
+  }, "when none of the prior selection remains, the newly eligible site is selected");
+  assert.deepEqual(parisEligibleStoreIds({ categoryId: "leaf-current", responseCategoryId: "leaf-old",
+    eligibleChannelIds: ["channel-paris"], stores }), null, "a stale category response is untrusted");
+  assert.deepEqual(parisEligibleStoreIds({ categoryId: "leaf-current", responseCategoryId: "leaf-current",
+    eligibleChannelIds: ["channel-paris", ""], stores }), null, "malformed eligibility arrays are untrusted");
+  assert.equal(parisPricingEligibilityMatches({ categoryId: "leaf-current", eligibilityCategoryId: "leaf-old",
+    eligibleChannelIds: ["channel-paris"] }), false);
+  assert.equal(parisPricingEligibilityMatches({ categoryId: "leaf-current", eligibilityCategoryId: "leaf-current",
+    eligibleChannelIds: [] }), true, "an empty but valid result confirms that no site is eligible");
+  assert.equal(parisPricingResponseIsCurrent({ request: 2, latestRequest: 3, accountKey: "account-a",
+    currentAccountKey: "account-a", categoryId: "leaf-a", currentCategoryId: "leaf-a" }), false);
+  assert.equal(parisPricingResponseIsCurrent({ request: 3, latestRequest: 3, accountKey: "account-a",
+    currentAccountKey: "account-a", categoryId: "leaf-a", currentCategoryId: "leaf-b" }), false);
+  assert.equal(parisPricingResponseIsCurrent({ request: 3, latestRequest: 3, accountKey: "account-a",
+    currentAccountKey: "account-a", categoryId: "leaf-b", currentCategoryId: "leaf-b" }), true);
+});
+
+test("Paris pricing read, local recovery, preview and writes all require the current leaf qualification", () => {
+  assert.match(source, /parisPricingOptions: \(accountKey, categoryId\) =>[\s\S]*?&category_id=\$\{encodeURIComponent\(categoryId\)\}/);
+  const pricingStart = source.indexOf("  async function loadParisPricingOptions(");
+  const pricingEnd = source.indexOf("\n  async function loadParisCategories", pricingStart);
+  const pricing = source.slice(pricingStart, pricingEnd);
+  assert.match(pricing, /parisPricingResponseIsCurrent\([\s\S]*?currentCategoryId: state\.parisClassification\?\.category_id/);
+  assert.match(pricing, /responseCategoryId: data\.category_id/);
+  assert.match(pricing, /eligibleChannelIds: data\.eligible_channel_ids/);
+  assert.match(pricing, /eligibleStoreIds/);
+
+  const localStart = source.indexOf("  async function restorePublishRecovery() {");
+  const localEnd = source.indexOf("\n  async function restorePublishRecoverySettled()", localStart);
+  const localRecovery = source.slice(localStart, localEnd);
+  assert.match(localRecovery, /await loadParisPricingOptions\(state\.targetAccountKey, saved\.parisClassification\.category_id\)/);
+  assert.match(localRecovery, /do not reapply the[\s\S]*?stale IDs from local storage/i);
+  assert.doesNotMatch(localRecovery, /availableStoreIds/);
+
+  const previewStart = source.indexOf("  function paintStep4() {");
+  const previewEnd = source.indexOf("\n  function ", previewStart + 10);
+  assert.match(source.slice(previewStart, previewEnd), /parisPricingEligibilityIssue\(\)/);
+  const ensureStart = source.indexOf("  async function ensureDraft() {");
+  const ensureEnd = source.indexOf("\n  function applySavedPlanContent", ensureStart);
+  assert.match(source.slice(ensureStart, ensureEnd), /parisPricingEligibilityIssue\(\)/);
+  assert.match(source, /该类目不可发布/);
+  assert.match(source, /status === "loading" \? "正在确认当前 Paris 具体类目的可发布站点/);
+  assert.match(source, /status === "error" \? `当前具体类目的站点资格读取失败/);
+  assert.match(source, /disabled: !eligible \|\| state\.inFlight/);
+  assert.match(template, /paris-pricing-retry[^>]*>重新读取站点资格/);
+  assert.match(template, /channel\.js\?v=paris-category-sites-20261018/);
 });
 
 test("browser recovery snapshot round-trips only editable publish fields and is identity/revision scoped", async () => {

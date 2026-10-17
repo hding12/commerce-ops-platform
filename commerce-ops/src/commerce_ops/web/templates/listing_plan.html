@@ -387,7 +387,7 @@
           <label class="field-label"><input id="paris-same-price" type="checkbox" checked disabled> 各站点使用相同售价</label>
           <div id="paris-additional-price-overrides" class="paris-pricing-selectors" hidden></div>
           <p id="paris-pricing-status" class="state-line muted" role="status" aria-live="polite"></p>
-          <button id="paris-pricing-retry" class="button button-ghost" type="button" hidden>重试载入官方价格类型</button>
+          <button id="paris-pricing-retry" class="button button-ghost" type="button" hidden>重新读取站点资格</button>
         </section>
         <table class="data-table">
           <thead>
@@ -468,6 +468,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=publish-recovery-20261018"></script>
+  <script type="module" src="/static/js/channel.js?v=paris-category-sites-20261018"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

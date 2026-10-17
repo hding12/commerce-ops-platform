@@ -310,8 +310,8 @@ export const CHANNEL_API = {
     `/api/v1/channel/paris/families/${encodeURIComponent(familyId)}/categories?channel_account_key=${encodeURIComponent(accountKey)}`,
   parisFamilyVariantAttributes: (accountKey, familyId) =>
     `/api/v1/channel/paris/families/${encodeURIComponent(familyId)}/variant-attributes?channel_account_key=${encodeURIComponent(accountKey)}`,
-  parisPricingOptions: (accountKey) =>
-    `/api/v1/channel/paris/pricing-options?channel_account_key=${encodeURIComponent(accountKey)}`,
+  parisPricingOptions: (accountKey, categoryId) =>
+    `/api/v1/channel/paris/pricing-options?channel_account_key=${encodeURIComponent(accountKey)}&category_id=${encodeURIComponent(categoryId)}`,
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
   categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`,
   optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
@@ -731,6 +731,37 @@ export function defaultParisSiteSelection(stores = []) {
   const easy = stores.find((store) => parisSiteKind(store) === "easy");
   const selectedStorePriceIds = [...new Set([paris?.id, easy?.id].filter((id) => isOpaqueToken(id)))];
   return { storePriceId: paris?.id || easy?.id || "", selectedStorePriceIds };
+}
+
+export function parisEligibleStoreIds({ categoryId, responseCategoryId, eligibleChannelIds, stores = [] } = {}) {
+  if (!isOpaqueToken(categoryId) || responseCategoryId !== categoryId || !Array.isArray(eligibleChannelIds)
+      || eligibleChannelIds.some((id) => !isOpaqueToken(id))) return null;
+  const eligibleChannels = new Set(eligibleChannelIds);
+  return normalizeParisStoreOptions(stores)
+    .filter((store) => store.channel_id && eligibleChannels.has(store.channel_id))
+    .map((store) => store.id);
+}
+
+export function parisPricingEligibilityMatches({ categoryId, eligibilityCategoryId, eligibleChannelIds } = {}) {
+  return isOpaqueToken(categoryId) && eligibilityCategoryId === categoryId && Array.isArray(eligibleChannelIds);
+}
+
+export function parisPricingResponseIsCurrent({ request, latestRequest, accountKey, currentAccountKey,
+  categoryId, currentCategoryId } = {}) {
+  return request === latestRequest && accountKey === currentAccountKey && categoryId === currentCategoryId;
+}
+
+export function parisSiteSelectionForEligibility({ stores = [], eligibleStoreIds = [], selectedStorePriceIds = [],
+  storePriceId = "", siteSelectionInitialized = false } = {}) {
+  const eligible = new Set(eligibleStoreIds);
+  const eligibleStores = normalizeParisStoreOptions(stores).filter((store) => eligible.has(store.id));
+  const defaultSelection = defaultParisSiteSelection(eligibleStores);
+  let selected = siteSelectionInitialized && Array.isArray(selectedStorePriceIds)
+    ? [...new Set(selectedStorePriceIds.filter((id) => eligible.has(id)))] : [];
+  if (selected.length === 0) selected = defaultSelection.selectedStorePriceIds;
+  const primary = selected.includes(storePriceId) ? storePriceId
+    : selected.includes(defaultSelection.storePriceId) ? defaultSelection.storePriceId : selected[0] || "";
+  return { storePriceId: primary, selectedStorePriceIds: selected };
 }
 
 export function buildParisPricingPayload({ storePriceId = "", priceTypeId = "", selectedStorePriceIds = [],
@@ -4888,7 +4919,8 @@ async function initPlanPage() {
     parisVariantSelectionInitialized: false,
     parisDescriptionAttributeId: "",
     parisPricing: { status: "idle", stores: [], priceTypes: [], storePriceId: "", priceTypeId: "",
-      selectedStorePriceIds: [], siteSelectionInitialized: false, samePrice: true, priceOverrides: {}, error: "" },
+      selectedStorePriceIds: [], siteSelectionInitialized: false, samePrice: true, priceOverrides: {}, error: "",
+      eligibilityCategoryId: "", eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: "", loadingPromise: null },
     categorySearchBusy: false,
     categorySearchTermSuggestionBusy: false,
     categoryRecommendationBusy: false,
@@ -5187,7 +5219,8 @@ async function initPlanPage() {
           if (!state.parisCategories.some((item) => item.category_id === saved.parisClassification.category_id && item.is_selectable === true)) {
             throw new Error("当前 Paris 叶子类目不可用");
           }
-          selectParisClassification(saved.parisClassification.category_id);
+          selectParisClassification(saved.parisClassification.category_id, { reloadEligibility: false });
+          await loadParisPricingOptions(state.targetAccountKey, saved.parisClassification.category_id);
         }
         const schemaIds = new Set(state.categorySchema.map((item) => item.attribute_id));
         if (saved.parisDescriptionAttributeId && isParisTarget()
@@ -5211,18 +5244,10 @@ async function initPlanPage() {
           .map(([key, ids]) => [key, ids.filter((id) => variationIds.has(id))]).filter(([, ids]) => ids.length));
       }
       if (isParisTarget()) {
-        const storePriceId = state.parisPricing.stores.some((row) => row.id === saved.parisPricing.storePriceId)
-          ? saved.parisPricing.storePriceId : state.parisPricing.storePriceId;
-        const priceTypeId = state.parisPricing.priceTypes.some((row) => row.id === saved.parisPricing.priceTypeId)
-          ? saved.parisPricing.priceTypeId : state.parisPricing.priceTypeId;
-        const availableStoreIds = new Set(state.parisPricing.stores.map((row) => row.id));
-        const selectedStorePriceIds = [...new Set((saved.parisPricing.selectedStorePriceIds.length
-          ? saved.parisPricing.selectedStorePriceIds : (saved.parisPricing.storePriceId ? [saved.parisPricing.storePriceId] : []))
-          .filter((id) => availableStoreIds.has(id)))];
-        if (storePriceId && availableStoreIds.has(storePriceId) && !selectedStorePriceIds.includes(storePriceId)) {
-          selectedStorePriceIds.push(storePriceId);
-        }
-        state.parisPricing = { ...state.parisPricing, storePriceId, priceTypeId, selectedStorePriceIds,
+        // The category-scoped fetch above has already intersected saved sites with the
+        // current eligibility result. Keep that filtered selection; do not reapply the
+        // stale IDs from local storage after the official check.
+        state.parisPricing = { ...state.parisPricing,
           siteSelectionInitialized: true, samePrice: saved.parisPricing.samePrice,
           priceOverrides: sanitizeParisPriceOverrides(saved.parisPricing.priceOverrides) };
       }
@@ -5253,7 +5278,12 @@ async function initPlanPage() {
     } catch {
       setRecoveryStatus("浏览器本地草稿无法应用到当前资料，未恢复未验证字段。", { clearable: true });
       return false;
-    } finally { state.recoveryApplying = false; }
+    } finally {
+      state.recoveryApplying = false;
+      if (isParisTarget() && parisPricingEligibilityMatches({ categoryId: state.parisClassification?.category_id,
+        eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+        eligibleChannelIds: state.parisPricing.eligibleChannelIds })) schedulePublishRecovery(true);
+    }
   }
 
   async function restorePublishRecoverySettled() {
@@ -5641,9 +5671,12 @@ async function initPlanPage() {
   }
 
   function changeParisPrimaryStore(storeId, selectedStorePriceIds = state.parisPricing.selectedStorePriceIds || []) {
-    if (!state.parisPricing.stores.some((row) => row.id === storeId)) return;
+    if (!parisPricingEligibilityMatches({ categoryId: state.parisClassification?.category_id,
+      eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+      eligibleChannelIds: state.parisPricing.eligibleChannelIds })
+        || !state.parisPricing.eligibleStoreIds.includes(storeId)) return;
     const previousStoreId = state.parisPricing.storePriceId;
-    const selectedIds = new Set(selectedStorePriceIds.filter((id) => state.parisPricing.stores.some((row) => row.id === id)));
+    const selectedIds = new Set(selectedStorePriceIds.filter((id) => state.parisPricing.eligibleStoreIds.includes(id)));
     selectedIds.add(storeId);
     if (!state.parisPricing.samePrice && previousStoreId && previousStoreId !== storeId) {
       const previousPrices = state.parisPricing.priceOverrides[previousStoreId]
@@ -5680,6 +5713,9 @@ async function initPlanPage() {
     if (section) section.hidden = !paris;
     if (!paris || !storeSelect || !typeSelect) return;
     const pricing = state.parisPricing;
+    const eligibleCurrent = parisPricingEligibilityMatches({ categoryId: state.parisClassification?.category_id,
+      eligibilityCategoryId: pricing.eligibilityCategoryId, eligibleChannelIds: pricing.eligibleChannelIds });
+    const canChooseSites = pricing.status === "success" && eligibleCurrent;
     const fill = (select, placeholder, rows, selectedId) => {
       clearNode(select);
       select.append(el("option", { value: "", text: placeholder }));
@@ -5690,9 +5726,18 @@ async function initPlanPage() {
     if (sitesHost) {
       clearNode(sitesHost);
       for (const store of pricing.stores) {
-        const checkbox = el("input", { type: "checkbox", checked: selectedIds.has(store.id),
-          "data-paris-store-site": store.id, disabled: pricing.status !== "success" || state.inFlight });
+        const eligible = canChooseSites && pricing.eligibleStoreIds.includes(store.id);
+        const unavailableLabel = canChooseSites ? " · 该类目不可发布" : " · 资格待确认";
+        const checkbox = el("input", { type: "checkbox", checked: eligible && selectedIds.has(store.id),
+          "data-paris-store-site": store.id, disabled: !eligible || state.inFlight });
         checkbox.addEventListener("change", () => {
+          if (!parisPricingEligibilityMatches({ categoryId: state.parisClassification?.category_id,
+            eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+            eligibleChannelIds: state.parisPricing.eligibleChannelIds })
+              || !state.parisPricing.eligibleStoreIds.includes(store.id)) {
+            checkbox.checked = false;
+            return;
+          }
           const nextIds = new Set(state.parisPricing.selectedStorePriceIds || []);
           let nextPrimary = state.parisPricing.storePriceId;
           if (checkbox.checked) {
@@ -5719,17 +5764,19 @@ async function initPlanPage() {
             if (state.step === 4) paintStep4();
           }
         });
-        sitesHost.append(el("label", { class: "field-label" }, [checkbox, ` ${store.name}`]));
+        sitesHost.append(el("label", { class: "field-label" }, [checkbox,
+          ` ${store.name}${eligible ? "" : unavailableLabel}`]));
       }
     }
-    const selectedStores = pricing.stores.filter((row) => selectedIds.has(row.id));
+    const selectedStores = pricing.stores.filter((row) => canChooseSites
+      && pricing.eligibleStoreIds.includes(row.id) && selectedIds.has(row.id));
     fill(storeSelect, pricing.status === "loading" ? "正在载入…" : "选择主站…", selectedStores, pricing.storePriceId);
     fill(typeSelect, pricing.status === "loading" ? "正在载入…" : "选择价格类型…", pricing.priceTypes, pricing.priceTypeId);
-    storeSelect.disabled = pricing.status !== "success" || selectedStores.length < 2 || state.inFlight;
-    typeSelect.disabled = pricing.status !== "success" || pricing.priceTypes.length === 0 || state.inFlight;
+    storeSelect.disabled = !canChooseSites || selectedStores.length < 2 || state.inFlight;
+    typeSelect.disabled = !canChooseSites || pricing.priceTypes.length === 0 || state.inFlight;
     if (samePriceControl) {
       samePriceControl.checked = pricing.samePrice !== false;
-      samePriceControl.disabled = pricing.status !== "success" || selectedStores.length < 2 || state.inFlight;
+      samePriceControl.disabled = !canChooseSites || selectedStores.length < 2 || state.inFlight;
     }
     const additionalStores = selectedStores.filter((row) => row.id !== pricing.storePriceId);
     if (overridesHost) {
@@ -5743,7 +5790,7 @@ async function initPlanPage() {
           const input = el("input", { type: "text", inputmode: "numeric", autocomplete: "off", value: String(value),
             placeholder: String(member.price || ""),
             "aria-label": `${store.name} · ${saleKey} 售价（CLP）`, "data-paris-store-price": store.id,
-            "data-paris-sale-key": saleKey, disabled: pricing.status !== "success" || state.inFlight });
+            "data-paris-sale-key": saleKey, disabled: !canChooseSites || state.inFlight });
           input.addEventListener("input", () => {
             const row = state.parisPricing.priceOverrides[store.id]
               || (state.parisPricing.priceOverrides[store.id] = {});
@@ -5763,56 +5810,121 @@ async function initPlanPage() {
     }
     if (status) {
       status.className = pricing.status === "error" ? "state-line attr-unfilled" : "state-line muted";
-      status.textContent = pricing.status === "loading" ? "正在读取该账号的官方价格类型…"
-        : pricing.status === "error" ? `官方价格类型读取失败：${pricing.error || "暂不可用"}。当前填写会保留，可重试。`
-          : pricing.status === "success"
-            ? `已读取该账号 ${pricing.stores.length} 个可用站点价目和 ${pricing.priceTypes.length} 个价格类型。站点对应类目适用性以提交后的实际关联和审核状态为准。${pricing.retrievedAt ? ` · ${formatDateTime(pricing.retrievedAt)}` : ""}`
-            : "请选择官方店铺价目和价格类型。";
+      const currentCategoryId = state.parisClassification?.category_id || "";
+      status.textContent = pricing.status === "loading" ? "正在确认当前 Paris 具体类目的可发布站点…"
+        : pricing.status === "error" ? `当前具体类目的站点资格读取失败：${pricing.error || "暂不可用"}。你的文案和售价仍保留，可重新读取。`
+          : !currentCategoryId ? "请先选择 Paris 具体类目，系统才能确认哪些站点可发布。"
+            : !canChooseSites ? "当前类目的站点资格尚未确认，旧结果不会用于保存；可重新读取。"
+              : pricing.eligibleStoreIds.length === 0
+                ? `已确认具体类目 ${state.parisClassification?.name || currentCategoryId} 暂无可发布站点。`
+                : `已按具体类目 ${state.parisClassification?.name || currentCategoryId} 确认 ${pricing.eligibleStoreIds.length} 个可发布站点；其他站点已禁选。${pricing.retrievedAt ? ` · ${formatDateTime(pricing.retrievedAt)}` : ""}`;
     }
-    if (retry) retry.hidden = pricing.status !== "error";
+    if (retry) retry.hidden = !state.parisClassification?.category_id;
+    if (retry) retry.disabled = pricing.status === "loading" || state.inFlight;
   }
 
-  async function loadParisPricingOptions(accountKey = state.targetAccountKey) {
+  function invalidateParisPricingEligibility({ load = true } = {}) {
+    ++parisPricingRequest;
+    state.parisPricing = { ...state.parisPricing, status: "idle", eligibilityCategoryId: "",
+      eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: "", loadingPromise: null, error: "" };
+    paintParisPricingOptions();
+    paintSteps();
+    const categoryId = state.parisClassification?.category_id || "";
+    if (load && categoryId && state.targetAccountKey && isParisTarget()) {
+      void loadParisPricingOptions(state.targetAccountKey, categoryId);
+    }
+  }
+
+  function parisPricingEligibilityIssue() {
+    const categoryId = state.parisClassification?.category_id || "";
+    if (!categoryId) return "请先选择 Paris 具体类目，再确认可发布站点";
+    if (state.parisPricing.status === "loading") return "正在确认该 Paris 具体类目的可发布站点，请稍候";
+    if (state.parisPricing.status === "error") return "Paris 具体类目的站点资格读取失败，请重试";
+    if (!parisPricingEligibilityMatches({ categoryId, eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+      eligibleChannelIds: state.parisPricing.eligibleChannelIds })) return "Paris 站点资格尚未针对目前具体类目确认，请重新读取";
+    if (!state.parisPricing.eligibleStoreIds.length) return "目前 Paris 具体类目没有可发布站点";
+    const selected = state.parisPricing.selectedStorePriceIds || [];
+    if (!selected.length || selected.some((id) => !state.parisPricing.eligibleStoreIds.includes(id))) {
+      return "请只选择目前具体类目可发布的 Paris 站点";
+    }
+    if (!state.parisPricing.storePriceId || !selected.includes(state.parisPricing.storePriceId)) {
+      return "请选择一个目前具体类目可发布的主站";
+    }
+    return "";
+  }
+
+  async function loadParisPricingOptions(accountKey = state.targetAccountKey,
+    categoryId = state.parisClassification?.category_id || "") {
     if (!accountKey || !isParisTarget()) return;
+    if (!categoryId) {
+      ++parisPricingRequest;
+      state.parisPricing = { ...state.parisPricing, status: "idle", eligibilityCategoryId: "",
+        eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: "", loadingPromise: null, error: "" };
+      paintParisPricingOptions();
+      paintSteps();
+      return;
+    }
+    if (state.parisPricing.status === "loading" && state.parisPricing.loadingCategoryId === categoryId
+        && state.parisPricing.loadingPromise) return state.parisPricing.loadingPromise;
     const request = ++parisPricingRequest;
-    state.parisPricing = { ...state.parisPricing, status: "loading", error: "" };
+    let resolvePricingLoad;
+    const loadingPromise = new Promise((resolve) => { resolvePricingLoad = resolve; });
+    state.parisPricing = { ...state.parisPricing, status: "loading", eligibilityCategoryId: "",
+      eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: categoryId,
+      loadingPromise, error: "" };
     paintParisPricingOptions();
     try {
-      const payload = await apiFetch(CHANNEL_API.parisPricingOptions(accountKey));
-      if (request !== parisPricingRequest || accountKey !== state.targetAccountKey || !isParisTarget()) return;
-      const data = requireObject(payload, "Paris 官方价格类型");
-      const rows = (value) => Array.isArray(value) ? value.filter((row) => row
-        && typeof row.id === "string" && row.id.trim()
-        && typeof row.name === "string" && row.name.trim()).map((row) => ({ id: row.id, name: row.name })) : [];
-      const stores = normalizeParisStoreOptions(data.stores);
-      const priceTypes = rows(data.price_types);
-      const existingSelection = state.parisPricing.siteSelectionInitialized;
-      const defaultSelection = defaultParisSiteSelection(stores);
-      let selectedStorePriceIds = existingSelection
-        ? [...new Set((state.parisPricing.selectedStorePriceIds || []).filter((id) => stores.some((row) => row.id === id)))]
-        : defaultSelection.selectedStorePriceIds;
-      const requestedPrimary = state.parisPricing.storePriceId;
-      if (requestedPrimary && stores.some((row) => row.id === requestedPrimary) && !selectedStorePriceIds.includes(requestedPrimary)) {
-        selectedStorePriceIds.push(requestedPrimary);
+      const payload = await apiFetch(CHANNEL_API.parisPricingOptions(accountKey, categoryId));
+      if (!parisPricingResponseIsCurrent({ request, latestRequest: parisPricingRequest, accountKey,
+        currentAccountKey: state.targetAccountKey, categoryId,
+        currentCategoryId: state.parisClassification?.category_id }) || !isParisTarget()) return;
+      const data = requireObject(payload, "Paris 类目站点资格");
+      if (!Array.isArray(data.stores) || !Array.isArray(data.price_types)) {
+        throw new Error("官方站点资格响应缺少价目或价格类型列表");
       }
-      const priorStore = requestedPrimary && selectedStorePriceIds.includes(requestedPrimary) ? requestedPrimary
-        : ["paris", "easy"].map((kind) => stores.find((row) => selectedStorePriceIds.includes(row.id) && parisSiteKind(row) === kind)?.id)
-          .find(Boolean) || "";
+      const rows = (value) => value.filter((row) => row
+        && typeof row.id === "string" && row.id.trim()
+        && typeof row.name === "string" && row.name.trim()).map((row) => ({ id: row.id, name: row.name }));
+      const stores = normalizeParisStoreOptions(data.stores);
+      const eligibleStoreIds = parisEligibleStoreIds({ categoryId, responseCategoryId: data.category_id,
+        eligibleChannelIds: data.eligible_channel_ids, stores });
+      if (eligibleStoreIds === null) throw new Error("官方站点资格与当前具体类目不匹配或格式无效");
+      const priceTypes = rows(data.price_types);
+      const previousSelection = [...(state.parisPricing.selectedStorePriceIds || [])];
+      const previousPrimary = state.parisPricing.storePriceId;
+      const priorSelection = parisSiteSelectionForEligibility({ stores, eligibleStoreIds,
+        selectedStorePriceIds: previousSelection, storePriceId: previousPrimary,
+        siteSelectionInitialized: state.parisPricing.siteSelectionInitialized });
       const priorType = priceTypes.some((row) => row.id === state.parisPricing.priceTypeId)
         ? state.parisPricing.priceTypeId : priceTypes.find((row) => normalizeParisSiteName(row.name) === "precio")?.id || "";
       state.parisPricing = { status: "success", stores, priceTypes,
-        storePriceId: priorStore, priceTypeId: priorType, selectedStorePriceIds,
+        storePriceId: priorSelection.storePriceId, priceTypeId: priorType,
+        selectedStorePriceIds: priorSelection.selectedStorePriceIds,
         siteSelectionInitialized: true, samePrice: state.parisPricing.samePrice !== false,
         priceOverrides: sanitizeParisPriceOverrides(state.parisPricing.priceOverrides), error: "",
+        eligibilityCategoryId: categoryId, eligibleChannelIds: [...new Set(data.eligible_channel_ids)],
+        eligibleStoreIds, loadingCategoryId: "", loadingPromise: null,
         retrievedAt: typeof data.retrieved_at === "string" ? data.retrieved_at : "" };
+      if (previousSelection.length && previousSelection.some((id) => !eligibleStoreIds.includes(id))) {
+        setNotice("已按当前 Paris 具体类目资格移除不可发布站点；其他文案与价格输入已保留。", "editor");
+      }
     } catch (err) {
-      if (request !== parisPricingRequest || accountKey !== state.targetAccountKey || !isParisTarget()) return;
-      state.parisPricing = { ...state.parisPricing, status: "error", error: err?.message || "暂不可用" };
+      if (!parisPricingResponseIsCurrent({ request, latestRequest: parisPricingRequest, accountKey,
+        currentAccountKey: state.targetAccountKey, categoryId,
+        currentCategoryId: state.parisClassification?.category_id }) || !isParisTarget()) return;
+      state.parisPricing = { ...state.parisPricing, status: "error", eligibilityCategoryId: "",
+        eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: "", loadingPromise: null,
+        error: err?.message || "暂不可用" };
+    } finally {
+      if (request !== parisPricingRequest || accountKey !== state.targetAccountKey
+          || categoryId !== state.parisClassification?.category_id || !isParisTarget()) resolvePricingLoad();
     }
     paintParisPricingOptions();
     paintSteps();
     if (state.step >= 3) syncStep3Rows();
     if (state.step === 4) paintStep4();
+    schedulePublishRecovery(true);
+    resolvePricingLoad();
   }
 
   async function loadParisCategories(request = parisFamilyRequest) {
@@ -5833,6 +5945,7 @@ async function initPlanPage() {
       state.parisCategories = Array.isArray(data.categories) ? data.categories : [];
       state.parisCategoriesRetrievedAt = typeof data.retrieved_at === "string" ? data.retrieved_at : "";
       state.parisCategoriesStatus = "success";
+      const previousLeafId = state.parisClassification?.category_id || "";
       const savedCategoryId = state.parisClassification?.category_id || "";
       const savedCategory = state.parisCategories.find((item) => item?.category_id === savedCategoryId && item.is_selectable === true);
       if (savedCategory) {
@@ -5851,6 +5964,9 @@ async function initPlanPage() {
             path: typeof selectable[0].path === "string" ? selectable[0].path : "" };
         }
       }
+      if (previousLeafId !== (state.parisClassification?.category_id || "")) {
+        invalidateParisPricingEligibility({ load: false });
+      }
     } catch (err) {
       if (!parisFamilyContextCurrent(request, familyId, accountKey) || treeRequest !== parisCategoryTreeRequest) return;
       state.parisCategoriesStatus = "error";
@@ -5860,6 +5976,13 @@ async function initPlanPage() {
     if (state.parisClassification) {
       paintCategoryAttributes($("category-attributes"));
       paintParisVariantAttributes();
+      if (!parisPricingEligibilityMatches({ categoryId: state.parisClassification.category_id,
+        eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+        eligibleChannelIds: state.parisPricing.eligibleChannelIds })
+          && !(state.parisPricing.status === "loading"
+            && state.parisPricing.loadingCategoryId === state.parisClassification.category_id)) {
+        void loadParisPricingOptions(accountKey, state.parisClassification.category_id);
+      }
     }
     paintSteps();
     syncCategorySearchControls();
@@ -5916,6 +6039,7 @@ async function initPlanPage() {
     schedulePublishRecovery(true);
     const changed = state.category?.category_id !== candidate.category_id;
     if (changed) publishRecoveryContextChanged(state);
+    if (changed) invalidateParisPricingEligibility({ load: false });
     const request = ++parisFamilyRequest;
     if (changed) state.parisClassification = null;
     state.parisCategories = [];
@@ -5958,7 +6082,7 @@ async function initPlanPage() {
     }
   }
 
-  function selectParisClassification(categoryId) {
+  function selectParisClassification(categoryId, { reloadEligibility = true } = {}) {
     const option = state.parisCategories.find((item) => item?.category_id === categoryId && item.is_selectable === true);
     if (!option) return;
     const changed = state.parisClassification?.category_id !== option.category_id;
@@ -5978,6 +6102,14 @@ async function initPlanPage() {
       name: typeof option.name === "string" ? option.name : "",
       path: typeof option.path === "string" ? option.path : "",
     };
+    if (changed) invalidateParisPricingEligibility({ load: false });
+    if (reloadEligibility && !parisPricingEligibilityMatches({ categoryId: option.category_id,
+      eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+      eligibleChannelIds: state.parisPricing.eligibleChannelIds })
+        && !(state.parisPricing.status === "loading"
+          && state.parisPricing.loadingCategoryId === option.category_id)) {
+      void loadParisPricingOptions(state.targetAccountKey, option.category_id);
+    }
     paintParisCategories();
     paintCategoryAttributes($("category-attributes"));
     paintParisVariantAttributes();
@@ -7146,7 +7278,8 @@ async function initPlanPage() {
     state.parisVariantError = "";
     state.parisVariantSelectionInitialized = false;
     state.parisPricing = { status: "idle", stores: [], priceTypes: [], storePriceId: "", priceTypeId: "",
-      selectedStorePriceIds: [], siteSelectionInitialized: false, samePrice: true, priceOverrides: {}, error: "", retrievedAt: "" };
+      selectedStorePriceIds: [], siteSelectionInitialized: false, samePrice: true, priceOverrides: {}, error: "", retrievedAt: "",
+      eligibilityCategoryId: "", eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: "", loadingPromise: null };
     paintParisCategories();
     paintParisVariantAttributes();
     paintParisPricingOptions();
@@ -8814,19 +8947,20 @@ async function initPlanPage() {
       }
     }
     if (isParisTarget()) {
-      if (state.parisPricing.status === "loading" || state.parisPricing.status === "idle") {
-        issues.push("正在读取 Paris 官方店铺价目和价格类型");
-      } else if (state.parisPricing.status === "error") {
-        issues.push("Paris 官方店铺价目和价格类型读取失败，请重试");
-      } else {
+      const eligibilityIssue = parisPricingEligibilityIssue();
+      if (eligibilityIssue) issues.push(eligibilityIssue);
+      if (state.parisPricing.status === "success" && parisPricingEligibilityMatches({
+        categoryId: state.parisClassification?.category_id,
+        eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
+        eligibleChannelIds: state.parisPricing.eligibleChannelIds })) {
         if (!state.parisPricing.stores.some((row) => row.id === state.parisPricing.storePriceId)) issues.push("请选择 Paris 官方店铺价目");
         const selectedSites = new Set(state.parisPricing.selectedStorePriceIds || []);
         if (state.parisPricing.storePriceId && !selectedSites.has(state.parisPricing.storePriceId)) {
           issues.push("主站必须包含在已选择的 Paris 可用站点中");
         }
         if (!selectedSites.size) issues.push("请至少选择一个 Paris 可用站点");
-        for (const id of selectedSites) if (!state.parisPricing.stores.some((row) => row.id === id)) {
-          issues.push("已选择的 Paris 站点不在该账号当前可用选项中，请重选");
+        for (const id of selectedSites) if (!state.parisPricing.eligibleStoreIds.includes(id)) {
+          issues.push("所选 Paris 站点未获当前具体类目发布资格，请重新选择");
         }
         if (!state.parisPricing.priceTypes.some((row) => row.id === state.parisPricing.priceTypeId)) issues.push("请选择 Paris 官方价格类型");
         if (!state.parisPricing.samePrice) for (const [storeId, rows] of Object.entries(state.parisPricing.priceOverrides || {})) {
@@ -8956,6 +9090,13 @@ async function initPlanPage() {
   function paintStep4() {
     const reviewHost = $("plan-review");
     clearNode(reviewHost);
+    if (isParisTarget()) {
+      const eligibilityIssue = parisPricingEligibilityIssue();
+      if (eligibilityIssue) {
+        reviewHost.append(el("p", { class: "state-line attr-unfilled", role: "status", text: eligibilityIssue }));
+        return;
+      }
+    }
     const draft = collectDraftInput();
     let body;
     try {
@@ -9179,6 +9320,10 @@ async function initPlanPage() {
     refreshPackagingTextPreview();
     if (state.packagingCopyIssues.length) {
       throw new Error(state.packagingCopyIssues.join("；"));
+    }
+    if (isParisTarget()) {
+      const eligibilityIssue = parisPricingEligibilityIssue();
+      if (eligibilityIssue) throw new Error(eligibilityIssue);
     }
     const raw = collectDraftInput();
     const body = planDraftBody(raw);
@@ -12582,6 +12727,8 @@ async function initPlanPage() {
     const additionalStorePriceIds = Array.isArray(savedParisPricing.additional_store_price_ids)
       ? savedParisPricing.additional_store_price_ids.filter((id) => isOpaqueToken(id) && id !== storePriceId) : [];
     state.parisPricing = { ...state.parisPricing,
+      status: "idle", eligibilityCategoryId: "", eligibleChannelIds: [], eligibleStoreIds: [], loadingCategoryId: "", loadingPromise: null,
+      stores: [], priceTypes: [],
       storePriceId,
       priceTypeId: typeof savedParisPricing.price_type_id === "string" ? savedParisPricing.price_type_id : "",
       selectedStorePriceIds: [...new Set([storePriceId, ...additionalStorePriceIds].filter(isOpaqueToken))],
@@ -12657,7 +12804,8 @@ async function initPlanPage() {
       return;
     }
     fromPlanView(plan);
-    if (plan.channel === "paris") void loadParisPricingOptions(plan.channel_account_key);
+    if (plan.channel === "paris") void loadParisPricingOptions(plan.channel_account_key,
+      state.parisClassification?.category_id || "");
     renderPlanIdentity(plan);
     if (plan.status !== "draft") {
       wizard.hidden = true;
