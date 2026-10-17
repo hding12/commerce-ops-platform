@@ -841,6 +841,85 @@
 .job-ok::before { animation: none; border-color: var(--ok); background: var(--ok-bg); }
 @keyframes ch-spin { to { transform: rotate(360deg); } }
 
+/* 已确认计划的任务总览：独立于编辑向导，便于重新打开后继续查看。 */
+.plan-progress-panel { margin-top: var(--space-2); }
+.plan-progress-panel > .panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.progress-overview {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(100px, 1fr));
+  gap: 8px;
+  margin-bottom: var(--space-2);
+}
+.progress-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: .88em;
+}
+.progress-state strong { font-size: 1.08em; font-variant-numeric: tabular-nums; }
+.progress-state-pending { border-left-color: var(--muted); }
+.progress-state-unknown { border-left-color: var(--warn, #b26a00); }
+.progress-state-succeeded { border-left-color: var(--ok); }
+.progress-state-failed { border-left-color: var(--err); }
+.progress-status { margin: 0 0 var(--space-1); }
+.progress-meta { margin-bottom: var(--space-2); }
+.progress-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.progress-filters { display: flex; gap: 6px; }
+.progress-filters .is-active { border-color: var(--primary); color: var(--primary); font-weight: 700; }
+.progress-error {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--err);
+  border-left-width: 4px;
+  border-radius: 6px;
+  background: var(--err-bg);
+  color: var(--err);
+}
+.progress-items { display: grid; gap: 6px; }
+.progress-items:empty { display: none; }
+.progress-items .submission-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 12px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.progress-items .submission-card strong { min-width: 0; overflow-wrap: anywhere; }
+.progress-items .submission-card p { margin: 0; font-size: .82em; }
+.progress-items .submission-card .mono,
+.progress-items .submission-card .hint { grid-column: 1 / -1; }
+.progress-empty { margin: 8px 0; padding: 14px; text-align: center; border: 1px dashed var(--border); border-radius: 6px; }
+.plan-review-config { margin-top: var(--space-2); border-top: 1px solid var(--border); padding-top: var(--space-1); }
+.plan-review-config summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.plan-review-config[open] > .block { margin-top: var(--space-1); }
+@media (max-width: 680px) {
+  .progress-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .progress-items .submission-card { grid-template-columns: minmax(0, 1fr); }
+  .progress-items .submission-card > a { justify-self: start; }
+}
+
 .wizard-nav {
   display: flex;
   align-items: center;

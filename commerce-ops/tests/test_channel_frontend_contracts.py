@@ -294,8 +294,9 @@ def test_channel_plan_job_tracker_keeps_observing_description_subtask() -> None:
     assert "discoverDescriptionJobs" in src
     assert ".description.job.1" in src
     assert "descriptionChecked" in src
-    assert "描述补写 · " in src
-    assert "商品创建与描述补写分别统计" in src
+    assert 'const title = role === "description" ? "描述补写" : "发布";' in src
+    assert '${title}：${line.text}' in src
+    assert "描述补写状态在对应销售项中单独显示，不计入发布项数量" in src
 
 
 def test_channel_plan_job_tracker_separates_product_and_description_outcomes(tmp_path: Path) -> None:
@@ -1935,11 +1936,8 @@ def test_channel_js_confirm_checks_failed_refetches_once_and_repaints() -> None:
 def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None:
     """防回归：确认成功且服务端返回 confirmed 计划时，立即以该服务端计划重绘页首身份/状态/
     更新时间和校验区（renderPlanIdentity + paintChecks），不等用户刷新才把草稿改成已确认。
-    但 #plan-job 面板位于 #plan-wizard 内部：成功分支**不得**在 showJobPanel 前隐藏
-    #plan-wizard，否则 Job 会被祖先 hidden 遮住、违反 Job 运行/终态必须明确可见。改为保持
-    向导（第 4 步）可见，仅隐藏保存/确认并禁用无需继续编辑的向导导航；state.confirmed 作为
-    幂等终态标记，使任何向导重绘都不能再次露出保存/确认（禁二次确认）。Job 面板与成功/失败
-    终态判定逻辑保持不变。旧缺陷形态（仅赋值 state.planView 而不重绘）不得回退。"""
+    确认成功仍锁定编辑向导；Job 面板位于向导之外，使刷新恢复的只读复查页也能显示结果。
+    旧缺陷形态（仅赋值 state.planView 而不重绘）不得回退。"""
     src = _src()
     # 服务端返回冻结的 confirmed 计划（携带最新 validation）作为重绘来源。
     assert "const confirmedPlan = data.plan || null;" in src
@@ -1952,11 +1950,10 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     assert "state.confirmed = true;" in block
     assert "renderPlanIdentity(confirmedPlan);" in block
     assert "paintChecks();" in block
-    # 硬性禁止：showJobPanel 前不得隐藏 #plan-wizard（Job 在其内）或切只读复查。
+    # 确认响应仍先重绘 confirmed 计划；Job 面板现在位于向导之外。
     assert "wizard.hidden" not in block
     assert "readonlyReview" not in block
-    assert "wizard.hidden = true;" not in block  # 全文件：成功分支不隐藏向导
-    # 保持第 4 步/Job 所在向导可见：仅锁定向导导航、隐藏/禁用保存与确认。
+    # draft 确认页仍锁定导航并隐藏保存/确认，防止二次确认。
     assert "lockWizardAfterConfirm();" in src
     assert "if (prevBtn) prevBtn.disabled = true;" in src
     assert "if (nextBtn) nextBtn.disabled = true;" in src
@@ -1967,9 +1964,13 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     assert "confirmBtn.hidden = state.confirmed || !caps.canPublish;" in src
     # 向导前后导航也受 confirmed 守卫，无法回改编辑步骤。
     assert "if (state.confirmed) return;" in src
-    # 重绘与按钮隐藏都先于或独立于 Job 展示，Job 面板/追踪逻辑保持不变。
+    # 确认响应与只读恢复都能初始化追踪器。
     assert "showJobPanel(job, submission);" in src
     assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
+    assert "restorePlanProgress(data.progress);" in src
+    template = (Path(__file__).resolve().parents[1] / "src/commerce_ops/web/templates/listing_plan.html").read_text(encoding="utf-8")
+    assert template.index('id="plan-job"') < template.index('id="plan-wizard"')
+    assert 'data-progress-count="unknown"' in template
     # 旧缺陷形态：只把 data.plan 赋值给 state.planView 而不同步重绘页首/校验区，不得回退。
     assert "state.planView = data.plan || state.planView;" not in src
 

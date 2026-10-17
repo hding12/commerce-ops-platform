@@ -822,6 +822,11 @@ class ChannelQueryProtocol(Protocol):
     ) -> Sequence[Submission]:
         """指向某 Listing 的全部 Submission（created_at 升序）。"""
 
+    def list_submissions_for_plan(
+        self, context: object, plan_id: object,
+    ) -> Sequence[Submission]:
+        """当前计划的全部 Submission（created_at 升序）。"""
+
     def list_submissions_for_account(
         self, context: object, channel_account_key: object,
     ) -> Sequence[Submission]:
@@ -2495,12 +2500,52 @@ def _execute_get_plan(
     plan = query_service.get_plan(ctx, plan_id)
     if not isinstance(plan, ListingPlan):
         raise _invalid_state()
+    progress = None
+    if plan.status is not ListingPlanStatus.DRAFT:
+        submissions = _checked_rows(
+            query_service.list_submissions_for_plan(ctx, plan.plan_id),
+            Submission,
+            "submission",
+        )
+        member_labels: dict[str, str] = {}
+        publish_listing_keys: list[str] = []
+        for submission in submissions:
+            if (submission.payload.payload_schema_version == "mercado.item-description.v1"
+                    or submission.listing_key in member_labels):
+                continue
+            publish_listing_keys.append(submission.listing_key)
+            index = len(publish_listing_keys) - 1
+            if plan.listing_mode == "one_listing_per_sku" and index < len(plan.members):
+                member = plan.members[index]
+                member_labels[submission.listing_key] = member.sale_identity or member.internal_sku or "销售项"
+            elif len(plan.members) == 1 and plan.members[0].sale_identity:
+                member_labels[submission.listing_key] = plan.members[0].sale_identity
+            else:
+                member_labels[submission.listing_key] = "整组商品"
+        groups: list[dict[str, Any]] = []
+        for submission in submissions:
+            if submission.plan_id != plan.plan_id:
+                raise _invalid_state()
+            jobs = _checked_rows(
+                query_service.list_jobs_for_submission(ctx, submission.submission_id),
+                Job,
+                "job",
+            )
+            projected_submission = _project_submission(submission)
+            if submission.payload.payload_schema_version != "mercado.item-description.v1":
+                projected_submission["sale_item"] = member_labels.get(submission.listing_key, "销售项")
+            groups.append({
+                "submission": projected_submission,
+                "jobs": [_project_job(job) for job in jobs],
+            })
+        progress = {"submissions": groups}
     # S7-01o：计划公开投影外附带媒体准备安全状态（准备窗口内 inspect 恰一次；
     # 窗口外 null）。状态只含身份/计数/overall_ready，不含 mapping 或媒体身份。
     return _json_data(
         {
             "plan": _project_plan(plan),
             "media_preparation": _media_status_or_none(media_service, plan),
+            "progress": progress,
         }
     )
 

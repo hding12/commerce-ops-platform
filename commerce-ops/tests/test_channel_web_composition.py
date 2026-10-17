@@ -875,6 +875,17 @@ def test_fixture_resume_draft_patch_then_confirm_job_and_persistence() -> None:
             # Job 明确可跟踪（轮询返回 pending 运行中）。
             poll = client.get(f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]
             assert poll["status"] == "pending"
+            # 刷新恢复使用当前计划的本地进度投影；payload 只保留安全元数据。
+            restored = client.get(plan_url).json()["data"]
+            progress_groups = restored["progress"]["submissions"]
+            assert any(group["submission"]["submission_id"] == submission["submission_id"]
+                       for group in progress_groups)
+            publish_group = next(group for group in progress_groups
+                                 if group["submission"]["submission_id"] == submission["submission_id"])
+            assert publish_group["submission"]["payload"].keys() == {
+                "payload_schema_version", "payload_byte_length", "payload_sha256", "frozen_at",
+            }
+            assert any(item["job_id"] == job["job_id"] for item in publish_group["jobs"])
             # 重复确认（同 Idempotency-Key）→ 同一 Submission/Job、无第二个 Job。
             replay = client.post(
                 f"/api/v1/channel/plans/{PLAN_ML_DRAFT}/actions",
@@ -897,8 +908,13 @@ def test_fixture_resume_draft_patch_then_confirm_job_and_persistence() -> None:
         assert listing is not None and listing.external_listing_id
         # 刷新（重读同一 SQLite）计划已确认、Job 已成功终态。
         with client_for(app, "alice") as client:
-            plan_refreshed = client.get(plan_url).json()["data"]["plan"]
+            refreshed_data = client.get(plan_url).json()["data"]
+            plan_refreshed = refreshed_data["plan"]
             assert plan_refreshed["status"] == "confirmed"
+            refreshed_group = next(group for group in refreshed_data["progress"]["submissions"]
+                                   if group["submission"]["submission_id"] == submission["submission_id"])
+            assert any(item["job_id"] == job["job_id"] and item["status"] == "succeeded"
+                       for item in refreshed_group["jobs"])
             job_refreshed = client.get(
                 f"/api/v1/channel/jobs/{job['job_id']}").json()["data"]["job"]
             assert job_refreshed["status"] == "succeeded"

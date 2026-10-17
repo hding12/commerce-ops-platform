@@ -61,6 +61,40 @@
         <span class="hs-desc muted">确认后售价变化；原计划不执行也不记为失败，需克隆新草稿重新确认。</span></li>
     </ul></details>
 
+    {# 已确认计划的任务总览独立于编辑向导，重新打开计划时仍可显示。 #}
+    <section id="plan-job" class="section-panel plan-progress-panel" aria-label="发布任务进度" hidden>
+      <header class="panel-head">
+        <div>
+          <h2>发布进度</h2>
+          <p class="panel-desc muted">按销售项查看本次提交的处理结果。</p>
+        </div>
+        <button id="plan-job-refresh" class="button button-ghost" type="button" data-progress-refresh>刷新进度</button>
+      </header>
+      <div class="progress-overview" aria-label="发布任务状态总览" aria-live="polite">
+        <div class="progress-state progress-state-pending"><span>待执行</span><strong data-progress-count="pending">—</strong></div>
+        <div class="progress-state progress-state-succeeded"><span>发布成功</span><strong data-progress-count="succeeded">—</strong></div>
+        <div class="progress-state progress-state-failed"><span>失败或阻断</span><strong data-progress-count="failed">—</strong></div>
+        <div class="progress-state progress-state-unknown"><span>结果待核对</span><strong data-progress-count="unknown">—</strong></div>
+      </div>
+      <p id="plan-job-status" class="job-running progress-status" role="status" aria-live="polite"></p>
+      <dl id="plan-job-meta" class="identity-meta progress-meta">
+        <div class="meta-cell"><dt>任务 Job</dt><dd id="plan-job-id" class="mono">—</dd></div>
+        <div class="meta-cell"><dt>提交 Submission</dt><dd id="plan-job-submission" class="mono">—</dd></div>
+        <div class="meta-cell"><dt>最近更新</dt><dd id="plan-job-updated" data-progress-updated>—</dd></div>
+      </dl>
+      <div class="progress-toolbar">
+        <div class="progress-filters" role="group" aria-label="销售项筛选">
+          <button class="button button-ghost is-active" type="button" data-progress-filter="all" aria-pressed="true">全部</button>
+          <button class="button button-ghost" type="button" data-progress-filter="pending" aria-pressed="false">待处理</button>
+        </div>
+        <a id="plan-job-account-link" class="button button-ghost" href="#">查看账号记录</a>
+      </div>
+      <p id="plan-job-error" class="progress-error" role="alert" data-progress-error hidden></p>
+      <div id="plan-job-list" class="progress-items" data-progress-items></div>
+      <p id="plan-job-empty" class="progress-empty muted" data-progress-empty hidden>当前筛选下没有销售项。</p>
+      <p id="plan-job-help" class="hint muted"></p>
+    </section>
+
     <div id="plan-readonly-review" hidden>
       <section class="section-panel" aria-label="计划复查">
         <header class="panel-head">
@@ -68,9 +102,12 @@
           <p class="panel-desc muted">非草稿计划只读复查：查看成员配置、冻结内容、校验结果与
             关联提交/任务，不再提供编辑与发布控件。</p>
         </header>
-        <div id="plan-review-content" class="block">
-          <p class="state-line muted">正在载入计划内容…</p>
-        </div>
+        <details class="plan-review-config">
+          <summary>计划配置与校验规则</summary>
+          <div id="plan-review-content" class="block">
+            <p class="state-line muted">正在载入计划内容…</p>
+          </div>
+        </details>
       </section>
     </div>
 
@@ -420,22 +457,6 @@
           </div>
         </div>
 
-        {# 确认后的 Job 运行提示（避免用户误以为无响应） #}
-        <div id="plan-job" class="job-pane" hidden>
-          <h3 class="block-title">发布任务</h3>
-          <p id="plan-job-status" class="job-running" role="status" aria-live="polite"></p>
-          <dl id="plan-job-meta" class="identity-meta">
-            <div class="meta-cell"><dt>任务 Job</dt><dd id="plan-job-id" class="mono">—</dd></div>
-            <div class="meta-cell"><dt>提交 Submission</dt><dd id="plan-job-submission" class="mono">—</dd></div>
-            <div class="meta-cell"><dt>更新时间</dt><dd id="plan-job-updated">—</dd></div>
-          </dl>
-          <div id="plan-job-list"></div>
-          <p id="plan-job-help" class="hint muted"></p>
-          <div class="button-row">
-            <button id="plan-job-refresh" class="button button-ghost" type="button">刷新任务状态</button>
-            <a id="plan-job-account-link" class="button button-ghost" href="#">查看账号记录</a>
-          </div>
-        </div>
       </section>
 
       {# 向导底部导航（上一步/下一步） #}

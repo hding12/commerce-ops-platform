@@ -1452,6 +1452,20 @@ class ChannelQueryService:
             "submission",
         )
 
+    def list_submissions_for_plan(
+        self, context: object, plan_id: object
+    ) -> tuple[Submission, ...]:
+        """某发布计划的全部 Submission（存储顺序；仅按计划键读取）。"""
+        self._require_read(context)
+        plan_key = clean_identity_token(plan_id, field="plan_id")
+        rows = _checked_tuple(
+            self._store.list_submissions_for_plan(plan_key), Submission, "submission"
+        )
+        if any(row.plan_id != plan_key for row in rows):
+            raise _state("store", _REASON_STORE_INVALID,
+                         "the store returned a submission for another plan")
+        return rows
+
     def get_submission(self, context: object, submission_id: object) -> Submission:
         """按 submission_id 精确返回；不存在 → ``NotFoundError``。"""
         self._require_read(context)

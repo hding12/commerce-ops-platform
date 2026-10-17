@@ -8869,7 +8869,7 @@ async function initPlanPage() {
   }
 
   //: 确认/重提后追踪的 Job（页面内只轮询一次；刷新按钮供手动重查）
-  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], descriptionChecked: false };
+  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], descriptionChecked: false, filter: "all", lastUpdated: "" };
 
   function stopJobPolling() {
     if (jobTracker.timer) {
@@ -8880,18 +8880,18 @@ async function initPlanPage() {
 
   function showJobPanel(job, submission) {
     $("plan-job").hidden = false;
-    const line = jobStatusLine(job, submission);
+    const line = job ? jobStatusLine(job, submission) : { tone: "neutral", text: "发布结果", help: "状态按销售项显示。" };
     const statusNode = $("plan-job-status");
     statusNode.textContent = line.text;
     statusNode.className = line.tone === "running"
       ? "job-running" : line.tone === "ok" ? "job-ok"
-        : line.tone === "error" ? "job-failed" : "job-running";
+        : line.tone === "error" ? "job-failed" : "";
     fillText("plan-job-id", (job && job.job_id) || "—");
     fillText("plan-job-submission", (submission && submission.submission_id) || "—");
-    fillText("plan-job-updated", formatDateTime((job && job.updated_at) || null));
+    fillText("plan-job-updated", formatDateTime((job && job.updated_at) || jobTracker.lastUpdated || null));
     fillText("plan-job-help", line.help);
     const accountLink = $("plan-job-account-link");
-    accountLink.href = `/channel/accounts/${encodeURIComponent(submission.channel_account_key || (state.planView && state.planView.channel_account_key) || "")}`;
+    accountLink.href = `/channel/accounts/${encodeURIComponent((submission && submission.channel_account_key) || (state.planView && state.planView.channel_account_key) || "")}`;
     statusNode.focus({ preventScroll: false });
   }
 
@@ -8899,35 +8899,144 @@ async function initPlanPage() {
     const host = $("plan-job-list");
     if (!host) return;
     host.replaceChildren();
+    const byListing = new Map();
     for (const row of jobTracker.rows) {
       const sub = row.submission || {};
-      const role = trackedJobRole(sub);
-      const line = trackedJobStatusLine(row.job, sub);
+      const key = sub.listing_key || sub.submission_id;
+      if (!key) continue;
+      if (!byListing.has(key)) byListing.set(key, { key, publish: null, description: null });
+      const item = byListing.get(key);
+      const role = row.role || trackedJobRole(sub);
+      const name = row.saleItem || sub.sale_item || sub.internal_sku || "销售项";
+      if (!item.name || role === "publish") item.name = name;
+      const previous = item[role];
+      if (!previous || String(sub.updated_at || sub.created_at || "") >= String(previous.submission?.updated_at || previous.submission?.created_at || "")) {
+        item[role] = row;
+      }
+    }
+    const items = [...byListing.values()];
+    const publishState = (row) => {
+      const subStatus = row?.submission?.status;
+      const jobStatus = row?.job?.status;
+      if (jobStatus === "unknown" || ["unknown", "needs_review", "reconciling"].includes(subStatus)) return "unknown";
+      if (jobStatus === "failed" || ["failed", "blocked", "canceled"].includes(subStatus)
+          || (jobStatus === "canceled" && subStatus === "blocked")) return "failed";
+      if (jobStatus === "succeeded" || subStatus === "succeeded") return "succeeded";
+      return "pending";
+    };
+    const countBy = { pending: 0, succeeded: 0, failed: 0, unknown: 0 };
+    for (const item of items) countBy[publishState(item.publish)] += 1;
+    for (const key of Object.keys(countBy)) {
+      const node = document.querySelector(`[data-progress-count="${key}"]`);
+      if (node) node.textContent = String(countBy[key]);
+    }
+    const filtered = jobTracker.filter === "pending"
+      ? items.filter((item) => publishState(item.publish) !== "succeeded"
+        || (item.description && publishState(item.description) !== "succeeded"))
+      : items;
+    const empty = $("plan-job-empty");
+    if (empty) empty.hidden = filtered.length > 0;
+    for (const item of filtered) {
+      const rows = [item.publish, item.description].filter(Boolean);
+      const card = el("div", { class: "submission-card" }, [
+        el("strong", { text: item.name || "销售项" }),
+      ]);
+      for (const row of rows) {
+        const sub = row.submission || {};
+        const role = row.role || trackedJobRole(sub);
+        const line = row.job ? trackedJobStatusLine(row.job, sub) : {
+          tone: "neutral", text: submissionStatusZh(sub.status || "unknown"), help: "暂未发现任务记录，请刷新核对。",
+        };
+        const title = role === "description" ? "描述补写" : "发布";
+        card.append(el("p", { class: "hint", text: `${title}：${line.text}${row.error ? ` · ${row.error}` : ""}` }));
+        for (const [label, value] of [["提交 ID", sub.submission_id], ["任务 ID", row.job?.job_id]]) {
+          if (!value) continue;
+          const copyStatus = el("span", { class: "hint muted", "aria-live": "polite" });
+          const copy = button(`复制${label}`, "button button-ghost", async () => {
+            try {
+              if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+              await navigator.clipboard.writeText(value);
+              copyStatus.textContent = `${label}已复制`;
+            } catch { copyStatus.textContent = `复制失败，可手动选择 ${value}`; }
+          });
+          card.append(el("p", { class: "mono", text: `${label}：${value}` }), copy, copyStatus);
+        }
+        card.append(el("p", { class: "hint muted", text: line.help || "" }));
+      }
+      const sub = item.publish?.submission || item.description?.submission || {};
       const accountKey = sub.channel_account_key || state.targetAccountKey;
-      const children = [
-        el("strong", { text: `${role === "description" ? "描述补写 · " : "商品创建 · "}${sub.internal_sku ? sub.internal_sku + " · " : ""}${line.text}` }),
-        el("p", { class: "mono", text: row.job.job_id }),
-        el("p", { class: "hint", text: row.error || line.help }),
-      ];
       if (sub.listing_key) {
-        const action = trackedJobDetailAction(row.job, sub);
+        const action = trackedJobDetailAction(item.publish?.job || item.description?.job, sub);
         const anchor = action.anchor ? `#${action.anchor}` : "";
-        children.push(el("a", {
+        card.append(el("a", {
           href: `/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(sub.listing_key)}${anchor}`,
-          text: action.label,
+          text: "查看销售项详情",
         }));
       }
-      host.append(el("div", { class: "submission-card" }, children));
+      host.append(card);
     }
-    if (jobTracker.rows.length > 0) {
-      const summary = trackedJobSummary(jobTracker.rows);
-      fillText("plan-job-status", `${summary.publish}；${summary.description}`);
-      fillText("plan-job-help", "商品创建与描述补写分别统计。商品已创建后，描述失败只需处理描述补写；UNKNOWN 先只读对账，系统不会自动重发。");
+    fillText("plan-job-status", items.length
+      ? `${countBy.succeeded} 项发布成功 · ${countBy.pending} 项待处理 · ${countBy.failed} 项失败或阻断 · ${countBy.unknown} 项结果待核对`
+      : "尚无该计划的提交记录");
+    fillText("plan-job-help", "描述补写状态在对应销售项中单独显示，不计入发布项数量。结果未知时请先核对渠道状态；系统不会自动重发。");
+    fillText("plan-job-updated", formatDateTime(jobTracker.lastUpdated || null));
+  }
+
+  function restorePlanProgress(progress) {
+    const groups = Array.isArray(progress?.submissions) ? progress.submissions : [];
+    const rows = [];
+    for (const group of groups) {
+      const sub = group?.submission;
+      if (!sub || !isOpaqueToken(sub.submission_id)) continue;
+      const jobs = Array.isArray(group.jobs) ? group.jobs : [];
+      const role = trackedJobRole(sub);
+      if (!jobs.length) {
+        rows.push({ job: null, submission: sub, error: "", role, saleItem: sub.sale_item || "销售项" });
+        continue;
+      }
+      for (const job of jobs) {
+        if (!job || !isOpaqueToken(job.job_id)) continue;
+        rows.push({ job, submission: sub, error: "", role, saleItem: sub.sale_item || "销售项" });
+      }
+    }
+    jobTracker.rows = rows;
+    jobTracker.jobId = rows.find((row) => row.role === "publish" && row.job)?.job?.job_id
+      || rows.find((row) => row.job)?.job?.job_id || "";
+    jobTracker.submissionId = rows.find((row) => row.role === "publish")?.submission?.submission_id || "";
+    jobTracker.lastUpdated = new Date().toISOString();
+    jobTracker.autoAttempts = 40;
+    jobTracker.descriptionChecked = false;
+    stopJobPolling();
+    showJobPanel(rows.find((row) => row.role === "publish" && row.job)?.job || null,
+      rows.find((row) => row.role === "publish")?.submission || null);
+    renderTrackedJobs();
+    if (rows.some((row) => row.job && !jobIsTerminal(row.job))) refreshJobOnce({ manual: false });
+  }
+
+  async function refreshPlanProgress() {
+    const refresh = $("plan-job-refresh");
+    const error = $("plan-job-error");
+    if (refresh) refresh.disabled = true;
+    if (error) { error.hidden = true; error.textContent = ""; }
+    try {
+      const payload = await apiFetch(CHANNEL_API.plan(state.planId));
+      const data = requireObject(payload, "计划进度");
+      if (!data.plan || data.plan.plan_id !== state.planId || data.plan.status === "draft") {
+        throw new Error("计划进度尚未确认");
+      }
+      restorePlanProgress(data.progress);
+    } catch {
+      if (error) {
+        error.hidden = false;
+        error.textContent = "刷新失败；页面仍保留上次读取的发布结果，请稍后再试。";
+      }
+    } finally {
+      if (refresh) refresh.disabled = false;
     }
   }
 
   function jobIsTerminal(job) {
-    return ["succeeded", "failed", "unknown", "canceled"].includes(job.status);
+    return !!job && ["succeeded", "failed", "unknown", "canceled"].includes(job.status);
   }
 
   //: 描述子任务 job id 由冻结合同确定性派生（<publish_submission_id>.description.job.1）。
@@ -9013,6 +9122,7 @@ async function initPlanPage() {
     let forceListingNext = manual;
     const tick = async () => {
       await Promise.all(jobTracker.rows.map(async (row) => {
+        if (!row.job) return;
         try {
           const payload = await apiFetch(CHANNEL_API.job(row.job.job_id));
           const data = requireObject(payload, "任务状态");
@@ -9020,6 +9130,7 @@ async function initPlanPage() {
           row.job = data.job;
           if (data.submission) row.submission = { ...row.submission, ...data.submission };
           row.error = "";
+          jobTracker.lastUpdated = data.job.updated_at || new Date().toISOString();
         } catch {
           row.error = "查询任务状态失败，可点击刷新重查。";
         }
@@ -9029,12 +9140,15 @@ async function initPlanPage() {
       forceListingNext = false;
       await discoverDescriptionJobs({ forceListing });
       const first = jobTracker.rows.find((row) => row.role === "publish") || jobTracker.rows[0];
-      showJobPanel(first.job, first.submission);
+      if (first) showJobPanel(first.job, first.submission);
       renderTrackedJobs();
-      if (jobTracker.rows.some((row) => row.error)) {
-        fillText("plan-job-status", "发布内容尚未全部核验，请查看下方提示");
+      const progressError = $("plan-job-error");
+      const hasError = jobTracker.rows.some((row) => row.error);
+      if (progressError) {
+        progressError.hidden = !hasError;
+        progressError.textContent = hasError ? "部分任务刷新失败；已保留上次结果，可稍后刷新重查。" : "";
       }
-      const pending = jobTracker.rows.some((row) => row.error || !jobIsTerminal(row.job));
+      const pending = jobTracker.rows.some((row) => row.error || (row.job && !jobIsTerminal(row.job)));
       if (pending && jobTracker.autoAttempts > 0) {
         jobTracker.autoAttempts -= 1;
         jobTracker.timer = setTimeout(tick, 4000);
@@ -9049,6 +9163,7 @@ async function initPlanPage() {
       job: item,
       submission: submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {},
       error: "",
+      saleItem: (submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {}).internal_sku || "销售项",
       role: trackedJobRole(submissions.find((sub) => sub.submission_id === item.submission_id) || submission || {}),
     }));
     jobTracker.submissionId = (submission && submission.submission_id) || "";
@@ -9057,7 +9172,7 @@ async function initPlanPage() {
     jobTracker.descriptionChecked = false;
     stopJobPolling();
     renderTrackedJobs();
-    if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce({ manual: true });
+    if (isOpaqueToken(jobTracker.jobId)) refreshJobOnce({ manual: false });
   }
 
   //: 只读 GET 当前计划一次并写回权威状态（plan + media_preparation）。用于确认被
@@ -9368,14 +9483,19 @@ async function initPlanPage() {
   };
   window.addEventListener("pageshow", (event) => { if (event.persisted) applySizeGridHandoff(); });
   $("plan-job-refresh").addEventListener("click", () => {
-    if (!isOpaqueToken(jobTracker.jobId)) {
-      setNotice("尚无运行中的任务可刷新。", "editor");
-      return;
-    }
-    $("plan-job-refresh").disabled = true;
-    refreshJobOnce({ manual: true });
-    setTimeout(() => { $("plan-job-refresh").disabled = false; }, 800);
+    void refreshPlanProgress();
   });
+  for (const filter of document.querySelectorAll("[data-progress-filter]")) {
+    filter.addEventListener("click", () => {
+      jobTracker.filter = filter.dataset.progressFilter === "pending" ? "pending" : "all";
+      for (const buttonNode of document.querySelectorAll("[data-progress-filter]")) {
+        const selected = buttonNode === filter;
+        buttonNode.setAttribute("aria-pressed", selected ? "true" : "false");
+        buttonNode.classList.toggle("is-active", selected);
+      }
+      renderTrackedJobs();
+    });
+  }
 
   // ----- 类目候选 / 属性 / VLM 建议 -----
   async function searchCategories() {
@@ -11902,6 +12022,7 @@ async function initPlanPage() {
       wizard.hidden = true;
       readonlyReview.hidden = false;
       renderReadonlyReview(plan);
+      restorePlanProgress(data.progress);
       if (plan.status === "blocked_price_changed") {
         setNotice("价格阻断：确认后售价已变化，原计划不执行。可克隆为新草稿后重新确认（发布者）。", "editor");
       } else if (plan.status === "canceled" || plan.status === "partially_canceled") {
