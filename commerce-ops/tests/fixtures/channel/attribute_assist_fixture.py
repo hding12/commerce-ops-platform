@@ -1,9 +1,19 @@
 """属性辅助 UI 合成 fixture（复用渠道浏览器 fixture；仅供真实浏览器验收）。
 
-启动（文案响应为固定 fake；不调用模型，不保存文案）：
+启动（属性辅助任务为固定 fake；不调用模型，不保存文案）：
 
     uv run --project commerce-ops python \\
-        commerce-ops/tests/fixtures/channel/attribute_assist_fixture.py --port 8886
+        commerce-ops/tests/fixtures/channel/attribute_assist_fixture.py --port 8886 \\
+        --task-delay-seconds 18
+
+真实浏览器入口：
+
+    http://127.0.0.1:8886/channel/plans/new?channel_account_key=ml-account-02&product_key=calzas-rojas
+
+在「发布内容」步骤选定官方类目并加载属性后，先填入一个可选属性，点击属性辅助，
+等待状态显示后台分析后刷新页面；同一浏览器会话应恢复任务。另开一个新标签页可单独
+检查人工值保护：先将 MATERIAL 手动填为自定义值，再运行属性辅助；合成建议也会提供
+MATERIAL、LENGTH、WIDTH，已有人工值应保持不变。后台状态仅存于 fixture 进程内存。
 
 该服务只监听回环，业务底座使用 browser_fixture 的真实临时 SQLite 和合成商品。
 中间件为类目 Schema、证据预览及属性建议返回固定合成响应；AI 建议明确为 fake，
@@ -13,7 +23,10 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import sys
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +93,8 @@ ATTRIBUTE_SCHEMA = [
 
 
 def build_app(*, port: int = 8886, actor: str = "peter",
-              copy_mode: str = "success", price_mode: str = "success") -> tuple[Any, base.ChannelFixtureComposition]:
+              copy_mode: str = "success", price_mode: str = "success",
+              task_delay_seconds: float = 18) -> tuple[Any, base.ChannelFixtureComposition]:
     """构建回环浏览器 App；返回 composition 供调用方关闭临时 SQLite。"""
     base.validate_fixture_environment()
     composition = base.build_fixture_composition()
@@ -91,6 +105,79 @@ def build_app(*, port: int = 8886, actor: str = "peter",
             f"[::1]:{port}", f"localhost:{port}", "testserver",
         },
     )
+    # Real page JS speaks the task API. Keep this test-only in-memory endpoint behind
+    # create_app's normal SecurityMiddleware (the response middleware below is only
+    # used for unrelated, fixed GET/provider fakes).
+    tasks_by_id: dict[str, dict[str, Any]] = {}
+    tasks_by_request_key: dict[str, str] = {}
+
+    def optional_attributes_result() -> dict[str, Any]:
+        return {
+            "attributes": {"MATERIAL": "Algodón sintético", "LENGTH": "55 cm", "WIDTH": "35 cm"},
+            "variant_attributes": {
+                "STD": {"PATTERN_NAME": "Rayas", "COLOR": "Rojo rayas"},
+                "ROJ": {"PATTERN_NAME": "Lunares", "COLOR": "Rojo lunares"},
+            },
+            "unfilled_attributes": {}, "unfilled_variant_attributes": {},
+            "review_required_attributes": ["MATERIAL", "LENGTH", "WIDTH"],
+            "review_required_variant_attributes": {"STD": ["PATTERN_NAME"], "ROJ": ["PATTERN_NAME"]},
+            "prompt_revision": "fixture-async-attribute-assist-v1",
+            "fixture_notice": "合成 fake AI 响应；未调用模型服务或写入商品/渠道。",
+            "ai_run": {"status": "succeeded", "provider": "fixture", "model": "synthetic"},
+        }
+
+    async def submit_optional_attributes_task(request: Request):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}},
+                                status_code=403)
+        payload = await request.json()
+        request_key = payload.get("request_key") if isinstance(payload, dict) else None
+        if not isinstance(request_key, str) or request_key != request.state.idempotency_key:
+            return JSONResponse({"error": {"code": "invalid_argument", "message": "fixture request key mismatch"}},
+                                status_code=400)
+        task_id = tasks_by_request_key.get(request_key)
+        if task_id is None:
+            now = datetime.now(timezone.utc)
+            task_id = f"fixture-task-{uuid.uuid4().hex}"
+            tasks_by_request_key[request_key] = task_id
+            tasks_by_id[task_id] = {
+                "task_id": task_id, "request_key": request_key,
+                "channel_account_key": payload.get("channel_account_key"),
+                "source_revision_id": payload.get("source_revision_id"),
+                "hero_version_id": payload.get("hero_version_id") or "",
+                "created_at": now.isoformat(), "updated_at": now.isoformat(),
+                "deadline_at": (now + timedelta(minutes=3)).isoformat(),
+                "ready_at": time.monotonic() + task_delay_seconds,
+                "status": "pending", "result": optional_attributes_result(),
+            }
+        task = tasks_by_id[task_id]
+        return JSONResponse({"data": {
+            "task_id": task_id, "status": task["status"], "created_at": task["created_at"],
+            "source_revision_id": task["source_revision_id"], "deadline_at": task["deadline_at"],
+        }}, status_code=202)
+
+    async def get_optional_attributes_task(request: Request, task_id: str, channel_account_key: str):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}},
+                                status_code=403)
+        task = tasks_by_id.get(task_id)
+        if task is None or task["channel_account_key"] != channel_account_key:
+            return JSONResponse({"error": {"code": "not_found", "message": "fixture task not found"}},
+                                status_code=404)
+        status = "succeeded" if time.monotonic() >= task["ready_at"] else "running"
+        task["status"] = status
+        task["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return JSONResponse({"data": {
+            "task_id": task_id, "status": status, "created_at": task["created_at"],
+            "updated_at": task["updated_at"], "source_revision_id": task["source_revision_id"],
+            "hero_version_id": task["hero_version_id"], "deadline_at": task["deadline_at"],
+            **({"result": task["result"]} if status == "succeeded" else {}),
+        }})
+
+    app.add_api_route("/api/v1/channel/ai/optional-attributes/tasks", submit_optional_attributes_task,
+                      methods=["POST"], include_in_schema=False)
+    app.add_api_route("/api/v1/channel/ai/optional-attributes/tasks/{task_id}", get_optional_attributes_task,
+                      methods=["GET"], include_in_schema=False)
 
     @app.middleware("http")
     async def synthetic_attribute_responses(request: Request, call_next):
@@ -150,9 +237,11 @@ def build_app(*, port: int = 8886, actor: str = "peter",
 
 
 def run(*, host: str = "127.0.0.1", port: int = 8886, actor: str = "peter",
-        copy_mode: str = "success", price_mode: str = "success") -> None:
+        copy_mode: str = "success", price_mode: str = "success",
+        task_delay_seconds: float = 18) -> None:
     host = base.validate_loopback_host(host)
-    app, composition = build_app(port=port, actor=actor, copy_mode=copy_mode, price_mode=price_mode)
+    app, composition = build_app(port=port, actor=actor, copy_mode=copy_mode, price_mode=price_mode,
+                                 task_delay_seconds=task_delay_seconds)
     import uvicorn
 
     try:
@@ -170,10 +259,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="listing-copy 固定合成响应模式；success/failure 均为 fake")
     parser.add_argument("--price-mode", default="success", choices=("success", "failure"),
                         help="渠道售价保存合成响应模式；failure 为 fake 503，不触发真实写入")
+    parser.add_argument("--task-delay-seconds", type=float, default=18,
+                        help="属性辅助 fake task 成功前延迟秒数，范围 0-120")
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if not 0 <= args.task_delay_seconds <= 120:
+        raise SystemExit("--task-delay-seconds must be between 0 and 120")
     run(host=args.host, port=args.port, actor=args.actor, copy_mode=args.copy_mode,
-        price_mode=args.price_mode)
+        price_mode=args.price_mode, task_delay_seconds=args.task_delay_seconds)
