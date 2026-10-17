@@ -1644,7 +1644,7 @@ assert.deepEqual([...m.duplicateColorSkus(patternRows,[{internal_sku:'A'},{inter
     assert "const editableText = attributeUsesEditableText(schema);" in src
     assert "memberSelectionInitialized = true;" in src[src.index("  function fromPlanView("):src.index("  async function initResume(")]
     request_body = src[src.index("  async function requestOptionalAttributes("):src.index("  //: 隐藏变体属性区")]
-    loading_index = request_body.index("const requestId = state.optionalAi.request;")
+    loading_index = request_body.index("let requestId = state.optionalAi.request;")
     guarded_render_index = request_body.index("try {", loading_index)
     assert request_body.index("paintCategoryAttributes($(\"category-attributes\"));", guarded_render_index) > guarded_render_index
     assert request_body.index("applyVariantAiSuggestions();", guarded_render_index) > guarded_render_index

@@ -1,6 +1,7 @@
 """执行页面实际异步函数；全部为合成状态和可控网络响应。"""
 import shutil
 import subprocess
+import json
 from pathlib import Path
 import pytest
 
@@ -1205,5 +1206,122 @@ for (const [reason, expected] of [['csrf_refreshed', /安全令牌已更新/], [
   assert.doesNotMatch(state.optionalAi.error,/request_failed/);
 }
 ''', encoding='utf-8')
+    result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_optional_attribute_task_submit_poll_and_network_recovery(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node unavailable')
+    source = JS.read_text()
+    identity_start = source.index('  function optionalAttributeTaskIdentity()')
+    identity_end = source.index('  function setRecoveryStatus(', identity_start)
+    task_start = source.index('  function optionalAttributeTaskContext(')
+    task_end = source.index('  function paintAttributeEvidence(', task_start)
+    identity = source[identity_start:identity_end]
+    task_helpers = source[task_start:task_end]
+    driver = tmp_path / 'optional-attribute-task.mjs'
+    driver.write_text(r'''
+import assert from 'node:assert/strict';
+const storageRows=new Map();
+const sessionStorage={get length(){return storageRows.size;},key(i){return [...storageRows.keys()][i]||null;},
+  getItem(k){return storageRows.get(k)||null;},setItem(k,v){storageRows.set(k,String(v));},removeItem(k){storageRows.delete(k);}};
+const state={step:2,targetAccountKey:'account-a',targetProductKey:'product-a',targetRevision:'revision-a',heroRef:'hero-a',
+  category:{category_id:'category-a'},parisClassification:null,categorySchema:[{attribute_id:'MATERIAL'}],attributes:{MATERIAL:''},
+  attributeSources:{},selected:[],variationAttributes:{},variationAttributeSources:{},attributeEvidence:{selected:{},previewId:'',claims:[]},
+  optionalAi:{status:'idle',request:0,attempted:false},attributeAnalysisBusy:false};
+let postedBody=null,getCalls=0,assertPersistedBeforePost=false;
+const apiFetch=async(url,options={})=>{
+  if(url==='/tasks'){
+    const saved=[...storageRows.values()].map(JSON.parse)[0];
+    assert.ok(saved,'request must be stored before POST');
+    assert.equal(saved.request_key,options.body.request_key);
+    assert.deepEqual(Object.fromEntries(Object.entries(options.body).filter(([key])=>key!=='request_key')),postedBody);
+    assertPersistedBeforePost=true;
+    return {data:{task_id:'task-a',status:'pending',source_revision_id:'revision-a',deadline_at:new Date(Date.now()+10000).toISOString()}};
+  }
+  getCalls++;
+  return {data:{task_id:'task-a',status:'succeeded',source_revision_id:'revision-a',hero_version_id:'hero-a',result:{attributes:{MATERIAL:'lana'},ai_run:{run_id:'run-a'}}}};
+};
+const apiFetchFail=async()=>{getCalls++;throw Object.assign(new Error('无法连接服务，请检查网络后重试'),{reason:'network_error'});};
+const apiFetchForbidden=async()=>{getCalls++;throw Object.assign(new Error('当前账号无权执行此操作。'),{code:'forbidden',reason:'http_403'});};
+const noop=()=>{};
+const channelApi={optionalAttributeTasks:()=>'/tasks',optionalAttributeTask:(id,account)=>`/tasks/${id}?account=${account}`};
+const requireObject=p=>p.data;const isOpaqueToken=value=>typeof value==='string'&&value.length>0;
+const optionalAiContext=()=> 'account-a|product-a|revision-a|category-a|hero-a';
+const attributeEvidenceContext=()=> 'account-a|product-a|revision-a|category-a|hero-a';
+const isParisTarget=()=>false;const lockedVariantAttributeIds=()=>({});
+const element=()=>({});const $=()=>element();
+let recoveryActor='actor-a';let optionalAttributePollTimer=null;
+const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX='commerce-ops:optional-attribute-task:v1:';
+const taskCode=__TASK_CODE__;
+const {optionalAttributeTaskContext,optionalAttributeTaskContextMatches,findOptionalAttributeTask,saveOptionalAttributeTask,resumeOptionalAttributeTask,readOptionalAttributeTasks}=new Function(
+  'state','recoveryActor','isParisTarget','sessionStorage','lockedVariantAttributeIds','optionalAiContext','attributeEvidenceContext',
+  'syncAttributeAnalysisBusy','paintCategoryAttributes','paintSteps','$','apiFetch','CHANNEL_API','requireObject','isOpaqueToken','caps',
+  `let optionalAttributePollTimer=null;let optionalAttributePollResolve=null;const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX='commerce-ops:optional-attribute-task:v1:';${taskCode};return {optionalAttributeTaskContext,optionalAttributeTaskContextMatches,findOptionalAttributeTask,saveOptionalAttributeTask,resumeOptionalAttributeTask,readOptionalAttributeTasks};`
+)(state,recoveryActor,isParisTarget,sessionStorage,lockedVariantAttributeIds,optionalAiContext,attributeEvidenceContext,
+  noop,noop,noop,$,apiFetch,channelApi,requireObject,isOpaqueToken,{canWrite:true});
+(async()=>{
+  const requestBody={channel_account_key:'account-a',product_key:'product-a',source_revision_id:'revision-a',category_id:'category-a',
+    hero_version_id:'hero-a',description:null};
+  postedBody=requestBody;
+  const context=optionalAttributeTaskContext(requestBody);
+  const task={request_key:'request-key-a',request_body:requestBody,context,status:'submitting',task_id:''};
+  task.key=saveOptionalAttributeTask(task);
+  const result=await resumeOptionalAttributeTask(task);
+  assert.equal(assertPersistedBeforePost,true);
+  assert.equal(result.ai_run.run_id,'run-a','single task result retains tracking metadata');
+  assert.equal(getCalls,1);
+  assert.equal(readOptionalAttributeTasks()[0].status,'succeeded');
+  const stored=readOptionalAttributeTasks()[0];
+  assert.equal(findOptionalAttributeTask().task_id,'task-a','reload lookup finds the task only for the current identity');
+  state.targetProductKey='other-product';assert.equal(findOptionalAttributeTask(),null);state.targetProductKey='product-a';
+  assert.deepEqual(stored.request_body,requestBody);
+  assert.equal(Object.hasOwn(stored.context,'description'),false);
+  assert.equal(Object.hasOwn(stored.context,'media'),false);
+  state.attributes.MATERIAL='人工修改';state.attributeSources.MATERIAL='manual';
+  assert.equal(optionalAttributeTaskContextMatches(stored.context,optionalAttributeTaskContext(requestBody)),false,
+    'changed manual values cannot reuse an old task result');
+  state.attributes.MATERIAL='';state.attributeSources.MATERIAL='';
+
+  const failedTask={...stored,task_id:'task-a',status:'pending'};
+  const secondState={...state,optionalAi:{status:'idle',request:0,attempted:false},attributeAnalysisBusy:false};
+  const failing=new Function('state','recoveryActor','isParisTarget','sessionStorage','lockedVariantAttributeIds','optionalAiContext',
+    'attributeEvidenceContext','syncAttributeAnalysisBusy','paintCategoryAttributes','paintSteps','$','apiFetch','CHANNEL_API',
+    'requireObject','isOpaqueToken','caps',`let optionalAttributePollTimer=null;let optionalAttributePollResolve=null;const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX='commerce-ops:optional-attribute-task:v1:';${taskCode};return resumeOptionalAttributeTask;`)
+    (secondState,recoveryActor,isParisTarget,sessionStorage,lockedVariantAttributeIds,optionalAiContext,attributeEvidenceContext,
+      noop,noop,noop,$,apiFetchFail,channelApi,requireObject,isOpaqueToken,{canWrite:true});
+  getCalls=0;
+  assert.equal(await failing(failedTask),false);
+  assert.equal(getCalls,1,'connection failure stops polling immediately');
+  assert.equal(secondState.optionalAi.status,'pending');
+  assert.match(secondState.optionalAi.error,/已保留/);
+  assert.equal(readOptionalAttributeTasks().find(item=>item.request_key==='request-key-a').status,'pending');
+      const noIdTask={...failedTask,task_id:'',status:'pending'};
+      const postRecovery=async(url,options={})=>{
+        assert.equal(url,'/tasks');assert.equal(options.body.request_key,'request-key-a');
+        getCalls++;throw Object.assign(new Error('无法连接服务，请检查网络后重试'),{reason:'network_error'});
+      };
+      const recoverWithoutId=new Function('state','recoveryActor','isParisTarget','sessionStorage','lockedVariantAttributeIds','optionalAiContext',
+        'attributeEvidenceContext','syncAttributeAnalysisBusy','paintCategoryAttributes','paintSteps','$','apiFetch','CHANNEL_API',
+        'requireObject','isOpaqueToken','caps',`let optionalAttributePollTimer=null;let optionalAttributePollResolve=null;const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX='commerce-ops:optional-attribute-task:v1:';${taskCode};return resumeOptionalAttributeTask;`)
+        (secondState,recoveryActor,isParisTarget,sessionStorage,lockedVariantAttributeIds,optionalAiContext,attributeEvidenceContext,
+          noop,noop,noop,$,postRecovery,channelApi,requireObject,isOpaqueToken,{canWrite:true});
+      getCalls=0;assert.equal(await recoverWithoutId(noIdTask),false);
+      assert.equal(getCalls,1,'missing task ID recovery makes exactly one same-key POST');
+      assert.equal(readOptionalAttributeTasks().find(item=>item.request_key==='request-key-a').status,'pending');
+  const securityState={...secondState,optionalAi:{status:'idle',request:0,attempted:false},attributeAnalysisBusy:false};
+  const securityCheck=new Function('state','recoveryActor','isParisTarget','sessionStorage','lockedVariantAttributeIds','optionalAiContext',
+    'attributeEvidenceContext','syncAttributeAnalysisBusy','paintCategoryAttributes','paintSteps','$','apiFetch','CHANNEL_API',
+    'requireObject','isOpaqueToken','caps',`let optionalAttributePollTimer=null;let optionalAttributePollResolve=null;const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX='commerce-ops:optional-attribute-task:v1:';${taskCode};return resumeOptionalAttributeTask;`)
+    (securityState,recoveryActor,isParisTarget,sessionStorage,lockedVariantAttributeIds,optionalAiContext,attributeEvidenceContext,
+      noop,noop,noop,$,apiFetchForbidden,channelApi,requireObject,isOpaqueToken,{canWrite:true});
+  getCalls=0;assert.equal(await securityCheck(failedTask),false);
+  assert.equal(getCalls,1,'authorization failure stops polling without an automatic retry');
+  assert.match(securityState.optionalAi.error,/当前账号无权执行此操作/);
+})();
+''', encoding='utf-8')
+    driver.write_text(driver.read_text(encoding='utf-8').replace('__TASK_CODE__', json.dumps(identity + task_helpers)), encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

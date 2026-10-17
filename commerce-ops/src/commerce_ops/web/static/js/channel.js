@@ -315,6 +315,8 @@ export const CHANNEL_API = {
   aiSuggestions: () => `/api/v1/channel/ai/suggestions`,
   categoryRecommendation: () => `/api/v1/channel/ai/category-recommendation`,
   optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
+  optionalAttributeTasks: () => `/api/v1/channel/ai/optional-attributes/tasks`,
+  optionalAttributeTask: (taskId, accountKey) => `/api/v1/channel/ai/optional-attributes/tasks/${encodeURIComponent(taskId)}?channel_account_key=${encodeURIComponent(accountKey)}`,
   listingCopy: () => `/api/v1/channel/ai/listing-copy`,
   attributeEvidencePreview: () => `/api/v1/channel/ai/attribute-evidence-preview`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
@@ -4907,6 +4909,56 @@ async function initPlanPage() {
   let recoveryCleared = false;
   let recoveryStaleBlocked = false;
   let recoveryRestoreSettled = false;
+  let optionalAttributePollTimer = null;
+  let optionalAttributePollResolve = null;
+  const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX = "commerce-ops:optional-attribute-task:v1:";
+
+  function optionalAttributeTaskIdentity() {
+    return {
+      actor: recoveryActor,
+      channel_account_key: state.targetAccountKey || "",
+      product_key: state.targetProductKey || "",
+      source_revision_id: state.targetRevision || "",
+      category_id: state.category?.category_id || "",
+      paris_category_id: isParisTarget() ? state.parisClassification?.category_id || "" : "",
+      hero_version_id: state.heroRef || "",
+    };
+  }
+
+  function readOptionalAttributeTasks() {
+    const tasks = [];
+    try {
+      for (let index = 0; index < sessionStorage.length; index += 1) {
+        const key = sessionStorage.key(index);
+        if (!key?.startsWith(OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX)) continue;
+        const value = JSON.parse(sessionStorage.getItem(key) || "null");
+        if (value && value.version === 1 && typeof value.request_key === "string"
+            && value.request_body && typeof value.request_body === "object"
+            && value.context && typeof value.context === "object") tasks.push({ key, ...value });
+      }
+    } catch { /* Private browsing may disable session storage. */ }
+    return tasks;
+  }
+
+  function saveOptionalAttributeTask(task) {
+    try {
+      const key = task.key || `${OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX}${encodeURIComponent(task.context.actor)}:${task.request_key}`;
+      sessionStorage.setItem(key, JSON.stringify({ version: 1, request_key: task.request_key,
+        request_body: task.request_body, context: task.context, task_id: task.task_id || "",
+        status: task.status || "submitting", deadline_at: task.deadline_at || "",
+        updated_at: new Date().toISOString(), error: task.error || "" }));
+      return key;
+    } catch {
+      return "";
+    }
+  }
+
+  function cancelOptionalAttributePoll() {
+    if (optionalAttributePollTimer) clearTimeout(optionalAttributePollTimer);
+    optionalAttributePollTimer = null;
+    if (optionalAttributePollResolve) optionalAttributePollResolve(false);
+    optionalAttributePollResolve = null;
+  }
 
   function setRecoveryStatus(message, { clearable = false } = {}) {
     if (!recoveryStatusNode) {
@@ -6195,7 +6247,8 @@ async function initPlanPage() {
     const status = $("attribute-analysis-status");
     if (status && busy) {
       status.textContent = state.optionalAi.status === "loading"
-        ? "AI 正在分析商品属性，发布内容已锁定，请等待…"
+        ? state.optionalAi.taskId ? "属性辅助任务已提交，正在后台分析商品属性；发布内容已锁定，请等待…"
+          : "AI 正在分析商品属性，发布内容已锁定，请等待…"
         : "正在准备属性证据预览，发布内容已锁定，请等待…";
     }
     // Evidence-preview failures can return before the next full wizard repaint.
@@ -10336,6 +10389,200 @@ async function initPlanPage() {
       paris: isParisTarget() });
   }
 
+  function optionalAttributeTaskContext(requestBody) {
+    const identity = optionalAttributeTaskIdentity();
+    const manualAttributes = Object.fromEntries((Array.isArray(state.categorySchema) ? state.categorySchema : [])
+      .filter((attr) => state.attributeSources[attr.attribute_id] === "manual")
+      .map((attr) => [attr.attribute_id, typeof state.attributes[attr.attribute_id] === "string" ? state.attributes[attr.attribute_id] : ""])
+      .sort(([left], [right]) => left.localeCompare(right)));
+    const manualVariants = {};
+    for (const item of state.selected || []) {
+      const sku = item?.internal_sku;
+      if (!sku) continue;
+      const row = state.variationAttributes[sku] || {};
+      const sources = state.variationAttributeSources[sku] || {};
+      const values = Object.fromEntries(Object.keys(sources).filter((id) => sources[id] === "manual")
+        .sort().map((id) => [id, typeof row[id] === "string" ? row[id] : ""]));
+      if (Object.keys(values).length) manualVariants[sku] = values;
+    }
+    return { ...identity,
+      evidence_preview_id: typeof requestBody?.evidence_preview_id === "string" ? requestBody.evidence_preview_id : "",
+      evidence_mode: state.attributeEvidence.mode || "",
+      evidence_selected_ids: Object.entries(state.attributeEvidence.selected || {})
+        .filter(([, selected]) => selected).map(([id]) => id).sort(),
+      manual_attributes: manualAttributes,
+      manual_variant_attributes: manualVariants,
+      selected_members: (state.selected || []).map((item) => item?.sale_identity || item?.internal_sku || "").filter(Boolean).sort(),
+    };
+  }
+
+  function optionalAttributeTaskContextMatches(expected, actual) {
+    return Boolean(expected && actual && JSON.stringify(expected) === JSON.stringify(actual));
+  }
+
+  function findOptionalAttributeTask() {
+    const identity = optionalAttributeTaskIdentity();
+    return readOptionalAttributeTasks().filter((task) => Object.entries(identity).every(([key, value]) => task.context[key] === value))
+      .sort((left, right) => String(right.updated_at || "").localeCompare(String(left.updated_at || "")))[0] || null;
+  }
+
+  function updateOptionalAttributeTask(task, patch) {
+    const next = { ...task, ...patch, updated_at: new Date().toISOString() };
+    const key = saveOptionalAttributeTask(next);
+    return key ? { ...next, key } : null;
+  }
+
+  function restoreOptionalTaskEvidenceContext(task) {
+    const expectedPreview = task?.context?.evidence_preview_id;
+    if (!expectedPreview) return true;
+    const evidenceContext = attributeEvidenceContext();
+    if (state.attributeEvidence.context === evidenceContext && state.attributeEvidence.status === "ready") {
+      return state.attributeEvidence.previewId === expectedPreview;
+    }
+    const selectedIds = Array.isArray(task.context.evidence_selected_ids) ? task.context.evidence_selected_ids : [];
+    state.attributeEvidence = { status: "ready", mode: task.context.evidence_mode || "text", context: evidenceContext,
+      request: (state.attributeEvidence.request || 0) + 1, previewId: expectedPreview, claims: [], excludedCount: 0,
+      selected: Object.fromEntries(selectedIds.map((id) => [id, true])), error: "",
+      imageCount: 0, visualStatus: "text_only", visualReason: "", heroVersionId: task.context.hero_version_id || "" };
+    return true;
+  }
+
+  function optionalTaskPendingMessage(error) {
+    const message = typeof error?.message === "string" && error.message.trim()
+      ? error.message.trim() : "暂时无法确认后台属性辅助任务状态。";
+    return `${message}任务凭据已保留；可点击“查询任务进度”继续核对。`;
+  }
+
+  async function resumeOptionalAttributeTask(task, { manual = false } = {}) {
+    if (!task || !task.request_key || !task.request_body || state.step !== 2) return false;
+    cancelOptionalAttributePoll();
+    const contextKey = optionalAiContext();
+    const requestId = state.optionalAi.request + 1;
+    state.optionalAi = { ...state.optionalAi, status: "loading", context: contextKey, request: requestId,
+      attempted: true, taskId: task.task_id || "", taskStorageKey: task.key || "", taskTerminal: false, error: "" };
+    state.attributeAnalysisBusy = true;
+    syncAttributeAnalysisBusy();
+    paintCategoryAttributes($("category-attributes"));
+    paintSteps();
+    const stillCurrent = () => requestId === state.optionalAi.request && state.step === 2
+      && contextKey === optionalAiContext();
+    const failPending = (error, updatedTask = task) => {
+      if (!stillCurrent()) return false;
+      const saved = updateOptionalAttributeTask(updatedTask, { status: "pending", error: error?.message || "" });
+      state.optionalAi = { ...state.optionalAi, status: "pending", taskId: updatedTask.task_id || "",
+        taskStorageKey: saved?.key || updatedTask.key || "", taskTerminal: false,
+        error: optionalTaskPendingMessage(error) };
+      state.attributeAnalysisBusy = false;
+      syncAttributeAnalysisBusy(); paintCategoryAttributes($("category-attributes")); paintSteps();
+      return false;
+    };
+    let currentTask = task;
+    try {
+      const taskIdentity = optionalAttributeTaskIdentity();
+      if (!Object.entries(taskIdentity).every(([key, value]) => task.context[key] === value)) {
+        throw Object.assign(new Error("当前账号、商品、版本、类目或主图已变化；旧任务不会回填。"), { taskContextMismatch: true });
+      }
+      if (task.context.evidence_preview_id) {
+        if (!restoreOptionalTaskEvidenceContext(task)) {
+          throw Object.assign(new Error("当前属性证据预览已变化；旧结果不会回填。"), { taskContextMismatch: true });
+        }
+      }
+      const actualContext = optionalAttributeTaskContext(task.request_body);
+      if (!optionalAttributeTaskContextMatches(task.context, actualContext)) {
+        throw Object.assign(new Error("提交任务后填写值或证据选择已变化；旧结果不会覆盖当前内容。"), { taskContextMismatch: true });
+      }
+      if (!currentTask.task_id) {
+        const stored = updateOptionalAttributeTask(currentTask, { status: "submitting", error: "" });
+        currentTask = { ...currentTask, ...stored };
+        const payload = await apiFetch(CHANNEL_API.optionalAttributeTasks(), { method: "POST",
+          body: { ...currentTask.request_body, request_key: currentTask.request_key }, idempotency: currentTask.request_key });
+        if (!stillCurrent()) return false;
+        const accepted = requireObject(payload, "属性辅助任务");
+        if (!isOpaqueToken(accepted.task_id) || accepted.source_revision_id !== currentTask.context.source_revision_id) {
+          throw new Error("属性辅助任务响应与当前商品版本不匹配；可使用同一请求恢复任务。");
+        }
+        currentTask = updateOptionalAttributeTask(currentTask, { task_id: accepted.task_id,
+          status: accepted.status === "running" ? "running" : "pending", deadline_at: accepted.deadline_at || "", error: "" });
+        if (!currentTask) throw Object.assign(new Error("浏览器会话存储不可用，任务进度无法安全恢复。"), { taskPending: true });
+        state.optionalAi.taskId = currentTask.task_id;
+        state.optionalAi.taskStorageKey = currentTask.key;
+        syncAttributeAnalysisBusy();
+      }
+      const delays = [500, 1000, 2000, 4000, 8000, 12000];
+      const deadline = Date.parse(currentTask.deadline_at || "") || (Date.now() + 180000);
+      const endAt = Math.min(deadline, Date.now() + 180000);
+      let pollIndex = 0;
+      while (pollIndex < 20 && (pollIndex === 0 || Date.now() < endAt)) {
+        if (!stillCurrent()) return false;
+        const shouldContinue = await new Promise((resolve) => {
+          optionalAttributePollResolve = resolve;
+          optionalAttributePollTimer = setTimeout(() => {
+            optionalAttributePollTimer = null;
+            optionalAttributePollResolve = null;
+            resolve(true);
+          }, pollIndex === 0 && (currentTask.status === "succeeded" || Date.now() >= endAt)
+            ? 0 : delays[Math.min(pollIndex, delays.length - 1)]);
+        });
+        if (!shouldContinue || !stillCurrent()) return false;
+        const payload = await apiFetch(CHANNEL_API.optionalAttributeTask(currentTask.task_id,
+          currentTask.context.channel_account_key));
+        if (!stillCurrent()) return false;
+        const status = requireObject(payload, "属性辅助任务状态");
+        if (status.task_id !== currentTask.task_id || status.source_revision_id !== currentTask.context.source_revision_id) {
+          throw new Error("属性辅助任务状态与当前商品版本不匹配。请手动核对后再重新分析。");
+        }
+        if (["pending", "running"].includes(status.status)) {
+          currentTask = updateOptionalAttributeTask(currentTask, { status: status.status,
+            deadline_at: status.deadline_at || currentTask.deadline_at || "", error: "" });
+          if (!currentTask) throw Object.assign(new Error("浏览器会话存储不可用，任务进度无法安全恢复。"), { taskPending: true });
+          pollIndex += 1;
+          continue;
+        }
+        if (["failed", "interrupted"].includes(status.status)) {
+          const rawCode = status.error?.reason || status.error?.code || status.status;
+          const code = typeof rawCode === "string" && /^[A-Za-z0-9_.-]{1,80}$/.test(rawCode) ? rawCode : "状态未知";
+          const message = `属性辅助任务${status.status === "interrupted" ? "已中断" : "失败"}（${code}）；当前填写内容已保留，可手动重新分析。`;
+          updateOptionalAttributeTask(currentTask, { status: status.status, error: message });
+          if (!stillCurrent()) return false;
+          state.optionalAi = { ...state.optionalAi, status: "error", taskId: currentTask.task_id,
+            taskStorageKey: currentTask.key, taskTerminal: true, error: message };
+          state.attributeAnalysisBusy = false;
+          syncAttributeAnalysisBusy(); paintCategoryAttributes($("category-attributes")); paintSteps();
+          return false;
+        }
+        if (status.status !== "succeeded" || !status.result || typeof status.result !== "object") {
+          throw new Error("属性辅助任务返回了无法识别的状态；任务仍保留，可手动查询。");
+        }
+        const finalContext = optionalAttributeTaskContext(currentTask.request_body);
+        const returnedHeroVersion = typeof status.hero_version_id === "string" ? status.hero_version_id : "";
+        if (!optionalAttributeTaskContextMatches(currentTask.context, finalContext)
+            || returnedHeroVersion !== currentTask.context.hero_version_id) {
+          throw Object.assign(new Error("账号、商品、版本、类目、主图、证据选择或人工填写值已变化；旧结果未回填。"), { taskContextMismatch: true });
+        }
+        updateOptionalAttributeTask(currentTask, { status: "succeeded", error: "" });
+        state.optionalAi.taskResult = status.result;
+        return status.result;
+      }
+      throw Object.assign(new Error("后台属性辅助仍在处理中；可稍后点击“查询任务进度”。"), { taskPending: true });
+    } catch (error) {
+      if (error?.taskContextMismatch) {
+        if (!stillCurrent()) return false;
+        const saved = updateOptionalAttributeTask(currentTask, { status: "blocked_context", error: error.message });
+        state.optionalAi = { ...state.optionalAi, status: "error", taskId: currentTask.task_id || "",
+          taskStorageKey: saved?.key || currentTask.key || "", taskTerminal: true, error: error.message };
+        state.attributeAnalysisBusy = false;
+        syncAttributeAnalysisBusy(); paintCategoryAttributes($("category-attributes")); paintSteps();
+        return false;
+      }
+      return failPending(error, currentTask);
+    }
+  }
+
+  async function applyResumedOptionalAttributeTask(task, options = {}) {
+    const result = await resumeOptionalAttributeTask(task, options);
+    return result && typeof result === "object" ? result : false;
+  }
+
   function paintAttributeEvidence(host) {
     const research = state.attributeEvidence;
     const inCurrentContext = research.context === attributeEvidenceContext();
@@ -10540,7 +10787,8 @@ async function initPlanPage() {
       return;
     }
     const aiStatus = el("div", { class: "optional-ai-status", role: "status", "aria-live": "polite" });
-    const aiText = state.optionalAi.status === "loading" ? (isEvidenceAttributeResearch()
+    const aiText = state.optionalAi.status === "pending" ? (state.optionalAi.error || "属性辅助任务仍在后台；可查询进度。") : "";
+    const aiStatusText = state.optionalAi.status === "pending" ? aiText : state.optionalAi.status === "loading" ? (isEvidenceAttributeResearch()
       ? (state.attributeEvidence.mode === "bound_vision"
           && state.attributeEvidence.visualStatus === "ready" && state.attributeEvidence.imageCount > 0
         ? "正在依据已确认的商品资料和绑定主图生成属性建议，请等待"
@@ -10555,9 +10803,13 @@ async function initPlanPage() {
         ? "已复用匹配包装和类目的历史发布资料，请核对；需要补充时可手动使用 AI。"
       : isEvidenceAttributeResearch() ? "正在准备属性辅助，也可直接手动填写。"
       : "属性辅助建议仅供参考，也可手动填写。";
-    aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiText }));
+    aiStatus.append(el("span", { class: "optional-ai-status-text", text: aiStatusText || aiText }));
+    if (state.optionalAi.status === "pending") {
+      aiStatus.append(button("查询任务进度", "button-ghost optional-ai-retry",
+        () => startOptionalAttributeAnalysis({ resumeTask: true })));
+    }
     if (state.optionalAi.status === "error" || state.optionalAi.status === "success") {
-      const retryLabel = isEvidenceAttributeResearch()
+      const retryLabel = state.optionalAi.taskTerminal ? "重新分析" : isEvidenceAttributeResearch()
         ? (state.attributeEvidence.mode === "text" ? "仅用商品资料重试" : `${evidenceAssistanceLabel()}重试`)
         : "重试";
       aiStatus.append(button(retryLabel, "button-ghost optional-ai-retry",
@@ -10631,6 +10883,7 @@ async function initPlanPage() {
   }
 
   function invalidateOptionalAi() {
+    if (typeof cancelOptionalAttributePoll === "function") cancelOptionalAttributePoll();
     state.attributeAnalysisBusy = false;
     state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
       attempted: false, autoAttemptContext: "", error: "", reviewRequiredAttributes: [],
@@ -10641,13 +10894,14 @@ async function initPlanPage() {
   }
 
   function suspendOptionalAi() {
+    if (typeof cancelOptionalAttributePoll === "function") cancelOptionalAttributePoll();
     const previous = state.optionalAi;
     const wasInterrupted = previous.status === "loading"
       || (state.attributeEvidence.status === "loading" && previous.autoAttemptContext === optionalAiContext());
-    state.optionalAi = { ...previous, status: wasInterrupted ? "error" : previous.status,
+    state.optionalAi = { ...previous, status: wasInterrupted && previous.taskId ? "pending" : wasInterrupted ? "error" : previous.status,
       context: previous.context || "", request: previous.request + 1,
       attempted: Boolean(previous.attempted || wasInterrupted), autoAttemptContext: previous.autoAttemptContext || "",
-      error: wasInterrupted ? "辅助请求已中断，可手动重试。" : previous.error || "" };
+      error: wasInterrupted ? previous.taskId ? "已暂停查询；任务仍保留，可返回后查询进度。" : "辅助请求已中断，可手动重试。" : previous.error || "" };
     state.attributeAnalysisBusy = false;
     if (state.attributeEvidence.status === "loading") {
       state.attributeEvidence = { status: "idle", mode: "", context: "", request: state.attributeEvidence.request + 1,
@@ -10768,22 +11022,36 @@ async function initPlanPage() {
     return { count: result.filled.length, applied: result.filled };
   }
 
-  async function requestOptionalAttributes({ manual = false, approvedEvidenceIds = [] } = {}) {
-    if (!manual && publishRecoveryBlocksAutomaticAi(state)) return false;
+  async function requestOptionalAttributes({ manual = false, resumeTask = false, approvedEvidenceIds = [] } = {}) {
     if (isParisTarget() && (!state.parisClassification?.category_id || state.parisVariantStatus !== "success"
         || state.loadedCategoryId !== state.category?.category_id)) return;
-    if (!manual && hasCurrentCategoryPublishedSource()) return false;
     if (state.step !== 2) return false;
     if (!caps.canWrite || !state.category || !state.targetProductKey || !state.targetAccountKey) return false;
     if (state.optionalAi.status === "loading" || state.attributeAnalysisBusy
         || state.attributeEvidence.status === "loading") return false;
+    const taskRuntimeAvailable = typeof findOptionalAttributeTask === "function"
+      && typeof applyResumedOptionalAttributeTask === "function"
+      && typeof optionalAttributeTaskIdentity === "function";
+    const savedTask = taskRuntimeAvailable ? findOptionalAttributeTask() : null;
+    if (savedTask && state.optionalAi.status === "pending" && !manual && !resumeTask) return false;
+    const resumeExistingTask = Boolean(savedTask && !manual
+      && ["submitting", "pending", "running", "succeeded"].includes(savedTask.status));
+    if (savedTask && !manual && ["failed", "interrupted", "blocked_context"].includes(savedTask.status)) {
+      state.optionalAi = { ...state.optionalAi, status: "error", attempted: true, taskId: savedTask.task_id || "",
+        taskStorageKey: savedTask.key || "", taskTerminal: true,
+        error: savedTask.error || ("属性辅助任务" + (savedTask.status === "interrupted" ? "已中断" : "失败") + "；可手动重新分析。") };
+      paintCategoryAttributes($("category-attributes"));
+      return false;
+    }
+    if (!manual && !resumeExistingTask && hasCurrentCategoryPublishedSource()) return false;
+    if (!manual && !resumeExistingTask && publishRecoveryBlocksAutomaticAi(state)) return false;
     if (!Array.isArray(state.categorySchema) || state.categorySchema.length === 0) return false;
     const context = optionalAiContext();
-    if (!manual && state.optionalAi.autoAttemptContext === context) return false;
-    if (!manual) state.optionalAi.autoAttemptContext = context;
+    if (!manual && !resumeExistingTask && state.optionalAi.autoAttemptContext === context) return false;
+    if (!manual && !resumeExistingTask) state.optionalAi.autoAttemptContext = context;
     const evidenceContext = attributeEvidenceContext();
-    if (state.attributeEvidence.context !== evidenceContext || state.attributeEvidence.status === "idle"
-        || state.attributeEvidence.status === "error") {
+    if (!resumeExistingTask && (state.attributeEvidence.context !== evidenceContext || state.attributeEvidence.status === "idle"
+        || state.attributeEvidence.status === "error")) {
       state.attributeAnalysisBusy = true;
       syncAttributeAnalysisBusy();
       if (!await requestAttributeEvidencePreview()) {
@@ -10803,14 +11071,14 @@ async function initPlanPage() {
       syncAttributeAnalysisBusy();
       return false;
     }
-    const textResearch = isEvidenceAttributeResearch();
-    if (textResearch && (state.attributeEvidence.status !== "ready" || !state.attributeEvidence.previewId
+    const textResearch = !resumeExistingTask && isEvidenceAttributeResearch();
+    if (!resumeExistingTask && textResearch && (state.attributeEvidence.status !== "ready" || !state.attributeEvidence.previewId
         || state.attributeEvidence.context !== evidenceContext)) {
       state.attributeAnalysisBusy = false;
       syncAttributeAnalysisBusy();
       return false;
     }
-    if (!manual && state.optionalAi.attempted) {
+    if (!manual && !resumeExistingTask && state.optionalAi.attempted) {
       state.attributeAnalysisBusy = false;
       syncAttributeAnalysisBusy();
       return false;
@@ -10820,7 +11088,7 @@ async function initPlanPage() {
       .filter((attr) => attr.read_only !== true && attr.attribute_id !== "BRAND" && !variantEligibleSet.has(attr));
     const variantEligible = (Array.isArray(state.categorySchema) ? state.categorySchema : [])
       .filter((attr) => variantEligibleSet.has(attr));
-    if (!textResearch && ((eligible.length === 0 && variantEligible.length === 0)
+    if (!resumeExistingTask && !textResearch && ((eligible.length === 0 && variantEligible.length === 0)
         || (variantEligible.length === 0 && eligible.every((attr) => {
       const value = state.attributes[attr.attribute_id];
       return (typeof value === "string" && value.trim()) || state.attributeSources[attr.attribute_id] === "manual";
@@ -10840,7 +11108,7 @@ async function initPlanPage() {
     }
     state.optionalAi = { ...state.optionalAi, status: "loading", context, request: state.optionalAi.request + 1, attempted: true,
       autoAttemptContext: state.optionalAi.autoAttemptContext || "", error: "" };
-    const requestId = state.optionalAi.request;
+    let requestId = state.optionalAi.request;
     let failureStage = "准备页面";
     try {
       paintCategoryAttributes($("category-attributes"));
@@ -10848,7 +11116,7 @@ async function initPlanPage() {
       paintSteps();
       const description = $("plan-description-input") ? $("plan-description-input").value : state.description;
       failureStage = "准备请求";
-      const requestBody = optionalAttributesRequest({
+      const requestBody = resumeExistingTask ? savedTask.request_body : optionalAttributesRequest({
           channelAccountKey: state.targetAccountKey,
           productKey: state.targetProductKey,
           sourceRevisionId: state.targetRevision,
@@ -10863,7 +11131,22 @@ async function initPlanPage() {
           lockedVariantAttributes: textResearch ? lockedVariantAttributeValues() : {},
       });
       failureStage = "请求服务";
-      const payload = await apiFetch(CHANNEL_API.optionalAttributes(), {method: "POST", body: requestBody});
+      let data;
+      if (taskRuntimeAvailable) {
+        let taskRecord = savedTask && resumeExistingTask ? savedTask : null;
+        if (!taskRecord) {
+          taskRecord = { request_key: newOpaqueId(), request_body: requestBody,
+            context: optionalAttributeTaskContext(requestBody), task_id: "", status: "submitting", error: "" };
+          const taskKey = saveOptionalAttributeTask(taskRecord);
+          if (!taskKey) throw Object.assign(new Error("当前浏览器会话存储不可用；未提交属性辅助任务。"), { reason: "task_storage_unavailable" });
+          taskRecord = { ...taskRecord, key: taskKey };
+        }
+        data = await applyResumedOptionalAttributeTask(taskRecord, { manual });
+        if (!data) return false;
+        requestId = state.optionalAi.request;
+      } else {
+        data = requireObject(await apiFetch(CHANNEL_API.optionalAttributes(), { method: "POST", body: requestBody }), "可选属性");
+      }
       failureStage = "回填结果";
       if (requestId !== state.optionalAi.request) return false;
       if (state.step !== 2 || context !== optionalAiContext()) {
@@ -10873,7 +11156,6 @@ async function initPlanPage() {
         paintSteps();
         return false;
       }
-      const data = requireObject(payload, "可选属性");
       const result = mergeOptionalAttributes({
         schema: state.categorySchema,
         existing: state.attributes,
