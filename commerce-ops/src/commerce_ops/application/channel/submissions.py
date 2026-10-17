@@ -697,11 +697,10 @@ class Submission:
 
 
 def has_ambiguous_latest_send_failure(submission: Submission) -> bool:
-    """Return whether the latest SEND is a FAILED outcome without side-effect proof.
+    """检查最新 SEND 是否为缺少无副作用证明的 FAILED。
 
-    This is a local conservative policy for opening read-only reconciliation only.
-    It does not establish platform absence or authorize resubmission; reconciliation
-    evidence does not change the historical SEND.
+    这是本地保守的只读核对入口条件，不代表渠道侧确认商品不存在，也不授权重提；
+    核对记录不会改写历史 SEND。
     """
     latest_send = next(
         (attempt for attempt in reversed(submission.attempts)

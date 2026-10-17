@@ -1546,6 +1546,17 @@ class ChannelWorker:
         if _is_paris_review_repair_submission(submission):
             self._reconcile_paris_review_repair(submission, job, account, listing, adapter, at=at)
             return
+        if (
+            submission.operation is SubmissionOperation.PUBLISH
+            and listing.external_listing_id is None
+        ):
+            self._finalize_reconcile_unknown(
+                submission,
+                job,
+                at=at,
+                note="read not attempted: publish listing has no bound external id",
+            )
+            return
         try:
             result = adapter.sync_status(account, listing)
         except Exception as exc:  # noqa: BLE001

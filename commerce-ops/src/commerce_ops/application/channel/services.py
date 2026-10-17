@@ -3094,11 +3094,12 @@ class ChannelCommandService:
         submission_id: object,
         at: object | None = None,
     ) -> SubmissionActionResult:
-        """发起 UNKNOWN 的**只读对账**（需要 ``channel.sync``，Viewer 可调用）。
+        """发起 UNKNOWN 或歧义 FAILED 的只读核对（需要 ``channel.sync``，Viewer 可调用）。
 
-        UNKNOWN → RECONCILING 并创建 ``channel.reconcile`` PENDING Job（Worker
-        只读查询渠道确认目标状态；**不重发 payload**）。系统禁止自动重发——对账是
-        UNKNOWN 唯一可执行的自动离开动作（先只读对账，V2 13.2）。
+        UNKNOWN，以及最新 SEND 为 FAILED 且缺少无副作用证明的 FAILED，均可进入
+        RECONCILING 并创建 ``channel.reconcile`` PENDING Job。Worker 只尝试既有只读
+        查询，**不重发 payload**。此入口只提供本地核对流程，不推断渠道端空搜索/404
+        对再次发送的安全保证，也不改变历史 SEND 的重提拦截。
         """
         context = self._require_write(context, Capability.CHANNEL_SYNC)
         submission = self._store.get_submission(

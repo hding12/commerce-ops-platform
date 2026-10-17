@@ -7,8 +7,8 @@
   SUCCEEDED；不二次执行。
 - 确定性执行顺序与每 SKU 串行（库存不足的后序同 SKU 提交被门禁阻断）。
 - 更新（UPDATE）经 ``adapter.update`` 执行成功。
-- 对账：found → SUCCEEDED（外部 ID 回填 + 未知占用转确认）；未绑定身份的 not found →
-  NEEDS_REVIEW；
+- 对账：found → SUCCEEDED（保留绑定身份 + 未知占用转确认）；无 external ID 的发布 →
+  NEEDS_REVIEW 且不调用 Adapter；
   UNKNOWN 后 Worker 不再自动重发。
 - 崩溃/重启恢复：对未确认发送 fail-safe 为 UNKNOWN（Attempt response_lost + 安全
   占用），不把不确定写重放；对账 Job 中断 → NEEDS_REVIEW。
@@ -33,6 +33,8 @@ from commerce_ops.application.channel.adapter import (
     ListingUpdateResult,
 )
 from commerce_ops.application.channel.services import ChannelCommandService
+from commerce_ops.adapters.channel.bridge import ChannelBridgeError
+from commerce_ops.adapters.channel.mercado import MercadoChannelAdapterBridge
 from commerce_ops.application.contracts import (
     Capability,
     ExecutionContext,
@@ -43,6 +45,7 @@ from commerce_ops.application.contracts import (
 )
 from commerce_ops.application.channel.services import OccupancyEffectKind
 from commerce_ops.worker import ChannelWorker, build_occupancy_effects
+from mercado_ops.adapters.v2 import MercadoChannelAdapter
 from test_channel_services import (  # noqa: F401
     AllowWriteGate,
     DenyWriteGate,
@@ -167,6 +170,17 @@ class AdapterHarness:
 
     def read_listing(self, account: ch.ChannelAccount, listing: ch.ChannelListing) -> ListingStatusResult:
         return self.sync_status(account, listing)
+
+
+class NoNetworkTransport:
+    """真实 Mercado Adapter 的网络接缝；该用例必须在 adapter 前置守卫处停止。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
+
+    def request(self, *args: object, **kwargs: object) -> object:
+        self.calls.append(args)
+        raise AssertionError("unexpected network request in the no-ID reconcile case")
 
 
 class _MonotonicClock:
@@ -477,13 +491,19 @@ def test_worker_never_auto_resends_unknown() -> None:
                for j in action.jobs)
 
 
-def test_worker_reconcile_found_confirms_and_backfills() -> None:
+def test_worker_reconcile_found_confirms_bound_listing_and_occupancy() -> None:
     env = Harness(on_hand={"sku-1": 10})
     result = env.confirm(plan_id="plan-rc")
     submission = env.store.get_submission(result.submissions[0].submission_id)
+    listing = env.store.get_listing(submission.channel_account_key, submission.listing_key)
+    env.store.save_listing(
+        listing.record_external_ids(
+            external_listing_id="EXT-1", external_variant_ids={}, recorded_at=t(5)
+        )
+    )
     _make_unknown(env, submission, at_claim=6, at_final=7)
     env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
-    # 渠道查询确认目标存在 → SUCCEEDED；外部 ID 回填；未知占用转确认。
+    # 渠道查询确认已绑定目标存在 → SUCCEEDED；未知占用转确认。
     env.worker.run_once()
     reconciled = env.store.get_submission(submission.submission_id)
     assert reconciled.status is ch.SubmissionStatus.SUCCEEDED
@@ -495,12 +515,20 @@ def test_worker_reconcile_found_confirms_and_backfills() -> None:
     assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
 
 
-def test_worker_reconcile_unbound_not_found_requires_review() -> None:
-    env = Harness(on_hand={"sku-1": 10},
-                  adapter=AdapterHarness(on_status=ListingStatusResult(
-                      found=False, external_listing_id="EXT-1", observed_at=t(9))))
+def test_worker_reconcile_without_publish_id_skips_real_adapter_and_requires_review() -> None:
+    transport = NoNetworkTransport()
+    adapter = MercadoChannelAdapterBridge(
+        adapter=MercadoChannelAdapter(transport=transport)
+    )
+    env = Harness(on_hand={"sku-1": 10}, adapter=adapter)  # type: ignore[arg-type]
     result = env.confirm(plan_id="plan-rc2")
     submission = env.store.get_submission(result.submissions[0].submission_id)
+    account = env.store.get_account(submission.channel_account_key)
+    listing = env.store.get_listing(submission.channel_account_key, submission.listing_key)
+    with pytest.raises(ChannelBridgeError) as adapter_error:
+        adapter.sync_status(account, listing)
+    assert adapter_error.value.channel_error.code == "external_id_missing"
+    assert transport.calls == []
     _make_unknown(env, submission, at_claim=6, at_final=7)
     env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
     env.worker.run_once()
@@ -508,7 +536,12 @@ def test_worker_reconcile_unbound_not_found_requires_review() -> None:
     assert unresolved.status is ch.SubmissionStatus.NEEDS_REVIEW
     assert unresolved.attempts[-1].kind is ch.AttemptKind.RECONCILE
     assert unresolved.attempts[-1].outcome is ch.AttemptOutcome.UNKNOWN
-    # 新发布没有已绑定外部 ID；空 seller-SKU 查询不能证明远端不存在。
+    assert unresolved.attempts[-1].note == (
+        "read not attempted: publish listing has no bound external id"
+    )
+    # 实际 Mercado Adapter 在无 external id 时会先抛 external_id_missing；
+    # Worker 应更早进入人工复核，完全不调用 Adapter / 网络传输。
+    assert transport.calls == []
     assert env.ledger.exposure("sku-1") == (0, 5)
     with pytest.raises(InvalidStateError):
         env.svc.resubmit_submission(_publisher_ctx(), submission_id=submission.submission_id, at=t(10))
