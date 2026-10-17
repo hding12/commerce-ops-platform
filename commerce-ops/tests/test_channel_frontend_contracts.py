@@ -2479,12 +2479,17 @@ def test_channel_js_run_prepare_never_renders_err_message() -> None:
     assert "catch (err)" in draft_phase
     assert "await fetchPlanViewOnce();" not in draft_phase
     assert 'setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");' not in draft_phase
-    # 媒体 POST 失败仍不读取/渲染异常正文，只按安全媒体状态只读校准一次。
+    # 媒体 POST 失败仍不读取/渲染异常正文，只按安全媒体状态只读校准一次；
+    # Paris BFF 缺配置按稳定 code/field/reason 保留可操作提示。
     assert "err.message" not in media_phase
     assert "err && err.message" not in media_phase
     assert "渠道图片准备未完成，请稍后重试。" not in block
-    # 固定中文提示只由安全状态派生
-    assert 'setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");' in media_phase
+    assert 'err.field === "bff" && err.reason === "not_configured"' in media_phase
+    assert "apiErrorZh({ error: { code: err.code, details: { field: err.field, reason: err.reason } } })" in media_phase
+    assert 'setNotice(safeErrorText, "editor");' in media_phase
+    assert ": mediaPrepareFailureText(state.mediaPrep);" in media_phase
+    # 缺配置特例通过 API error 的安全中文白名单展示，而不泄露动态服务端正文。
+    assert 'if (typeof field === "string" && field) err.field = field;' in _src()
     assert "await fetchPlanViewOnce();" in media_phase
     assert media_phase.count("fetchPlanViewOnce") == 1
     # 白名单固定文案存在（状态机语义：人工核对/人工处理/不自动重试）

@@ -3179,6 +3179,9 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
     const code = payload && payload.error ? payload.error.code : null;
     if (typeof code === "string" && code) err.code = code;
     if (typeof reason === "string" && reason) err.reason = reason;
+    const field = payload && payload.error && payload.error.details
+      ? payload.error.details.field : null;
+    if (typeof field === "string" && field) err.field = field;
     throw err;
   }
   return payload;
@@ -9231,7 +9234,7 @@ async function initPlanPage() {
       if (state.mediaPrep && state.mediaPrep.overall_ready) {
         setNotice("渠道图片已全部就绪（READY），可以确认发布。", "editor");
       }
-    } catch {
+    } catch (err) {
       //: 准备失败：**绝不展示服务端动态正文**（异常原文/动态消息均不上屏）。准备可能
       //: 已把部分内容推进终态（READY/FAILED/UNKNOWN/PENDING），只读 GET 恰一次校准权威
       //: 状态，然后按安全媒体准备状态给出固定中文提示；不自动重试、不构成重试循环。
@@ -9242,7 +9245,12 @@ async function initPlanPage() {
       }
       paintMediaPrep();
       paintWriteControls();
-      setNotice(mediaPrepareFailureText(state.mediaPrep), "editor");
+      const isParisBffMissing = err && err.code === "configuration_error"
+        && err.field === "bff" && err.reason === "not_configured";
+      const safeErrorText = isParisBffMissing
+        ? apiErrorZh({ error: { code: err.code, details: { field: err.field, reason: err.reason } } })
+        : mediaPrepareFailureText(state.mediaPrep);
+      setNotice(safeErrorText, "editor");
     } finally {
       state.inFlight = false;
       state.mediaBusy = false;
