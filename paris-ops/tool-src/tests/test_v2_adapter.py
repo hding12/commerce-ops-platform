@@ -1443,6 +1443,34 @@ def test_sync_status_stock_fully_visible():
     assert dict(result.values)["stock_units"] == 8
 
 
+def test_read_listing_keeps_product_status_when_stock_probe_is_forbidden():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 5), _http(403))
+
+    result = make_adapter(public).read_listing(make_account(), make_listing(external_id="1000123"))
+
+    values = dict(result.values)
+    assert result.found is True
+    assert values["channel_status"] == "approved"
+    assert values["stock_query_status"] == "unavailable"
+    assert values["stock_query_error_code"] == "http_403"
+    assert values["stock_visible"] == "false"
+    assert values["stock_visible_skus"] == 1
+    assert "stock_units" not in values
+
+
+def test_sync_status_still_fails_when_stock_probe_is_forbidden():
+    public = FakePublic()
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    public.enqueue("get_stock_by_sku", _http(403))
+
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public).sync_status(make_account(), make_listing(external_id="1000123"))
+
+    assert excinfo.value.code == "http_403"
+
+
 def test_sync_status_stock_observe_disabled_by_policy():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))

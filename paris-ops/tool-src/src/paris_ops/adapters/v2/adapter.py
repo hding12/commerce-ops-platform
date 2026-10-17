@@ -1438,7 +1438,8 @@ class ParisV2Adapter:
     ) -> ListingStatusResult:
         """Listing 只读查询（渠道状态页每次进入执行一次；失败不伪装实时）。
 
-        比 ``sync_status`` 多返回变体/媒体观测明细；语义与失败分类一致。
+        比 ``sync_status`` 多返回变体/媒体观测明细。商品读取失败仍按统一失败分类；
+        附加库存探针的明确渠道错误单独报告为 unavailable，不覆盖商品审核状态。
         """
         return self._observe_listing(account, listing, detail=True)
 
@@ -1498,11 +1499,17 @@ class ParisV2Adapter:
         if detail:
             values["media_slots"] = sum(variant["media_count"] for variant in variants)
         # 逐 SKU 库存可见性（只读观测；传播中/不存在 → 不可见，不是失败）
-        stock_visible, stock_visible_skus, stock_units = self._observe_stock(listing, view)
+        stock_visible, stock_visible_skus, stock_units, stock_error_code = self._observe_stock(
+            listing, view, tolerate_failures=detail
+        )
         values["stock_skus"] = len(listing.members)
         values["stock_visible_skus"] = stock_visible_skus
-        values["stock_units"] = stock_units
         values["stock_visible"] = "true" if stock_visible else "false"
+        if stock_error_code is None:
+            values["stock_units"] = stock_units
+        else:
+            values["stock_query_status"] = "unavailable"
+            values["stock_query_error_code"] = stock_error_code
         return ListingStatusResult(
             found=True,
             external_listing_id=external_id,
@@ -1511,16 +1518,17 @@ class ParisV2Adapter:
         )
 
     def _observe_stock(
-        self, listing: ChannelListing, view: Mapping[str, Any]
-    ) -> tuple[bool, int, int]:
+        self, listing: ChannelListing, view: Mapping[str, Any], *, tolerate_failures: bool = False
+    ) -> tuple[bool, int, int, str | None]:
         """逐成员 SKU 只读观测库存可见性（``GET /v2/stock/sku/{sku}``）。
 
         规则：SKU 读回 404/查无条目 → 该 SKU 不可见（观测事实，不抛错）；明确
         4xx（非 404）/5xx/鉴权/限流 → ``ChannelError``；传输不确定 →
-        ``ParisTransportError``。策略关闭库存观测时返回全量不可见（无副作用）。
+        ``ParisTransportError``。仅 ``read_listing`` 可将明确的库存渠道错误作为附加
+        unavailable 观测返回；``sync_status`` 仍抛出。策略关闭库存观测时返回全量不可见。
         """
         if not self.policy.stock_observe:
-            return False, 0, 0
+            return False, 0, 0, None
         member_skus = self._member_skus(listing)
         visible_skus = 0
         total_units = 0
@@ -1530,7 +1538,13 @@ class ParisV2Adapter:
                 method="GET",
                 path=f"/v2/stock/sku/{sku}",
             )
-            self._channel_failure(result, member_skus=(sku,), not_found_allowed=True)
+            try:
+                self._channel_failure(result, member_skus=(sku,), not_found_allowed=True)
+            except ParisChannelFailure as exc:
+                if not tolerate_failures:
+                    raise
+                # 商品详情仍是有效观测；明确记录库存失败，避免把部分总量当完整总量。
+                return False, visible_skus, 0, exc.code or "stock_query_failed"
             if result.status_code == 404:
                 continue
             if not result.ok:
@@ -1539,4 +1553,4 @@ class ParisV2Adapter:
             if visible:
                 visible_skus += 1
                 total_units += quantity or 0
-        return visible_skus == len(member_skus), visible_skus, total_units
+        return visible_skus == len(member_skus), visible_skus, total_units, None
