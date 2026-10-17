@@ -126,7 +126,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Annotated, Any, Final, Literal, Protocol, runtime_checkable
 
-from fastapi import APIRouter, Body, Depends, Query, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
 from commerce_ops.application.contracts import (
@@ -697,6 +697,11 @@ class _MediaActionBody(_StrictBody):
     action: Literal["prepare"]
 
 
+class _MediaRetryActionBody(_StrictBody):
+    action: Literal["retry_failed"]
+    expected_retry_token: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
 class _SubmissionActionBody(_StrictBody):
     """Submission 动作：cancel 必须 reason；requeue/resubmit/reconcile 无 reason。"""
 
@@ -720,6 +725,7 @@ _LISTING_COPY_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ListingCopyBody)
 _ATTRIBUTE_EVIDENCE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AttributeEvidenceBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
 _MEDIA_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaActionBody)
+_MEDIA_RETRY_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaRetryActionBody)
 _SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
 _DESCRIPTION_BACKFILL_ADAPTER: TypeAdapter[Any] = TypeAdapter(_DescriptionBackfillBody)
 
@@ -1519,6 +1525,8 @@ def _media_public(status: object, *, plan: ListingPlan) -> dict[str, Any]:
         "failed": status.failed,
         "unknown": status.unknown,
         "overall_ready": status.overall_ready,
+        "retry_token": status.retry_token,
+        "retryable_failed": status.retryable_failed,
     }
 
 
@@ -2703,6 +2711,7 @@ def _execute_media_action(
     plan_id: str,
     payload: dict[str, Any],
     ctx: ExecutionContext,
+    machine_request: bool = False,
 ) -> Response:
     """计划媒体动作（S7-01o）：**唯一显式上传入口**（``action: prepare``）。
 
@@ -2714,6 +2723,25 @@ def _execute_media_action(
     自动重试，需人工对账）。
     """
     _require_read(ctx)
+    if isinstance(payload, Mapping) and payload.get("action") == "retry_failed":
+        if machine_request:
+            raise _permission("machine_retry_forbidden", "machine retry is not available",
+                              Capability.CHANNEL_PUBLISH.value)
+        body = _parse_body(_MEDIA_RETRY_ACTION_ADAPTER, payload)
+        if not isinstance(body, _MediaRetryActionBody):
+            raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+        if not ctx.has_capability(Capability.CHANNEL_PUBLISH):
+            raise _permission(_REASON_PUBLISH_REQUIRED, _MSG_PUBLISH_CAPABILITY,
+                              Capability.CHANNEL_PUBLISH.value)
+        if not isinstance(ctx.idempotency_key, str) or not ctx.idempotency_key:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING, _MSG_KEY_REQUIRED)
+        plan = query_service.get_plan(ctx, plan_id)
+        if not isinstance(plan, ListingPlan):
+            raise _invalid_state()
+        status = media_service.retry_failed(
+            ctx, plan, expected_retry_token=body.expected_retry_token
+        )
+        return _json_data({"media_preparation": _media_public(status, plan=plan)})
     body = _parse_body(_MEDIA_ACTION_ADAPTER, payload)
     if not isinstance(body, _MediaActionBody):
         raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
@@ -3226,12 +3254,14 @@ def create_channel_router(
     @router.post(MEDIA_ACTIONS_PATH, name="channel:media_actions")
     def channel_media_actions(
         plan_id: str,
+        request: Request,
         payload: dict[str, Any] = Body(...),
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         return _execute_media_action(
             query_service, media_service,
             plan_id=_require_plan_id(plan_id), payload=payload, ctx=ctx,
+            machine_request=getattr(getattr(request, "state", None), "machine_scopes", None) is not None,
         )
 
     # ------------------------------------------------------- Submission 动作

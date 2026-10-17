@@ -80,6 +80,8 @@ Worker / 渠道 Adapter；不读取环境变量或任何敏感路径。
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from datetime import datetime
 from typing import Final
@@ -87,6 +89,9 @@ from typing import Final
 from commerce_ops.application.channel._common import _invalid, clean_identity_token
 from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
+    ChannelMediaRetryClaim,
+    ChannelMediaRetryEntry,
+    ChannelMediaRetryRepository,
     ChannelMediaUploadRecord,
     ChannelMediaUploadRepository,
     ChannelMediaUploader,
@@ -96,6 +101,7 @@ from commerce_ops.application.channel.media_preparation import (
     PlanMediaSelectionResolver,
     UploadStatus,
     compile_external_picture_mapping,
+    media_retry_token,
 )
 from commerce_ops.application.channel.plans import ListingPlan, ListingPlanStatus
 from commerce_ops.application.contracts.errors import (
@@ -127,6 +133,11 @@ _MSG_DEPENDENCY_INVALID: Final[str] = (
 )
 
 
+def _plan_fingerprint(plan: ListingPlan) -> str:
+    canonical = json.dumps(plan.to_public(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _state(field: str, reason: str, message: str) -> InvalidStateError:
     """稳定 InvalidStateError（依赖返回类型/归属/状态违约；只含固定 field+reason）。"""
     return InvalidStateError(message, details={"field": field, "reason": reason})
@@ -143,7 +154,10 @@ class ChannelMediaPreparationService:
     持锁语义依赖 Repository 的原子 claim/settle CAS，自身不做任何事务/锁/重试。
     """
 
-    __slots__ = ("_resolver", "_repository", "_uploader", "_upload_id_factory", "_clock")
+    __slots__ = (
+        "_resolver", "_repository", "_uploader", "_upload_id_factory", "_clock",
+        "_plan_reader", "_write_gate",
+    )
 
     def __init__(
         self,
@@ -153,6 +167,8 @@ class ChannelMediaPreparationService:
         uploader: object,
         upload_id_factory: object,
         clock: object,
+        plan_reader: object | None = None,
+        write_gate: object | None = None,
     ) -> None:
         """注入已冻结依赖；只做类型校验（零 IO、零环境读取，错误不回显输入值）。
 
@@ -192,6 +208,8 @@ class ChannelMediaPreparationService:
         self._uploader: ChannelMediaUploader = uploader  # type: ignore[assignment]
         self._upload_id_factory: Callable[[datetime], str] = upload_id_factory  # type: ignore[assignment]
         self._clock: Callable[[], datetime] = clock  # type: ignore[assignment]
+        self._plan_reader = plan_reader
+        self._write_gate = write_gate
 
     # -- 公开入口 -------------------------------------------------------------
 
@@ -271,6 +289,7 @@ class ChannelMediaPreparationService:
         account = selection.channel_account_key
         # 逐唯一 (账号, sha) 归类计数（canonical 顺序；跨 SKU 共享内容只计一次）。
         records: dict[str, ChannelMediaUploadRecord] = {}
+        retry_entries: list[ChannelMediaRetryEntry] = []
         counts: dict[UploadStatus, int] = {status: 0 for status in UploadStatus}
         missing = 0
         processed: set[tuple[str, str]] = set()
@@ -284,6 +303,10 @@ class ChannelMediaPreparationService:
             )
             if record is None:
                 missing += 1
+                retry_entries.append(ChannelMediaRetryEntry(
+                    channel_account_key=content_key[0], media_id=asset.media_id,
+                    sha256=content_key[1], current=None,
+                ))
                 continue
             if not isinstance(record, ChannelMediaUploadRecord):
                 raise _state(
@@ -302,6 +325,10 @@ class ChannelMediaPreparationService:
                     "find_content returned a record for another content key",
                 )
             records[record.sha256] = record
+            retry_entries.append(ChannelMediaRetryEntry(
+                channel_account_key=content_key[0], media_id=asset.media_id,
+                sha256=content_key[1], current=record,
+            ))
             counts[record.status] += 1
         ready = counts[UploadStatus.READY]
         pending = counts[UploadStatus.PENDING]
@@ -333,7 +360,142 @@ class ChannelMediaPreparationService:
             failed=failed,
             unknown=unknown,
             mapping=mapping,
+            **self._retry_status(plan, tuple(retry_entries), failed, pending, unknown),
         )
+
+    @staticmethod
+    def _retry_status(
+        plan: ListingPlan, entries: tuple[ChannelMediaRetryEntry, ...],
+        failed: int, pending: int, unknown: int,
+    ) -> dict[str, object]:
+        retryable = failed if failed > 0 and pending == 0 and unknown == 0 else 0
+        token = (
+            media_retry_token(plan_fingerprint=_plan_fingerprint(plan), entries=entries)
+            if retryable else None
+        )
+        return {"retry_token": token, "retryable_failed": retryable}
+
+    def retry_failed(
+        self, context: object, plan: ListingPlan, *, expected_retry_token: str
+    ) -> ChannelMediaPreparationStatus:
+        """Create a durable, explicit new attempt for definite FAILED content only.
+
+        The plan is re-read through the caller-authorized query service before preflight,
+        selection resolution, or media access. The repository then repeats plan/media CAS
+        inside its write transaction. Existing idempotency intents replay as inspection
+        only; they never invoke the uploader again.
+        """
+        from commerce_ops.application.contracts import Capability
+
+        if not isinstance(plan, ListingPlan):
+            raise _invalid("plan", "invalid_plan", "plan must be a ListingPlan")
+        if not isinstance(expected_retry_token, str) or len(expected_retry_token) != 64:
+            raise _invalid("retry_token", "invalid_retry_token", "a retry token is required")
+        if not getattr(context, "has_capability", lambda _cap: False)(Capability.CHANNEL_PUBLISH):
+            from commerce_ops.application.contracts.errors import PermissionDeniedError
+            raise PermissionDeniedError(
+                "channel publish capability is required",
+                details={"field": "capability", "reason": "publish_required"},
+            )
+        key = getattr(context, "idempotency_key", None)
+        actor = getattr(context, "actor", None)
+        if not isinstance(key, str) or not key or not isinstance(actor, str) or not actor:
+            raise _invalid("idempotency_key", "missing", "retry requires an idempotency key")
+        if self._plan_reader is None or not callable(getattr(self._plan_reader, "get_plan", None)):
+            raise ConfigurationError(
+                "media retry requires an authorized plan reader",
+                details={"field": "plan_reader", "reason": "dependency_unavailable"},
+            )
+        if self._write_gate is None or not callable(getattr(self._write_gate, "require_write_allowed", None)):
+            raise ConfigurationError(
+                "media retry requires the production write gate",
+                details={"field": "write_gate", "reason": "dependency_unavailable"},
+            )
+        if not callable(getattr(self._write_gate, "require_write_allowed_in_transaction", None)):
+            raise ConfigurationError(
+                "media retry requires a transactional write gate",
+                details={"field": "write_gate", "reason": "transactional_gate_unavailable"},
+            )
+        self._write_gate.require_write_allowed(context, "channel.media.retry_failed")
+        fresh_plan = self._plan_reader.get_plan(context, plan.plan_id)
+        if not isinstance(fresh_plan, ListingPlan):
+            raise _state("plan", "plan_not_found", "the current plan could not be re-read")
+        fingerprint = _plan_fingerprint(fresh_plan)
+        if fresh_plan.plan_id != plan.plan_id or fingerprint != _plan_fingerprint(plan):
+            raise _state("plan", "plan_changed", "the plan changed; refresh before retrying")
+        if not isinstance(self._repository, ChannelMediaRetryRepository):
+            raise ConfigurationError(
+                "media retry is not available for this repository",
+                details={"field": "repository", "reason": "retry_unavailable"},
+            )
+        intent_id = hashlib.sha256(
+            f"{actor}\0channel.media.retry_failed\0{fresh_plan.plan_id}\0{key}".encode()
+        ).hexdigest()
+        request_fingerprint = hashlib.sha256(
+            f"{fresh_plan.plan_id}\0{fingerprint}\0{expected_retry_token}".encode()
+        ).hexdigest()
+        replay = self._repository.find_retry_replay(
+            actor=actor, idempotency_key=key, plan_id=fresh_plan.plan_id,
+            request_fingerprint=request_fingerprint,
+        )
+        if replay is not None:
+            return self.inspect(fresh_plan)
+        if fresh_plan.stale or fresh_plan.status is not ListingPlanStatus.DRAFT:
+            raise _state("plan", "plan_not_ready", "only a current draft plan can retry media")
+        self._preflight_uploader(channel_account_key=fresh_plan.channel_account_key)
+        selection = self._resolve_selection(fresh_plan)
+        self._check_selection_binding(fresh_plan, selection)
+        entries: list[ChannelMediaRetryEntry] = []
+        seen: set[tuple[str, str]] = set()
+        for asset in selection.assets:
+            key_pair = (selection.channel_account_key, asset.sha256)
+            if key_pair in seen:
+                continue
+            seen.add(key_pair)
+            record = self._read_content(channel_account_key=key_pair[0], sha256=key_pair[1])
+            if record is not None and not isinstance(record, ChannelMediaUploadRecord):
+                raise _state("repository", _REASON_DEPENDENCY_INVALID,
+                             "find_content must return an upload record or None")
+            entries.append(ChannelMediaRetryEntry(
+                channel_account_key=key_pair[0], media_id=asset.media_id,
+                sha256=key_pair[1], current=record,
+            ))
+        snapshot = tuple(entries)
+        statuses = [entry.current.status for entry in snapshot if entry.current is not None]
+        if UploadStatus.UNKNOWN in statuses or UploadStatus.PENDING in statuses:
+            raise _state("status", "retry_blocked_unknown_or_pending",
+                         "pending or unknown media attempts cannot be retried")
+        failed_entries = tuple(entry for entry in snapshot
+                               if entry.current is not None and entry.current.status is UploadStatus.FAILED)
+        if not failed_entries:
+            raise _state("status", "retry_no_failed", "there are no failed media uploads to retry")
+        current_token = media_retry_token(plan_fingerprint=fingerprint, entries=snapshot)
+        if current_token != expected_retry_token:
+            raise _state("retry_token", "retry_token_changed",
+                         "media or plan state changed; refresh before retrying")
+        new_ids = tuple(self._new_upload_id() for _ in failed_entries)
+        def guard(connection: object) -> None:
+            method = getattr(self._write_gate, "require_write_allowed_in_transaction", None)
+            method(context, "channel.media.retry_failed", connection)
+        claim = self._repository.begin_retry(
+            retry_intent_id=intent_id, actor=actor, idempotency_key=key,
+            request_fingerprint=request_fingerprint, plan_id=fresh_plan.plan_id,
+            source_revision_id=fresh_plan.source_revision_id,
+            plan_updated_at=fresh_plan.updated_at,
+            plan_fingerprint=fingerprint, expected_retry_token=expected_retry_token,
+            expected_entries=snapshot, new_upload_ids=new_ids, write_guard=guard,
+        )
+        if not isinstance(claim, ChannelMediaRetryClaim):
+            raise _state("repository", _REASON_DEPENDENCY_INVALID,
+                         "begin_retry must return a retry claim")
+        if not claim.replayed:
+            for entry, record in zip(failed_entries, claim.records, strict=True):
+                outcome = self._upload_once(
+                    channel_account_key=entry.channel_account_key,
+                    media_id=entry.media_id, sha256=entry.sha256,
+                )
+                self._settle_terminal(upload_id=record.upload_id, outcome=outcome)
+        return self.inspect(fresh_plan)
 
     # -- 单个 (账号, sha) 内容处理 ---------------------------------------------
 

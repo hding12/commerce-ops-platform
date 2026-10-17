@@ -534,6 +534,7 @@ def _build_media_preparation(
     clock_now: Callable[[], object],
     upload_id_factory: Callable[[object], str],
     mercado_transport: object | None,
+    plan_reader: object,
 ) -> object:
     """真实渠道图片准备链（resolver/repository/上传路由/上传器全部真实）。
 
@@ -628,6 +629,8 @@ def _build_media_preparation(
         uploader=upload_router,
         upload_id_factory=upload_id_factory,
         clock=clock_now,
+        plan_reader=plan_reader,
+        write_gate=runtime.maintenance_gate,
     )
 
 
@@ -859,6 +862,7 @@ def build_channel_api_services(
             clock_now=clock_now,
             upload_id_factory=factory,
             mercado_transport=mercado_transport,
+            plan_reader=query,
         )
 
         # ---- 确认 payload 整组 composer（复用同一 media_preparation） -------

@@ -43,11 +43,17 @@ import commerce_ops.application.channel as ch
 from commerce_ops.application.channel.media_preparation_service import (
     ChannelMediaPreparationService,
 )
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaRetryClaim, ChannelMediaRetryEntry,
+)
 from commerce_ops.application.contracts.errors import (
     ConfigurationError,
     ConflictError,
     InvalidArgumentError,
     InvalidStateError,
+)
+from commerce_ops.application.contracts import (
+    Capability, ExecutionContext, Role, Source, capabilities_for_role,
 )
 
 ACCOUNT = "ml-main-01"
@@ -463,6 +469,243 @@ class FakeUploadRepository:
         if self.find_content_drift:
             return object()
         return self._by_content.get((channel_account_key, sha256))
+
+
+class FakeRetryRepository(FakeUploadRepository):
+    """In-memory retry intent port used to exercise Application orchestration/replay."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.intents: dict[tuple[str, str, str], tuple[str, tuple[str, ...]]] = {}
+
+    def find_retry_replay(self, *, actor: str, idempotency_key: str, plan_id: str,
+                          request_fingerprint: str):
+        intent = self.intents.get((actor, idempotency_key, plan_id))
+        if intent is None:
+            return None
+        if intent[0] != request_fingerprint:
+            raise ConflictError("idempotency conflict", details={"reason": "idempotency_conflict"})
+        return ChannelMediaRetryClaim(
+            True, tuple(self._by_upload[item] for item in intent[1])
+        )
+
+    def begin_retry(self, *, retry_intent_id: str, actor: str, idempotency_key: str,
+                    request_fingerprint: str, plan_id: str, source_revision_id: str,
+                    plan_updated_at: dt.datetime, plan_fingerprint: str,
+                    expected_retry_token: str, expected_entries: tuple,
+                    new_upload_ids: tuple[str, ...], write_guard=None):
+        replay = self.find_retry_replay(
+            actor=actor, idempotency_key=idempotency_key, plan_id=plan_id,
+            request_fingerprint=request_fingerprint,
+        )
+        if replay is not None:
+            return replay
+        if write_guard is not None:
+            write_guard(object())
+        from commerce_ops.application.channel.media_preparation import media_retry_token
+        current = tuple(
+            ChannelMediaRetryEntry(
+                entry.channel_account_key, entry.media_id, entry.sha256,
+                self.get_by_content(entry.channel_account_key, entry.sha256),
+            ) for entry in expected_entries
+        )
+        if media_retry_token(plan_fingerprint=plan_fingerprint, entries=current) != expected_retry_token:
+            raise ConflictError("retry CAS", details={"reason": "retry_token_changed"})
+        failed = [entry for entry in current if entry.current is not None
+                  and entry.current.status is ch.UploadStatus.FAILED]
+        records = tuple(_upload_record(
+            media_id=entry.media_id, upload_id=upload_id,
+            account=entry.channel_account_key, sha256=entry.sha256,
+        ) for entry, upload_id in zip(failed, new_upload_ids, strict=True))
+        for record in records:
+            self._store(record)
+        self.intents[(actor, idempotency_key, plan_id)] = (
+            request_fingerprint, tuple(record.upload_id for record in records)
+        )
+        return ChannelMediaRetryClaim(False, records)
+
+
+class _RetryWriteGate:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def require_write_allowed(self, _context: ExecutionContext, operation: str) -> None:
+        self.calls.append(operation)
+
+    def require_write_allowed_in_transaction(self, _context: ExecutionContext,
+                                            operation: str, _connection: object) -> None:
+        self.calls.append(f"tx:{operation}")
+
+
+def _retry_context(key: str) -> ExecutionContext:
+    return ExecutionContext(
+        actor="publisher-test", source=Source.WEB,
+        capabilities=capabilities_for_role(Role.PUBLISHER), idempotency_key=key,
+    )
+
+
+def _retry_service(repo: FakeRetryRepository, uploader: FakeMediaUploader,
+                   plan: ch.ListingPlan, assets: list[ch.PlanMediaAssetRef]):
+    resolver = FakeSelectionResolver(selection_for(plan, assets))
+    clock = CountingClock()
+    serial = 0
+    def make_id(_at: dt.datetime) -> str:
+        nonlocal serial
+        serial += 1
+        return f"retry-upload-{serial}"
+    class Reader:
+        def get_plan(self, _context: ExecutionContext, plan_id: str):
+            assert plan_id == plan.plan_id
+            return plan
+    gate = _RetryWriteGate()
+    service = ChannelMediaPreparationService(
+        resolver=resolver, repository=repo, uploader=uploader,
+        upload_id_factory=make_id, clock=clock,
+        plan_reader=Reader(), write_gate=gate,
+    )
+    return service, gate
+
+
+def test_retry_failed_preserves_history_and_same_key_replay_never_uploads_again() -> None:
+    plan = make_plan("sku-a")
+    assets = single_sku_assets()
+    repo = FakeRetryRepository()
+    failed_asset, ready_asset = assets
+    old_failed = repo.seed_terminal(
+        upload_id="old-failed", account=ACCOUNT, media_id=failed_asset.media_id,
+        sha256=failed_asset.sha256, status=ch.UploadStatus.FAILED,
+        failure_kind=ch.UploadFailureKind.CHANNEL_ERROR,
+    )
+    repo.seed_terminal(
+        upload_id="existing-ready", account=ACCOUNT, media_id=ready_asset.media_id,
+        sha256=ready_asset.sha256, status=ch.UploadStatus.READY,
+        external_picture_id="PIC-existing",
+    )
+    uploader = FakeMediaUploader()
+    service, gate = _retry_service(repo, uploader, plan, assets)
+    initial = service.inspect(plan)
+    assert initial.retryable_failed == 1 and initial.retry_token is not None
+    context = _retry_context(f"media-retry-{initial.retry_token}")
+
+    done = service.retry_failed(context, plan, expected_retry_token=initial.retry_token)
+    assert done.overall_ready is True and done.retryable_failed == 0
+    assert len(uploader.calls) == 1
+    assert repo._by_upload[old_failed.upload_id] is old_failed
+    assert old_failed.status is ch.UploadStatus.FAILED
+    latest = repo.get_by_content(ACCOUNT, failed_asset.sha256)
+    assert latest is not None and latest.upload_id != old_failed.upload_id
+    assert latest.status is ch.UploadStatus.READY
+
+    # The same request replays against its durable intent even though current media is READY
+    # and the GET retry token has disappeared. A different token under that key conflicts.
+    replay = service.retry_failed(context, plan, expected_retry_token=initial.retry_token)
+    assert replay.overall_ready is True
+    assert len(uploader.calls) == 1
+    with pytest.raises(ConflictError) as exc:
+        service.retry_failed(context, plan, expected_retry_token="0" * 64)
+    assert exc.value.details["reason"] == "idempotency_conflict"
+    assert len(uploader.calls) == 1
+    assert gate.calls == [
+        "channel.media.retry_failed", "tx:channel.media.retry_failed",
+        "channel.media.retry_failed", "channel.media.retry_failed",
+    ]
+
+
+@pytest.mark.parametrize("second_status", [ch.UploadStatus.FAILED, ch.UploadStatus.UNKNOWN])
+def test_retry_batch_partial_outcomes_are_preserved_and_same_intent_never_resends(
+    second_status: ch.UploadStatus,
+) -> None:
+    plan = make_plan("sku-a")
+    assets = single_sku_assets()
+    repo = FakeRetryRepository()
+    previous = []
+    for index, asset in enumerate(assets):
+        previous.append(repo.seed_terminal(
+            upload_id=f"old-failed-{index}", account=ACCOUNT, media_id=asset.media_id,
+            sha256=asset.sha256, status=ch.UploadStatus.FAILED,
+            failure_kind=ch.UploadFailureKind.CHANNEL_ERROR,
+        ))
+    uploader = FakeMediaUploader()
+    uploader.for_sha(assets[0].sha256, ch.MediaUploadOutcome(
+        status=ch.UploadStatus.READY, external_picture_id="PIC-retried",
+    ))
+    if second_status is ch.UploadStatus.FAILED:
+        uploader.for_sha(assets[1].sha256, ch.MediaUploadOutcome(
+            status=second_status, failure_kind=ch.UploadFailureKind.REJECTED,
+        ))
+    else:
+        uploader.for_sha(assets[1].sha256, ch.MediaUploadOutcome(status=second_status))
+    service, _ = _retry_service(repo, uploader, plan, assets)
+    initial = service.inspect(plan)
+    assert initial.retryable_failed == 2 and initial.retry_token is not None
+    context = _retry_context(f"media-retry-{initial.retry_token}")
+
+    result = service.retry_failed(context, plan, expected_retry_token=initial.retry_token)
+    first_latest = repo.get_by_content(ACCOUNT, assets[0].sha256)
+    second_latest = repo.get_by_content(ACCOUNT, assets[1].sha256)
+    assert first_latest is not None and first_latest.status is ch.UploadStatus.READY
+    assert second_latest is not None and second_latest.status is second_status
+    assert result.ready == 1
+    assert result.failed == (1 if second_status is ch.UploadStatus.FAILED else 0)
+    assert result.unknown == (1 if second_status is ch.UploadStatus.UNKNOWN else 0)
+    assert len(uploader.calls) == 2
+    assert all(record.status is ch.UploadStatus.FAILED for record in previous)
+
+    replay = service.retry_failed(context, plan, expected_retry_token=initial.retry_token)
+    assert replay.ready == result.ready and replay.failed == result.failed and replay.unknown == result.unknown
+    assert len(uploader.calls) == 2
+
+
+@pytest.mark.parametrize("blocked", [ch.UploadStatus.PENDING, ch.UploadStatus.UNKNOWN])
+def test_retry_failed_never_retries_pending_or_unknown(blocked: ch.UploadStatus) -> None:
+    plan = make_plan("sku-a")
+    assets = single_sku_assets()
+    repo = FakeRetryRepository()
+    repo.seed_terminal(
+        upload_id="known-failed", account=ACCOUNT, media_id=assets[0].media_id,
+        sha256=assets[0].sha256, status=ch.UploadStatus.FAILED,
+        failure_kind=ch.UploadFailureKind.REJECTED,
+    )
+    if blocked is ch.UploadStatus.PENDING:
+        repo.seed_pending(upload_id="blocked", account=ACCOUNT,
+                          media_id=assets[1].media_id, sha256=assets[1].sha256)
+    else:
+        repo.seed_terminal(upload_id="blocked", account=ACCOUNT,
+                           media_id=assets[1].media_id, sha256=assets[1].sha256,
+                           status=blocked)
+    uploader = FakeMediaUploader()
+    service, _ = _retry_service(repo, uploader, plan, assets)
+    state = service.inspect(plan)
+    assert state.retry_token is None and state.retryable_failed == 0
+    with pytest.raises(InvalidStateError) as exc:
+        service.retry_failed(_retry_context("media-retry-" + "a" * 64), plan,
+                             expected_retry_token="a" * 64)
+    assert exc.value.details["reason"] == "retry_blocked_unknown_or_pending"
+    assert uploader.calls == []
+
+
+def test_retry_failed_re_reads_and_rejects_plan_change_before_media_or_upload() -> None:
+    from dataclasses import replace
+
+    plan = make_plan("sku-a")
+    changed = replace(plan, content=make_content(title="edited at same timestamp"))
+    repo = FakeRetryRepository()
+    uploader = FakeMediaUploader()
+    resolver = FakeSelectionResolver(selection_for(plan, single_sku_assets()))
+    class Reader:
+        def get_plan(self, _context: ExecutionContext, _plan_id: str):
+            return changed
+    gate = _RetryWriteGate()
+    service = ChannelMediaPreparationService(
+        resolver=resolver, repository=repo, uploader=uploader,
+        upload_id_factory=lambda _at: "retry-id", clock=lambda: t(12),
+        plan_reader=Reader(), write_gate=gate,
+    )
+    with pytest.raises(InvalidStateError) as exc:
+        service.retry_failed(_retry_context("media-retry-" + "a" * 64), plan,
+                             expected_retry_token="a" * 64)
+    assert exc.value.details["reason"] == "plan_changed"
+    assert resolver.calls == 0 and uploader.calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -1449,6 +1692,8 @@ def test_inspect_public_output_hides_failed_unknown_content_identity() -> None:
         "failed",
         "unknown",
         "overall_ready",
+        "retry_token",
+        "retryable_failed",
     }
     text = str(public)
     for item in assets:

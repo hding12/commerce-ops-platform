@@ -76,6 +76,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -505,6 +507,7 @@ class ChannelMediaUploadRecord:
         object.__setattr__(self, "created_at", created_at)
         object.__setattr__(self, "updated_at", updated_at)
 
+
     @property
     def is_terminal(self) -> bool:
         """是否终态（READY/FAILED/UNKNOWN；终态不可改写）。"""
@@ -630,6 +633,73 @@ class ChannelMediaUploadRecord:
 # ---------------------------------------------------------------------------
 # Uploader 结果与 Port（后续服务据此编排：claim → 锁外上传一次 → settle）
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelMediaRetryEntry:
+    """CAS snapshot for one selected unique media content during an explicit retry."""
+
+    channel_account_key: str
+    media_id: str
+    sha256: str
+    current: ChannelMediaUploadRecord | None
+
+    def __post_init__(self) -> None:
+        account = clean_identity_token(self.channel_account_key, field="channel_account_key")
+        media_id = clean_identity_token(self.media_id, field="media_id")
+        sha256 = clean_identity_token(self.sha256, field="sha256").lower()
+        if _SHA256_RE.fullmatch(sha256) is None:
+            raise _invalid("sha256", "invalid_sha256", "sha256 must be 64 lowercase hex characters")
+        current = self.current
+        if current is not None and not isinstance(current, ChannelMediaUploadRecord):
+            raise _invalid("current", "invalid_type", "current must be an upload record or None")
+        if current is not None and (
+            current.channel_account_key != account or current.media_id != media_id
+            or current.sha256 != sha256
+        ):
+            raise _invalid("current", "content_drift", "the retry snapshot does not match its media content")
+        object.__setattr__(self, "channel_account_key", account)
+        object.__setattr__(self, "media_id", media_id)
+        object.__setattr__(self, "sha256", sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelMediaRetryClaim:
+    """Atomic retry-intent claim; replayed claims must never trigger another upload."""
+
+    replayed: bool
+    records: tuple[ChannelMediaUploadRecord, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.replayed, bool) or not isinstance(self.records, tuple) or any(
+            not isinstance(record, ChannelMediaUploadRecord) for record in self.records
+        ):
+            raise _invalid("records", "invalid_type", "retry claim records are invalid")
+
+
+def media_retry_token(
+    *, plan_fingerprint: str, entries: tuple[ChannelMediaRetryEntry, ...]
+) -> str:
+    """Return the opaque CAS token over current plan and unique-media-attempt snapshot."""
+    if not isinstance(plan_fingerprint, str) or _SHA256_RE.fullmatch(plan_fingerprint) is None:
+        raise _invalid("plan_fingerprint", "invalid_fingerprint", "plan fingerprint must be SHA-256")
+    if not isinstance(entries, tuple) or any(not isinstance(entry, ChannelMediaRetryEntry) for entry in entries):
+        raise _invalid("entries", "invalid_type", "entries must be a tuple of retry entries")
+    payload = {
+        "plan_fingerprint": plan_fingerprint,
+        "media": [{
+            "channel_account_key": entry.channel_account_key,
+            "media_id": entry.media_id,
+            "sha256": entry.sha256,
+            "current": None if entry.current is None else {
+                "upload_id": entry.current.upload_id,
+                "status": entry.current.status.value,
+                "updated_at": to_iso8601(entry.current.updated_at),
+            },
+        } for entry in entries],
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -766,6 +836,35 @@ class ChannelMediaUploadRepository(Protocol):
         sha256: str,
     ) -> ChannelMediaUploadRecord | None:
         """按内容键读取任意状态记录（只读）；无记录 → None，存在 → 严格解码返回。"""
+
+
+@runtime_checkable
+class ChannelMediaRetryRepository(Protocol):
+    """Append-only explicit retry-intent/attempt transaction; UNKNOWN is never retryable."""
+
+    def find_retry_replay(
+        self, *, actor: str, idempotency_key: str, plan_id: str,
+        request_fingerprint: str,
+    ) -> ChannelMediaRetryClaim | None:
+        """Read an existing intent; same key with different request is a conflict."""
+
+    def begin_retry(
+        self,
+        *,
+        retry_intent_id: str,
+        actor: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        plan_id: str,
+        source_revision_id: str,
+        plan_updated_at: datetime,
+        plan_fingerprint: str,
+        expected_retry_token: str,
+        expected_entries: tuple[ChannelMediaRetryEntry, ...],
+        new_upload_ids: tuple[str, ...],
+        write_guard: Callable[[Any], None] | None = None,
+    ) -> ChannelMediaRetryClaim:
+        """Atomically replay/claim a fixed set of FAILED attempts and persist the audit intent."""
 
 
 @runtime_checkable
@@ -1041,6 +1140,8 @@ class ChannelMediaPreparationStatus:
     failed: int
     unknown: int
     mapping: ExternalPictureMapping | None = None
+    retry_token: str | None = None
+    retryable_failed: int = 0
 
     def __post_init__(self) -> None:
         plan_id = clean_identity_token(self.plan_id, field="plan_id")
@@ -1056,6 +1157,28 @@ class ChannelMediaPreparationStatus:
         ready = validate_nonnegative_int(self.ready, field="ready")
         failed = validate_nonnegative_int(self.failed, field="failed")
         unknown = validate_nonnegative_int(self.unknown, field="unknown")
+        retryable_failed = validate_nonnegative_int(
+            self.retryable_failed, field="retryable_failed"
+        )
+        retry_token = self.retry_token
+        if retryable_failed > failed or (retryable_failed and (pending or unknown)):
+            raise InvalidArgumentError(
+                "retryable failed count is inconsistent with media status",
+                details={"field": "retryable_failed", "reason": "count_mismatch"},
+            )
+        if retryable_failed == 0:
+            if retry_token is not None:
+                raise InvalidArgumentError(
+                    "a retry token requires retryable failed uploads",
+                    details={"field": "retry_token", "reason": "retry_token_without_failed"},
+                )
+        elif (
+            not isinstance(retry_token, str)
+            or _SHA256_RE.fullmatch(retry_token) is None
+        ):
+            raise _invalid(
+                "retry_token", "invalid_retry_token", "retry_token must be a lowercase SHA-256 token"
+            )
         mapping = self.mapping
         if mapping is not None and not isinstance(mapping, ExternalPictureMapping):
             raise _invalid(
@@ -1111,6 +1234,8 @@ class ChannelMediaPreparationStatus:
         object.__setattr__(self, "failed", failed)
         object.__setattr__(self, "unknown", unknown)
         object.__setattr__(self, "mapping", mapping)
+        object.__setattr__(self, "retry_token", retry_token)
+        object.__setattr__(self, "retryable_failed", retryable_failed)
 
     @property
     def overall_ready(self) -> bool:
@@ -1151,4 +1276,6 @@ class ChannelMediaPreparationStatus:
             "overall_ready": self.overall_ready,
         }
         result.update(self.counts)
+        result["retry_token"] = self.retry_token
+        result["retryable_failed"] = self.retryable_failed
         return result

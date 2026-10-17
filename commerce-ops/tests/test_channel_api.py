@@ -3217,7 +3217,7 @@ def test_success_payloads_contain_no_internal_identities_or_secrets() -> None:
 _MEDIA_PUBLIC_KEYS = {
     "plan_id", "source_revision_id", "channel_account_key",
     "total", "missing", "pending", "ready", "failed", "unknown",
-    "overall_ready",
+    "overall_ready", "retry_token", "retryable_failed",
 }
 
 
@@ -3229,6 +3229,8 @@ def _assert_media_public(block: Any, *, plan: dict[str, Any]) -> None:
     assert block["channel_account_key"] == plan["channel_account_key"]
     assert isinstance(block["total"], int)
     assert isinstance(block["overall_ready"], bool)
+    assert block["retry_token"] is None or isinstance(block["retry_token"], str)
+    assert isinstance(block["retryable_failed"], int)
     for key in ("missing", "pending", "ready", "failed", "unknown"):
         assert isinstance(block[key], int)
     body = json.dumps(block, ensure_ascii=False)

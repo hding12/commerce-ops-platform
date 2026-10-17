@@ -55,6 +55,8 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
+import json
 from collections.abc import Callable
 from datetime import datetime, timezone
 
@@ -64,6 +66,11 @@ from commerce_ops.application.channel import (
     UploadStatus,
     parse_upload_failure_kind,
     parse_upload_status,
+)
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaRetryClaim,
+    ChannelMediaRetryEntry,
+    media_retry_token,
 )
 from commerce_ops.application.contracts.dto import utc_now
 from commerce_ops.application.contracts.errors import (
@@ -126,6 +133,10 @@ _UPLOAD_COLUMNS = (
     "upload_id, channel_account_key, media_id, sha256, status,"
     " created_at, updated_at, external_picture_id, failure_kind"
 )
+_ATTEMPT_COLUMNS = (
+    "upload_id, channel_account_key, media_id, sha256, status,"
+    " created_at, updated_at, external_picture_id, failure_kind"
+)
 
 
 def _decode_row(row: sqlite3.Row) -> ChannelMediaUploadRecord:
@@ -150,6 +161,20 @@ def _decode_row(row: sqlite3.Row) -> ChannelMediaUploadRecord:
         )
     except Exception as exc:  # noqa: BLE001 - 读侧解码失败一律按损坏行 fail-closed
         raise _corrupt_record() from exc
+
+
+def _latest_row(conn: sqlite3.Connection, account: str, sha256: str) -> sqlite3.Row | None:
+    return conn.execute(
+        f"SELECT * FROM (SELECT {_UPLOAD_COLUMNS}, 1 AS attempt_no FROM {_UPLOADS_TABLE} "
+        "WHERE channel_account_key = ? AND sha256 = ? UNION ALL "
+        f"SELECT {_ATTEMPT_COLUMNS}, attempt_no FROM channel_media_upload_attempts "
+        "WHERE channel_account_key = ? AND sha256 = ?) ORDER BY attempt_no DESC LIMIT 1",
+        (account, sha256, account, sha256),
+    ).fetchone()
+
+
+def _decode_attempt_row(row: sqlite3.Row) -> ChannelMediaUploadRecord:
+    return _decode_row(row)
 
 
 def _validate_settle_target(
@@ -238,11 +263,7 @@ class SQLiteChannelMediaUploadRepository:
         try:
             _require_schema(conn)
             with self._database.transaction(conn):
-                row = conn.execute(
-                    f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
-                    " WHERE channel_account_key = ? AND sha256 = ?",
-                    (pending.channel_account_key, pending.sha256),
-                ).fetchone()
+                row = _latest_row(conn, pending.channel_account_key, pending.sha256)
                 if row is not None:
                     return self._claim_existing(_decode_row(row), pending)
                 try:
@@ -265,11 +286,7 @@ class SQLiteChannelMediaUploadRepository:
                     # 防御路径（IMMEDIATE 内不应触发）：PK 或 UNIQUE 冲突。先按
                     # 内容键重读——命中则按既有行语义处理；upload_id 被另一内容
                     # 行占用（纯调用方缺陷）→ 确定性稳定冲突，不解析 SQLite 正文。
-                    existing = conn.execute(
-                        f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
-                        " WHERE channel_account_key = ? AND sha256 = ?",
-                        (pending.channel_account_key, pending.sha256),
-                    ).fetchone()
+                    existing = _latest_row(conn, pending.channel_account_key, pending.sha256)
                     if existing is not None:
                         return self._claim_existing(_decode_row(existing), pending)
                     raise ConflictError(
@@ -325,10 +342,16 @@ class SQLiteChannelMediaUploadRepository:
             _require_schema(conn)
             with self._database.transaction(conn):
                 row = conn.execute(
-                    f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
-                    " WHERE upload_id = ?",
+                    f"SELECT {_ATTEMPT_COLUMNS} FROM channel_media_upload_attempts WHERE upload_id = ?",
                     (upload_id,),
                 ).fetchone()
+                table = "channel_media_upload_attempts"
+                if row is None:
+                    row = conn.execute(
+                        f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE} WHERE upload_id = ?",
+                        (upload_id,),
+                    ).fetchone()
+                    table = _UPLOADS_TABLE
                 if row is None:
                     raise _record_not_found()
                 record = _decode_row(row)
@@ -343,7 +366,7 @@ class SQLiteChannelMediaUploadRepository:
                     # 终态等内容重放：幂等零写入（不产生 UPDATE、不改写时间）。
                     return record
                 cursor = conn.execute(
-                    f"UPDATE {_UPLOADS_TABLE} SET status = ?,"
+                    f"UPDATE {table} SET status = ?,"
                     " external_picture_id = ?, failure_kind = ?, updated_at = ?"
                     " WHERE upload_id = ? AND status = 'pending'",
                     (
@@ -362,10 +385,14 @@ class SQLiteChannelMediaUploadRepository:
                     # CAS 失败防御路径（IMMEDIATE 串行化下不应触发）：同事务内
                     # 重读，仅对完全相等终态幂等返回，其余 fail-closed。
                     fresh_row = conn.execute(
-                        f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
-                        " WHERE upload_id = ?",
+                        f"SELECT {_ATTEMPT_COLUMNS} FROM channel_media_upload_attempts WHERE upload_id = ?",
                         (upload_id,),
                     ).fetchone()
+                    if fresh_row is None:
+                        fresh_row = conn.execute(
+                            f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE} WHERE upload_id = ?",
+                            (upload_id,),
+                        ).fetchone()
                     if fresh_row is None:
                         raise _record_not_found()
                     fresh = _decode_row(fresh_row)
@@ -400,11 +427,7 @@ class SQLiteChannelMediaUploadRepository:
         conn = self._database.connect()
         try:
             _require_schema(conn)
-            row = conn.execute(
-                f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
-                " WHERE channel_account_key = ? AND sha256 = ?",
-                (channel_account_key, sha256),
-            ).fetchone()
+            row = _latest_row(conn, channel_account_key, sha256)
             if row is None:
                 return None
             record = _decode_row(row)
@@ -433,14 +456,193 @@ class SQLiteChannelMediaUploadRepository:
         conn = self._database.connect()
         try:
             _require_schema(conn)
-            row = conn.execute(
-                f"SELECT {_UPLOAD_COLUMNS} FROM {_UPLOADS_TABLE}"
-                " WHERE channel_account_key = ? AND sha256 = ?",
-                (channel_account_key, sha256),
-            ).fetchone()
+            row = _latest_row(conn, channel_account_key, sha256)
             if row is None:
                 return None
             return _decode_row(row)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def begin_retry(
+        self, *, retry_intent_id: str, actor: str, idempotency_key: str,
+        request_fingerprint: str, plan_id: str, source_revision_id: str,
+        plan_updated_at: datetime, plan_fingerprint: str,
+        expected_retry_token: str, expected_entries: tuple[ChannelMediaRetryEntry, ...],
+        new_upload_ids: tuple[str, ...], write_guard: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> ChannelMediaRetryClaim:
+        """Atomically append one attempt for every expected FAILED content key."""
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                existing = conn.execute(
+                    "SELECT retry_intent_id, request_fingerprint FROM channel_media_retry_intents "
+                    "WHERE actor = ? AND idempotency_key = ? AND plan_id = ?",
+                    (actor, idempotency_key, plan_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["request_fingerprint"] != request_fingerprint:
+                        raise ConflictError(
+                            "the idempotency key was already used for another retry request",
+                            details={"field": "idempotency_key", "reason": "idempotency_conflict"},
+                        )
+                    rows = conn.execute(
+                        f"SELECT {_ATTEMPT_COLUMNS} FROM channel_media_upload_attempts "
+                        "WHERE retry_intent_id = ? ORDER BY attempt_no",
+                        (existing["retry_intent_id"],),
+                    ).fetchall()
+                    return ChannelMediaRetryClaim(
+                        replayed=True, records=tuple(_decode_attempt_row(row) for row in rows)
+                    )
+
+                # Decode and hash the full latest plan snapshot inside this same write lock.
+                # Comparing only updated_at is insufficient when two edits share a timestamp.
+                from .channel_repository import (
+                    _PLAN_IDENTITY_SELECT, _PLAN_SNAPSHOT_SELECT, _decode_plan_snapshot,
+                )
+                identity = conn.execute(_PLAN_IDENTITY_SELECT + " WHERE plan_id=?", (plan_id,)).fetchone()
+                latest_snapshot = conn.execute(
+                    _PLAN_SNAPSHOT_SELECT + " WHERE plan_id=? ORDER BY snapshot_seq DESC LIMIT 1",
+                    (plan_id,),
+                ).fetchone()
+                db_plan = (
+                    _decode_plan_snapshot(conn, identity, latest_snapshot)
+                    if identity is not None and latest_snapshot is not None else None
+                )
+                db_plan_fingerprint = None
+                if db_plan is not None:
+                    db_plan_fingerprint = hashlib.sha256(json.dumps(
+                        db_plan.to_public(), sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")).hexdigest()
+                if (db_plan is None or db_plan_fingerprint != plan_fingerprint
+                    or db_plan.source_revision_id != source_revision_id
+                    or db_plan.updated_at != plan_updated_at
+                    or db_plan.status.value != "draft" or db_plan.stale):
+                    raise ConflictError(
+                        "the plan changed before the media retry could be claimed",
+                        details={"field": "plan", "reason": "plan_changed"},
+                    )
+                actual_entries: list[ChannelMediaRetryEntry] = []
+                for entry in expected_entries:
+                    row = _latest_row(conn, entry.channel_account_key, entry.sha256)
+                    actual = _decode_row(row) if row is not None else None
+                    if actual is not None and actual.media_id != entry.media_id:
+                        raise ConflictError(
+                            "the selected media content changed before retry",
+                            details={"field": "media", "reason": "media_fingerprint_changed"},
+                        )
+                    actual_entries.append(ChannelMediaRetryEntry(
+                        channel_account_key=entry.channel_account_key,
+                        media_id=entry.media_id, sha256=entry.sha256, current=actual,
+                    ))
+                actual_snapshot = tuple(actual_entries)
+                actual_token = media_retry_token(
+                    plan_fingerprint=plan_fingerprint, entries=actual_snapshot
+                )
+                if actual_token != expected_retry_token:
+                    raise ConflictError(
+                        "the media attempt state changed before retry",
+                        details={"field": "retry_token", "reason": "retry_token_changed"},
+                    )
+                failed = [entry for entry in actual_snapshot
+                          if entry.current is not None and entry.current.status is UploadStatus.FAILED]
+                if not failed or any(entry.current is not None and entry.current.status in
+                                     (UploadStatus.PENDING, UploadStatus.UNKNOWN)
+                                     for entry in actual_snapshot):
+                    raise ConflictError(
+                        "pending or unknown media attempts cannot be retried",
+                        details={"field": "status", "reason": "retry_blocked_unknown_or_pending"},
+                    )
+                if len(new_upload_ids) != len(failed):
+                    raise ConflictError(
+                        "the retry attempt set does not match failed media",
+                        details={"field": "attempts", "reason": "retry_attempt_set_changed"},
+                    )
+                if write_guard is not None:
+                    write_guard(conn)
+                previous_ids = [entry.current.upload_id for entry in failed if entry.current is not None]
+                conn.execute(
+                    "INSERT INTO channel_media_retry_intents (retry_intent_id, actor, idempotency_key, "
+                    "request_fingerprint, plan_id, source_revision_id, plan_updated_at, plan_fingerprint, "
+                    "expected_retry_token, previous_upload_ids_json, new_upload_ids_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (retry_intent_id, actor, idempotency_key, request_fingerprint, plan_id,
+                     source_revision_id, encode_datetime(plan_updated_at), plan_fingerprint,
+                     expected_retry_token, json.dumps(previous_ids), json.dumps(list(new_upload_ids)),
+                     encode_datetime(self._clock())),
+                )
+                claimed: list[ChannelMediaUploadRecord] = []
+                for entry, upload_id in zip(failed, new_upload_ids, strict=True):
+                    parent = entry.current
+                    assert parent is not None
+                    if conn.execute(
+                        f"SELECT 1 FROM {_UPLOADS_TABLE} WHERE upload_id=? UNION ALL "
+                        "SELECT 1 FROM channel_media_upload_attempts WHERE upload_id=? LIMIT 1",
+                        (upload_id, upload_id),
+                    ).fetchone() is not None:
+                        raise ConflictError(
+                            "the upload id is already used by another media upload",
+                            details={"field": "upload_id", "reason": "upload_id_already_exists"},
+                        )
+                    max_attempt = conn.execute(
+                        "SELECT max(attempt_no) FROM (SELECT 1 AS attempt_no FROM channel_media_uploads "
+                        "WHERE channel_account_key=? AND sha256=? UNION ALL SELECT attempt_no "
+                        "FROM channel_media_upload_attempts WHERE channel_account_key=? AND sha256=?)",
+                        (parent.channel_account_key, parent.sha256, parent.channel_account_key, parent.sha256),
+                    ).fetchone()[0] or 1
+                    at = self._clock()
+                    pending = ChannelMediaUploadRecord(
+                        upload_id=upload_id, channel_account_key=parent.channel_account_key,
+                        media_id=parent.media_id, sha256=parent.sha256,
+                        status=UploadStatus.PENDING, created_at=at, updated_at=at,
+                    )
+                    conn.execute(
+                        "INSERT INTO channel_media_upload_attempts (upload_id, retry_intent_id, "
+                        "previous_upload_id, channel_account_key, media_id, sha256, attempt_no, status, "
+                        "created_at, updated_at, external_picture_id, failure_kind) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL)",
+                        (pending.upload_id, retry_intent_id, parent.upload_id,
+                         pending.channel_account_key, pending.media_id, pending.sha256,
+                         int(max_attempt) + 1, encode_datetime(at), encode_datetime(at)),
+                    )
+                    claimed.append(pending)
+                return ChannelMediaRetryClaim(replayed=False, records=tuple(claimed))
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def find_retry_replay(
+        self, *, actor: str, idempotency_key: str, plan_id: str,
+        request_fingerprint: str,
+    ) -> ChannelMediaRetryClaim | None:
+        """Idempotency lookup used before current state validation on a replay."""
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                "SELECT retry_intent_id, request_fingerprint FROM channel_media_retry_intents "
+                "WHERE actor=? AND idempotency_key=? AND plan_id=?",
+                (actor, idempotency_key, plan_id),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["request_fingerprint"] != request_fingerprint:
+                raise ConflictError(
+                    "the idempotency key was already used for another retry request",
+                    details={"field": "idempotency_key", "reason": "idempotency_conflict"},
+                )
+            records = conn.execute(
+                f"SELECT {_ATTEMPT_COLUMNS} FROM channel_media_upload_attempts "
+                "WHERE retry_intent_id=? ORDER BY attempt_no",
+                (row["retry_intent_id"],),
+            ).fetchall()
+            return ChannelMediaRetryClaim(
+                replayed=True, records=tuple(_decode_attempt_row(item) for item in records)
+            )
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

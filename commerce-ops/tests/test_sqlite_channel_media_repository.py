@@ -38,6 +38,8 @@ state / secrets / 日志。
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import sqlite3
 import threading
 
@@ -51,6 +53,9 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
     NotFoundError,
+)
+from commerce_ops.application.channel.media_preparation import (
+    ChannelMediaRetryEntry, media_retry_token,
 )
 from commerce_ops.infrastructure.sqlite import (
     SQLiteChannelMediaUploadRepository,
@@ -242,6 +247,215 @@ def test_claim_after_failed_or_unknown_blocks_automatic_retry(db_path) -> None:
         with pytest.raises(ConflictError) as exc:
             claim(repo, upload_id=f"upl-retry-{target.value}-{index}", sha256=sha256)
         assert exc.value.details["reason"] == "terminal_blocks_retry"
+
+
+def test_explicit_retry_appends_attempt_and_idempotently_replays_latest(db_path) -> None:
+    # Reuse the channel store's canonical FK graph and plan builders; all values are synthetic.
+    from test_channel_store_sqlite import build_env, green_validation, make_content, make_member, t as plan_time
+    import commerce_ops.application.channel as ch
+
+    db, store = build_env(db_path)
+    draft = ch.ListingPlan(
+        plan_id="retry-plan", channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01", product_key="pkey-1",
+        source_revision_id="rev-1", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(),
+        account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+        schema_version="mercado.publish.v1", hero_version_refs=("hero-v1",),
+        validation=green_validation(), created_by="alice", created_at=plan_time(2),
+    )
+    store.save_plan(draft)
+    repo = SQLiteChannelMediaUploadRepository(db, clock=lambda: t(20))
+    failed = repo.claim(upload_id="old-media", channel_account_key="ml-main-01",
+                        media_id="synthetic-media", sha256=_HEX64)
+    failed = repo.settle(upload_id=failed.upload_id, status=UploadStatus.FAILED,
+                         failure_kind=ch.UploadFailureKind.CHANNEL_ERROR)
+    entry = ChannelMediaRetryEntry("ml-main-01", "synthetic-media", _HEX64, failed)
+    fingerprint = hashlib.sha256(json.dumps(
+        draft.to_public(), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()).hexdigest()
+    token = media_retry_token(plan_fingerprint=fingerprint, entries=(entry,))
+    common = dict(
+        actor="publisher", idempotency_key="media-retry-" + token,
+        request_fingerprint=hashlib.sha256((draft.plan_id + fingerprint + token).encode()).hexdigest(),
+        plan_id=draft.plan_id, source_revision_id=draft.source_revision_id,
+        plan_updated_at=draft.updated_at, plan_fingerprint=fingerprint,
+        expected_retry_token=token, expected_entries=(entry,), write_guard=lambda _conn: None,
+    )
+    claim_result = repo.begin_retry(
+        retry_intent_id="retry-intent-1", new_upload_ids=("new-media",), **common,
+    )
+    assert claim_result.replayed is False
+    pending = claim_result.records[0]
+    assert pending.status is UploadStatus.PENDING
+    ready = repo.settle(upload_id=pending.upload_id, status=UploadStatus.READY,
+                        external_picture_id="PIC-synthetic")
+    assert ready.status is UploadStatus.READY
+    assert repo.find_content(channel_account_key="ml-main-01", sha256=_HEX64) == ready
+    # Root attempt is preserved unchanged; replay returns current attempt and never creates a fork.
+    connection = repo._database.connect()
+    try:
+        old_status = connection.execute(
+            "SELECT status FROM channel_media_uploads WHERE upload_id='old-media'"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert old_status == "failed"
+    replay = repo.begin_retry(
+        retry_intent_id="retry-intent-1", new_upload_ids=("must-not-be-used",), **common,
+    )
+    assert replay.replayed is True and replay.records == (ready,)
+    with pytest.raises(ConflictError) as exc:
+        repo.find_retry_replay(
+            actor="publisher", idempotency_key=common["idempotency_key"],
+            plan_id=draft.plan_id, request_fingerprint="0" * 64,
+        )
+    assert exc.value.details["reason"] == "idempotency_conflict"
+    assert db.schema_version() == 47
+
+
+def test_retry_repository_cas_hashes_full_plan_not_only_updated_at(db_path) -> None:
+    from dataclasses import replace
+    from test_channel_store_sqlite import build_env, green_validation, make_content, make_member, t as plan_time
+    import commerce_ops.application.channel as ch
+
+    db, store = build_env(db_path)
+    plan = ch.ListingPlan(
+        plan_id="retry-plan", channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01", product_key="pkey-1",
+        source_revision_id="rev-1", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(),
+        account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+        schema_version="mercado.publish.v1", hero_version_refs=("hero-v1",),
+        validation=green_validation(), created_by="alice", created_at=plan_time(2),
+    )
+    store.save_plan(plan)
+    repo = SQLiteChannelMediaUploadRepository(db, clock=lambda: t(20))
+    old = repo.claim(upload_id="old-media", channel_account_key="ml-main-01",
+                     media_id="synthetic-media", sha256=_HEX64)
+    old = repo.settle(upload_id=old.upload_id, status=UploadStatus.FAILED,
+                      failure_kind=ch.UploadFailureKind.REJECTED)
+    entry = ChannelMediaRetryEntry("ml-main-01", "synthetic-media", _HEX64, old)
+    fingerprint = hashlib.sha256(json.dumps(
+        plan.to_public(), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()).hexdigest()
+    token = media_retry_token(plan_fingerprint=fingerprint, entries=(entry,))
+    changed = replace(plan, content=make_content(title="changed, same clock"))
+    assert changed.updated_at == plan.updated_at
+    store.save_plan(changed, expected_status=ch.ListingPlanStatus.DRAFT)
+    with pytest.raises(ConflictError) as exc:
+        repo.begin_retry(
+            retry_intent_id="retry-intent-stale", actor="publisher",
+            idempotency_key="stale-plan", request_fingerprint="1" * 64,
+            plan_id=plan.plan_id, source_revision_id=plan.source_revision_id,
+            plan_updated_at=plan.updated_at, plan_fingerprint=fingerprint,
+            expected_retry_token=token, expected_entries=(entry,),
+            new_upload_ids=("new-media",), write_guard=lambda _conn: None,
+        )
+    assert exc.value.details["reason"] == "plan_changed"
+
+
+def _retry_fixture(db_path, media_count: int = 1):
+    """Create one synthetic draft and N immutable FAILED media roots for retry CAS tests."""
+    from test_channel_store_sqlite import build_env, green_validation, make_content, make_member, t as plan_time
+    import commerce_ops.application.channel as ch
+
+    db, store = build_env(db_path)
+    plan = ch.ListingPlan(
+        plan_id="retry-plan", channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key="ml-main-01", product_key="pkey-1",
+        source_revision_id="rev-1", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(make_member(),), content=make_content(),
+        account_config_snapshot={"listing_type_id": "gold_pro"},
+        adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+        schema_version="mercado.publish.v1", hero_version_refs=("hero-v1",),
+        validation=green_validation(), created_by="alice", created_at=plan_time(2),
+    )
+    store.save_plan(plan)
+    repo = SQLiteChannelMediaUploadRepository(db, clock=lambda: t(20))
+    entries = []
+    for index in range(media_count):
+        sha = _HEX64 if index == 0 else _HEX64_OTHER
+        media_id = f"synthetic-media-{index}"
+        root = repo.claim(upload_id=f"old-media-{index}", channel_account_key="ml-main-01",
+                          media_id=media_id, sha256=sha)
+        root = repo.settle(upload_id=root.upload_id, status=UploadStatus.FAILED,
+                           failure_kind=ch.UploadFailureKind.CHANNEL_ERROR)
+        entries.append(ChannelMediaRetryEntry("ml-main-01", media_id, sha, root))
+    fingerprint = hashlib.sha256(json.dumps(
+        plan.to_public(), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()).hexdigest()
+    entries = tuple(entries)
+    token = media_retry_token(plan_fingerprint=fingerprint, entries=entries)
+    common = dict(
+        request_fingerprint=hashlib.sha256((plan.plan_id + fingerprint + token).encode()).hexdigest(),
+        plan_id=plan.plan_id, source_revision_id=plan.source_revision_id,
+        plan_updated_at=plan.updated_at, plan_fingerprint=fingerprint,
+        expected_retry_token=token, expected_entries=entries,
+    )
+    return db, repo, plan, entries, token, common
+
+
+def test_retry_repository_concurrent_different_intents_make_one_claim(db_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _db, repo, _plan, _entries, token, common = _retry_fixture(db_path)
+    rendezvous = Barrier(2)
+
+    def retry(index: int):
+        rendezvous.wait(timeout=5)
+        try:
+            return repo.begin_retry(
+                retry_intent_id=f"intent-concurrent-{index}", actor=f"publisher-{index}",
+                idempotency_key=f"key-{index}-{token}", new_upload_ids=(f"new-{index}",),
+                write_guard=lambda _conn: None, **common,
+            )
+        except ConflictError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(retry, (1, 2)))
+    claims = [result for result in results if not isinstance(result, ConflictError)]
+    conflicts = [result for result in results if isinstance(result, ConflictError)]
+    assert len(claims) == len(conflicts) == 1
+    assert conflicts[0].details["reason"] == "retry_token_changed"
+    assert len(claims[0].records) == 1 and claims[0].records[0].status is UploadStatus.PENDING
+    assert repo.find_content(channel_account_key="ml-main-01", sha256=_HEX64) == claims[0].records[0]
+    connection = repo._database.connect()
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM channel_media_retry_intents").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM channel_media_upload_attempts").fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT status FROM channel_media_uploads WHERE upload_id='old-media-0'"
+        ).fetchone()[0] == "failed"
+    finally:
+        connection.close()
+
+
+def test_retry_repository_transactional_gate_failure_writes_no_intent_or_attempt(db_path) -> None:
+    _db, repo, _plan, _entries, _token, common = _retry_fixture(db_path)
+
+    def reject_inside_transaction(_connection):
+        raise ConflictError("writes disabled", details={"reason": "writes_disabled"})
+
+    with pytest.raises(ConflictError) as exc:
+        repo.begin_retry(
+            retry_intent_id="intent-gated", actor="publisher", idempotency_key="key-gated",
+            new_upload_ids=("new-gated",), write_guard=reject_inside_transaction, **common,
+        )
+    assert exc.value.details["reason"] == "writes_disabled"
+    connection = repo._database.connect()
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM channel_media_retry_intents").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM channel_media_upload_attempts").fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT status FROM channel_media_uploads WHERE upload_id='old-media-0'"
+        ).fetchone()[0] == "failed"
+    finally:
+        connection.close()
 
 
 def test_claim_invalid_input_fails_closed_without_rows(db_path) -> None:

@@ -1210,6 +1210,8 @@ def test_preparation_status_all_ready_carries_full_mapping() -> None:
         "failed",
         "unknown",
         "overall_ready",
+        "retry_token",
+        "retryable_failed",
     }
     assert all(isinstance(public[name], int) for name in ("total", "missing", "ready"))
 
