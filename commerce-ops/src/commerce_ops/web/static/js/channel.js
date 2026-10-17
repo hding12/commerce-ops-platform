@@ -10539,7 +10539,7 @@ async function initPlanPage() {
           continue;
         }
         if (["failed", "interrupted"].includes(status.status)) {
-          const rawCode = status.error?.reason || status.error?.code || status.status;
+          const rawCode = status.error?.code || status.error?.reason || status.status;
           const code = typeof rawCode === "string" && /^[A-Za-z0-9_.-]{1,80}$/.test(rawCode) ? rawCode : "状态未知";
           const message = `属性辅助任务${status.status === "interrupted" ? "已中断" : "失败"}（${code}）；当前填写内容已保留，可手动重新分析。`;
           updateOptionalAttributeTask(currentTask, { status: status.status, error: message });
