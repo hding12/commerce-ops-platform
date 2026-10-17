@@ -515,6 +515,8 @@ export const SNAPSHOT_VALUE_LABEL = Object.freeze({
   stock_visible_skus: "库存可见 SKU 数",
   stock_units: "库存数量回读",
   stock_visible: "库存可见状态",
+  stock_query_status: "库存查询状态",
+  stock_query_error_code: "库存查询错误码",
   price_clp: "渠道售价 (CLP)",
   available_units: "渠道可售数量",
   title: "渠道标题",
@@ -3392,6 +3394,7 @@ function renderSnapshot(host, snapshot, { stale = false } = {}) {
     host.append(el("p", { class: "state-line muted", text: stale ? "历史快照无观测值。" : "观测快照无可用值。" }));
     return;
   }
+  if (snapshot.values.stock_query_status === "unavailable") host.append(el("p", { class: "hint", text: "库存暂无法查询；商品与审核状态已读取成功。库存未知不代表 0 件。" }));
   const entries = Object.entries(snapshot.values).filter(([key]) => !key.startsWith("moderation."));
   const parisReadback = ["variant_approval", "media_slots", "stock_skus", "stock_visible_skus", "stock_units", "stock_visible"]
     .some((key) => Object.prototype.hasOwnProperty.call(snapshot.values, key));

@@ -8,6 +8,7 @@ if (root) {
   const results = root.querySelector("[data-channel-results]");
   const channelNames = { mercado_libre: "美客多", paris: "Paris" };
   const statusNames = {
+    pending: "待审核／处理中", approved: "审核通过", rejected: "审核未通过", enabled: "已启用", disabled: "未启用", locked: "已锁定",
     active: "在线", paused: "暂停", closed: "已关闭", under_review: "审核中",
     inactive: "未激活", not_yet_active: "尚未激活", stopped: "已停止", deleted: "已删除",
   };
@@ -447,6 +448,11 @@ if (root) {
     else if (query.query_status === "succeeded") queryState.textContent = "实时查询响应异常；没有可用历史快照。";
     else queryState.textContent = query.snapshot_is_stale ? `实时查询失败 · 以下为历史快照（${formatTime(query.snapshot?.observed_at)}），不代表当前渠道状态` : "实时查询失败 · 没有可用历史快照";
     content.append(queryState);
+    if (isFresh && values.stock_query_status === "unavailable") {
+      const stockNotice = document.createElement("p"); stockNotice.className = "hint";
+      stockNotice.textContent = "库存暂无法查询；商品与审核状态已读取成功。库存未知不代表 0 件。";
+      content.append(stockNotice);
+    }
     const link = makeLink(valueOf(values, ["permalink", "url", "permalink_url"]), listing.channel); if (link) head.append(link);
     const summary = document.createElement("div"); summary.className = "product-channel-summary";
     if (!(listing.members || []).length) {
