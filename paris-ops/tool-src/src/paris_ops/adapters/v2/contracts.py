@@ -721,8 +721,12 @@ class ParisPricingOptionsResult:
     stores: tuple[ParisPricingOption, ...]
     price_types: tuple[ParisPricingOption, ...]
     retrieved_at: datetime | None = None
+    category_id: str | None = None
+    eligible_channel_ids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if (self.category_id is None) != (self.eligible_channel_ids is None):
+            raise _invalid("eligible_channel_ids", "incomplete_category_result", "category eligibility fields must be present together")
         for field_name in ("stores", "price_types"):
             values = getattr(self, field_name)
             if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
@@ -733,10 +737,25 @@ class ParisPricingOptionsResult:
             if len({item.id for item in values}) != len(values):
                 raise _invalid(field_name, "duplicate_id", f"{field_name} ids must be unique")
             object.__setattr__(self, field_name, values)
+        if self.category_id is not None:
+            object.__setattr__(self, "category_id", clean_identity_token(self.category_id, field="category_id"))
+        if self.eligible_channel_ids is not None:
+            values = self.eligible_channel_ids
+            if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+                raise _invalid("eligible_channel_ids", "invalid_type", "eligible_channel_ids must be a sequence")
+            cleaned = tuple(clean_identity_token(value, field="eligible_channel_id") for value in values)
+            if len(set(cleaned)) != len(cleaned):
+                raise _invalid("eligible_channel_ids", "duplicate_id", "eligible_channel_ids must be unique")
+            object.__setattr__(self, "eligible_channel_ids", cleaned)
         object.__setattr__(self, "retrieved_at", ensure_aware_datetime(self.retrieved_at, field="retrieved_at") if self.retrieved_at is not None else utc_now())
 
     def to_public(self) -> dict[str, Any]:
-        return {"stores": [item.to_public() for item in self.stores], "price_types": [item.to_public() for item in self.price_types], "retrieved_at": to_iso8601(self.retrieved_at)}
+        result = {"stores": [item.to_public() for item in self.stores], "price_types": [item.to_public() for item in self.price_types], "retrieved_at": to_iso8601(self.retrieved_at)}
+        if self.category_id is not None:
+            result["category_id"] = self.category_id
+        if self.eligible_channel_ids is not None:
+            result["eligible_channel_ids"] = list(self.eligible_channel_ids)
+        return result
 
 
 @dataclass(frozen=True, slots=True)

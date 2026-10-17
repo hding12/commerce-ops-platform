@@ -376,8 +376,10 @@ class ParisAccountRouter:
     def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> AttributeSchemaResult:
         return self._execute("get_variant_attribute_schema", account, family_id)
 
-    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
-        return self._execute("get_pricing_options", account)
+    def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
+        if category_id is None:
+            return self._execute("get_pricing_options", account)
+        return self._execute("get_pricing_options", account, category_id)
 
     def preflight(self, account: ChannelAccount, plan: ListingPlan) -> PreflightResult:
         return self._execute("preflight", account, plan)

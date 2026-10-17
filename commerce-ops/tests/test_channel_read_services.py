@@ -1330,8 +1330,9 @@ class FakeParisCatalogAdapter(FakeReadAdapter):
     def get_variant_attribute_schema(self, account, family_id):
         return self._ok("get_variant_attribute_schema", (account, family_id))
 
-    def get_pricing_options(self, account):
-        return self._ok("get_pricing_options", (account,))
+    def get_pricing_options(self, account, category_id=None):
+        args = (account,) if category_id is None else (account, category_id)
+        return self._ok("get_pricing_options", args)
 
 
 def paris_catalog_fixture():
@@ -1364,6 +1365,34 @@ def test_paris_catalog_reads_use_account_and_never_write(method):
         }
     assert len(adapter.calls) == 1
     assert adapter.calls[0][1] == args
+
+
+def test_paris_pricing_category_read_requires_matching_category_and_explicit_eligibility():
+    service, adapter, docs = paris_catalog_fixture()
+    account = make_account(Channel.PARIS, "paris-test")
+    category_id = "leaf-test"
+    docs["get_pricing_options"].update({
+        "category_id": category_id,
+        "eligible_channel_ids": ["channel-test"],
+    })
+
+    result = service.pricing_options(account, category_id)
+
+    assert result.category_id == category_id
+    assert result.eligible_channel_ids == ("channel-test",)
+    assert adapter.calls[0][1] == (account, category_id)
+    assert result.to_public()["eligible_channel_ids"] == ["channel-test"]
+
+    docs["get_pricing_options"]["category_id"] = "different-leaf"
+    with pytest.raises(InvalidStateError):
+        service.pricing_options(account, category_id)
+
+
+def test_paris_pricing_category_read_missing_eligibility_fails_closed():
+    service, adapter, docs = paris_catalog_fixture()
+    with pytest.raises(InvalidStateError):
+        service.pricing_options(make_account(Channel.PARIS, "paris-test"), "leaf-test")
+    assert len(adapter.calls) == 1
 
 
 @pytest.mark.parametrize("method", ["category_tree", "variant_attribute_schema", "pricing_options"])
@@ -1420,3 +1449,41 @@ def test_paris_catalog_api_uses_shared_gates_and_real_read_service(operation):
     account = make_account()
     with pytest.raises(InvalidArgumentError):
         run(ctx)
+
+
+def test_paris_pricing_api_passes_optional_category_and_rejects_identity_drift():
+    import json
+    from types import SimpleNamespace
+    from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+    from commerce_ops.application.contracts.errors import NotFoundError
+    from commerce_ops.web.api.channel import _execute_paris_pricing_options
+
+    account = make_account(Channel.PARIS, "paris-test")
+    calls = []
+    query = SimpleNamespace(get_account=lambda ctx, key: account)
+
+    class Catalog:
+        def __init__(self, result_category="leaf-test", eligible=("channel-test",)):
+            self.result_category = result_category
+            self.eligible = eligible
+
+        def pricing_options(self, account_arg, category_arg):
+            calls.append((account_arg, category_arg))
+            return SimpleNamespace(
+                category_id=self.result_category,
+                eligible_channel_ids=self.eligible,
+                to_public=lambda: {"category_id": self.result_category,
+                                  "eligible_channel_ids": list(self.eligible)},
+            )
+
+    ctx = ExecutionContext(actor="viewer", source=Source.WEB,
+                           capabilities=frozenset({Capability.READ, Capability.CHANNEL_SYNC}))
+    response = _execute_paris_pricing_options(
+        query, Catalog(), channel_account_key="paris-test", category_id="leaf-test", ctx=ctx,
+    )
+    assert json.loads(response.body)["data"]["eligible_channel_ids"] == ["channel-test"]
+    assert calls == [(account, "leaf-test")]
+    with pytest.raises(NotFoundError):
+        _execute_paris_pricing_options(
+            query, Catalog(), channel_account_key="paris-test", category_id="leaf-test?x=1", ctx=ctx,
+        )

@@ -342,13 +342,23 @@ class ChannelReadServices:
         相同（每次恰调用一次 Adapter，失败转稳定 ``CommerceOpsError``）。"""
         return self.get_attribute_schema(account, category_id)
 
-    def pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+    def pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
         """按账号读取官方价格类型和店铺价格标识。"""
-        result = self._paris_catalog_read(account, None, "get_pricing_options")
+        if category_id is None:
+            result = self._paris_catalog_read(account, None, "get_pricing_options")
+        else:
+            result = self._paris_catalog_read(account, None, "get_pricing_options", category_id)
         if not isinstance(result, ParisPricingOptionsResult):
             raise InvalidStateError(
                 "channel pricing query returned an invalid result",
                 details={"field": "paris_pricing", "reason": "invalid_result"},
+            )
+        if category_id is not None and (
+            result.category_id != category_id or result.eligible_channel_ids is None
+        ):
+            raise InvalidStateError(
+                "channel category eligibility could not be verified",
+                details={"field": "eligible_channel_ids", "reason": "invalid_result"},
             )
         return result
 
@@ -376,7 +386,7 @@ class ChannelReadServices:
             )
         return result
 
-    def _paris_catalog_read(self, account: ChannelAccount, family_id: str | None, method_name: str):
+    def _paris_catalog_read(self, account: ChannelAccount, family_id: str | None, method_name: str, *args: object):
         if account.channel is not Channel.PARIS:
             raise ConfigurationError(
                 "the selected channel does not expose Paris classification",
@@ -389,7 +399,9 @@ class ChannelReadServices:
                 details={"field": "category", "reason": "unsupported"},
             )
         try:
-            return method(account) if family_id is None else method(account, family_id)
+            if family_id is None:
+                return method(account, *args)
+            return method(account, family_id, *args)
         except ChannelBridgeError as exc:
             raise _catalog_error(exc.channel_error) from exc
         except ChannelBridgeTransportError as exc:

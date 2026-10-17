@@ -230,6 +230,8 @@ def _rebuild_paris_pricing_options_result(doc: Mapping[str, Any]) -> ParisPricin
         stores=options("stores"),
         price_types=options("price_types"),
         retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
+        category_id=doc.get("category_id"),
+        eligible_channel_ids=doc.get("eligible_channel_ids"),
     )
 
 
@@ -583,11 +585,13 @@ class ChannelAdapterBridge:
             raise _invalid("channel adapter does not implement variant attribute schema query", field="adapter", reason="missing_method")
         return self._run("get_variant_attribute_schema", account, family_id)
 
-    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+    def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
         method = getattr(self._adapter, "get_pricing_options", None)
         if not callable(method):
             raise _invalid("channel adapter does not implement pricing options query", field="adapter", reason="missing_method")
-        return self._run("get_pricing_options", account)
+        if category_id is None:
+            return self._run("get_pricing_options", account)
+        return self._run("get_pricing_options", account, category_id)
 
     def get_size_grid_schema(self, account: ChannelAccount, category_id: str, gender: str | None = None, grid_id: str | None = None) -> SizeGridResult:
         method = getattr(self._adapter, "get_size_grid_schema", None)

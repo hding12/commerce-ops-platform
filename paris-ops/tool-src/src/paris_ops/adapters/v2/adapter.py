@@ -932,9 +932,17 @@ class ParisV2Adapter:
             value_max_length=item.get("value_max_length"),
         )
 
-    def get_pricing_options(self, account: ChannelAccount) -> ParisPricingOptionsResult:
+    def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
         """Read the official store-price and price-type choices used by new Paris plans."""
         self._guard_identity(account)
+        if category_id is not None:
+            # Category eligibility must come from the verified Seller Center source;
+            # the public pricing endpoints below only describe price identities.
+            raise _raise_channel(
+                kind=ChannelFailureKind.LISTING,
+                message="Paris category channel eligibility could not be verified",
+                code="category_channel_eligibility_unavailable",
+            )
         stores_result = self._call(lambda: self._public().get_store_prices(), method="GET", path="/v2/store-prices")
         self._channel_failure(stores_result, not_found_allowed=False)
         prices_result = self._call(lambda: self._public().get_price_types(), method="GET", path="/v2/price-types")
@@ -1063,10 +1071,22 @@ class ParisV2Adapter:
             if classification is None or pricing is None:
                 items.append(PreflightItemResult(ok=False, check="category_schema", message="Paris classification and pricing are required for a v2 plan"))
             if pricing is not None:
-                options = self.get_pricing_options(account)
+                options = (
+                    self.get_pricing_options(account, leaf_category_id)
+                    if leaf_category_id is not None
+                    else self.get_pricing_options(account)
+                )
                 store_id = getattr(pricing, "store_price_id", None)
                 price_type_id = getattr(pricing, "price_type_id", None)
                 additional = tuple(getattr(pricing, "additional_store_price_ids", ()) or ())
+                if leaf_category_id is not None and (
+                    options.category_id != leaf_category_id or options.eligible_channel_ids is None
+                ):
+                    raise _raise_channel(
+                        kind=ChannelFailureKind.LISTING,
+                        message="Paris category channel eligibility could not be verified",
+                        code="invalid_category_channel_eligibility",
+                    )
                 official_store_ids = {item.id for item in options.stores}
                 selected_store_ids = (store_id, *additional)
                 valid_pricing = (
@@ -1074,6 +1094,33 @@ class ParisV2Adapter:
                     and all(item in official_store_ids for item in selected_store_ids)
                     and price_type_id in {item.id for item in options.price_types}
                 )
+                stores_by_id = {item.id: item for item in options.stores}
+                eligibility_ok = True
+                eligibility_message = None
+                if leaf_category_id is not None:
+                    eligible_channels = set(options.eligible_channel_ids or ())
+                    unmapped_stores = [
+                        stores_by_id[item] for item in selected_store_ids
+                        if item in stores_by_id and stores_by_id[item].channel_id is None
+                    ]
+                    ineligible_stores = [
+                        stores_by_id[item] for item in selected_store_ids
+                        if item in stores_by_id
+                        and stores_by_id[item].channel_id is not None
+                        and stores_by_id[item].channel_id not in eligible_channels
+                    ]
+                    if unmapped_stores:
+                        eligibility_ok = False
+                        eligibility_message = "Paris channel eligibility could not be matched to selected store(s): " + ", ".join(
+                            f"{item.channel_name or item.name} (store price {item.id}; channel identity missing)"
+                            for item in unmapped_stores
+                        )
+                    elif ineligible_stores:
+                        eligibility_ok = False
+                        eligibility_message = f"Selected Paris store(s) are not eligible for category {leaf_category_id}: " + ", ".join(
+                            f"{item.channel_name or item.name} (channel {item.channel_id}; store price {item.id})"
+                            for item in ineligible_stores
+                        )
                 overrides = getattr(pricing, "price_overrides", {}) or {}
                 if valid_pricing and getattr(plan, "listing_mode", None) == "one_listing_with_variations":
                     members = tuple(getattr(plan, "members", ()) or ())
@@ -1092,6 +1139,12 @@ class ParisV2Adapter:
                     check="pricing_options",
                     message=None if valid_pricing else "Paris store pricing ids or per-listing prices are invalid",
                 ))
+                if leaf_category_id is not None:
+                    items.append(PreflightItemResult(
+                        ok=eligibility_ok,
+                        check="channel_eligibility",
+                        message=eligibility_message,
+                    ))
         return PreflightResult(items=tuple(items))
 
     # -- publish -----------------------------------------------------------

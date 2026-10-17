@@ -45,6 +45,8 @@ from paris_ops.adapters.v2.contracts import (
     CategoryAttribute,
     CategoryCandidate,
     CategorySearchResult,
+    CategoryTreeNode,
+    CategoryTreeResult,
     ChannelError,
     ChannelFailureKind,
     HTTP_HEADER_ALLOWLIST,
@@ -53,6 +55,8 @@ from paris_ops.adapters.v2.contracts import (
     ListingUpdateResult,
     PreflightItemResult,
     PreflightResult,
+    ParisPricingOption,
+    ParisPricingOptionsResult,
     SanitizedExchange,
     UncertainReason as ParisUncertainReason,
     sanitize_body,
@@ -76,6 +80,7 @@ from commerce_ops.application.channel.plans import (
     ListingContent,
     ListingPlan,
     PlanMember,
+    ParisClassification,
     ParisPricing,
 )
 
@@ -879,6 +884,125 @@ def test_preflight_rejects_different_variant_prices_for_one_store_listing():
 
     pricing_check = next(item for item in result.items if item.check == "pricing_options")
     assert pricing_check.ok is False
+
+
+@pytest.mark.parametrize("eligible,selected,expected,channel_id", [
+    (("channel-easy",), ("store-easy",), True, "channel-easy"),
+    ((), ("store-easy",), False, "channel-easy"),
+    (("channel-easy",), ("store-paris", "store-easy"), False, "channel-easy"),
+    (("channel-easy",), ("store-easy",), False, None),
+])
+def test_preflight_uses_category_eligible_channel_ids_for_each_selected_store(eligible, selected, expected, channel_id):
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "name": "Marca", "type": "text", "required": True},
+    ])))
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([])))
+    adapter = make_adapter(public)
+    adapter.get_category_tree = lambda account, family_id: CategoryTreeResult(
+        family_id=family_id,
+        categories=(CategoryTreeNode(category_id="leaf-selected", name="Leaf", is_selectable=True),),
+    )
+    requested_categories = []
+
+    def pricing_options(account, category_id=None):
+        requested_categories.append(category_id)
+        return ParisPricingOptionsResult(
+            stores=(
+                ParisPricingOption(id="store-paris", name="Paris", channel_id="channel-paris"),
+                ParisPricingOption(id="store-easy", name="Easy", channel_id=channel_id, channel_name="Easy"),
+            ),
+            price_types=(ParisPricingOption(id="type-base", name="Normal"),),
+            category_id=category_id,
+            eligible_channel_ids=eligible,
+        )
+
+    adapter.get_pricing_options = pricing_options
+    plan = make_plan()
+    pricing = ParisPricing(selected[0], "type-base", tuple(selected[1:]))
+    content = replace(
+        plan.content,
+        paris_classification=ParisClassification(FAMILY_ID, "leaf-selected"),
+        paris_pricing=pricing,
+    )
+    plan = replace(plan, schema_version=SCHEMA_PUBLISH_V2, content=content)
+
+    result = adapter.preflight(make_account(), plan)
+
+    pricing_check = next(item for item in result.items if item.check == "pricing_options")
+    eligibility_check = next(item for item in result.items if item.check == "channel_eligibility")
+    assert requested_categories == ["leaf-selected"]
+    assert pricing_check.ok is True
+    assert eligibility_check.ok is expected
+    if not expected:
+        assert "Easy" in eligibility_check.message or "Paris" in eligibility_check.message
+        if channel_id is not None:
+            assert f"channel {channel_id}" in eligibility_check.message or "Paris" in eligibility_check.message
+
+
+def test_preflight_rejects_category_eligibility_identity_mismatch_and_missing_channel_id():
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "name": "Marca", "type": "text", "required": True},
+    ])))
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([])))
+    adapter = make_adapter(public)
+    adapter.get_category_tree = lambda account, family_id: CategoryTreeResult(
+        family_id=family_id,
+        categories=(CategoryTreeNode(category_id="leaf-selected", name="Leaf", is_selectable=True),),
+    )
+    adapter.get_pricing_options = lambda account, category_id=None: ParisPricingOptionsResult(
+        stores=(ParisPricingOption(id="store-easy", name="Easy"),),
+        price_types=(ParisPricingOption(id="type-base", name="Normal"),),
+        category_id="wrong-leaf",
+        eligible_channel_ids=("channel-easy",),
+    )
+    plan = make_plan()
+    content = replace(
+        plan.content,
+        paris_classification=ParisClassification(FAMILY_ID, "leaf-selected"),
+        paris_pricing=ParisPricing("store-easy", "type-base"),
+    )
+    plan = replace(plan, schema_version=SCHEMA_PUBLISH_V2, content=content)
+
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        adapter.preflight(make_account(), plan)
+    assert excinfo.value.code == "invalid_category_channel_eligibility"
+
+
+def test_preflight_surfaces_store_with_missing_channel_mapping_as_eligibility_failure():
+    public = FakePublic()
+    public.enqueue("get_families", _ok({"results": [{"id": FAMILY_ID, "name": "Computacion"}]}))
+    public.enqueue("get_family_attributes", _ok(_attribute_page([
+        {"id": ATTR_MARCA, "name": "Marca", "type": "text", "required": True},
+    ])))
+    public.enqueue("get_variant_family_attributes", _ok(_attribute_page([])))
+    adapter = make_adapter(public)
+    adapter.get_category_tree = lambda account, family_id: CategoryTreeResult(
+        family_id=family_id,
+        categories=(CategoryTreeNode(category_id="leaf-selected", name="Leaf", is_selectable=True),),
+    )
+    adapter.get_pricing_options = lambda account, category_id=None: ParisPricingOptionsResult(
+        stores=(ParisPricingOption(id="store-easy", name="Easy"),),
+        price_types=(ParisPricingOption(id="type-base", name="Normal"),),
+        category_id=category_id,
+        eligible_channel_ids=("channel-easy",),
+    )
+    plan = make_plan()
+    content = replace(
+        plan.content,
+        paris_classification=ParisClassification(FAMILY_ID, "leaf-selected"),
+        paris_pricing=ParisPricing("store-easy", "type-base"),
+    )
+    plan = replace(plan, schema_version=SCHEMA_PUBLISH_V2, content=content)
+
+    result = adapter.preflight(make_account(), plan)
+
+    eligibility_check = next(item for item in result.items if item.check == "channel_eligibility")
+    assert eligibility_check.ok is False
+    assert "Easy (store price store-easy; channel identity missing)" in eligibility_check.message
 
 
 def test_preflight_unknown_category_fails_item_without_automatic_retry():

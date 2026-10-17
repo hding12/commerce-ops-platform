@@ -2224,6 +2224,7 @@ def _execute_paris_pricing_options(
     catalog_service: ChannelCatalogService,
     *,
     channel_account_key: str,
+    category_id: str | None = None,
     ctx: ExecutionContext,
 ) -> Response:
     _require_read(ctx)
@@ -2237,7 +2238,13 @@ def _execute_paris_pricing_options(
             "the Paris catalog service does not expose pricing options",
             details={"field": "pricing_options", "reason": "unsupported"},
         )
-    result = method(account)
+    cleaned_category = _require_category_id(category_id) if category_id is not None else None
+    result = method(account) if cleaned_category is None else method(account, cleaned_category)
+    if cleaned_category is not None and (
+        getattr(result, "category_id", None) != cleaned_category
+        or getattr(result, "eligible_channel_ids", None) is None
+    ):
+        raise _invalid_state()
     to_public = getattr(result, "to_public", None)
     if not callable(to_public):
         raise _invalid_state()
@@ -3268,11 +3275,13 @@ def create_channel_router(
     @router.get(PARIS_PRICING_OPTIONS_PATH, name="channel:paris_pricing_options")
     def channel_paris_pricing_options(
         channel_account_key: str = Query(default=""),
+        category_id: str | None = Query(default=None, max_length=1000),
         ctx: ExecutionContext = Depends(web_execution_context),
     ) -> Response:
         return _execute_paris_pricing_options(
             query_service, catalog_service,
-            channel_account_key=_require_account_key(channel_account_key), ctx=ctx,
+            channel_account_key=_require_account_key(channel_account_key),
+            category_id=category_id, ctx=ctx,
         )
 
     @router.get(SIZE_GRIDS_PATH, name="channel:size_grids")
