@@ -17,12 +17,14 @@ Submission 是每次业务发布的持久实体：冻结最终渠道 payload 与
     blocked → queued                    （用户修复后显式「重新检查并执行」）
     sending → succeeded | failed | unknown
     unknown → reconciling               （只读对账，禁止自动重发）
+    failed → reconciling                （仅最新 SEND 歧义时开放，只读核对）
     reconciling → succeeded | failed | needs_review
 
 取消/删除边界（V2 13.4）：``draft`` 可**删除**（记录移除）；``confirmed``/
 ``queued``/``blocked`` 可**取消**（→ ``canceled``，保留历史并记录原因）；
 ``sending``（已触发渠道写）/``unknown``（须先对账）/``succeeded`` 不可取消。
-终止状态：``succeeded``/``failed``/``needs_review``/``canceled``（吸收）。
+最终状态：``succeeded``/``failed``/``needs_review``/``canceled``；``failed`` 仅在最新
+SEND 仍有歧义时允许进入只读对账，不改变原发送记录或重提资格。
 ``failed`` 后的显式「重新提交」生成**新** Submission（见
 ``operations.resubmit_submission``），旧记录保持终态。
 
@@ -133,6 +135,7 @@ _ALLOWED_TRANSITIONS: frozenset[tuple[SubmissionStatus, SubmissionStatus]] = fro
         (SubmissionStatus.SENDING, SubmissionStatus.FAILED),
         (SubmissionStatus.SENDING, SubmissionStatus.UNKNOWN),
         (SubmissionStatus.UNKNOWN, SubmissionStatus.RECONCILING),
+        (SubmissionStatus.FAILED, SubmissionStatus.RECONCILING),
         (SubmissionStatus.RECONCILING, SubmissionStatus.SUCCEEDED),
         (SubmissionStatus.RECONCILING, SubmissionStatus.FAILED),
         (SubmissionStatus.RECONCILING, SubmissionStatus.NEEDS_REVIEW),
@@ -143,7 +146,7 @@ _ALLOWED_TRANSITIONS: frozenset[tuple[SubmissionStatus, SubmissionStatus]] = fro
     }
 )
 
-# 终止状态（吸收）：进入后不再有合法迁移。
+# 最终结果状态；FAILED 可按上述窄条件进入只读对账。
 _TERMINAL_STATUSES: frozenset[SubmissionStatus] = frozenset(
     {
         SubmissionStatus.SUCCEEDED,
@@ -387,7 +390,7 @@ class Submission:
 
     @property
     def is_terminal(self) -> bool:
-        """是否已进入终止状态（succeeded/failed/needs_review/canceled）。"""
+        """是否已有最终业务结果（含允许歧义 FAILED 进入只读对账的情形）。"""
         return self.status in _TERMINAL_STATUSES
 
     @property
@@ -531,7 +534,12 @@ class Submission:
         return self._finalize(SubmissionStatus.UNKNOWN, attempt=attempt)
 
     def reconcile_start(self, *, at: datetime | None = None) -> Submission:
-        """``unknown`` → ``reconciling``：开始**只读**对账（不重发 payload）。"""
+        """UNKNOWN 或仍有歧义的 FAILED → RECONCILING；只读对账，不重发 payload。"""
+        if self.status is SubmissionStatus.FAILED and not has_ambiguous_latest_send_failure(self):
+            raise InvalidStateError(
+                "failed submission has no unresolved send outcome to reconcile",
+                details={"field": "status", "reason": "not_reconcilable"},
+            )
         at = at or utc_now()
         return self._advance(SubmissionStatus.RECONCILING, at=at, updates={})
 
@@ -686,3 +694,22 @@ class Submission:
             "canceled_by": self.canceled_by,
             "canceled_at": to_iso8601(self.canceled_at) if self.canceled_at else None,
         }
+
+
+def has_ambiguous_latest_send_failure(submission: Submission) -> bool:
+    """Return whether the latest SEND is a FAILED outcome without side-effect proof.
+
+    This is a local conservative policy for opening read-only reconciliation only.
+    It does not establish platform absence or authorize resubmission; reconciliation
+    evidence does not change the historical SEND.
+    """
+    latest_send = next(
+        (attempt for attempt in reversed(submission.attempts)
+         if attempt.kind is AttemptKind.SEND),
+        None,
+    )
+    return (
+        latest_send is not None
+        and latest_send.outcome is AttemptOutcome.FAILED
+        and (latest_send.error is None or not latest_send.error.no_remote_side_effect)
+    )

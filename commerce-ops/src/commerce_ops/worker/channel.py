@@ -1559,8 +1559,27 @@ class ChannelWorker:
             )
             self._finalize_reconcile_unknown(submission, job, at=at, note=decision.note)
             return
+        # Reconciliation evidence must bind to the same remote listing identity.
+        # A missing local ID (including an empty seller-SKU search) or a different
+        # returned ID cannot prove that the earlier send was absent.
+        if (
+            listing.external_listing_id is not None
+            and result.external_listing_id != listing.external_listing_id
+        ):
+            self._finalize_reconcile_unknown(
+                submission, job, at=at, note="channel status refers to a different listing identity"
+            )
+            return
         if not result.found:
-            # 渠道明确不存在目标 → 对账确认未生效（明确失败，可重提）。
+            if listing.external_listing_id is None:
+                self._finalize_reconcile_unknown(
+                    submission, job, at=at,
+                    note="absence could not be bound to a known external listing identity",
+                )
+                return
+            # The read result does not rewrite the earlier SEND attempt or grant
+            # resubmission eligibility. Only the existing read-only reconcile path
+            # records what this adapter observed.
             error = ChannelError(
                 kind=ChannelFailureKind.LISTING,
                 message=_reconcile_target_missing_message(),

@@ -2460,6 +2460,8 @@ def test_resubmit_only_from_failed_or_needs_review() -> None:
     (job,) = store.list_jobs_for_submission(original.submission_id)
     store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
     store.finalize_execution(submission=failed, job=store.get_job(job.job_id).fail(at=t(7)))
+    with pytest.raises(InvalidStateError):
+        command.reconcile_submission(publisher, submission_id=original.submission_id, at=t(8))
     action = command.resubmit_submission(publisher, submission_id=original.submission_id, at=t(9))
     renewed = action.submission
     assert renewed.submission_id != original.submission_id

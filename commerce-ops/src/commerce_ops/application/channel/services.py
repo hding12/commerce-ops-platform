@@ -121,6 +121,7 @@ from commerce_ops.application.channel.submissions import (
     Submission,
     SubmissionOperation,
     SubmissionStatus,
+    has_ambiguous_latest_send_failure,
 )
 
 
@@ -3108,15 +3109,20 @@ class ChannelCommandService:
                 "the submission does not exist",
                 details={"field": "submission_id", "reason": _REASON_NOT_FOUND},
             )
-        if submission.status is SubmissionStatus.UNKNOWN:
+        if submission.status is SubmissionStatus.UNKNOWN or (
+            submission.status is SubmissionStatus.FAILED
+            and has_ambiguous_latest_send_failure(submission)
+        ):
             reconciling = submission.reconcile_start(at=at)
-            self._store.save_submission(reconciling, expected_status=SubmissionStatus.UNKNOWN)
+            self._store.save_submission(
+                reconciling, expected_status=submission.status
+            )
             submission = reconciling
         elif submission.status is SubmissionStatus.RECONCILING:
             pass  # 幂等重放
         else:
             raise _state("submission", _REASON_SUBMISSION_NOT_RECONCILABLE,
-                         "reconcile requires a submission in UNKNOWN state")
+                         "reconcile requires UNKNOWN or a FAILED submission with an unresolved send")
         at = _resolve_at(at)
         jobs = self._ensure_open_job(context, submission, job_type=JOB_TYPE_RECONCILE, at=at)
         return SubmissionActionResult(submission=submission, jobs=jobs)

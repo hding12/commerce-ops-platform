@@ -7,7 +7,8 @@
   SUCCEEDED；不二次执行。
 - 确定性执行顺序与每 SKU 串行（库存不足的后序同 SKU 提交被门禁阻断）。
 - 更新（UPDATE）经 ``adapter.update`` 执行成功。
-- 对账：found → SUCCEEDED（外部 ID 回填 + 未知占用转确认）；not found → FAILED；
+- 对账：found → SUCCEEDED（外部 ID 回填 + 未知占用转确认）；未绑定身份的 not found →
+  NEEDS_REVIEW；
   UNKNOWN 后 Worker 不再自动重发。
 - 崩溃/重启恢复：对未确认发送 fail-safe 为 UNKNOWN（Attempt response_lost + 安全
   占用），不把不确定写重放；对账 Job 中断 → NEEDS_REVIEW。
@@ -35,6 +36,7 @@ from commerce_ops.application.channel.services import ChannelCommandService
 from commerce_ops.application.contracts import (
     Capability,
     ExecutionContext,
+    InvalidStateError,
     Role,
     Source,
     capabilities_for_role,
@@ -493,7 +495,7 @@ def test_worker_reconcile_found_confirms_and_backfills() -> None:
     assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
 
 
-def test_worker_reconcile_not_found_marks_failed() -> None:
+def test_worker_reconcile_unbound_not_found_requires_review() -> None:
     env = Harness(on_hand={"sku-1": 10},
                   adapter=AdapterHarness(on_status=ListingStatusResult(
                       found=False, external_listing_id="EXT-1", observed_at=t(9))))
@@ -502,12 +504,73 @@ def test_worker_reconcile_not_found_marks_failed() -> None:
     _make_unknown(env, submission, at_claim=6, at_final=7)
     env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
     env.worker.run_once()
-    failed = env.store.get_submission(submission.submission_id)
-    assert failed.status is ch.SubmissionStatus.FAILED
-    assert failed.attempts[-1].kind is ch.AttemptKind.RECONCILE
-    assert failed.attempts[-1].outcome is ch.AttemptOutcome.FAILED
-    # 未知占用保留（对账失败不自动释放），可人工重提：
+    unresolved = env.store.get_submission(submission.submission_id)
+    assert unresolved.status is ch.SubmissionStatus.NEEDS_REVIEW
+    assert unresolved.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    assert unresolved.attempts[-1].outcome is ch.AttemptOutcome.UNKNOWN
+    # 新发布没有已绑定外部 ID；空 seller-SKU 查询不能证明远端不存在。
     assert env.ledger.exposure("sku-1") == (0, 5)
+    with pytest.raises(InvalidStateError):
+        env.svc.resubmit_submission(_publisher_ctx(), submission_id=submission.submission_id, at=t(10))
+
+
+def test_failed_unproven_send_can_read_reconcile_but_not_resubmit() -> None:
+    env = Harness(on_hand={"sku-1": 10}, adapter=AdapterHarness(on_status=ListingStatusResult(
+        found=False, external_listing_id="EXT-1", observed_at=t(9)
+    )))
+    result = env.confirm(plan_id="plan-failed-reconcile")
+    submission = env.store.get_submission(result.submissions[0].submission_id)
+    listing = env.store.get_listing(submission.channel_account_key, submission.listing_key)
+    bound = listing.record_external_ids(
+        external_listing_id="EXT-1", external_variant_ids={}, recorded_at=t(5)
+    )
+    env.store.save_listing(bound)
+    sending = submission.send_started(at=t(6))
+    env.store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (job,) = env.store.list_jobs_for_submission(submission.submission_id)
+    env.store.save_job(job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    failed = sending.fail(ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.1",
+        submission_id=submission.submission_id,
+        sequence=1,
+        kind=ch.AttemptKind.SEND,
+        outcome=ch.AttemptOutcome.FAILED,
+        started_at=t(6),
+        finished_at=t(7),
+        exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(7)),
+        error=ch.ChannelError(
+            kind=ch.ChannelFailureKind.LISTING,
+            message="internal error",
+            code="internal_error",
+            no_remote_side_effect=False,
+        ),
+    ))
+    plan = env.store.get_plan(submission.plan_id)
+    env.store.finalize_execution(
+        submission=failed,
+        job=env.store.get_job(job.job_id).fail(at=t(7)),
+        occupancy_effects=build_occupancy_effects(
+            submission, plan, OccupancyEffectKind.MARK_UNKNOWN, bound
+        ),
+    )
+
+    action = env.svc.reconcile_submission(
+        _viewer_ctx(), submission_id=submission.submission_id, at=t(8)
+    )
+    assert action.submission.status is ch.SubmissionStatus.RECONCILING
+    assert env.worker.run_once() is True
+    reconciled = env.store.get_submission(submission.submission_id)
+    assert reconciled.status is ch.SubmissionStatus.FAILED
+    assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
+    assert reconciled.attempts[-1].outcome is ch.AttemptOutcome.FAILED
+    assert [call[0] for call in env.adapter.calls] == ["status"]
+
+    # Read-only status cannot retroactively prove the earlier SEND had no effect.
+    with pytest.raises(InvalidStateError):
+        env.svc.resubmit_submission(
+            _publisher_ctx(), submission_id=submission.submission_id, at=t(10)
+        )
+    assert len([call for call in env.adapter.calls if call[0] == "publish"]) == 0
 
 
 def test_worker_recovery_fails_safe_to_unknown_and_never_replays_write() -> None:
