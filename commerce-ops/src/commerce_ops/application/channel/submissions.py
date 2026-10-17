@@ -745,9 +745,63 @@ def _attempt_to_public(attempt: SubmissionAttempt) -> dict[str, Any]:
             ][:8]
         else:
             public["cause_codes"] = []
+        details = attempt.error.details
+        for key in ("validation_message",):
+            value = details.get(key)
+            if isinstance(value, str):
+                safe = _safe_diagnostic_text(value)
+                if safe:
+                    public[key] = safe
+        validation_fields = details.get("validation_fields")
+        if isinstance(validation_fields, (list, tuple)):
+            public["validation_fields"] = [
+                value for value in validation_fields
+                if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", value)
+            ][:8]
+        validation_errors = details.get("validation_errors")
+        if isinstance(validation_errors, (list, tuple)):
+            projected_errors: list[dict[str, str]] = []
+            for item in validation_errors[:8]:
+                if not isinstance(item, Mapping):
+                    continue
+                projected: dict[str, str] = {}
+                sku = item.get("sku_seller")
+                error_type = item.get("type")
+                message = item.get("message")
+                if "sku_seller" in item and not (
+                    isinstance(sku, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", sku)
+                ):
+                    continue
+                if "type" in item and not (
+                    isinstance(error_type, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", error_type)
+                ):
+                    continue
+                if isinstance(sku, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", sku):
+                    projected["sku_seller"] = sku
+                if isinstance(error_type, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", error_type):
+                    projected["type"] = error_type
+                if isinstance(message, str):
+                    safe = _safe_diagnostic_text(message)
+                    if safe:
+                        projected["message"] = safe
+                if projected:
+                    projected_errors.append(projected)
+            if projected_errors:
+                public["validation_errors"] = projected_errors
     elif attempt.uncertain_reason is not None:
         public["uncertain_reason"] = attempt.uncertain_reason.value
     return public
+
+
+def _safe_diagnostic_text(value: str) -> str | None:
+    """Return bounded error text after removing common credential forms."""
+    text = " ".join("".join(char if char >= " " and char != "\x7f" else " " for char in value).split())
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", text)
+    text = re.sub(r"(?i)([\"']?(?:token|secret|password|credential|api[_-]?key|authorization)[\"']?\s*:\s*[\"']?)[^\"'\s,;}]+([\"']?)", r"\1[redacted]\2", text)
+    text = re.sub(r"(?i)\b(token|secret|password|credential|api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
+    text = re.sub(r"https?://\S+", "[url]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", "[redacted]", text)
+    return text[:240] or None
 
 
 def has_ambiguous_latest_send_failure(submission: Submission) -> bool:

@@ -1235,6 +1235,36 @@ def test_submission_public_latest_attempt_contains_only_safe_cause_summary() -> 
     assert "raw_response" not in latest and "private response body" not in repr(latest)
 
 
+def test_submission_public_projects_sanitized_validation_diagnostics() -> None:
+    submission = make_submission().queue(at=t(5)).send_started(at=t(6))
+    error = ch.ChannelError(
+        kind=ch.ChannelFailureKind.SKU,
+        message="safe fixed message",
+        code="http_400",
+        details={
+            "http_status": 400,
+            "validation_message": 'Fallo; "api_key":"short-secret"',
+            "validation_fields": ["sellerSku", "invalid field", "attributes"],
+            "validation_errors": [
+                {"sku_seller": "SKU-1", "type": "ValidationError",
+                 "message": 'Campo no válido; "password":"hidden"'},
+                {"sku_seller": "bad sku", "type": "bad/type", "message": "omit"},
+            ],
+            "raw_response": "must not leak",
+        },
+    )
+    failed = submission.fail(make_attempt(submission, outcome=ch.AttemptOutcome.FAILED, error=error))
+    latest = failed.to_public()["latest_attempt"]
+    assert latest["validation_message"] == 'Fallo; "api_key":"[redacted]"'
+    assert latest["validation_fields"] == ["sellerSku", "attributes"]
+    assert latest["validation_errors"] == [{
+        "sku_seller": "SKU-1", "type": "ValidationError",
+        "message": 'Campo no válido; "password":"[redacted]"',
+    }]
+    assert "short-secret" not in repr(latest) and "hidden" not in repr(latest)
+    assert "must not leak" not in repr(latest)
+
+
 @pytest.mark.parametrize("http_status", [True, False, 99, 600, 422.0, "422", None])
 def test_submission_public_latest_attempt_omits_invalid_http_status(http_status: object) -> None:
     submission = make_submission().queue(at=t(5)).send_started(at=t(6))

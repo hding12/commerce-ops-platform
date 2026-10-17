@@ -1097,7 +1097,14 @@ def test_publish_http400_with_sku_errors_is_local_sku_failure():
     public = FakePublic()
     public.enqueue(
         "create_product",
-        _http(400, {"message": {"SKU-1": ["payload invalido"]}}, error="HTTP 400"),
+        _http(400, {
+            "message": {"SKU-1": ["payload invalido"]},
+            "errors": [
+                {"skuSeller": "PCS-TEST-PRODUCT-001", "type": "ProductValidationError",
+                 "message": 'Error; "api_key":"short-secret"'},
+                {"skuSeller": "SKU-1", "type": "VariantValidationError", "message": "Atributo inválido"},
+            ],
+        }, error="HTTP 400"),
     )
     with pytest.raises(ParisChannelFailure) as excinfo:
         make_adapter(public).publish(
@@ -1106,6 +1113,10 @@ def test_publish_http400_with_sku_errors_is_local_sku_failure():
     assert excinfo.value.kind is ChannelFailureKind.SKU
     assert excinfo.value.scope == "local"
     assert excinfo.value.details.get("http_status") == 400
+    validation_errors = excinfo.value.details.get("validation_errors")
+    assert any(item.get("sku_seller") == "PCS-TEST-PRODUCT-001" for item in validation_errors)
+    assert any(item.get("sku_seller") == "SKU-1" for item in validation_errors)
+    assert "short-secret" not in repr(excinfo.value.to_public())
 
 
 def test_publish_http401_maps_to_authentication():

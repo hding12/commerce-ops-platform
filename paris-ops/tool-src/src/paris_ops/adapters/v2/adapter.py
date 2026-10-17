@@ -316,6 +316,7 @@ class ParisV2Adapter:
         result: ApiResult,
         *,
         member_skus: Sequence[str] = (),
+        diagnostic_skus: Sequence[str] = (),
         not_found_allowed: bool = False,
     ) -> None:
         """把 ApiResult 明确失败确定性归一为 ``ChannelError``（可接受则返回 None）。
@@ -337,7 +338,7 @@ class ParisV2Adapter:
         # The public API documents structured validation errors for product
         # creation. Preserve only bounded, allow-listed identifiers; raw
         # messages may contain request or account data and are never echoed.
-        diagnostic = self._safe_validation_diagnostic(result, member_skus)
+        diagnostic = self._safe_validation_diagnostic(result, (*member_skus, *diagnostic_skus))
 
         if status_code in (401, 403):
             self._raise_kind(ChannelFailureKind.AUTHENTICATION, "authentication", status_code)
@@ -372,6 +373,16 @@ class ParisV2Adapter:
         if not isinstance(raw_errors, (list, Mapping)):
             raw_errors = data.get("errors")
         root_message = data.get("message")
+        if isinstance(root_message, Mapping):
+            message_errors = [
+                {"skuSeller": key, "message": value if isinstance(value, str) else "; ".join(x for x in value if isinstance(x, str)) if isinstance(value, list) else ""}
+                for key, value in root_message.items() if isinstance(key, str)
+            ][:8]
+            if isinstance(raw_errors, list):
+                raw_errors = (message_errors + raw_errors)[:8]
+            elif raw_errors is None:
+                raw_errors = message_errors
+            root_message = None
         fields: list[str] = []
         if isinstance(raw_errors, Mapping):
             fields = [key for key, value in raw_errors.items()
@@ -419,6 +430,7 @@ class ParisV2Adapter:
             return None
         message = " ".join("".join(char if char >= " " and char != "\x7f" else " " for char in value).split())
         message = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", message)
+        message = re.sub(r"(?i)([\"']?(?:token|secret|password|credential|api[_-]?key|authorization)[\"']?\s*:\s*[\"']?)[^\"'\s,;}]+([\"']?)", r"\1[redacted]\2", message)
         message = re.sub(r"(?i)\b(token|secret|password|credential|api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", message)
         message = re.sub(r"https?://\S+", "[url]", message, flags=re.IGNORECASE)
         message = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", "[redacted]", message)
@@ -1121,7 +1133,7 @@ class ParisV2Adapter:
             )
         member_skus = self._member_skus(listing)
         product_seller_sku = doc.get("product", {}).get("sellerSku")
-        diagnostic_skus = (*member_skus, product_seller_sku) if isinstance(product_seller_sku, str) else member_skus
+        diagnostic_skus = (product_seller_sku,) if isinstance(product_seller_sku, str) else ()
         result = self._call(
             lambda: self._public().create_product(doc),
             method="POST",
@@ -1129,7 +1141,7 @@ class ParisV2Adapter:
             request_headers={"content-type": "application/json"},
             request_body=payload.payload_bytes,
         )
-        self._channel_failure(result, member_skus=diagnostic_skus, not_found_allowed=False)
+        self._channel_failure(result, member_skus=member_skus, diagnostic_skus=diagnostic_skus, not_found_allowed=False)
         data = result.data if isinstance(result.data, dict) else {}
         external_listing_id = extract_product_external_id(data)
         if not external_listing_id:
