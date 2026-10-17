@@ -454,7 +454,7 @@ def test_channel_listing_description_recovery_is_previewed_and_role_gated() -> N
     assert "CHANNEL_API.descriptionBackfill" in src
     assert 'label: "预览并补齐描述", anchor: "listing-description-state"' in src
     assert 'label: "重新检查并继续", anchor: submissionAnchor' in src
-    assert 'label: "核对渠道结果", anchor: submissionAnchor' in src
+    assert 'label: "核对结果", anchor: submissionAnchor' in src
     assert 'id: isOpaqueToken(sub.submission_id) ? `listing-submission-${sub.submission_id}`' in src
     assert 'anchorTarget.scrollIntoView({ block: "center" })' in src
 
