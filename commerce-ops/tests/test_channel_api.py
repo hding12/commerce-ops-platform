@@ -106,6 +106,7 @@ from commerce_ops.application.channel.services import (
     JOB_TYPE_RECONCILE,
     PlanConfirmResult,
     SubmissionActionResult,
+    _derive_listing_keys,
 )
 from commerce_ops.application.channel.snapshots import (
     ChannelQueryResult,
@@ -624,6 +625,10 @@ class FakeQuery:
         self._require_read(context)
         return tuple(self._store.plans_for(str(channel_account_key)))
 
+    def expected_listing_members_for_plan(self, context: object, plan_id: object):
+        self._require_read(context)
+        return _derive_listing_keys(self.get_plan(context, plan_id))
+
     def get_listing(self, context: object, channel_account_key: object, listing_key: object) -> ChannelListing:
         self._require_read(context)
         listing = self._store.listings.get((str(channel_account_key), str(listing_key)))
@@ -637,6 +642,14 @@ class FakeQuery:
     def list_listings_for_account(self, context: object, channel_account_key: object) -> Sequence[ChannelListing]:
         self._require_read(context)
         return tuple(self._store.listings_for(str(channel_account_key)))
+
+    def list_submissions_for_plan(self, context: object, plan_id: object) -> Sequence[Submission]:
+        self._require_read(context)
+        self.get_plan(context, plan_id)
+        return tuple(sorted(
+            (row for row in self._store.submissions.values() if row.plan_id == str(plan_id)),
+            key=lambda row: (row.created_at, row.submission_id),
+        ))
 
     def list_listings_for_product(self, context: object, product_key: object) -> Sequence[ChannelListing]:
         self._require_read(context)
@@ -2398,6 +2411,57 @@ def test_get_plan_and_unknown_404() -> None:
         assert plan["members"][0]["units_per_sale"] == 3
         resp = client.get(plan_url("no-such-plan"))
         assert resp.status_code == 404
+
+
+def test_confirmed_plan_progress_maps_out_of_order_and_duplicate_submissions_exactly() -> None:
+    """进度投影按计划派生 Listing 身份映射成员，不按 Submission 顺序猜 SKU。"""
+    harness = make_harness()
+    plan = _per_sku_plan("pln-progress-map")
+    harness.store.plans[plan.plan_id] = plan
+    confirmed = _publish_confirm(harness, "peter", plan.plan_id, "progress-map-confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    confirmed_data = confirmed.json()["data"]
+    keys = [row["listing_key"] for row in confirmed_data["submissions"]]
+    assert len(keys) == 2
+
+    # Reverse created_at order and add a newer second submission for one listing.
+    # The insertion/query order must not change the identity-to-member mapping.
+    harness.store.submissions.clear()
+    rows = [
+        _submission("sub-progress-b", keys[1], SubmissionStatus.FAILED,
+                    plan_id=plan.plan_id, created=40),
+        _submission("sub-progress-a-old", keys[0], SubmissionStatus.FAILED,
+                    plan_id=plan.plan_id, created=41),
+        _submission("sub-progress-a-new", keys[0], SubmissionStatus.QUEUED,
+                    plan_id=plan.plan_id, created=42),
+    ]
+    harness.store.submissions.update({row.submission_id: row for row in rows})
+    harness.store.jobs["job-progress-a-old"] = _job(
+        "job-progress-a-old", "sub-progress-a-new", JobStatus.FAILED, created=50,
+    )
+    harness.store.jobs["job-progress-a-new"] = _job(
+        "job-progress-a-new", "sub-progress-a-new", JobStatus.RUNNING, created=60,
+    )
+
+    with harness.client("alice") as client:
+        response = client.get(plan_url(plan.plan_id))
+    assert response.status_code == 200, response.text
+    progress = response.json()["data"]["progress"]["submissions"]
+    by_key = {
+        key: member.sale_identity or member.internal_sku
+        for key, member in _derive_listing_keys(harness.store.plans[plan.plan_id])
+        if member is not None
+    }
+    assert len(progress) == 3
+    assert {group["submission"]["sale_item"] for group in progress} == set(by_key.values())
+    assert all(group["submission"]["sale_item"] == by_key[group["submission"]["listing_key"]]
+               for group in progress)
+    duplicate_group = next(group for group in progress
+                           if group["submission"]["submission_id"] == "sub-progress-a-new")
+    assert [job["job_id"] for job in duplicate_group["jobs"]] == [
+        "job-progress-a-old", "job-progress-a-new",
+    ]
+    assert "Item A" not in response.text and "payload_sha256" in response.text
 
 
 def _draft_body(**overrides: Any) -> dict[str, Any]:

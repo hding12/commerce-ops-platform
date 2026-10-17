@@ -2653,12 +2653,39 @@ def test_query_service_views_and_not_found() -> None:
     with pytest.raises(NotFoundError):
         query.get_plan(viewer, "nope")
     with pytest.raises(NotFoundError):
+        query.list_submissions_for_plan(viewer, "nope")
+    with pytest.raises(NotFoundError):
         query.get_listing(viewer, "ml-main-01", "nope")
     with pytest.raises(NotFoundError):
         query.get_submission(viewer, "nope")
     with pytest.raises(NotFoundError):
         query.get_job(viewer, "nope")
     assert query.list_plans_for_account(viewer, "ml-main-01") == ()
+
+
+def test_query_plan_listing_member_projection_is_exact_and_read_scoped() -> None:
+    command, query, store = service_pair()
+    publisher = ctx_for(Role.PUBLISHER)
+    members = (make_member("sku-a"), make_member("sku-b"))
+    result, _ = confirm_scenario(
+        store, publisher, plan_id="plan-members-map",
+        mode=ch.ListingMode.ONE_LISTING_PER_SKU, members=members,
+    )
+    viewer = ctx_for(Role.VIEWER)
+
+    expected = dict(query.expected_listing_members_for_plan(viewer, result.plan.plan_id))
+    assert set(expected) == {submission.listing_key for submission in result.submissions}
+    assert {member.internal_sku for member in expected.values() if member is not None} == {
+        "sku-a", "sku-b",
+    }
+    assert all(member is not None for member in expected.values())
+
+    with pytest.raises(NotFoundError):
+        query.expected_listing_members_for_plan(viewer, "missing-plan")
+    with pytest.raises(PermissionDeniedError):
+        query.expected_listing_members_for_plan(
+            ctx_with_capabilities(Capability.CHANNEL_PUBLISH), result.plan.plan_id
+        )
 
 
 def test_query_store_drift_fails_closed() -> None:

@@ -827,6 +827,11 @@ class ChannelQueryProtocol(Protocol):
     ) -> Sequence[Submission]:
         """当前计划的全部 Submission（created_at 升序）。"""
 
+    def expected_listing_members_for_plan(
+        self, context: object, plan_id: object,
+    ) -> Sequence[tuple[str, PlanMember | None]]:
+        """计划派生 Listing 身份到成员的精确映射；None 表示整组。"""
+
     def list_submissions_for_account(
         self, context: object, channel_account_key: object,
     ) -> Sequence[Submission]:
@@ -2507,21 +2512,9 @@ def _execute_get_plan(
             Submission,
             "submission",
         )
-        member_labels: dict[str, str] = {}
-        publish_listing_keys: list[str] = []
-        for submission in submissions:
-            if (submission.payload.payload_schema_version == "mercado.item-description.v1"
-                    or submission.listing_key in member_labels):
-                continue
-            publish_listing_keys.append(submission.listing_key)
-            index = len(publish_listing_keys) - 1
-            if plan.listing_mode == "one_listing_per_sku" and index < len(plan.members):
-                member = plan.members[index]
-                member_labels[submission.listing_key] = member.sale_identity or member.internal_sku or "销售项"
-            elif len(plan.members) == 1 and plan.members[0].sale_identity:
-                member_labels[submission.listing_key] = plan.members[0].sale_identity
-            else:
-                member_labels[submission.listing_key] = "整组商品"
+        expected_members = dict(
+            query_service.expected_listing_members_for_plan(ctx, plan.plan_id)
+        )
         groups: list[dict[str, Any]] = []
         for submission in submissions:
             if submission.plan_id != plan.plan_id:
@@ -2531,9 +2524,18 @@ def _execute_get_plan(
                 Job,
                 "job",
             )
+            if any(job.submission_id != submission.submission_id for job in jobs):
+                raise _invalid_state()
             projected_submission = _project_submission(submission)
             if submission.payload.payload_schema_version != "mercado.item-description.v1":
-                projected_submission["sale_item"] = member_labels.get(submission.listing_key, "销售项")
+                if submission.listing_key not in expected_members:
+                    projected_submission["sale_item"] = "销售项"
+                else:
+                    member = expected_members[submission.listing_key]
+                    projected_submission["sale_item"] = (
+                        "整组商品" if member is None
+                        else member.sale_identity or member.internal_sku or "销售项"
+                    )
             groups.append({
                 "submission": projected_submission,
                 "jobs": [_project_job(job) for job in jobs],
@@ -2541,13 +2543,13 @@ def _execute_get_plan(
         progress = {"submissions": groups}
     # S7-01o：计划公开投影外附带媒体准备安全状态（准备窗口内 inspect 恰一次；
     # 窗口外 null）。状态只含身份/计数/overall_ready，不含 mapping 或媒体身份。
-    return _json_data(
-        {
-            "plan": _project_plan(plan),
-            "media_preparation": _media_status_or_none(media_service, plan),
-            "progress": progress,
-        }
-    )
+    result = {
+        "plan": _project_plan(plan),
+        "media_preparation": _media_status_or_none(media_service, plan),
+    }
+    if progress is not None:
+        result["progress"] = progress
+    return _json_data(result)
 
 
 def _execute_create_plan(

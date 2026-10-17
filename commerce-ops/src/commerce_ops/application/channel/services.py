@@ -1458,6 +1458,9 @@ class ChannelQueryService:
         """某发布计划的全部 Submission（存储顺序；仅按计划键读取）。"""
         self._require_read(context)
         plan_key = clean_identity_token(plan_id, field="plan_id")
+        # A well-formed token alone is not a valid plan identity. Validate it
+        # through the same READ-gated query before touching the scoped collection.
+        self.get_plan(context, plan_key)
         rows = _checked_tuple(
             self._store.list_submissions_for_plan(plan_key), Submission, "submission"
         )
@@ -1465,6 +1468,17 @@ class ChannelQueryService:
             raise _state("store", _REASON_STORE_INVALID,
                          "the store returned a submission for another plan")
         return rows
+
+    def expected_listing_members_for_plan(
+        self, context: object, plan_id: object
+    ) -> tuple[tuple[str, PlanMember | None], ...]:
+        """精确返回计划派生的 Listing 身份及对应成员；None 表示整组成员。
+
+        用于把尚未持久化 Listing 的待执行 Submission 绑定回计划成员；不从
+        Submission 顺序或 opaque listing_key 文本猜测 SKU。
+        """
+        plan = self.get_plan(context, plan_id)
+        return _derive_listing_keys(plan)
 
     def get_submission(self, context: object, submission_id: object) -> Submission:
         """按 submission_id 精确返回；不存在 → ``NotFoundError``。"""

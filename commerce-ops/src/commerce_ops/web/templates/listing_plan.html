@@ -72,14 +72,13 @@
       </header>
       <div class="progress-overview" aria-label="发布任务状态总览" aria-live="polite">
         <div class="progress-state progress-state-pending"><span>待执行</span><strong data-progress-count="pending">—</strong></div>
-        <div class="progress-state progress-state-succeeded"><span>发布成功</span><strong data-progress-count="succeeded">—</strong></div>
+        <div class="progress-state progress-state-succeeded"><span>商品创建成功</span><strong data-progress-count="succeeded">—</strong></div>
         <div class="progress-state progress-state-failed"><span>失败或阻断</span><strong data-progress-count="failed">—</strong></div>
         <div class="progress-state progress-state-unknown"><span>结果待核对</span><strong data-progress-count="unknown">—</strong></div>
       </div>
       <p id="plan-job-status" class="job-running progress-status" role="status" aria-live="polite"></p>
+      <p id="plan-job-description-summary" class="hint muted" data-description-progress aria-live="polite"></p>
       <dl id="plan-job-meta" class="identity-meta progress-meta">
-        <div class="meta-cell"><dt>任务 Job</dt><dd id="plan-job-id" class="mono">—</dd></div>
-        <div class="meta-cell"><dt>提交 Submission</dt><dd id="plan-job-submission" class="mono">—</dd></div>
         <div class="meta-cell"><dt>最近更新</dt><dd id="plan-job-updated" data-progress-updated>—</dd></div>
       </dl>
       <div class="progress-toolbar">

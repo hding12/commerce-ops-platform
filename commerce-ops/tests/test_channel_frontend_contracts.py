@@ -288,15 +288,49 @@ def test_channel_listing_description_step_state_is_visible() -> None:
     assert "尚未创建描述补写步骤" in src
 
 
-def test_channel_plan_job_tracker_keeps_observing_description_subtask() -> None:
-    """计划页 Job 跟踪不得在 item 创建成功时停止：必须继续观察描述子任务。"""
+def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> None:
+    """计划进度由本地 plan 快照恢复/轮询，历史 Job 不覆盖同提交的最新尝试。"""
     src = _src()
-    assert "discoverDescriptionJobs" in src
-    assert ".description.job.1" in src
-    assert "descriptionChecked" in src
+    assert "function latestProgressJob(jobs)" in src
+    assert 'candidate.created_at' in src
+    restore = src[src.index("function restorePlanProgress"):src.index("async function refreshPlanProgress")]
+    assert "latestProgressJob(jobs)" in restore
+    assert "rows.push({ job: latestProgressJob(jobs), submission: sub" in restore
+    polling = src[src.index("function refreshJobOnce"):src.index("function trackJob")]
+    assert "refreshPlanProgress({ manual: false, focus: false })" in polling
+    assert "CHANNEL_API.job(" not in polling
+    assert "Promise.all" not in polling
+    assert "showJobPanel(first.job" not in polling
+    assert "if (focus) statusNode.focus" in src
+    assert "if (subStatus === \"succeeded\") return \"succeeded\";" in src
+    diagnostics = src[src.index('const diagnostics = el("details"'):src.index('if (diagnosticCount) card.append(diagnostics)')]
+    assert 'text: "诊断详情"' in diagnostics
+    assert 'button(`复制${label}`' in diagnostics
+    for field in ("latest_attempt", "kind", "outcome", "started_at", "finished_at",
+                  "http_status", "no_remote_side_effect", "error_code", "cause_codes"):
+        assert field in diagnostics
+    assert ".details" not in diagnostics
+    assert "Number.isInteger(attempt.http_status)" in diagnostics
     assert 'const title = role === "description" ? "描述补写" : "发布";' in src
     assert '${title}：${line.text}' in src
-    assert "描述补写状态在对应销售项中单独显示，不计入发布项数量" in src
+    assert "描述补写（${descriptionTotal} 项）" in src
+    assert "商品创建成功 · ${countBy.pending}" in src
+    assert "商品创建成功不代表描述补写也已完成" in src
+    assert 'id="plan-job-description-summary"' in (Path(__file__).resolve().parents[1]
+        / "src/commerce_ops/web/templates/listing_plan.html").read_text(encoding="utf-8")
+
+
+def test_channel_plan_progress_refresh_failure_preserves_snapshot_and_time() -> None:
+    src = _src()
+    start = src.index("async function refreshPlanProgress")
+    end = src.index("function jobIsTerminal", start)
+    refresh = src[start:end]
+    failure = refresh[refresh.index("} catch {"):refresh.index("return false;", refresh.index("} catch {"))]
+    assert "刷新失败；页面仍保留上次读取的发布结果" in failure
+    assert "jobTracker.rows =" not in failure
+    assert "jobTracker.lastUpdated =" not in failure
+    assert "CHANNEL_API.plan(state.planId)" in refresh
+    assert "CHANNEL_API.job(" not in refresh
 
 
 def test_channel_plan_job_tracker_separates_product_and_description_outcomes(tmp_path: Path) -> None:
@@ -1928,7 +1962,7 @@ def test_channel_js_confirm_checks_failed_refetches_once_and_repaints() -> None:
     assert "请先修正后再确认" in src
     assert "已更新。" in src
     # 阻断路径不进入 Job 追踪/成功面板（不伪装成功、不自动重发）。
-    assert "showJobPanel(job, submission);" in src  # 成功分支仍存在
+    assert "showJobPanel(job, submission, { focus: true });" in src  # 成功分支仍存在
     assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
     assert "alertError(alertNode, LOAD_FALLBACK_TEXT);" in src  # 其它错误仍白名单
 
@@ -1943,7 +1977,7 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     assert "const confirmedPlan = data.plan || null;" in src
     # 成功分支切片：从拿到 confirmedPlan 到展示 Job 之间。
     start = src.index("const confirmedPlan = data.plan || null;")
-    end = src.index("showJobPanel(job, submission);")
+    end = src.index("showJobPanel(job, submission, { focus: true });")
     block = src[start:end]
     # 立即重绘：页首身份/状态/更新时间 + 更新校验区（以服务端 validation 重建）。
     assert "state.planView = confirmedPlan;" in block
@@ -1965,9 +1999,9 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     # 向导前后导航也受 confirmed 守卫，无法回改编辑步骤。
     assert "if (state.confirmed) return;" in src
     # 确认响应与只读恢复都能初始化追踪器。
-    assert "showJobPanel(job, submission);" in src
+    assert "showJobPanel(job, submission, { focus: true });" in src
     assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
-    assert "restorePlanProgress(data.progress);" in src
+    assert "restorePlanProgress(data.progress, { focus: true, resetAttempts: true });" in src
     template = (Path(__file__).resolve().parents[1] / "src/commerce_ops/web/templates/listing_plan.html").read_text(encoding="utf-8")
     assert template.index('id="plan-job"') < template.index('id="plan-wizard"')
     assert 'data-progress-count="unknown"' in template
