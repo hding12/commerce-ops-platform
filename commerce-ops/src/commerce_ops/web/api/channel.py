@@ -168,6 +168,11 @@ from commerce_ops.application.channel.fixed_bundle import BundleComponent
 from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeSuggestion,
 )
+from commerce_ops.application.channel.optional_attribute_tasks import (
+    OptionalAttributeTask,
+    OptionalAttributeTaskStart,
+    task_to_public,
+)
 from commerce_ops.application.channel.listing_copy import ListingCopySuggestion
 from commerce_ops.application.channel.snapshots import (
     ChannelQueryResult,
@@ -212,6 +217,8 @@ AI_SUGGESTIONS_PATH: Final[str] = "/ai/suggestions"
 AI_CATEGORY_RECOMMENDATION_PATH: Final[str] = "/ai/category-recommendation"
 #: AI 官方可选属性建议端点相对路径（S7-01af；只读建议，不写任何状态）。
 AI_OPTIONAL_ATTRIBUTES_PATH: Final[str] = "/ai/optional-attributes"
+AI_OPTIONAL_ATTRIBUTE_TASKS_PATH: Final[str] = "/ai/optional-attributes/tasks"
+AI_OPTIONAL_ATTRIBUTE_TASK_PATH: Final[str] = "/ai/optional-attributes/tasks/{task_id}"
 AI_LISTING_COPY_PATH: Final[str] = "/ai/listing-copy"
 AI_ATTRIBUTE_EVIDENCE_PATH: Final[str] = "/ai/attribute-evidence-preview"
 #: 计划详情（GET/PATCH）端点相对路径。
@@ -445,6 +452,10 @@ def _require_job_id(value: object) -> str:
     return _require_token(value, field="job_id", message=_MSG_JOB_NOT_FOUND)
 
 
+def _require_attribute_task_id(value: object) -> str:
+    return _require_token(value, field="task_id", message="the attribute task was not found")
+
+
 def _require_category_id(value: object) -> str:
     return _require_token(value, field="category_id", message=_MSG_PAYLOAD_INVALID)
 
@@ -656,6 +667,12 @@ class _OptionalAttributesBody(_StrictBody):
     locked_variant_attributes: dict[_Opaque, Annotated[list[_Opaque], Field(max_length=200)]] = Field(default_factory=dict, max_length=200)
 
 
+class _OptionalAttributeTaskBody(_OptionalAttributesBody):
+    """异步任务请求；同一请求 key 只执行一次模型调用。"""
+
+    request_key: _Opaque
+
+
 class _ListingCopyBody(_StrictBody):
     channel_account_key: _Opaque
     product_key: _Opaque
@@ -721,6 +738,7 @@ _PRICE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PriceSetBody)
 _AI_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AiSuggestionBody)
 _CATEGORY_RECOMMENDATION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_CategoryRecommendationBody)
 _OPTIONAL_ATTRIBUTES_ADAPTER: TypeAdapter[Any] = TypeAdapter(_OptionalAttributesBody)
+_OPTIONAL_ATTRIBUTE_TASK_ADAPTER: TypeAdapter[Any] = TypeAdapter(_OptionalAttributeTaskBody)
 _LISTING_COPY_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ListingCopyBody)
 _ATTRIBUTE_EVIDENCE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AttributeEvidenceBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
@@ -1086,6 +1104,15 @@ class ChannelOptionalAttributeService(Protocol):
         locked_variant_attributes: Mapping[str, Sequence[str]] | None = None,
     ) -> OptionalAttributeSuggestion:
         """返回该商品官方可选属性建议（只读；授权由 Application 自行复核）。"""
+
+
+@runtime_checkable
+class ChannelOptionalAttributeTaskService(Protocol):
+    """持久可选属性异步任务 Application 服务。"""
+
+    def start(self, account: ChannelAccount, context: ExecutionContext, **kwargs: object) -> object: ...
+
+    def get(self, task_id: object, account: ChannelAccount, context: ExecutionContext) -> object: ...
 
 
 @runtime_checkable
@@ -2362,6 +2389,59 @@ def _execute_optional_attributes(
     return _json_data(result.to_public())
 
 
+def _execute_optional_attribute_task_start(
+    query_service: ChannelQueryProtocol,
+    task_service: ChannelOptionalAttributeTaskService | None,
+    *, payload: dict[str, Any], ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    _require_ai_invoke(ctx)
+    body = _parse_body(_OPTIONAL_ATTRIBUTE_TASK_ADAPTER, payload)
+    if not isinstance(body, _OptionalAttributeTaskBody):
+        raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+    if task_service is None:
+        raise ConfigurationError(
+            "the channel optional attribute task service is not configured",
+            details={"field": "optional_attribute_tasks", "reason": _REASON_DEPENDENCY_INVALID},
+        )
+    account = _require_account_row(query_service, ctx, body.channel_account_key)
+    if body.paris_category_id is not None and account.channel is not Channel.PARIS:
+        raise _invalid("paris_category_id", "unsupported_channel",
+                       "a Paris leaf category can only be used with a Paris account")
+    kwargs = body.model_dump(exclude={"request_key", "channel_account_key"})
+    started = task_service.start(account, ctx, request_key=body.request_key, **kwargs)
+    if not isinstance(started, OptionalAttributeTaskStart):
+        raise _invalid_state()
+    task = started.task
+    if not isinstance(task, OptionalAttributeTask):
+        raise _invalid_state()
+    response = _json_data(task_to_public(task))
+    response.status_code = 202
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _execute_optional_attribute_task_get(
+    query_service: ChannelQueryProtocol,
+    task_service: ChannelOptionalAttributeTaskService | None,
+    *, task_id: str, channel_account_key: str, ctx: ExecutionContext,
+) -> Response:
+    _require_read(ctx)
+    _require_ai_invoke(ctx)
+    if task_service is None:
+        raise ConfigurationError(
+            "the channel optional attribute task service is not configured",
+            details={"field": "optional_attribute_tasks", "reason": _REASON_DEPENDENCY_INVALID},
+        )
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    task = task_service.get(task_id, account, ctx)
+    if not isinstance(task, OptionalAttributeTask):
+        raise _invalid_state()
+    response = _json_data(task_to_public(task))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _execute_listing_copy(
     query_service: ChannelQueryProtocol,
     optional_service: object | None,
@@ -2945,6 +3025,7 @@ def create_channel_router(
     ai: object,
     media_preparation: object,
     optional_attributes: object | None = None,
+    optional_attribute_tasks: object | None = None,
     category_recommendation: object | None = None,
     size_grid_management: object | None = None,
     external_listing_associations: object | None = None,
@@ -3023,6 +3104,11 @@ def create_channel_router(
     if category_recommendation is not None and not isinstance(category_recommendation, ChannelCategoryRecommendationService):
         raise _invalid("category_recommendation", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
     optional_service: ChannelOptionalAttributeService | None = optional_attributes
+    if optional_attribute_tasks is not None and not isinstance(
+        optional_attribute_tasks, ChannelOptionalAttributeTaskService
+    ):
+        raise _invalid("optional_attribute_tasks", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+    optional_task_service: ChannelOptionalAttributeTaskService | None = optional_attribute_tasks
     category_recommendation_service: ChannelCategoryRecommendationService | None = category_recommendation
 
     router = APIRouter(prefix=API_PREFIX)
@@ -3242,6 +3328,26 @@ def create_channel_router(
             query_service, optional_service, payload=payload, ctx=ctx,
         )
 
+    @router.post(AI_OPTIONAL_ATTRIBUTE_TASKS_PATH, name="channel:ai_optional_attribute_task_start")
+    def channel_ai_optional_attribute_task_start(
+        payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_optional_attribute_task_start(
+            query_service, optional_task_service, payload=payload, ctx=ctx,
+        )
+
+    @router.get(AI_OPTIONAL_ATTRIBUTE_TASK_PATH, name="channel:ai_optional_attribute_task_get")
+    def channel_ai_optional_attribute_task_get(
+        task_id: str,
+        channel_account_key: _Opaque = Query(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_optional_attribute_task_get(
+            query_service, optional_task_service, task_id=_require_attribute_task_id(task_id),
+            channel_account_key=channel_account_key, ctx=ctx,
+        )
+
     @router.post(AI_LISTING_COPY_PATH, name="channel:ai_listing_copy")
     def channel_ai_listing_copy(
         payload: dict[str, Any] = Body(...),
@@ -3379,6 +3485,8 @@ __all__ = [
     "AI_SUGGESTIONS_PATH",
     "AI_CATEGORY_RECOMMENDATION_PATH",
     "AI_OPTIONAL_ATTRIBUTES_PATH",
+    "AI_OPTIONAL_ATTRIBUTE_TASKS_PATH",
+    "AI_OPTIONAL_ATTRIBUTE_TASK_PATH",
     "AI_LISTING_COPY_PATH",
     "PLAN_PATH",
     "PLANS_PATH",
@@ -3396,6 +3504,7 @@ __all__ = [
     "ChannelPlanChecksService",
     "ChannelAiSuggestionService",
     "ChannelOptionalAttributeService",
+    "ChannelOptionalAttributeTaskService",
     "OptionalAttributeSuggestion",
     "PlanPayloadComposer",
     "ChannelMediaPreparationService",

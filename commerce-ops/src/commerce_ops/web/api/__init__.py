@@ -80,6 +80,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
         ChannelListingLiveQueryService,
         ChannelMediaPreparationService,
         ChannelOptionalAttributeService,
+        ChannelOptionalAttributeTaskService,
         ChannelPlanChecksService,
         ChannelQueryProtocol,
         PlanPayloadComposer,
@@ -130,9 +131,11 @@ class ChannelApiServices:
     准备服务）必须同时提供且分别 structure conform ``web.api.channel`` 相应注入
     Protocol；``clock`` 可选（缺省 ``None`` → ``create_channel_router`` 回退系统
     UTC 时钟，测试可注入固定时钟保证确定性）。S7-01af 追加**可选**字段
-    ``optional_attributes``（默认 ``None``）：缺省时既有渠道行为完全不变，仅
-    ``POST /ai/optional-attributes`` 以稳定 ``configuration_error`` 安全拒绝；
-    非 None 时必须是 ``ChannelOptionalAttributeService`` 结构 conform 对象。
+    ``optional_attributes``（默认 ``None``）：缺省时既有同步渠道行为不变，仅旧
+    ``POST /ai/optional-attributes`` 以稳定 ``configuration_error`` 安全拒绝；非 None
+    时必须 conform ``ChannelOptionalAttributeService``。
+    ``optional_attribute_tasks``（默认 ``None``）：已注入时提供持久异步 start/status；
+    缺省只关闭新任务端点，不影响旧同步 endpoint。
 
     生产默认装配原则：只注入**显式依赖**，不在 Web 层推断生产渠道 payload——
     ``payload_composer`` 由组合方按计划 schema 确定性派生正式发布文档，页面 /
@@ -155,6 +158,8 @@ class ChannelApiServices:
     media_preparation: ChannelMediaPreparationService | None = None
     #: S7-01af：官方可选属性 VLM 建议服务（**可选**；None → 仅新端点安全拒绝）。
     optional_attributes: ChannelOptionalAttributeService | None = None
+    #: Persisted async wrapper for optional attribute assistance; optional for injected legacy bundles.
+    optional_attribute_tasks: ChannelOptionalAttributeTaskService | None = None
     #: AI 官方类目推荐（只返回候选建议；None 时新端点安全拒绝）。
     category_recommendation: object | None = None
     #: 受控认领外部既有 Listing；与发布记录分离，读面仅做商品级状态投影。

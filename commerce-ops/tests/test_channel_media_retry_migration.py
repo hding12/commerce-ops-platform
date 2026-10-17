@@ -9,9 +9,9 @@ from commerce_ops.application.channel.media_preparation import UploadStatus
 def test_upgrade_preserves_failed_upload_and_is_idempotent(tmp_path,monkeypatch):
     db=SQLiteDatabase(str(tmp_path/'upgrade.sqlite3'))
     full=migrations.MIGRATIONS
-    assert full[-1].version==47
+    assert full[-2].version==47
     with monkeypatch.context() as patch:
-        patch.setattr(migrations,'MIGRATIONS',full[:-1])
+        patch.setattr(migrations,'MIGRATIONS',full[:-2])
         db.migrate()
     assert db.schema_version()==46
     conn=db.connect()
@@ -20,7 +20,10 @@ def test_upgrade_preserves_failed_upload_and_is_idempotent(tmp_path,monkeypatch)
         conn.execute("UPDATE channel_media_uploads SET status='failed',failure_kind='channel_error' WHERE upload_id='old-upload'")
         before=tuple(conn.execute('SELECT * FROM channel_media_uploads').fetchone())
     finally:conn.close()
-    assert db.migrate()==(47,)
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations,'MIGRATIONS',full[:-1])
+        assert db.migrate()==(47,)
+    assert db.migrate()==(48,)
     assert db.migrate()==()
     conn=db.connect()
     try:

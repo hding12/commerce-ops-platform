@@ -132,6 +132,7 @@ from .api.channel import (
     ChannelListingLiveQueryService,
     ChannelMediaPreparationService,
     ChannelOptionalAttributeService,
+    ChannelOptionalAttributeTaskService,
     ChannelPlanChecksService,
     ChannelQueryProtocol,
     PlanPayloadComposer,
@@ -275,6 +276,14 @@ def _validate_channel_composition(
                 "field": "channel_services.optional_attributes",
                 "reason": "dependency_invalid",
             },
+        )
+    optional_attribute_tasks = channel_services.optional_attribute_tasks
+    if optional_attribute_tasks is not None and not isinstance(
+        optional_attribute_tasks, ChannelOptionalAttributeTaskService
+    ):
+        raise ConfigurationError(
+            "channel_services.optional_attribute_tasks must satisfy ChannelOptionalAttributeTaskService",
+            details={"field": "channel_services.optional_attribute_tasks", "reason": "dependency_invalid"},
         )
     category_recommendation = channel_services.category_recommendation
     if category_recommendation is not None:
@@ -841,6 +850,7 @@ def create_app(
                 ai=channel_services.ai,
                 media_preparation=channel_services.media_preparation,
                 optional_attributes=channel_services.optional_attributes,
+                optional_attribute_tasks=channel_services.optional_attribute_tasks,
                 category_recommendation=channel_services.category_recommendation,
                 size_grid_management=channel_services.size_grid_management,
                 external_listing_associations=channel_services.external_listing_associations,

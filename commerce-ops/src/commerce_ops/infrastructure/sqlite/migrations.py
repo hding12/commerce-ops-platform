@@ -298,6 +298,7 @@ from .costing_migration import COSTING_MIGRATION
 from .sales_origins_migration import SALES_ORIGINS_MIGRATION
 from .published_content_migration import PUBLISHED_CONTENT_MIGRATION
 from .channel_media_retry_migration import CHANNEL_MEDIA_RETRY_MIGRATION
+from .optional_attribute_tasks_migration import OPTIONAL_ATTRIBUTE_TASKS_MIGRATION
 
 # ---------------------------------------------------------------- 台账表
 
@@ -4443,6 +4444,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=45, name="create-sales-discount-evidence", statements=SALES_ORIGINS_MIGRATION),
     SchemaMigration(version=46, name="create-published-content-plans", statements=PUBLISHED_CONTENT_MIGRATION),
     SchemaMigration(version=47, name="create-explicit-channel-media-retries", statements=CHANNEL_MEDIA_RETRY_MIGRATION),
+    SchemaMigration(version=48, name="create-optional-attribute-tasks", statements=OPTIONAL_ATTRIBUTE_TASKS_MIGRATION),
 )
 
 

@@ -31,6 +31,11 @@ from commerce_ops.application.channel import (
 from commerce_ops.application.channel.optional_attributes import (
     OptionalAttributeSuggestion,
 )
+from commerce_ops.application.channel.optional_attribute_tasks import (
+    OptionalAttributeTask,
+    OptionalAttributeTaskStart,
+    OptionalAttributeTaskStatus,
+)
 from commerce_ops.application.channel.listing_copy import ListingCopySuggestion
 from commerce_ops.application.ai import AiCapability, AiRunResult, AiRunStatus, ProfileSnapshot, ProviderKind
 from commerce_ops.application.channel.adapter import AttributeSchemaResult
@@ -54,6 +59,8 @@ from commerce_ops.web import (
 from commerce_ops.web.api import channel as channel_api
 from commerce_ops.web.api.channel import (
     AI_OPTIONAL_ATTRIBUTES_PATH,
+    AI_OPTIONAL_ATTRIBUTE_TASKS_PATH,
+    AI_OPTIONAL_ATTRIBUTE_TASK_PATH,
     AI_LISTING_COPY_PATH,
     API_PREFIX,
     create_channel_router,
@@ -110,6 +117,8 @@ class FakeQuery:
     get_listing = _unused
     list_listings_for_account = _empty
     list_submissions_for_listing = _unused
+    list_submissions_for_plan = _empty
+    expected_listing_members_for_plan = _empty
     list_submissions_for_account = _empty
     get_submission = _unused
     list_jobs_for_submission = _unused
@@ -221,12 +230,38 @@ class FakeOptionalAttributes:
                                      kwargs["packaging_version"], ("Confirme medidas antes de publicar。",))
 
 
+class FakeOptionalAttributeTasks:
+    def __init__(self) -> None:
+        self.task: OptionalAttributeTask | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def start(self, account: ChannelAccount, context: ExecutionContext, **kwargs: Any) -> OptionalAttributeTaskStart:
+        self.calls.append({"account": account, "context": context, **kwargs})
+        self.task = OptionalAttributeTask(
+            task_id="task-1", actor=context.actor, account_key=account.channel_account_key,
+            request_key=kwargs["request_key"], request_fingerprint="a" * 64,
+            product_key=kwargs["product_key"], source_revision_id=kwargs["source_revision_id"],
+            category_id=kwargs["category_id"], paris_category_id=kwargs.get("paris_category_id"),
+            hero_version_id=kwargs.get("hero_version_id"), evidence_preview_id=kwargs.get("evidence_preview_id"),
+            evidence_binding_sha256="b" * 64, status=OptionalAttributeTaskStatus.RUNNING,
+            owner_id="owner-1", created_at=_T0, updated_at=_T0,
+            deadline_at=_T0 + dt.timedelta(minutes=10), version=1,
+        )
+        return OptionalAttributeTaskStart(self.task, created=True)
+
+    def get(self, task_id: object, account: ChannelAccount, context: ExecutionContext) -> OptionalAttributeTask:
+        assert task_id == "task-1"
+        assert self.task is not None
+        return self.task
+
+
 _NOT_CONFIGURED: Any = object()
 
 
 class Harness:
     def __init__(self, *, optional: Any = _NOT_CONFIGURED,
-                 channel: Channel = Channel.MERCADO_LIBRE) -> None:
+                 channel: Channel = Channel.MERCADO_LIBRE,
+                 tasks: Any = None) -> None:
         self.query = FakeQuery(channel)
         self.commands = FakeCommands()
         self.optional = FakeOptionalAttributes() if optional is _NOT_CONFIGURED else optional
@@ -248,6 +283,7 @@ class Harness:
                 ai=FakeAi(),
                 media_preparation=FakeMedia(),
                 optional_attributes=self.optional,
+                optional_attribute_tasks=tasks,
             )
         )
 
@@ -326,6 +362,45 @@ def test_optional_body_fields_default_to_none() -> None:
     assert harness.optional.calls[0]["hero_version_id"] is None
     assert harness.optional.calls[0]["description"] is None
     assert resp.json()["data"]["hero_version_id"] == "hv-ready-2"
+
+
+def test_optional_attribute_task_start_and_poll_contract() -> None:
+    tasks = FakeOptionalAttributeTasks()
+    harness = Harness(tasks=tasks)
+    body = _body(request_key="req-opaque-01", description="small synthetic note",
+                 approved_evidence_ids=["evidence-1"], evidence_preview_id="preview-1")
+    with harness.client("bob") as client:
+        started = client.post(
+            f"{API_PREFIX}{AI_OPTIONAL_ATTRIBUTE_TASKS_PATH}",
+            json=body, headers=harness.headers("bob"),
+        )
+        polled = client.get(
+            f"{API_PREFIX}{AI_OPTIONAL_ATTRIBUTE_TASK_PATH.format(task_id='task-1')}",
+            params={"channel_account_key": ACCOUNT}, headers=harness.headers("bob"),
+        )
+    assert started.status_code == 202
+    assert started.headers["cache-control"] == "no-store"
+    assert started.json()["data"]["task_id"] == "task-1"
+    assert started.json()["data"]["status"] == "running"
+    assert started.json()["data"]["deadline_at"].endswith("Z")
+    assert len(tasks.calls) == 1
+    assert tasks.calls[0]["request_key"] == "req-opaque-01"
+    assert polled.status_code == 200
+    assert polled.json()["data"]["source_revision_id"] == "rev-2"
+    assert harness.query.account_calls == [ACCOUNT, ACCOUNT]
+
+
+def test_optional_attribute_task_checks_authorization_before_account_read() -> None:
+    tasks = FakeOptionalAttributeTasks()
+    harness = Harness(tasks=tasks)
+    with harness.client("alice") as client:
+        response = client.post(
+            f"{API_PREFIX}{AI_OPTIONAL_ATTRIBUTE_TASKS_PATH}",
+            json=_body(request_key="req-opaque-02"), headers=harness.headers("alice"),
+        )
+    assert response.status_code == 403
+    assert harness.query.account_calls == []
+    assert tasks.calls == []
 
 
 def test_listing_copy_contract_is_strict_and_revision_bound() -> None:

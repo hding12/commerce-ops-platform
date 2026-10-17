@@ -896,6 +896,19 @@ def build_channel_api_services(
             clock_now=clock_now,
         )
 
+        optional_attribute_tasks = None
+        if optional_attributes is not None:
+            from commerce_ops.application.channel.optional_attribute_tasks import OptionalAttributeTaskService
+            from commerce_ops.infrastructure.sqlite.optional_attribute_task_repository import (
+                SQLiteOptionalAttributeTaskRepository,
+            )
+            optional_attribute_tasks = OptionalAttributeTaskService(
+                suggestions=optional_attributes,
+                repository=SQLiteOptionalAttributeTaskRepository(runtime.database),
+                write_gate=runtime.maintenance_gate,
+                clock=clock_now,
+            )
+
         category_recommendation = _build_category_recommendation_service(
             runtime,
             catalog=read_services,
@@ -977,6 +990,7 @@ def build_channel_api_services(
             ai=ai,
             media_preparation=media_preparation,
             optional_attributes=optional_attributes,
+            optional_attribute_tasks=optional_attribute_tasks,
             category_recommendation=category_recommendation,
             external_listing_associations=external_listing_associations,
             size_grid_management=size_grid_management,
@@ -1077,6 +1091,14 @@ def _validate_bundle(bundle: "ChannelApiServices") -> None:
                 "reason": "dependency_invalid",
             },
         )
+    optional_attribute_tasks = getattr(bundle, "optional_attribute_tasks", None)
+    if optional_attribute_tasks is not None:
+        from commerce_ops.web.api.channel import ChannelOptionalAttributeTaskService
+        if not isinstance(optional_attribute_tasks, ChannelOptionalAttributeTaskService):
+            raise ConfigurationError(
+                "channel_services.optional_attribute_tasks must satisfy ChannelOptionalAttributeTaskService",
+                details={"field": "channel_services.optional_attribute_tasks", "reason": "dependency_invalid"},
+            )
     category_recommendation = getattr(bundle, "category_recommendation", None)
     if category_recommendation is not None:
         from commerce_ops.web.api.channel import ChannelCategoryRecommendationService

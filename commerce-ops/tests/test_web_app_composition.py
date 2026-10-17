@@ -68,6 +68,7 @@ def _noop(*_args: Any, **_kwargs: Any) -> Any:
 _QUERY_MEMBERS = (
     "list_accounts", "get_account", "get_plan", "list_plans_for_account",
     "get_listing", "list_listings_for_account", "list_submissions_for_listing",
+    "list_submissions_for_plan", "expected_listing_members_for_plan",
     "list_submissions_for_account", "get_submission", "list_jobs_for_submission",
     "list_jobs_for_account", "get_job", "list_prices_for_account",
 )
