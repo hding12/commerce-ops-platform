@@ -20,6 +20,8 @@
 
 ## 按任务读取
 
+- 渠道能力与排障先执行根 AGENTS.md 的「渠道能力与排障：官方文档优先」：先核对官方合同，文档缺口才进入受控验证；前端恢复按钮和 Worker 重试/对账条件同样适用。
+
 - 架构、包边界、授权或数据合同：读取根 `plans/2026-09-02-commerce-ops-platform-v2-design.md` 对应章节；阶段验收读取 `plans/2026-09-02-commerce-ops-platform-v2-implementation.md`。
 - 内核授权/DTO/错误/Revision/Journal：读取 [合同参考](agent-contract-reference.md) §3 对应小节；路径、文件原子性与 Blob 读取 §2、§3.6–3.7；迁移 Apply / 恢复读取 §2.1。这些冻结约束仍必须遵守，不要求无关页面修复通读。
 - 阶段进度参考 `plans/evidence/v2-global-progress.md`（仓库根相对路径），核对日期、提交与证据。AGENTS.md 不维护动态进度，不由历史记录推断当前部署版本或写入模式。
