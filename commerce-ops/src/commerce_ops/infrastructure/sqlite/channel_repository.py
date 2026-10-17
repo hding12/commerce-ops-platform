@@ -6126,6 +6126,110 @@ class SQLiteChannelStore:
         finally:
             conn.close()
 
+    def create_manual_publish_retry_step(
+        self, source: Submission, submission: Submission, job: Job,
+        audit_event: object, context: object, write_gate: object,
+    ) -> bool:
+        """Atomically claim one Admin-attested Mercado Libre publish recovery."""
+        from commerce_ops.application.audit import AuditEvent
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+
+        if (not isinstance(source, Submission) or not isinstance(submission, Submission)
+                or not isinstance(job, Job) or not isinstance(audit_event, AuditEvent)):
+            raise TypeError("source, submission, job and audit event are required")
+        if (source.channel is not Channel.MERCADO_LIBRE
+                or source.operation is not SubmissionOperation.PUBLISH
+                or source.resubmits_submission_id is not None
+                or source.status is not SubmissionStatus.NEEDS_REVIEW
+                or source.payload.payload_schema_version != "mercado.publish.v1"
+                or submission.channel is not source.channel
+                or submission.operation is not SubmissionOperation.PUBLISH
+                or submission.status is not SubmissionStatus.QUEUED
+                or submission.payload.payload_bytes != source.payload.payload_bytes
+                or submission.resubmits_submission_id != source.submission_id
+                or submission.channel_account_key != source.channel_account_key
+                or submission.listing_key != source.listing_key
+                or submission.plan_id != source.plan_id
+                or submission.source_revision_id != source.source_revision_id
+                or job.job_type != "channel.publish"
+                or job.submission_id != submission.submission_id
+                or job.status is not JobStatus.PENDING):
+            raise _invalid_state("manual_publish_retry_shape_invalid")
+        if not callable(getattr(write_gate, "require_write_allowed_in_transaction", None)):
+            raise _invalid_state("manual_publish_retry_write_gate_invalid")
+
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                existing = _load_submission(conn, submission.submission_id)
+                if existing is not None:
+                    stored_job = _load_job(conn, job.job_id)
+                    audit_exists = conn.execute(
+                        "SELECT 1 FROM audit_events WHERE event_id = ?",
+                        (audit_event.event_id,),
+                    ).fetchone()
+                    if (existing.resubmits_submission_id != source.submission_id
+                            or existing.created_by != submission.created_by
+                            or existing.idempotency_key != submission.idempotency_key
+                            or existing.payload.payload_bytes != source.payload.payload_bytes
+                            or stored_job is None or audit_exists is None):
+                        raise _conflict("manual_publish_retry_idempotency_drift")
+                    return False
+
+                current_source = _load_submission(conn, source.submission_id)
+                if current_source != source:
+                    raise _conflict("manual_publish_retry_source_changed")
+                latest_send = next((attempt for attempt in reversed(source.attempts)
+                                    if attempt.kind is AttemptKind.SEND), None)
+                ambiguous_send = latest_send is not None and (
+                    latest_send.outcome is AttemptOutcome.UNKNOWN
+                    or (latest_send.outcome is AttemptOutcome.FAILED
+                        and (latest_send.error is None
+                             or not latest_send.error.no_remote_side_effect))
+                )
+                if not ambiguous_send:
+                    raise _conflict("manual_publish_retry_source_no_longer_ambiguous")
+                if conn.execute(
+                    "SELECT 1 FROM submissions WHERE resubmits_submission_id = ? LIMIT 1",
+                    (source.submission_id,),
+                ).fetchone() is not None:
+                    raise _conflict("manual_publish_retry_already_claimed")
+                listing = _load_listing(conn, source.channel_account_key, source.listing_key)
+                if (listing is None or listing.channel is not Channel.MERCADO_LIBRE
+                        or listing.external_listing_id is not None
+                        or listing.created_from_plan_id != source.plan_id
+                        or listing.source_revision_id != source.source_revision_id):
+                    raise _conflict("manual_publish_retry_listing_binding_changed")
+                active_source_job = conn.execute(
+                    "SELECT 1 FROM channel_jobs WHERE submission_id = ?"
+                    " AND status IN (?, ?) LIMIT 1",
+                    (source.submission_id, JobStatus.PENDING.value, JobStatus.RUNNING.value),
+                ).fetchone()
+                if active_source_job is not None:
+                    raise _conflict("manual_publish_retry_source_job_active")
+                competing = conn.execute(
+                    "SELECT submission_id FROM submissions WHERE channel_account_key = ?"
+                    " AND listing_key = ? AND submission_id <> ?"
+                    " AND status NOT IN (?, ?) LIMIT 1",
+                    (source.channel_account_key, source.listing_key, source.submission_id,
+                     SubmissionStatus.FAILED.value, SubmissionStatus.CANCELED.value),
+                ).fetchone()
+                if competing is not None:
+                    raise _conflict("manual_publish_retry_listing_has_competing_submission")
+
+                write_gate.require_write_allowed_in_transaction(
+                    context, "channel.publish", conn
+                )
+                _insert_submission_row(conn, submission)
+                _insert_job_row(conn, job)
+                SQLiteAuditEventRepository(self._database).append_locked(conn, audit_event)
+                return True
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     @staticmethod
     def _append_confirmed_forbidden_delete_audit_locked(
         database: SQLiteDatabase,
