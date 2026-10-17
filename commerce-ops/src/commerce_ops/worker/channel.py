@@ -111,6 +111,7 @@ from commerce_ops.application.channel.submissions import (
     Submission,
     SubmissionOperation,
     SubmissionStatus,
+    has_ambiguous_latest_send_failure,
 )
 from commerce_ops.application.channel.listings import ListingLifecycleStatus
 
@@ -1549,6 +1550,7 @@ class ChannelWorker:
         if (
             submission.operation is SubmissionOperation.PUBLISH
             and listing.external_listing_id is None
+            and has_ambiguous_latest_send_failure(submission)
         ):
             self._finalize_reconcile_unknown(
                 submission,

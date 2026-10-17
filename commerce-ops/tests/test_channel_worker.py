@@ -491,19 +491,13 @@ def test_worker_never_auto_resends_unknown() -> None:
                for j in action.jobs)
 
 
-def test_worker_reconcile_found_confirms_bound_listing_and_occupancy() -> None:
+def test_worker_reconcile_found_confirms_and_backfills() -> None:
     env = Harness(on_hand={"sku-1": 10})
     result = env.confirm(plan_id="plan-rc")
     submission = env.store.get_submission(result.submissions[0].submission_id)
-    listing = env.store.get_listing(submission.channel_account_key, submission.listing_key)
-    env.store.save_listing(
-        listing.record_external_ids(
-            external_listing_id="EXT-1", external_variant_ids={}, recorded_at=t(5)
-        )
-    )
     _make_unknown(env, submission, at_claim=6, at_final=7)
     env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
-    # 渠道查询确认已绑定目标存在 → SUCCEEDED；未知占用转确认。
+    # 渠道查询确认目标存在 → SUCCEEDED；外部 ID 回填；未知占用转确认。
     env.worker.run_once()
     reconciled = env.store.get_submission(submission.submission_id)
     assert reconciled.status is ch.SubmissionStatus.SUCCEEDED
@@ -515,7 +509,7 @@ def test_worker_reconcile_found_confirms_bound_listing_and_occupancy() -> None:
     assert reconciled.attempts[-1].kind is ch.AttemptKind.RECONCILE
 
 
-def test_worker_reconcile_without_publish_id_skips_real_adapter_and_requires_review() -> None:
+def test_ambiguous_failed_publish_without_id_skips_real_adapter_and_requires_review() -> None:
     transport = NoNetworkTransport()
     adapter = MercadoChannelAdapterBridge(
         adapter=MercadoChannelAdapter(transport=transport)
@@ -529,7 +523,34 @@ def test_worker_reconcile_without_publish_id_skips_real_adapter_and_requires_rev
         adapter.sync_status(account, listing)
     assert adapter_error.value.channel_error.code == "external_id_missing"
     assert transport.calls == []
-    _make_unknown(env, submission, at_claim=6, at_final=7)
+    sending = submission.send_started(at=t(6))
+    env.store.save_submission(sending, expected_status=ch.SubmissionStatus.QUEUED)
+    (send_job,) = env.store.list_jobs_for_submission(submission.submission_id)
+    env.store.save_job(send_job.start(at=t(6)), expected_status=ch.JobStatus.PENDING)
+    failed = sending.fail(ch.SubmissionAttempt(
+        attempt_id=f"{submission.submission_id}.att.1",
+        submission_id=submission.submission_id,
+        sequence=1,
+        kind=ch.AttemptKind.SEND,
+        outcome=ch.AttemptOutcome.FAILED,
+        started_at=t(6),
+        finished_at=t(7),
+        exchange=ch.SanitizedExchange(request_headers={}, occurred_at=t(7)),
+        error=ch.ChannelError(
+            kind=ch.ChannelFailureKind.LISTING,
+            message="internal error",
+            code="internal_error",
+            no_remote_side_effect=False,
+        ),
+    ))
+    plan = env.store.get_plan(submission.plan_id)
+    env.store.finalize_execution(
+        submission=failed,
+        job=env.store.get_job(send_job.job_id).fail(at=t(7)),
+        occupancy_effects=build_occupancy_effects(
+            submission, plan, OccupancyEffectKind.MARK_UNKNOWN, listing
+        ),
+    )
     env.svc.reconcile_submission(_viewer_ctx(), submission_id=submission.submission_id, at=t(8))
     env.worker.run_once()
     unresolved = env.store.get_submission(submission.submission_id)

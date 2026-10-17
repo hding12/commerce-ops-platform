@@ -1192,7 +1192,11 @@ def test_submission_failed_is_explicit_only_and_cancellable_states() -> None:
     public = failed.to_public()
     assert public["latest_attempt"] == {
         "sequence": 1,
+        "kind": "send",
         "outcome": "failed",
+        "started_at": t(6).isoformat(),
+        "finished_at": t(7).isoformat(),
+        "no_remote_side_effect": False,
         "error_code": None,
         "cause_codes": [],
     }
@@ -1207,17 +1211,41 @@ def test_submission_public_latest_attempt_contains_only_safe_cause_summary() -> 
         kind=ch.ChannelFailureKind.LISTING,
         message="safe fixed message",
         code="validation_error",
-        details={"cause_codes": ["invalid_title", "raw response text", "<script>", "X" * 161], "http_status": 422},
+        details={
+            "cause_codes": ["invalid_title", "raw response text", "<script>", "X" * 161],
+            "http_status": 422,
+            "raw_response": "private response body",
+        },
+        no_remote_side_effect=True,
     )
     failed = submission.fail(make_attempt(submission, outcome=ch.AttemptOutcome.FAILED, error=error))
     latest = failed.to_public()["latest_attempt"]
     assert latest == {
         "sequence": 1,
+        "kind": "send",
         "outcome": "failed",
+        "started_at": t(6).isoformat(),
+        "finished_at": t(7).isoformat(),
+        "no_remote_side_effect": True,
         "error_code": "validation_error",
+        "http_status": 422,
         "cause_codes": ["invalid_title"],
     }
     assert "exchange" not in latest and "payload" not in latest
+    assert "raw_response" not in latest and "private response body" not in repr(latest)
+
+
+@pytest.mark.parametrize("http_status", [True, False, 99, 600, 422.0, "422", None])
+def test_submission_public_latest_attempt_omits_invalid_http_status(http_status: object) -> None:
+    submission = make_submission().queue(at=t(5)).send_started(at=t(6))
+    error = ch.ChannelError(
+        kind=ch.ChannelFailureKind.LISTING,
+        message="safe fixed message",
+        details={"http_status": http_status},
+    )
+    failed = submission.fail(make_attempt(submission, outcome=ch.AttemptOutcome.FAILED, error=error))
+
+    assert "http_status" not in failed.to_public()["latest_attempt"]
 
 
 def test_submission_public_latest_attempt_exposes_uncertain_reason_only() -> None:
@@ -1231,7 +1259,11 @@ def test_submission_public_latest_attempt_exposes_uncertain_reason_only() -> Non
     )
     assert unknown.to_public()["latest_attempt"] == {
         "sequence": 1,
+        "kind": "send",
         "outcome": "unknown",
+        "started_at": t(6).isoformat(),
+        "finished_at": t(7).isoformat(),
+        "no_remote_side_effect": False,
         "uncertain_reason": "timeout",
     }
 

@@ -651,10 +651,19 @@ class Submission:
             attempt = self.attempts[-1]
             latest_attempt = {
                 "sequence": attempt.sequence,
+                "kind": attempt.kind.value,
                 "outcome": attempt.outcome.value,
+                "started_at": to_iso8601(attempt.started_at),
+                "finished_at": to_iso8601(attempt.finished_at),
+                "no_remote_side_effect": bool(
+                    attempt.error is not None and attempt.error.no_remote_side_effect
+                ),
             }
             if attempt.error is not None:
                 latest_attempt["error_code"] = attempt.error.code
+                http_status = attempt.error.details.get("http_status")
+                if type(http_status) is int and 100 <= http_status <= 599:
+                    latest_attempt["http_status"] = http_status
                 raw_causes = attempt.error.details.get("cause_codes", [])
                 if isinstance(raw_causes, (list, tuple)):
                     latest_attempt["cause_codes"] = [
