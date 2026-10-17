@@ -310,7 +310,7 @@ def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> 
     for field in ("latest_attempt", "kind", "outcome", "started_at", "finished_at",
                   "http_status", "no_remote_side_effect", "error_code", "cause_codes"):
         assert field in diagnostics
-    assert ".details" not in diagnostics
+    assert "attempt.details" not in diagnostics
     assert "Number.isInteger(attempt.http_status)" in diagnostics
     assert 'const title = role === "description" ? "描述补写" : "发布";' in src
     assert '${title}：${line.text}' in src
@@ -323,6 +323,17 @@ def test_channel_plan_progress_uses_single_snapshot_and_latest_job_attempt() -> 
     assert "confirmedPlan.members[index]" not in confirm
     assert 'id="plan-job-description-summary"' in (Path(__file__).resolve().parents[1]
         / "src/commerce_ops/web/templates/listing_plan.html").read_text(encoding="utf-8")
+    assert 'host.querySelectorAll("details.progress-diagnostics[open]")' in src
+    assert 'diagnostics.open = jobTracker.detailsOpen.has(item.key)' in src
+    assert 'submission?.recovery?.can_resubmit === true' in src
+    assert 'submission?.recovery?.can_reconcile === true' in src
+    assert 'submissionActionsFor(sub.status, caps, sub)' in src
+    assert 'const latestSendAttempt = sub.latest_send_attempt' in src
+    assert 'describeAttempt("最近 SEND", latestSendAttempt)' in src
+    assert 'return { label: "处理失败", anchor: submissionAnchor }' in src
+    assert 'return { label: "核对结果", anchor: submissionAnchor }' in src
+    assert 'const detailRow = [item.publish, item.description]' in src
+    assert 'find((row) => row && publishState(row) !== "succeeded")' in src
 
 
 def test_channel_plan_progress_refresh_failure_preserves_snapshot_and_time() -> None:
@@ -364,7 +375,19 @@ rows=make([desc('unknown')]);
 line=m.trackedJobStatusLine(rows[0].job,rows[0].submission);
 assert.match(line.text,/结果未知/); assert.match(line.help,/只读对账/); assert.match(line.help,/不会重发/);
 assert.deepEqual(m.trackedJobDetailAction(rows[0].job,rows[0].submission),
-  {label:'核对渠道结果',anchor:'listing-submission-publish-1.description'});
+  {label:'核对结果',anchor:'listing-submission-publish-1.description'});
+const ambiguousFailed={submission_id:'publish-ambiguous',status:'failed',operation:'publish',
+  recovery:{can_reconcile:true,can_resubmit:false},latest_send_attempt:{kind:'send',http_status:500,
+    started_at:'2026-10-17T01:00:00Z',finished_at:'2026-10-17T01:00:01Z',error_code:'remote_error'}};
+assert.deepEqual(m.submissionActionsFor('failed',{canPublish:true,canSync:true},ambiguousFailed).map(a=>a.action),['reconcile']);
+assert.deepEqual(m.trackedJobDetailAction({status:'failed'},ambiguousFailed),
+  {label:'核对结果',anchor:'listing-submission-publish-ambiguous'});
+const retryableFailed={...ambiguousFailed,recovery:{can_reconcile:false,can_resubmit:true}};
+assert.deepEqual(m.submissionActionsFor('failed',{canPublish:true,canSync:true},retryableFailed).map(a=>a.action),['resubmit']);
+assert.deepEqual(m.submissionActionsFor('failed',{canPublish:false,canSync:true},retryableFailed),[]);
+assert.deepEqual(m.trackedJobDetailAction({status:'canceled'},
+  {submission_id:'publish-blocked',status:'blocked',operation:'publish'}),
+  {label:'重新检查并执行',anchor:'listing-submission-publish-blocked'});
 line=m.trackedJobStatusLine(publish('succeeded').job,
   {...publish('succeeded').submission,status:'needs_review',needs_review_reason:'合成待核对'});
 assert.equal(line.tone,'warn'); assert.match(line.text,/待核对/); assert.match(line.help,/合成待核对/);
@@ -818,8 +841,12 @@ out.actions = {
   publisherBlocked: m.submissionActionsFor("blocked", { canWrite: true, canPublish: true, canSync: true }),
   unknownSync: m.submissionActionsFor("unknown", { canWrite: false, canPublish: false, canSync: true }),
   unknownNoSync: m.submissionActionsFor("unknown", { canWrite: false, canPublish: false, canSync: false }),
-  failedPublisher: m.submissionActionsFor("failed", { canPublish: true }).map((a) => a.action),
-  needsReview: m.submissionActionsFor("needs_review", { canPublish: true }),
+  failedNoProjection: m.submissionActionsFor("failed", { canPublish: true }).map((a) => a.action),
+  failedResubmit: m.submissionActionsFor("failed", { canPublish: true }, { recovery: { can_resubmit: true } }).map((a) => a.action),
+  failedReconcile: m.submissionActionsFor("failed", { canPublish: true, canSync: true }, { recovery: { can_reconcile: true } }).map((a) => a.action),
+  failedNoSync: m.submissionActionsFor("failed", { canPublish: true, canSync: false }, { recovery: { can_reconcile: true } }).map((a) => a.action),
+  needsReview: m.submissionActionsFor("needs_review", { canPublish: true }, { recovery: { can_resubmit: true } }).map((a) => a.action),
+  needsReviewNoPermission: m.submissionActionsFor("needs_review", { canPublish: false }, { recovery: { can_resubmit: true } }).map((a) => a.action),
   sending: m.submissionActionsFor("sending", { canPublish: true }),
 };
 out.planActions = {
@@ -2185,8 +2212,12 @@ def test_js_submission_actions_role_gated(facts: dict[str, Any]) -> None:
     assert [x["action"] for x in a["unknownSync"]] == ["reconcile"]
     assert a["unknownNoSync"] == []
     # failed 只允许发布者重新提交（生成新提交记录，不改旧记录）
-    assert a["failedPublisher"] == ["resubmit"]
-    assert a["needsReview"] == []
+    assert a["failedNoProjection"] == []
+    assert a["failedResubmit"] == ["resubmit"]
+    assert a["failedReconcile"] == ["reconcile"]
+    assert a["failedNoSync"] == []
+    assert a["needsReview"] == ["resubmit"]
+    assert a["needsReviewNoPermission"] == []
     assert a["sending"] == []
 
 

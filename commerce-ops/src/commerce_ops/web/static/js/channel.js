@@ -1061,7 +1061,7 @@ export function roleCanPublish(roleValue) {
 }
 
 /** Submission 在当前状态与能力下允许显示的动作集合（顺序稳定；空 = 无动作）。 */
-export function submissionActionsFor(status, caps = {}) {
+export function submissionActionsFor(status, caps = {}, submission = null) {
   const canWrite = !!caps.canWrite;
   const canPublish = !!caps.canPublish;
   const canSync = caps.canSync !== false;
@@ -1084,7 +1084,15 @@ export function submissionActionsFor(status, caps = {}) {
       }
       break;
     case "failed":
-      if (canPublish) {
+      if (canPublish && submission?.recovery?.can_resubmit === true) {
+        actions.push({ action: "resubmit", label: "重新提交（生成新提交记录）", needsReason: false });
+      }
+      if (canSync && submission?.recovery?.can_reconcile === true) {
+        actions.push({ action: "reconcile", label: "发起只读对账", needsReason: false });
+      }
+      break;
+    case "needs_review":
+      if (canPublish && submission?.recovery?.can_resubmit === true) {
         actions.push({ action: "resubmit", label: "重新提交（生成新提交记录）", needsReason: false });
       }
       break;
@@ -3055,14 +3063,24 @@ export function trackedJobStatusLine(job, submission = null) {
 }
 
 export function trackedJobDetailAction(job, submission = null) {
-  if (trackedJobRole(submission) !== "description") return { label: "查看该项详情", anchor: "" };
   const submissionAnchor = submission && isOpaqueToken(submission.submission_id)
     ? `listing-submission-${submission.submission_id}` : "listing-submissions";
-  if (job && job.status === "unknown") return { label: "核对渠道结果", anchor: submissionAnchor };
+  if (submission && submission.status === "blocked") {
+    return { label: "重新检查并执行", anchor: submissionAnchor };
+  }
+  if (submission && (submission.status === "needs_review" || submission.status === "unknown"
+      || submission.status === "reconciling" || submission.recovery?.can_reconcile === true)) {
+    return { label: "核对结果", anchor: submissionAnchor };
+  }
+  if (submission && (submission.status === "failed" || submission.recovery?.can_resubmit === true)) {
+    return { label: "处理失败", anchor: submissionAnchor };
+  }
+  if (trackedJobRole(submission) !== "description") return { label: "查看该项详情", anchor: "" };
+  if (job && job.status === "unknown") return { label: "核对结果", anchor: submissionAnchor };
   if (job && job.status === "canceled" && submission && submission.status === "blocked") {
     return { label: "重新检查并继续", anchor: submissionAnchor };
   }
-  if (job && ["failed", "canceled"].includes(job.status)) {
+    if (job && ["failed", "canceled"].includes(job.status)) {
     return { label: "预览并补齐描述", anchor: "listing-description-state" };
   }
   return { label: "查看 Listing 详情", anchor: "listing-description-state" };
@@ -3647,7 +3665,7 @@ function linkForSubmission(sub) {
 
 /** 提交行动作按钮（含取消原因内联输入）；点按后回调 {action, reason}。 */
 function submissionActionControls(sub, caps, onRun) {
-  const actions = submissionActionsFor(sub.status, caps);
+  const actions = submissionActionsFor(sub.status, caps, sub);
   const host = el("span", { class: "row-actions" });
   for (const act of actions) {
     const run = () => {
@@ -4276,14 +4294,29 @@ export async function initListingPage() {
         && latestDescription.submission_id !== sub.submission_id);
       const jobs = Array.isArray(group.jobs) ? group.jobs : [];
       const latestAttempt = sub.latest_attempt;
-      const causeCodes = latestAttempt && Array.isArray(latestAttempt.cause_codes)
-        ? latestAttempt.cause_codes.filter((code) => typeof code === "string" && code.length > 0)
-        : [];
-      const attemptDetail = latestAttempt && latestAttempt.error_code
-        ? `渠道错误码：${[latestAttempt.error_code, ...causeCodes].join("、")}`
-        : latestAttempt && latestAttempt.uncertain_reason
-          ? `结果待确认：${latestAttempt.uncertain_reason}`
-          : null;
+      const describeAttempt = (label, attempt) => {
+        if (!attempt || typeof attempt !== "object" || Array.isArray(attempt)) return null;
+        const parts = [];
+        if (Number.isInteger(attempt.http_status) && attempt.http_status >= 100 && attempt.http_status <= 599) {
+          parts.push(`HTTP ${attempt.http_status}`);
+        }
+        for (const [name, value] of [["开始", attempt.started_at], ["结束", attempt.finished_at]]) {
+          if (typeof value === "string" && Number.isFinite(Date.parse(value))) parts.push(`${name} ${formatDateTime(value)}`);
+        }
+        const codes = [attempt.error_code,
+          ...(Array.isArray(attempt.cause_codes) ? attempt.cause_codes.slice(0, 8) : [])]
+          .filter((code) => typeof code === "string" && /^[A-Za-z0-9_.-]{1,160}$/.test(code));
+        if (codes.length) parts.push(`错误代码 ${codes.join("、")}`);
+        if (typeof attempt.uncertain_reason === "string" && attempt.uncertain_reason.length <= 200) {
+          parts.push(`待确认原因 ${attempt.uncertain_reason}`);
+        }
+        return parts.length ? `${label}：${parts.join(" · ")}` : null;
+      };
+      const attemptDetails = [describeAttempt("最近尝试", latestAttempt)];
+      const latestSendAttempt = sub.latest_send_attempt;
+      if (latestSendAttempt && (!latestAttempt || latestAttempt.kind !== "send")) {
+        attemptDetails.push(describeAttempt("最近 SEND", latestSendAttempt));
+      }
       const box = el("div", { class: "submission-card", "data-id": sub.submission_id,
         id: isOpaqueToken(sub.submission_id) ? `listing-submission-${sub.submission_id}` : null }, [
         el("div", { class: "submission-head" }, [
@@ -4300,9 +4333,7 @@ export async function initListingPage() {
         sub.needs_review_reason
           ? el("p", { class: "hint muted", text: `复核说明：${sub.needs_review_reason}` })
           : null,
-        attemptDetail
-          ? el("p", { class: "hint muted", text: attemptDetail })
-          : null,
+        ...attemptDetails.filter(Boolean).map((detail) => el("p", { class: "hint muted", text: detail })),
         sub.status === "unknown"
           ? el("p", { class: "hint muted", text: "结果未知：系统不会自动重发，请先发起只读对账确认渠道是否存在该 Listing。" })
           : null,
@@ -4318,7 +4349,7 @@ export async function initListingPage() {
           : null,
       ]);
       const actionRow = el("div", { class: "submission-actions" });
-      const submissionActions = submissionActionsFor(sub.status, caps)
+      const submissionActions = submissionActionsFor(sub.status, caps, sub)
         .filter((act) => !(isDescription && act.action === "resubmit"));
       for (const act of submissionActions) {
         actionRow.append(button(act.label, "", () => runSubmissionAction(sub, act, actionRow)));
@@ -8889,7 +8920,7 @@ async function initPlanPage() {
   }
 
   //: 确认/重提后追踪任务：以本地计划快照低频刷新；不逐 Job 并发轮询。
-  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], filter: "all", lastUpdated: "", refreshPromise: null };
+  const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], filter: "all", lastUpdated: "", refreshPromise: null, detailsOpen: new Set() };
 
   function stopJobPolling() {
     if (jobTracker.timer) {
@@ -8920,6 +8951,8 @@ async function initPlanPage() {
   function renderTrackedJobs() {
     const host = $("plan-job-list");
     if (!host) return;
+    jobTracker.detailsOpen = new Set([...host.querySelectorAll("details.progress-diagnostics[open]")]
+      .map((details) => details.dataset.progressKey).filter(Boolean));
     host.replaceChildren();
     const byListing = new Map();
     for (const row of jobTracker.rows) {
@@ -8972,6 +9005,8 @@ async function initPlanPage() {
       const diagnostics = el("details", { class: "progress-diagnostics" }, [
         el("summary", { text: "诊断详情" }),
       ]);
+      diagnostics.dataset.progressKey = item.key;
+      diagnostics.open = jobTracker.detailsOpen.has(item.key);
       let diagnosticCount = 0;
       for (const row of rows) {
         const sub = row.submission || {};
@@ -9031,10 +9066,12 @@ async function initPlanPage() {
         if (line.help) diagnostics.append(el("p", { class: "hint muted", text: line.help }));
       }
       if (diagnosticCount) card.append(diagnostics);
-      const sub = item.publish?.submission || item.description?.submission || {};
+      const detailRow = [item.publish, item.description]
+        .find((row) => row && publishState(row) !== "succeeded") || item.publish || item.description;
+      const sub = detailRow?.submission || {};
       const accountKey = sub.channel_account_key || state.targetAccountKey;
       if (sub.listing_key) {
-        const action = trackedJobDetailAction(item.publish?.job || item.description?.job, sub);
+        const action = trackedJobDetailAction(detailRow?.job, sub);
         const anchor = action.anchor ? `#${action.anchor}` : "";
         card.append(el("a", {
           href: `/channel/listings/${encodeURIComponent(accountKey)}/${encodeURIComponent(sub.listing_key)}${anchor}`,
