@@ -2969,6 +2969,19 @@ export function trackedJobRole(submission) {
     ? "description" : "publish";
 }
 
+export function trackedJobProgressState(row) {
+  const subStatus = row && row.submission && row.submission.status;
+  const jobStatus = row && row.job && row.job.status;
+  if (["unknown", "needs_review", "reconciling"].includes(subStatus)
+      || (subStatus === "failed" && row.submission.recovery?.can_reconcile === true)) return "unknown";
+  if (["failed", "blocked", "canceled"].includes(subStatus)) return "failed";
+  if (subStatus === "succeeded") return "succeeded";
+  if (jobStatus === "unknown") return "unknown";
+  if (["failed", "canceled"].includes(jobStatus)) return "failed";
+  if (jobStatus === "succeeded") return "succeeded";
+  return "pending";
+}
+
 export function trackedJobSummary(rows) {
   const all = Array.isArray(rows) ? rows : [];
   const render = (role, title) => {
@@ -3009,6 +3022,11 @@ export function trackedJobSummary(rows) {
 export function trackedJobStatusLine(job, submission = null) {
   const role = trackedJobRole(submission);
   const submissionStatus = submission && submission.status;
+  if (submissionStatus === "failed" && submission.recovery?.can_reconcile === true) return {
+    tone: "warn",
+    text: role === "description" ? "描述结果待核对" : "发布结果待核对",
+    help: "渠道结果尚未确认，请先进行只读核对；核对完成前不要按明确失败处理。",
+  };
   if (submissionStatus === "needs_review") return {
     tone: "warn",
     text: role === "description" ? "商品已创建，描述补写需核对" : "发布结果待核对",
@@ -8970,17 +8988,7 @@ async function initPlanPage() {
       }
     }
     const items = [...byListing.values()];
-    const publishState = (row) => {
-      const subStatus = row?.submission?.status;
-      const jobStatus = row?.job?.status;
-      if (["unknown", "needs_review", "reconciling"].includes(subStatus)) return "unknown";
-      if (["failed", "blocked", "canceled"].includes(subStatus)) return "failed";
-      if (subStatus === "succeeded") return "succeeded";
-      if (jobStatus === "unknown") return "unknown";
-      if (["failed", "canceled"].includes(jobStatus)) return "failed";
-      if (jobStatus === "succeeded") return "succeeded";
-      return "pending";
-    };
+    const publishState = trackedJobProgressState;
     const countBy = { pending: 0, succeeded: 0, failed: 0, unknown: 0 };
     const descriptionCounts = { pending: 0, succeeded: 0, failed: 0, unknown: 0 };
     for (const item of items) countBy[publishState(item.publish)] += 1;

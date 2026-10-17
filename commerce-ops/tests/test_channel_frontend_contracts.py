@@ -385,6 +385,13 @@ const ambiguousFailed={submission_id:'publish-ambiguous',status:'failed',operati
 assert.deepEqual(m.submissionActionsFor('failed',{canPublish:true,canSync:true},ambiguousFailed).map(a=>a.action),['reconcile']);
 assert.deepEqual(m.trackedJobDetailAction({status:'failed'},ambiguousFailed),
   {label:'核对结果',anchor:'listing-submission-publish-ambiguous'});
+assert.equal(m.trackedJobProgressState({job:{status:'failed'},submission:ambiguousFailed}),'unknown');
+line=m.trackedJobStatusLine({status:'failed'},ambiguousFailed);
+assert.equal(line.text,'发布结果待核对'); assert.equal(line.tone,'warn');
+assert.doesNotMatch(line.text,/明确失败/);
+const ambiguousDescription={...ambiguousFailed,operation:'update',payload:{payload_schema_version:'mercado.item-description.v1'}};
+line=m.trackedJobStatusLine({status:'failed'},ambiguousDescription);
+assert.equal(line.text,'描述结果待核对'); assert.equal(line.tone,'warn');
 const retryableFailed={...ambiguousFailed,recovery:{can_reconcile:false,can_resubmit:true}};
 assert.deepEqual(m.submissionActionsFor('failed',{canPublish:true,canSync:true},retryableFailed).map(a=>a.action),['resubmit']);
 assert.deepEqual(m.submissionActionsFor('failed',{canPublish:false,canSync:true},retryableFailed),[]);
