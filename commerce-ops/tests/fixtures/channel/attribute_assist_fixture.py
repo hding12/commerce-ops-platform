@@ -41,6 +41,8 @@ from fixtures.channel import browser_fixture as base  # noqa: E402
 
 
 CATEGORY_ID = base.CATEGORY_ML
+PARIS_FAMILY_ID = "00000000-0000-4000-8000-000000000140"
+PARIS_LEAF_ID = "00000000-0000-4000-8000-000000000141"
 ATTRIBUTE_SCHEMA = [
     {
         "attribute_id": "MATERIAL", "name": "Material", "required": False,
@@ -90,6 +92,23 @@ ATTRIBUTE_SCHEMA = [
         "domain": None, "allowed_units": [], "default_unit": None, "value_max_length": 8,
     },
 ]
+PARIS_PRODUCT_SCHEMA = [
+    {"attribute_id": "MATERIAL", "name": "Material", "required": False,
+     "hierarchy": "ITEM", "allow_variations": False, "value_type": "string",
+     "allow_custom_value": True, "domain": None},
+    {"attribute_id": "LENGTH", "name": "Largo", "required": False,
+     "hierarchy": "ITEM", "allow_variations": False, "value_type": "number_unit",
+     "allow_custom_value": True, "domain": None, "allowed_units": ["cm"],
+     "default_unit": "cm", "value_max_length": 32},
+]
+PARIS_VARIANT_SCHEMA = [
+    {"attribute_id": "COLOR", "name": "Color", "required": True,
+     "hierarchy": "CHILD_PK", "allow_variations": True, "value_type": "enum",
+     "allow_custom_value": False, "domain": ["Rojo", "Azul"]},
+    {"attribute_id": "SIZE", "name": "Talla", "required": True,
+     "hierarchy": "CHILD_DEPENDENT", "allow_variations": True, "value_type": "enum",
+     "allow_custom_value": False, "domain": ["S", "M"]},
+]
 
 
 def build_app(*, port: int = 8886, actor: str = "peter",
@@ -111,16 +130,18 @@ def build_app(*, port: int = 8886, actor: str = "peter",
     tasks_by_id: dict[str, dict[str, Any]] = {}
     tasks_by_request_key: dict[str, str] = {}
 
-    def optional_attributes_result() -> dict[str, Any]:
+    def optional_attributes_result(*, paris: bool = False) -> dict[str, Any]:
         return {
-            "attributes": {"MATERIAL": "Algodón sintético", "LENGTH": "55 cm", "WIDTH": "35 cm"},
-            "variant_attributes": {
+            "attributes": ({"MATERIAL": "Algodón sintético", "LENGTH": "55 cm"} if paris else
+                            {"MATERIAL": "Algodón sintético", "LENGTH": "55 cm", "WIDTH": "35 cm"}),
+            "variant_attributes": {} if paris else {
                 "STD": {"PATTERN_NAME": "Rayas", "COLOR": "Rojo rayas"},
                 "ROJ": {"PATTERN_NAME": "Lunares", "COLOR": "Rojo lunares"},
             },
             "unfilled_attributes": {}, "unfilled_variant_attributes": {},
-            "review_required_attributes": ["MATERIAL", "LENGTH", "WIDTH"],
-            "review_required_variant_attributes": {"STD": ["PATTERN_NAME"], "ROJ": ["PATTERN_NAME"]},
+            "review_required_attributes": (["MATERIAL", "LENGTH"] if paris else ["MATERIAL", "LENGTH", "WIDTH"]),
+            "review_required_variant_attributes": ({} if paris else {
+                "STD": ["PATTERN_NAME"], "ROJ": ["PATTERN_NAME"]}),
             "prompt_revision": "fixture-async-attribute-assist-v1",
             "fixture_notice": "合成 fake AI 响应；未调用模型服务或写入商品/渠道。",
             "ai_run": {"status": "succeeded", "provider": "fixture", "model": "synthetic"},
@@ -148,7 +169,8 @@ def build_app(*, port: int = 8886, actor: str = "peter",
                 "created_at": now.isoformat(), "updated_at": now.isoformat(),
                 "deadline_at": (now + timedelta(minutes=3)).isoformat(),
                 "ready_at": time.monotonic() + task_delay_seconds,
-                "status": "pending", "result": optional_attributes_result(),
+                "status": "pending", "result": optional_attributes_result(
+                    paris=payload.get("channel_account_key") == base.ACCOUNT_PARIS),
             }
         task = tasks_by_id[task_id]
         return JSONResponse({"data": {
@@ -174,21 +196,94 @@ def build_app(*, port: int = 8886, actor: str = "peter",
             **({"result": task["result"]} if status == "succeeded" else {}),
         }})
 
+    async def synthetic_paris_publish_context(request: Request, product_key: str):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}}, status_code=403)
+        return JSONResponse({"data": {"product_key": product_key, "channel_account_key": base.ACCOUNT_PARIS,
+            "listings": [], "sources": []}})
+
+    async def synthetic_category_recommendation(request: Request):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}}, status_code=403)
+        payload = await request.json()
+        revision = payload.get("source_revision_id", "")
+        terms = payload.get("search_terms", [])
+        terms = [term for term in terms if isinstance(term, str)] if isinstance(terms, list) else []
+        if payload.get("channel_account_key") == base.ACCOUNT_PARIS:
+            candidate = {"family_id": PARIS_FAMILY_ID, "family_name": "Familia sintética de calzas",
+                "category_id": PARIS_LEAF_ID, "category_name": "Calzas de prueba",
+                "official_path": "Ropa › Mujer › Calzas", "source_search_terms": terms}
+            recommendation = {"recommended_family_id": PARIS_FAMILY_ID,
+                "recommended_family_name": candidate["family_name"], "recommended_category_id": PARIS_LEAF_ID,
+                "reason": "Candidato sintético para verificar el flujo de recuperación.", "uncertainties": []}
+            extra = {"family_selection": {"status": "success", "selected_count": 1,
+                        "selected_family_ids": [PARIS_FAMILY_ID]},
+                "family_tree_results": [{"family_id": PARIS_FAMILY_ID, "status": "success", "candidate_count": 1}],
+                "omissions": {}}
+        else:
+            candidate = {"category_id": CATEGORY_ID, "name": "Calzas de prueba", "path_status": "verified",
+                "path_from_root": [{"name": "Ropa"}, {"name": "Mujer"}, {"name": "Calzas de prueba"}],
+                "source_search_terms": terms}
+            recommendation = {"recommended_category_id": CATEGORY_ID,
+                "reason": "Candidato sintético para verificar el flujo de recuperación.", "uncertainties": []}
+            extra = {}
+        return JSONResponse({"data": {"source_revision_id": revision, "candidates": [candidate],
+            "search_results": [{"search_term": term, "status": "success"} for term in terms],
+            "recommendation": recommendation, **extra}})
+
+    async def synthetic_paris_category_schema(request: Request, category_id: str):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}}, status_code=403)
+        if category_id != PARIS_FAMILY_ID:
+            return JSONResponse({"error": {"code": "not_found", "message": "synthetic Paris family not found"}}, status_code=404)
+        return JSONResponse({"data": {"category_id": PARIS_FAMILY_ID,
+            "retrieved_at": composition.clock.now().isoformat(), "attributes": PARIS_PRODUCT_SCHEMA}})
+
+    async def synthetic_paris_categories(request: Request, family_id: str):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}}, status_code=403)
+        if family_id != PARIS_FAMILY_ID:
+            return JSONResponse({"error": {"code": "not_found", "message": "synthetic Paris family not found"}}, status_code=404)
+        return JSONResponse({"data": {"family_id": PARIS_FAMILY_ID,
+            "retrieved_at": composition.clock.now().isoformat(), "categories": [{
+                "category_id": PARIS_LEAF_ID, "name": "Calzas de prueba",
+                "path": "Ropa › Mujer › Calzas de prueba", "is_selectable": True,
+            }]}})
+
+    async def synthetic_paris_variant_attributes(request: Request, family_id: str):
+        if request.state.actor != actor:
+            return JSONResponse({"error": {"code": "forbidden", "message": "fixture actor mismatch"}}, status_code=403)
+        if family_id != PARIS_FAMILY_ID:
+            return JSONResponse({"error": {"code": "not_found", "message": "synthetic Paris family not found"}}, status_code=404)
+        return JSONResponse({"data": {"category_id": PARIS_FAMILY_ID,
+            "retrieved_at": composition.clock.now().isoformat(), "attributes": PARIS_VARIANT_SCHEMA}})
+
     app.add_api_route("/api/v1/channel/ai/optional-attributes/tasks", submit_optional_attributes_task,
                       methods=["POST"], include_in_schema=False)
     app.add_api_route("/api/v1/channel/ai/optional-attributes/tasks/{task_id}", get_optional_attributes_task,
                       methods=["GET"], include_in_schema=False)
+    app.add_api_route("/api/v1/channel/products/{product_key}/publish-context/paris-account-01",
+                      synthetic_paris_publish_context, methods=["GET"], include_in_schema=False)
+    app.add_api_route("/api/v1/channel/ai/category-recommendation", synthetic_category_recommendation,
+                      methods=["POST"], include_in_schema=False)
+    app.add_api_route("/api/v1/channel/categories/{category_id}/attributes", synthetic_paris_category_schema,
+                      methods=["GET"], include_in_schema=False)
+    app.add_api_route("/api/v1/channel/paris/families/{family_id}/categories", synthetic_paris_categories,
+                      methods=["GET"], include_in_schema=False)
+    app.add_api_route("/api/v1/channel/paris/families/{family_id}/variant-attributes",
+                      synthetic_paris_variant_attributes, methods=["GET"], include_in_schema=False)
     # create_app registers the production channel router before returning. FastAPI
     # checks routes in order, so appended fixture routes never win a duplicate
     # path; the request reached the real provider-backed endpoint instead. Move
     # these narrowly scoped fakes ahead of the included routers while retaining
     # the app's middleware stack and the fixture actor/idempotency checks above.
+    fixture_endpoints = {submit_optional_attributes_task, get_optional_attributes_task,
+        synthetic_paris_publish_context, synthetic_category_recommendation,
+        synthetic_paris_category_schema, synthetic_paris_categories, synthetic_paris_variant_attributes}
     fixture_routes = [route for route in app.router.routes
-                      if getattr(route, "endpoint", None) in {
-                          submit_optional_attributes_task, get_optional_attributes_task,
-                      }]
-    if len(fixture_routes) != 2:
-        raise RuntimeError("optional-attribute fixture routes were not registered")
+                      if getattr(route, "endpoint", None) in fixture_endpoints]
+    if len(fixture_routes) != len(fixture_endpoints):
+        raise RuntimeError("attribute-assist fixture routes were not registered")
     app.router.routes[:] = [route for route in app.router.routes if route not in fixture_routes]
     app.router.routes[1:1] = fixture_routes
 

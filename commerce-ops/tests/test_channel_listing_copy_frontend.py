@@ -84,16 +84,61 @@ def test_attribute_fixture_task_routes_precede_the_production_channel_router(mon
                         lambda app, actor: captured.setdefault("app", app))
     app, composition = fixture.build_app()
     try:
-        routes = captured["app"].router.routes
+        raw_app = captured["app"]
+        routes = raw_app.router.routes
         fixture_positions = [index for index, route in enumerate(routes)
                              if getattr(getattr(route, "endpoint", None), "__name__", "")
-                             in {"submit_optional_attributes_task", "get_optional_attributes_task"}]
+                             in {"submit_optional_attributes_task", "get_optional_attributes_task",
+                                 "synthetic_paris_publish_context", "synthetic_category_recommendation",
+                                 "synthetic_paris_category_schema", "synthetic_paris_categories",
+                                 "synthetic_paris_variant_attributes"}]
         production_router_position = next(index for index, route in enumerate(routes)
                                           if type(route).__name__ == "_IncludedRouter")
-        assert len(fixture_positions) == 2
+        assert len(fixture_positions) == 7
         assert max(fixture_positions) < production_router_position, (
             "fixture task fakes must match before create_app's provider-backed channel router"
         )
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            headers = {"x-authenticated-user": "peter"}
+            context = client.get(
+                "/api/v1/channel/products/calzas-rojas/publish-context/paris-account-01",
+                headers=headers,
+            )
+            schema = client.get(
+                f"/api/v1/channel/categories/{fixture.PARIS_FAMILY_ID}/attributes",
+                headers=headers,
+            )
+            categories = client.get(
+                f"/api/v1/channel/paris/families/{fixture.PARIS_FAMILY_ID}/categories",
+                headers=headers,
+            )
+            variants = client.get(
+                f"/api/v1/channel/paris/families/{fixture.PARIS_FAMILY_ID}/variant-attributes",
+                headers=headers,
+            )
+            csrf = raw_app.state.csrf.issue(actor="peter", host="127.0.0.1")
+            recommendation = client.post(
+                "/api/v1/channel/ai/category-recommendation",
+                json={"channel_account_key": fixture.base.ACCOUNT_PARIS,
+                      "source_revision_id": "revision-synthetic-paris",
+                      "search_terms": ["calzas mujer"]},
+                headers={**headers, "X-CSRF-Token": csrf,
+                         "Idempotency-Key": "fixture-paris-category-recommendation",
+                         "Origin": "http://127.0.0.1"},
+            )
+        assert context.status_code == 200
+        assert context.json()["data"]["sources"] == []
+        assert schema.status_code == categories.status_code == variants.status_code == 200
+        assert [item["attribute_id"] for item in schema.json()["data"]["attributes"]] == [
+            "MATERIAL", "LENGTH"]
+        assert categories.json()["data"]["categories"][0]["category_id"] == fixture.PARIS_LEAF_ID
+        assert [item["attribute_id"] for item in variants.json()["data"]["attributes"]] == [
+            "COLOR", "SIZE"]
+        assert recommendation.status_code == 200
+        assert recommendation.json()["data"]["recommendation"]["recommended_family_id"] == (
+            fixture.PARIS_FAMILY_ID)
+        assert recommendation.json()["data"]["recommendation"]["recommended_category_id"] == (
+            fixture.PARIS_LEAF_ID)
     finally:
         composition.close()
 
@@ -158,6 +203,7 @@ def test_listing_copy_browser_ui_has_distinct_status_and_preview_controls() -> N
     assert '"应用 AI 草稿"' in source
     assert '"来源：AI 草稿 · 请核对后保存。"' in source
     assert 'plan-copy-status' in template and 'role="status"' in template
+    assert '/static/js/channel.js?v=publish-recovery-20261018' in template
     assert "正在根据商品事实、类目和所选 SKU 生成文案" in source
     assert "listing-copy-spinner" in source
     assert "本页不通过 VLM" not in template
