@@ -2751,7 +2751,9 @@ def test_media_retry_explicit_confirmation_and_stable_intent():
     section=source[source.index("async function runMediaRetry"):source.index("// 尺码表页经浏览器返回")]
     assert 'action: "retry_failed"' in section
     assert 'expected_retry_token: expectedToken' in section
-    assert 'idempotency: `media-retry:${planId}:${expectedToken}`' in section
+    assert 'idempotency: `media-retry-${expectedToken}`' in section
+    from commerce_ops.web.security.gate import _IDEMPOTENCY_RE
+    assert _IDEMPOTENCY_RE.fullmatch('media-retry-' + 'a' * 64)
     assert 'text: "确认重试"' in section and 'text: "取消"' in section
     assert "ensureDraft()" not in section
     assert "fetchPlanViewOnce()" in section

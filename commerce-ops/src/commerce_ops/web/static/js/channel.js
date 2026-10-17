@@ -9294,7 +9294,7 @@ async function initPlanPage() {
       const payload = await apiFetch(CHANNEL_API.planMediaAction(planId), {
         method: "POST",
         body: { action: "retry_failed", expected_retry_token: expectedToken },
-        idempotency: `media-retry:${planId}:${expectedToken}`,
+        idempotency: `media-retry-${expectedToken}`,
       });
       const data = requireObject(payload, "渠道图片恢复");
       state.mediaPrep = mediaPrepOf(data.media_preparation) || state.mediaPrep;
