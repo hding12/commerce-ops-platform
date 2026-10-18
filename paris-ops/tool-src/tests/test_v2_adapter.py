@@ -460,6 +460,28 @@ def test_description_update_gateway_readback_compares_all_other_facts():
     assert verified["matches"] is False
 
 
+def test_description_update_readback_reports_safe_diagnostic_paths():
+    public = FakePublic(); adapter = make_adapter(public)
+    account, listing = _description_identity()
+    before = _description_snapshot()
+    before["variants"][0]["prices"].append({"id": "reference", "value": 990})
+    changed = json.loads(json.dumps(before))
+    changed["attributes"][1]["value"] = "<p>Original</p><p>Guía</p>"
+    changed["variants"][0]["prices"] = list(reversed(changed["variants"][0]["prices"]))
+    _enqueue_description_read(public, changed)
+
+    verified = adapter.description_update_verify(account, listing, "Original\n\nGuía", before)
+    observed = verified["observed"]
+    assert verified["matches"] is False
+    assert observed["description_actual"] == "<p>Original</p><p>Guía</p>"
+    assert observed["non_description_changed_paths"] == [
+        "$.variants[0].prices[0].id", "$.variants[0].prices[0].value",
+        "$.variants[0].prices[1].id", "$.variants[0].prices[1].value",
+    ]
+    assert "<p>Original" not in repr(observed["non_description_changed_paths"])
+    assert "990" not in repr(observed["non_description_changed_paths"])
+
+
 # ── check_account ───────────────────────────────────────────────────────
 
 

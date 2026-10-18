@@ -1478,6 +1478,7 @@ class ParisV2Adapter:
     def description_update_verify(self, account, listing, expected_description, expected_snapshot):
         """Read-only exact verification of description and every other returned fact."""
         current = self.description_update_read(account, listing)
+
         def comparable(value):
             if not isinstance(value, dict):
                 return None
@@ -1491,13 +1492,51 @@ class ParisV2Adapter:
             description = matches[0].get("value")
             matches[0]["value"] = "<description>"
             return result, description
+
+        def changed_paths(left, right, path="$", limit=100):
+            """Return changed JSON paths only; never include remote field values."""
+            output: list[str] = []
+
+            def visit(old, new, current_path):
+                if len(output) >= limit:
+                    return
+                if isinstance(old, dict) and isinstance(new, dict):
+                    for key in sorted(set(old) | set(new)):
+                        child = f"{current_path}.{key}"
+                        if key not in old or key not in new:
+                            output.append(child)
+                        else:
+                            visit(old[key], new[key], child)
+                        if len(output) >= limit:
+                            return
+                elif isinstance(old, list) and isinstance(new, list):
+                    if len(old) != len(new):
+                        output.append(f"{current_path}.length")
+                    for index in range(min(len(old), len(new))):
+                        visit(old[index], new[index], f"{current_path}[{index}]")
+                        if len(output) >= limit:
+                            return
+                elif old != new:
+                    output.append(current_path)
+
+            visit(left, right, path)
+            truncated = len(output) >= limit
+            return output, truncated
+
         expected = comparable(expected_snapshot)
         actual = comparable(current)
         same_other_facts = expected is not None and actual is not None and expected[0] == actual[0]
         description_matches = actual is not None and actual[1] == expected_description
+        if expected is None or actual is None:
+            paths, paths_truncated = ["$"], False
+        else:
+            paths, paths_truncated = changed_paths(expected[0], actual[0])
         return {"matches": bool(same_other_facts and description_matches), "observed": {
             "product_id": current.get("id"), "description_matches": bool(description_matches),
             "other_facts_match": bool(same_other_facts),
+            "description_actual": actual[1] if actual is not None and isinstance(actual[1], str) else None,
+            "non_description_changed_paths": paths,
+            "non_description_changed_paths_truncated": paths_truncated,
             "fingerprint": hashlib.sha256(json.dumps(current, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()}}
 
     def update(
