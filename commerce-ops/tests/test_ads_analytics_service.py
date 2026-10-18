@@ -1,0 +1,337 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from commerce_ops.application.ads.analytics_service import AdsAnalyticsService
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
+from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
+from commerce_ops.application.contracts.errors import InvalidStateError, NotFoundError, PermissionDeniedError
+from commerce_ops.infrastructure.sqlite.ads_analytics_repository import SQLiteAdsAnalyticsRepository
+from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
+
+
+ACCOUNT = ChannelAccount(Channel.MERCADO_LIBRE, "ml-test", "Test", "synthetic-reference", ChannelAccountStatus.ENABLED)
+
+
+class Accounts:
+    def __init__(self):
+        self.account = ACCOUNT
+
+    def list_accounts(self):
+        return [self.account]
+
+    def get_account(self, key):
+        return self.account if key == self.account.channel_account_key else None
+
+
+class Grants:
+    def can_access(self, actor, key):
+        return actor == "viewer" and key == ACCOUNT.channel_account_key
+
+
+class Gate:
+    def __init__(self, blocked=False):
+        self.blocked = blocked
+
+    def require_write_allowed_in_transaction(self, context, operation, connection):
+        assert operation == "ads.analytics.sync"
+        if self.blocked:
+            raise RuntimeError("write gate denied")
+
+
+class Reader:
+    def __init__(self):
+        self.amount = 100
+        self.fail = False
+        self.fail_date = None
+        self.calls = []
+        self.after_fetch = None
+
+    def fetch_segment(self, account, *, date_from, date_to):
+        self.calls.append((date_from, date_to))
+        if self.fail or date_from == self.fail_date:
+            raise RuntimeError("synthetic read failure")
+        if self.after_fetch:
+            self.after_fetch()
+        return {
+            "complete": True,
+            "time_zone": "America/Santiago",
+            "currency_id": "CLP",
+            "entities": [
+                {"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None, "name": "Campaign", "status": "active"},
+                {"key": "group:g1", "level": "group", "id": "g1", "parent_key": "campaign:c1", "name": "Group", "status": "active"},
+                {"key": "item:i1", "level": "item", "id": "i1", "parent_key": "group:g1", "name": "Item", "status": "active"},
+            ],
+            "daily": [
+                {"entity_key": "campaign:c1", "date": date_from, "metrics": {"impressions": 1000, "clicks": 10, "revenue": self.amount, "spend": 10, "conversions": None, "ctr": 0.01, "cvr": 0.2, "share": 0.5}},
+                {"entity_key": "group:g1", "date": date_from, "metrics": {"impressions": 1000, "clicks": 10, "revenue": self.amount, "spend": 10, "conversions": None, "ctr": 0.01, "cvr": 0.2, "share": 0.4}},
+                {"entity_key": "item:i1", "date": date_from, "metrics": {"impressions": 1000, "clicks": 10, "revenue": self.amount, "spend": 10, "conversions": None, "ctr": 0.01, "cvr": 0.2, "share": 0.3}},
+            ],
+        }
+
+
+def setup(tmp_path):
+    db = SQLiteDatabase(tmp_path / "analytics.sqlite3")
+    db.migrate()
+    store = SQLiteAdsAnalyticsRepository(db)
+    reader = Reader()
+    now = datetime(2026, 10, 18, 12, tzinfo=timezone.utc)
+    service = AdsAnalyticsService(accounts=Accounts(), grants=Grants(), store=store, collector=reader,
+                                  write_gate=Gate(), clock=lambda: now)
+    viewer = ExecutionContext("viewer", Source.WEB, capabilities_for_role(Role.VIEWER))
+    worker = ExecutionContext("system:ads.analytics", Source.WORKER, frozenset(), triggered_by="system:scheduler")
+    return db, store, reader, service, viewer, worker
+
+
+def refresh(service, worker, day):
+    result = service.run_once(worker)
+    while result and result.get("status") == "running":
+        result = service.run_once(worker)
+    return result
+
+
+def test_refresh_versions_are_append_only_and_pinned_reports_reproduce_old_values(tmp_path):
+    db, store, reader, service, viewer, worker = setup(tmp_path)
+    queued = service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    first = refresh(service, worker, "2026-10-15")
+    assert first["status"] == "complete"
+    first_version = store.latest_version("ml-test")
+    old = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15", version=first_version)
+    assert old["daily"][-1]["metrics"]["revenue"] == 100
+    assert old["sync"]["status"] == "SUCCEEDED"
+    assert all(row["level"] == "campaign" for row in old["rows"])
+    assert old["rows"][0]["metrics"]["cvr"] == 0.2
+    assert old["rows"][0]["metrics"]["ctr"] == 1.0
+    assert old["daily"][-1]["metrics"]["share"] is None
+    campaign = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15", scope_key="campaign:c1", version=first_version)
+    assert [row["level"] for row in campaign["rows"]] == ["group"]
+    campaign_items = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15", scope_key="campaign:c1", view="items", version=first_version)
+    assert [row["level"] for row in campaign_items["rows"]] == ["item"]
+    group = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15", scope_key="group:g1", version=first_version)
+    assert [row["level"] for row in group["rows"]] == ["item"]
+
+    # A same-content reread records a check without inventing another numeric dataset version.
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    refresh(service, worker, "2026-10-15")
+    assert store.latest_version("ml-test") == first_version
+
+    reader.amount = 120
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    second = refresh(service, worker, "2026-10-15")
+    assert second["version"] > first_version
+    assert service.report(viewer, "ml-test", "2026-10-15", "2026-10-15", version=first_version)["daily"][-1]["metrics"]["revenue"] == 100
+    current = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    assert current["daily"][-1]["metrics"]["revenue"] == 120
+    assert any(c["metric"] == "revenue" and c["before"] == 100 and c["after"] == 120 for c in current["changes"])
+
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_daily_versions").fetchone()[0] == 42
+        with pytest.raises(Exception):
+            conn.execute("UPDATE ads_daily_versions SET metrics_json='{}'")
+    finally:
+        conn.close()
+
+
+def test_failed_segment_keeps_prior_published_version_and_worker_is_fenced(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    refresh(service, worker, "2026-10-15")
+    reader.fail = True
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    failure = refresh(service, worker, "2026-10-15")
+    assert failure["status"] == "failed"
+    assert store.latest_version("ml-test") == 7
+    assert service.report(viewer, "ml-test", "2026-10-15", "2026-10-15")["daily"][-1]["metrics"]["revenue"] == 100
+
+
+def test_reports_are_local_and_authorization_is_rechecked(tmp_path):
+    _, _, reader, service, viewer, worker = setup(tmp_path)
+    with pytest.raises(PermissionDeniedError):
+        service.report(ExecutionContext("other", Source.WEB, capabilities_for_role(Role.VIEWER)), "ml-test", "2026-10-15", "2026-10-15")
+    with pytest.raises(PermissionDeniedError):
+        service.run_once(ExecutionContext("viewer", Source.WEB, frozenset({Capability.ADMIN})))
+    with pytest.raises(NotFoundError):
+        service.report(ExecutionContext("admin", Source.WEB, capabilities_for_role(Role.ADMIN)), "missing", "2026-10-15", "2026-10-15")
+    assert reader.calls == []
+
+
+def test_changed_account_binding_prevents_segment_publication(tmp_path):
+    db = SQLiteDatabase(tmp_path / "binding.sqlite3")
+    db.migrate()
+    store, accounts, reader = SQLiteAdsAnalyticsRepository(db), Accounts(), Reader()
+    now = datetime(2026, 10, 18, 12, tzinfo=timezone.utc)
+    service = AdsAnalyticsService(accounts=accounts, grants=Grants(), store=store, collector=reader,
+                                  write_gate=Gate(), clock=lambda: now)
+    viewer = ExecutionContext("viewer", Source.WEB, capabilities_for_role(Role.VIEWER))
+    worker = ExecutionContext("system:ads.analytics", Source.WORKER, frozenset(), triggered_by="system:scheduler")
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    reader.after_fetch = lambda: setattr(accounts, "account", ChannelAccount(Channel.MERCADO_LIBRE, "ml-test", "Test", "rotated-reference", ChannelAccountStatus.ENABLED))
+    with pytest.raises(InvalidStateError):
+        service.run_once(worker)
+    assert store.latest_version("ml-test") is None
+
+
+def test_large_run_yields_after_one_day_and_resumes_from_durable_checkpoint(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-14", "2026-10-15")
+    first = service.run_once(worker)
+    assert first["status"] == "running"
+    assert len(reader.calls) == 1
+    mid = service.report(viewer, "ml-test", "2026-10-14", "2026-10-15")
+    assert mid["version"] == 1
+    second = refresh(service, worker, "2026-10-15")
+    assert second["status"] == "complete"
+    assert len(reader.calls) == 8
+    assert store.latest_version("ml-test") == 8
+
+
+def test_partial_range_publishes_complete_days_and_keeps_failed_day_missing(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+    reader.fail_date = "2026-10-15"
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-14", "2026-10-15")
+    result = refresh(service, worker, "2026-10-14")
+    assert result["status"] == "partial"
+    report = service.report(viewer, "ml-test", "2026-10-14", "2026-10-15")
+    assert report["status"] == "partial"
+    assert report["coverage"] == {"expected_days": 2, "available_days": 1}
+    assert report["daily"][-1]["metrics"] is None
+    assert store.latest_version("ml-test") == 7
+
+
+def test_overlapping_refreshes_coalesce_and_stale_worker_cannot_publish(tmp_path):
+    db, store, _, service, viewer, worker = setup(tmp_path)
+    old = service.enqueue_refresh(viewer, "ml-test", "2026-10-14", "2026-10-14")
+    claim = store.claim_next(worker, started_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    assert claim["run_id"] == old["run_id"]
+    newer = service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    assert newer["run_id"] == old["run_id"]
+    assert newer["coalesced"] is True
+    assert newer["date_to"] == "2026-10-15"
+    assert store.save_segment(worker, run_id=claim["run_id"], generation=claim["generation"], claim_token=claim["claim_token"], segment_key="2026-10-14:2026-10-14",
+                       date_from="2026-10-14", date_to="2026-10-14", payload={"entities": [], "daily": []}, warnings=[], error=None,
+                       observed_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE ads_analytics_fences SET generation=generation+1 WHERE channel_account_key='ml-test'")
+    finally:
+        conn.close()
+    publication = store.publish(worker, run_id=claim["run_id"], claim_token=claim["claim_token"], finished_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    assert publication["reason"] == "stale_generation"
+    assert store.latest_version("ml-test") is None
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_daily_versions").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_expired_lease_reclaim_rejects_old_claim_token(tmp_path):
+    _, store, _, _, viewer, worker = setup(tmp_path)
+    queued = store.enqueue(viewer, account_key="ml-test", date_from="2026-10-15", date_to="2026-10-15",
+                           trigger_kind="manual", trigger_is_admin=False, triggered_by="viewer",
+                           requested_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    old_claim = store.claim_next(worker, started_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    new_claim = store.claim_next(worker, started_at="2026-10-18T12:21:00+00:00", write_gate=Gate())
+    assert old_claim["run_id"] == new_claim["run_id"] == queued["run_id"]
+    assert old_claim["claim_token"] != new_claim["claim_token"]
+    assert not store.save_segment(worker, run_id=old_claim["run_id"], generation=old_claim["generation"], claim_token=old_claim["claim_token"],
+                                  segment_key="2026-10-15:2026-10-15", date_from="2026-10-15", date_to="2026-10-15",
+                                  payload={"entities": [], "daily": []}, warnings=[], error=None,
+                                  observed_at="2026-10-18T12:22:00+00:00", write_gate=Gate())
+    stale = store.publish(worker, run_id=old_claim["run_id"], claim_token=old_claim["claim_token"],
+                           finished_at="2026-10-18T12:22:00+00:00", write_gate=Gate())
+    assert stale["reason"] == "claim_lost"
+
+
+def test_inflight_range_extension_publishes_finished_days_without_finalizing_early(tmp_path):
+    db = SQLiteDatabase(tmp_path / "extension.sqlite3")
+    db.migrate()
+    store = SQLiteAdsAnalyticsRepository(db)
+    viewer = ExecutionContext("viewer", Source.WEB, capabilities_for_role(Role.VIEWER))
+    worker = ExecutionContext("system:ads.analytics", Source.WORKER, frozenset(), triggered_by="system:scheduler")
+    queued = store.enqueue(viewer, account_key="ml-test", date_from="2026-10-15", date_to="2026-10-15",
+                           trigger_kind="manual", trigger_is_admin=False, triggered_by="viewer",
+                           requested_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    claim = store.claim_next(worker, started_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    extended = store.enqueue(viewer, account_key="ml-test", date_from="2026-10-15", date_to="2026-10-16",
+                             trigger_kind="manual", trigger_is_admin=False, triggered_by="viewer",
+                             requested_at="2026-10-18T12:01:00+00:00", write_gate=Gate())
+    assert extended["run_id"] == queued["run_id"]
+    assert extended["date_to"] == "2026-10-16"
+    payload = {"time_zone": "America/Santiago", "currency_id": "CLP",
+               "entities": [{"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None,
+                             "name": "Campaign", "status": "active", "thumbnail": None}],
+               "daily": [{"entity_key": "campaign:c1", "date": "2026-10-15", "metrics": {"clicks": 3}}]}
+    assert store.save_segment(worker, run_id=claim["run_id"], generation=claim["generation"], claim_token=claim["claim_token"],
+                              segment_key="2026-10-15:2026-10-15", date_from="2026-10-15", date_to="2026-10-15",
+                              payload=payload, warnings=[], error=None, observed_at="2026-10-18T12:01:00+00:00", write_gate=Gate())
+    interim = store.publish(worker, run_id=claim["run_id"], claim_token=claim["claim_token"],
+                            finished_at="2026-10-18T12:02:00+00:00", final=True, write_gate=Gate())
+    assert interim["status"] == "running" and interim["published"] is True and interim["needs_more"] is True
+    assert store.run_status("ml-test", queued["run_id"])["status"] == "running"
+    resumed = store.claim_next(worker, started_at="2026-10-18T12:02:00+00:00", write_gate=Gate())
+    payload["daily"][0]["date"] = "2026-10-16"
+    assert store.save_segment(worker, run_id=resumed["run_id"], generation=resumed["generation"], claim_token=resumed["claim_token"],
+                              segment_key="2026-10-16:2026-10-16", date_from="2026-10-16", date_to="2026-10-16",
+                              payload=payload, warnings=[], error=None, observed_at="2026-10-18T12:03:00+00:00", write_gate=Gate())
+    complete = store.publish(worker, run_id=resumed["run_id"], claim_token=resumed["claim_token"],
+                             finished_at="2026-10-18T12:04:00+00:00", final=True, write_gate=Gate())
+    assert complete["status"] == "complete"
+    assert store.latest_version("ml-test") == 2
+
+
+def test_write_gate_rejection_rolls_back_enqueue_claim_and_publish(tmp_path):
+    db = SQLiteDatabase(tmp_path / "gate.sqlite3")
+    db.migrate()
+    store = SQLiteAdsAnalyticsRepository(db)
+    viewer = ExecutionContext("viewer", Source.WEB, capabilities_for_role(Role.VIEWER))
+    worker = ExecutionContext("system:ads.analytics", Source.WORKER, frozenset(), triggered_by="system:scheduler")
+    blocked = Gate(blocked=True)
+    with pytest.raises(RuntimeError):
+        store.enqueue(viewer, account_key="ml-test", date_from="2026-10-15", date_to="2026-10-15",
+                      trigger_kind="manual", trigger_is_admin=False, triggered_by="viewer",
+                      requested_at="2026-10-18T12:00:00+00:00", write_gate=blocked)
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_analytics_runs").fetchone()[0] == 0
+    finally:
+        conn.close()
+    queued = store.enqueue(viewer, account_key="ml-test", date_from="2026-10-15", date_to="2026-10-15",
+                           trigger_kind="manual", trigger_is_admin=False, triggered_by="viewer",
+                           requested_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    with pytest.raises(RuntimeError):
+        store.claim_next(worker, started_at="2026-10-18T12:00:00+00:00", write_gate=blocked)
+    claim = store.claim_next(worker, started_at="2026-10-18T12:00:00+00:00", write_gate=Gate())
+    assert claim["run_id"] == queued["run_id"]
+    payload = {"time_zone": "America/Santiago", "currency_id": "CLP",
+               "entities": [{"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None,
+                             "name": "Campaign", "status": "active", "thumbnail": None}],
+               "daily": [{"entity_key": "campaign:c1", "date": "2026-10-15", "metrics": {"clicks": 3}}]}
+    assert store.save_segment(worker, run_id=claim["run_id"], generation=claim["generation"], claim_token=claim["claim_token"],
+                              segment_key="2026-10-15:2026-10-15", date_from="2026-10-15", date_to="2026-10-15",
+                              payload=payload, warnings=[], error=None,
+                              observed_at="2026-10-18T12:01:00+00:00", write_gate=Gate())
+    with pytest.raises(RuntimeError):
+        store.publish(worker, run_id=claim["run_id"], claim_token=claim["claim_token"],
+                      finished_at="2026-10-18T12:02:00+00:00", write_gate=blocked)
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_dataset_versions").fetchone()[0] == 0
+        assert conn.execute("SELECT status FROM ads_analytics_runs WHERE run_id=?", (queued["run_id"],)).fetchone()[0] == "running"
+        conn.execute("CREATE TRIGGER fail_dataset_insert BEFORE INSERT ON ads_dataset_versions BEGIN SELECT RAISE(ABORT,'synthetic publish failure'); END")
+    finally:
+        conn.close()
+    with pytest.raises(Exception):
+        store.publish(worker, run_id=claim["run_id"], claim_token=claim["claim_token"],
+                      finished_at="2026-10-18T12:03:00+00:00", write_gate=Gate())
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_daily_versions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM ads_daily_heads").fetchone()[0] == 0
+        conn.execute("DROP TRIGGER fail_dataset_insert")
+    finally:
+        conn.close()
+    published = store.publish(worker, run_id=claim["run_id"], claim_token=claim["claim_token"],
+                              finished_at="2026-10-18T12:04:00+00:00", write_gate=Gate())
+    assert published["published"] is True

@@ -4014,6 +4014,8 @@ class SchemaMigration:
         )
 
 
+from .ads_analytics_migration import ADS_ANALYTICS_MIGRATION
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -4445,6 +4447,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=46, name="create-published-content-plans", statements=PUBLISHED_CONTENT_MIGRATION),
     SchemaMigration(version=47, name="create-explicit-channel-media-retries", statements=CHANNEL_MEDIA_RETRY_MIGRATION),
     SchemaMigration(version=48, name="create-optional-attribute-tasks", statements=OPTIONAL_ATTRIBUTE_TASKS_MIGRATION),
+    SchemaMigration(version=49, name="create-ads-analytics-history-and-refresh", statements=ADS_ANALYTICS_MIGRATION),
 )
 
 
