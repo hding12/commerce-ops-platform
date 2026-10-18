@@ -1169,9 +1169,11 @@ def test_fixed_bundle_plan_uses_trusted_configuration_and_manual_price(tmp_path:
     if node is None:
         pytest.skip("node unavailable for fixed-bundle browser-to-Application identity check")
     channel_js = tmp_path / "channel.mjs"
-    channel_js.write_bytes((
-        Path(__file__).resolve().parents[1] / "src" / "commerce_ops" / "web" / "static" / "js" / "channel.js"
-    ).read_bytes())
+    js_root = Path(__file__).resolve().parents[1] / "src" / "commerce_ops" / "web" / "static" / "js"
+    channel_js.write_text(
+        (js_root / "channel.js").read_text().replace('"/static/js/', '"' + js_root.as_uri() + '/'),
+        encoding="utf-8",
+    )
     driver = tmp_path / "bundle_member.mjs"
     driver.write_text(
         "import * as m from './channel.mjs';\n"

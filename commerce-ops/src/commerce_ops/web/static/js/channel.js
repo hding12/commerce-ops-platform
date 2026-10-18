@@ -143,7 +143,7 @@
  *     初始化在文件末尾以 ``typeof document`` 守卫。
  */
 
-import {latestPublicationRows, groupedPublicationIssues} from "/static/js/channel_progress.js?v=publication-units-20261019";
+import {latestPublicationRows, groupedPublicationIssues} from "/static/js/channel_progress.js?v=publication-recovery-20261019";
 import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";
 
 /* ---------------------------------------------------------------------------
@@ -9668,7 +9668,7 @@ async function initPlanPage() {
       el("p", { class: "hint muted", text: `来源计划：${preview.source_plan_id}。来源提交与商品成员保持关联；此新尝试不会重发已成功的源销售项。` }));
     const differences = Array.isArray(preview.differences) ? preview.differences : [];
     if (differences.length) {
-      const table = el("table", { class: "data-table" });
+      const table = el("table", { class: "data-table recovery-diff-table" });
       table.append(el("thead", {}, [el("tr", {}, ["字段", "来源内容", "恢复计划"].map((text) => el("th", { scope: "col", text })))]));
       const body = el("tbody");
       for (const diff of differences) {
@@ -9724,6 +9724,11 @@ async function initPlanPage() {
       const payload = await apiFetch(CHANNEL_API.planRecoveryPreview(state.planId));
       const data = requireObject(payload, "恢复差异");
       recoveryPreview.data = data;
+      if (data.source_changed_since_draft === true) {
+        const changed = new Error("来源提交状态已变化，请返回来源计划核对，不能继续确认。");
+        changed.reason = "source_changed_since_draft";
+        throw changed;
+      }
       recoveryPreview.status = "ready";
       recoveryPreview.sourceChanged = false;
       recoveryPreview.reviewedContentKey = recoveryContentKey();
@@ -10224,6 +10229,7 @@ async function initPlanPage() {
     if (!host) return;
     recoveryState.issueDetailsOpen = new Set([...host.querySelectorAll("details.progress-issue-items[open]")]
       .map((node) => node.dataset.issueKey).filter(Boolean));
+    const rangeOpen = host.querySelector("details[data-recovery-range]")?.open === true;
     host.replaceChildren();
     const issues = groupedPublicationIssues(items, stateOf);
     const paris = state.planView?.channel === "paris";
@@ -10254,6 +10260,8 @@ async function initPlanPage() {
       const selector = el("details", { class: "progress-diagnostics" }, [
         el("summary", { text: `选择类目恢复范围（已选 ${selectedCount}/${selectableUnits.length}）` }),
       ]);
+      selector.dataset.recoveryRange = "1";
+      selector.open = rangeOpen;
       for (const unit of selectableUnits) {
         const submissionId = unit.source_submission_id;
         const checked = recoveryState.selectedIds.has(submissionId);
@@ -10300,7 +10308,7 @@ async function initPlanPage() {
       ]);
       card.append(el("p", { class: "hint muted", text: issue.detailHint || (issue.groupedByStableCause
         ? `按相同诊断码归组（${issue.reason}）；具体原因仍需逐项核对。`
-        : "诊断缺少可安全归组的原因码，单独列出。" }));
+        : "诊断缺少可安全归组的原因码，单独列出。") }));
       const affected = el("details", { class: "progress-diagnostics progress-issue-items" }, [
         el("summary", { text: `展开受影响销售项（${issue.rows.length}）` }),
       ]);

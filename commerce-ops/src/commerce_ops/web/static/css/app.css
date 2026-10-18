@@ -295,3 +295,8 @@ input:disabled, textarea:disabled, select:disabled { opacity: 0.6; cursor: not-a
   font-size: 0.85em;
 }
 .site-footer .shell { display: flex; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+
+/* 发布恢复对照：长字段换行，列宽固定以便比较。 */
+.recovery-diff-table { table-layout: fixed; width: 100%; }
+.recovery-diff-table th:first-child { width: 16%; }
+.recovery-diff-table td { overflow-wrap: anywhere; vertical-align: top; white-space: pre-wrap; }
