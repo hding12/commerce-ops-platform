@@ -718,6 +718,26 @@ def test_preflight_missing_category_schema_item_is_contract_drift() -> None:
     with pytest.raises(InvalidStateError) as excinfo:
         h.build().run(default_plan())
     assert excinfo.value.details == {"field": "adapter", "reason": "dependency_drift"}
+
+
+def test_paris_channel_eligibility_failure_uses_safe_specific_plan_check_message() -> None:
+    h = _Harness()
+    h.adapter.preflight_result = PreflightResult(
+        items=(
+            PreflightItemResult(ok=True, check=CATEGORY_ITEM_CHECK),
+            PreflightItemResult(
+                ok=False, check="channel_eligibility",
+                message="Paris category 123 denied store easy; bearer-token-xyz",
+            ),
+        ),
+        performed_at=t(2),
+    )
+
+    row = _row_map(h.build().run(default_plan()))[CHECK_FINAL_PREFLIGHT]
+
+    assert row.ok is False
+    assert row.message == "所选发布站点不适用于当前 Paris 具体类目，请返回售价步骤重新读取站点资格并调整选择。"
+    assert "bearer-token-xyz" not in (row.message or "")
     assert h.adapter.preflight_calls == 1
 
 

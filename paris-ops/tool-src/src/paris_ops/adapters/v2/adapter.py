@@ -945,6 +945,46 @@ class ParisV2Adapter:
         if not callable(category_get) or not callable(channels_get):
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility could not be verified", code="category_channel_eligibility_unavailable")
 
+        # BFF uses the same seller credential as the Public API, but each newly
+        # composed BFF client starts without a bearer token or seller identity.
+        # Authenticate through the existing public client and inject only the
+        # validated response fields into this session's BFF client.
+        auth = self._call(
+            lambda: self._public().authenticate(), method="POST",
+            path="/v1/auth/apiKey",
+            request_headers={"content-type": "application/json"},
+        )
+        self._channel_failure(auth, not_found_allowed=False)
+        auth_data = auth.data if isinstance(auth.data, dict) else {}
+        access_token = auth_data.get("accessToken")
+        jwt_payload = auth_data.get("jwtPayload")
+        raw_seller_id = jwt_payload.get("seller_id") if isinstance(jwt_payload, dict) else None
+        if (
+            not isinstance(access_token, str)
+            or not access_token
+            or access_token != access_token.strip()
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in access_token)
+            or not isinstance(raw_seller_id, str)
+            or not raw_seller_id
+            or raw_seller_id != raw_seller_id.strip()
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in raw_seller_id)
+        ):
+            raise _raise_channel(
+                kind=ChannelFailureKind.AUTHENTICATION,
+                message="Paris authentication did not provide a valid BFF identity",
+                code="invalid_auth_response",
+            )
+        try:
+            seller_id = clean_identity_token(raw_seller_id, field="seller_id")
+            bff.set_token(access_token)
+            bff.set_seller_id(seller_id)
+        except (InvalidArgumentError, TypeError, ValueError) as exc:
+            raise _raise_channel(
+                kind=ChannelFailureKind.AUTHENTICATION,
+                message="Paris authentication did not provide a valid BFF identity",
+                code="invalid_auth_response",
+            ) from exc
+
         config = self._call(
             lambda: category_get(category_id), method="GET",
             path=f"/api/categories/category-sale-channel/{category_id}",

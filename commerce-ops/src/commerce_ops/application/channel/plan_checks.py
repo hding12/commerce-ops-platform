@@ -270,6 +270,7 @@ _MSG_PREFLIGHT_ITEM: Final[str] = "渠道预检未通过：{ids}"
 _MSG_PREFLIGHT_ITEM_GENERIC: Final[str] = "渠道预检未通过，请检查计划内容后重试"
 _MSG_PREFLIGHT_UNAVAILABLE: Final[str] = "渠道预检暂不可用，请稍后重试"
 _SAFE_PREFLIGHT_MESSAGES: Final[dict[str, str]] = {
+    "channel_eligibility": "所选发布站点不适用于当前 Paris 具体类目，请返回售价步骤重新读取站点资格并调整选择。",
     "size_grid_row_missing": "缺少尺码表行：固定组合请选择整套适用尺码；普通 SKU 请关联对应尺码行",
     "size_grid_row_invalid": "尺码表行不属于当前尺码表或格式无效，请重新选择对应尺码",
     "size_grid_missing": "缺少尺码表，请在刊登属性中选择适用尺码表",

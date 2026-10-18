@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from paris_ops.clients.http import ApiResult
+from paris_ops.clients.pim_bff import PimBffClient
 from paris_ops.adapters.v2.adapter import (
     SCHEMA_BFF_PATCH,
     SCHEMA_PUBLIC_UPDATE,
@@ -125,6 +126,15 @@ def _http(status: int, data: dict | None = None, error: str | None = None) -> Ap
     )
 
 
+def _authenticated_public():
+    public = FakePublic()
+    public.enqueue("authenticate", _ok({
+        "accessToken": "synthetic-access-token",
+        "jwtPayload": {"seller_id": "seller-synthetic"},
+    }))
+    return public
+
+
 def _load_fixture(name: str) -> dict:
     return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
 
@@ -205,6 +215,14 @@ class FakeBff:
         self.calls: list[tuple[str, tuple, dict]] = []
         self._queues: dict[str, deque] = {}
         self.defaults: dict[str, ApiResult | Exception] = {}
+        self.injected_token: str | None = None
+        self.injected_seller_id: str | None = None
+
+    def set_token(self, token: str) -> None:
+        self.injected_token = token
+
+    def set_seller_id(self, seller_id: str) -> None:
+        self.injected_seller_id = seller_id
 
     def _answer(self, name: str, *args, **kwargs) -> ApiResult:
         self.calls.append((name, args, kwargs))
@@ -810,7 +828,7 @@ def test_pricing_options_reads_official_top_array_and_results_shapes():
     ["channel-paris"], ["channel-paris", "channel-easy"], [],
 ])
 def test_category_pricing_options_reads_verified_channel_ids(channel_ids):
-    public = FakePublic()
+    public = _authenticated_public()
     public.enqueue("get_store_prices", _ok([{"id": "store-paris", "name": "Paris", "channel": {"id": "channel-paris", "name": "Marketplace"}}]))
     public.enqueue("get_price_types", _ok({"results": [{"id": "type-base", "name": "Normal"}]}))
     bff = FakeBff()
@@ -828,9 +846,68 @@ def test_category_pricing_options_reads_verified_channel_ids(channel_ids):
     assert result.to_public()["eligibility_source"] == "category_config"
 
 
+def test_first_category_read_authenticates_and_uses_real_pim_bff_client():
+    category_id = "leaf-1"
+    access_token = "synthetic-access-token"
+    seller_id = "seller-synthetic"
+    public = FakePublic()
+    public.enqueue("authenticate", _ok({"accessToken": access_token, "jwtPayload": {"seller_id": seller_id}}))
+    public.enqueue("get_store_prices", _ok([]))
+    public.enqueue("get_price_types", _ok({"results": []}))
+
+    class FakeBffHttp:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, path, *, headers):
+            self.calls.append((path, dict(headers)))
+            if path.endswith("/category-sale-channel/leaf-1"):
+                data = {"categoryId": category_id, "channelIds": ["channel-paris"]}
+            elif path == "/api/channels/":
+                data = {"results": [{"id": "channel-paris", "name": "Marketplace"}]}
+            else:
+                raise AssertionError(f"unexpected BFF path: {path}")
+            return ApiResult(success=True, status_code=200, data=data, raw_body=json.dumps(data))
+
+    bff = PimBffClient(base_url="https://bff.example.invalid", api_key="synthetic-api-key")
+    transport = FakeBffHttp()
+    bff._http = transport
+    result = make_adapter(public, bff).get_pricing_options(make_account(), category_id)
+
+    assert result.eligible_channel_ids == ("channel-paris",)
+    assert [path for path, _ in transport.calls] == [
+        "/api/categories/category-sale-channel/leaf-1", "/api/channels/",
+    ]
+    for _, headers in transport.calls:
+        assert headers["Authorization"] == f"Bearer {access_token}"
+        assert headers["sellerid"] == seller_id
+        assert headers["apikey"] == "synthetic-api-key"
+
+
+@pytest.mark.parametrize("auth_result,expected_code", [
+    (_http(401), None),
+    (_ok({"jwtPayload": {"seller_id": "seller-synthetic"}}), "invalid_auth_response"),
+    (_ok({"accessToken": "synthetic-token", "jwtPayload": {}}), "invalid_auth_response"),
+    (_ok({"accessToken": " synthetic-token", "jwtPayload": {"seller_id": "seller-synthetic"}}), "invalid_auth_response"),
+    (_ok({"accessToken": "synthetic-token", "jwtPayload": {"seller_id": "bad seller"}}), "invalid_auth_response"),
+])
+def test_category_read_fails_closed_when_public_auth_is_rejected_or_incomplete(auth_result, expected_code):
+    public = FakePublic()
+    public.enqueue("authenticate", auth_result)
+    bff = FakeBff()
+
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(public, bff).get_pricing_options(make_account(), "leaf-1")
+
+    assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
+    if expected_code is not None:
+        assert excinfo.value.code == expected_code
+    assert bff.calls == []
+
+
 def test_category_pricing_options_typed_not_configured_404_defaults_to_exact_marketplace():
     category_id = "leaf-1"
-    public = FakePublic()
+    public = _authenticated_public()
     public.enqueue("get_store_prices", _ok([]))
     public.enqueue("get_price_types", _ok({"results": []}))
     bff = FakeBff()
@@ -857,7 +934,7 @@ def test_category_pricing_options_rejects_non_typed_404_and_http_failures(status
     bff = FakeBff()
     bff.enqueue("get_category_sale_channels", _http(status, data))
     with pytest.raises(ParisChannelFailure) as excinfo:
-        make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+        make_adapter(_authenticated_public(), bff).get_pricing_options(make_account(), "leaf-1")
     assert bff.calls_named("get_channels") == []
     if status in (401, 403):
         assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
@@ -871,14 +948,14 @@ def test_category_pricing_options_rejects_non_typed_404_and_http_failures(status
 
 def test_category_pricing_options_fails_closed_when_bff_or_directory_is_unavailable():
     with pytest.raises(ParisChannelFailure) as excinfo:
-        make_adapter(FakePublic()).get_pricing_options(make_account(), "leaf-1")
+        make_adapter(_authenticated_public()).get_pricing_options(make_account(), "leaf-1")
     assert excinfo.value.code == "category_channel_eligibility_unavailable"
 
     bff = FakeBff()
     bff.enqueue("get_category_sale_channels", _ok({"categoryId": "leaf-1", "channelIds": []}))
     bff.enqueue("get_channels", _http(503))
     with pytest.raises(ParisChannelFailure) as excinfo:
-        make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+        make_adapter(_authenticated_public(), bff).get_pricing_options(make_account(), "leaf-1")
     assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
 
 
@@ -893,7 +970,7 @@ def test_category_pricing_options_rejects_malformed_or_unmapped_configuration(co
     bff.enqueue("get_category_sale_channels", _ok(config))
     bff.enqueue("get_channels", _ok({"results": directory}))
     with pytest.raises(ParisChannelFailure):
-        make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+        make_adapter(_authenticated_public(), bff).get_pricing_options(make_account(), "leaf-1")
 
 
 def test_category_pricing_options_default_rejects_missing_or_ambiguous_marketplace():
@@ -907,7 +984,7 @@ def test_category_pricing_options_default_rejects_missing_or_ambiguous_marketpla
         }))
         bff.enqueue("get_channels", _ok({"results": results}))
         with pytest.raises(ParisChannelFailure):
-            make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+            make_adapter(_authenticated_public(), bff).get_pricing_options(make_account(), "leaf-1")
 
 
 def test_get_attribute_schema_empty_blocks_confirm():
