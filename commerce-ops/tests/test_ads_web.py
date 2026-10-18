@@ -129,16 +129,13 @@ def test_ads_page_is_read_only_shell_with_navigation_link() -> None:
         page = client.get("/ads")
 
     assert page.status_code == 200
-    assert "最近 14 个完整自然日" in page.text
-    assert "完整 JSON" in page.text
-    assert "活动健康指标" in page.text
-    assert "曝光" in page.text
-    assert 'data-detail-view="items"' in page.text
-    assert 'data-view-panel="daily" hidden' in page.text
-    assert "data-export-snapshot" in page.text
-    assert "全部指标" in page.text
-    assert page.text.count('scope="col"') == 29
-    assert "ads-campaign-expanded-row" in page.text or 'data-detail-template' in page.text
+    assert "广告分析" in page.text
+    assert "数据与同步" in page.text
+    assert "指标卡对比上一周期" in page.text
+    assert 'data-analytics-json' in page.text
+    assert 'data-legacy-json' in page.text
+    assert 'data-refresh' in page.text
+    assert 'data-object-table' in page.text
     assert "创建活动" not in page.text
     assert "启停" not in page.text
     assert 'href="/ads"' in page.text

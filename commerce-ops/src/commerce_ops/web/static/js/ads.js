@@ -1,739 +1,174 @@
-const root = document.querySelector("[data-ads-root]");
+const root = document.querySelector("[data-ads-analytics-root]");
 
 if (root) {
-  const headerMirror = document.createElement("div");
-  headerMirror.className = "ads-sticky-header-mirror";
-  headerMirror.setAttribute("aria-hidden", "true");
-  headerMirror.hidden = true;
-  const mirrorTable = document.createElement("table");
-  mirrorTable.className = "ads-table ads-sticky-header-table";
-  headerMirror.append(mirrorTable);
-  document.body.append(headerMirror);
-  let headerFrame = 0;
-  let activeHeaderSource = null;
-  const clearHeaderMirror = () => {
-    headerMirror.hidden = true;
-    activeHeaderSource = null;
-    if (headerFrame) cancelAnimationFrame(headerFrame);
-    headerFrame = 0;
+  const $ = (selector, base = root) => base.querySelector(selector);
+  const $$ = (selector, base = root) => [...base.querySelectorAll(selector)];
+  const metricDefs = {
+    spend: {label: "花费", unit: "CLP", kind: "sum", color: "#0f766e"},
+    revenue: {label: "广告销售额", unit: "CLP", kind: "sum", color: "#3976b8"},
+    roas: {label: "ROAS", unit: "倍", kind: "ratio", color: "#cc7835"},
+    units: {label: "广告销量", unit: "件", kind: "sum", color: "#0f766e"},
+    impressions: {label: "曝光", unit: "次", kind: "sum", color: "#7957a8"},
+    clicks: {label: "点击", unit: "次", kind: "sum", color: "#3976b8"},
+    ctr: {label: "点击率", unit: "%", kind: "ratio", color: "#bd5549"},
+    cvr: {label: "销售转化率", unit: "%", kind: "ratio", color: "#cc7835"},
+    share: {label: "曝光份额", unit: "%", kind: "share", color: "#7957a8"},
+    topShare: {label: "顶部曝光份额", unit: "%", kind: "share", color: "#3976b8"},
   };
-  const headerTables = () => [...root.querySelectorAll(".table-scroll > .ads-table")];
-  const refreshHeaderMirror = () => {
-    headerFrame = 0;
-    const sources = headerTables().reverse().filter((table) => table.getClientRects().length && !table.closest("[hidden]"));
-    const source = sources.find((table) => {
-      const header = table.tHead;
-      const scroller = table.closest(".table-scroll");
-      if (!header || !scroller) return false;
-      const headerRect = header.getBoundingClientRect();
-      const tableRect = table.getBoundingClientRect();
-      const scrollRect = scroller.getBoundingClientRect();
-      return headerRect.top < 0 && tableRect.bottom > 0 && scrollRect.bottom > 0 && scrollRect.top < window.innerHeight;
-    });
-    if (!source) {
-      clearHeaderMirror();
-      return;
-    }
-
-    const scroller = source.closest(".table-scroll");
-    const header = source.tHead;
-    const scrollRect = scroller.getBoundingClientRect();
-    const sourceRect = source.getBoundingClientRect();
-    const sourceCells = [...header.rows[0].cells];
-    const widths = sourceCells.map((cell) => cell.getBoundingClientRect().width);
-    if (activeHeaderSource !== source) {
-      mirrorTable.className = `${source.className} ads-sticky-header-table`;
-      mirrorTable.replaceChildren(header.cloneNode(true));
-      activeHeaderSource = source;
-    }
-    const mirrorCells = [...mirrorTable.rows[0].cells];
-    mirrorTable.style.width = `${sourceRect.width}px`;
-    mirrorTable.style.minWidth = `${sourceRect.width}px`;
-    mirrorTable.style.maxWidth = `${sourceRect.width}px`;
-    mirrorCells.forEach((cell, index) => {
-      const width = widths[index] || 0;
-      cell.style.boxSizing = "border-box";
-      cell.style.width = `${width}px`;
-      cell.style.minWidth = `${width}px`;
-      cell.style.maxWidth = `${width}px`;
-      if (source.matches(".ads-campaigns-table") && index < 2) {
-        cell.style.position = "relative";
-        cell.style.left = "auto";
-        cell.style.zIndex = index === 0 ? "7" : "6";
-        cell.style.background = "#fff";
-        cell.style.transform = `translateX(${scroller.scrollLeft}px)`;
-      } else {
-        cell.style.transform = "";
-      }
-    });
-    const headerHeight = header.getBoundingClientRect().height;
-    headerMirror.style.left = `${scrollRect.left + scroller.clientLeft}px`;
-    headerMirror.style.top = `${Math.min(0, sourceRect.bottom - headerHeight)}px`;
-    headerMirror.style.width = `${scroller.clientWidth}px`;
-    headerMirror.style.height = `${headerHeight}px`;
-    mirrorTable.style.transform = `translateX(${-scroller.scrollLeft}px)`;
-    headerMirror.hidden = false;
+  const metricOrder = Object.keys(metricDefs);
+  const presets = {efficiency: ["spend", "revenue", "roas"], traffic: ["impressions", "clicks", "units", "ctr", "cvr"], competition: ["impressions", "share", "topShare"]};
+  const columns = {core: ["spend", "revenue", "roas", "units", "ctr", "cvr"], traffic: ["impressions", "clicks", "units", "ctr", "cvr"], competition: ["impressions", "share", "topShare"]};
+  let legacyJsonController = null;
+  const state = {accountKey: "", dateFrom: "", dateTo: "", range: 14, scopeKey: "store", scope: null, currencyId: "", observedAt: null, breadcrumbs: [], rows: [], daily: [], coverage: null, sync: null, changes: [], version: null, latestVersion: null, view: "groups", search: "", sort: "spend", ascending: false, page: 1, pageSize: 20, compare: false, smooth: 1, metrics: [...presets.efficiency], columnPreset: "core", controller: null, revisionAvailable: false, refreshing: false};
+  const $els = Object.fromEntries(["account", "range", "compare", "smooth", "kpis", "status", "body", "skeleton", "breadcrumbs", "pageTitle", "subtitle", "eyebrow", "scopeImage", "period", "timeZone", "dataStatus", "banner", "bannerMessage", "chartCaption", "metricPicker", "chartGrid", "chartInspector", "chartFootnote", "dailyToggle", "dailyWrap", "tableTitle", "tableCaption", "table", "tableEmpty", "tableCount", "pagination", "search", "column", "objectTabs", "toast", "drawer", "drawerContent", "info", "infoTitle", "infoContent", "legacyStatus"].map((key) => [key, $(
+    ({account:"[data-account]", range:"[data-range]", compare:"[data-compare]", smooth:"[data-smooth]", kpis:"[data-kpis]", status:"[data-data-status]", body:"[data-analytics-body]", skeleton:"[data-skeleton]", breadcrumbs:"[data-breadcrumbs]", pageTitle:"[data-page-title]", subtitle:"[data-page-subtitle]", eyebrow:"[data-scope-eyebrow]", scopeImage:"[data-scope-image]", period:"[data-period-note]", timeZone:"[data-time-zone]", dataStatus:"[data-data-status]", banner:"[data-revision-banner]", bannerMessage:"[data-revision-message]", chartCaption:"[data-chart-caption]", metricPicker:"[data-metric-picker]", chartGrid:"[data-chart-grid]", chartInspector:"[data-chart-inspector]", chartFootnote:"[data-chart-footnote]", dailyToggle:"[data-daily-toggle]", dailyWrap:"[data-daily-wrap]", tableTitle:"[data-table-title]", tableCaption:"[data-table-caption]", table:"[data-object-table]", tableEmpty:"[data-table-empty]", tableCount:"[data-table-count]", pagination:"[data-pagination]", search:"[data-search]", column:"[data-column]", objectTabs:"[data-object-tabs]", toast:"[data-toast]", drawer:"[data-drawer]", drawerContent:"[data-drawer-content]", info:"[data-info-dialog]", infoTitle:"[data-info-title]", infoContent:"[data-info-content]", legacyStatus:"[data-legacy-status]"})[key]
+  )]));
+  const fmt = (value, key) => {
+    if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) return "—";
+    const number = Number(value);
+    if (key === "roas") return `${number.toFixed(2)}×`;
+    if (["ctr", "cvr", "share", "topShare"].includes(key)) return `${number.toFixed(1)}%`;
+    return Math.round(number).toLocaleString("es-CL");
   };
-  const scheduleHeaderRefresh = () => {
-    if (!headerFrame) headerFrame = requestAnimationFrame(refreshHeaderMirror);
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
+  const shiftDate = (date, days) => { const [y, m, d] = date.split("-").map(Number); const next = new Date(Date.UTC(y, m - 1, d + days)); return `${next.getUTCFullYear()}-${String(next.getUTCMonth()+1).padStart(2,"0")}-${String(next.getUTCDate()).padStart(2,"0")}`; };
+  const siteToday = () => { const parts = new Intl.DateTimeFormat("en-CA", {timeZone:"America/Santiago", year:"numeric", month:"2-digit", day:"2-digit"}).formatToParts(new Date()); const p = Object.fromEntries(parts.map(({type,value}) => [type,value])); return `${p.year}-${p.month}-${p.day}`; };
+  const labelDate = (iso) => { const [y,m,d] = String(iso || "").split("-").map(Number); return y ? new Intl.DateTimeFormat("zh-CN", {timeZone:"UTC", month:"numeric", day:"numeric"}).format(new Date(Date.UTC(y,m-1,d))) : "—"; };
+  const period = () => `${state.dateFrom} 至 ${state.dateTo}`;
+  const queryParams = ({includeVersion = true, view = state.view} = {}) => {
+    const params = new URLSearchParams({account_key: state.accountKey, date_from: state.dateFrom, date_to: state.dateTo, scope_key: state.scopeKey || "store", view});
+    if (includeVersion && state.version !== null && state.version !== undefined) params.set("version", String(state.version));
+    return params;
   };
-  window.addEventListener("scroll", scheduleHeaderRefresh, { passive: true });
-  window.addEventListener("resize", scheduleHeaderRefresh, { passive: true });
-  root.addEventListener("scroll", scheduleHeaderRefresh, true);
-  const headerResizeObserver = new ResizeObserver(() => {
-    scheduleHeaderRefresh();
-    syncExpandedPanelWidth();
-  });
-  headerTables().forEach((table) => {
-    headerResizeObserver.observe(table);
-    headerResizeObserver.observe(table.closest(".table-scroll"));
-  });
-  const headerMutationObserver = new MutationObserver(scheduleHeaderRefresh);
-  headerMutationObserver.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "open"] });
-
-  const form = root.querySelector("[data-ads-filters]");
-  const accountSelect = root.querySelector("[data-account-select]");
-  const dateFrom = root.querySelector("[data-date-from]");
-  const dateTo = root.querySelector("[data-date-to]");
-  const status = root.querySelector("[data-status]");
-  const reportSection = root.querySelector("[data-report]");
-  const meta = root.querySelector("[data-report-meta]");
-  const campaignsBody = root.querySelector("[data-campaigns]");
-  const detailTemplate = root.querySelector("[data-detail-template]");
-  let groups = null;
-  let items = null;
-  let dailyBody = null;
-  let detailSection = null;
-  let selectedTitle = null;
-  let selectedHint = null;
-  let detailStatus = null;
-  let campaignMetrics = null;
-  let selectedCampaignId = "";
-  let currentReport = null;
-  let campaignRows = [];
-  let reportSequence = 0;
-  let snapshotController = null;
-
-  function syncExpandedPanelWidth() {
-    const panel = campaignsBody.querySelector(".ads-campaign-expanded-row:not([hidden]) .ads-detail-panel");
-    const scroller = campaignsBody.closest(".table-scroll");
-    if (!panel || !scroller) return;
-    const width = `${scroller.clientWidth}px`;
-    panel.style.boxSizing = "border-box";
-    panel.style.width = width;
-    panel.style.maxWidth = width;
+  function writeUrl() {
+    const url = new URL(location.href);
+    for (const key of ["account_key", "date_from", "date_to", "scope_key", "version", "view", "range", "smooth", "metrics"]) url.searchParams.delete(key);
+    if (state.accountKey) url.searchParams.set("account_key", state.accountKey);
+    if (state.dateFrom) url.searchParams.set("date_from", state.dateFrom);
+    if (state.dateTo) url.searchParams.set("date_to", state.dateTo);
+    url.searchParams.set("scope_key", state.scopeKey || "store");
+    if (state.version !== null && state.version !== undefined) url.searchParams.set("version", String(state.version));
+    url.searchParams.set("view", state.view); url.searchParams.set("range", String(state.range)); url.searchParams.set("smooth", String(state.smooth)); url.searchParams.set("metrics", state.metrics.join(","));
+    history.replaceState(null, "", url);
   }
-
-  const text = (value, fallback = "—") => value === null || value === undefined || value === "" ? fallback : String(value);
-  // Group digits without rounding or converting API decimal strings.
-  const numberText = (value) => text(value).replace(/^(-?)(\d+)(\.\d+)?$/, (_, sign, integer, fraction = "") => sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + fraction);
-  const metric = (record, key) => numberText(record?.metrics?.[key]);
-  const fact = (label, value) => {
-    const pair = document.createElement("span");
-    pair.className = "ads-fact";
-    const name = document.createElement("span");
-    name.className = "ads-fact-label";
-    name.textContent = label;
-    const content = document.createElement("span");
-    content.className = "ads-fact-value";
-    content.textContent = text(value);
-    pair.append(name, content);
-    return pair;
-  };
-  const stateBadge = (value) => {
-    const badge = document.createElement("span");
-    badge.className = "ads-status-badge";
-    const state = String(value || "").toLowerCase();
-    badge.textContent = ({active: "启用", paused: "暂停", inactive: "未启用", deleted: "已删除"})[state] || text(value);
-    badge.dataset.state = state === "active" ? "active" : "neutral";
-    badge.title = text(value);
-    return badge;
-  };
-  const rawValue = (value) => value === null || value === undefined || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
-  const apiMetricKeys = [
-    "clicks", "prints", "cost", "cpc", "ctr", "direct_amount", "indirect_amount", "total_amount",
-    "direct_units_quantity", "indirect_units_quantity", "units_quantity", "direct_items_quantity",
-    "indirect_items_quantity", "advertising_items_quantity", "organic_units_quantity", "organic_units_amount",
-    "organic_items_quantity", "acos", "tacos", "sov", "cvr", "roas",
-  ];
-  const metricLabels = {
-    clicks: "点击", prints: "曝光", cost: "花费", cpc: "单次点击成本", ctr: "点击率",
-    direct_amount: "直接销售额", indirect_amount: "间接销售额", total_amount: "总销售额",
-    direct_units_quantity: "直接 units 数量", indirect_units_quantity: "间接 units 数量", units_quantity: "总 units 数量",
-    direct_items_quantity: "直接 items 数量", indirect_items_quantity: "间接 items 数量",
-    advertising_items_quantity: "广告 items 数量", organic_units_quantity: "自然 units 数量",
-    organic_units_amount: "自然 units 金额", organic_items_quantity: "自然 items 数量",
-    acos: "ACOS", tacos: "TACOS", sov: "SOV", cvr: "转化率", roas: "ROAS",
-  };
-  const healthKeys = ["impression_share", "top_impression_share", "lost_impression_share_by_budget", "lost_impression_share_by_ad_rank", "acos_benchmark"];
-  const metricEntries = (metrics) => {
-    const source = metrics && typeof metrics === "object" ? metrics : {};
-    return [...apiMetricKeys.map((key) => [key, source[key]]), ...Object.entries(source).filter(([key]) => !apiMetricKeys.includes(key))];
-  };
-  const appendMetricDetails = (parent, metrics, label = "查看全部指标") => {
-    const details = document.createElement("details");
-    details.className = "ads-metric-details";
-    const summary = document.createElement("summary");
-    summary.textContent = label;
-    details.append(summary);
-    const list = document.createElement("dl");
-    list.tabIndex = 0;
-    list.setAttribute("aria-label", "完整指标明细");
-    for (const [key, value] of metricEntries(metrics)) {
-      const term = document.createElement("dt");
-      term.textContent = metricLabels[key] || key;
-      term.title = key;
-      const description = document.createElement("dd");
-      description.textContent = numberText(rawValue(value));
-      list.append(term, description);
-    }
-    if (!list.children.length) {
-      const note = document.createElement("p");
-      note.className = "muted";
-      note.textContent = "暂无指标。";
-      details.append(note);
-    } else details.append(list);
-    parent.append(details);
-  };
-  const renderCampaignMetrics = (campaign) => {
-    campaignMetrics.replaceChildren();
-    for (const [key, value] of metricEntries(campaign.metrics)) {
-      const metricItem = document.createElement("div");
-      metricItem.className = "ads-campaign-metric";
-      const term = document.createElement("span");
-      term.textContent = metricLabels[key] || key;
-      term.title = key;
-      const content = document.createElement("strong");
-      content.textContent = numberText(rawValue(value));
-      metricItem.append(term, content);
-      campaignMetrics.append(metricItem);
-    }
-    if (!campaignMetrics.children.length) {
-      const note = document.createElement("p");
-      note.className = "muted";
-      note.textContent = "暂无活动指标。";
-      campaignMetrics.append(note);
-    }
-  };
-  const setStatus = (message, tone = "info") => {
-    status.textContent = message;
-    status.dataset.tone = tone;
-  };
-  const cell = (row, value, className = "") => {
-    const node = document.createElement("td");
-    node.textContent = text(value);
-    if (className) node.className = className;
-    row.append(node);
-    return node;
-  };
-  const emptyRow = (body, columns, message) => {
-    const row = document.createElement("tr");
-    const node = document.createElement("td");
-    node.colSpan = columns;
-    node.className = "ads-empty-cell";
-    node.textContent = message;
-    row.append(node);
-    body.replaceChildren(row);
-  };
-  const localDate = (date) => {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit",
-    }).formatToParts(date);
-    const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-    return `${values.year}-${values.month}-${values.day}`;
-  };
-  const displayDate = (date) => {
-    const [year, month, day] = String(date || "").split("-");
-    return year && month && day ? `${day}/${month}/${year}` : text(date);
-  };
-  const observedTime = (value) => {
-    if (value === null || value === undefined || value === "") return "未知";
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? "未知" : new Intl.DateTimeFormat("zh-CN", {
-      timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium",
-    }).format(date) + "（北京时间）";
-  };
-  const safeThumbnailUrl = (candidate) => {
-    if (typeof candidate !== "string" || candidate.length > 2048) return null;
-    try {
-      const url = new URL(candidate);
-      const host = url.hostname.toLowerCase();
-      if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
-      if (!(host === "mlstatic.com" || host.endsWith(".mlstatic.com"))) return null;
-      return url.href;
-    } catch {
-      return null;
-    }
-  };
-  const currentFilters = () => ({
-    account_key: accountSelect.value,
-    date_from: dateFrom.value,
-    date_to: dateTo.value,
-    ...(selectedCampaignId ? { campaign_id: selectedCampaignId } : {}),
-  });
-  const assertFilters = () => {
-    if (!accountSelect.value) throw new Error("请选择广告账号。");
-    if (!dateFrom.value || !dateTo.value || dateFrom.value > dateTo.value) throw new Error("请检查日期范围。");
-  };
-  const statusLabel = (value) => ({
-    fresh: "本次查询成功", stale: "历史快照（本次查询失败）", partial: "部分数据",
-    error: "查询失败",
-  }[value] || "查询状态未知");
-  const updateMeta = (report) => {
-    const heading = document.createElement("strong");
-    heading.textContent = statusLabel(report.status);
-    heading.className = `ads-state ads-state-${text(report.status, "unknown")}`;
-    meta.replaceChildren(heading,
-      fact("统计日期", `${displayDate(report.date_from)} — ${displayDate(report.date_to)}`),
-      fact("币种", report.currency_id), fact("查询时间", observedTime(report.observed_at)));
-    if (report.message) {
-      const message = document.createElement("p");
-      message.textContent = report.message;
-      meta.append(message);
-    }
-    for (const warning of Array.isArray(report.warnings) ? report.warnings : []) {
-      const note = document.createElement("p");
-      note.textContent = text(warning);
-      meta.append(note);
-    }
-  };
-  const renderCampaigns = (rows) => {
-    campaignsBody.replaceChildren();
-    detailSection = selectedTitle = selectedHint = detailStatus = campaignMetrics = groups = items = dailyBody = null;
-    if (!rows.length) return emptyRow(campaignsBody, 15, "此日期范围内没有广告活动。");
-    const ordered = [...rows].sort((a, b) => {
-      const left = Date.parse(a.date_created || "");
-      const right = Date.parse(b.date_created || "");
-      const validLeft = Number.isFinite(left);
-      const validRight = Number.isFinite(right);
-      if (validLeft !== validRight) return validLeft ? -1 : 1;
-      if (validLeft && left !== right) return right - left;
-      const leftId = String(a.id ?? "");
-      const rightId = String(b.id ?? "");
-      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
-    });
-    for (const [campaignIndex, campaign] of ordered.entries()) {
-      const row = document.createElement("tr");
-      const campaignId = String(campaign.id ?? "");
-      const expanded = campaignId === selectedCampaignId;
-      if (expanded) row.classList.add("is-selected");
-      const toggleCell = document.createElement("td");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "ads-campaign-select";
-      button.dataset.campaignId = campaignId;
-      const detailId = `ads-campaign-detail-${campaignIndex}`;
-      button.setAttribute("aria-expanded", String(expanded));
-      button.setAttribute("aria-controls", detailId);
-      button.setAttribute("aria-label", `${expanded ? "收起" : "展开"}活动详情：${text(campaign.name, `活动 ${text(campaign.id)}`)}`);
-      button.textContent = expanded ? "▾" : "▸";
-      toggleCell.append(button);
-      row.append(toggleCell);
-      button.addEventListener("click", () => {
-        cancelSnapshot();
-        if (campaignId === selectedCampaignId) {
-          reportSequence += 1;
-          selectedCampaignId = "";
-          const collapsedDetail = button.closest("tr")?.nextElementSibling;
-          if (collapsedDetail) {
-            collapsedDetail.hidden = true;
-            collapsedDetail.firstElementChild?.replaceChildren();
-          }
-          button.setAttribute("aria-expanded", "false");
-          button.setAttribute("aria-label", `展开活动详情：${text(campaign.name, `活动 ${text(campaign.id)}`)}`);
-          button.textContent = "▸";
-          row.classList.remove("is-selected");
-          detailSection = selectedTitle = selectedHint = detailStatus = campaignMetrics = groups = items = dailyBody = null;
-          root.querySelectorAll("[data-export]").forEach((exportButton) => {
-            exportButton.disabled = currentReport?.status === "error" || exportButton.dataset.export !== "campaigns";
-          });
-          return;
-        }
-        reportSequence += 1;
-        selectedCampaignId = campaignId;
-        renderCampaigns(campaignRows);
-        const selectedButton = [...campaignsBody.querySelectorAll(".ads-campaign-select")].find((candidate) => candidate.dataset.campaignId === campaignId);
-        selectedButton?.focus({ preventScroll: true });
-        showDetail(campaign);
-        void loadDetail();
-      });
-      const nameCell = document.createElement("td");
-      const identity = document.createElement("div");
-      identity.className = "ads-campaign-identity";
-      const name = document.createElement("strong");
-      name.className = "ads-campaign-name";
-      name.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
-      name.title = `创建时间：${observedTime(campaign.date_created)}`;
-      identity.append(name);
-      nameCell.append(identity);
-      row.append(nameCell);
-      row.append(Object.assign(document.createElement("td"), { className: "ads-status-cell" }));
-      row.lastElementChild.append(stateBadge(campaign.status));
-      cell(row, `${text(campaign.currency_id, text(currentReport?.currency_id, ""))} ${numberText(campaign.budget)}`, "ads-number");
-      cell(row, numberText(campaign.metrics?.prints), "ads-number");
-      cell(row, numberText(campaign.metrics?.clicks), "ads-number");
-      cell(row, numberText(campaign.metrics?.cost), "ads-number");
-      cell(row, numberText(campaign.metrics?.total_amount), "ads-number");
-      cell(row, numberText(campaign.metrics?.roas), "ads-number");
-      cell(row, numberText(campaign.roas_target), "ads-number");
-      for (const key of healthKeys) cell(row, rawValue(campaign?.health?.[key]), "ads-number ads-health-number");
-      campaignsBody.append(row);
-
-      const detailRow = document.createElement("tr");
-      detailRow.className = "ads-campaign-expanded-row";
-      detailRow.id = detailId;
-      detailRow.hidden = !expanded;
-      const detailCell = document.createElement("td");
-      detailCell.colSpan = 15;
-      if (expanded) {
-        const fragment = detailTemplate.content.cloneNode(true);
-        detailSection = fragment.querySelector("[data-detail]");
-        selectedTitle = detailSection.querySelector("[data-selected-title]");
-        selectedHint = detailSection.querySelector("[data-selected-hint]");
-        detailStatus = detailSection.querySelector("[data-detail-status]");
-        campaignMetrics = detailSection.querySelector("[data-campaign-metrics]");
-        groups = detailSection.querySelector("[data-groups]");
-        items = detailSection.querySelector("[data-items]");
-        dailyBody = detailSection.querySelector("[data-daily]");
-        detailCell.append(fragment);
-        renderCampaignMetrics(campaign);
-      }
-      detailRow.append(detailCell);
-      campaignsBody.append(detailRow);
-      if (expanded) requestAnimationFrame(syncExpandedPanelWidth);
-    }
-  };
-  const renderGroups = (rows) => {
-    groups.replaceChildren();
-    if (!rows.length) {
-      const note = document.createElement("p");
-      note.className = "muted";
-      note.textContent = "没有广告组数据。";
-      groups.append(note);
-      return;
-    }
-    for (const group of rows) {
-      const line = document.createElement("p");
-      line.className = "ads-record-line";
-      const name = document.createElement("strong");
-      name.textContent = text(group.name, `广告组 ${text(group.id)}`);
-      line.append(name, stateBadge(group.status), fact("类型", group.type));
-      groups.append(line);
-    }
-  };
-  const renderItems = (rows) => {
-    items.replaceChildren();
-    if (!rows.length) return emptyRow(items, 7, "没有商品数据。");
-    for (const item of rows) {
-      const card = document.createElement("tr");
-      card.className = "ads-item-card";
-      const imageUrl = safeThumbnailUrl(item.thumbnail);
-      const copy = document.createElement("td");
-      const itemTitle = document.createElement("span");
-      itemTitle.className = "ads-item-title";
-      if (imageUrl) {
-        const image = document.createElement("img");
-        image.src = imageUrl;
-        image.alt = "";
-        image.loading = "lazy";
-        image.referrerPolicy = "no-referrer";
-        itemTitle.append(image);
-      }
-      const title = document.createElement("strong");
-      title.textContent = text(item.title, `商品 ${text(item.id)}`);
-      itemTitle.append(title);
-      copy.append(itemTitle);
-      const itemInfo = document.createElement("span");
-      itemInfo.className = "ads-item-info";
-      itemInfo.append(stateBadge(item.status), fact("售价", `${text(item.currency_id)} ${numberText(item.price)}`));
-      copy.append(itemInfo);
-      card.append(copy);
-      for (const key of ["prints", "clicks", "cost", "total_amount", "roas"]) {
-        const value = document.createElement("td");
-        value.textContent = metric(item, key);
-        value.className = "ads-number";
-        card.append(value);
-      }
-      const metricsCell = document.createElement("td");
-      appendMetricDetails(metricsCell, item.metrics);
-      card.append(metricsCell);
-      items.append(card);
-    }
-  };
-  const renderDaily = (rows) => {
-    dailyBody.replaceChildren();
-    if (!rows.length) return emptyRow(dailyBody, 7, "没有每日数据。");
-    for (const point of rows) {
-      const row = document.createElement("tr");
-      cell(row, displayDate(point.date));
-      cell(row, metric(point, "prints"));
-      cell(row, metric(point, "clicks"));
-      cell(row, metric(point, "cost"));
-      cell(row, metric(point, "total_amount"));
-      cell(row, metric(point, "roas"));
-      const metricsCell = document.createElement("td");
-      appendMetricDetails(metricsCell, point.metrics);
-      row.append(metricsCell);
-      dailyBody.append(row);
-    }
-  };
-  const renderReport = (report) => {
-    currentReport = report;
-    const incomingCampaigns = Array.isArray(report.campaigns) ? report.campaigns : [];
-    if (!selectedCampaignId) campaignRows = incomingCampaigns;
-    else campaignRows = campaignRows.map((row) => incomingCampaigns.find((incoming) => String(incoming.id) === String(row.id)) || row);
-    reportSection.hidden = false;
-    updateMeta(report);
-    root.querySelectorAll("[data-export]").forEach((button) => {
-      button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId);
-    });
-    renderCampaigns(campaignRows);
-    if (selectedCampaignId && detailSection) renderDetailData(report);
-    if (report.status === "error") setStatus("广告报表查询失败，请查看报表说明。", "error");
-    else setStatus("");
-  };
-  const renderDetailData = (report) => {
-    renderGroups(Array.isArray(report.groups) ? report.groups : []);
-    renderItems(Array.isArray(report.items) ? report.items : []);
-    renderDaily(Array.isArray(report.daily) ? report.daily : []);
-  };
-  const showDetail = (campaign) => {
-    detailSection.setAttribute("aria-busy", "true");
-    selectedTitle.textContent = text(campaign.name, `活动 ${text(campaign.id)}`);
-    selectedHint.textContent = `创建时间 ${observedTime(campaign.date_created)} · 正在载入所选活动数据…`;
-    detailStatus.textContent = "正在载入活动详情…";
-    delete detailStatus.dataset.tone;
-    for (const panel of detailSection.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== "items";
-    detailSection.querySelectorAll("[data-detail-view]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.detailView === "items")));
-    items.replaceChildren();
-    dailyBody.replaceChildren();
-    groups.replaceChildren();
-  };
-  async function loadDetail() {
-    const sequence = ++reportSequence;
-    try {
-      assertFilters();
-      const params = new URLSearchParams(currentFilters());
-      const response = await fetch(`/api/ads/report?${params}`, { headers: { Accept: "application/json" } });
-      if (sequence !== reportSequence) return;
-      if (!response.ok) throw new Error("活动详情暂时无法载入，请稍后重试。");
-      const payload = await response.json();
-      if (sequence !== reportSequence) return;
-      if (!payload || typeof payload.data !== "object" || !payload.data) throw new Error("活动详情返回格式无法识别。");
-      const report = payload.data;
-      renderDetailData(report);
-      const refreshedCampaign = Array.isArray(report.campaigns)
-        ? report.campaigns.find((candidate) => String(candidate.id) === selectedCampaignId)
-        : null;
-      if (refreshedCampaign) renderCampaignMetrics(refreshedCampaign);
-      detailSection.setAttribute("aria-busy", "false");
-      const detailMessages = [report.message || "已载入所选活动详情。", `数据时间 ${observedTime(report.observed_at)}`];
-      for (const warning of Array.isArray(report.warnings) ? report.warnings : []) detailMessages.push(text(warning));
-      detailStatus.replaceChildren(...detailMessages.map((message) => {
-        const line = document.createElement("span");
-        line.className = "ads-detail-note";
-        line.textContent = message;
-        return line;
-      }));
-      if (report.status === "error") detailStatus.dataset.tone = "error";
-      else if (report.status === "partial" || report.status === "stale") detailStatus.dataset.tone = report.status;
-      else delete detailStatus.dataset.tone;
-      const created = campaignRows.find((candidate) => String(candidate.id) === selectedCampaignId)?.date_created;
-      selectedHint.textContent = `创建时间 ${observedTime(created)} · ${displayDate(report.date_from)} 至 ${displayDate(report.date_to)} · ${statusLabel(report.status)}`;
-      root.querySelectorAll("[data-export]").forEach((button) => { button.disabled = report.status === "error" || (button.dataset.export !== "campaigns" && !selectedCampaignId); });
-    } catch (error) {
-      if (sequence !== reportSequence) return;
-      detailSection.setAttribute("aria-busy", "false");
-      detailStatus.textContent = error.message || "活动详情查询失败。";
-      detailStatus.dataset.tone = "error";
-      selectedHint.textContent = "详情查询失败；活动概览仍可查看。";
-    }
+  function parseUrl() {
+    const p = new URLSearchParams(location.search);
+    return {accountKey:p.get("account_key") || "", dateFrom:p.get("date_from") || "", dateTo:p.get("date_to") || "", scopeKey:p.get("scope_key") || "store", version:p.has("version") ? p.get("version") : null, view:p.get("view") === "items" ? "items" : "groups", range:[7,14,30].includes(Number(p.get("range"))) ? Number(p.get("range")) : 14, smooth:[1,3,7].includes(Number(p.get("smooth"))) ? Number(p.get("smooth")) : 1, metrics:(p.get("metrics") || "").split(",").filter((m) => metricDefs[m]),search:String(saved.search||""),sort:metricDefs[saved.sort]?saved.sort:"spend",ascending:Boolean(saved.ascending),pageSize:[20,50,100].includes(Number(saved.pageSize))?Number(saved.pageSize):20,page:Math.max(1,Number(saved.page)||1),compare:Boolean(saved.compare),columnPreset:columns[saved.columnPreset]?saved.columnPreset:"core"};
   }
-  async function loadReport() {
-    const sequence = ++reportSequence;
-    try {
-      assertFilters();
-      currentReport = null;
-      reportSection.hidden = true;
-      setStatus("正在查询广告报表…");
-      const params = new URLSearchParams(currentFilters());
-      const response = await fetch(`/api/ads/report?${params}`, { headers: { Accept: "application/json" } });
-      if (sequence !== reportSequence) return;
-      if (!response.ok) throw new Error("广告报表暂时无法载入，请稍后重试。");
-      const payload = await response.json();
-      if (sequence !== reportSequence) return;
-      if (!payload || typeof payload.data !== "object" || !payload.data) throw new Error("广告报表返回格式无法识别。");
-      renderReport(payload.data);
-    } catch (error) {
-      if (sequence !== reportSequence) return;
-      setStatus(error.message || "广告报表查询失败。", "error");
-      reportSection.hidden = true;
-    }
-  }
+  function toast(message) { $els.toast.textContent = message; $els.toast.classList.add("show"); clearTimeout(toast.timer); toast.timer = setTimeout(() => $els.toast.classList.remove("show"), 2400); }
+  function reportError(message, requestId = "") { $els.dataStatus.replaceChildren(); const msg = document.createElement("span"); msg.textContent = message || "广告分析读取失败，请稍后重试。"; $els.dataStatus.append(msg); if (requestId) { const id = document.createElement("small"); id.textContent = `请求编号 ${requestId}`; $els.dataStatus.append(id); } $els.dataStatus.dataset.tone = "error"; }
+  async function responseJson(response, fallback) { let payload; try { payload = await response.json(); } catch { throw Object.assign(new Error(fallback), {requestId: response.headers.get("x-request-id") || ""}); } if (!response.ok) { const err = payload?.error || payload?.detail || {}; throw Object.assign(new Error(err.message || payload?.message || fallback), {requestId:err.request_id || payload?.request_id || response.headers.get("x-request-id") || ""}); } if (!payload || typeof payload.data !== "object" || payload.data === null) throw Object.assign(new Error("服务器返回格式无法识别。"), {requestId:payload?.request_id || ""}); return payload.data; }
   async function loadAccounts() {
-    try {
-      const response = await fetch("/api/ads/accounts", { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error("广告账号暂时无法载入，请刷新后重试。");
-      const payload = await response.json();
-      const rows = Array.isArray(payload?.data) ? payload.data : [];
-      accountSelect.replaceChildren();
-      for (const account of rows) {
-        const option = document.createElement("option");
-        option.value = String(account.channel_account_key ?? "");
-        option.textContent = text(account.display_name, option.value);
-        accountSelect.append(option);
-      }
-      if (!rows.length) {
-        const option = document.createElement("option");
-        option.value = "";
-        option.textContent = "没有可读取的广告账号";
-        accountSelect.append(option);
-        setStatus("当前用户没有已授权的 Mercado Libre 广告账号。", "empty");
-        return;
-      }
-      await loadReport();
-    } catch (error) {
-      setStatus(error.message || "广告账号查询失败。", "error");
-      accountSelect.replaceChildren();
-    }
+    try { const response = await fetch("/api/ads/accounts", {headers:{Accept:"application/json"}}); const data = await responseJson(response, "广告账号暂时无法载入，请刷新后重试。"); const accounts = Array.isArray(data) ? data : [];
+      $els.account.replaceChildren(); for (const account of accounts) { const option = document.createElement("option"); option.value = String(account.channel_account_key ?? account.account_key ?? ""); option.textContent = String(account.display_name || account.name || option.value); $els.account.append(option); }
+      if (!accounts.length) { const option = document.createElement("option"); option.value = ""; option.textContent = "没有可读取的广告账号"; $els.account.append(option); $els.skeleton.hidden = true; reportError("当前用户没有已授权的 Mercado Libre 广告账号。"); return; }
+      const url = parseUrl(); state.accountKey = accounts.some((a) => String(a.channel_account_key ?? a.account_key ?? "") === url.accountKey) ? url.accountKey : String(accounts[0].channel_account_key ?? accounts[0].account_key ?? "");
+      state.range = url.range; state.dateTo = url.dateTo || shiftDate(siteToday(), -1); state.dateFrom = url.dateFrom || shiftDate(state.dateTo, 1 - state.range); state.scopeKey = url.scopeKey; state.version = url.version; state.view = url.view; state.smooth = url.smooth; state.search=url.search; state.sort=url.sort; state.ascending=url.ascending; state.pageSize=url.pageSize; state.page=url.page; state.compare=url.compare; state.columnPreset=url.columnPreset; if (url.metrics.length) state.metrics = url.metrics;
+      $els.account.value = state.accountKey; $els.range.value = String(state.range); $els.smooth.value = String(state.smooth); $els.compare.checked = state.compare; await loadAnalytics({fresh:true});
+    } catch (error) { $els.skeleton.hidden = true; reportError(error.message, error.requestId); }
   }
-  async function exportReport(kind) {
+  async function loadAnalytics({fresh = false, keepOld = false} = {}) {
+    if (!state.accountKey) return;
+    if (state.controller) state.controller.abort(); const controller = new AbortController(); state.controller = controller;
+    if (!keepOld && !state.scope) { $els.skeleton.hidden = false; $els.body.hidden = true; }
+    const params = queryParams({includeVersion:!fresh}); if (fresh) params.delete("version");
     try {
-      assertFilters();
-      const params = new URLSearchParams({ ...currentFilters(), kind });
-      const response = await fetch(`/api/ads/export?${params}`, { headers: { Accept: "text/csv" } });
-      if (!response.ok) throw new Error("CSV 导出失败，请先确认查询结果可用。");
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `ads-${kind}.csv`;
-      anchor.click();
-      URL.revokeObjectURL(url);
-      setStatus("CSV 已下载；完整性和数据时间请查看文件内的报表说明。", "success");
-    } catch (error) {
-      setStatus(error.message || "CSV 导出失败。", "error");
-    }
+      const response = await fetch(`/api/ads/analytics?${params}`, {headers:{Accept:"application/json"}, signal:controller.signal}); const data = await responseJson(response, "广告分析暂时无法载入，请稍后重试。");
+      if (controller !== state.controller) return;
+      state.scope = data.scope || null; state.breadcrumbs = Array.isArray(data.breadcrumbs) ? data.breadcrumbs : []; state.rows = Array.isArray(data.rows) ? data.rows : []; state.daily = Array.isArray(data.daily) ? data.daily : []; state.coverage = data.coverage || null; state.sync = data.sync || null; state.currencyId=data.currency_id || ""; state.observedAt=data.observed_at || null; state.changes = Array.isArray(data.changes) ? data.changes : []; state.latestVersion = data.latest_version ?? data.version ?? null; state.version = data.version ?? state.latestVersion;
+      $els.timeZone.textContent = data.time_zone || "America/Santiago"; writeUrl();
+      $els.skeleton.hidden = true; $els.body.hidden = false; render();
+      const status = String(data.status || "empty").toLowerCase();
+      if (status === "empty") { const pending=["QUEUED","RUNNING"].includes(String(data.sync?.status||"").toUpperCase()); setDataStatus(pending?"首次读取"+statusText(data.sync?.status)+"；页面尚无已保存数据。":"尚无已保存的广告分析数据。选择“刷新数据”开始读取。", pending?"partial":"empty"); }
+      else if (status === "partial" || String(data.sync?.status||"").toUpperCase()==="FAILED") setDataStatus(status==="partial"?"数据部分可用 · "+coverageText()+" · "+statusText(data.sync?.status):"最近读取失败，保留已有数据 · "+coverageText()+" · "+statusText(data.sync?.status), "partial");
+      else setDataStatus(`${status === "ready" ? "数据已就绪" : "数据状态未知"} · ${coverageText()} · 最近观察 ${observedAt(data.observed_at)}`, status === "ready" ? "success" : "stale");
+      if (state.latestVersion !== null && state.version !== null && String(state.latestVersion) !== String(state.version)) { state.revisionAvailable = true; showRevisionBanner(); }
+      else { state.revisionAvailable = false; $els.banner.classList.add("hidden"); }
+      if (["queued", "running"].includes(String(state.sync?.status || "").toLowerCase())) schedulePoll(); else clearTimeout(loadAnalytics.pollTimer);
+    } catch (error) { if (error.name === "AbortError") return; if (!state.scope || !keepOld) { $els.skeleton.hidden = true; reportError(error.message, error.requestId); } else reportError(`${error.message}；保留当前已载入数据。`, error.requestId); }
   }
+  function schedulePoll() { clearTimeout(loadAnalytics.pollTimer); loadAnalytics.pollTimer = setTimeout(() => void loadAnalytics({keepOld:true}), 5000); }
+  function statusText(status) { return ({QUEUED:"等待读取", RUNNING:"正在读取", SUCCEEDED:"读取完成", PARTIAL:"部分完成", FAILED:"读取失败"})[String(status || "").toUpperCase()] || "同步状态未知"; }
+  function observedAt(value) { if (!value) return "未知"; const d = new Date(value); return Number.isNaN(d.getTime()) ? "未知" : new Intl.DateTimeFormat("zh-CN", {timeZone:"Asia/Shanghai", dateStyle:"short", timeStyle:"short"}).format(d) + "（北京时间）"; }
+  function coverageText() { const e = Number(state.coverage?.expected_days), a = Number(state.coverage?.available_days); return Number.isFinite(e) && Number.isFinite(a) ? `已覆盖 ${a}/${e} 日` : "覆盖范围未知"; }
+  function setDataStatus(message, tone = "info") { $els.dataStatus.textContent = message; $els.dataStatus.dataset.tone = tone; }
+  function datesForPeriod() { const dates=[]; for (let d=state.dateFrom; d<=state.dateTo; d=shiftDate(d,1)) dates.push(d); return dates; }
+  function dailyMap() { return new Map(state.daily.map((row) => [String(row.date), row.metrics || {}])); }
+  function dailyMetric(row, key) { const m = row?.metrics || {}; return m[key] ?? (key === "units" ? m.units : key === "topShare" ? m.topShare : m[key]); }
+  function currentDaily() { const map=dailyMap(); return datesForPeriod().map((date) => ({date, metrics:map.get(date) || null})); }
+  function aggregateDaily(days) { const valid=days.filter((d) => d.metrics); if (!valid.length) return null; const sums={}; for (const k of ["impressions","clicks","units","revenue","spend"]) { const values=valid.map((d)=>dailyMetric(d,k)); sums[k]=values.every((v)=>v !== null && v !== undefined) ? values.reduce((a,v)=>a+Number(v),0) : null; }
+    sums.roas=sums.spend && sums.revenue !== null ? Number(sums.revenue)/Number(sums.spend) : null; sums.ctr=sums.impressions ? Number(sums.clicks)/Number(sums.impressions)*100 : null; const conversions=valid.map((d)=>dailyMetric(d,"conversions")); sums.cvr=conversions.every((v)=>v!==null&&v!==undefined)&&sums.clicks ? conversions.reduce((a,v)=>a+Number(v),0)/Number(sums.clicks)*100 : null;
+    for (const key of ["share","topShare"]) { const values=valid.map((d)=>dailyMetric(d,key)).filter((v)=>v !== null && v !== undefined); sums[key]=values.length ? values.reduce((a,v)=>a+Number(v),0)/values.length : null; }
+    return sums;
+  }
+  function metricOf(row,key) { return row?.metrics?.[key] ?? (key === "topShare" ? row?.metrics?.topShare : null); }
+  function ratioDelta(current, previous, key) { if (current === null || previous === null || previous === 0) return "无法比较（前值为零或缺失）"; const percent=(current-previous)/Math.abs(previous)*100; return `${percent > 0 ? "+" : ""}${percent.toFixed(1)}%`+(key === "spend" ? " · 仅显示变化" : ""); }
+  function renderKpis() { const total=aggregateDaily(currentDaily()); const dates=datesForPeriod(); const prev=dates.map((d)=>shiftDate(d,-dates.length)); const map=dailyMap(); const previous=aggregateDaily(prev.map((date)=>({date,metrics:map.get(date)||null}))); const defs=[ ["spend","花费","广告区间花费合计。"], ["revenue","广告销售额","广告归因销售额合计。"], ["roas","ROAS","广告销售额 ÷ 花费；花费为零时不计算。"], ["units","广告销量","官方广告销量字段合计。"], ["ctr","点击率","点击合计 ÷ 曝光合计。"], ["cvr","销售转化率","仅在接口提供可核实转化分子时计算；不以广告销量替代。"] ];
+    $els.kpis.innerHTML=defs.map(([key,label,note])=>{ const value=total?.[key] ?? (key === "cvr" ? weightedMetric(currentDaily(), "cvr") : null); const compare=state.compare ? `<small>${previous ? ratioDelta(value, previous[key] ?? weightedMetric(prev.map((date)=>({date,metrics:map.get(date)||null})),key), key) : "无完整上一周期数据"}</small>` : ""; return `<article class="kpi-card"><div class="kpi-label">${label}<button class="definition-button" data-definition="${key}" aria-label="${label}指标口径" type="button">?</button></div><strong>${fmt(value,key)}${key === "spend" || key === "revenue" ? ` <small>${esc(state.currencyId || "")}</small>` : ""}</strong>${compare}<p>${esc(note)}</p></article>`; }).join(""); }
+  function weightedMetric(days,key) { const values=days.filter((d)=>d.metrics).map((d)=>dailyMetric(d,key)).filter((v)=>v !== null && v !== undefined); if (!values.length) return null; return values.length === 1 ? Number(values[0]) : values.reduce((a,v)=>a+Number(v),0)/values.length; }
+  function objectName(node) { return node?.name || node?.display_name || node?.id || "广告对象"; }
+  function levelLabel(level) { return ({store:"店铺", campaign:"广告活动", group:"官方商品组", item:"商品"})[level] || "广告对象"; }
+  function nodeLevel() { return state.scope?.level || "store"; }
+  function renderBreadcrumbs() { $els.breadcrumbs.innerHTML=state.breadcrumbs.map((b,i)=>`${i?'<span class="crumb-sep">/</span>':''}<button class="crumb" type="button" data-scope-key="${esc(b.key)}" data-level="${esc(b.level)}">${esc(objectName(b))}</button>`).join(""); }
+  function renderHeader() { const level=nodeLevel(), scope=state.scope || {}; $els.eyebrow.textContent=levelLabel(level); $els.pageTitle.textContent=objectName(scope); $els.subtitle.innerHTML=`${esc(period())} · ${esc(scope.id || "")} ${scope.id ? `<button class="copy-button" data-copy="${esc(scope.id)}" aria-label="复制 ${esc(scope.id)}" type="button">▢</button>` : ""}`; $els.period.textContent=`截至 ${labelDate(state.dateTo)}`; $els.tableTitle.textContent=level === "item" ? "每日数据" : level === "group" ? "组内商品表现" : "广告对象"; $els.tableCaption.textContent=level === "item" ? "每日事实按站点日期列出；缺失日期保留为空。" : level === "group" ? "点击商品名称查看该商品表现。" : level === "campaign" ? "官方商品组指美客多广告资源中的分组。" : "选择广告活动查看官方商品组和商品表现。"; $els.chartCaption.textContent=`${period()} · ${state.scope?.currency_id || "金额币种以账号为准"} · 当前图表按日展示`;
+    const thumb=scope.thumbnail; if (safeImage(thumb) && ["group","item"].includes(level)) { $els.scopeImage.innerHTML=`<button class="thumb-button" type="button" data-image="${esc(thumb)}" aria-label="放大${levelLabel(level)}图片"><img class="thumb" src="${esc(thumb)}" alt="${esc(levelLabel(level))}缩略图"></button>`; $els.scopeImage.classList.remove("hidden"); } else { $els.scopeImage.replaceChildren(); $els.scopeImage.classList.add("hidden"); }
+    $els.objectTabs.classList.toggle("hidden", level !== "campaign"); $els.objectTabs.querySelectorAll("[data-tab]").forEach((tab)=>{tab.classList.toggle("active",tab.dataset.tab===state.view);tab.setAttribute("aria-selected",String(tab.dataset.tab===state.view));});
+  }
+  function safeImage(value) { if (typeof value !== "string" || value.length > 2048) return false; try { const u=new URL(value,location.origin); return u.protocol === "https:" || (u.protocol === "http:" && u.origin === location.origin); } catch { return false; } }
+  function supportedMetric(key) { return !(key === "share" || key === "topShare") || nodeLevel() === "campaign"; }
+  function renderPicker() { $els.metricPicker.innerHTML=metricOrder.map((key)=>{const disabled=!supportedMetric(key);return `<label class="metric-chip ${disabled?"disabled":""}" style="--metric:${metricDefs[key].color}"><input type="checkbox" data-metric="${key}" ${state.metrics.includes(key)?"checked":""} ${disabled?"disabled":""} aria-label="${metricDefs[key].label}${disabled?"（当前层级不支持）":""}"><span class="metric-swatch"></span>${metricDefs[key].label}</label>`;}).join(""); const unsupported=state.metrics.some((k)=>!supportedMetric(k)); let note=$("[data-capability-note]"); if (unsupported && !note) { note=document.createElement("div");note.dataset.capabilityNote="";note.className="capability-note";$els.metricPicker.after(note); } if (note) { note.textContent=unsupported?"当前层级未提供曝光份额指标；不会由子对象比例推算。":"";note.classList.toggle("hidden",!unsupported); } }
+  function smoothAt(days,index,key,size) { const segment=days.slice(Math.max(0,index-size+1),index+1); if (segment.length<size || segment.some((d)=>!d.metrics)) return null; if (key === "share" || key === "topShare") return weightedMetric(segment,key); if (key === "ctr") { const totals=aggregateDaily(segment); return totals?.ctr ?? null; } if (key === "cvr") { const totals=aggregateDaily(segment); return totals?.cvr ?? null; } if (key === "roas") { const t=aggregateDaily(segment);return t?.roas ?? null; } const values=segment.map((d)=>dailyMetric(d,key)); if(values.some((v)=>v===null||v===undefined))return null;return values.reduce((a,v)=>a+Number(v),0)/values.length; }
+  function chartGroups() { const groups=[]; for(const key of state.metrics.filter(supportedMetric)){const def=metricDefs[key];const groupKey=def.unit==="CLP"?"money":def.kind==="share"?"share":key;let group=groups.find((g)=>g.groupKey===groupKey);if(!group){group={unit:def.unit,groupKey,keys:[]};groups.push(group);}group.keys.push(key);}return groups; }
+  function renderCharts() { const days=currentDaily();$els.chartGrid.replaceChildren();for(const group of chartGroups()){const card=document.createElement("article");card.className=`chart-card ${group.unit==="CLP"?"wide":""}`;const title=group.keys.map((k)=>metricDefs[k].label).join(" + ");card.innerHTML=`<div class="chart-card-title"><span>${esc(title)}</span><span class="chart-card-unit">${esc(group.unit)}${group.groupKey==="share"?" · 日份额均值":""}</span></div>`;card.append(drawChart(group.keys,days));$els.chartGrid.append(card);}if(!state.metrics.length)$els.chartGrid.innerHTML='<div class="table-empty">请选择至少一个指标以显示趋势。</div>';const expected=Number(state.coverage?.expected_days), available=Number(state.coverage?.available_days);$els.chartFootnote.textContent=`${Number.isFinite(expected)&&Number.isFinite(available)?`覆盖 ${available}/${expected} 日；`:""}${state.smooth>1?`${state.smooth} 日均值只使用连续完整日期；窗口不足处留空。`:"缺失日期断开曲线，不按 0 计入。"}`; }
+  function drawChart(keys,days) { const W=Math.max(320,Math.round($els.chartGrid.clientWidth-28)),H=keys.includes("spend")||keys.includes("revenue")?168:150,L=42,R=9,T=10,B=25,plotW=W-L-R,plotH=H-T-B,svg=document.createElementNS("http://www.w3.org/2000/svg","svg");svg.setAttribute("viewBox",`0 0 ${W} ${H}`);svg.setAttribute("role","group");svg.setAttribute("aria-label",`${keys.map((k)=>metricDefs[k].label).join("、")}趋势图`);const values=[];for(const key of keys)days.forEach((_,i)=>{const v=smoothAt(days,i,key,state.smooth);if(Number.isFinite(v))values.push(v);});let max=Math.max(1,...values)*1.12;if(keys.some((k)=>["share","topShare","ctr","cvr"].includes(k)))max=Math.max(1,Math.ceil(max/5)*5);const xAt=(i)=>L+(days.length<=1?0:i*plotW/(days.length-1));for(let j=0;j<4;j++){const y=T+plotH*j/3;svg.append(svgEl("line",{x1:L,y1:y,x2:W-R,y2:y,class:"chart-gridline"}));const t=svgEl("text",{x:L-7,y:y+3,"text-anchor":"end",class:"chart-axis"});t.textContent=shortNum(max*(1-j/3));svg.append(t);}const tickCount=Math.min(days.length,Math.max(2,Math.min(8,Math.floor(plotW/62)+1)));if(tickCount>0){const indices=new Set(Array.from({length:tickCount},(_,i)=>Math.round(i*(days.length-1)/Math.max(1,tickCount-1))));days.forEach((day,i)=>{if(indices.has(i)){const t=svgEl("text",{x:xAt(i),y:H-5,"text-anchor":i===0?"start":i===days.length-1?"end":"middle",class:"chart-axis"});t.textContent=labelDate(day.date);svg.append(t);}});}for(const key of keys){let segment=[];const segments=[];days.forEach((day,i)=>{const v=smoothAt(days,i,key,state.smooth);if(v===null||!Number.isFinite(v)){if(segment.length)segments.push(segment);segment=[];return;}segment.push({i,v,x:xAt(i),y:T+plotH-v/max*plotH});});if(segment.length)segments.push(segment);for(const points of segments){const path=svgEl("path",{d:points.map((p,i)=>`${i?"L":"M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" "),class:"chart-line",style:`--metric:${metricDefs[key].color}`});svg.append(path);points.forEach((p)=>{const c=svgEl("circle",{cx:p.x,cy:p.y,r:3.1,class:"chart-point",tabindex:svg.querySelector("circle")?"-1":"0",role:"button",style:`--metric:${metricDefs[key].color}`,"aria-label":`${labelDate(days[p.i].date)} ${metricDefs[key].label} ${fmt(p.v,key)}`});c.addEventListener("mouseenter",()=>pointDetails(days,p.i));c.addEventListener("focus",()=>pointDetails(days,p.i));c.addEventListener("keydown",(event)=>{if(!["ArrowLeft","ArrowRight"].includes(event.key))return;event.preventDefault();const points=[...svg.querySelectorAll("circle")],at=points.indexOf(c),next=points[Math.max(0,Math.min(points.length-1,at+(event.key==="ArrowRight"?1:-1)))];c.setAttribute("tabindex","-1");next.setAttribute("tabindex","0");next.focus();});svg.append(c);});}}svg.append(svgEl("line",{x1:L,x2:L,y1:T,y2:H-B,stroke:"#697578","stroke-dasharray":"3 3",style:"visibility:hidden;pointer-events:none","data-cursor":""}));return svg; }
+  function svgEl(tag,attrs){const node=document.createElementNS("http://www.w3.org/2000/svg",tag);for(const [k,v]of Object.entries(attrs))node.setAttribute(k,v);return node;}
+  function shortNum(n){if(n>=1e6)return `${(n/1e6).toFixed(1)}m`;if(n>=1e4)return `${Math.round(n/1e3)}k`;if(n>=1e3)return `${(n/1e3).toFixed(1)}k`;return Number(n.toFixed(1)).toString();}
+  function pointDetails(days,index) { const day=days[index];if(!day)return;$els.chartInspector.replaceChildren();const heading=document.createElement("strong");heading.textContent=labelDate(day.date);$els.chartInspector.append(heading);const windowInfo=document.createElement("span");windowInfo.textContent=state.smooth>1?`${state.smooth} 日平滑窗口（不足或有缺失时留空）`:"原始每日值";$els.chartInspector.append(windowInfo);for(const key of state.metrics.filter(supportedMetric)){const value=smoothAt(days,index,key,state.smooth);const line=document.createElement("span");line.innerHTML=`<i style="background:${metricDefs[key].color}"></i>${metricDefs[key].label} <b>${fmt(value,key)}</b>`;$els.chartInspector.append(line);}const cursor=$els.chartGrid.querySelectorAll("[data-cursor]");cursor.forEach((line)=>{const svg=line.ownerSVGElement;const i=Math.max(0,index),w=svg.viewBox.baseVal.width;const x=42+(days.length<=1?0:i*(w-51)/(days.length-1));line.setAttribute("x1",x);line.setAttribute("x2",x);line.style.visibility="visible";}); }
+  function renderDailyTable() { const days=currentDaily(),keys=state.metrics.filter(supportedMetric);$els.dailyWrap.innerHTML=`<p class="section-caption">${state.smooth===1?"原始每日指标":"每日明细始终显示原始事实，不随图表平滑改变。"}</p><div class="table-scroll"><table class="mini-table"><thead><tr><th>日期</th>${keys.map((k)=>`<th>${metricDefs[k].label}</th>`).join("")}</tr></thead><tbody>${days.map((d)=>`<tr><td>${labelDate(d.date)}</td>${keys.map((key)=>`<td>${d.metrics?fmt(dailyMetric(d,key),key):'<span class="missing-value">数据缺失 · —</span>'}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`; }
+  function metricSort(row,key) { const v=metricOf(row,key);return v===null||v===undefined?Number.NEGATIVE_INFINITY:Number(v); }
+  function filteredRows() { let rows=[...state.rows];const query=state.search.trim().toLocaleLowerCase();if(query)rows=rows.filter((r)=>`${r.name||""} ${r.id||""}`.toLocaleLowerCase().includes(query));rows.sort((a,b)=>{const diff=metricSort(a,state.sort)-metricSort(b,state.sort);return (diff||String(objectName(a)).localeCompare(String(objectName(b)),"zh-CN"))*(state.ascending?1:-1);});return rows; }
+  function renderTable() { const level=nodeLevel();if(level==="item"){renderItemDaily();return;}const keys=columns[state.columnPreset]||columns.core;const head=$els.table.tHead||$els.table.createTHead();head.innerHTML=`<tr><th class="identity-cell">广告对象</th><th>状态</th>${keys.map((key)=>`<th><button class="table-sort" type="button" data-sort="${key}">${metricDefs[key].label}${state.sort===key?(state.ascending?" ↑":" ↓"):""}</button></th>`).join("")}<th></th></tr>`;const rows=filteredRows();const pages=Math.max(1,Math.ceil(rows.length/state.pageSize));state.page=Math.min(state.page,pages);const pageRows=rows.slice((state.page-1)*state.pageSize,state.page*state.pageSize);$els.table.tBodies[0]?.remove();const body=$els.table.createTBody();if(!pageRows.length){$els.tableEmpty.classList.remove("hidden");$els.tableCount.textContent="0 个对象";}else{$els.tableEmpty.classList.add("hidden");for(const row of pageRows)body.append(makeObjectRow(row,keys));$els.tableCount.textContent=`${rows.length} 个对象 · 第 ${state.page}/${pages} 页 · 按${metricDefs[state.sort]?.label||"花费"}${state.ascending?"升序":"降序"}`;}renderPagination(pages); }
+  function renderItemDaily(){const keys=["impressions","clicks","units","revenue","spend","roas","ctr","cvr"];const head=$els.table.tHead||$els.table.createTHead();head.innerHTML=`<tr><th>站点日期</th>${keys.map((k)=>`<th>${metricDefs[k].label}</th>`).join("")}</tr>`;$els.table.tBodies[0]?.remove();const body=$els.table.createTBody();for(const day of currentDaily()){const tr=document.createElement("tr"),date=document.createElement("td");date.textContent=labelDate(day.date);tr.append(date);for(const key of keys){const td=document.createElement("td"),value=day.metrics?dailyMetric(day,key):null;td.textContent=day.metrics?fmt(value,key):"数据缺失 · —";if(value===null||value===undefined)td.className="missing-value";tr.append(td);}body.append(tr);}const all=datesForPeriod().length;$els.tableCount.textContent=`${all} 个站点日期`;renderPagination(1); }
+  function makeObjectRow(row,keys){const tr=document.createElement("tr"),identity=document.createElement("td");identity.className="identity-cell";const wrap=document.createElement("div");wrap.className="object-cell";if(safeImage(row.thumbnail)){const button=document.createElement("button");button.className="thumb-button";button.type="button";button.dataset.image=row.thumbnail;button.setAttribute("aria-label",`放大 ${objectName(row)} 图片`);const img=document.createElement("img");img.className="thumb";img.src=row.thumbnail;img.alt="";button.append(img);wrap.append(button);}const copy=document.createElement("div");copy.className="object-copy";const link=document.createElement("button");link.className="object-link";link.type="button";link.dataset.scopeKey=row.key;link.dataset.level=row.level;link.textContent=objectName(row);copy.append(link);const id=document.createElement("span");id.className="object-id";id.textContent=String(row.id||"");if(row.id){const cp=document.createElement("button");cp.className="copy-button";cp.type="button";cp.dataset.copy=String(row.id);cp.setAttribute("aria-label",`复制 ${row.id}`);cp.textContent="▢";id.append(cp);}copy.append(id);wrap.append(copy);identity.append(wrap);tr.append(identity);if(!safeImage(row.thumbnail)){const placeholder=document.createElement("span");placeholder.className="thumb-placeholder";placeholder.setAttribute("aria-label","无可用缩略图");placeholder.textContent="图";wrap.prepend(placeholder);}const status=document.createElement("td");status.textContent=row.status||"—";tr.append(status);for(const key of keys){const td=document.createElement("td");td.className="number-cell";const val=metricOf(row,key);td.textContent=(!supportedRowMetric(row,key))?"不支持":fmt(val,key);if(val===null||val===undefined)td.classList.add("missing-value");tr.append(td);}const action=document.createElement("td");action.innerHTML=`<button class="text-button row-arrow" type="button" data-scope-key="${esc(row.key)}" data-level="${esc(row.level)}" aria-label="查看 ${esc(objectName(row))}">↗</button>`;tr.append(action);return tr; }
+  function supportedRowMetric(row,key){return !["share","topShare"].includes(key)||row.level==="campaign";}
+  function renderPagination(pages){$els.pagination.innerHTML=`<label>每页 <select data-page-size aria-label="每页行数"><option value="20">20</option><option value="50">50</option><option value="100">100</option></select></label><button type="button" class="button" data-page="prev" ${state.page<=1?"disabled":""}>上一页</button><span>第 ${state.page} / ${pages} 页</span><button type="button" class="button" data-page="next" ${state.page>=pages?"disabled":""}>下一页</button>`;$els.pagination.querySelector("[data-page-size]").value=String(state.pageSize); }
+  function updateSmoothAvailability(){const dates=state.daily.filter((d)=>d?.metrics).map((d)=>d.date).sort();let maxRun=0,run=0,last="";for(const day of dates){run=last&&shiftDate(last,1)===day?run+1:1;maxRun=Math.max(maxRun,run);last=day;}for(const size of [3,7]){const option=$els.smooth.querySelector(`option[value="${size}"]`);if(option){option.disabled=maxRun<size;option.textContent=option.disabled?`${size} 天均值 · 不足 ${size} 天`: `${size} 天均值`;}}if(state.smooth>1&&maxRun<state.smooth){state.smooth=maxRun>=3?3:1;$els.smooth.value=String(state.smooth);writeUrl();}}
+  function render(){updateSmoothAvailability();renderBreadcrumbs();renderHeader();renderKpis();renderPicker();renderCharts();renderTable();$els.range.value=String(state.range);$els.search.value=state.search;$els.column.value=state.columnPreset;$els.smooth.value=String(state.smooth);$$("[data-preset]").forEach((b)=>b.classList.toggle("active",JSON.stringify(presets[b.dataset.preset])===JSON.stringify(state.metrics)));}
+  function showRevisionBanner(){const changes=state.changes;$els.bannerMessage.textContent=`已有新数据版本 ${state.latestVersion} 可查看${changes.length?`；检测到 ${changes.length} 项修正`:""}。当前视图固定在版本 ${state.version}。`;$els.banner.classList.remove("hidden");}
+  function renderDrawer(){const sync=state.sync||{};const fields=[["最近观察",observedAt(state.observedAt)],["数据版本",state.version??"未知"],["最新版本",state.latestVersion??"未知"],["站点时区",state.scope?.time_zone||"America/Santiago"],["覆盖",coverageText()],["同步任务",sync.run_id||"暂无任务"],["任务状态",statusText(sync.status)]];const dl=fields.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");const changes=state.changes;$els.drawerContent.innerHTML=`<section class="drawer-section"><h3>当前数据集</h3><dl class="definition-list">${dl}</dl></section><section class="drawer-section"><h3>同步任务</h3><p>${esc(sync.error||statusText(sync.status))}</p>${["FAILED","PARTIAL"].includes(String(sync.status||"").toUpperCase())?'<button class="button" data-refresh-retry type="button">重新读取</button>':''}</section><section class="drawer-section"><h3>数据修正</h3>${changes.length?changes.map((change)=>`<article class="revision-row"><strong>${esc(change.date)} · ${esc(metricDefs[change.metric]?.label||change.metric)}</strong><div class="revision-values">${esc(fmt(change.before,change.metric))} → ${esc(fmt(change.after,change.metric))}</div><div class="revision-values">对象 ${esc(change.entity_key)}</div></article>`).join(""):'<p>当前版本没有可显示的修正记录。</p>'}<p class="muted">只显示接口提供的前后值，不推测修正原因。</p></section>`;$els.drawer.showModal(); }
+  function openInfo(title,html){$els.infoTitle.textContent=title;$els.infoContent.innerHTML=html;$els.info.showModal();}
+  function formula(key){return ({spend:"区间广告花费合计。",revenue:"广告归因销售额合计。",roas:"区间广告销售额 ÷ 区间花费。",units:"广告销量只按接口明确提供的 units 字段统计。",ctr:"区间点击合计 ÷ 区间曝光合计；曝光为零或缺失时显示空值。",cvr:"只使用接口提供的可核实广告转化口径；广告销量不替代转化数。",impressions:"区间广告曝光合计。",clicks:"区间广告点击合计。",share:"仅在该广告对象层级由接口提供时展示，不由子级平均推算。",topShare:"仅在该广告对象层级由接口提供时展示，不由子级平均推算。"})[key]||"指标口径由广告数据源提供。";}
+  async function refreshData(){if(state.refreshing)return;state.refreshing=true;const button=$("[data-refresh]");button.disabled=true;button.textContent="正在请求…";try{const response=await fetch("/api/ads/analytics/refresh",{method:"POST",headers:{Accept:"application/json","Content-Type":"application/json","X-CSRF-Token":document.querySelector('meta[name="csrf-token"]')?.content||""},body:JSON.stringify({account_key:state.accountKey,date_from:state.dateFrom,date_to:state.dateTo})});const data=await responseJson(response,"无法开始广告数据读取。");state.sync=data;toast(`读取任务已提交 · ${statusText(data.status)}`);await loadAnalytics({keepOld:true});}catch(error){reportError(error.message,error.requestId);}finally{state.refreshing=false;button.disabled=false;button.innerHTML='<span aria-hidden="true">↻</span>刷新数据';} }
+  async function exportAnalytics(kind,format="csv"){const params=queryParams();params.set("kind",kind);params.set("format",format);params.set("search",state.search);params.set("sort",state.sort);params.set("ascending",String(state.ascending));const response=await fetch(`/api/ads/analytics/export?${params}`,{headers:{Accept:"text/csv"}});if(!response.ok)throw Object.assign(new Error("当前分析导出失败。"),{requestId:response.headers.get("x-request-id")||""});download(await response.blob(),`ads-${kind}-${state.dateFrom}-${state.dateTo}-v${state.version}.${format}`);toast(`当前分析 ${format.toUpperCase()} 已下载。`);}
+  async function legacyCsv(kind){const params=new URLSearchParams({account_key:state.accountKey,date_from:state.dateFrom,date_to:state.dateTo,kind});const response=await fetch(`/api/ads/export?${params}`,{headers:{Accept:"text/csv"}});if(!response.ok)throw new Error("原始报表 CSV 导出失败，请稍后重试。");download(await response.blob(),`ads-${kind}.csv`);$els.legacyStatus.textContent="原始广告报表 CSV 已下载。";}
+  async function legacyJson(){const button=$("[data-legacy-json]"),cancel=$("[data-cancel-legacy-json]"),controller=new AbortController();legacyJsonController=controller;button.disabled=true;cancel.hidden=false;$els.legacyStatus.textContent="正在生成原始完整 JSON；可取消导出。";try{const params=new URLSearchParams({account_key:state.accountKey,date_from:state.dateFrom,date_to:state.dateTo});const response=await fetch("/api/ads/export-snapshot?"+params,{headers:{Accept:"application/x-ndjson"},signal:controller.signal});if(!response.ok||!response.body)throw new Error("完整 JSON 导出暂时无法开始。");const reader=response.body.getReader(),decoder=new TextDecoder();let buffer="",snapshot=null,error="";const consume=(line)=>{if(!line.trim())return;const event=JSON.parse(line);if(event.type==="progress")$els.legacyStatus.textContent=(event.message||"正在生成完整 JSON")+(event.requests!==undefined?" · 已发起 "+event.requests+" 个请求":"");if(event.type==="complete")snapshot=event.snapshot;if(event.type==="error")error=event.message||"完整 JSON 导出失败。";};while(true){const {value,done}=await reader.read();if(controller.signal.aborted)throw new DOMException("Aborted","AbortError");buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});const lines=buffer.split("\\n");buffer=lines.pop()||"";lines.forEach(consume);if(done)break;}if(buffer.trim())consume(buffer);if(error)throw new Error(error);if(!snapshot)throw new Error("完整 JSON 导出未完整结束。");download(new Blob([JSON.stringify(snapshot,null,2)],{type:"application/json;charset=utf-8"}),"ads-snapshot-"+state.dateFrom+"-"+state.dateTo+".json");$els.legacyStatus.textContent="完整 JSON 已下载；请查看文件内的数据状态和警告。";}catch(error){$els.legacyStatus.textContent=error.name==="AbortError"?"完整 JSON 导出已取消。":(error.message||"完整 JSON 导出失败。");}finally{legacyJsonController=null;button.disabled=false;cancel.hidden=true;}}
+  function download(blob,name){const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  function showDiff(){const changes=state.changes;const html=changes.length?`<div class="diff-list">${changes.map((c)=>`<p><strong>${esc(c.date)} · ${esc(c.entity_key)}</strong><br>${esc(metricDefs[c.metric]?.label||c.metric)}: ${esc(fmt(c.before,c.metric))} → ${esc(fmt(c.after,c.metric))}</p>`).join("")}</div>`:"<p>当前响应没有返回修正明细。可更新视图以读取最新数据版本。</p>";openInfo("数据修正差异",html);}
+  function navigate(key,level){state.scopeKey=key||"store";state.scope=null;state.rows=[];state.page=1;state.version=state.version;writeUrl();void loadAnalytics();window.scrollTo({top:0,behavior:"instant"});}
+  function addPeriodDays(start,end){const dates=[];for(let d=start;d<=end;d=shiftDate(d,1))dates.push(d);return dates;}
+  function bindEvents(){
+    $els.account.addEventListener("change",()=>{state.accountKey=$els.account.value;state.scopeKey="store";state.version=null;state.scope=null;state.page=1;void loadAnalytics({fresh:true});});
+    $els.range.addEventListener("change",()=>{state.range=Number($els.range.value);state.dateTo=shiftDate(siteToday(),-1);state.dateFrom=shiftDate(state.dateTo,1-state.range);state.scope=null;state.version=null;writeUrl();void loadAnalytics({fresh:true});});
+    $els.compare.addEventListener("change",()=>{state.compare=$els.compare.checked;writeUrl();renderKpis();});
+    $els.smooth.addEventListener("change",()=>{state.smooth=Number($els.smooth.value);writeUrl();renderCharts();if(!$els.dailyWrap.classList.contains("hidden"))renderDailyTable();});
+    $els.metricPicker.addEventListener("change",(e)=>{if(!e.target.matches("[data-metric]"))return;const k=e.target.dataset.metric;state.metrics=e.target.checked?[...new Set([...state.metrics,k])]:state.metrics.filter((x)=>x!==k);writeUrl();renderPicker();renderCharts();if(!$els.dailyWrap.classList.contains("hidden"))renderDailyTable();$$("[data-preset]").forEach((b)=>b.classList.toggle("active",JSON.stringify(presets[b.dataset.preset])===JSON.stringify(state.metrics)));});
+    $els.search.addEventListener("input",()=>{state.search=$els.search.value;state.page=1;writeUrl();renderTable();});
+    $els.column.addEventListener("change",()=>{state.columnPreset=$els.column.value;writeUrl();renderTable();});
+    $els.dailyToggle.addEventListener("click",()=>{const hidden=$els.dailyWrap.classList.contains("hidden");$els.dailyWrap.classList.toggle("hidden",!hidden);$els.dailyToggle.setAttribute("aria-expanded",String(hidden));$els.dailyToggle.textContent=hidden?"收起每日明细":"查看每日明细";if(hidden)renderDailyTable();});
+    $("[data-refresh]").addEventListener("click",()=>void refreshData());$("[data-export-current]").addEventListener("click",()=>void exportAnalytics(nodeLevel()==="item"?"daily":"table","csv").catch((e)=>reportError(e.message,e.requestId)));$("[data-analytics-json]").addEventListener("click",()=>void exportAnalytics(nodeLevel()==="item"?"daily":"table","json").catch((e)=>reportError(e.message,e.requestId)));
+    $("[data-sync-open]").addEventListener("click",renderDrawer);$("[data-attribution]").addEventListener("click",()=>openInfo("归因口径与数据说明",'<p><strong>ROAS</strong> = 区间广告归因销售额 ÷ 广告花费。<strong>点击率</strong>按点击与曝光合计重算。销售转化率仅在接口提供可核实转化口径时展示，不以广告销量替代。</p><p>日期按站点时区统计。缺失日与零值不同；不支持字段不会由子级百分比推算。具体指标可用性以广告数据源返回为准。</p><p>官方归因说明：<a href="https://knowledgehub.academy.mercadoads.com/product-ads" target="_blank" rel="noreferrer">Mercado Ads Product Ads</a>。</p>'));
+    $("[data-view-diff]").addEventListener("click",showDiff);$("[data-apply-version]").addEventListener("click",()=>{state.version=state.latestVersion;state.revisionAvailable=false;writeUrl();$els.banner.classList.add("hidden");void loadAnalytics();});
+    $$("[data-preset]").forEach((b)=>b.addEventListener("click",()=>{state.metrics=[...presets[b.dataset.preset]];writeUrl();renderPicker();renderCharts();$$("[data-preset]").forEach((x)=>x.classList.toggle("active",x===b));}));
+    $els.table.addEventListener("click",(event)=>{const sort=event.target.closest("[data-sort]");if(sort){if(state.sort===sort.dataset.sort)state.ascending=!state.ascending;else{state.sort=sort.dataset.sort;state.ascending=false;}writeUrl();renderTable();return;}const link=event.target.closest("[data-scope-key]");if(link)navigate(link.dataset.scopeKey,link.dataset.level);});
+    $els.breadcrumbs.addEventListener("click",(event)=>{const crumb=event.target.closest("[data-scope-key]");if(crumb)navigate(crumb.dataset.scopeKey,crumb.dataset.level);});
+    $els.objectTabs.addEventListener("click",(event)=>{const tab=event.target.closest("[data-tab]");if(!tab)return;state.view=tab.dataset.tab;state.page=1;writeUrl();void loadAnalytics();});
+    $els.pagination.addEventListener("click",(event)=>{const button=event.target.closest("[data-page]");if(!button)return;state.page+=button.dataset.page==="next"?1:-1;writeUrl();renderTable();});$els.pagination.addEventListener("change",(event)=>{if(event.target.matches("[data-page-size]")){state.pageSize=Number(event.target.value);state.page=1;writeUrl();renderTable();}});
 
-  const cancelSnapshot = () => {
-    if (snapshotController) snapshotController.abort();
-    snapshotController = null;
-    const cancelButton = root.querySelector("[data-cancel-snapshot]");
-    const exportButton = root.querySelector("[data-export-snapshot]");
-    if (cancelButton) cancelButton.hidden = true;
-    if (exportButton) exportButton.disabled = false;
-  };
-  async function exportSnapshot() {
-    cancelSnapshot();
-    const controller = new AbortController();
-    snapshotController = controller;
-    const exportButton = root.querySelector("[data-export-snapshot]");
-    const cancelButton = root.querySelector("[data-cancel-snapshot]");
-    exportButton.disabled = true;
-    cancelButton.hidden = false;
-    try {
-      assertFilters();
-      const params = new URLSearchParams({ account_key: accountSelect.value, date_from: dateFrom.value, date_to: dateTo.value });
-      const response = await fetch(`/api/ads/export-snapshot?${params}`, { headers: { Accept: "application/x-ndjson" }, signal: controller.signal });
-      if (!response.ok || !response.body) throw new Error("完整 JSON 导出暂时无法开始，请稍后重试。");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let completedSnapshot = null;
-      let streamError = "";
-      const consume = (line) => {
-        if (!line.trim()) return;
-        let event;
-        try { event = JSON.parse(line); } catch { throw new Error("导出响应格式无法识别，未生成文件。"); }
-        if (event.type === "progress") {
-          const message = text(event.message, "正在导出");
-          setStatus(`${message} · 已发起 ${text(event.requests, "…")} 个请求…`);
-        }
-        else if (event.type === "complete") completedSnapshot = event.snapshot;
-        else if (event.type === "error") streamError = text(event.message, "导出失败。");
-      };
-      while (true) {
-        const { value, done } = await reader.read();
-        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) consume(line);
-        if (done) break;
-      }
-      if (buffer.trim()) consume(buffer);
-      if (streamError) throw new Error(streamError);
-      if (!completedSnapshot || typeof completedSnapshot !== "object") throw new Error("导出未完整结束，未生成文件。");
-      if (String(completedSnapshot.status || "").toLowerCase() === "failed") throw new Error(text(completedSnapshot.message, "完整 JSON 导出失败，未生成文件。"));
-      const blob = new Blob([JSON.stringify(completedSnapshot, null, 2)], { type: "application/json;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `ads-snapshot-${dateFrom.value}-${dateTo.value}.json`;
-      anchor.click();
-      URL.revokeObjectURL(url);
-      const partial = /^partial(?:_|-|$)/i.test(String(completedSnapshot.status || "")) || (Array.isArray(completedSnapshot.warnings) && completedSnapshot.warnings.length > 0);
-      setStatus(partial ? "完整 JSON 已下载，但数据包含部分结果；请查看文件中的警告。" : "完整 JSON 已下载。", partial ? "partial" : "success");
-    } catch (error) {
-      if (snapshotController === controller) {
-        if (error.name === "AbortError") setStatus("完整 JSON 导出已取消。", "info");
-        else setStatus(error.message || "完整 JSON 导出失败，未生成文件。", "error");
-      }
-    } finally {
-      if (snapshotController === controller) cancelSnapshot();
-    }
+    root.addEventListener("click",(event)=>{const def=event.target.closest("[data-definition]");if(def)openInfo("指标口径",`<p>${esc(formula(def.dataset.definition))}</p>`);const copy=event.target.closest("[data-copy]");if(copy)navigator.clipboard?.writeText(copy.dataset.copy).then(()=>toast(`已复制 ${copy.dataset.copy}`)).catch(()=>toast(`ID：${copy.dataset.copy}`));const image=event.target.closest("[data-image]");if(image){openInfo("图片预览",`<img class="image-preview" src="${esc(image.dataset.image)}" alt="广告对象图片预览">`);}if(event.target.closest("[data-close-drawer]"))$els.drawer.close();if(event.target.closest("[data-close-info]"))$els.info.close();const legacy=event.target.closest("[data-legacy-csv]");if(legacy)void legacyCsv(legacy.dataset.legacyCsv).catch((e)=>{$els.legacyStatus.textContent=e.message;});if(event.target.closest("[data-legacy-json]"))void legacyJson();if(event.target.closest("[data-cancel-legacy-json]"))legacyJsonController?.abort();});
+    $els.drawer.addEventListener("click",(event)=>{if(event.target.closest("[data-refresh-retry]")){void refreshData();$els.drawer.close();}if(event.target.matches("[data-close-drawer]"))$els.drawer.close();});$els.info.addEventListener("click",(event)=>{if(event.target.matches("[data-close-info]"))$els.info.close();if(event.target===$els.info)$els.info.close();});
+    window.addEventListener("popstate",()=>{const p=parseUrl();state.scopeKey=p.scopeKey;state.version=p.version;state.dateFrom=p.dateFrom||state.dateFrom;state.dateTo=p.dateTo||state.dateTo;state.view=p.view;state.range=p.range;state.smooth=p.smooth;if(p.metrics.length)state.metrics=p.metrics;void loadAnalytics();});
+    window.addEventListener("resize",()=>{if(state.scope)renderCharts();});
   }
-
-  const shiftDate = (date, days) => {
-    const [year, month, day] = date.split("-").map(Number);
-    const shifted = new Date(Date.UTC(year, month - 1, day + days));
-    return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
-  };
-  const yesterday = shiftDate(localDate(new Date()), -1);
-  dateTo.value = yesterday;
-  dateFrom.value = shiftDate(yesterday, -13);
-  const invalidateSnapshot = () => {
-    clearHeaderMirror();
-    cancelSnapshot();
-    reportSequence += 1;
-    currentReport = null;
-    selectedCampaignId = "";
-    campaignsBody.replaceChildren();
-    detailSection = selectedTitle = selectedHint = detailStatus = campaignMetrics = groups = items = dailyBody = null;
-    reportSection.hidden = true;
-  };
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    invalidateSnapshot();
-    selectedCampaignId = "";
-    campaignRows = [];
-    void loadReport();
-  });
-  accountSelect.addEventListener("change", () => {
-    invalidateSnapshot();
-    selectedCampaignId = "";
-    campaignRows = [];
-    void loadReport();
-  });
-  root.querySelectorAll("[data-export]").forEach((button) => {
-    button.addEventListener("click", () => void exportReport(button.dataset.export));
-  });
-  dateFrom.addEventListener("input", invalidateSnapshot);
-  dateTo.addEventListener("input", invalidateSnapshot);
-  root.querySelector("[data-export-snapshot]").addEventListener("click", () => void exportSnapshot());
-  root.querySelector("[data-cancel-snapshot]").addEventListener("click", () => {
-    cancelSnapshot();
-    setStatus("完整 JSON 导出已取消。", "info");
-  });
-  campaignsBody.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-detail-view]");
-    if (!button) return;
-    const detail = button.closest("[data-detail]");
-    if (!detail) return;
-    clearHeaderMirror();
-    for (const panel of detail.querySelectorAll("[data-view-panel]")) panel.hidden = panel.dataset.viewPanel !== button.dataset.detailView;
-    detail.querySelectorAll("[data-detail-view]").forEach((tab) => tab.setAttribute("aria-pressed", String(tab === button)));
-  });
-  void loadAccounts();
+  function boot(){const today=shiftDate(siteToday(),-1);state.dateTo=today;state.dateFrom=shiftDate(today,-13);bindEvents();void loadAccounts();}
+  boot();
 }

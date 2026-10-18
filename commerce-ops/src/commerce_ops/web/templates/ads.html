@@ -1,81 +1,47 @@
 {% extends "base.html" %}
 
-{% block title %}广告查询{% endblock %}
+{% block title %}广告分析{% endblock %}
 {% block styles %}<link rel="stylesheet" href="/static/css/ads.css" />{% endblock %}
 
 {% block content %}
-<section class="ads-page" data-ads-root>
-  <header class="page-header ads-header">
-    <div>
-      <p class="eyebrow">Mercado Libre</p>
-      <h1>广告查询</h1>
-      <p class="muted">默认展示智利站最近 14 个完整自然日（截至昨天）。广告指标可能存在平台统计延迟；页面展示本次查询时间与数据状态。</p>
+<section class="ads-analytics page-shell" data-ads-analytics-root>
+  <nav class="breadcrumbs" data-breadcrumbs aria-label="当前位置"></nav>
+  <section class="page-heading">
+    <div class="heading-identity"><div class="scope-image hidden" data-scope-image></div><div><p class="eyebrow" data-scope-eyebrow>广告表现</p><h1 data-page-title>广告表现</h1><p class="subheading" data-page-subtitle></p></div></div>
+    <div class="heading-actions">
+      <button class="button" data-sync-open type="button">数据与同步</button>
+      <button class="button" data-refresh type="button"><span aria-hidden="true">↻</span>刷新数据</button>
+      <button class="button primary" data-export-current type="button">导出 CSV</button>
     </div>
-    <span class="badge badge-neutral">只读</span>
-  </header>
-
-  <form class="ads-filters panel" data-ads-filters>
-    <label>广告账号
-      <select name="account_key" data-account-select required>
-        <option value="">正在载入账号…</option>
-      </select>
-    </label>
-    <label>开始日期
-      <input name="date_from" type="date" data-date-from required />
-    </label>
-    <label>结束日期
-      <input name="date_to" type="date" data-date-to required />
-    </label>
-    <button class="button button-primary" type="submit" data-refresh>查询</button>
-  </form>
-
-  <p class="ads-status" data-status role="status" aria-live="polite">正在载入可访问的广告账号…</p>
-  <section class="ads-report" data-report hidden>
-    <div class="ads-report-meta panel" data-report-meta></div>
-    <section class="panel ads-campaigns-panel">
-        <div class="section-heading">
-          <div><h2>广告活动</h2><p class="muted">活动曝光、点击、花费与销售额；活动健康指标保留 API 原值。</p></div>
-        </div>
-        <div class="table-scroll">
-          <table class="ads-table ads-campaigns-table">
-          <thead><tr><th scope="col" aria-label="展开详情"></th><th scope="col">活动</th><th scope="col">状态</th><th scope="col">日预算</th><th scope="col">曝光</th><th scope="col">点击</th><th scope="col">花费</th><th scope="col">销售额</th><th scope="col">ROAS</th><th scope="col">目标 ROAS</th><th scope="col">曝光份额</th><th scope="col">顶部曝光份额</th><th scope="col">预算损失</th><th scope="col">排名损失</th><th scope="col">ACOS 基准</th></tr></thead>
-            <tbody data-campaigns></tbody>
-          </table>
-        </div>
+  </section>
+  <section class="toolbar panel" aria-label="分析范围">
+    <div class="filter-group"><label class="control-label" for="ads-account">店铺</label><select id="ads-account" class="select-control" data-account><option value="">正在载入账号…</option></select></div>
+    <div class="filter-group period-group"><label class="control-label" for="ads-range">统计区间</label><select id="ads-range" class="select-control" data-range><option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option></select><span class="toolbar-note" data-period-note></span></div>
+    <label class="switch-line" title="仅影响核心指标卡片；趋势图展示当前区间"><input type="checkbox" data-compare><span class="switch" aria-hidden="true"></span><span>指标卡对比上一周期</span></label>
+    <div class="timezone-note"><span aria-hidden="true">◷</span>站点时区 <span data-time-zone>America/Santiago</span></div>
+  </section>
+  <div class="notice-row"><div class="data-status" data-data-status role="status" aria-live="polite"></div><button class="text-button" data-attribution type="button">归因口径与数据说明</button></div>
+  <div class="revision-banner hidden" data-revision-banner role="status"><span data-revision-message></span><button class="text-button" data-view-diff type="button">查看差异</button><button class="button primary" data-apply-version type="button">更新当前视图</button></div>
+  <div class="analytics-skeleton" data-skeleton aria-label="正在载入广告分析数据"><i></i><i></i><i></i><i></i></div>
+  <section class="analytics-body" data-analytics-body hidden>
+    <section class="kpi-grid" data-kpis aria-label="核心指标"></section>
+    <section class="panel chart-panel" aria-labelledby="ads-chart-title">
+      <div class="section-header chart-header"><div><h2 id="ads-chart-title">每日趋势</h2><p class="section-caption" data-chart-caption></p></div><div class="chart-tools"><label class="control-label compact-label" for="ads-smooth">平滑</label><select id="ads-smooth" class="select-control small-select" data-smooth><option value="1">1 天 · 原始</option><option value="3">3 天均值</option><option value="7">7 天均值</option></select></div></div>
+      <div class="preset-row" role="group" aria-label="指标预设"><button class="preset active" data-preset="efficiency" type="button">投入产出</button><button class="preset" data-preset="traffic" type="button">流量转化</button><button class="preset" data-preset="competition" type="button">曝光竞争</button></div>
+      <div class="metric-picker" data-metric-picker aria-label="选择图表指标"></div><div class="chart-grid" data-chart-grid></div>
+      <div class="chart-inspector" data-chart-inspector aria-live="polite">悬停或聚焦图中数据点，查看同日指标与平滑范围。</div>
+      <div class="chart-footer"><span data-chart-footnote></span><button class="text-button" data-daily-toggle type="button" aria-expanded="false">查看每日明细</button></div><div class="daily-table-wrap hidden" data-daily-wrap></div>
     </section>
-    <template data-detail-template>
-    <section class="ads-detail-panel" data-detail aria-busy="false">
-      <div class="section-heading ads-detail-heading">
-        <div><h3 data-selected-title>活动详情</h3><p class="muted" data-selected-hint></p></div>
-      </div>
-      <section class="ads-campaign-metrics" data-campaign-metrics aria-label="活动全部指标"></section>
-      <p class="ads-detail-status" data-detail-status role="status" aria-live="polite"></p>
-      <nav class="ads-detail-tabs" aria-label="活动详情视图">
-        <button class="button button-secondary" type="button" data-detail-view="items" aria-pressed="true">商品</button>
-        <button class="button button-secondary" type="button" data-detail-view="daily" aria-pressed="false">每日表现</button>
-        <button class="button button-secondary" type="button" data-detail-view="groups" aria-pressed="false">广告组</button>
-      </nav>
-      <div class="ads-detail-view" data-view-panel="items"><div class="table-scroll"><table class="ads-table ads-items-table"><thead><tr><th scope="col">商品</th><th scope="col">曝光</th><th scope="col">点击</th><th scope="col">花费</th><th scope="col">销售额</th><th scope="col">ROAS</th><th scope="col">全部指标</th></tr></thead><tbody data-items></tbody></table></div></div>
-      <div class="ads-detail-view" data-view-panel="daily" hidden><div class="table-scroll"><table class="ads-table ads-daily-table"><thead><tr><th scope="col">日期</th><th scope="col">曝光</th><th scope="col">点击</th><th scope="col">花费</th><th scope="col">销售额</th><th scope="col">ROAS</th><th scope="col">全部指标</th></tr></thead><tbody data-daily></tbody></table></div></div>
-      <div class="ads-detail-view" data-view-panel="groups" hidden><div data-groups class="ads-record-list"></div></div>
-    </section>
-    </template>
-    <section class="panel ads-export-panel">
-      <details class="ads-export-details">
-        <summary>导出报表</summary>
-        <p class="muted">CSV 支持按所选活动导出；完整 JSON 包含当前账号和日期范围内的全部活动。</p>
-      <div class="ads-export-actions" aria-label="导出报表">
-        <button class="button button-primary" type="button" data-export-snapshot>完整 JSON</button>
-        <button class="button button-secondary" type="button" data-cancel-snapshot hidden>取消 JSON 导出</button>
-        <button class="button button-secondary" type="button" data-export="campaigns">广告活动 CSV</button>
-        <button class="button button-secondary" type="button" data-export="groups">广告组 CSV</button>
-        <button class="button button-secondary" type="button" data-export="items">商品 CSV</button>
-        <button class="button button-secondary" type="button" data-export="daily">每日数据 CSV</button>
-      </div>
-      </details>
+    <section class="panel table-panel" aria-labelledby="ads-table-title"><div class="section-header table-header"><div><h2 id="ads-table-title" data-table-title>广告对象</h2><p class="section-caption" data-table-caption></p></div><div class="table-tools"><label class="search-box"><span aria-hidden="true">⌕</span><input type="search" data-search placeholder="搜索名称或 ID" aria-label="搜索名称或 ID"></label><label class="sr-only" for="ads-column">表格列</label><select id="ads-column" class="select-control small-select" data-column><option value="core">核心表现</option><option value="traffic">流量转化</option><option value="competition">曝光竞争</option></select></div></div>
+      <div class="tabs hidden" data-object-tabs role="tablist" aria-label="广告活动数据范围"><button class="tab active" data-tab="groups" role="tab" aria-selected="true" type="button">官方商品组</button><button class="tab" data-tab="items" role="tab" aria-selected="false" type="button">全部商品</button></div>
+      <div class="table-scroll"><table data-object-table><thead></thead><tbody></tbody></table></div><div class="table-empty hidden" data-table-empty>没有符合条件的广告对象。</div><div class="table-foot"><span data-table-count></span><span>金额按账号币种显示；比例使用接口返回的区间指标。</span></div><div class="pagination" data-pagination></div>
     </section>
   </section>
+  <section class="panel legacy-export-panel"><details><summary>原始广告报表与成本导出</summary><p class="section-caption">原始 CSV / 完整 JSON 使用既有报表导出接口，保留原始字段；范围与本页固定版本分析导出分开。</p><div class="legacy-export-actions"><button class="button" data-legacy-json type="button">原始完整 JSON</button><button class="button" data-cancel-legacy-json type="button" hidden>取消 JSON 导出</button><button class="button" data-analytics-json type="button">当前分析 JSON</button><button class="button" data-legacy-csv="campaigns" type="button">广告活动 CSV</button><button class="button" data-legacy-csv="groups" type="button">广告组 CSV</button><button class="button" data-legacy-csv="items" type="button">商品 CSV</button><button class="button" data-legacy-csv="daily" type="button">每日数据 CSV</button></div><p class="legacy-export-status" data-legacy-status role="status" aria-live="polite"></p></details></section>
+  <div class="toast" data-toast role="status" aria-live="polite"></div>
 </section>
+<dialog class="drawer-dialog" data-drawer aria-labelledby="drawer-title"><div class="drawer-head"><div><p class="eyebrow">数据状态</p><h2 id="drawer-title">数据与同步</h2></div><button class="icon-button" data-close-drawer aria-label="关闭" type="button">×</button></div><div class="drawer-content" data-drawer-content></div></dialog>
+<dialog class="modal-dialog" data-info-dialog aria-labelledby="info-title"><div class="modal-head"><h2 id="info-title" data-info-title></h2><button class="icon-button" data-close-info aria-label="关闭" type="button">×</button></div><div class="modal-content" data-info-content></div></dialog>
 {% endblock %}
 
 {% block scripts %}<script type="module" src="/static/js/ads.js"></script>{% endblock %}
