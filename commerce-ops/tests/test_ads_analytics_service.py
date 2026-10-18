@@ -226,6 +226,22 @@ def test_reader_metadata_is_normalized_from_nested_and_legacy_shapes():
     assert legacy["currency_id"] == "CLP"
 
 
+def test_segment_normalization_preserves_cvr_above_100_and_rejects_negative_cvr():
+    segment = {
+        "complete": True,
+        "entities": [{"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None}],
+        "daily": [{"entity_key": "campaign:c1", "date": "2026-10-18", "metrics": {"cvr": 200.0}}],
+    }
+    normalized = _normalize_segment(segment, date_from="2026-10-18", date_to="2026-10-18")
+    assert normalized["daily"][0]["metrics"]["cvr"] == 200.0
+
+    segment["daily"][0]["metrics"]["cvr"] = -0.1
+    with pytest.raises(InvalidArgumentError) as invalid:
+        _normalize_segment(segment, date_from="2026-10-18", date_to="2026-10-18")
+    assert invalid.value.details["reason"] == "invalid_metric_value"
+    assert invalid.value.details["field"] == "cvr"
+
+
 def test_manual_refresh_rejects_future_or_wider_than_90_day_ranges(tmp_path):
     _, store, _, service, viewer, _ = setup(tmp_path)
     with pytest.raises(InvalidArgumentError) as future:

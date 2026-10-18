@@ -133,6 +133,52 @@ def test_missing_and_null_metric_fields_stay_unknown_and_bad_percentages_are_rej
     assert result["complete"] is False
 
 
+def test_cvr_over_100_is_preserved_while_negative_cvr_is_rejected():
+    valid, _ = reader(one_day_responses(item_metrics={
+        "clicks": 1, "prints": 10, "ctr": 5, "cost": 1,
+        "units_quantity": 1, "total_amount": 2, "cvr": 200, "roas": 2,
+    }))
+    valid_result = valid.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+    item = next(row for row in valid_result["daily"] if row["entity_key"].startswith("item:"))
+    assert item["metrics"]["cvr"] == 200.0
+    assert "invalid_metric_value" not in valid_result["warnings"]
+    assert valid_result["complete"] is True
+
+    negative, _ = reader(one_day_responses(item_metrics={
+        "clicks": 1, "prints": 10, "ctr": 5, "cost": 1,
+        "units_quantity": 1, "total_amount": 2, "cvr": -1, "roas": 2,
+    }))
+    negative_result = negative.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+    negative_item = next(row for row in negative_result["daily"] if row["entity_key"].startswith("item:"))
+    assert negative_item["metrics"]["cvr"] is None
+    assert "invalid_metric_value" in negative_result["warnings"]
+    assert negative_result["complete"] is False
+
+
+def test_ctr_and_campaign_shares_remain_bounded_to_100():
+    responses = one_day_responses(item_metrics={
+        "clicks": 1, "prints": 10, "ctr": 101, "cost": 1,
+        "units_quantity": 1, "total_amount": 2, "cvr": 200, "roas": 2,
+    })
+    responses[2] = response([{"date": "2026-10-18", "clicks": 1, "prints": 10,
+                              "ctr": 101, "cost": 1, "units_quantity": 0,
+                              "total_amount": 0, "cvr": 200, "roas": 0,
+                              "impression_share": 101, "top_impression_share": 20}])
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    campaign = next(row for row in result["daily"] if row["entity_key"] == "campaign:11")
+    item = next(row for row in result["daily"] if row["entity_key"].startswith("item:"))
+    assert campaign["metrics"]["ctr"] is None
+    assert campaign["metrics"]["share"] is None
+    assert campaign["metrics"]["topShare"] == 20.0
+    assert item["metrics"]["ctr"] is None
+    assert item["metrics"]["cvr"] == 200.0
+    assert result["complete"] is False
+    assert "invalid_metric_value" in result["warnings"]
+
+
 def test_accepts_existing_daily_group_response_list_and_id_field_shape():
     responses = one_day_responses()
     responses[4] = response([{"date": "2026-10-18", "results": [

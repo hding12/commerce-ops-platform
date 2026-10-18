@@ -583,7 +583,9 @@ def _metrics(raw: Mapping[str, Any], *, shares: bool, warnings: list[str]) -> di
         "revenue": _number(raw.get("total_amount")),
         "spend": _number(raw.get("cost")),
         "ctr": _percent(raw.get("ctr")),
-        "cvr": _percent(raw.get("cvr")),
+        # CVR is a source-provided rate and may exceed 100; CTR and impression
+        # share remain bounded percentages and are handled by _percent.
+        "cvr": _nonnegative(raw.get("cvr")),
         "roas": _number(raw.get("roas")),
         "share": _percent(raw.get("impression_share")) if shares else None,
         "topShare": _percent(raw.get("top_impression_share")) if shares else None,
@@ -610,6 +612,11 @@ def _number(value: Any, *, integer: bool = False) -> int | float | None:
 def _percent(value: Any) -> float | None:
     result = _number(value)
     return result if result is not None and 0 <= result <= 100 else None
+
+
+def _nonnegative(value: Any) -> float | None:
+    result = _number(value)
+    return result if result is not None and result >= 0 else None
 
 
 def _identity(value: Any) -> str | None:

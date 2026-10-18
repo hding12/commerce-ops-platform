@@ -411,6 +411,11 @@ def _normalize_segment(raw: Mapping[str, Any], *, date_from: str, date_to: str) 
                 raise InvalidArgumentError("Ads analytics metric name is invalid", details={"reason": "invalid_metric"})
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float, str)) or (isinstance(value, float) and not math.isfinite(value))):
                 raise InvalidArgumentError("Ads analytics metric value is invalid", details={"reason": "invalid_metric_value"})
+            if key == "cvr" and value is not None:
+                rate = _number(value)
+                if rate is None or rate < 0:
+                    raise InvalidArgumentError("Ads analytics CVR must be a finite nonnegative rate",
+                                              details={"reason": "invalid_metric_value", "field": "cvr"})
             if value is not None and key in {"revenue", "spend"} and isinstance(value, (int, float, str)):
                 try:
                     amount = Decimal(str(value))
