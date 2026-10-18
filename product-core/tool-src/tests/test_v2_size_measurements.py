@@ -43,6 +43,42 @@ def test_records_are_immutable_and_roundtrip_public_shape() -> None:
         item.size_label = "M"  # type: ignore[misc]
 
 
+def test_optional_source_roundtrips_and_is_omitted_for_legacy_records() -> None:
+    item = record()
+    assert "source" not in records_to_public((item,))[0]
+    imported = record(source={
+        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+        "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
+    })
+    public = records_to_public((imported,))
+    assert public[0]["source"] == {
+        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+        "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
+    }
+    assert records_from_public(public) == (imported,)
+    assert records_to_public(records_from_public(public)) == public
+
+
+@pytest.mark.parametrize("source", [
+    {"channel": "other", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00Z"},
+    {"channel": "mercado_libre", "grid_id": "", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00Z"},
+    {"channel": "mercado_libre", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17"},
+    {"channel": "mercado_libre", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00"},
+    {"channel": "mercado_libre", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00Z", "unexpected": "x"},
+])
+def test_source_rejects_invalid_identity_or_timestamp(source: dict[str, str]) -> None:
+    with pytest.raises(InvalidArgumentError):
+        record(source=source)
+
+
+def test_decoder_accepts_legacy_records_and_rejects_invalid_source() -> None:
+    raw = records_to_public((record(),))[0]
+    assert records_from_public([raw]) == (record(),)
+    raw["source"] = {"channel": "mercado_libre"}
+    with pytest.raises(InvalidArgumentError):
+        records_from_public([raw])
+
+
 @pytest.mark.parametrize("kwargs", [
     {"minimum": "0", "maximum": "1"},
     {"minimum": "1e2", "maximum": "200"},

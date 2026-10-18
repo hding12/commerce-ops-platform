@@ -122,7 +122,13 @@ def test_api_reads_safe_sku_options_saves_revision_and_replays_idempotently(tmp_
 
     payload = {
         "expected_revision_id": initial["revision_id"],
-        "records": [_record(chosen_sku)],
+        "records": [{
+            **_record(chosen_sku),
+            "source": {
+                "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+                "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
+            },
+        }],
         "change_reason": "补充经用户确认的成衣测量值",
     }
     count_before = _count_revisions(runtime)

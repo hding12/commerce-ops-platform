@@ -39,6 +39,10 @@ def facts() -> tuple[SizeMeasurementRecord, ...]:
     return (SizeMeasurementRecord(
         "size-s", ("CAL-0001-AZO-UNI",), "S", "garment",
         (SizeMeasurementValue("bust", "Pecho", "cm", "84", "88"),),
+        source={
+            "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+            "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
+        },
     ),)
 
 
@@ -56,6 +60,12 @@ def product(*, measurements: tuple[SizeMeasurementRecord, ...] = ()) -> Product:
 def test_product_management_copy_preserves_measurements() -> None:
     current = product(measurements=facts())
     assert _replace_product(current, name="Nuevo nombre").size_measurements == facts()
+
+
+def test_legacy_empty_measurements_keep_their_optional_canonical_field_omitted() -> None:
+    encoded = product_to_json(product())
+    assert '"size_measurements"' not in encoded
+    assert '"source"' not in encoded
 
 
 def test_catalog_projection_exposes_public_measurement_facts() -> None:

@@ -34,11 +34,14 @@ def test_helpers_validate_records_and_sku_count(tmp_path: Path) -> None:
         f'''import assert from "node:assert/strict";
 import * as m from "{module.as_uri()}";
 const value = {{dimension:"bust", label_es:"Pecho", unit:"cm", minimum:"70.0", maximum:"72"}};
-const record = {{record_key:"size-s", sku_refs:["CAL-0001-AZO-UNI"], size_label:"S", measurement_type:"body", values:[value]}};
+const source = {{channel:"mercado_libre", grid_id:"grid-123", row_id:"row-7", original_size_label:"Talla S", imported_at:"2026-10-17T12:30:00-03:00"}};
+const record = {{record_key:"size-s", sku_refs:["CAL-0001-AZO-UNI"], size_label:"S", measurement_type:"body", values:[value], source}};
 const options = [{{internal_sku:"CAL-0001-AZO-UNI", style_name:"Base", variant_key:"AZO-S", dimensions:"azul · s", active:true}}];
 const data = {{revision_id:"r1", records:[record], sku_options:options}};
 assert.equal(m.SIZE_MEASUREMENTS_PATH("product key"), "/api/v1/products/product%20key/size-measurements");
 assert.deepEqual(m.normalizeSizeMeasurements(data).records, [record]);
+assert.deepEqual(m.normalizeSizeMeasurements({{...data, records:[{{...record, source:{{...source, imported_at:"invalid"}}}}]}}), null);
+assert.deepEqual(m.normalizeSizeMeasurements({{...data, records:[{{...record, source:{{...source, channel:"other"}}}}]}}), null);
 assert.equal(m.normalizeSizeMeasurements({{...data, records:"bad"}}), null);
 assert.equal(m.validateMeasurementRecords([record], "reason"), null);
 assert.equal(m.customMeasurementDimension("Medida de espalda"), "medida_de_espalda");
@@ -50,6 +53,7 @@ assert.equal(m.measurementRecordHasArchivedSku(record, options), false);
 assert.equal(m.measurementRecordHasArchivedSku(record, [{{...options[0], active:false}}]), true);
 assert.deepEqual(m.copyMeasurementRecordForActiveSku(record, "size-copy"),
   {{...record, record_key:"size-copy", sku_refs:[]}});
+assert.deepEqual(m.rebaseMeasurementRecords([record], [{{...record, size_label:"S-local"}}], [record]).records[0].source, source);
 assert.equal(m.isKnownSizeMeasurementRejection(422, "sku_not_active_for_product"), true);
 assert.equal(m.isKnownSizeMeasurementRejection(503, "sku_not_active_for_product"), false);
 assert.match(m.sizeMeasurementError({{error:{{details:{{reason:"sku_not_active_for_product"}}}}}}), /复制为新活动 SKU 记录/);
@@ -98,6 +102,9 @@ def test_template_and_submission_recovery_contract() -> None:
     assert '自定义测量名称（西语）' in source
     assert '历史 SKU 记录（只读）' in source
     assert '复制为新活动 SKU 记录' in source
+    assert 'dataset.source' in source
+    assert '原始尺码' in source and 'Mercado' in source
+    assert 'source: structuredClone(source)' in source
     assert 'sku_not_active_for_product' in source
     assert 'globalThis.confirm' not in source
     assert 'data-size-measurements-confirmation' in template

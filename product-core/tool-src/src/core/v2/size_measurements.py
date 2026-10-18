@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Final
 
@@ -29,6 +30,8 @@ _LABEL_MAX: Final[int] = 120
 _DECIMAL_TEXT_MAX: Final[int] = 24
 _DECIMAL_DIGITS_MAX: Final[int] = 18
 _DECIMAL_SCALE_MAX: Final[int] = 6
+_SOURCE_TEXT_MAX: Final[int] = 128
+_SOURCE_TIMESTAMP_MAX: Final[int] = 64
 
 
 def _invalid(field: str, reason: str, message: str) -> InvalidArgumentError:
@@ -104,6 +107,51 @@ class SizeMeasurementValue:
 
 
 @dataclass(frozen=True, slots=True, init=False)
+class SizeMeasurementSource:
+    """Bounded provenance for a measurement imported from a channel grid."""
+
+    channel: str
+    grid_id: str
+    row_id: str
+    original_size_label: str
+    imported_at: str
+
+    def __init__(self, channel: str, grid_id: str, row_id: str,
+                 original_size_label: str, imported_at: str) -> None:
+        if not isinstance(channel, str) or channel != "mercado_libre":
+            raise _invalid("source.channel", "invalid_value", "measurement source channel is not supported")
+        for field, value in (("grid_id", grid_id), ("row_id", row_id)):
+            if (not isinstance(value, str) or not value or len(value) > _SOURCE_TEXT_MAX
+                    or not _RECORD_KEY_RE.fullmatch(value)):
+                raise _invalid(f"source.{field}", "invalid_value", "measurement source identity is invalid")
+        clean_label = _clean_label(original_size_label, field="source.original_size_label")
+        if not clean_label:
+            raise _invalid("source.original_size_label", "invalid_value", "original size label is required")
+        if not isinstance(imported_at, str) or not imported_at or len(imported_at) > _SOURCE_TIMESTAMP_MAX:
+            raise _invalid("source.imported_at", "invalid_value", "measurement import time must be an ISO timestamp")
+        try:
+            parsed = datetime.fromisoformat(imported_at.replace("Z", "+00:00"))
+        except ValueError:
+            raise _invalid("source.imported_at", "invalid_value", "measurement import time must be an ISO timestamp") from None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise _invalid("source.imported_at", "invalid_value", "measurement import time must include a timezone")
+        object.__setattr__(self, "channel", channel)
+        object.__setattr__(self, "grid_id", grid_id)
+        object.__setattr__(self, "row_id", row_id)
+        object.__setattr__(self, "original_size_label", clean_label)
+        object.__setattr__(self, "imported_at", imported_at)
+
+    def to_public(self) -> dict[str, str]:
+        return {
+            "channel": self.channel,
+            "grid_id": self.grid_id,
+            "row_id": self.row_id,
+            "original_size_label": self.original_size_label,
+            "imported_at": self.imported_at,
+        }
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class SizeMeasurementRecord:
     """Explicit size-measurement facts for a declared set of internal SKUs."""
 
@@ -112,9 +160,11 @@ class SizeMeasurementRecord:
     size_label: str
     measurement_type: str
     values: tuple[SizeMeasurementValue, ...]
+    source: SizeMeasurementSource | None
 
     def __init__(self, record_key: str, sku_refs: Sequence[str], size_label: str,
-                 measurement_type: str, values: Sequence[SizeMeasurementValue]) -> None:
+                 measurement_type: str, values: Sequence[SizeMeasurementValue],
+                 source: SizeMeasurementSource | Mapping[str, object] | None = None) -> None:
         if not isinstance(record_key, str) or not _RECORD_KEY_RE.fullmatch(record_key):
             raise _invalid("record_key", "invalid_value", "record key must be a stable identifier")
         if not isinstance(sku_refs, Sequence) or isinstance(sku_refs, (str, bytes)):
@@ -148,20 +198,33 @@ class SizeMeasurementRecord:
         dimensions = tuple(item.dimension for item in value_items)
         if len(dimensions) != len(set(dimensions)):
             raise _invalid("values", "duplicate_dimension", "measurement dimensions must be unique")
+        source_item: SizeMeasurementSource | None
+        if source is None or isinstance(source, SizeMeasurementSource):
+            source_item = source
+        elif isinstance(source, Mapping) and set(source) == {
+            "channel", "grid_id", "row_id", "original_size_label", "imported_at",
+        }:
+            source_item = SizeMeasurementSource(**source)  # type: ignore[arg-type]
+        else:
+            raise _invalid("source", "invalid_shape", "measurement source has an invalid shape")
         object.__setattr__(self, "record_key", record_key)
         object.__setattr__(self, "sku_refs", refs)
         object.__setattr__(self, "size_label", clean_size_label)
         object.__setattr__(self, "measurement_type", measurement_type)
         object.__setattr__(self, "values", value_items)
+        object.__setattr__(self, "source", source_item)
 
     def to_public(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "record_key": self.record_key,
             "sku_refs": list(self.sku_refs),
             "size_label": self.size_label,
             "measurement_type": self.measurement_type,
             "values": [item.to_public() for item in self.values],
         }
+        if self.source is not None:
+            result["source"] = self.source.to_public()
+        return result
 
 
 def normalize_records(records: Sequence[SizeMeasurementRecord]) -> tuple[SizeMeasurementRecord, ...]:
@@ -189,11 +252,19 @@ def records_from_public(value: object) -> tuple[SizeMeasurementRecord, ...]:
         raise _invalid("size_measurements", "out_of_range", "too many size measurement records")
     records: list[SizeMeasurementRecord] = []
     record_keys = {"record_key", "sku_refs", "size_label", "measurement_type", "values"}
+    source_keys = {"channel", "grid_id", "row_id", "original_size_label", "imported_at"}
     value_keys = {"dimension", "label_es", "unit", "minimum", "maximum"}
     for record_index, raw_record in enumerate(value):
         path = f"size_measurements[{record_index}]"
-        if not isinstance(raw_record, Mapping) or set(raw_record) != record_keys:
+        if (
+            not isinstance(raw_record, Mapping)
+            or not record_keys.issubset(raw_record)
+            or set(raw_record) - record_keys not in (set(), {"source"})
+        ):
             raise _invalid(path, "invalid_shape", "measurement record has an invalid shape")
+        raw_source = raw_record.get("source")
+        if "source" in raw_record and (not isinstance(raw_source, Mapping) or set(raw_source) != source_keys):
+            raise _invalid(f"{path}.source", "invalid_shape", "measurement source has an invalid shape")
         raw_values = raw_record["values"]
         if not isinstance(raw_values, Sequence) or isinstance(raw_values, (str, bytes)):
             raise _invalid(f"{path}.values", "invalid_type", "measurement values must be an array")
@@ -215,7 +286,7 @@ def records_from_public(value: object) -> tuple[SizeMeasurementRecord, ...]:
             records.append(SizeMeasurementRecord(
                 record_key=raw_record["record_key"], sku_refs=raw_record["sku_refs"],
                 size_label=raw_record["size_label"], measurement_type=raw_record["measurement_type"],
-                values=parsed_values,
+                values=parsed_values, source=raw_source,
             ))
         except InvalidArgumentError:
             raise _invalid(path, "invalid_value", "measurement record is invalid") from None
@@ -223,6 +294,6 @@ def records_from_public(value: object) -> tuple[SizeMeasurementRecord, ...]:
 
 
 __all__ = [
-    "SizeMeasurementRecord", "SizeMeasurementValue", "normalize_records",
+    "SizeMeasurementRecord", "SizeMeasurementSource", "SizeMeasurementValue", "normalize_records",
     "records_from_public", "records_to_public",
 ]

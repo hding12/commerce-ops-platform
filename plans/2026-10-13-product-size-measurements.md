@@ -12,6 +12,7 @@ Product 新增可选 `size_measurements`，默认空元组；为空时 canonical
 - `size_label`：实际商品尺码标签；不能由测量值自动改写销售尺码。
 - `measurement_type`：`body`（人体适用围度/长度）、`garment`（成衣围度/长度）、`flat`（衣物平铺宽度/长度）。单条记录不混合类型。
 - `values`：测量项目列表，每项 `dimension`（稳定标识）、`label_es`（正式名称）、`unit`（cm/mm/in）、`minimum` 与 `maximum`（有限正十进制数，以字符串 canonical 保存；相同即单值）。不执行平铺乘二或单位换算来伪造原始测量事实。
+- `source`：可选的只读来源证据，首版仅接受 `channel=mercado_libre`，并记录有界 `grid_id`、`row_id`、`original_size_label` 与带时区的 ISO `imported_at`。旧记录省略此字段以保持旧 canonical 内容；来源用于内部追溯，不进入模型输入或渠道 payload。
 
 字段名和单位受控，未知维度可用明确的西语名称，单记录维度唯一；限制记录数、SKU数、数值位数和文本长度。负数、NaN、Infinity、反向范围和无适用 SKU 拒绝。人体与成衣含义必须由用户确认，AI 不能以猜测自动入库。
 

@@ -28,6 +28,9 @@ export const COMMON_MEASUREMENTS = Object.freeze([
 ]);
 const COMMON_BY_DIMENSION = new Map(COMMON_MEASUREMENTS.map((item) => [item.dimension, item]));
 const UNITS = new Set(["cm", "mm", "in"]);
+const SOURCE_KEYS = ["channel", "grid_id", "row_id", "original_size_label", "imported_at"];
+const SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SOURCE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const compareDecimals = (left, right) => {
   const [leftWhole, leftFraction = ""] = left.split(".");
   const [rightWhole, rightFraction = ""] = right.split(".");
@@ -80,6 +83,21 @@ export function normalizeSizeMeasurements(data) {
         || typeof record.size_label !== "string" || !record.size_label.trim() || record.size_label.length > 120
         || !TYPES.has(record.measurement_type) || !Array.isArray(record.values)
         || record.values.length > 32) return null;
+    let source;
+    if (Object.hasOwn(record, "source")) {
+      const value = record.source;
+      if (!value || typeof value !== "object" || Array.isArray(value)
+          || Object.keys(value).sort().join("\0") !== SOURCE_KEYS.slice().sort().join("\0")
+          || value.channel !== "mercado_libre"
+          || typeof value.grid_id !== "string" || !SOURCE_ID_RE.test(value.grid_id)
+          || typeof value.row_id !== "string" || !SOURCE_ID_RE.test(value.row_id)
+          || typeof value.original_size_label !== "string" || !value.original_size_label.trim()
+          || value.original_size_label.length > 120
+          || typeof value.imported_at !== "string" || value.imported_at.length > 64
+          || !SOURCE_TIMESTAMP_RE.test(value.imported_at)
+          || Number.isNaN(Date.parse(value.imported_at))) return null;
+      source = Object.fromEntries(SOURCE_KEYS.map((key) => [key, value[key]]));
+    }
     recordKeys.add(record.record_key);
     const values = [];
     const dimensions = new Set();
@@ -100,7 +118,8 @@ export function normalizeSizeMeasurements(data) {
     }
     if (record.sku_refs.some((sku) => typeof sku !== "string")) return null;
     records.push({record_key: record.record_key, sku_refs: [...record.sku_refs],
-      size_label: record.size_label, measurement_type: record.measurement_type, values});
+      size_label: record.size_label, measurement_type: record.measurement_type, values,
+      ...(source ? {source} : {})});
   }
   const skuOptions = [];
   const skuIds = new Set();
@@ -293,9 +312,11 @@ export function initSizeMeasurements() {
         maximum: line.querySelector("[data-maximum]").value.trim(),
       };
     });
+    const source = row.dataset.source ? JSON.parse(row.dataset.source) : null;
     return {record_key: row.dataset.recordKey, sku_refs: skuRefs,
       size_label: row.querySelector("[data-size-label]").value.trim(),
-      measurement_type: row.querySelector("[data-measurement-type]").value, values};
+      measurement_type: row.querySelector("[data-measurement-type]").value, values,
+      ...(source ? {source: structuredClone(source)} : {})};
   });
 
   const renderValues = (record, row, editable) => {
@@ -393,10 +414,14 @@ export function initSizeMeasurements() {
       row.dataset.measurementRecord = ""; row.dataset.recordKey = record.record_key;
       row.dataset.historicRefs = JSON.stringify(historic);
       row.dataset.originalRefs = JSON.stringify(record.sku_refs);
+      row.dataset.source = record.source ? JSON.stringify(record.source) : "";
       const head = el("div", undefined, "size-measurement-record-head");
       head.append(el("h4", record.size_label || "新尺码记录"));
       if (historic.length) head.append(el("span", "历史 SKU 记录（只读）", "badge badge-neutral"));
       row.append(head);
+      if (record.source) {
+        row.append(el("p", `来源：Mercado · 表 ${record.source.grid_id} · 行 ${record.source.row_id} · 原始尺码 ${record.source.original_size_label} · 导入时间 ${record.source.imported_at}`, "hint muted size-measurement-source"));
+      }
       const editable = canWrite && historic.length === 0 && !busy && !pending && !loading && confirmation === null;
       const skuWrap = el("label", undefined, "size-measurement-field size-measurement-skus");
       skuWrap.append(el("span", "关联活动 SKU（可多选）"));
