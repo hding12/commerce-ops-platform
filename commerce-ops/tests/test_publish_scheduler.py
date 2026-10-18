@@ -79,6 +79,23 @@ def test_dispatches_three_independent_paris_publishes_and_caps_at_three() -> Non
         scheduler.close()
 
 
+def test_configured_lower_limit_does_not_queue_hidden_workers() -> None:
+    jobs = [_Job(f"p-{i}", "paris", (f"sku-{i}",)) for i in range(3)]
+    worker = _Worker(jobs)
+    scheduler = ChannelPublishScheduler(worker, max_paris_publish=2)
+    try:
+        assert scheduler.run_once() is True
+        deadline = time.monotonic() + 2
+        while len(worker.started) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(worker.started) == 2
+        assert worker.max_paris_active == 2
+        assert "p-2" not in worker.started
+    finally:
+        worker.release_paris.set()
+        scheduler.close()
+
+
 def test_same_sku_candidates_do_not_run_together() -> None:
     jobs = [_Job("p-a", "paris", ("sku-shared",)), _Job("p-b", "paris", ("sku-shared",))]
     worker = _Worker(jobs)

@@ -933,7 +933,11 @@ class ChannelWorker:
         An empty tuple means the job is a Paris PUBLISH but its SKU set could not be
         established, so the scheduler must keep it on the serial lane.
         """
-        if not isinstance(job, Job) or job.status is not JobStatus.PENDING:
+        if (
+            not isinstance(job, Job)
+            or job.status is not JobStatus.PENDING
+            or job.job_type != JOB_TYPE_PUBLISH
+        ):
             return None
         submission = self._store.get_submission(job.submission_id)
         if (not isinstance(submission, Submission)

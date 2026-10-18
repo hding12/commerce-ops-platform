@@ -19,7 +19,7 @@ class ChannelPublishScheduler:
     UNKNOWN recovery remain in ``ChannelWorker`` and ``ChannelStore``.
     """
 
-    __slots__ = ("_worker", "_executor", "_active", "_closed")
+    __slots__ = ("_worker", "_executor", "_active", "_closed", "_limit")
 
     def __init__(
         self, worker: object, *, max_paris_publish: int = PARIS_PUBLISH_CONCURRENCY
@@ -35,6 +35,7 @@ class ChannelPublishScheduler:
         if not callable(getattr(store, "list_pending_jobs", None)):
             raise TypeError("worker store must provide list_pending_jobs(...)")
         self._worker = worker
+        self._limit = max_paris_publish
         self._executor = ThreadPoolExecutor(
             max_workers=max_paris_publish, thread_name_prefix="paris-publish"
         )
@@ -85,12 +86,15 @@ class ChannelPublishScheduler:
             return True
 
         active_skus = set().union(*(skus for _, skus in self._active.values()))
+        active_job_ids = {job_id for job_id, _ in self._active.values()}
         dispatched = 0
         for job in jobs:
+            if job.job_id in active_job_ids:
+                continue
             skus = routing[job.job_id]
             if skus is None or not skus or active_skus.intersection(skus):
                 continue
-            if dispatched >= max_paris_publish or len(self._active) >= PARIS_PUBLISH_CONCURRENCY:
+            if dispatched >= max_paris_publish or len(self._active) >= self._limit:
                 continue
             frozen_skus = frozenset(skus)
             future = self._executor.submit(self._worker.run_job, job)
@@ -101,6 +105,8 @@ class ChannelPublishScheduler:
         # One serial-lane job per scheduler tick. A selected Paris publish with an
         # unknown/empty SKU set also stays serial and waits until other sends drain.
         for job in jobs:
+            if job.job_id in active_job_ids:
+                continue
             if routing[job.job_id] is not None and routing[job.job_id]:
                 continue
             skus = self._worker.job_skus(job)
