@@ -990,6 +990,14 @@ def build_channel_api_services(
             clock=resolved_clock,
         )
 
+        from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
+
+        publish_recovery = ParisPublishRecoveryService(
+            store=runtime.channel_store,
+            write_gate=runtime.maintenance_gate,
+            clock=resolved_clock,
+        )
+
         # ---- 组装 bundle 并逐字段窄校验（web.api.channel Router 词表） ------
         bundle = ChannelApiServices(
             query=query,
@@ -1009,6 +1017,7 @@ def build_channel_api_services(
             size_grid_guidance=size_grid_guidance,
             clock=resolved_clock,
             plan_drafts=plan_drafts,
+            publish_recovery=publish_recovery,
         )
     except Exception as exc:  # noqa: BLE001 - 依赖结构违约统一 fail-closed
         from commerce_ops.application.contracts.errors import (

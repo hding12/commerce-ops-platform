@@ -323,6 +323,7 @@ def create_submission(
     payload: FrozenPayload,
     plan: ListingPlan | None = None,
     source_revision_id: str | None = None,
+    resubmits_submission_id: str | None = None,
     created_at: datetime | None = None,
 ) -> Submission:
     """为一次渠道写操作创建 Submission 草稿（需要 ``channel.publish``）。
@@ -349,6 +350,7 @@ def create_submission(
         plan_id=plan.plan_id if plan is not None else None,
         source_revision_id=source_revision_id,
         idempotency_key=None,
+        resubmits_submission_id=resubmits_submission_id,
     )
 
 

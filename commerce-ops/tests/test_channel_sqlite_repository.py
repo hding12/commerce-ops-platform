@@ -2045,3 +2045,197 @@ def test_repositories_fail_closed_before_migration(tmp_path) -> None:
         with pytest.raises(ConfigurationError) as exc:
             read()
         assert exc.value.details["reason"] == "schema_not_initialized"
+
+
+def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(database) -> None:
+    from dataclasses import replace
+
+    from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
+    from commerce_ops.application.channel.payload import ComposedPlanPayloads
+
+    class RecoveryWriteGate(_AllowChannelWrites):
+        def require_write_allowed_in_transaction(self, context, operation, conn):
+            assert operation == "channel.publish"
+            assert conn.in_transaction
+
+    gate = RecoveryWriteGate()
+    store = SQLiteChannelStore(database)
+    account = make_account(channel=Channel.PARIS, key="paris-recovery")
+    SQLiteChannelAccountRepository(database).create(account)
+    source_id = "paris-source-recovery-test"
+    content = make_content(
+        category_id="source-category",
+        paris_classification=ParisClassification("source-category", "source-category"),
+        paris_pricing=ParisPricing("store-price-1", "price-type-1"),
+    )
+    source = validated_plan(
+        plan_id=source_id, channel=Channel.PARIS, channel_account_key="paris-recovery",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, content=content,
+        adapter_version="paris.adapter.v1", rules_version="rules.v3",
+        schema_version="paris.publish.v2",
+    )
+    store.save_plan(source)
+    source = source.confirm(
+        make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        by="alice", at=t(5),
+    )
+    store.save_plan(source, expected_status=ListingPlanStatus.DRAFT)
+    from commerce_ops.application.channel.services import _derive_listing_keys
+    listing_key, _ = _derive_listing_keys(source)[0]
+    source_listing = make_listing(
+        listing_key=listing_key, plan_id=source_id, channel=Channel.PARIS,
+        channel_account_key="paris-recovery", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(ListingMember(
+            member_key=f"m-{listing_key}-SKU-1", product_key="pkey-1",
+            variant_key="var-SKU-1", internal_sku="SKU-1",
+        ),),
+    )
+    store.save_listing(source_listing)
+    failed = make_submission(
+        submission_id="sub-paris-failed", listing_key=listing_key, plan_id=source_id,
+        channel=Channel.PARIS, channel_account_key="paris-recovery",
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        status=SubmissionStatus.FAILED, queued_at=t(21), sending_started_at=t(39),
+        attempts=(make_send_attempt("sub-paris-failed", outcome="failed"),),
+    )
+    store.save_submission(failed)
+    frozen_source_submission = store.get_submission(failed.submission_id)
+    ctx = _command_context(actor="publisher", role=Role.PUBLISHER, key="recovery-request")
+    recovery = ParisPublishRecoveryService(store=store, write_gate=gate)
+    units = recovery.list_units(ctx, source_id)
+    assert units["units"][0]["eligible"] is True
+    prepared = recovery.create_draft(
+        ctx, source_id, [failed.submission_id], plan_id="paris-recovery-child",
+        idempotency_key=ctx.idempotency_key, at=t(10),
+    )
+    replayed = recovery.create_draft(
+        ctx, source_id, [failed.submission_id], plan_id="paris-recovery-child",
+        idempotency_key=ctx.idempotency_key, at=t(10),
+    )
+    assert replayed["replayed"] is True
+    assert replayed["plan"].plan_id == prepared["plan"].plan_id
+    child = prepared["plan"]
+    child_content = replace(
+        child.content, category_id="correct-category",
+        paris_classification=ParisClassification("correct-category", "correct-category"),
+    )
+    child = replace(child, content=child_content, validation=source.validation, updated_at=t(11))
+    store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
+    metadata = store.get_publish_recovery(child.plan_id)
+    assert metadata is not None
+    confirmation = {"expected_source_fingerprint": metadata["source_fingerprint"]}
+    tampered_child = replace(
+        child, members=(replace(child.members[0], price_clp=19990),), updated_at=t(11),
+    )
+    store.save_plan(tampered_child, expected_status=ListingPlanStatus.DRAFT)
+    with pytest.raises(ConflictError):
+        recovery.validate_confirmation(ctx, child.plan_id, confirmation)
+    store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
+    recovery.validate_confirmation(ctx, child.plan_id, confirmation)
+    commands = ChannelCommandService(store=store, write_gate=gate)
+    confirmed = commands.confirm_plan(
+        ctx, plan_id=child.plan_id,
+        payloads=ComposedPlanPayloads.single({
+            "category_id": "correct-category", "price_clp": 10990,
+        }),
+        recovery_confirmation=confirmation, at=t(12),
+    )
+    assert confirmed.plan.status is ListingPlanStatus.CONFIRMED
+    assert len(confirmed.submissions) == len(confirmed.jobs) == 1
+    new_submission = confirmed.submissions[0]
+    assert new_submission.resubmits_submission_id == failed.submission_id
+    assert new_submission.payload.payload_schema_version == "paris.publish.v2"
+    assert store.get_submission(failed.submission_id) == frozen_source_submission
+    assert store.get_listing("paris-recovery", listing_key) == source_listing
+    assert store.get_plan(child.plan_id).members == source.members
+    assert store.get_publish_recovery(child.plan_id)["confirmed_at"] is not None
+    child_submission_count = len(store.list_submissions_for_plan(child.plan_id))
+    later_source_attempt = make_submission(
+        submission_id="sub-paris-later-failure", listing_key=listing_key, plan_id=source_id,
+        channel=Channel.PARIS, channel_account_key="paris-recovery",
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        status=SubmissionStatus.FAILED, queued_at=t(70), sending_started_at=t(79),
+        created_at=t(70), attempts=(make_send_attempt("sub-paris-later-failure", outcome="failed", sec=80),),
+    )
+    store.save_submission(later_source_attempt)
+    with pytest.raises(ConflictError):
+        commands.confirm_plan(
+            ctx, plan_id=child.plan_id,
+            payloads=ComposedPlanPayloads.single({
+                "category_id": "correct-category", "price_clp": 10990,
+            }),
+            recovery_confirmation=confirmation, at=t(81),
+        )
+    assert len(store.list_submissions_for_plan(child.plan_id)) == child_submission_count
+    queued_child = new_submission
+    sending_child = queued_child.send_started(at=t(14))
+    store.save_submission(sending_child, expected_status=SubmissionStatus.QUEUED)
+    failed_child = sending_child.fail(make_send_attempt(
+        queued_child.submission_id, outcome="failed", sec=15,
+    ))
+    store.save_submission(failed_child, expected_status=SubmissionStatus.SENDING)
+    child_job = store.get_job(confirmed.jobs[0].job_id)
+    running_job = child_job.start(at=t(14))
+    store.save_job(running_job, expected_status=JobStatus.PENDING)
+    failed_job = running_job.fail(at=t(16))
+    store.save_job(failed_job, expected_status=JobStatus.RUNNING)
+    chain_ctx = _command_context(actor="publisher", role=Role.PUBLISHER, key="chain-recovery-request")
+    chained = recovery.create_draft(
+        chain_ctx, child.plan_id, [failed_child.submission_id],
+        plan_id="paris-recovery-grandchild", idempotency_key=chain_ctx.idempotency_key, at=t(17),
+    )
+    assert chained["recovery"]["source_plan_id"] == child.plan_id
+    assert chained["recovery"]["source_submission_ids"] == (failed_child.submission_id,)
+    queued_source_id = "paris-source-queued-recovery-test"
+    queued_source = validated_plan(
+        plan_id=queued_source_id, channel=Channel.PARIS, channel_account_key="paris-recovery",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, content=content,
+        adapter_version="paris.adapter.v1", rules_version="rules.v3",
+        schema_version="paris.publish.v2",
+    )
+    store.save_plan(queued_source)
+    queued_source = queued_source.confirm(
+        make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        by="alice", at=t(90),
+    )
+    store.save_plan(queued_source, expected_status=ListingPlanStatus.DRAFT)
+    queued_listing_key, _ = _derive_listing_keys(queued_source)[0]
+    store.save_listing(make_listing(
+        listing_key=queued_listing_key, plan_id=queued_source_id, channel=Channel.PARIS,
+        channel_account_key="paris-recovery", listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(ListingMember(
+            member_key=f"m-{queued_listing_key}-SKU-1", product_key="pkey-1",
+            variant_key="var-SKU-1", internal_sku="SKU-1",
+        ),),
+    ))
+    queued = make_submission(
+        submission_id="sub-paris-queued", listing_key=queued_listing_key,
+        plan_id=queued_source_id, channel=Channel.PARIS, channel_account_key="paris-recovery",
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        created_at=t(91),
+    ).queue(at=t(92))
+    store.save_submission(queued)
+    pending = make_job("job-paris-queued", queued.submission_id, created_at=t(92))
+    store.create_job(pending)
+    queued_ctx = _command_context(actor="publisher", role=Role.PUBLISHER, key="queued-recovery-request")
+    queued_child = recovery.create_draft(
+        queued_ctx, queued_source_id, [queued.submission_id],
+        plan_id="paris-recovery-queued-child", idempotency_key=queued_ctx.idempotency_key, at=t(93),
+    )
+    assert queued_child["plan"].status is ListingPlanStatus.DRAFT
+    canceled_source = store.get_submission(queued.submission_id)
+    canceled_job = store.get_job(pending.job_id)
+    assert canceled_source.status is SubmissionStatus.CANCELED
+    assert canceled_source.canceled_reason == "category_recovery"
+    assert canceled_job.status is JobStatus.CANCELED
+    queued_replay = recovery.create_draft(
+        queued_ctx, queued_source_id, [queued.submission_id],
+        plan_id="paris-recovery-queued-child", idempotency_key=queued_ctx.idempotency_key, at=t(93),
+    )
+    assert queued_replay["replayed"] is True
+    with pytest.raises((ConflictError, InvalidStateError)):
+        recovery.create_draft(
+            _command_context(actor="publisher", role=Role.PUBLISHER, key="new-recovery-attempt"),
+            source_id, [failed.submission_id], plan_id="paris-recovery-child-2",
+            idempotency_key="new-recovery-attempt", at=t(13),
+        )

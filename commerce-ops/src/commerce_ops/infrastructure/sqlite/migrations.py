@@ -4488,6 +4488,38 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             BEGIN SELECT RAISE(ABORT, 'channel plan draft idempotency is immutable'); END""",
         ),
     ),
+    SchemaMigration(
+        version=51,
+        name="create-paris-publish-recovery-links",
+        statements=(
+            """CREATE TABLE channel_publish_recoveries (
+                recovery_plan_id TEXT PRIMARY KEY NOT NULL REFERENCES listing_plans(plan_id),
+                source_plan_id TEXT NOT NULL REFERENCES listing_plans(plan_id),
+                source_submission_ids_json TEXT NOT NULL
+                    CHECK(json_valid(source_submission_ids_json)
+                          AND json_type(source_submission_ids_json)='array'),
+                source_fingerprint TEXT NOT NULL CHECK(length(source_fingerprint)=64
+                    AND source_fingerprint NOT GLOB '*[^0-9a-f]*'),
+                owner_actor TEXT NOT NULL CHECK(owner_actor <> ''),
+                idempotency_key TEXT NOT NULL CHECK(idempotency_key <> ''),
+                created_at TEXT NOT NULL,
+                confirmation_json TEXT
+                    CHECK(confirmation_json IS NULL OR json_valid(confirmation_json)),
+                confirmed_at TEXT,
+                CHECK(recovery_plan_id <> source_plan_id),
+                UNIQUE(owner_actor, idempotency_key)
+            ) STRICT""",
+            "CREATE INDEX channel_publish_recoveries_source ON channel_publish_recoveries(source_plan_id, created_at, recovery_plan_id)",
+            """CREATE TRIGGER channel_publish_recovery_identity_immutable
+            BEFORE UPDATE OF recovery_plan_id, source_plan_id, source_submission_ids_json,
+                source_fingerprint, owner_actor, idempotency_key, created_at
+            ON channel_publish_recoveries
+            BEGIN SELECT RAISE(ABORT, 'publish recovery identity is immutable'); END""",
+            """CREATE TRIGGER channel_publish_recovery_no_delete
+            BEFORE DELETE ON channel_publish_recoveries
+            BEGIN SELECT RAISE(ABORT, 'publish recovery links are retained'); END""",
+        ),
+    ),
 )
 
 

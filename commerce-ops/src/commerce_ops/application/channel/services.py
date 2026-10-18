@@ -96,6 +96,7 @@ from commerce_ops.application.channel.operations import (
     set_channel_price,
     update_plan_draft,
 )
+from commerce_ops.application.audit import AuditEvent, AuditResult
 from commerce_ops.application.channel.payload import (
     ComposedPlanPayloads,
     FrozenPayload,
@@ -2463,6 +2464,7 @@ class ChannelCommandService:
         plan_id: object,
         payload_document: object | None = None,
         payloads: object | None = None,
+        recovery_confirmation: object | None = None,
         at: object | None = None,
     ) -> PlanConfirmResult:
         """确认渠道计划前在共享全局写锁内复核 Product 生命周期。"""
@@ -2482,6 +2484,7 @@ class ChannelCommandService:
                 plan_id=plan_id,
                 payload_document=payload_document,
                 payloads=payloads,
+                recovery_confirmation=recovery_confirmation,
                 at=at,
             )
 
@@ -2492,6 +2495,7 @@ class ChannelCommandService:
         plan_id: object,
         payload_document: object | None = None,
         payloads: object | None = None,
+        recovery_confirmation: object | None = None,
         at: object | None = None,
     ) -> PlanConfirmResult:
         """确认 Listing Plan 并**冻结整组逐 Listing payload**、创建 Submission + Job。
@@ -2538,6 +2542,10 @@ class ChannelCommandService:
         )
         _validate_packaging_payloads(plan, entries)
         self._validate_user_product_payloads(plan, entries)
+        recovery_source_ids = self._validate_recovery_confirmation(
+            context, plan, recovery_confirmation,
+        )
+        recovery_previous_plan = plan if recovery_source_ids else None
         if self._payload_validator is not None and plan.status is ListingPlanStatus.DRAFT and plan.channel.value == "mercado_libre":
             account = self._require_account(plan.channel_account_key)
             results = self._official_validation_results(
@@ -2592,12 +2600,128 @@ class ChannelCommandService:
                 payload_document=manifest_document,
                 at=at,
             )
-            self._store.save_plan(confirmed, expected_status=ListingPlanStatus.DRAFT)
+            if not recovery_source_ids:
+                self._store.save_plan(confirmed, expected_status=ListingPlanStatus.DRAFT)
             plan = confirmed
         submissions, jobs = self._persist_confirm_publish(
-            context, plan, derived=derived, frozen_own=frozen_own, at=at
+            context, plan, derived=derived, frozen_own=frozen_own, at=at,
+            recovery_source_ids=recovery_source_ids,
+            recovery_previous_plan=recovery_previous_plan,
+            recovery_confirmation=recovery_confirmation,
         )
         return PlanConfirmResult(plan=plan, submissions=submissions, jobs=jobs)
+
+    def _validate_recovery_confirmation(
+        self, context: ExecutionContext, plan: ListingPlan, confirmation: object | None,
+    ) -> Mapping[str, str]:
+        """Recovery association is a command-layer hard gate, including non-Web callers."""
+        getter = getattr(self._store, "get_publish_recovery", None)
+        metadata = getter(plan.plan_id) if callable(getter) else None
+        if metadata is None:
+            if confirmation is not None:
+                raise InvalidArgumentError("recovery confirmation does not match this plan",
+                                           details={"field": "recovery_confirmation", "reason": "not_recovery_plan"})
+            return {}
+        if plan.channel.value != "paris" or not isinstance(confirmation, Mapping):
+            raise InvalidArgumentError("recovery confirmation is required",
+                                       details={"field": "recovery_confirmation", "reason": "required"})
+        from .paris_publish_recovery import _fingerprint
+        source = self._store.get_plan(str(metadata.get("source_plan_id", "")))
+        if not isinstance(source, ListingPlan):
+            raise ConflictError("the source plan is no longer available",
+                                details={"field": "source_plan_id", "reason": "source_changed_since_preview"})
+        source_rows = tuple(self._store.list_submissions_for_plan(source.plan_id))
+        source_listings = tuple(self._store.list_listings_for_plan(source.plan_id))
+        source_ids = tuple(metadata.get("source_submission_ids", ()))
+        actual = _fingerprint(source, source_rows, source_listings, source_ids)
+        if (actual != metadata.get("source_fingerprint")
+                or confirmation.get("expected_source_fingerprint") != actual):
+            raise ConflictError("the source publish changed after recovery preview",
+                                details={"field": "source_fingerprint", "reason": "source_changed_since_preview"})
+        latest: dict[str, Submission] = {}
+        for row in source_rows:
+            if row.payload.payload_schema_version != "paris.publish.v2":
+                continue
+            prior = latest.get(row.listing_key)
+            if prior is None or (row.created_at, row.submission_id) > (prior.created_at, prior.submission_id):
+                latest[row.listing_key] = row
+        unknown_ids: list[str] = []
+        selected_rows: dict[str, Submission] = {}
+        for source_id in source_ids:
+            row = self._store.get_submission(source_id)
+            if row is None or row.plan_id != source.plan_id or latest.get(row.listing_key) != row:
+                raise ConflictError("a selected source unit changed after recovery preview",
+                                    details={"field": "source_submission_ids", "reason": "source_unit_changed"})
+            listing = self._store.get_listing(row.channel_account_key, row.listing_key)
+            if (listing is None or listing.external_listing_id is not None
+                    or listing.created_from_plan_id != source.plan_id):
+                raise ConflictError("a source listing became bound after recovery preview",
+                                    details={"field": "listing", "reason": "source_listing_bound"})
+            jobs = tuple(self._store.list_jobs_for_submission(source_id))
+            if any(job.status.value in ("pending", "running") for job in jobs):
+                raise ConflictError("a source job is still active",
+                                    details={"field": "source_submission_id", "reason": "source_job_active"})
+            from .paris_publish_recovery import _needs_attestation
+            if _needs_attestation(row):
+                unknown_ids.append(source_id)
+            elif row.status not in (SubmissionStatus.FAILED, SubmissionStatus.CANCELED):
+                # Queued work is canceled before a recovery draft is created.
+                raise ConflictError("a source unit is not safely recoverable",
+                                    details={"field": "source_submission_id", "reason": "source_unit_changed"})
+            selected_rows[row.listing_key] = row
+        if unknown_ids:
+            if (not context.has_capability(Capability.ADMIN)
+                    or confirmation.get("manual_not_found") is not True
+                    or confirmation.get("duplicate_risk_acknowledged") is not True
+                    or not isinstance(confirmation.get("reason"), str)
+                    or not confirmation.get("reason", "").strip()):
+                raise PermissionDeniedError("Admin absence and duplicate-risk attestations are required",
+                                            details={"field": "recovery_confirmation", "reason": "unknown_attestation_required"})
+        if not source_ids:
+            raise InvalidStateError("the recovery plan has no source units",
+                                    details={"field": "source_submission_ids", "reason": "empty"})
+        source_by_listing = dict(_derive_listing_keys(source))
+        expected_members: dict[str, PlanMember] = {}
+        for listing_key, source_member in source_by_listing.items():
+            if listing_key not in selected_rows:
+                continue
+            candidates = source.members if source_member is None else (source_member,)
+            for original in candidates:
+                expected_members[original.sale_key] = original
+        if set(expected_members) != {member.sale_key for member in plan.members}:
+            raise ConflictError("the recovery draft must preserve the complete selected listing units",
+                                details={"field": "members", "reason": "recovery_member_set_drift"})
+        if any(not self._recovery_member_preserved(
+                expected_members[member.sale_key], member) for member in plan.members):
+            raise ConflictError("a recovery member differs from its frozen source unit",
+                                details={"field": "members", "reason": "recovery_member_drift"})
+        mapping: dict[str, str] = {}
+        if plan.listing_mode is ListingMode.ONE_LISTING_WITH_VARIATIONS or plan.members[0].packaging_kind == "fixed_bundle":
+            source_row = next(iter(selected_rows.values())) if len(selected_rows) == 1 else None
+            if source_row is None:
+                raise ConflictError("the recovery listing unit mapping changed",
+                                    details={"reason": "source_unit_mapping_invalid"})
+            mapping = {member.sale_key: source_row.submission_id for member in plan.members}
+        else:
+            for member in plan.members:
+                source_listing_key = next((key for key, source_member in source_by_listing.items()
+                                           if source_member is not None and source_member.sale_key == member.sale_key), None)
+                source_row = selected_rows.get(source_listing_key or "")
+                if source_row is None:
+                    raise ConflictError("a recovery member differs from its frozen source unit",
+                                        details={"field": "members", "reason": "recovery_member_drift"})
+                mapping[member.sale_key] = source_row.submission_id
+        if set(mapping) != {member.sale_key for member in plan.members}:
+            raise ConflictError("the recovery plan contains an unmapped member",
+                                details={"reason": "source_unit_mapping_invalid"})
+        if tuple(plan.hero_version_refs) != tuple(source.hero_version_refs):
+            raise ConflictError("recovery media references must match the source plan",
+                                details={"field": "hero_version_refs", "reason": "recovery_media_drift"})
+        return mapping
+
+    @staticmethod
+    def _recovery_member_preserved(source: PlanMember, current: PlanMember) -> bool:
+        return source == current
 
     def _preflight_confirm_rows(
         self,
@@ -2748,6 +2872,9 @@ class ChannelCommandService:
         derived: Sequence[tuple[str, PlanMember | None]],
         frozen_own: Sequence[FrozenPayload],
         at: object | None,
+        recovery_source_ids: Mapping[str, str] | None = None,
+        recovery_previous_plan: ListingPlan | None = None,
+        recovery_confirmation: object | None = None,
     ) -> tuple[tuple[Submission, ...], tuple[Job, ...]]:
         """补齐阶段：只读整组预检已在状态迁移前完成（``_preflight_confirm_rows``），
         本方法只做确定性收敛补齐，不含任何漂移校验失败路径。
@@ -2758,9 +2885,20 @@ class ChannelCommandService:
         重放返回既有 Submission/Job，不产生第二个 Job。
         """
         derived_rows = tuple(derived)
+        recovery_source_ids = recovery_source_ids or {}
         if len(derived_rows) != len(frozen_own):
             raise _state("payloads", "payload_listing_mismatch",
                          "per-listing payloads must align with the derived listings")
+        if recovery_source_ids:
+            if recovery_previous_plan is None:
+                raise _state("plan", "recovery_previous_plan_missing",
+                             "the recovery draft state is unavailable")
+            return self._persist_confirm_publish_recovery(
+                context, plan, recovery_previous_plan,
+                derived=derived_rows, frozen_own=frozen_own, at=at,
+                recovery_source_ids=recovery_source_ids,
+                recovery_confirmation=recovery_confirmation,
+            )
         existing = {
             row.listing_key: row
             for row in self._store.list_submissions_for_plan(plan.plan_id)
@@ -2781,6 +2919,11 @@ class ChannelCommandService:
                 self._store.save_listing(listing)
             own_payload = frozen_own[index]
             submission = existing.get(listing_key)
+            expected_source_id = None
+            if member is None:
+                expected_source_id = next(iter(recovery_source_ids.values()), None) if recovery_source_ids else None
+            elif member.sale_key in recovery_source_ids:
+                expected_source_id = recovery_source_ids[member.sale_key]
             if submission is None:
                 created = create_submission(
                     context,
@@ -2790,10 +2933,14 @@ class ChannelCommandService:
                     payload=own_payload,
                     plan=plan,
                     source_revision_id=plan.source_revision_id,
+                    resubmits_submission_id=expected_source_id,
                     created_at=at,
                 )
                 submission = queue_submission(context, created, at=at)
                 self._store.save_submission(submission, expected_status=SubmissionStatus.DRAFT)
+            elif submission.resubmits_submission_id != expected_source_id:
+                raise _state("submission", "recovery_source_link_drift",
+                             "an existing recovery submission has a different source")
             submissions.append(submission)
             open_jobs = [
                 row for row in self._store.list_jobs_for_submission(submission.submission_id)
@@ -2810,6 +2957,100 @@ class ChannelCommandService:
             else:
                 # 重放已执行/已阻断项：**不产生第二个 Job**（结果行数保持配对）。
                 jobs.append(prior_jobs[-1])
+        return tuple(submissions), tuple(jobs)
+
+    def _persist_confirm_publish_recovery(
+        self, context: ExecutionContext, plan: ListingPlan, previous: ListingPlan, *,
+        derived: Sequence[tuple[str, PlanMember | None]],
+        frozen_own: Sequence[FrozenPayload], at: object | None,
+        recovery_source_ids: Mapping[str, str], recovery_confirmation: object | None,
+    ) -> tuple[tuple[Submission, ...], tuple[Job, ...]]:
+        """Recovery confirmation commits lineage and the full publish bundle atomically."""
+        committer = getattr(self._store, "confirm_publish_recovery", None)
+        if not callable(committer):
+            raise InvalidStateError("atomic publish recovery confirmation is unavailable",
+                                    details={"reason": "recovery_confirmation_unavailable"})
+        at_value = _resolve_at(at)
+        listings: list[ChannelListing] = []
+        submissions: list[Submission] = []
+        jobs: list[Job] = []
+        for index, (listing_key, member) in enumerate(derived):
+            existing_listing = self._store.get_listing(plan.channel_account_key, listing_key)
+            if existing_listing is not None:
+                if existing_listing.created_from_plan_id != plan.plan_id:
+                    raise _state("listing", _REASON_LISTING_NOT_DERIVED,
+                                 "an existing listing identity does not belong to this plan")
+                listing = existing_listing
+            else:
+                listing = self._build_listing_for_confirm(
+                    context, plan, listing_key=listing_key,
+                    members=plan.members if member is None else (member,), at=at_value,
+                )
+            source_id = (next(iter(recovery_source_ids.values()), None) if member is None
+                         else recovery_source_ids.get(member.sale_key))
+            if source_id is None:
+                raise ConflictError("a recovery listing has no source submission",
+                                    details={"field": "members", "reason": "source_unit_mapping_invalid"})
+            current = next((row for row in self._store.list_submissions_for_listing(
+                plan.channel_account_key, listing_key
+            ) if row.plan_id == plan.plan_id), None)
+            if current is not None:
+                if current.resubmits_submission_id != source_id or current.payload.payload_bytes != frozen_own[index].payload_bytes:
+                    raise ConflictError("the recovery submission changed after confirmation",
+                                        details={"field": "submission", "reason": "recovery_submission_drift"})
+                prior_jobs = tuple(self._store.list_jobs_for_submission(current.submission_id))
+                if not prior_jobs:
+                    raise ConflictError("the recovery job is missing", details={"reason": "recovery_job_missing"})
+                listings.append(listing)
+                submissions.append(current)
+                jobs.append(prior_jobs[-1])
+                continue
+            created = create_submission(
+                context, submission_id=f"sub-{listing_key}",
+                operation=SubmissionOperation.PUBLISH, listing=listing,
+                payload=frozen_own[index], plan=plan,
+                source_revision_id=plan.source_revision_id,
+                resubmits_submission_id=source_id, created_at=at_value,
+            )
+            queued = queue_submission(context, created, at=at_value)
+            job = self._build_job(context, queued, job_type=JOB_TYPE_PUBLISH, at=at_value)
+            listings.append(listing)
+            submissions.append(queued)
+            jobs.append(job)
+        now = plan.confirmed_at or at_value
+        recovery_metadata = self._store.get_publish_recovery(plan.plan_id)
+        if not isinstance(recovery_metadata, Mapping):
+            raise InvalidStateError("the recovery association is missing",
+                                    details={"reason": "recovery_association_missing"})
+        attestation = recovery_confirmation if isinstance(recovery_confirmation, Mapping) else {}
+        from .paris_publish_recovery import _needs_attestation
+        source_rows = tuple(self._store.list_submissions_for_plan(str(recovery_metadata["source_plan_id"])))
+        selected_ids = set(recovery_metadata["source_submission_ids"])
+        unknown_ids = tuple(row.submission_id for row in source_rows
+                            if row.submission_id in selected_ids and _needs_attestation(row))
+        reason = attestation.get("reason") if isinstance(attestation.get("reason"), str) else None
+        event = AuditEvent.from_context(
+            context, event_id=f"audit-recovery-confirm-{plan.plan_id}",
+            action="channel.paris_publish_recovery.confirm", object_type="channel.plan",
+            object_id=plan.plan_id, result=AuditResult.SUCCESS,
+            reason=reason or "确认 Paris 发布恢复计划", occurred_at=now,
+            change_summary={
+                "source_plan_id": recovery_metadata["source_plan_id"],
+                "source_submission_ids": list(recovery_metadata["source_submission_ids"]),
+                "source_fingerprint": recovery_metadata["source_fingerprint"],
+                "unknown_submission_ids": list(unknown_ids),
+                "manual_not_found_attested": bool(attestation.get("manual_not_found")),
+                "duplicate_publish_risk_acknowledged": bool(attestation.get("duplicate_risk_acknowledged")),
+                "new_reservation_created": True,
+                "source_unknown_reservation_retained": True,
+            },
+        )
+        committer(
+            previous_plan=previous, confirmed_plan=plan,
+            listings=tuple(listings), submissions=tuple(submissions), jobs=tuple(jobs),
+            recovery_confirmation=attestation, audit_event=event,
+            context=context, write_gate=self._write_gate,
+        )
         return tuple(submissions), tuple(jobs)
 
     def _build_listing_for_confirm(

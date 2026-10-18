@@ -126,7 +126,7 @@ from commerce_ops.application.contracts.errors import (
     InvalidArgumentError,
     InvalidStateError,
 )
-from commerce_ops.application.contracts import Source
+from commerce_ops.application.contracts import Capability, Source
 from commerce_ops.application.inventory.allocation import (
     ChannelAllocation,
     ChannelMutationOutcome,
@@ -2909,6 +2909,48 @@ def _load_submission(conn: sqlite3.Connection, submission_id: str) -> Submission
     if row is None:
         return None
     return _decode_submission_row(conn, row)
+
+
+def _load_submissions_for_plan(conn: sqlite3.Connection, plan_id: str) -> tuple[Submission, ...]:
+    rows = conn.execute(
+        _SUBMISSION_SELECT + " WHERE plan_id = ? ORDER BY created_at, submission_id", (plan_id,),
+    ).fetchall()
+    return tuple(_decode_submission_row(conn, row) for row in rows)
+
+
+def _load_listings_for_plan(conn: sqlite3.Connection, plan_id: str) -> tuple[ChannelListing, ...]:
+    rows = conn.execute(
+        _LISTING_SELECT + " WHERE created_from_plan_id = ? ORDER BY created_at, listing_key", (plan_id,),
+    ).fetchall()
+    return tuple(_decode_listing_row(conn, row) for row in rows)
+
+
+def _decode_publish_recovery(row: sqlite3.Row) -> Mapping[str, Any]:
+    try:
+        source_ids = json.loads(_canonical_text(row, "source_submission_ids_json"))
+        fingerprint = _canonical_text(row, "source_fingerprint")
+        if (not isinstance(source_ids, list) or not source_ids
+                or any(not isinstance(item, str) or not item for item in source_ids)
+                or len(set(source_ids)) != len(source_ids)
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)):
+            raise _DecodeFailure
+        confirmation_doc = row["confirmation_json"]
+        confirmation = None if confirmation_doc is None else json.loads(str(confirmation_doc))
+        if confirmation is not None and not isinstance(confirmation, dict):
+            raise _DecodeFailure
+        return {
+            "recovery_plan_id": _canonical_token(row, "recovery_plan_id"),
+            "source_plan_id": _canonical_token(row, "source_plan_id"),
+            "source_submission_ids": tuple(source_ids),
+            "source_fingerprint": fingerprint,
+            "owner_actor": _canonical_token(row, "owner_actor"),
+            "idempotency_key": _canonical_token(row, "idempotency_key"),
+            "created_at": _ts(row, "created_at"),
+            "confirmation": confirmation,
+            "confirmed_at": _optional_ts(row, "confirmed_at"),
+        }
+    except (_DecodeFailure, ValueError, TypeError, InvalidArgumentError, InvalidStateError):
+        raise _corrupt_record() from None
 
 
 def _insert_submission_row(conn: sqlite3.Connection, submission: Submission) -> None:
@@ -6136,6 +6178,369 @@ class SQLiteChannelStore:
                 _insert_job_row(conn, job)
                 SQLiteAuditEventRepository(self._database).append_locked(conn, audit_event)
                 return True
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def get_publish_recovery(self, recovery_plan_id: str) -> Mapping[str, Any] | None:
+        """Return the immutable source association for a recovery plan."""
+        cleaned = _clean_key(recovery_plan_id, field="recovery_plan_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                "SELECT * FROM channel_publish_recoveries WHERE recovery_plan_id = ?",
+                (cleaned,),
+            ).fetchone()
+            if row is None:
+                return None
+            result = dict(_decode_publish_recovery(row))
+            plan = _load_latest_plan_snapshot(conn, str(row["recovery_plan_id"]))
+            result["status"] = plan.status.value if plan is not None else "missing"
+            return result
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def find_publish_recovery_idempotent(
+        self, *, owner_actor: str, idempotency_key: str,
+        source_plan_id: str, source_submission_ids: Sequence[str],
+    ) -> str | None:
+        """Resolve an idempotent replay before mutable source eligibility checks."""
+        actor = _clean_key(owner_actor, field="owner_actor")
+        key = _clean_key(idempotency_key, field="idempotency_key")
+        source = _clean_key(source_plan_id, field="source_plan_id")
+        ids = tuple(_clean_key(item, field="source_submission_id") for item in source_submission_ids)
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            row = conn.execute(
+                "SELECT recovery_plan_id, source_plan_id, source_submission_ids_json"
+                " FROM channel_publish_recoveries WHERE owner_actor = ? AND idempotency_key = ?",
+                (actor, key),
+            ).fetchone()
+            if row is None:
+                return None
+            if (row["source_plan_id"] != source
+                    or tuple(json.loads(row["source_submission_ids_json"])) != ids):
+                raise _conflict("publish_recovery_idempotency_drift")
+            return str(row["recovery_plan_id"])
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def list_publish_recoveries_for_source(self, source_plan_id: str) -> Sequence[Mapping[str, Any]]:
+        cleaned = _clean_key(source_plan_id, field="source_plan_id")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                "SELECT * FROM channel_publish_recoveries WHERE source_plan_id = ?"
+                " ORDER BY created_at, recovery_plan_id", (cleaned,),
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(_decode_publish_recovery(row))
+                plan = _load_latest_plan_snapshot(conn, str(row["recovery_plan_id"]))
+                item["status"] = plan.status.value if plan is not None else "missing"
+                result.append(item)
+            return tuple(result)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def create_publish_recovery(
+        self, *, plan: ListingPlan, source_plan_id: str,
+        source_submission_ids: Sequence[str], source_fingerprint: str,
+        context: object, idempotency_key: str, audit_event: object,
+        write_gate: object,
+    ) -> bool:
+        """Atomically cancel selected unsent units, persist child draft, link, and audit."""
+        from commerce_ops.application.audit import AuditEvent
+        from commerce_ops.application.channel.paris_publish_recovery import _fingerprint
+        from commerce_ops.application.channel.jobs import JobStatus
+        from commerce_ops.application.channel.submissions import SubmissionStatus
+        from commerce_ops.infrastructure.audit import SQLiteAuditEventRepository
+
+        if not isinstance(plan, ListingPlan) or not isinstance(audit_event, AuditEvent):
+            raise TypeError("plan and audit event are required")
+        if (plan.channel is not Channel.PARIS or plan.status is not ListingPlanStatus.DRAFT
+                or not source_submission_ids or not re.fullmatch(r"[0-9a-f]{64}", source_fingerprint)):
+            raise _invalid_state("publish_recovery_shape_invalid")
+        if not callable(getattr(write_gate, "require_write_allowed_in_transaction", None)):
+            raise _invalid_state("publish_recovery_write_gate_invalid")
+        actor = _clean_key(getattr(context, "actor", None), field="actor")
+        key = _clean_key(idempotency_key, field="idempotency_key")
+        source_key = _clean_key(source_plan_id, field="source_plan_id")
+        ids = tuple(_clean_key(item, field="source_submission_id") for item in source_submission_ids)
+        if len(set(ids)) != len(ids):
+            raise _invalid_state("publish_recovery_duplicate_source")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(context, "channel.publish", conn)
+                replay = conn.execute(
+                    "SELECT recovery_plan_id FROM channel_publish_recoveries"
+                    " WHERE owner_actor = ? AND idempotency_key = ?", (actor, key),
+                ).fetchone()
+                if replay is not None:
+                    existing_plan_id = str(replay["recovery_plan_id"])
+                    metadata = conn.execute(
+                        "SELECT source_plan_id, source_submission_ids_json, source_fingerprint"
+                        " FROM channel_publish_recoveries WHERE recovery_plan_id = ?",
+                        (existing_plan_id,),
+                    ).fetchone()
+                    if (metadata is None or metadata["source_plan_id"] != source_key
+                            or tuple(json.loads(metadata["source_submission_ids_json"])) != ids):
+                        raise _conflict("publish_recovery_idempotency_drift")
+                    return False
+                source = _load_latest_plan_snapshot(conn, source_key)
+                if source is None or source.channel is not Channel.PARIS:
+                    raise _not_found("source_plan_id", "plan_not_found")
+                if (plan.plan_id == source_key or plan.product_key != source.product_key
+                        or plan.channel_account_key != source.channel_account_key
+                        or plan.source_revision_id != source.source_revision_id):
+                    raise _conflict("publish_recovery_source_binding_changed")
+                source_rows = tuple(_load_submissions_for_plan(conn, source_key))
+                source_listings = tuple(_load_listings_for_plan(conn, source_key))
+                if _fingerprint(source, source_rows, source_listings, ids) != source_fingerprint:
+                    raise _conflict("publish_recovery_source_changed")
+                # A source unit can be recovered only once; durable associations remain
+                # reserved after the child leaves DRAFT so later retries use a new lineage.
+                for rec in conn.execute(
+                    "SELECT recovery_plan_id FROM channel_publish_recoveries WHERE source_plan_id = ?",
+                    (source_key,),
+                ).fetchall():
+                    prior_row = conn.execute(
+                        "SELECT source_submission_ids_json FROM channel_publish_recoveries"
+                        " WHERE recovery_plan_id = ?", (str(rec["recovery_plan_id"]),),
+                    ).fetchone()
+                    prior_ids = set(json.loads(prior_row["source_submission_ids_json"])) if prior_row else set()
+                    if prior_ids.intersection(ids):
+                        raise _conflict("publish_recovery_source_already_associated")
+                    prior = _load_latest_plan_snapshot(conn, str(rec["recovery_plan_id"]))
+                    if prior is not None and prior.status is ListingPlanStatus.DRAFT:
+                        raise _conflict("publish_recovery_active_child_exists")
+                latest_by_listing: dict[str, Submission] = {}
+                for prior_row in source_rows:
+                    if prior_row.payload.payload_schema_version != "paris.publish.v2":
+                        continue
+                    current = latest_by_listing.get(prior_row.listing_key)
+                    if current is None or (prior_row.created_at, prior_row.submission_id) > (current.created_at, current.submission_id):
+                        latest_by_listing[prior_row.listing_key] = prior_row
+                selected_rows = []
+                for submission_id in ids:
+                    row = _load_submission(conn, submission_id)
+                    if (row is None or row.plan_id != source_key or row.channel is not Channel.PARIS
+                            or row.operation is not SubmissionOperation.PUBLISH
+                            or latest_by_listing.get(row.listing_key) != row):
+                        raise _conflict("publish_recovery_source_unit_changed")
+                    listing = _load_listing(conn, row.channel_account_key, row.listing_key)
+                    if (listing is None or listing.created_from_plan_id != source_key
+                            or listing.external_listing_id is not None):
+                        raise _conflict("publish_recovery_source_listing_bound")
+                    jobs = conn.execute(
+                        "SELECT * FROM channel_jobs WHERE submission_id = ? ORDER BY created_at, job_id",
+                        (submission_id,),
+                    ).fetchall()
+                    job_values = tuple(_decode_job_row(item) for item in jobs)
+                    if any(job.status is JobStatus.RUNNING for job in job_values):
+                        raise _conflict("publish_recovery_source_job_running")
+                    if row.status in (SubmissionStatus.SENDING, SubmissionStatus.RECONCILING,
+                                      SubmissionStatus.SUCCEEDED, SubmissionStatus.CANCELED):
+                        raise _conflict("publish_recovery_source_status_changed")
+                    selected_rows.append((row, listing, job_values))
+                now = audit_event.occurred_at
+                changed: list[str] = []
+                for row, _listing, job_values in selected_rows:
+                    for job in job_values:
+                        if job.status is JobStatus.PENDING:
+                            canceled_job = job.cancel(by=actor, at=now)
+                            cursor = conn.execute(
+                                "UPDATE channel_jobs SET status = ?, updated_at = ?, finished_at = ?, note = ?"
+                                " WHERE job_id = ? AND status = ?",
+                                (canceled_job.status.value, encode_datetime(canceled_job.updated_at),
+                                 encode_datetime(canceled_job.finished_at), canceled_job.note,
+                                 job.job_id, JobStatus.PENDING.value),
+                            )
+                            if cursor.rowcount != 1:
+                                raise _conflict("publish_recovery_source_job_raced")
+                    if row.status in (SubmissionStatus.QUEUED, SubmissionStatus.BLOCKED,
+                                      SubmissionStatus.CONFIRMED):
+                        canceled = row.cancel(reason="category_recovery", by=actor, at=now)
+                        SQLiteSubmissionRepository._update_submission_state(conn, canceled)
+                        changed.append(row.submission_id)
+                # Capture the post-cancellation source evidence that confirm must CAS against.
+                source_rows_after = tuple(_load_submissions_for_plan(conn, source_key))
+                source_listings_after = tuple(_load_listings_for_plan(conn, source_key))
+                post_cancel_fingerprint = _fingerprint(source, source_rows_after, source_listings_after, ids)
+                self._plans._insert_plan(conn, plan)
+                conn.execute(
+                    "INSERT INTO channel_publish_recoveries(recovery_plan_id, source_plan_id,"
+                    " source_submission_ids_json, source_fingerprint, owner_actor, idempotency_key, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (plan.plan_id, source_key, json.dumps(ids, separators=(",", ":"),
+                                                        ensure_ascii=False),
+                     post_cancel_fingerprint, actor, key, encode_datetime(now)),
+                )
+                SQLiteAuditEventRepository(self._database).append_locked(conn, audit_event)
+                return True
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def confirm_publish_recovery(
+        self, *, previous_plan: ListingPlan, confirmed_plan: ListingPlan,
+        listings: Sequence[ChannelListing], submissions: Sequence[Submission],
+        jobs: Sequence[Job], recovery_confirmation: Mapping[str, Any],
+        audit_event: object, context: object, write_gate: object,
+    ) -> None:
+        """CAS and persist a recovery publish bundle, linkage, and audit atomically."""
+        from commerce_ops.application.audit import AuditEvent
+        from commerce_ops.application.channel.paris_publish_recovery import _fingerprint, _needs_attestation
+        from commerce_ops.infrastructure.audit.sqlite_repository import SQLiteAuditEventRepository
+
+        if (not isinstance(previous_plan, ListingPlan) or not isinstance(confirmed_plan, ListingPlan)
+                or not isinstance(audit_event, AuditEvent)):
+            raise TypeError("plans and audit event are required")
+        listings, submissions, jobs = tuple(listings), tuple(submissions), tuple(jobs)
+        if (previous_plan.channel is not Channel.PARIS or previous_plan.status is not ListingPlanStatus.DRAFT
+                or confirmed_plan.status is not ListingPlanStatus.CONFIRMED
+                or previous_plan.plan_id != confirmed_plan.plan_id
+                or len(listings) != len(submissions) or len(submissions) != len(jobs)
+                or not isinstance(recovery_confirmation, Mapping)):
+            raise _invalid_state("publish_recovery_confirmation_shape_invalid")
+        if not callable(getattr(write_gate, "require_write_allowed_in_transaction", None)):
+            raise _invalid_state("publish_recovery_write_gate_invalid")
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(context, "channel.publish", conn)
+                association = conn.execute(
+                    "SELECT * FROM channel_publish_recoveries WHERE recovery_plan_id = ?",
+                    (confirmed_plan.plan_id,),
+                ).fetchone()
+                stored = _load_latest_plan_snapshot(conn, confirmed_plan.plan_id)
+                if association is None or stored != previous_plan:
+                    raise _conflict("publish_recovery_plan_state_changed")
+                source_id = str(association["source_plan_id"])
+                selected_ids = tuple(json.loads(association["source_submission_ids_json"]))
+                source = _load_latest_plan_snapshot(conn, source_id)
+                source_rows = tuple(_load_submissions_for_plan(conn, source_id))
+                source_listings = tuple(_load_listings_for_plan(conn, source_id))
+                if (source is None or _fingerprint(source, source_rows, source_listings, selected_ids)
+                        != str(association["source_fingerprint"])
+                        or recovery_confirmation.get("expected_source_fingerprint") != str(association["source_fingerprint"])):
+                    raise _conflict("publish_recovery_source_changed")
+                selected = [_load_submission(conn, item) for item in selected_ids]
+                if any(row is None for row in selected):
+                    raise _conflict("publish_recovery_source_unit_changed")
+                from commerce_ops.application.channel.services import ChannelCommandService, _derive_listing_keys
+                source_derived = _derive_listing_keys(source)
+                valid_source_keys = {key for key, _member in source_derived}
+                if any(row.channel is not source.channel
+                       or row.channel_account_key != source.channel_account_key
+                       or row.source_revision_id != source.source_revision_id
+                       or row.listing_key not in valid_source_keys
+                       for row in selected):
+                    raise _conflict("publish_recovery_source_binding_changed")
+                latest_by_listing: dict[str, Submission] = {}
+                for row in source_rows:
+                    if row.payload.payload_schema_version != "paris.publish.v2":
+                        continue
+                    prior = latest_by_listing.get(row.listing_key)
+                    if prior is None or (row.created_at, row.submission_id) > (prior.created_at, prior.submission_id):
+                        latest_by_listing[row.listing_key] = row
+                for row in selected:
+                    if latest_by_listing.get(row.listing_key) != row:
+                        raise _conflict("publish_recovery_source_unit_changed")
+                    source_listing = _load_listing(conn, row.channel_account_key, row.listing_key)
+                    if (source_listing is None or source_listing.external_listing_id is not None
+                            or source_listing.created_from_plan_id != source_id
+                            or source_listing.channel is not source.channel
+                            or source_listing.channel_account_key != source.channel_account_key
+                            or source_listing.product_key != source.product_key
+                            or source_listing.source_revision_id != source.source_revision_id
+                            or source_listing.listing_mode != source.listing_mode.value):
+                        raise _conflict("publish_recovery_source_listing_bound")
+                    if row.status not in (SubmissionStatus.FAILED, SubmissionStatus.UNKNOWN,
+                                          SubmissionStatus.NEEDS_REVIEW, SubmissionStatus.CANCELED):
+                        raise _conflict("publish_recovery_source_status_changed")
+                    if row.status is SubmissionStatus.CANCELED and row.canceled_reason != "category_recovery":
+                        raise _conflict("publish_recovery_source_status_changed")
+                    active_job = conn.execute(
+                        "SELECT 1 FROM channel_jobs WHERE submission_id = ? AND status IN (?, ?) LIMIT 1",
+                        (row.submission_id, JobStatus.PENDING.value, JobStatus.RUNNING.value),
+                    ).fetchone()
+                    if active_job is not None:
+                        raise _conflict("publish_recovery_source_job_active")
+                unknown = [row for row in selected if _needs_attestation(row)]
+                if unknown and (recovery_confirmation.get("manual_not_found") is not True
+                                or recovery_confirmation.get("duplicate_risk_acknowledged") is not True
+                                or not isinstance(recovery_confirmation.get("reason"), str)
+                                or not recovery_confirmation["reason"].strip()
+                                or not bool(getattr(context, "has_capability", lambda _: False)(Capability.ADMIN))):
+                    raise _conflict("publish_recovery_attestation_required")
+                if tuple(confirmed_plan.hero_version_refs) != tuple(previous_plan.hero_version_refs):
+                    raise _conflict("publish_recovery_media_drift")
+                derived_child = _derive_listing_keys(confirmed_plan)
+                source_derived = _derive_listing_keys(source)
+                selected_source_keys = {row.listing_key for row in selected}
+                expected_members: dict[str, Any] = {}
+                for listing_key, member in source_derived:
+                    if listing_key not in selected_source_keys:
+                        continue
+                    for source_member in source.members if member is None else (member,):
+                        expected_members[source_member.sale_key] = source_member
+                child_members = {member.sale_key: member for member in confirmed_plan.members}
+                if (set(child_members) != set(expected_members)
+                        or any(not ChannelCommandService._recovery_member_preserved(
+                            expected_members[key], child_members[key]) for key in expected_members)):
+                    raise _conflict("publish_recovery_child_member_set_changed")
+                if len(derived_child) != len(listings):
+                    raise _conflict("publish_recovery_child_listing_count_changed")
+                self._plans._assert_plan_mutation_allowed(previous_plan, confirmed_plan)
+                seq_row = conn.execute(
+                    "SELECT MAX(snapshot_seq) FROM listing_plan_snapshots WHERE plan_id = ?",
+                    (confirmed_plan.plan_id,),
+                ).fetchone()
+                self._plans._insert_snapshot(conn, confirmed_plan, snapshot_seq=int(seq_row[0]) + 1)
+                for (derived_key, derived_member), listing, submission, job in zip(
+                    derived_child, listings, submissions, jobs, strict=True
+                ):
+                    if (submission.plan_id != confirmed_plan.plan_id
+                            or submission.resubmits_submission_id not in selected_ids
+                            or submission.listing_key != listing.listing_key
+                            or listing.listing_key != derived_key
+                            or listing.channel is not confirmed_plan.channel
+                            or listing.channel_account_key != confirmed_plan.channel_account_key
+                            or listing.product_key != confirmed_plan.product_key
+                            or listing.source_revision_id != confirmed_plan.source_revision_id
+                            or listing.created_from_plan_id != confirmed_plan.plan_id
+                            or listing.listing_mode != confirmed_plan.listing_mode.value
+                            or job.submission_id != submission.submission_id
+                            or job.status is not JobStatus.PENDING
+                            or submission.status is not SubmissionStatus.QUEUED):
+                        raise _conflict("publish_recovery_child_binding_changed")
+                    _insert_listing_row(conn, listing)
+                    _insert_submission_row(conn, submission)
+                    _insert_job_row(conn, job)
+                conn.execute(
+                    "UPDATE channel_publish_recoveries SET confirmation_json = ?, confirmed_at = ?"
+                    " WHERE recovery_plan_id = ? AND confirmed_at IS NULL",
+                    (_doc_text({**dict(recovery_confirmation),
+                                "unknown_submission_ids": [row.submission_id for row in unknown]}),
+                     encode_datetime(confirmed_plan.confirmed_at),
+                     confirmed_plan.plan_id),
+                )
+                SQLiteAuditEventRepository(self._database).append_locked(conn, audit_event)
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

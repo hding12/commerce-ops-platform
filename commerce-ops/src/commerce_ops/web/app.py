@@ -854,6 +854,7 @@ def create_app(
                 category_recommendation=channel_services.category_recommendation,
                 size_grid_management=channel_services.size_grid_management,
                 external_listing_associations=channel_services.external_listing_associations,
+                publish_recovery=channel_services.publish_recovery,
                 clock=channel_services.clock,
             )
         )

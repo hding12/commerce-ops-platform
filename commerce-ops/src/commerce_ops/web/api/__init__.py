@@ -171,6 +171,8 @@ class ChannelApiServices:
     clock: ChannelClock | None = None
     #: Server-persisted incomplete publishing form recovery; disabled for legacy bundles.
     plan_drafts: object | None = None
+    #: Paris-only recovery of failed unbound publish units; absent in legacy compositions.
+    publish_recovery: object | None = None
 
 
 @dataclass(frozen=True, slots=True)

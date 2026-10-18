@@ -706,6 +706,20 @@ class _PlanActionBody(_StrictBody):
 
     action: Literal["confirm", "cancel"]
     reason: str | None = Field(default=None, max_length=_MAX_REASON)
+    recovery_confirmation: "_RecoveryConfirmationBody | None" = None
+
+
+class _RecoveryConfirmationBody(_StrictBody):
+    expected_source_fingerprint: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    manual_not_found: bool
+    duplicate_risk_acknowledged: bool
+    reason: str | None = Field(default=None, max_length=_MAX_REASON)
+
+
+class _RecoveryDraftBody(_StrictBody):
+    submission_ids: list[Annotated[str, StringConstraints(min_length=1, max_length=200)]] = Field(
+        min_length=1, max_length=_MAX_MEMBERS,
+    )
 
 
 class _MediaActionBody(_StrictBody):
@@ -746,6 +760,7 @@ _OPTIONAL_ATTRIBUTE_TASK_ADAPTER: TypeAdapter[Any] = TypeAdapter(_OptionalAttrib
 _LISTING_COPY_ADAPTER: TypeAdapter[Any] = TypeAdapter(_ListingCopyBody)
 _ATTRIBUTE_EVIDENCE_ADAPTER: TypeAdapter[Any] = TypeAdapter(_AttributeEvidenceBody)
 _PLAN_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_PlanActionBody)
+_RECOVERY_DRAFT_ADAPTER: TypeAdapter[Any] = TypeAdapter(_RecoveryDraftBody)
 _MEDIA_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaActionBody)
 _MEDIA_RETRY_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_MediaRetryActionBody)
 _SUBMISSION_ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(_SubmissionActionBody)
@@ -948,7 +963,7 @@ class ChannelCommandProtocol(Protocol):
 
     def confirm_plan(
         self, context: object, *, plan_id: object, payloads: object,
-        at: object | None = None,
+        at: object | None = None, recovery_confirmation: object | None = None,
     ) -> object:
         """确认并冻结**整组逐 Listing payload**（``ComposedPlanPayloads``）、创建
         持久化 Submission + Job（``channel.publish``；本 Web 面只传整组，绝不把
@@ -1249,6 +1264,21 @@ def _project_plan(plan: Any) -> dict[str, Any]:
     # 计划创建/读取/克隆/确认/取消等全部 Web 投影统一带出第六键。
     public["content"] = plan.content.to_public()
     return public
+
+
+def _project_publish_recovery(recovery: Mapping[str, Any]) -> dict[str, Any]:
+    """Stable public recovery DTO; never serialize repository metadata wholesale."""
+    created_at = recovery.get("created_at")
+    confirmed_at = recovery.get("confirmed_at")
+    return {
+        "recovery_plan_id": recovery.get("recovery_plan_id"),
+        "source_plan_id": recovery.get("source_plan_id"),
+        "source_submission_ids": list(recovery.get("source_submission_ids", ())),
+        "source_fingerprint": recovery.get("source_fingerprint"),
+        "status": recovery.get("status"),
+        "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+        "confirmed_at": confirmed_at.isoformat() if hasattr(confirmed_at, "isoformat") else confirmed_at,
+    }
 
 
 def _project_listing(listing: Any) -> dict[str, Any]:
@@ -2816,6 +2846,7 @@ def _execute_plan_action(
     checks_service: ChannelPlanChecksService,
     payload_composer: PlanPayloadComposer,
     media_service: ChannelMediaPreparationService,
+    publish_recovery: object | None = None,
     *,
     plan_id: str,
     payload: dict[str, Any],
@@ -2848,6 +2879,12 @@ def _execute_plan_action(
     # 时计划保持草稿，错误 ``checks_failed`` 与草稿上的校验行（含「库存不足」等
     # 安全消息）供页面复查展示。
     plan = query_service.get_plan(ctx, plan_id)
+    recovery_confirmation = (
+        body.recovery_confirmation.model_dump(exclude_none=True)
+        if body.recovery_confirmation is not None else None
+    )
+    if publish_recovery is not None:
+        publish_recovery.validate_confirmation(ctx, plan_id, recovery_confirmation)
     _require_media_ready(media_service, plan)
     if plan.status is ListingPlanStatus.DRAFT:
         validation = checks_service.run(plan)
@@ -2868,9 +2905,10 @@ def _execute_plan_action(
     # **不提供隐式兼容转换**——直接稳定拒绝，计划不确认、不创建任何 Submission/Job。
     if not isinstance(payloads, ComposedPlanPayloads):
         raise _invalid_state()
-    result = command_service.confirm_plan(
-        ctx, plan_id=plan_id, payloads=payloads,
-    )
+    confirm_kwargs: dict[str, Any] = {"plan_id": plan_id, "payloads": payloads}
+    if recovery_confirmation is not None:
+        confirm_kwargs["recovery_confirmation"] = recovery_confirmation
+    result = command_service.confirm_plan(ctx, **confirm_kwargs)
     plan_result = getattr(result, "plan", None)
     submissions = getattr(result, "submissions", None)
     jobs = getattr(result, "jobs", None)
@@ -3091,6 +3129,7 @@ def create_channel_router(
     category_recommendation: object | None = None,
     size_grid_management: object | None = None,
     external_listing_associations: object | None = None,
+    publish_recovery: object | None = None,
     clock: object | None = None,
 ) -> APIRouter:
     """构造 S6 渠道运营 JSON API router（显式注入；构造期 fail-closed 校验）。
@@ -3175,6 +3214,12 @@ def create_channel_router(
 
     router = APIRouter(prefix=API_PREFIX)
 
+    if publish_recovery is not None and any(
+        not callable(getattr(publish_recovery, name, None))
+        for name in ("list_units", "create_draft", "preview", "validate_confirmation")
+    ):
+        raise _invalid("publish_recovery", _REASON_DEPENDENCY_INVALID, _MSG_DEPENDENCY_INVALID)
+
     # ------------------------------------------------------- 总览（每账号一次轻量检查）
 
     @router.get(OVERVIEW_PATH, name="channel:overview")
@@ -3257,6 +3302,52 @@ def create_channel_router(
             channel_account_key=_require_account_key(channel_account_key), ctx=ctx,
             association_service=external_listing_associations,
         )
+
+    @router.get("/plans/{source_plan_id}/recovery", name="channel:publish_recovery_units")
+    def channel_publish_recovery_units(
+        source_plan_id: str, ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        if publish_recovery is None:
+            raise ConfigurationError("publish recovery is unavailable", details={"reason": "configuration_error"})
+        source_plan = query_service.get_plan(ctx, source_plan_id)
+        _require_account_row(query_service, ctx, source_plan.channel_account_key)
+        result = publish_recovery.list_units(ctx, source_plan_id)
+        return _json_data(result)
+
+    @router.post("/plans/{source_plan_id}/recovery", name="channel:publish_recovery_create")
+    def channel_publish_recovery_create(
+        source_plan_id: str, payload: dict[str, Any] = Body(...),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        if publish_recovery is None:
+            raise ConfigurationError("publish recovery is unavailable", details={"reason": "configuration_error"})
+        if not isinstance(ctx.idempotency_key, str) or not ctx.idempotency_key:
+            raise _invalid("idempotency_key", _REASON_IDEMPOTENCY_KEY_MISSING, _MSG_KEY_REQUIRED)
+        source_plan = query_service.get_plan(ctx, source_plan_id)
+        _require_account_row(query_service, ctx, source_plan.channel_account_key)
+        body = _parse_body(_RECOVERY_DRAFT_ADAPTER, payload)
+        if not isinstance(body, _RecoveryDraftBody):
+            raise _invalid("payload", _REASON_REQUEST_INVALID, _MSG_PAYLOAD_INVALID)
+        new_plan_id = derive_channel_token(
+            "channel.publish-recovery", actor=ctx.actor, idempotency_key=ctx.idempotency_key,
+        )
+        result = publish_recovery.create_draft(
+            ctx, source_plan_id, body.submission_ids, plan_id=new_plan_id,
+            idempotency_key=ctx.idempotency_key,
+        )
+        return _json_data({"plan": _project_plan(result["plan"]),
+                           "recovery": _project_publish_recovery(result["recovery"]),
+                           "replayed": bool(result.get("replayed"))})
+
+    @router.get("/plans/{plan_id}/recovery-preview", name="channel:publish_recovery_preview")
+    def channel_publish_recovery_preview(
+        plan_id: str, ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        if publish_recovery is None:
+            raise ConfigurationError("publish recovery is unavailable", details={"reason": "configuration_error"})
+        recovery_plan = query_service.get_plan(ctx, plan_id)
+        _require_account_row(query_service, ctx, recovery_plan.channel_account_key)
+        return _json_data(publish_recovery.preview(ctx, plan_id))
 
     @router.get(CATALOG_PUBLICATIONS_PATH, name="channel:catalog_publications")
     def channel_catalog_publications(
@@ -3463,6 +3554,7 @@ def create_channel_router(
         return _execute_plan_action(
             query_service, command_service, checks_service, composer,
             media_service,
+            publish_recovery=publish_recovery,
             plan_id=_require_plan_id(plan_id), payload=payload, ctx=ctx,
         )
 
