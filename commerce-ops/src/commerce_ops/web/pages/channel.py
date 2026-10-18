@@ -194,6 +194,12 @@ def listing_plan_new(request: Request):
     不回显。真实业务数据全部由前端经冻结渠道 API 载入。
     """
     preselect = _safe_preselect(dict(request.query_params))
+    draft_id = request.query_params.get("draft_id", "")
+    if not isinstance(draft_id, str) or not _IDENTITY_TOKEN_RE.fullmatch(draft_id):
+        draft_id = ""
+    draft_key = request.query_params.get("draft_key", "")
+    if not isinstance(draft_key, str) or not _IDENTITY_TOKEN_RE.fullmatch(draft_key):
+        draft_key = ""
     return templates.TemplateResponse(
         request,
         "listing_plan.html",
@@ -201,6 +207,8 @@ def listing_plan_new(request: Request):
             request,
             plan_mode="new",
             plan_id="",
+            draft_id=draft_id,
+            draft_key=draft_key,
             preselect=preselect,
         ),
     )
@@ -213,6 +221,9 @@ def listing_plan_detail(request: Request, plan_id: str):
     页面按 plan_id 恢复服务端计划；草稿可经向导继续编辑，非草稿只读复查。
     """
     _require_safe_token(plan_id)
+    draft_id = request.query_params.get("draft_id", "")
+    if not isinstance(draft_id, str) or not _IDENTITY_TOKEN_RE.fullmatch(draft_id):
+        draft_id = ""
     return templates.TemplateResponse(
         request,
         "listing_plan.html",
@@ -220,6 +231,7 @@ def listing_plan_detail(request: Request, plan_id: str):
             request,
             plan_mode="resume",
             plan_id=plan_id,
+            draft_id=draft_id,
             preselect={},
         ),
     )

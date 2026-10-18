@@ -4448,6 +4448,46 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(version=47, name="create-explicit-channel-media-retries", statements=CHANNEL_MEDIA_RETRY_MIGRATION),
     SchemaMigration(version=48, name="create-optional-attribute-tasks", statements=OPTIONAL_ATTRIBUTE_TASKS_MIGRATION),
     SchemaMigration(version=49, name="create-ads-analytics-history-and-refresh", statements=ADS_ANALYTICS_MIGRATION),
+    SchemaMigration(
+        version=50,
+        name="create-channel-publishing-work-drafts",
+        statements=(
+            """CREATE TABLE channel_plan_drafts (
+                draft_id TEXT PRIMARY KEY NOT NULL CHECK(draft_id <> ''),
+                owner_actor TEXT NOT NULL CHECK(owner_actor <> ''),
+                channel_account_key TEXT NOT NULL REFERENCES channel_accounts(channel_account_key),
+                product_key TEXT NOT NULL REFERENCES sku_product_allocations(product_key),
+                version INTEGER NOT NULL CHECK(version >= 0),
+                status TEXT NOT NULL CHECK(status IN ('draft','linked')),
+                snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json) AND json_type(snapshot_json)='object'),
+                plan_id TEXT REFERENCES listing_plans(plan_id),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK((status='draft' AND plan_id IS NULL) OR (status='linked' AND plan_id IS NOT NULL))
+            ) STRICT""",
+            """CREATE TABLE channel_plan_draft_idempotency (
+                actor TEXT NOT NULL CHECK(actor <> ''),
+                idempotency_key TEXT NOT NULL CHECK(idempotency_key <> ''),
+                request_fingerprint TEXT NOT NULL CHECK(length(request_fingerprint)=64),
+                draft_id TEXT NOT NULL REFERENCES channel_plan_drafts(draft_id),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(actor, idempotency_key)
+            ) STRICT""",
+            "CREATE INDEX channel_plan_drafts_owner_recent ON channel_plan_drafts(owner_actor, updated_at DESC, draft_id)",
+            """CREATE TRIGGER channel_plan_draft_identity_immutable
+            BEFORE UPDATE OF draft_id, owner_actor, channel_account_key, product_key, created_at ON channel_plan_drafts
+            BEGIN SELECT RAISE(ABORT, 'channel plan draft identity is immutable'); END""",
+            """CREATE TRIGGER channel_plan_draft_no_delete
+            BEFORE DELETE ON channel_plan_drafts
+            BEGIN SELECT RAISE(ABORT, 'channel plan drafts are retained'); END""",
+            """CREATE TRIGGER channel_plan_draft_idempotency_no_update
+            BEFORE UPDATE ON channel_plan_draft_idempotency
+            BEGIN SELECT RAISE(ABORT, 'channel plan draft idempotency is immutable'); END""",
+            """CREATE TRIGGER channel_plan_draft_idempotency_no_delete
+            BEFORE DELETE ON channel_plan_draft_idempotency
+            BEGIN SELECT RAISE(ABORT, 'channel plan draft idempotency is immutable'); END""",
+        ),
+    ),
 )
 
 

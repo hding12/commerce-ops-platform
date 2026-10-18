@@ -119,6 +119,7 @@ from commerce_ops.application.channel.media_preparation import (  # noqa: E402
 from commerce_ops.application.channel.media_preparation_service import (  # noqa: E402
     ChannelMediaPreparationService,
 )
+from commerce_ops.application.channel.plan_drafts import ChannelPlanDraftService  # noqa: E402
 from commerce_ops.application.channel.services import (  # noqa: E402
     ChannelCommandService,
     ChannelQueryService,
@@ -160,6 +161,7 @@ from commerce_ops.infrastructure.sqlite import (  # noqa: E402
     SQLiteObservedSnapshotRepository,
 )
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase  # noqa: E402
+from commerce_ops.infrastructure.sqlite.channel_plan_drafts import SQLiteChannelPlanDraftStore  # noqa: E402
 from commerce_ops.infrastructure.sqlite.inventory_repository import (  # noqa: E402
     SQLiteInventoryLedgerRepository,
 )
@@ -587,6 +589,9 @@ class FixtureWriteGate:
                 "operation is not allowed while the system is in maintenance read-only mode",
                 details={"reason": "maintenance_read_only"},
             )
+
+    def require_write_allowed_in_transaction(self, context: ExecutionContext, operation: str, conn: object) -> None:
+        self.require_write_allowed(context, operation)
 
 
 class _MonotonicClock:
@@ -1702,6 +1707,14 @@ class ChannelFixtureComposition:
             category_recommendation=self.category_recommendation,
             media_preparation=self.media_preparation,
             clock=self.clock,
+            plan_drafts=ChannelPlanDraftService(
+                SQLiteChannelPlanDraftStore(self.database), self.gate, query=self.query,
+                current_revision=lambda product_key: {
+                    PRODUCT_ROJAS: REVISION_ROJAS,
+                    PRODUCT_NEGRA: REVISION_NEGRA,
+                }.get(product_key, ""),
+                clock=self.clock,
+            ),
         )
 
     def media_bundle(self) -> MediaApiServices:

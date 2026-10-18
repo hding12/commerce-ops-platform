@@ -259,6 +259,9 @@ export function sanitizePublishRecoverySnapshot(snapshot) {
         editVersion: Number.isInteger(snapshot.listingCopySuggestion.editVersion) ? snapshot.listingCopySuggestion.editVersion : 0 } : null,
     step: Number.isInteger(snapshot.step) ? Math.max(1, Math.min(4, snapshot.step)) : 1,
     modelCleared: snapshot.modelCleared === true,
+    aiTaskIds: snapshot.aiTaskIds && typeof snapshot.aiTaskIds === "object" && !Array.isArray(snapshot.aiTaskIds)
+      ? Object.fromEntries(Object.entries(snapshot.aiTaskIds).filter(([key, value]) =>
+        ["optional_attributes", "listing_copy"].includes(key) && isOpaqueToken(value))) : {},
   };
 }
 
@@ -317,6 +320,9 @@ export const CHANNEL_API = {
   optionalAttributes: () => `/api/v1/channel/ai/optional-attributes`,
   optionalAttributeTasks: () => `/api/v1/channel/ai/optional-attributes/tasks`,
   optionalAttributeTask: (taskId, accountKey) => `/api/v1/channel/ai/optional-attributes/tasks/${encodeURIComponent(taskId)}?channel_account_key=${encodeURIComponent(accountKey)}`,
+  planDrafts: () => `/api/v1/channel/plan-drafts`,
+  planDraft: (draftId) => `/api/v1/channel/plan-drafts/${encodeURIComponent(draftId)}`,
+  planDraftLink: (draftId) => `/api/v1/channel/plan-drafts/${encodeURIComponent(draftId)}/link`,
   listingCopy: () => `/api/v1/channel/ai/listing-copy`,
   attributeEvidencePreview: () => `/api/v1/channel/ai/attribute-evidence-preview`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
@@ -4956,6 +4962,7 @@ async function initPlanPage() {
   const live = document.getElementById("plan-live-status");
   const mode = root.dataset.planMode || "new";
   const planId = root.dataset.planId || "";
+  const workDraftId = root.dataset.workDraftId || "";
   const preselectAccount = root.dataset.preselectAccount || "";
   const preselectProduct = root.dataset.preselectProduct || "";
   if (mode === "resume" && !isOpaqueToken(planId)) { clearLiveStatus(live); return; }
@@ -4973,7 +4980,9 @@ async function initPlanPage() {
 
   //: 页面状态（计划草稿字段只来自用户决定 + 服务端计划视图）
   const state = {
-    mode, planId,
+    mode, planId, workDraftId,
+    workDraftVersion: null,
+    workDraftSnapshot: null,
     planView: null,            // ListingPlan.to_public（服务端权威）
     account: null,             // 账号行（总览）
     accounts: [],
@@ -5067,7 +5076,11 @@ async function initPlanPage() {
     mediaBusy: false,     // prepare 运行中：按钮禁用并明示“正在上传渠道图片”
     recoveryApplying: false,
     localRecoveryRestored: false,
+    workDraftSaving: false,
   };
+  state.workDraftId = root.dataset.workDraftId || "";
+  state.workDraftLinked = false;
+  state.workDraftCreateKey = root.dataset.workDraftKey || "";
 
   let memberSelectionInitialized = false;
   const recoveryActor = readMeta("app-actor").trim();
@@ -5079,6 +5092,11 @@ async function initPlanPage() {
   let recoveryCleared = false;
   let recoveryStaleBlocked = false;
   let recoveryRestoreSettled = false;
+  let workDraftTimer = null;
+  let workDraftPendingSnapshot = null;
+  let workDraftRetry = null;
+  let workDraftFlushPromise = null;
+  let workDraftSaveError = false;
   let optionalAttributePollTimer = null;
   let optionalAttributePollResolve = null;
   const OPTIONAL_ATTRIBUTE_TASK_STORAGE_PREFIX = "commerce-ops:optional-attribute-task:v1:";
@@ -5182,32 +5200,119 @@ async function initPlanPage() {
       description: $("plan-description-input")?.value ?? state.description,
       listingCopySuggestion: state.listingCopy.suggestion, step: state.step,
       modelCleared: state.modelCleared,
+      aiTaskIds: { optional_attributes: state.optionalAi.taskId || "" },
     });
   }
 
+  function workDraftCreateKey() {
+    if (isOpaqueToken(state.workDraftCreateKey)) return state.workDraftCreateKey;
+    throw new Error("当前页面缺少草稿创建凭据，请从“新建计划”重新进入。");
+  }
+
+  function initialWorkDraftSnapshot() {
+    return sanitizePublishRecoverySnapshot({ version: PUBLISH_RECOVERY_VERSION,
+      accountKey: state.targetAccountKey, productKey: state.targetProductKey,
+      revisionId: state.targetRevision || "", step: 1 });
+  }
+
+  async function flushWorkDraft() {
+    if (workDraftFlushPromise) return workDraftFlushPromise;
+    workDraftFlushPromise = (async () => {
+      while (workDraftRetry || workDraftPendingSnapshot) {
+        const retry = workDraftRetry;
+        const snapshot = retry?.snapshot || workDraftPendingSnapshot;
+        if (!retry) workDraftPendingSnapshot = null;
+        state.workDraftSaving = true;
+        try {
+          let payload;
+          if (!state.workDraftId) {
+            const key = workDraftCreateKey();
+            const initialSnapshot = initialWorkDraftSnapshot();
+            payload = await apiFetch(CHANNEL_API.planDrafts(), { method: "POST", idempotency: key,
+              body: { account_key: state.targetAccountKey, product_key: state.targetProductKey, snapshot: initialSnapshot } });
+            if (JSON.stringify(snapshot) !== JSON.stringify(initialSnapshot) && !workDraftPendingSnapshot) {
+              workDraftPendingSnapshot = snapshot;
+            }
+          } else {
+            const operation = retry || { snapshot, expectedVersion: state.workDraftVersion, key: newOpaqueId() };
+            if (!retry) workDraftRetry = operation;
+            payload = await apiFetch(CHANNEL_API.planDraft(state.workDraftId), { method: "PATCH",
+              idempotency: operation.key,
+              body: { expected_version: operation.expectedVersion, snapshot: operation.snapshot } });
+            workDraftRetry = null;
+          }
+          const data = requireObject(payload, "服务端填写草稿");
+          const draft = data.draft;
+          if (!draft || !isOpaqueToken(draft.draft_id) || !Number.isInteger(draft.version)
+              || draft.account_key !== state.targetAccountKey || draft.product_key !== state.targetProductKey) {
+            throw new Error("服务端填写草稿响应与当前发布目标不匹配。");
+          }
+          state.workDraftId = draft.draft_id;
+          state.workDraftVersion = draft.version;
+          state.workDraftSnapshot = draft.snapshot;
+          state.workDraftSaveError = false;
+          state.workDraftLinked = draft.status === "linked";
+          fillText("plan-status", "填写草稿 · 已保存到服务端");
+          fillText("plan-updated", formatDateTime(draft.updated_at));
+          const url = new URL(window.location.href);
+          url.searchParams.delete("draft_key");
+          url.searchParams.set("draft_id", state.workDraftId);
+          history.replaceState(null, "", `${url.pathname}${url.search}`);
+          setRecoveryStatus("填写内容已保存到服务端，可关闭页面后从固定草稿链接继续。", { clearable: false });
+        } catch (err) {
+          if (!workDraftPendingSnapshot) workDraftPendingSnapshot = snapshot;
+          workDraftSaveError = true;
+          const localFallback = saveLocalRecoveryFallback(snapshot);
+          setRecoveryStatus(localFallback
+            ? "服务端草稿尚未保存；填写内容已保留在此浏览器，可继续编辑并重试。"
+            : "服务端草稿尚未保存；当前填写内容仍在页面内，请保持页面打开并重试。", { clearable: false });
+          throw err;
+        } finally {
+          state.workDraftSaving = false;
+        }
+      }
+      return true;
+    })();
+    try { return await workDraftFlushPromise; }
+    finally { workDraftFlushPromise = null; }
+  }
+
+  function queueWorkDraftSave(snapshot = recoverySnapshot()) {
+    if (!recoveryActor || !state.targetAccountKey || !state.targetProductKey || state.confirmed
+        || (state.planView && state.planView.status !== "draft")) return false;
+    workDraftPendingSnapshot = snapshot;
+    if (workDraftTimer) clearTimeout(workDraftTimer);
+    workDraftTimer = setTimeout(() => {
+      workDraftTimer = null;
+      void flushWorkDraft().catch((err) => alertError(alertNode, err instanceof Error ? err.message : "服务端草稿保存失败，请重试。"));
+    }, 500);
+    return true;
+  }
+
+  function saveLocalRecoveryFallback(snapshot) {
+    const safe = sanitizePublishRecoverySnapshot(snapshot);
+    if (!safe || !recoveryActor || !safe.accountKey || !safe.productKey || !safe.revisionId) return false;
+    const key = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: safe.accountKey,
+      productKey: safe.productKey, packagingId: safe.packagingId || "", revisionId: safe.revisionId });
+    const pointer = publishRecoveryTargetKey(recoveryActor, safe.productKey);
+    try {
+      localStorage.setItem(key, JSON.stringify(safe));
+      localStorage.setItem(pointer, JSON.stringify({ version: PUBLISH_RECOVERY_VERSION,
+        accountKey: safe.accountKey, packagingId: safe.packagingId || "", revisionId: safe.revisionId }));
+      recoveryStorageKey = key;
+      recoveryPointerKey = pointer;
+      return true;
+    } catch { return false; }
+  }
+
   function persistPublishRecovery() {
-    if (!publishRecoveryMayPersist({ restoreSettled: recoveryRestoreSettled, mode: state.mode,
-      hasPlan: Boolean(state.planView || state.planId), confirmed: state.confirmed, canWrite: caps.canWrite,
-      productLoaded: state.productLoaded, accountReady: state.accountCheckReady, revisionId: state.targetRevision })
+    if (!recoveryRestoreSettled || !caps.canWrite || !state.productLoaded || !state.accountCheckReady
+        || (state.planView && state.planView.status !== "draft") || state.confirmed
         || state.recoveryApplying || recoveryCleared || recoveryStaleBlocked
         || !recoveryActor || !state.targetAccountKey || !state.targetProductKey) return false;
     const snapshot = recoverySnapshot();
-    const key = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
-      productKey: state.targetProductKey, packagingId: state.packagingId || "", revisionId: state.targetRevision });
-    const pointer = publishRecoveryTargetKey(recoveryActor, state.targetProductKey);
-    if (!key || !pointer) return false;
-    try {
-      localStorage.setItem(key, JSON.stringify(snapshot));
-      localStorage.setItem(pointer, JSON.stringify({ version: PUBLISH_RECOVERY_VERSION,
-        accountKey: state.targetAccountKey, packagingId: state.packagingId || "", revisionId: state.targetRevision }));
-      recoveryStorageKey = key;
-      recoveryPointerKey = pointer;
-      setRecoveryStatus("此浏览器已自动保存未提交的填写内容。", { clearable: true });
-      return true;
-    } catch {
-      setRecoveryStatus("浏览器存储不可用，刷新后无法恢复本次填写内容。", { clearable: false });
-      return false;
-    }
+    saveLocalRecoveryFallback(snapshot);
+    return queueWorkDraftSave(snapshot);
   }
 
   function schedulePublishRecovery(userEdit = false, immediate = false) {
@@ -5241,11 +5346,14 @@ async function initPlanPage() {
   }
 
   async function restorePublishRecovery() {
-    if (state.mode !== "new" || !caps.canWrite || state.planView || state.planId || state.confirmed
+    if ((!state.planView && state.mode !== "new") || !caps.canWrite
+        || (state.planView && state.planView.status !== "draft") || state.confirmed
         || !recoveryActor || !state.productLoaded || !state.accountCheckReady || !state.targetAccountKey
         || !state.targetProductKey) return false;
+    const serverSnapshot = state.workDraftSnapshot;
     const pointerKey = publishRecoveryTargetKey(recoveryActor, state.targetProductKey);
-    const pointer = readRecoveryTarget(state.targetProductKey);
+    const pointer = serverSnapshot ? { accountKey: state.targetAccountKey, packagingId: serverSnapshot.packagingId || "",
+      revisionId: serverSnapshot.revisionId || "" } : readRecoveryTarget(state.targetProductKey);
     if (!pointer || pointer.accountKey !== state.targetAccountKey) return false;
     if (pointer.revisionId !== state.targetRevision) {
       recoveryStaleBlocked = true;
@@ -5255,15 +5363,18 @@ async function initPlanPage() {
       setRecoveryStatus("商品版本已变化，旧浏览器草稿已保留但未恢复。请重新核对当前商品内容。", { clearable: true });
       return false;
     }
-    const key = publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
+    const key = state.workDraftId || publishRecoveryStorageKey({ actor: recoveryActor, accountKey: state.targetAccountKey,
       productKey: state.targetProductKey, packagingId: pointer.packagingId || "", revisionId: pointer.revisionId });
     if (!key || recoveryAttemptedFor === key) return false;
     recoveryAttemptedFor = key;
     let saved;
     try {
-      const raw = localStorage.getItem(key);
-      if (!raw) return false;
-      saved = sanitizePublishRecoverySnapshot(JSON.parse(raw));
+      if (serverSnapshot) saved = sanitizePublishRecoverySnapshot(serverSnapshot);
+      else {
+        const raw = localStorage.getItem(key);
+        if (!raw) return false;
+        saved = sanitizePublishRecoverySnapshot(JSON.parse(raw));
+      }
     } catch {
       setRecoveryStatus("浏览器本地草稿损坏，未恢复任何内容。", { clearable: true });
       recoveryStorageKey = key; recoveryPointerKey = pointerKey;
@@ -5384,7 +5495,16 @@ async function initPlanPage() {
       // 恢复应用的是已保存的视图，不是一次用户导航。类目/AI/文案请求若仍在收尾，
       // 普通 gotoStep 会因 busy guard 静默返回，导致 state.step 已恢复但页面仍显示第 1 步。
       gotoStep(state.step, { restoring: true });
-      setRecoveryStatus("已从此浏览器恢复未提交的填写内容；权限、商品与类目资料已重新读取。", { clearable: true });
+      state.optionalAi.taskId = saved.aiTaskIds?.optional_attributes || "";
+      if (state.optionalAi.taskId) {
+        state.optionalAi.status = "pending";
+        state.optionalAi.attempted = true;
+        state.optionalAi.autoAttemptContext = optionalAiContext();
+        void restoreServerOptionalTaskStatus(state.optionalAi.taskId, state.targetRevision);
+      }
+      setRecoveryStatus(serverSnapshot
+        ? "已从服务端恢复未发布填写内容；权限、商品与类目资料已重新读取。"
+        : "已从此浏览器恢复未提交的填写内容；权限、商品与类目资料已重新读取。", { clearable: !serverSnapshot });
       return true;
     } catch {
       setRecoveryStatus("浏览器本地草稿无法应用到当前资料，未恢复未验证字段。", { clearable: true });
@@ -5395,6 +5515,69 @@ async function initPlanPage() {
         eligibilityCategoryId: state.parisPricing.eligibilityCategoryId,
         eligibleChannelIds: state.parisPricing.eligibleChannelIds })) schedulePublishRecovery(true);
     }
+  }
+
+  async function restoreServerOptionalTaskStatus(taskId, revisionId) {
+    if (!isOpaqueToken(taskId) || !state.targetAccountKey) return false;
+    const expectedCategory = state.category?.category_id || "";
+    const expectedHero = state.heroRef || "";
+    const delays = [0, 1000, 2000, 3000, 5000, 8000];
+    try {
+      for (const delay of delays) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (revisionId !== state.targetRevision || expectedCategory !== (state.category?.category_id || "")
+            || expectedHero !== (state.heroRef || "")) return false;
+        const payload = await apiFetch(CHANNEL_API.optionalAttributeTask(taskId, state.targetAccountKey));
+        const status = requireObject(payload, "属性辅助任务状态");
+        if (status.task_id !== taskId || status.source_revision_id !== revisionId) return false;
+        state.optionalAi.taskId = taskId;
+        if (["running", "pending"].includes(status.status)) {
+          state.optionalAi.status = "pending";
+          state.optionalAi.error = "已恢复服务端属性辅助任务，正在查询进度；不会重复提交分析。";
+          if (state.step === 2) paintCategoryAttributes($("category-attributes"));
+          continue;
+        }
+        if (status.status === "succeeded" && status.result && typeof status.result === "object") {
+          const data = status.result;
+          const merged = mergeOptionalAttributes({ schema: state.categorySchema,
+            existing: state.attributes, sources: state.attributeSources,
+            suggestions: data.attributes || data.optional_attributes || {},
+            defaultedAttributes: data.defaulted_attributes });
+          state.attributes = merged.values;
+          state.attributeSources = merged.sources;
+          applyPackagingAttributeValues();
+          state.optionalAi.variantAttributes = data.variant_attributes && typeof data.variant_attributes === "object"
+            ? data.variant_attributes : {};
+          state.optionalAi.unfilledVariant = data.unfilled_variant_attributes && typeof data.unfilled_variant_attributes === "object"
+            ? data.unfilled_variant_attributes : {};
+          state.optionalAi.defaultedVariantAttributes = data.defaulted_variant_attributes
+            && typeof data.defaulted_variant_attributes === "object" ? data.defaulted_variant_attributes : {};
+          const variantMerge = applyVariantAiSuggestions();
+          const reviewRequiredAttributes = Array.isArray(data.review_required_attributes)
+            ? [...new Set(data.review_required_attributes.filter((id) => state.categorySchema.some((attr) => attr.attribute_id === id)))] : [];
+          const reviewRequiredVariantAttributes = data.review_required_variant_attributes
+            && typeof data.review_required_variant_attributes === "object" ? data.review_required_variant_attributes : {};
+          state.optionalAi = { ...state.optionalAi, status: "success", taskId, taskTerminal: true,
+            attempted: true, error: "已恢复任务结果；人工填写值保持不变。", filled: merged.filled.length,
+            filledVariant: variantMerge.applied.length, reviewRequiredAttributes, reviewRequiredVariantAttributes,
+            promptRevision: typeof data.prompt_revision === "string" ? data.prompt_revision : "" };
+          if (state.step === 2) paintCategoryAttributes($("category-attributes"));
+          schedulePublishRecovery(true);
+          return true;
+        }
+        if (["failed", "interrupted"].includes(status.status)) {
+          state.optionalAi.status = "error";
+          state.optionalAi.taskTerminal = true;
+          state.optionalAi.error = "已恢复的属性辅助任务已结束；不会自动重新运行。";
+          if (state.step === 2) paintCategoryAttributes($("category-attributes"));
+          return true;
+        }
+      }
+      if (state.optionalAi.taskId === taskId) state.optionalAi.error = "任务仍在处理中；稍后再次打开页面可继续查询。";
+      if (state.step === 2) paintCategoryAttributes($("category-attributes"));
+      return true;
+    } catch { /* Keep the persisted task id and never start a duplicate task. */ }
+    return false;
   }
 
   async function restorePublishRecoverySettled() {
@@ -9631,17 +9814,27 @@ async function initPlanPage() {
     const body = planDraftBody(raw);
     let plan;
     if (state.planId && isOpaqueToken(state.planId)) {
+      if (state.workDraftId) {
+        if (workDraftTimer) { clearTimeout(workDraftTimer); workDraftTimer = null; }
+        workDraftPendingSnapshot = recoverySnapshot();
+        await flushWorkDraft();
+      }
       const payload = await apiFetch(CHANNEL_API.plan(state.planId), { method: "PATCH", body });
       const data = requireObject(payload, "计划保存");
       state.planView = data.plan || null;
       plan = data.plan;
     } else {
+      if (workDraftTimer) { clearTimeout(workDraftTimer); workDraftTimer = null; }
+      workDraftPendingSnapshot = recoverySnapshot();
+      await flushWorkDraft();
       const serializedBody = JSON.stringify(body);
       if (state.sizeGuidanceCreateKey && state.sizeGuidancePendingBody && serializedBody !== state.sizeGuidancePendingBody) {
         throw new Error("新草稿创建结果尚待核对；请先用完全相同的内容恢复请求，确认草稿后再编辑。");
       }
       const payload = await apiFetch(CHANNEL_API.plans(), { method: "POST", body,
-        idempotency: serializedBody === state.sizeGuidancePendingBody ? state.sizeGuidanceCreateKey : undefined });
+        idempotency: state.workDraftId
+          ? `draft-plan-${state.workDraftId}`
+          : (serializedBody === state.sizeGuidancePendingBody ? state.sizeGuidanceCreateKey : undefined) });
       const data = requireObject(payload, "计划创建");
       state.planView = data.plan || null;
       if (state.planView && isOpaqueToken(state.planView.plan_id)) {
@@ -9649,6 +9842,21 @@ async function initPlanPage() {
       }
       plan = state.planView;
       clearSizeGuidanceRecovery(body);
+    }
+    if (plan && plan.plan_id && state.workDraftId && Number.isInteger(state.workDraftVersion)) {
+      if (!state.workDraftLinked) {
+        const linked = requireObject(await apiFetch(CHANNEL_API.planDraftLink(state.workDraftId), {
+          method: "POST", body: { expected_version: state.workDraftVersion, plan_id: plan.plan_id },
+          idempotency: `draft-link-${state.workDraftId}`,
+        }), "服务端填写草稿关联").draft;
+        if (!linked || linked.status !== "linked" || linked.plan_id !== plan.plan_id) {
+          throw new Error("正式发布计划已创建，但填写草稿关联尚未确认；请重试保存以恢复同一计划。");
+        }
+        state.workDraftVersion = linked.version;
+        state.workDraftSnapshot = linked.snapshot;
+        state.workDraftLinked = true;
+      }
+      history.replaceState(null, "", `/channel/plans/${encodeURIComponent(plan.plan_id)}?draft_id=${encodeURIComponent(state.workDraftId)}`);
     }
     // The application persists canonical packaging labels in plan.content. Reflect
     // that exact returned text in the editor and review before the user confirms;
@@ -10118,7 +10326,8 @@ async function initPlanPage() {
         paintChecks();
         setNotice(`草稿已保存：${plan.plan_id}（${planStatusZh(plan.status)}）`, "editor");
         if (state.planId && isOpaqueToken(state.planId)) {
-          history.replaceState(null, "", `/channel/plans/${encodeURIComponent(state.planId)}`);
+          const suffix = state.workDraftId ? `?draft_id=${encodeURIComponent(state.workDraftId)}` : "";
+          history.replaceState(null, "", `/channel/plans/${encodeURIComponent(state.planId)}${suffix}`);
         }
       }
     } catch (err) {
@@ -11024,6 +11233,7 @@ async function initPlanPage() {
         if (!currentTask) throw Object.assign(new Error("浏览器会话存储不可用，任务进度无法安全恢复。"), { taskPending: true });
         state.optionalAi.taskId = currentTask.task_id;
         state.optionalAi.taskStorageKey = currentTask.key;
+        schedulePublishRecovery(true);
         syncAttributeAnalysisBusy();
       }
       const delays = [500, 1000, 2000, 4000, 8000, 12000];
@@ -13131,6 +13341,23 @@ async function initPlanPage() {
       return;
     }
     fromPlanView(plan);
+    if (state.workDraftId && plan.status === "draft") {
+      try {
+        const draftPayload = await apiFetch(CHANNEL_API.planDraft(state.workDraftId));
+        const linkedDraft = requireObject(draftPayload, "服务端填写草稿").draft;
+        if (!linkedDraft || linkedDraft.status !== "linked" || linkedDraft.plan_id !== plan.plan_id
+            || linkedDraft.account_key !== plan.channel_account_key || linkedDraft.product_key !== plan.product_key) {
+          throw new Error("填写草稿与当前计划不匹配，未恢复未保存内容。");
+        }
+        if (linkedDraft.editable !== true) { caps.canWrite = false; caps.canPublish = false; }
+        state.workDraftVersion = linkedDraft.version;
+        state.workDraftSnapshot = linkedDraft.snapshot;
+        state.workDraftLinked = true;
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : "服务端填写草稿读取失败。", "editor");
+        state.workDraftId = "";
+      }
+    }
     if (plan.channel === "paris") void loadParisPricingOptions(plan.channel_account_key,
       state.parisClassification?.category_id || "");
     renderPlanIdentity(plan);
@@ -13159,6 +13386,11 @@ async function initPlanPage() {
     }
     wizard.hidden = false;
     state.accounts = [];
+    state.targetAccountKey = plan.channel_account_key;
+    state.targetProductKey = plan.product_key;
+    state.targetRevision = plan.source_revision_id;
+    state.accountCheckReady = false;
+    state.productLoaded = false;
     populateAccountSelectFromPlan(plan);
     populateProductSelect([{ product_key: plan.product_key }]);
     $("plan-product-select").value = plan.product_key;
@@ -13166,6 +13398,25 @@ async function initPlanPage() {
     $("plan-product-select").disabled = true;
     const hint = $("step-1-target");
     hint.textContent = `目标已锁定：${channelZh(plan.channel)} 账号 ${plan.channel_account_key} · 商品 ${plan.product_key} · 来源 Revision ${plan.source_revision_id}`;
+    try {
+      const accountsPayload = requireObject(await apiFetch(CHANNEL_API.accounts()), "账号列表");
+      state.accounts = Array.isArray(accountsPayload.accounts) ? accountsPayload.accounts : [];
+      state.targetAccount = state.accounts.find((item) => item.channel_account_key === plan.channel_account_key) || null;
+      if (!state.targetAccount || state.targetAccount.channel !== plan.channel || state.targetAccount.status !== "enabled") {
+        throw new Error("计划账号当前不可用，未恢复可编辑上下文。");
+      }
+      const checkPayload = requireObject(await apiFetch(CHANNEL_API.accountCheck(plan.channel_account_key)), "账号检查");
+      const check = checkPayload.account?.check;
+      if (!check || check.ok !== true || (plan.channel === "mercado_libre"
+          && !["legacy", "user_product"].includes(check.publishing_model))) {
+        throw new Error("渠道账号检查未通过，未恢复可编辑上下文。");
+      }
+      state.targetAccount = { ...state.targetAccount, check };
+      state.accountCheckReady = true;
+    } catch (err) {
+      state.accountCheckReady = false;
+      setNotice(err instanceof Error ? err.message : "渠道账号检查失败；填写内容不会自动保存。", "editor");
+    }
     // 载入媒体上下文以渲染可编辑内容（失败不阻断读取草稿已保存字段）
     const publishContextRequest = apiFetch(CHANNEL_API.publishContext(plan.product_key, plan.channel_account_key))
       .then((p) => requireObject(p, "已发布资料"))
@@ -13176,6 +13427,8 @@ async function initPlanPage() {
         apiFetch(MEDIA_API.heroVersions(plan.product_key)).then((p) => requireHeroVersions(p)),
       ]);
       state.workspace = ws;
+      state.productLoaded = true;
+      if (typeof ws.revision_id === "string" && ws.revision_id) state.targetRevision = ws.revision_id;
       state.heroes = heroes;
       try {
         state.packagings = await loadPackagings(plan.product_key);
@@ -13209,6 +13462,7 @@ async function initPlanPage() {
       preselectFromDraft();
       await loadParisMeasurements(plan.product_key, state.targetRevision);
     } catch (err) {
+      state.productLoaded = false;
       // 媒体上下文不可用：仍允许以已保存草稿字段复查/保存
       state.options = [];
       paintMembersTable();
@@ -13246,6 +13500,10 @@ async function initPlanPage() {
         : `尺码表行 ID 待填写：已定位到「发布内容」底部的「变体属性（每 SKU 值）」；请补齐 ${gridRowProblems.length} 个 SKU。`, "editor");
     } else {
       gotoStep(4);
+    }
+    if (state.workDraftSnapshot && caps.canWrite) {
+      recoveryRestoreSettled = true;
+      await restorePublishRecoverySettled();
     }
   }
 
@@ -13360,6 +13618,12 @@ async function initPlanPage() {
     fillText("plan-status", "草稿 · 尚未保存");
     fillText("plan-updated", "—");
     wizard.hidden = false;
+    if (!state.workDraftId && !isOpaqueToken(state.workDraftCreateKey)) {
+      state.workDraftCreateKey = newOpaqueId();
+      const url = new URL(window.location.href);
+      url.searchParams.set("draft_key", state.workDraftCreateKey);
+      history.replaceState(null, "", `${url.pathname}${url.search}`);
+    }
     updateModeLockUI();
     // Packaging cards render before the asynchronous account list resolves, so
     // bind their selector before the user can choose one.
@@ -13381,8 +13645,38 @@ async function initPlanPage() {
       alertError(alertNode, (err && err.message) || "账号列表加载失败");
       return;
     }
+    let serverDraft = null;
+    if (state.workDraftId) {
+      try {
+        const response = await apiFetch(CHANNEL_API.planDraft(state.workDraftId));
+        serverDraft = requireObject(response, "服务端填写草稿").draft;
+        if (!serverDraft || serverDraft.draft_id !== state.workDraftId
+            || !isOpaqueToken(serverDraft.account_key) || !isOpaqueToken(serverDraft.product_key)) {
+          throw new Error("服务端填写草稿身份无效。");
+        }
+        if (serverDraft.status === "linked" && isOpaqueToken(serverDraft.plan_id)) {
+          window.location.replace(`/channel/plans/${encodeURIComponent(serverDraft.plan_id)}?draft_id=${encodeURIComponent(serverDraft.draft_id)}`);
+          return;
+        }
+        if (serverDraft.status !== "draft") throw new Error("服务端填写草稿状态无法恢复。");
+        if (serverDraft.editable !== true) {
+          caps.canWrite = false;
+          caps.canPublish = false;
+        }
+        state.workDraftVersion = serverDraft.version;
+        state.workDraftSnapshot = serverDraft.snapshot;
+        fillText("plan-status", "填写草稿 · 已保存到服务端");
+        fillText("plan-updated", formatDateTime(serverDraft.updated_at));
+        state.targetProductKey = serverDraft.product_key;
+      } catch (err) {
+        alertError(alertNode, err instanceof Error ? err.message : "服务端填写草稿读取失败。");
+        return;
+      }
+    }
     if (!caps.canWrite) {
-      setNotice("当前为只读角色：不能创建或编辑上架计划。", "editor");
+      setNotice(serverDraft && serverDraft.editable === false
+        ? "此填写草稿由其他用户创建；你可以查看，但不能修改或保存。"
+        : "当前为只读角色：不能创建或编辑上架计划。", "editor");
       wizard.hidden = true;
       readonlyReview.hidden = false;
       const host = $("plan-review-content");
@@ -13460,15 +13754,19 @@ async function initPlanPage() {
       } finally { button.disabled = false; }
     });
     // 预选（从账号页进入）：触发一次 change 完成目标载入
-    if (preselectAccount && isOpaqueToken(preselectAccount)
-        && state.accounts.some((a) => a.channel_account_key === preselectAccount)) {
-      accountSelect.value = preselectAccount;
-      await loadSelectedAccount(preselectAccount);
-    } else if (preselectProduct && isOpaqueToken(preselectProduct)) {
+    const desiredAccount = serverDraft?.account_key || preselectAccount;
+    const desiredProduct = serverDraft?.product_key || preselectProduct;
+    if (desiredAccount && isOpaqueToken(desiredAccount)
+        && state.accounts.some((a) => a.channel_account_key === desiredAccount)) {
+      if (desiredProduct) state.targetProductKey = desiredProduct;
+      accountSelect.value = desiredAccount;
+      await loadSelectedAccount(desiredAccount);
+    } else if (desiredProduct && isOpaqueToken(desiredProduct)) {
       // 入库直达场景：只有一个启用账号时连账号也自动带入；多个账号只保留
       // 一次账号选择，选中后同样自动锁定商品上下文。
-      const savedTarget = readRecoveryTarget(preselectProduct);
-      const savedAccount = savedTarget && state.accounts.find((a) => a.channel_account_key === savedTarget.accountKey);
+      const savedTarget = readRecoveryTarget(desiredProduct);
+      const savedAccount = (serverDraft && state.accounts.find((a) => a.channel_account_key === serverDraft.account_key))
+        || (savedTarget && state.accounts.find((a) => a.channel_account_key === savedTarget.accountKey));
       const enabled = state.accounts.filter((a) => a.status === "enabled");
       const account = savedAccount || (enabled.length === 1 ? enabled[0] : null);
       if (account) {

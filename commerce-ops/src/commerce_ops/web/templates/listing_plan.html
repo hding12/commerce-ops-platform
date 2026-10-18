@@ -16,6 +16,8 @@
 
   <div id="listing-plan" class="channel-page" data-channel-page="plan"
        data-plan-mode="{{ plan_mode }}" data-plan-id="{{ plan_id }}"
+       data-work-draft-id="{{ draft_id | default('', true) }}"
+       data-work-draft-key="{{ draft_key | default('', true) }}"
        data-preselect-account="{{ preselect.get('channel_account_key', '') }}"
        data-preselect-product="{{ preselect.get('product_key', '') }}">
 
@@ -468,6 +470,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=paris-size-footer-auto-apply-20261018-r1"></script>
+  <script type="module" src="/static/js/channel.js?v=plan-draft-recovery-20261019-r1"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

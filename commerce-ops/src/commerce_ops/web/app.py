@@ -857,6 +857,9 @@ def create_app(
                 clock=channel_services.clock,
             )
         )
+        if channel_services.plan_drafts is not None:
+            from .api.channel_plan_drafts import create_channel_plan_draft_router
+            app.include_router(create_channel_plan_draft_router(channel_services.plan_drafts))
         if channel_services.external_listing_associations is not None:
             from .api.external_listing_association import attach_external_listing_associations
             attach_external_listing_associations(app, channel_services.external_listing_associations)

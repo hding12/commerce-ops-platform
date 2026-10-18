@@ -769,7 +769,9 @@ def build_channel_api_services(
             ChannelQueryService,
         )
         from commerce_ops.application.channel.external_listing_association import ExternalListingAssociationService
+        from commerce_ops.application.channel.plan_drafts import ChannelPlanDraftService
         from commerce_ops.infrastructure.sqlite.external_listing_association import SQLiteExternalListingAssociationRepository
+        from commerce_ops.infrastructure.sqlite.channel_plan_drafts import SQLiteChannelPlanDraftStore
         from commerce_ops.adapters.channel.production_validation import MercadoProductionPayloadValidator
         from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
         from commerce_ops.adapters.product_core.fixed_bundle_labels import (
@@ -980,6 +982,14 @@ def build_channel_api_services(
             id_factory=lambda: "assoc-" + uuid4().hex,
         )
 
+        plan_drafts = ChannelPlanDraftService(
+            store=SQLiteChannelPlanDraftStore(runtime.database),
+            write_gate=runtime.maintenance_gate,
+            query=query,
+            current_revision=current_product_revision,
+            clock=resolved_clock,
+        )
+
         # ---- 组装 bundle 并逐字段窄校验（web.api.channel Router 词表） ------
         bundle = ChannelApiServices(
             query=query,
@@ -998,6 +1008,7 @@ def build_channel_api_services(
             size_grid_management=size_grid_management,
             size_grid_guidance=size_grid_guidance,
             clock=resolved_clock,
+            plan_drafts=plan_drafts,
         )
     except Exception as exc:  # noqa: BLE001 - 依赖结构违约统一 fail-closed
         from commerce_ops.application.contracts.errors import (

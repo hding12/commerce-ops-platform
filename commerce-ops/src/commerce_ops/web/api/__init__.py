@@ -169,6 +169,8 @@ class ChannelApiServices:
     #: 发布页按已确认商品事实生成可人工确认的尺码表建议（只读；缺省时端点不挂载）。
     size_grid_guidance: object | None = None
     clock: ChannelClock | None = None
+    #: Server-persisted incomplete publishing form recovery; disabled for legacy bundles.
+    plan_drafts: object | None = None
 
 
 @dataclass(frozen=True, slots=True)
