@@ -17,7 +17,7 @@
   <main class="page-shell">
     <div class="breadcrumbs" id="breadcrumbs" aria-label="当前位置"></div>
     <section class="page-heading">
-      <div><p class="eyebrow" id="scope-eyebrow">广告表现</p><h1 id="page-title">广告表现</h1><p class="subheading" id="page-subtitle"></p></div>
+      <div class="heading-identity"><div class="hidden" id="scope-image"></div><div><p class="eyebrow" id="scope-eyebrow">广告表现</p><h1 id="page-title">广告表现</h1><p class="subheading" id="page-subtitle"></p></div></div>
       <div class="heading-actions">
         <button class="button" id="sync-open" type="button">数据与同步</button>
         <button class="button" id="refresh" type="button"><span class="refresh-icon" aria-hidden="true">↻</span>刷新数据</button>
@@ -33,7 +33,7 @@
       <div class="filter-group period-group">
         <label class="control-label" for="range-select">统计区间</label>
         <select id="range-select" class="select-control"><option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option><option value="custom" disabled>自定义日期 · 原型未实现</option></select>
-        <span class="toolbar-note">截至昨日</span>
+        <span class="toolbar-note">演示截至 10/17</span>
       </div>
       <label class="switch-line" title="仅影响核心指标卡片；趋势图展示当前区间"><input id="compare-toggle" type="checkbox"><span class="switch" aria-hidden="true"></span><span>指标卡对比上一周期</span></label>
       <div class="timezone-note"><span class="timezone-icon" aria-hidden="true">◷</span>站点时区 America/Santiago</div>
@@ -50,6 +50,7 @@
       <div class="preset-row" role="group" aria-label="指标预设"><button class="preset active" data-preset="efficiency">投入产出</button><button class="preset" data-preset="traffic">流量转化</button><button class="preset" data-preset="competition">曝光竞争</button></div>
       <div class="metric-picker" id="metric-picker" aria-label="选择图表指标"></div>
       <div class="chart-grid" id="chart-grid"></div>
+      <div class="chart-inspector" id="chart-inspector" aria-live="polite">悬停或聚焦图中数据点，查看同日指标与平滑范围。</div>
       <div class="chart-footer"><span id="chart-footnote"></span><button class="text-button" id="daily-toggle" type="button" aria-expanded="false">查看每日明细</button></div>
       <div class="daily-table-wrap hidden" id="daily-wrap"></div>
     </section>
