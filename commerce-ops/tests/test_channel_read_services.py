@@ -1374,6 +1374,7 @@ def test_paris_pricing_category_read_requires_matching_category_and_explicit_eli
     docs["get_pricing_options"].update({
         "category_id": category_id,
         "eligible_channel_ids": ["channel-test"],
+        "eligibility_source": "category_config",
     })
 
     result = service.pricing_options(account, category_id)
@@ -1382,6 +1383,8 @@ def test_paris_pricing_category_read_requires_matching_category_and_explicit_eli
     assert result.eligible_channel_ids == ("channel-test",)
     assert adapter.calls[0][1] == (account, category_id)
     assert result.to_public()["eligible_channel_ids"] == ["channel-test"]
+    assert result.eligibility_source == "category_config"
+    assert result.to_public()["eligibility_source"] == "category_config"
 
     docs["get_pricing_options"]["category_id"] = "different-leaf"
     with pytest.raises(InvalidStateError):
@@ -1472,8 +1475,10 @@ def test_paris_pricing_api_passes_optional_category_and_rejects_identity_drift()
             return SimpleNamespace(
                 category_id=self.result_category,
                 eligible_channel_ids=self.eligible,
+                eligibility_source="category_config",
                 to_public=lambda: {"category_id": self.result_category,
-                                  "eligible_channel_ids": list(self.eligible)},
+                                  "eligible_channel_ids": list(self.eligible),
+                                  "eligibility_source": "category_config"},
             )
 
     ctx = ExecutionContext(actor="viewer", source=Source.WEB,
@@ -1482,6 +1487,7 @@ def test_paris_pricing_api_passes_optional_category_and_rejects_identity_drift()
         query, Catalog(), channel_account_key="paris-test", category_id="leaf-test", ctx=ctx,
     )
     assert json.loads(response.body)["data"]["eligible_channel_ids"] == ["channel-test"]
+    assert json.loads(response.body)["data"]["eligibility_source"] == "category_config"
     assert calls == [(account, "leaf-test")]
     with pytest.raises(NotFoundError):
         _execute_paris_pricing_options(

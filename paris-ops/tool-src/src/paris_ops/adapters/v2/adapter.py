@@ -932,17 +932,101 @@ class ParisV2Adapter:
             value_max_length=item.get("value_max_length"),
         )
 
+    def _category_eligible_channel_ids(self, category_id: str) -> tuple[tuple[str, ...], str]:
+        """Read and verify the Seller Center category channel config and directory."""
+        category_id = clean_identity_token(category_id, field="category_id")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", category_id):
+            raise InvalidArgumentError("invalid category id")
+        bff = self.session.bff
+        if bff is None:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility could not be verified", code="category_channel_eligibility_unavailable")
+        category_get = getattr(bff, "get_category_sale_channels", None)
+        channels_get = getattr(bff, "get_channels", None)
+        if not callable(category_get) or not callable(channels_get):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility could not be verified", code="category_channel_eligibility_unavailable")
+
+        config = self._call(
+            lambda: category_get(category_id), method="GET",
+            path=f"/api/categories/category-sale-channel/{category_id}",
+        )
+        fallback = False
+        if not config.ok:
+            data = config.data
+            expected_message = f'No hay configuración para la categoría "{category_id}".'
+            fallback = (
+                config.status_code == 404
+                and isinstance(data, dict)
+                and data.get("message") == expected_message
+                and data.get("error") == "Not Found"
+                and type(data.get("statusCode")) is int
+                and data.get("statusCode") == 404
+            )
+            if not fallback:
+                if config.status_code == 404:
+                    raise _raise_channel(
+                        kind=ChannelFailureKind.LISTING,
+                        message="Paris category channel eligibility could not be verified (unexpected HTTP 404)",
+                        code="category_channel_eligibility_unavailable",
+                        details={"http_status": 404},
+                    )
+                self._channel_failure(config, not_found_allowed=False)
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility could not be verified", code="category_channel_eligibility_unavailable")
+
+        directory = self._call(
+            channels_get, method="GET", path="/api/channels/",
+        )
+        self._channel_failure(directory, not_found_allowed=False)
+        data = directory.data
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list) or not results:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
+        channel_ids: set[str] = set()
+        marketplace_ids: list[str] = []
+        for item in results:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("name"), str):
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
+            try:
+                channel_id = clean_identity_token(item["id"], field="channel_id")
+                channel_name = clean_identity_token(item["name"], field="channel_name")
+            except (TypeError, ValueError) as exc:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory") from exc
+            if channel_id in channel_ids:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris official channel directory is invalid", code="invalid_channel_directory")
+            channel_ids.add(channel_id)
+            if channel_name == "Marketplace":
+                marketplace_ids.append(channel_id)
+
+        if fallback:
+            if len(marketplace_ids) != 1:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris default Marketplace channel could not be identified", code="invalid_default_channel")
+            return (marketplace_ids[0],), "official_default_paris"
+
+        body = config.data
+        if not isinstance(body, dict) or body.get("categoryId") != category_id:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response did not match the requested category", code="invalid_category_channel_eligibility")
+        raw_ids = body.get("channelIds")
+        if not isinstance(raw_ids, list):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response is invalid", code="invalid_category_channel_eligibility")
+        parsed_ids: list[str] = []
+        for value in raw_ids:
+            if not isinstance(value, str):
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response is invalid", code="invalid_category_channel_eligibility")
+            try:
+                parsed_id = clean_identity_token(value, field="eligible_channel_id")
+            except (TypeError, ValueError) as exc:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response is invalid", code="invalid_category_channel_eligibility") from exc
+            if parsed_id in parsed_ids or parsed_id not in channel_ids:
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris category channel eligibility response contains an unknown or duplicate channel", code="invalid_category_channel_eligibility")
+            parsed_ids.append(parsed_id)
+        return tuple(parsed_ids), "category_config"
+
     def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ParisPricingOptionsResult:
         """Read the official store-price and price-type choices used by new Paris plans."""
         self._guard_identity(account)
+        eligibility: tuple[str, ...] | None = None
+        eligibility_source: str | None = None
         if category_id is not None:
-            # Category eligibility must come from the verified Seller Center source;
-            # the public pricing endpoints below only describe price identities.
-            raise _raise_channel(
-                kind=ChannelFailureKind.LISTING,
-                message="Paris category channel eligibility could not be verified",
-                code="category_channel_eligibility_unavailable",
-            )
+            eligibility, eligibility_source = self._category_eligible_channel_ids(category_id)
         stores_result = self._call(lambda: self._public().get_store_prices(), method="GET", path="/v2/store-prices")
         self._channel_failure(stores_result, not_found_allowed=False)
         prices_result = self._call(lambda: self._public().get_price_types(), method="GET", path="/v2/price-types")
@@ -970,7 +1054,7 @@ class ParisV2Adapter:
                 result.append(ParisPricingOption(id=item["id"], name=item["name"], **channel_fields))
             return tuple(result)
         try:
-            return ParisPricingOptionsResult(stores=parse_options(store_data), price_types=parse_options(price_data["results"]), retrieved_at=utc_now())
+            return ParisPricingOptionsResult(stores=parse_options(store_data), price_types=parse_options(price_data["results"]), retrieved_at=utc_now(), category_id=category_id, eligible_channel_ids=eligibility, eligibility_source=eligibility_source)
         except (TypeError, ValueError) as exc:
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_category_tree"], code="invalid_pricing_options") from exc
 

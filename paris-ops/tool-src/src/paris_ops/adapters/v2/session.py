@@ -82,6 +82,12 @@ class BffClient(Protocol):
     def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
         """GET /api/products/search — seller-center 商品搜索（只读）。"""
 
+    def get_category_sale_channels(self, category_id: str) -> ApiResult:
+        """GET category-specific sale-channel eligibility (read-only)."""
+
+    def get_channels(self) -> ApiResult:
+        """GET the official Seller Center channel directory (read-only)."""
+
     def upload_temp_media(self, image_data: bytes, filename: str = "image.jpg") -> ApiResult:
         """POST /api/medias/upload-temp — 单文件临时媒体上传（补图链前先传图）。
 

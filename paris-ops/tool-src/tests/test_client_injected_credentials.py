@@ -500,6 +500,38 @@ def test_pim_headers_constructed_with_injected_apikey():
     assert headers["sellerid"] == FAKE_SELLER
 
 
+def test_pim_category_sale_channel_and_channel_directory_reads_use_named_safe_gets():
+    transport = RecordingTransport(data={"results": []})
+    client = PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=FAKE_PIM_KEY, seller_id=FAKE_SELLER)
+    client.set_token(FAKE_TOKEN)
+    client._http = transport
+
+    category = client.get_category_sale_channels("cat-123")
+    channels = client.get_channels()
+
+    assert category.ok and channels.ok
+    assert [(call["method"], call["path"]) for call in transport.calls] == [
+        ("GET", "/api/categories/category-sale-channel/cat-123"),
+        ("GET", "/api/channels/"),
+    ]
+    for call in transport.calls:
+        assert call["headers"]["apikey"] == FAKE_PIM_KEY
+        assert call["headers"]["Authorization"] == f"Bearer {FAKE_TOKEN}"
+    assert "apikey" not in {key.lower() for key in category.request_info.get("headers", {})}
+    assert "authorization" not in {key.lower() for key in channels.request_info.get("headers", {})}
+
+
+def test_pim_category_sale_channel_rejects_path_injection_before_request():
+    transport = RecordingTransport()
+    client = PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=FAKE_PIM_KEY, seller_id=FAKE_SELLER)
+    client.set_token(FAKE_TOKEN)
+    client._http = transport
+
+    with pytest.raises(ValueError):
+        client.get_category_sale_channels("cat-123/../../channels")
+    assert transport.calls == []
+
+
 def test_pim_unauthenticated_error_has_no_key():
     """未 set_token 时 _headers 抛出的错误不包含 apikey 值。"""
     client = PimBffClient(base_url=FAKE_BFF_BASE_URL, api_key=FAKE_PIM_KEY)

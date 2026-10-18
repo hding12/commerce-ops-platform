@@ -233,6 +233,12 @@ class FakeBff:
     def search_products(self, params: dict[str, str] | None = None) -> ApiResult:
         return self._answer("search_products", params)
 
+    def get_category_sale_channels(self, category_id: str) -> ApiResult:
+        return self._answer("get_category_sale_channels", category_id)
+
+    def get_channels(self) -> ApiResult:
+        return self._answer("get_channels")
+
 
 # ── 领域对象 builders（脱敏合成值） ──────────────────────────────────────
 
@@ -795,6 +801,113 @@ def test_pricing_options_reads_official_top_array_and_results_shapes():
         "channel_name": "Easy", "channel_url": "https://example.invalid/easy",
     }]
     assert result.to_public()["price_types"] == [{"id": "price-type-1", "name": "Normal"}]
+    assert "category_id" not in result.to_public()
+    assert "eligible_channel_ids" not in result.to_public()
+    assert "eligibility_source" not in result.to_public()
+
+
+@pytest.mark.parametrize("channel_ids", [
+    ["channel-paris"], ["channel-paris", "channel-easy"], [],
+])
+def test_category_pricing_options_reads_verified_channel_ids(channel_ids):
+    public = FakePublic()
+    public.enqueue("get_store_prices", _ok([{"id": "store-paris", "name": "Paris", "channel": {"id": "channel-paris", "name": "Marketplace"}}]))
+    public.enqueue("get_price_types", _ok({"results": [{"id": "type-base", "name": "Normal"}]}))
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _ok({"categoryId": "leaf-1", "channelIds": channel_ids}))
+    bff.enqueue("get_channels", _ok({"results": [
+        {"id": "channel-paris", "name": "Marketplace", "url": "https://example.invalid/paris"},
+        {"id": "channel-easy", "name": "Easy", "url": "https://example.invalid/easy"},
+    ]}))
+
+    result = make_adapter(public, bff).get_pricing_options(make_account(), "leaf-1")
+
+    assert result.category_id == "leaf-1"
+    assert result.eligible_channel_ids == tuple(channel_ids)
+    assert result.eligibility_source == "category_config"
+    assert result.to_public()["eligibility_source"] == "category_config"
+
+
+def test_category_pricing_options_typed_not_configured_404_defaults_to_exact_marketplace():
+    category_id = "leaf-1"
+    public = FakePublic()
+    public.enqueue("get_store_prices", _ok([]))
+    public.enqueue("get_price_types", _ok({"results": []}))
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _http(404, {
+        "message": f'No hay configuración para la categoría "{category_id}".',
+        "error": "Not Found", "statusCode": 404,
+    }))
+    bff.enqueue("get_channels", _ok({"results": [
+        {"id": "channel-paris", "name": "Marketplace"},
+        {"id": "channel-easy", "name": "Easy"},
+    ]}))
+
+    result = make_adapter(public, bff).get_pricing_options(make_account(), category_id)
+
+    assert result.eligible_channel_ids == ("channel-paris",)
+    assert result.eligibility_source == "official_default_paris"
+
+
+@pytest.mark.parametrize("status,data", [
+    (404, {"message": "ordinary missing", "error": "Not Found", "statusCode": 404}),
+    (401, {}), (403, {}), (429, {}), (500, {}),
+])
+def test_category_pricing_options_rejects_non_typed_404_and_http_failures(status, data):
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _http(status, data))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+    assert bff.calls_named("get_channels") == []
+    if status in (401, 403):
+        assert excinfo.value.kind is ChannelFailureKind.AUTHENTICATION
+    elif status == 404:
+        assert excinfo.value.code == "category_channel_eligibility_unavailable"
+    elif status == 429:
+        assert excinfo.value.kind is ChannelFailureKind.RATE_LIMIT
+    elif status >= 500:
+        assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+
+
+def test_category_pricing_options_fails_closed_when_bff_or_directory_is_unavailable():
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(FakePublic()).get_pricing_options(make_account(), "leaf-1")
+    assert excinfo.value.code == "category_channel_eligibility_unavailable"
+
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _ok({"categoryId": "leaf-1", "channelIds": []}))
+    bff.enqueue("get_channels", _http(503))
+    with pytest.raises(ParisChannelFailure) as excinfo:
+        make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+    assert excinfo.value.kind is ChannelFailureKind.CHANNEL_UNAVAILABLE
+
+
+@pytest.mark.parametrize("config,directory", [
+    ({"categoryId": "other-leaf", "channelIds": ["channel-paris"]}, [{"id": "channel-paris", "name": "Marketplace"}]),
+    ({"categoryId": "leaf-1"}, [{"id": "channel-paris", "name": "Marketplace"}]),
+    ({"categoryId": "leaf-1", "channelIds": ["channel-unknown"]}, [{"id": "channel-paris", "name": "Marketplace"}]),
+    ({"categoryId": "leaf-1", "channelIds": ["channel-paris", "channel-paris"]}, [{"id": "channel-paris", "name": "Marketplace"}]),
+])
+def test_category_pricing_options_rejects_malformed_or_unmapped_configuration(config, directory):
+    bff = FakeBff()
+    bff.enqueue("get_category_sale_channels", _ok(config))
+    bff.enqueue("get_channels", _ok({"results": directory}))
+    with pytest.raises(ParisChannelFailure):
+        make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
+
+
+def test_category_pricing_options_default_rejects_missing_or_ambiguous_marketplace():
+    for results in ([{"id": "channel-easy", "name": "Easy"}], [
+        {"id": "one", "name": "Marketplace"}, {"id": "two", "name": "Marketplace"},
+    ]):
+        bff = FakeBff()
+        bff.enqueue("get_category_sale_channels", _http(404, {
+            "message": 'No hay configuración para la categoría "leaf-1".',
+            "error": "Not Found", "statusCode": 404,
+        }))
+        bff.enqueue("get_channels", _ok({"results": results}))
+        with pytest.raises(ParisChannelFailure):
+            make_adapter(FakePublic(), bff).get_pricing_options(make_account(), "leaf-1")
 
 
 def test_get_attribute_schema_empty_blocks_confirm():
@@ -916,6 +1029,7 @@ def test_preflight_uses_category_eligible_channel_ids_for_each_selected_store(el
             price_types=(ParisPricingOption(id="type-base", name="Normal"),),
             category_id=category_id,
             eligible_channel_ids=eligible,
+            eligibility_source="category_config",
         )
 
     adapter.get_pricing_options = pricing_options
@@ -958,6 +1072,7 @@ def test_preflight_rejects_category_eligibility_identity_mismatch_and_missing_ch
         price_types=(ParisPricingOption(id="type-base", name="Normal"),),
         category_id="wrong-leaf",
         eligible_channel_ids=("channel-easy",),
+        eligibility_source="category_config",
     )
     plan = make_plan()
     content = replace(
@@ -989,6 +1104,7 @@ def test_preflight_surfaces_store_with_missing_channel_mapping_as_eligibility_fa
         price_types=(ParisPricingOption(id="type-base", name="Normal"),),
         category_id=category_id,
         eligible_channel_ids=("channel-easy",),
+        eligibility_source="category_config",
     )
     plan = make_plan()
     content = replace(

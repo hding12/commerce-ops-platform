@@ -232,6 +232,7 @@ def _rebuild_paris_pricing_options_result(doc: Mapping[str, Any]) -> ParisPricin
         retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
         category_id=doc.get("category_id"),
         eligible_channel_ids=doc.get("eligible_channel_ids"),
+        eligibility_source=doc.get("eligibility_source"),
     )
 
 

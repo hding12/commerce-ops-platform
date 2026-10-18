@@ -280,10 +280,15 @@ class ParisPricingOptionsResult:
     retrieved_at: datetime | None = None
     category_id: str | None = None
     eligible_channel_ids: tuple[str, ...] | None = None
+    eligibility_source: str | None = None
 
     def __post_init__(self) -> None:
         if (self.category_id is None) != (self.eligible_channel_ids is None):
             raise _invalid("eligible_channel_ids", "incomplete_category_result", "category eligibility fields must be present together")
+        if self.category_id is None and self.eligibility_source is not None:
+            raise _invalid("eligibility_source", "unexpected_source", "eligibility source requires category eligibility")
+        if self.category_id is not None and self.eligibility_source not in {"category_config", "official_default_paris"}:
+            raise _invalid("eligibility_source", "invalid_source", "unknown category eligibility source")
         for field_name in ("stores", "price_types"):
             values = getattr(self, field_name)
             if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
@@ -304,6 +309,8 @@ class ParisPricingOptionsResult:
             if len(set(cleaned)) != len(cleaned):
                 raise _invalid("eligible_channel_ids", "duplicate_id", "eligible_channel_ids must be unique")
             object.__setattr__(self, "eligible_channel_ids", cleaned)
+        if self.eligibility_source is not None and self.eligibility_source not in {"category_config", "official_default_paris"}:
+            raise _invalid("eligibility_source", "invalid_source", "unknown category eligibility source")
         object.__setattr__(self, "retrieved_at", ensure_aware_datetime(self.retrieved_at, field="retrieved_at") if self.retrieved_at is not None else utc_now())
 
     def to_public(self) -> dict[str, Any]:
@@ -312,6 +319,8 @@ class ParisPricingOptionsResult:
             result["category_id"] = self.category_id
         if self.eligible_channel_ids is not None:
             result["eligible_channel_ids"] = list(self.eligible_channel_ids)
+        if self.eligibility_source is not None:
+            result["eligibility_source"] = self.eligibility_source
         return result
 
 

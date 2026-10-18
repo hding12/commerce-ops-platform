@@ -14,6 +14,7 @@ Headers required:
 - brand: mkp
 """
 
+import re
 from typing import Any, Optional
 
 from paris_ops.clients.http import ApiResult, HttpClient
@@ -211,6 +212,21 @@ class PimBffClient:
             f"/api/products/search{qs}",
             headers=self._headers(),
         )
+        return self._scrub_result(result)
+
+    def get_category_sale_channels(self, category_id: str) -> ApiResult:
+        """GET the Seller Center category sale-channel configuration (read-only)."""
+        if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", category_id):
+            raise ValueError("PimBffClient: invalid category id")
+        result = self.http.get(
+            f"/api/categories/category-sale-channel/{category_id}",
+            headers=self._headers(),
+        )
+        return self._scrub_result(result)
+
+    def get_channels(self) -> ApiResult:
+        """GET the official Seller Center channel directory (read-only)."""
+        result = self.http.get("/api/channels/", headers=self._headers())
         return self._scrub_result(result)
 
     def get_product_search_by_sku(
