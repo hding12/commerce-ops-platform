@@ -203,7 +203,7 @@ def test_listing_copy_browser_ui_has_distinct_status_and_preview_controls() -> N
     assert '"应用 AI 草稿"' in source
     assert '"来源：AI 草稿 · 请核对后保存。"' in source
     assert 'plan-copy-status' in template and 'role="status"' in template
-    assert '/static/js/channel.js?v=publish-recovery-20261018' in template
+    assert '/static/js/channel.js?v=paris-measurement-description-20261018' in template
     assert "正在根据商品事实、类目和所选 SKU 生成文案" in source
     assert "listing-copy-spinner" in source
     assert "本页不通过 VLM" not in template

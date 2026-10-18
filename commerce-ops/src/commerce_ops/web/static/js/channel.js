@@ -661,6 +661,83 @@ export function parisProductSchemaWithoutMappedDescription(schema, descriptionAt
     !descriptionAttributeId || attr?.attribute_id !== descriptionAttributeId);
 }
 
+const PARIS_MEASUREMENT_TYPES = Object.freeze({
+  body: "Medidas corporales", garment: "Medidas de la prenda", flat: "Medidas en plano",
+});
+
+/** Format only explicit, revision-matched measurements for selected active SKUs. */
+export function parisMeasurementGuide(data, revisionId, selected = [], options = []) {
+  if (!data || data.revision_id !== revisionId || !Array.isArray(data.records)
+      || !Array.isArray(selected) || !Array.isArray(options)) return "";
+  const selectedSkus = new Set(selected.map((item) => item?.internal_sku).filter(Boolean));
+  const active = new Map(options.filter((item) => item?.active !== false && item?.internal_sku)
+    .map((item) => [item.internal_sku, item]));
+  const facts = new Map();
+  for (const record of data.records) {
+    if (typeof record?.size_label !== "string" || !record.size_label.trim()
+        || !PARIS_MEASUREMENT_TYPES[record.measurement_type] || !Array.isArray(record.values)) continue;
+    const matched = (Array.isArray(record.sku_refs) ? record.sku_refs : [])
+      .filter((sku) => selectedSkus.has(sku) && active.has(sku));
+    if (!matched.length) continue;
+    const values = record.values.filter((value) => typeof value?.label_es === "string" && value.label_es.trim()
+      && typeof value.minimum === "string" && typeof value.maximum === "string"
+      && typeof value.unit === "string").map((value) =>
+      `${value.label_es.trim()}: ${value.minimum === value.maximum ? value.minimum : `${value.minimum}–${value.maximum}`} ${value.unit}`);
+    const row = values.length ? values.join("; ") : "";
+    const bySize = new Map();
+    for (const sku of matched) {
+      const option = active.get(sku);
+      const dimensions = option?.dimensions && typeof option.dimensions === "object" ? option.dimensions : {};
+      const localOneSize = Object.entries(dimensions).some(([name, value]) =>
+        /^(size|talla)$/i.test(name) && /^(one[_ -]?size|talla\s+única|única|unica)$/i.test(String(value || "").trim()));
+      const label = record.size_label.trim().replace(/^Talla\s+/i, "");
+      const size = localOneSize || /^one[_ -]?size$/i.test(label) || /^única$/i.test(label)
+        ? "única" : label;
+      const group = bySize.get(size) || [];
+      group.push({dimensions});
+      bySize.set(size, group);
+    }
+    for (const [size, skuRows] of bySize) {
+      const key = `${size}\u0000${record.measurement_type}\u0000${row}`;
+      const variants = new Set(facts.get(key)?.variants || []);
+      for (const {dimensions} of skuRows) {
+        const variant = Object.entries(dimensions).filter(([name, value]) =>
+          !/^(size|talla)$/i.test(name) && value != null && String(value).trim())
+          .map(([, value]) => String(value).trim()).join(" / ");
+        if (variant) variants.add(variant);
+      }
+      facts.set(key, {size, type: PARIS_MEASUREMENT_TYPES[record.measurement_type], row,
+        variants, hasMeasures: values.length > 0});
+    }
+  }
+  if (!facts.size) return "";
+  const rowsPerSizeType = new Map();
+  for (const fact of facts.values()) {
+    const key = `${fact.size}\u0000${fact.type}`;
+    rowsPerSizeType.set(key, (rowsPerSizeType.get(key) || 0) + 1);
+  }
+  const rows = [...facts.values()].map((fact) => {
+    const variant = rowsPerSizeType.get(`${fact.size}\u0000${fact.type}`) > 1 && fact.variants.size
+      ? ` (${[...fact.variants].sort().join(", ")})` : "";
+    return `Talla ${fact.size}${variant}${fact.hasMeasures ? ` — ${fact.type}: ${fact.row}` : ""}`;
+  }).sort((a, b) => a.localeCompare(b, "es"));
+  return `---\nGuía de tallas\n${rows.join("\n")}`;
+}
+
+/** Remove one trailing guide from a saved/editable description, keeping its base text. */
+export function parisDescriptionBase(description, generatedGuide = "") {
+  const text = typeof description === "string" ? description.trimEnd() : "";
+  if (!generatedGuide) return text;
+  if (text === generatedGuide) return "";
+  if (text.endsWith(`\n\n${generatedGuide}`)) return text.slice(0, -(generatedGuide.length + 2)).trimEnd();
+  return text;
+}
+
+export function appendParisMeasurementGuide(description, generatedGuide) {
+  const base = parisDescriptionBase(description, generatedGuide);
+  return generatedGuide ? `${base}${base ? "\n\n" : ""}${generatedGuide}` : base;
+}
+
 /** Paris official domains can be very large (for example, thousands of brands).
  * Return only a small, label-backed window for an accessible local search picker. */
 export function searchParisAttributeValues(attr, query = "", limit = 25) {
@@ -4924,6 +5001,10 @@ async function initPlanPage() {
     historicalPrefill: null,
     productDraftBaseline: null,
     workspace: null,           // S4 media-workspace
+    parisMeasurements: null,
+    parisMeasurementsStatus: "idle",
+    parisMeasurementsError: "",
+    parisMeasurementGuide: "",
     heroes: [],                // S4 hero-versions
     packagings: [],             // 当前商品的活动销售包装配置
     packagingId: null,
@@ -5319,7 +5400,13 @@ async function initPlanPage() {
   async function restorePublishRecoverySettled() {
     recoveryRestoreSettled = false;
     try { return await restorePublishRecovery(); }
-    finally { recoveryRestoreSettled = true; }
+    finally {
+      recoveryRestoreSettled = true;
+      applyParisMeasurementDescription();
+      if (isParisTarget() && state.parisMeasurementsStatus === "error") {
+        setNotice(`Paris 尺码测量读取失败：${state.parisMeasurementsError}。请刷新商品资料后再保存或确认。`, "editor");
+      }
+    }
   }
 
   async function recoverRevisionDrift() {
@@ -5383,6 +5470,8 @@ async function initPlanPage() {
       state.variationAttributeCache = null;
       state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
         attempted: false, error: "", autoAttemptContext: "" };
+      await loadParisMeasurements(productKey, state.targetRevision);
+      if (state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
       state.localRecoveryRestored = false;
       state.contentEditVersion += 1;
       fillText("plan-revision", state.targetRevision);
@@ -5418,6 +5507,7 @@ async function initPlanPage() {
   let accountSelectionRequest = 0;
   let productSelectionRequest = 0;
   let productFactsSelectionRequest = 0;
+  let parisMeasurementRequest = 0;
   let publishingContextRequest = 0;
   let publishContextLoadRequest = 0;
   const categorySchemaLoads = new Map();
@@ -5436,6 +5526,69 @@ async function initPlanPage() {
   let categoryRecommendationRequest = 0;
   let categorySuggestionRequest = 0;
   const $ = (id) => document.getElementById(id);
+
+  async function loadParisMeasurements(productKey, revisionId) {
+    const requestId = ++parisMeasurementRequest;
+    const accountKey = state.targetAccountKey;
+    state.parisMeasurements = null;
+    state.parisMeasurementsError = "";
+    state.parisMeasurementsStatus = isParisTarget() ? "loading" : "idle";
+    paintSteps();
+    if (!isParisTarget()) {
+      const input = $("plan-description-input");
+      const base = parisDescriptionBase(input ? input.value : state.description, state.parisMeasurementGuide);
+      state.parisMeasurementGuide = "";
+      state.description = base;
+      if (input) input.value = base;
+      return true;
+    }
+    try {
+      const payload = requireObject(await apiFetch(`/api/v1/products/${encodeURIComponent(productKey)}/size-measurements`), "商品尺码测量");
+      if (requestId !== parisMeasurementRequest || state.targetProductKey !== productKey
+          || state.targetAccountKey !== accountKey || state.targetRevision !== revisionId) return false;
+      if (payload.revision_id !== revisionId || !Array.isArray(payload.records)) {
+        throw new Error("商品尺码测量与当前商品 Revision 不一致");
+      }
+      if (payload.records.length > 128 || payload.records.some((record) => !record
+          || typeof record.size_label !== "string" || !record.size_label.trim()
+          || !PARIS_MEASUREMENT_TYPES[record.measurement_type] || !Array.isArray(record.sku_refs)
+          || !Array.isArray(record.values) || record.values.some((value) => !value
+            || typeof value.label_es !== "string" || !value.label_es.trim()
+            || typeof value.minimum !== "string" || typeof value.maximum !== "string"
+            || !["cm", "mm", "in"].includes(value.unit)))) {
+        throw new Error("商品尺码测量格式无效");
+      }
+      state.parisMeasurements = payload;
+      state.parisMeasurementsStatus = "ready";
+      applyParisMeasurementDescription();
+      paintSteps();
+      return true;
+    } catch (error) {
+      if (requestId !== parisMeasurementRequest || state.targetProductKey !== productKey
+          || state.targetAccountKey !== accountKey || state.targetRevision !== revisionId) return false;
+      state.parisMeasurementsStatus = "error";
+      state.parisMeasurementsError = error?.message || "商品尺码测量读取失败";
+      setNotice(`Paris 尺码测量读取失败：${state.parisMeasurementsError}。请刷新商品资料后再保存或确认。`, "editor");
+      paintSteps();
+      return false;
+    }
+  }
+
+  function applyParisMeasurementDescription() {
+    if (!isParisTarget()) return;
+    const input = $("plan-description-input");
+    const current = input ? input.value : state.description;
+    const guide = parisMeasurementGuide(state.parisMeasurements, state.targetRevision, state.selected, state.options);
+    const base = parisDescriptionBase(current, state.parisMeasurementGuide || guide);
+    state.parisMeasurementGuide = guide;
+    const description = appendParisMeasurementGuide(base, guide);
+    state.description = description;
+    if (input) input.value = description;
+  }
+
+  function parisMeasurementsReady() {
+    return !isParisTarget() || state.parisMeasurementsStatus === "ready";
+  }
 
   function isParisTarget() {
     return (state.targetAccount && state.targetAccount.channel === "paris")
@@ -6592,7 +6745,8 @@ async function initPlanPage() {
   }
 
   function isFirstStepReadPending() {
-    return Boolean(state.accountCheckLoading || state.productLoading || state.publishContextLoading);
+    return Boolean(state.accountCheckLoading || state.productLoading || state.publishContextLoading
+      || (isParisTarget() && state.parisMeasurementsStatus === "loading"));
   }
 
   const parisAutoCategoryAttempts = new Set();
@@ -6934,6 +7088,7 @@ async function initPlanPage() {
     if (canReplace(descriptionInput, "description")) {
       descriptionInput.value = description.text; state.description = description.text; appliedDescription = description.text;
     }
+    applyParisMeasurementDescription();
     if (!state.category && !state.planView && content.category_id) {
       await selectCategory({ category_id: content.category_id, name: content.category_id });
       if (!isCurrent()) return;
@@ -7446,6 +7601,9 @@ async function initPlanPage() {
     }
     state.targetAccount = state.accounts.find((a) => a.channel_account_key === accountKey) || null;
     state.targetAccountKey = accountKey;
+    if (state.productLoaded && state.targetProductKey && state.targetRevision) {
+      void loadParisMeasurements(state.targetProductKey, state.targetRevision);
+    }
     syncCategorySearchControls();
     if (state.targetAccount?.channel === "paris") void loadParisPricingOptions(accountKey);
     fillText("plan-account-label", state.targetAccount?.display_name || accountKey);
@@ -7757,6 +7915,10 @@ async function initPlanPage() {
     state.workspace = null;
     state.options = [];
     state.targetRevision = "";
+    state.parisMeasurements = null;
+    state.parisMeasurementsStatus = "idle";
+    state.parisMeasurementsError = "";
+    state.parisMeasurementGuide = "";
     syncCategorySearchControls();
     invalidateOptionalAi();
     // 换商品 = 商品事实改变：清理全部商品级属性状态（自动+人工）与标题/描述草稿，
@@ -7820,6 +7982,8 @@ async function initPlanPage() {
       paintProductPreview(catalogItem, ws);
       paintPublishedContext();
       autoFillProductDraft(catalogItem, ws, { force: true });
+      await loadParisMeasurements(productKey, state.targetRevision);
+      if (factsRequestId !== productFactsSelectionRequest || state.targetProductKey !== productKey) return false;
       paintContent();
       paintSteps();
       // Schema 已载入时按新商品事实重新映射商品级属性（人工值已在换商品时清理）。
@@ -8038,6 +8202,7 @@ async function initPlanPage() {
     description.value = suggestion.description;
     state.title = suggestion.title;
     state.description = suggestion.description;
+    applyParisMeasurementDescription();
     state.contentEditVersion++;
     state.listingCopy.suggestion = null;
     state.listingCopy.applied = true;
@@ -8776,6 +8941,7 @@ async function initPlanPage() {
       state.heroRef = "";
       state.title = ($("plan-title-input").value || "").trim() || state.title;
       state.description = ($("plan-description-input").value || "").trim() || state.description;
+      applyParisMeasurementDescription();
       invalidateStaleListingCopy();
       return;
     }
@@ -8806,6 +8972,7 @@ async function initPlanPage() {
     state.heroRef = $("plan-hero-select").value || state.heroRef;
     state.title = ($("plan-title-input").value || "").trim() || state.title;
     state.description = ($("plan-description-input").value || "").trim() || state.description;
+    applyParisMeasurementDescription();
     // 成员集合可能已变化：同步清理不再有效的每 SKU 变体值（成员变化/收集前调用）。
     reconcileVariationState();
     rememberSizeSelection();
@@ -9819,6 +9986,10 @@ async function initPlanPage() {
 
   async function runConfirm() {
     if (state.inFlight) return;
+    if (!parisMeasurementsReady()) {
+      setNotice("Paris 尺码测量尚未成功读取或 Revision 不匹配；请刷新商品资料后再确认。", "editor");
+      return;
+    }
     state.inFlight = true;
     setControlsBusy(true);
     setNotice("");
@@ -9927,6 +10098,10 @@ async function initPlanPage() {
 
   async function runSaveDraft() {
     if (state.inFlight) return;
+    if (!parisMeasurementsReady()) {
+      setNotice("Paris 尺码测量尚未成功读取或 Revision 不匹配；请刷新商品资料后再保存。", "editor");
+      return;
+    }
     state.inFlight = true;
     setControlsBusy(true);
     setNotice("");
@@ -13031,6 +13206,7 @@ async function initPlanPage() {
       }
       paintContent();
       preselectFromDraft();
+      await loadParisMeasurements(plan.product_key, state.targetRevision);
     } catch (err) {
       // 媒体上下文不可用：仍允许以已保存草稿字段复查/保存
       state.options = [];

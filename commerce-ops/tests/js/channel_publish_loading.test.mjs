@@ -568,16 +568,34 @@ test("first-step reads expose a loading gate only while a request is active", ()
   const start = source.indexOf("  function isFirstStepReadPending()");
   const end = source.indexOf("\n  function gotoStep(", start);
   assert.ok(start >= 0 && end > start, "could not locate isFirstStepReadPending");
-  const pending = new Function("state", `${source.slice(start, end)}; return isFirstStepReadPending;`);
+  const pending = new Function("state", "isParisTarget", `${source.slice(start, end)}; return isFirstStepReadPending;`);
   const state = { accountCheckLoading: false, productLoading: false, publishContextLoading: false };
-  assert.equal(pending(state)(), false);
+  assert.equal(pending(state, () => false)(), false);
   state.productLoading = true;
-  assert.equal(pending(state)(), true);
+  assert.equal(pending(state, () => false)(), true);
   state.productLoading = false;
   state.publishContextLoading = true;
-  assert.equal(pending(state)(), true);
+  assert.equal(pending(state, () => false)(), true);
   state.publishContextLoading = false;
-  assert.equal(pending(state)(), false);
+  assert.equal(pending(state, () => false)(), false);
+  state.parisMeasurementsStatus = "loading";
+  assert.equal(pending(state, () => true)(), true);
+});
+
+test("local publish recovery reapplies Paris measurement text after restoring saved description", async () => {
+  const start = source.indexOf("  async function restorePublishRecoverySettled() {");
+  const end = source.indexOf("\n  async function recoverRevisionDrift()", start);
+  assert.ok(start >= 0 && end > start, "could not locate settled local recovery wrapper");
+  let applied = 0, notice = "";
+  const restore = new Function("restorePublishRecovery", "applyParisMeasurementDescription", "isParisTarget",
+    "state", "setNotice", `let recoveryRestoreSettled = false; ${source.slice(start, end)}; return {
+      restore: restorePublishRecoverySettled, get settled() { return recoveryRestoreSettled; },
+    };`)(async () => true, () => { applied++; }, () => true,
+      { parisMeasurementsStatus: "error", parisMeasurementsError: "synthetic failure" }, (message) => { notice = message; });
+  assert.equal(await restore.restore(), true);
+  assert.equal(restore.settled, true);
+  assert.equal(applied, 1);
+  assert.match(notice, /尺码测量读取失败/);
 });
 
 test("attribute evidence failure releases wizard navigation when busy state clears", () => {
