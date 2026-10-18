@@ -209,6 +209,45 @@ class AdsAnalyticsService:
                 "coverage": {"expected_days": expected_days, "available_days": len(available_dates)},
                 "sync": run, "changes": changes}
 
+    def diagnose_segment(self, context: ExecutionContext, account_key: str,
+                         date_from: str, date_to: str) -> dict[str, Any]:
+        """Perform an Admin CLI-only, read-only collector probe without persistence."""
+        if (not isinstance(context, ExecutionContext) or context.source is not Source.CLI
+                or context.actor.startswith("machine:") or not context.has_capability(Capability.ADMIN)):
+            raise PermissionDeniedError("Ads segment diagnosis requires an Admin CLI context",
+                                        details={"reason": "admin_cli_required"})
+        start, end = _date_range(date_from, date_to)
+        require_ads_access(context, account_key, grants=self._grants, action="read")
+        account = self._active_account(account_key)
+        try:
+            result = self._collector.fetch_segment(account, date_from=start.isoformat(), date_to=end.isoformat())
+        except Exception as exc:
+            raise InvalidStateError("Ads segment diagnosis failed",
+                                    details={"reason": _safe_error_code(exc)}) from None
+        entities = result.get("entities") if isinstance(result, Mapping) else None
+        daily = result.get("daily") if isinstance(result, Mapping) else None
+        entity_counts = {level: 0 for level in ("campaign", "group", "item")}
+        daily_counts = {level: 0 for level in entity_counts}
+        entity_levels: dict[str, str] = {}
+        if isinstance(entities, list):
+            for entity in entities:
+                if isinstance(entity, Mapping) and entity.get("level") in entity_counts:
+                    level = str(entity["level"])
+                    entity_counts[level] += 1
+                    key = entity.get("key")
+                    if isinstance(key, str):
+                        entity_levels[key] = level
+        if isinstance(daily, list):
+            for fact in daily:
+                if isinstance(fact, Mapping):
+                    level = entity_levels.get(fact.get("entity_key"))
+                    if level is not None:
+                        daily_counts[level] += 1
+        complete = result.get("complete") is True if isinstance(result, Mapping) else False
+        warnings = _safe_warnings(result.get("warnings") if isinstance(result, Mapping) else None)
+        return {"complete": complete, "warnings": warnings,
+                "entity_counts": entity_counts, "daily_counts": daily_counts}
+
     def _active_account(self, account_key: str) -> ChannelAccount:
         account = self._accounts.get_account(account_key)
         if account is None or account.channel is not Channel.MERCADO_LIBRE or account.status is not ChannelAccountStatus.ENABLED:

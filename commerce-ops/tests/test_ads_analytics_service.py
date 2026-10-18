@@ -93,6 +93,42 @@ def refresh(service, worker, day):
     return result
 
 
+def test_segment_diagnosis_is_admin_cli_only_and_does_not_persist_payload(tmp_path):
+    db, store, reader, service, viewer, _ = setup(tmp_path)
+    admin_cli = ExecutionContext("admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+    diagnosis = service.diagnose_segment(admin_cli, "ml-test", "2026-10-18", "2026-10-18")
+
+    assert diagnosis == {
+        "complete": True,
+        "warnings": ["campaign_daily_budget_reached", "source_warning"],
+        "entity_counts": {"campaign": 1, "group": 1, "item": 1},
+        "daily_counts": {"campaign": 1, "group": 1, "item": 1},
+    }
+    assert reader.calls == [("2026-10-18", "2026-10-18")]
+    assert store.latest_version("ml-test") is None
+    assert store.run_status("ml-test") is None
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_analytics_segments").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("context", [
+    ExecutionContext("viewer", Source.CLI, capabilities_for_role(Role.VIEWER)),
+    ExecutionContext("admin", Source.WEB, capabilities_for_role(Role.ADMIN)),
+    ExecutionContext("machine:admin", Source.CLI, capabilities_for_role(Role.ADMIN)),
+])
+def test_segment_diagnosis_rejects_non_admin_cli_identity(tmp_path, context):
+    _, _, reader, service, _, _ = setup(tmp_path)
+
+    with pytest.raises(PermissionDeniedError) as denied:
+        service.diagnose_segment(context, "ml-test", "2026-10-18", "2026-10-18")
+
+    assert denied.value.details["reason"] == "admin_cli_required"
+    assert reader.calls == []
+
+
 def test_refresh_versions_are_append_only_and_pinned_reports_reproduce_old_values(tmp_path):
     db, store, reader, service, viewer, worker = setup(tmp_path)
     queued = service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
