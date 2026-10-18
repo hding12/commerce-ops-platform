@@ -43,5 +43,7 @@
 - UI 已集成 `5d5380c`、`164a55e`、`b46cca3`；资格来源贯穿 API 与页面。提交前新增固定安全中文提示，指出需要返回售价步骤调整站点。
 - 后端定向测试 406/406（Paris adapter、PIM client、账号路由、平台读取服务、计划预检）；前端 Node 16/16。测试使用显式临时数据/凭证根与合成数据，未进行真实发布。
 - 真实内置浏览器使用**合成 fixture** 验证：双站默认双选同价；切成单站移除/禁选 Easy 并保留售价；刷新恢复售价步骤并重查；资格读取失败显示重读入口且不能进入下一步；默认 Paris 分支文案可见。不是生产页面端到端验收。
-- 官方账号只读来源核对已完成；集成代码的正式 API 验证及部署正在进行。
+- 2026-10-18 已合入主线并部署 `0b357f4` 对应的 12 个运行文件；逐文件旧/新哈希、语法和回滚备份校验通过。
+- 新版正式服务 API 只读核对通过：无袖上衣仅 `Marketplace`（`official_default_paris`），厨房地毯 `Marketplace` + `Marketplace_Easy`（`category_config`）。无新增商品或价格写入。
+- Admin 经既有证据门禁恢复 `write_enabled`；证据 bundle 为 `/var/lib/commerce-ops-evidence/paris-category-sites-20261018`。本地发布证据为 `/private/tmp/paris-category-sites-release/evidence/`；回滚备份位于服务器同名 `-rollback` 目录。
 - 不重新提交任何渠道商品，不改变历史冻结 payload、UNKNOWN、账号权限和写门禁。
