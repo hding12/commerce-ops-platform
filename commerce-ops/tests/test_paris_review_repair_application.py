@@ -16,6 +16,7 @@ from commerce_ops.application.channel.paris_review_repair import ParisReviewRepa
 from commerce_ops.application.channel.payload import FrozenPayload, canonical_json_bytes
 from commerce_ops.application.channel.submissions import Submission, SubmissionOperation
 from commerce_ops.application.channel.services import ChannelCommandService
+from commerce_ops.application.channel.media_preparation import MediaRole
 from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
 from commerce_ops.application.contracts.errors import InvalidStateError
 
@@ -58,6 +59,7 @@ class Store:
         self.claimed = False
         self.created_submission = None
         self.created_job = None
+        self.plan = SimpleNamespace(plan_id="plan-1", source_revision_id="revision-1", channel_account_key="paris-main")
 
     def get_submission(self, submission_id):
         if submission_id == self.source.submission_id:
@@ -71,6 +73,9 @@ class Store:
 
     def get_account(self, account_key):
         return self.account
+
+    def get_plan(self, plan_id):
+        return self.plan if plan_id == self.plan.plan_id else None
 
     def list_jobs_for_submission(self, submission_id):
         if submission_id == self.source.submission_id:
@@ -185,4 +190,47 @@ def test_generic_resubmit_cannot_repeat_one_shot_repair():
     with pytest.raises(InvalidStateError) as error:
         service.resubmit_submission(_context(idem="generic-resubmit"), submission_id="repair-source", at=T)
     assert error.value.details["reason"] == "paris_review_repair_requires_admin_workflow"
+
+
+def test_refresh_media_freezes_only_bound_original_revision_assets():
+    store, gateway = Store(), Gateway(repair_supported=True)
+    store.listing.members = (SimpleNamespace(
+        internal_sku="source-sku", external_variant_id="variant-1",
+    ),)
+    resolver = SimpleNamespace(resolve_media_selection=lambda plan: SimpleNamespace(
+        plan_id="plan-1", source_revision_id="revision-1", channel_account_key="paris-main",
+        assets=(
+            SimpleNamespace(internal_sku="source-sku", media_id="a" * 64, sha256="a" * 64, role=MediaRole.HERO, ordinal=1),
+            SimpleNamespace(internal_sku="source-sku", media_id="b" * 64, sha256="b" * 64, role=MediaRole.DETAIL, ordinal=2),
+            SimpleNamespace(internal_sku="other-sku", media_id="c" * 64, sha256="c" * 64, role=MediaRole.HERO),
+        ),
+    ))
+    service = ParisReviewRepairService(store=store, gateway=gateway, write_gate=AllowWriteGate(),
+                                       audit_repository=object(), media_selection_resolver=resolver)
+    preview = service.preview(_context(), publish_submission_id="source-publish", refresh_media=True)
+    assert preview["refresh_media"] is True and preview["source_media_count"] == 2
+    service.confirm(_context(idem="refresh-idem"), publish_submission_id="source-publish",
+                    expected_remote_fingerprint=FINGERPRINT, reason="refresh original media",
+                    refresh_media=True)
+    frozen = json.loads(store.created_submission.payload.payload_bytes)
+    assert frozen["repair"]["refresh_media"] is True
+    assert frozen["repair"]["source_media"] == [
+        {"media_id": "a" * 64, "sha256": "a" * 64, "variant_sku": "source-sku",
+         "variant_id": "variant-1", "position": 1, "role": "hero", "ordinal": 1},
+        {"media_id": "b" * 64, "sha256": "b" * 64, "variant_sku": "source-sku",
+         "variant_id": "variant-1", "position": 2, "role": "detail", "ordinal": 2},
+    ]
+
+
+def test_refresh_media_rejects_listing_without_bound_external_variant_id():
+    store, gateway = Store(), Gateway(repair_supported=True)
+    store.listing.members = (SimpleNamespace(internal_sku="source-sku", external_variant_id=None),)
+    resolver = SimpleNamespace(resolve_media_selection=lambda plan: SimpleNamespace(
+        plan_id="plan-1", source_revision_id="revision-1", channel_account_key="paris-main", assets=(),
+    ))
+    service = ParisReviewRepairService(store=store, gateway=gateway, write_gate=AllowWriteGate(),
+                                       audit_repository=object(), media_selection_resolver=resolver)
+    with pytest.raises(InvalidStateError) as error:
+        service.preview(_context(), publish_submission_id="source-publish", refresh_media=True)
+    assert error.value.details["reason"] == "multi_member_refresh_unsupported"
 

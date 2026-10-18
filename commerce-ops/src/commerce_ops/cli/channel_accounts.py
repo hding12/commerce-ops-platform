@@ -725,12 +725,38 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
     from commerce_ops.application.channel.paris_review_repair import ParisReviewRepairService
     from commerce_ops.cli.channel_composition import _default_credential_resolver
     from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
-    paris_gateway = ParisAccountRouter(resolver=_default_credential_resolver(runtime))
+    from commerce_ops.adapters.channel.media_blob_source import ContentAddressedMediaBlobSource
+    from commerce_ops.adapters.product_core.channel_media_selection import ProductCorePlanMediaSelectionResolver
+    from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
+    from commerce_ops.cli.inventory_composition import _InventoryWorkspaceSkuOverlay, _SkuRegistryAllocationGate
+    from commerce_ops.infrastructure.sqlite.sku_repository import SQLiteSkuRegistryRepository
+    from commerce_ops.infrastructure.media import PillowGalleryImageProbe
+    from commerce_ops.application.contracts.dto import utc_now
+
+    sku_registry = SQLiteSkuRegistryRepository(
+        runtime.database, clock=utc_now,
+        write_guard=_SkuRegistryAllocationGate(runtime),
+    )
+    selection_resolver = ProductCorePlanMediaSelectionResolver(
+        products=_InventoryWorkspaceSkuOverlay(
+            revision_reader=ProductCoreRevisionAdapter(runtime.revision_files),
+            sku_registry=sku_registry,
+        ),
+        heroes=runtime.hero_versions,
+    )
+    review_media_blob_source = ContentAddressedMediaBlobSource(
+        repository=runtime.media_blob_files, probe=PillowGalleryImageProbe(),
+    )
+    paris_gateway = ParisAccountRouter(
+        resolver=_default_credential_resolver(runtime),
+        review_media_blob_source=review_media_blob_source,
+    )
     review_repairs = ParisReviewRepairService(
         store=runtime.channel_store,
         gateway=paris_gateway,
         write_gate=runtime.maintenance_gate,
         audit_repository=runtime.audit_repository,
+        media_selection_resolver=selection_resolver,
     )
     return build_context(
         store=runtime.channel_store,

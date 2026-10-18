@@ -1277,7 +1277,11 @@ def test_preflight_query_failure_raises_and_blocks_confirm():
 def test_publish_success_with_external_ids_and_approved_status():
     public = FakePublic()
     public.enqueue("create_product", _ok({"id": "1000123"}))
-    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    observed = _load_fixture("product_view.json")
+    observed["variants"][1]["medias"].append(
+        {"position": 2, "src": "https://cdn.example.test/product-medias/2000002/2.jpg"}
+    )
+    public.enqueue("get_product", _ok(observed))
     adapter = make_adapter(public)
     result = adapter.publish(
         make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
@@ -1292,6 +1296,18 @@ def test_publish_success_with_external_ids_and_approved_status():
     sent = public.calls_named("create_product")[0][0][0]
     assert sent["product"]["sellerSku"] == "PCS-TEST-PRODUCT-001"
     assert len(sent["variants"]) == 2
+
+
+def test_publish_visible_but_missing_variant_media_is_explicitly_media_pending():
+    public = FakePublic()
+    public.enqueue("create_product", _ok({"id": "1000123"}))
+    public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
+    result = make_adapter(public).publish(
+        make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
+    )
+    assert result.external_listing_id == "1000123"
+    assert result.platform_status == "media_pending"
+    assert len(public.calls_named("create_product")) == 1
 
 
 def test_publish_v2_schema_is_accepted_and_legacy_seller_sku_is_reconciled():
@@ -1384,7 +1400,7 @@ def test_publish_disabled_review_state_is_observed_not_failure():
     result = make_adapter(public).publish(
         make_account(), make_listing(), _freeze(_load_fixture("publish_payload.json"))
     )
-    assert result.platform_status == "pending"  # DISABLED 审核态 → pending 观测，不失败
+    assert result.platform_status == "media_pending"  # 商品可见但成员没有两张图，需明确待修复
     assert result.external_variant_ids == {"m1": "2000001", "m2": "2000002"}
 
 

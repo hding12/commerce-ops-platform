@@ -118,6 +118,7 @@ _OWNED_ARG: Mapping[str, tuple[int, str]] = {
     "sync_status": (0, "listing"),
     "read_listing": (0, "listing"),
     "review_repair_snapshot": (0, "listing"),
+    "review_repair_reconcile": (0, "listing"),
     "read_inventory_quantity": (0, "listing"),
 }
 
@@ -331,7 +332,7 @@ class ParisAccountRouter:
       稳定 field/reason，不回显 ref/URL/账号名/异常正文。
     """
 
-    __slots__ = ("_resolver", "_session_builder", "_adapter_builder")
+    __slots__ = ("_resolver", "_session_builder", "_adapter_builder", "_review_media_blob_source")
 
     def __init__(
         self,
@@ -339,6 +340,7 @@ class ParisAccountRouter:
         resolver: object,
         session_builder: object | None = None,
         adapter_builder: object | None = None,
+        review_media_blob_source: object | None = None,
     ) -> None:
         if not callable(getattr(resolver, "paris_credentials_for", None)):
             raise TypeError("resolver must provide paris_credentials_for(...)")
@@ -353,6 +355,9 @@ class ParisAccountRouter:
         self._adapter_builder = (
             default_adapter_builder if adapter_builder is None else adapter_builder
         )
+        if review_media_blob_source is not None and not callable(getattr(review_media_blob_source, "read", None)):
+            raise TypeError("review_media_blob_source must provide read(...)")
+        self._review_media_blob_source = review_media_blob_source
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
@@ -392,6 +397,9 @@ class ParisAccountRouter:
     def review_repair_snapshot(self, account, listing, source_payload):
         return self._execute("review_repair_snapshot", account, listing, source_payload)
 
+    def review_repair_reconcile(self, account, listing, repair_payload):
+        return self._execute("review_repair_reconcile", account, listing, repair_payload)
+
     def update(
         self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
     ) -> ListingUpdateResult:
@@ -427,6 +435,24 @@ class ParisAccountRouter:
             bff_base_url=resolved.bff_base_url,
         )
         adapter = self._adapter_builder(session)
+        if method_name in {"update", "review_repair_reconcile"} and len(args) > 1:
+            payload = args[1]
+            if getattr(payload, "payload_schema_version", None) == "paris.review_resubmit.v1":
+                try:
+                    import json
+                    document = json.loads(payload.payload_bytes)
+                except (AttributeError, TypeError, ValueError):
+                    document = {}
+                repair = document.get("repair") if isinstance(document, dict) else None
+                if isinstance(repair, dict) and repair.get("refresh_media") is True:
+                    setter = getattr(adapter, "set_review_media_blob_source", None)
+                    if self._review_media_blob_source is None or not callable(setter):
+                        from commerce_ops.application.contracts.errors import ConfigurationError
+                        raise ConfigurationError(
+                            "Paris original media source is unavailable",
+                            details={"field": "review_media_blob_source", "reason": "dependency_unavailable"},
+                        )
+                    setter(self._review_media_blob_source)
         # 延迟导入接线子模块（顶层依赖 paris_ops；保持本模块渠道包缺失可导入）。
         from .paris import ParisV2AdapterBridge
 

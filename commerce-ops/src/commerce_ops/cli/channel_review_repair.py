@@ -22,6 +22,7 @@ def configure_parser(actions) -> None:
     )
     parser.add_argument("--publish-submission-id", required=True)
     parser.add_argument("--confirm", action="store_true", help="明确确认并排队一次重新送审")
+    parser.add_argument("--refresh-media", action="store_true", help="拒审时按原计划源图重新上传并替换原 listing 图片")
     parser.add_argument("--expected-fingerprint", help="确认时使用预览返回的远端指纹")
     parser.add_argument("--reason", help="确认原因，写入审计")
     parser.add_argument("--idempotency-key", help="此次确认的稳定幂等键")
@@ -63,6 +64,7 @@ def handle(namespace, context) -> int:
             execution, publish_submission_id=namespace.publish_submission_id,
             expected_remote_fingerprint=namespace.expected_fingerprint,
             reason=namespace.reason,
+            **({"refresh_media": True} if namespace.refresh_media else {}),
         )
     else:
         if any(value is not None for value in (
@@ -73,7 +75,8 @@ def handle(namespace, context) -> int:
                 details={"field": "confirmation", "reason": "confirm_flag_required"},
             )
         result = service.preview(
-            execution, publish_submission_id=namespace.publish_submission_id
+            execution, publish_submission_id=namespace.publish_submission_id,
+            **({"refresh_media": True} if namespace.refresh_media else {}),
         )
     _emit_json({
         "schema_version": 1,

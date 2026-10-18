@@ -49,3 +49,6 @@ class ParisV2AdapterBridge(ChannelAdapterBridge):
 
     def review_repair_snapshot(self, account, listing, source_payload):
         return self._adapter.review_repair_snapshot(account, listing, source_payload)
+
+    def review_repair_reconcile(self, account, listing, repair_payload):
+        return self._adapter.review_repair_reconcile(account, listing, repair_payload)

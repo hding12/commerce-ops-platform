@@ -18,3 +18,11 @@
 ## 限制
 
 历史资料提出 BFF PATCH 可能触发复审，但没有可据以保证成功的证据。若请求被接受而审核仍拒绝，保留实测结果，不连续试写；由运营决定后续平台申诉。
+
+## 2026-10-18 授权补充：原图刷新
+
+用户批准在当前拒审的原 listing 上，按原发布计划冻结的源 Revision 与图片选择重新上传原图，再提交一次完整上下文 PATCH 触发复审。此动作只适用于当前仍为 rejected 且远端指纹未变的单变体 listing；待审核链接不处理。图片源由内容寻址只读 Blob Source 提供，刷新不读取任意路径，不复用旧 READY 上传 URL，不修改 listing 身份、商品资料、价格、库存或本地 READY 上传记录。每张图片至多上传一次，随后至多 PATCH 一次；任何结果不确定即 UNKNOWN，只允许只读核对，不自动重发。temp URL 与永久 CDN URL 不要求相等；只有远端变体、媒资数量及可信 CDN 实图的解码尺寸与像素均匹配原源图，并且商品关键事实未变，才确认成功。
+
+通用发布链增加创建后的媒体就绪观测：商品/变体可见但任一变体少于两张图时报告 `media_pending`，不再次创建。平台当前未公开临时媒体 URL 新鲜度/TTL 合同，因此本补充不臆造 TTL，也不把这个观测等同于未来发布前重新上传策略。
+
+官方资料依据（2026-10-18 查阅）：[Paris 商品模块指南](https://ayuda.marketplace.paris.cl/conoce-modulo-productos/) 明确每变体图片数为 2–10、拒审商品可编辑、创建后会进入审核；[Cencosud 开发者文档/OpenAPI 1.0.11](https://back-dev-portal.ecomm.cencosud.cl/documentations) 未提供上述 BFF upload-temp/PATCH 媒体合同，亦未说明临时 URL TTL、写入幂等保证或复审 PATCH 保证。BFF 上传及 full-context PATCH 是本系统已有适配/历史受控验证行为，不作为官方保证。拒审后媒体重传及 CDN 图像像素核验是本次已授权的受控实现，不代表官方承诺复审结果。

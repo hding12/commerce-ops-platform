@@ -254,6 +254,13 @@ class ParisV2Adapter:
         self.policy = policy or ParisAdapterPolicy()
         self._recorder = exchange_recorder
         self._sleep = sleep
+        self._review_media_blob_source = None
+
+    def set_review_media_blob_source(self, source: object) -> None:
+        """Inject the immutable source-only reader for one-shot review refreshes."""
+        if not callable(getattr(source, "read", None)):
+            raise TypeError("review media source must provide read(...)")
+        self._review_media_blob_source = source
 
     # -- 通用守卫 ---------------------------------------------------------
 
@@ -1351,6 +1358,16 @@ class ParisV2Adapter:
         token = normalize_platform_status(
             approval=view["approval"], channel_status=view["status"]
         )
+        # A visible product is not media-ready. Do not let a short-lived or stale
+        # upload-temp URL turn create success into an apparently complete listing.
+        visible_by_sku = {variant["sku"]: variant for variant in view["variants"] if variant["sku"]}
+        missing_media = any(
+            (visible_by_sku.get(self._effective_seller_sku(member)) is None
+             or visible_by_sku[self._effective_seller_sku(member)]["media_count"] < 2)
+            for member in listing.members
+        )
+        if missing_media and token != "rejected":
+            token = "media_pending"
         if not external_variant_ids:
             # 商品可见但成员变体尚未全部传播 → 明确 pending（供只读对账）。
             token = "pending"
@@ -1399,6 +1416,12 @@ class ParisV2Adapter:
     def review_repair_snapshot(self, account, listing, source_payload):
         from .review_repair import snapshot
         return snapshot(self, account, listing, source_payload)
+
+    def review_repair_reconcile(self, account, listing, repair_payload):
+        """Read-only refresh reconciliation; performs no upload or PATCH."""
+        from .review_repair import reconcile
+        envelope = parse_frozen_payload_document(repair_payload)
+        return reconcile(self, account, listing, envelope)
 
     def update(
         self,
