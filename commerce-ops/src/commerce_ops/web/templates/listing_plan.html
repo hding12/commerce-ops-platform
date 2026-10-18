@@ -80,6 +80,7 @@
       </div>
       <p id="plan-job-status" class="job-running progress-status" role="status" aria-live="polite"></p>
       <p id="plan-job-description-summary" class="hint muted" data-description-progress aria-live="polite"></p>
+      <section id="plan-recovery-issues" aria-label="发布问题与恢复" aria-live="polite" hidden></section>
       <dl id="plan-job-meta" class="identity-meta progress-meta">
         <div class="meta-cell"><dt>最近更新</dt><dd id="plan-job-updated" data-progress-updated>—</dd></div>
       </dl>
@@ -423,6 +424,7 @@
         <div id="plan-review" class="review-box" aria-live="polite">
           <p class="state-line muted">正在汇总计划内容…</p>
         </div>
+        <section id="plan-recovery-preview" class="block" aria-label="恢复来源与差异" hidden></section>
         {# 渠道图片准备：位于计划复查与校验结果之间（S7-01o2）。独立于商品资料与
            通用 Gallery：只处理“上传到渠道账号并解析为渠道图片”这一准备动作。 #}
         <div id="plan-media-block" class="block media-prep-block" aria-label="渠道图片准备">

@@ -24,20 +24,37 @@ export function latestPublicationRows(rows) {
 
 export function groupedPublicationIssues(items, stateOf) {
   const groups = new Map();
+  let anonymousSequence = 0;
   for (const item of items) {
     for (const role of ["publish", "description"]) {
       const row = item[role];
-      if (!row || !["unknown", "failed"].includes(stateOf(row))) continue;
+      const status = row && stateOf(row);
+      if (!row || !["unknown", "failed"].includes(status)) continue;
       const sub = row.submission;
       const attempt = sub.latest_send_attempt || sub.latest_attempt || {};
-      // Group only exact stable diagnostics. Do not infer safe retries from HTTP status.
-      const details = (attempt.validation_errors || []).map(error => ({
-        type: error.type || "", message: error.message || "",
-      }));
-      const key = JSON.stringify([role, stateOf(row), sub.blocked_reason || "",
-        attempt.error_code || "", attempt.cause_codes || [], details]);
-      if (!groups.has(key)) groups.set(key, { key, role, status: stateOf(row), rows: [],
-        reason: sub.blocked_reason || (details[0]?.message) || attempt.error_code || "请查看诊断详情",
+      // Free-form diagnostics can contain item identities. Group only by stable,
+      // machine-readable causes and keep every exact message on its own row.
+      const token = (value) => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,159}$/.test(value)
+        ? value : "";
+      const errorCode = token(attempt.error_code);
+      const causeCodes = [...new Set((Array.isArray(attempt.cause_codes) ? attempt.cause_codes : [])
+        .map(token).filter(Boolean))].sort();
+      const validationTypes = [...new Set((Array.isArray(attempt.validation_errors) ? attempt.validation_errors : [])
+        .map((error) => token(error?.type)).filter(Boolean))].sort();
+      const httpStatus = Number.isInteger(attempt.http_status) && attempt.http_status >= 400 && attempt.http_status <= 599
+        ? attempt.http_status : null;
+      const hasStableCause = Boolean(errorCode || causeCodes.length || validationTypes.length || httpStatus);
+      const actionEligibility = [sub.recovery?.can_resubmit === true, sub.recovery?.can_reconcile === true];
+      const key = hasStableCause
+        ? JSON.stringify([role, status, errorCode, causeCodes, validationTypes, httpStatus, actionEligibility])
+        : `single:${role}:${status}:${sub.submission_id || anonymousSequence++}`;
+      const reason = errorCode || causeCodes.join("、") || validationTypes.join("、")
+        || (httpStatus ? `HTTP ${httpStatus}` : "请逐项查看诊断详情");
+      if (!groups.has(key)) groups.set(key, { key, role, status, rows: [],
+        reason,
+        detailHint: !errorCode && causeCodes.length === 0 && validationTypes.length === 0 && httpStatus
+          ? "同错误码，具体原因需逐项核对。" : "",
+        groupedByStableCause: hasStableCause,
       });
       groups.get(key).rows.push(row);
     }

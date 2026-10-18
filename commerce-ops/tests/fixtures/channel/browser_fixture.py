@@ -94,6 +94,7 @@ from commerce_ops.application.channel import (  # noqa: E402
     PlanMember,
     PlanValidation,
 )
+from commerce_ops.application.channel.plans import ParisClassification  # noqa: E402
 from commerce_ops.application.channel.adapter import (  # noqa: E402
     ChannelAdapter,
     ListingPublishResult,
@@ -198,14 +199,18 @@ REVISION_ROJAS = "rev-rojas"
 REVISION_NEGRA = "rev-negra"
 SKU_STD = "CAL-0001-STD"
 SKU_ROJ = "CAL-0001-ROJ"
+SKU_RECOVERY = "CAL-0001-RECOVERY"
+SKU_RECOVERY_QUEUED = "ZZZ-CAL-0001-RECOVERY-QUEUED"
 SKU_NEG = "POL-0001-NEG"
 CATEGORY_ML = "MLC1051"
 CATEGORY_ML_2 = "MLC1900"
 CATEGORY_ML_BUNDLE = "MLC9001"  # synthetic accessory category without size-chart requirements
 CATEGORY_PARIS = "PSC-0140"
+CATEGORY_PARIS_RECOVERY = "PSC-0141"
 
 ML_VERSION = ("mercado.adapter.v1", "rules.v3", "mercado.publish.v1")
 PARIS_VERSION = ("paris.adapter.v1", "rules.v3", "paris.publish.v1")
+PARIS_RECOVERY_VERSION = ("paris.adapter.v1", "rules.v3", "paris.publish.v2")
 
 #: 种子计划身份（确认经真实命令服务；Listing 派生 lst-{plan_id}）。
 PLAN_ML_OK = "pln-ml-ok"
@@ -217,6 +222,8 @@ PLAN_ML_DRAFT = "pln-ml-draft"         # 供向导恢复 / 确认演示
 PLAN_NEGRA_DRAFT = "pln-ml-negra-draft"  # 供「库存不足」checks_failed 演示
 PLAN_PARIS_OK = "pln-paris-ok"
 PLAN_PARIS_DRAFT = "pln-paris-draft"
+PLAN_PARIS_RECOVERY = "pln-paris-recovery"
+PLAN_PARIS_RECOVERY_QUEUED = "pln-paris-recovery-queued"
 
 HERO_ML_1 = "hero-ml-0001"
 HERO_ML_2 = "hero-ml-0002"
@@ -329,7 +336,10 @@ _OFFICIAL_CATEGORIES: dict[Channel, dict[str, str]] = {
         CATEGORY_ML: "Calzas y Leggings", CATEGORY_ML_2: "Polerones",
         CATEGORY_ML_BUNDLE: "Accesorios sintéticos sin tabla de tallas",
     },
-    Channel.PARIS: {CATEGORY_PARIS: "Calzas y Leggings"},
+    Channel.PARIS: {
+        CATEGORY_PARIS: "Calzas y Leggings",
+        CATEGORY_PARIS_RECOVERY: "Leggings deportivos",
+    },
 }
 
 
@@ -497,6 +507,44 @@ class FakeMarketplaceAdapter:
             "retrieved_at": t(3600).isoformat(),
         })
 
+    def get_category_tree(self, account: ChannelAccount, family_id: str) -> ChannelResult:
+        self.calls.append("get_category_tree")
+        if self.channel is not Channel.PARIS or family_id != CATEGORY_PARIS:
+            raise FakeChannelFailure(kind="listing", code="family_not_found",
+                                     message="the requested synthetic family does not exist")
+        return ChannelResult({
+            "family_id": family_id,
+            "categories": [
+                {"category_id": CATEGORY_PARIS, "name": "Calzas y Leggings",
+                 "path": "Mujer / Ropa / Calzas y Leggings", "is_selectable": True},
+                {"category_id": CATEGORY_PARIS_RECOVERY, "name": "Leggings deportivos",
+                 "path": "Mujer / Deportivo / Leggings deportivos", "is_selectable": True},
+            ],
+            "retrieved_at": t(3600).isoformat(),
+        })
+
+    def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> ChannelResult:
+        self.calls.append("get_variant_attribute_schema")
+        if self.channel is not Channel.PARIS or family_id != CATEGORY_PARIS:
+            raise FakeChannelFailure(kind="listing", code="family_not_found",
+                                     message="the requested synthetic family does not exist")
+        return ChannelResult({"family_id": family_id, "attributes": [], "retrieved_at": t(3600).isoformat()})
+
+    def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ChannelResult:
+        self.calls.append("get_pricing_options")
+        if self.channel is not Channel.PARIS:
+            raise FakeChannelFailure(kind="listing", code="unsupported_channel",
+                                     message="pricing options are only available for Paris")
+        result = {
+            "stores": [{"id": "paris-store-main", "name": "Tienda principal"}],
+            "price_types": [{"id": "paris-price-standard", "name": "Precio normal"}],
+            "retrieved_at": t(3600).isoformat(),
+        }
+        if category_id:
+            result.update({"category_id": category_id, "eligible_channel_ids": ["paris-store-main"],
+                           "eligibility_source": "official_default_paris"})
+        return ChannelResult(result)
+
     def read_listing(self, account: ChannelAccount, listing: ChannelListing) -> ChannelResult:
         self.calls.append("read_listing")
         behavior = self.read_behavior.get(str(listing.external_listing_id), "ok")
@@ -540,6 +588,14 @@ class FakeMarketplaceAdapter:
     ) -> ListingPublishResult:
         self.calls.append("publish")
         behavior = self.publish_behavior.get(listing.listing_key, "ok")
+        if behavior == "category_invalid":
+            raise FakeChannelFailure(
+                kind="listing", code="category_invalid",
+                message="la configuración de categoría no es válida",
+                details={"cause_codes": ["category_invalid"],
+                         "validation_errors": [{"type": "category", "message": "categoría no válida"}]},
+                no_remote_side_effect=True,
+            )
         if behavior in ("classified", "classified_no_remote_side_effect"):
             raise FakeChannelFailure(
                 kind="account", code="seller_error",
@@ -1265,7 +1321,7 @@ def _seed_catalog_graph(db: SQLiteDatabase) -> None:
     fixed = "2026-09-01T12:00:00.000000+00:00"
     hex64 = "a" * 64
     catalog = {
-        PRODUCT_ROJAS: (REVISION_ROJAS, (SKU_STD, SKU_ROJ)),
+        PRODUCT_ROJAS: (REVISION_ROJAS, (SKU_STD, SKU_ROJ, SKU_RECOVERY, SKU_RECOVERY_QUEUED)),
         PRODUCT_NEGRA: (REVISION_NEGRA, (SKU_NEG,)),
     }
     try:
@@ -1395,12 +1451,13 @@ class _SeedDriver:
         self, plan_id: str, account_key: str, product_key: str, revision_id: str,
         channel: Channel, members: tuple[PlanMember, ...], content: ListingContent,
         hero_refs: tuple[str, ...], version: tuple[str, str, str],
+        listing_mode: ListingMode = ListingMode.ONE_LISTING_WITH_VARIATIONS,
     ) -> ListingPlan:
         draft = self._commands.create_plan_draft(
             _ctx("bob", idempotency_key=f"seed-plan-{plan_id}"),
             plan_id=plan_id, channel_account_key=account_key,
             product_key=product_key, source_revision_id=revision_id,
-            listing_mode=ListingMode.ONE_LISTING_WITH_VARIATIONS, members=members,
+            listing_mode=listing_mode, members=members,
             content=content, hero_version_refs=hero_refs,
             adapter_version=version[0], rules_version=version[1],
             schema_version=version[2], created_at=self._clock.now(),
@@ -1433,9 +1490,25 @@ class _SeedDriver:
                 for m in plan.members
             ],
         }
+        context = _ctx("peter", idempotency_key=f"seed-confirm-{plan_id}")
+        if plan.listing_mode is ListingMode.ONE_LISTING_PER_SKU:
+            payloads = ComposedPlanPayloads.per_sku([
+                (member.internal_sku, {
+                    "schema_version": plan.schema_version,
+                    "title": plan.content.title,
+                    "category_id": plan.content.category_id,
+                    "description": plan.content.description,
+                    "internal_sku": member.internal_sku,
+                    "price_clp": member.price_clp,
+                    "publish_quantity": member.publish_quantity,
+                    "units_per_sale": member.units_per_sale,
+                }) for member in plan.members
+            ])
+            return self._commands.confirm_plan(
+                context, plan_id=plan_id, payloads=payloads, at=self._clock.now(),
+            )
         return self._commands.confirm_plan(
-            _ctx("peter", idempotency_key=f"seed-confirm-{plan_id}"),
-            plan_id=plan_id, payload_document=doc, at=self._clock.now(),
+            context, plan_id=plan_id, payload_document=doc, at=self._clock.now(),
         )
 
     def worker_drain(self, expected: int) -> int:
@@ -1446,12 +1519,14 @@ class _SeedDriver:
         return processed
 
     def register_publish_behavior(
-        self, plan_id: str, behavior: str,
+        self, plan_id: str, behavior: str, internal_skus: Sequence[str] | None = None,
     ) -> None:
         """按确认派生 listing_key 配置 publish 行为（worker 执行用）。"""
-        listing_key = f"lst-{plan_id}"
+        listing_keys = ([f"lst-{plan_id}-{sku}" for sku in internal_skus]
+                        if internal_skus else [f"lst-{plan_id}"])
         for adapter in self._adapters.values():
-            adapter.publish_behavior[listing_key] = behavior
+            for listing_key in listing_keys:
+                adapter.publish_behavior[listing_key] = behavior
 
 
 # ---------------------------------------------------------------------------
@@ -1487,6 +1562,8 @@ class ChannelFixtureComposition:
         _seed_catalog_graph(database)
         _set_on_hand(database, SKU_STD, 500, "std")
         _set_on_hand(database, SKU_ROJ, 300, "roj")
+        _set_on_hand(database, SKU_RECOVERY, 300, "recovery")
+        _set_on_hand(database, SKU_RECOVERY_QUEUED, 300, "recovery-queued")
         _set_on_hand(database, SKU_NEG, 0, "neg")
 
         # 真实存储面。
@@ -1535,7 +1612,7 @@ class ChannelFixtureComposition:
         # 真实校验 / AI 建议。
         self.hero_coverage: dict[str, tuple[str, ...]] = {
             HERO_ML_1: (SKU_STD, SKU_ROJ), HERO_ML_2: (SKU_NEG,),
-            HERO_PARIS_1: (SKU_STD, SKU_ROJ),
+            HERO_PARIS_1: (SKU_STD, SKU_ROJ, SKU_RECOVERY, SKU_RECOVERY_QUEUED),
         }
         checks_deps = FixturePlanChecksDeps(
             self.store, self.availability, self.hero_coverage,
@@ -1573,7 +1650,7 @@ class ChannelFixtureComposition:
         self.heroes = {
             HERO_ML_1: (PRODUCT_ROJAS, (SKU_STD, SKU_ROJ)),
             HERO_ML_2: (PRODUCT_NEGRA, (SKU_NEG,)),
-            HERO_PARIS_1: (PRODUCT_ROJAS, (SKU_STD, SKU_ROJ)),
+            HERO_PARIS_1: (PRODUCT_ROJAS, (SKU_STD, SKU_ROJ, SKU_RECOVERY, SKU_RECOVERY_QUEUED)),
         }
         self.media_workspace_query = FixtureMediaWorkspaceQuery(self.products)
         self.hero_query = FixtureHeroQuery(self.heroes)
@@ -1610,6 +1687,9 @@ class ChannelFixtureComposition:
         driver.price(ACCOUNT_ML_MULTI, SKU_STD, 15990)
         driver.price(ACCOUNT_ML_MULTI, SKU_ROJ, 16990)
         driver.price(ACCOUNT_PARIS, SKU_STD, 15990)
+        driver.price(ACCOUNT_PARIS, SKU_ROJ, 16990)
+        driver.price(ACCOUNT_PARIS, SKU_RECOVERY, 14990)
+        driver.price(ACCOUNT_PARIS, SKU_RECOVERY_QUEUED, 13990)
 
         ml_calzas = _content(Channel.MERCADO_LIBRE, CATEGORY_ML, "Calzas rojas de compresión")
         ml_polera = _content(Channel.MERCADO_LIBRE, CATEGORY_ML_2, "Polera negra deportiva")
@@ -1690,6 +1770,33 @@ class ChannelFixtureComposition:
             Channel.PARIS, (_member(SKU_STD, 15990),), paris_calzas,
             (HERO_PARIS_1,), PARIS_VERSION,
         )
+        recovery_members = (_member(SKU_STD, 15990), _member(SKU_ROJ, 16990),
+                            _member(SKU_RECOVERY, 14990), _member(SKU_RECOVERY_QUEUED, 13990))
+        driver.plan_draft(
+            PLAN_PARIS_RECOVERY, ACCOUNT_PARIS, PRODUCT_ROJAS, REVISION_ROJAS,
+            Channel.PARIS, recovery_members,
+            ListingContent(
+                category_id=CATEGORY_PARIS,
+                title="Calzas rojas para recuperación",
+                description="Contenido original retenido para revisar la recuperación.",
+                attributes={"COLOR": "rojo", "MARCA": "Sporty"},
+                paris_classification=ParisClassification(
+                    family_id=CATEGORY_PARIS, category_id=CATEGORY_PARIS,
+                ),
+            ),
+            (HERO_PARIS_1,), PARIS_RECOVERY_VERSION,
+            listing_mode=ListingMode.ONE_LISTING_PER_SKU,
+        )
+        driver.register_publish_behavior(PLAN_PARIS_RECOVERY, "ok", (SKU_STD,))
+        driver.register_publish_behavior(PLAN_PARIS_RECOVERY, "category_invalid", (SKU_ROJ, SKU_RECOVERY))
+        self._confirm_seed(PLAN_PARIS_RECOVERY)
+        assert driver.worker_drain(3) == 3  # 留下一项 PENDING/QUEUED，供同计划恢复范围选择。
+        driver.plan_draft(
+            PLAN_PARIS_RECOVERY_QUEUED, ACCOUNT_PARIS, PRODUCT_ROJAS, REVISION_ROJAS,
+            Channel.PARIS, (_member(SKU_STD, 15990),), paris_calzas,
+            (HERO_PARIS_1,), PARIS_VERSION,
+        )
+        self._confirm_seed(PLAN_PARIS_RECOVERY_QUEUED)  # 留在 QUEUED，供未发送资格选择。
 
     # ---- Web 组合注入包 ------------------------------------------------
 
@@ -1875,10 +1982,12 @@ def _products_view() -> dict[str, dict[str, Any]]:
             "type_key": "calzas-deportivas",
             "revision_id": REVISION_ROJAS,
             "revision_number": 1,
-            "skus": (SKU_STD, SKU_ROJ),
+            "skus": (SKU_STD, SKU_ROJ, SKU_RECOVERY, SKU_RECOVERY_QUEUED),
             "variants": {
                 SKU_STD: ("STD", {"color": "rojo", "size": "M"}),
                 SKU_ROJ: ("ROJ", {"color": "rojo", "size": "L"}),
+                SKU_RECOVERY: ("RECOVERY", {"color": "rojo", "size": "S"}),
+                SKU_RECOVERY_QUEUED: ("RECOVERY-QUEUED", {"color": "rojo", "size": "XL"}),
             },
             # 合成商品事实：无 marca → BRAND 走缺省 Genérica；modelo → MODEL 已有型号优先。
             # ``material`` 为显式成分事实（应映射 MATERIAL）；``material_visual`` 是

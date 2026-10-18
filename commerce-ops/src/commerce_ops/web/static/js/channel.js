@@ -143,7 +143,7 @@
  *     初始化在文件末尾以 ``typeof document`` 守卫。
  */
 
-import {latestPublicationRows} from "/static/js/channel_progress.js?v=publication-units-20261019";
+import {latestPublicationRows, groupedPublicationIssues} from "/static/js/channel_progress.js?v=publication-units-20261019";
 import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";
 
 /* ---------------------------------------------------------------------------
@@ -334,6 +334,8 @@ export const CHANNEL_API = {
   listingCopy: () => `/api/v1/channel/ai/listing-copy`,
   attributeEvidencePreview: () => `/api/v1/channel/ai/attribute-evidence-preview`,
   plan: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}`,
+  planRecovery: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}/recovery`,
+  planRecoveryPreview: (planId) => `/api/v1/channel/plans/${encodeURIComponent(planId)}/recovery-preview`,
   plans: () => `/api/v1/channel/plans`,
   planAction: (planId) =>
     `/api/v1/channel/plans/${encodeURIComponent(planId)}/actions`,
@@ -4654,6 +4656,7 @@ export async function initListingPage() {
     canWrite: readMeta("app-can-write") === "1",
     canPublish: readMeta("app-can-publish") === "1",
     canSync: true,
+    isAdmin: readMeta("app-role") === "admin",
   };
   let data = null;
   let loading = false;
@@ -4980,6 +4983,7 @@ async function initPlanPage() {
     canWrite: readMeta("app-can-write") === "1",
     canPublish: readMeta("app-can-publish") === "1",
     canSync: true,
+    isAdmin: readMeta("app-role") === "admin",
   };
   const alertNode = document.getElementById("plan-alert");
   const noticeNode = document.getElementById("plan-notice");
@@ -9582,7 +9586,187 @@ async function initPlanPage() {
     return true;
   }
 
+  function recoveryContentKey() {
+    try { return JSON.stringify(planDraftBody(collectDraftInput())); }
+    catch { return ""; }
+  }
+
+  function recoveryDiffText(value) {
+    if (value == null || value === "") return "（空）";
+    if (typeof value !== "object") return String(value);
+    const labels = {
+      category_id: "类目 ID", category: "类目", title: "标题", description: "描述",
+      internal_sku: "SKU", price_clp: "售价（CLP）", publish_quantity: "发布数量",
+      units_per_sale: "每件销售单位", attributes: "属性", variations: "变体",
+      listing_mode: "刊登方式", family_id: "家族 ID", quantity: "数量",
+    };
+    const lines = [];
+    const visit = (node, path = "") => {
+      if (node == null || typeof node !== "object") {
+        const key = path.split(".").at(-1) || "值";
+        const label = labels[key] || key;
+        lines.push(`${label}：${node == null ? "（空）" : String(node)}`);
+        return;
+      }
+      if (Array.isArray(node)) {
+        if (!node.length) lines.push(`${path ? `${path}：` : ""}（空）`);
+        node.forEach((item, index) => visit(item, `${path}[${index + 1}]`));
+        return;
+      }
+      const entries = Object.entries(node);
+      if (!entries.length) { lines.push(`${path ? `${path}：` : ""}（空）`); return; }
+      for (const [key, child] of entries) {
+        const label = labels[key] || key;
+        visit(child, path ? `${path} · ${label}` : label);
+      }
+    };
+    visit(value);
+    return lines.join("；");
+  }
+
+  function recoveryDiffCategoryText(value) {
+    if (value && typeof value === "object") {
+      const categoryId = value.category_id || value.categoryId || value.id;
+      const name = value.path || value.name;
+      if (name) return `${name}${categoryId && name !== categoryId ? `（${categoryId}）` : ""}`;
+      if (categoryId && state.category?.category_id === categoryId && state.category.name) {
+        return `${state.category.name}（${categoryId}）`;
+      }
+      if (categoryId) return `类目 ${categoryId}`;
+    }
+    if (typeof value === "string" && state.category?.category_id === value && state.category.name) {
+      return `${state.category.name}（${value}）`;
+    }
+    return recoveryDiffText(value);
+  }
+
+  function paintRecoveryPreview() {
+    const host = $("plan-recovery-preview");
+    if (!host) return;
+    host.replaceChildren();
+    const preview = recoveryPreview.data;
+    if (recoveryPreview.status === "ordinary") { host.hidden = true; return; }
+    if (recoveryPreview.status === "loading") {
+      host.hidden = false;
+      host.append(el("h3", { class: "block-title", text: "恢复来源与差异" }),
+        el("p", { class: "hint muted", text: "正在读取来源关联和类目差异…" }));
+      return;
+    }
+    if (recoveryPreview.status === "error") {
+      host.hidden = false;
+      host.append(el("h3", { class: "block-title", text: "恢复来源与差异" }),
+        el("p", { class: "progress-error", role: "alert", text: recoveryPreview.error }),
+        button("重试读取恢复差异", "button button-ghost", () => { void loadRecoveryPreview({ retry: true }); }));
+      if (recoveryPreview.sourceChanged && recoveryPreview.data?.source_plan_id) {
+        host.append(el("a", { class: "button button-ghost", href: `/channel/plans/${encodeURIComponent(recoveryPreview.data.source_plan_id)}`, text: "返回来源计划刷新恢复资格" }));
+      }
+      return;
+    }
+    if (!preview) { host.hidden = true; return; }
+    host.hidden = false;
+    host.append(el("h3", { class: "block-title", text: "恢复来源与差异" }),
+      el("p", { class: "hint muted", text: `来源计划：${preview.source_plan_id}。来源提交与商品成员保持关联；此新尝试不会重发已成功的源销售项。` }));
+    const differences = Array.isArray(preview.differences) ? preview.differences : [];
+    if (differences.length) {
+      const table = el("table", { class: "data-table" });
+      table.append(el("thead", {}, [el("tr", {}, ["字段", "来源内容", "恢复计划"].map((text) => el("th", { scope: "col", text })))]));
+      const body = el("tbody");
+      for (const diff of differences) {
+        body.append(el("tr", {}, [
+          el("th", { scope: "row", text: String(diff.label || diff.field || "字段") }),
+          el("td", { text: /categor|类目|family/i.test(String(diff.field || diff.label || ""))
+            ? recoveryDiffCategoryText(diff.before) : recoveryDiffText(diff.before) }),
+          el("td", { text: /categor|类目|family/i.test(String(diff.field || diff.label || ""))
+            ? recoveryDiffCategoryText(diff.after) : recoveryDiffText(diff.after) }),
+        ]));
+      }
+      table.append(body);
+      host.append(table);
+    } else host.append(el("p", { class: "hint muted", text: "当前没有字段差异。" }));
+    const unitCount = Array.isArray(preview.units) ? preview.units.length : 0;
+    host.append(el("p", { class: "hint muted", text: `恢复计划包含 ${unitCount} 个来源销售项；逐项提交状态见计划进度。` }));
+    const unknownIds = Array.isArray(preview.unknown_submission_ids) ? preview.unknown_submission_ids : [];
+    if (unknownIds.length) {
+      if (preview.inventory_notice?.source_unknown_reservation_retained === true) {
+        host.append(el("p", { class: "progress-error", role: "status", text: "原未知占用保留，新尝试需额外预留库存。" }));
+      }
+      host.append(el("p", { class: "hint muted", text: `包含 ${unknownIds.length} 个结果未知的来源提交。必须先由管理员核对渠道后台，确认不存在商品并接受重复创建风险。` }));
+    }
+    const reason = el("textarea", { id: "recovery-confirm-reason", rows: "2", maxlength: "500",
+      "aria-label": "恢复确认原因", placeholder: "填写本次恢复与核对理由（必填）" });
+    reason.value = recoveryPreview.reason || "";
+    reason.addEventListener("input", () => {
+      recoveryPreview.reason = reason.value;
+      paintWriteControls();
+    });
+    host.append(el("label", { class: "hint muted", for: "recovery-confirm-reason", text: "确认原因" }), reason);
+    if (unknownIds.length && caps.isAdmin) {
+      const notFound = el("input", { id: "recovery-manual-not-found", type: "checkbox", checked: recoveryPreview.manualNotFound === true });
+      notFound.addEventListener("change", () => { recoveryPreview.manualNotFound = notFound.checked; paintWriteControls(); });
+      const risk = el("input", { id: "recovery-duplicate-risk", type: "checkbox", checked: recoveryPreview.duplicateRisk === true });
+      risk.addEventListener("change", () => { recoveryPreview.duplicateRisk = risk.checked; paintWriteControls(); });
+      host.append(el("label", {}, [notFound, document.createTextNode(" 我已在渠道后台核对，确认没有对应商品")]),
+        el("label", {}, [risk, document.createTextNode(" 我接受再次创建可能造成重复商品的风险")]),
+        el("p", { class: "hint muted", text: "未知结果不会自动重试；上述人工核对和风险确认将随本次确认一并留痕。" }));
+    } else if (unknownIds.length) {
+      host.append(el("p", { class: "progress-error", role: "status", text: "当前角色不能确认结果未知的恢复计划；请管理员完成后台核对。" }));
+    }
+  }
+
+  async function loadRecoveryPreview({ retry = false } = {}) {
+    if (!state.planId || state.planView?.status !== "draft") return;
+    if (recoveryPreview.loading || (!retry && recoveryPreview.status !== "idle")) return;
+    recoveryPreview.loading = true;
+    recoveryPreview.status = "loading";
+    paintRecoveryPreview();
+    paintWriteControls();
+    try {
+      const payload = await apiFetch(CHANNEL_API.planRecoveryPreview(state.planId));
+      const data = requireObject(payload, "恢复差异");
+      recoveryPreview.data = data;
+      recoveryPreview.status = "ready";
+      recoveryPreview.sourceChanged = false;
+      recoveryPreview.reviewedContentKey = recoveryContentKey();
+      if (!Array.isArray(data.unknown_submission_ids) || data.unknown_submission_ids.length === 0) {
+        recoveryPreview.reason ||= "修正类目后重新提交";
+      }
+      recoveryPreview.manualNotFound = false;
+      recoveryPreview.duplicateRisk = false;
+    } catch (err) {
+      if (err?.reason === "not_recovery_plan") {
+        recoveryPreview.status = "ordinary";
+        recoveryPreview.data = null;
+      } else {
+        recoveryPreview.status = "error";
+      recoveryPreview.sourceChanged = err?.reason === "source_changed_since_draft" || err?.code === "source_changed_since_draft";
+      recoveryPreview.error = recoveryPreview.sourceChanged
+          ? "来源提交状态已变化，请刷新来源恢复资格并重新载入本恢复计划差异；确认已暂停。"
+          : recoveryErrorText(err);
+      }
+    } finally {
+      recoveryPreview.loading = false;
+      paintRecoveryPreview();
+      paintWriteControls();
+    }
+  }
+
+  function recoveryConfirmationBody() {
+    if (recoveryPreview.status !== "ready" || !recoveryPreview.data) return null;
+    const preview = recoveryPreview.data;
+    const reason = String(recoveryPreview.reason || "").trim();
+    if (!reason) return null;
+    const requiresAttestation = preview.attestation_required === true;
+    if (requiresAttestation && (!caps.isAdmin || recoveryPreview.manualNotFound !== true || recoveryPreview.duplicateRisk !== true)) return null;
+    return {
+      expected_source_fingerprint: preview.source_fingerprint,
+      manual_not_found: requiresAttestation ? true : false,
+      duplicate_risk_acknowledged: requiresAttestation ? true : false,
+      reason,
+    };
+  }
+
   function paintStep4() {
+    paintRecoveryPreview();
     const reviewHost = $("plan-review");
     clearNode(reviewHost);
     if (isParisTarget()) {
@@ -9782,6 +9966,22 @@ async function initPlanPage() {
       note.textContent = planStatus !== "draft" && media && media.overall_ready
         ? "渠道图片已全部就绪，但当前计划不是可确认草稿，请刷新查看。"
         : `确认发布前需渠道图片全部就绪（READY）：${mediaPrepHintText(state.mediaPrep)}`;
+    } else if (recoveryPreview.status === "loading" || recoveryPreview.status === "error"
+        || (state.planView?.channel === "paris" && planStatus === "draft"
+          && !["ready", "ordinary"].includes(recoveryPreview.status))) {
+      if (confirmBtn) confirmBtn.disabled = true;
+      note.textContent = recoveryPreview.status === "loading"
+        ? "正在读取恢复来源与差异，读取完成后才能确认。"
+        : recoveryPreview.status === "error"
+          ? "恢复来源与差异暂不可用；请先重新读取，避免跳过恢复确认。"
+          : "正在检查此草稿是否关联恢复来源；读取完成后才能确认。";
+    } else if (recoveryPreview.status === "ready" && !recoveryConfirmationBody()) {
+      if (confirmBtn) confirmBtn.disabled = true;
+      note.textContent = recoveryPreview.data?.attestation_required === true
+        ? caps.isAdmin
+          ? "请填写恢复理由，并确认已在渠道后台核对无商品且接受重复创建风险。"
+          : "结果未知的恢复计划需管理员完成后台核对并确认重复创建风险。"
+        : "请填写本次恢复与核对理由后再确认。";
     } else {
       note.textContent = "";
       if (confirmBtn) confirmBtn.disabled = false;
@@ -9894,6 +10094,9 @@ async function initPlanPage() {
 
   //: 确认/重提后追踪任务：以本地计划快照低频刷新；不逐 Job 并发轮询。
   const jobTracker = { jobId: "", submissionId: "", timer: null, autoAttempts: 0, rows: [], filter: "all", lastUpdated: "", refreshPromise: null, detailsOpen: new Set() };
+  const recoveryState = { planId: "", status: "idle", data: null, error: "", busy: false,
+    selectedIds: new Set(), selectionInitialized: false, issueDetailsOpen: new Set(), busySubmissionIds: new Set() };
+  const recoveryPreview = { status: "idle", data: null, error: "", reviewedContentKey: "", savedReviewKey: "", loading: false, sourceChanged: false };
 
   function stopJobPolling() {
     if (jobTracker.timer) {
@@ -9921,6 +10124,226 @@ async function initPlanPage() {
     if (focus) statusNode.focus({ preventScroll: false });
   }
 
+  function recoveryErrorText(err) {
+    if (err?.reason === "forbidden" || err?.code === "forbidden") return "当前账号无权读取恢复资格。";
+    return err instanceof Error && err.message ? err.message : "恢复信息读取失败，请稍后重试。";
+  }
+
+  async function loadSourceRecovery({ retry = false } = {}) {
+    const planIdNow = state.planId;
+    if (!planIdNow || !isOpaqueToken(planIdNow)) return;
+    if (state.planView?.channel !== "paris") {
+      recoveryState.planId = planIdNow;
+      recoveryState.status = "ordinary";
+      return;
+    }
+    if (!retry && recoveryState.planId === planIdNow && recoveryState.status !== "idle") return;
+    if (recoveryState.planId !== planIdNow) {
+      recoveryState.selectedIds = new Set();
+      recoveryState.selectionInitialized = false;
+      recoveryState.issueDetailsOpen = new Set();
+    }
+    recoveryState.planId = planIdNow;
+    recoveryState.status = "loading";
+    recoveryState.error = "";
+    renderTrackedJobs();
+    try {
+      const payload = await apiFetch(CHANNEL_API.planRecovery(planIdNow));
+      const data = requireObject(payload, "恢复资格");
+      if (state.planId !== planIdNow) return;
+      recoveryState.data = data;
+      recoveryState.status = "ready";
+      if (!recoveryState.selectionInitialized) {
+        recoveryState.selectedIds = new Set((Array.isArray(data.units) ? data.units : [])
+          .filter((unit) => unit?.eligible === true && unit?.status !== "succeeded"
+            && !unit?.associated_recovery_plan_id)
+          .map((unit) => unit.source_submission_id).filter(isOpaqueToken));
+        recoveryState.selectionInitialized = true;
+      }
+    } catch (err) {
+      if (state.planId !== planIdNow) return;
+      recoveryState.status = "error";
+      recoveryState.error = recoveryErrorText(err);
+    }
+    renderTrackedJobs();
+  }
+
+  async function createCategoryRecovery(submissionIds, trigger) {
+    const ids = [...new Set((Array.isArray(submissionIds) ? submissionIds : []).filter(isOpaqueToken))];
+    if (!caps.canPublish || ids.length === 0 || recoveryState.busy) return;
+    recoveryState.busy = true;
+    trigger.disabled = true;
+    trigger.textContent = "正在准备恢复计划…";
+    const error = $("plan-job-error");
+    if (error) { error.hidden = true; error.textContent = ""; }
+    try {
+      const payload = await enqueueWrite("创建类目恢复计划", () => apiFetch(CHANNEL_API.planRecovery(state.planId), {
+        method: "POST", body: { submission_ids: ids },
+      }));
+      const data = requireObject(payload, "恢复计划");
+      const planId = data.plan?.plan_id;
+      if (!isOpaqueToken(planId)) throw new Error("服务端未返回有效恢复计划，原计划仍保留。");
+      window.location.assign(`/channel/plans/${encodeURIComponent(planId)}`);
+    } catch (err) {
+      recoveryState.busy = false;
+      if (error) {
+        error.hidden = false;
+        error.textContent = recoveryErrorText(err);
+      }
+      renderTrackedJobs();
+    }
+  }
+
+  async function runProgressAction(row, action, trigger) {
+    const sub = row?.submission;
+    if (!sub?.submission_id || trigger.disabled || recoveryState.busySubmissionIds.has(sub.submission_id)) return;
+    recoveryState.busySubmissionIds.add(sub.submission_id);
+    trigger.disabled = true;
+    trigger.textContent = action.action === "reconcile" ? "正在核对…" : "正在提交…";
+    renderTrackedJobs();
+    const error = $("plan-job-error");
+    if (error) { error.hidden = true; error.textContent = ""; }
+    try {
+      await enqueueWrite(action.action, () => apiFetch(CHANNEL_API.submissionAction(sub.submission_id), {
+        method: "POST", body: { action: action.action },
+      }));
+      await refreshPlanProgress({ manual: true, focus: false });
+    } catch (err) {
+      if (error) {
+        error.hidden = false;
+        error.textContent = recoveryErrorText(err);
+      }
+    } finally {
+      recoveryState.busySubmissionIds.delete(sub.submission_id);
+      renderTrackedJobs();
+    }
+  }
+
+  function renderRecoveryIssues(items, stateOf) {
+    const host = $("plan-recovery-issues");
+    if (!host) return;
+    recoveryState.issueDetailsOpen = new Set([...host.querySelectorAll("details.progress-issue-items[open]")]
+      .map((node) => node.dataset.issueKey).filter(Boolean));
+    host.replaceChildren();
+    const issues = groupedPublicationIssues(items, stateOf);
+    const paris = state.planView?.channel === "paris";
+    if (paris && recoveryState.status === "loading") {
+      host.hidden = false;
+      host.append(el("p", { class: "hint muted", text: "正在读取服务端恢复资格…" }));
+    } else if (paris && recoveryState.status === "error") {
+      host.hidden = false;
+      host.append(el("p", { class: "progress-error", role: "alert", text: recoveryState.error }),
+        button("重试读取恢复资格", "button button-ghost", () => { void loadSourceRecovery({ retry: true }); }));
+    }
+    const units = paris && recoveryState.status === "ready" && Array.isArray(recoveryState.data?.units)
+      ? recoveryState.data.units : [];
+    if (!issues.length && !units.length) {
+      if (recoveryState.status !== "loading" && recoveryState.status !== "error") host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+    if (issues.length) host.append(el("h3", { text: "需要处理的问题" }));
+    const names = new Map(items.flatMap((item) => [item.publish, item.description]
+      .filter(Boolean).map((row) => [row.submission?.submission_id, row.saleItem || row.submission?.sale_item || "销售项"])));
+    const selectableUnits = units.filter((unit) => unit?.eligible === true && !unit?.associated_recovery_plan_id);
+    for (const id of [...recoveryState.selectedIds]) {
+      if (!selectableUnits.some((unit) => unit.source_submission_id === id)) recoveryState.selectedIds.delete(id);
+    }
+    if (selectableUnits.length) {
+      const selectedCount = selectableUnits.filter((unit) => recoveryState.selectedIds.has(unit.source_submission_id)).length;
+      const selector = el("details", { class: "progress-diagnostics" }, [
+        el("summary", { text: `选择类目恢复范围（已选 ${selectedCount}/${selectableUnits.length}）` }),
+      ]);
+      for (const unit of selectableUnits) {
+        const submissionId = unit.source_submission_id;
+        const checked = recoveryState.selectedIds.has(submissionId);
+        const checkbox = el("input", { type: "checkbox", checked, disabled: recoveryState.busy,
+          "aria-label": `选择${names.get(submissionId) || unit.listing_key || submissionId}` });
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) recoveryState.selectedIds.add(submissionId);
+          else recoveryState.selectedIds.delete(submissionId);
+          renderTrackedJobs();
+        });
+        const status = unit.status === "unknown" ? "结果待核对"
+          : unit.status === "queued" || unit.status === "confirmed" ? "尚未发送"
+            : unit.status === "succeeded" ? "已成功" : unit.status === "failed" ? "明确失败" : String(unit.status || "状态待核对");
+        const row = el("div", {}, [el("label", {}, [checkbox,
+          document.createTextNode(` ${names.get(submissionId) || unit.listing_key || submissionId} · ${status}`)])]);
+        if (Array.isArray(unit.internal_skus) && unit.internal_skus.length) {
+          row.append(el("p", { class: "hint muted", text: `${unit.internal_skus.length} 个 SKU：${unit.internal_skus.join("、")}` }));
+        }
+        if (unit.reason) row.append(el("p", { class: "hint muted", text: unit.reason }));
+        if (unit.unknown === true) row.append(el("p", { class: "hint muted", text: "原未知库存占用保留，新尝试需额外预留；继续前必须管理员核对后台并确认重复创建风险。" }));
+        selector.append(row);
+      }
+      host.append(selector);
+      if (selectedCount && caps.canPublish && !recoveryState.busy) {
+        const create = button(`修改类目并恢复（${selectedCount} 项）`, "button button-primary", null);
+        create.addEventListener("click", () => createCategoryRecovery(
+          selectableUnits.filter((unit) => recoveryState.selectedIds.has(unit.source_submission_id)
+            && unit.eligible === true).map((unit) => unit.source_submission_id), create));
+        host.append(create);
+      } else if (!caps.canPublish) {
+        host.append(el("p", { class: "hint muted", text: "当前角色可查看恢复资格；创建恢复计划需发布者或管理员。" }));
+      }
+    }
+    for (const issue of issues) {
+      const submissions = new Set(issue.rows.map((row) => row.submission?.submission_id).filter(Boolean));
+      const issueUnits = units.filter((unit) => submissions.has(unit.source_submission_id));
+      const causeLabels = { category_invalid: "类目校验失败", category_not_found: "类目不存在",
+        official_validation_failed: "官方校验未通过", seller_error: "渠道明确拒绝", http_400: "渠道返回 HTTP 400" };
+      const reasonText = causeLabels[issue.reason] || (issue.reason.startsWith("HTTP ")
+        ? `渠道返回 ${issue.reason}` : "相同诊断码的失败项");
+      const card = el("article", { class: "submission-card" }, [
+        el("strong", { text: `${reasonText} · ${issue.rows.length} 个销售项` }),
+        el("span", { class: "progress-result", text: issue.status === "unknown" ? "结果待核对" : "明确失败" }),
+      ]);
+      card.append(el("p", { class: "hint muted", text: issue.detailHint || (issue.groupedByStableCause
+        ? `按相同诊断码归组（${issue.reason}）；具体原因仍需逐项核对。`
+        : "诊断缺少可安全归组的原因码，单独列出。" }));
+      const affected = el("details", { class: "progress-diagnostics progress-issue-items" }, [
+        el("summary", { text: `展开受影响销售项（${issue.rows.length}）` }),
+      ]);
+      affected.dataset.issueKey = issue.key;
+      affected.open = recoveryState.issueDetailsOpen.has(issue.key);
+      for (const row of issue.rows) {
+        const sub = row.submission || {};
+        const role = row.role === "description" ? "描述补写" : "发布";
+        const statusText = issue.status === "unknown" ? "结果待核对" : "明确失败";
+        const entry = el("div", {}, [
+          el("strong", { text: `${row.saleItem || sub.sale_item || "销售项"} · ${role} · ${statusText}` }),
+        ]);
+        if (sub.listing_key) entry.append(el("a", {
+          href: `/channel/listings/${encodeURIComponent(sub.channel_account_key || "")}/${encodeURIComponent(sub.listing_key)}`,
+          text: "查看来源 Listing",
+        }));
+        const attempt = sub.latest_send_attempt || sub.latest_attempt || {};
+        for (const detail of attemptValidationDetails(attempt)) entry.append(el("p", { class: "hint muted", text: detail }));
+        for (const [label, value] of [["错误代码", attempt.error_code], ["原因代码", Array.isArray(attempt.cause_codes) ? attempt.cause_codes.join("、") : ""]]) {
+          if (value) entry.append(el("p", { class: "mono hint muted", text: `${label}：${value}` }));
+        }
+        const actions = submissionActionsFor(sub.status, caps, sub);
+        for (const action of actions) {
+          const actionButton = button(action.label, "button button-ghost", null);
+          const actionBusy = recoveryState.busySubmissionIds.has(sub.submission_id);
+          actionButton.disabled = actionBusy;
+          if (actionBusy) actionButton.textContent = action.action === "reconcile" ? "正在核对…" : "正在提交…";
+          actionButton.addEventListener("click", () => { void runProgressAction(row, action, actionButton); });
+          entry.append(actionButton);
+        }
+        const unit = issueUnits.find((candidate) => candidate.source_submission_id === sub.submission_id);
+        if (unit?.reason) entry.append(el("p", { class: "hint muted", text: `恢复资格：${unit.reason}` }));
+        if (unit?.associated_recovery_plan_id) entry.append(button("继续恢复计划", "button button-ghost", () => {
+          window.location.assign(`/channel/plans/${encodeURIComponent(unit.associated_recovery_plan_id)}`);
+        }));
+        if (unit?.unknown === true) entry.append(el("p", { class: "hint muted", text: "该提交结果未知；必须先核对后台状态，原未知占用将保留，新尝试需额外预留库存。" }));
+        affected.append(entry);
+      }
+      card.append(affected);
+      host.append(card);
+    }
+  }
+
   function renderTrackedJobs() {
     const host = $("plan-job-list");
     if (!host) return;
@@ -9939,6 +10362,7 @@ async function initPlanPage() {
       const node = document.querySelector(`[data-progress-count="${key}"]`);
       if (node) node.textContent = String(countBy[key]);
     }
+    renderRecoveryIssues(items, publishState);
     const filtered = jobTracker.filter === "pending"
       ? items.filter((item) => publishState(item.publish) !== "succeeded"
         || (item.description && publishState(item.description) !== "succeeded"))
@@ -10121,6 +10545,7 @@ async function initPlanPage() {
         }
         if (manual) jobTracker.autoAttempts = 40;
         restorePlanProgress(data.progress, { focus, resetAttempts: manual });
+        if (manual) void loadSourceRecovery({ retry: true });
         return true;
       } catch {
         if (error) {
@@ -10206,8 +10631,58 @@ async function initPlanPage() {
         setNotice("计划已不是草稿状态（可能已被确认或取消），请刷新查看。", "editor");
         return;
       }
-      const payload = await apiFetch(CHANNEL_API.planAction(plan.plan_id),
-        { method: "POST", body: { action: "confirm" } });
+      if (state.planView?.channel === "paris" && recoveryPreview.status === "idle") {
+        await loadRecoveryPreview({ retry: true });
+        if (recoveryPreview.status === "ready") {
+          recoveryPreview.savedReviewKey = recoveryContentKey();
+          setNotice("已保存草稿并读取恢复差异。请先复核来源关联与字段变化，再次确认。", "editor");
+          return;
+        }
+        if (recoveryPreview.status !== "ordinary") {
+          setNotice(recoveryPreview.error || "无法确认此计划的恢复来源状态，请刷新后重试。", "editor");
+          return;
+        }
+      }
+      let recoveryConfirmation = null;
+      if (recoveryPreview.status === "ready") {
+        const currentKey = recoveryContentKey();
+        if (currentKey !== recoveryPreview.reviewedContentKey || currentKey !== recoveryPreview.savedReviewKey) {
+          await loadRecoveryPreview({ retry: true });
+          if (recoveryPreview.status !== "ready") {
+            setNotice(recoveryPreview.error || "无法重新读取恢复差异；请刷新来源恢复资格后再确认。", "editor");
+            return;
+          }
+          recoveryPreview.savedReviewKey = recoveryContentKey();
+          setNotice("恢复计划已保存，来源关联与字段差异已更新。请复核差异和保留内容后，再次确认。", "editor");
+          return;
+        }
+        recoveryConfirmation = recoveryConfirmationBody();
+        if (!recoveryConfirmation) {
+          paintRecoveryPreview();
+          paintWriteControls();
+          setNotice("请完成恢复理由及所需的管理员后台核对确认，再提交。", "editor");
+          return;
+        }
+      }
+      const confirmBody = { action: "confirm" };
+      if (recoveryConfirmation) confirmBody.recovery_confirmation = recoveryConfirmation;
+      let payload;
+      try {
+        payload = await apiFetch(CHANNEL_API.planAction(plan.plan_id), { method: "POST", body: confirmBody });
+      } catch (err) {
+        if (err?.reason === "source_changed_since_draft" || err?.code === "source_changed_since_draft") {
+          recoveryPreview.sourceChanged = true;
+          recoveryPreview.data ||= { source_plan_id: state.planView?.recovery?.source_plan_id };
+          recoveryPreview.status = "error";
+          recoveryPreview.error = "来源提交状态已变化，确认已阻止。请返回来源计划刷新恢复资格，再重新载入差异。";
+          recoveryPreview.savedReviewKey = "";
+          paintRecoveryPreview();
+          paintWriteControls();
+          setNotice(recoveryPreview.error, "editor");
+          return;
+        }
+        throw err;
+      }
       const data = requireObject(payload, "发布确认");
       const confirmedPlan = data.plan || null;
       // 确认成功：服务端已返回冻结的 confirmed 计划（携带最新 validation）。立即以该
@@ -13337,6 +13812,7 @@ async function initPlanPage() {
       return;
     }
     fromPlanView(plan);
+    if (plan.status === "draft") await loadRecoveryPreview();
     if (state.workDraftId && plan.status === "draft") {
       try {
         const draftPayload = await apiFetch(CHANNEL_API.planDraft(state.workDraftId));
@@ -13362,6 +13838,7 @@ async function initPlanPage() {
       readonlyReview.hidden = false;
       renderReadonlyReview(plan);
       restorePlanProgress(data.progress, { focus: true, resetAttempts: true });
+      void loadSourceRecovery();
       if (plan.status === "blocked_price_changed") {
         setNotice("价格阻断：确认后售价已变化，原计划不执行。可克隆为新草稿后重新确认（发布者）。", "editor");
       } else if (plan.status === "canceled" || plan.status === "partially_canceled") {
@@ -13495,7 +13972,7 @@ async function initPlanPage() {
         ? "整套适用尺码待填写：请在「发布内容」的尺码表设置中选择一行。"
         : `尺码表行 ID 待填写：已定位到「发布内容」底部的「变体属性（每 SKU 值）」；请补齐 ${gridRowProblems.length} 个 SKU。`, "editor");
     } else {
-      gotoStep(4);
+      gotoStep(recoveryPreview.status === "ready" ? 2 : 4);
     }
     if (state.workDraftSnapshot && caps.canWrite) {
       recoveryRestoreSettled = true;
