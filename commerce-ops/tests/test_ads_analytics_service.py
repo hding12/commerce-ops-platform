@@ -5,7 +5,8 @@ import pytest
 from commerce_ops.application.ads.analytics_service import AdsAnalyticsService
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
 from commerce_ops.application.contracts import Capability, ExecutionContext, Role, Source, capabilities_for_role
-from commerce_ops.application.contracts.errors import InvalidStateError, NotFoundError, PermissionDeniedError
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError, NotFoundError, PermissionDeniedError
+from commerce_ops.application.ads.analytics_service import _normalize_segment
 from commerce_ops.infrastructure.sqlite.ads_analytics_repository import SQLiteAdsAnalyticsRepository
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 
@@ -55,8 +56,8 @@ class Reader:
             self.after_fetch()
         return {
             "complete": True,
-            "time_zone": "America/Santiago",
-            "currency_id": "CLP",
+            "metadata": {"advertiser_id": "adv-test", "site_id": "MLC", "ad_product": "PADS",
+                         "time_zone": "America/Santiago", "currency_id": "CLP"},
             "entities": [
                 {"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None, "name": "Campaign", "status": "active"},
                 {"key": "group:g1", "level": "group", "id": "g1", "parent_key": "campaign:c1", "name": "Group", "status": "active"},
@@ -99,6 +100,7 @@ def test_refresh_versions_are_append_only_and_pinned_reports_reproduce_old_value
     old = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15", version=first_version)
     assert old["daily"][-1]["metrics"]["revenue"] == 100
     assert old["sync"]["status"] == "SUCCEEDED"
+    assert store.dataset("ml-test", first_version)["identity_metadata"] == {"advertiser_id": "adv-test", "site_id": "MLC", "ad_product": "PADS"}
     assert all(row["level"] == "campaign" for row in old["rows"])
     assert old["rows"][0]["metrics"]["cvr"] == 0.2
     assert old["rows"][0]["metrics"]["ctr"] == 1.0
@@ -170,6 +172,31 @@ def test_changed_account_binding_prevents_segment_publication(tmp_path):
     with pytest.raises(InvalidStateError):
         service.run_once(worker)
     assert store.latest_version("ml-test") is None
+
+
+def test_reader_metadata_is_normalized_from_nested_and_legacy_shapes():
+    base = {"complete": True, "entities": [], "daily": []}
+    nested = _normalize_segment({**base, "metadata": {"advertiser_id": "adv-1", "site_id": "MLC", "ad_product": "PADS",
+                                                        "time_zone": "America/Santiago", "currency_id": "CLP"}},
+                                date_from="2026-10-15", date_to="2026-10-15")
+    assert nested["metadata"] == {"advertiser_id": "adv-1", "site_id": "MLC", "ad_product": "PADS",
+                                  "time_zone": "America/Santiago", "currency_id": "CLP"}
+    legacy = _normalize_segment({**base, "time_zone": "America/Santiago", "currency_id": "CLP",
+                                 "advertiser_id": "adv-legacy", "site_id": "MLC", "ad_product": "PADS"},
+                                date_from="2026-10-15", date_to="2026-10-15")
+    assert legacy["metadata"]["advertiser_id"] == "adv-legacy"
+    assert legacy["currency_id"] == "CLP"
+
+
+def test_manual_refresh_rejects_future_or_wider_than_90_day_ranges(tmp_path):
+    _, store, _, service, viewer, _ = setup(tmp_path)
+    with pytest.raises(InvalidArgumentError) as future:
+        service.enqueue_refresh(viewer, "ml-test", "2026-10-18", "2026-10-19")
+    assert future.value.details["reason"] == "future_date"
+    with pytest.raises(InvalidArgumentError) as too_wide:
+        service.enqueue_refresh(viewer, "ml-test", "2026-07-20", "2026-10-18")
+    assert too_wide.value.details["reason"] == "outside_supported_window"
+    assert not store.has_active("ml-test")
 
 
 def test_large_run_yields_after_one_day_and_resumes_from_durable_checkpoint(tmp_path):

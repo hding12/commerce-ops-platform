@@ -168,11 +168,19 @@ class SQLiteAdsAnalyticsRepository:
                 changed = 0
                 coverage: dict[str, Any] = {"segments": [], "warnings": []}
                 time_zone, currency_id = "America/Santiago", None
+                identity_metadata: dict[str, Any] | None = None
                 for segment in complete:
                     segment_key, payload_text = str(segment[0]), str(segment[2])
                     payload = json.loads(payload_text)
                     time_zone = str(payload.get("time_zone") or time_zone)
                     currency_id = payload.get("currency_id", currency_id)
+                    payload_metadata = payload.get("metadata")
+                    current_identity = ({key: payload_metadata.get(key) for key in ("advertiser_id", "site_id", "ad_product")}
+                                        if isinstance(payload_metadata, dict) else {"advertiser_id": None, "site_id": None, "ad_product": None})
+                    if identity_metadata is None:
+                        identity_metadata = current_identity
+                    elif identity_metadata != current_identity:
+                        raise ValueError("analytics identity changed between segments")
                     coverage["segments"].append({"key": segment_key, "date_from": payload.get("date_from"), "date_to": payload.get("date_to"), "status": "complete"})
                     coverage["warnings"].extend(json.loads(str(segment[3])))
                     entities = {str(item["key"]): item for item in payload.get("entities", [])}
@@ -207,8 +215,8 @@ class SQLiteAdsAnalyticsRepository:
                         changed += 1
                 coverage["failed_segments"] = [{"key": str(s[0]), "error": s[4]} for s in failed]
                 if changed:
-                    conn.execute("INSERT INTO ads_dataset_versions(channel_account_key,version,run_id,published_at,time_zone,currency_id,coverage_json) VALUES(?,?,?,?,?,?,?)",
-                                 (account, next_version, run_id, finished_at, time_zone, currency_id, _json(coverage)))
+                    conn.execute("INSERT INTO ads_dataset_versions(channel_account_key,version,run_id,published_at,time_zone,currency_id,identity_metadata_json,coverage_json) VALUES(?,?,?,?,?,?,?,?)",
+                                 (account, next_version, run_id, finished_at, time_zone, currency_id, _json(identity_metadata or {}), _json(coverage)))
                 if final and missing:
                     conn.execute("UPDATE ads_analytics_runs SET lease_until=? WHERE run_id=?", (finished_at, run_id))
                     return {"status": "running", "published": bool(changed), "needs_more": True,
@@ -293,12 +301,13 @@ class SQLiteAdsAnalyticsRepository:
         conn = self._database.connect()
         try:
             if version is None:
-                row = conn.execute("SELECT version,run_id,published_at,time_zone,currency_id,coverage_json FROM ads_dataset_versions WHERE channel_account_key=? ORDER BY version DESC LIMIT 1", (account_key,)).fetchone()
+                row = conn.execute("SELECT version,run_id,published_at,time_zone,currency_id,identity_metadata_json,coverage_json FROM ads_dataset_versions WHERE channel_account_key=? ORDER BY version DESC LIMIT 1", (account_key,)).fetchone()
             else:
-                row = conn.execute("SELECT version,run_id,published_at,time_zone,currency_id,coverage_json FROM ads_dataset_versions WHERE channel_account_key=? AND version=?", (account_key, version)).fetchone()
+                row = conn.execute("SELECT version,run_id,published_at,time_zone,currency_id,identity_metadata_json,coverage_json FROM ads_dataset_versions WHERE channel_account_key=? AND version=?", (account_key, version)).fetchone()
             if row is None:
                 return None
-            return {"version": int(row[0]), "run_id": str(row[1]), "published_at": str(row[2]), "time_zone": str(row[3]), "currency_id": row[4], "coverage": json.loads(str(row[5]))}
+            return {"version": int(row[0]), "run_id": str(row[1]), "published_at": str(row[2]), "time_zone": str(row[3]), "currency_id": row[4],
+                    "identity_metadata": json.loads(str(row[5])), "coverage": json.loads(str(row[6]))}
         except (sqlite3.Error, ValueError) as exc:
             raise _storage_error() from exc
         finally:

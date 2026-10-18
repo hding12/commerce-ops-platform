@@ -40,6 +40,7 @@ ADS_ANALYTICS_MIGRATION = (
         published_at TEXT NOT NULL,
         time_zone TEXT NOT NULL,
         currency_id TEXT,
+        identity_metadata_json TEXT NOT NULL DEFAULT '{}',
         coverage_json TEXT NOT NULL,
         PRIMARY KEY(channel_account_key, version)
     )""",

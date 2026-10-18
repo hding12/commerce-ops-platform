@@ -61,9 +61,12 @@ class AdsAnalyticsService:
 
     def enqueue_refresh(self, context: ExecutionContext, account_key: str, date_from: str, date_to: str) -> dict[str, Any]:
         start, end = _date_range(date_from, date_to)
-        earliest = _now_dt(self._clock).astimezone(ZoneInfo(_SITE_ZONE)).date() - timedelta(days=89)
-        if start < earliest:
+        today = _now_dt(self._clock).astimezone(ZoneInfo(_SITE_ZONE)).date()
+        earliest = today - timedelta(days=89)
+        if start < earliest or (end - start).days + 1 > 90:
             raise InvalidArgumentError("Ads analytics range exceeds the supported lookback", details={"field": "date_from", "reason": "outside_supported_window"})
+        if end > today:
+            raise InvalidArgumentError("Ads analytics range extends into the future", details={"field": "date_to", "reason": "future_date"})
         requested_days = (end - start).days + 1
         start = max(earliest, start - timedelta(days=max(requested_days, 6)))
         require_ads_access(context, account_key, grants=self._grants, action="read")
@@ -303,14 +306,24 @@ def _normalize_segment(raw: Mapping[str, Any], *, date_from: str, date_to: str) 
             expected_parent = {"group": "campaign", "item": "group"}.get(level)
             if parent is None or parent[0] != expected_parent:
                 raise InvalidArgumentError("Ads analytics hierarchy is invalid", details={"reason": "invalid_parent_level"})
-    time_zone = raw.get("time_zone") or _SITE_ZONE
+    metadata_raw = raw.get("metadata")
+    if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
+        raise InvalidArgumentError("Ads analytics metadata is invalid", details={"reason": "invalid_metadata"})
+    metadata_source = metadata_raw if isinstance(metadata_raw, Mapping) else raw
+    metadata: dict[str, str | None] = {}
+    for field in ("advertiser_id", "site_id", "ad_product"):
+        value = metadata_source.get(field)
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)):
+            raise InvalidArgumentError("Ads analytics identity metadata is invalid", details={"reason": "invalid_identity_metadata"})
+        metadata[field] = value
+    time_zone = metadata_source.get("time_zone") or raw.get("time_zone") or _SITE_ZONE
     if not isinstance(time_zone, str):
         raise InvalidArgumentError("Ads analytics time zone is invalid", details={"reason": "invalid_time_zone"})
     try:
         ZoneInfo(time_zone)
     except (ValueError, ZoneInfoNotFoundError) as exc:
         raise InvalidArgumentError("Ads analytics time zone is invalid", details={"reason": "invalid_time_zone"}) from exc
-    currency_id = raw.get("currency_id")
+    currency_id = metadata_source.get("currency_id", raw.get("currency_id"))
     if currency_id is not None and (not isinstance(currency_id, str) or not currency_id):
         raise InvalidArgumentError("Ads analytics currency is invalid", details={"reason": "invalid_currency"})
     daily: list[dict[str, Any]] = []
@@ -348,8 +361,10 @@ def _normalize_segment(raw: Mapping[str, Any], *, date_from: str, date_to: str) 
                 value = int(amount) if amount == amount.to_integral_value() and isinstance(value, int) else format(amount.normalize(), "f")
             clean[key] = value
         daily.append({"entity_key": item["entity_key"], "date": day.isoformat(), "metrics": clean})
+    metadata["time_zone"] = time_zone
+    metadata["currency_id"] = currency_id
     return {"date_from": date_from, "date_to": date_to, "time_zone": time_zone,
-            "currency_id": currency_id, "entities": entities, "daily": daily,
+            "currency_id": currency_id, "metadata": metadata, "entities": entities, "daily": daily,
             "warnings": [str(w)[:160] for w in raw.get("warnings", []) if isinstance(w, str)]}
 
 
