@@ -71,6 +71,7 @@ from commerce_ops.infrastructure.sqlite.allocation_repository import (
 )
 from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelStore
 from commerce_ops.worker.channel import ChannelWorker
+from commerce_ops.worker.publish_scheduler import ChannelPublishScheduler
 
 _DATA_ROOT = "COMMERCE_OPS_DATA_ROOT"
 _SECRETS_ROOT = "COMMERCE_OPS_SECRETS_ROOT"
@@ -297,8 +298,9 @@ def test_production_composition_object_graph_from_worker_bundle(tmp_path) -> Non
     bundle = runtime.worker_bundle()
     worker = build_channel_worker(bundle)
 
-    # —— ChannelWorker 形态 + 同一 bundle 依赖 ——
-    assert isinstance(worker, ChannelWorker)
+    # —— bounded scheduling ring wraps the single ChannelWorker ——
+    assert isinstance(worker, ChannelPublishScheduler)
+    assert isinstance(worker.channel_worker, ChannelWorker)
     assert worker._store is bundle.channel_store  # 冻结内部组合（本类无公开面）
     assert isinstance(worker._store, SQLiteChannelStore)
     assert worker._write_gate is bundle.maintenance_gate
@@ -342,7 +344,7 @@ def test_default_resolver_construction_is_zero_io_without_secrets_root(
     config, runtime = _init_root(tmp_path)
     assert not os.path.exists(config.secrets_root)
     worker = build_channel_worker(runtime.worker_bundle())
-    assert isinstance(worker, ChannelWorker)
+    assert isinstance(worker, ChannelPublishScheduler)
     assert not os.path.exists(config.secrets_root)  # 构造从不创建 secrets 根
 
 

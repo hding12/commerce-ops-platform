@@ -486,7 +486,11 @@ def _poll_loop(
             return _stop_exit_code(stop_state)
         mode = bundle.runtime_mode  # 持久 system runtime state 的实时读取
         if mode is SystemRuntimeMode.WRITE_ENABLED:
-            ring.run_once()
+            if once:
+                run_once = getattr(ring, "run_once_only", None)
+                (run_once if callable(run_once) else ring.run_once)()
+            else:
+                ring.run_once()
         if once:
             return int(ExitCode.OK)
         _sleep_interruptible(
@@ -550,6 +554,7 @@ def _run_worker_run(
     lock = WorkerProcessLock(runtime.data_paths)
     lock.acquire()
     restore_signals: Callable[[], None] | None = None
+    ring: Any | None = None
     try:
         installer = (
             _default_signal_installer if signal_installer is None else signal_installer
@@ -585,9 +590,14 @@ def _run_worker_run(
             clock=clock if clock is not None else time.monotonic,
         )
     finally:
-        if restore_signals is not None:
-            restore_signals()
-        lock.release()
+        try:
+            close = getattr(ring, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if restore_signals is not None:
+                restore_signals()
+            lock.release()
 
 
 def _installed_restorer(installed: Any) -> Callable[[], None] | None:

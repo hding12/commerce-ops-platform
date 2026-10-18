@@ -5,10 +5,10 @@
 
 - 从**已打开**的真实 ``bootstrap.Runtime.worker_bundle()``（``WorkerBundle``，
   与 Web 共享同一 SQLiteDatabase / DataPaths / 全局锁 / 维护门禁 / 审计与启动
-  恢复服务）构造**真实既有执行环** ``worker.channel.ChannelWorker``（``recover()``
-  + ``run_once()``），供 ``cli.worker`` 叶在调用方未显式注入 ``worker_factory``
-  时作为生产默认工厂；显式注入的窄工厂仍优先。本模块**不注册任何 CLI 命令**、
-  不实现进程生命周期、不启动线程/网络。
+  恢复服务）构造真实 ``ChannelWorker`` 并包入有界 ``ChannelPublishScheduler``：
+  Paris PUBLISH 最多三个线程，其它 Job 保持单串行 lane。供 ``cli.worker`` 叶在
+  调用方未显式注入 ``worker_factory`` 时作为生产默认工厂；显式注入的窄工厂仍优先。
+  本模块不注册 CLI 命令或管理进程生命周期；调度器仅在派发 Paris Job 时启动线程。
 - **全真实装配，无 fake / None / 内存存储 / tests fixture**：
 
   - ``store`` = ``bundle.channel_store``（SQLite ChannelStore 单例，与 Web 同一
@@ -66,7 +66,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型标注（future annotations 下不求值）
     from commerce_ops.cli.bootstrap import WorkerBundle
-    from commerce_ops.worker.channel import ChannelWorker
+    from commerce_ops.worker.publish_scheduler import ChannelPublishScheduler
 
 __all__ = ["build_channel_adapters", "build_channel_worker"]
 
@@ -235,8 +235,8 @@ def build_channel_worker(
     *,
     credential_resolver: object | None = None,
     mercado_transport: object | None = None,
-) -> "ChannelWorker":
-    """从同一真实 ``WorkerBundle`` 构造真实既有执行环 ``ChannelWorker``。
+) -> "ChannelPublishScheduler":
+    """从同一真实 ``WorkerBundle`` 构造有界 Paris 发布调度环。
 
     - 只接受 ``bootstrap.Runtime.worker_bundle()`` 返回的 ``WorkerBundle``（非
       ``WorkerBundle`` → ``TypeError``，与其它 composition 面一致）；
@@ -257,6 +257,7 @@ def build_channel_worker(
     """
     from commerce_ops.cli.bootstrap import WorkerBundle
     from commerce_ops.worker.channel import ChannelWorker
+    from commerce_ops.worker.publish_scheduler import ChannelPublishScheduler
 
     if not isinstance(bundle, WorkerBundle):
         raise TypeError(
@@ -286,7 +287,7 @@ def build_channel_worker(
     inventory_worker = build_inventory_distribution_worker(
         bundle, adapters=adapters, clock=clock
     )
-    return ChannelWorker(
+    worker = ChannelWorker(
         store=bundle.channel_store,
         adapters=adapters,
         availability=_build_availability(bundle),
@@ -294,3 +295,4 @@ def build_channel_worker(
         clock=clock.now,
         inventory_distribution_worker=inventory_worker,
     )
+    return ChannelPublishScheduler(worker)

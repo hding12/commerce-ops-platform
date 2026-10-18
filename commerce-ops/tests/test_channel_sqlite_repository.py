@@ -1777,6 +1777,10 @@ def test_job_list_ready_orders_by_creation(database) -> None:
     repo.create(make_job(job_id="job-1", submission_id="sub-1", created_at=t(23)))
     ready = repo.list_ready()
     assert [job.job_id for job in ready] == ["job-1", "job-2"]
+    assert [job.job_id for job in SQLiteChannelStore(database).list_pending_jobs()] == [
+        "job-1",
+        "job-2",
+    ]
 
 
 def test_job_state_machine_rejected_writes(database) -> None:

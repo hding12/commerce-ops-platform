@@ -902,6 +902,13 @@ class ChannelWorker:
                 if self._inventory_distribution_worker is not None
                 else False
             )
+        return self.run_job(job, at=at_time)
+
+    def run_job(self, job: Job, *, at: datetime | None = None) -> bool:
+        """Execute one selected pending job without falling back to another queue."""
+        if not isinstance(job, Job):
+            raise TypeError("job must be a Job")
+        at_time = self._now(at)
         if job.status is not JobStatus.PENDING:
             return False
         ctx = self._system_context(job)
@@ -919,6 +926,40 @@ class ChannelWorker:
         canceled = job.cancel(by=ctx.actor, at=at_time)
         self._store.save_job(canceled, expected_status=JobStatus.PENDING)
         return True
+
+    def publish_job_skus(self, job: Job) -> tuple[str, ...] | None:
+        """Return physical SKU keys for a Paris PUBLISH job, else ``None``.
+
+        An empty tuple means the job is a Paris PUBLISH but its SKU set could not be
+        established, so the scheduler must keep it on the serial lane.
+        """
+        if not isinstance(job, Job) or job.status is not JobStatus.PENDING:
+            return None
+        submission = self._store.get_submission(job.submission_id)
+        if (not isinstance(submission, Submission)
+                or submission.channel is not Channel.PARIS
+                or submission.operation is not SubmissionOperation.PUBLISH):
+            return None
+        listing = self._store.get_listing(
+            submission.channel_account_key, submission.listing_key
+        )
+        if not isinstance(listing, ChannelListing):
+            return ()
+        return listing.member_skus
+
+    def job_skus(self, job: Job) -> tuple[str, ...] | None:
+        """Return a selected job's physical SKU set when its listing can be read."""
+        if not isinstance(job, Job):
+            return None
+        submission = self._store.get_submission(job.submission_id)
+        if not isinstance(submission, Submission):
+            return None
+        listing = self._store.get_listing(
+            submission.channel_account_key, submission.listing_key
+        )
+        if not isinstance(listing, ChannelListing):
+            return None
+        return listing.member_skus
 
     # ------------------------------------------------------------ 发送执行
 

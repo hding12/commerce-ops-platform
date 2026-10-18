@@ -5408,6 +5408,21 @@ class SQLiteChannelStore:
         finally:
             conn.close()
 
+    def list_pending_jobs(self) -> Sequence[Job]:
+        """Return pending jobs in the same stable order used by the serial worker."""
+        conn = self._database.connect()
+        try:
+            _require_schema(conn)
+            rows = conn.execute(
+                _JOB_SELECT
+                + " WHERE status = 'pending' ORDER BY created_at, job_id"
+            ).fetchall()
+            return tuple(_decode_job_row(row) for row in rows)
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def list_running_jobs(self) -> Sequence[Job]:
         conn = self._database.connect()
         try:
