@@ -5817,7 +5817,9 @@ async function initPlanPage() {
             : !canChooseSites ? "当前类目的站点资格尚未确认，旧结果不会用于保存；可重新读取。"
               : pricing.eligibleStoreIds.length === 0
                 ? `已确认具体类目 ${state.parisClassification?.name || currentCategoryId} 暂无可发布站点。`
-                : `已按具体类目 ${state.parisClassification?.name || currentCategoryId} 确认 ${pricing.eligibleStoreIds.length} 个可发布站点；其他站点已禁选。${pricing.retrievedAt ? ` · ${formatDateTime(pricing.retrievedAt)}` : ""}`;
+                : `${pricing.eligibilitySource === "official_default_paris"
+                  ? "该类目未配置多站发布，按官方页面默认规则仅开放 Paris；Easy 不可选。"
+                  : `已按具体类目 ${state.parisClassification?.name || currentCategoryId} 确认 ${pricing.eligibleStoreIds.length} 个可发布站点；其他站点已禁选。`}${pricing.retrievedAt ? ` · ${formatDateTime(pricing.retrievedAt)}` : ""}`;
     }
     if (retry) retry.hidden = !state.parisClassification?.category_id;
     if (retry) retry.disabled = pricing.status === "loading" || state.inFlight;
@@ -5903,6 +5905,7 @@ async function initPlanPage() {
         siteSelectionInitialized: true, samePrice: state.parisPricing.samePrice !== false,
         priceOverrides: sanitizeParisPriceOverrides(state.parisPricing.priceOverrides), error: "",
         eligibilityCategoryId: categoryId, eligibleChannelIds: [...new Set(data.eligible_channel_ids)],
+        eligibilitySource: data.eligibility_source || "category_config",
         eligibleStoreIds, loadingCategoryId: "", loadingPromise: null,
         retrievedAt: typeof data.retrieved_at === "string" ? data.retrieved_at : "" };
       if (previousSelection.length && previousSelection.some((id) => !eligibleStoreIds.includes(id))) {

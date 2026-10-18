@@ -128,6 +128,7 @@ def build_app(*, port: int = 8897, pricing_mode: str = "both", pricing_delay_sec
                     "message": "Unsupported synthetic pricing mode"}}, status_code=400)
             return _json_response({"stores": stores, "price_types": price_types,
                 "category_id": category_id, "eligible_channel_ids": eligible_channels,
+                "eligibility_source": "official_default_paris" if category_id == "paris-class-women-tops" else "category_config",
                 "retrieved_at": "2026-10-18T00:00:00Z"})
         return await call_next(request)
 
