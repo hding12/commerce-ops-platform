@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping
@@ -368,18 +369,23 @@ class SQLiteAdsAnalyticsRepository:
                 row = conn.execute("SELECT run_id,status,requested_at,started_at,finished_at,error_summary,date_from,date_to FROM ads_analytics_runs WHERE channel_account_key=? ORDER BY requested_at DESC LIMIT 1", (account_key,)).fetchone()
             if row is None:
                 return None
-            segments = conn.execute("SELECT segment_key,status,error_summary FROM ads_analytics_segments WHERE run_id=? ORDER BY segment_key", (str(row[0]),)).fetchall()
-            completed_days = sum(1 for segment in segments if str(segment[1]) == "complete")
-            failed = [segment for segment in segments if str(segment[1]) == "failed"]
-            last_error = next((str(segment[2]) for segment in reversed(failed) if segment[2]), None)
+            segments = conn.execute("SELECT segment_key,date_from,date_to,status,error_summary,warning_json FROM ads_analytics_segments WHERE run_id=? ORDER BY segment_key", (str(row[0]),)).fetchall()
+            completed_days = sum(1 for segment in segments if str(segment[3]) == "complete")
+            failed = [segment for segment in segments if str(segment[3]) == "failed"]
+            last_error = next((_safe_ads_error(segment[4]) for segment in reversed(failed) if segment[4]), None)
+            failed_segments = [{"date_from": str(segment[1]), "date_to": str(segment[2]),
+                                "error": _safe_ads_error(segment[4]),
+                                "warnings": _safe_ads_warnings(segment[5])} for segment in failed]
             try:
                 total_days = (date.fromisoformat(str(row[7])) - date.fromisoformat(str(row[6]))).days + 1
             except ValueError:
                 total_days = 0
             status = str(row[1])
             return {"run_id": str(row[0]), "status": status, "requested_at": row[2], "started_at": row[3], "finished_at": row[4],
+                    "date_from": str(row[6]), "date_to": str(row[7]),
                     "error": last_error if status == "running" and last_error else row[5], "completed_days": completed_days,
-                    "failed_days": len(failed), "total_days": max(0, total_days), "last_error": last_error}
+                    "failed_days": len(failed), "total_days": max(0, total_days), "last_error": last_error,
+                    "failed_segments": failed_segments}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:
@@ -394,3 +400,26 @@ class SQLiteAdsAnalyticsRepository:
             raise _storage_error() from exc
         finally:
             conn.close()
+
+
+def _safe_ads_error(value: Any) -> str:
+    """Expose only stable error codes in read-only run diagnostics."""
+    code = str(value) if value is not None else "read_failed"
+    return code if re.fullmatch(r"[a-z0-9_.:-]{1,64}", code) else "read_failed"
+
+
+def _safe_ads_warnings(value: Any) -> list[str]:
+    try:
+        warnings = json.loads(str(value)) if value is not None else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(warnings, list):
+        return []
+    safe: list[str] = []
+    for warning in warnings:
+        code = str(warning) if isinstance(warning, str) else ""
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", code):
+            continue
+        if code not in safe:
+            safe.append(code)
+    return safe[:100]

@@ -213,6 +213,10 @@ def test_running_sync_reports_segment_progress_and_safe_normalization_error(tmp_
     assert sync["error"] == sync["last_error"] == "incomplete_segment"
     assert {key: sync[key] for key in ("completed_days", "failed_days", "total_days")} == {
         "completed_days": 0, "failed_days": 1, "total_days": 8}
+    assert (sync["date_from"], sync["date_to"]) == ("2026-10-08", "2026-10-15")
+    assert sync["failed_segments"] == [{"date_from": "2026-10-08", "date_to": "2026-10-08",
+                                        "error": "incomplete_segment",
+                                        "warnings": ["campaign_daily_budget_reached", "source_warning"]}]
     conn = db.connect()
     try:
         row = conn.execute("SELECT warning_json FROM ads_analytics_segments WHERE run_id=?", (result["run_id"],)).fetchone()
