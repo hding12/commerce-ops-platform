@@ -103,4 +103,3 @@ def test_api_create_and_get_use_real_service_and_owner_projection(composition):
     read = client.get(f"/api/v1/channel/plan-drafts/{draft['draft_id']}", headers=headers)
     assert read.status_code == 200
     assert read.json()["data"]["draft"]["draft_id"] == draft["draft_id"]
-

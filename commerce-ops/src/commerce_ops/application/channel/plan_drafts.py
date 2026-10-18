@@ -260,4 +260,3 @@ class ChannelPlanDraftService:
         return AuditEvent.from_context(ctx, event_id="audit-plan-draft-" + hashlib.sha256(f"{action}\0{ctx.actor}\0{key}".encode()).hexdigest()[:40],
             action=action, object_type="channel.plan_draft", object_id=draft_id,
             result=AuditResult.SUCCESS, change_summary={"version": version}, occurred_at=at)
-

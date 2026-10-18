@@ -67,4 +67,3 @@ def create_channel_plan_draft_router(service: ChannelPlanDraftServiceProtocol) -
         return JSONResponse({"data": {"draft": _project(row, ctx.actor)}})
 
     return router
-

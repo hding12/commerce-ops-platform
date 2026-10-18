@@ -205,4 +205,3 @@ class SQLiteChannelPlanDraftStore:
             }
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ConfigurationError("draft record is invalid", details={"reason": "corrupt_stored_record"}) from exc
-
