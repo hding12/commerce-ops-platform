@@ -446,7 +446,9 @@ def test_production_composition_object_graph_from_runtime(tmp_path) -> None:
     )
 
     config, runtime = _init_root(tmp_path)
-    profile = _ai_profile()
+    profile = _ai_profile(parameters={
+        "temperature": 0.2, "max_completion_tokens": 1536, "reasoning": {"effort": "low"},
+    })
     bundle = _build_default(runtime, profile=profile)
 
     # —— 本地查询/命令：同一 channel_store 与同一维护门禁 ——
@@ -463,6 +465,11 @@ def test_production_composition_object_graph_from_runtime(tmp_path) -> None:
     assert isinstance(bundle.optional_attributes._copy_service, ChannelListingCopyService)
     assert bundle.optional_attributes._copy_service._inputs._source_descriptions is None
     assert bundle.optional_attributes._copy_service._packaging is runtime.sales_packaging
+    assert bundle.optional_attributes._copy_service._profile.parameters == {
+        "temperature": 0.7, "max_completion_tokens": 1536, "reasoning": {"effort": "low"},
+    }
+    assert "top_p" not in bundle.optional_attributes._copy_service._profile.parameters
+    assert bundle.optional_attributes._profile.parameters == profile.parameters
 
     # —— account_checks/catalog/live_queries = 同一 ChannelReadServices ——
     assert bundle.account_checks is bundle.live_queries

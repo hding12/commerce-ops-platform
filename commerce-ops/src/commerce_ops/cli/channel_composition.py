@@ -406,13 +406,15 @@ def _build_optional_attribute_service(
 
     copy_profile = None
     if isinstance(profile, ProfileSnapshot):
+        copy_parameters = dict(profile.parameters)
+        copy_parameters["temperature"] = 0.7
         copy_profile = ProfileSnapshot(
             profile_key="channel-listing-copy",
             task_type="channel-listing-copy",
             provider_kind=profile.provider_kind, base_url=profile.base_url,
             model=profile.model, prompt_version="listing-copy.es-cl.v1",
             schema_version="listing-copy.v1", capabilities=profile.capabilities,
-            parameters=profile.parameters, credential_ref=profile.credential_ref,
+            parameters=copy_parameters, credential_ref=profile.credential_ref,
         )
     copy_service = (
         ChannelListingCopyService(
