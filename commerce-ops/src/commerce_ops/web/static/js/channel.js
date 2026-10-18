@@ -8291,6 +8291,7 @@ async function initPlanPage() {
         description.value = result.description;
         state.title = result.title;
         state.description = result.description;
+        applyParisMeasurementDescription();
         state.listingCopy.applied = true;
         refreshPackagingTextPreview();
       } else {

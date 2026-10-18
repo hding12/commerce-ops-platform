@@ -203,13 +203,15 @@ def test_listing_copy_browser_ui_has_distinct_status_and_preview_controls() -> N
     assert '"应用 AI 草稿"' in source
     assert '"来源：AI 草稿 · 请核对后保存。"' in source
     assert 'plan-copy-status' in template and 'role="status"' in template
-    assert '/static/js/channel.js?v=paris-measurement-description-20261018' in template
+    assert '/static/js/channel.js?v=paris-size-footer-auto-apply-20261018-r1' in template
     assert "正在根据商品事实、类目和所选 SKU 生成文案" in source
     assert "listing-copy-spinner" in source
     assert "本页不通过 VLM" not in template
     # A rejected/failed response leaves both controlled fields untouched; only successful
     # branches below the response validation assign result values.
     request = source[source.index("async function requestListingCopy"):source.index("async function openSizeExpansion")]
+    automatic_apply = request[request.index("if (automatic) {"):request.index("} else {", request.index("if (automatic) {"))]
+    assert "applyParisMeasurementDescription();" in automatic_apply
     failure = request[request.index("} catch (err) {", request.index("const response = await apiFetch(CHANNEL_API.listingCopy")):]
     assert 'title.value = result.title' not in failure
     assert 'description.value = result.description' not in failure
