@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f3ee">
+  <title>广告分析 · Commerce Ops</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#store" aria-label="Commerce Ops 广告分析首页"><span class="brand-mark">C</span><span>Commerce Ops</span></a>
+    <div class="topbar-title">广告分析</div>
+    <div class="topbar-meta"><span class="demo-dot"></span>交互评审 · 合成演示数据 · 不连接店铺</div>
+  </header>
+  <main class="page-shell">
+    <div class="breadcrumbs" id="breadcrumbs" aria-label="当前位置"></div>
+    <section class="page-heading">
+      <div><p class="eyebrow" id="scope-eyebrow">广告表现</p><h1 id="page-title">广告表现</h1><p class="subheading" id="page-subtitle"></p></div>
+      <div class="heading-actions">
+        <button class="button" id="sync-open" type="button">数据与同步</button>
+        <button class="button" id="refresh" type="button"><span class="refresh-icon" aria-hidden="true">↻</span>刷新数据</button>
+        <button class="button primary" id="export" type="button">导出 CSV</button>
+      </div>
+    </section>
+
+    <section class="toolbar panel" aria-label="分析范围">
+      <div class="filter-group">
+        <label class="control-label" for="store-select">店铺</label>
+        <select id="store-select" class="select-control"><option>演示店铺 · CL</option></select>
+      </div>
+      <div class="filter-group period-group">
+        <label class="control-label" for="range-select">统计区间</label>
+        <select id="range-select" class="select-control"><option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option><option value="custom" disabled>自定义日期 · 原型未实现</option></select>
+        <span class="toolbar-note">截至昨日</span>
+      </div>
+      <label class="switch-line" title="仅影响核心指标卡片；趋势图展示当前区间"><input id="compare-toggle" type="checkbox"><span class="switch" aria-hidden="true"></span><span>指标卡对比上一周期</span></label>
+      <div class="timezone-note"><span class="timezone-icon" aria-hidden="true">◷</span>站点时区 America/Santiago</div>
+    </section>
+
+    <div class="notice-row"><div class="data-status" id="data-status" role="status"></div><button class="text-button" id="attribution-open" type="button">归因口径与数据说明</button></div>
+
+    <section class="kpi-grid" id="kpis" aria-label="核心指标"></section>
+
+    <section class="panel chart-panel" aria-labelledby="chart-title">
+      <div class="section-header chart-header"><div><h2 id="chart-title">每日趋势</h2><p class="section-caption" id="chart-caption"></p></div><div class="chart-tools">
+        <label class="control-label compact-label" for="smooth-select">平滑</label><select id="smooth-select" class="select-control small-select"><option value="1">1 天 · 原始</option><option value="3">3 天均值</option><option value="7">7 天均值</option></select>
+      </div></div>
+      <div class="preset-row" role="group" aria-label="指标预设"><button class="preset active" data-preset="efficiency">投入产出</button><button class="preset" data-preset="traffic">流量转化</button><button class="preset" data-preset="competition">曝光竞争</button></div>
+      <div class="metric-picker" id="metric-picker" aria-label="选择图表指标"></div>
+      <div class="chart-grid" id="chart-grid"></div>
+      <div class="chart-footer"><span id="chart-footnote"></span><button class="text-button" id="daily-toggle" type="button" aria-expanded="false">查看每日明细</button></div>
+      <div class="daily-table-wrap hidden" id="daily-wrap"></div>
+    </section>
+
+    <section class="panel table-panel" aria-labelledby="table-title">
+      <div class="section-header table-header"><div><h2 id="table-title">广告对象</h2><p class="section-caption" id="table-caption"></p></div>
+        <div class="table-tools"><label class="search-box"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索名称或演示 ID" aria-label="搜索名称或演示 ID"></label>
+          <label class="sr-only" for="column-preset">表格列</label><select id="column-preset" class="select-control small-select"><option value="core">核心表现</option><option value="traffic">流量转化</option><option value="competition">曝光竞争</option></select>
+        </div></div>
+      <div class="tabs hidden" id="object-tabs" role="tablist" aria-label="Campaign 数据范围"><button class="tab active" data-tab="groups" role="tab">官方商品组</button><button class="tab" data-tab="items" role="tab">全部商品</button></div>
+      <div class="table-scroll"><table id="objects-table"><thead></thead><tbody></tbody></table></div>
+      <div class="table-empty hidden" id="table-empty">没有符合条件的广告对象。</div>
+      <div class="table-foot"><span id="table-count"></span><span>金额为 CLP；区间总量按日事实求和，比例按分子与分母重算。</span></div>
+    </section>
+    <footer class="page-footer"><span>演示数据为确定性合成事实，所有操作仅改变本页演示状态。</span><span>评审场景： <select id="scenario-select" class="select-control scenario-select"><option value="normal">正常数据</option><option value="short">仅 4 天投放</option><option value="missing">包含缺失日</option><option value="error">同步失败</option></select></span></footer>
+  </main>
+
+  <dialog id="drawer" class="drawer-dialog" aria-labelledby="drawer-title"><div class="drawer-head"><div><p class="eyebrow">演示状态</p><h2 id="drawer-title">数据与同步</h2></div><button class="icon-button" data-close="drawer" aria-label="关闭">×</button></div><div id="drawer-content" class="drawer-content"></div></dialog>
+  <dialog id="info-dialog" class="modal-dialog" aria-labelledby="info-title"><div class="modal-head"><h2 id="info-title"></h2><button class="icon-button" data-close="info-dialog" aria-label="关闭">×</button></div><div id="info-content" class="modal-content"></div></dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
