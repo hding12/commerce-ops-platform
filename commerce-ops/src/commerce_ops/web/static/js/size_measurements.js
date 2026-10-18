@@ -30,6 +30,7 @@ const COMMON_BY_DIMENSION = new Map(COMMON_MEASUREMENTS.map((item) => [item.dime
 const UNITS = new Set(["cm", "mm", "in"]);
 const SOURCE_KEYS = ["channel", "grid_id", "row_id", "original_size_label", "imported_at"];
 const SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SOURCE_ROW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SOURCE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const compareDecimals = (left, right) => {
   const [leftWhole, leftFraction = ""] = left.split(".");
@@ -90,7 +91,7 @@ export function normalizeSizeMeasurements(data) {
           || Object.keys(value).sort().join("\0") !== SOURCE_KEYS.slice().sort().join("\0")
           || value.channel !== "mercado_libre"
           || typeof value.grid_id !== "string" || !SOURCE_ID_RE.test(value.grid_id)
-          || typeof value.row_id !== "string" || !SOURCE_ID_RE.test(value.row_id)
+          || typeof value.row_id !== "string" || !SOURCE_ROW_ID_RE.test(value.row_id)
           || typeof value.original_size_label !== "string" || !value.original_size_label.trim()
           || value.original_size_label.length > 120
           || typeof value.imported_at !== "string" || value.imported_at.length > 64

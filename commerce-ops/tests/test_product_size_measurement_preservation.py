@@ -40,7 +40,7 @@ def facts() -> tuple[SizeMeasurementRecord, ...]:
         "size-s", ("CAL-0001-AZO-UNI",), "S", "garment",
         (SizeMeasurementValue("bust", "Pecho", "cm", "84", "88"),),
         source={
-            "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+            "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "12345:1",
             "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
         },
     ),)

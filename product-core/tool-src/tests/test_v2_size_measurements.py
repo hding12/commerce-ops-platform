@@ -47,20 +47,34 @@ def test_optional_source_roundtrips_and_is_omitted_for_legacy_records() -> None:
     item = record()
     assert "source" not in records_to_public((item,))[0]
     imported = record(source={
-        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "12345:1",
         "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
     })
     public = records_to_public((imported,))
     assert public[0]["source"] == {
-        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "12345:1",
         "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
     }
     assert records_from_public(public) == (imported,)
     assert records_to_public(records_from_public(public)) == public
 
 
+@pytest.mark.parametrize(("raw", "canonical"), [
+    ("2026-10-17T12:30:00-03:00", "2026-10-17T12:30:00-03:00"),
+    ("2026-10-17T12:30:00Z", "2026-10-17T12:30:00+00:00"),
+    ("2026-10-17 12:30:00+00:00", "2026-10-17T12:30:00+00:00"),
+])
+def test_imported_at_uses_canonical_datetime_isoformat(raw: str, canonical: str) -> None:
+    item = record(source={
+        "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "12345:1",
+        "original_size_label": "Talla S", "imported_at": raw,
+    })
+    assert records_to_public((item,))[0]["source"]["imported_at"] == canonical
+
+
 @pytest.mark.parametrize("source", [
     {"channel": "other", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00Z"},
+    {"channel": "mercado_libre", "grid_id": "grid:123", "row_id": "12345:1", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00Z"},
     {"channel": "mercado_libre", "grid_id": "", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00Z"},
     {"channel": "mercado_libre", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17"},
     {"channel": "mercado_libre", "grid_id": "g", "row_id": "r", "original_size_label": "S", "imported_at": "2026-10-17T12:30:00"},

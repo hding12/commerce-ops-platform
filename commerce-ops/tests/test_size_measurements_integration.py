@@ -125,7 +125,7 @@ def test_api_reads_safe_sku_options_saves_revision_and_replays_idempotently(tmp_
         "records": [{
             **_record(chosen_sku),
             "source": {
-                "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "row-7",
+                "channel": "mercado_libre", "grid_id": "grid-123", "row_id": "12345:1",
                 "original_size_label": "Talla S", "imported_at": "2026-10-17T12:30:00-03:00",
             },
         }],

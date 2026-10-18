@@ -34,7 +34,7 @@ def test_helpers_validate_records_and_sku_count(tmp_path: Path) -> None:
         f'''import assert from "node:assert/strict";
 import * as m from "{module.as_uri()}";
 const value = {{dimension:"bust", label_es:"Pecho", unit:"cm", minimum:"70.0", maximum:"72"}};
-const source = {{channel:"mercado_libre", grid_id:"grid-123", row_id:"row-7", original_size_label:"Talla S", imported_at:"2026-10-17T12:30:00-03:00"}};
+const source = {{channel:"mercado_libre", grid_id:"grid-123", row_id:"12345:1", original_size_label:"Talla S", imported_at:"2026-10-17T12:30:00-03:00"}};
 const record = {{record_key:"size-s", sku_refs:["CAL-0001-AZO-UNI"], size_label:"S", measurement_type:"body", values:[value], source}};
 const options = [{{internal_sku:"CAL-0001-AZO-UNI", style_name:"Base", variant_key:"AZO-S", dimensions:"azul · s", active:true}}];
 const data = {{revision_id:"r1", records:[record], sku_options:options}};

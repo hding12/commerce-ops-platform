@@ -19,6 +19,7 @@ from .errors import InvalidArgumentError
 from .fields import FormalText
 
 _RECORD_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SOURCE_ROW_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _DIMENSION_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MEASUREMENT_TYPES: Final[frozenset[str]] = frozenset({"body", "garment", "flat"})
@@ -120,9 +121,12 @@ class SizeMeasurementSource:
                  original_size_label: str, imported_at: str) -> None:
         if not isinstance(channel, str) or channel != "mercado_libre":
             raise _invalid("source.channel", "invalid_value", "measurement source channel is not supported")
-        for field, value in (("grid_id", grid_id), ("row_id", row_id)):
+        for field, value, pattern in (
+            ("grid_id", grid_id, _RECORD_KEY_RE),
+            ("row_id", row_id, _SOURCE_ROW_ID_RE),
+        ):
             if (not isinstance(value, str) or not value or len(value) > _SOURCE_TEXT_MAX
-                    or not _RECORD_KEY_RE.fullmatch(value)):
+                    or not pattern.fullmatch(value)):
                 raise _invalid(f"source.{field}", "invalid_value", "measurement source identity is invalid")
         clean_label = _clean_label(original_size_label, field="source.original_size_label")
         if not clean_label:
@@ -139,7 +143,7 @@ class SizeMeasurementSource:
         object.__setattr__(self, "grid_id", grid_id)
         object.__setattr__(self, "row_id", row_id)
         object.__setattr__(self, "original_size_label", clean_label)
-        object.__setattr__(self, "imported_at", imported_at)
+        object.__setattr__(self, "imported_at", parsed.isoformat())
 
     def to_public(self) -> dict[str, str]:
         return {
