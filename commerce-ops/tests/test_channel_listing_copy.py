@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -130,6 +131,35 @@ def test_official_facts_are_projected_without_raw_description_or_internal_identi
         {"field": "dimensions.length", "value": "35 cm"},
         {"field": "dimensions.width", "value": "55 cm"},
     ]
+
+
+def test_listing_copy_prompt_varies_phrasing_without_adding_unverified_facts() -> None:
+    service, ai, _ = _service()
+    service.suggest(_account(), _context(Capability.READ, Capability.AI_INVOKE),
+                    product_key="p1", source_revision_id="rev-1", category_id="cat-1")
+    request, _ = ai.calls[0]
+    assert "句式" in request.prompt
+    assert "关键词顺序" in request.prompt
+    assert "搜索意图" in request.prompt
+    assert "不得改变或补充事实" in request.prompt
+    assert request.context["product"]["facts"] == [
+        {"field": "material", "value": "Microfibra"},
+        {"field": "dimensions.length", "value": "35 cm"},
+        {"field": "dimensions.width", "value": "55 cm"},
+    ]
+
+
+def test_listing_copy_is_requested_again_for_each_store_without_store_identity_in_model_context() -> None:
+    service, ai, _ = _service()
+    context = _context(Capability.READ, Capability.AI_INVOKE)
+    service.suggest(_account(), context, product_key="p1", source_revision_id="rev-1", category_id="cat-1")
+    second = replace(_account(), channel_account_key="acct-other", display_name="Different Store")
+    service.suggest(second, context, product_key="p1", source_revision_id="rev-1", category_id="cat-1")
+    assert len(ai.calls) == 2
+    for request, _ in ai.calls:
+        assert "acct-test" not in repr(request.context)
+        assert "acct-other" not in repr(request.context)
+        assert "Different Store" not in repr(request.context)
 
 
 def test_long_formal_description_empty_values_and_boolean_facts_are_safe() -> None:
