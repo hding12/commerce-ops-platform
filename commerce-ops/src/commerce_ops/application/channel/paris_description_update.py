@@ -15,10 +15,17 @@ from commerce_ops.application.channel.submissions import SubmissionOperation, Su
 
 SCHEMA = "paris.description_append.v1"
 _MAX_DESCRIPTION = 12000
+_HTML_BREAK = re.compile(r"<br ?/?>", re.IGNORECASE)
 
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _normalize_description_linebreaks(value: str) -> str:
+    """Treat plain line endings and the three HTML BR forms as equivalent only."""
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    return _HTML_BREAK.sub("\n", normalized)
 
 
 def _admin(ctx: object) -> ExecutionContext:
@@ -69,7 +76,7 @@ def _writable_document(current: Any, appended: str) -> tuple[dict[str, Any], str
         raise InvalidStateError("the Paris description attribute is ambiguous", details={"reason": "description_attribute_invalid"})
     before = description_entries[0]["value"]
     after = f"{before}\n\n{appended}" if before else appended
-    if appended in before:
+    if _normalize_description_linebreaks(appended) in _normalize_description_linebreaks(before):
         raise InvalidStateError("the current Paris description already includes these measurements", details={"reason": "already_current"})
     if len(after) > _MAX_DESCRIPTION:
         raise InvalidArgumentError("the appended Paris description exceeds the supported length", details={"field": "description", "reason": "too_long"})

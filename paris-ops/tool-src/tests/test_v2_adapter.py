@@ -460,6 +460,36 @@ def test_description_update_gateway_readback_compares_all_other_facts():
     assert verified["matches"] is False
 
 
+def test_description_update_readback_tolerates_only_break_encoding_and_reports_review_metadata():
+    public = FakePublic(); adapter = make_adapter(public)
+    account, listing = _description_identity()
+    before = _description_snapshot()
+    before["attributes"][1]["value"] = "Original\n\nGuía"
+    current = json.loads(json.dumps(before))
+    current["attributes"][1]["value"] = "Original<br><br />Guía"
+    current["variants"][0]["rejectionReasons"] = ["review_pending"]
+    _enqueue_description_read(public, current)
+
+    verified = adapter.description_update_verify(account, listing, "Original\n\nGuía", before)
+    assert verified["matches"] is True
+    observed = verified["observed"]
+    assert observed["description_matches"] is True
+    assert observed["other_facts_match"] is True
+    assert observed["non_description_changed_paths"] == []
+    assert observed["rejection_reasons_changed"] is True
+    assert observed["rejection_reasons_actual"] == [{
+        "variant_id": "variant-1", "sku_seller": "SKU-OS", "present": True,
+        "value": ["review_pending"],
+    }]
+
+    html_wrapped = json.loads(json.dumps(current))
+    html_wrapped["attributes"][1]["value"] = "<p>Original</p><p>Guía</p>"
+    _enqueue_description_read(public, html_wrapped)
+    verified = adapter.description_update_verify(account, listing, "Original\n\nGuía", before)
+    assert verified["matches"] is False
+    assert verified["observed"]["description_matches"] is False
+
+
 def test_description_update_readback_reports_safe_diagnostic_paths():
     public = FakePublic(); adapter = make_adapter(public)
     account, listing = _description_identity()

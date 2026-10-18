@@ -1491,7 +1491,33 @@ class ParisV2Adapter:
                 return None
             description = matches[0].get("value")
             matches[0]["value"] = "<description>"
+            for variant in result.get("variants", []):
+                if isinstance(variant, dict):
+                    # This server-returned review metadata is absent from the documented
+                    # GET/PATCH product contract and is never part of the writable DTO.
+                    variant.pop("rejectionReasons", None)
             return result, description
+
+        def rejection_projection(value):
+            if not isinstance(value, dict) or not isinstance(value.get("variants"), list):
+                return None
+            projection = []
+            for variant in value["variants"]:
+                if not isinstance(variant, dict):
+                    continue
+                present = "rejectionReasons" in variant
+                reasons = variant.get("rejectionReasons")
+                # The API response is JSON; copying through JSON makes this diagnostic
+                # safe to persist in the existing plan/audit store.
+                if present:
+                    reasons = json.loads(json.dumps(reasons, ensure_ascii=False, allow_nan=False))
+                projection.append({
+                    "variant_id": variant.get("id"),
+                    "sku_seller": variant.get("skuSeller"),
+                    "present": present,
+                    "value": reasons if present else None,
+                })
+            return projection
 
         def changed_paths(left, right, path="$", limit=100):
             """Return changed JSON paths only; never include remote field values."""
@@ -1526,7 +1552,14 @@ class ParisV2Adapter:
         expected = comparable(expected_snapshot)
         actual = comparable(current)
         same_other_facts = expected is not None and actual is not None and expected[0] == actual[0]
-        description_matches = actual is not None and actual[1] == expected_description
+        normalize_breaks = lambda value: re.sub(
+            r"<br ?/?>", "\n", value.replace("\r\n", "\n").replace("\r", "\n"), flags=re.IGNORECASE
+        ) if isinstance(value, str) else None
+        description_matches = (actual is not None and isinstance(actual[1], str)
+                               and isinstance(expected_description, str)
+                               and normalize_breaks(actual[1]) == normalize_breaks(expected_description))
+        rejection_reasons_actual = rejection_projection(current)
+        rejection_reasons_changed = rejection_projection(expected_snapshot) != rejection_reasons_actual
         if expected is None or actual is None:
             paths, paths_truncated = ["$"], False
         else:
@@ -1537,6 +1570,8 @@ class ParisV2Adapter:
             "description_actual": actual[1] if actual is not None and isinstance(actual[1], str) else None,
             "non_description_changed_paths": paths,
             "non_description_changed_paths_truncated": paths_truncated,
+            "rejection_reasons_actual": rejection_reasons_actual,
+            "rejection_reasons_changed": rejection_reasons_changed,
             "fingerprint": hashlib.sha256(json.dumps(current, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()}}
 
     def update(

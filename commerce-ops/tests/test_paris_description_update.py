@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from commerce_ops.application.channel.paris_description_update import (
-    ParisDescriptionUpdateService, _digest, _writable_document,
+    ParisDescriptionUpdateService, _digest, _normalize_description_linebreaks, _writable_document,
 )
 from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
-from commerce_ops.application.contracts.errors import ConflictError, NotFoundError
+from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError, NotFoundError
 from commerce_ops.application.channel.accounts import Channel, ChannelAccount, ChannelAccountStatus
 from commerce_ops.application.channel.submissions import SubmissionOperation, SubmissionStatus
 from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelAccountRepository
@@ -211,6 +211,20 @@ def test_full_patch_preserves_option_ids_and_all_get_facts_except_description():
         "medias": [{"position": 1, "src": "https://img.invalid/one.jpg"}]}]
     assert "status" not in document["variants"][0]
     assert "prices" not in document["variants"][0] and "stock" not in document["variants"][0]
+
+
+@pytest.mark.parametrize("br", ["<br>", "<br/>", "<br />"])
+def test_duplicate_footer_detection_treats_linebreak_encodings_as_equivalent(br):
+    appended = "---\nGuía de tallas\nTalla única — Medidas corporales: Pecho: 81–96 cm"
+    current = remote_product()
+    current["attributes"][1]["value"] = appended.replace("\n", br)
+    with pytest.raises(InvalidStateError, match="already includes"):
+        _writable_document(current, appended)
+
+
+def test_description_linebreak_normalization_does_not_strip_other_html():
+    assert _normalize_description_linebreaks("A\r\nB\rC<br><br/>D<br />E") == "A\nB\nC\n\nD\nE"
+    assert _normalize_description_linebreaks("<p>A</p>") != "A"
 
 
 def test_confirm_writes_once_and_readback_covers_non_description_values():
