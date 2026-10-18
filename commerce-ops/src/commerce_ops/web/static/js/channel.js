@@ -143,6 +143,7 @@
  *     初始化在文件末尾以 ``typeof document`` 守卫。
  */
 
+import {latestPublicationRows} from "/static/js/channel_progress.js?v=publication-units-20261019";
 import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";
 
 /* ---------------------------------------------------------------------------
@@ -184,6 +185,13 @@ export function sanitizeParisPriceOverrides(value) {
     if (Object.keys(prices).length) result[storeId] = prices;
   }
   return result;
+}
+
+export function recoveredVariantValueIds(dimensionIds, { isParis = false, sizeGridId = "" } = {}) {
+  const ids = new Set(dimensionIds);
+  // Chart row identity is metadata, never a user-selectable variation dimension.
+  if (!isParis && typeof sizeGridId === "string" && sizeGridId.trim()) ids.add("SIZE_GRID_ROW_ID");
+  return ids;
 }
 
 export function publishRecoveryStorageKey({ actor, accountKey, productKey, packagingId = "", planId = "", revisionId = "" } = {}) {
@@ -4099,7 +4107,7 @@ function renderSubmissionsTable(host, submissions, jobs, caps, onSubmissionActio
         [chip(jobStatusZh(job.status), jobTone(job.status)),
           el("span", { class: "muted mono", text: job.job_id })]))
       : [el("span", { class: "muted", text: "—" })]);
-    const reasonText = sub.blocked_reason || sub.needs_review_reason || sub.canceled_reason || "";
+    const reasonText = sub.blocked_reason || sub.needs_review_reason || sub.canceled_reason || sub.scheduler_reason || "";
     const actionTd = el("td", {});
     actionTd.append(submissionActionControls(sub, caps, (action, reason) => {
       onSubmissionAction(sub, action, reason, actionTd);
@@ -5456,10 +5464,11 @@ async function initPlanPage() {
         // editor/default-selection path so recovery does not discard them.
         const variationIds = new Set(variationCapableAttrs(state.categorySchema, isUserProduct())
           .map((item) => item.attribute_id));
+        const valueIds = recoveredVariantValueIds(variationIds, { isParis: isParisTarget(), sizeGridId: state.attributes.SIZE_GRID_ID });
         state.variationAttributes = Object.fromEntries(Object.entries(saved.variationAttributes).map(([sku, attrs]) => [sku,
-          Object.fromEntries(Object.entries(attrs).filter(([id]) => variationIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
+          Object.fromEntries(Object.entries(attrs).filter(([id]) => valueIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
         state.variationAttributeSources = Object.fromEntries(Object.entries(saved.variationAttributeSources).map(([sku, attrs]) => [sku,
-          Object.fromEntries(Object.entries(attrs).filter(([id]) => variationIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
+          Object.fromEntries(Object.entries(attrs).filter(([id]) => valueIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
         state.variationDims = saved.variationDims.filter((id) => variationIds.has(id));
         state.optionalAi.reviewRequiredAttributes = saved.reviewRequiredAttributes.filter((id) => schemaIds.has(id));
         state.optionalAi.reviewRequiredVariantAttributes = Object.fromEntries(Object.entries(saved.reviewRequiredVariantAttributes)
@@ -5484,6 +5493,7 @@ async function initPlanPage() {
           if (saved.listingCopySuggestion.context === listingContextKey) state.listingCopy.suggestion = saved.listingCopySuggestion;
         } catch { /* Ignore a suggestion whose current context cannot be reconstructed. */ }
       }
+      if (!isParisTarget() && state.attributes.SIZE_GRID_ID) await restoreExplicitSizeGrid();
       memberSelectionInitialized = state.selected.length > 0;
       state.localRecoveryRestored = true;
       state.step = saved.step;
@@ -9917,22 +9927,7 @@ async function initPlanPage() {
     jobTracker.detailsOpen = new Set([...host.querySelectorAll("details.progress-diagnostics[open]")]
       .map((details) => details.dataset.progressKey).filter(Boolean));
     host.replaceChildren();
-    const byListing = new Map();
-    for (const row of jobTracker.rows) {
-      const sub = row.submission || {};
-      const key = sub.listing_key || sub.submission_id;
-      if (!key) continue;
-      if (!byListing.has(key)) byListing.set(key, { key, publish: null, description: null });
-      const item = byListing.get(key);
-      const role = row.role || trackedJobRole(sub);
-      const name = row.saleItem || sub.sale_item || sub.internal_sku || "销售项";
-      if (!item.name || role === "publish") item.name = name;
-      const previous = item[role];
-      if (!previous || String(sub.updated_at || sub.created_at || "") >= String(previous.submission?.updated_at || previous.submission?.created_at || "")) {
-        item[role] = row;
-      }
-    }
-    const items = [...byListing.values()];
+    const items = latestPublicationRows(jobTracker.rows);
     const publishState = trackedJobProgressState;
     const countBy = { pending: 0, succeeded: 0, failed: 0, unknown: 0 };
     const descriptionCounts = { pending: 0, succeeded: 0, failed: 0, unknown: 0 };
@@ -9971,6 +9966,7 @@ async function initPlanPage() {
         const toneClass = line.tone === "error" ? "job-failed"
           : line.tone === "ok" ? "job-ok" : line.tone === "running" ? "job-running" : "";
         card.append(el("span", { class: `progress-result ${toneClass}`, text: `${title}：${line.text}${row.error ? ` · ${row.error}` : ""}` }));
+        if (sub.scheduler_reason) card.append(el("p", { class: "hint muted", text: sub.scheduler_reason }));
         for (const [label, value] of [["提交 ID", sub.submission_id], ["任务 ID", row.job?.job_id]]) {
           if (!value) continue;
           diagnosticCount += 1;

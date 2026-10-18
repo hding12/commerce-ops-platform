@@ -30,7 +30,8 @@ async function loadChannelModule() {
   const guidancePath = new URL("../../src/commerce_ops/web/static/js/channel_size_guidance.js", import.meta.url);
   const modulePath = path.join(directory, "channel.mjs");
   fs.writeFileSync(path.join(directory, "channel_size_guidance.mjs"), fs.readFileSync(guidancePath));
-  fs.writeFileSync(modulePath, sourceText.replace(
+  fs.writeFileSync(path.join(directory, "channel_progress.mjs"), fs.readFileSync(new URL("../../src/commerce_ops/web/static/js/channel_progress.js", import.meta.url)));
+  fs.writeFileSync(modulePath, sourceText.replace(/(["'])\/static\/js\/channel_progress\.js(?:\?[^"']*)?\1/, JSON.stringify(pathToFileURL(path.join(directory, "channel_progress.mjs")).href)).replace(
     /(["'])\/static\/js\/channel_size_guidance\.js(?:\?[^"']*)?\1/,
     JSON.stringify(pathToFileURL(path.join(directory, "channel_size_guidance.mjs")).href),
   ));
@@ -340,7 +341,7 @@ test("Paris pricing read, local recovery, preview and writes all require the cur
   assert.match(source, /status === "error" \? `当前具体类目的站点资格读取失败/);
   assert.match(source, /disabled: !eligible \|\| state\.inFlight/);
   assert.match(template, /paris-pricing-retry[^>]*>重新读取站点资格/);
-  assert.match(template, /channel\.js\?v=paris-category-sites-20261018/);
+  assert.match(template, /channel\.js\?v=plan-draft-recovery-20261019-r2/);
 });
 
 test("browser recovery snapshot round-trips only editable publish fields and is identity/revision scoped", async () => {
@@ -370,6 +371,7 @@ test("browser recovery snapshot round-trips only editable publish fields and is 
   };
   const restored = sanitizePublishRecoverySnapshot(JSON.parse(JSON.stringify(input)));
   assert.deepEqual(restored, {
+    aiTaskIds: {},
     version: 1, accountKey: "account-a", productKey: "product-a", packagingId: "pack-a", packagingVersion: 3,
     revisionId: "revision-a", category: { category_id: "family-a", name: "Family" },
     parisClassification: { category_id: "leaf-a", name: "Leaf", path: "Family / Leaf" },
@@ -596,4 +598,14 @@ test("subsequent dimension replays use the current response default metadata", (
     /defaultedVariantAttributes: state\.optionalAi\.defaultedVariantAttributes \|\| \{\}/);
   assert.match(source.slice(source.indexOf("function invalidateOptionalAi()"), applyStart),
     /defaultedVariantAttributes: \{\}/, "context invalidation clears stale per-response metadata");
+});
+
+
+test("draft recovery retains explicit chart row metadata without selecting it as a dimension", () => {
+  const recover = loadExportedFunction("recoveredVariantValueIds");
+  const dimensions = new Set(["COLOR", "SIZE"]);
+  assert.deepEqual([...recover(dimensions, { sizeGridId: "8174398" })], ["COLOR", "SIZE", "SIZE_GRID_ROW_ID"]);
+  assert.deepEqual([...dimensions], ["COLOR", "SIZE"]);
+  assert.equal(recover(dimensions).has("SIZE_GRID_ROW_ID"), false);
+  assert.equal(recover(dimensions, { isParis: true, sizeGridId: "8174398" }).has("SIZE_GRID_ROW_ID"), false);
 });
