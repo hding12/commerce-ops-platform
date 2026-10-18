@@ -40,8 +40,9 @@ def test_ads_analytics_runtime_helpers_execute_in_node() -> None:
 import assert from 'node:assert/strict';
 import {{ pathToFileURL }} from 'node:url';
 const element = () => ({{ querySelector: () => element(), querySelectorAll: () => [], addEventListener() {{}}, classList: {{add(){{}}, remove(){{}}, toggle(){{}}}} }});
-const root = {{ querySelector: () => element(), querySelectorAll: () => [], addEventListener() {{}} }};
-globalThis.document = {{ querySelector: () => root }};
+const drawer = element(), info = element();
+const root = {{ querySelector: (selector) => selector.includes('data-drawer') || selector.includes('data-info-dialog') || selector.includes('data-info-title') || selector.includes('data-info-content') ? null : element(), querySelectorAll: () => [], addEventListener() {{}} }};
+globalThis.document = {{ querySelector: (selector) => selector === '[data-ads-analytics-root]' ? root : selector === '[data-drawer]' ? drawer : selector === '[data-info-dialog]' ? info : element() }};
 globalThis.localStorage = {{ getItem: () => JSON.stringify({{search:'tote',sort:'revenue',ascending:true,pageSize:50,page:3,compare:true,columnPreset:'traffic'}}), setItem() {{}} }};
 globalThis.location = {{ href:'http://localhost/ads?account_key=acct&date_from=2026-10-01&date_to=2026-10-14&scope_key=campaign-1&version=104&metrics=spend%2Croas', search:'?account_key=acct&date_from=2026-10-01&date_to=2026-10-14&scope_key=campaign-1&version=104&metrics=spend%2Croas' }};
 const calls = [];
@@ -49,6 +50,9 @@ globalThis.history = {{ replaceState(_s,_t,url){{calls.push('replace');location.
 globalThis.__ADS_ANALYTICS_TEST_HOOKS__ = {{}};
 await import(pathToFileURL({json.dumps(str(script_path))}));
 const api = globalThis.__ADS_ANALYTICS_TEST_HOOKS__;
+assert.equal(api.elements.drawer, drawer);
+assert.equal(api.elements.info, info);
+assert(Object.values(api.elements).every((item) => item !== null));
 const saved = api.parseUrl();
 assert.equal(saved.accountKey, 'acct');
 assert.equal(saved.scopeKey, 'campaign-1');
@@ -70,7 +74,18 @@ assert.equal(aggregate.roas, null);
 assert.equal(aggregate.cvr, null);
 assert.equal(api.periodIsComplete([{{metrics:{{spend:10}}}}], 'spend'), true);
 assert.equal(api.periodIsComplete([{{metrics:null}}], 'spend'), false);
+const history = [1,2,3,4,5,6,7].map((spend) => ({{metrics:{{spend}}}}));
+assert.equal(api.smoothAt(history, 2, 'spend', 3), 2);
+assert.equal(api.smoothAt(history, 6, 'spend', 3), 6);
+assert.equal(api.smoothAt([history[0],{{metrics:null}},history[2]], 2, 'spend', 3), null);
+assert.equal(api.smoothAt([{{metrics:{{cvr:4,clicks:2}}}}], 0, 'cvr', 1), 4);
+assert.equal(api.smoothAt([{{metrics:{{cvr:4,clicks:2}}}},{{metrics:{{cvr:6,clicks:3}}}},{{metrics:{{cvr:5,clicks:4}}}}], 2, 'cvr', 3), null);
+api.state.scope={{level:'group',id:'group-2'}}; api.state.breadcrumbs=[{{level:'store',id:'acct'}},{{level:'campaign',id:'campaign-9'}}];
+assert.equal(api.campaignIdForScope(), 'campaign-9');
 api.state.accountKey='acct'; api.state.scopeKey='group-2'; api.state.version='105'; api.state.dateFrom='2026-10-01'; api.state.dateTo='2026-10-14';
+assert.equal(api.legacyExportParams('groups').get('campaign_id'), 'campaign-9');
+api.state.breadcrumbs=[]; api.state.scope={{level:'store',id:'acct'}};
+assert.equal(api.legacyExportParams('groups'), null);
 api.writeUrl({{push:true}});
 assert.equal(calls.at(-1), 'push');
 assert.equal(new URL(location.href).searchParams.get('version'), '105');
@@ -82,3 +97,27 @@ assert.equal(new URL(location.href).searchParams.get('version'), '105');
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_ads_analytics_element_selectors_match_template_including_external_dialogs() -> None:
+    from html.parser import HTMLParser
+    import re
+
+    root = Path(__file__).parents[1] / "src" / "commerce_ops" / "web"
+    template = (root / "templates" / "ads.html").read_text(encoding="utf-8")
+    script = (root / "static" / "js" / "ads.js").read_text(encoding="utf-8")
+    selector_block = script.split("const elementSelectors = {", 1)[1].split("};", 1)[0]
+    selectors = set(re.findall(r'"\[data-([a-z0-9-]+)\]"', selector_block))
+
+    class DataAttributes(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.values: set[str] = set()
+
+        def handle_starttag(self, _tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            self.values.update(name[5:] for name, _value in attrs if name.startswith("data-"))
+
+    parser = DataAttributes()
+    parser.feed(template)
+    assert selectors <= parser.values
+    assert {"drawer", "drawer-content", "info-dialog", "info-title", "info-content"} <= parser.values
