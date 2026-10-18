@@ -135,11 +135,11 @@ function categoryBatchHelpers() {
   assert.ok(mergeStart >= 0 && mergeEnd > mergeStart);
   assert.ok(helperStart >= 0 && helperEnd > helperStart);
   const merge = source.slice(mergeStart, mergeEnd).replace("export function", "function");
-  const helpers = source.slice(helperStart, helperEnd);
+  const helpers = source.slice(helperStart, helperEnd).replaceAll("export function", "function");
   return new Function(`${merge}\n${helpers}\nreturn { normalizeCategoryRecommendationTerms, categoryRecommendationBatches, mergeCategoryRecommendationBatchResults };`)();
 }
 
-function buildRecommendationRequestFlow({ state, apiFetch }) {
+function buildRecommendationRequestFlow({ state, apiFetch, recoverRevisionDrift = async () => false }) {
   const start = source.indexOf("  async function requestCategoryRecommendation(");
   const end = source.indexOf("\n  async function confirmParisRecommendation(", start);
   const helperStart = source.indexOf("function normalizeCategoryRecommendationTerms(");
@@ -148,13 +148,21 @@ function buildRecommendationRequestFlow({ state, apiFetch }) {
   const mergeEnd = source.indexOf("\nconst CATEGORY_SEARCH_FAILURE_LABELS", mergeStart);
   assert.ok(start >= 0 && end > start, "could not locate requestCategoryRecommendation");
   const merge = source.slice(mergeStart, mergeEnd).replace("export function", "function");
-  const helpers = source.slice(helperStart, helperEnd);
+  const helpers = source.slice(helperStart, helperEnd).replaceAll("export function", "function");
+  const stopStart = source.indexOf("function categoryRecommendationRequestMustStop(");
+  const stopEnd = source.indexOf("\nfunction categoryRecommendationSafeApiMessage(", stopStart);
+  const messageStart = stopEnd + 1;
+  const messageEnd = source.indexOf("\nfunction mergeCategoryRecommendationBatchResults(", messageStart);
+  const requestHelpers = source.slice(stopStart, messageEnd).replaceAll("export function", "function");
+  assert.ok(stopStart >= 0 && stopEnd > stopStart && messageEnd > messageStart);
   const request = source.slice(start, end);
   const fields = {
     "category-search-input": { value: "polera mujer sin mangas" },
     "category-recommendation-terms": { value: Array.from({ length: 12 }, (_, index) => `term-${index}`).join("\n") },
     "category-recommendation-loading": { hidden: true },
-    "category-recommendation-status": { hidden: true, textContent: "" },
+    "category-recommendation-status": { hidden: true, textContent: "", children: [], append(...items) { this.children.push(...items); } },
+    "category-recommendation-result": { hidden: true, textContent: "", replaceChildren() { this.textContent = ""; } },
+    "category-recommendation-search-results": { hidden: true, textContent: "", replaceChildren() { this.textContent = ""; } },
     "category-candidates": { querySelector: () => null },
   };
   let recommendationRequest = 0;
@@ -163,8 +171,9 @@ function buildRecommendationRequestFlow({ state, apiFetch }) {
   const run = new Function(
     "state", "$", "apiFetch", "CHANNEL_API", "categoryRecommendationBody", "requireObject",
     "isOpaqueToken", "isParisTarget", "paintCategoryRecommendation", "syncCategorySearchControls",
-    "setNotice", "clearNode",
+    "setNotice", "clearNode", "button", "recoverRevisionDrift",
     `let categoryRecommendationRequest = 0;
+     ${requestHelpers}
      ${merge}
      ${helpers}
      ${request}
@@ -177,7 +186,8 @@ function buildRecommendationRequestFlow({ state, apiFetch }) {
       return { channel_account_key, product_key, source_revision_id, search_terms };
     }, (payload) => payload, (value) => typeof value === "string" && value.length > 0,
     () => false, (data) => painted.push(data), () => {}, (message) => notices.push(message),
-    (node) => { if (node) node.textContent = ""; },
+    (node) => { if (node) { node.textContent = ""; node.children = []; } },
+    (label, _className, onClick) => ({ label, onClick }), recoverRevisionDrift,
   );
   return { run, fields, painted, notices };
 }
@@ -194,6 +204,30 @@ test("category recommendation partitions every full phrase into batches of at mo
   assert.equal(batches.flat().length, 25);
   assert.equal(batches.flat()[0], "polera mujer sin mangas");
   assert.equal(batches.flat().filter((term) => term.toLocaleLowerCase() === "polera mujer sin mangas").length, 1);
+});
+
+test("workspace Revision wins over a stale catalog summary", () => {
+  const start = source.indexOf("export function channelSourceRevision(");
+  const end = source.indexOf("\nfunction categoryRecommendationRequestMustStop(", start);
+  assert.ok(start >= 0 && end > start);
+  const choose = new Function(`${source.slice(start, end).replaceAll("export function", "function")}\nreturn channelSourceRevision;`)();
+  assert.equal(choose("workspace-rev-new", "catalog-rev-old"), "workspace-rev-new");
+  assert.equal(choose("", "catalog-rev-old"), "catalog-rev-old");
+});
+
+test("refresh conflict checks preserve the existing SKU, packaging, and hero when they remain current", () => {
+  const start = source.indexOf("export function channelRevisionRecoveryConflict(");
+  const end = source.indexOf("\nfunction categoryRecommendationRequestMustStop(", start);
+  assert.ok(start >= 0 && end > start);
+  const check = new Function(`${source.slice(start, end).replaceAll("export function", "function")}\nreturn channelRevisionRecoveryConflict;`)();
+  const current = { selected: [{ internal_sku: "sku-a" }], options: [{ internal_sku: "sku-a" }],
+    packagingId: "pack-a", packagingVersion: 2, packagings: [{ packaging_id: "pack-a", version: 2 }],
+    heroRef: "hero-a", heroes: [{ version_id: "hero-a" }] };
+  assert.equal(check(current), "");
+  assert.match(check({ ...current, options: [] }), /sku-a/);
+  assert.match(check({ ...current, packagings: [] }), /销售包装已更新或停用/);
+  assert.match(check({ ...current, heroes: [] }), /主图版本已不可用/);
+  assert.deepEqual(current.selected, [{ internal_sku: "sku-a" }], "validation does not mutate the user's selection");
 });
 
 test("category recommendation sends all user keywords serially in twelve-word requests", async () => {
@@ -253,6 +287,29 @@ test("authentication, CSRF, and network failures stop later batches and list une
     assert.match(flow.fields["category-recommendation-status"].textContent, /后续 1 个关键词未执行：term-11/);
     assert.ok(flow.fields["category-recommendation-status"].textContent.includes(details.message));
   }
+});
+
+test("revision drift stops recommendation batches and exposes the explicit recovery action", async () => {
+  const state = {
+    categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+    targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-old", planView: null,
+  };
+  let calls = 0;
+  let recoveries = 0;
+  const flow = buildRecommendationRequestFlow({ state, recoverRevisionDrift: async () => { recoveries += 1; return true; }, apiFetch: async () => {
+    calls += 1;
+    throw Object.assign(new Error("资料已变化"), { code: "invalid_state", reason: "revision_drift" });
+  } });
+
+  await flow.run();
+
+  assert.equal(calls, 1);
+  assert.equal(flow.painted.length, 0, "revision drift must not render a misleading empty recommendation");
+  assert.match(flow.fields["category-recommendation-status"].textContent, /商品资料已更新/);
+  assert.equal(flow.fields["category-recommendation-status"].children[0].label, "更新资料并继续推荐");
+  await flow.fields["category-recommendation-status"].children[0].onClick();
+  assert.equal(recoveries, 1);
+  assert.equal(flow.fields["category-recommendation-terms"].value, Array.from({ length: 12 }, (_, index) => `term-${index}`).join("\n"));
 });
 
 test("ordinary category batch errors continue and single-batch metadata stays intact", async () => {
@@ -387,7 +444,7 @@ test("packaging can be selected while published context is pending; next remains
     accountCheckReady: true, productLoaded: true, targetProductKey: "product-a", targetAccountKey: "account-a",
     targetAccount: { channel_account_key: "account-a" },
     packagingId: "package-a", publishContext: null, publishContextReady: false,
-    contentEditVersion: 0, pendingGridRestore: false, planView: null, category: null,
+    contentEditVersion: 0, pendingGridRestore: false, planView: null, category: null, title: "",
     step: 1,
   };
   const productSelectionRequest = 3;
@@ -397,7 +454,7 @@ test("packaging can be selected while published context is pending; next remains
   const load = new Function(
     "state", "publishContextLoadRequest", "productSelectionRequest", "CHANNEL_API", "apiFetch", "requireObject",
     "paintPublishedContext", "paintPackagingCards", "paintSteps", "resolvePublishedContext", "selectCategory", "restoreExplicitSizeGrid",
-    "clearResolvedSchemaSizeNotice", "setNotice", "requestAiSuggestion", "paintSteps",
+    "clearResolvedSchemaSizeNotice", "setNotice", "requestAiSuggestion", "maybeAutoGenerateListingCopy", "paintSteps",
     `${body}; return loadPublishedContextForSelection;`,
   )(
     state,
@@ -407,8 +464,8 @@ test("packaging can be selected while published context is pending; next remains
     () => new Promise((resolve) => { resolveFetch = resolve; }),
     (payload) => payload,
     () => {}, () => {}, () => {},
-    () => new Promise((resolve) => { resolvePrefill = resolve; }),
-    async () => {}, async () => {}, () => {}, () => {}, () => {}, () => {},
+    () => { state.title = "历史文案覆盖"; return new Promise((resolve) => { resolvePrefill = resolve; }); },
+    async () => {}, async () => {}, () => {}, () => {}, () => {}, () => {}, () => {},
   );
   const pending = load(productSelectionRequest);
   assert.equal(state.packagingId, "package-a", "the packaging choice stays available during the independent context read");
@@ -423,6 +480,15 @@ test("packaging can be selected while published context is pending; next remains
   resolvePrefill();
   assert.equal(await pending, true);
   assert.equal(state.publishContextReady, true);
+
+  state.publishContextReady = false;
+  state.publishContext = null;
+  state.title = "Título conservado prueba";
+  const refreshAfterRevision = load(productSelectionRequest);
+  state.contentEditVersion += 1;
+  resolveFetch({ listings: [], sources: [] });
+  assert.equal(await refreshAfterRevision, true);
+  assert.equal(state.title, "Título conservado prueba", "a late history refresh must not replace text entered by the user");
 });
 
 test("only a successfully applied matching packaging source skips automatic attribute AI", () => {
@@ -512,13 +578,13 @@ test("attribute evidence failure releases wizard navigation when busy state clea
   const next = { disabled: false };
   const state = { step: 2, attributeAnalysisBusy: true, optionalAi: { status: "idle" },
     attributeEvidence: { status: "loading" }, schemaLoadingFor: "" };
-  const sync = new Function("state", "$", "isAttributeAnalysisBusy", "isFirstStepReadPending",
+  const sync = new Function("state", "$", "isAttributeAnalysisBusy", "isFirstStepReadPending", "isListingCopyBusy",
     `${source.slice(start, end)}; return syncAttributeAnalysisBusy;`)(
     state,
     (id) => ({ "wizard-prev": previous, "wizard-next": next }[id] || null),
     () => state.attributeAnalysisBusy || state.optionalAi.status === "loading"
       || state.attributeEvidence.status === "loading" || Boolean(state.schemaLoadingFor),
-    () => false,
+    () => false, () => false,
   );
   sync();
   assert.equal(previous.disabled, true);
@@ -578,11 +644,11 @@ test("packaging change during real context prefill supersedes stale resolution a
   const sourceRow = { plan: { plan_id: "plan-a", content: { category_id: "category-a" } } };
   const io = { resolveFetch: null, releaseFirstCategoryLoad: null, categoryLoads: 0, apiCalls: 0 };
   const bindings = new Function(
-    "state", "io", "CHANNEL_API", "apiFetch", "requireObject", "paintPublishedContext", "paintPackagingCards", "paintSteps", "publishedSources",
+    "state", "io", "CHANNEL_API", "apiFetch", "requireObject", "paintPublishedContext", "paintPackagingCards", "paintSteps", "publishRecoveryContextChanged", "publishedSources",
     "publishedCategoryIds", "selectPublishedPrefillSource", "selectCategory", "applyPublishedSource",
     "setNotice", "syncSelectionsFromContent", "invalidateOptionalAi", "clearPublishedPrefill",
-    "applyPackagingSelection", "refreshPackagingTextPreview", "paintSteps", "restoreExplicitSizeGrid",
-    "clearResolvedSchemaSizeNotice", "requestAiSuggestion",
+    "applyPackagingSelection", "invalidateStaleListingCopy", "refreshPackagingTextPreview", "paintSteps", "restoreExplicitSizeGrid",
+    "clearResolvedSchemaSizeNotice", "requestAiSuggestion", "maybeAutoGenerateListingCopy", "schedulePublishRecovery",
     `let publishingContextRequest = 0;
      let publishContextLoadRequest = 0;
      const productSelectionRequest = 7;
@@ -593,7 +659,7 @@ test("packaging change during real context prefill supersedes stale resolution a
   )(
     state, io, { publishContext: () => "/context" },
     () => { io.apiCalls++; return new Promise((resolve) => { io.resolveFetch = resolve; }); },
-    (payload) => payload, () => {}, () => {}, () => {}, () => [sourceRow], () => ["category-a"], () => sourceRow,
+    (payload) => payload, () => {}, () => {}, () => {}, (value) => { value.localRecoveryRestored = false; }, () => [sourceRow], () => ["category-a"], () => sourceRow,
     async (category) => {
       state.category = category;
       if (++io.categoryLoads === 1) await new Promise((resolve) => { io.releaseFirstCategoryLoad = resolve; });
@@ -604,11 +670,14 @@ test("packaging change during real context prefill supersedes stale resolution a
     () => {}, // invalidateOptionalAi
     () => { state.historicalPrefill = null; }, // clearPublishedPrefill
     (packaging) => { state.packagingId = packaging?.packaging_id || null; },
+    () => {}, // invalidateStaleListingCopy
     () => {}, // refreshPackagingTextPreview
     () => {}, // paintSteps
     async () => {}, // restoreExplicitSizeGrid
     () => {}, // clearResolvedSchemaSizeNotice
     async () => {}, // requestAiSuggestion
+    () => {}, // maybeAutoGenerateListingCopy
+    () => {}, // schedulePublishRecovery
   );
   const firstLoad = bindings.loadPublishedContextForSelection(7);
   io.resolveFetch({ listings: [], sources: [sourceRow] });

@@ -1319,17 +1319,40 @@ function categoryRecommendationBatches(searchTerms, batchSize = 12) {
   return batches;
 }
 
+export function channelSourceRevision(workspaceRevision, catalogRevision = "") {
+  return typeof workspaceRevision === "string" && workspaceRevision.trim()
+    ? workspaceRevision : (typeof catalogRevision === "string" ? catalogRevision : "");
+}
+
+export function channelRevisionRecoveryConflict({ selected = [], options = [], packagingId = "",
+  packagingVersion = null, packagings = [], heroRef = "", heroes = [] } = {}) {
+  const activeSkus = new Set(options.map((option) => option?.internal_sku).filter(Boolean));
+  const missingSkus = selected.flatMap((member) => member?.packaging_kind === "fixed_bundle"
+    ? (Array.isArray(member.components) ? member.components : [])
+      .filter((component) => !activeSkus.has(component?.internal_sku)).map((component) => component?.internal_sku).filter(Boolean)
+    : activeSkus.has(member?.internal_sku) ? [] : [member?.internal_sku].filter(Boolean));
+  if (missingSkus.length) return `所选 SKU 已不在最新商品资料中：${[...new Set(missingSkus)].join("、")}。原填写内容已保留`;
+  if (packagingId && !packagings.some((item) => item?.packaging_id === packagingId && item.version === packagingVersion)) {
+    return "当前销售包装已更新或停用。原填写内容已保留，请先复核包装";
+  }
+  if (heroRef && !heroes.some((item) => (item.version_id || item.hero_version_id || item.id) === heroRef)) {
+    return "当前主图版本已不可用。原填写内容已保留，请先重新选择主图";
+  }
+  return "";
+}
+
 function categoryRecommendationRequestMustStop(error) {
   const signals = [error?.code, error?.reason].filter((value) => typeof value === "string")
     .map((value) => value.toLocaleLowerCase());
   if (signals.some((value) => ["unauthorized", "forbidden", "csrf_refreshed", "csrf_refresh_failed",
-    "network_error", "http_401", "http_403", "http_502", "http_503", "http_504"].includes(value)
+    "network_error", "revision_drift", "http_401", "http_403", "http_502", "http_503", "http_504"].includes(value)
     || /^http_(401|403|502|503|504)$/.test(value) || value.startsWith("csrf_"))) return true;
   const message = typeof error?.message === "string" ? error.message : "";
   return message.includes("安全令牌") || message.includes("无法连接服务");
 }
 
 function categoryRecommendationSafeApiMessage(error) {
+  if (error?.reason === "revision_drift") return "商品资料已更新，需先重新读取最新资料。";
   if (typeof error?.code !== "string" && typeof error?.reason !== "string"
       && !categoryRecommendationRequestMustStop(error)) return "";
   const message = typeof error?.message === "string" ? error.message.trim() : "";
@@ -5292,6 +5315,100 @@ async function initPlanPage() {
     finally { recoveryRestoreSettled = true; }
   }
 
+  async function recoverRevisionDrift() {
+    if (!caps.canWrite || state.mode !== "new" || !state.productLoaded || state.productLoading
+        || state.categoryRecommendationBusy || state.attributeAnalysisBusy || state.inFlight
+        || !state.targetProductKey || !state.targetAccountKey) return false;
+    const productKey = state.targetProductKey;
+    const accountKey = state.targetAccountKey;
+    syncSelectionsFromContent();
+    const recoveryControls = document.querySelectorAll("#plan-wizard input, #plan-wizard select, #plan-wizard textarea, #plan-wizard button");
+    for (const control of recoveryControls) {
+      control.dataset.revisionRecoveryDisabled = control.disabled ? "1" : "0";
+      control.disabled = true;
+    }
+    state.productLoading = true;
+    setNotice("正在读取最新商品资料，当前填写内容会保留。", "editor");
+    paintSteps();
+    try {
+      const [workspace, heroes, packagings] = await Promise.all([
+        apiFetch(MEDIA_API.workspace(productKey)).then((payload) => requireObject(payload, "商品工作区")),
+        apiFetch(MEDIA_API.heroVersions(productKey)).then((payload) => requireHeroVersions(payload)),
+        loadPackagings(productKey),
+      ]);
+      if (state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
+      if (!isOpaqueToken(workspace.revision_id)) throw new Error("商品工作区未返回可确认的 Revision");
+      const options = skuOptionsOf(workspace);
+      const conflict = channelRevisionRecoveryConflict({ selected: state.selected, options,
+        packagingId: state.packagingId, packagingVersion: state.packagingVersion, packagings,
+        heroRef: state.heroRef, heroes });
+      if (conflict) throw new Error(conflict);
+      const manualAttributes = Object.fromEntries(Object.entries(state.attributes)
+        .filter(([id, value]) => state.attributeSources[id] === "manual" && typeof value === "string"));
+      const manualAttributeSources = Object.fromEntries(Object.keys(manualAttributes).map((id) => [id, "manual"]));
+      const manualVariationAttributes = Object.fromEntries(Object.entries(state.variationAttributes).map(([sku, attrs]) => [sku,
+        Object.fromEntries(Object.entries(attrs || {}).filter(([id, value]) => state.variationAttributeSources[sku]?.[id] === "manual"
+          && typeof value === "string"))]).filter(([sku, attrs]) => activeSkus.has(sku) && Object.keys(attrs).length));
+      const manualVariationSources = Object.fromEntries(Object.entries(manualVariationAttributes).map(([sku, attrs]) => [sku,
+        Object.fromEntries(Object.keys(attrs).map((id) => [id, "manual"]))]));
+      productFactsPromises.delete(productKey);
+      const currentMembers = new Map(options.map((option) => [option.internal_sku, option]));
+      state.selected = state.selected.map((member) => member.internal_sku && currentMembers.has(member.internal_sku)
+        ? { ...currentMembers.get(member.internal_sku), price: member.price, qty: member.qty,
+          units: member.units, seller_sku: member.seller_sku } : member);
+      state.workspace = workspace;
+      state.heroes = heroes;
+      state.options = options;
+      state.packagings = packagings;
+      state.packagingUnavailable = false;
+      state.targetRevision = workspace.revision_id;
+      state.productLoaded = true;
+      state.productLoading = false;
+      state.attributes = manualAttributes;
+      state.attributeSources = manualAttributeSources;
+      state.variationAttributes = manualVariationAttributes;
+      state.variationAttributeSources = manualVariationSources;
+      state.publishContext = null;
+      state.publishContextReady = false;
+      state.publishContextFailed = false;
+      invalidateOptionalAi();
+      invalidateCategoryRecommendation();
+      clearAiSuggestedCategoryTerms();
+      state.variationAttributeCache = null;
+      state.optionalAi = { status: "idle", context: "", request: state.optionalAi.request + 1,
+        attempted: false, error: "", autoAttemptContext: "" };
+      state.localRecoveryRestored = false;
+      state.contentEditVersion += 1;
+      fillText("plan-revision", state.targetRevision);
+      paintProductPreview((state.catalogItems || []).find((item) => item.product_key === productKey) || {}, workspace);
+      paintContent();
+      paintCategoryAttributes($("category-attributes"));
+      paintSteps();
+      schedulePublishRecovery(true, true);
+      const contextRefresh = loadPublishedContextForSelection(productSelectionRequest);
+      state.contentEditVersion += 1;
+      await contextRefresh;
+      if (state.targetProductKey !== productKey || state.targetAccountKey !== accountKey) return false;
+      setNotice("商品资料已更新，已保留你的填写，正在重新推荐类目。", "editor");
+      return true;
+    } catch (error) {
+      state.productLoading = false;
+      setNotice(`重新读取商品资料失败：${error?.message || "请稍后重试"}。当前填写内容仍保留。`, "editor");
+      paintSteps();
+      return false;
+    } finally {
+      for (const control of recoveryControls) {
+        if (control.dataset.revisionRecoveryDisabled === undefined) continue;
+        control.disabled = control.dataset.revisionRecoveryDisabled === "1";
+        delete control.dataset.revisionRecoveryDisabled;
+      }
+      if (state.productLoading) {
+        state.productLoading = false;
+        paintSteps();
+      }
+    }
+  }
+
   let accountSelectionRequest = 0;
   let productSelectionRequest = 0;
   let productFactsSelectionRequest = 0;
@@ -7654,16 +7771,25 @@ async function initPlanPage() {
     paintPackagingSelector();
     liveStatus(live, "正在载入商品结构与主图版本…");
     try {
-      if (!productFactsPromises.has(productKey)) {
-        const facts = Promise.all([
+      let factsPromise = productFactsPromises.get(productKey);
+      if (!factsPromise) {
+        let facts;
+        facts = Promise.all([
           apiFetch(MEDIA_API.workspace(productKey)).then((p) => requireObject(p, "商品工作区")),
           apiFetch(MEDIA_API.heroVersions(productKey)).then((p) => requireHeroVersions(p)),
           loadPackagings(productKey).then((items) => ({ items, unavailable: false }))
             .catch(() => ({ items: [], unavailable: true })),
-        ]).catch((error) => { productFactsPromises.delete(productKey); throw error; });
+        ]).catch((error) => {
+          if (productFactsPromises.get(productKey) === facts) productFactsPromises.delete(productKey);
+          throw error;
+        });
         productFactsPromises.set(productKey, facts);
+        factsPromise = facts;
       }
-      const [ws, heroes, packageResult] = await productFactsPromises.get(productKey);
+      const [ws, heroes, packageResult] = await factsPromise;
+      // Keep this map only as an in-flight deduplicator. A resolved product
+      // workspace is a snapshot and must not become a permanent browser cache.
+      if (productFactsPromises.get(productKey) === factsPromise) productFactsPromises.delete(productKey);
       // 用户快速连续切换商品时，较早请求可能较晚返回；旧响应不得覆盖当前商品。
       if (factsRequestId !== productFactsSelectionRequest || state.targetProductKey !== productKey) return false;
       state.workspace = ws;
@@ -7671,12 +7797,11 @@ async function initPlanPage() {
       state.options = skuOptionsOf(ws);
       state.packagings = packageResult.items;
       state.packagingUnavailable = packageResult.unavailable;
-      if (packageResult.unavailable) productFactsPromises.delete(productKey);
       state.publishContext = null;
       paintPackagingSelector();
-      //: 来源 Revision 锁定为全局目录的 revision_id（与计划写入合同一致）；
-      //: 目录未带时回退媒体工作区活动 Revision。
-      state.targetRevision = catalogItem.revision_id || ws.revision_id || "";
+      // The media workspace is the fresh product snapshot used by downstream
+      // operations; catalog summaries may lag behind it.
+      state.targetRevision = channelSourceRevision(ws.revision_id, catalogItem.revision_id);
       clearAiSuggestedCategoryTerms();
       syncCategorySearchControls();
       const restoredGridSelection = restoreSizeSelection(ws);
@@ -10294,7 +10419,7 @@ async function initPlanPage() {
         } catch (error) {
           if (!isCurrent()) return;
           const stop = categoryRecommendationRequestMustStop(error);
-          batchResults.push({ status: "failed", terms, stop,
+          batchResults.push({ status: "failed", terms, stop, errorReason: error?.reason || "",
             errorMessage: categoryRecommendationSafeApiMessage(error) });
           if (stop) {
             for (const notRunTerms of batches.slice(batchIndex + 1)) {
@@ -10305,6 +10430,23 @@ async function initPlanPage() {
         }
       }
       if (!isCurrent()) return;
+      if (batchResults.some((row) => row.status === "failed" && row.stop && row.errorReason === "revision_drift")) {
+        state.categoryRecommendationId = "";
+        state.categoryRecommendationConfirmedId = "";
+        for (const id of ["category-recommendation-result", "category-recommendation-search-results"]) {
+          const node = $(id);
+          if (node) { node.hidden = true; clearNode(node); }
+        }
+        if (status) {
+          status.hidden = false;
+          status.textContent = "商品资料已更新。请更新资料后继续推荐；已填写的关键词会保留。";
+          status.append(button("更新资料并继续推荐", "button-ghost",
+            async () => { if (await recoverRevisionDrift()) void requestCategoryRecommendation(); }));
+        }
+        const panel = $("category-adjustment-panel");
+        if (panel) panel.open = true;
+        return;
+      }
       const data = mergeCategoryRecommendationBatchResults(batchResults, revision, isParisTarget());
       paintCategoryRecommendation(data, requestContext);
       if (status && state.categoryRecommendationId && !data.partial_results) {
