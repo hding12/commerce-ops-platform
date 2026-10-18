@@ -15,6 +15,8 @@
 - 进一步核对[官方客户端包装器](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/17747.ad70bcd19394dd53fc97.js)及[初始化代码](https://cenco-pim-front-spa.ecomm.cencosud.com/cencoPimMicrofront/latest/20591.7a1f3d970c9c6449e725.js)：已有 `business_channel_id` 被作为 `businessChannel` header 传入，此时 brand 为空，否则 brand 为 mkp。公开资产没有找到该值的写入点或身份语义。没有读取浏览器存储或凭证。
 - 使用已授权账号价目返回的 Easy channel 身份作一次有界只读验证，两类目均返回 403；已停止此路线，不绕过权限，不解释为该类目不支持 Easy。当前浏览器没有可接管的官方卖家页；等待官方页面类目选择触发的请求 URL 与脱敏响应，或官方资格接口说明。
 - **未完成**：具体资格读取来源仍待已登录官方页面的请求证据或官方接口说明。未接通前不合入/部署；不能把全阻断的占位实现作为可用修复。
+- 用户于 2026-10-18 提供官方分类首步截图：选择 `Tops < Vestuario < Moda Mujer < Poleras Sin Mangas Mujer` 后，`Canales de venta` 仅列出 Paris（Disponible），未列 Easy。这确认了该次官方界面的选择范围，并证明账号价目不能代替类别资格；不将单张截图硬编码为所有账号或未来日期的规则。截图中的新组件文案未出现在已查的旧公开 PIM bundle，待定位其实际页面入口与资格请求。
+- 用户随后确认准确入口是 [新版单件创建页](https://marketplace.paris.cl/es/seller/products/unitLoad)，不是旧 cenco-pim 创建页。匿名访问重定向到登录页；公开登录入口及其 webpack runtime 明示的 41 个动态资源仍未包含截图组件或资格查询。没有绕过认证；已请求用户仅提供选择类目触发的站点查询 URL 与 Response，不提供任何请求头、凭证或完整 HAR。
 
 ## 共用合同
 
