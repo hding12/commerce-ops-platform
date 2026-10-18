@@ -1,0 +1,24 @@
+# 广告 GET 采集与本地版本化同步，独立于刊登 Worker。
+[Unit]
+Description=Commerce Ops Ads Analytics Sync
+After=network.target
+
+[Service]
+Type=simple
+User=commerce-ops
+Group=commerce-ops
+EnvironmentFile=__ENV_FILE__
+ExecStart=__CLI_BIN__ ads sync-run
+Restart=on-failure
+RestartSec=15
+KillSignal=SIGTERM
+TimeoutStopSec=650
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=__DATA_ROOT__
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

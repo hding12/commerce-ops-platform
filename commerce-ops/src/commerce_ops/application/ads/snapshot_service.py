@@ -47,8 +47,9 @@ class AdsSnapshotService:
 
 class AdsServices:
     """组合两个只读用例，保持已有页面与CSV接口兼容。"""
-    def __init__(self, read, snapshot):
+    def __init__(self, read, snapshot, analytics=None):
         self.read, self.snapshot = read, snapshot
+        self.analytics = analytics
 
     def accounts(self, *args, **kwargs):
         return self.read.accounts(*args, **kwargs)

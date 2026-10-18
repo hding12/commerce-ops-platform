@@ -93,6 +93,8 @@ def create_ads_router(service: AdsReadApiService) -> APIRouter:
 
     from .ads_snapshot import add_snapshot_route
     add_snapshot_route(router, service)
+    from .ads_analytics import add_analytics_routes
+    add_analytics_routes(router, service)
     return router
 
 

@@ -43,6 +43,8 @@ class AdsAccessCommandContext:
 
 def configure(parser: argparse.ArgumentParser) -> None:
     groups = parser.add_subparsers(dest="ads_group", metavar="GROUP")
+    sync = groups.add_parser("sync-run", help="运行独立广告分析同步进程")
+    sync.add_argument("--once", action="store_true", help="执行一次调度和采集后退出")
     access = groups.add_parser("access", help="管理 Ads 账号 read grant")
     actions = access.add_subparsers(dest=_ACTION, metavar="ACTION")
     for name in ("grant", "revoke"):
@@ -70,6 +72,9 @@ def _emit(payload: object) -> None:
 
 
 def _dispatch(namespace: argparse.Namespace, context: AdsAccessCommandContext | None) -> int:
+    if getattr(namespace, "ads_group", None) == "sync-run":
+        from .ads_sync import run_sync
+        return run_sync(once=namespace.once)
     action = getattr(namespace, _ACTION, None)
     if action not in ("grant", "revoke", "list"):
         build_parser().print_help(sys.stdout)

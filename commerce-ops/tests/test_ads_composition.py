@@ -19,7 +19,7 @@ def test_production_composition_get_read_cache_and_export_end_to_end(tmp_path):
     db = SQLiteDatabase(tmp_path / 'synthetic.db')
     db.migrate()
     _seed(db)
-    runtime = SimpleNamespace(database=db, channel_store=Accounts(_account()))
+    runtime = SimpleNamespace(database=db, channel_store=Accounts(_account()), maintenance_gate=SimpleNamespace(require_write_allowed_in_transaction=lambda *args: None))
     resolver = Resolver()
     transport = FakeHttpTransport(responses=[
         response({'advertisers':[{'advertiser_id':7, 'site_id':'MLC'}]}),
@@ -62,7 +62,7 @@ def test_production_snapshot_stream_uses_scoped_transport_without_legacy_io(tmp_
     from test_ads_snapshot_exporter import SnapshotTransport
     db=SQLiteDatabase(tmp_path/'snapshot.db');db.migrate();_seed(db)
     resolver=Resolver();transport=SnapshotTransport()
-    service=build_ads_read_service(SimpleNamespace(database=db,channel_store=Accounts(_account())),
+    service=build_ads_read_service(SimpleNamespace(database=db,channel_store=Accounts(_account()), maintenance_gate=SimpleNamespace(require_write_allowed_in_transaction=lambda *args: None)),
         credential_resolver=resolver,transport=transport,
         clock=lambda:datetime(2026,9,2,12,tzinfo=timezone.utc))
     assert not transport.calls and not resolver.refs
