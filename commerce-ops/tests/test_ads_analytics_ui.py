@@ -29,3 +29,56 @@ def test_ads_analytics_client_pins_versions_and_does_not_substitute_units_for_co
     assert 'sums.cvr=sums.units' not in script
     assert 'AbortController' in script
     assert 'setTimeout(() => void loadAnalytics({keepOld:true}), 5000)' in script
+
+
+def test_ads_analytics_runtime_helpers_execute_in_node() -> None:
+    import json
+    import subprocess
+
+    script_path = Path(__file__).parents[1] / "src" / "commerce_ops" / "web" / "static" / "js" / "ads.js"
+    node_program = f"""
+import assert from 'node:assert/strict';
+import {{ pathToFileURL }} from 'node:url';
+const element = () => ({{ querySelector: () => element(), querySelectorAll: () => [], addEventListener() {{}}, classList: {{add(){{}}, remove(){{}}, toggle(){{}}}} }});
+const root = {{ querySelector: () => element(), querySelectorAll: () => [], addEventListener() {{}} }};
+globalThis.document = {{ querySelector: () => root }};
+globalThis.localStorage = {{ getItem: () => JSON.stringify({{search:'tote',sort:'revenue',ascending:true,pageSize:50,page:3,compare:true,columnPreset:'traffic'}}), setItem() {{}} }};
+globalThis.location = {{ href:'http://localhost/ads?account_key=acct&date_from=2026-10-01&date_to=2026-10-14&scope_key=campaign-1&version=104&metrics=spend%2Croas', search:'?account_key=acct&date_from=2026-10-01&date_to=2026-10-14&scope_key=campaign-1&version=104&metrics=spend%2Croas' }};
+const calls = [];
+globalThis.history = {{ replaceState(_s,_t,url){{calls.push('replace');location.href=String(url);location.search=new URL(url).search;}}, pushState(_s,_t,url){{calls.push('push');location.href=String(url);location.search=new URL(url).search;}} }};
+globalThis.__ADS_ANALYTICS_TEST_HOOKS__ = {{}};
+await import(pathToFileURL({json.dumps(str(script_path))}));
+const api = globalThis.__ADS_ANALYTICS_TEST_HOOKS__;
+const saved = api.parseUrl();
+assert.equal(saved.accountKey, 'acct');
+assert.equal(saved.scopeKey, 'campaign-1');
+assert.equal(saved.version, '104');
+assert.equal(saved.search, 'tote');
+assert.equal(saved.sort, 'revenue');
+assert.equal(saved.pageSize, 50);
+assert.equal(saved.page, 3);
+assert.equal(api.isFreshLoad(saved), false);
+assert.equal(api.isFreshLoad({{version:null}}), true);
+const first = api.splitNdjson('{{"type":"progress"}}\\n{{"type":"com');
+assert.deepEqual(first.lines, ['{{"type":"progress"}}']);
+const second = api.splitNdjson(first.remainder + 'plete"}}\\n');
+assert.deepEqual(second.lines, ['{{"type":"complete"}}']);
+assert.equal(second.remainder, '');
+const aggregate = api.aggregateDaily([{{metrics:{{impressions:100,clicks:null,units:0,revenue:0,spend:0,conversions:null}}}}]);
+assert.equal(aggregate.ctr, null);
+assert.equal(aggregate.roas, null);
+assert.equal(aggregate.cvr, null);
+assert.equal(api.periodIsComplete([{{metrics:{{spend:10}}}}], 'spend'), true);
+assert.equal(api.periodIsComplete([{{metrics:null}}], 'spend'), false);
+api.state.accountKey='acct'; api.state.scopeKey='group-2'; api.state.version='105'; api.state.dateFrom='2026-10-01'; api.state.dateTo='2026-10-14';
+api.writeUrl({{push:true}});
+assert.equal(calls.at(-1), 'push');
+assert.equal(new URL(location.href).searchParams.get('version'), '105');
+"""
+    result = subprocess.run(
+        ["node", "--input-type=module", "--eval", node_program],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
