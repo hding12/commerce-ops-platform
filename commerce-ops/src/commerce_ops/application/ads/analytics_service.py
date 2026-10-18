@@ -126,6 +126,7 @@ class AdsAnalyticsService:
                 self._active_account(run["account_key"])
                 return self._store.publish(context, run_id=run["run_id"], claim_token=run["claim_token"], finished_at=_now(self._clock), final=True, write_gate=self._write_gate)
             key, lo, hi, segment_end = segment
+            raw: Mapping[str, Any] | None = None
             try:
                 raw = self._collector.fetch_segment(account, date_from=lo, date_to=hi)
                 normalized = _normalize_segment(raw, date_from=lo, date_to=hi)
@@ -133,11 +134,13 @@ class AdsAnalyticsService:
                 # Incomplete reads remain segment failures; previous complete data stays visible.
                 read_error = _safe_error_code(exc)
                 normalized = None
+                segment_warnings = _safe_warnings(raw.get("warnings") if isinstance(raw, Mapping) else None)
             else:
                 read_error = None
+                segment_warnings = normalized["warnings"]
             if normalized is None:
                 saved = self._store.save_segment(context, run_id=run["run_id"], generation=run["generation"], claim_token=run["claim_token"], segment_key=key, date_from=lo,
-                    date_to=hi, payload=None, warnings=[], error=read_error or "read_failed", observed_at=_now(self._clock),
+                    date_to=hi, payload=None, warnings=segment_warnings, error=read_error or "read_failed", observed_at=_now(self._clock),
                     write_gate=self._write_gate)
             else:
                 saved = self._store.save_segment(context, run_id=run["run_id"], generation=run["generation"], claim_token=run["claim_token"], segment_key=key, date_from=lo,
@@ -234,6 +237,10 @@ def _public_sync_status(status: str) -> str:
 
 
 def _safe_error_code(exc: Exception) -> str:
+    details = getattr(exc, "details", None)
+    reason = details.get("reason") if isinstance(details, Mapping) else None
+    if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", reason):
+        return reason.lower()
     code = getattr(exc, "code", None)
     if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", code):
         return code.lower()
@@ -241,6 +248,21 @@ def _safe_error_code(exc: Exception) -> str:
     if isinstance(status, int) and 100 <= status <= 599:
         return f"http_{status}"
     return "read_failed"
+
+
+def _safe_warnings(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        code = item[:160]
+        if not code or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", code):
+            code = "source_warning"
+        if code not in result:
+            result.append(code)
+    return result[:100]
 
 
 def _row_level(scope_key: str, view: str, records: list[dict[str, Any]]) -> str | None:
@@ -365,7 +387,7 @@ def _normalize_segment(raw: Mapping[str, Any], *, date_from: str, date_to: str) 
     metadata["currency_id"] = currency_id
     return {"date_from": date_from, "date_to": date_to, "time_zone": time_zone,
             "currency_id": currency_id, "metadata": metadata, "entities": entities, "daily": daily,
-            "warnings": [str(w)[:160] for w in raw.get("warnings", []) if isinstance(w, str)]}
+            "warnings": _safe_warnings(raw.get("warnings"))}
 
 
 def _number(value: Any) -> Decimal | None:

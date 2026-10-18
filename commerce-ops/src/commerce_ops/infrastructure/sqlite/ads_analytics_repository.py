@@ -363,10 +363,23 @@ class SQLiteAdsAnalyticsRepository:
         conn = self._database.connect()
         try:
             if run_id:
-                row = conn.execute("SELECT run_id,status,requested_at,started_at,finished_at,error_summary FROM ads_analytics_runs WHERE channel_account_key=? AND run_id=?", (account_key, run_id)).fetchone()
+                row = conn.execute("SELECT run_id,status,requested_at,started_at,finished_at,error_summary,date_from,date_to FROM ads_analytics_runs WHERE channel_account_key=? AND run_id=?", (account_key, run_id)).fetchone()
             else:
-                row = conn.execute("SELECT run_id,status,requested_at,started_at,finished_at,error_summary FROM ads_analytics_runs WHERE channel_account_key=? ORDER BY requested_at DESC LIMIT 1", (account_key,)).fetchone()
-            return None if row is None else {"run_id": str(row[0]), "status": str(row[1]), "requested_at": row[2], "started_at": row[3], "finished_at": row[4], "error": row[5]}
+                row = conn.execute("SELECT run_id,status,requested_at,started_at,finished_at,error_summary,date_from,date_to FROM ads_analytics_runs WHERE channel_account_key=? ORDER BY requested_at DESC LIMIT 1", (account_key,)).fetchone()
+            if row is None:
+                return None
+            segments = conn.execute("SELECT segment_key,status,error_summary FROM ads_analytics_segments WHERE run_id=? ORDER BY segment_key", (str(row[0]),)).fetchall()
+            completed_days = sum(1 for segment in segments if str(segment[1]) == "complete")
+            failed = [segment for segment in segments if str(segment[1]) == "failed"]
+            last_error = next((str(segment[2]) for segment in reversed(failed) if segment[2]), None)
+            try:
+                total_days = (date.fromisoformat(str(row[7])) - date.fromisoformat(str(row[6]))).days + 1
+            except ValueError:
+                total_days = 0
+            status = str(row[1])
+            return {"run_id": str(row[0]), "status": status, "requested_at": row[2], "started_at": row[3], "finished_at": row[4],
+                    "error": last_error if status == "running" and last_error else row[5], "completed_days": completed_days,
+                    "failed_days": len(failed), "total_days": max(0, total_days), "last_error": last_error}
         except sqlite3.Error as exc:
             raise _storage_error() from exc
         finally:

@@ -45,6 +45,7 @@ class Reader:
         self.amount = 100
         self.fail = False
         self.fail_date = None
+        self.incomplete_date = None
         self.calls = []
         self.after_fetch = None
 
@@ -55,7 +56,8 @@ class Reader:
         if self.after_fetch:
             self.after_fetch()
         return {
-            "complete": True,
+            "complete": date_from != self.incomplete_date,
+            "warnings": ["campaign_daily_budget_reached", "safe code"],
             "metadata": {"advertiser_id": "adv-test", "site_id": "MLC", "ad_product": "PADS",
                          "time_zone": "America/Santiago", "currency_id": "CLP"},
             "entities": [
@@ -197,6 +199,26 @@ def test_manual_refresh_rejects_future_or_wider_than_90_day_ranges(tmp_path):
         service.enqueue_refresh(viewer, "ml-test", "2026-07-20", "2026-10-18")
     assert too_wide.value.details["reason"] == "outside_supported_window"
     assert not store.has_active("ml-test")
+
+
+def test_running_sync_reports_segment_progress_and_safe_normalization_error(tmp_path):
+    db, store, reader, service, viewer, worker = setup(tmp_path)
+    reader.incomplete_date = "2026-10-08"
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-14", "2026-10-15")
+    result = service.run_once(worker)
+    assert result["status"] == "running"
+    report = service.report(viewer, "ml-test", "2026-10-14", "2026-10-15")
+    sync = report["sync"]
+    assert sync["status"] == "RUNNING"
+    assert sync["error"] == sync["last_error"] == "incomplete_segment"
+    assert {key: sync[key] for key in ("completed_days", "failed_days", "total_days")} == {
+        "completed_days": 0, "failed_days": 1, "total_days": 8}
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT warning_json FROM ads_analytics_segments WHERE run_id=?", (result["run_id"],)).fetchone()
+        assert row[0] == '["campaign_daily_budget_reached","source_warning"]'
+    finally:
+        conn.close()
 
 
 def test_large_run_yields_after_one_day_and_resumes_from_durable_checkpoint(tmp_path):
