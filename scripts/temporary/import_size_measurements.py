@@ -38,6 +38,7 @@ _KNOWN_DIMENSIONS: dict[str, tuple[str, str, str]] = {
     "BODY_MEASURE:WAIST_CIRCUMFERENCE": ("waist", "Cintura", "waist"),
     "BODY_MEASURE:HIP_CIRCUMFERENCE": ("hip", "Cadera", "hip"),
     "BODY_MEASURE:HEIGHT": ("height", "Estatura", "height"),
+    "BODY_MEASURE:PERSON_HEIGHT": ("height", "Estatura", "height"),
     "CLOTHING_MEASURE:GARMENT_CHEST_WIDTH": ("chest_width", "Ancho de pecho", "chest_width"),
 }
 _UNIT_ALIASES = {"cm": "cm", "mm": "mm", "in": "in"}

@@ -34,8 +34,8 @@ def test_measure_pair_preserves_measurement_semantics_and_rejects_incomplete_or_
         "GARMENT_CHEST_WIDTH_TO": [{"struct": {"number": 42, "unit": "cm"}}],
     }}, "CLOTHING_MEASURE")
     height = subject._measure_pair({"measurements": {
-        "HEIGHT_FROM": [{"struct": {"number": 150, "unit": "cm"}}],
-        "HEIGHT_TO": [{"struct": {"number": 180, "unit": "cm"}}],
+        "PERSON_HEIGHT_FROM": [{"struct": {"number": 150, "unit": "cm"}}],
+        "PERSON_HEIGHT_TO": [{"struct": {"number": 180, "unit": "cm"}}],
     }}, "BODY_MEASURE")
     assert body[0]["dimension"] == "bust" and body[0]["minimum"] == "80"
     assert garment[0]["dimension"] == "chest_width" and garment[0]["label_es"] == "Ancho de pecho"
