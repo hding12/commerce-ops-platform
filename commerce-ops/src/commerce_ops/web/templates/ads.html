@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}广告分析{% endblock %}
-{% block styles %}<link rel="stylesheet" href="/static/css/ads.css" />{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/css/ads.css?v=ads-analytics-20261018" />{% endblock %}
 
 {% block content %}
 <section class="ads-analytics page-shell" data-ads-analytics-root>
@@ -44,4 +44,4 @@
 <dialog class="modal-dialog" data-info-dialog aria-labelledby="info-title"><div class="modal-head"><h2 id="info-title" data-info-title></h2><button class="icon-button" data-close-info aria-label="关闭" type="button">×</button></div><div class="modal-content" data-info-content></div></dialog>
 {% endblock %}
 
-{% block scripts %}<script type="module" src="/static/js/ads.js"></script>{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/ads.js?v=ads-analytics-20261018"></script>{% endblock %}
