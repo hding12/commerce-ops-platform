@@ -951,6 +951,28 @@ class ChannelWorker:
             return ()
         return listing.member_skus
 
+    def paris_publish_policy_context(
+        self, job: Job
+    ) -> Submission | None:
+        """Read frozen Paris publish identity for scheduler policy evaluation."""
+        if not isinstance(job, Job) or job.job_type != JOB_TYPE_PUBLISH:
+            return None
+        submission = self._store.get_submission(job.submission_id)
+        if (not isinstance(submission, Submission)
+                or submission.channel is not Channel.PARIS
+                or submission.operation is not SubmissionOperation.PUBLISH):
+            return None
+        return submission
+
+    def paris_publish_policy_history(self, channel_account_key: str) -> tuple[Submission, ...]:
+        """Load the complete durable account submission history for scheduler seeding."""
+        return tuple(self._store.list_submissions_for_account(channel_account_key))
+
+    def paris_publish_policy_submission(self, submission_id: str) -> Submission | None:
+        """Refresh one scheduler-cached submission after reconciliation or retry."""
+        submission = self._store.get_submission(submission_id)
+        return submission if isinstance(submission, Submission) else None
+
     def job_skus(self, job: Job) -> tuple[str, ...] | None:
         """Return a selected job's physical SKU set when its listing can be read."""
         if not isinstance(job, Job):

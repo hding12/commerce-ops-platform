@@ -64,3 +64,108 @@ def test_http_400_projects_bounded_sanitized_structured_error():
     assert "Campo inválido" in projected["message"]
     assert "hidden" not in repr(public) and "q=private" not in repr(public)
     assert "abcdefghijklmnopqrstuvwxyz123456" not in repr(public)
+
+
+def test_group_configuration_field_is_marked_without_generalizing_http_400():
+    adapter = ParisV2Adapter(ParisSession(public=_Public([])))
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"errors": {
+                "product.category": "invalid category",
+            }}),
+            member_skus=("SKU-1",),
+        )
+    except ParisChannelFailure as exc:
+        assert exc.details["configuration_scope"] == "paris_listing_group"
+    else:
+        raise AssertionError("expected categorized Paris failure")
+
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"message": "invalid title"}),
+            member_skus=("SKU-1",),
+        )
+    except ParisChannelFailure as exc:
+        assert "configuration_scope" not in exc.details
+    else:
+        raise AssertionError("expected categorized Paris failure")
+
+
+def test_product_family_category_diagnostic_keeps_only_exact_request_ids():
+    family_id = "12345678-1234-4234-8234-123456789abc"
+    category_id = "abcdefab-1234-4234-8234-abcdefabcdef"
+    adapter = ParisV2Adapter(ParisSession(public=_Public([])))
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"message": {
+                "product": f"Invalid familyId {family_id} and category {category_id}; secret=hidden",
+            }}),
+            diagnostic_skus=("PARENT-1",),
+            group_configuration_ids=(family_id, category_id),
+        )
+    except ParisChannelFailure as exc:
+        public = exc.to_public()
+    else:
+        raise AssertionError("expected categorized Paris failure")
+    assert public["details"]["configuration_scope"] == "paris_listing_group"
+    projected = public["details"]["validation_errors"][0]
+    assert projected["sku_seller"] == "product"
+    assert family_id in projected["message"] and category_id in projected["message"]
+    assert "hidden" not in repr(public)
+
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"message": {
+                "product": "Invalid familyId 99999999-9999-4999-8999-999999999999 and category other-category",
+            }}),
+            diagnostic_skus=("PARENT-1",),
+            group_configuration_ids=(family_id, category_id),
+        )
+    except ParisChannelFailure as exc:
+        public = exc.to_public()
+    else:
+        raise AssertionError("expected categorized Paris failure")
+    assert "configuration_scope" not in public["details"]
+    assert "99999999-9999-4999-8999-999999999999" not in repr(public)
+
+
+def test_paris_spanish_category_unavailable_for_family_marks_group_configuration():
+    family_id = "12345678-1234-4234-8234-123456789abc"
+    category_id = "abcdefab-1234-4234-8234-abcdefabcdef"
+    adapter = ParisV2Adapter(ParisSession(public=_Public([])))
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"message": {
+                "product": (
+                    f'La categoría "{category_id}" no está disponible para la familia '
+                    f'"{family_id}". Verifique que exista en category_family.'
+                ),
+            }}),
+            diagnostic_skus=("PARENT-1",),
+            group_configuration_ids=(family_id, category_id),
+        )
+    except ParisChannelFailure as exc:
+        public = exc.to_public()
+    else:
+        raise AssertionError("expected categorized Paris failure")
+    assert public["details"]["configuration_scope"] == "paris_listing_group"
+    projected = public["details"]["validation_errors"][0]
+    assert projected["sku_seller"] == "product"
+    assert family_id in projected["message"] and category_id in projected["message"]
+
+
+def test_sku_keyed_configuration_wording_does_not_mark_group_failure():
+    adapter = ParisV2Adapter(ParisSession(public=_Public([])))
+    try:
+        adapter._channel_failure(
+            ApiResult(success=False, status_code=400, data={"error": [
+                {"skuSeller": "SKU-1", "type": "product", "field": "category",
+                 "message": "Invalid familyId family-1 and category category-1"},
+            ]}),
+            member_skus=("SKU-1",),
+            group_configuration_ids=("family-1", "category-1"),
+        )
+    except ParisChannelFailure as exc:
+        assert "configuration_scope" not in exc.details
+    else:
+        raise AssertionError("expected categorized Paris failure")

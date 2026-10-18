@@ -36,6 +36,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -665,6 +666,7 @@ class FakeQuery:
 
     def list_submissions_for_account(self, context: object, channel_account_key: object) -> Sequence[Submission]:
         self._require_read(context)
+        self.calls.append("submissions_for_account")
         return tuple(self._store.submissions_for(str(channel_account_key)))
 
     def get_submission(self, context: object, submission_id: object) -> Submission:
@@ -2462,6 +2464,101 @@ def test_confirmed_plan_progress_maps_out_of_order_and_duplicate_submissions_exa
         "job-progress-a-old", "job-progress-a-new",
     ]
     assert "Item A" not in response.text and "payload_sha256" in response.text
+
+
+def test_paris_first_item_schedule_reason_is_projected_in_plan_and_listing_queries() -> None:
+    harness = make_harness()
+    harness.store.accounts[ACCOUNT] = _account(channel=Channel.PARIS)
+    harness.store.plans[PLAN_CONF] = replace(
+        harness.store.plans[PLAN_CONF], channel=Channel.PARIS
+    )
+    current = _paris_queue_submission("paris-first", PLAN_CONF, LISTING_1, 71)
+    waiting = _paris_queue_submission("paris-waiting", PLAN_CONF, LISTING_1, 72)
+    harness.store.submissions[current.submission_id] = current
+    harness.store.submissions[waiting.submission_id] = waiting
+    harness.store.jobs["job-paris-first"] = _job(
+        "job-paris-first", current.submission_id, JobStatus.PENDING, created=71,
+    )
+    harness.store.jobs["job-paris-waiting"] = _job(
+        "job-paris-waiting", waiting.submission_id, JobStatus.PENDING, created=72,
+    )
+
+    with harness.client("alice") as client:
+        progress_response = client.get(plan_url(PLAN_CONF))
+        listing_response = client.get(listing_url(listing=LISTING_1))
+    assert progress_response.status_code == 200, progress_response.text
+    progress = progress_response.json()["data"]["progress"]["submissions"]
+    progress_waiting = next(
+        row["submission"] for row in progress
+        if row["submission"]["submission_id"] == waiting.submission_id
+    )
+    assert progress_waiting["scheduler_reason"] == "等待同组首项创建结果确认。"
+    assert listing_response.status_code == 200, listing_response.text
+    listing_rows = listing_response.json()["data"]["submissions"]
+    listing_waiting = next(
+        row["submission"] for row in listing_rows
+        if row["submission"]["submission_id"] == waiting.submission_id
+    )
+    assert listing_waiting["scheduler_reason"] == progress_waiting["scheduler_reason"]
+    assert harness.queries.calls.count("submissions_for_account") == 2
+
+
+def test_non_paris_plan_progress_does_not_scan_account_submission_history() -> None:
+    harness = make_harness()
+    with harness.client("alice") as client:
+        response = client.get(plan_url(PLAN_CONF))
+    assert response.status_code == 200, response.text
+    assert "submissions_for_account" not in harness.queries.calls
+
+
+def test_schedule_projection_skips_non_paris_and_terminal_query_rows() -> None:
+    harness = make_harness()
+    paris_queued = _paris_queue_submission(
+        "paris-queued-gate", PLAN_CONF, LISTING_1, 81
+    )
+    paris_failed = _submission(
+        "paris-failed-gate", LISTING_1, SubmissionStatus.FAILED,
+        plan_id=PLAN_CONF, created=82,
+    )
+    paris_failed = replace(
+        paris_failed,
+        channel=Channel.PARIS,
+        payload=paris_queued.payload,
+    )
+    assert channel_api._paris_schedule_reason_map(
+        harness.queries, _read_only_ctx(), ACCOUNT,
+        channel=Channel.MERCADO_LIBRE, candidates=(paris_queued,),
+    ) == {}
+    assert channel_api._paris_schedule_reason_map(
+        harness.queries, _read_only_ctx(), ACCOUNT,
+        channel=Channel.PARIS, candidates=(paris_failed,),
+    ) == {}
+    assert "submissions_for_account" not in harness.queries.calls
+
+
+def _paris_queue_submission(
+    submission_id: str, plan_id: str, listing_key: str, created: int,
+) -> Submission:
+    at = _at(created)
+    return Submission(
+        submission_id=submission_id,
+        channel=Channel.PARIS,
+        channel_account_key=ACCOUNT,
+        operation=SubmissionOperation.PUBLISH,
+        listing_key=listing_key,
+        payload=freeze_payload({
+            "product": {
+                "familyId": "family-synthetic",
+                "category": "category-synthetic",
+                "attributes": [{"id": "MATERIAL", "value": "COTTON"}],
+            },
+            "variants": [{"skuSeller": submission_id, "attributes": []}],
+            "prices": [{"value": 1000, "storePrice": "store-synthetic", "type": "retail"}],
+        }, payload_schema_version="paris.publish.v2", frozen_at=at),
+        created_by="test-actor",
+        created_at=at,
+        plan_id=plan_id,
+    ).queue(at=at)
 
 
 def _draft_body(**overrides: Any) -> dict[str, Any]:

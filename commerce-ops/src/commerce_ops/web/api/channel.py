@@ -156,10 +156,14 @@ from commerce_ops.application.channel import (
     PlanMember,
     PlanValidation,
     Submission,
+    SubmissionOperation,
     SubmissionStatus,
     SizeGridResult,
 )
 from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
+from commerce_ops.application.channel.paris_publish_policy import (
+    paris_publish_schedule_reasons,
+)
 from commerce_ops.application.channel.media_preparation import (
     ChannelMediaPreparationStatus,
     ExternalPictureMapping,
@@ -1259,6 +1263,41 @@ def _project_submission(submission: Any) -> dict[str, Any]:
     return submission.to_public()
 
 
+def _paris_schedule_reason_map(
+    query_service: ChannelQueryProtocol,
+    ctx: ExecutionContext,
+    channel_account_key: str,
+    *,
+    channel: Channel,
+    candidates: Sequence[Submission],
+) -> dict[str, str]:
+    """Read Paris history only when a Paris queued publish needs explanation."""
+    if channel is not Channel.PARIS or not any(
+        row.channel is Channel.PARIS
+        and row.operation is SubmissionOperation.PUBLISH
+        and row.status is SubmissionStatus.QUEUED
+        for row in candidates
+    ):
+        return {}
+    rows = _checked_rows(
+        query_service.list_submissions_for_account(ctx, channel_account_key),
+        Submission,
+        "submission",
+    )
+    return paris_publish_schedule_reasons(rows)
+
+
+def _project_submission_with_schedule_reason(
+    submission: Submission,
+    reason_by_submission: Mapping[str, str],
+) -> dict[str, Any]:
+    projected = _project_submission(submission)
+    reason = reason_by_submission.get(submission.submission_id)
+    if reason is not None:
+        projected["scheduler_reason"] = reason
+    return projected
+
+
 def _project_job(job: Any) -> dict[str, Any]:
     if not isinstance(job, Job):
         raise _invalid_state()
@@ -1414,6 +1453,8 @@ def _project_submission_groups(
     query_service: ChannelQueryProtocol,
     ctx: ExecutionContext,
     submissions: Sequence[Submission],
+    *,
+    schedule_reasons: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """把 Submission 序列投影为 ``[{submission, jobs}]`` 分组（逐条查询其 Job）。"""
     groups: list[dict[str, Any]] = []
@@ -1427,7 +1468,9 @@ def _project_submission_groups(
         )
         groups.append(
             {
-                "submission": _project_submission(submission),
+                "submission": _project_submission_with_schedule_reason(
+                    submission, schedule_reasons or {}
+                ),
                 "jobs": [_project_job(job) for job in jobs],
             }
         )
@@ -2110,12 +2153,18 @@ def _execute_listing_detail(
         query_service.list_submissions_for_listing(ctx, channel_account_key, listing_key),
         Submission, "submission",
     )
+    schedule_reasons = _paris_schedule_reason_map(
+        query_service, ctx, channel_account_key,
+        channel=account.channel, candidates=submissions,
+    )
     return _json_data(
         {
             "listing": _project_listing(listing),
             "plan": _project_plan(plan) if plan is not None else None,
             "query": _project_query(query) if query is not None else None,
-            "submissions": _project_submission_groups(query_service, ctx, submissions),
+            "submissions": _project_submission_groups(
+                query_service, ctx, submissions, schedule_reasons=schedule_reasons
+            ),
         }
     )
 
@@ -2599,6 +2648,10 @@ def _execute_get_plan(
             Submission,
             "submission",
         )
+        schedule_reasons = _paris_schedule_reason_map(
+            query_service, ctx, plan.channel_account_key,
+            channel=plan.channel, candidates=submissions,
+        )
         expected_members = dict(
             query_service.expected_listing_members_for_plan(ctx, plan.plan_id)
         )
@@ -2613,7 +2666,9 @@ def _execute_get_plan(
             )
             if any(job.submission_id != submission.submission_id for job in jobs):
                 raise _invalid_state()
-            projected_submission = _project_submission(submission)
+            projected_submission = _project_submission_with_schedule_reason(
+                submission, schedule_reasons
+            )
             if submission.payload.payload_schema_version != "mercado.item-description.v1":
                 if submission.listing_key not in expected_members:
                     projected_submission["sale_item"] = "销售项"

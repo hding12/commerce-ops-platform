@@ -326,6 +326,7 @@ class ParisV2Adapter:
         *,
         member_skus: Sequence[str] = (),
         diagnostic_skus: Sequence[str] = (),
+        group_configuration_ids: Sequence[str] = (),
         not_found_allowed: bool = False,
     ) -> None:
         """把 ApiResult 明确失败确定性归一为 ``ChannelError``（可接受则返回 None）。
@@ -347,7 +348,12 @@ class ParisV2Adapter:
         # The public API documents structured validation errors for product
         # creation. Preserve only bounded, allow-listed identifiers; raw
         # messages may contain request or account data and are never echoed.
-        diagnostic = self._safe_validation_diagnostic(result, (*member_skus, *diagnostic_skus))
+        diagnostic = self._safe_validation_diagnostic(
+            result,
+            member_skus,
+            group_configuration_ids=group_configuration_ids,
+            product_seller_sku=diagnostic_skus[0] if diagnostic_skus else None,
+        )
 
         if status_code in (401, 403):
             self._raise_kind(ChannelFailureKind.AUTHENTICATION, "authentication", status_code)
@@ -372,7 +378,11 @@ class ParisV2Adapter:
 
     @staticmethod
     def _safe_validation_diagnostic(
-        result: ApiResult, member_skus: Sequence[str]
+        result: ApiResult,
+        member_skus: Sequence[str],
+        *,
+        group_configuration_ids: Sequence[str] = (),
+        product_seller_sku: str | None = None,
     ) -> dict[str, Any]:
         """Project documented Paris validation errors to safe bounded details."""
         data = result.data
@@ -393,10 +403,14 @@ class ParisV2Adapter:
                 raw_errors = message_errors
             root_message = None
         fields: list[str] = []
+        group_configuration_failure = False
         if isinstance(raw_errors, Mapping):
             fields = [key for key, value in raw_errors.items()
                       if isinstance(key, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", key)
                       and isinstance(value, (str, list))][:8]
+            group_configuration_failure = any(
+                ParisV2Adapter._is_group_configuration_field(field) for field in fields
+            )
             raw_errors = [{"type": key, "message": value if isinstance(value, str) else "; ".join(x for x in value if isinstance(x, str)) if isinstance(value, list) else ""}
                           for key, value in raw_errors.items() if isinstance(key, str)][:8]
         if not isinstance(raw_errors, list):
@@ -408,14 +422,36 @@ class ParisV2Adapter:
                 continue
             sku = item.get("skuSeller")
             error_type = item.get("type")
-            if isinstance(sku, str) and sku not in allowed_skus:
+            is_product_error = (
+                isinstance(sku, str)
+                and (sku == "product" or (
+                    product_seller_sku is not None and sku == product_seller_sku
+                ))
+            )
+            if isinstance(sku, str) and sku not in allowed_skus and not is_product_error:
                 continue
+            field = item.get("field")
+            if (not isinstance(sku, str) or is_product_error) and isinstance(field, str) \
+                    and ParisV2Adapter._is_group_configuration_field(field):
+                group_configuration_failure = True
             entry: dict[str, str] = {}
             if isinstance(sku, str) and sku in allowed_skus:
                 entry["sku_seller"] = sku[:128]
+            elif is_product_error:
+                # The parent seller SKU is an internal identity. Keep only its
+                # semantic role in the diagnostic projection.
+                entry["sku_seller"] = "product"
             if isinstance(error_type, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", error_type):
                 entry["type"] = error_type
-            safe_message = ParisV2Adapter._sanitize_validation_message(item.get("message"))
+            raw_message = item.get("message")
+            if (is_product_error and (error_type == "product" or sku == "product")
+                    and ParisV2Adapter._message_identifies_requested_group_config(
+                        raw_message, group_configuration_ids
+                    )):
+                group_configuration_failure = True
+            safe_message = ParisV2Adapter._sanitize_validation_message(
+                raw_message, allow_identifiers=group_configuration_ids
+            )
             if safe_message:
                 entry["message"] = safe_message
             if entry:
@@ -427,13 +463,19 @@ class ParisV2Adapter:
             detail["validation_errors"] = projected[:8]
         if isinstance(root_message, list):
             root_message = "; ".join(item for item in root_message if isinstance(item, str))
-        safe_root_message = ParisV2Adapter._sanitize_validation_message(root_message)
+        safe_root_message = ParisV2Adapter._sanitize_validation_message(
+            root_message, allow_identifiers=group_configuration_ids
+        )
         if safe_root_message:
             detail["validation_message"] = safe_root_message
+        if group_configuration_failure:
+            detail["configuration_scope"] = "paris_listing_group"
         return detail
 
     @staticmethod
-    def _sanitize_validation_message(value: object) -> str | None:
+    def _sanitize_validation_message(
+        value: object, *, allow_identifiers: Sequence[str] = ()
+    ) -> str | None:
         """Bound documented human-readable errors while removing common secrets."""
         if not isinstance(value, str):
             return None
@@ -442,8 +484,48 @@ class ParisV2Adapter:
         message = re.sub(r"(?i)([\"']?(?:token|secret|password|credential|api[_-]?key|authorization)[\"']?\s*:\s*[\"']?)[^\"'\s,;}]+([\"']?)", r"\1[redacted]\2", message)
         message = re.sub(r"(?i)\b(token|secret|password|credential|api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", message)
         message = re.sub(r"https?://\S+", "[url]", message, flags=re.IGNORECASE)
-        message = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", "[redacted]", message)
+        allowed = {identifier for identifier in allow_identifiers if isinstance(identifier, str) and identifier}
+        message = re.sub(
+            r"\b[A-Za-z0-9_-]{32,}\b",
+            lambda match: match.group(0) if match.group(0) in allowed else "[redacted]",
+            message,
+        )
         return message[:240] or None
+
+    @staticmethod
+    def _is_group_configuration_field(value: str) -> bool:
+        """Recognize only explicit shared family/category/site request fields."""
+        field = re.sub(r"\[\d+\]", "", value).replace("_", "").replace("-", "").casefold()
+        return field in {
+            "familyid", "productfamilyid", "category", "categoryid",
+            "productcategory", "productcategoryid", "product.category",
+            "product.categoryid", "product.familyid", "storeprice",
+            "prices.storeprice", "pricetype", "prices.type",
+        }
+
+    @staticmethod
+    def _message_identifies_requested_group_config(
+        value: object, identifiers: Sequence[str]
+    ) -> bool:
+        """Accept only product-level text naming a requested family/category ID."""
+        if not isinstance(value, str) or not identifiers:
+            return False
+        text = value.casefold()
+        # Paris's validation endpoint currently emits Spanish wording such as
+        # ``La categoría "<id>" no está disponible para la familia "<id>"``.
+        # Accept that exact structure, along with the structured field names
+        # used by other API versions. Do not infer a group error from an HTTP
+        # status or from a generic mention of either concept.
+        spanish_pair = bool(re.search(
+            r"categor[ií]a\s+[\"']?[^\s\"']+[\"']?\s+no\s+est[aá]\s+disponible\s+"
+            r"para\s+la\s+familia\s+[\"']?[^\s\"']+[\"']?",
+            text,
+        ))
+        mentions_family = bool(re.search(r"\bfamily(?:id|[\s_-]+id)\b", text))
+        mentions_category = bool(re.search(r"\bcategory(?:id|[\s_-]+id)?\b", text))
+        if not spanish_pair and not (mentions_family and mentions_category):
+            return False
+        return sum(1 for identifier in identifiers if identifier and identifier.casefold() in text) >= 2
 
     @staticmethod
     def _raise_kind(kind: ChannelFailureKind, key: str, status_code: int) -> None:
@@ -1318,8 +1400,16 @@ class ParisV2Adapter:
                 code="invalid_payload_shape",
             )
         member_skus = self._member_skus(listing)
-        product_seller_sku = doc.get("product", {}).get("sellerSku")
+        product_doc = doc.get("product", {})
+        product_seller_sku = product_doc.get("sellerSku")
         diagnostic_skus = (product_seller_sku,) if isinstance(product_seller_sku, str) else ()
+        group_configuration_ids = [
+            product_doc.get("familyId"), product_doc.get("category"),
+        ]
+        group_configuration_ids = [
+            value for value in group_configuration_ids
+            if isinstance(value, str) and value
+        ]
         result = self._call(
             lambda: self._public().create_product(doc),
             method="POST",
@@ -1327,7 +1417,13 @@ class ParisV2Adapter:
             request_headers={"content-type": "application/json"},
             request_body=payload.payload_bytes,
         )
-        self._channel_failure(result, member_skus=member_skus, diagnostic_skus=diagnostic_skus, not_found_allowed=False)
+        self._channel_failure(
+            result,
+            member_skus=member_skus,
+            diagnostic_skus=diagnostic_skus,
+            group_configuration_ids=group_configuration_ids,
+            not_found_allowed=False,
+        )
         data = result.data if isinstance(result.data, dict) else {}
         external_listing_id = extract_product_external_id(data)
         if not external_listing_id:
