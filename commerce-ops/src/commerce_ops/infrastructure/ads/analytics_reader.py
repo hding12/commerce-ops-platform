@@ -29,6 +29,7 @@ _MAX_ROWS = 2_000
 _MAX_CALLS = 2_048
 _MAX_DAYS = 90
 _MAX_THUMBNAILS = 200
+_MAX_CACHED_THUMBNAILS = 2_000
 _MAX_BYTES = 8 * 1024 * 1024
 _MAX_SECONDS = 600.0
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -73,6 +74,7 @@ class MercadoAdsAnalyticsReader:
         self._transport = transport
         self._max_calls = max_calls
         self._max_fetch_seconds = float(max_fetch_seconds)
+        self._thumbnail_cache: dict[tuple[str, str], str | None] = {}
         self._today_provider = today_provider or (
             lambda: datetime.now(ZoneInfo("America/Santiago")).date()
         )
@@ -95,7 +97,8 @@ class MercadoAdsAnalyticsReader:
             raise MercadoAdsReaderError("credential_unavailable")
 
         run = {"token": token, "deadline": monotonic() + self._max_fetch_seconds, "calls": 0,
-               "warnings": [], "thumbnails": 0}
+               "warnings": [], "thumbnails": 0,
+               "thumbnail_cache_key": str(account.channel_account_key)}
         advertisers = self._get_json(run, "/advertising/advertisers", {"product_id": "PADS"}, api_version="1")
         rows = advertisers.get("advertisers") if isinstance(advertisers, dict) else None
         if not isinstance(rows, list):
@@ -456,19 +459,29 @@ class MercadoAdsAnalyticsReader:
         return collected, False
 
     def _thumbnail(self, run: dict[str, Any], item_id: str) -> str | None:
+        cache_key = (run["thumbnail_cache_key"], item_id)
+        if cache_key in self._thumbnail_cache:
+            return self._thumbnail_cache[cache_key]
         if run["thumbnails"] >= _MAX_THUMBNAILS:
             run["warnings"].append("thumbnail_limit_reached")
+            return None
+        if len(self._thumbnail_cache) >= _MAX_CACHED_THUMBNAILS:
+            run["warnings"].append("thumbnail_cache_limit_reached")
             return None
         run["thumbnails"] += 1
         try:
             body = self._get_json(run, f"/items/{item_id}")
         except MercadoAdsReaderError:
             run["warnings"].append("thumbnail_unavailable")
+            self._thumbnail_cache[cache_key] = None
             return None
         if not isinstance(body, dict) or _identity(body.get("id")) != item_id:
             run["warnings"].append("thumbnail_identity_invalid")
+            self._thumbnail_cache[cache_key] = None
             return None
-        return _image(body.get("secure_thumbnail")) or _image(body.get("thumbnail"))
+        thumbnail = _image(body.get("secure_thumbnail")) or _image(body.get("thumbnail"))
+        self._thumbnail_cache[cache_key] = thumbnail
+        return thumbnail
 
     @staticmethod
     def _daily_rows(rows: list[Any], key: str, start: date, end: date,

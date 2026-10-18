@@ -161,6 +161,29 @@ def test_multiday_item_results_come_from_separate_single_day_queries():
     assert all(query["date_from"] == query["date_to"] for query in day_ranges)
 
 
+def test_thumbnail_fallback_is_cached_across_daily_segments_for_the_account():
+    def with_missing_thumbnail():
+        rows = one_day_responses()
+        rows[-1] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+            {"item_id": "MLC12345", "campaign_id": 11, "ad_group_id": 21,
+             "title": "Synthetic item", "status": "active"}
+        ]})
+        return rows
+
+    first = with_missing_thumbnail()
+    first.append(response({"id": "MLC12345", "secure_thumbnail": "https://http2.mlstatic.com/fallback.jpg"}))
+    second = with_missing_thumbnail()
+    instance, transport = reader(first + second)
+
+    first_result = instance.fetch_segment(account(), date_from="2026-10-17", date_to="2026-10-17")
+    second_result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    expected = "https://http2.mlstatic.com/fallback.jpg"
+    assert next(row for row in first_result["entities"] if row["level"] == "item")["thumbnail"] == expected
+    assert next(row for row in second_result["entities"] if row["level"] == "item")["thumbnail"] == expected
+    assert sum("/items/MLC12345" in call["url"] for call in transport.calls) == 1
+
+
 def test_upstream_group_daily_failure_marks_partial_coverage_and_keeps_other_facts():
     instance, _ = reader(one_day_responses(group_status=503))
 
