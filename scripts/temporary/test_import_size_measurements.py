@@ -33,11 +33,21 @@ def test_measure_pair_preserves_measurement_semantics_and_rejects_incomplete_or_
         "GARMENT_CHEST_WIDTH_FROM": [{"struct": {"number": "40.0", "unit": "cm"}}],
         "GARMENT_CHEST_WIDTH_TO": [{"struct": {"number": 42, "unit": "cm"}}],
     }}, "CLOTHING_MEASURE")
-    assert body[0]["dimension"] == "chest" and body[0]["minimum"] == "80"
-    assert garment[0]["dimension"] == "chest" and subject._measurement_type("CLOTHING_MEASURE") == "garment"
+    height = subject._measure_pair({"measurements": {
+        "HEIGHT_FROM": [{"struct": {"number": 150, "unit": "cm"}}],
+        "HEIGHT_TO": [{"struct": {"number": 180, "unit": "cm"}}],
+    }}, "BODY_MEASURE")
+    assert body[0]["dimension"] == "bust" and body[0]["minimum"] == "80"
+    assert garment[0]["dimension"] == "chest_width" and garment[0]["label_es"] == "Ancho de pecho"
+    assert height[0]["dimension"] == "height" and height[0]["label_es"] == "Estatura"
+    assert subject._measurement_type("CLOTHING_MEASURE") == "garment"
     with pytest.raises(ValueError, match="measurement_bounds_unpaired"):
         subject._measure_pair({"measurements": {
             "WAIST_CIRCUMFERENCE_FROM": [{"struct": {"number": 70, "unit": "cm"}}],
+        }}, "BODY_MEASURE")
+    with pytest.raises(ValueError, match="measurement_bounds_unpaired"):
+        subject._measure_pair({"measurements": {
+            "HIP_CIRCUMFERENCE_TO": [{"struct": {"number": 100, "unit": "cm"}}],
         }}, "BODY_MEASURE")
     with pytest.raises(ValueError, match="unknown_measurement_dimension"):
         subject._measure_pair({"measurements": {
@@ -47,16 +57,22 @@ def test_measure_pair_preserves_measurement_semantics_and_rejects_incomplete_or_
 
 
 def test_exact_facts_dedupe_and_conflicting_type_blocks_product():
-    candidate = subject._record_fact(record_key="meli-a", sku_refs=["SYN-0001"], size_label="M",
-        measurement_type="body", values=[{"dimension": "chest", "label_es": "Pecho", "unit": "cm", "minimum": "80", "maximum": "90"}])
-    assert subject._merge_candidates([candidate], [candidate]) == ()
+    candidate = subject._record_fact(record_key="meli-a", sku_refs=["SYN-0001-RED-M"], size_label="M",
+        measurement_type="body", values=[{"dimension": "bust", "label_es": "Pecho", "unit": "cm", "minimum": "80", "maximum": "90"}])
+    manual_record = {key: value for key, value in candidate.items() if key != "record_key"}
+    manual_record["record_key"] = "manual-record"
+    assert subject._merge_candidates([manual_record], [candidate]) == ()
     conflict = {**candidate, "record_key": "meli-b", "measurement_type": "garment"}
     with pytest.raises(ValueError, match="overlapping_measurement_type_conflict"):
         subject._merge_candidates([candidate], [conflict])
-    alias_conflict = subject._record_fact(record_key="meli-c", sku_refs=["SYN-0001"], size_label="M",
-        measurement_type="body", values=[{"dimension": "bust", "label_es": "Pecho", "unit": "cm", "minimum": "80", "maximum": "90"}])
+    garment_width = subject._record_fact(record_key="meli-c", sku_refs=["SYN-0001-RED-M"], size_label="M",
+        measurement_type="garment", values=[{"dimension": "chest_width", "label_es": "Ancho de pecho", "unit": "cm", "minimum": "40", "maximum": "45"}])
+    with pytest.raises(ValueError, match="overlapping_measurement_type_conflict"):
+        subject._merge_candidates([candidate], [garment_width])
+    body_chest = subject._record_fact(record_key="meli-d", sku_refs=["SYN-0001-RED-M"], size_label="M",
+        measurement_type="body", values=[{"dimension": "chest", "label_es": "Pecho", "unit": "cm", "minimum": "80", "maximum": "90"}])
     with pytest.raises(ValueError, match="overlapping_measurement_dimension_conflict"):
-        subject._merge_candidates([candidate], [alias_conflict])
+        subject._merge_candidates([candidate], [body_chest])
 
 
 class _Query:
@@ -136,6 +152,29 @@ def test_wrong_remote_row_is_reported_without_import_and_source_timestamp_not_us
     assert plan.counts["remote_row_not_unique"] >= 1
 
 
+def test_same_sku_with_different_grid_rows_blocks_product_even_when_facts_match():
+    importer, _grid = _importer()
+    plan = importer.query.plan
+    second_content = SimpleNamespace(category_id=plan.content.category_id,
+        attributes=plan.content.attributes,
+        variation_attributes={"SYN-0001": {"SIZE_GRID_ROW_ID": "grid-1:8"}})
+    second_plan = SimpleNamespace(**{**vars(plan), "plan_id": "plan-2", "content": second_content})
+    listing = importer.query.listing
+    second_listing = SimpleNamespace(**{**vars(listing), "created_from_plan_id": "plan-2"})
+
+    class Query(_Query):
+        def list_plans_for_account(self, _context, _key):
+            return (plan, second_plan)
+
+        def list_listings_for_account(self, _context, _key):
+            return (listing, second_listing)
+
+    importer.query = Query(plan, listing)
+    result = importer.plan("acct-1")
+    assert result.products == ()
+    assert result.counts["sku_row_mapping_conflict"] == 1
+
+
 def test_apply_stops_at_first_cas_failure_without_retry_or_later_product(monkeypatch):
     raw = {"record_key": "meli-a", "sku_refs": ["SYN-0001"], "size_label": "M",
         "measurement_type": "body", "values": [],
@@ -166,3 +205,95 @@ def test_timestamp_requires_explicit_timezone():
     with pytest.raises(ValueError, match="timestamp_timezone_required"):
         subject._aware_timestamp("2026-10-18T12:00:00")
     assert subject._aware_timestamp("2026-10-18T12:00:00Z") == "2026-10-18T12:00:00Z"
+
+
+def test_materialized_provenance_roundtrips_composite_row_id():
+    from core.v2.size_measurements import records_from_public
+
+    raw = {"record_key": "meli-composite-row", "sku_refs": ["SYN-0001-RED-M"], "size_label": "M",
+        "measurement_type": "body", "values": [{"dimension": "height", "label_es": "Estatura",
+            "unit": "cm", "minimum": "150", "maximum": "180"}],
+        "_source": {"channel": "mercado_libre", "grid_id": "grid-1", "row_id": "12345:1",
+            "original_size_label": "M"}}
+    imported_at = "2026-10-18T12:00:00Z"
+    plan = subject.ImportPlan("fingerprint", (), {}, "acct-1")
+    record = subject._materialize_record(raw, plan, imported_at)
+    public = record.to_public()
+    assert public["source"] == {"channel": "mercado_libre", "grid_id": "grid-1", "row_id": "12345:1",
+        "original_size_label": "M", "imported_at": "2026-10-18T12:00:00+00:00"}
+    assert records_from_public([public])[0].to_public() == public
+
+
+def test_readback_must_match_expected_records_after_update(monkeypatch):
+    from core.v2.size_measurements import SizeMeasurementRecord, SizeMeasurementValue
+
+    raw = {"record_key": "meli-readback", "sku_refs": ["SYN-0001-RED-M"], "size_label": "M",
+        "measurement_type": "body", "values": [],
+        "_source": {"grid_id": "grid-1", "row_id": "grid-1:7", "original_size_label": "M"}}
+    plan = subject.ImportPlan("fingerprint", (subject.ImportProduct("product-1", "rev-1", (), (raw,)),), {}, "acct-1")
+    calls = []
+
+    class Service:
+        records = ()
+
+        def get(self, _product_key, _context):
+            return SimpleNamespace(revision_id="rev-1", records=self.records)
+
+        def update(self, command, _context):
+            calls.append("update")
+            self.records = command.records[:-1]
+
+    service = Service()
+    materialized = SizeMeasurementRecord(record_key="meli-readback", sku_refs=("SYN-0001-RED-M",),
+        size_label="M", measurement_type="body", values=(SizeMeasurementValue(
+            dimension="bust", label_es="Pecho", unit="cm", minimum="80", maximum="90"),))
+    monkeypatch.setattr(subject, "_materialize_record", lambda *_args: materialized)
+    importer = subject.MercadoMeasurementImporter(query=None, grids=None, catalog=None,
+        measurements=service, context=_context())
+    with pytest.raises(ValueError, match="post_write_readback_failed"):
+        importer.apply(plan, batch_id="synthetic-batch", imported_at="2026-10-18T12:00:00+00:00")
+    assert calls == ["update"]
+
+
+def test_real_channel_composition_exposes_query_and_size_grid_application_service(tmp_path):
+    from commerce_ops.application.ai import AiCapability, ProfileSnapshot, ProviderKind
+    from commerce_ops.cli import bootstrap
+    from commerce_ops.cli.channel_composition import build_channel_api_services
+    from commerce_ops.config import RuntimeConfig
+
+    class Resolver:
+        calls = 0
+
+        def token_for(self, _account):
+            self.calls += 1
+            raise AssertionError("composition must not resolve credentials")
+
+        def paris_credentials_for(self, _account):
+            self.calls += 1
+            raise AssertionError("composition must not resolve credentials")
+
+        def resolve(self, _ref):
+            self.calls += 1
+            raise AssertionError("composition must not resolve credentials")
+
+    class Transport:
+        calls = 0
+
+        def post_json(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("composition must not call remote APIs")
+
+    config = RuntimeConfig(data_root=str(tmp_path / "data"), secrets_root=str(tmp_path / "secrets"))
+    bootstrap.initialize_runtime(config)
+    runtime = bootstrap.open_runtime(config)
+    profile = ProfileSnapshot(profile_key="channel_category_assistance_v1",
+        task_type="channel_category_assistance", provider_kind=ProviderKind.OPENAI_COMPATIBLE,
+        base_url="https://api.example.com/v1", model="synthetic-model", prompt_version="test",
+        schema_version="test", capabilities=frozenset({AiCapability.TEXT, AiCapability.VISION}),
+        parameters={"temperature": 0.1}, credential_ref="synthetic-ai-reference")
+    resolver, transport = Resolver(), Transport()
+    bundle = build_channel_api_services(runtime, ai_profile=profile,
+        credential_resolver=resolver, ai_transport=transport)
+    assert callable(bundle.query.list_plans_for_account)
+    assert callable(bundle.size_grid_management.get_grid)
+    assert resolver.calls == transport.calls == 0

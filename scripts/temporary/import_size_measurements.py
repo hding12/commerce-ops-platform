@@ -25,16 +25,20 @@ from core.v2.size_measurements import SizeMeasurementRecord, SizeMeasurementValu
 from commerce_ops.application.contracts import (
     ConflictError, ExecutionContext, Role, Source, capabilities_for_role,
 )
-from commerce_ops.application.product.size_measurements import SizeMeasurementsCommand
+from commerce_ops.application.product.size_measurements import (
+    MAX_SIZE_MEASUREMENT_RECORDS,
+    SizeMeasurementsCommand,
+)
 
 OPERATION = "product.size-measurements.mercado-import"
 CHANNEL = "mercado_libre"
 _KNOWN_DIMENSIONS: dict[str, tuple[str, str, str]] = {
-    "BODY_MEASURE:CHEST_CIRCUMFERENCE": ("chest", "Pecho", "chest_or_bust"),
+    "BODY_MEASURE:CHEST_CIRCUMFERENCE": ("bust", "Pecho", "chest_or_bust"),
     "BODY_MEASURE:BUST_CIRCUMFERENCE": ("bust", "Pecho", "chest_or_bust"),
     "BODY_MEASURE:WAIST_CIRCUMFERENCE": ("waist", "Cintura", "waist"),
     "BODY_MEASURE:HIP_CIRCUMFERENCE": ("hip", "Cadera", "hip"),
-    "CLOTHING_MEASURE:GARMENT_CHEST_WIDTH": ("chest", "Pecho", "chest_or_bust"),
+    "BODY_MEASURE:HEIGHT": ("height", "Estatura", "height"),
+    "CLOTHING_MEASURE:GARMENT_CHEST_WIDTH": ("chest_width", "Ancho de pecho", "chest_width"),
 }
 _UNIT_ALIASES = {"cm": "cm", "mm": "mm", "in": "in"}
 _IDENTITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -148,17 +152,11 @@ def _fact_signature(record: object) -> bytes:
     public = record.to_public() if callable(getattr(record, "to_public", None)) else record
     if not isinstance(public, Mapping):
         raise ValueError("existing_measurement_invalid")
-    source = public.get("_source", public.get("source"))
-    stable_source = None
-    if isinstance(source, Mapping):
-        stable_source = {key: source.get(key) for key in (
-            "channel", "grid_id", "row_id", "original_size_label") if source.get(key) is not None}
     return _canonical({
         "sku_refs": sorted(public.get("sku_refs", ())),
         "size_label": public.get("size_label"),
         "measurement_type": public.get("measurement_type"),
         "values": sorted(public.get("values", ()), key=lambda item: str(item.get("dimension"))),
-        "source": stable_source,
     })
 
 
@@ -199,8 +197,6 @@ def _merge_candidates(existing: Sequence[object], candidates: Sequence[dict[str,
     existing_signatures = {_fact_signature(item) for item in existing}
     for candidate in candidates:
         signature = _fact_signature(candidate)
-        if signature in existing_signatures:
-            continue
         candidate_skus = set(candidate["sku_refs"])
         candidate_aliases = _value_aliases(candidate)
         for old in tuple(existing) + tuple(accepted):
@@ -212,6 +208,8 @@ def _merge_candidates(existing: Sequence[object], candidates: Sequence[dict[str,
             old_aliases = _value_aliases(old)
             if _aliases_conflict(candidate_aliases, old_aliases):
                 raise ValueError("overlapping_measurement_dimension_conflict")
+        if signature in existing_signatures:
+            continue
         accepted.append(candidate)
         existing_signatures.add(signature)
     return tuple(accepted)
@@ -269,6 +267,7 @@ class MercadoMeasurementImporter:
         product_details: dict[str, Any] = {}
         grouped: dict[str, dict[tuple[str, str, str], dict[str, Any]]] = defaultdict(dict)
         blocked_products: set[str] = set()
+        sku_mappings: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
         for plan in eligible:
             linked = [listing for listing in active_listings if listing.created_from_plan_id == plan.plan_id]
             listing_skus = {member.internal_sku for listing in linked for member in listing.members
@@ -312,7 +311,20 @@ class MercadoMeasurementImporter:
                 per_sku = variation_attrs.get(sale_key, {}) if isinstance(variation_attrs, Mapping) else {}
                 remote_grid_id = per_sku.get("SIZE_GRID_ID", grid_id) if isinstance(per_sku, Mapping) else None
                 row_id = per_sku.get("SIZE_GRID_ROW_ID") if isinstance(per_sku, Mapping) else None
-                if remote_grid_id != grid_id or not isinstance(row_id, str) or not re.fullmatch(rf"{re.escape(grid_id)}:[0-9]+", row_id):
+                if (not isinstance(remote_grid_id, str) or not isinstance(row_id, str)
+                        or not re.fullmatch(rf"{re.escape(remote_grid_id)}:[0-9]+", row_id)):
+                    counts["missing_exact_row_mapping"] += 1
+                    continue
+                mapping = (grid_id, row_id)
+                if remote_grid_id != grid_id:
+                    mapping = (remote_grid_id, row_id)
+                previous_mapping = sku_mappings[plan.product_key].get(sku)
+                if previous_mapping is not None and previous_mapping != mapping:
+                    counts["sku_row_mapping_conflict"] += 1
+                    blocked_products.add(plan.product_key)
+                    continue
+                sku_mappings[plan.product_key][sku] = mapping
+                if remote_grid_id != grid_id:
                     counts["missing_exact_row_mapping"] += 1
                     continue
                 chart_key = (plan.content.category_id, grid_id)
@@ -377,7 +389,7 @@ class MercadoMeasurementImporter:
             except ValueError as exc:
                 counts[str(exc)] += 1
                 continue
-            if len(view.records) + len(additions) > 128:
+            if len(view.records) + len(additions) > MAX_SIZE_MEASUREMENT_RECORDS:
                 counts["record_limit_exceeded"] += 1
                 continue
             if not additions:
@@ -419,11 +431,17 @@ class MercadoMeasurementImporter:
             context = ExecutionContext(actor=self.context.actor, source=Source.CLI,
                 capabilities=capabilities_for_role(Role.ADMIN), request_id=idem,
                 idempotency_key=idem)
+            expected_records = tuple(records)
             self.measurements.update(SizeMeasurementsCommand(
                 product_key=item.product_key, expected_revision_id=item.expected_revision_id,
                 records=tuple(records),
                 change_reason=f"Import confirmed Mercado Libre size-grid measurements; batch {batch_id}",
             ), context)
+            readback = self.measurements.get(item.product_key, self.context)
+            expected_public = [_record_public(record) for record in expected_records]
+            actual_public = [_record_public(record) for record in readback.records]
+            if actual_public != expected_public:
+                raise ValueError("post_write_readback_failed")
             completed += 1
             added += len(item.additions)
         return {"products_written": completed, "records_added": added}
@@ -466,15 +484,13 @@ def _require_revision_storage_owner(revisions_root: str | Path) -> None:
 
 
 def _build_application(*, require_write: bool) -> tuple[MercadoMeasurementImporter, Any]:
-    from commerce_ops.application.channel.services import ChannelQueryService
     from commerce_ops.cli.bootstrap import open_runtime, resolve_config
-    from commerce_ops.cli.channel_composition import _build_channel_account_reader
+    from commerce_ops.cli.channel_composition import build_channel_api_services
+    from commerce_ops.cli.intake_settings import resolve_intake_production_settings
+    from commerce_ops.cli.web import derive_channel_ai_profile
     from commerce_ops.cli.size_measurements_composition import build_size_measurements_service
-    from commerce_ops.cli.worker_composition import _default_credential_resolver, build_channel_adapters
     from commerce_ops.infrastructure.caddy import SystemOperatorAuthorization
     from commerce_ops.infrastructure.paths import DataPaths
-    from commerce_ops.infrastructure.sqlite.size_grid_management import SQLiteSizeGridManagementStore
-    from commerce_ops.application.channel.size_grid_management import SizeGridManagement
     from commerce_ops.application.contracts import ExecutionContext
 
     authorization = SystemOperatorAuthorization()
@@ -483,21 +499,17 @@ def _build_application(*, require_write: bool) -> tuple[MercadoMeasurementImport
     if require_write:
         _require_revision_storage_owner(DataPaths(config).revisions_root)
     runtime = open_runtime(config)
+    settings = resolve_intake_production_settings()
+    channel_services = build_channel_api_services(
+        runtime, ai_profile=derive_channel_ai_profile(settings),
+    )
     from commerce_ops.application.contracts import Role, Source, capabilities_for_role
     context = ExecutionContext(actor=authorization.principal_username(), source=Source.CLI,
         capabilities=capabilities_for_role(Role.ADMIN), request_id="mercado-size-measurement-import")
-    resolver = _default_credential_resolver(runtime)
-    adapters = build_channel_adapters(resolver)
-    from commerce_ops.application.channel.accounts import Channel
-    bridge = adapters[Channel.MERCADO_LIBRE]
-    adapter = getattr(bridge, "_adapter", None)
-    if adapter is None:
-        raise ValueError("size_grid_adapter_unavailable")
-    query = ChannelQueryService(store=runtime.channel_store)
-    grids = SizeGridManagement(adapter, SQLiteSizeGridManagementStore(runtime.database, runtime.maintenance_gate),
-        _build_channel_account_reader(runtime), runtime.maintenance_gate, related_products=query)
     measurements = build_size_measurements_service(runtime)
-    return MercadoMeasurementImporter(query=query, grids=grids,
+    if channel_services.size_grid_management is None:
+        raise ValueError("size_grid_service_unavailable")
+    return MercadoMeasurementImporter(query=channel_services.query, grids=channel_services.size_grid_management,
         catalog=runtime.product_catalog_query, measurements=measurements, context=context), authorization
 
 
