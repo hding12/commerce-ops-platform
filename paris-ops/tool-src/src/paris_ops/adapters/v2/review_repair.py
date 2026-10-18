@@ -133,6 +133,10 @@ def reconcile(adapter, account, listing, envelope):
     if len(expected_facts.get('variants', [])) != 1 or len(actual_facts.get('variants', [])) != 1:
         return {'outcome':'unresolved','media_verified':False,
                 'approval':current.get('approval'),'fingerprint':current.get('fingerprint')}
+    # Paris transitions DISABLED -> LOCKED while review is pending. This is an
+    # observed lifecycle outcome, not a price, inventory or content edit.
+    expected_facts['variants'][0].pop('status', None)
+    actual_facts['variants'][0].pop('status', None)
     # The frozen source media selection, rather than the legacy remote media
     # list, defines the expected positions after refresh.
     expected_facts['variants'][0]['medias'] = positions
@@ -309,7 +313,7 @@ def update(adapter, account, listing, envelope):
         refs = envelope['repair'].get('source_media')
         if blob_source is None or not callable(getattr(blob_source, 'read', None)):
             reject('review_media_source_missing')
-        if not isinstance(refs, list) or len(refs) < 2 or len(body['variants']) != 1:
+        if not isinstance(refs, list) or not 2 <= len(refs) <= 10 or len(body['variants']) != 1:
             reject('review_source_media_invalid')
         variant = body['variants'][0]
         variant_id = variant.get('id')

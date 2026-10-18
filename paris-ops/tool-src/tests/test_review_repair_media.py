@@ -202,10 +202,12 @@ def test_untrusted_cdn_host_is_rejected_before_network(monkeypatch):
         review_repair._fetch_cdn_image("https://example.invalid/image.jpg")
 
 
-def test_refresh_reconcile_is_read_only_and_requires_pixel_evidence(monkeypatch):
+@pytest.mark.parametrize('observed_status', ['DISABLED', 'LOCKED'])
+def test_refresh_reconcile_is_read_only_and_requires_pixel_evidence(monkeypatch, observed_status):
     _current, bff_doc, listing, envelope = _fixtures()
     adapter = Adapter()
     current_doc = json.loads(json.dumps(bff_doc))
+    current_doc['variants'][0]['status'] = observed_status
     current_doc["variants"][0]["medias"] = [
         {"position": 2, "src": "https://cl-cenco-pim-static.ecomm.cencosud.com/media/2.jpg"},
         {"position": 1, "src": "https://cl-cenco-pim-static.ecomm.cencosud.com/media/1.jpg"},
