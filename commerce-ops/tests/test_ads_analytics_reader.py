@@ -187,7 +187,7 @@ def test_campaign_zero_is_retained_as_unassigned_group_with_its_metrics_and_item
                      "units_quantity": 0, "total_amount": 0, "cvr": 200, "roas": 0}},
     ]})
     responses[4] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
-        {"item_id": "MLC12345", "campaign_id": 0, "ad_group_id": 31,
+        {"item_id": "MLC12345", "campaign_id": 77, "ad_group_id": 31,
          "title": "Synthetic unassigned item", "status": "active",
          "thumbnail": "https://http2.mlstatic.com/synthetic.jpg",
          "metrics": {"clicks": 4, "prints": 4527, "cost": 142, "ctr": 0.09,
@@ -209,6 +209,8 @@ def test_campaign_zero_is_retained_as_unassigned_group_with_its_metrics_and_item
     item = next(entity for entity in result["entities"] if entity["level"] == "item")
     assert item["parent_key"] == "group:unassigned:31"
     assert "group_identity_unusable" not in result["warnings"]
+    assert "item_campaign_identity_mismatch" not in result["warnings"]
+    assert "daily_item_campaign_mismatch" not in result["warnings"]
     assert result["complete"] is True
     assert not any("/campaigns/0/" in call["url"] for call in transport.calls)
 
@@ -245,21 +247,22 @@ def test_unassigned_group_without_search_metrics_stays_incomplete():
     assert result["complete"] is False
 
 
-def test_unassigned_group_rejects_member_with_conflicting_campaign_identity():
+def test_unassigned_group_requires_exact_group_identity_even_if_campaign_differs():
     responses = one_day_responses()
     responses[3] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
         {"id": 31, "campaign_id": 0, "title": "Synthetic unassigned group", "status": "ACTIVE",
          "metrics": {"clicks": 0, "prints": 0}},
     ]})
     responses[4] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
-        {"item_id": "MLC12345", "campaign_id": 11, "ad_group_id": 31,
-         "title": "Synthetic conflicting item", "status": "active"},
+        {"item_id": "MLC12345", "campaign_id": 77,
+         "title": "Synthetic missing-group item", "status": "active"},
     ]})
     instance, _ = reader(responses)
 
     result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
 
-    assert "item_campaign_identity_mismatch" in result["warnings"]
+    assert "item_campaign_identity_mismatch" not in result["warnings"]
+    assert "item_group_identity_mismatch" in result["warnings"]
     assert not any(entity["level"] == "item" for entity in result["entities"])
     assert result["complete"] is False
 

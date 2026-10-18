@@ -329,12 +329,14 @@ class MercadoAdsAnalyticsReader:
                 for member in members:
                     member_campaign = _identity(member.get("campaign_id"))
                     member_group = _identity(member.get("ad_group_id"))
-                    if ((campaign_id is not None and member_campaign is not None and member_campaign != campaign_id)
-                            or (campaign_id is None and member_campaign not in (None, "0"))):
+                    # Unassigned-group queries are group-scoped; current item campaign identity
+                    # does not override the exact ad_group_id relationship returned by this route.
+                    if campaign_id is not None and member_campaign is not None and member_campaign != campaign_id:
                         run["warnings"].append("item_campaign_identity_mismatch")
                         items_complete = False
                         continue
-                    if member_group is not None and member_group != group_id:
+                    if ((campaign_id is None and member_group != group_id)
+                            or (member_group is not None and member_group != group_id)):
                         run["warnings"].append("item_group_identity_mismatch")
                         items_complete = False
                         continue
@@ -391,12 +393,12 @@ class MercadoAdsAnalyticsReader:
                     for fact in day_members:
                         fact_campaign = _identity(fact.get("campaign_id"))
                         fact_group = _identity(fact.get("ad_group_id"))
-                        if ((campaign_id is not None and fact_campaign is not None and fact_campaign != campaign_id)
-                                or (campaign_id is None and fact_campaign not in (None, "0"))):
+                        if campaign_id is not None and fact_campaign is not None and fact_campaign != campaign_id:
                             run["warnings"].append("daily_item_campaign_mismatch")
                             items_complete = False
                             continue
-                        if fact_group is not None and fact_group != group_id:
+                        if ((campaign_id is None and fact_group != group_id)
+                                or (fact_group is not None and fact_group != group_id)):
                             run["warnings"].append("daily_item_group_mismatch")
                             items_complete = False
                             continue
