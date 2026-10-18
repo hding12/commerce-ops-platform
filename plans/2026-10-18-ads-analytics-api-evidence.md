@@ -18,6 +18,7 @@
 
 ## 实现边界与未决项
 
+- 规范化结果携带 advertiser、`MLC`、`PADS` 与 `America/Santiago` 元数据；币种仅在 campaign 响应中存在且一致时返回，缺失或多币种时为 null。站点时区复用本地 MLC Reader 的既有配置，不将其表述为此 Ads API 页面明示的合同。
 - Campaign 与 Ad Group 可收集每日指标；只有 Campaign 有已列出的份额字段。
 - Item 每日读取按单日日期范围请求，仍使用当前 Ad Group ads 路径；不使用旧接口，不把多日汇总拆成日事实。
 - 没有指标行时保留缺口，由上层识别，不补零；字段缺失或为 null 时保留 null。

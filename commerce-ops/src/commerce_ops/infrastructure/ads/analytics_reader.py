@@ -23,6 +23,8 @@ from commerce_ops.infrastructure.ads.mercado_reader import MercadoAdsReaderError
 
 _API_ROOT = "https://api.mercadolibre.com"
 _SITE_ID = "MLC"
+_TIME_ZONE = "America/Santiago"
+_AD_PRODUCT = "PADS"
 _PAGE_SIZE = 50
 _MAX_PAGES = 100
 _MAX_ROWS = 2_000
@@ -117,6 +119,7 @@ class MercadoAdsAnalyticsReader:
         )
         entities: list[dict[str, Any]] = []
         daily: list[dict[str, Any]] = []
+        daily_keys: set[tuple[str, str]] = set()
         campaign_map: dict[str, dict[str, Any]] = {}
         for row in campaigns:
             if run["calls"] >= self._max_calls or monotonic() >= run["deadline"]:
@@ -151,7 +154,12 @@ class MercadoAdsAnalyticsReader:
                 run["warnings"].append("campaign_daily_invalid")
                 campaigns_complete = False
                 continue
-            daily.extend(self._daily_rows(facts, key, start, end, run["warnings"], shares=True))
+            campaign_daily, daily_complete = self._daily_rows(
+                facts, key, start, end, run["warnings"], shares=True
+            )
+            daily.extend(campaign_daily)
+            daily_keys.update((row["entity_key"], row["date"]) for row in campaign_daily)
+            campaigns_complete = campaigns_complete and daily_complete
 
         groups_complete = True
         groups, groups_complete = self._pages(
@@ -203,8 +211,13 @@ class MercadoAdsAnalyticsReader:
                     day += timedelta(days=1)
                     continue
                 if isinstance(response, dict):
-                    response_date = response.get("date")
                     result_rows = response.get("results")
+                    response_date = response.get("date")
+                elif isinstance(response, list):
+                    daily_responses = [row for row in response if isinstance(row, dict)
+                                       and row.get("date") == day.isoformat()]
+                    response_date = day.isoformat() if len(daily_responses) == 1 else None
+                    result_rows = daily_responses[0].get("results") if len(daily_responses) == 1 else None
                 else:
                     response_date, result_rows = None, None
                 if response_date not in (None, day.isoformat()) or not isinstance(result_rows, list):
@@ -218,16 +231,37 @@ class MercadoAdsAnalyticsReader:
                         run["warnings"].append("malformed_group_daily_row")
                         groups_complete = False
                         continue
-                    group_id = _identity(fact.get("ad_group_id"))
+                    fact_campaign = _identity(fact.get("campaign_id"))
+                    if fact_campaign is not None and fact_campaign != campaign_id:
+                        run["warnings"].append("group_daily_campaign_mismatch")
+                        groups_complete = False
+                        continue
+                    group_id = _identity(fact.get("ad_group_id", fact.get("id")))
                     if group_id not in group_ids:
                         run["warnings"].append("group_daily_identity_unmatched")
                         groups_complete = False
                         continue
+                    if group_id in seen:
+                        run["warnings"].append("group_daily_duplicate")
+                        groups_complete = False
+                        continue
                     seen.add(group_id)
                     key = f"group:{campaign_id}:{group_id}"
+                    daily_key = (key, day.isoformat())
+                    if daily_key in daily_keys:
+                        run["warnings"].append("group_daily_duplicate")
+                        groups_complete = False
+                        continue
+                    if "metrics" in fact and not isinstance(fact.get("metrics"), dict):
+                        run["warnings"].append("group_daily_metrics_invalid")
+                        groups_complete = False
                     metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
+                    warning_count = len(run["warnings"])
                     daily.append({"entity_key": key, "date": day.isoformat(),
                                   "metrics": _metrics(metrics, shares=False, warnings=run["warnings"])})
+                    daily_keys.add(daily_key)
+                    if len(run["warnings"]) > warning_count:
+                        groups_complete = False
                 # Empty results are explicitly documented for dates with no data;
                 # leave those days absent so the service can distinguish gaps.
                 day += timedelta(days=1)
@@ -338,11 +372,24 @@ class MercadoAdsAnalyticsReader:
                             run["warnings"].append("daily_item_outside_group_membership")
                             items_complete = False
                             continue
+                        item_key = f"item:{group_id}:{item_id}"
+                        daily_key = (item_key, day.isoformat())
+                        if daily_key in daily_keys:
+                            run["warnings"].append("item_daily_duplicate")
+                            items_complete = False
+                            continue
+                        if "metrics" in fact and not isinstance(fact.get("metrics"), dict):
+                            run["warnings"].append("item_daily_metrics_invalid")
+                            items_complete = False
                         fact_metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
-                        daily.append({"entity_key": f"item:{group_id}:{item_id}",
+                        warning_count = len(run["warnings"])
+                        daily.append({"entity_key": item_key,
                                       "date": day.isoformat(),
                                       "metrics": _metrics(fact_metrics, shares=False,
                                                           warnings=run["warnings"])})
+                        daily_keys.add(daily_key)
+                        if len(run["warnings"]) > warning_count:
+                            items_complete = False
                     day += timedelta(days=1)
 
         if not campaigns_complete:
@@ -350,7 +397,16 @@ class MercadoAdsAnalyticsReader:
         if not groups_complete:
             run["warnings"].append("group_coverage_incomplete")
         complete = campaigns_complete and groups_complete and items_complete
-        return {"entities": entities, "daily": daily, "complete": complete,
+        currencies = {entity["currency_id"] for entity in entities
+                      if entity["level"] == "campaign" and entity["currency_id"]}
+        return {"metadata": {
+                    "advertiser_id": advertiser_id,
+                    "site_id": _SITE_ID,
+                    "ad_product": _AD_PRODUCT,
+                    "time_zone": _TIME_ZONE,
+                    "currency_id": next(iter(currencies)) if len(currencies) == 1 else None,
+                },
+                "entities": entities, "daily": daily, "complete": complete,
                 "warnings": _warnings(run["warnings"])}
 
     def _validate_account(self, account: object) -> None:
@@ -485,12 +541,14 @@ class MercadoAdsAnalyticsReader:
 
     @staticmethod
     def _daily_rows(rows: list[Any], key: str, start: date, end: date,
-                    warnings: list[str], *, shares: bool) -> list[dict[str, Any]]:
+                    warnings: list[str], *, shares: bool) -> tuple[list[dict[str, Any]], bool]:
         daily: list[dict[str, Any]] = []
         seen: set[str] = set()
+        complete = True
         for row in rows:
             if not isinstance(row, dict):
                 warnings.append("malformed_daily_row")
+                complete = False
                 continue
             date_text = row.get("date")
             try:
@@ -499,14 +557,19 @@ class MercadoAdsAnalyticsReader:
                 day = None
             if day is None or day.isoformat() != date_text or not start <= day <= end:
                 warnings.append("daily_date_invalid")
+                complete = False
                 continue
             if date_text in seen:
                 warnings.append("daily_date_duplicate")
+                complete = False
                 continue
             seen.add(date_text)
+            warning_count = len(warnings)
             daily.append({"entity_key": key, "date": date_text,
                           "metrics": _metrics(row, shares=shares, warnings=warnings)})
-        return daily
+            if len(warnings) > warning_count:
+                complete = False
+        return daily, complete
 
 
 def _metrics(raw: Mapping[str, Any], *, shares: bool, warnings: list[str]) -> dict[str, Any]:

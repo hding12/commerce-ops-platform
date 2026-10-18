@@ -83,6 +83,10 @@ def test_collects_campaign_group_and_item_daily_facts_without_averaging_or_subst
     result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
 
     assert result["complete"] is True
+    assert result["metadata"] == {
+        "advertiser_id": "7", "site_id": "MLC", "ad_product": "PADS",
+        "time_zone": "America/Santiago", "currency_id": "CLP",
+    }
     assert {entity["level"] for entity in result["entities"]} == {"campaign", "group", "item"}
     campaign_key = "campaign:11"
     group_key = "group:11:21"
@@ -126,6 +130,61 @@ def test_missing_and_null_metric_fields_stay_unknown_and_bad_percentages_are_rej
     assert metrics["spend"] is None
     assert metrics["conversions"] is None
     assert "invalid_metric_value" in result["warnings"]
+    assert result["complete"] is False
+
+
+def test_accepts_existing_daily_group_response_list_and_id_field_shape():
+    responses = one_day_responses()
+    responses[4] = response([{"date": "2026-10-18", "results": [
+        {"id": 21, "campaign_id": 11, "clicks": 5, "prints": 20,
+         "ctr": 25, "cost": 4, "cvr": 10, "roas": 2, "units_quantity": 1}
+    ]}])
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    group_fact = next(row for row in result["daily"] if row["entity_key"] == "group:11:21")
+    assert result["complete"] is True
+    assert group_fact["metrics"]["clicks"] == 5
+    assert group_fact["metrics"]["impressions"] == 20
+
+
+def test_malformed_group_daily_row_marks_segment_incomplete():
+    responses = one_day_responses()
+    responses[4] = response({"date": "2026-10-18", "results": [None]})
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is False
+    assert "malformed_group_daily_row" in result["warnings"]
+
+
+def test_null_and_missing_metrics_remain_unknown_without_marking_valid_coverage_partial():
+    responses = one_day_responses(item_metrics={"clicks": None, "prints": None,
+                                               "cost": None, "total_amount": None})
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    item_fact = next(row for row in result["daily"] if row["entity_key"].startswith("item:"))
+    assert result["complete"] is True
+    assert item_fact["metrics"]["clicks"] is None
+    assert item_fact["metrics"]["impressions"] is None
+    assert item_fact["metrics"]["spend"] is None
+    assert item_fact["metrics"]["revenue"] is None
+
+
+def test_malformed_campaign_daily_date_marks_segment_incomplete():
+    responses = one_day_responses()
+    responses[2] = response([{"date": "not-a-date", "clicks": 1, "prints": 2}])
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is False
+    assert "campaign_coverage_incomplete" in result["warnings"]
+    assert "daily_date_invalid" in result["warnings"]
 
 
 def test_multiday_item_results_come_from_separate_single_day_queries():
