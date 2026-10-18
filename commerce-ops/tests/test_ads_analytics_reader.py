@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timezone
+from urllib.parse import parse_qs, urlsplit
+
+from commerce_ops.adapters.channel.credential_injection import MercadoStringTokenProvider
+from commerce_ops.application.channel.accounts import Channel, ChannelAccount
+from commerce_ops.infrastructure.ads.analytics_reader import MercadoAdsAnalyticsReader
+from mercado_ops.adapters.v2.transport import FakeHttpTransport
+
+
+class Resolver:
+    def token_for(self, ref: str):
+        from commerce_ops.infrastructure.credentials import MercadoToken
+
+        assert ref == "synthetic-credential-ref"
+        return MercadoToken(access_token="synthetic-token")
+
+
+def account() -> ChannelAccount:
+    return ChannelAccount(
+        channel=Channel.MERCADO_LIBRE,
+        channel_account_key="mlc-synthetic-shop",
+        display_name="Synthetic MLC shop",
+        credential_ref="synthetic-credential-ref",
+        config_profile={"site_id": "MLC"},
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def response(body: object, status: int = 200):
+    return (status, {"content-type": "application/json"}, json.dumps(body).encode())
+
+
+def reader(responses: list[object], *, max_calls: int = 256):
+    transport = FakeHttpTransport(responses=responses)
+    instance = MercadoAdsAnalyticsReader(
+        token_provider=MercadoStringTokenProvider(Resolver()),
+        transport=transport,
+        max_calls=max_calls,
+        today_provider=lambda: date(2026, 10, 18),
+    )
+    return instance, transport
+
+
+def one_day_responses(*, item_metrics: dict | None = None, group_status: int = 200):
+    item = {
+        "clicks": 0, "prints": 8, "ctr": 1.25, "cost": 0,
+        "units_quantity": 2, "total_amount": 25.5, "cvr": 12.5,
+        "roas": 0, "sov": 0,
+    }
+    if item_metrics is not None:
+        item = item_metrics
+    return [
+        response({"advertisers": [{"advertiser_id": 7, "site_id": "MLC"}]}),
+        response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+            {"id": 11, "name": "Synthetic campaign", "status": "active", "currency_id": "CLP"}
+        ]}),
+        response([{"date": "2026-10-18", "clicks": 0, "prints": 100, "ctr": 1.5,
+                   "cost": 10.0, "units_quantity": 2, "total_amount": 25.5,
+                   "cvr": 2, "roas": 2.55, "impression_share": 50,
+                   "top_impression_share": 20}]),
+        response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+            {"id": 21, "campaign_id": 11, "title": "Synthetic group", "status": "ACTIVE"}
+        ]}),
+        response({"date": "2026-10-18", "results": [
+            {"ad_group_id": 21, "metrics": {"clicks": 0, "prints": 60, "ctr": 0.5,
+              "cost": 5, "units_quantity": 1, "total_amount": 10, "cvr": 1.5,
+              "roas": 2, "sov": 0}}
+        ]}, status=group_status),
+        response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+            {"item_id": "MLC12345", "campaign_id": 11, "ad_group_id": 21,
+             "title": "Synthetic item", "status": "active",
+             "thumbnail": "https://http2.mlstatic.com/synthetic.jpg", "metrics": item}
+        ]}),
+    ]
+
+
+def test_collects_campaign_group_and_item_daily_facts_without_averaging_or_substitution():
+    instance, transport = reader(one_day_responses())
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is True
+    assert {entity["level"] for entity in result["entities"]} == {"campaign", "group", "item"}
+    campaign_key = "campaign:11"
+    group_key = "group:11:21"
+    item_key = "item:21:MLC12345"
+    daily = {row["entity_key"]: row for row in result["daily"]}
+    assert set(daily) == {campaign_key, group_key, item_key}
+    assert daily[campaign_key]["metrics"] == {
+        "impressions": 100, "clicks": 0, "conversions": None, "units": 2,
+        "revenue": 25.5, "spend": 10.0, "ctr": 1.5, "cvr": 2.0,
+        "roas": 2.55, "share": 50.0, "topShare": 20.0,
+    }
+    assert daily[group_key]["metrics"]["conversions"] is None
+    assert daily[group_key]["metrics"]["units"] == 1
+    assert daily[group_key]["metrics"]["share"] is None
+    assert daily[item_key]["metrics"]["units"] == 2
+    assert daily[item_key]["metrics"]["conversions"] is None
+    assert next(entity for entity in result["entities"] if entity["key"] == item_key)["thumbnail"] == \
+        "https://http2.mlstatic.com/synthetic.jpg"
+    assert all(call["method"] == "GET" and call["body"] is None for call in transport.calls)
+    item_call = next(call for call in transport.calls if "/ad_groups/21/ads?" in call["url"])
+    query = parse_qs(urlsplit(item_call["url"]).query)
+    assert query["date_from"] == query["date_to"] == ["2026-10-18"]
+    assert "aggregation_type" not in query
+
+
+def test_missing_and_null_metric_fields_stay_unknown_and_bad_percentages_are_rejected():
+    missing = {"clicks": None, "prints": 3, "ctr": 101, "cvr": None,
+               "units_quantity": 0, "total_amount": None, "cost": None}
+    instance, _ = reader(one_day_responses(item_metrics=missing))
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    item_fact = next(row for row in result["daily"] if row["entity_key"].startswith("item:"))
+    metrics = item_fact["metrics"]
+    assert metrics["impressions"] == 3
+    assert metrics["clicks"] is None
+    assert metrics["ctr"] is None
+    assert metrics["cvr"] is None
+    assert metrics["units"] == 0
+    assert metrics["revenue"] is None
+    assert metrics["spend"] is None
+    assert metrics["conversions"] is None
+    assert "invalid_metric_value" in result["warnings"]
+
+
+def test_multiday_item_results_come_from_separate_single_day_queries():
+    base = one_day_responses()
+    base[2] = response([
+        {"date": "2026-10-17", "clicks": 1, "prints": 10, "cost": 2},
+        {"date": "2026-10-18", "clicks": 2, "prints": 20, "cost": 4},
+    ])
+    base[4] = response({"date": "2026-10-17", "results": []})
+    base.insert(5, response({"date": "2026-10-18", "results": []}))
+    base[6] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"item_id": "MLC12345", "campaign_id": 11, "ad_group_id": 21,
+         "title": "Synthetic item", "thumbnail": "https://http2.mlstatic.com/synthetic.jpg"}
+    ]})
+    base.append(response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"item_id": "MLC12345", "clicks": 1, "prints": 10, "cost": 2}
+    ]}))
+    base.append(response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"item_id": "MLC12345", "clicks": 2, "prints": 20, "cost": 4}
+    ]}))
+    instance, transport = reader(base)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-17", date_to="2026-10-18")
+
+    item_facts = sorted((row for row in result["daily"] if row["entity_key"].startswith("item:")),
+                        key=lambda row: row["date"])
+    assert [row["date"] for row in item_facts] == ["2026-10-17", "2026-10-18"]
+    assert [row["metrics"]["spend"] for row in item_facts] == [2.0, 4.0]
+    item_calls = [call for call in transport.calls if "/ad_groups/21/ads?" in call["url"]]
+    assert len(item_calls) == 3  # one membership/range query plus one query per day
+    day_ranges = [parse_qs(urlsplit(call["url"]).query) for call in item_calls[1:]]
+    assert [query["date_from"] for query in day_ranges] == [["2026-10-17"], ["2026-10-18"]]
+    assert all(query["date_from"] == query["date_to"] for query in day_ranges)
+
+
+def test_upstream_group_daily_failure_marks_partial_coverage_and_keeps_other_facts():
+    instance, _ = reader(one_day_responses(group_status=503))
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is False
+    assert "group_coverage_incomplete" in result["warnings"]
+    assert any(row["entity_key"] == "campaign:11" for row in result["daily"])
+    assert any(row["entity_key"] == "item:21:MLC12345" for row in result["daily"])
+    assert not any(row["entity_key"] == "group:11:21" for row in result["daily"])
+
+
+def test_call_cap_returns_incomplete_coverage_instead_of_retrying_or_claiming_success():
+    instance, transport = reader(one_day_responses(), max_calls=4)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is False
+    assert len(transport.calls) == 4
+    assert "group_coverage_incomplete" in result["warnings"]
+
+
+def test_empty_group_day_stays_a_gap_and_is_not_fabricated_as_zero():
+    responses = one_day_responses()
+    responses[4] = response({"date": "2026-10-18", "results": []})
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is True
+    assert not any(row["entity_key"] == "group:11:21" for row in result["daily"])
+
+
+def test_no_store_entity_is_emitted_and_page_requests_are_bounded():
+    instance, transport = reader(one_day_responses(), max_calls=6)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert all(entity["level"] != "store" for entity in result["entities"])
+    assert len(transport.calls) == 6

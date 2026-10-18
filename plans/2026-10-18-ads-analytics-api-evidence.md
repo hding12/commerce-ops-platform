@@ -1,0 +1,24 @@
+# Ads 日粒度 API 证据
+
+查阅日期：2026-10-18。范围为 Mercado Libre Chile（`MLC`）本地站 Product Ads，不适用于 Global Selling 路径。
+
+## 官方资料
+
+- [Product Ads para Catálogo y User Products](https://developers.mercadolibre.com.ar/product-ads-para-catalogo-y-user-products-lectura)，官方阿根廷站文档页面。浏览器读取返回 HTTP 403；官方搜索索引显示该页于 2026-10-16 更新。以下结论仅依据该官方页面可见的索引内容，未能阅读全文，不能视为完整官方页面审阅。
+- [Product Ads US Read](https://developers.mercadolivre.com.br/en_us/product-ads-us-read)，官方巴西开发者站英文页面。直接读取也返回 HTTP 403。它是相关主题补充，不据此推断 MLC 本地站路径。
+
+## 索引可核实的 API 事实
+
+- 当前 MLC 文档列出本地站 `/advertising/{SITE}/...` 路径，Campaign Ad Group 查询与成员查询都使用 `api-version: 2`。不要套用 Global Selling 的 `/marketplace/advertising/{SITE}/...` 路径。
+- Campaign 的单活动指标路径支持 `aggregation_type=DAILY`；文档的每日字段包括 `clicks`、`prints`、`ctr`、`cost`、`units_quantity`、`total_amount`、`cvr`、`roas`、`sov`、`impression_share`、`top_impression_share` 等。
+- Campaign 的 Ad Group 指标路径是 `/advertising/{SITE}/product_ads/campaigns/{CAMPAIGN_ID}/ad_groups/metrics`。索引说明单日请求需 `date_from == date_to`；查询多日时需通过 `filters[ad_group_ids]` 指定组。每日示例包含 `ad_group_id` 和 `metrics`，字段中明确有 CTR、CVR、ROAS、SOV；没有 `impression_share` 或 `top_impression_share`。
+- 当前 `/advertising/{SITE}/product_ads/ad_groups/{AD_GROUP_ID}/ads` 返回指定日期区间内组成员的广告表现，并支持分页。官方索引没有列出该路径的 `aggregation_type=DAILY`。本实现逐日调用，将相同起止日范围内返回的成员指标归到请求日；这是按已发布日期区间参数作出的实现推断，不是文档明确命名的 DAILY 模式。
+- 旧广告级每日查询路径已标记 deprecated，广告指标旧接口于 2026-05-30 移除；不能把旧 `ads/search` 或旧 item metrics 路径当成当前能力。
+- 文档说明 `ctr`/`cvr` 是比率指标，`impression_share`、`top_impression_share` 是百分比指标。实现只接受 0–100 区间并保留来源数值，不再按曝光或点击自行重算。当前已列指标没有独立“转化次数”分子字段；`units_quantity`、`advertising_items_quantity` 是销售数量，故不代替 conversions。
+
+## 实现边界与未决项
+
+- Campaign 与 Ad Group 可收集每日指标；只有 Campaign 有已列出的份额字段。
+- Item 每日读取按单日日期范围请求，仍使用当前 Ad Group ads 路径；不使用旧接口，不把多日汇总拆成日事实。
+- 没有指标行时保留缺口，由上层识别，不补零；字段缺失或为 null 时保留 null。
+- 页面完整读取受 403 限制。上线前仍应由具备访问权限的审阅者确认官方页面完整内容，特别是 Ad Group ads 的单日请求是否可作为日统计，以及每日指标更新时点和迟到修订行为。当前实现用请求页数、调用数和超时上限报告部分覆盖，不作完整性保证。
