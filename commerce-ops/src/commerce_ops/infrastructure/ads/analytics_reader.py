@@ -168,22 +168,32 @@ class MercadoAdsAnalyticsReader:
             {"date_from": start.isoformat(), "date_to": end.isoformat(), "metrics": _GROUP_METRICS},
         )
         grouped: dict[str, list[dict[str, Any]]] = {}
+        unassigned_groups: list[dict[str, Any]] = []
         for row in groups:
             campaign_id = _identity(row.get("campaign_id"))
             group_id = _identity(row.get("id", row.get("ad_group_id")))
-            if campaign_id not in campaign_map or group_id is None:
+            if campaign_id is None or group_id is None:
                 run["warnings"].append("group_identity_unusable")
                 groups_complete = False
                 continue
-            key = f"group:{campaign_id}:{group_id}"
-            parent = f"campaign:{campaign_id}"
+            if campaign_id == "0":
+                key = f"group:unassigned:{group_id}"
+                parent = None
+                unassigned_groups.append(row)
+            elif campaign_id in campaign_map:
+                key = f"group:{campaign_id}:{group_id}"
+                parent = f"campaign:{campaign_id}"
+                grouped.setdefault(campaign_id, []).append(row)
+            else:
+                run["warnings"].append("group_identity_unusable")
+                groups_complete = False
+                continue
             entities.append({
                 "key": key, "level": "group", "id": group_id, "parent_key": parent,
                 "name": _text(row.get("title", row.get("name"))),
                 "status": _text(row.get("status")), "thumbnail": None,
                 "currency_id": _text(row.get("currency_id")),
             })
-            grouped.setdefault(campaign_id, []).append(row)
 
         for campaign_id, campaign_groups in grouped.items():
             if run["calls"] >= self._max_calls or monotonic() >= run["deadline"]:
@@ -266,10 +276,33 @@ class MercadoAdsAnalyticsReader:
                 # leave those days absent so the service can distinguish gaps.
                 day += timedelta(days=1)
 
+        if unassigned_groups:
+            if start != end:
+                run["warnings"].append("unassigned_group_range_not_daily")
+                groups_complete = False
+            else:
+                for group in unassigned_groups:
+                    group_id = _identity(group.get("id", group.get("ad_group_id")))
+                    if group_id is None:
+                        continue
+                    raw_metrics = group.get("metrics")
+                    if not isinstance(raw_metrics, Mapping):
+                        run["warnings"].append("unassigned_group_metrics_missing")
+                        groups_complete = False
+                        continue
+                    warning_count = len(run["warnings"])
+                    daily.append({"entity_key": f"group:unassigned:{group_id}",
+                                  "date": start.isoformat(),
+                                  "metrics": _metrics(raw_metrics, shares=False, warnings=run["warnings"])})
+                    if len(run["warnings"]) > warning_count:
+                        groups_complete = False
+
         items_complete = True
         item_count = 0
         seen_item_keys: set[str] = set()
-        for campaign_id, campaign_groups in grouped.items():
+        group_contexts: list[tuple[str | None, list[dict[str, Any]]]] = list(grouped.items())
+        group_contexts.extend((None, [group]) for group in unassigned_groups)
+        for campaign_id, campaign_groups in group_contexts:
             for group in campaign_groups:
                 if run["calls"] >= self._max_calls or monotonic() >= run["deadline"]:
                     items_complete = False
@@ -279,6 +312,8 @@ class MercadoAdsAnalyticsReader:
                 if group_id is None or item_count >= _MAX_ROWS:
                     items_complete = False
                     break
+                group_key = (f"group:{campaign_id}:{group_id}" if campaign_id is not None
+                             else f"group:unassigned:{group_id}")
                 try:
                     members, complete = self._pages(
                         run,
@@ -294,7 +329,8 @@ class MercadoAdsAnalyticsReader:
                 for member in members:
                     member_campaign = _identity(member.get("campaign_id"))
                     member_group = _identity(member.get("ad_group_id"))
-                    if member_campaign is not None and member_campaign != campaign_id:
+                    if ((campaign_id is not None and member_campaign is not None and member_campaign != campaign_id)
+                            or (campaign_id is None and member_campaign not in (None, "0"))):
                         run["warnings"].append("item_campaign_identity_mismatch")
                         items_complete = False
                         continue
@@ -318,7 +354,7 @@ class MercadoAdsAnalyticsReader:
                         thumbnail = self._thumbnail(run, item_id)
                     entities.append({
                         "key": key, "level": "item", "id": item_id,
-                        "parent_key": f"group:{campaign_id}:{group_id}",
+                        "parent_key": group_key,
                         "name": _text(member.get("title")), "status": _text(member.get("status")),
                         "thumbnail": thumbnail, "currency_id": _text(member.get("currency_id")),
                     })
@@ -355,7 +391,8 @@ class MercadoAdsAnalyticsReader:
                     for fact in day_members:
                         fact_campaign = _identity(fact.get("campaign_id"))
                         fact_group = _identity(fact.get("ad_group_id"))
-                        if fact_campaign is not None and fact_campaign != campaign_id:
+                        if ((campaign_id is not None and fact_campaign is not None and fact_campaign != campaign_id)
+                                or (campaign_id is None and fact_campaign not in (None, "0"))):
                             run["warnings"].append("daily_item_campaign_mismatch")
                             items_complete = False
                             continue

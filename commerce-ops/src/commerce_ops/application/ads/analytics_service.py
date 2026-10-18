@@ -180,6 +180,12 @@ class AdsAnalyticsService:
         records = [] if selected_version is None else self._store.records(account_key, selected_version, date_from=data_start.isoformat(), date_to=end.isoformat())
         target_level = _row_level(scope_key, view, records)
         rows_all = [r for r in records if r["entity"].get("level") == target_level]
+        if scope_key == "store" and view == "groups":
+            # Unassigned groups have no campaign parent and therefore cannot be
+            # reached by drilling into a campaign. Surface them beside campaign
+            # rows while keeping store daily totals campaign-only below.
+            rows_all.extend(r for r in records if r["entity"].get("level") == "group"
+                            and r["entity"].get("parent_key") is None)
         rows_all = _in_scope(rows_all, records, scope_key)
         daily_records = _daily_records(records, start, end, scope_key)
         rows = _aggregate_rows(rows_all, start, end)

@@ -179,6 +179,91 @@ def test_ctr_and_campaign_shares_remain_bounded_to_100():
     assert "invalid_metric_value" in result["warnings"]
 
 
+def test_campaign_zero_is_retained_as_unassigned_group_with_its_metrics_and_items():
+    responses = one_day_responses()
+    responses[3] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"id": 31, "campaign_id": 0, "title": "Synthetic unassigned group", "status": "ACTIVE",
+         "metrics": {"clicks": 4, "prints": 4527, "cost": 142, "ctr": 0.09,
+                     "units_quantity": 0, "total_amount": 0, "cvr": 200, "roas": 0}},
+    ]})
+    responses[4] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"item_id": "MLC12345", "campaign_id": 0, "ad_group_id": 31,
+         "title": "Synthetic unassigned item", "status": "active",
+         "thumbnail": "https://http2.mlstatic.com/synthetic.jpg",
+         "metrics": {"clicks": 4, "prints": 4527, "cost": 142, "ctr": 0.09,
+                     "units_quantity": 0, "total_amount": 0, "cvr": 200, "roas": 0}},
+    ]})
+    instance, transport = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    unassigned_group = next(entity for entity in result["entities"] if entity["level"] == "group")
+    assert unassigned_group == {"key": "group:unassigned:31", "level": "group", "id": "31",
+                                "parent_key": None, "name": "Synthetic unassigned group",
+                                "status": "ACTIVE", "thumbnail": None, "currency_id": None}
+    group_fact = next(fact for fact in result["daily"] if fact["entity_key"] == "group:unassigned:31")
+    assert group_fact["metrics"]["clicks"] == 4
+    assert group_fact["metrics"]["impressions"] == 4527
+    assert group_fact["metrics"]["spend"] == 142.0
+    assert group_fact["metrics"]["cvr"] == 200.0
+    item = next(entity for entity in result["entities"] if entity["level"] == "item")
+    assert item["parent_key"] == "group:unassigned:31"
+    assert "group_identity_unusable" not in result["warnings"]
+    assert result["complete"] is True
+    assert not any("/campaigns/0/" in call["url"] for call in transport.calls)
+
+
+def test_campaign_zero_range_metrics_are_not_fabricated_as_daily_facts():
+    responses = one_day_responses()
+    responses[3] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"id": 31, "campaign_id": 0, "title": "Synthetic unassigned group", "status": "ACTIVE",
+         "metrics": {"clicks": 4, "prints": 4527, "cost": 142, "ctr": 0.09}},
+    ]})
+    instance, _ = reader(responses, max_calls=4)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-17", date_to="2026-10-18")
+
+    assert any(entity["key"] == "group:unassigned:31" and entity["parent_key"] is None
+               for entity in result["entities"])
+    assert not any(fact["entity_key"] == "group:unassigned:31" for fact in result["daily"])
+    assert "unassigned_group_range_not_daily" in result["warnings"]
+    assert result["complete"] is False
+
+
+def test_unassigned_group_without_search_metrics_stays_incomplete():
+    responses = one_day_responses()
+    responses[3] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"id": 31, "campaign_id": 0, "title": "Synthetic unassigned group", "status": "ACTIVE"},
+    ]})
+    instance, _ = reader(responses, max_calls=4)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert any(entity["key"] == "group:unassigned:31" for entity in result["entities"])
+    assert not any(fact["entity_key"] == "group:unassigned:31" for fact in result["daily"])
+    assert "unassigned_group_metrics_missing" in result["warnings"]
+    assert result["complete"] is False
+
+
+def test_unassigned_group_rejects_member_with_conflicting_campaign_identity():
+    responses = one_day_responses()
+    responses[3] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"id": 31, "campaign_id": 0, "title": "Synthetic unassigned group", "status": "ACTIVE",
+         "metrics": {"clicks": 0, "prints": 0}},
+    ]})
+    responses[4] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"item_id": "MLC12345", "campaign_id": 11, "ad_group_id": 31,
+         "title": "Synthetic conflicting item", "status": "active"},
+    ]})
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert "item_campaign_identity_mismatch" in result["warnings"]
+    assert not any(entity["level"] == "item" for entity in result["entities"])
+    assert result["complete"] is False
+
+
 def test_accepts_existing_daily_group_response_list_and_id_field_shape():
     responses = one_day_responses()
     responses[4] = response([{"date": "2026-10-18", "results": [

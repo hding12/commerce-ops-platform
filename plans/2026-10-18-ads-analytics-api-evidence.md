@@ -12,9 +12,10 @@
 - 当前 MLC 文档列出本地站 `/advertising/{SITE}/...` 路径，Campaign Ad Group 查询与成员查询都使用 `api-version: 2`。不要套用 Global Selling 的 `/marketplace/advertising/{SITE}/...` 路径。
 - Campaign 的单活动指标路径支持 `aggregation_type=DAILY`；文档的每日字段包括 `clicks`、`prints`、`ctr`、`cost`、`units_quantity`、`total_amount`、`cvr`、`roas`、`sov`、`impression_share`、`top_impression_share` 等。
 - Campaign 的 Ad Group 指标路径是 `/advertising/{SITE}/product_ads/campaigns/{CAMPAIGN_ID}/ad_groups/metrics`。索引说明单日请求需 `date_from == date_to`；查询多日时需通过 `filters[ad_group_ids]` 指定组。每日示例包含 `ad_group_id` 和 `metrics`，字段中明确有 CTR、CVR、ROAS、SOV；没有 `impression_share` 或 `top_impression_share`。
+- 同一官方 Product Ads 页面可见索引说明 `campaign_id=0` 表示 Ad Group 当前未归属任何 campaign。该页正文仍因 HTTP 403 无法完整审阅；此结论严格限于可见索引文字。实现将这些组保留为无父 campaign 的独立 group 行，不伪造 campaign 身份；单日读取保留 `ad_groups/search` 返回的嵌套 metrics，多日范围不把区间值伪装成逐日事实，而标记覆盖不完整。
 - 当前 `/advertising/{SITE}/product_ads/ad_groups/{AD_GROUP_ID}/ads` 返回指定日期区间内组成员的广告表现，并支持分页。官方索引没有列出该路径的 `aggregation_type=DAILY`。本实现逐日调用，将相同起止日范围内返回的成员指标归到请求日；这是按已发布日期区间参数作出的实现推断，不是文档明确命名的 DAILY 模式。
 - 旧广告级每日查询路径已标记 deprecated，广告指标旧接口于 2026-05-30 移除；不能把旧 `ads/search` 或旧 item metrics 路径当成当前能力。
-- 文档说明 `ctr`/`cvr` 是比率指标，`impression_share`、`top_impression_share` 是百分比指标。实现只接受 0–100 区间并保留来源数值，不再按曝光或点击自行重算。当前已列指标没有独立“转化次数”分子字段；`units_quantity`、`advertising_items_quantity` 是销售数量，故不代替 conversions。
+- 官方可见内容将 `ctr`/`cvr` 描述为比率，但未说明 `cvr` 的数值上限；`impression_share`、`top_impression_share` 为百分比指标。2026-10-18 受控只读读取观察到来源 `cvr=200.0`，故 collector 保留有限非负 CVR 的单日来源值；CTR 与份额仍限于 0–100，collector 不重算这些单日来源率。报告层跨多日的既有聚合会按可用分子/分母处理 CTR、ROAS；因当前 API 字段没有独立转化次数，CVR 多日聚合可能为 null。此行为是本地报告聚合规则，不是官方 API 保证。`units_quantity`、`advertising_items_quantity` 是销售数量，故不代替 conversions。
 
 ## 实现边界与未决项
 

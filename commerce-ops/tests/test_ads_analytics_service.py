@@ -229,17 +229,61 @@ def test_reader_metadata_is_normalized_from_nested_and_legacy_shapes():
 def test_segment_normalization_preserves_cvr_above_100_and_rejects_negative_cvr():
     segment = {
         "complete": True,
-        "entities": [{"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None}],
-        "daily": [{"entity_key": "campaign:c1", "date": "2026-10-18", "metrics": {"cvr": 200.0}}],
+        "entities": [
+            {"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None},
+            {"key": "group:unassigned:g1", "level": "group", "id": "g1", "parent_key": None},
+        ],
+        "daily": [
+            {"entity_key": "campaign:c1", "date": "2026-10-18", "metrics": {"cvr": 200.0}},
+            {"entity_key": "group:unassigned:g1", "date": "2026-10-18", "metrics": {"clicks": 4}},
+        ],
     }
     normalized = _normalize_segment(segment, date_from="2026-10-18", date_to="2026-10-18")
     assert normalized["daily"][0]["metrics"]["cvr"] == 200.0
+    assert normalized["entities"][1]["parent_key"] is None
 
     segment["daily"][0]["metrics"]["cvr"] = -0.1
     with pytest.raises(InvalidArgumentError) as invalid:
         _normalize_segment(segment, date_from="2026-10-18", date_to="2026-10-18")
     assert invalid.value.details["reason"] == "invalid_metric_value"
     assert invalid.value.details["field"] == "cvr"
+
+
+def test_unassigned_group_is_reported_without_being_added_to_store_campaign_totals(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+
+    def fetch_segment(_account, *, date_from, date_to):
+        assert date_from == date_to
+        return {
+            "complete": True, "warnings": [],
+            "metadata": {"advertiser_id": "adv-test", "site_id": "MLC", "ad_product": "PADS",
+                         "time_zone": "America/Santiago", "currency_id": "CLP"},
+            "entities": [
+                {"key": "campaign:c1", "level": "campaign", "id": "c1", "parent_key": None,
+                 "name": "Campaign", "status": "active"},
+                {"key": "group:unassigned:g1", "level": "group", "id": "g1", "parent_key": None,
+                 "name": "Unassigned group", "status": "active"},
+            ],
+            "daily": [
+                {"entity_key": "campaign:c1", "date": date_from, "metrics": {"spend": 10}},
+                {"entity_key": "group:unassigned:g1", "date": date_from, "metrics": {"spend": 142}},
+            ],
+        }
+
+    reader.fetch_segment = fetch_segment
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
+    result = refresh(service, worker, "2026-10-15")
+    assert result["status"] == "complete"
+
+    report = service.report(viewer, "ml-test", "2026-10-15", "2026-10-15")
+
+    assert [(row["key"], row["metrics"]["spend"]) for row in report["rows"]] == [
+        ("campaign:c1", 10),
+        ("group:unassigned:g1", 142),
+    ]
+    requested_day = next(row for row in report["daily"] if row["date"] == "2026-10-15")
+    assert requested_day["metrics"]["spend"] == 10
+    assert store.dataset("ml-test")["coverage"]["failed_segments"] == []
 
 
 def test_manual_refresh_rejects_future_or_wider_than_90_day_ranges(tmp_path):
