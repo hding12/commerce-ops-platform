@@ -128,6 +128,7 @@ def build_channel_adapters(
     *,
     mercado_transport: object | None = None,
     forbidden_delete_targets: tuple[tuple[str, str], ...] = (),
+    review_media_blob_source: object | None = None,
 ) -> "dict[object, object]":
     """Mercado/Paris 双渠道真实 Adapter 注册表（惰性构造；可复用窄面）。
 
@@ -157,7 +158,7 @@ def build_channel_adapters(
         Channel.MERCADO_LIBRE: _build_mercado_bridge(
             resolver, mercado_transport, forbidden_delete_targets
         ),
-        Channel.PARIS: _build_paris_router(resolver),
+        Channel.PARIS: _build_paris_router(resolver, review_media_blob_source),
     }
 
 
@@ -194,7 +195,7 @@ def _build_mercado_bridge(
     return MercadoChannelAdapterBridge(adapter=adapter)
 
 
-def _build_paris_router(resolver: object) -> object:
+def _build_paris_router(resolver: object, review_media_blob_source: object | None = None) -> object:
     """真实 Paris 多账号路由（``ParisAccountRouter``，注入同一统一 resolver）。
 
     每次方法调用按该次 ``ChannelAccount`` 的 ``credential_ref`` 与**非敏感**
@@ -205,7 +206,7 @@ def _build_paris_router(resolver: object) -> object:
     """
     from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
 
-    return ParisAccountRouter(resolver=resolver)
+    return ParisAccountRouter(resolver=resolver, review_media_blob_source=review_media_blob_source)
 
 
 def _build_availability(bundle: "WorkerBundle") -> object:
@@ -276,6 +277,11 @@ def build_channel_worker(
     adapter_options = {}
     if approved_targets:
         adapter_options["forbidden_delete_targets"] = approved_targets
+    from commerce_ops.adapters.channel.media_blob_source import ContentAddressedMediaBlobSource
+    from commerce_ops.infrastructure.media import PillowGalleryImageProbe
+    adapter_options["review_media_blob_source"] = ContentAddressedMediaBlobSource(
+        repository=bundle.media_blob_files, probe=PillowGalleryImageProbe(),
+    )
     adapters = build_channel_adapters(
         resolver, mercado_transport=mercado_transport, **adapter_options
     )

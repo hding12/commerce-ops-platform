@@ -321,6 +321,8 @@ def test_production_composition_object_graph_from_worker_bundle(tmp_path) -> Non
     paris_router = worker._adapters[Channel.PARIS]
     assert isinstance(mercado_bridge, MercadoChannelAdapterBridge)
     assert isinstance(paris_router, ParisAccountRouter)
+    from commerce_ops.adapters.channel.media_blob_source import ContentAddressedMediaBlobSource
+    assert isinstance(paris_router._review_media_blob_source, ContentAddressedMediaBlobSource)
 
     # —— 同一统一 resolver 供两渠道 ——
     resolver = paris_router._resolver

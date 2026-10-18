@@ -1414,6 +1414,12 @@ class ChannelWorker:
                 return
             listing_after = listing
         result_note = None
+        if submission.operation is SubmissionOperation.PUBLISH and submission.channel is Channel.PARIS:
+            observed = (result.platform_status or "").casefold()
+            if observed in {"media_pending", "pending", "approved", "rejected"}:
+                # Creation success is distinct from media readiness or review approval.
+                # Never lose the known remote ID or resend creation for incomplete media.
+                result_note = f"paris_publish_status={observed}"
         if _is_paris_review_repair_submission(submission):
             observed = (result.platform_status or "").casefold()
             if observed not in {"approved", "pending"}:
@@ -1775,6 +1781,35 @@ class ChannelWorker:
                 or repair_meta.get("publish_submission_id") != source_id
                 or str(repair_meta.get("pre_approval", "")).casefold() != "rejected"):
             self._finalize_reconcile_unknown(submission, job, at=at, note="review repair source binding is invalid")
+            return
+        if repair_meta.get("refresh_media") is True:
+            read_refresh = getattr(adapter, "review_repair_reconcile", None)
+            if not isinstance(source, Submission) or not callable(read_refresh):
+                self._finalize_reconcile_unknown(submission, job, at=at, note="media refresh read-only evidence is unavailable")
+                return
+            try:
+                evidence = read_refresh(account, listing, submission.payload)
+            except Exception:  # noqa: BLE001 — verification failure must never repeat uploads
+                evidence = None
+            if (isinstance(evidence, Mapping) and evidence.get("outcome") == "confirmed"
+                    and evidence.get("media_verified") is True
+                    and evidence.get("external_listing_id") == listing.external_listing_id
+                    and evidence.get("approval") in {"pending", "approved"}):
+                note = f"paris_review_status={evidence['approval']};media_verified=true"
+                attempt = _build_attempt(
+                    submission, AttemptKind.RECONCILE, AttemptOutcome.SUCCEEDED,
+                    started_at=job.started_at if job.started_at is not None else at,
+                    finished_at=at, note=note,
+                )
+                self._store.finalize_execution(
+                    submission=submission.reconcile_succeeded(attempt),
+                    job=replace(job.succeed(at=at), note=note),
+                )
+            else:
+                self._finalize_reconcile_unknown(
+                    submission, job, at=at,
+                    note="media refresh content or approval remains unconfirmed; no upload was repeated",
+                )
             return
         read_method = getattr(adapter, "review_repair_snapshot", None)
         if not isinstance(source, Submission) or not callable(read_method):
