@@ -270,12 +270,79 @@ _V38_ADDED_TABLES = {"fixed_bundle_plan_members", "fixed_bundle_listing_members"
 _V39_ADDED_TABLES = {"fixed_bundle_channel_occupancy", "fixed_bundle_channel_occupancy_effects"}
 _V40_ADDED_TABLES = {"sales_inventory_bundle_facts"}
 _V41_ADDED_TABLES = {"fixed_bundle_distribution_occupancy_effects"}
+# Migrations 42..49 add these frozen tables; keep this list explicit so a new
+# migration table cannot silently become part of the expected schema.
+_V42_ADDED_TABLES = {
+    "promotions_plans", "promotions_idempotency", "promotions_item_locks", "promotions_audit",
+}
+_V43_ADDED_TABLES = {
+    "direct_stock_plans", "direct_stock_idempotency", "direct_stock_confirmation_idempotency",
+    "direct_stock_locks", "direct_stock_audit",
+}
+_V44_ADDED_TABLES = {
+    "costing_account_rules", "costing_rule_idempotency", "costing_rule_history",
+    "costing_estimates", "costing_estimate_idempotency",
+}
+_V45_ADDED_TABLES = {
+    "sales_order_discount_snapshots", "sales_order_discount_observations",
+}
+_V46_ADDED_TABLES = {
+    "published_content_plans", "published_content_idempotency",
+    "published_content_confirmation_idempotency", "published_content_locks",
+    "published_content_audit",
+}
+_V47_ADDED_TABLES = {
+    "channel_media_retry_intents", "channel_media_upload_attempts",
+}
+_V48_ADDED_TABLES = {"optional_attribute_tasks"}
+_V49_ADDED_TABLES = {
+    "ads_analytics_runs", "ads_analytics_segments", "ads_dataset_versions",
+    "ads_daily_versions", "ads_daily_heads", "ads_analytics_fences",
+}
+_V42_ADDED_TRIGGERS = {"promotions_audit_no_update", "promotions_audit_no_delete"}
+_V43_ADDED_TRIGGERS = {
+    "direct_stock_idempotency_no_update", "direct_stock_idempotency_no_delete",
+    "direct_stock_confirmation_idempotency_no_update",
+    "direct_stock_confirmation_idempotency_no_delete",
+    "direct_stock_audit_no_update", "direct_stock_audit_no_delete",
+}
+_V44_ADDED_TRIGGERS = {
+    "costing_estimates_no_update", "costing_estimates_no_delete",
+    "costing_rule_history_no_update", "costing_rule_history_no_delete",
+    "costing_rule_idempotency_no_update", "costing_rule_idempotency_no_delete",
+    "costing_estimate_idempotency_no_update", "costing_estimate_idempotency_no_delete",
+}
+_V45_ADDED_TRIGGERS = {
+    "sales_order_discount_snapshots_no_update", "sales_order_discount_snapshots_no_delete",
+    "sales_order_discount_observations_no_update", "sales_order_discount_observations_no_delete",
+}
+_V46_ADDED_TRIGGERS = {
+    "published_content_idempotency_no_update", "published_content_idempotency_no_delete",
+    "published_content_confirmation_idempotency_no_update",
+    "published_content_confirmation_idempotency_no_delete",
+    "published_content_audit_no_update", "published_content_audit_no_delete",
+}
+_V47_ADDED_TRIGGERS = {
+    "channel_media_retry_intents_no_rewrite", "channel_media_retry_intents_no_delete",
+    "channel_media_upload_attempts_insert_pending", "channel_media_upload_attempts_settle_only",
+    "channel_media_upload_attempts_no_delete",
+}
+_V48_ADDED_TRIGGERS = {
+    "optional_attribute_task_identity_immutable", "optional_attribute_task_status_transition",
+    "optional_attribute_task_no_delete",
+}
+_V49_ADDED_TRIGGERS = {
+    "ads_daily_versions_no_update", "ads_daily_versions_no_delete",
+    "ads_dataset_versions_no_update", "ads_dataset_versions_no_delete",
+}
 _LATER_ADDED_TABLES = (
     _V21_ADDED_TABLES | _V22_ADDED_TABLES | _V23_ADDED_TABLES | _V24_ADDED_TABLES
     | _V25_ADDED_TABLES | _V26_ADDED_TABLES | _V27_ADDED_TABLES | _V28_ADDED_TABLES
     | _V29_ADDED_TABLES | _V30_ADDED_TABLES | _V31_ADDED_TABLES | _V32_ADDED_TABLES
     | _V33_ADDED_TABLES | _V34_ADDED_TABLES | _V36_ADDED_TABLES
     | _V37_ADDED_TABLES | _V38_ADDED_TABLES | _V39_ADDED_TABLES | _V40_ADDED_TABLES | _V41_ADDED_TABLES
+    | _V42_ADDED_TABLES | _V43_ADDED_TABLES | _V44_ADDED_TABLES | _V45_ADDED_TABLES
+    | _V46_ADDED_TABLES | _V47_ADDED_TABLES | _V48_ADDED_TABLES | _V49_ADDED_TABLES
 )
 _LATER_ADDED_TRIGGERS = {
     "fixed_bundle_distribution_occupancy_effect_no_update",
@@ -315,6 +382,9 @@ _LATER_ADDED_TRIGGERS = {
     "channel_listing_member_no_bundle_mix", "fixed_bundle_occupancy_no_delete",
     "fixed_bundle_occupancy_effect_no_update", "fixed_bundle_occupancy_effect_no_delete",
     "sales_inventory_bundle_facts_no_update", "sales_inventory_bundle_facts_no_delete",
+    *_V42_ADDED_TRIGGERS, *_V43_ADDED_TRIGGERS, *_V44_ADDED_TRIGGERS,
+    *_V45_ADDED_TRIGGERS, *_V46_ADDED_TRIGGERS, *_V47_ADDED_TRIGGERS,
+    *_V48_ADDED_TRIGGERS, *_V49_ADDED_TRIGGERS,
 }
 
 
@@ -497,7 +567,7 @@ def test_migrate_is_idempotent_and_creates_only_frozen_tables(db_path) -> None:
     # + S3-03B intake_sessions + S3-03D 初始 Hero 三表 + S4-02C1 Gallery 两表
     # + S4-02F1 media_mutations 台账表 + S5-01B 库存/采购成本四表
     # + S5-02B 渠道占用/重分配/对账六表 + S7-01g3 channel_media_uploads
-    # + S7-05A write_authorization + migration 20..36 后续表；trigger 不属于 table
+    # + S7-05A write_authorization + migration 20..49 后续表；trigger 不属于 table
     assert _tables(db_path) == {
         "schema_migrations",
         "mutation_journal",
