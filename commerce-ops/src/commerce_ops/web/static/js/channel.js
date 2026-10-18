@@ -1341,6 +1341,13 @@ export function channelRevisionRecoveryConflict({ selected = [], options = [], p
   return "";
 }
 
+export function channelRevisionRecoveryManualVariationAttributes(values = {}, sources = {}, options = []) {
+  const activeSkus = new Set(options.map((option) => option?.internal_sku).filter(Boolean));
+  return Object.fromEntries(Object.entries(values).map(([sku, attrs]) => [sku,
+    Object.fromEntries(Object.entries(attrs || {}).filter(([id, value]) => sources[sku]?.[id] === "manual"
+      && typeof value === "string"))]).filter(([sku, attrs]) => activeSkus.has(sku) && Object.keys(attrs).length));
+}
+
 function categoryRecommendationRequestMustStop(error) {
   const signals = [error?.code, error?.reason].filter((value) => typeof value === "string")
     .map((value) => value.toLocaleLowerCase());
@@ -5346,9 +5353,8 @@ async function initPlanPage() {
       const manualAttributes = Object.fromEntries(Object.entries(state.attributes)
         .filter(([id, value]) => state.attributeSources[id] === "manual" && typeof value === "string"));
       const manualAttributeSources = Object.fromEntries(Object.keys(manualAttributes).map((id) => [id, "manual"]));
-      const manualVariationAttributes = Object.fromEntries(Object.entries(state.variationAttributes).map(([sku, attrs]) => [sku,
-        Object.fromEntries(Object.entries(attrs || {}).filter(([id, value]) => state.variationAttributeSources[sku]?.[id] === "manual"
-          && typeof value === "string"))]).filter(([sku, attrs]) => activeSkus.has(sku) && Object.keys(attrs).length));
+      const manualVariationAttributes = channelRevisionRecoveryManualVariationAttributes(
+        state.variationAttributes, state.variationAttributeSources, options);
       const manualVariationSources = Object.fromEntries(Object.entries(manualVariationAttributes).map(([sku, attrs]) => [sku,
         Object.fromEntries(Object.keys(attrs).map((id) => [id, "manual"]))]));
       productFactsPromises.delete(productKey);

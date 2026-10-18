@@ -230,6 +230,16 @@ test("refresh conflict checks preserve the existing SKU, packaging, and hero whe
   assert.deepEqual(current.selected, [{ internal_sku: "sku-a" }], "validation does not mutate the user's selection");
 });
 
+test("revision recovery retains manual values for active SKU rows and drops stale AI values", () => {
+  const start = source.indexOf("export function channelRevisionRecoveryManualVariationAttributes(");
+  const end = source.indexOf("\nfunction categoryRecommendationRequestMustStop(", start);
+  assert.ok(start >= 0 && end > start);
+  const keepManual = new Function(`${source.slice(start, end).replaceAll("export function", "function")}\nreturn channelRevisionRecoveryManualVariationAttributes;`)();
+  const values = { "sku-a": { COLOR: "Azul", SIZE: "M" }, "sku-gone": { COLOR: "Rojo" } };
+  const sources = { "sku-a": { COLOR: "manual", SIZE: "ai" }, "sku-gone": { COLOR: "manual" } };
+  assert.deepEqual(keepManual(values, sources, [{ internal_sku: "sku-a" }]), { "sku-a": { COLOR: "Azul" } });
+});
+
 test("category recommendation sends all user keywords serially in twelve-word requests", async () => {
   const state = {
     categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
