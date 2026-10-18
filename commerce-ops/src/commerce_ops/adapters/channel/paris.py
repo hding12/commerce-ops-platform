@@ -52,3 +52,12 @@ class ParisV2AdapterBridge(ChannelAdapterBridge):
 
     def review_repair_reconcile(self, account, listing, repair_payload):
         return self._adapter.review_repair_reconcile(account, listing, repair_payload)
+
+    def description_update_read(self, account, listing):
+        return self._adapter.description_update_read(account, listing)
+
+    def description_update_write(self, account, listing, document, expected_fingerprint):
+        return self._adapter.description_update_write(account, listing, document, expected_fingerprint)
+
+    def description_update_verify(self, account, listing, expected_description, expected_document):
+        return self._adapter.description_update_verify(account, listing, expected_description, expected_document)

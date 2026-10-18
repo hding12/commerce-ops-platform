@@ -24,6 +24,7 @@ from collections import deque
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -396,6 +397,67 @@ def test_adapter_implements_channel_adapter_port():
         "read_listing",
     ):
         assert callable(getattr(adapter, method))
+
+
+def _description_snapshot() -> dict:
+    return {
+        "id": "paris-product", "sellerId": "seller-synthetic", "name": "Blusa",
+        "sellerSku": "seller-family", "family": {"id": "family", "name": "Family"},
+        "category": {"id": "category", "name": "Category"}, "status": "DISABLED",
+        "attributes": [{"id": "color", "value": "Black", "optionId": "color-black"},
+                       {"id": "5682e0f6-0c29-11ec-a00e-0242ac140002", "value": "Original"}],
+        "variants": [{"id": "variant-1", "sku": "remote-sku", "skuSeller": "SKU-OS", "status": "LOCKED",
+                      "attributes": [{"id": "size", "value": "Única", "optionId": "size-os"}],
+                      "medias": [{"position": 1, "src": "https://img.invalid/one.jpg"}],
+                      "prices": [{"id": "price", "value": 1000}], "stock": 9}],
+    }
+
+
+def _description_identity():
+    member = SimpleNamespace(internal_sku="SKU-OS", seller_sku="SKU-OS", external_variant_id="variant-1")
+    listing = SimpleNamespace(channel=Channel.PARIS, channel_account_key="store-a",
+        external_listing_id="paris-product", members=(member,))
+    return make_account(), listing
+
+
+def _enqueue_description_read(public, snapshot):
+    public.enqueue("authenticate", _ok({"jwtPayload": {"seller_id": "seller-synthetic"}}))
+    public.enqueue("get_product", _ok(snapshot))
+
+
+def test_description_update_gateway_reads_identity_and_sends_one_full_public_patch():
+    public = FakePublic(); adapter = make_adapter(public)
+    account, listing = _description_identity()
+    snapshot = _description_snapshot()
+    _enqueue_description_read(public, snapshot)
+    live = adapter.description_update_read(account, listing)
+    fingerprint = __import__("hashlib").sha256(json.dumps(live, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    _enqueue_description_read(public, snapshot)
+    patch_doc = {"product": {"name": "Blusa"}, "variants": [{"skuSeller": "SKU-OS", "attributes": [], "medias": []}]}
+    public.enqueue("update_product", _ok({"id": "paris-product"}))
+    result = adapter.description_update_write(account, listing, patch_doc, fingerprint)
+    assert result["accepted"] is True
+    args, _ = public.calls_named("update_product")[0]
+    assert args == ("paris-product", patch_doc)
+    assert [call[0] for call in public.calls] == ["authenticate", "get_product", "authenticate", "get_product", "update_product"]
+
+
+def test_description_update_gateway_readback_compares_all_other_facts():
+    public = FakePublic(); adapter = make_adapter(public)
+    account, listing = _description_identity()
+    before = _description_snapshot()
+    expected = json.loads(json.dumps(before))
+    expected["attributes"][1]["value"] = "Original\n\nGuía"
+    after = json.loads(json.dumps(expected))
+    _enqueue_description_read(public, after)
+    verified = adapter.description_update_verify(account, listing, "Original\n\nGuía", before)
+    assert verified["matches"] is True
+
+    changed = json.loads(json.dumps(after)); changed["variants"][0]["prices"][0]["value"] = 2000
+    _enqueue_description_read(public, changed)
+    verified = adapter.description_update_verify(account, listing, "Original\n\nGuía", before)
+    assert verified["matches"] is False
 
 
 # ── check_account ───────────────────────────────────────────────────────

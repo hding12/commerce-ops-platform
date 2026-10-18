@@ -172,6 +172,7 @@ class ChannelAccountCommandContext:
     descriptions: ChannelDescriptionPort | None = None
     replacements: Any = None
     review_repairs: Any = None
+    paris_description_updates: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, ChannelAccountQueryPort):
@@ -413,6 +414,8 @@ def configure_channel_parser(parser: argparse.ArgumentParser) -> None:
     configure_replacement(actions)
     from .channel_review_repair import configure_parser as configure_review_repair
     configure_review_repair(actions)
+    from .channel_paris_description_update import configure_parser as configure_paris_description_update
+    configure_paris_description_update(actions)
     account = actions.add_parser(
         "account",
         help="渠道账户配置（list / upsert）",
@@ -570,6 +573,9 @@ def _dispatch(
     elif action == "review-repair":
         from .channel_review_repair import handle
         handler = handle
+    elif action == "paris-description-update":
+        from .channel_paris_description_update import handle
+        handler = handle
     else:
         handler = None
     if handler is None:
@@ -666,6 +672,7 @@ def build_context(
     write_lock: Any = None,
     authorized_targets: tuple[tuple[str, str], ...] = (),
     review_repairs: Any = None,
+    paris_description_updates: Any = None,
     authorization: Any,
     actor: Any,
 ) -> ChannelAccountCommandContext:
@@ -691,8 +698,9 @@ def build_context(
             write_lock=write_lock, authorized_targets=authorized_targets,
         )
 
+    query = ChannelQueryService(store=store)
     return ChannelAccountCommandContext(
-        query=ChannelQueryService(store=store),
+        query=query,
         management=ChannelAccountManagementService(
             store=store,
             write_gate=write_gate,
@@ -703,6 +711,7 @@ def build_context(
         descriptions=ChannelCommandService(store=store, write_gate=write_gate),
         replacements=replacement_service,
         review_repairs=review_repairs,
+        paris_description_updates=paris_description_updates,
     )
 
 
@@ -758,6 +767,16 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
         audit_repository=runtime.audit_repository,
         media_selection_resolver=selection_resolver,
     )
+    from commerce_ops.application.channel.paris_description_update import ParisDescriptionUpdateService
+    from commerce_ops.application.channel.services import ChannelQueryService
+    from commerce_ops.infrastructure.sqlite.published_content_repository import SQLitePublishedContentRepository
+    from commerce_ops.cli.size_measurements_composition import build_size_measurements_service
+    channel_query = ChannelQueryService(store=runtime.channel_store)
+    paris_description_updates = ParisDescriptionUpdateService(
+        accounts=channel_query, query=channel_query, gateway=paris_gateway,
+        store=SQLitePublishedContentRepository(runtime.database), write_gate=runtime.maintenance_gate,
+        measurements=build_size_measurements_service(runtime),
+    )
     return build_context(
         store=runtime.channel_store,
         write_gate=runtime.maintenance_gate,
@@ -765,6 +784,7 @@ def build_default_context(*, config: Any | None = None) -> ChannelAccountCommand
         write_lock=runtime.lock,
         authorized_targets=resolve_replacement_targets(),
         review_repairs=review_repairs,
+        paris_description_updates=paris_description_updates,
         authorization=authorization,
         actor=authorization.principal_username,
     )

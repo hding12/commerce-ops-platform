@@ -24,6 +24,8 @@ duck typing 读取，结果 DTO、``ChannelError``、``UncertainReason`` 与脱�
 from __future__ import annotations
 
 import http.client
+import hashlib
+import json
 import re
 import socket
 import time as _time
@@ -1422,6 +1424,81 @@ class ParisV2Adapter:
         from .review_repair import reconcile
         envelope = parse_frozen_payload_document(repair_payload)
         return reconcile(self, account, listing, envelope)
+
+    def description_update_read(self, account, listing):
+        """Read the exact Paris product currently bound to a local listing."""
+        self._guard_identity(account, listing)
+        self._require_account_enabled(account)
+        external_id = listing.external_listing_id
+        if not isinstance(external_id, str) or not external_id:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["missing_external_id"], code="missing_external_id")
+        auth = self._call(lambda: self._public().authenticate(), method="POST", path="/v1/auth/apiKey")
+        self._channel_failure(auth, member_skus=self._member_skus(listing))
+        auth_data = auth.data if isinstance(auth.data, dict) else {}
+        seller_id = (auth_data.get("jwtPayload") or {}).get("seller_id") if isinstance(auth_data.get("jwtPayload"), dict) else None
+        if not isinstance(seller_id, str) or not seller_id:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris seller identity could not be verified", code="description_seller_identity_missing")
+        result = self._call(lambda: self._public().get_product(external_id), method="GET", path=f"/v2/products/{external_id}")
+        self._channel_failure(result, member_skus=self._member_skus(listing), not_found_allowed=True)
+        data = result.data
+        if (not isinstance(data, dict) or data.get("id") != external_id or data.get("sellerId") != seller_id):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product identity could not be verified", code="description_identity_unresolved")
+        actual_variants = data.get("variants")
+        by_sku: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(actual_variants, list):
+            for item in actual_variants:
+                if isinstance(item, dict) and isinstance(item.get("skuSeller"), str):
+                    by_sku.setdefault(item["skuSeller"], []).append(item)
+        identity_matches = bool(listing.members)
+        for member in listing.members:
+            seller_sku = self._effective_seller_sku(member)
+            matches = by_sku.get(seller_sku, [])
+            if len(matches) != 1 or not isinstance(member.external_variant_id, str) or matches[0].get("id") != member.external_variant_id:
+                identity_matches = False
+                break
+        if not identity_matches:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product variants do not match the local listing", code="description_variant_mismatch")
+        return data
+
+    def description_update_write(self, account, listing, document, expected_fingerprint):
+        """Issue exactly one Public API full-context PATCH for a claimed description row."""
+        live = self.description_update_read(account, listing)
+        fingerprint = hashlib.sha256(json.dumps(live, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        if fingerprint != expected_fingerprint:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product changed after preview", code="description_snapshot_stale")
+        if not isinstance(document, dict) or not isinstance(document.get("product"), dict) or not isinstance(document.get("variants"), list):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message=_MSG["invalid_payload"], code="invalid_payload_shape")
+        external_id = listing.external_listing_id
+        result = self._call(lambda: self._public().update_product(external_id, document), method="PATCH",
+                            path=f"/v2/products/{external_id}", request_headers={"content-type": "application/json"},
+                            request_body=json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+        self._channel_failure(result, member_skus=self._member_skus(listing), not_found_allowed=False)
+        return {"accepted": True, "before_fingerprint": fingerprint}
+
+    def description_update_verify(self, account, listing, expected_description, expected_snapshot):
+        """Read-only exact verification of description and every other returned fact."""
+        current = self.description_update_read(account, listing)
+        def comparable(value):
+            if not isinstance(value, dict):
+                return None
+            result = json.loads(json.dumps(value, ensure_ascii=False))
+            attrs = result.get("attributes")
+            if not isinstance(attrs, list):
+                return None
+            matches = [item for item in attrs if isinstance(item, dict) and item.get("id") == "5682e0f6-0c29-11ec-a00e-0242ac140002"]
+            if len(matches) != 1:
+                return None
+            description = matches[0].get("value")
+            matches[0]["value"] = "<description>"
+            return result, description
+        expected = comparable(expected_snapshot)
+        actual = comparable(current)
+        same_other_facts = expected is not None and actual is not None and expected[0] == actual[0]
+        description_matches = actual is not None and actual[1] == expected_description
+        return {"matches": bool(same_other_facts and description_matches), "observed": {
+            "product_id": current.get("id"), "description_matches": bool(description_matches),
+            "other_facts_match": bool(same_other_facts),
+            "fingerprint": hashlib.sha256(json.dumps(current, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()}}
 
     def update(
         self,

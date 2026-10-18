@@ -119,6 +119,9 @@ _OWNED_ARG: Mapping[str, tuple[int, str]] = {
     "read_listing": (0, "listing"),
     "review_repair_snapshot": (0, "listing"),
     "review_repair_reconcile": (0, "listing"),
+    "description_update_read": (0, "listing"),
+    "description_update_write": (0, "listing"),
+    "description_update_verify": (0, "listing"),
     "read_inventory_quantity": (0, "listing"),
 }
 
@@ -399,6 +402,15 @@ class ParisAccountRouter:
 
     def review_repair_reconcile(self, account, listing, repair_payload):
         return self._execute("review_repair_reconcile", account, listing, repair_payload)
+
+    def description_update_read(self, account, listing):
+        return self._execute("description_update_read", account, listing)
+
+    def description_update_write(self, account, listing, document, expected_fingerprint):
+        return self._execute("description_update_write", account, listing, document, expected_fingerprint)
+
+    def description_update_verify(self, account, listing, expected_description, expected_document):
+        return self._execute("description_update_verify", account, listing, expected_description, expected_document)
 
     def update(
         self, account: ChannelAccount, listing: ChannelListing, payload: FrozenPayload
