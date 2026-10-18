@@ -82,8 +82,7 @@ class AdsAnalyticsService:
         now = _now_dt(self._clock)
         today = now.astimezone(ZoneInfo(_SITE_ZONE)).date()
         yesterday = today - timedelta(days=1)
-        windows = ((today - timedelta(days=30), yesterday, now - timedelta(hours=12)),
-                   (today - timedelta(days=90), today - timedelta(days=31), now - timedelta(days=7)))
+        windows = ((today - timedelta(days=7), yesterday, now - timedelta(hours=12)),)
         scheduled: list[dict[str, Any]] = []
         for account in self._accounts.list_accounts():
             if not isinstance(account, ChannelAccount) or account.channel is not Channel.MERCADO_LIBRE or account.status is not ChannelAccountStatus.ENABLED:

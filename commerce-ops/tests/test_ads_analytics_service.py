@@ -384,3 +384,24 @@ def test_write_gate_rejection_rolls_back_enqueue_claim_and_publish(tmp_path):
     published = store.publish(worker, run_id=claim["run_id"], claim_token=claim["claim_token"],
                               finished_at="2026-10-18T12:04:00+00:00", write_gate=Gate())
     assert published["published"] is True
+
+
+def test_schedule_only_recent_seven_days_every_twelve_hours(tmp_path):
+    from datetime import timedelta
+    _, _, reader, service, _, worker = setup(tmp_path)
+    now = datetime(2026, 10, 18, 12, tzinfo=timezone.utc)
+    service._clock = lambda: now
+    queued = service.schedule_due(worker)
+    assert len(queued) == 1
+    assert queued[0]["date_from"] == "2026-10-11"
+    assert queued[0]["date_to"] == "2026-10-17"
+    refresh(service, worker, None)
+    assert len(reader.calls) == 7
+    assert service.schedule_due(worker) == []  # no weekly older-history job
+    now += timedelta(hours=11)
+    assert service.schedule_due(worker) == []
+    now += timedelta(hours=1, seconds=1)
+    queued = service.schedule_due(worker)
+    assert len(queued) == 1
+    assert queued[0]["date_from"] == "2026-10-11"
+    assert queued[0]["date_to"] == "2026-10-17"
