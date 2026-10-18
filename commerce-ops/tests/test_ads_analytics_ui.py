@@ -53,6 +53,8 @@ const api = globalThis.__ADS_ANALYTICS_TEST_HOOKS__;
 assert.equal(api.elements.drawer, drawer);
 assert.equal(api.elements.info, info);
 assert(Object.values(api.elements).every((item) => item !== null));
+assert.equal(api.objectName({{level:'store',name:'Store'}}), '店铺广告表现');
+assert.equal(api.objectName({{level:'store',name:'Tienda Norte'}}), 'Tienda Norte');
 const saved = api.parseUrl();
 assert.equal(saved.accountKey, 'acct');
 assert.equal(saved.scopeKey, 'campaign-1');
@@ -112,6 +114,7 @@ def test_ads_analytics_element_selectors_match_template_including_external_dialo
     root = Path(__file__).parents[1] / "src" / "commerce_ops" / "web"
     template = (root / "templates" / "ads.html").read_text(encoding="utf-8")
     script = (root / "static" / "js" / "ads.js").read_text(encoding="utf-8")
+    styles = (root / "static" / "css" / "ads.css").read_text(encoding="utf-8")
     selector_block = script.split("const elementSelectors = {", 1)[1].split("};", 1)[0]
     selectors = set(re.findall(r'"\[data-([a-z0-9-]+)\]"', selector_block))
 
@@ -127,3 +130,4 @@ def test_ads_analytics_element_selectors_match_template_including_external_dialo
     parser.feed(template)
     assert selectors <= parser.values
     assert {"drawer", "drawer-content", "info-dialog", "info-title", "info-content"} <= parser.values
+    assert "[data-ads-analytics-root] [hidden]" in styles

@@ -114,7 +114,7 @@ if (root) {
   function renderKpis() { const total=aggregateDaily(currentDaily()); const dates=datesForPeriod(); const prev=dates.map((d)=>shiftDate(d,-dates.length)); const map=dailyMap(); const previousDays=prev.map((date)=>({date,metrics:map.get(date)??null})); const previous=aggregateDaily(previousDays); const currentDays=currentDaily(); const defs=[ ["spend","花费","广告区间花费合计。"], ["revenue","广告销售额","广告归因销售额合计。"], ["roas","ROAS","广告销售额 ÷ 花费；花费为零时不计算。"], ["units","广告销量","官方广告销量字段合计。"], ["ctr","点击率","点击合计 ÷ 曝光合计。"], ["cvr","销售转化率","仅在接口提供可核实转化分子时计算；不以广告销量替代。"] ];
     $els.kpis.innerHTML=defs.map(([key,label,note])=>{ const value=total?.[key] ?? null; const compare=state.compare ? `<small>${periodIsComplete(currentDays,key) && periodIsComplete(previousDays,key) ? ratioDelta(value, previous?.[key] ?? null, key) : "当前或上一周期数据不完整"}</small>` : ""; return `<article class="kpi-card"><div class="kpi-label">${label}<button class="definition-button" data-definition="${key}" aria-label="${label}指标口径" type="button">?</button></div><strong>${fmt(value,key)}${key === "spend" || key === "revenue" ? ` <small>${esc(state.currencyId || "")}</small>` : ""}</strong>${compare}<p>${esc(note)}</p></article>`; }).join(""); }
   function weightedMetric(days,key) { if (!days.length || days.some((day)=>!day.metrics)) return null; const values=days.map((day)=>dailyMetric(day,key)); if (values.some((value)=>value===null||value===undefined)) return null; return values.length === 1 ? Number(values[0]) : values.reduce((a,v)=>a+Number(v),0)/values.length; }
-  function objectName(node) { return node?.name || node?.display_name || node?.id || "广告对象"; }
+  function objectName(node) { const name=node?.name||node?.display_name||node?.id; if(node?.level==="store"&&String(name||"").toLowerCase()==="store")return "店铺广告表现"; return name||"广告对象"; }
   function levelLabel(level) { return ({store:"店铺", campaign:"广告活动", group:"官方商品组", item:"商品"})[level] || "广告对象"; }
   function nodeLevel() { return state.scope?.level || "store"; }
   function renderBreadcrumbs() { $els.breadcrumbs.innerHTML=state.breadcrumbs.map((b,i)=>`${i?'<span class="crumb-sep">/</span>':''}<button class="crumb" type="button" data-scope-key="${esc(b.key)}" data-level="${esc(b.level)}">${esc(objectName(b))}</button>`).join(""); }
@@ -191,6 +191,6 @@ if (root) {
   }
   function boot(){const today=shiftDate(siteToday(),-1);state.dateTo=today;state.dateFrom=shiftDate(today,-13);updateLegacyExportControls();bindEvents();void loadAccounts();}
   if (globalThis.__ADS_ANALYTICS_TEST_HOOKS__) {
-    Object.assign(globalThis.__ADS_ANALYTICS_TEST_HOOKS__, {state,parseUrl,writeUrl,isFreshLoad,aggregateDaily,periodIsComplete,splitNdjson,smoothAt,weightedMetric,compareMetricRows,elements:$els,campaignIdForScope,legacyExportParams});
+    Object.assign(globalThis.__ADS_ANALYTICS_TEST_HOOKS__, {state,parseUrl,writeUrl,isFreshLoad,aggregateDaily,periodIsComplete,splitNdjson,smoothAt,weightedMetric,compareMetricRows,objectName,elements:$els,campaignIdForScope,legacyExportParams});
   } else { boot(); }
 }
