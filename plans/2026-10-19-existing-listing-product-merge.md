@@ -32,9 +32,9 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 
 ## 库存占用与渠道作业
 
-迁移前必须能把每条来源链接当前 confirmed exposure 精确归属到 member，并与账号+SKU 聚合占用、远端可售数量及原 1 件换算一致。相关 listing/member 的 `UNKNOWN`、未决 Job、未知占用、无法唯一归属的旧 aggregate、远端身份漂移或聚合与明细不一致，均阻断整组迁移；不能把 UNKNOWN 当零，也不能用一次查询无结果释放占用。
+迁移前必须逐 member 证明本地保留占用：优先使用身份、冻结计划、units 与当前 confirmed/unknown 数量一致的 `channel_link_occupancy` 明细；旧 aggregate-only 数据仅在完整覆盖账号/SKU全部链接、每条链接存在唯一成功发布及其完整成功占用历史、冻结成员数量能精确解释聚合总量时才可证明。不得按 aggregate 任意拆分多条链接。来源证明、明细效果、占用聚合和证明指纹均进入预览/CAS。相关 listing/member 的 `UNKNOWN`、未决 Job、未知占用、无法唯一归属的旧 aggregate、远端身份漂移或聚合与明细不一致，均阻断整组迁移；不能把 UNKNOWN 当零，也不能用一次查询无结果释放占用。
 
-每条旧链接远端可售套数 Q 保持不变。cutover 前两组有效占用都为 `Q × 1`。cutover 后，目标旧链接在目标 SKU 上由 `Q` 重算为 `3Q`；来源旧链接从来源 SKU 释放 `Q`，并在映射目标 SKU 上按 `5Q` 建立有效占用。对每个目标 SKU，活动占用必须满足“其它 confirmed/UNKNOWN + 该 SKU 对应目标旧链接 `3Q` + 来源旧链接 `5Q` ≤ 500”；不得把来源 30 件加入 500，也不得把十二条链接的销售套数直接相加当作件数。审计记录分别保存按远端套数、旧单位、目标单位计算的源/目标 delta 和差额。来源 SKU 30 件余额不变，来源 channel allocation 在无迟到旧占用后归零。此操作不执行渠道数量同步。
+每条旧链接当前远端可售套数 Q 与本地保留占用是不同事实。cutover 前旧绑定的有效本地占用为已证明的 `P × 1`，其中 P 由逐链接账本或严格完整的成功发布证据证明；远端 Q 较低可能来自成交，不代表可释放本地保留量。cutover 后目标旧链接在目标 SKU 上保留 `max(P,Q) × 3`，来源旧链接从来源 SKU 释放已证明的 P 件，并在映射目标 SKU 上建立 `max(P,Q) × 5`。因此红色目标链接本地证明10、远端Q=9时仍保留30件；Q大于P时按较大Q增加占用。无法证明 P、或同 SKU 聚合包含未解释余额时阻断。对每个目标 SKU，活动占用必须满足“其它 confirmed/UNKNOWN + 各目标旧链接保留占用 + 各来源旧链接保留占用 ≤ 500”；不得把来源30件加入500，也不得把销售套数直接相加当作件数。审计记录保存证明来源、P、Q、旧/目标单位及换算差额。来源 SKU 30件余额不变，来源 channel allocation 在已证明旧占用迁往目标后归零。此操作不执行渠道数量同步。
 
 保留受触发器保护的旧 `channel_link_occupancy` 与 effects 作为原始发布证据，新增绑定占用及追加式迁移效果表表示迁移后的当前 link exposure；不能 UPDATE/DELETE 旧表或禁用触发器。共享的有效占用读取逻辑对未迁移链接读原表，对已迁移链接读绑定占用，从 aggregate 校验中排除已被迁移覆盖的旧明细，再纳入新目标明细。迁移前后每个 `(account, SKU)` 的 `channel_allocations` confirmed/unknown 必须与这套有效明细相等；迁移时 UNKNOWN 必须为零。后续分配、对账、`UNKNOWN` 恢复及售出扣库必须带绑定版本，使用同一个有效占用解析器和事务写入器，避免旧 helper 再向被冻结的源 member 写目标 SKU。
 
@@ -42,7 +42,7 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 
 ## 幂等、CAS 与失败恢复
 
-预览指纹覆盖全部十二条 listing/member 映射、两侧 Product Revision、目标 3/5 件包装版本、远端身份指纹、目标库存 balance revision、按账号/SKU 的 aggregate 与逐链接 occupancy、相关销售订单映射状态和未决 Job 检查。确认不接受客户端回传的预览事实；Application 按可信 Repository/Adapter 重新读取全部事实并重算 fingerprint。确认沿用 Admin、维护/生产写门禁、全局写锁和强幂等。幂等键相同且请求指纹相同返回原迁移结果；键复用但请求变化冲突。确认时在锁内、SQLite 写事务前复核渠道身份；`BEGIN IMMEDIATE` 内再读并比较本地 fingerprint/CAS，生成服务端 cutover 时间。订单或库存任一变化、远端身份变化都使预览冲突。CAS、十二条绑定、每个目标 SKU effective aggregate delta、目标绑定占用、单位转换差额、迁移效果、幂等结果和原子审计同事务提交。缺少任何链接精确 occupancy member 明细时必须给出可操作阻断，不可用 SKU aggregate 猜分摊。
+预览指纹覆盖全部十二条 listing/member 映射、两侧 Product Revision、目标 3/5 件包装版本、远端身份指纹、目标库存 balance revision、按账号/SKU 的 aggregate 与逐链接占用证明、相关销售订单映射状态和未决 Job 检查。确认不接受客户端回传的预览事实；Application 按可信 Repository/Adapter 重新读取全部事实并重算 fingerprint。确认沿用 Admin、维护/生产写门禁、全局写锁和强幂等。幂等键相同且请求指纹相同返回原迁移结果；键复用但请求变化冲突。确认时在锁内、SQLite 写事务前复核渠道身份；`BEGIN IMMEDIATE` 内再读并比较本地 fingerprint/CAS，生成服务端 cutover 时间。订单或库存任一变化、远端身份变化都使预览冲突。CAS、十二条绑定、每个目标 SKU effective aggregate delta、目标绑定占用、单位转换差额、迁移效果、幂等结果和原子审计同事务提交。缺少逐 member 账本且无法用唯一成功发布历史精确证明时阻断；任何 aggregate 不可解释余额不得拆分给链接。
 
 两组 listing 的十二个 member 必须完整一一映射到目标六个活动 SKU，并保留每条 listing 指定的 3 或 5 件版本；不能因 SKU 重复而丢掉 listing 身份。任一源/目标 SKU Revision 过期、目标每 SKU 500 件容量不够、远端身份变化、渠道 Job 未完成、重复绑定或映射不完整时，全组不写。事务失败不留下半组生效时间。提交结果未知时只能用原幂等键读取恢复，不能以新键重跑。
 
@@ -75,7 +75,7 @@ Application 的最小接口固定为 `preview(context, *, request: BindingMigrat
 ## 必须覆盖的验收
 
 - 六组 SKU 映射必须完整一一对应；任一错色、错尺码、来源/目标 product ownership 不符、漏 listing/member、重复 mapping 均拒绝。
-- 目标每 SKU 500 件下，目标旧链接从 1→3、来源旧链接从来源 1→目标 5 的占用重算后容量不足则整组拒绝；来源 30 件保持 archived-only，不加到活动余额；任一未知或 aggregate-only exposure 阻断。
+- 目标每 SKU 500 件下，目标旧链接从 1→3、来源旧链接从来源 1→目标 5 的占用重算后容量不足则整组拒绝；来源 30 件保持 archived-only，不加到活动余额；任一未知或无法解释的 aggregate-only exposure 阻断。
 - 12 条 listing 继续是原外部 ID、价格、数量、媒体和状态；迁移只写本地事实，没有新增 Submission/Job、没有渠道 API 写调用。
 - 两组 listing sale time 在 cutover 前均按各自原 SKU ×1；cutover 后目标旧链接按目标 SKU ×3，来源旧链接按目标 SKU ×5；恰好 cutover 使用新单位；缺失或无时区进入 `needs_review`。
 - 同一旧 listing 的晚到 pre-cutover 订单扣来源 SKU ×1；cutover 后新订单扣目标 SKU ×5；相同订单重复查询/历史重扫只扣一次；已应用历史行无变化；单位/成本来源可追溯到绑定/原 Plan。

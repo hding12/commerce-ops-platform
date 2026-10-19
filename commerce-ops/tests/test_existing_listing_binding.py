@@ -90,7 +90,7 @@ def test_capacity_counts_recomputed_pack_units_against_500_and_blocks_unknown():
                                  unknown_exposure={"sku-target": 1}, on_hand={"sku-target": 500})
 
 
-def _binding_test_env(tmp_path, *, package_skus=("sku-3",)):
+def _binding_test_env(tmp_path, *, package_skus=("sku-3",), proven_units=1):
     path = str(tmp_path / "binding.sqlite")
     db, channel_store = build_env(path, on_hand={"sku-1": 30})
     stamp = t(2).isoformat(timespec="microseconds")
@@ -128,14 +128,21 @@ def _binding_test_env(tmp_path, *, package_skus=("sku-3",)):
     )
     _persist_channel_listing_fixture(runtime, account, source_listing, units=1)
     _persist_channel_listing_fixture(runtime, account, target_listing, units=1)
-    # Legacy aggregate-only exposure: complete listing coverage and trusted Q×frozen units prove these rows.
+    # Synthetic per-member evidence; aggregate and exact member rows must agree.
     conn = db.connect()
     try:
         with conn:
-            for sku, qty, ordinal in (("sku-1", 1, 1), ("sku-3", 1, 2)):
+            for sku, qty, ordinal, listing, member, plan in (
+                ("sku-1", proven_units, 1, "listing-source", "member-source", "plan-source"),
+                ("sku-3", proven_units, 2, "listing-target", "member-target", "plan-target"),
+            ):
                 change_id = f"legacy-change-{ordinal}"
                 conn.execute("INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) VALUES(?,'confirmed',?,?,?,?,?,0,?)", (change_id, f"legacy-op-{ordinal}", sku, "ml-main-01", qty, qty, "e"*64))
                 conn.execute("INSERT INTO channel_allocations(internal_sku,channel_account_key,confirmed_quantity,unknown_exposure_quantity,writer_type,writer_id,writer_state) VALUES(?,?,?,0,'change',?,'confirmed')", (sku, "ml-main-01", qty, change_id))
+                conn.execute(
+                    "INSERT INTO channel_link_occupancy(channel_account_key,listing_key,member_key,internal_sku,packaging_id,plan_id,snapshot_seq,units_per_sale,confirmed_base_units,unknown_base_units,updated_at) VALUES('ml-main-01',?,?,?,NULL,?,1,1,?,0,?)",
+                    (listing, member, sku, plan, qty, stamp),
+                )
     finally:
         conn.close()
     return db, source_listing, target_listing
@@ -240,6 +247,76 @@ def test_confirm_rejects_facts_changed_after_preview_without_writes(tmp_path):
         assert conn.execute("SELECT count(*) FROM audit_events WHERE action='channel.listing.binding_migrate'").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_confirm_conserves_local_occupancy_when_remote_quantity_fell(tmp_path):
+    db, *_ = _binding_test_env(tmp_path, proven_units=10)
+    def reader(_request, members):
+        return tuple(BindingRemoteLinkFact(
+            row.channel_account_key, row.listing_key, row.member_key, "f" * 64,
+            10 if row.source_product_key == "pkey-1" else 9,
+            5 if row.source_product_key == "pkey-1" else 3,
+        ) for row in members)
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=reader)
+    request = _request()
+    preview = repository.preview(request=request)
+    context = ExecutionContext("alice", Source.CLI, frozenset({Capability.ADMIN}), idempotency_key="binding-conservative")
+    result = repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
+                                write_gate=_AllowWrite(), migration_id="migration-conservative",
+                                idempotency_key="binding-conservative",
+                                clock=lambda: datetime(2026, 10, 20, tzinfo=timezone.utc))
+    conn = db.connect()
+    try:
+        rows = {str(row["listing_key"]): int(row["confirmed_base_units"])
+                for row in conn.execute("SELECT listing_key,confirmed_base_units FROM existing_listing_binding_occupancy")}
+        assert rows == {"listing-source": 50, "listing-target": 30}
+        assert conn.execute("SELECT confirmed_quantity FROM channel_allocations WHERE internal_sku='sku-1'").fetchone()[0] == 0
+        assert conn.execute("SELECT confirmed_quantity FROM channel_allocations WHERE internal_sku='sku-3'").fetchone()[0] == 80
+        assert conn.execute("SELECT count(*) FROM channel_link_occupancy").fetchone()[0] == 2
+    finally:
+        conn.close()
+    replay = repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
+                                write_gate=_AllowWrite(), migration_id="ignored-on-replay",
+                                idempotency_key="binding-conservative",
+                                clock=lambda: datetime(2026, 10, 21, tzinfo=timezone.utc))
+    assert replay["migration_id"] == result["migration_id"]
+
+
+def test_confirm_uses_higher_remote_quantity_and_rejects_unexplained_aggregate(tmp_path):
+    db, *_ = _binding_test_env(tmp_path, proven_units=10)
+    def reader(_request, members):
+        return tuple(BindingRemoteLinkFact(row.channel_account_key, row.listing_key, row.member_key,
+                                           "f" * 64, 12, 5 if row.source_product_key == "pkey-1" else 3)
+                     for row in members)
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=reader)
+    request = _request()
+    preview = repository.preview(request=request)
+    context = ExecutionContext("alice", Source.CLI, frozenset({Capability.ADMIN}), idempotency_key="binding-increase")
+    repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
+                       write_gate=_AllowWrite(), migration_id="migration-increase", idempotency_key="binding-increase",
+                       clock=lambda: datetime(2026, 10, 20, tzinfo=timezone.utc))
+    conn = db.connect()
+    try:
+        values = {str(row["listing_key"]): int(row["confirmed_base_units"])
+                  for row in conn.execute("SELECT listing_key,confirmed_base_units FROM existing_listing_binding_occupancy")}
+        assert values == {"listing-source": 60, "listing-target": 36}
+    finally:
+        conn.close()
+
+    extra_path = tmp_path / "extra"
+    extra_path.mkdir()
+    db, *_ = _binding_test_env(extra_path, proven_units=10)
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute("INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) VALUES('unattributed-extra','confirmed','extra-op','sku-3','ml-main-01',1,11,0,?)", ("a" * 64,))
+            conn.execute("UPDATE channel_allocations SET confirmed_quantity=11,writer_id='unattributed-extra' WHERE internal_sku='sku-3'")
+    finally:
+        conn.close()
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=_remote_reader)
+    with pytest.raises(InvalidArgumentError) as exc:
+        repository.preview(request=_request())
+    assert exc.value.details.get("reason") == "aggregate_only_exposure"
 
 
 def test_confirm_failure_after_first_binding_rolls_back_whole_batch(tmp_path):

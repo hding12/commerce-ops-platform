@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from contextlib import nullcontext
 from typing import Any
@@ -17,12 +18,68 @@ from commerce_ops.application.contracts import ExecutionContext
 from commerce_ops.application.contracts.errors import ConflictError, InvalidArgumentError, InvalidStateError
 from commerce_ops.infrastructure.sqlite.database import SQLiteDatabase
 from commerce_ops.infrastructure.sqlite.allocation_repository import _allocation_rows_for_sku
+from commerce_ops.infrastructure.sqlite.channel_repository import _store_occupancy_change_id
 
 
 def _time(value: datetime) -> str:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise InvalidArgumentError("a timezone-aware binding time is required", details={"field": "as_of", "reason": "invalid_value"})
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _successful_publish_occupancy_proof(conn: object, member: BindingMemberFact,
+                                        required_base_units: int) -> tuple[int, str]:
+    """Prove a legacy member's retained units from its immutable successful publish.
+
+    This fallback is intentionally exact: one unique successful publish for the
+    frozen listing plan must have a complete successful allocation history whose
+    delta equals the frozen required base units. Aggregate comparison across all
+    covered members happens in ``build_binding_preview``.
+    """
+    execute = getattr(conn, "execute")
+    submissions = execute(
+        """SELECT submission_id FROM submissions
+           WHERE channel_account_key=? AND listing_key=? AND plan_id=?
+             AND operation='publish' AND status='succeeded' ORDER BY submission_id""",
+        (member.channel_account_key, member.listing_key, member.source_plan_id),
+    ).fetchall()
+    if len(submissions) != 1:
+        raise InvalidStateError("legacy link lacks one unique successful publish proof", details={"reason": "legacy_occupancy_unproven"})
+    submission_id = str(submissions[0]["submission_id"])
+    attempt = execute(
+        "SELECT kind,outcome FROM submission_attempts WHERE submission_id=? ORDER BY sequence DESC LIMIT 1",
+        (submission_id,),
+    ).fetchone()
+    if attempt is None or str(attempt["outcome"]) != "succeeded" or str(attempt["kind"]) not in {"send", "reconcile"}:
+        raise InvalidStateError("legacy publish attempt is not conclusively successful", details={"reason": "legacy_occupancy_unproven"})
+    change_id, operation_id = _store_occupancy_change_id(
+        submission_id, member.source_internal_sku, member.channel_account_key,
+    )
+    history = execute(
+        """SELECT status,operation_id,internal_sku,channel_account_key,quantity_delta,
+                  confirmed_after,unknown_after,request_fingerprint
+           FROM occupancy_change_history WHERE change_id=? ORDER BY rowid""",
+        (change_id,),
+    ).fetchall()
+    expected_statuses = ("unknown", "succeeded") if str(attempt["kind"]) == "reconcile" else ("succeeded",)
+    if (tuple(str(row["status"]) for row in history) != expected_statuses
+            or any(str(row["operation_id"]) != operation_id
+                   or str(row["internal_sku"]) != member.source_internal_sku
+                   or str(row["channel_account_key"]) != member.channel_account_key
+                   or int(row["quantity_delta"]) != required_base_units
+                   or int(row["unknown_after"]) != 0 for row in history)):
+        raise InvalidStateError("legacy publish occupancy history is incomplete or uncertain", details={"reason": "legacy_occupancy_unproven"})
+    proof = {
+        "source": "successful_publish", "submission_id": submission_id,
+        "attempt": [str(attempt["kind"]), str(attempt["outcome"])],
+        "change_id": change_id, "operation_id": operation_id,
+        "plan_id": member.source_plan_id, "snapshot_seq": member.source_snapshot_seq,
+        "internal_sku": member.source_internal_sku, "units_per_sale": member.frozen_units_per_sale,
+        "required_base_units": required_base_units,
+        "history": [tuple(row) for row in history],
+    }
+    digest = hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    return required_base_units, digest
 
 
 def get_effective_link_occupancy(conn: object, channel_account_key: str, listing_key: str, member_key: str,
@@ -168,13 +225,14 @@ class SQLiteExistingListingBindingRepository:
         ).fetchall()
         if not rows:
             raise InvalidStateError("products have no existing listing members", details={"reason": "listing_members_missing"})
+        member_required_units: dict[tuple[str, str, str], int] = {}
         for row in rows:
             snapshot_seq = row["snapshot_seq"]
             plan_id = row["created_from_plan_id"]
             if snapshot_seq is None or plan_id is None:
                 raise InvalidStateError("listing member has no frozen plan snapshot", details={"reason": "frozen_plan_missing"})
             plan_member = execute(
-                """SELECT units_per_sale FROM listing_plan_members
+                """SELECT units_per_sale,publish_quantity FROM listing_plan_members
                    WHERE plan_id=? AND snapshot_seq=? AND internal_sku=? AND variant_key=?""",
                 (plan_id, snapshot_seq, row["internal_sku"], row["variant_key"]),
             ).fetchall()
@@ -185,6 +243,11 @@ class SQLiteExistingListingBindingRepository:
                 str(row["product_key"]), str(row["internal_sku"]), str(row["variant_key"]),
                 str(plan_id), int(snapshot_seq), int(plan_member[0]["units_per_sale"]),
             ))
+            publish_quantity = int(plan_member[0]["publish_quantity"])
+            units = int(plan_member[0]["units_per_sale"])
+            if publish_quantity < 0 or units < 1:
+                raise InvalidStateError("frozen listing quantity is invalid", details={"reason": "legacy_occupancy_unproven"})
+            member_required_units[(str(row["channel_account_key"]), str(row["listing_key"]), str(row["member_key"]))] = publish_quantity * units
         if len({(row.channel_account_key,row.listing_key,row.member_key) for row in members}) != len(members):
             raise InvalidStateError("listing member identities are duplicated", details={"reason": "duplicate_listing_member"})
         skus = {row.source_internal_sku for row in members}
@@ -239,6 +302,57 @@ class SQLiteExistingListingBindingRepository:
             for allocation in _allocation_rows_for_sku(conn, sku):
                 allocation_facts.append(AllocationFact(allocation.channel_account_key, allocation.internal_sku,
                                                         allocation.confirmed_quantity, allocation.unknown_exposure_quantity))
+        member_counts: dict[tuple[str, str], int] = {}
+        for member in members:
+            key = (member.channel_account_key, member.source_internal_sku)
+            member_counts[key] = member_counts.get(key, 0) + 1
+        proven_members: list[BindingMemberFact] = []
+        for member in members:
+            pair = (member.channel_account_key, member.source_internal_sku)
+            all_links = int(execute(
+                """SELECT count(*) FROM channel_listing_members m JOIN channel_listings l
+                   ON l.channel_account_key=m.channel_account_key AND l.listing_key=m.listing_key
+                   WHERE l.channel_account_key=? AND m.internal_sku=?""",
+                pair,
+            ).fetchone()[0])
+            if all_links != member_counts[pair]:
+                raise InvalidStateError("not every account/SKU listing is covered by the merge", details={"reason": "incomplete_listing_coverage"})
+            detail = execute(
+                """SELECT internal_sku,plan_id,snapshot_seq,units_per_sale,confirmed_base_units,unknown_base_units
+                   FROM channel_link_occupancy WHERE channel_account_key=? AND listing_key=? AND member_key=?""",
+                (member.channel_account_key, member.listing_key, member.member_key),
+            ).fetchone()
+            if detail is not None:
+                if (str(detail["internal_sku"]) != member.source_internal_sku
+                        or str(detail["plan_id"]) != member.source_plan_id
+                        or int(detail["snapshot_seq"]) != member.source_snapshot_seq
+                        or int(detail["units_per_sale"]) != member.frozen_units_per_sale
+                        or int(detail["unknown_base_units"]) != 0):
+                    raise InvalidStateError("per-member occupancy does not match the frozen listing", details={"reason": "legacy_occupancy_unproven"})
+                proven_units = int(detail["confirmed_base_units"])
+                if proven_units < 0 or proven_units % member.frozen_units_per_sale:
+                    raise InvalidStateError("per-member occupancy is not a whole number of frozen sale units", details={"reason": "legacy_occupancy_unproven"})
+                effects = execute(
+                    """SELECT effect_id,effect_kind,base_units,fingerprint FROM channel_link_occupancy_effects
+                       WHERE channel_account_key=? AND listing_key=? AND member_key=? ORDER BY rowid""",
+                    (member.channel_account_key, member.listing_key, member.member_key),
+                ).fetchall()
+                proof_body = {"source": "link_ledger", "member": asdict(member), "detail": tuple(detail),
+                              "effects": [tuple(effect) for effect in effects]}
+                proof_fingerprint = hashlib.sha256(json.dumps(proof_body, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+                proof_source = "link_ledger"
+            else:
+                # Without a link-scoped ledger, only a frozen successful publish
+                # can establish the old retained amount; live remote Q is never
+                # used to fabricate or release this local amount.
+                proven_units, proof_fingerprint = _successful_publish_occupancy_proof(
+                    conn, member, member_required_units[(member.channel_account_key, member.listing_key, member.member_key)],
+                )
+                proof_source = "successful_publish"
+            proven_members.append(replace(member, proven_confirmed_base_units=proven_units,
+                                           occupancy_proof_source=proof_source,
+                                           occupancy_proof_fingerprint=proof_fingerprint))
+        members = proven_members
         unresolved = 0
         for member in members:
             unresolved += int(execute(
@@ -405,7 +519,12 @@ class SQLiteExistingListingBindingRepository:
                              package.version, package.units_per_sale, remote_fact.remote_units_per_sale,
                              remote_fact.remote_fingerprint, effective_at),
                         )
-                        confirmed = remote_fact.remote_sets * package.units_per_sale
+                        proven_units = member.proven_confirmed_base_units
+                        if (isinstance(proven_units, bool) or not isinstance(proven_units, int)
+                                or proven_units < 0 or proven_units % member.frozen_units_per_sale):
+                            raise InvalidStateError("legacy link occupancy lacks exact local proof", details={"reason": "legacy_occupancy_unproven"})
+                        retained_sets = proven_units // member.frozen_units_per_sale
+                        confirmed = max(retained_sets, remote_fact.remote_sets) * package.units_per_sale
                         conn.execute(
                             """INSERT INTO existing_listing_binding_occupancy
                                (migration_id,binding_version_id,channel_account_key,listing_key,member_key,internal_sku,
@@ -417,7 +536,9 @@ class SQLiteExistingListingBindingRepository:
                         )
                         source_key = (member.channel_account_key, member.source_internal_sku)
                         target_key = (member.channel_account_key, target_sku)
-                        old_quantity = remote_fact.remote_sets * member.frozen_units_per_sale
+                        # A lower live Q can reflect completed sales; it is not
+                        # evidence that previously confirmed occupancy was released.
+                        old_quantity = proven_units
                         affected.setdefault(source_key, [0, 0])[0] += old_quantity
                         affected.setdefault(target_key, [0, 0])[1] += confirmed
                         conn.execute(

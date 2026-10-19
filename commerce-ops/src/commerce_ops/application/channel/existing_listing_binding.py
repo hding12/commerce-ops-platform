@@ -72,6 +72,9 @@ class BindingMemberFact:
     source_plan_id: str
     source_snapshot_seq: int
     frozen_units_per_sale: int
+    proven_confirmed_base_units: int | None = None
+    occupancy_proof_source: str | None = None
+    occupancy_proof_fingerprint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,8 +174,16 @@ def build_binding_preview(request: "BindingMigrationRequest", remote_facts: tupl
         package = package_by_units.get(remote.remote_units_per_sale)
         if package is None or not 2 <= remote.remote_units_per_sale:
             raise InvalidArgumentError("remote package units lack a matching target package version", details={"reason": "package_version_mismatch"})
-        old_quantity = remote.remote_sets * member.frozen_units_per_sale
-        new_quantity = remote.remote_sets * package.units_per_sale
+        proven_units = member.proven_confirmed_base_units
+        if (isinstance(proven_units, bool) or not isinstance(proven_units, int) or proven_units < 0
+                or proven_units % member.frozen_units_per_sale != 0
+                or member.occupancy_proof_source not in {"link_ledger", "successful_publish"}
+                or not isinstance(member.occupancy_proof_fingerprint, str)
+                or not _FINGERPRINT.fullmatch(member.occupancy_proof_fingerprint)):
+            raise InvalidArgumentError("legacy link occupancy lacks exact local proof", details={"reason": "legacy_occupancy_unproven"})
+        old_quantity = proven_units
+        retained_sets = proven_units // member.frozen_units_per_sale
+        new_quantity = max(retained_sets, remote.remote_sets) * package.units_per_sale
         key = (member.channel_account_key, member.source_internal_sku)
         old_by_account_sku[key] = old_by_account_sku.get(key, 0) + old_quantity
         target_key = (member.channel_account_key, target_sku)
