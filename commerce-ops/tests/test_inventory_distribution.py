@@ -150,6 +150,200 @@ def test_inventory_source_projects_bound_links_to_target_sku_and_preserves_remot
     assert source.list_links("source-product", "source-sku") == ()
 
 
+def test_bound_distribution_effects_keep_binding_occupancy_equal_to_aggregate(tmp_path):
+    """Exercise migration, reserve, and settle with the production SQLite helpers."""
+    from datetime import timedelta
+    from test_existing_listing_binding import _AllowWrite, _binding_test_env, _remote_reader, _request
+    from commerce_ops.application.audit import AuditEvent, AuditResult
+    from commerce_ops.application.inventory.allocation import ChannelAllocation
+    from commerce_ops.application.inventory.distribution import _allocation_fingerprint
+    from commerce_ops.infrastructure.sqlite.existing_listing_binding import (
+        SQLiteExistingListingBindingRepository, get_effective_link_occupancy,
+    )
+    from commerce_ops.infrastructure.sqlite.allocation_repository import _read_strict_balance
+
+    db, *_ = _binding_test_env(tmp_path)
+    operation_at = datetime.now(timezone.utc)
+    binding_repo = SQLiteExistingListingBindingRepository(db, remote_facts=_remote_reader)
+    request = _request()
+    preview = binding_repo.preview(request=request)
+    binding_result = binding_repo.confirm(
+        context=ExecutionContext("alice", Source.CLI, frozenset({Capability.ADMIN}),
+                                 idempotency_key="binding-inventory-confirm"),
+        request=request, expected_fingerprint=preview.expected_fingerprint,
+        write_gate=_AllowWrite(), migration_id="binding-inventory-migration",
+        idempotency_key="binding-inventory-confirm",
+        clock=lambda: operation_at - timedelta(seconds=1),
+    )
+    effective_at = datetime.fromisoformat(binding_result["effective_at"])
+    binding = binding_repo.resolve_member("ml-main-01", "listing-source", "member-source", as_of=effective_at)
+    assert binding is not None
+    assert (binding.target_internal_sku, binding.target_packaging_id,
+            binding.source_plan_id, binding.source_snapshot_seq,
+            binding.target_units_per_sale) == ("sku-3", "pkg-5", "plan-source", 1, 5)
+
+    def audit(event_id, source=Source.CLI, actor="alice", triggered_by=None):
+        return AuditEvent(event_id, actor, source, "inventory.distribution.test", "inventory.distribution",
+                          "distribution-binding-test", AuditResult.SUCCESS, triggered_by=triggered_by,
+                          occurred_at=operation_at,
+                          change_summary={"synthetic": True})
+
+    conn = db.connect()
+    try:
+        balance = _read_strict_balance(conn, "sku-3")
+        assert balance is not None
+        rows = conn.execute(
+            "SELECT channel_account_key,confirmed_quantity,unknown_exposure_quantity "
+            "FROM channel_allocations WHERE internal_sku='sku-3' ORDER BY channel_account_key"
+        ).fetchall()
+        allocations = tuple(ChannelAllocation("sku-3", str(row[0]), int(row[1]), int(row[2])) for row in rows)
+        fingerprint = _allocation_fingerprint(allocations)
+        legacy = conn.execute(
+            "SELECT internal_sku,confirmed_base_units,unknown_base_units FROM channel_link_occupancy "
+            "WHERE channel_account_key='ml-main-01' AND listing_key='listing-source' AND member_key='member-source'"
+        ).fetchone()
+        assert legacy is None or (legacy[0], legacy[1], legacy[2]) == ("sku-1", 0, 0)
+        before = get_effective_link_occupancy(conn, "ml-main-01", "listing-source", "member-source", as_of=effective_at)
+        assert before is not None
+        assert (before["internal_sku"], before["confirmed_base_units"], before["unknown_base_units"]) == ("sku-3", 5, 0)
+        assert (before["binding_version_id"], before["packaging_id"], before["plan_id"],
+                before["snapshot_seq"], before["units_per_sale"]) == (
+                    binding.binding_version_id, "pkg-5", "plan-source", 1, 5,
+                )
+    finally:
+        conn.close()
+
+    link = DistributionLink(
+        "sku-3", "ml-main-01", "listing-source", "MLC100001", "variation-source", "vk-sku-3",
+        1, operation_at, member_key="member-source",
+        packaging_id="pkg-5", plan_id="plan-source", snapshot_seq=1, units_per_sale=5,
+        binding_version_id=binding.binding_version_id, binding_effective_at=effective_at,
+    )
+    step = DistributionStep(0, link, target_quantity=2, quantity_delta=5)
+    item = DistributionItem("sku-3", DistributionStatus.PREVIEW, (step,))
+    plan = InventoryDistribution(
+        "distribution-binding-test", "operation-binding-test", "pkey-2", "alice", "binding-dist-key",
+        "synthetic binding occupancy test", operation_at,
+        DistributionStatus.PREVIEW, {"sku-3": balance.revision}, {"sku-3": fingerprint},
+        {"sku-3": allocations}, (item,),
+    )
+    store = SQLiteInventoryDistributionStore(db)
+    store.create(plan, audit("binding-dist-create"))
+    store.confirm(plan, expected_status=DistributionStatus.PREVIEW, actor_id="alice",
+                  idempotency_key="binding-dist-confirm", event=audit("binding-dist-confirm-event"))
+    claim = store.claim_next(event_factory=lambda *_: audit("binding-dist-reserve", Source.WORKER,
+                                                           "system:inventory_distribution", "alice"))
+    assert claim is not None
+    running_plan, running_item, running_step = claim
+    conn = db.connect()
+    try:
+        reserved = get_effective_link_occupancy(conn, "ml-main-01", "listing-source", "member-source", as_of=effective_at)
+        aggregate = conn.execute(
+            "SELECT confirmed_quantity,unknown_exposure_quantity FROM channel_allocations "
+            "WHERE internal_sku='sku-3' AND channel_account_key='ml-main-01'"
+        ).fetchone()
+        assert reserved is not None
+        assert (reserved["confirmed_base_units"], reserved["unknown_base_units"]) == (5, 5)
+        assert tuple(aggregate) == (8, 5)
+    finally:
+        conn.close()
+
+    store.settle_step(
+        running_plan, running_item, running_step, ChannelAllocation("sku-3", "ml-main-01", 13, 0),
+        expected_balance_revision=balance.revision, outcome="succeeded", reason=None,
+        event=audit("binding-dist-settle", Source.WORKER, "system:inventory_distribution", "alice"),
+    )
+    conn = db.connect()
+    try:
+        settled = get_effective_link_occupancy(conn, "ml-main-01", "listing-source", "member-source", as_of=effective_at)
+        aggregate = conn.execute(
+            "SELECT confirmed_quantity,unknown_exposure_quantity FROM channel_allocations "
+            "WHERE internal_sku='sku-3' AND channel_account_key='ml-main-01'"
+        ).fetchone()
+        unrelated_target_link = conn.execute(
+            "SELECT confirmed_base_units,unknown_base_units FROM existing_listing_binding_occupancy "
+            "WHERE listing_key='listing-target' AND member_key='member-target'"
+        ).fetchone()
+        assert settled is not None
+        assert (settled["confirmed_base_units"], settled["unknown_base_units"]) == (10, 0)
+        assert tuple(aggregate) == (13, 0)
+        assert tuple(unrelated_target_link) == (3, 0)
+        assert settled["confirmed_base_units"] + unrelated_target_link[0] == aggregate[0]
+        if legacy is not None:
+            unchanged = conn.execute(
+                "SELECT internal_sku,confirmed_base_units,unknown_base_units FROM channel_link_occupancy "
+                "WHERE channel_account_key='ml-main-01' AND listing_key='listing-source' AND member_key='member-source'"
+            ).fetchone()
+            assert tuple(unchanged) == tuple(legacy)
+        assert conn.execute(
+            "SELECT count(*) FROM existing_listing_binding_occupancy_effects WHERE binding_version_id=?",
+            (binding.binding_version_id,),
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT count(*) FROM channel_link_occupancy_effects WHERE listing_key='listing-source' AND member_key='member-source'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # A subsequent decrease must release the exact bound listing's confirmed
+    # base units while leaving the native target listing's occupancy intact.
+    decrease_link = replace(link, observed_quantity=2)
+    decrease_step = DistributionStep(0, decrease_link, target_quantity=1, quantity_delta=-5)
+    decrease_item = DistributionItem("sku-3", DistributionStatus.PREVIEW, (decrease_step,))
+    conn = db.connect()
+    try:
+        rows = conn.execute(
+            "SELECT channel_account_key,confirmed_quantity,unknown_exposure_quantity "
+            "FROM channel_allocations WHERE internal_sku='sku-3' ORDER BY channel_account_key"
+        ).fetchall()
+        allocations = tuple(ChannelAllocation("sku-3", str(row[0]), int(row[1]), int(row[2])) for row in rows)
+        fingerprint = _allocation_fingerprint(allocations)
+    finally:
+        conn.close()
+    decrease_plan = InventoryDistribution(
+        "distribution-binding-decrease", "operation-binding-decrease", "pkey-2", "alice",
+        "binding-dist-decrease-key", "synthetic binding occupancy decrease test", operation_at,
+        DistributionStatus.PREVIEW, {"sku-3": balance.revision}, {"sku-3": fingerprint},
+        {"sku-3": allocations}, (decrease_item,),
+    )
+    store.create(decrease_plan, audit("binding-dist-decrease-create"))
+    store.confirm(decrease_plan, expected_status=DistributionStatus.PREVIEW, actor_id="alice",
+                  idempotency_key="binding-dist-decrease-confirm",
+                  event=audit("binding-dist-decrease-confirm-event"))
+    decrease_claim = store.claim_next(event_factory=lambda *_: audit(
+        "binding-dist-decrease-claim", Source.WORKER, "system:inventory_distribution", "alice"))
+    assert decrease_claim is not None
+    decrease_running_plan, decrease_running_item, decrease_running_step = decrease_claim
+    store.settle_step(
+        decrease_running_plan, decrease_running_item, decrease_running_step,
+        ChannelAllocation("sku-3", "ml-main-01", 8, 0),
+        expected_balance_revision=balance.revision, outcome="succeeded", reason=None,
+        event=audit("binding-dist-decrease-settle", Source.WORKER,
+                    "system:inventory_distribution", "alice"),
+    )
+    conn = db.connect()
+    try:
+        decreased = get_effective_link_occupancy(conn, "ml-main-01", "listing-source", "member-source")
+        aggregate = conn.execute(
+            "SELECT confirmed_quantity,unknown_exposure_quantity FROM channel_allocations "
+            "WHERE internal_sku='sku-3' AND channel_account_key='ml-main-01'"
+        ).fetchone()
+        unrelated_target_link = conn.execute(
+            "SELECT confirmed_base_units FROM existing_listing_binding_occupancy "
+            "WHERE listing_key='listing-target' AND member_key='member-target'"
+        ).fetchone()
+        assert decreased is not None
+        assert (decreased["confirmed_base_units"], decreased["unknown_base_units"]) == (5, 0)
+        assert tuple(aggregate) == (8, 0)
+        assert decreased["confirmed_base_units"] + unrelated_target_link[0] == aggregate[0]
+        assert conn.execute(
+            "SELECT count(*) FROM existing_listing_binding_occupancy_effects WHERE binding_version_id=?",
+            (binding.binding_version_id,),
+        ).fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
 class AllowGate:
     def require_write_allowed(self, context, operation):
         return None
