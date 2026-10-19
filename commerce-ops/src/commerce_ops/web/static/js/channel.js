@@ -6773,7 +6773,9 @@ async function initPlanPage() {
     const familyIntro = $("paris-classification")?.querySelector(":scope > .hint");
     if (familyIntro) familyIntro.textContent = "每行都是完整的商品家族与具体类目；单击候选即可同时选择两者。";
     const familySummary = $("paris-family-summary");
-    if (familySummary) familySummary.textContent = "请在上方单击一条完整候选。";
+    if (familySummary) familySummary.textContent = state.parisClassification
+      ? `当前已选：${state.parisClassification.path || state.parisClassification.category_id}。核对后继续审核下方属性。`
+      : "请在上方单击一条完整候选。";
     const familySearchHint = $("paris-family-search-hint");
     if (familySearchHint) familySearchHint.textContent = "输入名称、家族、类目或路径片段，筛选下方完整候选。";
     if (!visible.length) {
@@ -6876,8 +6878,9 @@ async function initPlanPage() {
     const variantAttributes = $("paris-variant-attributes");
     if (variantAttributes) variantAttributes.hidden = !paris || !state.parisClassification;
     if (familySearchLabel) familySearchLabel.textContent = paris ? "官方商品家族关键词" : "商品关键词";
-    if (searchHint) searchHint.textContent = paris
-      ? "搜索结果是官方商品家族。选择家族后，再选择其下官方标记为可发布的具体类目。"
+    if (searchHint) searchHint.textContent = recoveryPicker
+      ? "下方每行包含完整家族与类目，一次选择即可；曾被拒绝的候选会标注原因。"
+      : paris ? "搜索结果是官方商品家族。选择家族后，再选择其下官方标记为可发布的具体类目。"
       : "可修改关键词。搜索建议与类目推荐仅供参考，确认后才应用正式类目；不参与标题、描述等发布内容。";
     if (searchButton) searchButton.textContent = paris ? "搜索商品家族" : "搜索官方候选";
     if (recommendationButton) recommendationButton.textContent = paris ? "推荐 Paris 家族与类目" : "分析推荐类目";
