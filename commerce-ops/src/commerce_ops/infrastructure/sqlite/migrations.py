@@ -4015,6 +4015,7 @@ class SchemaMigration:
 
 
 from .ads_analytics_migration import ADS_ANALYTICS_MIGRATION
+from .packaging_binding_migration import PACKAGING_BINDING_MIGRATION
 
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
@@ -4520,6 +4521,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
             BEGIN SELECT RAISE(ABORT, 'publish recovery links are retained'); END""",
         ),
     ),
+    SchemaMigration(version=52, name="create-existing-listing-packaging-bindings", statements=PACKAGING_BINDING_MIGRATION),
 )
 
 
