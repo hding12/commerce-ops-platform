@@ -225,7 +225,7 @@ PLAN_ML_DRAFT = "pln-ml-draft"         # 供向导恢复 / 确认演示
 PLAN_NEGRA_DRAFT = "pln-ml-negra-draft"  # 供「库存不足」checks_failed 演示
 PLAN_PARIS_OK = "pln-paris-ok"
 PLAN_PARIS_DRAFT = "pln-paris-draft"
-PLAN_PARIS_RECOVERY = "pln-paris-recovery"
+PLAN_PARIS_RECOVERY = "pln-paris-recovery-v2"
 PLAN_PARIS_RECOVERY_QUEUED = "pln-paris-recovery-queued"
 
 HERO_ML_1 = "hero-ml-0001"
@@ -410,6 +410,26 @@ class FakeMarketplaceAdapter:
                 "attributes": [],
                 "retrieved_at": t(3600).isoformat(),
             })
+        if self.channel is Channel.PARIS:
+            # Paris schema fixture models product-level fields separately from
+            # variation dimensions. The source plan must be a valid recoverable
+            # listing, including its official description-text mapping.
+            return ChannelResult({
+                "category_id": category_id,
+                "attributes": [
+                    {"attribute_id": "BRAND", "name": "Marca", "required": True,
+                     "conditional_required": False, "allow_variations": False,
+                     "value_type": "string", "allow_custom_value": True, "domain": None},
+                    {"attribute_id": "MODEL", "name": "Modelo", "required": True,
+                     "conditional_required": False, "allow_variations": False,
+                     "value_type": "string", "allow_custom_value": True, "domain": None},
+                    {"attribute_id": "DESCRIPTION_LONG", "name": "Descripción larga",
+                     "required": False, "conditional_required": False,
+                     "allow_variations": False, "value_type": "text",
+                     "allow_custom_value": True, "domain": None},
+                ],
+                "retrieved_at": t(3600).isoformat(),
+            })
         return ChannelResult({
             "category_id": category_id,
             "attributes": [
@@ -531,7 +551,31 @@ class FakeMarketplaceAdapter:
         if self.channel is not Channel.PARIS or family_id != CATEGORY_PARIS:
             raise FakeChannelFailure(kind="listing", code="family_not_found",
                                      message="the requested synthetic family does not exist")
-        return ChannelResult({"category_id": family_id, "attributes": [], "retrieved_at": t(3600).isoformat()})
+        return ChannelResult({
+            "category_id": family_id,
+            "attributes": [
+                {"attribute_id": "COLOR", "name": "Color", "required": True,
+                 "conditional_required": False, "allow_variations": True,
+                 "value_type": "enum", "allow_custom_value": False,
+                 "domain": ["COLOR_RED", "COLOR_BLUE", "COLOR_BLACK"],
+                 "value_labels": [
+                     {"value_id": "COLOR_RED", "label": "Rojo"},
+                     {"value_id": "COLOR_BLUE", "label": "Azul"},
+                     {"value_id": "COLOR_BLACK", "label": "Negro"},
+                 ]},
+                {"attribute_id": "SIZE", "name": "Talla", "required": True,
+                 "conditional_required": False, "allow_variations": True,
+                 "value_type": "enum", "allow_custom_value": False,
+                 "domain": ["SIZE_S", "SIZE_M", "SIZE_L", "SIZE_XL"],
+                 "value_labels": [
+                     {"value_id": "SIZE_S", "label": "S"},
+                     {"value_id": "SIZE_M", "label": "M"},
+                     {"value_id": "SIZE_L", "label": "L"},
+                     {"value_id": "SIZE_XL", "label": "XL"},
+                 ]},
+            ],
+            "retrieved_at": t(3600).isoformat(),
+        })
 
     def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ChannelResult:
         self.calls.append("get_pricing_options")
@@ -1814,7 +1858,14 @@ class ChannelFixtureComposition:
                 category_id=CATEGORY_PARIS,
                 title="Calzas rojas para recuperación",
                 description="Contenido original retenido para revisar la recuperación.",
-                attributes={"COLOR": "rojo", "MARCA": "Sporty"},
+                attributes={"BRAND": "Sporty", "MODEL": "CR-2026"},
+                variation_attributes={
+                    SKU_STD: {"COLOR": "COLOR_RED", "SIZE": "SIZE_M"},
+                    SKU_ROJ: {"COLOR": "COLOR_RED", "SIZE": "SIZE_L"},
+                    SKU_RECOVERY: {"COLOR": "COLOR_RED", "SIZE": "SIZE_S"},
+                    SKU_RECOVERY_QUEUED: {"COLOR": "COLOR_RED", "SIZE": "SIZE_XL"},
+                },
+                paris_description_attribute_id="DESCRIPTION_LONG",
                 paris_classification=ParisClassification(
                     family_id=CATEGORY_PARIS, category_id=CATEGORY_PARIS,
                 ),
