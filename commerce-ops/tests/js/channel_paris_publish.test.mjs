@@ -60,11 +60,13 @@ test("recovery changes retain only schema-compatible Paris product and variant v
     { attribute_id: "shared", value_type: "enum", domain: ["A", "B"] },
     { attribute_id: "changed-type", value_type: "text", domain: null },
     { attribute_id: "description", value_type: "text", domain: null },
+    { attribute_id: "manual-text", value_type: "text", domain: null },
   ];
   const nextProduct = [
     { attribute_id: "shared", value_type: "enum", domain: ["A"] },
     { attribute_id: "changed-type", value_type: "enum", domain: ["A"] },
     { attribute_id: "description", value_type: "text", domain: null },
+    { attribute_id: "manual-text", value_type: "text", domain: null },
     { attribute_id: "new-required", value_type: "text", domain: null, required: true },
   ];
   const result = migrateParisRecoveryAttributes({
@@ -72,21 +74,29 @@ test("recovery changes retain only schema-compatible Paris product and variant v
     previousVariantSchema: [{ attribute_id: "size", value_type: "enum", domain: ["S", "M"], allow_variations: true }],
     productSchema: nextProduct,
     variantSchema: [{ attribute_id: "size", value_type: "enum", domain: ["S"], allow_variations: true }],
-    attributes: { shared: "A", "changed-type": "prior text", description: "long copy" },
-    attributeSources: { shared: "manual", "changed-type": "manual", description: "manual" },
+    attributes: { shared: "A", "changed-type": "prior text", description: "long copy", "manual-text": "User entered value" },
+    attributeSources: { shared: "manual", "changed-type": "manual", description: "manual", "manual-text": "manual" },
     variationAttributes: { sku1: { size: "S" }, sku2: { size: "M" } },
     variationAttributeSources: { sku1: { size: "manual" }, sku2: { size: "manual" } },
     variationDims: ["size", "removed-dimension"],
     descriptionAttributeId: "description",
   });
-  assert.deepEqual(result.attributes, { shared: "A", description: "long copy" });
-  assert.deepEqual(result.attributeSources, { shared: "manual", description: "manual" });
+  assert.deepEqual(result.attributes, { shared: "A", description: "long copy", "manual-text": "User entered value" });
+  assert.deepEqual(result.attributeSources, { shared: "manual", description: "manual", "manual-text": "manual" });
   assert.deepEqual(result.variationAttributes, { sku1: { size: "S" } });
   assert.deepEqual(result.variationAttributeSources, { sku1: { size: "manual" } });
   assert.deepEqual(result.variationDims, ["size"]);
   assert.equal(result.descriptionAttributeId, "description");
   assert.ok(nextProduct.some((item) => item.required && !result.attributes[item.attribute_id]),
     "new required values remain blank for review");
+
+  const selectStart = source.indexOf("  async function selectParisFamily(candidate) {");
+  const selectEnd = source.indexOf("\n  function focusParisCategoryAssistance()", selectStart);
+  const selectParisFamily = source.slice(selectStart, selectEnd);
+  assert.match(selectParisFamily, /attributes: previousAttributes,\s*attributeSources: previousAttributeSources/);
+  assert.match(selectParisFamily, /variationAttributes: previousVariationAttributes,\s*variationAttributeSources: previousVariationAttributeSources/);
+  assert.match(selectParisFamily, /variationDims: previousVariationDims/);
+  assert.match(selectParisFamily, /migrateParisRecoveryAttributes\(\{\s*\.\.\.migration/);
 });
 
 test("Paris model color can replace product prefill by official schema identity while manual and enum rules remain", async () => {
@@ -559,6 +569,9 @@ test("Paris recovery hydrates before showing the wizard and resumes on complete 
   assert.match(source, /候选已包含完整家族与具体类目；选择一行即可同时应用两者。/);
   assert.match(source, /paris-family-options.*scrollIntoView/);
   assert.match(source, /leafGroup\.hidden = recoveryPicker/);
+  assert.match(source, /row\.family_id, row\.family_name, row\.category_id, row\.category_name, row\.official_path/);
+  assert.match(source, /replace\(\/\^推荐理由/);
+  assert.match(source, /category_invalid: "平台判定该类目无效或不可用"/);
   assert.match(template, /id="plan-hydration-status"[^>]*aria-live="polite"/);
 });
 

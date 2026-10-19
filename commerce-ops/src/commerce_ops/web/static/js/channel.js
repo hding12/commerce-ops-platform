@@ -6581,6 +6581,7 @@ async function initPlanPage() {
       const previousAttributeSources = state.attributeSources;
       const previousVariationAttributes = state.variationAttributes;
       const previousVariationAttributeSources = state.variationAttributeSources;
+      const previousVariationDims = [...state.variationDims];
       const previousDescriptionAttributeId = state.parisDescriptionAttributeId;
       state.variationDims = [];
       state.parisVariantSelectionInitialized = false;
@@ -6593,9 +6594,12 @@ async function initPlanPage() {
       state.autoAttributes = new Set();
       state.parisDescriptionAttributeId = previousDescriptionAttributeId;
       state._parisRecoveryAttributeMigration = {
-        previousProductSchema, previousVariantSchema, previousAttributes,
-        previousAttributeSources, previousVariationAttributes, previousVariationAttributeSources,
-        previousDescriptionAttributeId,
+        previousProductSchema, previousVariantSchema,
+        attributes: previousAttributes, attributeSources: previousAttributeSources,
+        variationAttributes: previousVariationAttributes,
+        variationAttributeSources: previousVariationAttributeSources,
+        variationDims: previousVariationDims,
+        descriptionAttributeId: previousDescriptionAttributeId,
       };
     }
     paintParisCategories();
@@ -6612,7 +6616,6 @@ async function initPlanPage() {
       const migration = state._parisRecoveryAttributeMigration;
       const result = migrateParisRecoveryAttributes({
         ...migration, productSchema: state.parisProductSchema, variantSchema: state.parisVariantSchema,
-        variationDims: state.variationDims, descriptionAttributeId: migration.previousDescriptionAttributeId,
       });
       state.attributes = result.attributes;
       state.attributeSources = result.attributeSources;
@@ -6738,9 +6741,25 @@ async function initPlanPage() {
     syncCategorySearchControls();
   }
 
-  function paintParisRecoveryCategoryOptions(host, candidates, searchedAt, recommendedCategoryId) {
+  function categoryRejectionReasonZh(reason) {
+    const labels = {
+      category_invalid: "平台判定该类目无效或不可用",
+      category_not_found: "平台未找到该类目",
+      invalid_category: "平台拒绝该类目",
+      category_validation_failed: "类目校验未通过",
+      family_invalid: "平台判定该商品家族无效",
+      family_not_found: "平台未找到该商品家族",
+      invalid_family: "平台拒绝该商品家族",
+      family_validation_failed: "商品家族校验未通过",
+      category_family_unavailable: "该类目不适用于此商品家族",
+    };
+    return labels[reason] || "平台返回明确的类目或家族校验拒绝";
+  }
+
+  function paintParisRecoveryCategoryOptions(host, candidates, searchedAt = "", recommendedCategoryId = "") {
     const history = Array.isArray(recoveryPreview.data?.category_rejection_history)
       ? recoveryPreview.data.category_rejection_history : [];
+    const search = ($("paris-family-search")?.value || "").trim().toLocaleLowerCase();
     const valid = candidates.filter((row) => row && isOpaqueToken(row.family_id)
       && isOpaqueToken(row.category_id) && typeof row.official_path === "string" && row.official_path.trim());
     if (!valid.length) {
@@ -6748,18 +6767,34 @@ async function initPlanPage() {
         text: "当前没有完整的家族与叶子类目候选；可重试推荐或展开下方手动查询。" }));
       return;
     }
+    const visible = search ? valid.filter((row) => [
+      row.family_id, row.family_name, row.category_id, row.category_name, row.official_path,
+    ].some((value) => typeof value === "string" && value.toLocaleLowerCase().includes(search))) : valid;
+    const familyIntro = $("paris-classification")?.querySelector(":scope > .hint");
+    if (familyIntro) familyIntro.textContent = "每行都是完整的商品家族与具体类目；单击候选即可同时选择两者。";
+    const familySummary = $("paris-family-summary");
+    if (familySummary) familySummary.textContent = "请在上方单击一条完整候选。";
+    const familySearchHint = $("paris-family-search-hint");
+    if (familySearchHint) familySearchHint.textContent = "输入名称、家族、类目或路径片段，筛选下方完整候选。";
+    if (!visible.length) {
+      host.append(el("p", { class: "state-line muted", role: "status", text: "没有匹配的完整家族与类目候选，请修改搜索词。" }));
+      return;
+    }
     host.append(el("p", { class: "hint muted", role: "status", text:
-      `${searchedAt ? `官方候选读取时间 ${formatDateTime(searchedAt)}。` : "候选来自当前官方类目目录。"}站点资格未按每个候选预读；选择后将读取所选类目的资格。` }));
+      (search ? "筛选后显示 " + visible.length + " / " + valid.length + " 条。" : "")
+      + (searchedAt ? "官方候选读取时间 " + formatDateTime(searchedAt) + "。" : "候选来自当前官方类目目录。")
+      + "站点资格未按每个候选预读；选择后将读取所选类目的资格。" }));
     if (state.parisRecoveryRecommendationReason) {
+      const reason = state.parisRecoveryRecommendationReason.replace(/^推荐理由\s*[:：]\s*/, "");
       host.append(el("p", { class: "category-recommendation-reason", text:
-        `推荐理由：${state.parisRecoveryRecommendationReason}` }));
+        "推荐理由：" + reason }));
     }
     const hasRejection = (candidate) => history.some((item) => item.channel_account_key === state.targetAccountKey
       && item.product_key === state.targetProductKey && item.family_id === candidate.family_id
       && item.category_id === candidate.category_id);
-    valid.sort((left, right) => Number(hasRejection(left)) - Number(hasRejection(right))
+    visible.sort((left, right) => Number(hasRejection(left)) - Number(hasRejection(right))
       || Number(right.category_id === recommendedCategoryId) - Number(left.category_id === recommendedCategoryId));
-    for (const candidate of valid) {
+    for (const candidate of visible) {
       const recommended = candidate.category_id === recommendedCategoryId;
       const selected = state.category?.category_id === candidate.family_id
         && state.parisClassification?.category_id === candidate.category_id;
@@ -6782,7 +6817,8 @@ async function initPlanPage() {
       if (rejected.length) {
         const mostRecent = rejected.at(-1);
         identity.append(el("span", { class: "paris-recovery-rejection", text:
-          `此账号此商品曾因类目被拒 ${rejected.length} 次；最近 ${formatDateTime(mostRecent.occurred_at)}：${mostRecent.reason || "类目校验拒绝"}` }));
+          "此账号此商品曾因类目被拒 " + rejected.length + " 次；最近 "
+          + formatDateTime(mostRecent.occurred_at) + "：" + categoryRejectionReasonZh(mostRecent.reason) }));
       }
       const select = button(selected ? "当前选择" : "选择家族与具体类目", selected ? "button button-ghost" : "button button-primary", async () => {
         if (state.categorySearchBusy || state.categoryRecommendationBusy) return;

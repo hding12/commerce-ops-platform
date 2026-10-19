@@ -456,10 +456,16 @@ def test_paris_recovery_fixture_has_distinct_full_category_choices() -> None:
                 },
                 headers=write_headers(app, "dana", idempotency="paris-recovery-category-fixture"),
             )
+            attribute_response = client.get(
+                f"/api/v1/channel/categories/{fixture.CATEGORY_PARIS_ALT_FAMILY}/attributes"
+                f"?channel_account_key={fixture.ACCOUNT_PARIS}",
+            )
         assert response.status_code == 200, response.text
         recommendation = response.json()["data"]["recommendation"]
         assert recommendation["recommended_family_id"] == fixture.CATEGORY_PARIS_ALT_FAMILY
         assert recommendation["recommended_category_id"] == fixture.CATEGORY_PARIS_ALT_LEAF
+        assert attribute_response.status_code == 200, attribute_response.text
+        assert {row["attribute_id"] for row in attribute_response.json()["data"]["attributes"]} >= {"BRAND", "MODEL"}
 
 
 def test_size_grids_api_allows_viewer_and_returns_real_rows() -> None:

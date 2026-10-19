@@ -347,6 +347,7 @@ _OFFICIAL_CATEGORIES: dict[Channel, dict[str, str]] = {
     Channel.PARIS: {
         CATEGORY_PARIS: "Calzas y Leggings",
         CATEGORY_PARIS_RECOVERY: "Leggings deportivos",
+        CATEGORY_PARIS_ALT_FAMILY: "Leggings de invierno",
         CATEGORY_PARIS_ALT_LEAF: "Leggings térmicos",
     },
 }
