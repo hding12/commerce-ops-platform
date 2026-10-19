@@ -2323,3 +2323,128 @@ def test_paris_publish_recovery_unknown_requires_admin_dual_attestation(database
         {"expected_source_fingerprint": fingerprint, "manual_not_found": True,
          "duplicate_risk_acknowledged": True, "reason": "verified absence and accepted duplicate risk"},
     )["unknown_submission_ids"] == (unknown.submission_id,)
+
+
+def test_paris_publish_recovery_source_attempt_drift_keeps_child_draft_without_writes(database) -> None:
+    from dataclasses import replace
+
+    from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
+    from commerce_ops.application.channel.payload import ComposedPlanPayloads
+
+    class RecoveryWriteGate(_AllowChannelWrites):
+        def require_write_allowed_in_transaction(self, context, operation, conn):
+            assert operation == "channel.publish"
+            assert conn.in_transaction
+
+    store = SQLiteChannelStore(database)
+    account_key = "paris-source-drift-recovery"
+    SQLiteChannelAccountRepository(database).create(
+        make_account(channel=Channel.PARIS, key=account_key)
+    )
+    source_id = "paris-source-drift-recovery-test"
+    content = make_content(
+        category_id="source-category",
+        paris_classification=ParisClassification("source-category", "source-category"),
+        paris_pricing=ParisPricing("store-price-1", "price-type-1"),
+    )
+    source = validated_plan(
+        plan_id=source_id, channel=Channel.PARIS, channel_account_key=account_key,
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS, content=content,
+        adapter_version="paris.adapter.v1", rules_version="rules.v3",
+        schema_version="paris.publish.v2",
+    )
+    store.save_plan(source)
+    source = source.confirm(
+        make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        by="alice", at=t(5),
+    )
+    store.save_plan(source, expected_status=ListingPlanStatus.DRAFT)
+    from commerce_ops.application.channel.services import _derive_listing_keys
+    listing_key = _derive_listing_keys(source)[0][0]
+    store.save_listing(make_listing(
+        listing_key=listing_key, plan_id=source_id, channel=Channel.PARIS,
+        channel_account_key=account_key,
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(ListingMember(
+            member_key=f"m-{listing_key}-SKU-1", product_key="pkey-1",
+            variant_key="var-SKU-1", internal_sku="SKU-1",
+        ),),
+    ))
+    original = make_submission(
+        submission_id="sub-paris-source-drift-original", listing_key=listing_key,
+        plan_id=source_id, channel=Channel.PARIS, channel_account_key=account_key,
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        status=SubmissionStatus.FAILED, queued_at=t(20), sending_started_at=t(39),
+        attempts=(make_send_attempt("sub-paris-source-drift-original", outcome="failed"),),
+    )
+    store.save_submission(original)
+    publisher = _command_context(actor="publisher", role=Role.PUBLISHER, key="source-drift-recovery")
+    gate = RecoveryWriteGate()
+    recovery = ParisPublishRecoveryService(store=store, write_gate=gate)
+    prepared = recovery.create_draft(
+        publisher, source_id, [original.submission_id], plan_id="paris-source-drift-child",
+        idempotency_key=publisher.idempotency_key, at=t(40),
+    )
+    child = prepared["plan"]
+    child = replace(
+        child,
+        content=replace(
+            child.content, category_id="correct-category",
+            paris_classification=ParisClassification("correct-category", "correct-category"),
+        ),
+        validation=source.validation,
+        updated_at=t(41),
+    )
+    store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
+    fingerprint = prepared["recovery"]["source_fingerprint"]
+
+    # A newer source attempt lands after the preview/draft. The old fingerprint
+    # must block confirmation before any child listing, submission, job, or
+    # inventory occupancy is written.
+    later = make_submission(
+        submission_id="sub-paris-source-drift-later", listing_key=listing_key,
+        plan_id=source_id, channel=Channel.PARIS, channel_account_key=account_key,
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        status=SubmissionStatus.FAILED, queued_at=t(50), sending_started_at=t(59),
+        created_at=t(50), attempts=(make_send_attempt(
+            "sub-paris-source-drift-later", outcome="failed", sec=60,
+        ),),
+    )
+    store.save_submission(later)
+    conn = database.connect()
+    try:
+        jobs_before = int(conn.execute("SELECT COUNT(*) FROM channel_jobs").fetchone()[0])
+        occupancy_before = tuple(
+            int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for table in ("channel_allocations", "fixed_bundle_channel_occupancy",
+                          "fixed_bundle_channel_occupancy_effects")
+        )
+    finally:
+        conn.close()
+    commands = ChannelCommandService(store=store, write_gate=gate)
+    with pytest.raises(ConflictError):
+        commands.confirm_plan(
+            publisher, plan_id=child.plan_id,
+            payloads=ComposedPlanPayloads.single({
+                "category_id": "correct-category", "price_clp": 10990,
+            }),
+            recovery_confirmation={"expected_source_fingerprint": fingerprint}, at=t(61),
+        )
+    assert store.get_plan(child.plan_id).status is ListingPlanStatus.DRAFT
+    assert store.get_publish_recovery(child.plan_id)["confirmed_at"] is None
+    assert store.list_submissions_for_plan(child.plan_id) == ()
+    assert store.list_jobs_for_submission("sub-paris-source-drift-child") == ()
+    child_listing_key = _derive_listing_keys(child)[0][0]
+    assert store.get_listing(account_key, child_listing_key) is None
+    conn = database.connect()
+    try:
+        jobs_after = int(conn.execute("SELECT COUNT(*) FROM channel_jobs").fetchone()[0])
+        occupancy_after = tuple(
+            int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for table in ("channel_allocations", "fixed_bundle_channel_occupancy",
+                          "fixed_bundle_channel_occupancy_effects")
+        )
+    finally:
+        conn.close()
+    assert jobs_after == jobs_before
+    assert occupancy_after == occupancy_before
