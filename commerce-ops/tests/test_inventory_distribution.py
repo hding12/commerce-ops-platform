@@ -202,7 +202,7 @@ def test_bound_distribution_effects_keep_binding_occupancy_equal_to_aggregate(tm
             "SELECT internal_sku,confirmed_base_units,unknown_base_units FROM channel_link_occupancy "
             "WHERE channel_account_key='ml-main-01' AND listing_key='listing-source' AND member_key='member-source'"
         ).fetchone()
-        assert legacy is None or (legacy[0], legacy[1], legacy[2]) == ("sku-1", 0, 0)
+        assert legacy is not None and (legacy[0], legacy[1], legacy[2]) == ("sku-1", 1, 0)
         before = get_effective_link_occupancy(conn, "ml-main-01", "listing-source", "member-source", as_of=effective_at)
         assert before is not None
         assert (before["internal_sku"], before["confirmed_base_units"], before["unknown_base_units"]) == ("sku-3", 5, 0)

@@ -378,6 +378,17 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
                 "INSERT INTO channel_allocations(internal_sku,channel_account_key,confirmed_quantity,unknown_exposure_quantity,writer_type,writer_id,writer_state) "
                 "VALUES('SKU-2','acct-1',1,0,'change','target-occ','confirmed')",
             )
+            # Exact per-listing retained occupancy proves how the aggregate is split.
+            for listing, member, sku, plan in (
+                ("listing-key-1", "member-1", "SKU-1", "plan-1"),
+                ("listing-key-2", "member-1", "SKU-1", "plan-2"),
+                ("listing-target", "member-target", "SKU-2", "plan-target"),
+            ):
+                conn.execute(
+                    "INSERT INTO channel_link_occupancy(channel_account_key,listing_key,member_key,internal_sku,packaging_id,plan_id,snapshot_seq,units_per_sale,confirmed_base_units,unknown_base_units,updated_at) "
+                    "VALUES('acct-1',?,?,?,NULL,?,1,1,1,0,?)",
+                    (listing, member, sku, plan, stamp),
+                )
             for package_id, units in (("target-pack-3", 3), ("target-pack-5", 5)):
                 conn.execute(
                     "INSERT INTO sales_packaging_identities(packaging_id,product_key,units_per_sale,current_version,created_at,updated_at) "
