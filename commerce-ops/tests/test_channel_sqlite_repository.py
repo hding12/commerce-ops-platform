@@ -2239,3 +2239,87 @@ def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(da
             source_id, [failed.submission_id], plan_id="paris-recovery-child-2",
             idempotency_key="new-recovery-attempt", at=t(13),
         )
+
+
+def test_paris_publish_recovery_unknown_requires_admin_dual_attestation(database) -> None:
+    from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
+    from commerce_ops.application.contracts.errors import PermissionDeniedError
+
+    class RecoveryWriteGate(_AllowChannelWrites):
+        def require_write_allowed_in_transaction(self, context, operation, conn):
+            assert operation == "channel.publish"
+            assert conn.in_transaction
+
+    store = SQLiteChannelStore(database)
+    SQLiteChannelAccountRepository(database).create(
+        make_account(channel=Channel.PARIS, key="paris-unknown-recovery")
+    )
+    source_id = "paris-source-unknown-recovery-test"
+    source = validated_plan(
+        plan_id=source_id, channel=Channel.PARIS, channel_account_key="paris-unknown-recovery",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        content=make_content(
+            category_id="source-category",
+            paris_classification=ParisClassification("source-category", "source-category"),
+            paris_pricing=ParisPricing("store-price-1", "price-type-1"),
+        ), adapter_version="paris.adapter.v1", rules_version="rules.v3",
+        schema_version="paris.publish.v2",
+    )
+    store.save_plan(source)
+    source = source.confirm(
+        make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        by="alice", at=t(5),
+    )
+    store.save_plan(source, expected_status=ListingPlanStatus.DRAFT)
+    from commerce_ops.application.channel.services import _derive_listing_keys
+    listing_key = _derive_listing_keys(source)[0][0]
+    store.save_listing(make_listing(
+        listing_key=listing_key, plan_id=source_id, channel=Channel.PARIS,
+        channel_account_key="paris-unknown-recovery",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(ListingMember(
+            member_key=f"m-{listing_key}-SKU-1", product_key="pkey-1",
+            variant_key="var-SKU-1", internal_sku="SKU-1",
+        ),),
+    ))
+    unknown = make_submission(
+        submission_id="sub-paris-unknown", listing_key=listing_key, plan_id=source_id,
+        channel=Channel.PARIS, channel_account_key="paris-unknown-recovery",
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        status=SubmissionStatus.UNKNOWN, queued_at=t(20), sending_started_at=t(39),
+        attempts=(make_send_attempt("sub-paris-unknown", outcome="unknown"),),
+    )
+    store.save_submission(unknown)
+    recovery = ParisPublishRecoveryService(store=store, write_gate=RecoveryWriteGate())
+    publisher = _command_context(actor="publisher", role=Role.PUBLISHER, key="unknown-recovery-request")
+    assert recovery.list_units(publisher, source_id)["units"][0]["unknown"] is True
+    prepared = recovery.create_draft(
+        publisher, source_id, [unknown.submission_id], plan_id="paris-unknown-child",
+        idempotency_key=publisher.idempotency_key, at=t(40),
+    )
+    preview = recovery.preview(publisher, prepared["plan"].plan_id)
+    assert preview["attestation_required"] is True
+    assert preview["unknown_submission_ids"] == [unknown.submission_id]
+    fingerprint = preview["source_fingerprint"]
+    for role, confirmation in (
+        (Role.PUBLISHER, {"expected_source_fingerprint": fingerprint,
+                          "manual_not_found": True, "duplicate_risk_acknowledged": True,
+                          "reason": "verified manually"}),
+        (Role.ADMIN, {"expected_source_fingerprint": fingerprint,
+                      "manual_not_found": True, "duplicate_risk_acknowledged": False,
+                      "reason": "verified manually"}),
+        (Role.ADMIN, {"expected_source_fingerprint": fingerprint,
+                      "manual_not_found": False, "duplicate_risk_acknowledged": True,
+                      "reason": "verified manually"}),
+    ):
+        with pytest.raises(PermissionDeniedError):
+            recovery.validate_confirmation(
+                _command_context(actor=role.value, role=role, key=f"confirm-{role.value}"),
+                prepared["plan"].plan_id, confirmation,
+            )
+    admin = _command_context(actor="admin", role=Role.ADMIN, key="unknown-admin-confirm")
+    assert recovery.validate_confirmation(
+        admin, prepared["plan"].plan_id,
+        {"expected_source_fingerprint": fingerprint, "manual_not_found": True,
+         "duplicate_risk_acknowledged": True, "reason": "verified absence and accepted duplicate risk"},
+    )["unknown_submission_ids"] == (unknown.submission_id,)
