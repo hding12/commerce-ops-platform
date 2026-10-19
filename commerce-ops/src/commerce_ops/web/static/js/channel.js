@@ -12729,12 +12729,13 @@ async function initPlanPage() {
       }
       const filledProduct = result.filled.filter((id) => ["ai", "paris_policy_default"].includes(state.attributeSources[id])
         && state.attributes[id] === result.values[id]);
-      state.optionalAi = { status: "success", context, request: requestId, attempted: true, error: "",
+      state.optionalAi = { ...state.optionalAi, status: "success", context, request: requestId, attempted: true, error: "",
         autoAttemptContext: state.optionalAi.autoAttemptContext || "", filled: filledProduct.length, filledVariant, unfilled,
         variantAttributes: state.optionalAi.variantAttributes || {},
         unfilledVariant: state.optionalAi.unfilledVariant || {},
         defaultedVariantAttributes: state.optionalAi.defaultedVariantAttributes || {},
         reviewRequiredAttributes, reviewRequiredVariantAttributes,
+        taskTerminal: true,
         promptRevision: typeof data.prompt_revision === "string" ? data.prompt_revision : "",
         unappliedVariant: state.optionalAi.unappliedVariant || [] };
       state.attributeAnalysisBusy = false;

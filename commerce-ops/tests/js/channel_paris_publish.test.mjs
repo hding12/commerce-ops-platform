@@ -523,13 +523,14 @@ test("browser recovery snapshot round-trips only editable publish fields and is 
       siteSelectionInitialized: true, samePrice: false, priceOverrides: { "store-b": { "sku-a": "14500" } },
       status: "success", retrievedAt: "do-not-store" },
     reviewRequiredAttributes: ["MATERIAL"], reviewRequiredVariantAttributes: { red: ["COLOR"] },
+    aiTaskIds: { optional_attributes: "01a0b123-4567-7788-8899-0123456789ab" },
     permission: { canPublish: true },
     rawEvidence: "do-not-store", evidencePreviewId: "do-not-store", mediaPrep: { overall_ready: true },
     confirmed: true, credential: "do-not-store",
   };
   const restored = sanitizePublishRecoverySnapshot(JSON.parse(JSON.stringify(input)));
   assert.deepEqual(restored, {
-    aiTaskIds: {},
+    aiTaskIds: { optional_attributes: "01a0b123-4567-7788-8899-0123456789ab" },
     version: 1, accountKey: "account-a", productKey: "product-a", packagingId: "pack-a", packagingVersion: 3,
     revisionId: "revision-a", category: { category_id: "family-a", name: "Family" },
     parisClassification: { category_id: "leaf-a", name: "Leaf", path: "Family / Leaf" },
@@ -549,6 +550,20 @@ test("browser recovery snapshot round-trips only editable publish fields and is 
   assert.equal(publishRecoverySnapshotMatches(restored, { ...identity, revisionId: "revision-b" }), false);
   assert.equal(publishRecoverySnapshotMatches(restored, { ...identity, accountKey: "account-b" }), false);
   assert.equal(publishRecoverySnapshotMatches(restored, { ...identity, packagingVersion: 4 }), false);
+  const restoreStart = source.indexOf("  async function restorePublishRecovery() {");
+  const restoreEnd = source.indexOf("\n  async function restoreServerOptionalTaskStatus", restoreStart);
+  const restore = source.slice(restoreStart, restoreEnd);
+  assert.match(restore, /state\.optionalAi\.taskId = saved\.aiTaskIds\?\.optional_attributes \|\| "";[\s\S]*?restoreServerOptionalTaskStatus\(state\.optionalAi\.taskId, state\.targetRevision\)/,
+    "refresh restores the saved task ID against the current revision");
+  assert.match(restore, /pointer\.revisionId !== state\.targetRevision[\s\S]*?return false;/,
+    "a draft from an old revision is rejected before restoring its task ID");
+  const statusStart = source.indexOf("  async function restoreServerOptionalTaskStatus(");
+  const statusEnd = source.indexOf("\n  async function restorePublishRecoverySettled()", statusStart);
+  const statusRestore = source.slice(statusStart, statusEnd);
+  assert.match(statusRestore, /revisionId !== state\.targetRevision[\s\S]*?expectedCategory !== \(state\.category\?\.category_id \|\| ""\)[\s\S]*?expectedHero !== \(state\.heroRef \|\| ""\)/,
+    "server task recovery stops if revision, category, or hero context changes");
+  assert.match(statusRestore, /status\.task_id !== taskId \|\| status\.source_revision_id !== revisionId/,
+    "server task recovery rejects a mismatched task or source revision");
   const keyIdentity = { accountKey: "account-a", productKey: "product-a", packagingId: "pack-a", revisionId: "revision-a" };
   assert.notEqual(publishRecoveryStorageKey({ actor: "user-a", ...keyIdentity }),
     publishRecoveryStorageKey({ actor: "user-b", ...keyIdentity }));
@@ -840,12 +855,36 @@ test("subsequent dimension replays use the current response default metadata", (
   const responseEnd = source.indexOf("const variantMerge = applyVariantAiSuggestions();", responseStart);
   assert.ok(responseStart >= 0 && responseEnd > responseStart,
     "the response default map is stored before initial application");
-  const successStart = source.indexOf("state.optionalAi = { status: \"success\", context, request: requestId", responseEnd);
+  const successStart = source.indexOf("state.optionalAi = { ...state.optionalAi, status: \"success\", context, request: requestId", responseEnd);
   assert.ok(successStart >= 0);
   assert.match(source.slice(successStart, source.indexOf("};", successStart)),
     /defaultedVariantAttributes: state\.optionalAi\.defaultedVariantAttributes \|\| \{\}/);
   assert.match(source.slice(source.indexOf("function invalidateOptionalAi()"), applyStart),
     /defaultedVariantAttributes: \{\}/, "context invalidation clears stale per-response metadata");
+});
+
+test("successful optional AI completion retains task identity and clears loading/error state", () => {
+  const marker = 'state.optionalAi = { ...state.optionalAi, status: "success", context, request: requestId, attempted: true, error: ""';
+  const successStart = source.indexOf(marker);
+  const literalStart = source.indexOf("{", successStart);
+  const literalEnd = source.indexOf("};", literalStart);
+  assert.ok(successStart >= 0 && literalStart > successStart && literalEnd > literalStart,
+    "could not locate the successful task result state update");
+  const literal = source.slice(literalStart, literalEnd + 1);
+  const makeSuccessState = new Function("state", "context", "requestId", "filledProduct", "filledVariant",
+    "unfilled", "reviewRequiredAttributes", "reviewRequiredVariantAttributes", "data", `return (${literal});`);
+  const completed = makeSuccessState({ optionalAi: { status: "loading", error: "stale error",
+    taskId: "01a0b123-4567-7788-8899-0123456789ab", taskStorageKey: "task-storage-key",
+    taskTerminal: false, taskResult: { attributes: { MATERIAL: "Cotton" } }, autoAttemptContext: "current" } },
+  "current-context", 8, ["MATERIAL"], 1, {}, [], {}, { prompt_revision: "prompt-v1" });
+  assert.equal(completed.status, "success");
+  assert.equal(completed.error, "", "success must clear an earlier loading/error message");
+  assert.equal(completed.context, "current-context");
+  assert.equal(completed.request, 8);
+  assert.equal(completed.taskId, "01a0b123-4567-7788-8899-0123456789ab");
+  assert.equal(completed.taskStorageKey, "task-storage-key");
+  assert.equal(completed.taskTerminal, true);
+  assert.deepEqual(completed.taskResult, { attributes: { MATERIAL: "Cotton" } });
 });
 
 
