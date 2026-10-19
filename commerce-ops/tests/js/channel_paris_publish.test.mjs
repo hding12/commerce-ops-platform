@@ -54,6 +54,62 @@ test("Paris description attribute is excluded from the duplicate product attribu
   assert.deepEqual(parisProductSchemaWithoutMappedDescription(schema, null), schema);
 });
 
+test("Paris fact mapping uses official IDs with stable same-label and size/color equivalence", async () => {
+  const { parisFactValue } = await loadChannelModule();
+  const size = { name: "Talla", allow_variations: true,
+    domain: ["size-s-first", "size-s-second", "size-sm", "size-sm-hyphen"],
+    value_labels: [
+      { value_id: "size-s-second", label: "S" },
+      { value_id: "size-s-first", label: "S" },
+      { value_id: "size-sm", label: "S/M" },
+      { value_id: "size-sm-hyphen", label: "S-M" },
+      { value_id: "outside-domain", label: "S" },
+    ] };
+  assert.equal(parisFactValue(size, "S"), "size-s-first", "duplicate equivalent labels use domain order");
+  assert.equal(parisFactValue(size, "S-M"), "size-sm-hyphen", "an exact display label wins");
+  assert.equal(parisFactValue({ ...size, value_labels: size.value_labels.filter((item) => item.value_id !== "size-sm-hyphen") }, "S-M"),
+    "size-sm", "slash and hyphen size labels are equivalent");
+  assert.equal(parisFactValue(size, "outside-domain"), "", "an ID outside the official domain is rejected");
+  assert.equal(parisFactValue({ ...size, domain: ["official-id"], value_labels: [] }, "unknown-id"), "",
+    "unknown raw IDs are not accepted as values");
+
+  const color = { name: "Color", allow_variations: true, domain: ["pink-light", "pink-dark"],
+    value_labels: [{ value_id: "pink-light", label: "Rosado Claro" },
+      { value_id: "pink-dark", label: "Rosado Oscuro" }] };
+  assert.equal(parisFactValue(color, "rosa_claro"), "pink-light");
+  assert.equal(parisFactValue(color, "rosa_oscuro"), "pink-dark");
+  assert.equal(parisFactValue(color, "rosa"), "", "color alias matching keeps shade modifiers distinct");
+});
+
+test("Paris generic brand recovers after empty snapshots and preserves explicit/real values", async () => {
+  const { parisBrandPrefillDecision } = await loadChannelModule();
+  const brand = { name: "Marca", domain: ["generic-id", "real-brand-id"], value_labels: [
+    { value_id: "generic-id", label: "Genérica" },
+    { value_id: "real-brand-id", label: "Marca Real" },
+  ] };
+  assert.deepEqual(parisBrandPrefillDecision(brand, "", "", ""),
+    { action: "set", value: "generic-id", source: "default_brand" }, "empty restored values regain the generic default");
+  assert.deepEqual(parisBrandPrefillDecision(brand, "Marca Real", "", ""),
+    { action: "set", value: "real-brand-id", source: "product" });
+  assert.deepEqual(parisBrandPrefillDecision(brand, "Marca Propia", "", ""), { action: "keep" },
+    "an unmapped real brand is not replaced by a generic label");
+  assert.deepEqual(parisBrandPrefillDecision(brand, "", "", "manual"), { action: "keep" },
+    "manual clearing is preserved");
+  assert.deepEqual(parisBrandPrefillDecision(brand, "", "operator-brand", "manual"), { action: "keep" },
+    "a manually chosen value is preserved");
+  assert.deepEqual(parisBrandPrefillDecision(brand, "Marca Real", "ai-brand", "ai"), { action: "keep" },
+    "AI values are preserved");
+  assert.deepEqual(parisBrandPrefillDecision(brand, "Marca Propia", "generic-id", "default_brand"),
+    { action: "clear" }, "a fallback is removed when a real but unmapped brand becomes available");
+
+  const start = source.indexOf("  async function restorePublishRecoverySettled() {");
+  const end = source.indexOf("\n  async function recoverRevisionDrift()", start);
+  assert.ok(start >= 0 && end > start, "could not locate publish recovery settlement");
+  const settlement = source.slice(start, end);
+  assert.match(settlement, /await restorePublishRecovery\(\)[\s\S]*if \(restored && isParisTarget\(\)\)[\s\S]*prefillParisBrand\(\)[\s\S]*paintCategoryAttributes/,
+    "brand prefill is reapplied after recovery before the category form is repainted");
+});
+
 test("Paris required dimensions survive recovery normalization and mode changes", async () => {
   const { parisVariationAttributeIds, parisVariationDims, migrateParisRecoveryAttributes,
     modeChangeClearsVariationValues } = await loadChannelModule();

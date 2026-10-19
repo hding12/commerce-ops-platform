@@ -2424,6 +2424,52 @@ export function normalizeFactToken(value) {
     .replace(/\s+/g, " ");
 }
 
+/** Paris 文本事实映射到官方枚举 ID；重复同义标签按官方 domain 顺序稳定选择。 */
+export function parisFactValue(attr, raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const rawLabel = raw.trim();
+  const name = normalizeFactToken(attr?.name).replace(/[^a-z0-9]+/g, " ").trim();
+  const sizeAxis = attr?.allow_variations === true && ["talla", "size"].includes(name);
+  const colorAxis = ["color", "colour", "color principal", "main color", "main colour"].includes(name);
+  const normalizeLabel = (value) => {
+    let token = normalizeFactToken(value).replace(/[^a-z0-9]+/g, " ").trim();
+    if (sizeAxis) {
+      token = token.replace(/\s*[-/]\s*/g, " ");
+      if (["one size", "onesize", "talla unica", "unica"].includes(token)) return "unica";
+    }
+    if (colorAxis) token = token.replace(/\brosa\b/g, "rosado");
+    return token;
+  };
+  const domain = Array.isArray(attr?.domain) ? attr.domain : [];
+  const order = new Map(domain.map((id, index) => [id, index]));
+  const labels = (Array.isArray(attr?.value_labels) ? attr.value_labels : [])
+    .filter((entry) => typeof entry?.value_id === "string" && order.has(entry.value_id)
+      && typeof entry.label === "string")
+    .sort((left, right) => order.get(left.value_id) - order.get(right.value_id));
+  const exact = labels.find((entry) => entry.label.trim() === rawLabel);
+  if (exact) return exact.value_id;
+  const equivalent = labels.find((entry) => normalizeLabel(entry.label) === normalizeLabel(rawLabel));
+  if (equivalent) return equivalent.value_id;
+  if (domain.includes(rawLabel)) return rawLabel;
+  return domain.length === 0 ? rawLabel : "";
+}
+
+/** Paris 的默认品牌规则；明确人工/AI/已发布值及未映射真实品牌均保留。 */
+export function parisBrandPrefillDecision(attr, productBrand, currentValue = "", currentSource = "") {
+  const current = typeof currentValue === "string" ? currentValue.trim() : "";
+  if (["manual", "published_listing", "ai"].includes(currentSource)
+      || (current && currentSource !== "default_brand")) return { action: "keep" };
+  const mappedProductBrand = parisFactValue(attr, productBrand);
+  if (typeof productBrand === "string" && productBrand.trim() && !mappedProductBrand) {
+    return currentSource === "default_brand" ? { action: "clear" } : { action: "keep" };
+  }
+  const value = mappedProductBrand || parisFactValue(attr, "Genérica")
+    || parisFactValue(attr, "Genérico") || parisFactValue(attr, "Generic");
+  if (!value) return currentSource === "default_brand" ? { action: "clear" } : { action: "keep" };
+  return { action: "set", value,
+    source: mappedProductBrand && productBrand ? "product" : "default_brand" };
+}
+
 /** 占位符/空事实判定（default、genérico、sin nombre 等不当作商品事实）。 */
 export function isPlaceholderFact(value) {
   const token = normalizeFactToken(value);
@@ -5680,7 +5726,16 @@ async function initPlanPage() {
 
   async function restorePublishRecoverySettled() {
     recoveryRestoreSettled = false;
-    try { return await restorePublishRecovery(); }
+    try {
+      const restored = await restorePublishRecovery();
+      if (restored && isParisTarget()) {
+        // An empty/older recovery snapshot can erase the category-load default.
+        // Reapply it after recovery while preserving explicit and real values.
+        prefillParisBrand();
+        paintCategoryAttributes($("category-attributes"));
+      }
+      return restored;
+    }
     finally {
       recoveryRestoreSettled = true;
       applyParisMeasurementDescription();
@@ -5918,20 +5973,6 @@ async function initPlanPage() {
     return "";
   }
 
-  function parisFactValue(attr, raw) {
-    if (typeof raw !== "string" || !raw.trim()) return "";
-    let fact = parisFactName(raw);
-    const sizeAxis = attr?.allow_variations === true && ["talla", "size"].includes(parisFactName(attr.name));
-    if (sizeAxis && ["one size", "onesize", "talla unica", "unica"].includes(fact)) fact = "unica";
-    const labels = Array.isArray(attr?.value_labels) ? attr.value_labels : [];
-    const matches = labels.filter((entry) => typeof entry?.value_id === "string"
-      && typeof entry?.label === "string" && (sizeAxis && ["unica", "talla unica"].includes(parisFactName(entry.label))
-        ? "unica" : parisFactName(entry.label)) === fact);
-    if (matches.length === 1 && Array.isArray(attr.domain) && attr.domain.includes(matches[0].value_id)) return matches[0].value_id;
-    if (Array.isArray(attr.domain) && attr.domain.includes(raw.trim())) return raw.trim();
-    return !Array.isArray(attr?.domain) || attr.domain.length === 0 ? raw.trim() : "";
-  }
-
   function parisProductFactForAttribute(attr, facts) {
     const name = parisFactName(attr?.name);
     const semantic = /\b(brand|marca)\b/.test(name) ? "brand"
@@ -6005,24 +6046,16 @@ async function initPlanPage() {
       && /^(brand|marca)$/iu.test(String(item.name || "").trim()));
     if (!attr) return;
     const id = attr.attribute_id;
-    if (state.attributeSources[id] === "manual" || state.attributeSources[id] === "published_listing"
-        || ((state.attributes[id] || "").trim() && state.attributeSources[id] !== "default_brand")) return;
     const facts = productFactsOf(state.workspace);
     const productBrand = parisProductFactForAttribute(attr, facts);
-    const mappedProductBrand = parisFactValue(attr, productBrand);
-    if (typeof productBrand === "string" && productBrand.trim() && !mappedProductBrand) {
-      if (state.attributeSources[id] === "default_brand") {
-        delete state.attributes[id];
-        delete state.attributeSources[id];
-      }
-      return;
-    }
-    const value = mappedProductBrand || parisFactValue(attr, "Genérica")
-      || parisFactValue(attr, "Genérico") || parisFactValue(attr, "Generic");
-    if (value) {
-      state.attributes[id] = value;
-      state.attributeSources[id] = productBrand && parisFactValue(attr, productBrand) === value
-        ? "product" : "default_brand";
+    const decision = parisBrandPrefillDecision(attr, productBrand,
+      state.attributes[id], state.attributeSources[id]);
+    if (decision.action === "clear") {
+      delete state.attributes[id];
+      delete state.attributeSources[id];
+    } else if (decision.action === "set") {
+      state.attributes[id] = decision.value;
+      state.attributeSources[id] = decision.source;
     }
   }
 
