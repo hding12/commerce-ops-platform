@@ -54,7 +54,7 @@ test("Paris description attribute is excluded from the duplicate product attribu
   assert.deepEqual(parisProductSchemaWithoutMappedDescription(schema, null), schema);
 });
 
-test("Paris fact mapping uses official IDs with stable same-label and size/color equivalence", async () => {
+test("Paris fact mapping uses official IDs with stable duplicate and size-label matching", async () => {
   const { parisFactValue } = await loadChannelModule();
   const size = { name: "Talla", allow_variations: true,
     domain: ["size-s-first", "size-s-second", "size-sm", "size-sm-hyphen"],
@@ -76,9 +76,7 @@ test("Paris fact mapping uses official IDs with stable same-label and size/color
   const color = { name: "Color", allow_variations: true, domain: ["pink-light", "pink-dark"],
     value_labels: [{ value_id: "pink-light", label: "Rosado Claro" },
       { value_id: "pink-dark", label: "Rosado Oscuro" }] };
-  assert.equal(parisFactValue(color, "rosa_claro"), "pink-light");
-  assert.equal(parisFactValue(color, "rosa_oscuro"), "pink-dark");
-  assert.equal(parisFactValue(color, "rosa"), "", "color alias matching keeps shade modifiers distinct");
+  assert.equal(parisFactValue(color, "rosa_claro"), "", "unapproved color synonyms remain for review");
 });
 
 test("Paris generic brand recovers after empty snapshots and preserves explicit/real values", async () => {

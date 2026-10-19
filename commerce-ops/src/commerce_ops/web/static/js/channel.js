@@ -2430,14 +2430,12 @@ export function parisFactValue(attr, raw) {
   const rawLabel = raw.trim();
   const name = normalizeFactToken(attr?.name).replace(/[^a-z0-9]+/g, " ").trim();
   const sizeAxis = attr?.allow_variations === true && ["talla", "size"].includes(name);
-  const colorAxis = ["color", "colour", "color principal", "main color", "main colour"].includes(name);
   const normalizeLabel = (value) => {
     let token = normalizeFactToken(value).replace(/[^a-z0-9]+/g, " ").trim();
     if (sizeAxis) {
       token = token.replace(/\s*[-/]\s*/g, " ");
       if (["one size", "onesize", "talla unica", "unica"].includes(token)) return "unica";
     }
-    if (colorAxis) token = token.replace(/\brosa\b/g, "rosado");
     return token;
   };
   const domain = Array.isArray(attr?.domain) ? attr.domain : [];
