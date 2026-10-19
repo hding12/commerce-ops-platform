@@ -121,12 +121,14 @@ from commerce_ops.application.channel.media_preparation_service import (  # noqa
     ChannelMediaPreparationService,
 )
 from commerce_ops.application.channel.plan_drafts import ChannelPlanDraftService  # noqa: E402
+from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService  # noqa: E402
 from commerce_ops.application.channel.services import (  # noqa: E402
     ChannelCommandService,
     ChannelQueryService,
     PlanConfirmResult,
 )
 from commerce_ops.application.contracts import (  # noqa: E402
+    Capability,
     ConflictError,
     ExecutionContext,
     InvalidArgumentError,
@@ -137,6 +139,7 @@ from commerce_ops.application.contracts import (  # noqa: E402
     Source,
 )
 from commerce_ops.application.contracts.capabilities import capabilities_for_role  # noqa: E402
+from commerce_ops.application.product.size_measurements import SizeMeasurementsCommand  # noqa: E402
 from commerce_ops.application.inventory.contracts import (  # noqa: E402
     InventoryAdjustmentLine,
     InventoryAdjustmentRequest,
@@ -528,7 +531,7 @@ class FakeMarketplaceAdapter:
         if self.channel is not Channel.PARIS or family_id != CATEGORY_PARIS:
             raise FakeChannelFailure(kind="listing", code="family_not_found",
                                      message="the requested synthetic family does not exist")
-        return ChannelResult({"family_id": family_id, "attributes": [], "retrieved_at": t(3600).isoformat()})
+        return ChannelResult({"category_id": family_id, "attributes": [], "retrieved_at": t(3600).isoformat()})
 
     def get_pricing_options(self, account: ChannelAccount, category_id: str | None = None) -> ChannelResult:
         self.calls.append("get_pricing_options")
@@ -536,12 +539,13 @@ class FakeMarketplaceAdapter:
             raise FakeChannelFailure(kind="listing", code="unsupported_channel",
                                      message="pricing options are only available for Paris")
         result = {
-            "stores": [{"id": "paris-store-main", "name": "Tienda principal"}],
+            "stores": [{"id": "paris-store-main", "name": "Tienda principal",
+                        "channel_id": "paris-site-main", "channel_name": "Paris Chile"}],
             "price_types": [{"id": "paris-price-standard", "name": "Precio normal"}],
             "retrieved_at": t(3600).isoformat(),
         }
         if category_id:
-            result.update({"category_id": category_id, "eligible_channel_ids": ["paris-store-main"],
+            result.update({"category_id": category_id, "eligible_channel_ids": ["paris-site-main"],
                            "eligibility_source": "official_default_paris"})
         return ChannelResult(result)
 
@@ -1534,6 +1538,37 @@ class _SeedDriver:
 # ---------------------------------------------------------------------------
 
 
+class FixtureParisSizeMeasurements:
+    """Synthetic, read-only Revision projection required by the Paris wizard.
+
+    The fixture catalog does not contain confirmed measurement facts, so this
+    service truthfully returns an empty record set while preserving the current
+    synthetic Revision and active SKU identities. It never mutates product data.
+    """
+
+    def __init__(self, products: Mapping[str, Mapping[str, Any]]) -> None:
+        self._products = products
+
+    def get(self, product_key: str, context: ExecutionContext) -> dict[str, object]:
+        if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.READ):
+            raise PermissionDeniedError("read capability is required", details={"reason": "read_required"})
+        product = self._products.get(product_key)
+        if product is None:
+            raise NotFoundError("the synthetic product was not found", details={"reason": "product_missing"})
+        variants = product.get("variants", {})
+        sku_options = [
+            {"internal_sku": sku, "variant_key": variants.get(sku, ("", {}))[0], "active": True}
+            for sku in product.get("skus", ())
+        ]
+        return {"revision_id": product["revision_id"], "records": [], "sku_options": sku_options}
+
+    def update(self, command: SizeMeasurementsCommand, context: ExecutionContext) -> None:
+        raise PermissionDeniedError(
+            "synthetic browser fixture measurements are read only",
+            details={"reason": "fixture_read_only"},
+        )
+
+
 @dataclass
 class ChannelFixtureComposition:
     """S6-05C 浏览器 fixture 组合：真实临时 SQLite + 真实服务/Worker/只读服务。
@@ -1814,6 +1849,9 @@ class ChannelFixtureComposition:
             category_recommendation=self.category_recommendation,
             media_preparation=self.media_preparation,
             clock=self.clock,
+            publish_recovery=ParisPublishRecoveryService(
+                store=self.store, write_gate=self.gate, clock=self.clock,
+            ),
             plan_drafts=ChannelPlanDraftService(
                 SQLiteChannelPlanDraftStore(self.database), self.gate, query=self.query,
                 current_revision=lambda product_key: {
@@ -2091,6 +2129,7 @@ def build_fixture_app(
         channel_services=composition.channel_bundle(),
         product_catalog=composition.product_catalog,
         media_services=composition.media_bundle() if with_media else None,
+        size_measurements=FixtureParisSizeMeasurements(composition.products),
     )
     if demo_identity:
         return demo_identity_app(app, actor=demo_actor)
