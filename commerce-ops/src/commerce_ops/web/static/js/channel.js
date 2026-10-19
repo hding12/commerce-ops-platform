@@ -8731,7 +8731,7 @@ async function initPlanPage() {
       hint.replaceChildren(el("span", { text: "选择要发布的颜色、尺码组合。一个尺码对应一个独立 SKU。 " }),
         el("a", { href: `/products/${encodeURIComponent(state.targetProductKey)}/styles`,
           target: "_blank", rel: "noopener", text: "打开款式与变体" }));
-      if (caps.canWrite && !state.confirmed) {
+      if (caps.canWrite && !state.confirmed && recoveryPreview.status !== "ready") {
         const expand = el("button", {type:"button", class:"button button-ghost button-small", text:"配置尺码组合"});
         expand.addEventListener("click", openSizeExpansion); hint.append(expand);
       }
@@ -8743,6 +8743,11 @@ async function initPlanPage() {
         text: "该商品没有可发布的变体/SKU（无 internal_sku 的变体不可选）。" })]));
       return;
     }
+    const recoveryLocked = recoveryPreview.status === "ready";
+    if (recoveryLocked && hint) hint.replaceChildren(
+      el("span", { text: "恢复范围已按来源销售项锁定，已成功项不会重复发布。需要改变范围，请返回来源计划选择。" }),
+      el("a", { href: `/channel/plans/${encodeURIComponent(recoveryPreview.data.source_plan_id)}`, text: "返回来源计划" }),
+    );
     const groups = new Map();
     for (const option of state.options) {
       const rawColor = option.dimensions && (option.dimensions.color || option.dimensions.COLOR);
@@ -8770,7 +8775,7 @@ async function initPlanPage() {
         el("th", { colspan: "4", scope: "colgroup" }, [
           el("span", { class: "sku-group-label", text: `${group.style} · ${group.label}` }),
           el("button", { type: "button", class: "button button-ghost button-small sku-group-toggle",
-            "data-sku-group": groupId, text: defaultSelectAll || group.items.every(item => state.selected.some(selected => selected.internal_sku === item.internal_sku)) ? "取消本组" : "全选本组" }),
+            disabled: recoveryLocked, "data-sku-group": groupId, text: defaultSelectAll || group.items.every(item => state.selected.some(selected => selected.internal_sku === item.internal_sku)) ? "取消本组" : "全选本组" }),
           el("span", { class: "hint muted", text: `${group.items.length} 个 SKU` }),
         ]),
       ]));
@@ -8818,7 +8823,7 @@ async function initPlanPage() {
         : el("span", { class: "sku-thumb sku-thumb-empty", text: "—" });
       const row = el("tr", { "data-sku": option.internal_sku, "data-sku-group": groupId }, [
         el("td", {}, [el("input", { type: "checkbox", class: "member-check", value: option.internal_sku,
-          checked: shouldCheck, "data-variant": option.variant_key, "aria-label": `选择 ${option.internal_sku}` })]),
+          checked: shouldCheck, disabled: recoveryLocked, "data-variant": option.variant_key, "aria-label": `选择 ${option.internal_sku}` })]),
         el("td", { class: "sku-identity" }, [preview, el("span", { text: option.dimensions?.size || "未配置尺码" })]),
         el("td", { class: "muted", text: `${option.style_name || option.style_key} · ${option.dimensions?.color || "未填写颜色"}` }),
         el("td", { class: "mono", text: option.internal_sku }),
