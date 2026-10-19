@@ -567,29 +567,38 @@ class FakeMarketplaceAdapter:
         if self.channel is not Channel.PARIS or family_id not in (CATEGORY_PARIS, CATEGORY_PARIS_ALT_FAMILY):
             raise FakeChannelFailure(kind="listing", code="family_not_found",
                                      message="the requested synthetic family does not exist")
+        attributes = [
+            {"attribute_id": "COLOR", "name": "Color", "required": True,
+             "conditional_required": False, "allow_variations": True,
+             "value_type": "enum", "allow_custom_value": False,
+             "domain": ["COLOR_RED", "COLOR_BLUE", "COLOR_BLACK"],
+             "value_labels": [
+                 {"value_id": "COLOR_RED", "label": "Rojo"},
+                 {"value_id": "COLOR_BLUE", "label": "Azul"},
+                 {"value_id": "COLOR_BLACK", "label": "Negro"},
+             ]},
+            {"attribute_id": "SIZE", "name": "Talla", "required": True,
+             "conditional_required": False, "allow_variations": True,
+             "value_type": "enum", "allow_custom_value": False,
+             "domain": ["SIZE_S", "SIZE_M", "SIZE_L", "SIZE_XL"],
+             "value_labels": [
+                 {"value_id": "SIZE_S", "label": "S"},
+                 {"value_id": "SIZE_M", "label": "M"},
+                 {"value_id": "SIZE_L", "label": "L"},
+                 {"value_id": "SIZE_XL", "label": "XL"},
+             ]},
+            {"attribute_id": "MATERIAL", "name": "Material", "required": False,
+             "conditional_required": False, "allow_variations": True,
+             "value_type": "enum", "allow_custom_value": False,
+             "domain": ["MATERIAL_COTTON", "MATERIAL_POLYESTER"],
+             "value_labels": [
+                 {"value_id": "MATERIAL_COTTON", "label": "Algodón"},
+                 {"value_id": "MATERIAL_POLYESTER", "label": "Poliéster"},
+             ]},
+        ]
         return ChannelResult({
             "category_id": family_id,
-            "attributes": [
-                {"attribute_id": "COLOR", "name": "Color", "required": True,
-                 "conditional_required": False, "allow_variations": True,
-                 "value_type": "enum", "allow_custom_value": False,
-                 "domain": ["COLOR_RED", "COLOR_BLUE", "COLOR_BLACK"],
-                 "value_labels": [
-                     {"value_id": "COLOR_RED", "label": "Rojo"},
-                     {"value_id": "COLOR_BLUE", "label": "Azul"},
-                     {"value_id": "COLOR_BLACK", "label": "Negro"},
-                 ]},
-                {"attribute_id": "SIZE", "name": "Talla", "required": True,
-                 "conditional_required": False, "allow_variations": True,
-                 "value_type": "enum", "allow_custom_value": False,
-                 "domain": ["SIZE_S", "SIZE_M", "SIZE_L", "SIZE_XL"],
-                 "value_labels": [
-                     {"value_id": "SIZE_S", "label": "S"},
-                     {"value_id": "SIZE_M", "label": "M"},
-                     {"value_id": "SIZE_L", "label": "L"},
-                     {"value_id": "SIZE_XL", "label": "XL"},
-                 ]},
-            ],
+            "attributes": attributes,
             "retrieved_at": t(3600).isoformat(),
         })
 
@@ -1990,6 +1999,64 @@ class ChannelFixtureComposition:
             ),
         )
 
+    def seed_paris_variant_recovery_draft(self) -> dict[str, Any]:
+        """Seed a synthetic saved Paris draft with official per-SKU values and dimensions."""
+        draft_service = ChannelPlanDraftService(
+            SQLiteChannelPlanDraftStore(self.database), self.gate, query=self.query,
+            current_revision=lambda product_key: {
+                PRODUCT_ROJAS: REVISION_ROJAS,
+                PRODUCT_NEGRA: REVISION_NEGRA,
+            }.get(product_key, ""),
+            clock=self.clock,
+        )
+        variants = (
+            (SKU_STD, "COLOR_RED", "SIZE_M"),
+            (SKU_ROJ, "COLOR_BLUE", "SIZE_L"),
+            (SKU_RECOVERY, "COLOR_BLACK", "SIZE_S"),
+            (SKU_RECOVERY_QUEUED, "COLOR_RED", "SIZE_XL"),
+        )
+        return draft_service.create(
+            demo_context(actor="peter", idempotency_key="browser-paris-required-variant-recovery"),
+            account_key=ACCOUNT_PARIS,
+            product_key=PRODUCT_ROJAS,
+            snapshot={
+                "version": 1,
+                "accountKey": ACCOUNT_PARIS,
+                "productKey": PRODUCT_ROJAS,
+                "revisionId": REVISION_ROJAS,
+                "category": {"category_id": CATEGORY_PARIS, "name": "Calzas y Leggings"},
+                "parisClassification": {"category_id": CATEGORY_PARIS, "name": "Calzas y Leggings",
+                                        "path": "Mujer / Ropa / Calzas y Leggings"},
+                "selected": [{"internal_sku": sku, "variant_key": sku, "price": "15990", "qty": "1"}
+                             for sku, _, _ in variants],
+                "modeValue": "one_listing_per_sku",
+                "categoryAttributes": {"BRAND": "Sporty", "MODEL": "CR-2026"},
+                "attributeSources": {"BRAND": "manual", "MODEL": "manual"},
+                "variationAttributes": {sku: {"COLOR": color, "SIZE": size,
+                                               "MATERIAL": "MATERIAL_COTTON"}
+                                        for sku, color, size in variants},
+                "variationAttributeSources": {sku: {"COLOR": "ai", "SIZE": "ai", "MATERIAL": "manual"}
+                                              for sku, _, _ in variants},
+                # Correct saved dimensions reproduce the failure when the shared
+                # variationCapableAttrs predicate filters Paris required fields.
+                "variationDims": ["SIZE", "COLOR"],
+                "heroRef": HERO_PARIS_1,
+                "parisDescriptionAttributeId": "DESCRIPTION_LONG",
+                "parisPricing": {"storePriceId": "paris-store-main",
+                                 "priceTypeId": "paris-price-standard",
+                                 "selectedStorePriceIds": ["paris-store-main"],
+                                 "siteSelectionInitialized": True, "samePrice": True,
+                                 "priceOverrides": {}},
+                "reviewRequiredAttributes": [],
+                "reviewRequiredVariantAttributes": {},
+                "title": "Calzas sintéticas para recuperación",
+                "description": "Contenido sintético para verificar la recuperación.",
+                "step": 2,
+                "modelCleared": False,
+                "aiTaskIds": {},
+            },
+        )
+
     def media_bundle(self) -> MediaApiServices:
         """媒体整组注入包（workspace + hero 只读可用；其余媒体端点拒绝）。"""
         return MediaApiServices(
@@ -2291,11 +2358,15 @@ def start_fake_worker_thread(
 def run_fixture_server(
     *, host: str = "127.0.0.1", port: int = 8879, actor: str = "peter",
     with_fake_worker: bool = False, category_recommendation_mode: str = "success",
+    paris_variant_recovery: bool = False,
 ) -> None:
     """启动合成渠道运营 Web 服务（仅回环；真实临时 SQLite；真实 Worker 可选）。"""
     validate_fixture_environment()
     host = validate_loopback_host(host)
     composition = build_fixture_composition(category_recommendation_mode=category_recommendation_mode)
+    if paris_variant_recovery:
+        draft = composition.seed_paris_variant_recovery_draft()
+        print(f"[channel-fixture] synthetic Paris recovery URL: /channel/plans/new?channel_account_key={ACCOUNT_PARIS}&product_key={PRODUCT_ROJAS}&draft_id={draft['draft_id']}")
     app = build_fixture_app(
         composition,
         allowed_hosts={
@@ -2334,6 +2405,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--category-recommendation-mode", choices=sorted(FixtureCategoryRecommendation.MODES),
         default="success", help="类目卡片演示：推荐成功、无可靠推荐或服务失败",
     )
+    parser.add_argument(
+        "--paris-variant-recovery", action="store_true",
+        help="seed a synthetic Paris draft with saved required and optional per-SKU values",
+    )
     return parser.parse_args(argv)
 
 
@@ -2343,4 +2418,5 @@ if __name__ == "__main__":
         host=_args.host, port=_args.port, actor=_args.actor,
         with_fake_worker=_args.with_fake_worker,
         category_recommendation_mode=_args.category_recommendation_mode,
+        paris_variant_recovery=_args.paris_variant_recovery,
     )

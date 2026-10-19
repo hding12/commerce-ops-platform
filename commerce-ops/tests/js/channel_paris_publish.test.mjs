@@ -54,6 +54,65 @@ test("Paris description attribute is excluded from the duplicate product attribu
   assert.deepEqual(parisProductSchemaWithoutMappedDescription(schema, null), schema);
 });
 
+test("Paris required dimensions survive recovery normalization and mode changes", async () => {
+  const { parisVariationAttributeIds, parisVariationDims, migrateParisRecoveryAttributes,
+    modeChangeClearsVariationValues } = await loadChannelModule();
+  const schema = [
+    { attribute_id: "TALLA", required: true, allow_variations: true, read_only: false,
+      value_type: "list", domain: ["S", "M"] },
+    { attribute_id: "COLOR", required: true, allow_variations: true, read_only: false,
+      value_type: "list", domain: ["Rojo", "Azul"] },
+    { attribute_id: "OPTIONAL", required: false, allow_variations: true, domain: ["A", "B"] },
+    { attribute_id: "READ_ONLY", required: true, read_only: true, domain: ["X"] },
+    { attribute_id: "FORBIDDEN", required: true, allow_variations: false, domain: ["X"] },
+  ];
+
+  assert.deepEqual([...parisVariationAttributeIds(schema)].sort(), ["COLOR", "OPTIONAL", "TALLA"]);
+  assert.deepEqual(parisVariationDims(schema, ["TALLA", "REMOVED", "OPTIONAL"]),
+    ["TALLA", "OPTIONAL", "COLOR"]);
+  assert.deepEqual(parisVariationDims(schema, []), ["TALLA", "COLOR"]);
+
+  const firstFamilyMigration = migrateParisRecoveryAttributes({
+    previousProductSchema: [], previousVariantSchema: [],
+    productSchema: [], variantSchema: schema,
+    attributes: {}, attributeSources: {}, variationAttributes: {}, variationAttributeSources: {},
+    variationDims: [], descriptionAttributeId: "",
+  });
+  assert.deepEqual(firstFamilyMigration.variationDims, [], "empty prior family has no migrated dimensions");
+  assert.deepEqual(parisVariationDims(schema, firstFamilyMigration.variationDims), ["TALLA", "COLOR"],
+    "the current family's required fields are restored after migration");
+  assert.equal(modeChangeClearsVariationValues("one_listing_per_sku", { paris: true }), false);
+  assert.equal(modeChangeClearsVariationValues("one_listing_per_sku", { userProduct: true }), false);
+  assert.equal(modeChangeClearsVariationValues("one_listing_per_sku", {}), true);
+
+  const start = source.indexOf("  function onModeSelected(nextMode) {");
+  const end = source.indexOf("\n  //:", start);
+  assert.ok(start >= 0 && end > start, "could not locate onModeSelected");
+  const parisState = { modeValue: "one_listing_with_variations", variationDims: ["SIZE", "COLOR"],
+    variationAttributes: { sku: { SIZE: "M", COLOR: "COLOR_RED" } }, variationAttributeSources: { sku: { SIZE: "ai" } } };
+  const selectParisMode = new Function("state", "isFixedBundle", "isUserProduct", "isParisTarget", "$",
+    "modeChangeClearsVariationValues", "setNotice", "autoFillAttributesFromProduct",
+    "paintCategoryAttributes", "updateModeLockUI",
+    `${source.slice(start, end)}; return onModeSelected;`)(parisState,
+    () => false, () => false, () => true, () => null, modeChangeClearsVariationValues,
+    () => {}, () => {}, () => {}, () => {});
+  selectParisMode("one_listing_per_sku");
+  assert.deepEqual(parisState.variationDims, ["SIZE", "COLOR"]);
+  assert.deepEqual(parisState.variationAttributes, { sku: { SIZE: "M", COLOR: "COLOR_RED" } });
+
+  const mlState = { modeValue: "one_listing_with_variations", variationDims: ["SIZE", "COLOR"],
+    variationAttributes: { sku: { SIZE: "M", COLOR: "COLOR_RED" } }, variationAttributeSources: { sku: { SIZE: "ai" } } };
+  const selectMlMode = new Function("state", "isFixedBundle", "isUserProduct", "isParisTarget", "$",
+    "modeChangeClearsVariationValues", "setNotice", "autoFillAttributesFromProduct",
+    "paintCategoryAttributes", "updateModeLockUI",
+    `${source.slice(start, end)}; return onModeSelected;`)(mlState,
+    () => false, () => false, () => false, () => null, modeChangeClearsVariationValues,
+    () => {}, () => {}, () => {}, () => {});
+  selectMlMode("one_listing_per_sku");
+  assert.deepEqual(mlState.variationDims, []);
+  assert.deepEqual(mlState.variationAttributes, {});
+});
+
 test("recovery changes retain only schema-compatible Paris product and variant values", async () => {
   const { migrateParisRecoveryAttributes } = await loadChannelModule();
   const oldProduct = [

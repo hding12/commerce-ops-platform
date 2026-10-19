@@ -1073,6 +1073,32 @@ export function defaultVariationDimsForSchema(schema = [], userProduct = false) 
     .filter((attributeId) => attributeId !== "SIZE_GRID_ROW_ID");
 }
 
+/** Apply the current Paris variant schema's existing eligibility rule by attribute ID. */
+export function parisVariationAttributeIds(schema = []) {
+  return new Set((Array.isArray(schema) ? schema : [])
+    .filter((attribute) => attribute && attribute.read_only !== true && attribute.allow_variations !== false
+      && typeof attribute.attribute_id === "string" && attribute.attribute_id)
+    .map((attribute) => attribute.attribute_id));
+}
+
+/** Keep saved optional dimensions and always include the current official required dimensions. */
+export function parisVariationDims(schema = [], selected = []) {
+  const validIds = parisVariationAttributeIds(schema);
+  const requiredIds = (Array.isArray(schema) ? schema : [])
+    .filter((attribute) => attribute && attribute.read_only !== true && attribute.required === true
+      && attribute.allow_variations !== false && typeof attribute.attribute_id === "string"
+      && attribute.attribute_id)
+    .map((attribute) => attribute.attribute_id);
+  return [...new Set([
+    ...(Array.isArray(selected) ? selected.filter((id) => validIds.has(id)) : []),
+    ...requiredIds,
+  ])];
+}
+
+export function modeChangeClearsVariationValues(nextMode, { userProduct = false, paris = false } = {}) {
+  return nextMode === "one_listing_per_sku" && !userProduct && !paris;
+}
+
 /** Drop cached selection edits when the account/product/revision/category scope changes. */
 export function scopedVariationAttributeCache(cache, scope) {
   return cache && cache.scope === scope && cache.values && typeof cache.values === "object"
@@ -5514,14 +5540,17 @@ async function initPlanPage() {
         // User Products permits SKU-level fields by hierarchy even when
         // allow_variations is false; use the same schema predicate as the
         // editor/default-selection path so recovery does not discard them.
-        const variationIds = new Set(variationCapableAttrs(state.categorySchema, isUserProduct())
-          .map((item) => item.attribute_id));
+        const variationIds = new Set(isParisTarget()
+          ? parisVariationAttributeIds(state.parisVariantSchema)
+          : variationCapableAttrs(state.categorySchema, isUserProduct()).map((item) => item.attribute_id));
         const valueIds = recoveredVariantValueIds(variationIds, { isParis: isParisTarget(), sizeGridId: state.attributes.SIZE_GRID_ID });
         state.variationAttributes = Object.fromEntries(Object.entries(saved.variationAttributes).map(([sku, attrs]) => [sku,
           Object.fromEntries(Object.entries(attrs).filter(([id]) => valueIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
         state.variationAttributeSources = Object.fromEntries(Object.entries(saved.variationAttributeSources).map(([sku, attrs]) => [sku,
           Object.fromEntries(Object.entries(attrs).filter(([id]) => valueIds.has(id)))]).filter(([sku]) => availableSkus.has(sku)));
-        state.variationDims = saved.variationDims.filter((id) => variationIds.has(id));
+        state.variationDims = isParisTarget()
+          ? parisVariationDims(state.parisVariantSchema, saved.variationDims)
+          : saved.variationDims.filter((id) => variationIds.has(id));
         state.optionalAi.reviewRequiredAttributes = saved.reviewRequiredAttributes.filter((id) => schemaIds.has(id));
         state.optionalAi.reviewRequiredVariantAttributes = Object.fromEntries(Object.entries(saved.reviewRequiredVariantAttributes)
           .map(([key, ids]) => [key, ids.filter((id) => variationIds.has(id))]).filter(([, ids]) => ids.length));
@@ -6132,6 +6161,7 @@ async function initPlanPage() {
       host.append(el("p", { class: "state-line muted", text: "选择商品家族后载入官方变体属性。" }));
       return;
     }
+    state.variationDims = parisVariationDims(state.parisVariantSchema, state.variationDims);
     prefillParisVariantFacts();
     if (!state.parisVariantSchema.length) {
       host.append(el("p", { class: "state-line muted", text: "官方未返回该家族的变体属性；没有可配置的变体字段。" }));
@@ -6140,7 +6170,12 @@ async function initPlanPage() {
     const unknownRequirementCount = state.parisVariantSchema.filter((attr) => typeof attr?.required !== "boolean").length;
     if (unknownRequirementCount) host.append(el("p", { class: "hint muted", role: "note",
       text: `官方未标明 ${unknownRequirementCount} 项变体属性的必填规则；请按商品事实与渠道要求整体核对。` }));
-    host.append(el("p", { class: "hint muted", text: "勾选要用于区分 SKU 的官方属性。所选属性需要为每个已选 SKU 分别填写；官方未提供的必填规则会单独标明。" }));
+    const requiredDimensionNames = state.parisVariantSchema.filter((attr) => attr && attr.read_only !== true
+      && attr.required === true && attr.allow_variations !== false).map(parisAttributeName);
+    const hasRequiredDimensions = requiredDimensionNames.length > 0;
+    host.append(el("p", { class: "hint muted", text: hasRequiredDimensions
+      ? `官方必填项已自动选中（${requiredDimensionNames.join("、")}）；请为每个已选 SKU 分别填写。可选属性可按需勾选。`
+      : "勾选要用于区分 SKU 的官方属性。所选属性需要为每个已选 SKU 分别填写；官方未提供的必填规则会单独标明。" }));
     const list = el("div", { class: "paris-variant-dimensions" });
     for (const attr of state.parisVariantSchema) {
       const id = attr.attribute_id;
@@ -6530,16 +6565,9 @@ async function initPlanPage() {
       state.parisVariantSchema = Array.isArray(data.attributes) ? data.attributes : [];
       state.categorySchema = [...state.parisProductSchema, ...state.parisVariantSchema];
       state.parisVariantStatus = "success";
-      const validIds = new Set(state.parisVariantSchema
-        .filter((attr) => attr && attr.read_only !== true && attr.allow_variations !== false)
-        .map((attr) => attr.attribute_id).filter(Boolean));
-      state.variationDims = state.parisVariantSelectionInitialized
-        ? state.variationDims.filter((id) => validIds.has(id)) : [...validIds];
-      const requiredIds = state.parisVariantSchema
-        .filter((attr) => attr && attr.read_only !== true && attr.required === true
-          && attr.allow_variations !== false)
-        .map((attr) => attr.attribute_id).filter(Boolean);
-      state.variationDims = [...new Set([...state.variationDims, ...requiredIds])];
+      const validIds = parisVariationAttributeIds(state.parisVariantSchema);
+      state.variationDims = parisVariationDims(state.parisVariantSchema,
+        state.parisVariantSelectionInitialized ? state.variationDims : [...validIds]);
       state.parisVariantSelectionInitialized = true;
       for (const values of Object.values(state.variationAttributes)) {
         if (!values || typeof values !== "object") continue;
@@ -6621,7 +6649,7 @@ async function initPlanPage() {
       state.attributeSources = result.attributeSources;
       state.variationAttributes = result.variationAttributes;
       state.variationAttributeSources = result.variationAttributeSources;
-      state.variationDims = result.variationDims;
+      state.variationDims = parisVariationDims(state.parisVariantSchema, result.variationDims);
       state.parisDescriptionAttributeId = result.descriptionAttributeId;
       delete state._parisRecoveryAttributeMigration;
       setNotice("已保留标题、描述、图片与价格/数量。只有属性 ID、类型一致且仍符合新类目允许值的填写会保留；请审核并补齐新类目的必填项。", "editor");
@@ -13459,7 +13487,7 @@ async function initPlanPage() {
     const modePerSku = $("plan-mode-per-sku");
     if (modeVariations) modeVariations.checked = nextMode === "one_listing_with_variations";
     if (modePerSku) modePerSku.checked = nextMode === "one_listing_per_sku";
-    if (nextMode === "one_listing_per_sku" && !isUserProduct()) {
+    if (modeChangeClearsVariationValues(nextMode, { userProduct: isUserProduct(), paris: isParisTarget() })) {
       // one_listing_per_sku 不使用每 SKU 变体组合（商品级属性语义保持）：清空并明示。
       state.variationDims = [];
       state.variationAttributes = {};
