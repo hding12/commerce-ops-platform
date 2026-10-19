@@ -421,7 +421,7 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
         context=confirm_context, request=request,
         expected_fingerprint=preview.expected_fingerprint,
         write_gate=BindingWriteGate(), migration_id="migration-cutover-order-test",
-        idempotency_key="binding-cutover-order-test", occurred_at=NOW,
+        idempotency_key="binding-cutover-order-test", clock=lambda: NOW,
     )
     assert migration["status"] == "completed"
     channel_store = SQLiteChannelStore(
@@ -437,8 +437,11 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
     assert occupancy["binding_version_id"] == migration["binding_version_ids"][0]
     _set_order_dates(db, created_at=(NOW - dt.timedelta(days=1)).isoformat(), closed_at=TS)
 
-    first = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
-    replay = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
+    from types import SimpleNamespace
+    from commerce_ops.cli.sales_composition import build_sales_inventory_service
+    service = build_sales_inventory_service(SimpleNamespace(database=db, maintenance_gate=AllowGate()), clock=lambda: NOW)
+    first = service.process_order(_context(), "acct-1", "order-1")
+    replay = service.process_order(_context(), "acct-1", "order-1")
 
     assert (first.status, first.applied_items, first.pending_items) == ("applied", 2, 0)
     assert replay == first

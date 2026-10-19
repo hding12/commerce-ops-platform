@@ -64,6 +64,9 @@ def build_sales_inventory_service(runtime, *, clock=None):
     from commerce_ops.application.sales.inventory import SalesInventoryService
     from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
 
-    return SalesInventoryService(repository=SQLiteSalesInventoryRepository(runtime.database),
+    from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
+
+    return SalesInventoryService(repository=SQLiteSalesInventoryRepository(
+                                     runtime.database, binding_resolver=SQLiteExistingListingBindingRepository(runtime.database)),
                                  write_gate=runtime.maintenance_gate, clock=clock or utc_now,
                                  event_id_factory=lambda: str(uuid.uuid4()))
