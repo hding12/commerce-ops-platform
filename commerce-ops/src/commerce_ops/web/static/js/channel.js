@@ -8872,7 +8872,11 @@ async function initPlanPage() {
     const requiredIds = state.options.filter(option => !state.selected.length || state.selected.some(member => member.internal_sku === option.internal_sku)).map(option => option.variant_id);
     const covers = hero => requiredIds.every(id => (hero.bindings || []).some(binding => binding.variant_id === id));
     const covering = ready.filter(covers).sort((a,b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
-    if (!ready.some((hero) => hero.hero_version_id === state.heroRef && covers(hero))) {
+    // A recovery must retain its saved media identity; coverage is validated by
+    // the server, never repaired by silently selecting another hero version.
+    const savedRecoveryHero = recoveryPreview.status === "ready" && state.heroRef
+      && ready.some((hero) => hero.hero_version_id === state.heroRef);
+    if (!savedRecoveryHero && !ready.some((hero) => hero.hero_version_id === state.heroRef && covers(hero))) {
       state.heroRef = "";
       const channel = state.targetAccount && state.targetAccount.channel;
       const hint = channel === "paris" ? "paris" : channel === "mercado_libre" ? "ml" : "";
