@@ -13142,7 +13142,7 @@ async function initPlanPage() {
     if (!host) return;
     clearNode(host);
     if (isParisTarget()) {
-      host.hidden = true;
+      paintParisVariantAttributes();
       return;
     }
     if (!variationAreaEnabled()) {

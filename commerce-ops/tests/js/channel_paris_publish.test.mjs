@@ -675,6 +675,33 @@ test("Paris draft recovery repaints the dedicated SKU table from recovered state
     "the recovered Paris variation values and dimensions must repaint the separate per-SKU table before the wizard is shown");
 });
 
+test("generic variation repaint routes Paris AI and recovered values to its dedicated SKU table", () => {
+  const variationStart = source.indexOf("  function paintVariationPanel() {");
+  const variationEnd = source.indexOf("\n  //:", variationStart);
+  const variation = source.slice(variationStart, variationEnd);
+  assert.match(variation, /if \(isParisTarget\(\)\) \{\s*paintParisVariantAttributes\(\);\s*return;/,
+    "the shared repaint entry point must update the visible Paris table instead of only hiding the ML panel");
+
+  const parisStart = source.indexOf("  function paintParisVariantAttributes() {");
+  const parisEnd = source.indexOf("\n  function changeParisPrimaryStore", parisStart);
+  const parisPaint = source.slice(parisStart, parisEnd);
+  assert.doesNotMatch(parisPaint, /paintVariationPanel\(\)/,
+    "the Paris painter must not recurse back through the shared repaint entry point");
+
+  const categoryStart = source.indexOf("  function paintCategoryAttributes(host) {");
+  const categoryEnd = source.indexOf("\n  function optionalAiContext", categoryStart);
+  assert.match(source.slice(categoryStart, categoryEnd), /\n    paintVariationPanel\(\);\n  \}/,
+    "ordinary category repaint must reach the shared Paris-aware painter");
+
+  const applyStart = source.indexOf("  function applyVariantAiSuggestions() {");
+  const applyEnd = source.indexOf("\n  async function requestOptionalAttributes", applyStart);
+  const apply = source.slice(applyStart, applyEnd);
+  assert.match(apply, /state\.variationAttributes = result\.values;[\s\S]*?paintVariationPanel\(\);/,
+    "AI-applied values must repaint after updating state");
+  assert.match(source, /const variantMerge = applyVariantAiSuggestions\(\);[\s\S]*?paintCategoryAttributes\(\$\("category-attributes"\)\);/,
+    "restored asynchronous AI results must use the same route");
+});
+
 test("Paris policy defaults keep provenance through merge, SKU sharing, UI label, recovery, and leaf invalidation", async () => {
   const { ATTRIBUTE_SOURCE_ZH, mergeOptionalAttributes, mergeVariantAttributes,
     mergeSharedAttributeToVariants, clearAiSourcedAttributeValues, sanitizePublishRecoverySnapshot } = await loadChannelModule();
