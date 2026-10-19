@@ -83,7 +83,10 @@ def _document(plan: InventoryDistribution) -> str:
                          "plan_id": step.link.plan_id,
                          "snapshot_seq": step.link.snapshot_seq,
                          "units_per_sale": step.link.units_per_sale,
-                         "legacy_backfill_base_units": step.link.legacy_backfill_base_units},
+                         "legacy_backfill_base_units": step.link.legacy_backfill_base_units,
+                         "binding_version_id": step.link.binding_version_id,
+                         "binding_effective_at": (step.link.binding_effective_at.isoformat()
+                                                   if step.link.binding_effective_at is not None else None)},
                 "target_quantity": step.target_quantity, "quantity_delta": step.quantity_delta,
                 "status": step.status.value, "observed_after": step.observed_after,
                 "reason": step.reason, "reconcile_only": step.reconcile_only,
@@ -112,6 +115,9 @@ def _decode(raw: str) -> InventoryDistribution:
                         plan_id=link.get("plan_id"), snapshot_seq=link.get("snapshot_seq"),
                         units_per_sale=link.get("units_per_sale", 1),
                         legacy_backfill_base_units=link.get("legacy_backfill_base_units", 0),
+                        binding_version_id=link.get("binding_version_id"),
+                        binding_effective_at=(datetime.fromisoformat(link["binding_effective_at"])
+                                              if link.get("binding_effective_at") is not None else None),
                     ), target_quantity=step["target_quantity"], quantity_delta=step["quantity_delta"],
                     status=DistributionStepStatus(step["status"]), observed_after=step["observed_after"],
                     reason=step["reason"], reconcile_only=bool(step.get("reconcile_only", False)),
@@ -313,6 +319,9 @@ class SQLiteInventoryDistributionStore:
                 if current.status is not expected_status or current != distribution:
                     raise ConflictError("the distribution changed before confirmation", details={"reason": "stale_distribution"})
                 self._assert_snapshot_locked(conn, current)
+                for item in current.items:
+                    for step in item.steps:
+                        self._assert_link_binding_locked(conn, step)
                 if current.bundle_target is not None:
                     self._assert_bundle_occupancy_locked(conn, current)
                 # A preview is non-blocking; confirmation serializes same-SKU
@@ -409,6 +418,10 @@ class SQLiteInventoryDistributionStore:
                         if claimed is not None:
                             return claimed
                         continue
+                    self._assert_link_binding_locked(
+                        conn, step,
+                        expected_unknown=(step.quantity_delta if step.reconcile_only and step.quantity_delta > 0 else 0),
+                    )
                     balance = _read_strict_balance(conn, step.link.internal_sku)
                     actual_revision = balance.revision if balance is not None else 0
                     expected_revision = plan.balance_revisions[step.link.internal_sku]
@@ -838,6 +851,36 @@ class SQLiteInventoryDistributionStore:
                            step: DistributionStep, phase: str, kind: str, base_units: int,
                            occurred_at: datetime) -> None:
         link = step.link
+        if link.binding_version_id is not None:
+            from .existing_listing_binding import append_binding_occupancy_effect_locked
+
+            effects = {
+                "RESERVE_UNKNOWN": ("RESERVE_UNKNOWN", 0, base_units),
+                "CONFIRM_DISTRIBUTION": ("CONFIRM_UNKNOWN", base_units, -base_units),
+                "RELEASE_DISTRIBUTION": ("RELEASE_CONFIRMED", -base_units, 0),
+                "RELEASE_UNKNOWN": ("RELEASE_UNKNOWN", 0, -base_units),
+            }
+            effect = effects.get(kind)
+            if effect is None:
+                raise InvalidStateError("unsupported binding occupancy transition",
+                                        details={"reason": "binding_occupancy_effect_invalid"})
+            binding_kind, confirmed_delta, unknown_delta = effect
+            effect_id = _sha256(f"{plan.distribution_id}\n{item_index}\n{step.step_index}\n{phase}")
+            facts = json.dumps({
+                "effect_id": effect_id,
+                "binding_version_id": link.binding_version_id,
+                "binding_effective_at": link.binding_effective_at.isoformat(),
+                "effect_kind": binding_kind,
+                "confirmed_delta": confirmed_delta,
+                "unknown_delta": unknown_delta,
+            }, sort_keys=True, separators=(",", ":"))
+            append_binding_occupancy_effect_locked(
+                conn, effect_id=effect_id, binding_version_id=link.binding_version_id,
+                effect_kind=binding_kind, confirmed_delta=confirmed_delta,
+                unknown_delta=unknown_delta, fingerprint=_sha256(facts),
+                occurred_at=encode_datetime(occurred_at),
+            )
+            return
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
             if link.units_per_sale > 1:
                 raise InvalidStateError("packaging occupancy schema is unavailable", details={"reason": "schema_not_initialized"})
@@ -854,6 +897,45 @@ class SQLiteInventoryDistributionStore:
             units_per_sale=link.units_per_sale, effect_kind=kind, base_units=base_units,
             occurred_at=occurred_at,
         )
+
+    @staticmethod
+    def _assert_link_binding_locked(conn: sqlite3.Connection, step: DistributionStep,
+                                    *, expected_unknown: int = 0) -> None:
+        link = step.link
+        if link.member_key is None:
+            if link.binding_version_id is not None:
+                raise ConflictError("the binding member identity is incomplete", details={"reason": "binding_version_conflict"})
+            return
+        binding_schema = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='existing_listing_binding_versions'"
+        ).fetchone()
+        if binding_schema is None:
+            if link.binding_version_id is not None:
+                raise InvalidStateError("listing binding storage is unavailable",
+                                        details={"reason": "binding_schema_unavailable"})
+            return
+        from .existing_listing_binding import get_effective_link_occupancy
+
+        occupancy = get_effective_link_occupancy(
+            conn, link.channel_account_key, link.listing_key, link.member_key,
+        )
+        if link.binding_version_id is None:
+            if occupancy is not None:
+                raise ConflictError("the listing binding changed after distribution preview", details={"reason": "binding_version_conflict"})
+            return
+        expected = {
+            "binding_version_id": link.binding_version_id,
+            "internal_sku": link.internal_sku,
+            "packaging_id": link.packaging_id,
+            "plan_id": link.plan_id,
+            "snapshot_seq": link.snapshot_seq,
+            "units_per_sale": link.units_per_sale,
+            "confirmed_base_units": link.confirmed_base_quantity,
+            "unknown_base_units": expected_unknown,
+        }
+        if not isinstance(occupancy, dict) or any(occupancy.get(key) != value for key, value in expected.items()):
+            raise ConflictError("the effective binding occupancy changed after distribution preview",
+                                details={"reason": "binding_version_conflict"})
 
     def _persist_locked(self, conn: sqlite3.Connection, plan: InventoryDistribution, event: AuditEvent) -> None:
         document = _document(plan)

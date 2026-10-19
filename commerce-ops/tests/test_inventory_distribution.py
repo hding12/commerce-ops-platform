@@ -18,7 +18,10 @@ from commerce_ops.application.channel.plans import ListingMode
 from commerce_ops.application.contracts import Capability, ConflictError, ExecutionContext, InvalidArgumentError, PermissionDeniedError, Source
 from commerce_ops.application.inventory.allocation_service import AllocationQueryService
 from commerce_ops.application.inventory.contracts import StocktakeLine, StocktakeRequest
-from commerce_ops.application.inventory.distribution import DistributionLink, DistributionStatus, DistributionStep, InventoryDistributionService
+from commerce_ops.application.inventory.distribution import (
+    DistributionItem, DistributionLink, DistributionStatus, DistributionStep,
+    InventoryDistribution, InventoryDistributionService,
+)
 from commerce_ops.application.product.sku import SkuAllocationRequest, SkuGenerationBasis, SkuVariantRequest
 from commerce_ops.config import RuntimeConfig
 from commerce_ops.cli import bootstrap
@@ -46,6 +49,105 @@ def test_three_unit_pack_targets_are_converted_to_base_unit_deltas():
     assert (decrease.target_quantity, decrease.quantity_delta) == (1, -3)
     with pytest.raises(InvalidArgumentError):
         DistributionStep(2, link, target_quantity=3, quantity_delta=2)
+
+
+def test_distribution_link_binding_snapshot_round_trips_in_frozen_plan():
+    from commerce_ops.application.inventory.allocation import ChannelAllocation
+    from commerce_ops.infrastructure.sqlite.inventory_distribution_store import _decode, _document
+
+    link = DistributionLink(
+        "target-sku", "acct-1", "listing-source", "MLC-123", "variation-1", "target-variant",
+        2, NOW, member_key="member-source", packaging_id="pack-5", plan_id="source-plan",
+        snapshot_seq=1, units_per_sale=5, binding_version_id="binding-version-1",
+        binding_effective_at=NOW,
+    )
+    item = DistributionItem("target-sku", DistributionStatus.PREVIEW,
+                            (DistributionStep(0, link, target_quantity=3, quantity_delta=5),))
+    plan = InventoryDistribution(
+        "distribution-1", "operation-1", "target-product", "editor", "key-1", "test", NOW,
+        DistributionStatus.PREVIEW, {"target-sku": 1}, {"target-sku": "fingerprint"},
+        {"target-sku": (ChannelAllocation("target-sku", "acct-1", 10, 0),)},
+        (item,),
+    )
+    # Binding facts survive retries and worker recovery without consulting mutable state.
+    decoded = _decode(_document(plan))
+    stored = decoded.items[0].steps[0].link
+    assert stored.internal_sku == "target-sku"
+    assert stored.units_per_sale == 5
+    assert stored.binding_version_id == "binding-version-1"
+    assert stored.binding_effective_at == NOW
+
+
+def test_inventory_source_projects_bound_links_to_target_sku_and_preserves_remote_identity():
+    from commerce_ops.adapters.channel.inventory_source import ChannelInventorySource
+
+    account = ChannelAccount(Channel.MERCADO_LIBRE, "account-binding", "Synthetic", "fake-ref", created_at=NOW)
+    original_member = ListingMember("member-source", "source-product", "source-variant", "source-sku",
+                                    external_variant_id="variation-1")
+    original_listing = ChannelListing(
+        listing_key="listing-source", channel=Channel.MERCADO_LIBRE,
+        channel_account_key=account.channel_account_key,
+        listing_mode=ListingMode.ONE_LISTING_PER_SKU, members=(original_member,),
+        product_key="source-product", source_revision_id="source-revision",
+        created_from_plan_id="source-plan", created_by="tester", created_at=NOW,
+        external_listing_id="MLC-123",
+    )
+
+    class BoundStore:
+        def list_accounts(self):
+            return (account,)
+
+        def list_listings_for_account(self, key):
+            return (original_listing,) if key == account.channel_account_key else ()
+
+        def get_confirmed_member_packaging(self, account_key, listing_key, member_key):
+            if (account_key, listing_key, member_key) != ("account-binding", "listing-source", "member-source"):
+                return None
+            return {
+                "product_key": "target-product", "variant_key": "target-variant",
+                "internal_sku": "target-sku", "packaging_id": "pack-5", "plan_id": "source-plan",
+                "snapshot_seq": 1, "units_per_sale": 5, "binding_version_id": "binding-version-1",
+                "binding_effective_at": NOW.isoformat(),
+            }
+
+        def get_link_occupancy(self, _account_key, _listing_key, _member_key):
+            return {"internal_sku": "target-sku", "confirmed_base_units": 10,
+                    "unknown_base_units": 0, "binding_version_id": "binding-version-1"}
+
+    class BoundAdapter:
+        def __init__(self):
+            self.read_skus = []
+            self.write_skus = []
+
+        def read_inventory_quantity(self, _account, listing, internal_sku):
+            self.read_skus.append(internal_sku)
+            return InventoryChannelRead("ok", 2, listing.external_listing_id,
+                                        listing.members[0].external_variant_id, NOW)
+
+        def write_inventory_quantity(self, _account, listing, internal_sku, quantity, *, expected_quantity):
+            self.write_skus.append(internal_sku)
+            return InventoryChannelWrite("accepted", listing.external_listing_id,
+                                         listing.members[0].external_variant_id)
+
+    adapter = BoundAdapter()
+    source = ChannelInventorySource(store=BoundStore(), adapters={Channel.MERCADO_LIBRE: adapter}, clock=Clock())
+    links = source.list_links("target-product", "target-sku")
+
+    assert len(links) == 1
+    _account, listing, member = links[0]
+    assert (listing.product_key, member.product_key, member.internal_sku, member.variant_key) == (
+        "target-product", "target-product", "target-sku", "target-variant",
+    )
+    assert (listing.listing_key, listing.external_listing_id, member.member_key,
+            member.external_variant_id) == ("listing-source", "MLC-123", "member-source", "variation-1")
+    assert source.read(account, listing, "target-sku").quantity == 2
+    result = source.write(account, listing, "target-sku", 3, expected_quantity=2)
+    assert result.outcome == "accepted"
+    assert adapter.read_skus == ["target-sku"]
+    assert adapter.write_skus == ["target-sku"]
+    assert original_listing.product_key == "source-product"
+    assert original_listing.members[0].internal_sku == "source-sku"
+    assert source.list_links("source-product", "source-sku") == ()
 
 
 class AllowGate:

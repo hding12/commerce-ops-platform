@@ -66,6 +66,7 @@ class ChannelInventoryCatalogService:
                 thumb = _snapshot_thumbnail(values, variation_key)
                 total_units = sum(component.quantity for component in member.components)
                 units = total_units if member.packaging_kind == "fixed_bundle" else None
+                facts = None
                 if member.packaging_kind != "fixed_bundle" and self._packaging is not None:
                     try:
                         facts = self._packaging.get_confirmed_member_packaging(account_key, listing.listing_key, member.member_key)
@@ -74,14 +75,31 @@ class ChannelInventoryCatalogService:
                     candidate = facts.get("units_per_sale") if isinstance(facts, Mapping) else None
                     if type(candidate) is int and candidate > 0:
                         units = candidate
+                effective_sku = (facts.get("internal_sku") if isinstance(facts, Mapping) else None)
+                if not isinstance(effective_sku, str) or not effective_sku.strip():
+                    effective_sku = member.internal_sku
+                effective_product = (facts.get("product_key", facts.get("target_product_key"))
+                                     if isinstance(facts, Mapping) else None)
+                if not isinstance(effective_product, str) or not effective_product.strip():
+                    effective_product = listing.product_key
+                effective_name = facts.get("packaging_name") if isinstance(facts, Mapping) else None
+                if not isinstance(effective_name, str) or not effective_name.strip():
+                    if isinstance(facts, Mapping) and facts.get("binding_version_id") is not None:
+                        # The member's label is frozen source evidence. Once bound,
+                        # show the effective target pack size instead of that label.
+                        effective_name = f"{units} 件套" if units and units > 1 else "单件" if units == 1 else None
+                    else:
+                        effective_name = member.packaging_name or (
+                            f"{units} 件套" if units and units > 1 else "单件" if units == 1 else None
+                        )
                 rows.append({
                     "row_key": f"{listing.listing_key}:{member.member_key}",
-                    "product_key": listing.product_key,
+                    "product_key": effective_product,
                     "listing_key": listing.listing_key,
                     "member_key": member.member_key,
                     "external_listing_id": listing.external_listing_id,
                     "external_member_id": variant,
-                    "internal_sku": member.internal_sku,
+                    "internal_sku": effective_sku,
                     "packaging_kind": (member.packaging_kind
                                        if member.packaging_kind == "fixed_bundle" else
                                        "same_sku" if units is not None else None),
@@ -95,8 +113,9 @@ class ChannelInventoryCatalogService:
                                            if sales_allowed and complete else None),
                     "sales_as_of": (aggregate or {}).get("sales_as_of") if sales_allowed else None,
                     "sales_complete": complete if sales_allowed else False,
-                    "packaging_name": member.packaging_name or (f"{units} 件套" if units and units > 1 else "单件" if units == 1 else None),
+                    "packaging_name": effective_name,
                     "units_per_sale": units,
+                    "binding_version_id": facts.get("binding_version_id") if isinstance(facts, Mapping) else None,
                     "target_kind": "fixed_bundle" if member.packaging_kind == "fixed_bundle" else "sku",
                     "bundle_components": ([{"internal_sku": component.internal_sku,
                                              "quantity_per_set": component.quantity}

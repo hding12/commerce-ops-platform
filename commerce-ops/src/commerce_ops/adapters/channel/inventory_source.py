@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Mapping
 
 from commerce_ops.application.channel.inventory_adapter import (
@@ -23,11 +24,13 @@ class ChannelInventorySource:
         rows = []
         for account in self._store.list_accounts():
             for listing in self._store.list_listings_for_account(account.channel_account_key):
-                if listing.product_key != product_key or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
+                if listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
                     continue
                 for member in listing.members:
-                    if _member_contains_sku(member, internal_sku):
-                        rows.append((account, listing, member))
+                    projected_listing, projected_member = self._project_effective_member(account, listing, member)
+                    if (projected_listing.product_key == product_key
+                            and _member_contains_sku(projected_member, internal_sku)):
+                        rows.append((account, projected_listing, projected_member))
         return tuple(sorted(rows, key=lambda row: (row[0].channel_account_key, row[1].listing_key)))
 
     def list_links_for_product(self, product_key: str, internal_skus):
@@ -38,12 +41,15 @@ class ChannelInventorySource:
             return result
         for account in self._store.list_accounts():
             for listing in self._store.list_listings_for_account(account.channel_account_key):
-                if listing.product_key != product_key or listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
+                if listing.lifecycle_status is not ListingLifecycleStatus.ACTIVE:
                     continue
                 for member in listing.members:
-                    member_skus = _member_skus(member).intersection(wanted)
+                    projected_listing, projected_member = self._project_effective_member(account, listing, member)
+                    if projected_listing.product_key != product_key:
+                        continue
+                    member_skus = _member_skus(projected_member).intersection(wanted)
                     for internal_sku in member_skus:
-                        result[internal_sku].append((account, listing, member))
+                        result[internal_sku].append((account, projected_listing, projected_member))
         return {sku: tuple(sorted(rows, key=lambda row: (row[0].channel_account_key, row[1].listing_key)))
                 for sku, rows in result.items()}
 
@@ -62,6 +68,31 @@ class ChannelInventorySource:
     def get_link_occupancy(self, account_key: str, listing_key: str, member_key: str):
         method = getattr(self._store, "get_link_occupancy", None)
         return method(account_key, listing_key, member_key) if callable(method) else None
+
+    def _project_effective_member(self, account: object, listing: object, member: object):
+        """Return a one-member inventory projection while preserving remote identity.
+
+        ChannelListing and ListingMember remain immutable historical records in
+        storage. A binding-aware packaging read supplies the effective product,
+        variant, and SKU only for this inventory operation.
+        """
+        if member.packaging_kind == PACKAGING_KIND_FIXED_BUNDLE:
+            return listing, member
+        packaging = self.get_confirmed_member_packaging(
+            account.channel_account_key, listing.listing_key, member.member_key,
+        )
+        if not isinstance(packaging, Mapping):
+            return listing, member
+        sku = packaging.get("internal_sku")
+        product = packaging.get("product_key", packaging.get("target_product_key", listing.product_key))
+        variant = packaging.get("variant_key", packaging.get("target_variant_key", member.variant_key))
+        if not isinstance(sku, str) or not sku.strip() or not isinstance(product, str) or not product.strip():
+            return listing, member
+        if sku == member.internal_sku and product == listing.product_key and variant == member.variant_key:
+            return listing, member
+        projected_member = replace(member, internal_sku=sku, product_key=product, variant_key=variant)
+        projected_listing = replace(listing, product_key=product, members=(projected_member,))
+        return projected_listing, projected_member
 
     def get_confirmed_bundle_mapping(self, account_key: str, listing: object, member: object):
         method = getattr(self._store, "get_confirmed_bundle_mapping", None)

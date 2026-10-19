@@ -87,6 +87,8 @@ class DistributionLink:
     snapshot_seq: int | None = None
     units_per_sale: int = 1
     legacy_backfill_base_units: int = 0
+    binding_version_id: str | None = None
+    binding_effective_at: datetime | None = None
 
     def __post_init__(self) -> None:
         for field in ("internal_sku", "channel_account_key", "listing_key", "external_listing_id", "variant_id"):
@@ -95,7 +97,7 @@ class DistributionLink:
             object.__setattr__(self, "external_member_id", _token(self.external_member_id, "external_member_id"))
         _quantity(self.observed_quantity, "observed_quantity")
         object.__setattr__(self, "queried_at", ensure_aware_datetime(self.queried_at, field="queried_at"))
-        for field in ("member_key", "packaging_id", "plan_id"):
+        for field in ("member_key", "packaging_id", "plan_id", "binding_version_id"):
             value = getattr(self, field)
             if value is not None:
                 object.__setattr__(self, field, _token(value, field))
@@ -103,6 +105,12 @@ class DistributionLink:
         if self.snapshot_seq is not None:
             _quantity(self.snapshot_seq, "snapshot_seq", minimum=1)
         _quantity(self.legacy_backfill_base_units, "legacy_backfill_base_units")
+        if (self.binding_version_id is None) != (self.binding_effective_at is None):
+            raise InvalidArgumentError("listing binding identity is incomplete",
+                                       details={"field": "binding_version_id", "reason": "binding_snapshot_invalid"})
+        if self.binding_effective_at is not None:
+            object.__setattr__(self, "binding_effective_at",
+                               ensure_aware_datetime(self.binding_effective_at, field="binding_effective_at"))
 
     @property
     def confirmed_base_quantity(self) -> int:
@@ -774,6 +782,8 @@ class InventoryDistributionService:
                         continue
                     occupied = occupancy_reader(*identity) if callable(occupancy_reader) else None
                     if occupied is None:
+                        if metadata.get("binding_version_id"):
+                            raise ConflictError("the effective binding occupancy is unavailable", details={"field": "targets", "reason": "link_occupancy_unknown"})
                         if observed.quantity and (len(account_links) != 1 or aggregate.unknown_exposure_quantity
                                 or observed.quantity * units != aggregate.confirmed_quantity):
                             raise ConflictError("a linked channel quantity cannot be attributed to local occupancy", details={"field": "internal_sku", "internal_sku": row.internal_sku, "channel_account_key": account_key, "reason": "quantity_mismatch"})
@@ -783,6 +793,10 @@ class InventoryDistributionService:
                                 or occupied.get("plan_id") != metadata.get("plan_id")
                                 or occupied.get("snapshot_seq") != metadata.get("snapshot_seq")
                                 or occupied.get("units_per_sale") != units
+                                or (metadata.get("binding_version_id") is not None
+                                    and occupied.get("binding_version_id") != metadata.get("binding_version_id"))
+                                or (metadata.get("binding_effective_at") is not None
+                                    and occupied.get("binding_effective_at") != metadata.get("binding_effective_at"))
                                 or occupied.get("unknown_base_units") != 0
                                 or observed.quantity * units != occupied.get("confirmed_base_units")):
                             raise ConflictError("a linked channel quantity differs from exact link occupancy", details={"field": "internal_sku", "internal_sku": row.internal_sku, "channel_account_key": account_key, "reason": "quantity_mismatch"})
@@ -823,6 +837,8 @@ class InventoryDistributionService:
                 occupied = occupancy_reader(*identity) if callable(occupancy_reader) else None
                 legacy_backfill_base_units = 0
                 if occupied is None:
+                    if metadata.get("binding_version_id"):
+                        raise ConflictError("the effective binding occupancy is unavailable", details={"field": "targets", "reason": "link_occupancy_unknown"})
                     if (sum(1 for key_tuple in links if key_tuple[0] == target.channel_account_key) == 1
                             and current.unknown_exposure_quantity == 0
                             and observed.quantity * units == current.confirmed_quantity):
@@ -839,6 +855,10 @@ class InventoryDistributionService:
                     "plan_id": plan_id, "snapshot_seq": snapshot_seq,
                             "units_per_sale": units,
                         }
+                        if metadata.get("binding_version_id") is not None:
+                            expected_identity["binding_version_id"] = metadata.get("binding_version_id")
+                        if metadata.get("binding_effective_at") is not None:
+                            expected_identity["binding_effective_at"] = metadata.get("binding_effective_at")
                         if any(occupied.get(key) != value for key, value in expected_identity.items()):
                             raise ConflictError("the link occupancy snapshot differs from the confirmed listing", details={"field": "targets", "reason": "link_snapshot_changed"})
                         confirmed_units = occupied.get("confirmed_base_units")
@@ -869,7 +889,9 @@ class InventoryDistributionService:
                     member_key=_member.member_key, packaging_id=packaging_id,
                     plan_id=plan_id, snapshot_seq=snapshot_seq,
                     units_per_sale=units,
-                    legacy_backfill_base_units=legacy_backfill_base_units)
+                    legacy_backfill_base_units=(0 if metadata.get("binding_version_id") else legacy_backfill_base_units),
+                    binding_version_id=metadata.get("binding_version_id"),
+                    binding_effective_at=_binding_effective_at(metadata.get("binding_effective_at")))
                 steps.append(DistributionStep(len(steps), link, target.quantity, delta))
             steps.sort(key=lambda step: (step.quantity_delta > 0, step.step_index))
             steps = [DistributionStep(index, step.link, step.target_quantity, step.quantity_delta) for index, step in enumerate(steps)]
@@ -1226,11 +1248,17 @@ def _link_sync_reason(*, internal_sku: str, metadata: object, occupancy: object,
     if aggregate.unknown_exposure_quantity:
         return "unknown_exposure"
     if occupancy is None:
+        if metadata.get("binding_version_id") is not None:
+            return "link_occupancy_unknown"
         if link_count == 1 and observed.quantity * units == aggregate.confirmed_quantity:
             return None
         return "link_occupancy_unknown"
     if not isinstance(occupancy, Mapping):
         return "link_occupancy_invalid"
+    if metadata.get("binding_version_id") is not None:
+        if (occupancy.get("binding_version_id") != metadata.get("binding_version_id")
+                or occupancy.get("binding_effective_at") != metadata.get("binding_effective_at")):
+            return "link_snapshot_changed"
     identity = {
         "internal_sku": internal_sku,
         "packaging_id": packaging_id,
@@ -1249,6 +1277,18 @@ def _link_sync_reason(*, internal_sku: str, metadata: object, occupancy: object,
         return "unknown_exposure"
     if observed.quantity * units != confirmed:
         return "quantity_mismatch"
+    return None
+
+
+def _binding_effective_at(value: object) -> datetime | None:
+    if value is None or isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
     return None
 
 

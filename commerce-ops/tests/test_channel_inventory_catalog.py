@@ -108,6 +108,27 @@ def test_catalog_keeps_account_scope_and_only_uses_confirmed_listing_rows():
     assert result["rows"][0]["units_per_sale"] is None
 
 
+def test_catalog_projects_bound_listing_sku_product_and_packaging():
+    source_member = _member(sku="source-sku")
+    source_member.packaging_name = "单件"
+    listing = _listing("listing-source", "a", source_member)
+    service, _ = _service(listings={"a": [listing]})
+    service._packaging = SimpleNamespace(get_confirmed_member_packaging=lambda *_args: {
+        "product_key": "target-product", "variant_key": "target-variant",
+        "internal_sku": "target-sku", "packaging_id": "pack-5", "packaging_version": 2,
+        "plan_id": "source-plan", "snapshot_seq": 1, "units_per_sale": 5,
+        "binding_version_id": "binding-version-1",
+    })
+
+    row = service.catalog(ExecutionContext("editor", Source.WEB), "a")["rows"][0]
+
+    assert row["product_key"] == "target-product"
+    assert row["internal_sku"] == "target-sku"
+    assert row["units_per_sale"] == 5
+    assert row["packaging_name"] == "5 件套"
+    assert row["binding_version_id"] == "binding-version-1"
+
+
 def test_catalog_sales_are_account_authorized_and_incomplete_is_unknown():
     listing = _listing("l1", "a", _member())
     denied, denied_repo = _service(listings={"a": [listing]})
