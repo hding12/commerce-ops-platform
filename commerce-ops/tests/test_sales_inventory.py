@@ -13,16 +13,39 @@ import pytest
 
 from commerce_ops.application.contracts import ExecutionContext, Role, Source, capabilities_for_role
 from commerce_ops.application.contracts.errors import InvalidArgumentError, PermissionDeniedError
+from commerce_ops.application.channel.existing_listing_binding import (
+    BindingMigrationRequest,
+    BindingRemoteLinkFact,
+    SkuMapping,
+    TargetPackagingVersion,
+)
 from commerce_ops.application.inventory import InventoryAdjustmentLine, InventoryAdjustmentRequest, MovementType
 from commerce_ops.application.sales.inventory import SalesInventoryService
-from commerce_ops.infrastructure.sqlite import SQLiteDatabase, SQLiteInventoryLedgerRepository
+from commerce_ops.infrastructure.sqlite import (
+    SQLiteChannelStore,
+    SQLiteDatabase,
+    SQLiteInventoryLedgerRepository,
+)
 from commerce_ops.infrastructure.sqlite.sales_repository import SQLiteSalesRepository
 from commerce_ops.infrastructure.sqlite.sales_inventory_migration import create_sales_inventory_tables
 from commerce_ops.infrastructure.sqlite.sales_inventory_repository import SQLiteSalesInventoryRepository
+from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
 
 NOW = dt.datetime(2026, 10, 9, 12, 0, tzinfo=dt.timezone.utc)
 TS = NOW.isoformat(timespec="microseconds")
 HEX = "a" * 64
+SYNTHETIC_CONTENT = json.dumps(
+    {
+        "category_id": "synthetic-category",
+        "title": "Synthetic source listing",
+        "description": "",
+        "attributes": {},
+        "catalog_snapshot_hash": None,
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+)
+EMPTY_PAYLOAD_SHA256 = hashlib.sha256(b"{}").hexdigest()
 
 
 class AllowGate:
@@ -38,6 +61,11 @@ class DenyGate:
 class BrokenAudit:
     def append_locked(self, connection, event):
         raise RuntimeError("synthetic audit failure")
+
+
+class BindingWriteGate:
+    def require_write_allowed_in_transaction(self, context, operation, connection):
+        assert connection.in_transaction
 
 
 def _raw(path):
@@ -86,8 +114,8 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
                     (plan, TS))
                 conn.execute(
                     "INSERT INTO listing_plan_snapshots(plan_id,snapshot_seq,status,stale,stale_reasons_json,content_json,account_config_json,hero_version_refs_json,validation_json,updated_at,frozen_payload_bytes,frozen_payload_sha256,payload_schema_version,payload_frozen_at,confirmed_by,confirmed_at,packaging_id,packaging_version) "
-                    "VALUES(?,1,'confirmed',0,'[]','{}','{}','[]','[]',?,X'7B7D',?,'schema-v1',?,'admin',?,?,?)",
-                    (plan, TS, HEX, TS, TS, packaging_id, packaging_version))
+                    "VALUES(?,1,'confirmed',0,'[]',?,'{}','[]','[]',?,X'7B7D',?,'schema-v1',?,'admin',?,?,?)",
+                    (plan, SYNTHETIC_CONTENT, TS, EMPTY_PAYLOAD_SHA256, TS, TS, packaging_id, packaging_version))
                 conn.execute(
                     "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale) VALUES(?,1,1,'SKU-1','vkey-1',100,10,?)",
                     (plan, package_units))
@@ -294,8 +322,119 @@ def _set_order_dates(db, *, created_at, closed_at=None):
 
 
 def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp_path):
-    db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(1, 1))
-    resolver = _BindingResolver(NOW, {"listing-key-1": 3, "listing-key-2": 5})
+    db = _seed(
+        str(tmp_path / "sales.sqlite"), units_by_plan=(1, 1), occupancy=2,
+        legacy_packaging=True,
+    )
+    stamp = TS
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO mutation_journal(mutation_id,operation,status,idempotency_key,payload_ref,created_at,updated_at,completed_at,needs_review_reason) "
+                "VALUES('mut-2','product.apply','completed','idem-mut-2',NULL,?,?,?,NULL)",
+                (stamp, stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO sku_product_allocations(product_id,product_key,product_type_key,category_code,product_number,legacy_key,created_at) "
+                "VALUES('p2','pkey-2','type-1','CHA',2,0,?)", (stamp,),
+            )
+            conn.execute(
+                "INSERT INTO product_revisions(revision_id,product_key,revision_number,parent_revision_id,product_sha256,media_manifest_sha256,mutation_id,changed_by,change_reason,restored_from_revision_id,created_at) "
+                "VALUES('rev-2','pkey-2',1,NULL,?,?,'mut-2','admin',NULL,NULL,?)", (HEX, HEX, stamp),
+            )
+            conn.execute(
+                "INSERT INTO sku_assignments(internal_sku,product_id,variant_id,variant_key,variant_legacy_key,basis_json,created_at) "
+                "VALUES('SKU-2','p2','var-2','vkey-2',0,'{}',?)", (stamp,),
+            )
+            conn.execute(
+                "INSERT INTO listing_plans(plan_id,channel,channel_account_key,product_key,source_revision_id,listing_mode,adapter_version,rules_version,schema_version,created_by,created_at) "
+                "VALUES('plan-target','mercado_libre','acct-1','pkey-2','rev-2','one_listing_per_sku','adapter-v1','rules-v1','schema-v1','admin',?)",
+                (stamp,),
+            )
+            conn.execute(
+                "INSERT INTO listing_plan_snapshots(plan_id,snapshot_seq,status,stale,stale_reasons_json,content_json,account_config_json,hero_version_refs_json,validation_json,updated_at,frozen_payload_bytes,frozen_payload_sha256,payload_schema_version,payload_frozen_at,confirmed_by,confirmed_at,packaging_id,packaging_version) "
+                "VALUES('plan-target',1,'confirmed',0,'[]','{}','{}','[]','[]',?,X'7B7D',?,'schema-v1',?,'admin',?,NULL,NULL)",
+                (stamp, HEX, stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO listing_plan_members(plan_id,snapshot_seq,member_ordinal,internal_sku,variant_key,price_clp,publish_quantity,units_per_sale) "
+                "VALUES('plan-target',1,1,'SKU-2','vkey-2',100,10,1)",
+            )
+            conn.execute(
+                "INSERT INTO channel_listings(channel_account_key,listing_key,channel,listing_mode,product_key,source_revision_id,created_from_plan_id,created_by,created_at,lifecycle_status,external_listing_id) "
+                "VALUES('acct-1','listing-target','mercado_libre','one_listing_per_sku','pkey-2','rev-2','plan-target','admin',?,'active','EXT-TARGET')",
+                (stamp,),
+            )
+            conn.execute(
+                "INSERT INTO channel_listing_members(channel_account_key,listing_key,member_key,product_key,variant_key,internal_sku,external_variant_id) "
+                "VALUES('acct-1','listing-target','member-target','pkey-2','vkey-2','SKU-2',NULL)",
+            )
+            conn.execute(
+                "INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) "
+                "VALUES('target-occ','confirmed','target-occ-op','SKU-2','acct-1',1,1,0,?)", (HEX,),
+            )
+            conn.execute(
+                "INSERT INTO channel_allocations(internal_sku,channel_account_key,confirmed_quantity,unknown_exposure_quantity,writer_type,writer_id,writer_state) "
+                "VALUES('SKU-2','acct-1',1,0,'change','target-occ','confirmed')",
+            )
+            for package_id, units in (("target-pack-3", 3), ("target-pack-5", 5)):
+                conn.execute(
+                    "INSERT INTO sales_packaging_identities(packaging_id,product_key,units_per_sale,current_version,created_at,updated_at) "
+                    "VALUES(?, 'pkey-2', ?, 1, ?, ?)", (package_id, units, stamp, stamp),
+                )
+                conn.execute(
+                    "INSERT INTO sales_packaging_versions(packaging_id,product_key,version,internal_skus_json,hero_version_id,active,created_at,updated_at,created_by,source_revision_id,unit_basis_revision_id,basis_evidence_json) "
+                    "VALUES(?, 'pkey-2', 1, '[\"SKU-2\"]', NULL, 1, ?, ?, 'admin', 'rev-2', 'rev-2', '{}')",
+                    (package_id, stamp, stamp),
+                )
+    finally:
+        conn.close()
+    SQLiteInventoryLedgerRepository(db).commit_adjustment(InventoryAdjustmentRequest(
+        operation_id="target-opening-stock", actor_id="test", reason="synthetic target balance",
+        idempotency_key="target-opening-stock", occurred_at=NOW,
+        lines=(InventoryAdjustmentLine("SKU-2", MovementType.RECEIPT, 20),),
+    ))
+
+    def remote_facts(_request, members):
+        return tuple(BindingRemoteLinkFact(
+            row.channel_account_key, row.listing_key, row.member_key, HEX, 1,
+            {"listing-key-1": 3, "listing-key-2": 5, "listing-target": 3}[row.listing_key],
+        ) for row in members)
+
+    resolver = SQLiteExistingListingBindingRepository(db, remote_facts=remote_facts)
+    request = BindingMigrationRequest.create(
+        source_product_key="pkey-1", target_product_key="pkey-2",
+        expected_source_revision_id="rev-1", expected_target_revision_id="rev-2",
+        sku_mappings=(SkuMapping("SKU-1", "SKU-2"),),
+        target_packaging_versions=(
+            TargetPackagingVersion("target-pack-3", 1, 3),
+            TargetPackagingVersion("target-pack-5", 1, 5),
+        ),
+    )
+    preview = resolver.preview(request=request)
+    confirm_context = ExecutionContext(
+        actor="admin", source=Source.CLI, capabilities=capabilities_for_role(Role.ADMIN),
+        idempotency_key="binding-cutover-order-test",
+    )
+    migration = resolver.confirm(
+        context=confirm_context, request=request,
+        expected_fingerprint=preview.expected_fingerprint,
+        write_gate=BindingWriteGate(), migration_id="migration-cutover-order-test",
+        idempotency_key="binding-cutover-order-test", occurred_at=NOW,
+    )
+    assert migration["status"] == "completed"
+    channel_store = SQLiteChannelStore(
+        db, binding_resolver=resolver, binding_clock=lambda: NOW,
+    )
+    occupancy = channel_store.get_link_occupancy("acct-1", "listing-key-1", "member-1")
+    assert occupancy is not None
+    assert (occupancy["internal_sku"], occupancy["packaging_id"], occupancy["units_per_sale"]) == (
+        "SKU-2", "target-pack-3", 3,
+    )
+    assert (occupancy["plan_id"], occupancy["snapshot_seq"]) == ("plan-1", 1)
+    assert occupancy["confirmed_base_units"] == 3
+    assert occupancy["binding_version_id"] == migration["binding_version_ids"][0]
     _set_order_dates(db, created_at=(NOW - dt.timedelta(days=1)).isoformat(), closed_at=TS)
 
     first = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
@@ -303,20 +442,23 @@ def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp
 
     assert (first.status, first.applied_items, first.pending_items) == ("applied", 2, 0)
     assert replay == first
-    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 12
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-2").on_hand == 12
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+    binding_3 = resolver.resolve_member("acct-1", "listing-key-1", "member-1", as_of=NOW)
+    binding_5 = resolver.resolve_member("acct-1", "listing-key-2", "member-1", as_of=NOW)
+    assert binding_3 is not None and binding_5 is not None
     conn = db.connect()
     try:
         saved = conn.execute(
             "SELECT item_id,internal_sku,units_per_sale,issue_quantity,packaging_id,binding_version_id,binding_effective_at FROM sales_inventory_order_items ORDER BY item_id"
         ).fetchall()
         assert [tuple(row) for row in saved] == [
-            ("EXT-1", "SKU-1", 3, 3, "target-pack-3", "binding-listing-key-1", TS),
-            ("EXT-2", "SKU-1", 5, 5, "target-pack-5", "binding-listing-key-2", TS),
+            ("EXT-1", "SKU-2", 3, 3, "target-pack-3", binding_3.binding_version_id, TS),
+            ("EXT-2", "SKU-2", 5, 5, "target-pack-5", binding_5.binding_version_id, TS),
         ]
         assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
     finally:
         conn.close()
-    assert len(resolver.calls) == 2
 
 
 def test_order_before_cutover_uses_frozen_legacy_units(tmp_path):
