@@ -61,3 +61,13 @@ export function groupedPublicationIssues(items, stateOf) {
   }
   return [...groups.values()];
 }
+
+export function recoveryErrorText(err) {
+  const reason = err?.reason || "";
+  if (reason === "maintenance_read_only") return "系统当前为维护只读模式，暂不能创建恢复计划；请由管理员恢复写入后重试。";
+  if (["invalid_origin", "origin_mismatch"].includes(reason)) return "请求来源地址校验失败，尚未创建恢复计划。请从正式平台地址重新打开计划后重试。";
+  if (reason.startsWith("csrf_")) return err?.message || "页面安全校验未通过，请刷新页面后重试。";
+  if (["capability_required", "publish_required", "read_required", "insufficient_capability"].includes(reason)) return "当前账号缺少此恢复操作所需权限，请联系管理员。";
+  if (err?.code === "forbidden") return `恢复操作被服务端拒绝（${/^[a-z_]+$/.test(reason) ? reason : "forbidden"}），尚未完成本次操作；请保留此错误信息排查。`;
+  return err instanceof Error && err.message ? err.message : "恢复信息读取失败，请稍后重试。";
+}

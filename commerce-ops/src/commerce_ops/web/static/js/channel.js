@@ -143,7 +143,7 @@
  *     初始化在文件末尾以 ``typeof document`` 守卫。
  */
 
-import {latestPublicationRows, groupedPublicationIssues} from "/static/js/channel_progress.js?v=publication-recovery-20261019";
+import {latestPublicationRows, groupedPublicationIssues, recoveryErrorText} from "/static/js/channel_progress.js?v=publication-recovery-permission-20261019";
 import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";
 
 /* ---------------------------------------------------------------------------
@@ -10139,11 +10139,6 @@ async function initPlanPage() {
     const accountLink = $("plan-job-account-link");
     accountLink.href = `/channel/accounts/${encodeURIComponent((submission && submission.channel_account_key) || (state.planView && state.planView.channel_account_key) || "")}`;
     if (focus) statusNode.focus({ preventScroll: false });
-  }
-
-  function recoveryErrorText(err) {
-    if (err?.reason === "forbidden" || err?.code === "forbidden") return "当前账号无权读取恢复资格。";
-    return err instanceof Error && err.message ? err.message : "恢复信息读取失败，请稍后重试。";
   }
 
   async function loadSourceRecovery({ retry = false } = {}) {

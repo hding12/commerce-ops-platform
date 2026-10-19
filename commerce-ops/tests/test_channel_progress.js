@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { groupedPublicationIssues, latestPublicationRows } from "../src/commerce_ops/web/static/js/channel_progress.js";
+import { groupedPublicationIssues, latestPublicationRows, recoveryErrorText } from "../src/commerce_ops/web/static/js/channel_progress.js";
 
 const row = (id, { status = "failed", message = "", errorCode = "category_invalid", canResubmit = false,
   canReconcile = false, createdAt = "2026-01-01T00:00:00Z", resubmits = null } = {}) => ({
@@ -56,4 +56,12 @@ test("free-form messages without stable cause codes are never merged", () => {
   ], (item) => item.submission.status);
   assert.equal(issues.length, 2);
   assert.ok(issues.every((issue) => issue.groupedByStableCause === false));
+});
+
+test("recovery errors distinguish write gate and request checks from permissions", () => {
+  assert.match(recoveryErrorText({code:"forbidden",reason:"maintenance_read_only"}), /维护只读/);
+  assert.match(recoveryErrorText({code:"forbidden",reason:"origin_mismatch"}), /来源地址/);
+  assert.match(recoveryErrorText({code:"forbidden",reason:"publish_required"}), /缺少/);
+  assert.doesNotMatch(recoveryErrorText({code:"forbidden",reason:"unexpected"}), /无权读取/);
+  assert.equal(recoveryErrorText({reason:"csrf_refreshed",message:"请再次点击"}), "请再次点击");
 });
