@@ -204,6 +204,13 @@ def test_confirm_is_atomic_and_writes_two_binding_versions_and_recomputed_alloca
                 fingerprint="9"*64, occurred_at=result["effective_at"],
             )
             assert updated["unknown_base_units"] == 2
+            replayed_effect = append_binding_occupancy_effect_locked(
+                conn, effect_id="effect-unknown", binding_version_id=binding.binding_version_id,
+                effect_kind="MARK_UNKNOWN", confirmed_delta=0, unknown_delta=2,
+                fingerprint="9"*64, occurred_at=result["effective_at"],
+            )
+            assert replayed_effect["unknown_base_units"] == 2
+            assert conn.execute("SELECT count(*) FROM existing_listing_binding_occupancy_effects WHERE effect_id='effect-unknown'").fetchone()[0] == 1
     finally:
         conn.close()
     replay = repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,

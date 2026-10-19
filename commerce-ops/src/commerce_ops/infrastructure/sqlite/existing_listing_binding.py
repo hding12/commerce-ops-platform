@@ -99,7 +99,7 @@ def append_binding_occupancy_effect_locked(conn: object, *, effect_id: str, bind
                 and str(existing["fingerprint"]) == fingerprint and str(existing["occurred_at"]) == occurred_at)
         if not same:
             raise ConflictError("binding occupancy effect id was reused with different facts", details={"reason": "effect_id_conflict"})
-            return get_effective_link_occupancy_for_binding(conn, binding_version_id, as_of=datetime.fromisoformat(occurred_at))
+        return get_effective_link_occupancy_for_binding(conn, binding_version_id, as_of=datetime.fromisoformat(occurred_at))
     base = execute("SELECT * FROM existing_listing_binding_occupancy WHERE binding_version_id=?", (binding_version_id,)).fetchone()
     if base is None:
         raise InvalidStateError("binding occupancy evidence is missing", details={"reason": "binding_occupancy_missing"})
