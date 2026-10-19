@@ -94,7 +94,10 @@ from commerce_ops.application.channel import (  # noqa: E402
     PlanMember,
     PlanValidation,
 )
-from commerce_ops.application.channel.plans import ParisClassification  # noqa: E402
+from commerce_ops.application.channel.plans import (  # noqa: E402
+    ParisClassification,
+    ParisPricing,
+)
 from commerce_ops.application.channel.adapter import (  # noqa: E402
     ChannelAdapter,
     ListingPublishResult,
@@ -1460,9 +1463,12 @@ def _content(channel: Channel, category_id: str, title: str) -> ListingContent:
     )
 
 
-def _member(sku: str, price: int, quantity: int = 2, units: int = 1) -> PlanMember:
+def _member(
+    sku: str, price: int, quantity: int = 2, units: int = 1,
+    variant_key: str | None = None,
+) -> PlanMember:
     return PlanMember(
-        internal_sku=sku, variant_key=f"var-{sku}", price_clp=price,
+        internal_sku=sku, variant_key=variant_key or f"var-{sku}", price_clp=price,
         publish_quantity=quantity, units_per_sale=units, seller_sku=None,
     )
 
@@ -1849,8 +1855,12 @@ class ChannelFixtureComposition:
             Channel.PARIS, (_member(SKU_STD, 15990),), paris_calzas,
             (HERO_PARIS_1,), PARIS_VERSION,
         )
-        recovery_members = (_member(SKU_STD, 15990), _member(SKU_ROJ, 16990),
-                            _member(SKU_RECOVERY, 14990), _member(SKU_RECOVERY_QUEUED, 13990))
+        recovery_members = (
+            _member(SKU_STD, 15990, variant_key="STD"),
+            _member(SKU_ROJ, 16990, variant_key="ROJ"),
+            _member(SKU_RECOVERY, 14990, variant_key="RECOVERY"),
+            _member(SKU_RECOVERY_QUEUED, 13990, variant_key="RECOVERY-QUEUED"),
+        )
         driver.plan_draft(
             PLAN_PARIS_RECOVERY, ACCOUNT_PARIS, PRODUCT_ROJAS, REVISION_ROJAS,
             Channel.PARIS, recovery_members,
@@ -1868,6 +1878,10 @@ class ChannelFixtureComposition:
                 paris_description_attribute_id="DESCRIPTION_LONG",
                 paris_classification=ParisClassification(
                     family_id=CATEGORY_PARIS, category_id=CATEGORY_PARIS,
+                ),
+                paris_pricing=ParisPricing(
+                    store_price_id="paris-store-main",
+                    price_type_id="paris-price-standard",
                 ),
             ),
             (HERO_PARIS_1,), PARIS_RECOVERY_VERSION,
