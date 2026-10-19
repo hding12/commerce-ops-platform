@@ -677,6 +677,53 @@ export function parisProductSchemaWithoutMappedDescription(schema, descriptionAt
     !descriptionAttributeId || attr?.attribute_id !== descriptionAttributeId);
 }
 
+/** Keep only explicitly compatible Paris fields when recovery changes family. */
+export function migrateParisRecoveryAttributes({
+  previousProductSchema = [], previousVariantSchema = [], productSchema = [], variantSchema = [],
+  attributes = {}, attributeSources = {}, variationAttributes = {}, variationAttributeSources = {},
+  variationDims = [], descriptionAttributeId = "",
+} = {}) {
+  const migrate = (beforeSchema, afterSchema, values, sources) => {
+    const before = new Map((Array.isArray(beforeSchema) ? beforeSchema : []).map((item) => [item?.attribute_id, item]));
+    const after = new Map((Array.isArray(afterSchema) ? afterSchema : []).map((item) => [item?.attribute_id, item]));
+    const nextValues = {}, nextSources = {};
+    for (const [id, value] of Object.entries(values || {})) {
+      const oldAttr = before.get(id), newAttr = after.get(id);
+      const oldType = String(oldAttr?.value_type || oldAttr?.type || "");
+      const newType = String(newAttr?.value_type || newAttr?.type || "");
+      if (!oldAttr || !newAttr || oldAttr.read_only === true || newAttr.read_only === true
+          || !oldType || oldType !== newType || typeof value !== "string" || !value.trim()) continue;
+      const domain = Array.isArray(newAttr.domain) ? newAttr.domain : null;
+      if (domain && (!domain.every((item) => typeof item === "string") || !domain.includes(value))) continue;
+      nextValues[id] = value;
+      if (typeof sources?.[id] === "string") nextSources[id] = sources[id];
+    }
+    return { values: nextValues, sources: nextSources };
+  };
+  const product = migrate(previousProductSchema, productSchema, attributes, attributeSources);
+  const variants = {}, variantSources = {};
+  for (const [saleKey, values] of Object.entries(variationAttributes || {})) {
+    const result = migrate(previousVariantSchema, variantSchema, values, variationAttributeSources?.[saleKey]);
+    if (Object.keys(result.values).length) variants[saleKey] = result.values;
+    if (Object.keys(result.sources).length) variantSources[saleKey] = result.sources;
+  }
+  const descriptionTypes = new Set(["text", "string", "textarea", "richtext", "rich_text"]);
+  const oldDescription = (Array.isArray(previousProductSchema) ? previousProductSchema : [])
+    .find((item) => item?.attribute_id === descriptionAttributeId);
+  const newDescription = (Array.isArray(productSchema) ? productSchema : [])
+    .find((item) => item?.attribute_id === descriptionAttributeId);
+  const descriptionType = String(newDescription?.value_type || newDescription?.type || "").toLocaleLowerCase();
+  const mappedDescription = oldDescription && newDescription && newDescription.read_only !== true
+    && descriptionTypes.has(descriptionType) && newDescription.domain == null ? descriptionAttributeId : "";
+  const validVariantIds = new Set((Array.isArray(variantSchema) ? variantSchema : [])
+    .filter((item) => item && item.read_only !== true && item.allow_variations !== false)
+    .map((item) => item.attribute_id));
+  return { attributes: product.values, attributeSources: product.sources,
+    variationAttributes: variants, variationAttributeSources: variantSources,
+    variationDims: (Array.isArray(variationDims) ? variationDims : []).filter((id) => validVariantIds.has(id)),
+    descriptionAttributeId: mappedDescription };
+}
+
 const PARIS_MEASUREMENT_TYPES = Object.freeze({
   body: "Medidas corporales", garment: "Medidas de la prenda", flat: "Medidas en plano",
 });
@@ -5056,6 +5103,7 @@ async function initPlanPage() {
     categorySearchBusy: false,
     categorySearchTermSuggestionBusy: false,
     categoryRecommendationBusy: false,
+    parisRecoveryCategoryPicker: false,
     categoryRecommendationId: "",
     categoryRecommendationConfirmedId: "",
     categoryRecommendationAiTerms: [],
@@ -6522,21 +6570,33 @@ async function initPlanPage() {
     state.parisCategoriesRetrievedAt = "";
     state.parisCategoriesStatus = "loading";
     state.parisCategoriesError = "";
+    const previousProductSchema = changed ? [...state.parisProductSchema] : [];
+    const previousVariantSchema = changed ? [...state.parisVariantSchema] : [];
     if (changed) state.parisVariantSchema = [];
     if (changed) state.parisProductSchema = [];
     state.parisVariantStatus = "loading";
     state.parisVariantError = "";
     if (changed) {
+      const previousAttributes = state.attributes;
+      const previousAttributeSources = state.attributeSources;
+      const previousVariationAttributes = state.variationAttributes;
+      const previousVariationAttributeSources = state.variationAttributeSources;
+      const previousDescriptionAttributeId = state.parisDescriptionAttributeId;
       state.variationDims = [];
       state.parisVariantSelectionInitialized = false;
-      state.variationAttributes = {};
-      state.variationAttributeSources = {};
       state.categorySchema = [];
       state.loadedCategoryId = "";
-      state.attributes = {};
-      state.attributeSources = {};
+      state.variationAttributes = previousVariationAttributes;
+      state.variationAttributeSources = previousVariationAttributeSources;
+      state.attributes = previousAttributes;
+      state.attributeSources = previousAttributeSources;
       state.autoAttributes = new Set();
-      state.parisDescriptionAttributeId = "";
+      state.parisDescriptionAttributeId = previousDescriptionAttributeId;
+      state._parisRecoveryAttributeMigration = {
+        previousProductSchema, previousVariantSchema, previousAttributes,
+        previousAttributeSources, previousVariationAttributes, previousVariationAttributeSources,
+        previousDescriptionAttributeId,
+      };
     }
     paintParisCategories();
     paintParisVariantAttributes();
@@ -6548,6 +6608,21 @@ async function initPlanPage() {
     ];
     await Promise.all(tasks);
     if (!parisFamilyContextCurrent(request, candidate.category_id, state.targetAccountKey)) return;
+    if (changed && state._parisRecoveryAttributeMigration) {
+      const migration = state._parisRecoveryAttributeMigration;
+      const result = migrateParisRecoveryAttributes({
+        ...migration, productSchema: state.parisProductSchema, variantSchema: state.parisVariantSchema,
+        variationDims: state.variationDims, descriptionAttributeId: migration.previousDescriptionAttributeId,
+      });
+      state.attributes = result.attributes;
+      state.attributeSources = result.attributeSources;
+      state.variationAttributes = result.variationAttributes;
+      state.variationAttributeSources = result.variationAttributeSources;
+      state.variationDims = result.variationDims;
+      state.parisDescriptionAttributeId = result.descriptionAttributeId;
+      delete state._parisRecoveryAttributeMigration;
+      setNotice("已保留标题、描述、图片与价格/数量。只有属性 ID、类型一致且仍符合新类目允许值的填写会保留；请审核并补齐新类目的必填项。", "editor");
+    }
     paintCategoryAttributes($("category-attributes"));
     paintParisVariantAttributes();
     paintSteps();
@@ -6628,6 +6703,10 @@ async function initPlanPage() {
     const visible = parisFamilyCandidates.filter((family) => !query
       || `${family.name} ${family.category_id}`.toLocaleLowerCase().includes(query));
     clearNode(host);
+    if (state.parisRecoveryCategoryPicker) {
+      paintParisRecoveryCategoryOptions(host, rows, searchedAt, recommendedCategoryId);
+      return;
+    }
     if (!parisFamilyCandidates.length) {
       host.append(el("p", { class: "state-line muted", text: "暂无家族候选。请分析推荐或手动搜索官方类目。" }));
       return;
@@ -6657,6 +6736,73 @@ async function initPlanPage() {
       host.append(option);
     }
     syncCategorySearchControls();
+  }
+
+  function paintParisRecoveryCategoryOptions(host, candidates, searchedAt, recommendedCategoryId) {
+    const history = Array.isArray(recoveryPreview.data?.category_rejection_history)
+      ? recoveryPreview.data.category_rejection_history : [];
+    const valid = candidates.filter((row) => row && isOpaqueToken(row.family_id)
+      && isOpaqueToken(row.category_id) && typeof row.official_path === "string" && row.official_path.trim());
+    if (!valid.length) {
+      host.append(el("p", { class: "state-line muted", role: "status",
+        text: "当前没有完整的家族与叶子类目候选；可重试推荐或展开下方手动查询。" }));
+      return;
+    }
+    host.append(el("p", { class: "hint muted", role: "status", text:
+      `${searchedAt ? `官方候选读取时间 ${formatDateTime(searchedAt)}。` : "候选来自当前官方类目目录。"}站点资格未按每个候选预读；选择后将读取所选类目的资格。` }));
+    if (state.parisRecoveryRecommendationReason) {
+      host.append(el("p", { class: "category-recommendation-reason", text:
+        `推荐理由：${state.parisRecoveryRecommendationReason}` }));
+    }
+    const hasRejection = (candidate) => history.some((item) => item.channel_account_key === state.targetAccountKey
+      && item.product_key === state.targetProductKey && item.family_id === candidate.family_id
+      && item.category_id === candidate.category_id);
+    valid.sort((left, right) => Number(hasRejection(left)) - Number(hasRejection(right))
+      || Number(right.category_id === recommendedCategoryId) - Number(left.category_id === recommendedCategoryId));
+    for (const candidate of valid) {
+      const recommended = candidate.category_id === recommendedCategoryId;
+      const selected = state.category?.category_id === candidate.family_id
+        && state.parisClassification?.category_id === candidate.category_id;
+      const rejected = history.filter((item) => item.channel_account_key === state.targetAccountKey
+        && item.product_key === state.targetProductKey && item.family_id === candidate.family_id
+        && item.category_id === candidate.category_id);
+      const row = el("article", { class: `paris-recovery-candidate${recommended ? " is-recommended" : ""}${rejected.length ? " has-rejection" : ""}` });
+      const identity = el("div", { class: "paris-recovery-candidate-copy" }, [
+        el("strong", { text: `${candidate.family_name || candidate.family_id} · ${candidate.category_name || candidate.category_id}` }),
+        el("span", { class: "candidate-path", text: candidate.official_path }),
+        el("span", { class: "hint muted", text: selected && state.parisPricing.status === "success"
+          && state.parisPricing.eligibilityCategoryId === candidate.category_id
+          ? `站点资格：已读取，${(state.parisPricing.stores || []).filter((store) => state.parisPricing.eligibleStoreIds.includes(store.id)).map((store) => store.name).join("、") || "没有可发布站点"}`
+          : selected && state.parisPricing.status === "loading" ? "站点资格：正在读取…"
+            : selected && state.parisPricing.status === "error" ? `站点资格：读取失败（${state.parisPricing.error || "未知错误"}）`
+              : "站点资格：尚未读取（未知）" }),
+        ...(recommended ? [el("span", { class: "category-recommendation-badge", text: "推荐候选 · 需人工确认" })] : []),
+        ...(selected ? [el("span", { class: "category-recommendation-accepted", text: "当前已选择" })] : []),
+      ]);
+      if (rejected.length) {
+        const mostRecent = rejected.at(-1);
+        identity.append(el("span", { class: "paris-recovery-rejection", text:
+          `此账号此商品曾因类目被拒 ${rejected.length} 次；最近 ${formatDateTime(mostRecent.occurred_at)}：${mostRecent.reason || "类目校验拒绝"}` }));
+      }
+      const select = button(selected ? "当前选择" : "选择家族与具体类目", selected ? "button button-ghost" : "button button-primary", async () => {
+        if (state.categorySearchBusy || state.categoryRecommendationBusy) return;
+        if (selected) return;
+        select.disabled = true;
+        select.textContent = "正在复核并读取资格…";
+        const applied = await confirmParisRecommendation(candidate);
+        if (applied) {
+          const pricingPromise = state.parisPricing.loadingPromise;
+          if (pricingPromise) await pricingPromise;
+          paintCandidates(parisFamilyCandidateRows, parisFamilyCandidateSearchTime, state.categoryRecommendationId);
+        } else {
+          select.disabled = false;
+          select.textContent = "选择家族与具体类目";
+        }
+      }, { "data-paris-recovery-category": candidate.category_id,
+        "aria-label": `选择 ${candidate.family_name || candidate.family_id}，${candidate.official_path}` });
+      row.append(identity, select);
+      host.append(row);
+    }
   }
 
   function syncParisCategoryControls() {
@@ -11131,8 +11277,18 @@ async function initPlanPage() {
         }
       }
     }
-    const recommendedId = recommendation.recommended_category_id;
-    const candidate = typeof recommendedId === "string"
+    let recommendedId = recommendation.recommended_category_id;
+    if (isParisTarget() && state.parisRecoveryCategoryPicker && typeof recommendedId === "string") {
+      const history = Array.isArray(recoveryPreview.data?.category_rejection_history)
+        ? recoveryPreview.data.category_rejection_history : [];
+      if (history.some((item) => item.channel_account_key === state.targetAccountKey
+          && item.product_key === state.targetProductKey
+          && item.family_id === recommendation.recommended_family_id
+          && item.category_id === recommendedId)) recommendedId = "";
+      state.parisRecoveryRecommendationReason = typeof recommendation.reason === "string"
+        ? recommendation.reason : "";
+    }
+    const candidate = typeof recommendedId === "string" && recommendedId
       ? candidates.find((item) => item && item.category_id === recommendedId) : null;
     state.categoryRecommendationId = candidate ? candidate.category_id : "";
     paintCandidates(candidates, "", state.categoryRecommendationId);
@@ -13817,6 +13973,12 @@ async function initPlanPage() {
   }
 
   async function initResume() {
+    const hydrationStatus = $("plan-hydration-status");
+    if (hydrationStatus) {
+      hydrationStatus.hidden = false;
+      hydrationStatus.textContent = "正在恢复草稿原资料…";
+    }
+    wizard.hidden = true;
     const payload = await apiFetch(CHANNEL_API.plan(state.planId));
     const data = requireObject(payload, "计划数据");
     const plan = data.plan || null;
@@ -13853,6 +14015,7 @@ async function initPlanPage() {
       state.parisClassification?.category_id || "");
     renderPlanIdentity(plan);
     if (plan.status !== "draft") {
+      if (hydrationStatus) hydrationStatus.hidden = true;
       wizard.hidden = true;
       readonlyReview.hidden = false;
       renderReadonlyReview(plan);
@@ -13871,12 +14034,14 @@ async function initPlanPage() {
     renderPlanIdentity(plan);
     setNotice("继续编辑草稿：修改后请保存草稿；发布者确认后即冻结。", caps.canWrite ? "editor" : "");
     if (!caps.canWrite) {
+      if (hydrationStatus) hydrationStatus.hidden = true;
       wizard.hidden = true;
       readonlyReview.hidden = false;
       renderReadonlyReview(plan);
       return;
     }
-    wizard.hidden = false;
+    const isParisRecovery = plan.channel === "paris" && recoveryPreview.status !== "ordinary";
+    if (hydrationStatus) hydrationStatus.textContent = "正在恢复账号、商品、媒体与已保存内容…";
     state.accounts = [];
     state.targetAccountKey = plan.channel_account_key;
     state.targetProductKey = plan.product_key;
@@ -13985,17 +14150,36 @@ async function initPlanPage() {
     const gridRowProblems = sizeGridRowProblemSkus(
       gridId, state.variationAttributes, state.selected,
     );
-    if (gridRowProblems.length > 0) {
+    if (gridRowProblems.length > 0 && !isParisRecovery) {
       gotoStep(2);
       setNotice(isFixedBundle()
         ? "整套适用尺码待填写：请在「发布内容」的尺码表设置中选择一行。"
         : `尺码表行 ID 待填写：已定位到「发布内容」底部的「变体属性（每 SKU 值）」；请补齐 ${gridRowProblems.length} 个 SKU。`, "editor");
     } else {
-      gotoStep(recoveryPreview.status === "ready" ? 2 : 4);
+      gotoStep(isParisRecovery ? 2 : recoveryPreview.status === "ready" ? 2 : 4, { restoring: true });
     }
     if (state.workDraftSnapshot && caps.canWrite) {
       recoveryRestoreSettled = true;
       await restorePublishRecoverySettled();
+    }
+    if (isParisRecovery) {
+      state.parisRecoveryCategoryPicker = true;
+      wizard.hidden = false;
+      if (hydrationStatus) {
+        hydrationStatus.hidden = recoveryPreview.status === "ready";
+        if (recoveryPreview.status !== "ready") {
+          clearNode(hydrationStatus);
+          hydrationStatus.append(el("span", { text: "恢复状态尚未读取成功；原计划身份和已保存内容已保留。" }),
+            button("重试恢复读取", "button button-ghost", () => { void initResume(); }));
+        }
+      }
+      const title = typeof state.title === "string" ? state.title.trim() : "";
+      if (title && title.length <= 200) $("category-search-input").value = title;
+      gotoStep(2, { restoring: true });
+      void requestCategoryRecommendation();
+    } else {
+      wizard.hidden = false;
+      if (hydrationStatus) hydrationStatus.hidden = true;
     }
   }
 
@@ -14280,6 +14464,13 @@ async function initPlanPage() {
   } catch (err) {
     //: 初始化抛出的未预期异常也以白名单中文提示，不显示服务端动态正文。
     alertError(alertNode, LOAD_FALLBACK_TEXT);
+    const hydrationStatus = $("plan-hydration-status");
+    if (mode === "resume" && hydrationStatus) {
+      hydrationStatus.hidden = false;
+      clearNode(hydrationStatus);
+      hydrationStatus.append(el("span", { text: "原计划恢复失败，身份和已保存草稿仍保留。" }),
+        button("重试恢复", "button button-ghost", () => { void initResume(); }));
+    }
   } finally {
     //: 成功、分支内可理解失败或未预期异常：初始化结束后都隐藏默认加载提示。
     clearLiveStatus(live);

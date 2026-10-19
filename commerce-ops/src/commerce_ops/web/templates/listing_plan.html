@@ -39,6 +39,7 @@
 
     <div id="plan-alert" class="alert alert-error" role="alert" hidden></div>
     <div id="plan-notice" class="notice" role="note" hidden></div>
+    <div id="plan-hydration-status" class="notice notice-editor" role="status" aria-live="polite" hidden></div>
 
     {% if not can_write %}
     <div class="notice notice-readonly" role="note">
@@ -472,6 +473,6 @@
   </div>
 {% endblock %}
 {% block scripts %}
-  <script type="module" src="/static/js/channel.js?v=plan-recovery-permission-20261019"></script>
+  <script type="module" src="/static/js/channel.js?v=plan-recovery-category-choice-20261019"></script>
   <script type="module" src="/static/js/costing_plan.js?v=costing-v1"></script>
 {% endblock %}

@@ -423,6 +423,25 @@ def test_browser_fixture_exposes_field_rules_size_grid_schema() -> None:
         assert [row["filtrable_size"] for row in grid["rows"]] == ["S", "M", "L"]
 
 
+def test_paris_recovery_fixture_has_distinct_full_category_choices() -> None:
+    """恢复验收需同时覆盖已拒绝类目与另一家族的完整可选候选。"""
+    from types import SimpleNamespace
+
+    result = fixture.FixtureCategoryRecommendation().recommend(
+        SimpleNamespace(channel=fixture.Channel.PARIS), None,
+        product_key=PRODUCT_ROJAS, source_revision_id=REVISION_ROJAS,
+        search_term="leggings térmicos",
+    )
+    candidates = result["candidates"]
+    assert len(candidates) >= 2
+    assert all(candidate.get("family_id") and candidate.get("category_id")
+               and candidate.get("official_path") for candidate in candidates)
+    identities = {(candidate["family_id"], candidate["category_id"]) for candidate in candidates}
+    assert (fixture.CATEGORY_PARIS, fixture.CATEGORY_PARIS) in identities
+    assert (fixture.CATEGORY_PARIS_ALT_FAMILY, fixture.CATEGORY_PARIS_ALT_LEAF) in identities
+    assert result["recommendation"]["recommended_category_id"] == fixture.CATEGORY_PARIS_ALT_LEAF
+
+
 def test_size_grids_api_allows_viewer_and_returns_real_rows() -> None:
     """尺码表查询属于 Viewer 可用的 channel.sync 只读能力。"""
     with composition_ctx() as comp:

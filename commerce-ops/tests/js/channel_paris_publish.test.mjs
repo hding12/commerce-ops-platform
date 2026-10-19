@@ -54,6 +54,41 @@ test("Paris description attribute is excluded from the duplicate product attribu
   assert.deepEqual(parisProductSchemaWithoutMappedDescription(schema, null), schema);
 });
 
+test("recovery changes retain only schema-compatible Paris product and variant values", async () => {
+  const { migrateParisRecoveryAttributes } = await loadChannelModule();
+  const oldProduct = [
+    { attribute_id: "shared", value_type: "enum", domain: ["A", "B"] },
+    { attribute_id: "changed-type", value_type: "text", domain: null },
+    { attribute_id: "description", value_type: "text", domain: null },
+  ];
+  const nextProduct = [
+    { attribute_id: "shared", value_type: "enum", domain: ["A"] },
+    { attribute_id: "changed-type", value_type: "enum", domain: ["A"] },
+    { attribute_id: "description", value_type: "text", domain: null },
+    { attribute_id: "new-required", value_type: "text", domain: null, required: true },
+  ];
+  const result = migrateParisRecoveryAttributes({
+    previousProductSchema: oldProduct,
+    previousVariantSchema: [{ attribute_id: "size", value_type: "enum", domain: ["S", "M"], allow_variations: true }],
+    productSchema: nextProduct,
+    variantSchema: [{ attribute_id: "size", value_type: "enum", domain: ["S"], allow_variations: true }],
+    attributes: { shared: "A", "changed-type": "prior text", description: "long copy" },
+    attributeSources: { shared: "manual", "changed-type": "manual", description: "manual" },
+    variationAttributes: { sku1: { size: "S" }, sku2: { size: "M" } },
+    variationAttributeSources: { sku1: { size: "manual" }, sku2: { size: "manual" } },
+    variationDims: ["size", "removed-dimension"],
+    descriptionAttributeId: "description",
+  });
+  assert.deepEqual(result.attributes, { shared: "A", description: "long copy" });
+  assert.deepEqual(result.attributeSources, { shared: "manual", description: "manual" });
+  assert.deepEqual(result.variationAttributes, { sku1: { size: "S" } });
+  assert.deepEqual(result.variationAttributeSources, { sku1: { size: "manual" } });
+  assert.deepEqual(result.variationDims, ["size"]);
+  assert.equal(result.descriptionAttributeId, "description");
+  assert.ok(nextProduct.some((item) => item.required && !result.attributes[item.attribute_id]),
+    "new required values remain blank for review");
+});
+
 test("Paris model color can replace product prefill by official schema identity while manual and enum rules remain", async () => {
   const { isParisOfficialColorAttribute, lockedVariantAttributeIds, mergeVariantAttributes } = await loadChannelModule();
   const colorId = "pdf5-color-opaque-id";
@@ -341,7 +376,7 @@ test("Paris pricing read, local recovery, preview and writes all require the cur
   assert.match(source, /status === "error" \? `当前具体类目的站点资格读取失败/);
   assert.match(source, /disabled: !eligible \|\| state\.inFlight/);
   assert.match(template, /paris-pricing-retry[^>]*>重新读取站点资格/);
-  assert.match(template, /channel\.js\?v=plan-draft-recovery-20261019-r2/);
+  assert.match(template, /channel\.js\?v=plan-recovery-category-choice-20261019/);
 });
 
 test("browser recovery snapshot round-trips only editable publish fields and is identity/revision scoped", async () => {
@@ -506,6 +541,22 @@ test("local and server draft restoration repaint Paris pricing controls from res
   const goto = source.slice(gotoStart, gotoEnd);
   assert.match(goto, /if \(step === 3\) \{\s*syncStep3Rows\(\);\s*paintParisPricingOptions\(\);/,
     "entering step three renders extra-site inputs for the current selected SKU set");
+});
+
+test("Paris recovery hydrates before showing the wizard and resumes on complete category choices", () => {
+  const start = source.indexOf("  async function initResume() {");
+  const end = source.indexOf("\n  function populateAccountSelectFromPlan", start);
+  const resume = source.slice(start, end);
+  assert.match(resume, /正在恢复草稿原资料/);
+  assert.match(resume, /wizard\.hidden = true/);
+  assert.match(resume, /loadRecoveryPreview\(\{ captureContent: false \}\)/);
+  assert.match(resume, /gotoStep\(2, \{ restoring: true \}\)/);
+  assert.match(resume, /void requestCategoryRecommendation\(\)/);
+  assert.match(resume, /重试恢复读取/);
+  assert.match(source, /function paintParisRecoveryCategoryOptions\(/);
+  assert.match(source, /confirmParisRecommendation\(candidate\)/);
+  assert.match(source, /站点资格：尚未读取（未知）/);
+  assert.match(template, /id="plan-hydration-status"[^>]*aria-live="polite"/);
 });
 
 test("Paris policy defaults keep provenance through merge, SKU sharing, UI label, recovery, and leaf invalidation", async () => {

@@ -213,6 +213,8 @@ CATEGORY_ML_2 = "MLC1900"
 CATEGORY_ML_BUNDLE = "MLC9001"  # synthetic accessory category without size-chart requirements
 CATEGORY_PARIS = "PSC-0140"
 CATEGORY_PARIS_RECOVERY = "PSC-0141"
+CATEGORY_PARIS_ALT_FAMILY = "PSC-0200"
+CATEGORY_PARIS_ALT_LEAF = "PSC-0201"
 
 ML_VERSION = ("mercado.adapter.v1", "rules.v3", "mercado.publish.v1")
 PARIS_VERSION = ("paris.adapter.v1", "rules.v3", "paris.publish.v1")
@@ -345,6 +347,7 @@ _OFFICIAL_CATEGORIES: dict[Channel, dict[str, str]] = {
     Channel.PARIS: {
         CATEGORY_PARIS: "Calzas y Leggings",
         CATEGORY_PARIS_RECOVERY: "Leggings deportivos",
+        CATEGORY_PARIS_ALT_LEAF: "Leggings térmicos",
     },
 }
 
@@ -535,9 +538,18 @@ class FakeMarketplaceAdapter:
 
     def get_category_tree(self, account: ChannelAccount, family_id: str) -> ChannelResult:
         self.calls.append("get_category_tree")
-        if self.channel is not Channel.PARIS or family_id != CATEGORY_PARIS:
+        if self.channel is not Channel.PARIS or family_id not in (CATEGORY_PARIS, CATEGORY_PARIS_ALT_FAMILY):
             raise FakeChannelFailure(kind="listing", code="family_not_found",
                                      message="the requested synthetic family does not exist")
+        if family_id == CATEGORY_PARIS_ALT_FAMILY:
+            return ChannelResult({
+                "family_id": family_id,
+                "categories": [
+                    {"category_id": CATEGORY_PARIS_ALT_LEAF, "name": "Leggings térmicos",
+                     "path": "Mujer / Invierno / Leggings térmicos", "is_selectable": True},
+                ],
+                "retrieved_at": t(3600).isoformat(),
+            })
         return ChannelResult({
             "family_id": family_id,
             "categories": [
@@ -551,7 +563,7 @@ class FakeMarketplaceAdapter:
 
     def get_variant_attribute_schema(self, account: ChannelAccount, family_id: str) -> ChannelResult:
         self.calls.append("get_variant_attribute_schema")
-        if self.channel is not Channel.PARIS or family_id != CATEGORY_PARIS:
+        if self.channel is not Channel.PARIS or family_id not in (CATEGORY_PARIS, CATEGORY_PARIS_ALT_FAMILY):
             raise FakeChannelFailure(kind="listing", code="family_not_found",
                                      message="the requested synthetic family does not exist")
         return ChannelResult({
@@ -861,6 +873,40 @@ class FixtureCategoryRecommendation:
                 "synthetic category recommendation failure",
                 details={"field": "category_recommendation", "reason": "fixture_failure"},
             )
+        if account.channel is Channel.PARIS:
+            paris_candidates = [
+                {
+                    "family_id": CATEGORY_PARIS_ALT_FAMILY,
+                    "family_name": "Leggings de invierno",
+                    "category_id": CATEGORY_PARIS_ALT_LEAF,
+                    "category_name": "Leggings térmicos",
+                    "official_path": "Mujer / Invierno / Leggings de invierno / Leggings térmicos",
+                    "path_status": "verified",
+                    "source_search_terms": list(terms),
+                },
+                {
+                    "family_id": CATEGORY_PARIS,
+                    "family_name": "Calzas y Leggings",
+                    "category_id": CATEGORY_PARIS,
+                    "category_name": "Calzas y Leggings",
+                    "official_path": "Mujer / Ropa / Calzas y Leggings",
+                    "path_status": "verified",
+                    "source_search_terms": list(terms),
+                },
+            ]
+            recommended = CATEGORY_PARIS_ALT_LEAF if self.mode == "success" else None
+            return {
+                "source_revision_id": source_revision_id,
+                "candidates": paris_candidates,
+                "search_results": [{"search_term": term, "status": "success"} for term in terms],
+                "recommendation": {
+                    "recommended_category_id": recommended,
+                    "reason": "推荐理由：标题与商品图片呈现冬季保暖 leggings；仍需人工核对类目路径。",
+                    "uncertainties": ["候选站点资格在确认家族与类目后读取。"],
+                },
+                "ai_run": {"run_id": "fixture-paris-category-run", "profile_key": "fixture-category"}
+                if self.mode == "success" else None,
+            }
         candidates = [
             {
                 "category_id": CATEGORY_ML,

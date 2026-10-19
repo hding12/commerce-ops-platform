@@ -2095,10 +2095,44 @@ def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(da
         submission_id="sub-paris-failed", listing_key=listing_key, plan_id=source_id,
         channel=Channel.PARIS, channel_account_key="paris-recovery",
         payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
-        status=SubmissionStatus.FAILED, queued_at=t(21), sending_started_at=t(39),
-        attempts=(make_send_attempt("sub-paris-failed", outcome="failed"),),
+        created_at=t(20),
     )
     store.save_submission(failed)
+    failed_queued = failed.queue(at=t(21))
+    store.save_submission(failed_queued, expected_status=SubmissionStatus.DRAFT)
+    failed_sending = failed_queued.send_started(at=t(39))
+    store.save_submission(failed_sending, expected_status=SubmissionStatus.QUEUED)
+    failed_attempt = dataclasses.replace(make_send_attempt("sub-paris-failed", outcome="failed"),
+        error=ChannelError(
+            kind=ChannelFailureKind.SKU,
+            message="la configuración de producto no es válida",
+            code="product.validation_failed",
+            details={"http_status": 400, "validation_errors": [{
+                "field": "product",
+                "message": 'La categoría "source-category" no está disponible para la familia "source-category". Verifique category_family.',
+            }]},
+            occurred_at=t(41),
+            no_remote_side_effect=True,
+        ),
+    )
+    failed = failed_sending.fail(failed_attempt)
+    store.save_submission(failed)
+    generic_bad_request = make_submission(
+        submission_id="sub-paris-generic-400", listing_key=listing_key, plan_id=source_id,
+        channel=Channel.PARIS, channel_account_key="paris-recovery",
+        payload=make_payload({"category_id": "source-category"}, "paris.publish.v2"),
+        created_at=t(19),
+    )
+    store.save_submission(generic_bad_request)
+    generic_queued = generic_bad_request.queue(at=t(20))
+    store.save_submission(generic_queued, expected_status=SubmissionStatus.DRAFT)
+    generic_sending = generic_queued.send_started(at=t(39))
+    store.save_submission(generic_sending, expected_status=SubmissionStatus.QUEUED)
+    generic_attempt = dataclasses.replace(make_send_attempt("sub-paris-generic-400", outcome="failed"), error=ChannelError(
+        kind=ChannelFailureKind.ACCOUNT, message="request rejected", code="bad_request",
+        details={"http_status": 400}, occurred_at=t(42), no_remote_side_effect=True,
+    ))
+    store.save_submission(generic_sending.fail(generic_attempt))
     frozen_source_submission = store.get_submission(failed.submission_id)
     ctx = _command_context(actor="publisher", role=Role.PUBLISHER, key="recovery-request")
     recovery = ParisPublishRecoveryService(store=store, write_gate=gate)
@@ -2121,6 +2155,13 @@ def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(da
     )
     child = replace(child, content=child_content, validation=source.validation, updated_at=t(11))
     store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
+    preview = recovery.preview(ctx, child.plan_id)
+    assert preview["category_rejection_history"] == [{
+        "channel_account_key": "paris-recovery", "product_key": "pkey-1",
+        "family_id": "source-category", "category_id": "source-category",
+        "reason": "category_family_unavailable", "occurred_at": t(41).isoformat(),
+        "source_plan_id": source_id,
+    }]
     metadata = store.get_publish_recovery(child.plan_id)
     assert metadata is not None
     confirmation = {"expected_source_fingerprint": metadata["source_fingerprint"]}

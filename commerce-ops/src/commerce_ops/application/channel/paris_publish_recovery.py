@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -15,7 +16,7 @@ from commerce_ops.application.channel.plans import (
     ListingContent, ListingPlan, ListingPlanStatus, ListingMode, ParisPricing,
 )
 from commerce_ops.application.channel.submissions import (
-    Submission, SubmissionOperation, SubmissionStatus,
+    Submission, SubmissionOperation, SubmissionStatus, AttemptKind, AttemptOutcome,
     has_ambiguous_latest_send_failure,
 )
 from commerce_ops.application.contracts import (
@@ -254,6 +255,7 @@ class ParisPublishRecoveryService:
         for field, label, before, after in self._plan_diff(source, child):
             if before != after:
                 differences.append({"field": field, "label": label, "before": before, "after": after})
+        rejection_history = self._category_rejection_history(source)
         return {
             "source_plan_id": source.plan_id,
             "source_submission_ids": list(selected),
@@ -268,7 +270,83 @@ class ParisPublishRecoveryService:
             "unknown_submission_ids": unknown,
             "inventory_notice": {"new_reservation_created": True,
                                  "source_unknown_reservation_retained": True},
+            "category_rejection_history": rejection_history,
         }
+
+    def _category_rejection_history(self, source: ListingPlan) -> list[dict[str, Any]]:
+        """Return explicit category rejections from this recovery lineage only."""
+        allowed_codes = {
+            "category_invalid", "category_not_found", "invalid_category",
+            "category_validation_failed", "family_invalid", "family_not_found",
+            "invalid_family", "family_validation_failed",
+        }
+        rows: list[dict[str, Any]] = []
+        seen_plans: set[str] = set()
+        current: ListingPlan | None = source
+        while isinstance(current, ListingPlan) and current.plan_id not in seen_plans:
+            seen_plans.add(current.plan_id)
+            if (current.channel is Channel.PARIS
+                    and current.channel_account_key == source.channel_account_key
+                    and current.product_key == source.product_key):
+                classification = current.content.paris_classification
+                if classification is not None:
+                    for submission in self._store.list_submissions_for_plan(current.plan_id):
+                        if (submission.channel_account_key != source.channel_account_key
+                                or submission.plan_id != current.plan_id
+                                or submission.operation is not SubmissionOperation.PUBLISH):
+                            continue
+                        for attempt in submission.attempts:
+                            if attempt.kind is not AttemptKind.SEND or attempt.outcome is not AttemptOutcome.FAILED:
+                                continue
+                            error = attempt.error
+                            if error is None:
+                                continue
+                            code = error.code if isinstance(error.code, str) else ""
+                            details = error.details if isinstance(error.details, Mapping) else {}
+                            causes = details.get("cause_codes", ())
+                            cause_codes = [item for item in causes if isinstance(item, str)] if isinstance(causes, (tuple, list)) else []
+                            validation_errors = details.get("validation_errors", ())
+                            explicit_message = ""
+                            explicit_field = False
+                            if isinstance(validation_errors, (tuple, list)):
+                                for item in validation_errors:
+                                    if not isinstance(item, Mapping):
+                                        continue
+                                    field = str(item.get("field", item.get("type", ""))).lower()
+                                    message = item.get("message")
+                                    spanish_family_mismatch = (isinstance(message, str) and re.search(
+                                        r"categor[ií]a\s+[\"']?[^\s\"']+[\"']?\s+no\s+est[aá]\s+disponible\s+"
+                                        r"para\s+la\s+familia\s+[\"']?[^\s\"']+[\"']?", message, re.I))
+                                    generic_category_rejection = (re.search(r"categor|family", field)
+                                        and isinstance(message, str)
+                                        and re.search(r"categor|family", message, re.I)
+                                        and re.search(r"invalid|not valid|not found|does not exist|reject|no v.lid|incorrect", message, re.I))
+                                    if spanish_family_mismatch or generic_category_rejection:
+                                        explicit_field = True
+                                        explicit_message = "category_family_unavailable" if spanish_family_mismatch else message[:240]
+                                        break
+                            rejected_by_code = code in allowed_codes or any(item in allowed_codes for item in cause_codes)
+                            if not rejected_by_code and not explicit_field:
+                                continue
+                            reason = code if code in allowed_codes else next((item for item in cause_codes if item in allowed_codes), "")
+                            if not reason:
+                                reason = explicit_message
+                            rows.append({
+                                "channel_account_key": source.channel_account_key,
+                                "product_key": source.product_key,
+                                "family_id": classification.family_id,
+                                "category_id": classification.category_id,
+                                "reason": reason,
+                                "occurred_at": attempt.finished_at.isoformat(),
+                                "source_plan_id": current.plan_id,
+                            })
+            metadata = self._store.get_publish_recovery(current.plan_id)
+            parent_id = metadata.get("source_plan_id") if isinstance(metadata, Mapping) else None
+            if not isinstance(parent_id, str) or not parent_id or parent_id in seen_plans:
+                break
+            current = self._store.get_plan(parent_id)
+        rows.sort(key=lambda item: (item["occurred_at"], item["family_id"], item["category_id"]))
+        return rows
 
     def validate_confirmation(self, context: object, recovery_plan_id: str,
                               confirmation: object) -> Mapping[str, Any]:
