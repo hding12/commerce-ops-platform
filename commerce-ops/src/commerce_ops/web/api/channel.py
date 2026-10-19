@@ -1821,6 +1821,16 @@ def _execute_product_listings(
     if not callable(method):
         raise _invalid_state()
     native_listings = _checked_rows(method(ctx, product_key), ChannelListing, "listing")
+    binding_reader = getattr(query_service, "effective_listing_bindings", None)
+    binding_rows = binding_reader(ctx, product_key) if callable(binding_reader) else ()
+    if not isinstance(binding_rows, (tuple, list)) or any(not isinstance(row, dict) for row in binding_rows):
+        raise _invalid_state()
+    bindings_by_listing: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for binding in binding_rows:
+        identity = (binding.get("channel_account_key"), binding.get("listing_key"))
+        if not all(isinstance(value, str) and value for value in identity):
+            raise _invalid_state()
+        bindings_by_listing.setdefault(identity, []).append(binding)
     listings = []
     get_plan = getattr(query_service, "get_plan", None)
     for listing in native_listings:
@@ -1872,6 +1882,21 @@ def _execute_product_listings(
                         projected["frozen_plan_members"] = frozen_members
                         if frozen_packaging is not None:
                             projected["frozen_packaging"] = frozen_packaging
+        bindings = bindings_by_listing.get((listing.channel_account_key, listing.listing_key), [])
+        if bindings:
+            members_by_key = {member.member_key: member for member in listing.members}
+            if len(bindings) != len(members_by_key) or {row.get("member_key") for row in bindings} != set(members_by_key):
+                raise _invalid_state()
+            for binding in bindings:
+                original = members_by_key[binding["member_key"]]
+                if (binding.get("origin_product_key") != listing.product_key
+                        or binding.get("source_internal_sku") != original.internal_sku
+                        or binding.get("source_variant_key") != original.variant_key):
+                    raise _invalid_state()
+            projected["effective_members"] = [dict(binding, internal_sku=binding["target_internal_sku"],
+                variant_key=binding["target_variant_key"], units_per_sale=binding["target_units_per_sale"],
+                packaging_id=binding["target_packaging_id"], packaging_version=binding["target_packaging_version"])
+                for binding in bindings]
         listings.append(projected)
     external_rows: tuple[dict[str, Any], ...] = ()
     if association_service is not None:
@@ -1888,7 +1913,9 @@ def _execute_product_listings(
     associated: dict[str, ChannelAccount] = {}
     for listing in native_listings:
         if listing.product_key != product_key:
-            raise _invalid_state()
+            effective = bindings_by_listing.get((listing.channel_account_key, listing.listing_key), [])
+            if not effective or any(row.get("target_product_key") != product_key for row in effective):
+                raise _invalid_state()
         account = account_by_key.get(listing.channel_account_key)
         if account is None:
             raise _invalid_state()

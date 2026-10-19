@@ -237,7 +237,18 @@ if (root) {
     return (listing.frozen_plan_members || []).find((row) =>
       (row.sale_identity || row.internal_sku) === saleIdentity) || null;
   };
+  const effectiveMember = (listing, member) => {
+    const binding = (listing.effective_members || []).find((row) => row.member_key === member.member_key);
+    return binding ? { ...member, internal_sku: binding.internal_sku, variant_key: binding.variant_key } : member;
+  };
   const packagingInfo = (listing) => {
+    const effective = Array.isArray(listing.effective_members) ? listing.effective_members : [];
+    if (effective.length && effective.length === listing.members?.length) {
+      const units = effective[0].units_per_sale;
+      if (Number.isInteger(units) && units > 1 && effective.every((row) => row.units_per_sale === units)) {
+        return { kind: "uniform_multi_pack", label: `同款多件装 · Pack de ${units} unidades`, bundle: null, units };
+      }
+    }
     const members = Array.isArray(listing.members) ? listing.members : [];
     const frozen = Array.isArray(listing.frozen_plan_members) ? listing.frozen_plan_members : [];
     const bundle = members.find((member) => member?.packaging_kind === "fixed_bundle")
@@ -593,10 +604,11 @@ if (root) {
     const identity = document.createElement("div"); identity.className = "product-channel-member-identity";
     const fixedBundle = member.packaging_kind === "fixed_bundle";
     const planMember = frozenPlanMember(listing, member);
-    const sku = fixedBundle ? (member.packaging_name || "固定组合") : (member.internal_sku || listing.external_listing_id || "SKU");
+    const displayMember = effectiveMember(listing, member);
+    const sku = fixedBundle ? (member.packaging_name || "固定组合") : (displayMember.internal_sku || listing.external_listing_id || "SKU");
     const skuLabel = document.createElement("strong"); skuLabel.textContent = fixedBundle ? `${sku} · ${member.sale_identity || "组合身份待核对"}` : sku; identity.append(skuLabel);
-    if (!fixedBundle && member.variant_key && member.variant_key !== sku) {
-      const variant = document.createElement("span"); variant.textContent = member.variant_key; identity.append(variant);
+    if (!fixedBundle && displayMember.variant_key && displayMember.variant_key !== sku) {
+      const variant = document.createElement("span"); variant.textContent = displayMember.variant_key; identity.append(variant);
     }
     const sellerSku = memberValue(values, member, listing, "seller_sku", null) || member.seller_sku;
     if (sellerSku && sellerSku !== sku) {
@@ -628,8 +640,9 @@ if (root) {
     const disclosureTitle = document.createElement("strong"); disclosureTitle.textContent = `Listing ${listing.external_listing_id || listing.listing_key}`;
     disclosure.append(disclosureTitle);
     const skuNames = [...new Set((listing.members || []).map((member) => {
-      const sku = member.internal_sku || "";
-      const variant = member.variant_key || "";
+      const current = effectiveMember(listing, member);
+      const sku = current.internal_sku || "";
+      const variant = current.variant_key || "";
       return sku && variant && sku !== variant ? `${sku}（${variant}）` : sku || variant;
     }).filter(Boolean))];
     const identity = document.createElement("span"); identity.className = "product-channel-listing-identity";
@@ -801,7 +814,7 @@ if (root) {
           if (!response.ok) throw new Error("request failed");
           const data = (await response.json()).data || {};
           if (signal.aborted) return;
-          if (!data.listing || data.listing.listing_key !== listing.listing_key || data.listing.channel !== listing.channel || data.listing.channel_account_key !== listing.channel_account_key || data.listing.product_key !== productKey || data.listing.external_listing_id !== listing.external_listing_id) throw new Error("invalid response");
+          if (!data.listing || data.listing.listing_key !== listing.listing_key || data.listing.channel !== listing.channel || data.listing.channel_account_key !== listing.channel_account_key || data.listing.product_key !== listing.product_key || data.listing.external_listing_id !== listing.external_listing_id) throw new Error("invalid response");
           const query = data.query;
           if (query?.query_status === "succeeded" && !query.snapshot) throw new Error("missing snapshot");
           if (query?.snapshot) historyByListing.set(`${listing.channel_account_key}/${listing.listing_key}/${listing.external_listing_id || ""}`, query.snapshot);

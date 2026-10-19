@@ -491,3 +491,42 @@ def test_resume_requires_full_product_type_validation(tmp_path, monkeypatch) -> 
             _context("resume-invalid-product"),
         )
     assert error.value.details["reason"] == "resume_validation_failed"
+
+
+def test_complete_binding_proof_only_exempts_covered_history(tmp_path, monkeypatch):
+    _, service = _runtime(tmp_path, monkeypatch)
+    service._references = _FakeChannelReferences(
+        plans=(SimpleNamespace(product_key=PRODUCT_KEY, plan_id="historic-plan"),),
+        listings=(SimpleNamespace(product_key=PRODUCT_KEY, listing_key="historic-listing"),),
+    )
+    service._binding_archive_proof = lambda key: {
+        "product_key": key, "target_product_key": "synthetic-target",
+        "covered_plan_ids": ["historic-plan"], "covered_listing_keys": ["historic-listing"],
+    }
+    assert "archive" in service.get(PRODUCT_KEY, _context("merged-history")).actions
+    service._references.plans += (SimpleNamespace(product_key=PRODUCT_KEY, plan_id="new-plan"),)
+    assert "archive" not in service.get(PRODUCT_KEY, _context("new-history")).actions
+
+
+def test_binding_proof_never_exempts_remaining_inventory_exposure(tmp_path, monkeypatch):
+    _, service = _runtime(tmp_path, monkeypatch)
+    service._binding_archive_proof = lambda key: {
+        "product_key": key, "target_product_key": "synthetic-target",
+        "covered_plan_ids": ["historic-plan"], "covered_listing_keys": ["historic-listing"],
+    }
+    service._allocations = SimpleNamespace(get_allocations=lambda sku: (
+        SimpleNamespace(confirmed_quantity=1, unknown_exposure_quantity=0),
+    ))
+    assert "archive" not in service.get(PRODUCT_KEY, _context("remaining-exposure")).actions
+
+
+@pytest.mark.parametrize("proof", [
+    {"product_key": "other", "target_product_key": "target"},
+    {"product_key": PRODUCT_KEY, "target_product_key": PRODUCT_KEY},
+    {"product_key": PRODUCT_KEY, "target_product_key": "target", "covered_plan_ids": [], "covered_listing_keys": []},
+])
+def test_invalid_binding_proof_cannot_bypass_archive_guard(tmp_path, monkeypatch, proof):
+    _, service = _runtime(tmp_path, monkeypatch)
+    service._binding_archive_proof = lambda key: proof
+    with pytest.raises(InvalidStateError):
+        service.get(PRODUCT_KEY, _context("bad-proof"))

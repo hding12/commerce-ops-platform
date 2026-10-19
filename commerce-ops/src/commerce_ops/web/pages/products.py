@@ -336,6 +336,9 @@ def _render_product_detail(request: Request, product_key: str, *, query: Catalog
         detail = query.get_product(product_key, context)
         public = detail.to_public()  # type: ignore[attr-defined]
         detail_view = _detail_view(public, targets=product_nav_targets(request, product_key))
+        management = getattr(request.app.state, "product_management", None)
+        target_reader = getattr(management, "merged_target", None)
+        detail_view["merged_target"] = target_reader(product_key, context) if callable(target_reader) else None
     except CommerceOpsError as exc:
         if isinstance(exc, NotFoundError):
             message, status = _NOT_FOUND_TEXT, 404

@@ -758,7 +758,10 @@ class Runtime:
         self._recovery_service = recovery_service
         self._persisted_state = persisted_state
         # —— 真实业务仓库单例（Web/Worker 复用同一实例；构造零 IO 副作用）——
-        self._channel_store = SQLiteChannelStore(database)
+        from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
+        self._channel_store = SQLiteChannelStore(
+            database, binding_resolver=SQLiteExistingListingBindingRepository(database),
+        )
         self._hero_versions = hero_versions
         self._product_gallery = SQLiteProductGalleryRepository(database)
         self._inventory_ledger = SQLiteInventoryLedgerRepository(database)

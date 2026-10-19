@@ -107,6 +107,8 @@ def build_product_management_service(runtime: Any, product_types: Any | None = N
             clock=SystemClock(),
         )
 
+    from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
+    bindings = SQLiteExistingListingBindingRepository(runtime.database)
     return ProductManagementService(
         product_reader=products,
         revision_metadata=runtime.revision_metadata_repository,
@@ -118,6 +120,8 @@ def build_product_management_service(runtime: Any, product_types: Any | None = N
         allocation_reader=allocations,
         sku_allocation_reader=sku_allocations,
         media_evidence_factory=_RuntimeMediaEvidence(runtime),
+        binding_archive_proof=bindings.archive_proof,
+        binding_target=bindings.canonical_product_key,
     )
 
 

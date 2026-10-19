@@ -32,6 +32,12 @@
     {# 页面根：只透出商品 key；媒体预览由 product_detail.js 经既有只读接口组合，
        模板本身不拼接任何图片 URL、不写内联事件。 #}
     <div id="product-detail" data-product-detail data-product-key="{{ detail.product_key }}" data-product-view="{{ view }}">
+      {% if detail.merged_target %}
+      <section class="alert alert-info" aria-label="商品已合并">
+        <p>此商品已合并，历史记录保留在本页。后续库存、销售包装和渠道发布请使用合并后的商品。</p>
+        <a class="button" href="/products/{{ detail.merged_target | urlencode }}">打开合并后的商品</a>
+      </section>
+      {% endif %}
 
       {# ---- 商品身份卡：名称 / 商品 key / 类型 / 当前 Revision / 状态 / 结构统计 ---- #}
       <header class="detail-identity" aria-label="商品身份">
@@ -72,7 +78,7 @@
       {% if can_write and view == 'profile' %}
       <div class="button-row">
         {% if image_nav.hrefs.hero %}<a class="button" href="{{ image_nav.hrefs.hero }}">修改主图</a>{% endif %}
-        {% if detail.status in ["active", "stopping"] %}<a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>{% endif %}
+        {% if detail.status in ["active", "stopping"] and not detail.merged_target %}<a class="button" href="/channel/plans/new?product_key={{ detail.product_key | urlencode }}">去渠道发布</a>{% endif %}
         <span class="hint muted">修改主图时保留原版本，并自动创建修改草稿。</span>
       </div>
       {% endif %}

@@ -348,6 +348,8 @@ class ProductManagementService:
         allocation_reader: ProductAllocationReader,
         sku_allocation_reader: ProductSkuAllocationReader,
         media_evidence_factory: ProductMediaEvidenceFactory,
+        binding_archive_proof: Callable[[str], dict[str, object] | None] | None = None,
+        binding_target: Callable[[str], str] | None = None,
     ) -> None:
         if not isinstance(product_reader, ProductManagementReader):
             raise _invalid("product_reader", "dependency_invalid", "product reader is invalid")
@@ -369,6 +371,8 @@ class ProductManagementService:
         self._allocations = allocation_reader
         self._sku_allocations = sku_allocation_reader
         self._media_evidence = media_evidence_factory
+        self._binding_target = binding_target
+        self._binding_archive_proof = binding_archive_proof
 
     @staticmethod
     def _require_read(context: ExecutionContext) -> None:
@@ -386,8 +390,31 @@ class ProductManagementService:
             raise NotFoundError("the requested product does not exist", details={"reason": "revision_missing"})
         return metadata, product
 
+    def merged_target(self, product_key: object, context: ExecutionContext) -> str | None:
+        _, product = self._latest_product(product_key, context)
+        if self._binding_target is None:
+            return None
+        target = self._binding_target(product.product_key)
+        if not isinstance(target, str) or not target:
+            raise InvalidStateError("merged product target is unavailable", details={"reason": "binding_target_invalid"})
+        return None if target == product.product_key else clean_required_token(target, field="target_product_key")
+
     def _reference_blockers(self, product: Product) -> tuple[dict[str, str], ...]:
         blockers: list[dict[str, str]] = []
+        proof = self._binding_archive_proof(product.product_key) if self._binding_archive_proof else None
+        covered_plans: set[str] = set()
+        covered_listings: set[str] = set()
+        if proof is not None:
+            if (not isinstance(proof, dict) or proof.get("product_key") != product.product_key
+                    or not isinstance(proof.get("target_product_key"), str)
+                    or not proof["target_product_key"] or proof["target_product_key"] == product.product_key):
+                raise InvalidStateError("binding archive proof is invalid", details={"reason": "binding_archive_proof_invalid"})
+            for field in ("covered_plan_ids", "covered_listing_keys"):
+                values = proof.get(field)
+                if not isinstance(values, (tuple, list)) or not values or any(not isinstance(value, str) or not value for value in values):
+                    raise InvalidStateError("binding archive proof is incomplete", details={"reason": "binding_archive_proof_invalid"})
+            covered_plans = set(proof["covered_plan_ids"])
+            covered_listings = set(proof["covered_listing_keys"])
         accounts = self._references.list_accounts()
         from collections.abc import Sequence
 
@@ -407,11 +434,13 @@ class ProductManagementService:
             ):
                 raise InvalidStateError("channel references are unavailable", details={"reason": "reference_store_invalid"})
             for plan in plans:
-                if getattr(plan, "product_key", None) == product.product_key:
+                if (getattr(plan, "product_key", None) == product.product_key
+                        and getattr(plan, "plan_id", None) not in covered_plans):
                     blockers.append({"code": "channel_plan_exists", "message": "暂不支持移除有关联渠道历史的商品"})
                     break
             for listing in listings:
-                if getattr(listing, "product_key", None) == product.product_key:
+                if (getattr(listing, "product_key", None) == product.product_key
+                        and getattr(listing, "listing_key", None) not in covered_listings):
                     blockers.append({"code": "channel_listing_exists", "message": "暂不支持移除有关联渠道历史的商品"})
                     break
         association_reader = getattr(self._references, "list_external_listing_associations_for_product", None)

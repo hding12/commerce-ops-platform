@@ -390,3 +390,38 @@ console.log("product channel disclosure behavior ok");
     result = subprocess.run([node, str(tmp_path / "driver.mjs")], capture_output=True, text=True)
     assert result.returncode == 0, f"Node disclosure contract failed:\n{result.stdout}\n{result.stderr}"
     assert "product channel disclosure behavior ok" in result.stdout
+
+
+def test_product_api_keeps_origin_identity_and_adds_effective_packaging():
+    store = FakeChannelStore().seed(make_account())
+    result, _ = confirm_scenario(store, ctx_for(Role.VIEWER), plan_id="plan-migrated")
+    query = ChannelQueryService(store=store)
+    original = query.list_listings_for_product(ctx_for(Role.VIEWER), "prod-1")[0]
+    bindings = [{
+        "channel_account_key": original.channel_account_key, "listing_key": original.listing_key,
+        "member_key": member.member_key, "origin_product_key": original.product_key,
+        "source_internal_sku": member.internal_sku, "source_variant_key": member.variant_key,
+        "target_product_key": "merged-target", "target_internal_sku": "NEW-" + member.internal_sku,
+        "target_variant_key": member.variant_key, "target_units_per_sale": 5,
+        "target_packaging_id": "pack-five", "target_packaging_version": 1,
+    } for member in original.members]
+
+    class BoundQuery:
+        def __getattr__(self, name):
+            return getattr(query, name)
+        def list_listings_for_product(self, context, product):
+            return (original,)
+        def effective_listing_bindings(self, context, product):
+            return bindings
+
+    response = _execute_product_listings(BoundQuery(), product_key="merged-target", ctx=ctx_for(Role.VIEWER))
+    row = json.loads(response.body)["data"]["listings"][0]
+    assert row["product_key"] == original.product_key
+    assert row["members"][0]["internal_sku"] == original.members[0].internal_sku
+    assert row["frozen_plan_members"][0]["units_per_sale"] == 1
+    assert row["effective_members"][0]["units_per_sale"] == 5
+    assert row["effective_members"][0]["internal_sku"].startswith("NEW-")
+    bindings[0]["source_internal_sku"] = "wrong-origin"
+    with pytest.raises(Exception) as exc:
+        _execute_product_listings(BoundQuery(), product_key="merged-target", ctx=ctx_for(Role.VIEWER))
+    assert getattr(exc.value, "code", None) is not None
