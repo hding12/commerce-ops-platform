@@ -634,6 +634,35 @@ test("Paris recovery hydrates before showing the wizard and resumes on complete 
   assert.match(template, /id="plan-hydration-status"[^>]*aria-live="polite"/);
 });
 
+test("new Paris drafts resolve the recovery gate and keep failed reads retryable", async () => {
+  const { parisRecoveryPreviewNeeded } = await loadChannelModule();
+  assert.equal(parisRecoveryPreviewNeeded({ channel: "paris", planStatus: "draft", previewStatus: "idle" }), true);
+  assert.equal(parisRecoveryPreviewNeeded({ channel: "mercado_libre", planStatus: "draft", previewStatus: "idle" }), false);
+  assert.equal(parisRecoveryPreviewNeeded({ channel: "paris", planStatus: "confirmed", previewStatus: "idle" }), false);
+  assert.equal(parisRecoveryPreviewNeeded({ channel: "paris", planStatus: "draft", previewStatus: "error" }), false);
+
+  const ensureStart = source.indexOf("  async function ensureDraft() {");
+  const ensureEnd = source.indexOf("\n  async function runSaveDraft()", ensureStart);
+  const ensure = source.slice(ensureStart, ensureEnd);
+  assert.match(ensure, /parisRecoveryPreviewNeeded\(\{ channel: plan\.channel, planStatus: plan\.status,[\s\S]*?await loadRecoveryPreview\(\{ captureContent: true \}\)/,
+    "saving a newly created Paris draft must resolve its source recovery state before returning");
+
+  const previewStart = source.indexOf("  async function loadRecoveryPreview(");
+  const previewEnd = source.indexOf("\n  function recoveryConfirmationBody", previewStart);
+  const preview = source.slice(previewStart, previewEnd);
+  assert.match(preview, /err\?\.reason === "not_recovery_plan"[\s\S]*?status = "ordinary"[\s\S]*?status = "error"/,
+    "only an explicit non-recovery response clears the gate; read failures remain errors");
+  assert.match(source, /button\("重试读取恢复差异"[^]*?loadRecoveryPreview\(\{ retry: true \}\)/,
+    "a failed read keeps the existing explicit retry action");
+  const confirmStart = source.indexOf("  async function runConfirm() {");
+  const confirmEnd = source.indexOf("\n  function lockWizardAfterConfirm()", confirmStart);
+  const confirm = source.slice(confirmStart, confirmEnd);
+  const unresolvedGate = confirm.indexOf('if (plan.channel === "paris" && !["ready", "ordinary"].includes(recoveryPreview.status))');
+  const sendAction = confirm.indexOf('const confirmBody = { action: "confirm" };');
+  assert.ok(unresolvedGate >= 0 && sendAction > unresolvedGate,
+    "a failed or pending preview cannot fall through to the confirm API request");
+});
+
 test("Paris draft recovery repaints the dedicated SKU table from recovered state", () => {
   const start = source.indexOf("  async function restorePublishRecovery() {");
   const end = source.indexOf("\n  async function restoreServerOptionalTaskStatus", start);

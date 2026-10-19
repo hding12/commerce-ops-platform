@@ -297,6 +297,10 @@ export function publishRecoveryMayPersist({ restoreSettled = false, mode = "new"
     && productLoaded && accountReady && Boolean(revisionId);
 }
 
+export function parisRecoveryPreviewNeeded({ channel = "", planStatus = "", previewStatus = "" } = {}) {
+  return channel === "paris" && planStatus === "draft" && previewStatus === "idle";
+}
+
 //: 冻结渠道 API 相对路径构造器（身份均经 encodeURIComponent 的受控相对路径）。
 export const CHANNEL_API = {
   overview: () => `/api/v1/channel/overview`,
@@ -10331,6 +10335,11 @@ async function initPlanPage() {
       updateModeLockUI();
     }
     clearPublishRecovery(false);
+    // 新建 Paris 计划不会经过 initResume；此处读取恢复状态。失败保留可重试错误态，不能降级为普通计划。
+    if (plan && parisRecoveryPreviewNeeded({ channel: plan.channel, planStatus: plan.status,
+      previewStatus: recoveryPreview.status })) {
+      await loadRecoveryPreview({ captureContent: true });
+    }
     return plan;
   }
 
@@ -10890,6 +10899,10 @@ async function initPlanPage() {
           setNotice(recoveryPreview.error || "无法确认此计划的恢复来源状态，请刷新后重试。", "editor");
           return;
         }
+      }
+      if (plan.channel === "paris" && !["ready", "ordinary"].includes(recoveryPreview.status)) {
+        setNotice(recoveryPreview.error || "无法确认此计划的恢复来源状态，请先重新读取。", "editor");
+        return;
       }
       let recoveryConfirmation = null;
       if (recoveryPreview.status === "ready") {
