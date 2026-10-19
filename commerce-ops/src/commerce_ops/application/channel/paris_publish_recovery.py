@@ -418,8 +418,35 @@ class ParisPublishRecoveryService:
 
     @staticmethod
     def _plan_diff(source: ListingPlan, child: ListingPlan) -> Sequence[tuple[str, str, Any, Any]]:
+        source_classification = source.content.paris_classification
+        child_classification = child.content.paris_classification
+        source_pricing = source.content.paris_pricing
+        child_pricing = child.content.paris_pricing
         return (
             ("category_id", "类目", source.content.category_id, child.content.category_id),
+            ("paris_classification.family_id", "Paris 家族类目",
+             source_classification.family_id if source_classification else None,
+             child_classification.family_id if child_classification else None),
+            ("paris_classification.category_id", "Paris 具体类目",
+             source_classification.category_id if source_classification else None,
+             child_classification.category_id if child_classification else None),
+            ("paris_pricing.store_price_id", "Paris 站点价格",
+             source_pricing.store_price_id if source_pricing else None,
+             child_pricing.store_price_id if child_pricing else None),
+            ("paris_pricing.price_type_id", "Paris 价格类型",
+             source_pricing.price_type_id if source_pricing else None,
+             child_pricing.price_type_id if child_pricing else None),
+            ("paris_pricing.additional_store_price_ids", "Paris 其他站点",
+             list(source_pricing.additional_store_price_ids) if source_pricing else [],
+             list(child_pricing.additional_store_price_ids) if child_pricing else []),
+            ("paris_pricing.price_overrides", "Paris 站点价格覆盖",
+             ({store: dict(values) for store, values in source_pricing.price_overrides.items()}
+              if source_pricing else {}),
+             ({store: dict(values) for store, values in child_pricing.price_overrides.items()}
+              if child_pricing else {})),
+            ("paris_description_attribute_id", "Paris 描述属性",
+             source.content.paris_description_attribute_id,
+             child.content.paris_description_attribute_id),
             ("title", "标题", source.content.title, child.content.title),
             ("description", "描述", source.content.description, child.content.description),
             ("attributes", "属性", dict(source.content.attributes), dict(child.content.attributes)),

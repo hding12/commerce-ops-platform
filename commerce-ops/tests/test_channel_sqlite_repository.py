@@ -2242,6 +2242,8 @@ def test_paris_publish_recovery_prepares_and_confirms_linked_child_atomically(da
 
 
 def test_paris_publish_recovery_unknown_requires_admin_dual_attestation(database) -> None:
+    from dataclasses import replace
+
     from commerce_ops.application.channel.paris_publish_recovery import ParisPublishRecoveryService
     from commerce_ops.application.contracts.errors import PermissionDeniedError
 
@@ -2297,9 +2299,24 @@ def test_paris_publish_recovery_unknown_requires_admin_dual_attestation(database
         publisher, source_id, [unknown.submission_id], plan_id="paris-unknown-child",
         idempotency_key=publisher.idempotency_key, at=t(40),
     )
+    child = prepared["plan"]
+    changed_content = replace(
+        child.content,
+        paris_classification=ParisClassification("source-category", "correct-category"),
+        paris_pricing=ParisPricing("store-price-2", "price-type-2"),
+        paris_description_attribute_id="description-attribute-2",
+    )
+    child = replace(child, content=changed_content, updated_at=t(41))
+    store.save_plan(child, expected_status=ListingPlanStatus.DRAFT)
     preview = recovery.preview(publisher, prepared["plan"].plan_id)
     assert preview["attestation_required"] is True
     assert preview["unknown_submission_ids"] == [unknown.submission_id]
+    field_diffs = {item["field"]: item for item in preview["differences"]}
+    assert field_diffs["paris_classification.category_id"]["before"] == "source-category"
+    assert field_diffs["paris_classification.category_id"]["after"] == "correct-category"
+    assert field_diffs["paris_pricing.store_price_id"]["after"] == "store-price-2"
+    assert field_diffs["paris_pricing.price_type_id"]["after"] == "price-type-2"
+    assert field_diffs["paris_description_attribute_id"]["after"] == "description-attribute-2"
     fingerprint = preview["source_fingerprint"]
     for role, confirmation in (
         (Role.PUBLISHER, {"expected_source_fingerprint": fingerprint,
