@@ -439,7 +439,27 @@ def test_paris_recovery_fixture_has_distinct_full_category_choices() -> None:
     identities = {(candidate["family_id"], candidate["category_id"]) for candidate in candidates}
     assert (fixture.CATEGORY_PARIS, fixture.CATEGORY_PARIS) in identities
     assert (fixture.CATEGORY_PARIS_ALT_FAMILY, fixture.CATEGORY_PARIS_ALT_LEAF) in identities
+    assert result["recommendation"]["recommended_family_id"] == fixture.CATEGORY_PARIS_ALT_FAMILY
     assert result["recommendation"]["recommended_category_id"] == fixture.CATEGORY_PARIS_ALT_LEAF
+    assert result["family_selection"]["status"] == "success"
+
+    with composition_ctx() as comp:
+        app = fixture.build_fixture_app(comp)
+        with client_for(app, "dana") as client:
+            response = client.post(
+                "/api/v1/channel/ai/category-recommendation",
+                json={
+                    "channel_account_key": fixture.ACCOUNT_PARIS,
+                    "product_key": PRODUCT_ROJAS,
+                    "source_revision_id": REVISION_ROJAS,
+                    "search_term": "leggings térmicos",
+                },
+                headers=write_headers(app, "dana", idempotency="paris-recovery-category-fixture"),
+            )
+        assert response.status_code == 200, response.text
+        recommendation = response.json()["data"]["recommendation"]
+        assert recommendation["recommended_family_id"] == fixture.CATEGORY_PARIS_ALT_FAMILY
+        assert recommendation["recommended_category_id"] == fixture.CATEGORY_PARIS_ALT_LEAF
 
 
 def test_size_grids_api_allows_viewer_and_returns_real_rows() -> None:

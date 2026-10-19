@@ -6818,6 +6818,23 @@ async function initPlanPage() {
     const adjustmentPanel = $("category-adjustment-panel");
     const familyPanel = $("paris-classification");
     if (familyPanel) familyPanel.hidden = !paris;
+    const recoveryPicker = paris && state.parisRecoveryCategoryPicker === true;
+    const familyIntro = familyPanel?.querySelector(":scope > .hint");
+    if (familyIntro) familyIntro.textContent = recoveryPicker
+      ? "候选已包含完整家族与具体类目；选择一行即可同时应用两者。"
+      : "先选官方商品家族，再确认该家族可发布的具体类目；两者分别保存。";
+    const familySummary = $("paris-family-picker-summary");
+    if (familySummary) familySummary.textContent = recoveryPicker
+      ? "完整家族与类目候选" : "选择官方商品家族";
+    const familyPicker = $("paris-family-picker");
+    if (familyPicker && recoveryPicker) familyPicker.open = true;
+    const leafStatus = $("paris-categories-status");
+    if (leafStatus) leafStatus.hidden = recoveryPicker;
+    const leafSelect = $("paris-category-select");
+    const leafGroup = leafSelect?.closest(".field-group");
+    if (leafGroup) leafGroup.hidden = recoveryPicker;
+    const leafRetry = $("paris-categories-retry");
+    if (leafRetry && recoveryPicker) leafRetry.hidden = true;
     const productAttributes = $("category-attributes");
     if (productAttributes) productAttributes.hidden = paris && !state.parisClassification;
     const variantAttributes = $("paris-variant-attributes");
@@ -11520,6 +11537,11 @@ async function initPlanPage() {
         state.categoryRecommendationBusy = false;
         if (loading) loading.hidden = true;
         syncCategorySearchControls();
+        if (state.parisRecoveryCategoryPicker && isParisTarget()) {
+          requestAnimationFrame(() => $("paris-family-options")?.scrollIntoView({
+            block: "start", behavior: "smooth",
+          }));
+        }
       }
     }
   }

@@ -899,7 +899,23 @@ class FixtureCategoryRecommendation:
                 "source_revision_id": source_revision_id,
                 "candidates": paris_candidates,
                 "search_results": [{"search_term": term, "status": "success"} for term in terms],
+                "family_selection": {
+                    "status": "success", "selected_count": 2,
+                    "selected_family_ids": [CATEGORY_PARIS_ALT_FAMILY, CATEGORY_PARIS],
+                },
+                "family_selection_batches": [],
+                "family_tree_results": [
+                    {"family_id": CATEGORY_PARIS_ALT_FAMILY, "status": "success", "candidate_count": 1},
+                    {"family_id": CATEGORY_PARIS, "status": "success", "candidate_count": 2},
+                ],
+                "omissions": {
+                    "family_catalog_limit": 500, "family_catalog_truncated": False,
+                    "family_selection_limit": 6, "family_selection_truncated": False,
+                    "leaf_limit": 96, "leaf_limit_reached": False,
+                    "tree_failures": 0, "family_selection_failed": False,
+                },
                 "recommendation": {
+                    "recommended_family_id": CATEGORY_PARIS_ALT_FAMILY if self.mode == "success" else None,
                     "recommended_category_id": recommended,
                     "reason": "推荐理由：标题与商品图片呈现冬季保暖 leggings；仍需人工核对类目路径。",
                     "uncertainties": ["候选站点资格在确认家族与类目后读取。"],

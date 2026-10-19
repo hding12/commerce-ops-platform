@@ -556,6 +556,9 @@ test("Paris recovery hydrates before showing the wizard and resumes on complete 
   assert.match(source, /function paintParisRecoveryCategoryOptions\(/);
   assert.match(source, /confirmParisRecommendation\(candidate\)/);
   assert.match(source, /站点资格：尚未读取（未知）/);
+  assert.match(source, /候选已包含完整家族与具体类目；选择一行即可同时应用两者。/);
+  assert.match(source, /paris-family-options.*scrollIntoView/);
+  assert.match(source, /leafGroup\.hidden = recoveryPicker/);
   assert.match(template, /id="plan-hydration-status"[^>]*aria-live="polite"/);
 });
 
