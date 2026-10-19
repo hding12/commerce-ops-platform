@@ -1298,8 +1298,10 @@ def test_fixture_get_plan_media_status_safe_on_real_store() -> None:
             assert set(block) == {
                 "plan_id", "source_revision_id", "channel_account_key",
                 "total", "missing", "pending", "ready", "failed", "unknown",
-                "overall_ready",
+                "overall_ready", "retryable_failed", "retry_token",
             }
+            assert block["retryable_failed"] == 0
+            assert block["retry_token"] is None
             assert block["plan_id"] == PLAN_ML_DRAFT
             assert block["overall_ready"] is True
             confirmed = client.get(f"/api/v1/channel/plans/{PLAN_ML_OK}").json()["data"]
@@ -1478,8 +1480,10 @@ def test_real_fixture_media_prep_wired_confirmed_ready_draft_missing_and_constru
             assert set(block) == {
                 "plan_id", "source_revision_id", "channel_account_key",
                 "total", "missing", "pending", "ready", "failed", "unknown",
-                "overall_ready",
+                "overall_ready", "retryable_failed", "retry_token",
             }
+            assert block["retryable_failed"] == 0
+            assert block["retry_token"] is None
             for token in ("sha256", "external_picture_id", "media_id",
                           "mapping", "fxm-", "/api/", "http"):
                 assert token not in client.get(
