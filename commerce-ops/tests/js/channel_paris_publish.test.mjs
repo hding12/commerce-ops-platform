@@ -634,6 +634,18 @@ test("Paris recovery hydrates before showing the wizard and resumes on complete 
   assert.match(template, /id="plan-hydration-status"[^>]*aria-live="polite"/);
 });
 
+test("Paris draft recovery repaints the dedicated SKU table from recovered state", () => {
+  const start = source.indexOf("  async function restorePublishRecovery() {");
+  const end = source.indexOf("\n  async function restoreServerOptionalTaskStatus", start);
+  const restore = source.slice(start, end);
+  const stateRestore = restore.indexOf("state.variationAttributes = Object.fromEntries(");
+  const categoryPaint = restore.indexOf('paintCategoryAttributes($("category-attributes"));', stateRestore);
+  const parisPaint = restore.indexOf("if (isParisTarget()) paintParisVariantAttributes();", categoryPaint);
+  const nextStep = restore.indexOf("gotoStep(state.step, { restoring: true });", parisPaint);
+  assert.ok(stateRestore >= 0 && categoryPaint > stateRestore && parisPaint > categoryPaint && nextStep > parisPaint,
+    "the recovered Paris variation values and dimensions must repaint the separate per-SKU table before the wizard is shown");
+});
+
 test("Paris policy defaults keep provenance through merge, SKU sharing, UI label, recovery, and leaf invalidation", async () => {
   const { ATTRIBUTE_SOURCE_ZH, mergeOptionalAttributes, mergeVariantAttributes,
     mergeSharedAttributeToVariants, clearAiSourcedAttributeValues, sanitizePublishRecoverySnapshot } = await loadChannelModule();

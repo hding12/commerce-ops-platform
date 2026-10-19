@@ -5580,6 +5580,9 @@ async function initPlanPage() {
       state.step = saved.step;
       paintContent();
       paintCategoryAttributes($("category-attributes"));
+      // Paris renders per-SKU fields in its own table; repaint it from the
+      // recovered state instead of leaving the pre-recovery schema defaults visible.
+      if (isParisTarget()) paintParisVariantAttributes();
       // The snapshot restores state, while the controls may still reflect the
       // pre-restore defaults from the initial options response.
       paintParisPricingOptions();
