@@ -445,7 +445,7 @@ test("Paris pricing read, local recovery, preview and writes all require the cur
   assert.match(source, /status === "error" \? `当前具体类目的站点资格读取失败/);
   assert.match(source, /disabled: !eligible \|\| state\.inFlight/);
   assert.match(template, /paris-pricing-retry[^>]*>重新读取站点资格/);
-  assert.match(template, /channel\.js\?v=paris-confirm-recovery-20261019/);
+  assert.match(template, /channel\.js\?v=paris-ai-variant-repaint-20261019/);
 });
 
 test("browser recovery snapshot round-trips only editable publish fields and is identity/revision scoped", async () => {
@@ -679,7 +679,7 @@ test("generic variation repaint routes Paris AI and recovered values to its dedi
   const variationStart = source.indexOf("  function paintVariationPanel() {");
   const variationEnd = source.indexOf("\n  //:", variationStart);
   const variation = source.slice(variationStart, variationEnd);
-  assert.match(variation, /if \(isParisTarget\(\)\) \{\s*paintParisVariantAttributes\(\);\s*return;/,
+  assert.match(variation, /if \(isParisTarget\(\)\) \{\s*host.hidden = true;\s*paintParisVariantAttributes\(\);\s*return;/,
     "the shared repaint entry point must update the visible Paris table instead of only hiding the ML panel");
 
   const parisStart = source.indexOf("  function paintParisVariantAttributes() {");
