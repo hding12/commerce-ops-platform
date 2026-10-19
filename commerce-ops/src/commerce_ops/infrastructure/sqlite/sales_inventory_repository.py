@@ -132,12 +132,16 @@ def _item_fact_fingerprint(*, account: str, order: str, item: str, variation: st
 class SQLiteSalesInventoryRepository:
     """Commits stock movement, fulfilment ledger, and audit in one IMMEDIATE tx."""
 
-    def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None):
+    def __init__(self, database: SQLiteDatabase, audit_repository: SQLiteAuditEventRepository | None = None,
+                 binding_resolver: object | None = None):
         if not isinstance(database, SQLiteDatabase):
             raise InvalidArgumentError("Sales inventory repository requires SQLiteDatabase", details={"reason": "invalid_type"})
+        if binding_resolver is not None and not callable(getattr(binding_resolver, "resolve_member", None)):
+            raise InvalidArgumentError("Sales listing binding resolver is invalid", details={"reason": "dependency_invalid"})
         self._database = database
         self._audit = audit_repository or SQLiteAuditEventRepository(database)
         self._ledger_identity = SQLiteInventoryLedgerRepository(database)
+        self._binding_resolver = binding_resolver
 
     def process_order(
         self,
@@ -174,6 +178,8 @@ class SQLiteSalesInventoryRepository:
                 ).fetchone()
                 if order_row is None:
                     raise NotFoundError("Sales order does not exist", details={"field": "order_id", "reason": "not_found"})
+                sale_occurred_at = _sale_time(order_row["date_closed"], order_row["date_created"])
+                sale_time = datetime.fromisoformat(sale_occurred_at) if sale_occurred_at is not None else None
                 try:
                     items = _parse_items(order_row["item_rows_json"])
                     payments = _parse_payments(order_row["payments_json"])
@@ -229,11 +235,13 @@ class SQLiteSalesInventoryRepository:
                 order_eligibility = _order_eligibility(
                     order_row["status"], payments, shipment, raw_order=raw_order
                 )
-                if proof_reason is not None and order_eligibility[0] != "needs_review":
+                if sale_time is None:
+                    order_eligibility = ("needs_review", "sale_time_unavailable")
+                elif proof_reason is not None and order_eligibility[0] != "needs_review":
                     order_eligibility = ("pending", proof_reason)
                 elif shipment_proof_reason is not None and order_eligibility[0] != "needs_review":
                     order_eligibility = ("pending", shipment_proof_reason)
-                if duplicate_identity:
+                if duplicate_identity and sale_time is not None:
                     order_eligibility = ("pending", "duplicate_item_identity")
 
                 before = self._state_signature(conn, account, order)
@@ -248,25 +256,29 @@ class SQLiteSalesInventoryRepository:
                         " FROM sales_inventory_order_items WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
                         identity,
                     ).fetchone()
-                    if (prior_item is not None and prior_item[5] is not None
-                            and order_eligibility[0] == "needs_review"):
-                        self._set_item_state(conn, identity, "needs_review", order_eligibility[1], updated_at)
-                        continue
                     if prior_item is not None and prior_item[5] is not None:
                         # A completed sale keeps its original mapping and cost facts.
                         # Later channel/package edits never rewrite a frozen order.
+                        if order_eligibility[0] == "needs_review":
+                            self._set_item_state(conn, identity, "needs_review", order_eligibility[1], updated_at)
+                        continue
+                    if sale_time is None:
+                        self._upsert_pending(conn, identity, prior_item, item["quantity"],
+                                             None, None, None,
+                                             ("needs_review", "sale_time_unavailable"), updated_at)
                         continue
                     if self._process_bundle_order_item(
                         conn, account=account, order=order, item=item,
                         identity=identity, prior_item=prior_item, occurrences=occurrences,
                         eligibility=order_eligibility,
-                        sale_time=_sale_time(order_row["date_closed"], order_row["date_created"]),
+                        sale_time=sale_occurred_at,
                         now=now, updated_at=updated_at,
                     ):
                         continue
                     mapping, mapping_reason = _map_listing_member(
                         conn, account=account, item_id=item["item_id"],
                         variation_id=item["variation_id"],
+                        sale_time=sale_time, binding_resolver=self._binding_resolver,
                     )
                     if mapping is None:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
@@ -278,7 +290,13 @@ class SQLiteSalesInventoryRepository:
                     mapping_fingerprint = _hash_doc([
                         mapping["listing_key"], mapping["member_key"], mapping["packaging_id"],
                         mapping["plan_id"], mapping["snapshot_seq"], units_per_sale,
+                        mapping.get("binding_version_id"), mapping.get("binding_effective_at"),
                     ])
+                    pending_mapping_kwargs = {
+                        "packaging": mapping,
+                        "sale_occurred_at": sale_occurred_at,
+                        "mapping_fingerprint": mapping_fingerprint,
+                    }
                     fact = _item_fact_fingerprint(account=account, order=order,
                                                   item=item["item_id"], variation=item["variation_id"],
                                                   quantity=item["quantity"], sku=sku,
@@ -293,43 +311,49 @@ class SQLiteSalesInventoryRepository:
                     if occurrences != 1:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
-                                             ("pending", "duplicate_item_identity"), updated_at)
+                                             ("pending", "duplicate_item_identity"), updated_at,
+                                             **pending_mapping_kwargs)
                         continue
                     if order_eligibility[0] != "eligible":
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
-                                             fact, sku, units_per_sale, order_eligibility, updated_at)
+                                             fact, sku, units_per_sale, order_eligibility, updated_at,
+                                             **pending_mapping_kwargs)
                         continue
                     if item["quantity"] <= 0:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
-                                             ("pending", "invalid_quantity"), updated_at)
+                                             ("pending", "invalid_quantity"), updated_at,
+                                             **pending_mapping_kwargs)
                         continue
                     blocker = _inventory_sync_blocker(conn, sku)
                     if blocker:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
-                                             ("pending", blocker), updated_at)
+                                             ("pending", blocker), updated_at,
+                                             **pending_mapping_kwargs)
                         continue
                     balance = _read_strict_balance(conn, sku)
                     if balance is None:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
-                                             ("pending", "inventory_not_initialized"), updated_at)
+                                             ("pending", "inventory_not_initialized"), updated_at,
+                                             **pending_mapping_kwargs)
                         continue
                     issue_quantity = item["quantity"] * units_per_sale
                     if issue_quantity > balance.on_hand:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
-                                             ("pending", "insufficient_stock"), updated_at)
+                                             ("pending", "insufficient_stock"), updated_at,
+                                             **pending_mapping_kwargs)
                         continue
                     occupied = sum(row.total_exposure_quantity for row in _allocation_rows_for_sku(conn, sku))
                     resulting_on_hand = balance.on_hand - issue_quantity
                     if resulting_on_hand < occupied:
                         self._upsert_pending(conn, identity, prior_item, item["quantity"],
                                              fact, sku, units_per_sale,
-                                             ("pending", "occupancy_floor"), updated_at)
+                                             ("pending", "occupancy_floor"), updated_at,
+                                             **pending_mapping_kwargs)
                         continue
-                    sale_occurred_at = _sale_time(order_row["date_closed"], order_row["date_created"])
                     cost_snapshot = _sale_cost(conn, sku, sale_occurred_at, issue_quantity)
                     self._apply_item_movement(
                         conn, context=context, account=account, order=order,
@@ -677,6 +701,16 @@ class SQLiteSalesInventoryRepository:
         extended = {"packaging_id", "listing_key", "member_key", "plan_id", "snapshot_seq",
                     "mapping_fingerprint", "sale_occurred_at", "cost_record_id", "unit_cost_amount",
                     "cost_effective_at", "line_cost_amount", "cost_status"} <= columns
+        has_binding = packaging is not None and packaging.get("binding_version_id") is not None
+        if has_binding and not extended:
+            raise ConfigurationError("Sales binding history storage is unavailable",
+                                     details={"reason": "schema_not_initialized"})
+        if has_binding and not {"binding_version_id", "binding_effective_at"} <= columns:
+            raise ConfigurationError("Sales binding history storage is unavailable",
+                                     details={"reason": "schema_not_initialized"})
+        if has_binding and not packaging.get("binding_effective_at"):
+            raise InvalidStateError("Sales listing binding facts are incomplete",
+                                    details={"reason": "listing_binding_invalid"})
         packaging_values = (
             packaging.get("packaging_id") if packaging else None,
             packaging.get("listing_key") if packaging else None,
@@ -714,6 +748,10 @@ class SQLiteSalesInventoryRepository:
                         "unit_cost_amount=coalesce(?,unit_cost_amount),cost_effective_at=coalesce(?,cost_effective_at),"
                         "line_cost_amount=coalesce(?,line_cost_amount),cost_status=coalesce(?,cost_status)")
                 params += (*packaging_values, sale_occurred_at, *cost_values)
+            if has_binding:
+                sql += (",binding_version_id=coalesce(?,binding_version_id),"
+                        "binding_effective_at=coalesce(?,binding_effective_at)")
+                params += (packaging["binding_version_id"], packaging["binding_effective_at"])
             sql += " WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?"
             conn.execute(sql, (*params, *identity))
             return
@@ -728,6 +766,9 @@ class SQLiteSalesInventoryRepository:
             base_columns += (",packaging_id,listing_key,member_key,plan_id,snapshot_seq,mapping_fingerprint,"
                              "sale_occurred_at,cost_record_id,unit_cost_amount,cost_effective_at,line_cost_amount,cost_status")
             base_values += (*packaging_values, sale_occurred_at, *cost_values)
+        if has_binding:
+            base_columns += ",binding_version_id,binding_effective_at"
+            base_values += (packaging["binding_version_id"], packaging["binding_effective_at"])
         placeholders = ",".join("?" for _ in base_values)
         conn.execute(f"INSERT INTO sales_inventory_order_items({base_columns}) VALUES({placeholders})", base_values)
 
@@ -1236,9 +1277,10 @@ def _order_eligibility(status: object, payments: tuple[dict[str, str], ...], shi
 
 
 def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
-                        variation_id: str) -> tuple[dict[str, Any] | None, str | None]:
+                        variation_id: str, sale_time: datetime | None = None,
+                        binding_resolver: object | None = None) -> tuple[dict[str, Any] | None, str | None]:
     listings = conn.execute(
-        "SELECT listing_key,listing_mode,created_from_plan_id FROM channel_listings "
+        "SELECT listing_key,listing_mode,created_from_plan_id,product_key FROM channel_listings "
         "WHERE channel_account_key=? AND external_listing_id=? ORDER BY listing_key",
         (account, item_id),
     ).fetchall()
@@ -1246,7 +1288,9 @@ def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
         return None, "listing_unmapped"
     if len(listings) != 1:
         return None, "listing_ambiguous"
-    listing_key, listing_mode, plan_id = str(listings[0][0]), str(listings[0][1]), str(listings[0][2])
+    listing_key, listing_mode, plan_id, source_product_key = (
+        str(listings[0][0]), str(listings[0][1]), str(listings[0][2]), str(listings[0][3])
+    )
     members = conn.execute(
         "SELECT member_key,variant_key,internal_sku,external_variant_id FROM channel_listing_members "
         "WHERE channel_account_key=? AND listing_key=? ORDER BY member_key", (account, listing_key)
@@ -1280,10 +1324,61 @@ def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
                             and packaging_version >= 1)
     if not (legacy_packaging or configured_packaging):
         return None, "packaging_snapshot_invalid"
-    return ({"internal_sku": str(member[2]), "units_per_sale": units,
-             "listing_key": listing_key, "member_key": str(member[0]),
-             "packaging_id": packaging_id, "plan_id": plan_id,
-             "snapshot_seq": snapshot_seq, "packaging_version": packaging_version}, None)
+    mapping = {"internal_sku": str(member[2]), "units_per_sale": units,
+               "listing_key": listing_key, "member_key": str(member[0]),
+               "packaging_id": packaging_id, "plan_id": plan_id,
+               "snapshot_seq": snapshot_seq, "packaging_version": packaging_version}
+    if binding_resolver is None:
+        return mapping, None
+    resolver = getattr(binding_resolver, "resolve_member", None)
+    if not callable(resolver):
+        return None, "binding_resolver_unavailable"
+    if sale_time is None or sale_time.tzinfo is None or sale_time.utcoffset() is None:
+        return None, "sale_time_unavailable"
+    try:
+        binding = resolver(account, listing_key, str(member[0]), as_of=sale_time)
+    except Exception:
+        return None, "listing_binding_unavailable"
+    if binding is None:
+        return mapping, None
+    binding_identity = (
+        getattr(binding, "channel_account_key", None) == account
+        and getattr(binding, "listing_key", None) == listing_key
+        and getattr(binding, "member_key", None) == str(member[0])
+        and getattr(binding, "source_product_key", None) == source_product_key
+        and getattr(binding, "source_internal_sku", None) == str(member[2])
+        and getattr(binding, "source_variant_key", None) == str(member[1])
+        and getattr(binding, "source_plan_id", None) == plan_id
+        and getattr(binding, "source_snapshot_seq", None) == snapshot_seq
+        and getattr(binding, "source_units_per_sale", None) == units
+    )
+    target_units = getattr(binding, "target_units_per_sale", None)
+    target_packaging_version = getattr(binding, "target_packaging_version", None)
+    binding_id = getattr(binding, "binding_version_id", None)
+    effective_at = getattr(binding, "effective_at", None)
+    if (not binding_identity or isinstance(target_units, bool) or not isinstance(target_units, int)
+            or target_units < 1 or isinstance(target_packaging_version, bool)
+            or not isinstance(target_packaging_version, int) or target_packaging_version < 1
+            or not isinstance(binding_id, str) or not binding_id.strip()
+            or not isinstance(effective_at, datetime) or effective_at.tzinfo is None
+            or effective_at.utcoffset() is None or effective_at > sale_time
+            or getattr(binding, "target_product_key", None) is None
+            or not isinstance(getattr(binding, "target_internal_sku", None), str)
+            or not isinstance(getattr(binding, "target_variant_key", None), str)
+            or not isinstance(getattr(binding, "target_packaging_id", None), str)
+            or isinstance(getattr(binding, "remote_units_per_sale", None), bool)
+            or not isinstance(getattr(binding, "remote_units_per_sale", None), int)
+            or getattr(binding, "remote_units_per_sale", None) < 1):
+        return None, "listing_binding_invalid"
+    mapping.update({
+        "internal_sku": binding.target_internal_sku,
+        "units_per_sale": target_units,
+        "packaging_id": binding.target_packaging_id,
+        "packaging_version": target_packaging_version,
+        "binding_version_id": binding_id,
+        "binding_effective_at": encode_datetime(effective_at),
+    })
+    return mapping, None
 
 
 def _sale_time(date_closed: object, date_created: object) -> str | None:

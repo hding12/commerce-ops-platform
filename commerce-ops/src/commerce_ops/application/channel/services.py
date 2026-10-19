@@ -55,6 +55,7 @@ from commerce_ops.application.contracts import (
     InvalidStateError,
     NotFoundError,
     PermissionDeniedError,
+    utc_now,
 )
 from commerce_ops.application.channel._common import (
     _invalid,
@@ -1328,11 +1329,19 @@ class ChannelQueryService:
     与后续 Web 组合在各自边界内执行，本服务只提供本地持久状态的确定性读面。
     """
 
-    __slots__ = ("_store",)
+    __slots__ = ("_store", "_binding_resolver")
 
-    def __init__(self, *, store: ChannelStore) -> None:
+    def __init__(self, *, store: ChannelStore, binding_resolver: object | None = None) -> None:
         _require_dependency(store, ChannelStore, "store")
         self._store = store
+        if binding_resolver is None:
+            binding_resolver = getattr(store, "listing_binding_resolver", None)
+        if binding_resolver is not None and (
+            not callable(getattr(binding_resolver, "list_for_product", None))
+            or not callable(getattr(binding_resolver, "canonical_product_key", None))
+        ):
+            raise _invalid("binding_resolver", "dependency_invalid", "listing binding resolver is invalid")
+        self._binding_resolver = binding_resolver
 
     @staticmethod
     def _require_read(context: object) -> ExecutionContext:
@@ -1360,6 +1369,20 @@ class ChannelQueryService:
         """
         self._require_read(context)
         product = clean_identity_token(product_key, field="product_key")
+        canonical = product
+        binding_rows: tuple[dict[str, object], ...] = ()
+        if self._binding_resolver is not None:
+            try:
+                canonical_value = self._binding_resolver.canonical_product_key(product)
+            except Exception:
+                raise _state("binding_resolver", "binding_unavailable",
+                             "the effective product identity is unavailable") from None
+            canonical = clean_identity_token(canonical_value, field="canonical_product_key")
+            binding_rows = self.effective_listing_bindings(context, canonical)
+        by_listing: dict[tuple[str, str], list[dict[str, object]]] = {}
+        for binding in binding_rows:
+            by_listing.setdefault((str(binding["channel_account_key"]),
+                                   str(binding["listing_key"])), []).append(binding)
         accounts = _checked_tuple(self._store.list_accounts(), ChannelAccount, "account")
         rows: list[ChannelListing] = []
         for account in accounts:
@@ -1372,10 +1395,111 @@ class ChannelQueryService:
                 if row.channel_account_key != account.channel_account_key:
                     raise _state("store", _REASON_STORE_INVALID,
                                  "the store returned a listing for another account")
-                if row.product_key == product:
+                listing_bindings = by_listing.get((account.channel_account_key, row.listing_key), ())
+                if listing_bindings and any(binding["origin_product_key"] != row.product_key
+                                            or binding["target_product_key"] != canonical
+                                            or not any(member.member_key == binding["member_key"]
+                                                       and member.product_key == row.product_key
+                                                       for member in row.members)
+                                            for binding in listing_bindings):
+                    raise _state("binding_resolver", "binding_identity_mismatch",
+                                 "an effective listing binding does not match its source listing")
+                if row.product_key == canonical or listing_bindings:
                     rows.append(row)
         rows.sort(key=lambda row: (row.created_at, row.listing_key))
         return tuple(rows)
+
+    def effective_listing_bindings(
+        self, context: object, product_key: object,
+    ) -> tuple[dict[str, object], ...]:
+        """Return current member bindings with both source and effective identities.
+
+        Listing and Plan domain objects remain unchanged; callers can attach these
+        projections to a product card without rewriting historical identities.
+        """
+        self._require_read(context)
+        product = clean_identity_token(product_key, field="product_key")
+        resolver = self._binding_resolver
+        if resolver is None:
+            return ()
+        try:
+            canonical = clean_identity_token(
+                resolver.canonical_product_key(product), field="canonical_product_key"
+            )
+            values = resolver.list_for_product(canonical, as_of=utc_now())
+        except Exception:
+            raise _state("binding_resolver", "binding_unavailable",
+                         "effective listing bindings are unavailable") from None
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise _state("binding_resolver", "binding_store_invalid",
+                         "the binding resolver returned invalid rows")
+        result: list[dict[str, object]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for value in values:
+            account = getattr(value, "channel_account_key", None)
+            listing = getattr(value, "listing_key", None)
+            member = getattr(value, "member_key", None)
+            origin = getattr(value, "source_product_key", None)
+            target = getattr(value, "target_product_key", None)
+            version_id = getattr(value, "binding_version_id", None)
+            effective_at = getattr(value, "effective_at", None)
+            source_units = getattr(value, "source_units_per_sale", None)
+            target_units = getattr(value, "target_units_per_sale", None)
+            package_version = getattr(value, "target_packaging_version", None)
+            source_variant = getattr(value, "source_variant_key", None)
+            source_sku = getattr(value, "source_internal_sku", None)
+            source_plan = getattr(value, "source_plan_id", None)
+            source_snapshot = getattr(value, "source_snapshot_seq", None)
+            target_variant = getattr(value, "target_variant_key", None)
+            target_sku = getattr(value, "target_internal_sku", None)
+            target_package = getattr(value, "target_packaging_id", None)
+            remote_units = getattr(value, "remote_units_per_sale", None)
+            identity = (account, listing, member)
+            if (any(not isinstance(item, str) or not item.strip() for item in identity)
+                    or not isinstance(origin, str) or not origin.strip()
+                    or target != canonical or not isinstance(version_id, str) or not version_id.strip()
+                    or not isinstance(effective_at, datetime) or effective_at.tzinfo is None
+                    or effective_at.utcoffset() is None or effective_at > utc_now()
+                    or isinstance(source_units, bool) or not isinstance(source_units, int) or source_units < 1
+                    or not isinstance(source_variant, str) or not source_variant.strip()
+                    or not isinstance(source_sku, str) or not source_sku.strip()
+                    or not isinstance(source_plan, str) or not source_plan.strip()
+                    or isinstance(source_snapshot, bool) or not isinstance(source_snapshot, int) or source_snapshot < 1
+                    or isinstance(target_units, bool) or not isinstance(target_units, int) or target_units < 1
+                    or isinstance(package_version, bool) or not isinstance(package_version, int) or package_version < 1
+                    or not isinstance(target_sku, str) or not target_sku.strip()
+                    or not isinstance(target_variant, str) or not target_variant.strip()
+                    or not isinstance(target_package, str) or not target_package.strip()):
+                raise _state("binding_resolver", "binding_store_invalid",
+                             "the binding resolver returned an invalid binding")
+            if identity in seen:
+                raise _state("binding_resolver", "binding_ambiguous",
+                             "multiple effective bindings exist for one listing member")
+            seen.add(identity)
+            result.append({
+                "binding_version_id": version_id,
+                "effective_at": effective_at.isoformat(),
+                "channel_account_key": account,
+                "listing_key": listing,
+                "member_key": member,
+                "origin_product_key": origin,
+                "origin_variant_key": source_variant,
+                "source_internal_sku": source_sku,
+                "source_variant_key": source_variant,
+                "source_plan_id": source_plan,
+                "source_snapshot_seq": source_snapshot,
+                "source_units_per_sale": source_units,
+                "target_product_key": target,
+                "product_key": target,
+                "target_internal_sku": target_sku,
+                "target_variant_key": target_variant,
+                "variant_key": target_variant,
+                "target_packaging_id": target_package,
+                "target_packaging_version": package_version,
+                "target_units_per_sale": target_units,
+                "remote_units_per_sale": remote_units,
+            })
+        return tuple(result)
 
     def get_account(self, context: object, channel_account_key: object) -> ChannelAccount:
         """按账号键精确返回账号；不存在 → ``NotFoundError``（不回显键值）。"""
@@ -1630,7 +1754,7 @@ class ChannelCommandService:
     UNKNOWN 只能显式只读对账。
     """
 
-    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard", "_sales_packaging", "_fixed_bundle_labels")
+    __slots__ = ("_store", "_write_gate", "_account_check", "_payload_validator", "_size_grid_guard", "_write_lock", "_product_status_guard", "_sales_packaging", "_fixed_bundle_labels", "_binding_resolver")
 
     def __init__(
         self, *, store: ChannelStore, write_gate: ChannelWriteGate,
@@ -1641,6 +1765,7 @@ class ChannelCommandService:
         product_status_guard: object | None = None,
         sales_packaging: "PackagingSelectionPort | None" = None,
         fixed_bundle_labels: "FixedBundleLabelReaderPort | None" = None,
+        binding_resolver: object | None = None,
     ) -> None:
         _require_dependency(store, ChannelStore, "store")
         _require_dependency(write_gate, ChannelWriteGate, "write_gate")
@@ -1671,6 +1796,13 @@ class ChannelCommandService:
         ):
             raise _invalid("fixed_bundle_labels", "dependency_invalid", "fixed bundle label reader is invalid")
         self._fixed_bundle_labels = fixed_bundle_labels
+        if binding_resolver is None:
+            binding_resolver = getattr(store, "listing_binding_resolver", None)
+        if binding_resolver is not None and not callable(
+            getattr(binding_resolver, "canonical_product_key", None)
+        ):
+            raise _invalid("binding_resolver", "dependency_invalid", "listing binding resolver is invalid")
+        self._binding_resolver = binding_resolver
 
     def _fixed_bundle_labels_for(
         self, product_key: str, revision_id: str, member: PlanMember,
@@ -1700,6 +1832,27 @@ class ChannelCommandService:
                 details={"field": "members", "reason": "fixed_bundle_labels_invalid"},
             )
         return labels
+
+    def _assert_product_not_merged(self, product_key: object) -> str:
+        """Reject new/edited drafts for a source product after an effective merge."""
+        product = clean_identity_token(product_key, field="product_key")
+        resolver = self._binding_resolver
+        if resolver is None:
+            return product
+        try:
+            canonical = clean_identity_token(
+                resolver.canonical_product_key(product), field="canonical_product_key"
+            )
+        except Exception:
+            raise _state("binding_resolver", "binding_unavailable",
+                         "the effective product identity is unavailable") from None
+        if canonical != product:
+            raise InvalidArgumentError(
+                "a merged source product cannot be used for a new listing plan",
+                details={"field": "product_key", "reason": "merged_product",
+                         "target_product_key": canonical},
+            )
+        return product
 
     @contextmanager
     def _product_write_scope(self, product_key: str):
@@ -1912,6 +2065,7 @@ class ChannelCommandService:
         返回既有草稿；内容漂移 → ``ConflictError``。
         """
         context = self._require_write(context, Capability.PRODUCT_WRITE)
+        self._assert_product_not_merged(product_key)
         idem_key = context.idempotency_key
         create_fingerprint: dict[str, object] = {
             "plan_id": plan_id, "channel_account_key": channel_account_key,
@@ -2028,6 +2182,7 @@ class ChannelCommandService:
         )
         size_grid_guard = self._size_grid_transaction_guard(draft)
         with self._product_write_scope(draft.product_key):
+            self._assert_product_not_merged(draft.product_key)
             if receipt_store is not None:
                 if size_grid_guard is None:
                     return receipt_store.create_plan_command(
@@ -2067,6 +2222,13 @@ class ChannelCommandService:
         """编辑草稿内容（需要 ``product.write``；只允许 DRAFT；返回新 DTO 并持久化）。"""
         context = self._require_write(context, Capability.PRODUCT_WRITE)
         cleaned_plan_id = clean_identity_token(plan_id, field="plan_id")
+        prechecked_plan = None
+        if self._binding_resolver is not None:
+            # Check before command-receipt replay too: a source draft must not be
+            # editable after its product has acquired an effective target.
+            prechecked_plan = self._store.get_plan(cleaned_plan_id)
+            if prechecked_plan is not None:
+                self._assert_product_not_merged(prechecked_plan.product_key)
         idem_key = context.idempotency_key
         update_fingerprint: dict[str, object] = {
             "plan_id": cleaned_plan_id, "content": content, "members": members,
@@ -2085,7 +2247,8 @@ class ChannelCommandService:
             )
             if prior is not None:
                 return prior
-        plan = self._store.get_plan(cleaned_plan_id)
+        plan = (prechecked_plan if self._binding_resolver is not None
+                else self._store.get_plan(cleaned_plan_id))
         if plan is None:
             raise NotFoundError(
                 "the listing plan does not exist",
@@ -2192,6 +2355,7 @@ class ChannelCommandService:
             at=at,
         )
         size_grid_guard = self._size_grid_transaction_guard(updated, previous=plan)
+        self._assert_product_not_merged(updated.product_key)
         if receipt_store is not None:
             if size_grid_guard is None:
                 return receipt_store.update_plan_command(
@@ -2247,6 +2411,7 @@ class ChannelCommandService:
         if plan.status is ListingPlanStatus.DRAFT:
             raise _state("plan", _REASON_PLAN_NOT_DRAFT,
                          "only confirmed or blocked plans may be cloned")
+        self._assert_product_not_merged(plan.product_key)
         at = _resolve_at(at)
         existing = self._store.get_plan(new_id)
         if existing is not None:
@@ -2479,6 +2644,7 @@ class ChannelCommandService:
         if not isinstance(plan, ListingPlan):
             raise _state("store", _REASON_STORE_INVALID, "the store returned an invalid plan row")
         with self._product_write_scope(plan.product_key):
+            self._assert_product_not_merged(plan.product_key)
             return self._confirm_plan_locked(
                 checked,
                 plan_id=plan_id,

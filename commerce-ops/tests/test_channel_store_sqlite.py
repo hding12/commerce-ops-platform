@@ -36,6 +36,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,6 +49,7 @@ from commerce_ops.application.channel.adapter import (
 )
 from commerce_ops.application.channel.services import (
     ChannelCommandService,
+    ChannelQueryService,
     ChannelStore,
     OccupancyEffectKind,
     SkuOccupancyEffect,
@@ -830,6 +832,140 @@ def effects_for(
 def test_store_conforms_to_runtime_channelstore_protocol(db_path: str) -> None:
     _, store = build_env(db_path)
     assert isinstance(store, ChannelStore)
+
+
+def test_channel_query_keeps_listing_identity_and_exposes_effective_member(db_path: str) -> None:
+    db, store = build_env(db_path)
+    command = ChannelCommandService(store=store, write_gate=AllowWriteGate())
+    confirmed = confirm_scenario(store, command)
+    member = make_member()
+    listing = ch.ChannelListing(
+        listing_key="listing-source-1",
+        channel=ch.Channel.MERCADO_LIBRE,
+        channel_account_key=_ACCOUNT,
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(ch.ListingMember(
+            member_key="member-source-1", product_key="pkey-1",
+            variant_key=member.variant_key, internal_sku=member.internal_sku,
+        ),),
+        product_key="pkey-1",
+        source_revision_id="rev-1",
+        created_from_plan_id=confirmed.plan.plan_id,
+        created_by="alice",
+        created_at=t(7),
+    )
+    store.save_listing(listing)
+    existing_draft = command.create_plan_draft(
+        ctx_writer(), plan_id="source-draft-before-merge",
+        channel_account_key=_ACCOUNT, product_key="pkey-1",
+        source_revision_id="rev-1",
+        listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+        members=(member,), content=make_content(),
+        adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+        schema_version="mercado.publish.v1", created_at=t(8),
+    )
+    conn = db.connect()
+    try:
+        source_snapshot_seq = conn.execute(
+            "SELECT snapshot_seq FROM listing_plan_snapshots WHERE plan_id=? AND status='confirmed'",
+            (confirmed.plan.plan_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    binding = SimpleNamespace(
+        binding_version_id="binding-v2",
+        effective_at=t(8),
+        channel_account_key=_ACCOUNT,
+        listing_key=listing.listing_key,
+        member_key="member-source-1",
+        source_product_key="pkey-1",
+        source_variant_key=member.variant_key,
+        source_internal_sku=member.internal_sku,
+        source_plan_id=confirmed.plan.plan_id,
+        source_snapshot_seq=source_snapshot_seq,
+        source_units_per_sale=1,
+        target_product_key="pkey-target",
+        target_variant_key="variant-target",
+        target_internal_sku="sku-target",
+        target_packaging_id="pack-target",
+        target_packaging_version=3,
+        target_units_per_sale=5,
+        remote_units_per_sale=1,
+    )
+
+    class Resolver:
+        def canonical_product_key(self, product_key: str) -> str:
+            return "pkey-target" if product_key in {"pkey-1", "pkey-target"} else product_key
+
+        def list_for_product(self, product_key: str, *, as_of: dt.datetime):
+            assert product_key == "pkey-target"
+            return (binding,)
+
+        def resolve_member(self, account: str, listing_key: str, member_key: str, *, as_of: dt.datetime):
+            assert (account, listing_key, member_key) == (
+                _ACCOUNT, listing.listing_key, "member-source-1",
+            )
+            return binding
+
+    binding_store = SQLiteChannelStore(SQLiteDatabase(db_path), binding_resolver=Resolver())
+    query = ChannelQueryService(store=binding_store)
+    effective_packaging = binding_store.get_confirmed_member_packaging(
+        _ACCOUNT, listing.listing_key, "member-source-1",
+    )
+    assert effective_packaging["product_key"] == "pkey-target"
+    assert effective_packaging["variant_key"] == "variant-target"
+    assert effective_packaging["origin_product_key"] == "pkey-1"
+    assert effective_packaging["internal_sku"] == "sku-target"
+    assert effective_packaging["units_per_sale"] == 5
+    assert effective_packaging["binding_version_id"] == "binding-v2"
+    (result,) = query.list_listings_for_product(ctx_for(Role.VIEWER), "pkey-target")
+    assert result == listing
+    assert result.product_key == "pkey-1"
+    assert result.members[0].product_key == "pkey-1"
+    (projected,) = query.effective_listing_bindings(ctx_for(Role.VIEWER), "pkey-target")
+    assert projected["origin_product_key"] == "pkey-1"
+    assert projected["target_product_key"] == "pkey-target"
+    assert projected["source_internal_sku"] == _SKU
+    assert projected["target_internal_sku"] == "sku-target"
+    assert projected["target_packaging_id"] == "pack-target"
+    assert projected["target_units_per_sale"] == 5
+    assert projected["source_plan_id"] == confirmed.plan.plan_id
+
+    command_with_binding = ChannelCommandService(
+        store=binding_store, write_gate=AllowWriteGate(),
+    )
+    with pytest.raises(InvalidArgumentError) as create_error:
+        command_with_binding.create_plan_draft(
+            ctx_writer(), plan_id="source-draft-after-merge",
+            channel_account_key=_ACCOUNT, product_key="pkey-1",
+            source_revision_id="rev-1",
+            listing_mode=ch.ListingMode.ONE_LISTING_WITH_VARIATIONS,
+            members=(member,), content=make_content(),
+            adapter_version="mercado.adapter.v1", rules_version="rules.v3",
+            schema_version="mercado.publish.v1", created_at=t(9),
+        )
+    assert create_error.value.details == {
+        "field": "product_key", "reason": "merged_product",
+        "target_product_key": "pkey-target",
+    }
+    with pytest.raises(InvalidArgumentError) as update_error:
+        command_with_binding.update_plan_draft(
+            ctx_writer(), plan_id=existing_draft.plan_id,
+            validation=green_validation(), at=t(10),
+        )
+    assert update_error.value.details["reason"] == "merged_product"
+    with pytest.raises(InvalidArgumentError) as clone_error:
+        command_with_binding.clone_plan(
+            ctx_writer(), plan_id=confirmed.plan.plan_id,
+            new_plan_id="source-clone-after-merge", at=t(11),
+        )
+    assert clone_error.value.details["reason"] == "merged_product"
+    with pytest.raises(InvalidArgumentError) as confirm_error:
+        command_with_binding.confirm_plan(
+            ctx_writer(), plan_id=existing_draft.plan_id,
+            payload_document={"publish": True}, at=t(12),
+        )
+    assert confirm_error.value.details["reason"] == "merged_product"
 
 
 def test_store_simple_entity_write_replay_and_drift(db_path: str) -> None:

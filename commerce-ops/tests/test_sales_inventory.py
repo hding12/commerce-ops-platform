@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -120,6 +121,11 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
                 conn.execute("INSERT INTO channel_allocations VALUES('SKU-1','acct-1',?,0,'change','occ-1','succeeded')", (occupancy,))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_orders'").fetchone() is None:
                 create_sales_inventory_tables(conn)
+            order_item_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_order_items)")}
+            if "binding_version_id" not in order_item_columns:
+                conn.execute("ALTER TABLE sales_inventory_order_items ADD COLUMN binding_version_id TEXT")
+            if "binding_effective_at" not in order_item_columns:
+                conn.execute("ALTER TABLE sales_inventory_order_items ADD COLUMN binding_effective_at TEXT")
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
                 from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import create_packaging_inventory_tables
                 create_packaging_inventory_tables(conn)
@@ -188,9 +194,10 @@ def _context(*, source=Source.CLI, actor="operator"):
     return ExecutionContext(actor=actor, source=source, capabilities=capabilities_for_role(Role.ADMIN))
 
 
-def _service(db, gate=None, clock=lambda: NOW):
+def _service(db, gate=None, clock=lambda: NOW, binding_resolver=None):
     counter = iter(range(1, 1000))
-    return SalesInventoryService(repository=SQLiteSalesInventoryRepository(db), write_gate=gate or AllowGate(),
+    return SalesInventoryService(repository=SQLiteSalesInventoryRepository(
+                                     db, binding_resolver=binding_resolver), write_gate=gate or AllowGate(),
                                  clock=clock, event_id_factory=lambda: f"event-{next(counter)}")
 
 
@@ -237,6 +244,119 @@ def test_two_distinct_listings_same_sku_deduct_multiples_and_replay_is_idempoten
             ("pack-1", 2, 2, None, None, None, "unknown"),
             ("pack-2", 2, 2, None, None, None, "unknown"),
         ]
+    finally:
+        conn.close()
+
+
+class _BindingResolver:
+    def __init__(self, effective_at, units_by_listing):
+        self.effective_at = effective_at
+        self.units_by_listing = units_by_listing
+        self.calls = []
+
+    def resolve_member(self, account_key, listing_key, member_key, *, as_of):
+        self.calls.append((account_key, listing_key, member_key, as_of))
+        if as_of < self.effective_at:
+            return None
+        units = self.units_by_listing.get(listing_key)
+        if units is None:
+            return None
+        return SimpleNamespace(
+            binding_version_id=f"binding-{listing_key}",
+            channel_account_key=account_key,
+            listing_key=listing_key,
+            member_key=member_key,
+            source_product_key="pkey-1",
+            source_internal_sku="SKU-1",
+            source_variant_key="vkey-1",
+            source_plan_id=f"plan-{listing_key[-1]}",
+            source_snapshot_seq=1,
+            source_units_per_sale=1,
+            effective_at=self.effective_at,
+            target_product_key="target-product",
+            target_internal_sku="SKU-1",
+            target_variant_key="target-variant",
+            target_packaging_id=f"target-pack-{units}",
+            target_packaging_version=2,
+            target_units_per_sale=units,
+            remote_units_per_sale=units,
+        )
+
+
+def _set_order_dates(db, *, created_at, closed_at=None):
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute("UPDATE sales_orders SET date_created=?,date_closed=? WHERE account_key='acct-1' AND order_id='order-1'",
+                         (created_at, closed_at))
+    finally:
+        conn.close()
+
+
+def test_order_cutover_uses_member_binding_units_and_keeps_replay_idempotent(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(1, 1))
+    resolver = _BindingResolver(NOW, {"listing-key-1": 3, "listing-key-2": 5})
+    _set_order_dates(db, created_at=(NOW - dt.timedelta(days=1)).isoformat(), closed_at=TS)
+
+    first = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
+    replay = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
+
+    assert (first.status, first.applied_items, first.pending_items) == ("applied", 2, 0)
+    assert replay == first
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 12
+    conn = db.connect()
+    try:
+        saved = conn.execute(
+            "SELECT item_id,internal_sku,units_per_sale,issue_quantity,packaging_id,binding_version_id,binding_effective_at FROM sales_inventory_order_items ORDER BY item_id"
+        ).fetchall()
+        assert [tuple(row) for row in saved] == [
+            ("EXT-1", "SKU-1", 3, 3, "target-pack-3", "binding-listing-key-1", TS),
+            ("EXT-2", "SKU-1", 5, 5, "target-pack-5", "binding-listing-key-2", TS),
+        ]
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE reference_type='sales_order_item'").fetchone()[0] == 2
+    finally:
+        conn.close()
+    assert len(resolver.calls) == 2
+
+
+def test_order_before_cutover_uses_frozen_legacy_units(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(1, 1))
+    resolver = _BindingResolver(NOW, {"listing-key-1": 3, "listing-key-2": 5})
+    _set_order_dates(db, created_at=(NOW - dt.timedelta(days=1)).isoformat())
+
+    result = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
+
+    assert (result.status, result.applied_items) == ("applied", 2)
+    conn = db.connect()
+    try:
+        saved = conn.execute("SELECT units_per_sale,issue_quantity FROM sales_inventory_order_items ORDER BY item_id").fetchall()
+        assert [tuple(row) for row in saved] == [(1, 1), (1, 1)]
+    finally:
+        conn.close()
+
+
+def test_order_without_timezone_aware_sale_time_needs_review_without_deduction(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(1, 1))
+    resolver = _BindingResolver(NOW, {"listing-key-1": 3, "listing-key-2": 5})
+    _set_order_dates(db, created_at="2026-10-09T12:00:00")
+
+    result = _service(db, binding_resolver=resolver).process_order(_context(), "acct-1", "order-1")
+
+    assert (result.status, result.applied_items, result.review_items) == ("needs_review", 0, 2)
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
+    assert resolver.calls == []
+
+
+def test_missing_binding_resolver_preserves_existing_frozen_packaging_behavior(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), units_by_plan=(3, 1))
+
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+
+    assert (result.status, result.applied_items) == ("applied", 2)
+    conn = db.connect()
+    try:
+        saved = conn.execute("SELECT units_per_sale,issue_quantity FROM sales_inventory_order_items ORDER BY item_id").fetchall()
+        assert [tuple(row) for row in saved] == [(3, 3), (1, 1)]
     finally:
         conn.close()
 

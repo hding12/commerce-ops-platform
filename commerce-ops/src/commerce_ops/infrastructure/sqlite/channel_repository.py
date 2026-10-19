@@ -4520,11 +4520,18 @@ class SQLiteChannelStore:
         "_jobs",
         "_snapshots",
         "_allocations",
+        "_binding_resolver",
+        "_binding_clock",
     )
 
-    def __init__(self, database: SQLiteDatabase) -> None:
+    def __init__(self, database: SQLiteDatabase, *, binding_resolver: object | None = None,
+                 binding_clock: object | None = None) -> None:
         if not isinstance(database, SQLiteDatabase):
             raise TypeError("database must be a SQLiteDatabase instance")
+        if binding_resolver is not None and not callable(getattr(binding_resolver, "resolve_member", None)):
+            raise TypeError("binding_resolver must expose resolve_member")
+        if binding_clock is not None and not callable(binding_clock):
+            raise TypeError("binding_clock must be callable")
         self._database = database
         self._accounts = SQLiteChannelAccountRepository(database)
         self._prices = SQLiteChannelPriceRepository(database)
@@ -4534,6 +4541,26 @@ class SQLiteChannelStore:
         self._jobs = SQLiteChannelJobRepository(database)
         self._snapshots = SQLiteObservedSnapshotRepository(database)
         self._allocations = SQLiteChannelAllocationRepository(database)
+        self._binding_resolver = binding_resolver
+        self._binding_clock = binding_clock or (lambda: datetime.now(timezone.utc))
+
+    def _resolve_listing_binding(self, account: str, listing: str, member: str,
+                                 *, as_of: datetime | None = None):
+        resolver = self._binding_resolver
+        if resolver is None:
+            return None
+        as_of = self._binding_clock() if as_of is None else as_of
+        if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise _invalid_state("binding_clock_invalid")
+        try:
+            return resolver.resolve_member(account, listing, member, as_of=as_of)
+        except Exception:
+            raise _invalid_state("listing_binding_unavailable") from None
+
+    @property
+    def listing_binding_resolver(self) -> object | None:
+        """Read-only listing binding resolver shared by Application compositions."""
+        return self._binding_resolver
 
     # ------------------------------------------------------------------ 账号/读
 
@@ -4793,6 +4820,7 @@ class SQLiteChannelStore:
 
     def get_confirmed_member_packaging(
         self, channel_account_key: str, listing_key: str, member_key: str,
+        *, as_of: datetime | None = None,
     ) -> Mapping[str, object] | None:
         """Resolve a member's immutable confirmed plan facts; never infer from current package state."""
         account = _clean_key(channel_account_key, field="channel_account_key")
@@ -4827,12 +4855,57 @@ class SQLiteChannelStore:
             member = plan_members[0]
             if member.effective_seller_sku != members[0].effective_seller_sku:
                 raise _invalid_state("confirmed_member_identity_mismatch")
-            return {
+            source = {
+                "product_key": listing.product_key,
+                "variant_key": members[0].variant_key,
                 "internal_sku": member.internal_sku,
                 "packaging_id": confirmed.packaging_id,
+                "packaging_version": confirmed.packaging_version,
                 "plan_id": confirmed.plan_id,
                 "snapshot_seq": _int_column(snapshots[0], "snapshot_seq"),
                 "units_per_sale": member.units_per_sale,
+            }
+            binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=as_of)
+            if binding is None:
+                return source
+            if (getattr(binding, "channel_account_key", None) != account
+                    or getattr(binding, "listing_key", None) != listing_id
+                    or getattr(binding, "member_key", None) != member_id
+                    or getattr(binding, "source_product_key", None) != listing.product_key
+                    or getattr(binding, "source_internal_sku", None) != member.internal_sku
+                    or getattr(binding, "source_variant_key", None) != members[0].variant_key
+                    or getattr(binding, "source_plan_id", None) != confirmed.plan_id
+                    or getattr(binding, "source_snapshot_seq", None) != source["snapshot_seq"]
+                    or getattr(binding, "source_units_per_sale", None) != member.units_per_sale):
+                raise _invalid_state("listing_binding_source_mismatch")
+            effective_at = getattr(binding, "effective_at", None)
+            target_units = getattr(binding, "target_units_per_sale", None)
+            target_package_version = getattr(binding, "target_packaging_version", None)
+            target_package = getattr(binding, "target_packaging_id", None)
+            target_sku = getattr(binding, "target_internal_sku", None)
+            target_variant = getattr(binding, "target_variant_key", None)
+            binding_id = getattr(binding, "binding_version_id", None)
+            if (not isinstance(effective_at, datetime) or effective_at.tzinfo is None
+                    or effective_at.utcoffset() is None
+                    or isinstance(target_units, bool) or not isinstance(target_units, int) or target_units < 1
+                    or isinstance(target_package_version, bool) or not isinstance(target_package_version, int)
+                    or target_package_version < 1 or not isinstance(target_package, str) or not target_package
+                    or not isinstance(target_sku, str) or not target_sku
+                    or not isinstance(target_variant, str) or not target_variant
+                    or not isinstance(binding_id, str) or not binding_id):
+                raise _invalid_state("listing_binding_invalid")
+            return {
+                **source,
+                "product_key": binding.target_product_key,
+                "variant_key": target_variant,
+                "origin_product_key": listing.product_key,
+                "origin_variant_key": members[0].variant_key,
+                "internal_sku": target_sku,
+                "packaging_id": target_package,
+                "packaging_version": target_package_version,
+                "units_per_sale": target_units,
+                "binding_version_id": binding_id,
+                "binding_effective_at": encode_datetime(effective_at),
             }
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -4849,6 +4922,64 @@ class SQLiteChannelStore:
         conn = self._database.connect()
         try:
             _require_schema(conn)
+            binding_as_of = (
+                self._binding_clock() if self._binding_resolver is not None else None
+            )
+            binding = self._resolve_listing_binding(
+                account, listing_id, member_id, as_of=binding_as_of,
+            )
+            if binding is not None:
+                # The binding helper combines the exact cutover baseline with
+                # append-only effects for this binding version. Do not fall back
+                # to the legacy occupancy row when a binding exists: that would
+                # attribute the source product's hold to the wrong SKU.
+                from commerce_ops.infrastructure.sqlite.existing_listing_binding import (
+                    get_effective_link_occupancy,
+                )
+
+                effective = get_effective_link_occupancy(
+                    conn, account, listing_id, member_id,
+                    as_of=binding_as_of,
+                )
+                if effective is None:
+                    raise _invalid_state("listing_binding_occupancy_missing")
+                binding_id = getattr(binding, "binding_version_id", None)
+                effective_at = getattr(binding, "effective_at", None)
+                if (effective.get("binding_version_id") != binding_id
+                        or not isinstance(binding_id, str) or not binding_id
+                        or not isinstance(effective_at, datetime)
+                        or effective_at.tzinfo is None or effective_at.utcoffset() is None):
+                    raise _invalid_state("listing_binding_occupancy_mismatch")
+                target_sku = getattr(binding, "target_internal_sku", None)
+                target_package = getattr(binding, "target_packaging_id", None)
+                target_units = getattr(binding, "target_units_per_sale", None)
+                confirmed_units = effective.get("confirmed_base_units")
+                unknown_units = effective.get("unknown_base_units")
+                if (effective.get("internal_sku") != target_sku
+                        or effective.get("packaging_id") != target_package
+                        or effective.get("units_per_sale") != target_units
+                        or effective.get("plan_id") != getattr(binding, "source_plan_id", None)
+                        or effective.get("snapshot_seq") != getattr(binding, "source_snapshot_seq", None)
+                        or isinstance(confirmed_units, bool)
+                        or not isinstance(confirmed_units, int) or confirmed_units < 0
+                        or isinstance(unknown_units, bool)
+                        or not isinstance(unknown_units, int) or unknown_units < 0):
+                    raise _invalid_state("listing_binding_occupancy_mismatch")
+                # Resolve source identity from the immutable confirmed plan. This
+                # also checks that the binding still matches the exact source
+                # listing/member facts before exposing its occupancy projection.
+                packaging = self.get_confirmed_member_packaging(
+                    account, listing_id, member_id, as_of=binding_as_of,
+                )
+                if (packaging is None
+                        or packaging.get("binding_version_id") != binding_id):
+                    raise _invalid_state("listing_binding_occupancy_mismatch")
+                return {
+                    **effective,
+                    "origin_product_key": packaging["origin_product_key"],
+                    "origin_variant_key": packaging["origin_variant_key"],
+                    "binding_effective_at": encode_datetime(effective_at),
+                }
             row = conn.execute(
                 "SELECT internal_sku, packaging_id, plan_id, snapshot_seq, units_per_sale,"
                 " confirmed_base_units, unknown_base_units FROM channel_link_occupancy"
