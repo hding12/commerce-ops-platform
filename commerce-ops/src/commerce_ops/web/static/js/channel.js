@@ -9666,6 +9666,7 @@ async function initPlanPage() {
     host.hidden = false;
     host.append(el("h3", { class: "block-title", text: "恢复来源与差异" }),
       el("p", { class: "hint muted", text: `来源计划：${preview.source_plan_id}。来源提交与商品成员保持关联；此新尝试不会重发已成功的源销售项。` }));
+    host.append(el("p", { class: "hint muted", text: "以下差异来自最近保存的恢复草稿。修改后请保存草稿更新差异；最终确认前系统会再次核对。" }));
     const differences = Array.isArray(preview.differences) ? preview.differences : [];
     if (differences.length) {
       const table = el("table", { class: "data-table recovery-diff-table" });
@@ -9713,7 +9714,7 @@ async function initPlanPage() {
     }
   }
 
-  async function loadRecoveryPreview({ retry = false } = {}) {
+  async function loadRecoveryPreview({ retry = false, captureContent = true } = {}) {
     if (!state.planId || state.planView?.status !== "draft") return;
     if (recoveryPreview.loading || (!retry && recoveryPreview.status !== "idle")) return;
     recoveryPreview.loading = true;
@@ -9731,7 +9732,9 @@ async function initPlanPage() {
       }
       recoveryPreview.status = "ready";
       recoveryPreview.sourceChanged = false;
-      recoveryPreview.reviewedContentKey = recoveryContentKey();
+      // During resume, controls still hold template defaults. Do not collect them
+      // until hydration has restored the saved plan. Confirmation always reloads.
+      recoveryPreview.reviewedContentKey = captureContent ? recoveryContentKey() : "";
       if (!Array.isArray(data.unknown_submission_ids) || data.unknown_submission_ids.length === 0) {
         recoveryPreview.reason ||= "修正类目后重新提交";
       }
@@ -10800,6 +10803,10 @@ async function initPlanPage() {
       if (plan) {
         // 保存已成功：状态查询失败不应伪装为保存失败，也不触发图片上传。
         try { await fetchPlanViewOnce(); } catch { state.mediaPrep = null; }
+        if (recoveryPreview.status === "ready") {
+          await loadRecoveryPreview({ retry: true });
+          if (recoveryPreview.status === "ready") recoveryPreview.savedReviewKey = recoveryContentKey();
+        }
         paintMediaPrep();
         paintWriteControls();
         paintChecks();
@@ -13820,7 +13827,7 @@ async function initPlanPage() {
       return;
     }
     fromPlanView(plan);
-    if (plan.status === "draft") await loadRecoveryPreview();
+    if (plan.status === "draft") await loadRecoveryPreview({ captureContent: false });
     if (state.workDraftId && plan.status === "draft") {
       try {
         const draftPayload = await apiFetch(CHANNEL_API.planDraft(state.workDraftId));
