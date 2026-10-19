@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 import sqlite3
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -89,7 +90,7 @@ def test_capacity_counts_recomputed_pack_units_against_500_and_blocks_unknown():
                                  unknown_exposure={"sku-target": 1}, on_hand={"sku-target": 500})
 
 
-def _binding_test_env(tmp_path):
+def _binding_test_env(tmp_path, *, package_skus=("sku-3",)):
     path = str(tmp_path / "binding.sqlite")
     db, channel_store = build_env(path, on_hand={"sku-1": 30})
     stamp = t(2).isoformat(timespec="microseconds")
@@ -103,7 +104,7 @@ def _binding_test_env(tmp_path):
             conn.execute("INSERT INTO sales_packaging_identities(packaging_id,product_key,units_per_sale,current_version,created_at,updated_at) VALUES('pkg-3','pkey-2',3,1,?,?)", (stamp, stamp))
             conn.execute("INSERT INTO sales_packaging_identities(packaging_id,product_key,units_per_sale,current_version,created_at,updated_at) VALUES('pkg-5','pkey-2',5,1,?,?)", (stamp, stamp))
             for package, units in (("pkg-3", 3), ("pkg-5", 5)):
-                conn.execute("INSERT INTO sales_packaging_versions(packaging_id,product_key,version,internal_skus_json,hero_version_id,active,created_at,updated_at,created_by,source_revision_id,unit_basis_revision_id,basis_evidence_json) VALUES(?, 'pkey-2',1,'[\"sku-3\"]',NULL,1,?,?, 'alice','rev-2','rev-2','{}')", (package, stamp, stamp))
+                conn.execute("INSERT INTO sales_packaging_versions(packaging_id,product_key,version,internal_skus_json,hero_version_id,active,created_at,updated_at,created_by,source_revision_id,unit_basis_revision_id,basis_evidence_json) VALUES(?, 'pkey-2',1,?,NULL,1,?,?, 'alice','rev-2','rev-2','{}')", (package, json.dumps(package_skus), stamp, stamp))
     finally:
         conn.close()
     ledger = SQLiteInventoryLedgerRepository(db)
@@ -166,15 +167,21 @@ def _remote_reader(_request, members):
 
 def test_confirm_is_atomic_and_writes_two_binding_versions_and_recomputed_allocation(tmp_path):
     db, *_ = _binding_test_env(tmp_path)
-    repository = SQLiteExistingListingBindingRepository(db, remote_facts=_remote_reader, now=lambda: datetime(2026,10,20,tzinfo=timezone.utc))
+    clock = {"value": datetime(2026, 10, 20, tzinfo=timezone.utc)}
+    def reader(request, members):
+        facts = _remote_reader(request, members)
+        clock["value"] = datetime(2026, 10, 20, 0, 5, tzinfo=timezone.utc)
+        return facts
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=reader)
     request = _request()
     preview = repository.preview(request=request)
     context = ExecutionContext("alice", Source.CLI, frozenset({Capability.ADMIN}), idempotency_key="binding-confirm")
     result = repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
                                 write_gate=_AllowWrite(), migration_id="migration-test", idempotency_key="binding-confirm",
-                                occurred_at=datetime(2026,10,20,tzinfo=timezone.utc))
+                                clock=lambda: clock["value"])
     assert result["status"] == "completed"
     effective_at = datetime.fromisoformat(result["effective_at"])
+    assert effective_at == datetime(2026, 10, 20, 0, 5, tzinfo=timezone.utc)
     assert repository.resolve_member("ml-main-01", "listing-source", "member-source",
                                      as_of=effective_at.replace(year=effective_at.year - 1)) is None
     binding = repository.resolve_member("ml-main-01", "listing-source", "member-source", as_of=effective_at)
@@ -201,7 +208,7 @@ def test_confirm_is_atomic_and_writes_two_binding_versions_and_recomputed_alloca
         conn.close()
     replay = repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
                                 write_gate=_AllowWrite(), migration_id="migration-replay-unused", idempotency_key="binding-confirm",
-                                occurred_at=datetime(2026,10,21,tzinfo=timezone.utc))
+                                clock=lambda: datetime(2026, 10, 21, tzinfo=timezone.utc))
     assert replay["migration_id"] == result["migration_id"]
 
 
@@ -219,7 +226,7 @@ def test_confirm_rejects_facts_changed_after_preview_without_writes(tmp_path):
     with pytest.raises(ConflictError, match="facts changed after preview"):
         repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
                            write_gate=_AllowWrite(), migration_id="migration-drift", idempotency_key="binding-drift",
-                           occurred_at=datetime(2026,10,20,tzinfo=timezone.utc))
+                           clock=lambda: datetime(2026, 10, 20, tzinfo=timezone.utc))
     conn = db.connect()
     try:
         assert conn.execute("SELECT count(*) FROM existing_listing_binding_migrations").fetchone()[0] == 0
@@ -242,7 +249,7 @@ def test_confirm_failure_after_first_binding_rolls_back_whole_batch(tmp_path):
     with pytest.raises(sqlite3.IntegrityError, match="synthetic mid-batch failure"):
         repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
                            write_gate=_AllowWrite(), migration_id="migration-rollback", idempotency_key="binding-rollback",
-                           occurred_at=datetime(2026,10,20,tzinfo=timezone.utc))
+                           clock=lambda: datetime(2026, 10, 20, tzinfo=timezone.utc))
     conn = db.connect()
     try:
         for table in ("existing_listing_binding_migrations", "existing_listing_binding_versions",
@@ -252,5 +259,59 @@ def test_confirm_failure_after_first_binding_rolls_back_whole_batch(tmp_path):
         assert conn.execute("SELECT count(*) FROM audit_events WHERE action='channel.listing.binding_migrate'").fetchone()[0] == 0
         assert conn.execute("SELECT confirmed_quantity FROM channel_allocations WHERE internal_sku='sku-1'").fetchone()[0] == 1
         assert conn.execute("SELECT confirmed_quantity FROM channel_allocations WHERE internal_sku='sku-3'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_preview_rejects_package_that_does_not_cover_bound_target_sku(tmp_path):
+    db, *_ = _binding_test_env(tmp_path, package_skus=("sku-unrelated",))
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=_remote_reader)
+    with pytest.raises(InvalidStateError, match="does not cover every bound target SKU"):
+        repository.preview(request=_request())
+
+
+def test_preview_rejects_package_version_that_is_not_current(tmp_path):
+    db, *_ = _binding_test_env(tmp_path)
+    conn = db.connect()
+    try:
+        stamp = t(2).isoformat(timespec="microseconds")
+        with conn:
+            conn.execute("INSERT INTO sales_packaging_versions(packaging_id,product_key,version,internal_skus_json,hero_version_id,active,created_at,updated_at,created_by,source_revision_id,unit_basis_revision_id,basis_evidence_json) VALUES('pkg-5','pkey-2',2,'[\"sku-3\"]',NULL,1,?,?, 'alice','rev-2','rev-2','{}')", (stamp, stamp))
+            conn.execute("UPDATE sales_packaging_identities SET current_version=2 WHERE packaging_id='pkg-5'")
+    finally:
+        conn.close()
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=_remote_reader)
+    with pytest.raises(InvalidStateError, match="active current version"):
+        repository.preview(request=_request())
+
+
+def test_confirm_detects_package_version_advance_after_preview(tmp_path):
+    db, *_ = _binding_test_env(tmp_path)
+    advance = {"value": False}
+    def reader(request, members):
+        facts = _remote_reader(request, members)
+        if advance["value"]:
+            conn = db.connect()
+            try:
+                stamp = t(3).isoformat(timespec="microseconds")
+                with conn:
+                    conn.execute("INSERT INTO sales_packaging_versions(packaging_id,product_key,version,internal_skus_json,hero_version_id,active,created_at,updated_at,created_by,source_revision_id,unit_basis_revision_id,basis_evidence_json) VALUES('pkg-5','pkey-2',2,'[\"sku-3\"]',NULL,1,?,?, 'alice','rev-2','rev-2','{}')", (stamp, stamp))
+                    conn.execute("UPDATE sales_packaging_identities SET current_version=2 WHERE packaging_id='pkg-5'")
+            finally:
+                conn.close()
+        return facts
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=reader)
+    request = _request()
+    preview = repository.preview(request=request)
+    advance["value"] = True
+    context = ExecutionContext("alice", Source.CLI, frozenset({Capability.ADMIN}), idempotency_key="binding-package-cas")
+    with pytest.raises(ConflictError, match="packaging facts changed after preview"):
+        repository.confirm(context=context, request=request, expected_fingerprint=preview.expected_fingerprint,
+                           write_gate=_AllowWrite(), migration_id="migration-package-cas", idempotency_key="binding-package-cas",
+                           clock=lambda: datetime(2026, 10, 20, tzinfo=timezone.utc))
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT count(*) FROM existing_listing_binding_migrations").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM audit_events WHERE action='channel.listing.binding_migrate'").fetchone()[0] == 0
     finally:
         conn.close()

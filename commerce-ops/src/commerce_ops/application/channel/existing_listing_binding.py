@@ -361,7 +361,7 @@ class ExistingListingBindingStore(Protocol):
     def preview(self, *, request: BindingMigrationRequest) -> BindingMigrationPreview: ...
     def confirm(self, *, context: ExecutionContext, request: BindingMigrationRequest,
                 expected_fingerprint: str, write_gate: object, migration_id: str,
-                idempotency_key: str, occurred_at: datetime) -> dict[str, object]: ...
+                idempotency_key: str, clock: object) -> dict[str, object]: ...
 
 
 class ExistingListingBindingService:
@@ -405,7 +405,7 @@ class ExistingListingBindingService:
         self._write_gate.require_write_allowed(ctx, "channel.listing.binding_migrate")
         return self._store.confirm(context=ctx, request=migration_request, expected_fingerprint=fingerprint,
                                    write_gate=self._write_gate, migration_id=self._id_factory(),
-                                   idempotency_key=key, occurred_at=self._now())
+                                   idempotency_key=key, clock=self._now)
 
 
 __all__ = ["BindingMigrationPreview", "BindingMigrationRequest", "ExistingListingBindingResolver",

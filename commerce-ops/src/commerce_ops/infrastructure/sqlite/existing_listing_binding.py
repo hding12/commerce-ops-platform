@@ -188,6 +188,41 @@ class SQLiteExistingListingBindingRepository:
         if len({(row.channel_account_key,row.listing_key,row.member_key) for row in members}) != len(members):
             raise InvalidStateError("listing member identities are duplicated", details={"reason": "duplicate_listing_member"})
         skus = {row.source_internal_sku for row in members}
+        expected_target_skus = {
+            row.target_internal_sku for row in request.sku_mappings
+        } | {
+            row.source_internal_sku for row in members
+            if row.source_product_key == request.target_product_key
+        }
+        package_facts: list[tuple[object, ...]] = []
+        for package in request.target_packaging_versions:
+            package_row = execute(
+                """SELECT i.product_key AS identity_product_key,i.units_per_sale AS identity_units,
+                          i.current_version,v.product_key AS version_product_key,v.version,
+                          v.internal_skus_json,v.active
+                   FROM sales_packaging_identities i LEFT JOIN sales_packaging_versions v
+                     ON v.packaging_id=i.packaging_id AND v.version=?
+                   WHERE i.packaging_id=?""",
+                (package.version, package.packaging_id),
+            ).fetchone()
+            if (package_row is None or str(package_row["identity_product_key"]) != request.target_product_key
+                    or str(package_row["version_product_key"] or "") != request.target_product_key
+                    or int(package_row["identity_units"]) != package.units_per_sale
+                    or int(package_row["version"] or 0) != package.version
+                    or int(package_row["current_version"]) != package.version
+                    or int(package_row["active"] or 0) != 1):
+                raise InvalidStateError("target package must be the active current version", details={"reason": "target_package_not_current"})
+            try:
+                package_skus = json.loads(str(package_row["internal_skus_json"]))
+            except (TypeError, ValueError) as exc:
+                raise InvalidStateError("target package SKU list is invalid", details={"reason": "target_package_skus_invalid"}) from exc
+            if (not isinstance(package_skus, list)
+                    or any(not isinstance(value, str) or not value for value in package_skus)
+                    or len(package_skus) != len(set(package_skus))
+                    or not expected_target_skus.issubset(set(package_skus))):
+                raise InvalidStateError("target package does not cover every bound target SKU", details={"reason": "target_package_sku_coverage"})
+            package_facts.append((package.packaging_id, package.version, package.units_per_sale,
+                                  int(package_row["current_version"]), tuple(sorted(package_skus))))
         assignments = {str(row["internal_sku"]): str(row["product_key"]) for row in execute(
             """SELECT s.internal_sku,p.product_key FROM sku_assignments s
                JOIN sku_product_allocations p USING(product_id)"""
@@ -232,7 +267,8 @@ class SQLiteExistingListingBindingRepository:
             "SELECT plan_id,product_key,source_revision_id,created_at FROM listing_plans WHERE product_key IN (?,?) ORDER BY product_key,plan_id",
             (request.source_product_key, request.target_product_key),
         ).fetchall()
-        state_fingerprint = hashlib.sha256(json.dumps({"orders": order_digest, "plans": [tuple(row) for row in plan_rows]},
+        state_fingerprint = hashlib.sha256(json.dumps({"orders": order_digest, "plans": [tuple(row) for row in plan_rows],
+                                                       "packages": package_facts},
                                                        ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
         return BindingLocalFacts(revisions[0], revisions[1], tuple(members), inventory, tuple(allocation_facts),
                                  unresolved, unresolved_orders, state_fingerprint)
@@ -250,7 +286,7 @@ class SQLiteExistingListingBindingRepository:
 
     def confirm(self, *, context: ExecutionContext, request: BindingMigrationRequest,
                 expected_fingerprint: str, write_gate: object, migration_id: str,
-                idempotency_key: str, occurred_at: datetime) -> dict[str, object]:
+                idempotency_key: str, clock: object) -> dict[str, object]:
         """Re-fetch remote facts, CAS local facts under BEGIN IMMEDIATE, then append atomically."""
         if self._remote_facts is None:
             raise InvalidStateError("trusted binding facts reader is not configured", details={"reason": "binding_facts_unavailable"})
@@ -297,7 +333,13 @@ class SQLiteExistingListingBindingRepository:
                         return {"migration_id": str(existing["migration_id"]), "effective_at": str(existing["effective_at"]),
                                 "request_fingerprint": request.fingerprint(), "evidence_fingerprint": str(existing["evidence_fingerprint"]),
                                 "status": "completed"}
-                    local = self._load_local_facts(conn, request)
+                    try:
+                        local = self._load_local_facts(conn, request)
+                    except InvalidStateError as exc:
+                        reason = getattr(exc, "details", {}).get("reason")
+                        if reason in {"target_package_not_current", "target_package_sku_coverage", "target_package_skus_invalid"}:
+                            raise ConflictError("target packaging facts changed after preview", details={"reason": "binding_fingerprint_conflict", "blocker": reason}) from exc
+                        raise
                     try:
                         preview = build_binding_preview(request, remote, local)
                     except InvalidArgumentError as exc:
@@ -305,7 +347,11 @@ class SQLiteExistingListingBindingRepository:
                         raise ConflictError("binding migration facts changed after preview", details={"reason": "binding_preconditions_changed", "blocker": blocker}) from exc
                     if preview.expected_fingerprint != expected_fingerprint:
                         raise ConflictError("binding migration facts changed after preview", details={"reason": "binding_fingerprint_conflict"})
-                    effective_at = _time(occurred_at)
+                    if not callable(clock):
+                        raise InvalidStateError("trusted cutover clock is unavailable", details={"reason": "cutover_clock_unavailable"})
+                    # Read the timestamp only after remote verification and the final local CAS,
+                    # while the write transaction holds its lock.
+                    effective_at = _time(clock())
                     now = effective_at
                     conn.execute(
                         """INSERT INTO existing_listing_binding_migrations
