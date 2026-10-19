@@ -2069,6 +2069,27 @@ def test_paris_failed_initial_and_repair_batches_remain_model_output_invalid(mon
     }
 
 
+def test_paris_batch_output_schema_forbids_rows_from_the_other_scope():
+    material = CategoryAttribute("MATERIAL", value_type="string")
+    color = CategoryAttribute("COLOR", value_type="list", allow_variations=True)
+
+    product_only = _advisory_output_schema(
+        (material,), (), (), paris_reviewed_inference=True)
+    variant_only = _advisory_output_schema(
+        (), (color,), ("sku-a", "sku-b"), paris_reviewed_inference=True)
+
+    assert product_only["properties"]["variant_attributes"]["maxItems"] == 0
+    assert variant_only["properties"]["product_attributes"]["maxItems"] == 0
+    variant_row = variant_only["properties"]["variant_attributes"]["items"]
+    assert variant_row["properties"]["attribute_id"]["enum"] == ["COLOR"]
+    assert variant_row["properties"]["variant_key"]["enum"] == ["sku-a", "sku-b"]
+    assert product_only["properties"]["conflicts"]["items"]["properties"]["scope"]["enum"] == ["product"]
+    assert variant_only["properties"]["conflicts"]["items"]["properties"]["scope"]["enum"] == ["variant"]
+    assert variant_only["properties"]["conflicts"]["items"]["properties"]["variant_key"]["enum"] == [
+        "sku-a", "sku-b",
+    ]
+
+
 @pytest.mark.parametrize("option_count", [289, 1756])
 def test_paris_candidate_incomplete_expands_only_bounded_target_enum_once(monkeypatch, option_count):
     labels = (CategoryAttributeValueLabel("color-red", "Rojo"),) + tuple(

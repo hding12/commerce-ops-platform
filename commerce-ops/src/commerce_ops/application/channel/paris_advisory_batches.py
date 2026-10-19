@@ -34,7 +34,7 @@ def partition_paris_advisory_context(
     batches: list[dict[str, Any]] = []
     for rows in _chunks(product_rows, target_limit):
         batches.append(_build_batch(context, rows, ()))
-    for rows in _chunks(variant_rows, target_limit):
+    for rows in _partition_variant_rows(variant_rows, target_limit):
         batches.append(_build_batch(context, (), rows))
     return tuple(batches)
 
@@ -96,9 +96,17 @@ def scope_paris_advisory_media(
 
     position_map = {old: new for new, old in enumerate(selected_positions, 1)}
     selected_images: list[dict[str, Any]] = []
+    request = batch.get("request")
+    request_variants = request.get("variant_attributes", ()) if isinstance(request, Mapping) else ()
+    target_variant_keys = {
+        row.get("variant_key") for row in request_variants
+        if isinstance(row, Mapping) and isinstance(row.get("variant_key"), str)
+    } if isinstance(request_variants, Sequence) and not isinstance(request_variants, (str, bytes)) else set()
     for old_position in selected_positions:
         image = dict(image_by_position[old_position])
         image["position"] = position_map[old_position]
+        if target_variant_keys:
+            image["variant_keys"] = [key for key in image["variant_keys"] if key in target_variant_keys]
         selected_images.append(image)
     batch["images"] = selected_images
     scoped_visual: list[dict[str, Any]] = []
@@ -164,6 +172,39 @@ def _chunks(
     return tuple(tuple(rows[offset:offset + limit]) for offset in range(0, len(rows), limit))
 
 
+def _partition_variant_rows(
+    rows: Sequence[Mapping[str, Any]], limit: int,
+) -> tuple[tuple[Mapping[str, Any], ...], ...]:
+    """Partition variants into bounded complete rectangles of attribute/key pairs.
+
+    The output schema can express an attribute enum and a key enum, but not a
+    cross-field condition. Grouping keys with identical requested attributes
+    makes their Cartesian product exactly equal the allowed target set.
+    """
+    rows_by_key: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        rows_by_key.setdefault(_variant_target(row)[2], []).append(row)
+    keys_by_attributes: dict[tuple[str, ...], list[str]] = {}
+    for key, key_rows in rows_by_key.items():
+        signature = tuple(row["attribute_id"] for row in key_rows)
+        keys_by_attributes.setdefault(signature, []).append(key)
+
+    batches: list[tuple[Mapping[str, Any], ...]] = []
+    for attribute_ids, keys in keys_by_attributes.items():
+        for attribute_chunk in _chunks(attribute_ids, limit):
+            keys_per_batch = max(1, limit // len(attribute_chunk))
+            for key_chunk in _chunks(keys, keys_per_batch):
+                selected_attributes = set(attribute_chunk)
+                selected_keys = set(key_chunk)
+                batch = tuple(
+                    row for row in rows
+                    if row["attribute_id"] in selected_attributes
+                    and row["variant_key"] in selected_keys
+                )
+                batches.append(batch)
+    return tuple(batches)
+
+
 def _evidence_target(row: Mapping[str, Any]) -> tuple[str, str, str | None] | None:
     attribute_id = row.get("attribute_id")
     scope = row.get("scope")
@@ -186,6 +227,21 @@ def _build_batch(
     request = batch["request"]
     request["product_attributes"] = deepcopy(list(product_rows))
     request["variant_attributes"] = deepcopy(list(variant_rows))
+    target_variant_keys = {key for _, _, key in (_variant_target(row) for row in variant_rows)}
+    product_context_keys = batch.pop("_paris_product_context_variant_keys", None)
+    product_context = batch.get("product_context")
+    if variant_rows and isinstance(product_context, dict) and isinstance(product_context.get("variants"), list):
+        variants = product_context["variants"]
+        if isinstance(product_context_keys, Sequence) and not isinstance(product_context_keys, (str, bytes)) \
+                and len(product_context_keys) == len(variants):
+            product_context["variants"] = [
+                row for key, row in zip(product_context_keys, variants)
+                if key in target_variant_keys
+            ]
+        else:
+            # Without a trustworthy positional key map, do not send unrelated
+            # SKU context. Product-level facts remain available in this object.
+            product_context["variants"] = []
     targets = {
         *(_product_target(row) for row in product_rows),
         *(_variant_target(row) for row in variant_rows),
@@ -197,11 +253,14 @@ def _build_batch(
     _filter_completion_feedback(batch, targets)
     if variant_rows and isinstance(batch.get("variants"), Sequence) \
             and not isinstance(batch["variants"], (str, bytes)):
-        variant_keys = {key for _, _, key in (_variant_target(row) for row in variant_rows)}
         batch["variants"] = [
             row for row in batch["variants"]
-            if isinstance(row, Mapping) and row.get("variant_key") in variant_keys
+            if isinstance(row, Mapping) and row.get("variant_key") in target_variant_keys
         ]
+    if product_rows and not variant_rows:
+        batch["variant_context_scope"] = "background_only"
+    elif variant_rows and not product_rows:
+        batch["variant_context_scope"] = "requested_targets_only"
     return batch
 
 

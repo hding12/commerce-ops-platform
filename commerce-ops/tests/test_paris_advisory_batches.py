@@ -147,13 +147,84 @@ def test_variant_batches_keep_only_related_skus_and_preserve_other_context():
     context = _context()
     batches = partition_paris_advisory_context(context)
 
-    assert len(batches[0]["variants"]) == 12  # product batch retains all source facts
+    assert batches[0]["variants"] == context["variants"]  # product batch keeps SKU facts as background
+    assert batches[0]["variant_context_scope"] == "background_only"
     for batch in batches[1:]:
         expected_keys = {row["variant_key"] for row in batch["request"]["variant_attributes"]}
         assert {row["variant_key"] for row in batch["variants"]} == expected_keys
     assert all(batch["images"] == context["images"] for batch in batches)
     assert all(batch["product"] == context["product"] for batch in batches)
     assert all(batch["product_context"] == context["product_context"] for batch in batches)
+
+
+def test_safe_product_context_keeps_shared_facts_and_scopes_only_batch_skus():
+    context = {
+        "request": {
+            "product_attributes": [{"attribute_id": "MATERIAL"}],
+            "variant_attributes": [
+                {"attribute_id": "COLOR", "variant_key": "sku-a"},
+                {"attribute_id": "SIZE", "variant_key": "sku-a"},
+                {"attribute_id": "COLOR", "variant_key": "sku-b"},
+            ],
+        },
+        "product_context": {
+            "product": {"facts": [{"field": "Medidas", "value": "140 x 200 cm"}]},
+            "variants": [{"dimensions": {"color": "azul", "size": "S"}},
+                         {"dimensions": {"color": "rojo", "size": "M"}}],
+        },
+        "_paris_product_context_variant_keys": ["sku-a", "sku-b"],
+        "variants": [
+            {"variant_key": "sku-a", "dimensions": {"size": "S"}},
+            {"variant_key": "sku-b", "dimensions": {"size": "M"}},
+        ],
+        "images": [],
+    }
+
+    product_batch, first_variant_batch, _second_variant_batch = partition_paris_advisory_context(
+        context, target_limit=2)
+
+    assert product_batch["product_context"]["product"] == context["product_context"]["product"]
+    assert product_batch["product_context"]["variants"] == context["product_context"]["variants"]
+    assert product_batch["variants"] == context["variants"]
+    assert product_batch["variant_context_scope"] == "background_only"
+    assert "_paris_product_context_variant_keys" not in product_batch
+    assert first_variant_batch["product_context"]["product"] == context["product_context"]["product"]
+    assert first_variant_batch["product_context"]["variants"] == [context["product_context"]["variants"][0]]
+    assert [row["variant_key"] for row in first_variant_batch["variants"]] == ["sku-a"]
+
+
+def test_variant_batches_are_complete_attribute_key_rectangles():
+    context = {
+        "request": {
+            "product_attributes": [],
+            "variant_attributes": [
+                {"attribute_id": "COLOR", "variant_key": "sku-a"},
+                {"attribute_id": "SIZE", "variant_key": "sku-a"},
+                {"attribute_id": "COLOR", "variant_key": "sku-b"},
+                {"attribute_id": "SIZE", "variant_key": "sku-b"},
+                {"attribute_id": "COLOR", "variant_key": "sku-c"},
+                {"attribute_id": "SIZE", "variant_key": "sku-d"},
+            ],
+        },
+    }
+
+    batches = partition_paris_advisory_context(context, target_limit=2)
+    expected = {
+        (row["attribute_id"], row["variant_key"])
+        for row in context["request"]["variant_attributes"]
+    }
+
+    actual = set()
+    for batch in batches:
+        rows = batch["request"]["variant_attributes"]
+        assert len(rows) <= 2
+        ids = {row["attribute_id"] for row in rows}
+        keys = {row["variant_key"] for row in rows}
+        assert {(attribute_id, key) for attribute_id in ids for key in keys} == {
+            (row["attribute_id"], row["variant_key"]) for row in rows
+        }
+        actual.update((row["attribute_id"], row["variant_key"]) for row in rows)
+    assert actual == expected
 
 
 def test_paris_category_context_survives_every_target_batch():
@@ -381,6 +452,54 @@ def test_service_discards_cross_batch_output_and_keeps_later_valid_batch(monkeyp
     assert calls == [tuple(f'P{i}' for i in range(16)), ('P16',)]
     assert [row['attribute_id'] for row in result['product_attributes']] == ['P16']
     assert failed_targets == {('product', f'P{i}', '') for i in range(16)}
+
+
+def test_service_still_rejects_cross_scope_row_from_product_batch(monkeypatch):
+    from commerce_ops.application.channel.optional_attributes import ChannelOptionalAttributeService
+    from commerce_ops.application.channel.adapter import CategoryAttribute
+
+    service = object.__new__(ChannelOptionalAttributeService)
+    products = (CategoryAttribute(attribute_id="MATERIAL"),)
+    variants = (CategoryAttribute(attribute_id="COLOR", allow_variations=True),)
+    context = {
+        "request": {
+            "product_attributes": [{"attribute_id": "MATERIAL"}],
+            "variant_attributes": [{"attribute_id": "COLOR", "variant_key": "sku-a"}],
+        },
+        "product_context": {"product": {"facts": [{"field": "Medidas", "value": "140 x 200 cm"}]},
+                            "variants": [{"dimensions": {"size": "S", "color": "rosa_claro"}}]},
+        "_paris_product_context_variant_keys": ["sku-a"],
+    }
+    proposals = [
+        {"schema_version": "attribute-advisory.v1",
+         "product_attributes": [{"attribute_id": "MATERIAL"}],
+         "variant_attributes": [{"attribute_id": "COLOR", "variant_key": "sku-a"}],
+         "conflicts": []},
+        {"schema_version": "attribute-advisory.v1", "product_attributes": [],
+         "variant_attributes": [{"attribute_id": "COLOR", "variant_key": "sku-a"}],
+         "conflicts": []},
+    ]
+    calls = []
+
+    def run(self, *args, **kwargs):
+        calls.append((args[0], kwargs["schema"]))
+        return proposals.pop(0)
+
+    monkeypatch.setattr(ChannelOptionalAttributeService, "_run_ai", run)
+    failed = set()
+    result = service._run_paris_advisory(context, (), products, variants, failed_targets=failed)
+
+    assert result["product_attributes"] == []
+    assert result["variant_attributes"] == [{"attribute_id": "COLOR", "variant_key": "sku-a"}]
+    assert failed == {("product", "MATERIAL", "")}
+    product_context, product_schema = calls[0]
+    variant_context, variant_schema = calls[1]
+    assert product_context["product_context"]["variants"] == context["product_context"]["variants"]
+    assert product_context["variant_context_scope"] == "background_only"
+    assert product_schema["properties"]["variant_attributes"]["maxItems"] == 0
+    assert variant_context["product_context"]["variants"] == context["product_context"]["variants"]
+    assert variant_context["variant_context_scope"] == "requested_targets_only"
+    assert variant_schema["properties"]["product_attributes"]["maxItems"] == 0
 
 
 def test_service_keeps_failed_batches_explicit_and_propagates_configuration_errors(monkeypatch):

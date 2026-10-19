@@ -200,11 +200,13 @@ def _advisory_output_schema(
                        "variant_key": string_enum(variant_keys)},
         "required": [*attribute_row["required"], "variant_key"],
     }
+    conflict_scopes = (["product"] if product_ids else []) + (["variant"] if variant_ids and variant_keys else [])
+    conflict_variant_keys = ([""] if product_ids else []) + (list(variant_keys) if variant_ids else [])
     conflict_row = {
         "type": "object", "properties": {
             "attribute_id": string_enum(tuple(dict.fromkeys((*product_ids, *variant_ids)))),
-            "scope": {"type": "string", "enum": ["product", "variant"]},
-            "variant_key": string_enum(["", *variant_keys]),
+            "scope": {"type": "string", "enum": conflict_scopes},
+            "variant_key": string_enum(conflict_variant_keys),
             "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
             "state": {"type": "string", **({} if paris_reviewed_inference else {"enum": ["unresolved"]})},
             "resolution_needed": {"type": "string", **({} if paris_reviewed_inference else {"enum": ["user_confirmation"]})},
@@ -214,8 +216,14 @@ def _advisory_output_schema(
     return {
         "type": "object", "properties": {
             "schema_version": {"type": "string", "enum": ["attribute-advisory.v1"]},
-            "product_attributes": {"type": "array", "items": attribute_row},
-            "variant_attributes": {"type": "array", "items": variant_row},
+            "product_attributes": {
+                "type": "array", "items": attribute_row,
+                **({"maxItems": 0} if not product_ids else {}),
+            },
+            "variant_attributes": {
+                "type": "array", "items": variant_row,
+                **({"maxItems": 0} if not variant_ids or not variant_keys else {}),
+            },
             "conflicts": {"type": "array", "items": conflict_row},
         },
         "required": ["schema_version", "product_attributes", "variant_attributes", "conflicts"],
@@ -1253,6 +1261,19 @@ def _safe_model_product_context(context: Mapping[str, Any]) -> dict[str, Any]:
     return {"product": safe_product, "variants": safe_variants}
 
 
+def _safe_model_product_context_variant_keys(context: Mapping[str, Any]) -> list[str | None]:
+    """Return positional keys for the already-filtered safe variant projection.
+
+    The keys are internal batching metadata and are removed before an AI request;
+    they let the Paris batcher scope dimensions without sending internal SKU IDs.
+    """
+    variants = context.get("variants")
+    if not isinstance(variants, Sequence) or isinstance(variants, (str, bytes)):
+        return []
+    return [row.get("variant_key") if isinstance(row.get("variant_key"), str) else None
+            for row in variants if isinstance(row, Mapping)]
+
+
 def _with_explicit_description(
     context: Mapping[str, Any], description: str | None,
 ) -> Mapping[str, Any]:
@@ -2209,6 +2230,8 @@ class ChannelOptionalAttributeService:
                                 "visual_evidence": list(visual_rows)})
         else:
             run_context["product_context"] = _safe_model_product_context(model_product_context)
+            run_context["_paris_product_context_variant_keys"] = (
+                _safe_model_product_context_variant_keys(model_product_context))
         if paris_secondary_color_baselines:
             run_context["paris_secondary_color_review"] = True
             _attach_paris_secondary_color_baselines(
