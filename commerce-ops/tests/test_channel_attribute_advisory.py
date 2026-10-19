@@ -1627,6 +1627,7 @@ def test_v2_context_inference_is_scoped_reviewed_and_keeps_unknown_required_blan
     assert dict(result.unfilled_attributes)["MATERIAL_VISUAL"] == "no_evidence"
     request = provider.calls[0][0]
     assert request.prompt == CONTEXT_TEXT_PROMPT
+    assert "_paris_product_context_variant_keys" not in request.context
     assert "SOURCE_DESC_PRIVATE_9f" not in json.dumps(request.context)
     assert {item["attribute_id"] for item in request.context["request"]["product_attributes"]} == {
         item.attribute_id for item in h.catalog.attributes

@@ -2230,8 +2230,9 @@ class ChannelOptionalAttributeService:
                                 "visual_evidence": list(visual_rows)})
         else:
             run_context["product_context"] = _safe_model_product_context(model_product_context)
-            run_context["_paris_product_context_variant_keys"] = (
-                _safe_model_product_context_variant_keys(model_product_context))
+            if account.channel is Channel.PARIS:
+                run_context["_paris_product_context_variant_keys"] = (
+                    _safe_model_product_context_variant_keys(model_product_context))
         if paris_secondary_color_baselines:
             run_context["paris_secondary_color_review"] = True
             _attach_paris_secondary_color_baselines(
