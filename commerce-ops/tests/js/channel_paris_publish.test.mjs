@@ -445,7 +445,7 @@ test("Paris pricing read, local recovery, preview and writes all require the cur
   assert.match(source, /status === "error" \? `当前具体类目的站点资格读取失败/);
   assert.match(source, /disabled: !eligible \|\| state\.inFlight/);
   assert.match(template, /paris-pricing-retry[^>]*>重新读取站点资格/);
-  assert.match(template, /channel\.js\?v=plan-recovery-category-choice-20261019/);
+  assert.match(template, /channel\.js\?v=paris-confirm-recovery-20261019/);
 });
 
 test("browser recovery snapshot round-trips only editable publish fields and is identity/revision scoped", async () => {
