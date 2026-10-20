@@ -114,6 +114,7 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
   const [data, setData] = useState<TargetData | null>(null);
   const [loadError, setLoadError] = useState<{ key: string; message: string } | null>(null);
   const [reload, setReload] = useState(0);
+  const [pendingPackaging, setPendingPackaging] = useState<{ key: string; value: string } | null>(null);
 
   useLayoutEffect(() => {
     snapshotRef.current = snapshot;
@@ -217,7 +218,7 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
     emit({ selected: current.filter((member) => member.internal_sku !== option.internal_sku) });
   };
 
-  const selectPackaging = (value: string) => {
+  const selectPackaging = (value: string, confirmed = false) => {
     if (isReadOnly || disabledRef.current) return;
     const nextPackage = availablePackaging.find((item) => packageKey(item) === value) ?? null;
     if (value && !nextPackage) return;
@@ -228,8 +229,11 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
     const memberSet = nextPackage?.kind === "uniform" ? new Set(nextPackage.internal_skus)
       : nextPackage?.kind === "fixed_bundle" ? new Set(nextPackage.internal_skus) : null;
     if (nextPackage && [...(memberSet ?? [])].some((sku) => !eligiblePackageSkuSet.has(sku))) return;
-    const changed = window.confirm("商品和渠道账号会保留。更换销售方式会重建销售成员，并清空原成员售价、数量和主图引用；固定组合还会清除 SKU 变体值。确定继续吗？");
-    if (!changed) return;
+    if (!confirmed) {
+      setPendingPackaging({ key: requestKey, value });
+      return;
+    }
+    setPendingPackaging(null);
     cacheRef.current.clear();
     const nextSelected: SelectedMember[] = nextPackage?.kind === "fixed_bundle" ? [{
       internal_sku: null,
@@ -313,6 +317,12 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
           </option>)}
           {savedPackagingMissing && <option value="saved-unavailable" disabled>{text(snapshot.packagingId)} · 原包装待核对</option>}
         </select>
+        {pendingPackaging?.key === requestKey && <div role="alertdialog" aria-labelledby="packaging-confirm-title" aria-describedby="packaging-confirm-body" className="publish-target__warning">
+          <h3 id="packaging-confirm-title">确认更换销售方式</h3>
+          <p id="packaging-confirm-body">商品和渠道账号会保留。更换后将重建销售成员、重置售价与数量，并重新选择主图；固定组合还会清除 SKU 变体属性。请确认后重新核对价格。</p>
+          <button type="button" onClick={() => setPendingPackaging(null)}>保留当前方式</button>{" "}
+          <button type="button" onClick={() => selectPackaging(pendingPackaging.value, true)}>确认更换</button>
+        </div>}
         {savedPackagingMissing && <small className="publish-target__warning">已保存包装 ID / 版本暂不在当前目录中，未替换。请选择一个有效方式以继续。</small>}
         {packaging && <p className="publish-target__package-note">{packaging.kind === "fixed_bundle"
           ? `固定组合版本 v${packaging.version} · ${packaging.components.map((component) => `${component.quantity} × ${component.internal_sku}`).join("；")}`

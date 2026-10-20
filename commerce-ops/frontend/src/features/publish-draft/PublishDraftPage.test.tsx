@@ -145,7 +145,7 @@ describe("PublishDraftPage", () => {
     expect(await screen.findByText("revision-4")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("渠道账号"), { target: { value: "account-1" } });
     expect(screen.getByText(/SKU-A/)).toBeInTheDocument();
-    expect(screen.getByLabelText("全选可发布 SKU")).toBeDisabled();
+    expect(screen.getByText(/创建草稿后可选择销售包装/)).toBeInTheDocument();
     expect(screen.queryByText("SKU-OLD")).not.toBeInTheDocument();
     expect(screen.queryByText("SKU-HIDDEN")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "创建草稿并开始编辑" }));
@@ -161,7 +161,7 @@ describe("PublishDraftPage", () => {
     expect(await screen.findByText("draft-created")).toBeInTheDocument();
   });
 
-  it("restores the saved step and retains unedited snapshot fields while changing content", () => {
+  it("restores the saved step and retains unedited snapshot fields while changing content", async () => {
     mocks.hook.snapshot = {
       version: 1, accountKey: "account-1", productKey: "product-1", step: 2,
       title: "Título anterior", description: "Descripción anterior", selected: [],
@@ -172,9 +172,9 @@ describe("PublishDraftPage", () => {
     renderPage("/channel/plans/new?draft_id=draft-9");
 
     expect(screen.getByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
-    expect(screen.getByLabelText("标题")).toHaveValue("Título anterior");
+    expect(await screen.findByLabelText("标题（es-CL）")).toHaveValue("Título anterior");
     expect(screen.queryByLabelText("全选可发布 SKU")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("标题"), { target: { value: "Título actualizado" } });
+    fireEvent.change(screen.getByLabelText("标题（es-CL）"), { target: { value: "Título actualizado" } });
     expect(mocks.hook.setSnapshot).toHaveBeenCalledWith(expect.objectContaining({
       title: "Título actualizado", category: { id: "category-9" }, aiTaskIds: { optional_attributes: "task-7" },
     }));
@@ -197,6 +197,9 @@ describe("PublishDraftPage", () => {
     let version = 3;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/api/v1/channel/accounts")) return new Response(JSON.stringify({ data: { accounts: [
+        { channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled" },
+      ] } }), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/draft-live") && init?.method === "GET") return new Response(JSON.stringify({ data: { draft: {
         draft_id: "draft-live", account_key: "account-1", product_key: "product-1", version, status: "draft",
         snapshot: currentSnapshot, plan_id: null, created_at: "2026-10-21T00:00:00Z", updated_at: "2026-10-21T00:00:00Z", editable: true,
@@ -215,7 +218,7 @@ describe("PublishDraftPage", () => {
     });
 
     renderPage("/channel/plans/new?draft_id=draft-live");
-    await screen.findByRole("heading", { name: "发布目标与 SKU" });
+    await screen.findByRole("heading", { name: "商品、销售方式与主图" });
     fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
     expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
     expect(currentSnapshot.step).toBe(2);
@@ -232,6 +235,9 @@ describe("PublishDraftPage", () => {
     let patchAttempts = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/api/v1/channel/accounts")) return new Response(JSON.stringify({ data: { accounts: [
+        { channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled" },
+      ] } }), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/draft-fail") && init?.method === "GET") return new Response(JSON.stringify({ data: { draft: {
         draft_id: "draft-fail", account_key: "account-1", product_key: "product-1", version, status: "draft",
         snapshot: currentSnapshot, plan_id: null, created_at: "2026-10-21T00:00:00Z", updated_at: "2026-10-21T00:00:00Z", editable: true,
@@ -252,21 +258,21 @@ describe("PublishDraftPage", () => {
     });
 
     renderPage("/channel/plans/new?draft_id=draft-fail");
-    const title = await screen.findByLabelText("标题");
+    const title = await screen.findByLabelText("标题（es-CL）");
     fireEvent.change(title, { target: { value: "用户还没保存的标题" } });
     fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
 
     await waitFor(() => expect(screen.getAllByRole("alert").some((alert) => alert.textContent?.includes("结果未知"))).toBe(true));
     expect(screen.getByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
-    expect(screen.getByLabelText("标题")).toHaveValue("用户还没保存的标题");
+    expect(screen.getByLabelText("标题（es-CL）")).toHaveValue("用户还没保存的标题");
     expect(screen.getByRole("button", { name: "只读核对结果" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "只读核对结果" }));
     expect(await screen.findByText("当前读取未看到这次保存，原请求仍待核对，可使用原请求恢复。")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("标题"), { target: { value: "保存后继续编辑的标题" } });
+    expect(screen.getByLabelText("标题（es-CL）")).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "使用原请求恢复" }));
-    expect(await screen.findByRole("heading", { name: "售价与数量" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "售价、数量与刊登方式" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "上一步" }));
-    expect(await screen.findByLabelText("标题")).toHaveValue("保存后继续编辑的标题");
+    expect(await screen.findByLabelText("标题（es-CL）")).toHaveValue("用户还没保存的标题");
   });
 });

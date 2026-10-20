@@ -242,7 +242,6 @@ describe("publish target schemas and identities", () => {
 
   it("requires explicit confirmation before changing package and serializes only legacy snapshot fields", async () => {
     mockReads();
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     const onChange = vi.fn();
     const saved = snapshot({ selected: [
       { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "variant-a", variant_key: "blue-s", price: "19000", qty: "4", units: "1" },
@@ -252,8 +251,13 @@ describe("publish target schemas and identities", () => {
     render(<Harness initial={saved} onChange={onChange} channel="paris" />);
     const selector = await screen.findByRole("combobox", { name: "每个计划选择一种销售方式" });
     fireEvent.change(selector, { target: { value: "bundle-1\u001f7" } });
+    expect(screen.getByRole("alertdialog", { name: "确认更换销售方式" })).toBeInTheDocument();
+    expect(selector).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "保留当前方式" }));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    fireEvent.change(selector, { target: { value: "bundle-1\u001f7" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认更换" }));
     await waitFor(() => expect(onChange).toHaveBeenCalled());
-    expect(window.confirm).toHaveBeenCalled();
     const next = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
     expect(next).toMatchObject({ accountKey: "account-1", productKey: "product-1", packagingId: "bundle-1", packagingVersion: 7,
       heroRef: "", modeValue: "one_listing_per_sku", variationDims: [], variationAttributes: {}, variationAttributeSources: {} });

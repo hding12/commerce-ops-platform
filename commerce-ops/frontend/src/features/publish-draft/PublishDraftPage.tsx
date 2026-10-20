@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import type { MouseEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { usePublishDraft } from "./usePublishDraft";
+import { PublishTargetSection } from "../publish-target/PublishTargetSection";
+import { PublishPricingSection } from "../publish-pricing/PublishPricingSection";
+import { PublishCopySection } from "../publish-copy/PublishCopySection";
 import { PublishCategorySection } from "../publish-category/PublishCategorySection";
 import { PublishAiSection } from "../publish-ai/PublishAiSection";
 import { PublishAttributesSection } from "../publish-attributes/PublishAttributesSection";
@@ -74,8 +77,8 @@ export function PublishDraftPage() {
   const [selectedAccount, setSelectedAccount] = useState(target.accountKey);
   const [displayedStep, setDisplayedStep] = useState<number | null>(null);
   const [legacyLeaving, setLegacyLeaving] = useState(false);
-  const [batchValue, setBatchValue] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
+  const [copyBusy, setCopyBusy] = useState(false);
   const [reconcileFeedback, setReconcileFeedback] = useState("");
 
   useEffect(() => {
@@ -135,12 +138,9 @@ export function PublishDraftPage() {
   const planId = token(hook.draft?.plan_id);
   const linked = draftStatus === "linked" || Boolean(planId);
   const ownerReadOnly = Boolean(hook.draft && hook.draft.editable === false);
-  const nonSingle = Boolean(token(snapshot?.packagingId ?? snapshot?.packaging_id)
-    || selected.some((member) => token(member.sale_identity) && token(member.internal_sku)
-      && member.sale_identity !== member.internal_sku));
   const metaCanWrite = ["admin", "publisher", "editor"].includes(role.toLowerCase());
   const canEdit = hook.draft ? hook.canEdit && metaCanWrite : metaCanWrite;
-  const readOnly = !canEdit || ownerReadOnly || linked || nonSingle;
+  const readOnly = !canEdit || ownerReadOnly || linked;
   const currentStep = displayedStep ?? Math.max(1, Math.min(4, Number.isInteger(snapshot?.step) ? Number(snapshot?.step) : 1));
   const accountsEnabled = accounts.filter((account) => account.status === "enabled");
   const accountInfo = accounts.find((account) => account.channel_account_key === (snapshot?.accountKey || selectedAccount));
@@ -166,10 +166,6 @@ export function PublishDraftPage() {
     navigate({ pathname: location.pathname, search: `?${params.toString()}` }, { replace: true });
   }, [draftId, location.pathname, location.search, navigate, target.draftId]);
 
-  const updateSnapshot = (patch: Partial<PublishDraftSnapshot>) => {
-    if (!snapshot || !hook.draft) return;
-    hook.setSnapshot({ ...snapshot, ...patch });
-  };
   const persist = async (nextSnapshot?: PublishDraftSnapshot) => {
     if (hook.pendingOperation?.status === "ambiguous" || !snapshot) return null;
     try {
@@ -236,29 +232,6 @@ export function PublishDraftPage() {
     window.location.assign(`${url.pathname}${url.search}`);
   };
 
-  const updateMember = (key: string, field: "price" | "qty", value: string) => {
-    if (!snapshot) return;
-    updateSnapshot({ selected: selected.map((member) => (member.sale_identity || member.internal_sku) === key
-      ? { ...member, [field]: value } : member) } as Partial<PublishDraftSnapshot>);
-  };
-
-  const setAllMembers = (checked: boolean) => {
-    if (!workspace || !snapshot) return;
-    const options = skuOptionsOf(workspace);
-    const bySku = new Map(selected.map((member) => [token(member.internal_sku), member]));
-    updateSnapshot({ selected: checked ? options.map((option) => bySku.get(option.internal_sku) ?? {
-      internal_sku: option.internal_sku, sale_identity: option.internal_sku,
-      ...(option.variant_id ? { variant_id: option.variant_id } : {}),
-      ...(option.variant_key ? { variant_key: option.variant_key } : {}),
-      price: "", qty: "", units: "1",
-    }) : [] } as Partial<PublishDraftSnapshot>);
-  };
-
-  const applyBatch = () => {
-    if (!snapshot) return;
-    updateSnapshot({ selected: selected.map((member) => ({ ...member, ...(batchValue.trim() ? { qty: batchValue.trim() } : {}) })) } as Partial<PublishDraftSnapshot>);
-  };
-
   const returnHome = (event: MouseEvent<HTMLAnchorElement>) => {
     if (!hook.hasUnsavedChanges) return;
     event.preventDefault();
@@ -295,7 +268,6 @@ export function PublishDraftPage() {
         {ownerReadOnly && <strong>其他用户创建 · 只读</strong>}
         {linked && <strong>已关联计划 · 只读</strong>}
       </section>}
-      {nonSingle && <section className="draft-alert draft-alert-warning" role="status"><strong>此草稿包含组合销售身份</strong><span>本页仅展示原快照摘要。请从旧版计划页继续编辑，避免把组合按单件 SKU 处理。</span></section>}
       {!target.draftId && !target.productKey && <section className="draft-alert draft-alert-warning" role="alert"><strong>新建草稿需要指定商品</strong><span>请从商品详情或旧版计划页选择商品后进入此页面。未指定商品时不会建立草稿。</span></section>}
       {(linked || ownerReadOnly) && <section className="draft-alert draft-alert-warning" role="status">
         <strong>{linked ? "草稿已关联到计划" : "此草稿由其他用户创建"}</strong>
@@ -308,66 +280,48 @@ export function PublishDraftPage() {
           {stepLabels.map((label, index) => {
             const step = index + 1;
             return <button type="button" key={step} className={currentStep === step ? "draft-step draft-step-active" : "draft-step"}
-              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || aiBusy || hook.saving || !draftId}
+              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || aiBusy || copyBusy || hook.saving || !draftId}
               onClick={() => void moveStep(step)}><span>{step}</span>{label}</button>;
           })}
         </nav>
 
-        {currentStep === 1 && <section className="card draft-panel" aria-labelledby="draft-target-title">
+        {currentStep === 1 && !draftId && <section className="card draft-panel" aria-labelledby="draft-target-title">
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 1 步 / 4</p><h2 id="draft-target-title">发布目标与 SKU</h2></div><span className="draft-count">{selected.length} 项已选</span></div>
           {target.draftId ? <dl className="plan-meta-grid"><div><dt>渠道账号</dt><dd>{token(snapshot.accountKey)}</dd></div><div><dt>商品</dt><dd>{token(snapshot.productKey)}</dd></div><div><dt>来源 Revision</dt><dd>{token(snapshot.revisionId) || "未记录"}</dd></div></dl> : <>
             <dl className="plan-meta-grid"><div><dt>商品</dt><dd>{target.productKey}</dd></div><div><dt>来源 Revision</dt><dd>{workspace?.revision_id || "工作区未提供"}</dd></div></dl>
-            <label className="draft-field"><span>渠道账号</span><select value={selectedAccount} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={(event) => { setTargetError(""); setSelectedAccount(event.target.value); }}>
+            <label className="draft-field"><span>渠道账号</span><select value={selectedAccount} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={(event) => { setTargetError(""); setSelectedAccount(event.target.value); }}>
               <option value="">选择已启用账号</option>{accountsEnabled.map((account) => <option key={account.channel_account_key} value={account.channel_account_key}>{account.display_name} · {account.channel}</option>)}
             </select></label>
           </>}
-          <div className="draft-list-heading"><h3>商品 SKU</h3>{!target.draftId && workspace && <label className="draft-check"><input type="checkbox" disabled={!draftId || readOnly} checked={Boolean(selected.length === skuOptionsOf(workspace).length && selected.length)} onChange={(event) => setAllMembers(event.target.checked)} />全选可发布 SKU</label>}</div>
-          {target.draftId && <p className="plan-muted">已保存的 SKU 在此只作摘要；本页不重新载入商品工作区修改 SKU，请沿用旧版计划页调整。</p>}
-          {!selected.length && <p className="plan-muted">当前没有选中的 SKU。</p>}
-          <ul className="draft-sku-list">{workspace ? skuOptionsOf(workspace).map((option) => {
-            const key = option.internal_sku;
-            const member = selected.find((item) => item.internal_sku === key);
-            return <li key={key}><label className="draft-check"><input type="checkbox" checked={Boolean(member)} disabled={readOnly || !draftId} onChange={() => {
-              const next = member ? selected.filter((item) => item.internal_sku !== key) : [...selected, {
-                internal_sku: key, sale_identity: key, variant_id: option.variant_id, variant_key: option.variant_key, price: "", qty: "", units: "1",
-              }];
-              updateSnapshot({ selected: next } as Partial<PublishDraftSnapshot>);
-            }} /><strong>{skuLabelText(option)}</strong></label><span>{key}{!draftId && " · 创建后可调整"}</span></li>;
-          }) : selected.map((member, index) => <li key={token(member.sale_identity || member.internal_sku) || index}><strong>{token(member.sale_identity || member.internal_sku) || "销售项"}</strong><span>{token(member.internal_sku) || "组合成员"}{nonSingle && " · 组合内容只读"}</span></li>)}</ul>
+          <p className="plan-muted">创建草稿后可选择销售包装、SKU 与主图。默认选中当前活动规格。</p>
+          <ul className="draft-sku-list">{workspace && skuOptionsOf(workspace).map((option) => <li key={option.internal_sku}><strong>{skuLabelText(option)}</strong><span>{option.internal_sku}</span></li>)}</ul>
         </section>}
+
+        {currentStep === 1 && draftId && accountInfo && <PublishTargetSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
 
         {currentStep === 2 && <section className="card draft-panel" aria-labelledby="draft-content-title">
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 2 步 / 4</p><h2 id="draft-content-title">类目、属性与文案</h2></div></div>
           <p className="plan-muted">核对渠道属性与文案。修改保存在当前草稿，尚未提交渠道。</p>
-          {accountInfo && <PublishCategorySection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
-          {accountInfo && <PublishAiSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} onBusyChange={setAiBusy} />}
-          {accountInfo && <PublishAttributesSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
-          <label className="draft-field"><span>标题</span><input value={token(snapshot.title)} disabled={readOnly || aiBusy} maxLength={256} onChange={(event) => updateSnapshot({ title: event.target.value })} /></label>
-          <label className="draft-field"><span>描述</span><textarea value={token(snapshot.description)} disabled={readOnly || aiBusy} rows={8} maxLength={20000} onChange={(event) => updateSnapshot({ description: event.target.value })} /></label>
+          {accountInfo && <PublishCategorySection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
+          {accountInfo && <PublishAiSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} onBusyChange={setAiBusy} />}
+          {accountInfo && <PublishAttributesSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
+          {accountInfo ? <PublishCopySection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} onBusyChange={setCopyBusy} /> : <p role="status">正在读取文案所需的渠道信息…</p>}
         </section>}
 
-        {currentStep === 3 && <section className="card draft-panel" aria-labelledby="draft-pricing-title">
-          <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 3 步 / 4</p><h2 id="draft-pricing-title">售价与数量</h2></div></div>
-          <p className="plan-muted">按当前快照逐项修改售价与数量。保存仅更新草稿，不会变更渠道库存或售价。</p>
-          {!readOnly && <div className="draft-batch-row"><label className="draft-field"><span>批量设置数量</span><input inputMode="numeric" value={batchValue} onChange={(event) => setBatchValue(event.target.value)} /></label><button type="button" onClick={applyBatch}>应用到已选项</button></div>}
-          <div className="draft-table-scroll"><table className="draft-member-table"><thead><tr><th scope="col">SKU / 销售项</th><th scope="col">售价</th><th scope="col">数量</th></tr></thead><tbody>{selected.map((member, index) => {
-            const key = token(member.sale_identity || member.internal_sku);
-            return <tr key={key || index}><th scope="row"><strong>{key || "销售项"}</strong><small>{token(member.internal_sku)}</small></th><td><input type="number" min="1" step="1" aria-label={`${key} 售价`} inputMode="numeric" value={token(member.price)} disabled={readOnly || aiBusy} onChange={(event) => updateMember(key, "price", event.target.value)} /></td><td><input type="number" min="1" step="1" aria-label={`${key} 数量`} inputMode="numeric" value={token(member.qty)} disabled={readOnly || aiBusy} onChange={(event) => updateMember(key, "qty", event.target.value)} /></td></tr>;
-          })}</tbody></table></div>
-        </section>}
+        {currentStep === 3 && accountInfo && <PublishPricingSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
 
         {currentStep === 4 && <section className="card draft-panel" aria-labelledby="draft-review-title">
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 4 步 / 4</p><h2 id="draft-review-title">草稿摘要与后续处理</h2></div></div>
           <dl className="plan-meta-grid"><div><dt>标题</dt><dd>{token(snapshot.title) || "尚未填写"}</dd></div><div><dt>已选 SKU / 销售项</dt><dd>{selected.length}</dd></div><div><dt>来源 Revision</dt><dd>{token(snapshot.revisionId) || "未记录"}</dd></div><div><dt>渠道账号</dt><dd>{token(snapshot.accountKey) || selectedAccount || "未选择"}</dd></div></dl>
-          {!linked && !ownerReadOnly && <section className="draft-next-step"><h3>其他计划功能</h3><p>类目选择、AI 辅助、完整发布校验与确认仍在旧版计划页办理。本页面不会确认或发送渠道请求。</p><button type="button" disabled={legacyLeaving || (!draftId && !workspace) || Boolean(hook.pendingOperation)} onClick={() => void leaveToLegacy()}>{legacyLeaving ? "正在保存并打开旧版…" : "保存并在旧版计划页继续"}</button></section>}
+          {!linked && !ownerReadOnly && <section className="draft-next-step"><h3>其他计划功能</h3><p>渠道图片准备、完整发布校验与确认仍在旧版计划页办理。本页面不会确认或发送渠道请求。</p><button type="button" disabled={legacyLeaving || (!draftId && !workspace) || Boolean(hook.pendingOperation)} onClick={() => void leaveToLegacy()}>{legacyLeaving ? "正在保存并打开旧版…" : "保存并在旧版计划页继续"}</button></section>}
         </section>}
 
         <div className="draft-footer-actions">
           <span role="status" aria-live="polite">{hook.saving ? "正在保存草稿…" : hook.hasUnsavedChanges ? "有未保存更改" : draftId ? "草稿已保存" : "尚未创建草稿"}</span>
-          <div>{currentStep > 1 && <button type="button" disabled={readOnly || aiBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
+          <div>{currentStep > 1 && <button type="button" disabled={readOnly || aiBusy || copyBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
             {!draftId && currentStep === 1 && <button className="button-primary" type="button" disabled={!metaCanWrite || hook.saving || Boolean(hook.pendingOperation) || !accountsReady || !accountInfo || !workspace?.revision_id} onClick={() => void createAndContinue()}>{hook.saving ? "正在创建…" : "创建草稿并开始编辑"}</button>}
-            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
-            {draftId && currentStep === 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
+            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
+            {draftId && currentStep === 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
           </div>
         </div>
       </>}
