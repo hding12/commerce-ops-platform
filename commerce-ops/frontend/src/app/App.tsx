@@ -1,7 +1,32 @@
+import { Component, lazy, Suspense, type ReactNode } from "react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { EmptyState, ErrorState, LoadingState } from "../shared/components/States";
-import { ChannelPlanResultPage } from "../features/channel-plans/ChannelPlanResultPage";
-import { PublishDraftPage } from "../features/publish-draft/PublishDraftPage";
+
+const ChannelPlanResultPage = lazy(() => import("../features/channel-plans/ChannelPlanResultPage").then((module) => ({ default: module.ChannelPlanResultPage })));
+const PublishDraftPage = lazy(() => import("../features/publish-draft/PublishDraftPage").then((module) => ({ default: module.PublishDraftPage })));
+
+class RouteChunkErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <main className="shell main" id="main" tabIndex={-1}>
+          <section className="card" aria-labelledby="route-load-error-title">
+            <h1 id="route-load-error-title">页面资源暂时无法加载</h1>
+            <ErrorState>请检查网络连接后重新加载页面。</ErrorState>
+            <button type="button" onClick={() => window.location.reload()}>重新加载页面</button>
+          </section>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function PreviewHome() {
   const actor = document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim();
@@ -79,13 +104,17 @@ export function App() {
           <span className="badge badge-neutral">React 开发预览</span>
         </div>
       </header>
-      <Routes>
-        <Route path="/" element={<PreviewHome />} />
-        <Route path="/info" element={<PreviewInfo />} />
-        <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
-        <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
-        <Route path="*" element={<NotFound />} />
-      </Routes>
+      <RouteChunkErrorBoundary>
+        <Suspense fallback={<main className="shell main" id="main" tabIndex={-1}><LoadingState>正在加载页面…</LoadingState></main>}>
+          <Routes>
+            <Route path="/" element={<PreviewHome />} />
+            <Route path="/info" element={<PreviewInfo />} />
+            <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
+            <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
+            <Route path="*" element={<NotFound />} />
+          </Routes>
+        </Suspense>
+      </RouteChunkErrorBoundary>
       <footer className="site-footer"><div className="shell">Commerce Ops Platform · 开发预览</div></footer>
     </>
   );
