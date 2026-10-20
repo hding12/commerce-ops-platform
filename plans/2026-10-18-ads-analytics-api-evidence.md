@@ -25,3 +25,8 @@
 - Item 每日读取按单日日期范围请求，仍使用当前 Ad Group ads 路径；不使用旧接口，不把多日汇总拆成日事实。
 - 没有指标行时保留缺口，由上层识别，不补零；字段缺失或为 null 时保留 null。
 - 页面完整读取受 403 限制。上线前仍应由具备访问权限的审阅者确认官方页面完整内容，特别是 Ad Group ads 的单日请求是否可作为日统计，以及每日指标更新时点和迟到修订行为。当前实现用请求页数、调用数和超时上限报告部分覆盖，不作完整性保证。
+
+### 2026-10-20 受控只读观测
+
+- Application 诊断 2026-09-01 返回 `complete=false` 和 `group_coverage_incomplete`。19 条 group daily 事实中，1 组当前仍属同一 campaign，13 组当前已转属其他 campaign，5 组当前未分配；没有 daily group ID 超出 advertiser 的 group-search 结果。30 天查询在 2026-08-26 至 2026-09-24 存在 group daily 缺口，近期七天读取完整。
+- 这次观测支持使用当日 campaign metrics 请求路径建立 group 当日归属，并以 advertiser group ID 校验事实；它不构成平台的一般保证，也未证明所有日期完整或多个 campaign 路径同时返回同一组时应如何归属。官方全文仍因 HTTP 403 无法读取；此处记录的是受控接口观测。

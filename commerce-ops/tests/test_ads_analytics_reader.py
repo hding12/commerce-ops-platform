@@ -77,6 +77,39 @@ def one_day_responses(*, item_metrics: dict | None = None, group_status: int = 2
     ]
 
 
+def historical_group_responses(*, campaign_ids: tuple[int, ...], current_group_campaign: int,
+                               group_facts: dict[int, list[dict]] | None = None,
+                               unassigned_metrics: dict | None = None,
+                               item_campaign: int = 0, day: str = "2026-10-18"):
+    group_facts = group_facts or {}
+    group = {"id": 21, "campaign_id": current_group_campaign,
+             "title": "Synthetic group", "status": "ACTIVE"}
+    if unassigned_metrics is not None:
+        group["metrics"] = unassigned_metrics
+    results = [
+        response({"advertisers": [{"advertiser_id": 7, "site_id": "MLC"}]}),
+        response({"paging": {"offset": 0, "total": len(campaign_ids), "limit": 50},
+                  "results": [{"id": campaign_id, "name": f"Campaign {campaign_id}",
+                              "status": "active", "currency_id": "CLP"}
+                             for campaign_id in campaign_ids]}),
+    ]
+    results.extend(response([{"date": day, "clicks": 1, "prints": 10,
+                              "cost": 2, "units_quantity": 1}]) for _ in campaign_ids)
+    results.append(response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [group]}))
+    queried_campaigns = sorted({str(campaign_id) for campaign_id in campaign_ids}
+                               | ({str(current_group_campaign)} if current_group_campaign else set()))
+    for campaign_id in queried_campaigns:
+        facts = group_facts.get(int(campaign_id), [])
+        results.append(response({"date": day, "results": facts}))
+    results.append(response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+        {"item_id": "MLC12345", "campaign_id": item_campaign, "ad_group_id": 21,
+         "title": "Synthetic item", "status": "active",
+         "thumbnail": "https://http2.mlstatic.com/synthetic.jpg",
+         "metrics": {"clicks": 3, "prints": 30, "cost": 4}},
+    ]}))
+    return results
+
+
 def test_collects_campaign_group_and_item_daily_facts_without_averaging_or_substitution():
     instance, transport = reader(one_day_responses())
 
@@ -186,13 +219,14 @@ def test_campaign_zero_is_retained_as_unassigned_group_with_its_metrics_and_item
          "metrics": {"clicks": 4, "prints": 4527, "cost": 142, "ctr": 0.09,
                      "units_quantity": 0, "total_amount": 0, "cvr": 200, "roas": 0}},
     ]})
-    responses[4] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+    responses[4] = response({"date": "2026-10-18", "results": []})
+    responses.insert(5, response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
         {"item_id": "MLC12345", "campaign_id": 77, "ad_group_id": 31,
          "title": "Synthetic unassigned item", "status": "active",
          "thumbnail": "https://http2.mlstatic.com/synthetic.jpg",
          "metrics": {"clicks": 4, "prints": 4527, "cost": 142, "ctr": 0.09,
                      "units_quantity": 0, "total_amount": 0, "cvr": 200, "roas": 0}},
-    ]})
+    ]}))
     instance, transport = reader(responses)
 
     result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
@@ -213,6 +247,114 @@ def test_campaign_zero_is_retained_as_unassigned_group_with_its_metrics_and_item
     assert "daily_item_campaign_mismatch" not in result["warnings"]
     assert result["complete"] is True
     assert not any("/campaigns/0/" in call["url"] for call in transport.calls)
+
+
+def test_historical_group_is_attributed_to_its_dated_campaign_not_current_search_assignment():
+    fact = {"ad_group_id": 21, "metrics": {"clicks": 8, "prints": 80, "cost": 9}}
+    responses = historical_group_responses(
+        campaign_ids=(100, 200), current_group_campaign=200,
+        group_facts={100: [fact]}, item_campaign=0,
+    )
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    group_facts = [row for row in result["daily"] if row["entity_key"].startswith("group:")]
+    assert result["complete"] is True
+    assert [(row["entity_key"], row["metrics"]["clicks"]) for row in group_facts] == [
+        ("group:100:21", 8),
+    ]
+    item = next(entity for entity in result["entities"] if entity["level"] == "item")
+    assert item["key"] == "item:21:MLC12345"
+    assert item["parent_key"] == "group:100:21"
+    assert sum(row["entity_key"] == item["key"] for row in result["daily"]) == 1
+    assert "item_campaign_identity_mismatch" not in result["warnings"]
+
+
+def test_historical_group_fact_replaces_current_unassigned_search_metrics():
+    responses = historical_group_responses(
+        campaign_ids=(100,), current_group_campaign=0,
+        group_facts={100: [{"ad_group_id": 21, "metrics": {"clicks": 8, "prints": 80, "cost": 9}}]},
+        unassigned_metrics={"clicks": 99, "prints": 990, "cost": 999}, item_campaign=200,
+    )
+    instance, _ = reader(responses)
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    group_facts = [row for row in result["daily"] if row["entity_key"].startswith("group:")]
+    assert result["complete"] is True
+    assert [(row["entity_key"], row["metrics"]["clicks"]) for row in group_facts] == [
+        ("group:100:21", 8),
+    ]
+    assert sum(row["entity_key"] == "item:21:MLC12345" for row in result["daily"]) == 1
+
+
+def test_unknown_group_id_and_duplicate_cross_campaign_facts_stay_incomplete():
+    unknown, _ = reader(historical_group_responses(
+        campaign_ids=(100,), current_group_campaign=100,
+        group_facts={100: [{"ad_group_id": 99, "metrics": {"clicks": 8}}]},
+    ))
+    unknown_result = unknown.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+    assert unknown_result["complete"] is False
+    assert "group_daily_identity_unmatched" in unknown_result["warnings"]
+    assert not any(row["entity_key"].startswith("group:") for row in unknown_result["daily"])
+
+    duplicate, _ = reader(historical_group_responses(
+        campaign_ids=(100, 200), current_group_campaign=200,
+        group_facts={100: [{"ad_group_id": 21, "metrics": {"clicks": 8}}],
+                     200: [{"ad_group_id": 21, "metrics": {"clicks": 8}}]},
+    ))
+    duplicate_result = duplicate.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+    assert duplicate_result["complete"] is False
+    assert "group_daily_identity_ambiguous" in duplicate_result["warnings"]
+    assert not any(row["entity_key"].startswith("group:") for row in duplicate_result["daily"])
+    assert not any(entity["level"] == "item" for entity in duplicate_result["entities"])
+
+
+def test_campaign_without_current_groups_is_still_queried_for_historical_daily_facts():
+    instance, transport = reader([
+        response({"advertisers": [{"advertiser_id": 7, "site_id": "MLC"}]}),
+        response({"paging": {"offset": 0, "total": 2, "limit": 50}, "results": [
+            {"id": 100, "name": "Campaign 100"}, {"id": 200, "name": "Campaign 200"},
+        ]}),
+        response([{"date": "2026-10-18", "clicks": 1, "prints": 10, "cost": 2}]),
+        response([{"date": "2026-10-18", "clicks": 1, "prints": 10, "cost": 2}]),
+        response({"paging": {"offset": 0, "total": 0, "limit": 50}, "results": []}),
+        response({"date": "2026-10-18", "results": []}),
+        response({"date": "2026-10-18", "results": []}),
+    ])
+
+    result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is True
+    assert any("/campaigns/100/ad_groups/metrics?" in call["url"] for call in transport.calls)
+    assert any("/campaigns/200/ad_groups/metrics?" in call["url"] for call in transport.calls)
+
+
+def test_daily_item_parent_tracks_campaign_change_across_daily_segments():
+    first = historical_group_responses(
+        campaign_ids=(100,), current_group_campaign=200,
+        group_facts={100: [{"ad_group_id": 21, "metrics": {"clicks": 8, "prints": 80, "cost": 9}}]},
+        day="2026-10-17",
+    )
+    second = historical_group_responses(
+        campaign_ids=(200,), current_group_campaign=200,
+        group_facts={200: [{"ad_group_id": 21, "metrics": {"clicks": 5, "prints": 50, "cost": 6}}]},
+        day="2026-10-18",
+    )
+    instance, _ = reader(first + second)
+
+    historical = instance.fetch_segment(account(), date_from="2026-10-17", date_to="2026-10-17")
+    current = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    for result in (historical, current):
+        assert result["complete"] is True
+        assert sum(row["entity_key"] == "item:21:MLC12345" for row in result["daily"]) == 1
+    historical_item = next(entity for entity in historical["entities"] if entity["level"] == "item")
+    current_item = next(entity for entity in current["entities"] if entity["level"] == "item")
+    assert historical_item["key"] == current_item["key"]
+    assert historical_item["parent_key"] == "group:100:21"
+    assert current_item["parent_key"] == "group:200:21"
 
 
 def test_campaign_zero_range_metrics_are_not_fabricated_as_daily_facts():
@@ -253,10 +395,11 @@ def test_unassigned_group_requires_exact_group_identity_even_if_campaign_differs
         {"id": 31, "campaign_id": 0, "title": "Synthetic unassigned group", "status": "ACTIVE",
          "metrics": {"clicks": 0, "prints": 0}},
     ]})
-    responses[4] = response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+    responses[4] = response({"date": "2026-10-18", "results": []})
+    responses.insert(5, response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
         {"item_id": "MLC12345", "campaign_id": 77,
          "title": "Synthetic missing-group item", "status": "active"},
-    ]})
+    ]}))
     instance, _ = reader(responses)
 
     result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")

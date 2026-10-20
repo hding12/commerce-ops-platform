@@ -348,6 +348,60 @@ def test_partial_range_publishes_complete_days_and_keeps_failed_day_missing(tmp_
     assert store.latest_version("ml-test") == 7
 
 
+def test_item_scope_uses_each_days_saved_parent_when_group_changes_campaign(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+
+    def fetch_segment(account, *, date_from, date_to):
+        historical = date_from <= "2026-10-15"
+        campaign_id = "old" if historical else "new"
+        campaign_key = f"campaign:{campaign_id}"
+        group_key = f"group:{campaign_id}:g1"
+        item_key = "item:g1:MLC12345"
+        return {
+            "complete": True,
+            "metadata": {"advertiser_id": "adv-test", "site_id": "MLC", "ad_product": "PADS",
+                         "time_zone": "America/Santiago", "currency_id": "CLP"},
+            "entities": [
+                {"key": campaign_key, "level": "campaign", "id": campaign_id,
+                 "parent_key": None, "name": campaign_id, "status": "active"},
+                {"key": group_key, "level": "group", "id": "g1",
+                 "parent_key": campaign_key, "name": "Group", "status": "active"},
+                {"key": item_key, "level": "item", "id": "MLC12345",
+                 "parent_key": group_key, "name": "Item", "status": "active"},
+            ],
+            "daily": [
+                {"entity_key": campaign_key, "date": date_from, "metrics": {"clicks": 1}},
+                {"entity_key": group_key, "date": date_from, "metrics": {"clicks": 1}},
+                {"entity_key": item_key, "date": date_from,
+                 "metrics": {"clicks": 10 if historical else 20}},
+            ],
+        }
+
+    reader.fetch_segment = fetch_segment
+    service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-16")
+    result = refresh(service, worker, "2026-10-16")
+
+    assert result["status"] == "complete"
+    items = [record for record in store.records("ml-test", store.latest_version("ml-test"),
+                                                 date_from="2026-10-15", date_to="2026-10-16")
+             if record["key"] == "item:g1:MLC12345"]
+    assert [(record["date"], record["entity"]["parent_key"], record["metrics"]["clicks"])
+            for record in items] == [
+                ("2026-10-15", "group:old:g1", 10),
+                ("2026-10-16", "group:new:g1", 20),
+            ]
+    old = service.report(viewer, "ml-test", "2026-10-15", "2026-10-16",
+                         scope_key="group:old:g1", view="items")
+    new = service.report(viewer, "ml-test", "2026-10-15", "2026-10-16",
+                         scope_key="group:new:g1", view="items")
+    assert [(row["key"], row["metrics"]["clicks"]) for row in old["rows"]] == [
+        ("item:g1:MLC12345", 10),
+    ]
+    assert [(row["key"], row["metrics"]["clicks"]) for row in new["rows"]] == [
+        ("item:g1:MLC12345", 20),
+    ]
+
+
 def test_overlapping_refreshes_coalesce_and_stale_worker_cannot_publish(tmp_path):
     db, store, _, service, viewer, worker = setup(tmp_path)
     old = service.enqueue_refresh(viewer, "ml-test", "2026-10-14", "2026-10-14")

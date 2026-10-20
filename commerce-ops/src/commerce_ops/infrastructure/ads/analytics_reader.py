@@ -169,6 +169,7 @@ class MercadoAdsAnalyticsReader:
         )
         grouped: dict[str, list[dict[str, Any]]] = {}
         unassigned_groups: list[dict[str, Any]] = []
+        groups_by_id: dict[str, dict[str, Any]] = {}
         for row in groups:
             campaign_id = _identity(row.get("campaign_id"))
             group_id = _identity(row.get("id", row.get("ad_group_id")))
@@ -176,18 +177,19 @@ class MercadoAdsAnalyticsReader:
                 run["warnings"].append("group_identity_unusable")
                 groups_complete = False
                 continue
+            if group_id in groups_by_id:
+                run["warnings"].append("group_identity_duplicate")
+                groups_complete = False
+                continue
+            groups_by_id[group_id] = row
             if campaign_id == "0":
                 key = f"group:unassigned:{group_id}"
                 parent = None
                 unassigned_groups.append(row)
-            elif campaign_id in campaign_map:
+            else:
                 key = f"group:{campaign_id}:{group_id}"
                 parent = f"campaign:{campaign_id}"
                 grouped.setdefault(campaign_id, []).append(row)
-            else:
-                run["warnings"].append("group_identity_unusable")
-                groups_complete = False
-                continue
             entities.append({
                 "key": key, "level": "group", "id": group_id, "parent_key": parent,
                 "name": _text(row.get("title", row.get("name"))),
@@ -195,15 +197,27 @@ class MercadoAdsAnalyticsReader:
                 "currency_id": _text(row.get("currency_id")),
             })
 
-        for campaign_id, campaign_groups in grouped.items():
+        # A group search row describes the current campaign assignment. Preserve
+        # campaign shells from that relationship, while the dated metrics reads
+        # below determine which campaign owned each group's fact on that date.
+        for campaign_id in grouped:
+            if campaign_id not in campaign_map:
+                entities.append({
+                    "key": f"campaign:{campaign_id}", "level": "campaign", "id": campaign_id,
+                    "parent_key": None, "name": None, "status": None,
+                    "thumbnail": None, "currency_id": None,
+                })
+
+        group_daily_candidates: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
+        campaign_ids_to_query = sorted(set(campaign_map) | set(grouped))
+        for campaign_id in campaign_ids_to_query:
             if run["calls"] >= self._max_calls or monotonic() >= run["deadline"]:
                 groups_complete = False
                 run["warnings"].append("group_daily_budget_reached")
                 break
-            group_ids = {_identity(row.get("id", row.get("ad_group_id"))) for row in campaign_groups}
-            group_ids.discard(None)
-            # The current endpoint promises one-day results for all groups. Query
-            # each day once per campaign, then associate rows by ad_group_id.
+            # Query each day for every known campaign, including campaigns with
+            # no current groups. Validate group IDs against the advertiser-wide
+            # search result; the request campaign supplies the dated relationship.
             day = start
             while day <= end:
                 try:
@@ -235,46 +249,74 @@ class MercadoAdsAnalyticsReader:
                     groups_complete = False
                     day += timedelta(days=1)
                     continue
-                seen: set[str] = set()
                 for fact in result_rows:
                     if not isinstance(fact, dict):
                         run["warnings"].append("malformed_group_daily_row")
                         groups_complete = False
                         continue
-                    fact_campaign = _identity(fact.get("campaign_id"))
-                    if fact_campaign is not None and fact_campaign != campaign_id:
-                        run["warnings"].append("group_daily_campaign_mismatch")
-                        groups_complete = False
-                        continue
                     group_id = _identity(fact.get("ad_group_id", fact.get("id")))
-                    if group_id not in group_ids:
+                    if group_id is None or group_id not in groups_by_id:
                         run["warnings"].append("group_daily_identity_unmatched")
                         groups_complete = False
                         continue
-                    if group_id in seen:
-                        run["warnings"].append("group_daily_duplicate")
-                        groups_complete = False
-                        continue
-                    seen.add(group_id)
-                    key = f"group:{campaign_id}:{group_id}"
-                    daily_key = (key, day.isoformat())
-                    if daily_key in daily_keys:
-                        run["warnings"].append("group_daily_duplicate")
-                        groups_complete = False
-                        continue
-                    if "metrics" in fact and not isinstance(fact.get("metrics"), dict):
-                        run["warnings"].append("group_daily_metrics_invalid")
-                        groups_complete = False
-                    metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
-                    warning_count = len(run["warnings"])
-                    daily.append({"entity_key": key, "date": day.isoformat(),
-                                  "metrics": _metrics(metrics, shares=False, warnings=run["warnings"])})
-                    daily_keys.add(daily_key)
-                    if len(run["warnings"]) > warning_count:
-                        groups_complete = False
-                # Empty results are explicitly documented for dates with no data;
-                # leave those days absent so the service can distinguish gaps.
+                    group_daily_candidates.setdefault((group_id, day.isoformat()), []).append((campaign_id, fact))
+                # Leave absent dates as gaps; never fabricate zero-valued facts.
                 day += timedelta(days=1)
+
+        accepted_group_days: set[tuple[str, str]] = set()
+        accepted_campaigns_by_group: dict[str, set[str]] = {}
+        ambiguous_group_ids: set[str] = set()
+        for (group_id, day_text), candidates in group_daily_candidates.items():
+            if len(candidates) != 1:
+                # Do not guess when the same advertiser group appears under more
+                # than one campaign endpoint for the same date.
+                run["warnings"].append("group_daily_identity_ambiguous")
+                groups_complete = False
+                ambiguous_group_ids.add(group_id)
+                continue
+            campaign_id, fact = candidates[0]
+            accepted_campaigns_by_group.setdefault(group_id, set()).add(campaign_id)
+            key = f"group:{campaign_id}:{group_id}"
+            if (key, day_text) in daily_keys:
+                run["warnings"].append("group_daily_duplicate")
+                groups_complete = False
+                continue
+            group = groups_by_id[group_id]
+            if not any(entity.get("key") == key for entity in entities):
+                entities.append({
+                    "key": key, "level": "group", "id": group_id,
+                    "parent_key": f"campaign:{campaign_id}",
+                    "name": _text(group.get("title", group.get("name"))),
+                    "status": _text(group.get("status")), "thumbnail": None,
+                    "currency_id": _text(group.get("currency_id")),
+                })
+            if "metrics" in fact and not isinstance(fact.get("metrics"), dict):
+                run["warnings"].append("group_daily_metrics_invalid")
+                groups_complete = False
+            metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
+            warning_count = len(run["warnings"])
+            daily.append({"entity_key": key, "date": day_text,
+                          "metrics": _metrics(metrics, shares=False, warnings=run["warnings"])})
+            daily_keys.add((key, day_text))
+            accepted_group_days.add((group_id, day_text))
+            if len(run["warnings"]) > warning_count:
+                groups_complete = False
+
+        # Item entity metadata is stored with each daily fact. Keep its stable
+        # key, but attach it to the campaign relation observed for this day.
+        # For a multi-day diagnostic, one entity list cannot describe a group
+        # that moved between campaigns, so report that limitation as incomplete.
+        for group_id, campaign_ids in accepted_campaigns_by_group.items():
+            for campaign_id, campaign_groups in grouped.items():
+                campaign_groups[:] = [group for group in campaign_groups
+                                      if _identity(group.get("id", group.get("ad_group_id"))) != group_id]
+            unassigned_groups[:] = [group for group in unassigned_groups
+                                    if _identity(group.get("id", group.get("ad_group_id"))) != group_id]
+            if len(campaign_ids) == 1:
+                campaign_id = next(iter(campaign_ids))
+                grouped.setdefault(campaign_id, []).append(groups_by_id[group_id])
+            else:
+                ambiguous_group_ids.add(group_id)
 
         if unassigned_groups:
             if start != end:
@@ -284,6 +326,8 @@ class MercadoAdsAnalyticsReader:
                 for group in unassigned_groups:
                     group_id = _identity(group.get("id", group.get("ad_group_id")))
                     if group_id is None:
+                        continue
+                    if (group_id, start.isoformat()) in accepted_group_days:
                         continue
                     raw_metrics = group.get("metrics")
                     if not isinstance(raw_metrics, Mapping):
@@ -302,6 +346,12 @@ class MercadoAdsAnalyticsReader:
         seen_item_keys: set[str] = set()
         group_contexts: list[tuple[str | None, list[dict[str, Any]]]] = list(grouped.items())
         group_contexts.extend((None, [group]) for group in unassigned_groups)
+        if ambiguous_group_ids:
+            items_complete = False
+            run["warnings"].append("item_parent_history_ambiguous")
+            for campaign_id, campaign_groups in group_contexts:
+                campaign_groups[:] = [group for group in campaign_groups
+                                      if _identity(group.get("id", group.get("ad_group_id"))) not in ambiguous_group_ids]
         for campaign_id, campaign_groups in group_contexts:
             for group in campaign_groups:
                 if run["calls"] >= self._max_calls or monotonic() >= run["deadline"]:
@@ -326,15 +376,11 @@ class MercadoAdsAnalyticsReader:
                     items_complete = False
                     continue
                 items_complete = items_complete and complete
+                member_ids: set[str] = set()
                 for member in members:
-                    member_campaign = _identity(member.get("campaign_id"))
                     member_group = _identity(member.get("ad_group_id"))
-                    # Unassigned-group queries are group-scoped; current item campaign identity
-                    # does not override the exact ad_group_id relationship returned by this route.
-                    if campaign_id is not None and member_campaign is not None and member_campaign != campaign_id:
-                        run["warnings"].append("item_campaign_identity_mismatch")
-                        items_complete = False
-                        continue
+                    # A provided group identity must match. The requested group
+                    # path binds rows that omit it; campaign_id is mutable.
                     if ((campaign_id is None and member_group != group_id)
                             or (member_group is not None and member_group != group_id)):
                         run["warnings"].append("item_group_identity_mismatch")
@@ -345,6 +391,7 @@ class MercadoAdsAnalyticsReader:
                         run["warnings"].append("invalid_item_id")
                         items_complete = False
                         continue
+                    member_ids.add(item_id)
                     key = f"item:{group_id}:{item_id}"
                     if key in seen_item_keys:
                         run["warnings"].append("duplicate_item_entity")
@@ -391,12 +438,7 @@ class MercadoAdsAnalyticsReader:
                             continue
                     items_complete = items_complete and day_complete
                     for fact in day_members:
-                        fact_campaign = _identity(fact.get("campaign_id"))
                         fact_group = _identity(fact.get("ad_group_id"))
-                        if campaign_id is not None and fact_campaign is not None and fact_campaign != campaign_id:
-                            run["warnings"].append("daily_item_campaign_mismatch")
-                            items_complete = False
-                            continue
                         if ((campaign_id is None and fact_group != group_id)
                                 or (fact_group is not None and fact_group != group_id)):
                             run["warnings"].append("daily_item_group_mismatch")
@@ -407,7 +449,7 @@ class MercadoAdsAnalyticsReader:
                             run["warnings"].append("invalid_daily_item_id")
                             items_complete = False
                             continue
-                        if item_id not in {_identity(m.get("item_id")) for m in members}:
+                        if item_id not in member_ids:
                             run["warnings"].append("daily_item_outside_group_membership")
                             items_complete = False
                             continue
