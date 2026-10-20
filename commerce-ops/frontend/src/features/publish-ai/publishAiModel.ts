@@ -261,4 +261,3 @@ export function makeTaskRequest(input: {
     locked_variant_attributes: locks.lockedVariantAttributes,
   };
 }
-
