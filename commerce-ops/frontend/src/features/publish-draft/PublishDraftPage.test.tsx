@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   },
   usePublishDraft: vi.fn(),
   useRealHook: false,
+  submitProps: null as unknown,
 }));
 
 vi.mock("./usePublishDraft", async (importOriginal) => {
@@ -31,6 +32,16 @@ vi.mock("./usePublishDraft", async (importOriginal) => {
     usePublishDraft: (options: unknown) => mocks.useRealHook
       ? actual.usePublishDraft(options as Parameters<typeof actual.usePublishDraft>[0])
       : mocks.usePublishDraft(options),
+  };
+});
+
+vi.mock("../publish-submit/PublishSubmitSection", async () => {
+  const React = await import("react");
+  return {
+    PublishSubmitSection: (props: unknown) => {
+      mocks.submitProps = props;
+      return React.createElement("div", { "data-testid": "publish-submit-section" });
+    },
   };
 });
 
@@ -104,6 +115,7 @@ describe("PublishDraftPage", () => {
     mocks.hook.saveDraft = vi.fn();
     mocks.hook.retryPendingSave = vi.fn();
     mocks.hook.reconcilePendingSave = vi.fn();
+    mocks.submitProps = null;
     mocks.usePublishDraft.mockImplementation(() => mocks.hook);
   });
 
@@ -178,6 +190,76 @@ describe("PublishDraftPage", () => {
     expect(mocks.hook.setSnapshot).toHaveBeenCalledWith(expect.objectContaining({
       title: "Título actualizado", category: { id: "category-9" }, aiTaskIds: { optional_attributes: "task-7" },
     }));
+  });
+
+  it("renders linked drafts at step four and leaves submit actions enabled while keeping the snapshot read-only", async () => {
+    mocks.hook.snapshot = { version: 4, accountKey: "account-1", productKey: "product-1", step: 2, title: "linked", selected: [] };
+    mocks.hook.draft = { draft_id: "draft-linked", account_key: "account-1", product_key: "product-1", version: 4,
+      status: "linked", plan_id: "channel.plan-9", editable: true };
+    mocks.hook.canEdit = false;
+    renderPage("/channel/plans/new?draft_id=draft-linked");
+    expect(await screen.findByRole("heading", { name: "草稿摘要与后续处理" })).toBeInTheDocument();
+    expect(screen.getByTestId("publish-submit-section")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "打开只读发布进度与结果" })).toHaveAttribute("href", "/channel/plans/channel.plan-9");
+    expect(screen.queryByRole("button", { name: "保存草稿" })).not.toBeInTheDocument();
+    expect(mocks.submitProps).toMatchObject({ draftId: "draft-linked", planId: "channel.plan-9", disabled: false });
+  });
+
+  it("passes submit-intent persistence explicitly through saveDraft and reloads the linked draft", async () => {
+    const currentSnapshot = { version: 2, accountKey: "account-1", productKey: "product-1", step: 4, title: "Listing", selected: [] };
+    mocks.hook.snapshot = currentSnapshot;
+    mocks.hook.draft = { draft_id: "draft-publish", account_key: "account-1", product_key: "product-1", version: 7,
+      status: "draft", plan_id: null, editable: true };
+    mocks.hook.canEdit = true;
+    mocks.hook.saveDraft.mockResolvedValue({ version: 8 });
+    mocks.hook.loadDraft.mockResolvedValue({ draft_id: "draft-publish", status: "linked", plan_id: "channel.plan-10" });
+    renderPage("/channel/plans/new?draft_id=draft-publish");
+    await screen.findByTestId("publish-submit-section");
+    const childProps = mocks.submitProps as {
+      onPersist: (next: typeof currentSnapshot) => Promise<{ version: number }>;
+      onLinked: (planId: string) => void;
+    };
+    const next = { ...currentSnapshot, publishSubmitIntent: { action: "save-plan", key: "key-1" } };
+    await expect(childProps.onPersist(next)).resolves.toEqual({ version: 8 });
+    expect(mocks.hook.saveDraft).toHaveBeenCalledWith(next);
+    mocks.hook.saveDraft.mockResolvedValueOnce(null);
+    await expect(childProps.onPersist(next)).rejects.toThrow(/已停止发布计划写入/);
+    childProps.onLinked("channel.plan-10");
+    expect(mocks.hook.loadDraft).toHaveBeenCalledWith("draft-publish");
+  });
+
+  it("disables submit writes for a foreign-owned draft while retaining the explicit legacy route", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 4, selected: [] };
+    mocks.hook.draft = { draft_id: "draft-foreign", account_key: "account-1", product_key: "product-1", version: 1,
+      status: "draft", plan_id: null, editable: false };
+    mocks.hook.canEdit = false;
+    renderPage("/channel/plans/new?draft_id=draft-foreign");
+    await screen.findByTestId("publish-submit-section");
+    expect(mocks.submitProps).toMatchObject({ disabled: true });
+    expect(screen.getByRole("button", { name: "在旧版计划页查看" })).toBeInTheDocument();
+  });
+
+  it("does not enable submit actions for a linked draft owned by another user", async () => {
+    document.head.innerHTML = '<meta name="app-role" content="Admin">';
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 3, selected: [] };
+    mocks.hook.draft = { draft_id: "draft-foreign-linked", account_key: "account-1", product_key: "product-1", version: 1,
+      status: "linked", plan_id: "channel.plan-foreign", editable: false };
+    renderPage("/channel/plans/new?draft_id=draft-foreign-linked");
+    await screen.findByTestId("publish-submit-section");
+    expect(screen.getByRole("heading", { name: "草稿摘要与后续处理" })).toBeInTheDocument();
+    expect(mocks.submitProps).toMatchObject({ planId: "channel.plan-foreign", disabled: true });
+  });
+
+  it("keeps the submit section disabled while a draft write is ambiguous", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 4, selected: [] };
+    mocks.hook.draft = { draft_id: "draft-ambiguous", account_key: "account-1", product_key: "product-1", version: 1,
+      status: "draft", plan_id: null, editable: true };
+    mocks.hook.canEdit = true;
+    mocks.hook.pendingOperation = { kind: "save", status: "ambiguous", message: "保存结果未知" };
+    renderPage("/channel/plans/new?draft_id=draft-ambiguous");
+    await screen.findByTestId("publish-submit-section");
+    expect(mocks.submitProps).toMatchObject({ disabled: true });
+    expect(screen.getByRole("button", { name: "使用原请求恢复" })).toBeInTheDocument();
   });
 
   it("fails closed on identity mismatch and does not create a replacement draft", () => {

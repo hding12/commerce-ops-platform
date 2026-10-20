@@ -1,0 +1,284 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { ProductMediaPage } from "./ProductMediaPage";
+
+const a = "a".repeat(64); const b = "b".repeat(64); const c = "c".repeat(64);
+const uploadHash1 = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
+const uploadHash2 = "06df4f7e1394f1c57cc6583fba4d8060a5a66f4f4771c14aeff6b9af8a28c9b3";
+const assetA = { sha256: a, basename: "synthetic-a.webp", image_format: "webp", width: 320, height: 320, byte_size: 1200, created_at: "2026-10-20T00:00:00Z" };
+const assetB = { sha256: b, basename: "synthetic-b.webp", image_format: "webp", width: 320, height: 320, byte_size: 1300, created_at: "2026-10-20T00:00:00Z" };
+const workspace = { product_key: "p-media", product_name: "Synthetic product", product_status: "active", product_type_key: "clothing", revision_id: "rev-7", revision_number: 7, style_count: 1, variant_count: 2, active_variant_count: 2, styles: [{ style_id: "s1", style_key: "ST-1", name: "Rayas", status: "active", variants: [
+  { variant_id: "v1", variant_key: "V-1", status: "active", dimensions: { color: "azul", size: "M" }, internal_sku: "SKU-1", name: "Azul M", detail_media: [{ sha256: a, filename: "synthetic-a.webp" }, { sha256: b, filename: "synthetic-b.webp" }] },
+  { variant_id: "v2", variant_key: "V-2", status: "active", dimensions: { color: "azul", size: "S" }, internal_sku: "SKU-2", name: "Azul S", detail_media: [] },
+] }], product_facts: { material: "algodón" } };
+const heroReady = { hero_version_id: "hero-ready", product_key: "p-media", version_name: "Ready invierno", status: "ready", created_at: "2026-10-10T00:00:00Z", updated_at: "2026-10-19T00:00:00Z", bindings: [{ variant_id: "v1", sha256: a }] };
+const heroDraft = { hero_version_id: "hero-draft", product_key: "p-media", version_name: "Draft primavera", status: "draft", created_at: "2026-10-18T00:00:00Z", updated_at: "2026-10-20T00:00:00Z", bindings: [{ variant_id: "v1", sha256: b }] };
+const initialHeroes = [heroReady, heroDraft];
+const response = (data: unknown, status = 200) => new Response(JSON.stringify(status >= 400 ? data : { data }), { status, headers: { "Content-Type": "application/json" } });
+function identity(actor = "editor-media", role = "EDITOR") {
+  const values: Array<[string, string]> = [["app-actor", actor], ["app-role", role], ["csrf-token", "synthetic-csrf"]];
+  for (const [name, content] of values) { let meta = document.querySelector<HTMLMetaElement>('meta[name="' + name + '"]'); if (!meta) { meta = document.createElement("meta"); meta.name = name; document.head.append(meta); } meta.content = content; }
+}
+function readPath(url: string) { return new URL(url, window.location.origin).pathname; }
+function RoutedMediaPage() {
+  const { productKey = "p-media", mediaView = "gallery" } = useParams();
+  const location = useLocation();
+  const view = mediaView === "detail-media" ? "detail" : mediaView === "hero" ? "hero" : "gallery";
+  return <><output data-testid="media-route">{location.pathname}</output><ProductMediaPage productKey={productKey} view={view} /></>;
+}
+function renderMediaPage(view: "gallery" | "hero" | "detail", productKey = "p-media") {
+  const routeView = view === "detail" ? "detail-media" : view;
+  const initial = `/preview/react/products/${encodeURIComponent(productKey)}/${routeView}`;
+  return render(<MemoryRouter basename="/preview/react" initialEntries={[initial]}><Routes><Route path="/products/:productKey/:mediaView" element={<RoutedMediaPage />} /></Routes></MemoryRouter>);
+}
+function fixtureFetch(overrides: { upload?: (init: RequestInit) => Response | Promise<Response>; detail?: (init: RequestInit) => Response | Promise<Response>; hero?: (init: RequestInit) => Response | Promise<Response>; gallery?: () => unknown; heroes?: () => unknown; currentWorkspace?: () => unknown } = {}) {
+  return vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const path = readPath(String(input));
+    if (path.endsWith("/media-workspace")) return response(overrides.currentWorkspace?.() ?? workspace);
+    if (path.endsWith("/gallery") && init.method === "POST") return overrides.upload ? overrides.upload(init) : response({ mutation_id: "upload-1", product_key: "p-media", sha256: c, basename: "added.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false });
+    if (path.endsWith("/gallery")) return response(overrides.gallery?.() ?? [assetA, assetB]);
+    if (path.endsWith("/hero-versions/actions")) return overrides.hero ? overrides.hero(init) : response({ product_key: "p-media", action: "set_binding", status: "applied", hero_version_id: "hero-draft", mutation_id: "mutation-1", replayed: false });
+    if (path.endsWith("/hero-versions")) return response(overrides.heroes?.() ?? initialHeroes);
+    if (path.endsWith("/detail-media/actions")) return overrides.detail ? overrides.detail(init) : response({ product_key: "p-media", action: "move", status: "applied", source_revision_id: "rev-7", source_revision_number: 7, revision_id: "rev-8", mutation_id: "detail-mutation-1", replayed: false });
+    throw new Error("Unexpected request " + (init.method ?? "GET") + " " + path);
+  });
+}
+afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); document.querySelectorAll('meta[name="app-actor"],meta[name="app-role"],meta[name="csrf-token"]').forEach((node) => node.remove()); vi.restoreAllMocks(); });
+
+describe("ProductMediaPage", () => {
+  it("keeps internal navigation, deep links, and refresh aligned with the basename route", async () => {
+    identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    const mounted = renderMediaPage("gallery");
+    expect(await screen.findByRole("heading", { name: "素材库" })).toBeInTheDocument();
+    expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/gallery");
+    const heroLink = screen.getByRole("link", { name: "主图版本" });
+    expect(heroLink).toHaveAttribute("href", "/preview/react/products/p-media/hero");
+    fireEvent.click(heroLink);
+    expect(await screen.findByRole("heading", { name: "主图版本" })).toBeInTheDocument();
+    expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/hero");
+    expect(screen.getByRole("link", { name: "主图版本" })).toHaveAttribute("aria-current", "page");
+    mounted.unmount();
+    renderMediaPage("detail");
+    expect(await screen.findByRole("heading", { name: "详情图" })).toBeInTheDocument();
+    expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/detail-media");
+  });
+
+  it("shows the gallery usage filters and a closable local/shared large preview", async () => {
+    identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("gallery");
+    expect(await screen.findByRole("heading", { name: "素材库" })).toBeInTheDocument();
+    expect(screen.getByText(/2 张 · 已使用 2 · 未使用 0/)).toBeInTheDocument();
+    const origin = screen.getByRole("button", { name: "预览大图：synthetic-a.webp" }); origin.focus();
+    fireEvent.click(origin);
+    expect(screen.getByRole("dialog", { name: "素材大图预览" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "关闭大图预览" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "关闭大图预览" }));
+    expect(screen.queryByRole("dialog", { name: "素材大图预览" })).not.toBeInTheDocument();
+    expect(origin).toHaveFocus();
+    fireEvent.change(screen.getByLabelText("用途筛选"), { target: { value: "unused" } });
+    expect(screen.getByText(/没有符合筛选的图片/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "GET")).toHaveLength(3);
+  });
+
+  it("uploads one multipart file with actor CSRF and an idempotency key, then refreshes the gallery", async () => {
+    identity(); let uploaded = false; const fetchMock = fixtureFetch({ gallery: () => uploaded ? [assetA, assetB, { ...assetA, sha256: uploadHash1, basename: "added.webp" }] : [assetA, assetB], upload: async () => { uploaded = true; return response({ mutation_id: "upload-1", product_key: "p-media", sha256: uploadHash1, basename: "added.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false }); } }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("gallery");
+    await screen.findByRole("heading", { name: "素材库" });
+    const file = new File([new Uint8Array([1, 2, 3])], "local-synthetic.webp", { type: "image/webp" });
+    fireEvent.change(document.querySelector<HTMLInputElement>("#pm-gallery-upload")!, { target: { files: [file] } });
+    expect(await screen.findByText("added.webp")).toBeInTheDocument();
+    const call = fetchMock.mock.calls.find(([input, init]) => readPath(String(input)).endsWith("/gallery") && init?.method === "POST");
+    expect(call?.[1]?.body).toBeInstanceOf(FormData);
+    expect((call?.[1]?.body as FormData).getAll("file")).toHaveLength(1);
+    expect(new Headers(call?.[1]?.headers).get("Idempotency-Key")).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(new Headers(call?.[1]?.headers).get("X-CSRF-Token")).toBe("synthetic-csrf");
+    expect(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")).toBeNull();
+  });
+
+  it("warns before leaving while an upload is unresolved, then removes the warning after completion", async () => {
+    identity(); let finishUpload!: (value: Response) => void;
+    const fetchMock = fixtureFetch({ upload: () => new Promise((resolve) => { finishUpload = resolve; }) }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("gallery");
+    await screen.findByRole("heading", { name: "素材库" });
+    const file = new File([new Uint8Array([1, 2, 3])], "leave-warning.webp", { type: "image/webp" });
+    fireEvent.change(document.querySelector<HTMLInputElement>("#pm-gallery-upload")!, { target: { files: [file] } });
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => readPath(String(input)).endsWith("/gallery") && init?.method === "POST")).toBe(true));
+    const pendingUnload = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(pendingUnload);
+    expect(pendingUnload.defaultPrevented).toBe(true);
+    finishUpload(response({ mutation_id: "upload-1", product_key: "p-media", sha256: uploadHash1, basename: "leave-warning.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false }));
+    await screen.findByText("leave-warning.webp");
+    const settledUnload = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(settledUnload);
+    expect(settledUnload.defaultPrevented).toBe(false);
+  });
+
+  it("reports an unsupported file by name and continues the rest of a multi-file upload", async () => {
+    identity(); let uploadCount = 0;
+    const fetchMock = fixtureFetch({ upload: () => { uploadCount += 1; return response({ mutation_id: "upload-1", product_key: "p-media", sha256: uploadHash1, basename: "accepted.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false }); } }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("gallery");
+    await screen.findByRole("heading", { name: "素材库" });
+    const bad = new File(["bad"], "unsupported.gif", { type: "image/gif" });
+    const good = new File([new Uint8Array([1, 2, 3])], "accepted.webp", { type: "image/webp" });
+    fireEvent.change(document.querySelector<HTMLInputElement>("#pm-gallery-upload")!, { target: { files: [bad, good] } });
+    expect(await screen.findByText("unsupported.gif")).toBeInTheDocument();
+    expect(screen.getByText("只支持 JPEG、PNG、WebP 文件。")).toBeInTheDocument();
+    expect(await screen.findByText("accepted.webp")).toBeInTheDocument();
+    expect(uploadCount).toBe(1);
+  });
+
+  it("keeps an UNKNOWN upload frozen and restores it only after reselecting the exact file", async () => {
+    identity(); let uploadCount = 0; const keys: string[] = [];
+    const fetchMock = fixtureFetch({ upload: (init) => { uploadCount += 1; keys.push(new Headers(init.headers).get("Idempotency-Key") ?? ""); if (uploadCount === 1) throw new TypeError("network disconnected"); return response({ mutation_id: "upload-1", product_key: "p-media", sha256: uploadHash2, basename: "recover.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: true }); } }); vi.stubGlobal("fetch", fetchMock);
+    const file = new File([new Uint8Array([9, 8, 7])], "recover.webp", { type: "image/webp" });
+    const first = renderMediaPage("gallery");
+    await screen.findByRole("heading", { name: "素材库" }); fireEvent.change(document.querySelector<HTMLInputElement>("#pm-gallery-upload")!, { target: { files: [file] } });
+    expect(await screen.findByText(/network disconnected/)).toBeInTheDocument();
+    expect(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")).toContain("recover.webp");
+    first.unmount(); renderMediaPage("gallery");
+    await screen.findByRole("button", { name: "选择原文件恢复上传" });
+    fireEvent.change(screen.getByLabelText("选择原文件以恢复上传"), { target: { files: [file] } });
+    expect(await screen.findByText("已恢复上传 recover.webp。")).toBeInTheDocument();
+    expect(uploadCount).toBe(2); expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("edits only a selected DRAFT binding and blocks READY promotion while an active variant is missing", async () => {
+    identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("hero");
+    expect(await screen.findByRole("heading", { name: "主图版本" })).toBeInTheDocument();
+    expect(screen.getByText("可用（READY）")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Draft primavera/ }));
+    expect(screen.getAllByRole("button", { name: /绑定：synthetic-a.webp/ }).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getAllByRole("button", { name: /绑定：synthetic-a.webp/ })[0]!);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    const call = fetchMock.mock.calls.find(([input, init]) => readPath(String(input)).endsWith("/hero-versions/actions") && init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "set_binding", hero_version_id: "hero-draft", variant_id: "v1", sha256: a });
+    expect(new Headers(call?.[1]?.headers).get("Idempotency-Key")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "保存为可用主图" })).toBeDisabled();
+  });
+
+  it("matches the backend name rule for Unicode code points and rejects whitespace without sending", async () => {
+    identity();
+    const fetchMock = fixtureFetch({ hero: (init) => {
+      const body = JSON.parse(String(init.body)) as { action: string };
+      return response({ product_key: "p-media", action: body.action, status: "created", hero_version_id: "hero-created", mutation_id: "m-created", replayed: false });
+    } }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("hero");
+    await screen.findByRole("heading", { name: "主图版本" });
+    const input = screen.getByLabelText("新草稿名称");
+    fireEvent.change(input, { target: { value: "Name with spaces" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建空白草稿" }));
+    expect(await screen.findByText(/不能包含空格/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    const validName = "𐐀".repeat(60);
+    fireEvent.change(input, { target: { value: validName } });
+    fireEvent.click(screen.getByRole("button", { name: "创建空白草稿" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST")).toBe(true));
+    const call = fetchMock.mock.calls.find(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "create_draft", version_name: validName });
+  });
+
+  it("keeps READY and delete confirmations in-page and sends only after explicit confirmation", async () => {
+    identity(); const completeDraft = { ...heroDraft, bindings: [{ variant_id: "v1", sha256: b }, { variant_id: "v2", sha256: a }] };
+    const fetchMock = fixtureFetch({ heroes: () => [heroReady, completeDraft], hero: (init) => {
+      const body = JSON.parse(String(init.body)) as { action: string; hero_version_id?: string };
+      return response({ product_key: "p-media", action: body.action, status: "applied", hero_version_id: body.hero_version_id ?? "hero-draft", mutation_id: `m-${body.action}`, replayed: false });
+    } }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("hero");
+    await screen.findByRole("heading", { name: "主图版本" });
+    fireEvent.click(screen.getByRole("button", { name: /Draft primavera/ }));
+    const promote = screen.getByRole("button", { name: "保存为可用主图" }); promote.focus(); fireEvent.click(promote);
+    expect(screen.getByRole("dialog", { name: "发布此草稿为 READY 可用版本？" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(promote).toHaveFocus();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    fireEvent.click(promote);
+    fireEvent.click(screen.getByRole("button", { name: "发布为 READY" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST")).toBe(true));
+    const promoteCall = fetchMock.mock.calls.find(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
+    expect(JSON.parse(String(promoteCall?.[1]?.body))).toEqual({ action: "promote", hero_version_id: "hero-draft" });
+    const removeDraft = screen.getByRole("button", { name: "删除草稿" }); fireEvent.click(removeDraft);
+    expect(screen.getByRole("dialog", { name: "删除草稿「Draft primavera」？" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    fireEvent.click(removeDraft);
+    fireEvent.click(within(screen.getByRole("dialog", { name: "删除草稿「Draft primavera」？" })).getByRole("button", { name: "删除草稿" }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST")).toHaveLength(2));
+    const deleteCall = fetchMock.mock.calls.filter(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST")[1];
+    expect(JSON.parse(String(deleteCall?.[1]?.body))).toEqual({ action: "delete_draft", hero_version_id: "hero-draft" });
+  });
+
+  it("moves detail images through the CAS action, preserving the exact source Revision and indices", async () => {
+    identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("detail");
+    expect(await screen.findByRole("heading", { name: "详情图" })).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "下移" })[0]!);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    const call = fetchMock.mock.calls.find(([input, init]) => readPath(String(input)).endsWith("/detail-media/actions") && init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "move", source_revision_id: "rev-7", source_revision_number: 7, variant_id: "v1", from_index: 0, to_index: 1 });
+    expect(new Headers(call?.[1]?.headers).get("Idempotency-Key")).toBeTruthy();
+    expect(await screen.findByText("已保存并重新读取当前媒体状态。")).toBeInTheDocument();
+  });
+
+  it("removes only the selected occurrence when detail media contains duplicate hashes", async () => {
+    identity(); const duplicatedWorkspace = { ...workspace, styles: [{ ...workspace.styles[0]!, variants: [{ ...workspace.styles[0]!.variants[0]!, detail_media: [{ sha256: a, filename: "first.webp" }, { sha256: b, filename: "middle.webp" }, { sha256: a, filename: "last-duplicate.webp" }] }, workspace.styles[0]!.variants[1]!] }] };
+    const fetchMock = fixtureFetch({ currentWorkspace: () => duplicatedWorkspace }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("detail");
+    expect(await screen.findByRole("heading", { name: "详情图" })).toBeInTheDocument();
+    const remove = screen.getAllByRole("button", { name: "移除" })[2]!; remove.focus(); fireEvent.click(remove);
+    const dialog = screen.getByRole("dialog", { name: "移除这张详情图绑定？" });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("第 3/3 个位置（last-duplicate.webp）");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(remove).toHaveFocus();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    fireEvent.click(remove);
+    fireEvent.click(screen.getByRole("button", { name: "移除绑定" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => readPath(String(input)).endsWith("/detail-media/actions") && init?.method === "POST")).toBe(true));
+    const call = fetchMock.mock.calls.find(([input, init]) => readPath(String(input)).endsWith("/detail-media/actions") && init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "set_ordered", source_revision_id: "rev-7", source_revision_number: 7, variant_id: "v1", sha256s: [a, b] });
+  });
+
+  it("requires explicit confirmation before applying one variant order to its style", async () => {
+    identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("detail");
+    await screen.findByRole("heading", { name: "详情图" });
+    const trigger = screen.getByRole("button", { name: "应用到全部启用中变体" }); trigger.focus(); fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "应用到同款式的全部活动变体？" })).toHaveTextContent("2 个启用中变体");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(trigger).toHaveFocus();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "应用图片顺序" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => readPath(String(url)).endsWith("/detail-media/actions") && init?.method === "POST")).toBe(true));
+    const call = fetchMock.mock.calls.find(([url, init]) => readPath(String(url)).endsWith("/detail-media/actions") && init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "apply_source_to_all", source_revision_id: "rev-7", source_revision_number: 7, source_variant_id: "v1" });
+  });
+
+  it("confirms READY-version archival separately from draft deletion", async () => {
+    identity(); const fetchMock = fixtureFetch({ hero: (init) => {
+      const body = JSON.parse(String(init.body)) as { action: string; hero_version_id?: string };
+      return response({ product_key: "p-media", action: body.action, status: "applied", hero_version_id: body.hero_version_id ?? "hero-ready", mutation_id: "m-archive", replayed: false });
+    } }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("hero");
+    await screen.findByRole("heading", { name: "主图版本" });
+    fireEvent.click(screen.getByRole("button", { name: "归档版本" }));
+    expect(screen.getByRole("dialog", { name: "归档版本「Ready invierno」？" })).toHaveTextContent("历史记录和素材");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "归档版本" }));
+    const dialog = screen.getByRole("dialog", { name: "归档版本「Ready invierno」？" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "归档版本" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST")).toBe(true));
+    const call = fetchMock.mock.calls.find(([url, init]) => readPath(String(url)).endsWith("/hero-versions/actions") && init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ action: "archive", hero_version_id: "hero-ready" });
+  });
+
+  it("keeps viewer mode read-only but still exposes usage counts and diagnostics", async () => {
+    identity("viewer-media", "VIEWER"); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("gallery");
+    expect(await screen.findByText(/只读查看/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "媒体诊断" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("上传图片")).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+  });
+});

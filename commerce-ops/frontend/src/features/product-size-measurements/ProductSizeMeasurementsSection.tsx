@@ -1,0 +1,259 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ApiError, apiRequest } from "../../shared/api/client";
+import { EmptyState, ErrorState, LoadingState } from "../../shared/components/States";
+import { isArchivedMeasurementRecord, parseSizeMeasurements, rebaseMeasurementRecords, validateMeasurementRecords,
+  parsePendingSizeMeasurementIntent, serializePendingSizeMeasurementIntent,
+  type MeasurementRecord, type MeasurementValue, type SizeMeasurementsData } from "./sizeMeasurementSchema";
+import "./productSizeMeasurements.css";
+
+export type ProductSizeMeasurementsSectionProps = {
+  productKey: string;
+  disabled?: boolean;
+  onRevisionChange?: (revision: string) => void;
+};
+
+const common = [
+  ["bust", "Pecho", "胸围"], ["waist", "Cintura", "腰围"], ["hip", "Cadera", "臀围"], ["shoulder", "Hombro", "肩宽"],
+  ["length", "Largo", "衣长"], ["sleeve_length", "Largo de manga", "袖长"], ["inseam", "Entrepierna", "内侧裤长"],
+  ["outseam", "Largo exterior", "外侧裤长"], ["chest", "Pecho", "胸宽"], ["neck", "Cuello", "领围"], ["armhole", "Sisa", "袖窿"],
+  ["thigh", "Muslo", "大腿围"], ["rise", "Tiro", "裤裆"], ["hem", "Bajo", "下摆"], ["width", "Ancho", "宽度"],
+];
+const typeLabels: Record<MeasurementRecord["measurement_type"], string> = { body: "人体围度", garment: "衣物成品尺寸", flat: "衣物平铺尺寸" };
+const newKey = () => `size-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+const actorKey = () => document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim() ?? "";
+const canWriteAsCurrentRole = () => {
+  const role = document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content.trim().toLowerCase();
+  return Boolean(actorKey()) && (role === "admin" || role === "publisher" || role === "editor");
+};
+const reasonOf = (error: unknown) => error instanceof ApiError ? error.reason ?? "" : "";
+const knownReasons = new Set(["required", "invalid_type", "invalid_records", "invalid_value", "out_of_range", "sku_not_active_for_product",
+  "revision_conflict", "revision_chain_mismatch", "size_measurements_conflict", "product_write_required", "maintenance_read_only",
+  "duplicate_idempotency_key", "duplicate_mutation_id", "change_reason"]);
+
+type Pending = { productKey: string; key: string; body: { expected_revision_id: string; records: MeasurementRecord[]; change_reason: string }; actor: string };
+const storageKeyFor = (productKey: string, actor: string) => `commerce-ops:size-measurements:pending:v1:${encodeURIComponent(productKey)}:${encodeURIComponent(actor)}`;
+function persistPending(request: Pending): boolean {
+  if (!request.productKey || !request.actor || !request.key || !request.body.expected_revision_id || !request.body.change_reason.trim()) return false;
+  try { window.sessionStorage.setItem(storageKeyFor(request.productKey, request.actor), serializePendingSizeMeasurementIntent(request)); return true; }
+  catch { return false; }
+}
+function clearPersistedPending(request: Pending) {
+  try { window.sessionStorage.removeItem(storageKeyFor(request.productKey, request.actor)); } catch { /* keep unknown durable intent */ }
+}
+
+export function ProductSizeMeasurementsSection({ productKey, disabled = false, onRevisionChange }: ProductSizeMeasurementsSectionProps) {
+  const context = `${productKey}\u001f${actorKey()}`;
+  const [data, setData] = useState<SizeMeasurementsData | null>(null);
+  const [drafts, setDrafts] = useState<MeasurementRecord[]>([]);
+  const [status, setStatus] = useState("");
+  const [loadError, setLoadError] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  const [reason, setReason] = useState("");
+  const [confirmation, setConfirmation] = useState<MeasurementRecord[] | null>(null);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const [conflicts, setConflicts] = useState(0);
+  const [invalidPendingIntent, setInvalidPendingIntent] = useState(false);
+  const [sessionActor, setSessionActor] = useState(actorKey);
+  const contextRef = useRef(context);
+  const actorRef = useRef(actorKey());
+  const draftsRef = useRef(drafts);
+  const baseRef = useRef<MeasurementRecord[]>([]);
+  const pendingRef = useRef<Pending | null>(pending);
+  const disabledRef = useRef(disabled);
+  const revisionCallbackRef = useRef(onRevisionChange);
+  useLayoutEffect(() => {
+    contextRef.current = context;
+    actorRef.current = actorKey();
+    draftsRef.current = drafts;
+    pendingRef.current = pending;
+    disabledRef.current = disabled;
+    revisionCallbackRef.current = onRevisionChange;
+  }, [context, disabled, drafts, onRevisionChange, pending]);
+
+  useEffect(() => {
+    contextRef.current = context;
+    actorRef.current = actorKey();
+    const controller = new AbortController();
+    const reset = window.setTimeout(() => {
+      setData(null); setDrafts([]); setConfirmation(null); setPending(null); pendingRef.current = null;
+      setBusy(false); setNeedsRefresh(false); setConflicts(0); setInvalidPendingIntent(false);
+      setLoading(true); setLoadError(false); setStatus(""); setReason(""); baseRef.current = [];
+      setSessionActor(actorKey());
+      const actor = actorKey();
+      if (productKey && actor) {
+        try {
+          const rawIntent = window.sessionStorage.getItem(storageKeyFor(productKey, actor));
+          if (rawIntent) {
+            const restored = parsePendingSizeMeasurementIntent(rawIntent, productKey, actor);
+            if (restored) {
+              setPending(restored); pendingRef.current = restored;
+              setDrafts(structuredClone(restored.body.records)); setReason(restored.body.change_reason);
+              setStatus("检测到上次保存结果未知；原请求已恢复并冻结输入，请使用同一请求重试。");
+            } else {
+              setInvalidPendingIntent(true);
+              setStatus("待恢复请求未通过商品、账号或内容校验，未发送。请重新读取并核对。");
+            }
+          }
+        } catch { setInvalidPendingIntent(true); setStatus("无法读取本页签中的待恢复请求，暂不允许新的保存请求。"); }
+      }
+      if (!productKey) { setLoading(false); setLoadError(true); }
+      if (productKey) {
+        const key = context;
+        void apiRequest(`/api/v1/products/${encodeURIComponent(productKey)}/size-measurements`, { signal: controller.signal })
+          .then((payload) => {
+            const parsed = parseSizeMeasurements(payload);
+            if (!parsed) throw new Error("返回的尺码测量数据无法识别。");
+            if (controller.signal.aborted || contextRef.current !== key) return;
+            if (actorRef.current !== actorKey()) { setStatus("操作账号已变化，请重新读取。"); setLoadError(true); return; }
+            setData(parsed);
+            const rawIntent = actor ? window.sessionStorage.getItem(storageKeyFor(productKey, actor)) : null;
+            const restored = rawIntent ? parsePendingSizeMeasurementIntent(rawIntent, productKey, actor) : null;
+            if (!restored) setDrafts(structuredClone(parsed.records));
+            baseRef.current = structuredClone(parsed.records);
+            if (!restored && !rawIntent) setStatus(parsed.records.length ? `已读取 ${parsed.records.length} 条记录。` : "尚无尺码测量记录。");
+            else if (restored) { setPending(restored); pendingRef.current = restored; setDrafts(structuredClone(restored.body.records)); setReason(restored.body.change_reason); }
+            setLoadError(false);
+          }).catch((error: unknown) => {
+            if (controller.signal.aborted || contextRef.current !== key) return;
+            if (actorRef.current !== actorKey()) { setStatus("操作账号已变化，请重新读取。"); setLoadError(true); return; }
+            setLoadError(true); setStatus(error instanceof Error ? error.message : "读取失败，请重试。");
+          }).finally(() => { if (!controller.signal.aborted && contextRef.current === key) setLoading(false); });
+      }
+    }, 0);
+    return () => { window.clearTimeout(reset); controller.abort(); };
+  }, [context, productKey, refresh]);
+
+  const activeOptions = useMemo(() => data?.sku_options.filter((item) => item.active) ?? [], [data]);
+  const hasWritePermission = canWriteAsCurrentRole();
+  const canEdit = !disabled && hasWritePermission && Boolean(sessionActor) && sessionActor === actorKey() && !invalidPendingIntent
+    && !loading && Boolean(data) && !busy && !pending;
+  const updateRecord = (recordKey: string, patch: Partial<MeasurementRecord>) => {
+    if (disabledRef.current || !actorRef.current || actorRef.current !== actorKey() || invalidPendingIntent) { setStatus("当前账号身份无法验证或待恢复请求异常，请重新读取后再编辑。"); return; }
+    setDrafts((items) => items.map((item) => item.record_key === recordKey ? { ...item, ...patch } : item));
+  };
+  const addRecord = () => {
+    if (disabledRef.current || !actorRef.current || actorRef.current !== actorKey() || invalidPendingIntent) { setStatus("当前账号身份无法验证或待恢复请求异常，请重新读取后再编辑。"); return; }
+    setDrafts((items) => [...items, { record_key: newKey(), sku_refs: [], size_label: "", measurement_type: "body", values: [{ dimension: "bust", label_es: "Pecho", unit: "cm", minimum: "", maximum: "" }] }]);
+  };
+  const loadLatest = async () => {
+    if (!data || pending || busy) return;
+    const key = contextRef.current, actor = actorKey();
+    setLoading(true);
+    try {
+      const parsed = parseSizeMeasurements(await apiRequest(`/api/v1/products/${encodeURIComponent(productKey)}/size-measurements`));
+      if (!parsed) throw new Error("返回的尺码测量数据无法识别。");
+      if (contextRef.current !== key || actorRef.current !== actor || actorKey() !== actor) return;
+      const outcome = rebaseMeasurementRecords(baseRef.current, draftsRef.current, parsed.records);
+      baseRef.current = structuredClone(parsed.records); setData(parsed); setDrafts(outcome.records); setConflicts(outcome.conflicts);
+      setNeedsRefresh(false); setConfirmation(null);
+      setStatus(outcome.conflicts ? `已获取最新版本并保留输入；${outcome.conflicts} 条记录有并发改动，确认保存将采用当前输入。` : "已获取最新版本，当前输入已合并并保留。请重新核对。");
+    } catch (error) { if (contextRef.current === key) setStatus(error instanceof Error ? error.message : "获取最新版本失败；输入仍保留。"); }
+    finally { if (contextRef.current === key) setLoading(false); }
+  };
+
+  const submit = async (request: Pending) => {
+    const requestContext = `${request.productKey}\u001f${request.actor}`;
+    const isCurrent = () => contextRef.current === requestContext && actorRef.current === request.actor && actorKey() === request.actor;
+    if (!request.actor || request.productKey !== productKey || !isCurrent()) {
+      if (isCurrent()) setStatus("当前账号身份无法验证，请重新读取后再操作。");
+      return;
+    }
+    if (disabledRef.current || !canWriteAsCurrentRole()) {
+      if (isCurrent()) setStatus("当前账号没有编辑商品的权限。");
+      return;
+    }
+    if (!persistPending(request)) { if (isCurrent()) setStatus("无法安全保存待处理请求，本次未发送。请检查本页签存储后重试。"); return; }
+    setBusy(true);
+    try {
+      const payload = await apiRequest(`/api/v1/products/${encodeURIComponent(productKey)}/size-measurements`, { method: "POST", body: request.body, idempotencyKey: request.key });
+      const resultData = payload && typeof payload === "object" && "data" in payload ? (payload as { data?: unknown }).data : payload;
+      const parsed = parseSizeMeasurements({ data: resultData && typeof resultData === "object"
+        ? { ...(resultData as Record<string, unknown>), sku_options: data?.sku_options } : null });
+      if (!parsed) throw new Error("保存结果无法确认，请刷新核对。");
+      clearPersistedPending(request);
+      if (!isCurrent()) return;
+      setData(parsed); baseRef.current = structuredClone(parsed.records); setDrafts(structuredClone(parsed.records)); setPending(null); pendingRef.current = null;
+      setConfirmation(null); setReason(""); setNeedsRefresh(false); setConflicts(0); setStatus("已保存。"); revisionCallbackRef.current?.(parsed.revision_id);
+      setInvalidPendingIntent(false);
+    } catch (error) {
+      if (!isCurrent()) return;
+      const reasonCode = reasonOf(error);
+      if (error instanceof ApiError && error.status && error.status >= 400 && error.status < 500 && knownReasons.has(reasonCode)) {
+        clearPersistedPending(request);
+        setPending(null); pendingRef.current = null;
+        setInvalidPendingIntent(false);
+        if (["revision_conflict", "revision_chain_mismatch", "size_measurements_conflict", "sku_not_active_for_product"].includes(reasonCode)) setNeedsRefresh(true);
+        setStatus(error.message || "保存失败，输入仍保留。");
+      } else {
+        setStatus("保存结果未知；表单已冻结。请使用原请求重试，避免重复写入。");
+      }
+    } finally { if (isCurrent()) setBusy(false); }
+  };
+
+  const confirm = () => {
+    if (pending) { if (!busy && !disabledRef.current) void submit(pending); return; }
+    if (disabledRef.current || !data || loading || busy || invalidPendingIntent || !canWriteAsCurrentRole()) return;
+    if (!actorKey() || actorRef.current !== actorKey()) { setStatus("当前账号身份无法验证，请重新读取后再编辑。"); return; }
+    if (needsRefresh) { setStatus("请先获取最新版本；当前输入已保留。"); return; }
+    const validation = validateMeasurementRecords(drafts, reason);
+    if (validation) { setStatus(validation); return; }
+    if (!confirmation) { setConfirmation(structuredClone(drafts)); setStatus(`请核对即将保存的 ${drafts.length} 条记录，然后确认或返回编辑。`); return; }
+    const request: Pending = { productKey, key: globalThis.crypto?.randomUUID?.() ?? newKey(), actor: actorKey(), body: {
+      expected_revision_id: data.revision_id, records: structuredClone(confirmation), change_reason: reason.trim(),
+    } };
+    if (!persistPending(request)) { setStatus("无法安全保存待处理请求，本次未发送。请检查本页签存储后重试。"); return; }
+    setPending(request); pendingRef.current = request; setConfirmation(null); void submit(request);
+  };
+
+  if (loading && !data) return <section className="size-measurements"><LoadingState>正在读取尺码与测量</LoadingState>{status && <p role="status">{status}</p>}</section>;
+  if (loadError && !data) return <section className="size-measurements"><ErrorState>{status || "尺码与测量读取失败；当前输入未被修改。"}</ErrorState><button type="button" onClick={() => setRefresh((value) => value + 1)}>重新读取</button></section>;
+  if (!data) return null;
+
+  return <section className="size-measurements" aria-label="尺码与测量">
+    <header className="size-measurements-heading"><div><h3>尺码与测量</h3><p>以商品版本 {data.revision_id} 为基准；测量值按原单位记录。</p></div>
+      <button type="button" onClick={() => void loadLatest()} disabled={disabled || loading || busy || Boolean(pending)}>获取最新版本</button></header>
+    {status && <p role="status" className="size-measurements-status">{status}</p>}
+    {conflicts > 0 && <p className="size-measurements-alert">并发修改 {conflicts} 条。当前输入已保留，保存前请核对。</p>}
+    {data.records.length === 0 && drafts.length === 0 ? <EmptyState>尚无尺码测量记录。可添加记录并关联当前活动 SKU。</EmptyState> : null}
+    <div className="size-measurements-records">
+      {drafts.map((record) => {
+        const historic = isArchivedMeasurementRecord(record, data.sku_options);
+        const editable = canEdit && !historic;
+        return <article className="size-measurements-record" key={record.record_key}>
+          <div className="size-measurements-record-heading"><h4>{record.size_label || "新尺码记录"}</h4>{historic && <span className="size-measurements-badge">历史 SKU，只读</span>}</div>
+          {record.source && <p className="size-measurements-source">来源证据：{Object.entries(record.source).map(([key, value]) => `${key}: ${String(value)}`).join(" · ")}</p>}
+          <label>关联活动 SKU（可多选）<select multiple value={record.sku_refs.filter((sku) => activeOptions.some((option) => option.internal_sku === sku))}
+            disabled={!editable} onChange={(event) => {
+              const selected = Array.from(event.currentTarget.selectedOptions).map((option) => option.value);
+              const preserveHistoric = record.sku_refs.filter((sku) => !activeOptions.some((item) => item.internal_sku === sku));
+              updateRecord(record.record_key, { sku_refs: [...preserveHistoric, ...selected] });
+            }}>{activeOptions.map((option) => <option key={option.internal_sku} value={option.internal_sku}>{option.internal_sku} · {option.style_name} · {option.variant_key}{option.dimensions ? ` · ${option.dimensions}` : ""}</option>)}</select></label>
+          {historic && <p className="size-measurements-hint">此记录含已归档或未知 SKU，保持只读。可复制后关联活动 SKU。</p>}
+          <div className="size-measurements-fields"><label>尺码名称<input maxLength={120} value={record.size_label} disabled={!editable} onChange={(event) => updateRecord(record.record_key, { size_label: event.target.value })} /></label>
+            <label>测量类型<select value={record.measurement_type} disabled={!editable} onChange={(event) => updateRecord(record.record_key, { measurement_type: event.target.value as MeasurementRecord["measurement_type"] })}>{Object.entries(typeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
+          <div className="size-measurements-values">{record.values.map((value, index) => <div className="size-measurements-value" key={`${record.record_key}-${index}`}>
+            <label>测量项<select value={common.some(([key]) => key === value.dimension) ? value.dimension : "__custom__"} disabled={!editable} onChange={(event) => {
+              const next = [...record.values]; const known = common.find(([key]) => key === event.target.value);
+              next[index] = { ...value, dimension: known ? String(known[0]) : "", label_es: known ? String(known[1]) : value.label_es }; updateRecord(record.record_key, { values: next });
+            }}><option value="">选择</option>{common.map(([key, es, zh]) => <option key={key} value={key}>{zh}（{es}）</option>)}<option value="__custom__">自定义/历史测量项（西语）</option></select></label>
+            {(value.dimension === "" || !common.some(([key]) => key === value.dimension)) ? <label>测量名称（西语）<input maxLength={120} value={value.label_es} disabled={!editable} onChange={(event) => { const next = [...record.values]; next[index] = { ...value, label_es: event.target.value, dimension: value.dimension || event.target.value.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 64) }; updateRecord(record.record_key, { values: next }); }} /></label> : <span>{value.label_es}（西语名称）</span>}
+            <label>单位<select value={value.unit} disabled={!editable} onChange={(event) => { const next = [...record.values]; next[index] = { ...value, unit: event.target.value }; updateRecord(record.record_key, { values: next }); }}><option value="cm">厘米 (cm)</option><option value="mm">毫米 (mm)</option><option value="in">英寸 (in)</option></select></label>
+            <label>最小值<input inputMode="decimal" value={value.minimum} disabled={!editable} onChange={(event) => { const next = [...record.values]; next[index] = { ...value, minimum: event.target.value }; updateRecord(record.record_key, { values: next }); }} /></label>
+            <label>最大值<input inputMode="decimal" value={value.maximum} disabled={!editable} onChange={(event) => { const next = [...record.values]; next[index] = { ...value, maximum: event.target.value }; updateRecord(record.record_key, { values: next }); }} /></label>
+            {editable && <button type="button" onClick={() => updateRecord(record.record_key, { values: record.values.filter((_, i) => i !== index) })}>移除此测量项</button>}
+          </div>)}{editable && <button type="button" onClick={() => updateRecord(record.record_key, { values: [...record.values, { dimension: "", label_es: "", unit: "cm", minimum: "", maximum: "" } as MeasurementValue] })}>添加测量项</button>}</div>
+          {editable && <button type="button" onClick={() => setDrafts((items) => items.filter((item) => item.record_key !== record.record_key))}>删除尺码记录</button>}
+          {canEdit && historic && <button type="button" onClick={() => setDrafts((items) => [...items, { ...structuredClone(record), record_key: newKey(), sku_refs: [] }])}>复制为新活动 SKU 记录</button>}
+        </article>;
+      })}
+    </div>
+    {!disabled && hasWritePermission && <div className="size-measurements-actions"><label>修改理由<input value={reason} maxLength={500} disabled={!canEdit || busy || Boolean(pending)} onChange={(event) => setReason(event.target.value)} /></label>
+      {!confirmation ? <button type="button" disabled={!canEdit || busy || Boolean(pending) || loading} onClick={addRecord}>添加尺码记录</button> : null}
+      <button type="button" disabled={disabled || loading || busy || (pending ? !sessionActor || sessionActor !== actorKey() : (!canEdit || needsRefresh))} onClick={confirm}>{pending ? "重试同一保存请求" : confirmation ? "确认保存" : "确认并保存"}</button>
+      {confirmation && !pending && <button type="button" disabled={busy} onClick={() => { setConfirmation(null); setStatus("已返回编辑；尚未保存。"); }}>返回编辑</button>}
+    </div>}
+  </section>;
+}

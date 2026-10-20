@@ -1,9 +1,23 @@
-import { Component, lazy, Suspense, type ReactNode } from "react";
-import { Link, Route, Routes, useLocation } from "react-router-dom";
+import { Component, lazy, Suspense, useState, type ReactNode } from "react";
+import { Link, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { EmptyState, ErrorState, LoadingState } from "../shared/components/States";
 
 const ChannelPlanResultPage = lazy(() => import("../features/channel-plans/ChannelPlanResultPage").then((module) => ({ default: module.ChannelPlanResultPage })));
+const ProductProfilePage = lazy(() => import("../features/product-profile/ProductProfilePage").then((module) => ({ default: module.ProductProfilePage })));
+const ProductSizeMeasurementsSection = lazy(() => import("../features/product-size-measurements/ProductSizeMeasurementsSection").then((module) => ({ default: module.ProductSizeMeasurementsSection })));
+const ProductsListPage = lazy(() => import("../features/products-list/ProductsListPage").then((module) => ({ default: module.ProductsListPage })));
 const PublishDraftPage = lazy(() => import("../features/publish-draft/PublishDraftPage").then((module) => ({ default: module.PublishDraftPage })));
+
+const ProductStructureCreateSection = lazy(() => import("../features/product-structure-create/ProductStructureCreateSection").then((module) => ({ default: module.ProductStructureCreateSection })));
+const ProductStructureManageSection = lazy(() => import("../features/product-structure-manage/ProductStructureManageSection").then((module) => ({ default: module.ProductStructureManageSection })));
+const ProductSizeConfigurationSection = lazy(() => import("../features/product-size-configuration/ProductSizeConfigurationSection").then((module) => ({ default: module.ProductSizeConfigurationSection })));
+const AdsAnalyticsPage = lazy(() => import("../features/ads-analytics/AdsAnalyticsPage").then((module) => ({ default: module.AdsAnalyticsPage })));
+
+const SalesPackagingPage = lazy(() => import("../features/sales-packaging/SalesPackagingPage").then((module) => ({ default: module.SalesPackagingPage })));
+
+const ProductMediaPage = lazy(() => import("../features/product-media/ProductMediaPage").then((module) => ({ default: module.ProductMediaPage })));
+
+const ProductInventoryPage = lazy(() => import("../features/product-inventory/ProductInventoryPage").then((module) => ({ default: module.ProductInventoryPage })));
 
 class RouteChunkErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
   state = { hasError: false };
@@ -38,14 +52,14 @@ function PreviewHome() {
       <header className="page-head">
         <span className="status status-preview">开发预览</span>
         <h1>React 前端工程基础</h1>
-        <p>计划结果页只读；草稿编辑器可保存草稿资料，但不会确认或发送渠道请求。</p>
+        <p>迁移中的功能预览；业务操作沿用服务端权限、确认和审计。请仅在隔离测试环境验收。</p>
       </header>
       <section className="card status-card" aria-labelledby="runtime-title">
         <h2 className="h-card" id="runtime-title">当前运行状态</h2>
         <dl className="runtime-list">
           <div><dt>页面来源</dt><dd>{window.location.pathname.startsWith("/preview/react") ? "FastAPI 同源工程预览" : "独立 Vite 开发入口"}</dd></div>
           <div><dt>构建标识</dt><dd>{build || "开发环境未提供"}</dd></div>
-          <div><dt>请求范围</dt><dd>计划结果页只读；草稿编辑器使用草稿读取、创建和保存接口</dd></div>
+          <div><dt>请求范围</dt><dd>已迁移页面调用现有业务接口；生产环境尚未切换</dd></div>
           <div><dt>服务端身份</dt><dd>{actor || "开发环境未提供"}</dd></div>
           <div><dt>角色</dt><dd>{role || "开发环境未提供"}</dd></div>
         </dl>
@@ -90,6 +104,38 @@ function NotFound() {
   );
 }
 
+function ProductProfileRoute() {
+  const { productKey = "" } = useParams();
+  const [revision, setRevision] = useState<string>();
+  return <ProductProfilePage key={productKey} productKey={productKey} externalRevision={revision} measurementsSlot={<ProductSizeMeasurementsSection productKey={productKey} onRevisionChange={setRevision} />} />;
+}
+
+function ProductMediaRoute({ view }: { view: "gallery" | "hero" | "detail" }) {
+  const { productKey = "" } = useParams();
+  return <ProductMediaPage key={`${productKey}:${view}`} productKey={productKey} view={view} />;
+}
+
+function ProductInventoryRoute() {
+  const { productKey = "" } = useParams();
+  return <ProductInventoryPage key={productKey} productKey={productKey} />;
+}
+
+function SalesPackagingRoute() {
+  const { productKey = "" } = useParams();
+  return <SalesPackagingPage key={productKey} productKey={productKey} />;
+}
+
+function ProductStructureRoute() {
+  const { productKey = "" } = useParams();
+  return <main className="shell main" id="main" tabIndex={-1}>
+    <Link to={`/products/${encodeURIComponent(productKey)}`}>返回商品资料</Link>
+    <h1>款式与变体</h1>
+    <ProductStructureManageSection key={`manage:${productKey}`} productKey={productKey} />
+    <ProductStructureCreateSection key={`create:${productKey}`} productKey={productKey} />
+    <ProductSizeConfigurationSection key={`sizes:${productKey}`} productKey={productKey} />
+  </main>;
+}
+
 export function App() {
   const location = useLocation();
   const params = new URLSearchParams(location.search);
@@ -109,6 +155,15 @@ export function App() {
           <Routes>
             <Route path="/" element={<PreviewHome />} />
             <Route path="/info" element={<PreviewInfo />} />
+            <Route path="/products" element={<ProductsListPage />} />
+            <Route path="/products/:productKey/styles" element={<ProductStructureRoute />} />
+            <Route path="/products/:productKey/sales-packaging" element={<SalesPackagingRoute />} />
+            <Route path="/products/:productKey/gallery" element={<ProductMediaRoute view="gallery" />} />
+            <Route path="/products/:productKey/hero" element={<ProductMediaRoute view="hero" />} />
+            <Route path="/products/:productKey/detail-media" element={<ProductMediaRoute view="detail" />} />
+            <Route path="/products/:productKey/inventory" element={<ProductInventoryRoute />} />
+            <Route path="/ads" element={<AdsAnalyticsPage />} />
+            <Route path="/products/:productKey" element={<ProductProfileRoute />} />
             <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
             <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
             <Route path="*" element={<NotFound />} />

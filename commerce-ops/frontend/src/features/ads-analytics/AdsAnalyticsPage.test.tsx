@@ -1,0 +1,133 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { AdsAnalyticsPage } from "./AdsAnalyticsPage";
+import type { AnalyticsQuery } from "./adsAnalyticsApi";
+import type { AnalyticsReport } from "./adsAnalyticsModel";
+
+const api = vi.hoisted(() => ({
+  fetchAdsAccounts: vi.fn(), fetchAnalytics: vi.fn(), enqueueAnalyticsRefresh: vi.fn(), exportAnalytics: vi.fn(),
+  exportLegacyCsv: vi.fn(), streamLegacySnapshot: vi.fn(), downloadSnapshot: vi.fn(),
+}));
+vi.mock("./adsAnalyticsApi", () => api);
+
+const daily = [
+  { date: "2026-10-01", metrics: { spend: 10, revenue: 20, impressions: 100, clicks: 10, units: 1, conversions: 1, ctr: 10, cvr: 10, roas: 2 } },
+  { date: "2026-10-02", metrics: { spend: 20, revenue: 80, impressions: 200, clicks: 20, units: 2, conversions: 4, ctr: 10, cvr: 20, roas: 4 } },
+  { date: "2026-10-03", metrics: { spend: 30, revenue: 180, impressions: 300, clicks: 30, units: 3, conversions: 9, ctr: 10, cvr: 30, roas: 6 } },
+];
+
+function reportFor(query: AnalyticsQuery): AnalyticsReport {
+  const common = { account_key: query.accountKey, version: query.version ?? 4, latest_version: 5, observed_at: "2026-10-03T00:00:00Z", time_zone: "America/Santiago", currency_id: "CLP", status: "ready", daily, coverage: { expected_days: 3, available_days: 3 }, sync: { run_id: null, status: null }, changes: [{ date: "2026-10-03", entity_key: "campaign:c1", metric: "spend", before: 20, after: 30 }] };
+  if (query.scopeKey === "store") return { ...common, scope: { key: "store", level: "store", name: "Store" }, breadcrumbs: [{ key: "store", level: "store", name: "Store" }], rows: [{ key: "campaign:c1", level: "campaign", id: "c1", name: "Campaign One", status: "active", thumbnail: null, metrics: { spend: 60, revenue: 280, impressions: 600, clicks: 60, units: 6, roas: 4.66 } }] };
+  if (query.scopeKey === "campaign:c1") return { ...common, scope: { key: "campaign:c1", level: "campaign", id: "c1", name: "Campaign One" }, breadcrumbs: [{ key: "store", level: "store", name: "Store" }, { key: "campaign:c1", level: "campaign", id: "c1", name: "Campaign One" }], rows: query.view === "groups" ? [{ key: "group:g1", level: "group", id: "g1", name: "Group A", status: "active", thumbnail: "https://img.example/group.jpg", metrics: { spend: 30, share: 10 } }] : [{ key: "item:i1", level: "item", id: "i1", name: "Item One", status: "active", thumbnail: "https://img.example/item.jpg", metrics: { spend: 30 } }] };
+  if (query.scopeKey === "group:g1") return { ...common, scope: { key: "group:g1", level: "group", id: "g1", name: "Group A", thumbnail: "https://img.example/group.jpg" }, breadcrumbs: [{ key: "store", level: "store", name: "Store" }, { key: "campaign:c1", level: "campaign", id: "c1", name: "Campaign One" }, { key: "group:g1", level: "group", id: "g1", name: "Group A" }], rows: [{ key: "item:i1", level: "item", id: "i1", name: "Item One", status: "active", thumbnail: "https://img.example/item.jpg", metrics: { spend: 30 } }] };
+  return { ...common, scope: { key: "item:i1", level: "item", id: "i1", name: "Item One", thumbnail: "https://img.example/item.jpg" }, breadcrumbs: [{ key: "store", level: "store", name: "Store" }, { key: "campaign:c1", level: "campaign", id: "c1", name: "Campaign One" }, { key: "group:g1", level: "group", id: "g1", name: "Group A" }, { key: "item:i1", level: "item", id: "i1", name: "Item One" }], rows: [] };
+}
+
+function setupUrl(extra = "") {
+  window.history.replaceState(null, "", `/?account_key=ml-one&date_from=2026-10-01&date_to=2026-10-03&scope_key=store&version=4&view=groups&range=3&smooth=1&metrics=spend%2Croas${extra}`);
+}
+
+describe("AdsAnalyticsPage", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    localStorage.clear();
+    setupUrl();
+    api.fetchAdsAccounts.mockResolvedValue([{ channel_account_key: "ml-one", display_name: "Tienda Uno" }, { channel_account_key: "ml-two", display_name: "Tienda Dos" }]);
+    api.fetchAnalytics.mockImplementation(async (query: AnalyticsQuery) => reportFor(query));
+    api.enqueueAnalyticsRefresh.mockResolvedValue({ run_id: "refresh-1", status: "QUEUED" });
+    api.exportAnalytics.mockResolvedValue(undefined);
+    api.exportLegacyCsv.mockResolvedValue(undefined);
+  });
+  afterEach(() => cleanup());
+
+  it("keeps the requested dataset version fixed until the user explicitly applies the new version", async () => {
+    render(<AdsAnalyticsPage />);
+    expect(await screen.findByRole("heading", { name: "店铺广告表现" })).toBeTruthy();
+    expect(api.fetchAnalytics).toHaveBeenCalledWith(expect.objectContaining({ accountKey: "ml-one", scopeKey: "store", version: 4 }), expect.any(AbortSignal));
+    expect(screen.getByText(/当前分析固定在版本 4/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更新当前视图" }));
+    await waitFor(() => expect(api.fetchAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ version: 5 }), expect.any(AbortSignal)));
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("version")).toBe("5"));
+  });
+
+  it("supports store, campaign, group, and item navigation while retaining the same selected version", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.click(screen.getByRole("button", { name: "Campaign One" }));
+    await screen.findByRole("button", { name: "Group A" });
+    expect(api.fetchAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ scopeKey: "campaign:c1", version: 4 }), expect.any(AbortSignal));
+    fireEvent.click(screen.getByRole("button", { name: "Group A" }));
+    await screen.findByRole("button", { name: "Item One" });
+    fireEvent.click(screen.getByRole("button", { name: "Item One" }));
+    await screen.findByText("每日数据");
+    expect(api.fetchAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ scopeKey: "item:i1", version: 4 }), expect.any(AbortSignal));
+    expect(screen.getByRole("button", { name: "放大商品图片" })).toBeTruthy();
+  });
+
+  it("restores a deep-linked campaign view, date range, metrics, and smoothing selection", async () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("scope_key", "campaign:c1");
+    url.searchParams.set("view", "items");
+    url.searchParams.set("smooth", "3");
+    url.searchParams.set("metrics", "spend,roas");
+    window.history.replaceState(null, "", url);
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "Campaign One" });
+    expect(api.fetchAnalytics).toHaveBeenCalledWith(expect.objectContaining({ scopeKey: "campaign:c1", view: "items", version: 4, dateFrom: "2026-10-01", dateTo: "2026-10-03" }), expect.any(AbortSignal));
+    expect((screen.getByLabelText("平滑") as HTMLSelectElement).value).toBe("3");
+  });
+
+  it("searches and paginates the currently loaded rows without changing the remote query", async () => {
+    const many = reportFor({ accountKey: "ml-one", dateFrom: "2026-10-01", dateTo: "2026-10-03", scopeKey: "store", view: "groups", version: 4 });
+    many.rows = Array.from({ length: 22 }, (_, index) => ({ key: `campaign:c${index + 1}`, level: "campaign", id: `c${index + 1}`, name: `Campaign ${String(index + 1).padStart(2, "0")}`, status: "active", metrics: { spend: index + 1 } }));
+    api.fetchAnalytics.mockResolvedValue(many);
+    render(<AdsAnalyticsPage />);
+    expect(await screen.findByRole("button", { name: "Campaign 22" })).toBeTruthy();
+    expect(screen.getByText(/22 个对象 · 第 1\/2 页/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(screen.getByText(/22 个对象 · 第 2\/2 页/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Campaign 02" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索" }), { target: { value: "Campaign 22" } });
+    expect(screen.getByText(/1 个对象 · 第 1\/1 页/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Campaign 22" })).toBeTruthy();
+    expect(api.fetchAnalytics).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps refresh a local queue action and does not replace the displayed version", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.click(screen.getByRole("button", { name: /刷新数据/ }));
+    await waitFor(() => expect(api.enqueueAnalyticsRefresh).toHaveBeenCalledWith({ accountKey: "ml-one", dateFrom: "2026-10-01", dateTo: "2026-10-03" }));
+    expect(new URLSearchParams(window.location.search).get("version")).toBe("4");
+    expect(document.querySelector(".ads-version-chip")?.textContent).toContain("4");
+  });
+
+  it("exports the pinned current-analysis view and offers a separate original snapshot export", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.click(screen.getByText("导出与同步"));
+    fireEvent.click(screen.getByRole("button", { name: "当前分析 CSV" }));
+    await waitFor(() => expect(api.exportAnalytics).toHaveBeenCalledWith(expect.objectContaining({ version: 4, kind: "table", format: "csv", scopeKey: "store" })));
+    expect(screen.getByRole("button", { name: "原始完整 JSON" })).toBeTruthy();
+  });
+
+  it("clears the old account report before loading another authorized account", async () => {
+    render(<AdsAnalyticsPage />);
+    expect(await screen.findByRole("heading", { name: "店铺广告表现" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("店铺"), { target: { value: "ml-two" } });
+    await waitFor(() => expect(api.fetchAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ accountKey: "ml-two", scopeKey: "store", version: null }), expect.any(AbortSignal)));
+    expect(document.querySelector(".ads-scope-copy")?.textContent).toContain("Tienda Dos");
+  });
+
+  it("shows sync facts and closes the revision panel without changing the selected version", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.click(screen.getByRole("button", { name: "数据与同步" }));
+    expect(screen.getByRole("dialog", { name: "数据与同步" })).toBeTruthy();
+    expect(screen.getByText(/每 12 小时复核最近 7 个完整站点日/)).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("dialog", { name: "数据与同步" })).getByRole("button", { name: "关闭" }));
+    expect(new URLSearchParams(window.location.search).get("version")).toBe("4");
+  });
+});

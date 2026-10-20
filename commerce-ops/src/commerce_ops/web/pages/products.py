@@ -67,6 +67,7 @@ GALLERY_MEDIA_PATH = "/api/v1/products/{product_key}/gallery/{sha256}"
 #: 公开投影…]}}``：``product_key`` / ``name``（es-CL 正式名）/ ``revision_id`` /
 #: ``status`` / 计数 / ``thumbnail_sha256``；空库返回 ``items: []``。
 CATALOG_PATH: Final[str] = "/api/v1/products/catalog"
+PRODUCT_DETAIL_JSON_PATH: Final[str] = "/api/v1/products/{product_key}/detail"
 
 #: 商品状态 token → 中文标签（``active`` 统一为「启用中」；未知 token 明确标注未知
 #: 状态并保留原文，不伪造翻译、不静默吞掉）。
@@ -417,6 +418,23 @@ def _catalog_json(request: Request, *, query: CatalogQueryProtocol) -> dict[str,
     return {"data": public}
 
 
+def _product_detail_json(request: Request, product_key: str, *, query: CatalogQueryProtocol) -> dict[str, Any]:
+    """商品资料页的最小安全身份投影；来源备注、测量与结构有独立读取合同。"""
+    context = web_execution_context(request)
+    detail = query.get_product(product_key, context)
+    public = detail.to_public()  # type: ignore[attr-defined]
+    management = getattr(request.app.state, "product_management", None)
+    target_reader = getattr(management, "merged_target", None)
+    merged_target = target_reader(product_key, context) if callable(target_reader) else None
+    # Keep this allowlist explicit. The Application DTO also exposes source_description,
+    # measurements and styles, which belong to separately scoped profile sections.
+    return {"data": {**{key: public[key] for key in (
+        "product_key", "name", "product_type_key", "status", "revision_id",
+        "revision_number", "style_count", "variant_count", "active_variant_count",
+        "thumbnail_sha256", "thumbnail_hero_version_name",
+    )}, "merged_target": merged_target}}
+
+
 def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
     """构造商品库页面 router（列表 + 落地页 + 全局目录 JSON）。
 
@@ -430,6 +448,11 @@ def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
     def catalog_list(request: Request):
         """全部活动商品的只读 JSON 列表（渠道新建计划选品来源）。"""
         return _catalog_json(request, query=query)
+
+    @router.get(PRODUCT_DETAIL_JSON_PATH, include_in_schema=False)
+    def product_detail_json(request: Request, product_key: str):
+        """React 商品资料页只读身份投影；继续使用同一 Application READ 查询。"""
+        return _product_detail_json(request, product_key, query=query)
 
     @router.get("/products", include_in_schema=False)
     def products_list(request: Request):

@@ -28,8 +28,8 @@ describe("development preview shell", () => {
     renderApp();
     expect(screen.getByRole("heading", { name: "React 前端工程基础" })).toBeInTheDocument();
     expect(screen.getByText("开发预览", { selector: "span" })).toBeInTheDocument();
-    expect(screen.getByText("计划结果页只读；草稿编辑器使用草稿读取、创建和保存接口")).toBeInTheDocument();
-    expect(screen.getByText("计划结果页只读；草稿编辑器可保存草稿资料，但不会确认或发送渠道请求。")).toBeInTheDocument();
+    expect(screen.getByText("已迁移页面调用现有业务接口；生产环境尚未切换")).toBeInTheDocument();
+    expect(screen.getByText("迁移中的功能预览；业务操作沿用服务端权限、确认和审计。请仅在隔离测试环境验收。")).toBeInTheDocument();
     expect(screen.getByText("preview-user")).toBeInTheDocument();
     expect(screen.getByText("Admin")).toBeInTheDocument();
     expect(screen.getByText("build-123")).toBeInTheDocument();
@@ -37,7 +37,7 @@ describe("development preview shell", () => {
   });
 
   it("does not turn an unknown route into a pretend business page", () => {
-    renderApp("/products");
+    renderApp("/not-a-real-module");
     expect(screen.getByRole("heading", { name: "开发预览路由不存在" })).toBeInTheDocument();
   });
 

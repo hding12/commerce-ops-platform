@@ -1,0 +1,75 @@
+.sales-packaging-page { max-width: 1180px; margin: 0 auto; padding: 28px 24px 44px; color: var(--ink, #1f2430); }
+.sales-packaging-header, .sales-packaging-list-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
+.sales-packaging-header h1 { margin: 2px 0 8px; font-size: 1.7rem; letter-spacing: -.02em; }
+.sales-packaging-header p { max-width: 700px; margin: 0; color: var(--muted, #6b6f76); }
+.sales-packaging-kicker, .sales-packaging-eyebrow { margin: 0 0 4px !important; color: var(--primary, #0f766e) !important; font-size: .82rem; font-weight: 700; letter-spacing: .04em; }
+.sales-packaging-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(330px, .82fr); gap: 20px; align-items: start; margin-top: 24px; }
+.sales-packaging-list-panel, .sales-packaging-editor { min-width: 0; padding: 20px; background: var(--surface, #fff); border: 1px solid var(--border, #e3e0d6); border-radius: 12px; }
+.sales-packaging-list-head { align-items: center; margin-bottom: 16px; }
+.sales-packaging-list-head h2, .sales-packaging-editor h2 { margin: 0; font-size: 1.18rem; }
+.sales-packaging-list-head h2 span { margin-left: 4px; color: var(--muted, #6b6f76); font-size: .9rem; font-weight: 500; }
+.sales-packaging-actions, .sales-packaging-editor footer { display: flex; flex-wrap: wrap; gap: 8px; }
+.sales-packaging-page button { min-height: 38px; padding: 7px 12px; border: 1px solid var(--border, #e3e0d6); border-radius: 8px; font: inherit; cursor: pointer; }
+.sales-packaging-primary { color: #fff; background: var(--primary, #0f766e); border-color: var(--primary, #0f766e) !important; }
+.sales-packaging-secondary { color: var(--ink, #1f2430); background: #fff; }
+.sales-packaging-page button:disabled { opacity: .55; cursor: not-allowed; }
+.sales-packaging-cards { display: grid; gap: 12px; }
+.sales-packaging-card { min-width: 0; padding: 15px; border: 1px solid var(--border, #e3e0d6); border-radius: 10px; background: #fff; }
+.sales-packaging-card.is-inactive { background: #f7f6f2; }
+.sales-packaging-card-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
+.sales-packaging-kind { color: var(--primary, #0f766e); font-size: .78rem; font-weight: 700; }
+.sales-packaging-card h3 { margin: 2px 0 6px; font-size: 1.02rem; overflow-wrap: anywhere; }
+.sales-packaging-state { flex: none; padding: 3px 9px; border-radius: 999px; color: var(--muted, #6b6f76); background: #f2f1ec; font-size: .8rem; }
+.sales-packaging-state.is-active { color: #116b52; background: #e3f4ea; }
+.sales-packaging-card-copy, .sales-packaging-note, .sales-packaging-publish p { margin: 7px 0; color: var(--muted, #6b6f76); font-size: .9rem; overflow-wrap: anywhere; }
+.sales-packaging-components { margin: 10px 0; padding: 0 0 0 20px; }
+.sales-packaging-components li { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
+.sales-packaging-readiness, .sales-packaging-alert, .sales-packaging-confirm { padding: 10px 12px; border: 1px solid #ead3aa; border-radius: 8px; color: #8b5316; background: #faeed6; }
+.sales-packaging-readiness { margin: 10px 0; font-size: .88rem; }
+.sales-packaging-readiness.is-ready { border-color: #b9dbc8; color: #116b52; background: #e3f4ea; }
+.sales-packaging-publish { margin: 12px 0; padding: 10px 12px; border-left: 3px solid var(--primary, #0f766e); background: #f7f8f5; font-size: .86rem; }
+.sales-packaging-publish > strong { display: block; margin-bottom: 5px; }
+.sales-packaging-publish ul { margin: 0; padding-left: 18px; }
+.sales-packaging-publish li { margin: 5px 0; overflow-wrap: anywhere; }
+.sales-packaging-publish ul ul { padding-left: 18px; color: var(--muted, #6b6f76); }
+.sales-packaging-publish a { margin-left: 8px; color: var(--primary, #0f766e); }
+.sales-packaging-publish .is-unpublished { color: #6b6f76; }
+.sales-packaging-publish .is-unknown, .sales-packaging-stale { color: #8b5316; }
+.sales-packaging-card footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border, #e3e0d6); }
+.sales-packaging-empty { padding: 20px; color: var(--muted, #6b6f76); border: 1px dashed var(--border, #e3e0d6); border-radius: 9px; text-align: center; }
+.sales-packaging-editor { border-top: 3px solid var(--primary, #0f766e); }
+.sales-packaging-editor > header > p:last-child { margin: 8px 0 16px; color: var(--muted, #6b6f76); font-size: .9rem; }
+.sales-packaging-field { display: grid; gap: 6px; margin: 14px 0; }
+.sales-packaging-field > span, .sales-packaging-editor legend { font-weight: 650; }
+.sales-packaging-field input, .sales-packaging-field select, .sales-packaging-components input[type=number] { width: 100%; min-height: 40px; padding: 7px 9px; border: 1px solid var(--border, #e3e0d6); border-radius: 7px; background: #fff; font: inherit; }
+.sales-packaging-skus, .sales-packaging-components, .sales-packaging-gallery fieldset { min-width: 0; margin: 14px 0; padding: 12px; border: 1px solid var(--border, #e3e0d6); border-radius: 8px; }
+.sales-packaging-skus > p, .sales-packaging-components > p, .sales-packaging-media > div > p:last-child { color: var(--muted, #6b6f76); font-size: .86rem; }
+.sales-packaging-skus label { display: flex; gap: 9px; align-items: flex-start; padding: 8px 2px; border-top: 1px solid #eeece6; }
+.sales-packaging-skus label span { display: grid; min-width: 0; }
+.sales-packaging-skus small { color: var(--muted, #6b6f76); }
+.sales-packaging-components label { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(74px, 100px); gap: 8px; align-items: center; padding: 7px 0; border-top: 1px solid #eeece6; font-size: .86rem; }
+.sales-packaging-media { margin: 16px 0; padding-top: 12px; border-top: 1px solid var(--border, #e3e0d6); }
+.sales-packaging-media h3, .sales-packaging-preview h3 { margin: 2px 0; font-size: 1rem; }
+.sales-packaging-upload { display: inline-flex; position: relative; align-items: center; min-height: 38px; margin: 8px 0; padding: 6px 11px; border: 1px solid var(--border, #e3e0d6); border-radius: 8px; background: #fff; cursor: pointer; }
+.sales-packaging-upload input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.sales-packaging-gallery { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.sales-packaging-gallery fieldset { margin: 6px 0; max-height: 260px; overflow: auto; }
+.sales-packaging-gallery label { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; font-size: .84rem; overflow-wrap: anywhere; }
+.sales-packaging-preview { margin: 16px 0; padding: 12px; border-radius: 8px; background: #f7f6f2; }
+.sales-packaging-preview ul { margin: 8px 0; padding-left: 18px; }
+.sales-packaging-preview li { padding: 2px 0; }
+.sales-packaging-alert { margin: 16px 0; }
+.sales-packaging-alert p { margin: 5px 0; }
+.sales-packaging-alert.is-error, .sales-packaging-error { color: #8b2626; border-color: #efc3c3; background: #f9e2e2; }
+.sales-packaging-alert label { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.sales-packaging-status { color: var(--muted, #6b6f76); }
+.sales-packaging-error { padding: 10px; border-radius: 8px; }
+.sales-packaging-confirm { font-size: .9rem; }
+.sales-packaging-footnote { margin-top: 18px; color: var(--muted, #6b6f76); font-size: .83rem; }
+.sales-packaging-footnote code { overflow-wrap: anywhere; }
+@media (max-width: 900px) { .sales-packaging-layout { grid-template-columns: 1fr; } }
+@media (max-width: 620px) { .sales-packaging-page { padding: 20px 14px 32px; } .sales-packaging-header, .sales-packaging-list-head { flex-direction: column; align-items: stretch; } .sales-packaging-actions > button { flex: 1; } .sales-packaging-gallery { grid-template-columns: 1fr; } }
+.sales-packaging-stepper { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0; margin: 14px 0; list-style: none; }
+.sales-packaging-stepper li { padding: 7px; border: 1px solid var(--border, #e3e0d6); border-radius: 7px; color: var(--muted, #6b6f76); font-size: .78rem; text-align: center; }
+.sales-packaging-stepper li[aria-current=step] { color: var(--primary, #0f766e); border-color: var(--primary, #0f766e); background: #d9efea; font-weight: 700; }
+.sales-packaging-retained { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; padding: 8px; border: 1px solid #ead3aa; border-radius: 7px; color: #8b5316; background: #faeed6; font-size: .85rem; }

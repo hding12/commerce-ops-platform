@@ -8,6 +8,7 @@ import { PublishCopySection } from "../publish-copy/PublishCopySection";
 import { PublishCategorySection } from "../publish-category/PublishCategorySection";
 import { PublishAiSection } from "../publish-ai/PublishAiSection";
 import { PublishAttributesSection } from "../publish-attributes/PublishAttributesSection";
+import { PublishSubmitSection } from "../publish-submit/PublishSubmitSection";
 import type { PublishDraftSnapshot } from "./draftSchema";
 import { loadProductWorkspace, loadPublishAccounts, skuLabelText, skuOptionsOf, type ProductWorkspace, type PublishAccount, type SkuOption } from "./publishTarget";
 
@@ -79,6 +80,7 @@ export function PublishDraftPage() {
   const [legacyLeaving, setLegacyLeaving] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [copyBusy, setCopyBusy] = useState(false);
+  const [submitBusy, setSubmitBusy] = useState(false);
   const [reconcileFeedback, setReconcileFeedback] = useState("");
 
   useEffect(() => {
@@ -141,7 +143,7 @@ export function PublishDraftPage() {
   const metaCanWrite = ["admin", "publisher", "editor"].includes(role.toLowerCase());
   const canEdit = hook.draft ? hook.canEdit && metaCanWrite : metaCanWrite;
   const readOnly = !canEdit || ownerReadOnly || linked;
-  const currentStep = displayedStep ?? Math.max(1, Math.min(4, Number.isInteger(snapshot?.step) ? Number(snapshot?.step) : 1));
+  const currentStep = linked ? 4 : displayedStep ?? Math.max(1, Math.min(4, Number.isInteger(snapshot?.step) ? Number(snapshot?.step) : 1));
   const accountsEnabled = accounts.filter((account) => account.status === "enabled");
   const accountInfo = accounts.find((account) => account.channel_account_key === (snapshot?.accountKey || selectedAccount));
   const targetLoading = !target.draftId && Boolean(target.productKey) && !workspace && !targetError;
@@ -152,11 +154,11 @@ export function PublishDraftPage() {
   const error = targetError || accountTargetError || accountLoadError || hook.error || "";
 
   useEffect(() => {
-    if (!hook.hasUnsavedChanges) return;
+    if (!hook.hasUnsavedChanges && !submitBusy) return;
     const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
     window.addEventListener("beforeunload", beforeUnload);
     return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [hook.hasUnsavedChanges]);
+  }, [hook.hasUnsavedChanges, submitBusy]);
 
   useEffect(() => {
     if (!draftId || target.draftId === draftId) return;
@@ -167,7 +169,7 @@ export function PublishDraftPage() {
   }, [draftId, location.pathname, location.search, navigate, target.draftId]);
 
   const persist = async (nextSnapshot?: PublishDraftSnapshot) => {
-    if (hook.pendingOperation?.status === "ambiguous" || !snapshot) return null;
+    if (submitBusy || hook.pendingOperation?.status === "ambiguous" || !snapshot) return null;
     try {
       if (draftId) return await hook.saveDraft(nextSnapshot);
       else {
@@ -180,8 +182,20 @@ export function PublishDraftPage() {
     }
   };
 
+  const persistSubmitIntent = async (nextSnapshot: PublishDraftSnapshot): Promise<{ version: number }> => {
+    const saved = await hook.saveDraft(nextSnapshot);
+    if (!saved) throw new Error(hook.error || "草稿内容未能确认保存；已停止发布计划写入。请先核对草稿状态。");
+    return { version: saved.version };
+  };
+
+  const handleSubmitLinked = (linkedPlanId: string) => {
+    if (!draftId || !linkedPlanId) return;
+    setDisplayedStep(4);
+    void hook.loadDraft(draftId);
+  };
+
   const moveStep = async (step: number) => {
-    if (readOnly || hook.saving || !snapshot || !draftId) return;
+    if (readOnly || hook.saving || submitBusy || !snapshot || !draftId) return;
     setDisplayedStep(currentStep);
     const saved = await persist({ ...snapshot, step });
     if (!saved) return;
@@ -213,7 +227,7 @@ export function PublishDraftPage() {
   };
 
   const leaveToLegacy = async () => {
-    if (legacyLeaving || hook.pendingOperation || (!draftId && !workspace)) return;
+    if (legacyLeaving || submitBusy || hook.pendingOperation || (!draftId && !workspace)) return;
     setLegacyLeaving(true);
     let savedDraft = hook.draft;
     if (hook.hasUnsavedChanges || !draftId) {
@@ -233,6 +247,7 @@ export function PublishDraftPage() {
   };
 
   const returnHome = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (submitBusy) { event.preventDefault(); return; }
     if (!hook.hasUnsavedChanges) return;
     event.preventDefault();
     if (window.confirm("草稿有未保存更改，确定离开并丢弃本次更改吗？")) navigate("/");
@@ -247,7 +262,7 @@ export function PublishDraftPage() {
       <header className="draft-page-head">
         <p className="plan-eyebrow">渠道 · Listing Plan</p>
         <h1>{linked ? "已关联计划草稿" : "发布计划草稿"}</h1>
-        <p>此页用于恢复和整理已有草稿。保存只写入本地草稿资料，不会确认或发布到渠道。</p>
+        <p>依次核对商品、内容与售价，最后准备渠道图片并明确确认发布。保存草稿不会触发渠道发布。</p>
       </header>
 
       {hook.loading && <section className="card" role="status">正在读取草稿与身份…</section>}
@@ -256,8 +271,8 @@ export function PublishDraftPage() {
       {hook.pendingOperation?.status === "ambiguous" && <section className="draft-alert draft-alert-warning" role="alert">
         <strong>草稿写入结果待核对</strong><span>{hook.pendingOperation.message}</span>
         <div className="draft-action-row">
-          {hook.pendingOperation.kind === "save" && draftId && <button type="button" disabled={hook.saving} onClick={() => void reconcilePending()}>只读核对结果</button>}
-          <button type="button" disabled={hook.saving} onClick={() => void retryPending()}>使用原请求恢复</button>
+          {hook.pendingOperation.kind === "save" && draftId && <button type="button" disabled={hook.saving || submitBusy} onClick={() => void reconcilePending()}>只读核对结果</button>}
+          <button type="button" disabled={hook.saving || submitBusy} onClick={() => void retryPending()}>使用原请求恢复</button>
         </div>
       </section>}
       {reconcileFeedback && <p className="plan-muted" role="status" aria-live="polite">{reconcileFeedback}</p>}
@@ -271,8 +286,8 @@ export function PublishDraftPage() {
       {!target.draftId && !target.productKey && <section className="draft-alert draft-alert-warning" role="alert"><strong>新建草稿需要指定商品</strong><span>请从商品详情或旧版计划页选择商品后进入此页面。未指定商品时不会建立草稿。</span></section>}
       {(linked || ownerReadOnly) && <section className="draft-alert draft-alert-warning" role="status">
         <strong>{linked ? "草稿已关联到计划" : "此草稿由其他用户创建"}</strong>
-        <span>{linked ? "此页面保持只读；返回旧版计划页查看关联记录。" : "你可以查看保存的快照，写入仍由服务端权限控制。"}</span>
-        <div><button type="button" disabled={legacyLeaving || !draftId} onClick={() => void leaveToLegacy()}>{linked ? "打开旧版关联计划" : "在旧版计划页查看"}</button></div>
+        <span>{linked ? "草稿内容保持只读；可在下方准备图片、确认提交或查看发布进度。" : "你可以查看保存的快照，写入仍由服务端权限控制。"}</span>
+        <div><button type="button" disabled={legacyLeaving || submitBusy || !draftId} onClick={() => void leaveToLegacy()}>{linked ? "打开旧版关联计划" : "在旧版计划页查看"}</button></div>
       </section>}
 
       {!targetError && (!hook.error || Boolean(hook.draft)) && !hook.loading && snapshot && (target.draftId ? Boolean(hook.draft) : Boolean(workspace)) && <>
@@ -280,7 +295,7 @@ export function PublishDraftPage() {
           {stepLabels.map((label, index) => {
             const step = index + 1;
             return <button type="button" key={step} className={currentStep === step ? "draft-step draft-step-active" : "draft-step"}
-              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || aiBusy || copyBusy || hook.saving || !draftId}
+              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || aiBusy || copyBusy || submitBusy || hook.saving || !draftId}
               onClick={() => void moveStep(step)}><span>{step}</span>{label}</button>;
           })}
         </nav>
@@ -313,15 +328,21 @@ export function PublishDraftPage() {
         {currentStep === 4 && <section className="card draft-panel" aria-labelledby="draft-review-title">
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 4 步 / 4</p><h2 id="draft-review-title">草稿摘要与后续处理</h2></div></div>
           <dl className="plan-meta-grid"><div><dt>标题</dt><dd>{token(snapshot.title) || "尚未填写"}</dd></div><div><dt>已选 SKU / 销售项</dt><dd>{selected.length}</dd></div><div><dt>来源 Revision</dt><dd>{token(snapshot.revisionId) || "未记录"}</dd></div><div><dt>渠道账号</dt><dd>{token(snapshot.accountKey) || selectedAccount || "未选择"}</dd></div></dl>
-          {!linked && !ownerReadOnly && <section className="draft-next-step"><h3>其他计划功能</h3><p>渠道图片准备、完整发布校验与确认仍在旧版计划页办理。本页面不会确认或发送渠道请求。</p><button type="button" disabled={legacyLeaving || (!draftId && !workspace) || Boolean(hook.pendingOperation)} onClick={() => void leaveToLegacy()}>{legacyLeaving ? "正在保存并打开旧版…" : "保存并在旧版计划页继续"}</button></section>}
+          {draftId && accountInfo && snapshot && <PublishSubmitSection snapshot={snapshot} draftId={draftId}
+            draftVersion={hook.draft?.version ?? snapshot.version ?? 0} role={role} channel={accountInfo.channel}
+            {...(planId ? { planId } : {})} onChange={hook.setSnapshot} onPersist={persistSubmitIntent}
+            onLinked={handleSubmitLinked} onBusyChange={setSubmitBusy}
+            disabled={ownerReadOnly || (!linked && !canEdit) || Boolean(hook.pendingOperation)} />}
+          {linked && planId && <p className="draft-next-step"><Link to={`/channel/plans/${encodeURIComponent(planId)}`} onClick={(event) => { if (submitBusy) event.preventDefault(); }}>打开只读发布进度与结果</Link></p>}
+          {!linked && !ownerReadOnly && <section className="draft-next-step"><h3>旧版计划页</h3><p>如需使用旧版完整编辑与提交流程，可继续在旧版计划页办理图片准备、校验和确认。</p><button type="button" disabled={legacyLeaving || submitBusy || (!draftId && !workspace) || Boolean(hook.pendingOperation)} onClick={() => void leaveToLegacy()}>{legacyLeaving ? "正在保存并打开旧版…" : "保存并在旧版计划页继续处理"}</button></section>}
         </section>}
 
         <div className="draft-footer-actions">
           <span role="status" aria-live="polite">{hook.saving ? "正在保存草稿…" : hook.hasUnsavedChanges ? "有未保存更改" : draftId ? "草稿已保存" : "尚未创建草稿"}</span>
-          <div>{currentStep > 1 && <button type="button" disabled={readOnly || aiBusy || copyBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
+          <div>{currentStep > 1 && <button type="button" disabled={readOnly || aiBusy || copyBusy || submitBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
             {!draftId && currentStep === 1 && <button className="button-primary" type="button" disabled={!metaCanWrite || hook.saving || Boolean(hook.pendingOperation) || !accountsReady || !accountInfo || !workspace?.revision_id} onClick={() => void createAndContinue()}>{hook.saving ? "正在创建…" : "创建草稿并开始编辑"}</button>}
-            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
-            {draftId && currentStep === 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
+            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || copyBusy || submitBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
+            {draftId && currentStep === 4 && !linked && <button className="button-primary" type="button" disabled={readOnly || aiBusy || copyBusy || submitBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
           </div>
         </div>
       </>}
