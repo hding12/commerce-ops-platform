@@ -66,6 +66,10 @@ function NotFound() {
 }
 
 export function App() {
+  const location = useLocation();
+  const params = new URLSearchParams(location.search);
+  // Reset local editor controls when navigating to another draft/target.
+  const draftScope = JSON.stringify([params.get("draft_id"), params.get("product_key"), params.get("channel_account_key")]);
   return (
     <>
       <a className="skip-link" href="#main">跳到主内容</a>
@@ -78,7 +82,7 @@ export function App() {
       <Routes>
         <Route path="/" element={<PreviewHome />} />
         <Route path="/info" element={<PreviewInfo />} />
-        <Route path="/channel/plans/new" element={<PublishDraftPage />} />
+        <Route path="/channel/plans/new" element={<PublishDraftPage key={draftScope} />} />
         <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>

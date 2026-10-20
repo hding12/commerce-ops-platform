@@ -243,7 +243,10 @@ export function PublishDraftPage() {
     const options = skuOptionsOf(workspace);
     const bySku = new Map(selected.map((member) => [token(member.internal_sku), member]));
     updateSnapshot({ selected: checked ? options.map((option) => bySku.get(option.internal_sku) ?? {
-      internal_sku: option.internal_sku, sale_identity: option.internal_sku, price: "", qty: "", units: "1",
+      internal_sku: option.internal_sku, sale_identity: option.internal_sku,
+      ...(option.variant_id ? { variant_id: option.variant_id } : {}),
+      ...(option.variant_key ? { variant_key: option.variant_key } : {}),
+      price: "", qty: "", units: "1",
     }) : [] } as Partial<PublishDraftSnapshot>);
   };
 
