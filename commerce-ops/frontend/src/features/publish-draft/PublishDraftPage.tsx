@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import type { MouseEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { usePublishDraft } from "./usePublishDraft";
+import { PublishCategorySection } from "../publish-category/PublishCategorySection";
+import { PublishAiSection } from "../publish-ai/PublishAiSection";
+import { PublishAttributesSection } from "../publish-attributes/PublishAttributesSection";
 import type { PublishDraftSnapshot } from "./draftSchema";
 import { loadProductWorkspace, loadPublishAccounts, skuLabelText, skuOptionsOf, type ProductWorkspace, type PublishAccount, type SkuOption } from "./publishTarget";
 
@@ -72,6 +75,7 @@ export function PublishDraftPage() {
   const [displayedStep, setDisplayedStep] = useState<number | null>(null);
   const [legacyLeaving, setLegacyLeaving] = useState(false);
   const [batchValue, setBatchValue] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
   const [reconcileFeedback, setReconcileFeedback] = useState("");
 
   useEffect(() => {
@@ -304,7 +308,7 @@ export function PublishDraftPage() {
           {stepLabels.map((label, index) => {
             const step = index + 1;
             return <button type="button" key={step} className={currentStep === step ? "draft-step draft-step-active" : "draft-step"}
-              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || hook.saving || !draftId}
+              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || aiBusy || hook.saving || !draftId}
               onClick={() => void moveStep(step)}><span>{step}</span>{label}</button>;
           })}
         </nav>
@@ -313,7 +317,7 @@ export function PublishDraftPage() {
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 1 步 / 4</p><h2 id="draft-target-title">发布目标与 SKU</h2></div><span className="draft-count">{selected.length} 项已选</span></div>
           {target.draftId ? <dl className="plan-meta-grid"><div><dt>渠道账号</dt><dd>{token(snapshot.accountKey)}</dd></div><div><dt>商品</dt><dd>{token(snapshot.productKey)}</dd></div><div><dt>来源 Revision</dt><dd>{token(snapshot.revisionId) || "未记录"}</dd></div></dl> : <>
             <dl className="plan-meta-grid"><div><dt>商品</dt><dd>{target.productKey}</dd></div><div><dt>来源 Revision</dt><dd>{workspace?.revision_id || "工作区未提供"}</dd></div></dl>
-            <label className="draft-field"><span>渠道账号</span><select value={selectedAccount} disabled={readOnly || hook.saving || Boolean(hook.pendingOperation)} onChange={(event) => { setTargetError(""); setSelectedAccount(event.target.value); }}>
+            <label className="draft-field"><span>渠道账号</span><select value={selectedAccount} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={(event) => { setTargetError(""); setSelectedAccount(event.target.value); }}>
               <option value="">选择已启用账号</option>{accountsEnabled.map((account) => <option key={account.channel_account_key} value={account.channel_account_key}>{account.display_name} · {account.channel}</option>)}
             </select></label>
           </>}
@@ -333,10 +337,13 @@ export function PublishDraftPage() {
         </section>}
 
         {currentStep === 2 && <section className="card draft-panel" aria-labelledby="draft-content-title">
-          <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 2 步 / 4</p><h2 id="draft-content-title">标题与描述</h2></div></div>
-          <p className="plan-muted">当前首批编辑只开放标题与描述。草稿快照中的类目、属性和 AI 引用会原样保留。</p>
-          <label className="draft-field"><span>标题</span><input value={token(snapshot.title)} disabled={readOnly} maxLength={256} onChange={(event) => updateSnapshot({ title: event.target.value })} /></label>
-          <label className="draft-field"><span>描述</span><textarea value={token(snapshot.description)} disabled={readOnly} rows={8} maxLength={20000} onChange={(event) => updateSnapshot({ description: event.target.value })} /></label>
+          <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 2 步 / 4</p><h2 id="draft-content-title">类目、属性与文案</h2></div></div>
+          <p className="plan-muted">核对渠道属性与文案。修改保存在当前草稿，尚未提交渠道。</p>
+          {accountInfo && <PublishCategorySection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
+          {accountInfo && <PublishAiSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} onBusyChange={setAiBusy} />}
+          {accountInfo && <PublishAttributesSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
+          <label className="draft-field"><span>标题</span><input value={token(snapshot.title)} disabled={readOnly || aiBusy} maxLength={256} onChange={(event) => updateSnapshot({ title: event.target.value })} /></label>
+          <label className="draft-field"><span>描述</span><textarea value={token(snapshot.description)} disabled={readOnly || aiBusy} rows={8} maxLength={20000} onChange={(event) => updateSnapshot({ description: event.target.value })} /></label>
         </section>}
 
         {currentStep === 3 && <section className="card draft-panel" aria-labelledby="draft-pricing-title">
@@ -345,7 +352,7 @@ export function PublishDraftPage() {
           {!readOnly && <div className="draft-batch-row"><label className="draft-field"><span>批量设置数量</span><input inputMode="numeric" value={batchValue} onChange={(event) => setBatchValue(event.target.value)} /></label><button type="button" onClick={applyBatch}>应用到已选项</button></div>}
           <div className="draft-table-scroll"><table className="draft-member-table"><thead><tr><th scope="col">SKU / 销售项</th><th scope="col">售价</th><th scope="col">数量</th></tr></thead><tbody>{selected.map((member, index) => {
             const key = token(member.sale_identity || member.internal_sku);
-            return <tr key={key || index}><th scope="row"><strong>{key || "销售项"}</strong><small>{token(member.internal_sku)}</small></th><td><input type="number" min="1" step="1" aria-label={`${key} 售价`} inputMode="numeric" value={token(member.price)} disabled={readOnly} onChange={(event) => updateMember(key, "price", event.target.value)} /></td><td><input type="number" min="1" step="1" aria-label={`${key} 数量`} inputMode="numeric" value={token(member.qty)} disabled={readOnly} onChange={(event) => updateMember(key, "qty", event.target.value)} /></td></tr>;
+            return <tr key={key || index}><th scope="row"><strong>{key || "销售项"}</strong><small>{token(member.internal_sku)}</small></th><td><input type="number" min="1" step="1" aria-label={`${key} 售价`} inputMode="numeric" value={token(member.price)} disabled={readOnly || aiBusy} onChange={(event) => updateMember(key, "price", event.target.value)} /></td><td><input type="number" min="1" step="1" aria-label={`${key} 数量`} inputMode="numeric" value={token(member.qty)} disabled={readOnly || aiBusy} onChange={(event) => updateMember(key, "qty", event.target.value)} /></td></tr>;
           })}</tbody></table></div>
         </section>}
 
@@ -357,10 +364,10 @@ export function PublishDraftPage() {
 
         <div className="draft-footer-actions">
           <span role="status" aria-live="polite">{hook.saving ? "正在保存草稿…" : hook.hasUnsavedChanges ? "有未保存更改" : draftId ? "草稿已保存" : "尚未创建草稿"}</span>
-          <div>{currentStep > 1 && <button type="button" disabled={readOnly || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
+          <div>{currentStep > 1 && <button type="button" disabled={readOnly || aiBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
             {!draftId && currentStep === 1 && <button className="button-primary" type="button" disabled={!metaCanWrite || hook.saving || Boolean(hook.pendingOperation) || !accountsReady || !accountInfo || !workspace?.revision_id} onClick={() => void createAndContinue()}>{hook.saving ? "正在创建…" : "创建草稿并开始编辑"}</button>}
-            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
-            {draftId && currentStep === 4 && <button className="button-primary" type="button" disabled={readOnly || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
+            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
+            {draftId && currentStep === 4 && <button className="button-primary" type="button" disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
           </div>
         </div>
       </>}

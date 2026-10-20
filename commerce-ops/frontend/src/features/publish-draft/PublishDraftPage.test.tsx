@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PublishDraftPage } from "./PublishDraftPage";
@@ -112,7 +112,7 @@ describe("PublishDraftPage", () => {
     mocks.hook.draft = { draft_id: "draft-restored", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
     mocks.hook.canEdit = true;
     renderPage("/channel/plans/new?draft_id=draft-restored");
-    expect(await screen.findByText(/mercado_libre/)).toBeInTheDocument();
+    expect(await within(screen.getByRole("region", { name: "草稿身份" })).findByText(/mercado_libre/)).toBeInTheDocument();
     expect(mocks.hook.createDraft).not.toHaveBeenCalled();
   });
 
@@ -171,7 +171,7 @@ describe("PublishDraftPage", () => {
     mocks.hook.canEdit = true;
     renderPage("/channel/plans/new?draft_id=draft-9");
 
-    expect(screen.getByRole("heading", { name: "标题与描述" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
     expect(screen.getByLabelText("标题")).toHaveValue("Título anterior");
     expect(screen.queryByLabelText("全选可发布 SKU")).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("标题"), { target: { value: "Título actualizado" } });
@@ -217,7 +217,7 @@ describe("PublishDraftPage", () => {
     renderPage("/channel/plans/new?draft_id=draft-live");
     await screen.findByRole("heading", { name: "发布目标与 SKU" });
     fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
-    expect(await screen.findByRole("heading", { name: "标题与描述" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
     expect(currentSnapshot.step).toBe(2);
   });
 
@@ -257,7 +257,7 @@ describe("PublishDraftPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
 
     await waitFor(() => expect(screen.getAllByRole("alert").some((alert) => alert.textContent?.includes("结果未知"))).toBe(true));
-    expect(screen.getByRole("heading", { name: "标题与描述" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
     expect(screen.getByLabelText("标题")).toHaveValue("用户还没保存的标题");
     expect(screen.getByRole("button", { name: "只读核对结果" })).toBeInTheDocument();
 
