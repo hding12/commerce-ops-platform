@@ -171,12 +171,18 @@ function restoreUniformVariantValueToProduct(snapshot: PublishDraftSnapshot, id:
     && item.hasSource === first.hasSource && item.source === first.source)
     || (!first.hasValue && !first.hasSource)) return snapshot;
 
-  const nextValues = Object.fromEntries(Object.entries(values).map(([memberId, row]) => {
-    const next = { ...row }; delete next[id]; return [memberId, next];
-  }).filter(([, row]) => Object.keys(row as Record<string, string>).length));
-  const nextSources = Object.fromEntries(Object.entries(sources).map(([memberId, row]) => {
-    const next = { ...row }; delete next[id]; return [memberId, next];
-  }).filter(([, row]) => Object.keys(row as Record<string, string>).length));
+  const nextValues = { ...values };
+  const nextSources = { ...sources };
+  for (const memberId of memberIds) {
+    const row = { ...stringMap(nextValues[memberId]) };
+    const sourceRow = { ...stringMap(nextSources[memberId]) };
+    delete row[id];
+    delete sourceRow[id];
+    if (Object.keys(row).length) nextValues[memberId] = row;
+    else delete nextValues[memberId];
+    if (Object.keys(sourceRow).length) nextSources[memberId] = sourceRow;
+    else delete nextSources[memberId];
+  }
   const productValues = stringMap(snapshot.categoryAttributes);
   const productSources = stringMap(snapshot.attributeSources);
   if (first.hasValue) productValues[id] = first.value;
@@ -304,7 +310,7 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
         initializedDimensions = initializedDimensions.filter((id) => canTransferProductValueToVariants(current, id, currentMembers));
         const dimsChanged = !hasStoredDimensions || initializedDimensions.length !== storedDimensionIds.length
           || initializedDimensions.some((id) => !storedDimensionIds.includes(id));
-        if (dimsChanged) {
+        if (dimsChanged && !disabled) {
           onChangeRef.current({ ...current, variationDims: initializedDimensions });
         }
       })
@@ -315,15 +321,15 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
         setLoadState("error");
       });
     return () => controller.abort();
-  }, [accountKey, categoryId, channel, contextKey, paris, retryCount]);
+  }, [accountKey, categoryId, channel, contextKey, disabled, paris, retryCount]);
 
   useEffect(() => {
-    if (loadState !== "ready" || loadedFor !== contextKey || members.length === 0) return;
+    if (disabled || loadState !== "ready" || loadedFor !== contextKey || members.length === 0) return;
     let next = snapshot;
     const memberIds = members.map((member) => member.variationKey);
     for (const id of storedDimensions) next = transferProductValueToVariants(next, id, memberIds);
     if (next !== snapshot) onChange(next);
-  }, [contextKey, loadState, loadedFor, members, onChange, snapshot, storedDimensions]);
+  }, [contextKey, disabled, loadState, loadedFor, members, onChange, snapshot, storedDimensions]);
 
   const dimensions = (paris ? variantSchema : productSchema).filter((attribute) => isEditableDimension(attribute, channel, publishingModel ?? undefined));
   const activeDimensions = storedDimensions;

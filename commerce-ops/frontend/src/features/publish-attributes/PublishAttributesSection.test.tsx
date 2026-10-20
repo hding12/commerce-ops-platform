@@ -156,6 +156,18 @@ describe("publish attribute schema", () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  it("reads schema without initializing a disabled snapshot, then initializes when editing is restored", async () => {
+    mockMercadoFetch();
+    const onChange = vi.fn();
+    const current = snapshot({ categoryAttributes: { COLOR: "RED" } });
+    const view = render(<PublishAttributesSection snapshot={current} onChange={onChange} channel="mercado_libre" disabled />);
+    await screen.findByRole("combobox", { name: "Color" });
+    expect(onChange).not.toHaveBeenCalled();
+    view.rerender(<PublishAttributesSection snapshot={current} onChange={onChange} channel="mercado_libre" />);
+    await waitFor(() => expect(onChange).toHaveBeenCalled());
+    expect((onChange.mock.lastCall?.[0] as PublishDraftSnapshot).variationDims).toContain("COLOR");
+  });
+
   it("serializes initialized dimensions and keeps product/SKU values mutually exclusive across toggles", async () => {
     mockMercadoFetch();
     const onChange = vi.fn();
@@ -213,6 +225,23 @@ describe("publish attribute schema", () => {
     expect(deselected.categoryAttributes).toEqual({ LENGTH: "10 cm" });
     expect(deselected.attributeSources).toEqual({ LENGTH: "product_style" });
     expect(deselected.variationAttributes).toEqual({ "sku-1": { WIDTH: "20 cm" } });
+  });
+
+  it("leaves unselected SKU values untouched when collapsing a uniform selected dimension", async () => {
+    mockMercadoFetch();
+    const onChange = vi.fn();
+    const current = snapshot({
+      variationDims: ["COLOR"],
+      variationAttributes: { "sku-1": { COLOR: "RED" }, "sku-other": { COLOR: "RED", SIZE: "M" } },
+      variationAttributeSources: { "sku-1": { COLOR: "product" }, "sku-other": { COLOR: "manual", SIZE: "manual" } },
+    });
+    render(<PublishAttributesSection snapshot={current} onChange={onChange} channel="mercado_libre" />);
+    await screen.findByRole("combobox", { name: "sku-1 · Color" });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Color/ }));
+    const next = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
+    expect(next.categoryAttributes).toEqual({ COLOR: "RED" });
+    expect(next.variationAttributes).toEqual({ "sku-other": { COLOR: "RED", SIZE: "M" } });
+    expect(next.variationAttributeSources).toEqual({ "sku-other": { COLOR: "manual", SIZE: "manual" } });
   });
 
   it("keys SKU values by internal SKU while using sale identity as the row identity", async () => {
