@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from commerce_ops.application.contracts import Role
+from commerce_ops.web import FixedUserAccessResolver, X_AUTHENTICATED_USER, create_app
+from commerce_ops.web import frontend_assets
+import commerce_ops.web.app as web_app
+
+
+def _client() -> TestClient:
+    app = create_app(
+        resolve_user_role=FixedUserAccessResolver({"viewer": Role.VIEWER}),
+        csrf_secret="react-preview-test-secret-0123456789abcdef",
+        trusted_proxy_hosts={"testclient", "127.0.0.1"},
+        allowed_hosts={"testserver"},
+    )
+    return TestClient(app)
+
+
+def _build(tmp_path: Path, manifest: dict[str, object]) -> Path:
+    root = tmp_path / "frontend"
+    (root / "assets").mkdir(parents=True)
+    for name in ("main.js", "vendor.js", "main.css", "vendor.css"):
+        (root / "assets" / name).write_text("/* synthetic */", encoding="utf-8")
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root.parent
+
+
+def test_react_preview_requires_identity_and_renders_viewer_context(monkeypatch, tmp_path: Path) -> None:
+    root = _build(tmp_path, {"index.html": {"file": "assets/main.js", "isEntry": True}})
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    with _client() as client:
+        denied = client.get("/preview/react")
+        response = client.get("/preview/react/nested/route", headers={X_AUTHENTICATED_USER: "viewer"})
+    assert denied.status_code in {401, 403}
+    assert response.status_code == 200
+    assert 'name="app-actor" content="viewer"' in response.text
+    assert 'name="app-role" content="viewer"' in response.text
+    assert 'name="csrf-token" content="' in response.text
+    assert 'name="app-base" content="/preview/react"' in response.text
+    assert re.search(r'<meta name="app-build" content="[0-9a-f]{16}">', response.text)
+    assert 'src="/static/frontend/assets/main.js"' in response.text
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_react_preview_without_build_is_friendly_503_and_home_stays_available(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", tmp_path / "missing-static")
+    with _client() as client:
+        headers = {X_AUTHENTICATED_USER: "viewer"}
+        response = client.get("/preview/react", headers=headers)
+        home = client.get("/", headers=headers)
+    assert response.status_code == 503
+    assert "React 预览暂不可用" in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert home.status_code == 200
+    assert "React 预览暂不可用" not in home.text
+
+
+def test_react_preview_includes_recursive_import_css_and_static_assets(monkeypatch, tmp_path: Path) -> None:
+    root = _build(tmp_path, {
+        "index.html": {"file": "assets/main.js", "isEntry": True, "imports": ["vendor.js"], "css": ["assets/main.css"]},
+        "vendor.js": {"file": "assets/vendor.js", "css": ["assets/vendor.css"]},
+    })
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    monkeypatch.setattr(web_app, "STATIC_DIR", root)
+    with _client() as client:
+        response = client.get("/preview/react", headers={X_AUTHENTICATED_USER: "viewer"})
+        asset = client.get("/static/frontend/assets/main.js", headers={X_AUTHENTICATED_USER: "viewer"})
+    assert response.status_code == 200
+    assert 'href="/static/frontend/assets/main.css"' in response.text
+    assert 'href="/static/frontend/assets/vendor.css"' in response.text
+    assert 'href="/static/frontend/assets/vendor.js"' in response.text
+    assert asset.status_code == 200
+
+
+def test_react_preview_rejects_unsafe_manifest_paths_and_symlink_escape(monkeypatch, tmp_path: Path) -> None:
+    root = _build(tmp_path, {"index.html": {"file": "assets/main.js", "isEntry": True}})
+    outside = tmp_path / "outside.js"
+    outside.write_text("not served", encoding="utf-8")
+    (root / "frontend" / "assets" / "escaped.js").symlink_to(outside)
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", root)
+    for value in ("https://bad.example/a.js", "/etc/passwd", "assets/../outside.js", "assets/escaped.js"):
+        (root / "frontend" / "manifest.json").write_text(
+            json.dumps({"index.html": {"file": value, "isEntry": True}}), encoding="utf-8"
+        )
+        with _client() as client:
+            response = client.get("/preview/react", headers={X_AUTHENTICATED_USER: "viewer"})
+        assert response.status_code == 503
+
+
+def test_react_preview_rejects_frontend_directory_symlink_escape(monkeypatch, tmp_path: Path) -> None:
+    build_root = _build(tmp_path, {"index.html": {"file": "assets/main.js", "isEntry": True}})
+    static_root = tmp_path / "package-static"
+    static_root.mkdir()
+    (static_root / "frontend").symlink_to(build_root / "frontend", target_is_directory=True)
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", static_root)
+    with _client() as client:
+        response = client.get("/preview/react", headers={X_AUTHENTICATED_USER: "viewer"})
+    assert response.status_code == 503

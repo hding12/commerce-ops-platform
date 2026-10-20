@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="app-actor" content="{{ actor }}">
+    <meta name="app-role" content="{{ role_value }}">
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta name="app-base" content="/preview/react">
+    <meta name="app-build" content="{{ assets.build_id }}">
+    <title>React 预览</title>
+    {% for style in assets.styles %}<link rel="stylesheet" href="/static/frontend/{{ style }}">{% endfor %}
+    {% for preload in assets.preloads %}<link rel="modulepreload" href="/static/frontend/{{ preload }}">{% endfor %}
+  </head>
+  <body>
+    {% if assets.entry %}
+      <div id="root"></div>
+      <script type="module" src="/static/frontend/{{ assets.entry }}"></script>
+    {% else %}
+      <main><h1>React 预览暂不可用</h1><p>前端构建资源尚未安装，请稍后再试。</p></main>
+    {% endif %}
+  </body>
+</html>

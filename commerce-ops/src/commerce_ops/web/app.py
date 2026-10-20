@@ -731,6 +731,8 @@ def create_app(
     machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
     app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
     app.include_router(pages.router)
+    from .pages.react_preview import router as react_preview_router
+    app.include_router(react_preview_router)
     # 页面组可用性标记：导航与跨页链接只渲染真实可用入口（未装配组不出链接）。
     app.state.catalog_pages_enabled = product_catalog is not None
     app.state.media_pages_enabled = media_services is not None
