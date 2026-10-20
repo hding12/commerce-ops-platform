@@ -12,6 +12,7 @@ import json
 import math
 import re
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any, Mapping
 from urllib.parse import urlencode, urlsplit
@@ -271,55 +272,69 @@ class MercadoAdsAnalyticsReader:
         accepted_group_days: set[tuple[str, str]] = set()
         accepted_campaigns_by_group: dict[str, set[str]] = {}
         ambiguous_group_ids: set[str] = set()
+        split_group_ids: set[str] = set()
+        group_metrics_by_campaign_day: dict[tuple[str, str, str], dict[str, Any]] = {}
         for (group_id, day_text), candidates in group_daily_candidates.items():
-            if len(candidates) != 1:
-                # Do not guess when the same advertiser group appears under more
-                # than one campaign endpoint for the same date.
-                run["warnings"].append("group_daily_identity_ambiguous")
+            campaign_candidates = [campaign_id for campaign_id, _ in candidates]
+            if len(campaign_candidates) != len(set(campaign_candidates)):
+                run["warnings"].append("group_daily_duplicate")
                 groups_complete = False
                 ambiguous_group_ids.add(group_id)
                 continue
-            campaign_id, fact = candidates[0]
-            accepted_campaigns_by_group.setdefault(group_id, set()).add(campaign_id)
-            key = f"group:{campaign_id}:{group_id}"
-            if (key, day_text) in daily_keys:
-                run["warnings"].append("group_daily_duplicate")
-                groups_complete = False
-                continue
             group = groups_by_id[group_id]
-            if not any(entity.get("key") == key for entity in entities):
-                entities.append({
-                    "key": key, "level": "group", "id": group_id,
-                    "parent_key": f"campaign:{campaign_id}",
-                    "name": _text(group.get("title", group.get("name"))),
-                    "status": _text(group.get("status")), "thumbnail": None,
-                    "currency_id": _text(group.get("currency_id")),
-                })
-            if "metrics" in fact and not isinstance(fact.get("metrics"), dict):
-                run["warnings"].append("group_daily_metrics_invalid")
-                groups_complete = False
-            metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
-            warning_count = len(run["warnings"])
-            daily.append({"entity_key": key, "date": day_text,
-                          "metrics": _metrics(metrics, shares=False, warnings=run["warnings"])})
-            daily_keys.add((key, day_text))
-            accepted_group_days.add((group_id, day_text))
-            if len(run["warnings"]) > warning_count:
-                groups_complete = False
+            if len(candidates) > 1:
+                total = group.get("metrics")
+                if start != end or not isinstance(total, Mapping) or not _source_metric_sums_match(
+                    total, [fact.get("metrics", fact) for _, fact in candidates]
+                ):
+                    run["warnings"].append("group_daily_split_total_mismatch")
+                    groups_complete = False
+                    ambiguous_group_ids.add(group_id)
+                    continue
+                split_group_ids.add(group_id)
+            for campaign_id, fact in candidates:
+                accepted_campaigns_by_group.setdefault(group_id, set()).add(campaign_id)
+                key = f"group:{campaign_id}:{group_id}"
+                if (key, day_text) in daily_keys:
+                    run["warnings"].append("group_daily_duplicate")
+                    groups_complete = False
+                    continue
+                if not any(entity.get("key") == key for entity in entities):
+                    entities.append({
+                        "key": key, "level": "group", "id": group_id,
+                        "parent_key": f"campaign:{campaign_id}",
+                        "name": _text(group.get("title", group.get("name"))),
+                        "status": _text(group.get("status")), "thumbnail": None,
+                        "currency_id": _text(group.get("currency_id")),
+                    })
+                if "metrics" in fact and not isinstance(fact.get("metrics"), dict):
+                    run["warnings"].append("group_daily_metrics_invalid")
+                    groups_complete = False
+                metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
+                warning_count = len(run["warnings"])
+                normalized = _metrics(metrics, shares=False, warnings=run["warnings"])
+                daily.append({"entity_key": key, "date": day_text, "metrics": normalized})
+                daily_keys.add((key, day_text))
+                accepted_group_days.add((group_id, day_text))
+                group_metrics_by_campaign_day[(group_id, campaign_id, day_text)] = normalized
+                if len(run["warnings"]) > warning_count:
+                    groups_complete = False
 
-        # Item entity metadata is stored with each daily fact. Keep its stable
-        # key, but attach it to the campaign relation observed for this day.
-        # For a multi-day diagnostic, one entity list cannot describe a group
-        # that moved between campaigns, so report that limitation as incomplete.
+        # Item entity metadata is stored with each daily fact. Single-campaign
+        # groups keep their historical stable key; verified same-day splits add
+        # campaign identity so the item and its parent remain distinct.
         for group_id, campaign_ids in accepted_campaigns_by_group.items():
             for campaign_id, campaign_groups in grouped.items():
                 campaign_groups[:] = [group for group in campaign_groups
                                       if _identity(group.get("id", group.get("ad_group_id"))) != group_id]
             unassigned_groups[:] = [group for group in unassigned_groups
                                     if _identity(group.get("id", group.get("ad_group_id"))) != group_id]
-            if len(campaign_ids) == 1:
-                campaign_id = next(iter(campaign_ids))
-                grouped.setdefault(campaign_id, []).append(groups_by_id[group_id])
+            if campaign_ids and group_id not in ambiguous_group_ids:
+                if len(campaign_ids) > 1 and group_id not in split_group_ids:
+                    ambiguous_group_ids.add(group_id)
+                    continue
+                for campaign_id in sorted(campaign_ids):
+                    grouped.setdefault(campaign_id, []).append(groups_by_id[group_id])
             else:
                 ambiguous_group_ids.add(group_id)
 
@@ -349,7 +364,8 @@ class MercadoAdsAnalyticsReader:
         items_complete = True
         item_count = 0
         seen_item_keys: set[str] = set()
-        group_contexts: list[tuple[str | None, list[dict[str, Any]]]] = list(grouped.items())
+        group_contexts: list[tuple[str | None, list[dict[str, Any]]]] = sorted(
+            grouped.items(), key=lambda row: str(row[0]))
         group_contexts.extend((None, [group]) for group in unassigned_groups)
         if ambiguous_group_ids:
             items_complete = False
@@ -369,12 +385,15 @@ class MercadoAdsAnalyticsReader:
                     break
                 group_key = (f"group:{campaign_id}:{group_id}" if campaign_id is not None
                              else f"group:unassigned:{group_id}")
+                is_split_group = group_id in split_group_ids
+                campaign_filter = ({"filters[campaign_id]": campaign_id}
+                                   if is_split_group and campaign_id is not None else {})
                 try:
                     members, complete = self._pages(
                         run,
                         f"/advertising/{_SITE_ID}/product_ads/ad_groups/{group_id}/ads",
                         {"date_from": start.isoformat(), "date_to": end.isoformat(),
-                         "metrics": _GROUP_METRICS},
+                         "metrics": _GROUP_METRICS, **campaign_filter},
                     )
                 except MercadoAdsReaderError as exc:
                     run["warnings"].append(f"item_list_failed:{exc.code}")
@@ -397,7 +416,8 @@ class MercadoAdsAnalyticsReader:
                         items_complete = False
                         continue
                     member_ids.add(item_id)
-                    key = f"item:{group_id}:{item_id}"
+                    key = (f"item:{campaign_id}:{group_id}:{item_id}" if is_split_group
+                           else f"item:{group_id}:{item_id}")
                     if key in seen_item_keys:
                         run["warnings"].append("duplicate_item_entity")
                         items_complete = False
@@ -431,7 +451,7 @@ class MercadoAdsAnalyticsReader:
                                 run,
                                 f"/advertising/{_SITE_ID}/product_ads/ad_groups/{group_id}/ads",
                                 {"date_from": day.isoformat(), "date_to": day.isoformat(),
-                                 "metrics": _GROUP_METRICS},
+                                 "metrics": _GROUP_METRICS, **campaign_filter},
                             )
                         except MercadoAdsReaderError as exc:
                             run["warnings"].append(f"item_daily_failed:{exc.code}")
@@ -458,7 +478,8 @@ class MercadoAdsAnalyticsReader:
                             run["warnings"].append("daily_item_outside_group_membership")
                             items_complete = False
                             continue
-                        item_key = f"item:{group_id}:{item_id}"
+                        item_key = (f"item:{campaign_id}:{group_id}:{item_id}" if is_split_group
+                                    else f"item:{group_id}:{item_id}")
                         daily_key = (item_key, day.isoformat())
                         if daily_key in daily_keys:
                             run["warnings"].append("item_daily_duplicate")
@@ -469,14 +490,30 @@ class MercadoAdsAnalyticsReader:
                             items_complete = False
                         fact_metrics = fact.get("metrics") if isinstance(fact.get("metrics"), dict) else fact
                         warning_count = len(run["warnings"])
-                        daily.append({"entity_key": item_key,
-                                      "date": day.isoformat(),
-                                      "metrics": _metrics(fact_metrics, shares=False,
-                                                          warnings=run["warnings"])})
+                        normalized = _metrics(fact_metrics, shares=False, warnings=run["warnings"])
+                        if is_split_group and group_metrics_by_campaign_day.get(
+                            (group_id, str(campaign_id), day.isoformat())
+                        ) is None:
+                            run["warnings"].append("item_campaign_group_slice_missing")
+                            items_complete = False
+                            continue
+                        daily.append({"entity_key": item_key, "date": day.isoformat(), "metrics": normalized})
                         daily_keys.add(daily_key)
                         if len(run["warnings"]) > warning_count:
                             items_complete = False
                     day += timedelta(days=1)
+                if is_split_group:
+                    for offset in range((end - start).days + 1):
+                        day_text = (start + timedelta(days=offset)).isoformat()
+                        expected = group_metrics_by_campaign_day.get((group_id, str(campaign_id), day_text))
+                        if expected is None:
+                            continue
+                        prefix = f"item:{campaign_id}:{group_id}:"
+                        actual = [row["metrics"] for row in daily
+                                  if row["entity_key"].startswith(prefix) and row["date"] == day_text]
+                        if not _normalized_metric_sums_match(expected, actual):
+                            run["warnings"].append("item_campaign_metrics_mismatch")
+                            items_complete = False
 
         if not campaigns_complete:
             run["warnings"].append("campaign_coverage_incomplete")
@@ -683,6 +720,52 @@ def _metrics(raw: Mapping[str, Any], *, shares: bool, warnings: list[str]) -> di
     )):
         warnings.append("invalid_metric_value")
     return values
+
+
+_ADDITIVE_SOURCE_METRICS = (
+    ("prints", "impressions"), ("clicks", "clicks"),
+    ("units_quantity", "units"), ("total_amount", "revenue"),
+    ("cost", "spend"),
+)
+
+
+def _decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _source_metric_sums_match(total: Mapping[str, Any], parts: list[Any]) -> bool:
+    """Require every advertised additive total to match the campaign slices."""
+    for source_name, _ in _ADDITIVE_SOURCE_METRICS:
+        expected = _decimal(total.get(source_name))
+        if expected is None:
+            return False
+        values = [_decimal(part.get(source_name)) if isinstance(part, Mapping) else None
+                  for part in parts]
+        if any(value is None for value in values):
+            return False
+        if sum((value for value in values if value is not None), Decimal(0)) != expected:
+            return False
+    return True
+
+
+def _normalized_metric_sums_match(expected: Mapping[str, Any], parts: list[Mapping[str, Any]]) -> bool:
+    """Compare item sums with a group slice without adding ratios or shares."""
+    for _, metric in _ADDITIVE_SOURCE_METRICS:
+        total = _decimal(expected.get(metric))
+        if total is None:
+            return False
+        values = [_decimal(part.get(metric)) for part in parts]
+        if any(value is None for value in values):
+            return False
+        if sum((value for value in values if value is not None), Decimal(0)) != total:
+            return False
+    return True
 
 
 def _number(value: Any, *, integer: bool = False) -> int | float | None:

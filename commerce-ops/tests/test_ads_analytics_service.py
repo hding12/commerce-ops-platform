@@ -129,6 +129,72 @@ def test_segment_diagnosis_rejects_non_admin_cli_identity(tmp_path, context):
     assert reader.calls == []
 
 
+def test_admin_cli_can_enqueue_exact_backfill_days_after_all_dates_validate(tmp_path):
+    db, store, _, service, _, _ = setup(tmp_path)
+    admin_cli = ExecutionContext("admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+
+    queued = service.enqueue_backfill_days(
+        admin_cli, "ml-test", ["2026-10-11", "2026-10-14", "2026-10-15"])
+
+    assert [(row["date_from"], row["date_to"], row["status"]) for row in queued] == [
+        ("2026-10-11", "2026-10-11", "QUEUED"),
+        ("2026-10-14", "2026-10-14", "QUEUED"),
+        ("2026-10-15", "2026-10-15", "QUEUED"),
+    ]
+    assert store.run_status("ml-test", queued[0]["run_id"])["date_from"] == "2026-10-11"
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_analytics_runs").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
+def test_backfill_validates_every_date_before_enqueue_and_rejects_non_admin_cli(tmp_path):
+    db, store, reader, service, viewer, _ = setup(tmp_path)
+    admin_cli = ExecutionContext("admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+    machine_admin = ExecutionContext("machine:admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+
+    with pytest.raises(InvalidArgumentError) as duplicate:
+        service.enqueue_backfill_days(admin_cli, "ml-test", ["2026-10-11", "2026-10-11"])
+    assert duplicate.value.details["reason"] == "duplicate_date"
+    with pytest.raises(InvalidArgumentError) as future:
+        service.enqueue_backfill_days(admin_cli, "ml-test", ["2026-10-11", "2026-10-19"])
+    assert future.value.details["reason"] == "future_date"
+    with pytest.raises(InvalidArgumentError) as stale:
+        service.enqueue_backfill_days(admin_cli, "ml-test", ["2026-07-20"])
+    assert stale.value.details["reason"] == "outside_supported_window"
+    with pytest.raises(PermissionDeniedError) as denied:
+        service.enqueue_backfill_days(viewer, "ml-test", ["2026-10-11"])
+    assert denied.value.details["reason"] == "admin_cli_required"
+    with pytest.raises(PermissionDeniedError):
+        service.enqueue_backfill_days(machine_admin, "ml-test", ["2026-10-11"])
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_analytics_runs").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert reader.calls == []
+
+
+def test_backfill_enqueue_obeys_maintenance_gate(tmp_path):
+    db = SQLiteDatabase(tmp_path / "analytics-gate.sqlite3")
+    db.migrate()
+    store, reader, blocked = SQLiteAdsAnalyticsRepository(db), Reader(), Gate(blocked=True)
+    service = AdsAnalyticsService(accounts=Accounts(), grants=Grants(), store=store, collector=reader,
+                                  write_gate=blocked,
+                                  clock=lambda: datetime(2026, 10, 18, 12, tzinfo=timezone.utc))
+    admin_cli = ExecutionContext("admin", Source.CLI, capabilities_for_role(Role.ADMIN))
+
+    with pytest.raises(RuntimeError, match="write gate denied"):
+        service.enqueue_backfill_days(admin_cli, "ml-test", ["2026-10-11", "2026-10-14"])
+
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM ads_analytics_runs").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_refresh_versions_are_append_only_and_pinned_reports_reproduce_old_values(tmp_path):
     db, store, reader, service, viewer, worker = setup(tmp_path)
     queued = service.enqueue_refresh(viewer, "ml-test", "2026-10-15", "2026-10-15")
@@ -400,6 +466,79 @@ def test_item_scope_uses_each_days_saved_parent_when_group_changes_campaign(tmp_
     assert [(row["key"], row["metrics"]["clicks"]) for row in new["rows"]] == [
         ("item:g1:MLC12345", 20),
     ]
+
+
+def test_complete_day_replacement_retracts_old_keys_and_preserves_versions_and_unchanged_facts(tmp_path):
+    _, store, reader, service, viewer, worker = setup(tmp_path)
+    day = "2026-10-15"
+
+    def payload(kind, date_text):
+        campaign = {"key": "campaign:c1", "level": "campaign", "id": "c1",
+                    "parent_key": None, "name": "Campaign", "status": "active"}
+        if kind == "old":
+            entities = [campaign,
+                        {"key": "group:old:g", "level": "group", "id": "g", "parent_key": "campaign:c1",
+                         "name": "Group", "status": "active"},
+                        {"key": "item:old:g:MLC12345", "level": "item", "id": "MLC12345",
+                         "parent_key": "group:old:g", "name": "Item", "status": "active"}]
+            daily = [("campaign:c1", 5), ("group:old:g", 5), ("item:old:g:MLC12345", 3)]
+        elif kind == "split":
+            campaign2 = {"key": "campaign:c2", "level": "campaign", "id": "c2",
+                         "parent_key": None, "name": "Campaign 2", "status": "active"}
+            entities = [campaign, campaign2,
+                        {"key": "group:c1:g", "level": "group", "id": "g", "parent_key": "campaign:c1",
+                         "name": "Group", "status": "active"},
+                        {"key": "group:c2:g", "level": "group", "id": "g", "parent_key": "campaign:c2",
+                         "name": "Group", "status": "active"},
+                        {"key": "item:c1:g:MLC12345", "level": "item", "id": "MLC12345",
+                         "parent_key": "group:c1:g", "name": "Item", "status": "active"},
+                        {"key": "item:c2:g:MLC12345", "level": "item", "id": "MLC12345",
+                         "parent_key": "group:c2:g", "name": "Item", "status": "active"}]
+            daily = [("campaign:c1", 5), ("campaign:c2", 1), ("group:c1:g", 3),
+                     ("group:c2:g", 2), ("item:c1:g:MLC12345", 2), ("item:c2:g:MLC12345", 1)]
+        else:
+            entities = [campaign,
+                        {"key": "group:old:g", "level": "group", "id": "g", "parent_key": "campaign:c1",
+                         "name": "Group", "status": "active"},
+                        {"key": "item:old:g:MLC12345", "level": "item", "id": "MLC12345",
+                         "parent_key": "group:old:g", "name": "Item", "status": "active"}]
+            daily = [("campaign:c1", 5), ("group:old:g", 6), ("item:old:g:MLC12345", 4)]
+        return {"complete": True,
+                "metadata": {"advertiser_id": "adv-test", "site_id": "MLC", "ad_product": "PADS",
+                             "time_zone": "America/Santiago", "currency_id": "CLP"},
+                "entities": entities,
+                "daily": [{"entity_key": key, "date": date_text, "metrics": {"clicks": clicks}}
+                          for key, clicks in daily]}
+
+    selected = {"kind": "old"}
+    reader.fetch_segment = lambda account, *, date_from, date_to: payload(selected["kind"], date_from)
+
+    def exact_refresh(requested_at):
+        store.enqueue(viewer, account_key="ml-test", date_from=day, date_to=day,
+                      trigger_kind="manual", trigger_is_admin=False, triggered_by="viewer",
+                      requested_at=requested_at, write_gate=Gate())
+        result = refresh(service, worker, day)
+        assert result["status"] == "complete"
+        return store.latest_version("ml-test")
+
+    old_version = exact_refresh("2026-10-18T12:00:00+00:00")
+    selected["kind"] = "split"
+    split_version = exact_refresh("2026-10-18T12:01:00+00:00")
+    old_records = store.records("ml-test", old_version, date_from=day, date_to=day)
+    current_records = store.records("ml-test", split_version, date_from=day, date_to=day)
+    assert {row["key"] for row in old_records} >= {"campaign:c1", "group:old:g", "item:old:g:MLC12345"}
+    assert {row["key"] for row in current_records} == {
+        "campaign:c1", "campaign:c2", "group:c1:g", "group:c2:g",
+        "item:c1:g:MLC12345", "item:c2:g:MLC12345"}
+    assert next(row for row in current_records if row["key"] == "campaign:c1")["metrics"]["clicks"] == 5
+
+    selected["kind"] = "old-again"
+    restored_version = exact_refresh("2026-10-18T12:02:00+00:00")
+    restored = store.records("ml-test", restored_version, date_from=day, date_to=day)
+    assert {row["key"] for row in restored} == {"campaign:c1", "group:old:g", "item:old:g:MLC12345"}
+    assert {row["key"] for row in store.records("ml-test", split_version, date_from=day, date_to=day)} == {
+        "campaign:c1", "campaign:c2", "group:c1:g", "group:c2:g",
+        "item:c1:g:MLC12345", "item:c2:g:MLC12345"}
 
 
 def test_overlapping_refreshes_coalesce_and_stale_worker_cannot_publish(tmp_path):

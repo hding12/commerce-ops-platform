@@ -30,3 +30,12 @@
 
 - Application 诊断 2026-09-01 返回 `complete=false` 和 `group_coverage_incomplete`。19 条 group daily 事实中，1 组当前仍属同一 campaign，13 组当前已转属其他 campaign，5 组当前未分配；没有 daily group ID 超出 advertiser 的 group-search 结果。30 天查询在 2026-08-26 至 2026-09-24 存在 group daily 缺口，近期七天读取完整。
 - 这次观测支持使用当日 campaign metrics 请求路径建立 group 当日归属，并以 advertiser group ID 校验事实；它不构成平台的一般保证，也未证明所有日期完整或多个 campaign 路径同时返回同一组时应如何归属。官方全文仍因 HTTP 403 无法读取；此处记录的是受控接口观测。
+
+### 2026-10-20 同日跨 campaign 分段补采
+
+- 官方页面仍无法直接读取（403）；2026-10-16 更新的官方索引列出 `filters[campaign_id]` 历史 campaign 筛选语义及 Ad Group detail 参数，但未明确逐项说明成员 `/ad_groups/{id}/ads` 的筛选合同。因此先明确缺口，再经 Admin CLI 的 Ads Application `diagnose_segment` 作限定只读验证，无投放写入。
+- 三个失败日期共六组观测到两个 campaign 路径各返回不同指标，两段的曝光、点击、花费、销售数量及销售额之和与 group 当日总值一致。成员路径分别传 `filters[campaign_id]` 后返回相应分段，逐段与 group 指标一致、合计与不传筛选的成员全天指标一致。此为当前账号、日期的接口实测，不推定平台无条件保证。
+- 修复要求：同日多 campaign 不是自动错误；仅在不同 campaign 的分段可核验、分页完整、成员分段匹配时接受。缺字段、筛选未生效、同 campaign 重复、身份冲突或合计不符仍保留不完整。不得按比例拆分或把全天值复制到多个 campaign。
+- 分段 item 身份须能区分 campaign；完整日修订若实体身份变化，旧事实必须按版本失效，历史版本仍可查看，避免旧键与新键并存造成重复计数。
+
+验收：2026-10-20 修复源码主线提交 `379a76e9`；Reader/Application 定向测试 50 项通过，报表 routes/UI 合同测试 7 项通过，退出码均为 0，测试使用显式临时数据和凭证根。线上三个后台文件哈希与审查版本一致，部署前保留文件回滚副本；无数据库 schema 变更。通过 Admin Application 仅入队三个缺失日期，完成后报告覆盖 89/89 天，状态 ready；6 组共 12 个 campaign 分段的曝光、点击、花费、销量及销售额与成员合计核对通过。此为本次日期窗口验收，不代表官方未返回的字段已补造或未来所有刷新均无需核验。

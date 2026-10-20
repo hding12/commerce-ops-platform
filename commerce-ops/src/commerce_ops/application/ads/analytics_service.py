@@ -77,6 +77,48 @@ class AdsAnalyticsService:
                                      write_gate=self._write_gate)
         return {**queued, "status": _public_sync_status(queued["status"])}
 
+    def enqueue_backfill_days(self, context: ExecutionContext, account_key: str,
+                              days: list[str]) -> list[dict[str, Any]]:
+        """Queue exact historical dates from an Admin CLI without range expansion."""
+        if (not isinstance(context, ExecutionContext) or context.source is not Source.CLI
+                or context.actor.startswith("machine:") or not context.has_capability(Capability.ADMIN)):
+            raise PermissionDeniedError("Ads backfill requires an Admin CLI context",
+                                        details={"reason": "admin_cli_required"})
+        if not isinstance(days, list) or not days:
+            raise InvalidArgumentError("Ads backfill days must be a nonempty list",
+                                       details={"field": "days", "reason": "invalid_value"})
+        parsed: list[date] = []
+        seen: set[str] = set()
+        for value in days:
+            if not isinstance(value, str):
+                raise InvalidArgumentError("Ads backfill day is invalid",
+                                           details={"field": "days", "reason": "invalid_date"})
+            start, end = _date_range(value, value)
+            if start.isoformat() in seen:
+                raise InvalidArgumentError("Ads backfill days must be unique",
+                                           details={"field": "days", "reason": "duplicate_date"})
+            seen.add(start.isoformat())
+            parsed.append(start)
+        today = _now_dt(self._clock).astimezone(ZoneInfo(_SITE_ZONE)).date()
+        earliest = today - timedelta(days=89)
+        if any(day < earliest or day > today for day in parsed):
+            reason = "future_date" if any(day > today for day in parsed) else "outside_supported_window"
+            raise InvalidArgumentError("Ads backfill date is outside the supported window",
+                                       details={"field": "days", "reason": reason})
+        require_ads_access(context, account_key, grants=self._grants, action="read")
+        self._active_account(account_key)
+        requested_at = _now(self._clock)
+        # All input and account checks finish before the first durable enqueue.
+        queued = [
+            self._store.enqueue(
+                context, account_key=account_key, date_from=day.isoformat(), date_to=day.isoformat(),
+                trigger_kind="manual", trigger_is_admin=True, triggered_by=context.actor,
+                requested_at=requested_at, write_gate=self._write_gate,
+            )
+            for day in parsed
+        ]
+        return [{**item, "status": _public_sync_status(item["status"])} for item in queued]
+
     def schedule_due(self, context: ExecutionContext) -> list[dict[str, Any]]:
         _require_worker(context)
         now = _now_dt(self._clock)

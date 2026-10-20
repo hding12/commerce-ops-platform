@@ -115,7 +115,7 @@ def test_collects_campaign_group_and_item_daily_facts_without_averaging_or_subst
 
     result = instance.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
 
-    assert result["complete"] is True
+    assert result["complete"] is True, result
     assert result["metadata"] == {
         "advertiser_id": "7", "site_id": "MLC", "ad_product": "PADS",
         "time_zone": "America/Santiago", "currency_id": "CLP",
@@ -289,7 +289,7 @@ def test_historical_group_fact_replaces_current_unassigned_search_metrics():
     assert sum(row["entity_key"] == "item:21:MLC12345" for row in result["daily"]) == 1
 
 
-def test_unknown_group_id_and_duplicate_cross_campaign_facts_stay_incomplete():
+def test_unknown_group_id_and_unverified_cross_campaign_facts_stay_incomplete():
     unknown, _ = reader(historical_group_responses(
         campaign_ids=(100,), current_group_campaign=100,
         group_facts={100: [{"ad_group_id": 99, "metrics": {"clicks": 8}}]},
@@ -306,7 +306,7 @@ def test_unknown_group_id_and_duplicate_cross_campaign_facts_stay_incomplete():
     ))
     duplicate_result = duplicate.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
     assert duplicate_result["complete"] is False
-    assert "group_daily_identity_ambiguous" in duplicate_result["warnings"]
+    assert "group_daily_split_total_mismatch" in duplicate_result["warnings"]
     assert not any(row["entity_key"].startswith("group:") for row in duplicate_result["daily"])
     assert not any(entity["level"] == "item" for entity in duplicate_result["entities"])
 
@@ -320,6 +320,76 @@ def test_unknown_group_id_and_duplicate_cross_campaign_facts_stay_incomplete():
     assert mismatched_result["complete"] is False
     assert "group_daily_campaign_mismatch" in mismatched_result["warnings"]
     assert not any(row["entity_key"].startswith("group:") for row in mismatched_result["daily"])
+
+
+def test_split_group_metrics_require_matching_total_and_campaign_filtered_member_sums():
+    day = "2026-10-18"
+    def split_responses(*, filtered=True, group_totals=None):
+        group_totals = group_totals or {"clicks": 8, "prints": 80, "cost": 9,
+                                       "total_amount": 90, "units_quantity": 4}
+        rows = [
+            response({"advertisers": [{"advertiser_id": 7, "site_id": "MLC"}]}),
+            response({"paging": {"offset": 0, "total": 2, "limit": 50}, "results": [
+                {"id": 100, "name": "Campaign 100"}, {"id": 200, "name": "Campaign 200"}]}),
+            response([{"date": day, "clicks": 1, "prints": 10, "cost": 2, "units_quantity": 1}]),
+            response([{"date": day, "clicks": 1, "prints": 10, "cost": 2, "units_quantity": 1}]),
+            response({"paging": {"offset": 0, "total": 1, "limit": 50}, "results": [
+                {"id": 21, "campaign_id": 200, "title": "Synthetic group", "status": "ACTIVE", "metrics": group_totals}]}),
+            response({"date": day, "results": [{"ad_group_id": 21, "metrics": {"clicks": 3, "prints": 30, "cost": 4, "total_amount": 40, "units_quantity": 1}}]}),
+            response({"date": day, "results": [{"ad_group_id": 21, "metrics": {"clicks": 5, "prints": 50, "cost": 5, "total_amount": 50, "units_quantity": 3}}]}),
+        ]
+        for campaign_id, returned_campaign, clicks, prints, cost, units in ((100, 200, 3, 30, 4, 1), (200, 100, 5, 50, 5, 3)):
+            member_rows = [{"item_id": "MLC12345", "campaign_id": returned_campaign, "ad_group_id": 21,
+                                "title": f"Item {campaign_id}", "metrics": {"clicks": clicks, "prints": prints,
+                                   "cost": cost, "total_amount": cost * 10, "units_quantity": units},
+                            "thumbnail": "https://http2.mlstatic.com/synthetic.jpg"}]
+            if not filtered:
+                member_rows = [
+                    {"item_id": "MLC12345", "campaign_id": 200, "ad_group_id": 21,
+                     "title": "Item", "metrics": {"clicks": 8, "prints": 80, "cost": 9,
+                        "total_amount": 90, "units_quantity": 4},
+                     "thumbnail": "https://http2.mlstatic.com/synthetic.jpg"},
+                ]
+            rows.append(response({"paging": {"offset": 0, "total": len(member_rows), "limit": 50}, "results": member_rows}))
+        return rows
+
+    instance, transport = reader(split_responses())
+    result = instance.fetch_segment(account(), date_from=day, date_to=day)
+    groups = [row for row in result["daily"] if row["entity_key"].startswith("group:")]
+    items = [row for row in result["daily"] if row["entity_key"].startswith("item:")]
+    assert result["complete"] is True, (result["warnings"], result["daily"])
+    assert {(row["entity_key"], row["metrics"]["clicks"]) for row in groups} == {
+        ("group:100:21", 3), ("group:200:21", 5)}
+    assert {(row["entity_key"], row["metrics"]["clicks"]) for row in items} == {
+        ("item:100:21:MLC12345", 3), ("item:200:21:MLC12345", 5)}
+    item_calls = [call for call in transport.calls if "/ad_groups/21/ads?" in call["url"]]
+    assert [parse_qs(urlsplit(call["url"]).query).get("filters[campaign_id]") for call in item_calls] == [["100"], ["200"]]
+
+    ignored, _ = reader(split_responses(filtered=False))
+    ignored_result = ignored.fetch_segment(account(), date_from=day, date_to=day)
+    assert ignored_result["complete"] is False
+    assert "item_campaign_metrics_mismatch" in ignored_result["warnings"]
+
+    bad_total, _ = reader(split_responses(group_totals={"clicks": 9, "prints": 80, "cost": 9, "units_quantity": 4}))
+    bad_total_result = bad_total.fetch_segment(account(), date_from=day, date_to=day)
+    assert bad_total_result["complete"] is False
+    assert "group_daily_split_total_mismatch" in bad_total_result["warnings"]
+
+
+def test_same_campaign_duplicate_group_daily_facts_remain_incomplete():
+    duplicate, _ = reader(historical_group_responses(
+        campaign_ids=(100,), current_group_campaign=100,
+        group_facts={100: [
+            {"ad_group_id": 21, "metrics": {"clicks": 8}},
+            {"ad_group_id": 21, "metrics": {"clicks": 8}},
+        ]},
+    ))
+
+    result = duplicate.fetch_segment(account(), date_from="2026-10-18", date_to="2026-10-18")
+
+    assert result["complete"] is False
+    assert "group_daily_duplicate" in result["warnings"] or "group_daily_identity_ambiguous" in result["warnings"]
+    assert not any(row["entity_key"].startswith("group:") for row in result["daily"])
 
 
 def test_campaign_without_current_groups_is_still_queried_for_historical_daily_facts():

@@ -148,7 +148,7 @@ class SQLiteAdsAnalyticsRepository:
                 if fence is None or int(fence[0]) != generation:
                     conn.execute("UPDATE ads_analytics_runs SET status='failed',finished_at=?,error_summary='stale_generation' WHERE run_id=? AND status IN ('queued','running')", (finished_at, run_id))
                     return {"status": "failed", "published": False, "reason": "stale_generation"}
-                segments = conn.execute("SELECT segment_key,status,payload_json,warning_json,error_summary,observed_at FROM ads_analytics_segments WHERE run_id=? ORDER BY segment_key", (run_id,)).fetchall()
+                segments = conn.execute("SELECT segment_key,status,payload_json,warning_json,error_summary,observed_at,date_from,date_to FROM ads_analytics_segments WHERE run_id=? ORDER BY segment_key", (run_id,)).fetchall()
                 complete = [s for s in segments if str(s[1]) == "complete" and s[2] is not None]
                 failed = [s for s in segments if str(s[1]) != "complete"]
                 if final:
@@ -185,7 +185,38 @@ class SQLiteAdsAnalyticsRepository:
                     coverage["segments"].append({"key": segment_key, "date_from": payload.get("date_from"), "date_to": payload.get("date_to"), "status": "complete"})
                     coverage["warnings"].extend(json.loads(str(segment[3])))
                     entities = {str(item["key"]): item for item in payload.get("entities", [])}
-                    for daily in payload.get("daily", []):
+                    segment_daily = payload.get("daily", [])
+                    replacement_by_date: dict[str, set[str]] = {}
+                    for daily in segment_daily:
+                        replacement_by_date.setdefault(str(daily["date"]), set()).add(str(daily["entity_key"]))
+                    segment_start = date.fromisoformat(str(payload.get("date_from") or segment[6]))
+                    segment_end = date.fromisoformat(str(payload.get("date_to") or segment[7]))
+                    for offset in range((segment_end - segment_start).days + 1):
+                        metric_date = (segment_start + timedelta(days=offset)).isoformat()
+                        keep_keys = replacement_by_date.get(metric_date, set())
+                        old_rows = conn.execute(
+                            "SELECT h.entity_key,v.version_id,v.entity_json FROM ads_daily_heads h "
+                            "JOIN ads_daily_versions v USING(version_id) "
+                            "WHERE h.channel_account_key=? AND h.metric_date=?",
+                            (account, metric_date),
+                        ).fetchall()
+                        for old in old_rows:
+                            old_key, old_version_id, old_entity_json = str(old[0]), int(old[1]), str(old[2])
+                            if old_key in keep_keys or _is_tombstone(old_entity_json):
+                                continue
+                            cur = conn.execute(
+                                "INSERT INTO ads_daily_versions(channel_account_key,entity_key,metric_date,dataset_version,previous_version_id,entity_json,metrics_json,time_zone,currency_id,source_segment,observed_at) "
+                                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                (account, old_key, metric_date, next_version, old_version_id,
+                                 '{"_ads_tombstone":true}', "{}", time_zone, currency_id,
+                                 str(segment[0]), str(segment[5] or finished_at)),
+                            )
+                            conn.execute(
+                                "UPDATE ads_daily_heads SET version_id=? WHERE channel_account_key=? AND entity_key=? AND metric_date=?",
+                                (int(cur.lastrowid), account, old_key, metric_date),
+                            )
+                            changed += 1
+                    for daily in segment_daily:
                         entity_key = str(daily["entity_key"])
                         metric_date = str(daily["date"])
                         entity = entities.get(entity_key)
@@ -333,7 +364,13 @@ class SQLiteAdsAnalyticsRepository:
                 "ON v.entity_key=latest.entity_key AND v.metric_date=latest.metric_date AND v.dataset_version=latest.dataset_version "
                 "WHERE v.channel_account_key=? ORDER BY v.metric_date,v.entity_key", (*params, account_key),
             ).fetchall()
-            return [{"key": str(r[0]), "date": str(r[1]), "entity": json.loads(str(r[2])), "metrics": json.loads(str(r[3])), "observed_at": str(r[4])} for r in rows]
+            records = []
+            for row in rows:
+                if _is_tombstone(str(row[2])):
+                    continue
+                records.append({"key": str(row[0]), "date": str(row[1]), "entity": json.loads(str(row[2])),
+                                "metrics": json.loads(str(row[3])), "observed_at": str(row[4])})
+            return records
         except (sqlite3.Error, ValueError) as exc:
             raise _storage_error() from exc
         finally:
@@ -406,6 +443,14 @@ def _safe_ads_error(value: Any) -> str:
     """Expose only stable error codes in read-only run diagnostics."""
     code = str(value) if value is not None else "read_failed"
     return code if re.fullmatch(r"[a-z0-9_.:-]{1,64}", code) else "read_failed"
+
+
+def _is_tombstone(entity_json: str) -> bool:
+    try:
+        entity = json.loads(entity_json)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return isinstance(entity, dict) and entity.get("_ads_tombstone") is True
 
 
 def _safe_ads_warnings(value: Any) -> list[str]:
