@@ -65,6 +65,7 @@ export function PublishDraftPage() {
   });
   const [accounts, setAccounts] = useState<PublishAccount[]>([]);
   const [accountsReady, setAccountsReady] = useState(false);
+  const [accountLoadError, setAccountLoadError] = useState("");
   const [workspace, setWorkspace] = useState<ProductWorkspace | null>(null);
   const [targetError, setTargetError] = useState("");
   const [selectedAccount, setSelectedAccount] = useState(target.accountKey);
@@ -84,13 +85,23 @@ export function PublishDraftPage() {
   }, [location.pathname, location.search, navigate, target.createKey, target.draftId]);
 
   useEffect(() => {
+    let active = true;
+    loadPublishAccounts().then((loadedAccounts) => {
+      if (!active) return;
+      setAccounts(loadedAccounts);
+      setAccountsReady(true);
+    }).catch(() => {
+      if (active) setAccountLoadError("渠道账号资料读取失败，请刷新后重试；已保存草稿保持不变。");
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
     if (target.draftId || !target.productKey) return;
     const controller = new AbortController();
-    Promise.all([loadPublishAccounts(), loadProductWorkspace(target.productKey)])
-      .then(([loadedAccounts, loadedWorkspace]) => {
+    loadProductWorkspace(target.productKey)
+      .then((loadedWorkspace) => {
         if (controller.signal.aborted) return;
-        setAccounts(loadedAccounts);
-        setAccountsReady(true);
         setWorkspace(loadedWorkspace);
       })
       .catch((error: unknown) => {
@@ -128,13 +139,13 @@ export function PublishDraftPage() {
   const readOnly = !canEdit || ownerReadOnly || linked || nonSingle;
   const currentStep = displayedStep ?? Math.max(1, Math.min(4, Number.isInteger(snapshot?.step) ? Number(snapshot?.step) : 1));
   const accountsEnabled = accounts.filter((account) => account.status === "enabled");
-  const accountInfo = accounts.find((account) => account.channel_account_key === selectedAccount);
+  const accountInfo = accounts.find((account) => account.channel_account_key === (snapshot?.accountKey || selectedAccount));
   const targetLoading = !target.draftId && Boolean(target.productKey) && !workspace && !targetError;
   const accountTargetError = !target.draftId && accountsReady && Boolean(target.accountKey)
     && !accountsEnabled.some((account) => account.channel_account_key === target.accountKey)
     ? "指定的渠道账号不存在或未启用。请返回旧版计划页核对。"
     : "";
-  const error = targetError || accountTargetError || hook.error || "";
+  const error = targetError || accountTargetError || accountLoadError || hook.error || "";
 
   useEffect(() => {
     if (!hook.hasUnsavedChanges) return;

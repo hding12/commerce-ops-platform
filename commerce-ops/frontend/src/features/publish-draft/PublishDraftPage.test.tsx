@@ -93,6 +93,7 @@ describe("PublishDraftPage", () => {
     document.head.innerHTML = '<meta name="app-role" content="Publisher">';
     vi.restoreAllMocks();
     mocks.useRealHook = false;
+    mockTargetReads();
     Object.assign(mocks.hook, {
       snapshot: null, draft: null, loading: false, saving: false, error: null,
       canEdit: false, hasUnsavedChanges: false, pendingOperation: null,
@@ -104,6 +105,15 @@ describe("PublishDraftPage", () => {
     mocks.hook.retryPendingSave = vi.fn();
     mocks.hook.reconcilePendingSave = vi.fn();
     mocks.usePublishDraft.mockImplementation(() => mocks.hook);
+  });
+
+  it("loads the channel identity when reopening a draft without account query parameters", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 2 };
+    mocks.hook.draft = { draft_id: "draft-restored", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-restored");
+    expect(await screen.findByText(/mercado_libre/)).toBeInTheDocument();
+    expect(mocks.hook.createDraft).not.toHaveBeenCalled();
   });
 
   it("offers no read-only GET reconciliation for an ambiguous create", () => {
