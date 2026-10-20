@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { apiRequest } from "../../shared/api/client";
 import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
 import {
   attributeDisplayName,
   attributeSchemaResponse,
+  hasUnavailableParisEnumDomain,
   isEditableDimension,
   valueLabel,
   type ChannelAttribute,
@@ -16,6 +17,16 @@ const selectedMemberSchema = z.object({
   sale_identity: z.string().optional(),
   variant_key: z.string().optional(),
   variant_id: z.string().optional(),
+}).passthrough();
+const accountCheckResponse = z.object({
+  data: z.object({
+    account: z.object({
+      check: z.object({
+        ok: z.boolean(),
+        publishing_model: z.enum(["legacy", "user_product"]).nullable().optional(),
+      }).passthrough().nullable(),
+    }).passthrough(),
+  }).passthrough(),
 }).passthrough();
 
 type LoadState = "idle" | "loading" | "ready" | "error";
@@ -98,12 +109,18 @@ function updateVariantValue(snapshot: PublishDraftSnapshot, onChange: Props["onC
 }
 
 function valueControl({
-  attribute, channel, value, disabled, label, onValue,
+  attribute, channel, value, disabled, label, idScope, onValue,
 }: {
-  attribute: ChannelAttribute; channel: string; value: string; disabled: boolean; label: string; onValue: (next: string) => void;
+  attribute: ChannelAttribute; channel: string; value: string; disabled: boolean; label: string; idScope: string; onValue: (next: string) => void;
 }) {
   const domain = attribute.domain ?? undefined;
   const paris = channel.toLowerCase() === "paris";
+  if (hasUnavailableParisEnumDomain(attribute, channel)) {
+    return <div className="publish-attributes__unavailable-enum">
+      <input aria-label={label} value={value} readOnly aria-readonly="true" />
+      <small role="note">官方候选未提供，暂不可选择；原值保留待核对。</small>
+    </div>;
+  }
   if (domain?.length && (paris || !attribute.allow_custom_value)) {
     const retainedOption = value && !domain.includes(value)
       ? <option key="saved-unknown" value={value}>原值待核对 · {value}</option> : null;
@@ -113,7 +130,7 @@ function valueControl({
       {domain.map((id) => <option key={id} value={id}>{valueLabel(attribute, id)}</option>)}
     </select>;
   }
-  const listId = domain?.length ? `attribute-options-${attribute.attribute_id.replace(/[^a-zA-Z0-9_-]/g, "-")}` : undefined;
+  const listId = domain?.length ? `attribute-options-${idScope.replace(/[^a-zA-Z0-9_-]/g, "-")}` : undefined;
   return <>
     <input aria-label={label} disabled={disabled} value={value} maxLength={attribute.value_max_length ?? 500}
       list={listId} onChange={(event) => onValue(event.target.value)} />
@@ -127,11 +144,13 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
   const category = record(snapshot.category);
   const categoryId = text(category.category_id);
   const paris = channel.toLowerCase() === "paris";
+  const instanceId = useId();
   const members = useMemo(() => {
     const raw = Array.isArray(snapshot.selected) ? snapshot.selected : [];
     return raw.map((item) => selectedMemberSchema.parse(item)).map((member, index) => ({
       id: memberIdentity(member, index),
       label: member.internal_sku || memberIdentity(member, index),
+      variationKey: member.internal_sku || member.sale_identity || member.variant_key || member.variant_id || `SKU-${index + 1}`,
       variantKey: member.variant_key || "",
     }));
   }, [snapshot.selected]);
@@ -140,8 +159,19 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
   const [loadState, setLoadState] = useState<LoadState>("idle");
   const [loadError, setLoadError] = useState("");
   const [loadedFor, setLoadedFor] = useState("");
+  const [publishingModel, setPublishingModel] = useState<"legacy" | "user_product" | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const requestSequence = useRef(0);
-  const contextKey = `${channel.toLowerCase()}|${accountKey}|${productKey}|${categoryId}`;
+  const snapshotRef = useRef(snapshot);
+  const onChangeRef = useRef(onChange);
+  const categoryValueCache = useRef<{ context: string; values: Record<string, { value?: string; source?: string }> }>({ context: "", values: {} });
+  const revisionId = text(snapshot.revisionId);
+  const contextKey = `${channel.toLowerCase()}|${accountKey}|${productKey}|${revisionId}|${categoryId}`;
+
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+    onChangeRef.current = onChange;
+  });
 
   useEffect(() => {
     const requestId = ++requestSequence.current;
@@ -153,16 +183,55 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
     const categoryPath = `/api/v1/channel/categories/${encodeURIComponent(categoryId)}/attributes?${query}`;
     const variantPath = `/api/v1/channel/paris/families/${encodeURIComponent(categoryId)}/variant-attributes?${query}`;
     const fetchSchema = (path: string) => apiRequest(path, { schema: attributeSchemaResponse, signal: controller.signal });
-    void Promise.all([fetchSchema(categoryPath), paris ? fetchSchema(variantPath) : Promise.resolve(null)])
-      .then(([productResult, variantResult]) => {
+    const isMercado = ["mercado", "mercado_libre", "meli"].includes(channel.toLowerCase());
+    const accountPath = `/api/v1/channel/accounts/${encodeURIComponent(accountKey)}/check`;
+    const checkPromise = isMercado
+      ? apiRequest(accountPath, { schema: accountCheckResponse, signal: controller.signal })
+      : Promise.resolve(null);
+    void Promise.all([fetchSchema(categoryPath), paris ? fetchSchema(variantPath) : Promise.resolve(null), checkPromise])
+      .then(([productResult, variantResult, checkResult]) => {
         if (controller.signal.aborted || requestSequence.current !== requestId) return;
         if (productResult.data.category_id !== categoryId || (variantResult && variantResult.data.category_id !== categoryId)) {
           throw new Error("渠道属性与当前类目不匹配，请重新读取。");
         }
+        const model = checkResult?.data.account.check?.ok === true
+          ? checkResult.data.account.check.publishing_model ?? null : null;
+        if (isMercado && model === null) throw new Error("账号检查未确认 legacy 或 User Product 发布模式，请重新读取账号检查。");
+        setPublishingModel(model);
         setProductSchema(productResult.data.attributes);
         setVariantSchema(variantResult?.data.attributes ?? []);
         setLoadedFor(contextKey);
         setLoadState("ready");
+        const current = snapshotRef.current;
+        const schemaDimensions = (paris ? (variantResult?.data.attributes ?? []) : productResult.data.attributes)
+          .filter((attribute) => isEditableDimension(attribute, channel, model ?? undefined));
+        const hasStoredDimensions = Array.isArray(current.variationDims);
+        const storedDimensionIds = Array.isArray(current.variationDims)
+          ? current.variationDims.filter((item): item is string => typeof item === "string") : [];
+        let initializedDimensions = hasStoredDimensions ? storedDimensionIds.filter((item) =>
+          schemaDimensions.some((attribute) => attribute.attribute_id === item))
+          : schemaDimensions.map((attribute) => attribute.attribute_id);
+        if (paris && hasStoredDimensions) {
+          initializedDimensions = [...new Set([...initializedDimensions, ...schemaDimensions.filter((attribute) => attribute.required === true).map((attribute) => attribute.attribute_id)])];
+        }
+        const currentValues = stringMap(current.categoryAttributes);
+        const currentSources = stringMap(current.attributeSources);
+        const cache = categoryValueCache.current.context === contextKey ? categoryValueCache.current : { context: contextKey, values: {} };
+        for (const id of initializedDimensions) {
+          if (Object.prototype.hasOwnProperty.call(currentValues, id)) {
+            cache.values[id] = { value: currentValues[id], source: currentSources[id] };
+            delete currentValues[id];
+            delete currentSources[id];
+          }
+        }
+        categoryValueCache.current = cache;
+        const dimsChanged = !hasStoredDimensions || initializedDimensions.length !== storedDimensionIds.length
+          || initializedDimensions.some((id) => !storedDimensionIds.includes(id));
+        const attributesChanged = Object.keys(currentValues).length !== Object.keys(record(current.categoryAttributes)).length
+          || Object.keys(currentSources).length !== Object.keys(record(current.attributeSources)).length;
+        if (dimsChanged || attributesChanged) {
+          onChangeRef.current({ ...current, variationDims: initializedDimensions, categoryAttributes: currentValues, attributeSources: currentSources });
+        }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || requestSequence.current !== requestId) return;
@@ -171,12 +240,12 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
         setLoadState("error");
       });
     return () => controller.abort();
-  }, [accountKey, categoryId, channel, contextKey, paris]);
+  }, [accountKey, categoryId, channel, contextKey, paris, retryCount]);
 
   const storedDimensions = Array.isArray(snapshot.variationDims)
     ? snapshot.variationDims.filter((item): item is string => typeof item === "string") : [];
-  const dimensions = (paris ? variantSchema : productSchema).filter((attribute) => isEditableDimension(attribute, channel));
-  const activeDimensions = [...new Set([...storedDimensions, ...dimensions.filter((item) => item.required === true).map((item) => item.attribute_id)])];
+  const dimensions = (paris ? variantSchema : productSchema).filter((attribute) => isEditableDimension(attribute, channel, publishingModel ?? undefined));
+  const activeDimensions = storedDimensions;
   const allProductIds = new Set(productSchema.map((attribute) => attribute.attribute_id));
   const productUnknown = Object.entries(stringMap(snapshot.categoryAttributes)).filter(([id]) => !allProductIds.has(id));
   const allVariantIds = new Set(dimensions.map((attribute) => attribute.attribute_id));
@@ -185,7 +254,24 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
 
   const toggleDimension = (id: string, checked: boolean) => {
     const next = checked ? [...new Set([...activeDimensions, id])] : activeDimensions.filter((value) => value !== id);
-    onChange({ ...snapshot, variationDims: next });
+    const attributes = stringMap(snapshot.categoryAttributes);
+    const sources = stringMap(snapshot.attributeSources);
+    const cache = categoryValueCache.current.context === contextKey ? categoryValueCache.current : { context: contextKey, values: {} };
+    const cachedValues = { ...cache.values };
+    if (checked) {
+      if (Object.prototype.hasOwnProperty.call(attributes, id) || Object.prototype.hasOwnProperty.call(sources, id)) {
+        cachedValues[id] = { value: attributes[id], source: sources[id] };
+      }
+      delete attributes[id];
+      delete sources[id];
+    } else {
+      const cached = cachedValues[id];
+      if (cached?.value !== undefined) attributes[id] = cached.value;
+      if (cached?.source !== undefined) sources[id] = cached.source;
+      delete cachedValues[id];
+    }
+    categoryValueCache.current = { context: contextKey, values: cachedValues };
+    onChange({ ...snapshot, variationDims: next, categoryAttributes: attributes, attributeSources: sources });
   };
   const visibleLoadState: LoadState = !accountKey || !categoryId ? "idle"
     : loadedFor === contextKey ? loadState : "loading";
@@ -198,9 +284,10 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
     <p className="publish-attributes__intro">官方必填项与可选项分开展示。保存的官方值会保留其 ID；缺少当前候选项时标记待核对。</p>
     {visibleLoadState === "idle" && <p className="publish-attributes__state">先选择渠道类目后读取官方属性。</p>}
     {visibleLoadState === "loading" && <p className="publish-attributes__state" role="status">正在读取当前类目的官方属性…</p>}
-    {visibleLoadState === "error" && <p className="publish-attributes__error" role="alert">{loadError}</p>}
+    {visibleLoadState === "error" && <div className="publish-attributes__error" role="alert"><span>{loadError}</span>
+      <button type="button" disabled={disabled} onClick={() => { setLoadedFor(""); setRetryCount((count) => count + 1); }}>重新读取属性</button></div>}
     {visibleLoadState === "ready" && <>
-      <AttributeGroup title="商品级属性" attributes={productSchema.filter((attribute) => !activeDimensions.includes(attribute.attribute_id))} channel={channel} values={stringMap(snapshot.categoryAttributes)}
+      <AttributeGroup title="商品级属性" instanceId={instanceId} attributes={productSchema.filter((attribute) => !activeDimensions.includes(attribute.attribute_id))} channel={channel} values={stringMap(snapshot.categoryAttributes)}
         sources={stringMap(snapshot.attributeSources)} reviewRequired={arrayOfStrings(snapshot.reviewRequiredAttributes)} disabled={disabled}
         onValue={(id, value) => updateProductValue(snapshot, onChange, id, value)} />
       {productUnknown.length > 0 && <UnknownValues title="商品级原值" rows={productUnknown.map(([id, value]) => [id, value])} />}
@@ -208,24 +295,27 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
         <legend>SKU 变体维度</legend>
         <p>勾选后按每个已选 SKU 编辑；取消勾选会暂时收起输入，原值仍保留在草稿中。</p>
         <div className="publish-attributes__checks">{dimensions.map((attribute) => <label key={attribute.attribute_id}>
-          <input type="checkbox" checked={attribute.required === true || activeDimensions.includes(attribute.attribute_id)} disabled={disabled || attribute.required === true}
+          <input type="checkbox" checked={activeDimensions.includes(attribute.attribute_id)} disabled={disabled || (paris && attribute.required === true)}
             onChange={(event) => toggleDimension(attribute.attribute_id, event.target.checked)} />
           <span>{attributeDisplayName(attribute)}</span><small>{requirementLabel(attribute)}</small>
         </label>)}</div>
       </fieldset>}
       {activeDimensions.length > 0 && <div className="publish-attributes__sku-table">
         {members.length === 0 && <p className="publish-attributes__state">当前草稿没有已选 SKU，变体属性值将按已选商品 SKU 展示。</p>}
-        <div className="publish-attributes__table-scroll"><table><thead><tr><th scope="col">SKU</th>{dimensions.filter((item) => activeDimensions.includes(item.attribute_id)).map((attribute) => <th key={attribute.attribute_id} scope="col">{attributeDisplayName(attribute)}{attribute.required ? " · 必填" : " · 可选"}</th>)}</tr></thead>
-          <tbody>{members.map((member) => <tr key={member.id}><th scope="row"><strong>{member.label}</strong><small>{member.id}</small></th>
+        <div className="publish-attributes__table-scroll"><table><thead><tr><th scope="col">SKU</th>{dimensions.filter((item) => activeDimensions.includes(item.attribute_id)).map((attribute) => <th key={attribute.attribute_id} scope="col">{attributeDisplayName(attribute)} · {requirementLabel(attribute)}</th>)}</tr></thead>
+          <tbody>{members.map((member) => <tr key={member.id}><th scope="row"><strong>{member.label}</strong><small>{member.variationKey}</small></th>
             {dimensions.filter((item) => activeDimensions.includes(item.attribute_id)).map((attribute) => {
-              const value = savedValue(snapshot, "variationAttributes", attribute.attribute_id, member.id);
-              const source = text(record(record(snapshot.variationAttributeSources)[member.id])[attribute.attribute_id]);
+              const value = savedValue(snapshot, "variationAttributes", attribute.attribute_id, member.variationKey);
+              const source = text(record(record(snapshot.variationAttributeSources)[member.variationKey])[attribute.attribute_id]);
               const label = `${member.label} · ${attributeDisplayName(attribute)}`;
               return <td key={attribute.attribute_id}>
                 {valueControl({ attribute, channel, value, disabled: disabled || attribute.read_only === true, label,
-                  onValue: (next) => updateVariantValue(snapshot, onChange, member.id, attribute.attribute_id, next) })}
+                  idScope: `${instanceId}-sku-${member.id}-${member.variationKey}-${attribute.attribute_id}`,
+                  onValue: (next) => updateVariantValue(snapshot, onChange, member.variationKey, attribute.attribute_id, next) })}
                 <small className="publish-attributes__source">{sourceName(source, Boolean(value))}</small>
-                {arrayOfStrings(record(snapshot.reviewRequiredVariantAttributes)[member.variantKey]).includes(attribute.attribute_id)
+                {(arrayOfStrings(record(snapshot.reviewRequiredVariantAttributes)[member.variantKey])
+                  .includes(attribute.attribute_id)
+                  || arrayOfStrings(record(snapshot.reviewRequiredVariantAttributes)[member.variationKey]).includes(attribute.attribute_id))
                   && <small className="publish-attributes__missing">建议值待人工核对</small>}
                 {!value && <small className={attribute.required === true || attribute.conditional_required === true ? "publish-attributes__missing" : "publish-attributes__optional"}>{unfilledLabel(attribute)}</small>}
               </td>;
@@ -237,7 +327,8 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
   </section>;
 }
 
-function AttributeGroup({ title, attributes, channel, values, sources, reviewRequired, disabled, onValue }: {
+function AttributeGroup({ title, instanceId, attributes, channel, values, sources, reviewRequired, disabled, onValue }: {
+  instanceId: string;
   title: string; attributes: ChannelAttribute[]; channel: string; values: Record<string, string>; sources: Record<string, string>;
   reviewRequired: string[];
   disabled: boolean; onValue: (id: string, value: string) => void;
@@ -251,7 +342,7 @@ function AttributeGroup({ title, attributes, channel, values, sources, reviewReq
       return <div className="publish-attributes__field" key={attribute.attribute_id}>
         <label><span>{label}</span><em>{requirementLabel(attribute)}</em>
           {valueControl({ attribute, channel, value, disabled: disabled || attribute.read_only === true, label,
-            onValue: (next) => onValue(attribute.attribute_id, next) })}
+            idScope: `${instanceId}-product-${attribute.attribute_id}`, onValue: (next) => onValue(attribute.attribute_id, next) })}
         </label>
         <small className="publish-attributes__source">{sourceName(sources[attribute.attribute_id], Boolean(value))}</small>
         {reviewRequired.includes(attribute.attribute_id)

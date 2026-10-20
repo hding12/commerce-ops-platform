@@ -8,6 +8,7 @@ const attributeSchema = z.object({
   allow_variations: z.boolean().optional(),
   read_only: z.boolean().optional(),
   value_type: z.string().nullable().optional(),
+  hierarchy: z.string().nullable().optional(),
   allow_custom_value: z.boolean().optional(),
   domain: z.array(z.string()).nullable().optional(),
   value_labels: z.array(z.object({ value_id: z.string(), label: z.string() }).passthrough()).nullable().optional(),
@@ -34,12 +35,25 @@ export function attributeDisplayName(attribute: ChannelAttribute): string {
   return attribute.name?.trim() || attribute.attribute_id;
 }
 
-export function isEditableDimension(attribute: ChannelAttribute, channel: string): boolean {
+export function isEditableDimension(attribute: ChannelAttribute, channel: string, publishingModel?: "legacy" | "user_product"): boolean {
   if (attribute.read_only) return false;
-  // Paris variation schemas are authoritative for SKU-level dimensions.
-  return channel.toLowerCase() === "paris" ? attribute.allow_variations !== false : attribute.allow_variations === true;
+  const normalizedChannel = channel.toLowerCase();
+  if (normalizedChannel === "paris") return attribute.allow_variations !== false;
+  if (["mercado", "mercado_libre", "meli"].includes(normalizedChannel)) {
+    if (publishingModel === "user_product") {
+      return ["CHILD_PK", "CHILD_DEPENDENT", "ITEM"].includes(attribute.hierarchy ?? "")
+        || (!attribute.hierarchy && attribute.allow_variations === true);
+    }
+    return publishingModel === "legacy" && attribute.allow_variations === true;
+  }
+  return attribute.allow_variations === true;
 }
 
 export function optionValueIsOfficial(attribute: ChannelAttribute, value: string): boolean {
   return !attribute.domain || attribute.domain.includes(value);
+}
+
+export function hasUnavailableParisEnumDomain(attribute: ChannelAttribute, channel: string): boolean {
+  const finiteParisValue = ["option", "list", "multi_select", "enum"].includes((attribute.value_type ?? "").toLowerCase());
+  return channel.toLowerCase() === "paris" && finiteParisValue && !attribute.domain?.length;
 }
