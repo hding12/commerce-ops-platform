@@ -85,3 +85,22 @@ assert.deepEqual(nextIndex.byPackagingId.get("pkg-blue-3").links.get("store-a")[
   assert.equal(values[6], 12);
   console.log("sales packaging channel status behavior ok");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+
+const migrated = (kind, packagingId, version = 1) => ({
+  listing_key: `m-${kind}`, channel_account_key: 'store-a', external_listing_id: `EXT-${kind}`,
+  members: [{member_key: 'm1'}],
+  frozen_packaging: {packaging_id:'pkg-other-3', packaging_version:1, kind:'uniform'},
+  effective_members: [{member_key:'m1', target_kind:kind, packaging_id:packagingId,
+    packaging_version:version, units_per_sale:kind === 'single' ? 1 : 3}],
+});
+const current = indexPackagingListings(items, {visible_accounts:visibleAccounts, listings:[
+  migrated('fixed_bundle','bundle-blue'), migrated('uniform','pkg-blue-3'), migrated('single',null,null),
+]});
+assert.equal(current.unattributedAccounts.size,0);
+assert.equal(current.byPackagingId.get('bundle-blue').links.get('store-a').length,1);
+assert.equal(current.byPackagingId.get('pkg-blue-3').links.get('store-a').length,1);
+assert.equal(current.byPackagingId.get('pkg-other-3').links.size,0,'old frozen package is not current attribution');
+const partial=migrated('fixed_bundle','bundle-blue');partial.members.push({member_key:'m2'});
+assert.equal(indexPackagingListings(items,{visible_accounts:visibleAccounts,listings:[partial]}).unattributedAccounts.size,1);
+const single={listing_key:'single',channel_account_key:'store-a',external_listing_id:'EXT-single',members:[{member_key:'s'}],frozen_plan_members:[{packaging_kind:'single',units_per_sale:1}]};
+assert.equal(indexPackagingListings(items,{visible_accounts:visibleAccounts,listings:[single]}).unattributedAccounts.size,0);

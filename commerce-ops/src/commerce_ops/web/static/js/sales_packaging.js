@@ -22,7 +22,26 @@ function indexPackagingListings(items, channelData) {
   }
   for (const listing of Array.isArray(channelData?.listings) ? channelData.listings : []) {
     if (!accounts.has(listing?.channel_account_key) || !listing?.external_listing_id) continue;
-    const evidence = listing?.frozen_packaging;
+    // Current audited bindings supersede the original, immutable publication snapshot.
+    const effective = listing.effective_members;
+    let evidence = listing.frozen_packaging;
+    if (Array.isArray(effective) && effective.length) {
+      const complete = Array.isArray(listing.members) && effective.length === listing.members.length
+        && new Set(effective.map((row) => row.member_key)).size === effective.length
+        && listing.members.every((member) => effective.some((row) => row.member_key === member.member_key));
+      if (complete && effective.every((row) => row.target_kind === "single" && row.units_per_sale === 1
+          && row.packaging_id == null)) continue;
+      const first = effective[0];
+      const kind = first.target_kind || "uniform";
+      evidence = complete && ["uniform", "fixed_bundle"].includes(kind)
+        && effective.every((row) => (row.target_kind || "uniform") === kind
+          && row.packaging_id === first.packaging_id && row.packaging_version === first.packaging_version)
+        ? { packaging_id: first.packaging_id, packaging_version: first.packaging_version, kind } : null;
+    } else if (!evidence && Array.isArray(listing.frozen_plan_members) && listing.frozen_plan_members.length
+        && listing.frozen_plan_members.length === listing.members?.length
+        && listing.frozen_plan_members.every((row) => row.packaging_kind === "single" && row.units_per_sale === 1)) {
+      continue; // Positively identified single units do not belong to a sales package.
+    }
     if (!evidence || typeof evidence.packaging_id !== "string" || !Number.isSafeInteger(evidence.packaging_version)) {
       unattributedAccounts.add(listing.channel_account_key);
       continue;
