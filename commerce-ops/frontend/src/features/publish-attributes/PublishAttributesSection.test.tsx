@@ -33,7 +33,7 @@ function accountResponse(model: "legacy" | "user_product" = "legacy") {
 
 function mockMercadoFetch(schema = response()) {
   return vi.spyOn(globalThis, "fetch").mockImplementation((input) =>
-    Promise.resolve(String(input).includes("/accounts/") ? accountResponse() : schema));
+    Promise.resolve(String(input).includes("/accounts/") ? accountResponse() : schema.clone()));
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -104,7 +104,8 @@ describe("publish attribute schema", () => {
     const view = render(<PublishAttributesSection snapshot={current} onChange={onChange} channel="mercado" />);
     await screen.findByRole("combobox", { name: "sku-1 · Color" });
     fireEvent.click(screen.getByRole("checkbox", { name: /Color/ }));
-    expect(onChange.mock.lastCall?.[0].variationAttributes).toEqual({ "sku-1": { COLOR: "RED" } });
+    expect(onChange.mock.lastCall?.[0].variationAttributes).toEqual({});
+    expect(onChange.mock.lastCall?.[0].categoryAttributes).toEqual({ COLOR: "RED" });
     view.rerender(<PublishAttributesSection snapshot={onChange.mock.lastCall?.[0] as PublishDraftSnapshot} onChange={onChange} channel="mercado" />);
     fireEvent.click(screen.getByRole("checkbox", { name: /Color/ }));
     view.rerender(<PublishAttributesSection snapshot={onChange.mock.lastCall?.[0] as PublishDraftSnapshot} onChange={onChange} channel="mercado" />);
@@ -163,9 +164,12 @@ describe("publish attribute schema", () => {
     await waitFor(() => expect(onChange).toHaveBeenCalled());
     const initialized = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
     expect(initialized.variationDims).toContain("COLOR");
-    expect(initialized.categoryAttributes).toEqual({});
-    expect(initialized.attributeSources).toEqual({});
     view.rerender(<PublishAttributesSection snapshot={initialized} onChange={onChange} channel="mercado_libre" />);
+    await waitFor(() => expect(onChange.mock.lastCall?.[0].categoryAttributes).toEqual({}));
+    const migrated = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
+    expect(migrated.attributeSources).toEqual({});
+    expect(migrated.variationAttributes).toEqual({ "sku-1": { COLOR: "RED" } });
+    view.rerender(<PublishAttributesSection snapshot={migrated} onChange={onChange} channel="mercado_libre" />);
     fireEvent.click(screen.getByRole("checkbox", { name: /Color/ }));
     const unchecked = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
     expect(unchecked.variationDims).not.toContain("COLOR");
@@ -177,6 +181,38 @@ describe("publish attribute schema", () => {
     expect(rechecked.variationDims).toContain("COLOR");
     expect(rechecked.categoryAttributes).toEqual({});
     expect(rechecked.attributeSources).toEqual({});
+  });
+
+  it("persists shared Length and Width values per SKU through a fresh renderer", async () => {
+    const schema = [...schemaRows,
+      { attribute_id: "LENGTH", name: "Length", required: false, allow_variations: true, value_type: "number_unit", domain: null },
+      { attribute_id: "WIDTH", name: "Width", required: false, allow_variations: true, value_type: "number_unit", domain: null },
+    ];
+    mockMercadoFetch(response("category-1", schema));
+    const onChange = vi.fn();
+    const initial = snapshot({
+      categoryAttributes: { LENGTH: "10 cm", WIDTH: "20 cm" },
+      attributeSources: { LENGTH: "product_style", WIDTH: "product_style" },
+    });
+    const first = render(<PublishAttributesSection snapshot={initial} onChange={onChange} channel="mercado_libre" />);
+    await waitFor(() => expect(onChange).toHaveBeenCalled());
+    const initialized = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
+    first.rerender(<PublishAttributesSection snapshot={initialized} onChange={onChange} channel="mercado_libre" />);
+    await waitFor(() => expect(onChange.mock.lastCall?.[0].categoryAttributes).toEqual({}));
+    const migrated = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
+    expect(migrated.variationAttributes).toEqual({ "sku-1": { LENGTH: "10 cm", WIDTH: "20 cm" } });
+    expect(migrated.variationAttributeSources).toEqual({ "sku-1": { LENGTH: "product_style", WIDTH: "product_style" } });
+
+    first.unmount();
+    const afterReload = vi.fn();
+    render(<PublishAttributesSection snapshot={migrated} onChange={afterReload} channel="mercado_libre" />);
+    expect(await screen.findByRole("textbox", { name: "sku-1 · Length" })).toHaveValue("10 cm");
+    expect(screen.getByRole("textbox", { name: "sku-1 · Width" })).toHaveValue("20 cm");
+    fireEvent.click(screen.getByRole("checkbox", { name: /Length/ }));
+    const deselected = afterReload.mock.lastCall?.[0] as PublishDraftSnapshot;
+    expect(deselected.categoryAttributes).toEqual({ LENGTH: "10 cm" });
+    expect(deselected.attributeSources).toEqual({ LENGTH: "product_style" });
+    expect(deselected.variationAttributes).toEqual({ "sku-1": { WIDTH: "20 cm" } });
   });
 
   it("keys SKU values by internal SKU while using sale identity as the row identity", async () => {

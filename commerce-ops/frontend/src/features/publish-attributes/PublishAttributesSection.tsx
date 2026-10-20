@@ -108,6 +108,85 @@ function updateVariantValue(snapshot: PublishDraftSnapshot, onChange: Props["onC
   onChange({ ...snapshot, variationAttributes: values, variationAttributeSources: sources });
 }
 
+function transferProductValueToVariants(snapshot: PublishDraftSnapshot, id: string, memberIds: string[]) {
+  if (!memberIds.length) return snapshot;
+  const productValues = stringMap(snapshot.categoryAttributes);
+  const productSources = stringMap(snapshot.attributeSources);
+  const hasValue = Object.prototype.hasOwnProperty.call(productValues, id);
+  const hasSource = Object.prototype.hasOwnProperty.call(productSources, id);
+  if (!hasValue && !hasSource) return snapshot;
+  const values = Object.fromEntries(Object.entries(record(snapshot.variationAttributes)).map(([key, row]) => [key, stringMap(row)]));
+  const sources = Object.fromEntries(Object.entries(record(snapshot.variationAttributeSources)).map(([key, row]) => [key, stringMap(row)]));
+  for (const memberId of memberIds) {
+    const row = { ...stringMap(values[memberId]) };
+    const sourceRow = { ...stringMap(sources[memberId]) };
+    const occupied = Object.prototype.hasOwnProperty.call(row, id) || Object.prototype.hasOwnProperty.call(sourceRow, id);
+    if (!occupied) {
+      if (hasValue) row[id] = productValues[id] ?? "";
+      if (hasSource) sourceRow[id] = productSources[id] ?? "";
+    }
+    if (Object.keys(row).length) values[memberId] = row;
+    else delete values[memberId];
+    if (Object.keys(sourceRow).length) sources[memberId] = sourceRow;
+    else delete sources[memberId];
+  }
+  const nextProductValues = { ...productValues };
+  const nextProductSources = { ...productSources };
+  delete nextProductValues[id];
+  delete nextProductSources[id];
+  return { ...snapshot, categoryAttributes: nextProductValues, attributeSources: nextProductSources,
+    variationAttributes: values, variationAttributeSources: sources };
+}
+
+function canTransferProductValueToVariants(snapshot: PublishDraftSnapshot, id: string, memberIds: string[]): boolean {
+  const productValues = stringMap(snapshot.categoryAttributes);
+  const productSources = stringMap(snapshot.attributeSources);
+  if (!Object.prototype.hasOwnProperty.call(productValues, id) && !Object.prototype.hasOwnProperty.call(productSources, id)) return true;
+  const shared = productValues[id] ?? "";
+  const existing = record(snapshot.variationAttributes);
+  const existingSources = record(snapshot.variationAttributeSources);
+  return memberIds.every((memberId) => {
+    const row = stringMap(existing[memberId]);
+    const sourceRow = stringMap(existingSources[memberId]);
+    const current = row[id] ?? "";
+    const currentSource = sourceRow[id];
+    if (currentSource === "manual" || currentSource === "published_listing") return current === shared;
+    return !current || current === shared;
+  });
+}
+
+function restoreUniformVariantValueToProduct(snapshot: PublishDraftSnapshot, id: string, memberIds: string[]) {
+  if (!memberIds.length) return snapshot;
+  const values = Object.fromEntries(Object.entries(record(snapshot.variationAttributes)).map(([key, row]) => [key, stringMap(row)]));
+  const sources = Object.fromEntries(Object.entries(record(snapshot.variationAttributeSources)).map(([key, row]) => [key, stringMap(row)]));
+  const signatures = memberIds.map((memberId) => {
+    const row = stringMap(values[memberId]);
+    const sourceRow = stringMap(sources[memberId]);
+    return { hasValue: Object.prototype.hasOwnProperty.call(row, id), value: row[id] ?? "",
+      hasSource: Object.prototype.hasOwnProperty.call(sourceRow, id), source: sourceRow[id] ?? "" };
+  });
+  const first = signatures[0];
+  if (!first) return snapshot;
+  if (!signatures.every((item) => item.hasValue === first.hasValue && item.value === first.value
+    && item.hasSource === first.hasSource && item.source === first.source)
+    || (!first.hasValue && !first.hasSource)) return snapshot;
+
+  const nextValues = Object.fromEntries(Object.entries(values).map(([memberId, row]) => {
+    const next = { ...row }; delete next[id]; return [memberId, next];
+  }).filter(([, row]) => Object.keys(row as Record<string, string>).length));
+  const nextSources = Object.fromEntries(Object.entries(sources).map(([memberId, row]) => {
+    const next = { ...row }; delete next[id]; return [memberId, next];
+  }).filter(([, row]) => Object.keys(row as Record<string, string>).length));
+  const productValues = stringMap(snapshot.categoryAttributes);
+  const productSources = stringMap(snapshot.attributeSources);
+  if (first.hasValue) productValues[id] = first.value;
+  else delete productValues[id];
+  if (first.hasSource) productSources[id] = first.source;
+  else delete productSources[id];
+  return { ...snapshot, categoryAttributes: productValues, attributeSources: productSources,
+    variationAttributes: nextValues, variationAttributeSources: nextSources };
+}
+
 function valueControl({
   attribute, channel, value, disabled, label, idScope, onValue,
 }: {
@@ -160,13 +239,15 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
   const [loadError, setLoadError] = useState("");
   const [loadedFor, setLoadedFor] = useState("");
   const [publishingModel, setPublishingModel] = useState<"legacy" | "user_product" | null>(null);
+  const [dimensionError, setDimensionError] = useState("");
   const [retryCount, setRetryCount] = useState(0);
   const requestSequence = useRef(0);
   const snapshotRef = useRef(snapshot);
   const onChangeRef = useRef(onChange);
-  const categoryValueCache = useRef<{ context: string; values: Record<string, { value?: string; source?: string }> }>({ context: "", values: {} });
   const revisionId = text(snapshot.revisionId);
   const contextKey = `${channel.toLowerCase()}|${accountKey}|${productKey}|${revisionId}|${categoryId}`;
+  const storedDimensions = useMemo(() => Array.isArray(snapshot.variationDims)
+    ? snapshot.variationDims.filter((item): item is string => typeof item === "string") : [], [snapshot.variationDims]);
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -214,23 +295,17 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
         if (paris && hasStoredDimensions) {
           initializedDimensions = [...new Set([...initializedDimensions, ...schemaDimensions.filter((attribute) => attribute.required === true).map((attribute) => attribute.attribute_id)])];
         }
-        const currentValues = stringMap(current.categoryAttributes);
-        const currentSources = stringMap(current.attributeSources);
-        const cache = categoryValueCache.current.context === contextKey ? categoryValueCache.current : { context: contextKey, values: {} };
-        for (const id of initializedDimensions) {
-          if (Object.prototype.hasOwnProperty.call(currentValues, id)) {
-            cache.values[id] = { value: currentValues[id], source: currentSources[id] };
-            delete currentValues[id];
-            delete currentSources[id];
-          }
-        }
-        categoryValueCache.current = cache;
+        const currentMembers = Array.isArray(current.selected) ? current.selected.flatMap((item) => {
+          const parsed = selectedMemberSchema.safeParse(item);
+          const member = parsed.success ? parsed.data : null;
+          const key = member?.internal_sku || member?.sale_identity || member?.variant_key || member?.variant_id;
+          return key ? [key] : [];
+        }) : [];
+        initializedDimensions = initializedDimensions.filter((id) => canTransferProductValueToVariants(current, id, currentMembers));
         const dimsChanged = !hasStoredDimensions || initializedDimensions.length !== storedDimensionIds.length
           || initializedDimensions.some((id) => !storedDimensionIds.includes(id));
-        const attributesChanged = Object.keys(currentValues).length !== Object.keys(record(current.categoryAttributes)).length
-          || Object.keys(currentSources).length !== Object.keys(record(current.attributeSources)).length;
-        if (dimsChanged || attributesChanged) {
-          onChangeRef.current({ ...current, variationDims: initializedDimensions, categoryAttributes: currentValues, attributeSources: currentSources });
+        if (dimsChanged) {
+          onChangeRef.current({ ...current, variationDims: initializedDimensions });
         }
       })
       .catch((error: unknown) => {
@@ -242,8 +317,14 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
     return () => controller.abort();
   }, [accountKey, categoryId, channel, contextKey, paris, retryCount]);
 
-  const storedDimensions = Array.isArray(snapshot.variationDims)
-    ? snapshot.variationDims.filter((item): item is string => typeof item === "string") : [];
+  useEffect(() => {
+    if (loadState !== "ready" || loadedFor !== contextKey || members.length === 0) return;
+    let next = snapshot;
+    const memberIds = members.map((member) => member.variationKey);
+    for (const id of storedDimensions) next = transferProductValueToVariants(next, id, memberIds);
+    if (next !== snapshot) onChange(next);
+  }, [contextKey, loadState, loadedFor, members, onChange, snapshot, storedDimensions]);
+
   const dimensions = (paris ? variantSchema : productSchema).filter((attribute) => isEditableDimension(attribute, channel, publishingModel ?? undefined));
   const activeDimensions = storedDimensions;
   const allProductIds = new Set(productSchema.map((attribute) => attribute.attribute_id));
@@ -253,25 +334,18 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
     Object.entries(stringMap(row)).filter(([id]) => !allVariantIds.has(id)).map(([id, value]) => ({ memberId, id, value })));
 
   const toggleDimension = (id: string, checked: boolean) => {
+    setDimensionError("");
     const next = checked ? [...new Set([...activeDimensions, id])] : activeDimensions.filter((value) => value !== id);
-    const attributes = stringMap(snapshot.categoryAttributes);
-    const sources = stringMap(snapshot.attributeSources);
-    const cache = categoryValueCache.current.context === contextKey ? categoryValueCache.current : { context: contextKey, values: {} };
-    const cachedValues = { ...cache.values };
-    if (checked) {
-      if (Object.prototype.hasOwnProperty.call(attributes, id) || Object.prototype.hasOwnProperty.call(sources, id)) {
-        cachedValues[id] = { value: attributes[id], source: sources[id] };
-      }
-      delete attributes[id];
-      delete sources[id];
-    } else {
-      const cached = cachedValues[id];
-      if (cached?.value !== undefined) attributes[id] = cached.value;
-      if (cached?.source !== undefined) sources[id] = cached.source;
-      delete cachedValues[id];
+    const dimensionSnapshot = { ...snapshot, variationDims: next };
+    const memberIds = members.map((member) => member.variationKey);
+    if (checked && !canTransferProductValueToVariants(dimensionSnapshot, id, memberIds)) {
+      setDimensionError(`${id} 有冲突的人工或已发布 SKU 值；请先核对原值，再选择按 SKU 填写。`);
+      return;
     }
-    categoryValueCache.current = { context: contextKey, values: cachedValues };
-    onChange({ ...snapshot, variationDims: next, categoryAttributes: attributes, attributeSources: sources });
+    const changed = checked
+      ? transferProductValueToVariants(dimensionSnapshot, id, memberIds)
+      : restoreUniformVariantValueToProduct(dimensionSnapshot, id, memberIds);
+    onChange(changed);
   };
   const visibleLoadState: LoadState = !accountKey || !categoryId ? "idle"
     : loadedFor === contextKey ? loadState : "loading";
@@ -294,6 +368,7 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
       {dimensions.length > 0 && <fieldset className="publish-attributes__dimensions" disabled={disabled}>
         <legend>SKU 变体维度</legend>
         <p>勾选后按每个已选 SKU 编辑；取消勾选会暂时收起输入，原值仍保留在草稿中。</p>
+        {dimensionError && <p className="publish-attributes__missing" role="alert">{dimensionError}</p>}
         <div className="publish-attributes__checks">{dimensions.map((attribute) => <label key={attribute.attribute_id}>
           <input type="checkbox" checked={activeDimensions.includes(attribute.attribute_id)} disabled={disabled || (paris && attribute.required === true)}
             onChange={(event) => toggleDimension(attribute.attribute_id, event.target.checked)} />
