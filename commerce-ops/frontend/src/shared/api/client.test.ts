@@ -1,0 +1,53 @@
+import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { apiRequest, ApiError } from "./client";
+
+describe("apiRequest", () => {
+  it("uses the same-origin session and the server-issued CSRF meta token for writes", async () => {
+    document.head.innerHTML = '<meta name="csrf-token" content="signed-token">';
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ data: "ok" }), { status: 200 }),
+    );
+
+    await apiRequest("/api/example", { method: "POST", body: { choice: "local" }, idempotencyKey: "once" });
+
+    const [, init] = fetchMock.mock.calls[0]!;
+    const headers = new Headers(init?.headers);
+    expect(init?.credentials).toBe("same-origin");
+    expect(headers.get("X-CSRF-Token")).toBe("signed-token");
+    expect(headers.get("Idempotency-Key")).toBe("once");
+    expect(init?.body).toBe('{"choice":"local"}');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves stable error fields without exposing the server message", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+      error: { code: "invalid_argument", message: "private or unstable detail", details: { reason: "bad_value", field: "title" } },
+    }), { status: 400 }));
+
+    const error = await apiRequest("/api/example").catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ code: "invalid_argument", reason: "bad_value", field: "title", status: 400 });
+    expect((error as Error).message).not.toContain("private or unstable detail");
+  });
+
+  it("validates critical successful response shapes when a schema is supplied", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ unexpected: true }), { status: 200 }));
+    await expect(apiRequest("/api/example", { schema: z.object({ data: z.string() }) }))
+      .rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("rejects external URLs before making a request", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    await expect(apiRequest("https://example.invalid/api/example"))
+      .rejects.toMatchObject({ code: "invalid_api_path" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not retry a failed mutation", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
+    await expect(apiRequest("/api/example", { method: "POST", body: {} }))
+      .rejects.toMatchObject({ code: "network_error" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
