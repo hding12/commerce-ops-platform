@@ -254,6 +254,11 @@ class MercadoAdsAnalyticsReader:
                         run["warnings"].append("malformed_group_daily_row")
                         groups_complete = False
                         continue
+                    fact_campaign = _identity(fact.get("campaign_id"))
+                    if fact_campaign is not None and fact_campaign != campaign_id:
+                        run["warnings"].append("group_daily_campaign_mismatch")
+                        groups_complete = False
+                        continue
                     group_id = _identity(fact.get("ad_group_id", fact.get("id")))
                     if group_id is None or group_id not in groups_by_id:
                         run["warnings"].append("group_daily_identity_unmatched")

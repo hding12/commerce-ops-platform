@@ -310,6 +310,17 @@ def test_unknown_group_id_and_duplicate_cross_campaign_facts_stay_incomplete():
     assert not any(row["entity_key"].startswith("group:") for row in duplicate_result["daily"])
     assert not any(entity["level"] == "item" for entity in duplicate_result["entities"])
 
+    mismatched, _ = reader(historical_group_responses(
+        campaign_ids=(100,), current_group_campaign=100,
+        group_facts={100: [{"ad_group_id": 21, "campaign_id": 200,
+                            "metrics": {"clicks": 8}}]},
+    ))
+    mismatched_result = mismatched.fetch_segment(
+        account(), date_from="2026-10-18", date_to="2026-10-18")
+    assert mismatched_result["complete"] is False
+    assert "group_daily_campaign_mismatch" in mismatched_result["warnings"]
+    assert not any(row["entity_key"].startswith("group:") for row in mismatched_result["daily"])
+
 
 def test_campaign_without_current_groups_is_still_queried_for_historical_daily_facts():
     instance, transport = reader([
