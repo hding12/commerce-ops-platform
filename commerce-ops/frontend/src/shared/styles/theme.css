@@ -53,6 +53,64 @@ a { color: var(--primary); }
 button { padding: 7px 12px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; cursor: pointer; }
 .state-error { color: var(--err); }
 .state-empty { color: var(--muted); }
+.plan-preview-page { max-width: 1080px; }
+.plan-page-toolbar, .plan-page-toolbar > div, .plan-heading-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.plan-page-toolbar > div { flex-wrap: wrap; justify-content: flex-end; }
+.plan-legacy-link { display: inline-flex; align-items: center; min-height: 40px; }
+.plan-overview { border-top: 3px solid var(--primary); }
+.plan-eyebrow { margin: 0 0 4px; color: var(--primary); font-size: .85rem; font-weight: 700; }
+.plan-heading-row h1 { margin: 0; font-size: 1.5rem; overflow-wrap: anywhere; }
+.plan-status { flex: none; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); }
+.plan-meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px var(--space-3); margin: var(--space-3) 0 0; }
+.plan-meta-grid > div { min-width: 0; border-top: 1px solid var(--border); padding-top: 8px; }
+.plan-meta-grid dt, .plan-diagnostic-list dt { color: var(--muted); font-size: .88rem; }
+.plan-meta-grid dd, .plan-diagnostic-list dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+.plan-progress-note, .plan-muted, .plan-footer-note { color: var(--muted); }
+.plan-progress-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.plan-progress-stats > div { display: grid; gap: 2px; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: #fbfaf7; }
+.plan-progress-stats strong { font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+.plan-progress-stats span { color: var(--muted); font-size: .88rem; }
+.plan-unknown-note, .plan-stale-notice { color: var(--warn); background: var(--warn-bg); border: 1px solid #ead3aa; border-radius: var(--radius); padding: 12px 14px; }
+.plan-stale-notice { display: grid; gap: 4px; margin: var(--space-2) 0; }
+.plan-stale-notice span { font-size: .88rem; }
+.plan-failure-groups { display: grid; gap: 10px; }
+.plan-failure-group { border: 1px solid var(--border); border-radius: var(--radius); background: #fbfaf7; }
+.plan-failure-group summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 12px 14px; cursor: pointer; }
+.plan-failure-group summary span { overflow-wrap: anywhere; }
+.plan-failure-group summary strong { flex: none; font-variant-numeric: tabular-nums; }
+.plan-failure-group ul { display: grid; gap: 6px; margin: 0; padding: 0 14px 14px 34px; }
+.plan-failure-group li { display: flex; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
+.plan-table-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.plan-task-table { width: 100%; min-width: 720px; border-collapse: collapse; text-align: left; }
+.plan-task-table th, .plan-task-table td { padding: 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.plan-task-table thead { background: #f7f6f2; }
+.plan-task-table tbody tr:last-child > * { border-bottom: 0; }
+.plan-task-table tbody th { min-width: 145px; font-weight: 600; }
+.plan-task-table tbody th small { display: block; margin-top: 4px; color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
+.plan-sale-identity { display: block; overflow-wrap: anywhere; }
+.plan-diagnostic { margin-top: 8px; }
+.plan-diagnostic summary { color: var(--primary); cursor: pointer; }
+.plan-diagnostic-list { display: grid; grid-template-columns: minmax(110px, 150px) minmax(0, 1fr); gap: 6px 12px; margin: 10px 0; }
+.plan-diagnostic-list > div { display: contents; }
+.plan-diagnostic-list code + code { margin-left: 6px; }
+.plan-status-succeeded { color: var(--ok); }
+.plan-status-failed, .plan-status-blocked, .plan-status-unknown, .plan-status-needs_review { color: var(--err); }
+.plan-status-queued, .plan-status-sending, .plan-status-reconciling, .plan-status-confirmed { color: var(--warn); }
+.plan-refreshing { color: var(--muted); }
+.plan-footer-note { margin-top: var(--space-3); font-size: .9rem; }
+@media (max-width: 760px) {
+  .plan-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plan-progress-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plan-progress-stats > div:last-child { grid-column: 1 / -1; }
+  .plan-page-toolbar { align-items: flex-start; }
+  .plan-page-toolbar > div { align-items: flex-end; flex-direction: column; }
+}
+@media (max-width: 480px) {
+  .plan-heading-row { align-items: flex-start; flex-direction: column; }
+  .plan-meta-grid { grid-template-columns: minmax(0, 1fr); }
+  .plan-diagnostic-list { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .plan-diagnostic-list > div { display: grid; gap: 1px; margin-bottom: 6px; }
+}
 .site-footer { border-top: 1px solid var(--border); padding: var(--space-2) 0; color: var(--muted); font-size: .85rem; }
 @media (max-width: 640px) {
   .shell { padding: 0 var(--space-2); }

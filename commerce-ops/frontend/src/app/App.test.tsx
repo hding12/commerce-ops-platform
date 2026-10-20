@@ -23,7 +23,7 @@ describe("development preview shell", () => {
     renderApp();
     expect(screen.getByRole("heading", { name: "React 前端工程基础" })).toBeInTheDocument();
     expect(screen.getByText("开发预览", { selector: "span" })).toBeInTheDocument();
-    expect(screen.getByText("尚未接入，本页面不会发出业务请求")).toBeInTheDocument();
+    expect(screen.getByText("计划结果页仅调用现有 GET 查询接口")).toBeInTheDocument();
     expect(screen.getByText("preview-user")).toBeInTheDocument();
     expect(screen.getByText("Admin")).toBeInTheDocument();
     expect(screen.getByText("build-123")).toBeInTheDocument();
