@@ -55,7 +55,7 @@
 
 ### 1.3 非目标（Out of Scope）
 
-- 不引入：PostgreSQL、Redis、Kafka、微服务、SPA 重写、Node 工具链、多租户。
+- 不引入：PostgreSQL、Redis、Kafka、微服务、多租户。2026-10-20 用户批准 React + TypeScript + Vite 按完整流程渐进迁移；允许开发/构建阶段 Node 工具链，不新增生产 Node 服务、双后端或数据库同步。实施与验收见 [React 迁移方案](2026-10-20-react-frontend-migration-design.md)。
 - 不建设通用 Agent 自主操作、公共用户、注册/找回密码/邀请/邮箱验证。2026-10-04 用户批准例外：商品分类受限机器 API、独立短期凭证与 scope；范围及约束见 [商品分类机器访问合同](machine-access/2026-10-04-catalog-v1.md)，不得扩展为任意 API 透传。2026-10-05 用户批准新增渠道发布与库存显式机器操作，并确认独立 scope/角色映射与界面同等约束，见 [扩展合同](machine-access/2026-10-05-channel-inventory-v1.md)。
 - 首版渠道只完整接入 Mercado Libre 与 Paris；Walmart、Ripley、Falabella 保留现有独立工具与兼容入口，核心稳定后再逐个接入统一 Channel Service。
 - Mercado 订单、投诉、取消诊断、Insights、Ads 等原有功能不整体迁入 Product Browser；继续保留渠道项目 CLI 能力。
@@ -623,7 +623,7 @@ Worker: actor = system:<job_type>；source = worker；triggered_by = 发起任�
 ### 15.1 顶级导航
 
 - 顶级导航：待处理 / 商品 / 商品入库 / 渠道 / 操作记录。
-- 前端技术：Jinja + ES Modules，不引入 Node 工具链；JS 按页面/功能拆模块，CSS 按设计令牌、布局、组件拆分；预留页面级 React/Vue 挂载边界，当前不引入 SPA。
+- 前端技术（2026-10-20 用户批准更新）：未迁移页面保留 Jinja + ES Modules，已验收完整流程使用 React + TypeScript + Vite 静态构建，由现有后端提供薄页面壳及 JSON API；同一生产流程同版本只运行一套写逻辑。CSS 按设计令牌、布局、组件拆分；不改变 Application、权限、数据根、Worker 和渠道执行合同，不引入生产 Node 服务。旧版 Git 保留分支在开工时建立；兼容回滚产物与真实浏览器验收在对应生产切换前完成，见 [迁移方案](2026-10-20-react-frontend-migration-design.md)。
 - 前端迁移：把超过 1000 行的旧 JS 按页面/功能拆成 ES Modules；逐步迁移现有页面，不做一次性重写。
 
 ### 15.2 待处理
