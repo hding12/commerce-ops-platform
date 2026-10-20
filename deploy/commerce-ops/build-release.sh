@@ -46,6 +46,9 @@ readonly VENV_PYTHON_VERSION="3.12"  # pyproject requires-python >=3.12,<3.13
 OUT_DIR=""
 STAGING=""
 SMOKE_TMP=""
+BUILD_SOURCE=""
+FRONTEND_STAGE=""
+UV_PROJECT_ROOT=""
 
 usage() {
   cat <<EOF
@@ -59,10 +62,13 @@ usage() {
   3) 复制部署资产到 release/share/deploy；
   4) release 根写入最小只读基线：.git/HEAD（detached commit）与
      commerce-ops/uv.lock（RuntimeBindingProbe 复算 source_commit/deps_lock_sha）；
-  5) 同父目录 staging 构建 → 原子 rename → 实际执行 --version 与 --help 冒烟。
+  5) 若基线跟踪 React package-lock.json：在隔离临时源码副本执行 npm ci / build，
+     将 manifest 与 assets 加入 commerce-ops wheel（Node/npm 仅构建时需要）；
+  6) 同父目录 staging 构建 → 原子 rename → 实际执行 --version 与 --help 冒烟。
 
 前置：仓库根含 .git 与 commerce-ops/uv.lock；Git 工作树干净（无 tracked 修改 /
 未跟踪文件）；构建机可用 git / uv / python 3.12（uv 经 frozen 安装可从索引取 wheel）。
+若 tracked commerce-ops/frontend/package-lock.json 存在，还需构建时 Node.js / npm。
 
 拒绝：相对输出目录、符号链接目标、已存在非空目标、dirty 基线、缺 uv/锁文件。
 绝不读取 workspace / secrets / state / .env。
@@ -82,6 +88,12 @@ cleanup() {
   fi
   if [[ -n "$SMOKE_TMP" && -e "$SMOKE_TMP" ]]; then
     rm -rf "$SMOKE_TMP" 2>/dev/null || true
+  fi
+  if [[ -n "$BUILD_SOURCE" && -e "$BUILD_SOURCE" ]]; then
+    rm -rf "$BUILD_SOURCE" 2>/dev/null || true
+  fi
+  if [[ -n "$FRONTEND_STAGE" && -e "$FRONTEND_STAGE" ]]; then
+    rm -rf "$FRONTEND_STAGE" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -141,6 +153,20 @@ if [[ -n "$PORCELAIN" ]]; then
   die "前置失败：Git 基线不干净（存在未提交/未跟踪变更；release 只从干净基线构建）"
 fi
 
+# React 前端仅在锁文件属于干净 Git 基线时启用。Node/npm 只作为构建时工具，
+# 任何安装依赖和编译都发生在归档副本，不写入当前源码工作树。
+FRONTEND_ENABLED=0
+if git -C "$REPO_ROOT" ls-files --error-unmatch "$COMMERCE_OPS_DIR/frontend/package-lock.json" >/dev/null 2>&1; then
+  FRONTEND_ENABLED=1
+  if [[ ! -f "$REPO_ROOT/$COMMERCE_OPS_DIR/frontend/package.json" || \
+        ! -f "$REPO_ROOT/$COMMERCE_OPS_DIR/frontend/scripts/stage-build.mjs" ]]; then
+    die "前置失败：React 前端缺少 package.json 或 scripts/stage-build.mjs"
+  fi
+  if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    die "前置失败：React release 构建需要 Node.js 与 npm（仅构建时使用）"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # 目标目录校验（配置错误退出 3）
 # ---------------------------------------------------------------------------
@@ -184,6 +210,38 @@ esac
 
 mkdir -p "$STAGING"
 
+# React 资产需要进入 wheel，但绝不能让 npm 改写正式源码工作树。使用 HEAD 的
+# tracked-only 归档副本保留 monorepo 相邻路径依赖布局；legacy fixture 无前端锁时
+# 仍从原仓库执行原有构建流程。
+UV_PROJECT_ROOT="$REPO_ROOT"
+if [[ "$FRONTEND_ENABLED" = "1" ]]; then
+  BUILD_SOURCE="$(mktemp -d "${TMPDIR:-/tmp}/commerce-ops-build-source.XXXXXX")" || \
+    die "构建失败：无法创建隔离源码副本"
+  if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -xf - -C "$BUILD_SOURCE"; then
+    die "构建失败：无法从 Git 基线创建隔离源码副本"
+  fi
+  UV_PROJECT_ROOT="$BUILD_SOURCE"
+  FRONTEND_DIR="$BUILD_SOURCE/$COMMERCE_OPS_DIR/frontend"
+  FRONTEND_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/commerce-ops-react-assets.XXXXXX")" || \
+    die "构建失败：无法创建 React 资产临时目录"
+  if ! (cd "$FRONTEND_DIR" && npm_config_cache="$BUILD_SOURCE/.npm-cache" npm ci); then
+    die "构建失败：npm ci 未成功（临时源码与资产目录已清理）"
+  fi
+  if ! (cd "$FRONTEND_DIR" && npm_config_cache="$BUILD_SOURCE/.npm-cache" npm run build); then
+    die "构建失败：React 前端编译未成功（临时源码与资产目录已清理）"
+  fi
+  if ! (cd "$FRONTEND_DIR" && node scripts/stage-build.mjs "$FRONTEND_STAGE"); then
+    die "构建失败：React 资产暂存未成功（临时源码与资产目录已清理）"
+  fi
+  if [[ ! -s "$FRONTEND_STAGE/manifest.json" || ! -d "$FRONTEND_STAGE/assets" ]] || \
+     [[ -z "$(find "$FRONTEND_STAGE/assets" -type f -print -quit 2>/dev/null)" ]]; then
+    die "构建失败：React 资产暂存缺少 manifest.json 或 assets 文件"
+  fi
+  FRONTEND_PACKAGE_DIR="$UV_PROJECT_ROOT/$COMMERCE_OPS_DIR/src/commerce_ops/web/static/frontend"
+  mkdir -p "$FRONTEND_PACKAGE_DIR"
+  cp -a "$FRONTEND_STAGE/manifest.json" "$FRONTEND_STAGE/assets" "$FRONTEND_PACKAGE_DIR/"
+fi
+
 # 1) venv（--python 3.12 == pyproject requires-python >=3.12,<3.13）
 if ! uv venv --python "$VENV_PYTHON_VERSION" "$STAGING/venv"; then
   die "构建失败：uv venv 未成功（staging 已清理）"
@@ -191,12 +249,22 @@ fi
 
 # 2) frozen / no-dev / no-editable 安装（本地路径依赖实体装入 release/venv）
 if ! VIRTUAL_ENV="$STAGING/venv" uv sync \
-  --project "$REPO_ROOT/$COMMERCE_OPS_DIR" \
+  --project "$UV_PROJECT_ROOT/$COMMERCE_OPS_DIR" \
   --active \
   --frozen \
   --no-dev \
   --no-editable; then
   die "构建失败：uv sync frozen 安装未成功（staging 已清理）"
+fi
+
+# 编译和 wheel 安装已经完成，移除 React 的临时源码、npm 缓存与中转资产。
+if [[ -n "$BUILD_SOURCE" && -e "$BUILD_SOURCE" ]]; then
+  rm -rf "$BUILD_SOURCE"
+  BUILD_SOURCE=""
+fi
+if [[ -n "$FRONTEND_STAGE" && -e "$FRONTEND_STAGE" ]]; then
+  rm -rf "$FRONTEND_STAGE"
+  FRONTEND_STAGE=""
 fi
 
 # 3) 改写 venv 控制台脚本为位置无关 wrapper（uv 生成的脚本带 staging 绝对

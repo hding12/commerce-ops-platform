@@ -135,6 +135,18 @@ def _write_fake_uv(bin_dir: Path) -> Path:
         "  sync)\n"
         '    env_dir="${VIRTUAL_ENV:-}"\n'
         '    [[ -n "$env_dir" ]] || { echo "fake-uv: sync missing VIRTUAL_ENV" >&2; exit 2; }\n'
+        '    project=""; previous=""\n'
+        '    for a in "$@"; do\n'
+        '      if [[ "$previous" = "--project" ]]; then project="$a"; fi\n'
+        '      previous="$a"\n'
+        '    done\n'
+        '    if [[ -n "$project" && -f "$project/src/commerce_ops/web/static/frontend/manifest.json" ]]; then\n'
+        '      target="$env_dir/lib/python3.12/site-packages/commerce_ops/web/static/frontend"\n'
+        '      mkdir -p "$target"\n'
+        '      cp -a "$project/src/commerce_ops/web/static/frontend/manifest.json" "$target/"\n'
+        '      cp -a "$project/src/commerce_ops/web/static/frontend/assets" "$target/"\n'
+        '      printf "FRONTEND_PROJECT=%s\\n" "$project" >> "$FAKE_UV_LOG"\n'
+        '    fi\n'
         '    make_python "$env_dir"\n'
         "    # 模拟 uv --no-editable 生成的构建路径绝对 shebang console script；\n"
         "    # 真实 builder 必须用位置无关 wrapper 覆盖它。\n"
@@ -200,6 +212,71 @@ def make_repo(
 
 def _staging_globs(out_dir: Path) -> list[Path]:
     return list(out_dir.parent.glob(f".{out_dir.name}.staging.*"))
+
+
+def _write_fake_npm(bin_dir: Path) -> None:
+    """fake build-time Node/npm: emits synthetic Vite output without installing packages."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "node").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "node %s\\n" "$*" >> "$FAKE_NPM_LOG"\n'
+        'if [[ "${1:-}" = "scripts/stage-build.mjs" ]]; then\n'
+        '  target="${2:-}"\n'
+        '  [[ -n "$target" && -d "$target" ]] || exit 7\n'
+        '  mkdir -p "$target/assets"\n'
+        '  cp dist/.vite/manifest.json "$target/manifest.json"\n'
+        '  cp dist/assets/* "$target/assets/"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "node").chmod(0o755)
+    (bin_dir / "npm").write_text(
+        "#!/usr/bin/env bash\n"
+        'step="${1:-}"; shift || true\n'
+        'printf "%s %s\\n" "$step" "$*" >> "$FAKE_NPM_LOG"\n'
+        'if [[ "${FAKE_NPM_FAIL_STEP:-}" = "$step${1:+-$1}" ]]; then exit 9; fi\n'
+        'case "$step:$1" in\n'
+        '  ci:*) mkdir -p node_modules; touch node_modules/fake-installed ;;\n'
+        '  run:build) mkdir -p dist/.vite dist/assets; '
+        'printf \'{"index.html":{"file":"assets/app.js"}}\\n\' > dist/.vite/manifest.json; '
+        'printf \'/* synthetic */\\n\' > dist/assets/app.js ;;\n'
+        '  *) echo "fake npm unexpected invocation: $step $1" >&2; exit 2 ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "npm").chmod(0o755)
+
+
+def _add_synthetic_frontend(repo: Path) -> None:
+    frontend = repo / "commerce-ops" / "frontend"
+    frontend.mkdir(parents=True)
+    (frontend / "package.json").write_text(
+        '{"scripts":{"build":"vite build"}}\n',
+        encoding="utf-8",
+    )
+    (frontend / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+    scripts = frontend / "scripts"
+    scripts.mkdir()
+    (scripts / "stage-build.mjs").write_text("// synthetic test fixture\n", encoding="utf-8")
+    git_env = {"GIT_CONFIG_NOSYSTEM": "1", "HOME": str(repo.parent / "home")}
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], env=git_env, check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=fixture@example.invalid",
+         "-c", "user.name=fixture", "commit", "-q", "-m", "add synthetic frontend"],
+        env=git_env,
+        check=True,
+    )
+
+
+def _frontend_builder_env(
+    fake_bin: Path, home: Path, *, uv_log: Path, npm_log: Path, npm_fail_step: str = ""
+) -> dict[str, str]:
+    env = _builder_env(fake_bin, home, log=uv_log)
+    env["FAKE_NPM_LOG"] = str(npm_log)
+    env["FAKE_NPM_FAIL_STEP"] = npm_fail_step
+    env["TMPDIR"] = str(home.parent)
+    return env
 
 
 @pytest.fixture()
@@ -573,3 +650,72 @@ def test_built_release_carries_no_sensitive_or_runtime_paths(
     assert not (out_dir / "secrets").exists()
     assert "fake-secret-token" not in result.stdout
     assert "not-a-real-secret" not in result.stdout
+
+
+def test_react_assets_are_built_from_archive_and_added_before_wheel_sync(
+    tmp_path: Path,
+) -> None:
+    repo, _head_sha, uv_log = make_repo(tmp_path)
+    _add_synthetic_frontend(repo)
+    rt = _rt(tmp_path)
+    fake_bin = rt / "fakebin"
+    _write_fake_uv(fake_bin)
+    _write_fake_npm(fake_bin)
+    out_dir = rt / "releases" / "commerce-ops"
+    result = _run_bash(
+        ["bash", str(repo / "deploy" / "commerce-ops" / "build-release.sh"), str(out_dir)],
+        cwd=repo,
+        env=_frontend_builder_env(
+            fake_bin, rt / "home", uv_log=uv_log, npm_log=rt / "npm.log"
+        ),
+    )
+    assert result.returncode == 0, result.stderr
+    npm_log = (rt / "npm.log").read_text(encoding="utf-8")
+    assert "ci " in npm_log
+    assert "run build" in npm_log
+    assert "node scripts/stage-build.mjs " in npm_log
+    uv_text = uv_log.read_text(encoding="utf-8")
+    assert "FRONTEND_PROJECT=" in uv_text
+    assert "commerce-ops-build-source." in uv_text
+
+    packaged = out_dir / "venv/lib/python3.12/site-packages/commerce_ops/web/static/frontend"
+    assert (packaged / "manifest.json").read_text(encoding="utf-8").strip()
+    assert (packaged / "assets/app.js").is_file()
+    assert not list(rt.glob("commerce-ops-build-source.*"))
+    assert not list(rt.glob("commerce-ops-react-assets.*"))
+    assert not (repo / "commerce-ops/frontend/node_modules").exists()
+    assert not (repo / "commerce-ops/frontend/dist").exists()
+    assert not (repo / "commerce-ops/src/commerce_ops/web/static/frontend").exists()
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    assert status.stdout == ""
+
+
+def test_react_build_failure_cleans_archive_and_asset_staging(tmp_path: Path) -> None:
+    repo, _head_sha, uv_log = make_repo(tmp_path)
+    _add_synthetic_frontend(repo)
+    rt = _rt(tmp_path)
+    fake_bin = rt / "fakebin"
+    _write_fake_uv(fake_bin)
+    _write_fake_npm(fake_bin)
+    npm_log = rt / "npm.log"
+    out_dir = rt / "releases" / "commerce-ops"
+    result = _run_bash(
+        ["bash", str(repo / "deploy" / "commerce-ops" / "build-release.sh"), str(out_dir)],
+        cwd=repo,
+        env=_frontend_builder_env(
+            fake_bin, rt / "home", uv_log=uv_log, npm_log=npm_log, npm_fail_step="run-build"
+        ),
+    )
+    assert result.returncode == 1
+    assert "React 前端编译未成功" in result.stderr
+    assert not out_dir.exists()
+    assert not list(rt.glob("commerce-ops-build-source.*"))
+    assert not list(rt.glob("commerce-ops-react-assets.*"))
+    assert not uv_log.exists() or "CMD <venv>" not in uv_log.read_text(encoding="utf-8")
+    assert not (repo / "commerce-ops/frontend/node_modules").exists()
+    assert not (repo / "commerce-ops/frontend/dist").exists()
