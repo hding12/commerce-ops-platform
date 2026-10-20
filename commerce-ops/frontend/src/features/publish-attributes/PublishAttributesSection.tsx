@@ -155,7 +155,8 @@ function canTransferProductValueToVariants(snapshot: PublishDraftSnapshot, id: s
   });
 }
 
-function restoreUniformVariantValueToProduct(snapshot: PublishDraftSnapshot, id: string, memberIds: string[]) {
+function restoreUniformVariantValueToProduct(snapshot: PublishDraftSnapshot, id: string, memberIds: string[], allowProductLevel: boolean) {
+  if (!allowProductLevel) return snapshot;
   if (!memberIds.length) return snapshot;
   const values = Object.fromEntries(Object.entries(record(snapshot.variationAttributes)).map(([key, row]) => [key, stringMap(row)]));
   const sources = Object.fromEntries(Object.entries(record(snapshot.variationAttributeSources)).map(([key, row]) => [key, stringMap(row)]));
@@ -350,7 +351,8 @@ export function PublishAttributesSection({ snapshot, onChange, channel, disabled
     }
     const changed = checked
       ? transferProductValueToVariants(dimensionSnapshot, id, memberIds)
-      : restoreUniformVariantValueToProduct(dimensionSnapshot, id, memberIds);
+      : restoreUniformVariantValueToProduct(dimensionSnapshot, id, memberIds,
+        productSchema.some((attribute) => attribute.attribute_id === id && attribute.read_only !== true));
     onChange(changed);
   };
   const visibleLoadState: LoadState = !accountKey || !categoryId ? "idle"

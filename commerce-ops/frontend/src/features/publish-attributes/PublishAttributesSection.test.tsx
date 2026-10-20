@@ -244,6 +244,40 @@ describe("publish attribute schema", () => {
     expect(next.variationAttributeSources).toEqual({ "sku-other": { COLOR: "manual", SIZE: "manual" } });
   });
 
+  it("keeps Paris variant-only fields in the SKU snapshot when deselected and reselected after reload", async () => {
+    const productSchema: ChannelAttribute[] = [{ attribute_id: "BRAND", name: "Marca", required: false }];
+    const variantSchema: ChannelAttribute[] = [
+      { attribute_id: "SIZE", name: "Talla", required: false, value_type: "list", domain: ["M", "L"] },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => Promise.resolve(
+      String(input).includes("variant-attributes")
+        ? response("category-1", variantSchema)
+        : response("category-1", productSchema)));
+    const active = snapshot({
+      variationDims: ["SIZE"],
+      variationAttributes: { "sku-1": { SIZE: "M" } },
+      variationAttributeSources: { "sku-1": { SIZE: "manual" } },
+    });
+    const onChange = vi.fn();
+    const first = render(<PublishAttributesSection snapshot={active} onChange={onChange} channel="paris" />);
+    await screen.findByRole("combobox", { name: "sku-1 · Talla" });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Talla/ }));
+    const inactive = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
+    expect(inactive.variationDims).toEqual([]);
+    expect(inactive.categoryAttributes).toBeUndefined();
+    expect(inactive.variationAttributes).toEqual({ "sku-1": { SIZE: "M" } });
+    expect(inactive.variationAttributeSources).toEqual({ "sku-1": { SIZE: "manual" } });
+
+    first.unmount();
+    const afterReload = vi.fn();
+    const second = render(<PublishAttributesSection snapshot={inactive} onChange={afterReload} channel="paris" />);
+    await screen.findByRole("checkbox", { name: /Talla/ });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Talla/ }));
+    const reselected = afterReload.mock.lastCall?.[0] as PublishDraftSnapshot;
+    second.rerender(<PublishAttributesSection snapshot={reselected} onChange={afterReload} channel="paris" />);
+    expect(await screen.findByRole("combobox", { name: "sku-1 · Talla" })).toHaveValue("M");
+  });
+
   it("keys SKU values by internal SKU while using sale identity as the row identity", async () => {
     mockMercadoFetch();
     const current = snapshot({
