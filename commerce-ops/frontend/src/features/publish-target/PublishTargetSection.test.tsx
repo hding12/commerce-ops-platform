@@ -118,9 +118,22 @@ describe("publish target schemas and identities", () => {
   it("keeps revision drift visible and blocks edits without rewriting the saved revision", async () => {
     mockReads();
     const onChange = vi.fn();
-    render(<Harness initial={snapshot({ revisionId: "revision-3", selected: [] })} onChange={onChange} />);
+    render(<Harness initial={snapshot({ revisionId: "revision-3", selected: [
+      { internal_sku: "SKU-GONE", sale_identity: "SKU-GONE", price: "123", qty: "2" },
+    ] })} onChange={onChange} />);
     expect(await screen.findByRole("alert")).toHaveTextContent(/草稿基于 Revision revision-3/);
+    expect(screen.queryByRole("button", { name: "移除此成员" })).not.toBeInTheDocument();
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps a saved packaging ID without an exact version visible for review", async () => {
+    mockReads();
+    const saved = snapshot({ packagingId: "pkg-3", selected: [], heroRef: "hero-all" });
+    render(<Harness initial={saved} onChange={vi.fn()} />);
+    const selector = await screen.findByRole("combobox", { name: "每个计划选择一种销售方式" });
+    expect(selector).toHaveValue("saved-unavailable");
+    expect(screen.getByText(/原包装待核对/)).toBeInTheDocument();
+    expect(screen.getByText(/包装 ID \/ 版本暂不在当前目录中/)).toBeInTheDocument();
   });
 
   it("does not initialize while disabled and applies safe initialization when editing resumes", async () => {
@@ -169,6 +182,36 @@ describe("publish target schemas and identities", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
+  it("does not restore a cached SKU price into a different product context with the same SKU token", async () => {
+    const product2Workspace = { data: { ...workspacePayload.data, product_key: "product-2", revision_id: "revision-9",
+      styles: [{ style_id: "style-2", style_key: "new", name: "Nuevo", status: "active", variants: [
+        { variant_id: "variant-new", variant_key: "new", status: "active", internal_sku: "SKU-A", dimensions: {} },
+      ] }] } };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes("product-1/media-workspace")) return Promise.resolve(response(workspacePayload));
+      if (url.includes("product-1/sales-packagings")) return Promise.resolve(response(packagingPayload));
+      if (url.includes("product-1/hero-versions")) return Promise.resolve(response(heroPayload));
+      if (url.includes("product-2/media-workspace")) return Promise.resolve(response(product2Workspace));
+      if (url.includes("product-2/sales-packagings")) return Promise.resolve(response({ data: { product_key: "product-2", current_product_revision_id: "revision-9", items: [] } }));
+      if (url.includes("product-2/hero-versions")) return Promise.resolve(response({ data: [] }));
+      throw new Error(`Unexpected request ${url}`);
+    });
+    const onChange = vi.fn();
+    const initial = snapshot({ selected: [
+      { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "variant-a", variant_key: "blue-s", price: "19000", qty: "4", units: "1" },
+    ] });
+    const view = render(<PublishTargetSection snapshot={initial} onChange={onChange} channel="mercado_libre" />);
+    const oldSku = await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(oldSku);
+    view.rerender(<PublishTargetSection snapshot={snapshot({ productKey: "product-2", revisionId: "revision-9", selected: [] })}
+      onChange={onChange} channel="mercado_libre" />);
+    const newSku = await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(newSku);
+    const selected = (onChange.mock.lastCall?.[0] as PublishDraftSnapshot).selected as Array<Record<string, unknown>>;
+    expect(selected[0]).toMatchObject({ internal_sku: "SKU-A", variant_id: "variant-new", price: "", qty: "1" });
+  });
+
   it("validates selected hero coverage and locks a homogeneous package hero", async () => {
     mockReads();
     const onChange = vi.fn();
@@ -213,7 +256,7 @@ describe("publish target schemas and identities", () => {
     expect(window.confirm).toHaveBeenCalled();
     const next = onChange.mock.lastCall?.[0] as PublishDraftSnapshot;
     expect(next).toMatchObject({ accountKey: "account-1", productKey: "product-1", packagingId: "bundle-1", packagingVersion: 7,
-      heroRef: "", variationDims: [], variationAttributes: {}, variationAttributeSources: {} });
+      heroRef: "", modeValue: "one_listing_per_sku", variationDims: [], variationAttributes: {}, variationAttributeSources: {} });
     expect(next).not.toHaveProperty("packagingKind");
     expect(next.selected).toEqual([{ internal_sku: null, sale_identity: "bundle-1-v7", variant_key: null,
       price: "", qty: "1", units: "3" }]);

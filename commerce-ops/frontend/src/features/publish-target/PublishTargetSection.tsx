@@ -49,8 +49,8 @@ function currentPackaging(snapshot: PublishDraftSnapshot, data: TargetData): Pac
   const id = text(snapshot.packagingId);
   if (!id) return null;
   const version = snapshot.packagingVersion;
-  return data.packagings.find((item) => item.packaging_id === id
-    && (typeof version !== "number" || item.version === version)) ?? null;
+  if (typeof version !== "number") return null;
+  return data.packagings.find((item) => item.packaging_id === id && item.version === version) ?? null;
 }
 
 function selectedOptions(workspace: Workspace, packaging: PackagingItem | null): SkuOption[] {
@@ -110,6 +110,7 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
   const initializedRef = useRef("");
   const productKey = text(snapshot.productKey);
   const requestKey = contextKey(snapshot, channel);
+  const cacheContextRef = useRef(requestKey);
   const [data, setData] = useState<TargetData | null>(null);
   const [loadError, setLoadError] = useState<{ key: string; message: string } | null>(null);
   const [reload, setReload] = useState(0);
@@ -121,12 +122,17 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
   }, [disabled, onChange, snapshot]);
 
   useEffect(() => {
+    if (cacheContextRef.current !== requestKey) {
+      cacheRef.current.clear();
+      cacheContextRef.current = requestKey;
+      return;
+    }
     if (text(snapshot.productKey)) {
       for (const member of selectedMembers(snapshot)) {
         if (member.internal_sku) cacheRef.current.set(member.internal_sku, member);
       }
     }
-  }, [snapshot]);
+  }, [requestKey, snapshot]);
 
   useEffect(() => {
     if (!productKey) return;
@@ -181,8 +187,11 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
   const isReadOnly = disabled || !currentData || revisionDrift || packagingRevisionDrift;
 
   const emit = (patch: Record<string, unknown>) => {
-    if (disabledRef.current) return;
+    if (disabledRef.current || !currentData) return;
     const latest = snapshotRef.current;
+    if (contextKey(latest, channel) !== currentData.key
+        || (text(latest.revisionId) && latest.revisionId !== currentData.workspace.revision_id)
+        || (currentData.packagingRevisionId && currentData.packagingRevisionId !== currentData.workspace.revision_id)) return;
     const next = { ...latest, ...patch } as PublishDraftSnapshot;
     snapshotRef.current = next;
     callbackRef.current(next);
@@ -241,6 +250,7 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
           : defaultHero(channel, nextSelected, skuOptionsOf(currentData!.workspace), currentData!.heroes),
     };
     if (nextPackage?.kind === "fixed_bundle") {
+      next.modeValue = "one_listing_per_sku";
       next.variationDims = [];
       next.variationAttributes = {};
       next.variationAttributeSources = {};
@@ -326,7 +336,7 @@ export function PublishTargetSection({ snapshot, onChange, channel, disabled = f
             && !packaging.internal_skus.includes(member.internal_sku));
           return <div className="publish-target__unknown-sku" key={key}>
             <span><strong>{text(key)}</strong> · {outsidePackage ? "SKU 不在当前包装范围" : "原 SKU 不在当前活动工作区"}；保留草稿值</span>
-            {!disabled && <button type="button" onClick={() => emit({ selected: selectedMembers(snapshotRef.current)
+            {!isReadOnly && <button type="button" onClick={() => emit({ selected: selectedMembers(snapshotRef.current)
               .filter((item) => (item.sale_identity || item.internal_sku) !== key) })}>移除此成员</button>}
           </div>;
         })}
