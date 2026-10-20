@@ -32,6 +32,16 @@ describe("apiRequest", () => {
     expect((error as Error).message).not.toContain("private or unstable detail");
   });
 
+  it("distinguishes maintenance from missing permission without exposing raw details", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+      error: { code: "forbidden", message: "private path", details: { reason: "maintenance_read_only" } },
+    }), { status: 403 }));
+    await expect(apiRequest("/api/example")).rejects.toMatchObject({
+      message: "系统当前处于维护只读模式，暂不能保存。请稍后重试；这不是账号权限问题。",
+      reason: "maintenance_read_only",
+    });
+  });
+
   it("validates critical successful response shapes when a schema is supplied", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ unexpected: true }), { status: 200 }));
     await expect(apiRequest("/api/example", { schema: z.object({ data: z.string() }) }))

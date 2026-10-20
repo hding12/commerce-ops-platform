@@ -72,7 +72,9 @@ function apiError(response: Response, payload: unknown): ApiError {
   return new ApiError({
     code,
     status: response.status,
-    message: safeMessages[code] ?? "请求未完成，请核对当前状态后再继续。",
+    message: code === "forbidden" && reason === "maintenance_read_only"
+      ? "系统当前处于维护只读模式，暂不能保存。请稍后重试；这不是账号权限问题。"
+      : safeMessages[code] ?? "请求未完成，请核对当前状态后再继续。",
     reason: typeof reason === "string" ? reason : undefined,
     field: typeof field === "string" ? field : undefined,
     requestId: requestId(response, payload),
