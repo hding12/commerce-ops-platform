@@ -1,8 +1,10 @@
-import { Link, Route, Routes } from "react-router-dom";
+import { Link, Route, Routes, useLocation } from "react-router-dom";
+import { EmptyState, ErrorState, LoadingState } from "../shared/components/States";
 
 function PreviewHome() {
   const actor = document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim();
   const role = document.querySelector<HTMLMetaElement>('meta[name="app-role"]')?.content.trim();
+  const build = document.querySelector<HTMLMetaElement>('meta[name="app-build"]')?.content.trim();
 
   return (
     <main className="shell main" id="main" tabIndex={-1}>
@@ -14,13 +16,38 @@ function PreviewHome() {
       <section className="card status-card" aria-labelledby="runtime-title">
         <h2 className="h-card" id="runtime-title">当前运行状态</h2>
         <dl className="runtime-list">
-          <div><dt>页面来源</dt><dd>独立 Vite 开发入口</dd></div>
+          <div><dt>页面来源</dt><dd>{window.location.pathname.startsWith("/preview/react") ? "FastAPI 同源工程预览" : "独立 Vite 开发入口"}</dd></div>
+          <div><dt>构建标识</dt><dd>{build || "开发环境未提供"}</dd></div>
           <div><dt>业务 API</dt><dd>尚未接入，本页面不会发出业务请求</dd></div>
           <div><dt>服务端身份</dt><dd>{actor || "开发环境未提供"}</dd></div>
           <div><dt>角色</dt><dd>{role || "开发环境未提供"}</dd></div>
         </dl>
       </section>
-      <p className="muted preview-note">此目录仅提供 React 源码与静态构建产物，尚未接入任何生产页面或路由。</p>
+      <nav aria-label="工程预览导航"><Link to="/info">预览信息页</Link></nav>
+      <section className="card" aria-label="状态组件预览">
+        <h2 className="h-card">基础状态组件</h2>
+        <LoadingState>示例加载中</LoadingState>
+        <ErrorState>示例错误提示；不会自动重试。</ErrorState>
+        <EmptyState>示例空状态</EmptyState>
+      </section>
+      <p className="muted preview-note">此页面仅用于工程预览，不代表业务功能，也不会读取或修改业务数据。</p>
+    </main>
+  );
+}
+
+function PreviewInfo() {
+  const location = useLocation();
+  return (
+    <main className="shell main" id="main" tabIndex={-1}>
+      <section className="card">
+        <h1>工程预览信息</h1>
+        <p>这是 React 同源路由预览，用于验证导航、深链和刷新；不提供业务操作。</p>
+        <p>当前路由：<code>{location.pathname}</code></p>
+        <div className="preview-actions">
+          <Link to="/">返回首页</Link>
+          <button type="button" onClick={() => window.location.reload()}>刷新此路由</button>
+        </div>
+      </section>
     </main>
   );
 }
@@ -48,6 +75,7 @@ export function App() {
       </header>
       <Routes>
         <Route path="/" element={<PreviewHome />} />
+        <Route path="/info" element={<PreviewInfo />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
       <footer className="site-footer"><div className="shell">Commerce Ops Platform · 开发预览</div></footer>

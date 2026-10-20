@@ -97,6 +97,7 @@ export async function apiRequest<T = unknown>(
     method,
     headers,
     credentials: "same-origin",
+    redirect: "error",
     signal: options.signal,
   };
   if (method !== "GET") {
@@ -116,6 +117,17 @@ export async function apiRequest<T = unknown>(
     throw new ApiError({ code: "network_error", message: "无法连接服务，请检查网络后重试。" });
   }
 
+  if (response.url) {
+    try {
+      if (new URL(response.url).origin !== window.location.origin) {
+        throw new ApiError({ code: "cross_origin_redirect", message: "API 响应跳转到了其他站点，已停止处理。" });
+      }
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError({ code: "invalid_response", message: "服务器响应地址无法识别，请刷新后核对。" });
+    }
+  }
+
   let payload: unknown;
   try {
     payload = await response.json();
@@ -123,6 +135,15 @@ export async function apiRequest<T = unknown>(
     payload = undefined;
   }
   if (!response.ok) throw apiError(response, payload);
+
+  if (payload === undefined) {
+    throw new ApiError({
+      code: "invalid_response",
+      message: "服务器返回了无法识别的成功响应，请刷新后核对。",
+      status: response.status,
+      requestId: requestId(response, payload),
+    });
+  }
 
   if (options.schema) {
     const result = options.schema.safeParse(payload);

@@ -49,6 +49,10 @@ a { color: var(--primary); }
 .runtime-list dt { color: var(--muted); }
 .runtime-list dd { margin: 0; overflow-wrap: anywhere; }
 .preview-note { font-size: .9rem; }
+.preview-actions { display: flex; align-items: center; gap: var(--space-2); }
+button { padding: 7px 12px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; cursor: pointer; }
+.state-error { color: var(--err); }
+.state-empty { color: var(--muted); }
 .site-footer { border-top: 1px solid var(--border); padding: var(--space-2) 0; color: var(--muted); font-size: .85rem; }
 @media (max-width: 640px) {
   .shell { padding: 0 var(--space-2); }
