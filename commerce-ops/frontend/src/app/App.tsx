@@ -1,6 +1,7 @@
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { EmptyState, ErrorState, LoadingState } from "../shared/components/States";
 import { ChannelPlanResultPage } from "../features/channel-plans/ChannelPlanResultPage";
+import { PublishDraftPage } from "../features/publish-draft/PublishDraftPage";
 
 function PreviewHome() {
   const actor = document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim();
@@ -12,14 +13,14 @@ function PreviewHome() {
       <header className="page-head">
         <span className="status status-preview">开发预览</span>
         <h1>React 前端工程基础</h1>
-        <p>发布计划结果页仅读取当前账号可访问的计划状态；本预览不提供发布、重试或其他写入操作。</p>
+        <p>计划结果页只读；草稿编辑器可保存草稿资料，但不会确认或发送渠道请求。</p>
       </header>
       <section className="card status-card" aria-labelledby="runtime-title">
         <h2 className="h-card" id="runtime-title">当前运行状态</h2>
         <dl className="runtime-list">
           <div><dt>页面来源</dt><dd>{window.location.pathname.startsWith("/preview/react") ? "FastAPI 同源工程预览" : "独立 Vite 开发入口"}</dd></div>
           <div><dt>构建标识</dt><dd>{build || "开发环境未提供"}</dd></div>
-          <div><dt>请求范围</dt><dd>计划结果页仅调用现有 GET 查询接口</dd></div>
+          <div><dt>请求范围</dt><dd>计划结果页只读；草稿编辑器使用草稿读取、创建和保存接口</dd></div>
           <div><dt>服务端身份</dt><dd>{actor || "开发环境未提供"}</dd></div>
           <div><dt>角色</dt><dd>{role || "开发环境未提供"}</dd></div>
         </dl>
@@ -77,6 +78,7 @@ export function App() {
       <Routes>
         <Route path="/" element={<PreviewHome />} />
         <Route path="/info" element={<PreviewInfo />} />
+        <Route path="/channel/plans/new" element={<PublishDraftPage />} />
         <Route path="/channel/plans/:planId" element={<ChannelPlanResultPage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
