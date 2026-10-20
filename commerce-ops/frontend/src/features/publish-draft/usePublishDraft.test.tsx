@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sameDraftSnapshot } from "./draftSchema";
 import { usePublishDraft } from "./usePublishDraft";
 
 const initialSnapshot = {
@@ -44,6 +45,22 @@ function deferred<T>() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("usePublishDraft", () => {
+  it("compares nested snapshot objects without depending on key insertion order, while preserving array order", () => {
+    const left = {
+      ...initialSnapshot,
+      extension: { nested: { first: 1, second: { alpha: true, beta: ["a", "b"] } } },
+    };
+    const right = {
+      ...initialSnapshot,
+      extension: { nested: { second: { beta: ["a", "b"], alpha: true }, first: 1 } },
+    };
+    expect(sameDraftSnapshot(left, right)).toBe(true);
+    expect(sameDraftSnapshot(left, {
+      ...right,
+      extension: { nested: { second: { beta: ["b", "a"], alpha: true }, first: 1 } },
+    })).toBe(false);
+  });
+
   it("rejects a loaded draft whose product identity differs from URL preselection", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(draftResponse({ product_key: "product-other" }));
     const { result } = renderHook(() => usePublishDraft({ draftId: "pdr-1", expectedIdentity: { productKey: "product-1" } }));

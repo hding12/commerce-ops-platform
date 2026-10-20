@@ -32,5 +32,21 @@ export function cloneDraftSnapshot(snapshot: PublishDraftSnapshot): PublishDraft
 }
 
 export function sameDraftSnapshot(left: PublishDraftSnapshot, right: PublishDraftSnapshot): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  const equal = (a: unknown, b: unknown): boolean => {
+    if (Object.is(a, b)) return true;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return Array.isArray(a) && Array.isArray(b)
+        && a.length === b.length
+        && a.every((item, index) => equal(item, b[index]));
+    }
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    const aKeys = Object.keys(a).sort();
+    const bKeys = Object.keys(b).sort();
+    return aKeys.length === bKeys.length
+      && aKeys.every((key, index) => key === bKeys[index] && equal(
+        (a as Record<string, unknown>)[key],
+        (b as Record<string, unknown>)[key],
+      ));
+  };
+  return equal(left, right);
 }
