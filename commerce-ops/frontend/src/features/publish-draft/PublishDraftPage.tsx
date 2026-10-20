@@ -71,6 +71,7 @@ export function PublishDraftPage() {
   const [displayedStep, setDisplayedStep] = useState<number | null>(null);
   const [legacyLeaving, setLegacyLeaving] = useState(false);
   const [batchValue, setBatchValue] = useState("");
+  const [reconcileFeedback, setReconcileFeedback] = useState("");
 
   useEffect(() => {
     if (target.draftId) return;
@@ -176,6 +177,25 @@ export function PublishDraftPage() {
     setDisplayedStep(step);
   };
 
+  const reconcilePending = async () => {
+    setReconcileFeedback("");
+    const result = await hook.reconcilePendingSave();
+    if (result === "applied") {
+      if (snapshot && Number.isInteger(snapshot.step)) setDisplayedStep(Number(snapshot.step));
+      setReconcileFeedback("已核对：服务器草稿快照包含这次保存内容。");
+    } else if (result === "not-applied") {
+      setReconcileFeedback("当前读取未看到这次保存，原请求仍待核对，可使用原请求恢复。");
+    } else if (result === "unresolved") {
+      setReconcileFeedback("仍无法确定这次保存的结果；请继续核对，或使用原请求恢复。");
+    }
+  };
+
+  const retryPending = async () => {
+    setReconcileFeedback("");
+    const saved = await hook.retryPendingSave();
+    if (saved && Number.isInteger(saved.snapshot.step)) setDisplayedStep(Number(saved.snapshot.step));
+  };
+
   const createAndContinue = async () => {
     if (hook.saving || hook.pendingOperation || draftId) return;
     await persist();
@@ -245,10 +265,11 @@ export function PublishDraftPage() {
       {hook.pendingOperation?.status === "ambiguous" && <section className="draft-alert draft-alert-warning" role="alert">
         <strong>草稿写入结果待核对</strong><span>{hook.pendingOperation.message}</span>
         <div className="draft-action-row">
-          <button type="button" disabled={hook.saving} onClick={() => void hook.reconcilePendingSave()}>只读核对结果</button>
-          <button type="button" disabled={hook.saving} onClick={() => void hook.retryPendingSave()}>使用原请求恢复</button>
+          {hook.pendingOperation.kind === "save" && draftId && <button type="button" disabled={hook.saving} onClick={() => void reconcilePending()}>只读核对结果</button>}
+          <button type="button" disabled={hook.saving} onClick={() => void retryPending()}>使用原请求恢复</button>
         </div>
       </section>}
+      {reconcileFeedback && <p className="plan-muted" role="status" aria-live="polite">{reconcileFeedback}</p>}
       {hook.draft && snapshot && <section className="draft-identity card" aria-label="草稿身份">
         <span>{accountInfo?.channel || "渠道"} · {token(hook.draft.account_key || snapshot.accountKey)}</span>
         <span>商品 {token(hook.draft.product_key || snapshot.productKey)}</span>
@@ -282,7 +303,8 @@ export function PublishDraftPage() {
               <option value="">选择已启用账号</option>{accountsEnabled.map((account) => <option key={account.channel_account_key} value={account.channel_account_key}>{account.display_name} · {account.channel}</option>)}
             </select></label>
           </>}
-          <div className="draft-list-heading"><h3>商品 SKU</h3>{!readOnly && <label className="draft-check"><input type="checkbox" checked={Boolean(workspace && selected.length === skuOptionsOf(workspace).length && selected.length)} onChange={(event) => setAllMembers(event.target.checked)} />全选可发布 SKU</label>}</div>
+          <div className="draft-list-heading"><h3>商品 SKU</h3>{!target.draftId && workspace && <label className="draft-check"><input type="checkbox" disabled={!draftId || readOnly} checked={Boolean(selected.length === skuOptionsOf(workspace).length && selected.length)} onChange={(event) => setAllMembers(event.target.checked)} />全选可发布 SKU</label>}</div>
+          {target.draftId && <p className="plan-muted">已保存的 SKU 在此只作摘要；本页不重新载入商品工作区修改 SKU，请沿用旧版计划页调整。</p>}
           {!selected.length && <p className="plan-muted">当前没有选中的 SKU。</p>}
           <ul className="draft-sku-list">{workspace ? skuOptionsOf(workspace).map((option) => {
             const key = option.internal_sku;
