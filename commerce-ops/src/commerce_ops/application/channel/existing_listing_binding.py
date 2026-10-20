@@ -41,6 +41,277 @@ class TargetPackagingVersion:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchSourceProduct:
+    product_key: str
+    revision_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class BatchSkuTarget:
+    """Explicit destination for one legacy scalar SKU in a narrow batch."""
+    source_internal_sku: str
+    target_kind: str
+    target_internal_sku: str | None = None
+    packaging_id: str | None = None
+    packaging_version: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FixedBundleBindingBatchRequest:
+    target_product_key: str
+    expected_target_revision_id: str
+    source_products: tuple[BatchSourceProduct, ...]
+    sku_targets: tuple[BatchSkuTarget, ...]
+
+    @classmethod
+    def create(cls, *, target_product_key: object, expected_target_revision_id: object,
+               source_products: object, sku_targets: object) -> "FixedBundleBindingBatchRequest":
+        target = _token(target_product_key, "target_product_key")
+        revision = _token(expected_target_revision_id, "expected_target_revision_id")
+        if not isinstance(source_products, tuple) or not source_products or any(
+            not isinstance(row, BatchSourceProduct) for row in source_products
+        ):
+            raise InvalidArgumentError("source product revisions are required", details={"field": "source_products", "reason": "invalid_shape"})
+        sources = tuple(BatchSourceProduct(_token(row.product_key, "source_product_key"),
+                                           _token(row.revision_id, "source_revision_id"))
+                        for row in source_products)
+        keys = [row.product_key for row in sources]
+        if target in keys or len(set(keys)) != len(keys):
+            raise InvalidArgumentError("source products must be distinct from the target", details={"field": "source_products", "reason": "duplicate_mapping"})
+        if not isinstance(sku_targets, tuple) or not sku_targets or any(not isinstance(row, BatchSkuTarget) for row in sku_targets):
+            raise InvalidArgumentError("explicit per-SKU targets are required", details={"field": "sku_targets", "reason": "invalid_shape"})
+        normalized: list[BatchSkuTarget] = []
+        for row in sku_targets:
+            source_sku = _token(row.source_internal_sku, "source_internal_sku")
+            if row.target_kind == "single":
+                if row.packaging_id is not None or row.packaging_version is not None:
+                    raise InvalidArgumentError("single SKU target cannot include a bundle version", details={"field": "sku_targets", "reason": "invalid_target"})
+                target_sku = _token(row.target_internal_sku, "target_internal_sku")
+                normalized.append(BatchSkuTarget(source_sku, "single", target_sku))
+            elif row.target_kind == "fixed_bundle":
+                if row.target_internal_sku is not None:
+                    raise InvalidArgumentError("fixed bundle target cannot name a representative SKU", details={"field": "sku_targets", "reason": "bundle_sku_forbidden"})
+                package = _token(row.packaging_id, "packaging_id")
+                version = row.packaging_version
+                if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                    raise InvalidArgumentError("fixed bundle version is invalid", details={"field": "packaging_version", "reason": "invalid_value"})
+                normalized.append(BatchSkuTarget(source_sku, "fixed_bundle", None, package, version))
+            else:
+                raise InvalidArgumentError("target kind must be explicit", details={"field": "target_kind", "reason": "invalid_value"})
+        if len({row.source_internal_sku for row in normalized}) != len(normalized):
+            raise InvalidArgumentError("source SKU targets must be unique", details={"field": "sku_targets", "reason": "duplicate_mapping"})
+        return cls(target, revision, sources, tuple(normalized))
+
+    def fingerprint(self) -> str:
+        body = {
+            "target_product_key": self.target_product_key,
+            "expected_target_revision_id": self.expected_target_revision_id,
+            "source_products": [[row.product_key, row.revision_id] for row in self.source_products],
+            "sku_targets": [[row.source_internal_sku, row.target_kind, row.target_internal_sku,
+                             row.packaging_id, row.packaging_version] for row in self.sku_targets],
+        }
+        encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRemoteLinkFact:
+    channel_account_key: str
+    listing_key: str
+    member_key: str
+    remote_fingerprint: str
+    remote_sets: int
+
+
+@dataclass(frozen=True, slots=True)
+class BatchBindingPreview:
+    request_fingerprint: str
+    evidence_fingerprint: str
+    expected_fingerprint: str
+    binding_count: int
+    capacity_by_target_sku: tuple[tuple[str, int, int], ...]
+    blockers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BatchBindingLocalFacts:
+    revisions: tuple[tuple[str, str], ...]
+    members: tuple[BindingMemberFact, ...]
+    inventory: tuple[SkuBalanceFact, ...]
+    allocations: tuple[AllocationFact, ...]
+    unresolved_jobs: int
+    unresolved_orders: int
+    order_fingerprint: str
+    target_sku_variants: tuple[tuple[str, str], ...]
+    fixed_bundle_versions: tuple[tuple[str, int, int, tuple[tuple[str, int], ...]], ...]
+
+
+def build_batch_binding_preview(request: FixedBundleBindingBatchRequest,
+                                remote_facts: tuple[BatchRemoteLinkFact, ...],
+                                local_facts: BatchBindingLocalFacts) -> BatchBindingPreview:
+    """Validate full trusted coverage and derive batch occupancy/CAS evidence."""
+    expected_revisions = {row.product_key: row.revision_id for row in request.source_products}
+    expected_revisions[request.target_product_key] = request.expected_target_revision_id
+    if dict(local_facts.revisions) != expected_revisions:
+        raise InvalidArgumentError("a product revision changed after preview", details={"reason": "revision_conflict"})
+    if local_facts.unresolved_jobs != 0 or local_facts.unresolved_orders != 0:
+        raise InvalidArgumentError("unresolved jobs or orders block batch binding", details={"reason": "unresolved_operations"})
+    members = local_facts.members
+    member_keys = {(row.channel_account_key, row.listing_key, row.member_key) for row in members}
+    remote_keys = {(row.channel_account_key, row.listing_key, row.member_key) for row in remote_facts}
+    if not member_keys or len(member_keys) != len(members) or len(remote_keys) != len(remote_facts) or member_keys != remote_keys:
+        raise InvalidArgumentError("remote evidence must cover every member exactly once", details={"reason": "incomplete_listing_coverage"})
+    if isinstance(local_facts.unresolved_jobs, bool) or not isinstance(local_facts.unresolved_jobs, int) or local_facts.unresolved_jobs < 0:
+        raise InvalidArgumentError("unresolved job count is invalid", details={"reason": "invalid_unresolved_count"})
+    if isinstance(local_facts.unresolved_orders, bool) or not isinstance(local_facts.unresolved_orders, int) or local_facts.unresolved_orders < 0:
+        raise InvalidArgumentError("unresolved order count is invalid", details={"reason": "invalid_unresolved_count"})
+    targets = {row.source_internal_sku: row for row in request.sku_targets}
+    actual_skus = {row.source_internal_sku for row in members}
+    if actual_skus != set(targets):
+        raise InvalidArgumentError("every affected listing SKU needs one explicit target", details={"reason": "mapping_incomplete"})
+    source_keys = set(expected_revisions) - {request.target_product_key}
+    if {row.source_product_key for row in members} != set(expected_revisions):
+        raise InvalidArgumentError("all source and target products must have listings in the batch", details={"reason": "product_coverage_mismatch"})
+    sku_variants = dict(local_facts.target_sku_variants)
+    bundles = {(identity, version): (units, components)
+               for identity, version, units, components in local_facts.fixed_bundle_versions}
+    remote_by_key = {(row.channel_account_key, row.listing_key, row.member_key): row for row in remote_facts}
+    inventory = {row.internal_sku: row for row in local_facts.inventory}
+    if len(inventory) != len(local_facts.inventory) or any(row.on_hand < 0 or row.revision < 1 for row in local_facts.inventory):
+        raise InvalidArgumentError("inventory evidence is invalid", details={"reason": "invalid_inventory_fact"})
+    allocations = {(row.channel_account_key, row.internal_sku): row for row in local_facts.allocations}
+    if len(allocations) != len(local_facts.allocations):
+        raise InvalidArgumentError("allocation evidence contains duplicate account/SKU rows", details={"reason": "duplicate_allocation_fact"})
+    old_by_account_sku: dict[tuple[str, str], int] = {}
+    new_by_account_sku: dict[tuple[str, str], int] = {}
+    new_target_totals: dict[str, int] = {}
+    normalized_targets: list[dict[str, object]] = []
+    for member in members:
+        for value, field in ((member.channel_account_key, "channel_account_key"), (member.listing_key, "listing_key"),
+                             (member.member_key, "member_key"), (member.source_product_key, "source_product_key"),
+                             (member.source_internal_sku, "source_internal_sku"), (member.source_variant_key, "source_variant_key"),
+                             (member.source_plan_id, "source_plan_id")):
+            _token(value, field)
+        if member.source_product_key not in expected_revisions or member.source_snapshot_seq < 1 or member.frozen_units_per_sale < 1:
+            raise InvalidArgumentError("source listing snapshot is invalid", details={"reason": "frozen_plan_invalid"})
+        remote = remote_by_key[(member.channel_account_key, member.listing_key, member.member_key)]
+        if (isinstance(remote.remote_sets, bool) or not isinstance(remote.remote_sets, int) or remote.remote_sets < 0
+                or not isinstance(remote.remote_fingerprint, str) or not _FINGERPRINT.fullmatch(remote.remote_fingerprint)):
+            raise InvalidArgumentError("trusted remote link evidence is invalid", details={"reason": "invalid_remote_fact"})
+        target = targets[member.source_internal_sku]
+        if target.target_kind == "single":
+            target_sku = target.target_internal_sku
+            variant = sku_variants.get(target_sku or "")
+            if target_sku is None or variant is None:
+                raise InvalidArgumentError("single SKU target is not an active target-product SKU", details={"reason": "target_sku_mismatch"})
+            components = ((target_sku, 1),)
+            package_units = 1
+        else:
+            package_key = (target.packaging_id or "", target.packaging_version or 0)
+            package = bundles.get(package_key)
+            if package is None:
+                raise InvalidArgumentError("fixed bundle version is not the current active target version", details={"reason": "target_bundle_mismatch"})
+            package_units, components = package
+            if package_units < 2 or not components or len({sku for sku, _ in components}) != len(components):
+                raise InvalidArgumentError("fixed bundle components are invalid", details={"reason": "target_bundle_invalid"})
+            if any(sku not in sku_variants or isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1 for sku, quantity in components):
+                raise InvalidArgumentError("fixed bundle component is not an active target SKU", details={"reason": "target_bundle_component_invalid"})
+            if sum(quantity for _, quantity in components) != package_units:
+                raise InvalidArgumentError("fixed bundle quantity does not match its components", details={"reason": "target_bundle_quantity_mismatch"})
+            target_sku, variant = None, None
+        proven = member.proven_confirmed_base_units
+        if (isinstance(proven, bool) or not isinstance(proven, int) or proven < 0
+                or proven % member.frozen_units_per_sale != 0
+                or member.occupancy_proof_source not in {"link_ledger", "successful_publish"}
+                or not isinstance(member.occupancy_proof_fingerprint, str)
+                or not _FINGERPRINT.fullmatch(member.occupancy_proof_fingerprint)):
+            raise InvalidArgumentError("source occupancy lacks exact local proof", details={"reason": "legacy_occupancy_unproven"})
+        retained_sets = proven // member.frozen_units_per_sale
+        sets = max(retained_sets, remote.remote_sets)
+        old_key = (member.channel_account_key, member.source_internal_sku)
+        old_by_account_sku[old_key] = old_by_account_sku.get(old_key, 0) + proven
+        for sku, quantity in components:
+            amount = sets * quantity
+            new_key = (member.channel_account_key, sku)
+            new_by_account_sku[new_key] = new_by_account_sku.get(new_key, 0) + amount
+            new_target_totals[sku] = new_target_totals.get(sku, 0) + amount
+        normalized_targets.append({"member": asdict(member), "target": asdict(target),
+                                   "target_sku": target_sku, "target_variant": variant,
+                                   "target_units": package_units, "components": components,
+                                   "remote": asdict(remote), "sets": sets})
+    affected_sku_names = {sku for _, sku in old_by_account_sku} | set(new_target_totals)
+    unknown_by_sku: dict[str, int] = {}
+    old_covered: dict[str, int] = {}
+    for key, row in allocations.items():
+        if isinstance(row.confirmed, bool) or isinstance(row.unknown, bool) or row.confirmed < 0 or row.unknown < 0:
+            raise InvalidArgumentError("allocation evidence is invalid", details={"reason": "invalid_allocation_fact"})
+        unknown_by_sku[row.internal_sku] = unknown_by_sku.get(row.internal_sku, 0) + row.unknown
+        old_covered[row.internal_sku] = old_covered.get(row.internal_sku, 0) + old_by_account_sku.get(key, 0)
+        if row.internal_sku in affected_sku_names and row.unknown != 0:
+            raise InvalidArgumentError("unknown channel exposure blocks batch binding", details={"reason": "unknown_exposure"})
+        if key in old_by_account_sku and row.confirmed != old_by_account_sku[key]:
+            raise InvalidArgumentError("link proof does not equal account allocation aggregate", details={"reason": "aggregate_only_exposure"})
+    for key, old in old_by_account_sku.items():
+        if key not in allocations and old != 0:
+            raise InvalidArgumentError("source link lacks an allocation aggregate", details={"reason": "aggregate_only_exposure"})
+    capacity: list[tuple[str, int, int]] = []
+    for sku, added in sorted(new_target_totals.items()):
+        other = sum(row.confirmed for row in local_facts.allocations if row.internal_sku == sku) - old_covered.get(sku, 0)
+        if other < 0 or unknown_by_sku.get(sku, 0):
+            raise InvalidArgumentError("target allocation cannot be explained", details={"reason": "aggregate_only_exposure"})
+        balance = inventory.get(sku)
+        if balance is None:
+            raise InvalidArgumentError("target SKU inventory balance is missing", details={"reason": "missing_target_balance"})
+        used = other + added
+        if used > balance.on_hand:
+            raise InvalidArgumentError("target SKU inventory capacity is insufficient", details={"reason": "target_capacity_exceeded"})
+        capacity.append((sku, used, balance.on_hand))
+    request_fingerprint = request.fingerprint()
+    evidence = {"members": normalized_targets, "revisions": local_facts.revisions,
+                "inventory": [asdict(row) for row in local_facts.inventory],
+                "allocations": [asdict(row) for row in local_facts.allocations],
+                "unresolved_jobs": local_facts.unresolved_jobs,
+                "unresolved_orders": local_facts.unresolved_orders,
+                "order_fingerprint": local_facts.order_fingerprint}
+    evidence_json = json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    evidence_fingerprint = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
+    expected = hashlib.sha256(f"{request_fingerprint}\0{evidence_fingerprint}".encode()).hexdigest()
+    return BatchBindingPreview(request_fingerprint, evidence_fingerprint, expected, len(members), tuple(capacity))
+
+
+@dataclass(frozen=True, slots=True)
+class BatchListingBindingVersion:
+    binding_version_id: str
+    migration_id: str
+    channel_account_key: str
+    listing_key: str
+    member_key: str
+    source_product_key: str
+    source_internal_sku: str
+    source_variant_key: str
+    source_plan_id: str
+    source_snapshot_seq: int
+    source_units_per_sale: int
+    target_product_key: str
+    target_kind: str
+    target_internal_sku: str | None
+    target_variant_key: str | None
+    target_packaging_id: str | None
+    target_packaging_version: int | None
+    target_units_per_sale: int
+    components: tuple[tuple[str, int], ...]
+    remote_fingerprint: str
+    effective_at: datetime
+
+
+class FixedBundleBindingBatchStore(Protocol):
+    def preview_batch(self, *, request: FixedBundleBindingBatchRequest) -> BatchBindingPreview: ...
+    def confirm_batch(self, *, context: ExecutionContext, request: FixedBundleBindingBatchRequest,
+                      expected_fingerprint: str, write_gate: object, migration_id: str,
+                      idempotency_key: str, clock: object) -> dict[str, object]: ...
+
+
+@dataclass(frozen=True, slots=True)
 class LegacyLinkExposure:
     """Trusted remote set quantity paired to a frozen local listing member."""
     member_key: str
@@ -419,6 +690,50 @@ class ExistingListingBindingService:
                                    idempotency_key=key, clock=self._now)
 
 
-__all__ = ["BindingMigrationPreview", "BindingMigrationRequest", "ExistingListingBindingResolver",
+class FixedBundleBindingBatchService:
+    """Admin-only batch binding facade for explicitly selected scalar/bundle targets."""
+
+    def __init__(self, store: FixedBundleBindingBatchStore, write_gate: object, *, now: object, id_factory: object) -> None:
+        self._store, self._write_gate, self._now, self._id_factory = store, write_gate, now, id_factory
+
+    @staticmethod
+    def _admin(context: object) -> ExecutionContext:
+        if not isinstance(context, ExecutionContext) or not context.has_capability(Capability.ADMIN):
+            raise PermissionDeniedError("Admin capability is required for batch listing binding", details={"reason": "admin_required"})
+        return context
+
+    @staticmethod
+    def _request(request: object) -> FixedBundleBindingBatchRequest:
+        if not isinstance(request, FixedBundleBindingBatchRequest):
+            raise InvalidArgumentError("a validated batch binding request is required", details={"field": "request", "reason": "invalid_type"})
+        return FixedBundleBindingBatchRequest.create(
+            target_product_key=request.target_product_key,
+            expected_target_revision_id=request.expected_target_revision_id,
+            source_products=request.source_products,
+            sku_targets=request.sku_targets,
+        )
+
+    def preview(self, context: object, *, request: object) -> BatchBindingPreview:
+        self._admin(context)
+        return self._store.preview_batch(request=self._request(request))
+
+    def confirm(self, context: object, *, request: object, expected_fingerprint: object) -> dict[str, object]:
+        ctx = self._admin(context)
+        batch_request = self._request(request)
+        fingerprint = _token(expected_fingerprint, "expected_fingerprint")
+        if not _FINGERPRINT.fullmatch(fingerprint):
+            raise InvalidArgumentError("preview fingerprint is invalid", details={"field": "expected_fingerprint", "reason": "invalid_value"})
+        key = ctx.idempotency_key
+        if not key:
+            raise InvalidArgumentError("idempotency key is required", details={"field": "idempotency_key", "reason": "required"})
+        self._write_gate.require_write_allowed(ctx, "channel.listing.binding_migrate")
+        return self._store.confirm_batch(context=ctx, request=batch_request, expected_fingerprint=fingerprint,
+                                         write_gate=self._write_gate, migration_id=self._id_factory(),
+                                         idempotency_key=key, clock=self._now)
+
+
+__all__ = ["BatchBindingLocalFacts", "BatchBindingPreview", "BatchListingBindingVersion", "BatchRemoteLinkFact",
+           "BatchSkuTarget", "BatchSourceProduct", "BindingMigrationPreview", "BindingMigrationRequest",
+           "ExistingListingBindingResolver", "FixedBundleBindingBatchRequest", "FixedBundleBindingBatchService", "build_batch_binding_preview",
            "ExistingListingBindingService", "LegacyLinkExposure", "ListingBindingVersion", "SkuMapping",
            "TargetPackagingVersion", "prove_legacy_occupancy", "validate_target_capacity"]

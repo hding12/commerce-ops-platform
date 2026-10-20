@@ -4016,6 +4016,7 @@ class SchemaMigration:
 
 from .ads_analytics_migration import ADS_ANALYTICS_MIGRATION
 from .packaging_binding_migration import PACKAGING_BINDING_MIGRATION
+from .fixed_bundle_binding_batch_migration import FIXED_BUNDLE_BINDING_BATCH_MIGRATION
 
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
@@ -4522,6 +4523,7 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         ),
     ),
     SchemaMigration(version=52, name="create-existing-listing-packaging-bindings", statements=PACKAGING_BINDING_MIGRATION),
+    SchemaMigration(version=53, name="create-explicit-fixed-bundle-binding-batches", statements=FIXED_BUNDLE_BINDING_BATCH_MIGRATION),
 )
 
 

@@ -1454,7 +1454,23 @@ class ChannelQueryService:
             target_sku = getattr(value, "target_internal_sku", None)
             target_package = getattr(value, "target_packaging_id", None)
             remote_units = getattr(value, "remote_units_per_sale", None)
+            target_kind = getattr(value, "target_kind", "uniform")
+            components = getattr(value, "components", ())
             identity = (account, listing, member)
+            target_identity_valid = (
+                target_kind == "fixed_bundle"
+                and target_sku is None and target_variant is None
+                and isinstance(components, tuple) and bool(components)
+                and all(isinstance(pair, tuple) and len(pair) == 2
+                        and isinstance(pair[0], str) and pair[0]
+                        and isinstance(pair[1], int) and not isinstance(pair[1], bool) and pair[1] > 0
+                        for pair in components)
+            ) or (
+                target_kind in {"single", "uniform"}
+                and isinstance(target_sku, str) and bool(target_sku.strip())
+                and isinstance(target_variant, str) and bool(target_variant.strip())
+                and (target_package is None or isinstance(target_package, str))
+            )
             if (any(not isinstance(item, str) or not item.strip() for item in identity)
                     or not isinstance(origin, str) or not origin.strip()
                     or target != canonical or not isinstance(version_id, str) or not version_id.strip()
@@ -1466,10 +1482,13 @@ class ChannelQueryService:
                     or not isinstance(source_plan, str) or not source_plan.strip()
                     or isinstance(source_snapshot, bool) or not isinstance(source_snapshot, int) or source_snapshot < 1
                     or isinstance(target_units, bool) or not isinstance(target_units, int) or target_units < 1
-                    or isinstance(package_version, bool) or not isinstance(package_version, int) or package_version < 1
-                    or not isinstance(target_sku, str) or not target_sku.strip()
-                    or not isinstance(target_variant, str) or not target_variant.strip()
-                    or not isinstance(target_package, str) or not target_package.strip()):
+                    or (target_kind != "single" and
+                        (isinstance(package_version, bool) or not isinstance(package_version, int) or package_version < 1))
+                    or not target_identity_valid
+                    or (target_kind == "fixed_bundle" and
+                        (not isinstance(target_package, str) or not target_package.strip()))
+                    or (remote_units is not None and
+                        (isinstance(remote_units, bool) or not isinstance(remote_units, int) or remote_units < 1))):
                 raise _state("binding_resolver", "binding_store_invalid",
                              "the binding resolver returned an invalid binding")
             if identity in seen:
@@ -1494,10 +1513,13 @@ class ChannelQueryService:
                 "target_internal_sku": target_sku,
                 "target_variant_key": target_variant,
                 "variant_key": target_variant,
+                "target_kind": target_kind,
                 "target_packaging_id": target_package,
                 "target_packaging_version": package_version,
                 "target_units_per_sale": target_units,
                 "remote_units_per_sale": remote_units,
+                "components": ([{"internal_sku": sku, "quantity": quantity} for sku, quantity in components]
+                               if target_kind == "fixed_bundle" else []),
             })
         return tuple(result)
 

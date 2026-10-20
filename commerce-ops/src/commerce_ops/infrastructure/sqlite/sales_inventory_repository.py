@@ -291,6 +291,7 @@ class SQLiteSalesInventoryRepository:
                         mapping["listing_key"], mapping["member_key"], mapping["packaging_id"],
                         mapping["plan_id"], mapping["snapshot_seq"], units_per_sale,
                         mapping.get("binding_version_id"), mapping.get("binding_effective_at"),
+                        mapping.get("batch_binding_version_id"), mapping.get("batch_binding_effective_at"),
                     ])
                     pending_mapping_kwargs = {
                         "packaging": mapping,
@@ -418,7 +419,8 @@ class SQLiteSalesInventoryRepository:
         else:
             try:
                 mapping = resolve_confirmed_bundle_mapping(
-                    conn, account, item["item_id"], item["variation_id"] or None
+                    conn, account, item["item_id"], item["variation_id"] or None,
+                    binding_resolver=self._binding_resolver, as_of=(datetime.fromisoformat(sale_time) if sale_time else None),
                 )
             except ConflictError as exc:
                 reason = exc.details.get("reason") if isinstance(exc.details, Mapping) else None
@@ -702,6 +704,7 @@ class SQLiteSalesInventoryRepository:
                     "mapping_fingerprint", "sale_occurred_at", "cost_record_id", "unit_cost_amount",
                     "cost_effective_at", "line_cost_amount", "cost_status"} <= columns
         has_binding = packaging is not None and packaging.get("binding_version_id") is not None
+        has_batch_binding = packaging is not None and packaging.get("batch_binding_version_id") is not None
         if has_binding and not extended:
             raise ConfigurationError("Sales binding history storage is unavailable",
                                      details={"reason": "schema_not_initialized"})
@@ -710,6 +713,12 @@ class SQLiteSalesInventoryRepository:
                                      details={"reason": "schema_not_initialized"})
         if has_binding and not packaging.get("binding_effective_at"):
             raise InvalidStateError("Sales listing binding facts are incomplete",
+                                    details={"reason": "listing_binding_invalid"})
+        if has_batch_binding and not {"batch_binding_version_id", "batch_binding_effective_at"} <= columns:
+            raise ConfigurationError("Sales batch binding history storage is unavailable",
+                                     details={"reason": "schema_not_initialized"})
+        if has_batch_binding and not packaging.get("batch_binding_effective_at"):
+            raise InvalidStateError("Sales batch listing binding facts are incomplete",
                                     details={"reason": "listing_binding_invalid"})
         packaging_values = (
             packaging.get("packaging_id") if packaging else None,
@@ -752,6 +761,10 @@ class SQLiteSalesInventoryRepository:
                 sql += (",binding_version_id=coalesce(?,binding_version_id),"
                         "binding_effective_at=coalesce(?,binding_effective_at)")
                 params += (packaging["binding_version_id"], packaging["binding_effective_at"])
+            if has_batch_binding:
+                sql += (",batch_binding_version_id=coalesce(?,batch_binding_version_id),"
+                        "batch_binding_effective_at=coalesce(?,batch_binding_effective_at)")
+                params += (packaging["batch_binding_version_id"], packaging["batch_binding_effective_at"])
             sql += " WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?"
             conn.execute(sql, (*params, *identity))
             return
@@ -769,6 +782,9 @@ class SQLiteSalesInventoryRepository:
         if has_binding:
             base_columns += ",binding_version_id,binding_effective_at"
             base_values += (packaging["binding_version_id"], packaging["binding_effective_at"])
+        if has_batch_binding:
+            base_columns += ",batch_binding_version_id,batch_binding_effective_at"
+            base_values += (packaging["batch_binding_version_id"], packaging["batch_binding_effective_at"])
         placeholders = ",".join("?" for _ in base_values)
         conn.execute(f"INSERT INTO sales_inventory_order_items({base_columns}) VALUES({placeholders})", base_values)
 
@@ -857,9 +873,11 @@ def _load_bundle_fact_row(
 ) -> sqlite3.Row | None:
     if not _fixed_bundle_sales_schema_available(conn):
         return None
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_bundle_facts)").fetchall()}
+    batch_column = ",batch_binding_version_id" if "batch_binding_version_id" in columns else ""
     return conn.execute(
         "SELECT source_fingerprint,facts_fingerprint,facts_json,mapping_fingerprint,"
-        "product_key,hero_sha256,detail_sha256s_json FROM sales_inventory_bundle_facts "
+        "product_key,hero_sha256,detail_sha256s_json" + batch_column + " FROM sales_inventory_bundle_facts "
         "WHERE account_key=? AND order_id=? AND item_id=? AND variation_id=?",
         identity,
     ).fetchone()
@@ -902,6 +920,7 @@ def _decode_bundle_fact_row(
             "product_key": product_key,
             "hero_sha256": hero,
             "detail_sha256s": details,
+            "batch_binding_version_id": (str(row[7]) if len(row) > 7 and row[7] is not None else None),
         }
     except (KeyError, TypeError, ValueError) as exc:
         raise InvalidStateError("Stored fixed-bundle sales facts are invalid",
@@ -951,10 +970,10 @@ def _insert_bundle_fact_row(
     conn.execute(
         "INSERT INTO sales_inventory_bundle_facts(account_key,order_id,item_id,variation_id,"
         "source_fingerprint,facts_fingerprint,facts_json,mapping_fingerprint,product_key,"
-        "hero_sha256,detail_sha256s_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "hero_sha256,detail_sha256s_json,created_at,batch_binding_version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (*identity, source_fingerprint, facts.fingerprint, facts.to_json(), mapping_fingerprint,
          str(mapping.get("product_key") or ""), hero,
-         json.dumps(details, separators=(",", ":")), created_at),
+         json.dumps(details, separators=(",", ":")), created_at, mapping.get("batch_binding_version_id")),
     )
 
 
@@ -1356,6 +1375,26 @@ def _map_listing_member(conn: sqlite3.Connection, *, account: str, item_id: str,
     target_packaging_version = getattr(binding, "target_packaging_version", None)
     binding_id = getattr(binding, "binding_version_id", None)
     effective_at = getattr(binding, "effective_at", None)
+    if hasattr(binding, "target_kind"):
+        target_kind = getattr(binding, "target_kind", None)
+        if target_kind == "fixed_bundle":
+            return None, "listing_binding_bundle_requires_atomic_path"
+        target_sku = getattr(binding, "target_internal_sku", None)
+        target_variant = getattr(binding, "target_variant_key", None)
+        if (not binding_identity or target_kind != "single" or not isinstance(target_sku, str)
+                or not target_sku or not isinstance(target_variant, str) or not target_variant
+                or target_units != 1 or not isinstance(binding_id, str) or not binding_id
+                or not isinstance(effective_at, datetime) or effective_at.tzinfo is None
+                or effective_at.utcoffset() is None or effective_at > sale_time
+                or getattr(binding, "target_product_key", None) is None):
+            return None, "listing_binding_invalid"
+        mapping.update({
+            "internal_sku": target_sku, "units_per_sale": 1,
+            "packaging_id": None, "packaging_version": None,
+            "batch_binding_version_id": binding_id,
+            "batch_binding_effective_at": encode_datetime(effective_at),
+        })
+        return mapping, None
     if (not binding_identity or isinstance(target_units, bool) or not isinstance(target_units, int)
             or target_units < 1 or isinstance(target_packaging_version, bool)
             or not isinstance(target_packaging_version, int) or target_packaging_version < 1

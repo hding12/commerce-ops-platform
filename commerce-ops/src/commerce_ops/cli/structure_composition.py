@@ -135,8 +135,79 @@ class _RuntimeStructureArchiveGuard:
 
     def __init__(self, runtime: Any) -> None:
         from commerce_ops.infrastructure.sqlite.allocation_repository import SQLiteChannelAllocationRepository
+        from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
         self._runtime = runtime
         self._allocations = SQLiteChannelAllocationRepository(runtime.database)
+        self._bindings = SQLiteExistingListingBindingRepository(runtime.database)
+
+    def _retired_sku_is_fully_rebound(self, *, product_key: str, sku: str) -> bool:
+        """Allow retained pre-cutover balance only when every link is safely rebound."""
+        from datetime import datetime, timezone
+
+        links = []
+        for account in self._runtime.channel_store.list_accounts():
+            for listing in self._runtime.channel_store.list_listings_for_account(account.channel_account_key):
+                if listing.product_key != product_key:
+                    continue
+                for member in listing.members:
+                    if member.internal_sku == sku:
+                        links.append((account.channel_account_key, listing, member))
+        if not links:
+            return False
+        now = datetime.now(timezone.utc)
+        conn = self._runtime.database.connect()
+        try:
+            for account_key, listing, member in links:
+                binding = self._bindings.resolve_member(account_key, listing.listing_key,
+                                                        member.member_key, as_of=now)
+                if (binding is None or not hasattr(binding, "target_kind")
+                        or binding.source_product_key != product_key
+                        or binding.source_internal_sku != sku):
+                    return False
+                if binding.target_kind == "single":
+                    if binding.target_internal_sku == sku:
+                        return False
+                    target_skus = (binding.target_internal_sku,)
+                elif binding.target_kind == "fixed_bundle":
+                    target_skus = tuple(component_sku for component_sku, _ in binding.components)
+                    if sku in target_skus:
+                        return False
+                else:
+                    return False
+                occupancy = conn.execute(
+                    "SELECT confirmed_quantity,unknown_exposure_quantity FROM channel_allocations WHERE internal_sku=?",
+                    (sku,),
+                ).fetchall()
+                if any(int(row[0]) != 0 or int(row[1]) != 0 for row in occupancy):
+                    return False
+                job = conn.execute(
+                    """SELECT 1 FROM channel_jobs j JOIN submissions s ON s.submission_id=j.submission_id
+                       WHERE s.channel_account_key=? AND s.listing_key=? AND j.status IN ('pending','running','unknown') LIMIT 1""",
+                    (account_key, listing.listing_key),
+                ).fetchone()
+                if job is not None:
+                    return False
+                pending_order = conn.execute(
+                    """SELECT 1 FROM sales_inventory_order_items WHERE status IN ('pending','needs_review')
+                       AND listing_key=? AND member_key=? LIMIT 1""",
+                    (listing.listing_key, member.member_key),
+                ).fetchone()
+                if pending_order is not None:
+                    return False
+                # Target components must be represented by this exact effective
+                # binding's occupancy proof; a target SKU difference alone is
+                # never sufficient to retire a source variant.
+                for target_sku in target_skus:
+                    target_occupancy = conn.execute(
+                        """SELECT 1 FROM existing_listing_binding_batch_occupancy
+                           WHERE binding_version_id=? AND internal_sku=?""",
+                        (binding.binding_version_id, target_sku),
+                    ).fetchone()
+                    if target_occupancy is None:
+                        return False
+        finally:
+            conn.close()
+        return True
 
     def check(self, *, product_key: str, variant_ids: tuple[str, ...],
               assignments: tuple[Any, ...], context: Any) -> None:
@@ -146,18 +217,27 @@ class _RuntimeStructureArchiveGuard:
         skus = {item.internal_sku for item in assignments}
         for sku in skus:
             balance = self._runtime.inventory_ledger.get_balance(sku)
-            if balance is None or balance.on_hand != 0:
+            rebound = self._retired_sku_is_fully_rebound(product_key=product_key, sku=sku)
+            if balance is None or (balance.on_hand != 0 and not rebound):
                 raise InvalidStateError("a variant with inventory cannot be archived", details={"reason": "inventory_not_zero"})
             for allocation in self._allocations.get_allocations(sku):
-                if allocation.confirmed_quantity > 0 or allocation.unknown_exposure_quantity > 0:
+                if not rebound and (allocation.confirmed_quantity > 0 or allocation.unknown_exposure_quantity > 0):
                     raise InvalidStateError("a variant with channel allocation cannot be archived", details={"reason": "channel_allocation_active"})
 
         for account in self._runtime.channel_store.list_accounts():
             for listing in self._runtime.channel_store.list_listings_for_account(account.channel_account_key):
-                if listing.product_key == product_key and listing.lifecycle_status in (ListingLifecycleStatus.ACTIVE, ListingLifecycleStatus.STOPPING) and any(item.internal_sku in skus for item in listing.members):
+                if (listing.product_key == product_key
+                        and listing.lifecycle_status in (ListingLifecycleStatus.ACTIVE, ListingLifecycleStatus.STOPPING)
+                        and any(item.internal_sku in skus for item in listing.members)
+                        and not all(self._retired_sku_is_fully_rebound(product_key=product_key, sku=item.internal_sku)
+                                    for item in listing.members if item.internal_sku in skus)):
                     raise InvalidStateError("a variant has an active channel listing", details={"reason": "channel_listing_active"})
             for plan in self._runtime.channel_store.list_plans_for_account(account.channel_account_key):
-                if plan.product_key == product_key and plan.status not in (ListingPlanStatus.DRAFT, ListingPlanStatus.CANCELED) and any(item.internal_sku in skus for item in plan.members):
+                affected = [item.internal_sku for item in plan.members if item.internal_sku in skus]
+                if (plan.product_key == product_key
+                        and plan.status not in (ListingPlanStatus.DRAFT, ListingPlanStatus.CANCELED)
+                        and any(not self._retired_sku_is_fully_rebound(product_key=product_key, sku=sku)
+                                for sku in affected)):
                     raise InvalidStateError("a variant has a non-terminal channel plan", details={"reason": "channel_plan_active"})
                 if plan.product_key == product_key and any(item.internal_sku in skus for item in plan.members):
                     for submission in self._runtime.channel_store.list_submissions_for_plan(plan.plan_id):

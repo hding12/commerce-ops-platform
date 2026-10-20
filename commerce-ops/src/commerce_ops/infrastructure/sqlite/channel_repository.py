@@ -111,7 +111,9 @@ from commerce_ops.application.channel import (
     plan_can_transition,
 )
 from commerce_ops.application.channel.descriptions import is_description_payload
-from commerce_ops.application.channel.fixed_bundle import components_from_public, components_to_public
+from commerce_ops.application.channel.fixed_bundle import (
+    bundle_units_per_sale, components_from_public, components_to_public,
+)
 from commerce_ops.application.channel.exchange import parse_body_snapshot_kind
 from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
 from commerce_ops.application.channel.services import (
@@ -2365,6 +2367,7 @@ def resolve_confirmed_bundle_mapping(
     channel_account_key: object,
     external_listing_id: object,
     external_variant_id: object | None,
+    *, binding_resolver: object | None = None, as_of: datetime | None = None,
 ) -> Mapping[str, object] | None:
     """Resolve one confirmed bundle mapping using the caller's open transaction."""
     account_key = _clean_key(channel_account_key, field="channel_account_key")
@@ -2386,9 +2389,54 @@ def resolve_confirmed_bundle_mapping(
     if len(rows) != 1:
         raise _conflict("external_listing_identity_ambiguous")
     listing = _decode_listing_row(conn, rows[0])
-    if len(listing.members) != 1 or listing.members[0].packaging_kind != "fixed_bundle":
+    if len(listing.members) != 1:
         return None
     member = listing.members[0]
+    if binding_resolver is not None and as_of is not None:
+        resolver = getattr(binding_resolver, "resolve_member", None)
+        if not callable(resolver):
+            raise _conflict("listing_binding_unavailable")
+        batch = resolver(account_key, listing.listing_key, member.member_key, as_of=as_of)
+        if batch is not None and getattr(batch, "target_kind", None) == "fixed_bundle":
+            if (getattr(batch, "source_product_key", None) != member.product_key
+                    or getattr(batch, "source_internal_sku", None) != member.internal_sku
+                    or getattr(batch, "source_variant_key", None) != member.variant_key):
+                raise _conflict("listing_binding_source_mismatch")
+            bundle_id = getattr(batch, "target_packaging_id", None)
+            bundle_version = getattr(batch, "target_packaging_version", None)
+            version = conn.execute(
+                """SELECT v.name,v.components_json,v.units_per_sale,v.hero_sha256,v.detail_sha256s_json
+                   FROM fixed_bundle_versions v JOIN fixed_bundle_identities i USING(bundle_id)
+                   WHERE v.bundle_id=? AND v.version=? AND v.product_key=? AND v.active=1
+                     """,
+                (bundle_id, bundle_version, getattr(batch, "target_product_key", None)),
+            ).fetchone()
+            if version is None:
+                raise _conflict("listing_binding_bundle_version_missing")
+            try:
+                components = components_to_public(components_from_public(json.loads(str(version["components_json"]))))
+                details = json.loads(str(version["detail_sha256s_json"]))
+            except (TypeError, ValueError) as exc:
+                raise _conflict("listing_binding_bundle_invalid") from exc
+            if (bundle_units_per_sale(components_from_public(components)) != int(version["units_per_sale"])
+                    or {row["internal_sku"]: row["quantity"] for row in components} != dict(batch.components)):
+                raise _conflict("listing_binding_bundle_mismatch")
+            return {
+                "channel_account_key": account_key, "external_listing_id": external_listing,
+                "external_variant_id": member.external_variant_id,
+                "sale_identity": f"fixed_bundle:{bundle_id}:{bundle_version}",
+                "packaging_id": str(bundle_id), "packaging_version": int(bundle_version),
+                "packaging_name": str(version["name"]), "components": components,
+                "hero_sha256": version["hero_sha256"], "detail_sha256s": details,
+                "listing_key": listing.listing_key, "member_key": member.member_key,
+                "plan_id": batch.source_plan_id, "snapshot_seq": batch.source_snapshot_seq,
+                "mapping_fingerprint": batch.remote_fingerprint,
+                "product_key": batch.target_product_key, "seller_sku": member.effective_seller_sku,
+                "batch_binding_version_id": batch.binding_version_id,
+                "batch_binding_effective_at": batch.effective_at.isoformat(),
+            }
+    if member.packaging_kind != "fixed_bundle":
+        return None
     stored = conn.execute(
         _FIXED_BUNDLE_LISTING_MEMBER_SELECT
         + " WHERE channel_account_key = ? AND listing_key = ? AND member_key = ?",
@@ -2550,12 +2598,14 @@ class SQLiteChannelListingRepository:
         channel_account_key: object,
         external_listing_id: object,
         external_variant_id: object | None,
+        *, binding_resolver: object | None = None, as_of: datetime | None = None,
     ) -> Mapping[str, object] | None:
         """Resolve only a uniquely confirmed fixed-bundle remote listing identity."""
         conn = self._database.connect()
         try:
             return resolve_confirmed_bundle_mapping(
-                conn, channel_account_key, external_listing_id, external_variant_id
+                conn, channel_account_key, external_listing_id, external_variant_id,
+                binding_resolver=binding_resolver, as_of=as_of,
             )
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -4815,7 +4865,9 @@ class SQLiteChannelStore:
     ) -> Mapping[str, object] | None:
         """Resolve a confirmed immutable bundle mapping by remote listing identity."""
         return self._listings.get_confirmed_bundle_mapping(
-            channel_account_key, external_listing_id, external_variant_id
+            channel_account_key, external_listing_id, external_variant_id,
+            binding_resolver=self._binding_resolver,
+            as_of=self._binding_clock() if self._binding_resolver is not None else None,
         )
 
     def get_confirmed_member_packaging(
@@ -4885,13 +4937,25 @@ class SQLiteChannelStore:
             target_sku = getattr(binding, "target_internal_sku", None)
             target_variant = getattr(binding, "target_variant_key", None)
             binding_id = getattr(binding, "binding_version_id", None)
+            target_kind = getattr(binding, "target_kind", "uniform")
+            components = getattr(binding, "components", ())
+            batch_binding = hasattr(binding, "target_kind")
+            target_identity_valid = (
+                target_kind == "fixed_bundle" and target_sku is None and target_variant is None
+                and bool(components)
+            ) or (
+                target_kind in {"single", "uniform"}
+                and isinstance(target_sku, str) and bool(target_sku)
+                and isinstance(target_variant, str) and bool(target_variant)
+            )
             if (not isinstance(effective_at, datetime) or effective_at.tzinfo is None
                     or effective_at.utcoffset() is None
                     or isinstance(target_units, bool) or not isinstance(target_units, int) or target_units < 1
-                    or isinstance(target_package_version, bool) or not isinstance(target_package_version, int)
-                    or target_package_version < 1 or not isinstance(target_package, str) or not target_package
-                    or not isinstance(target_sku, str) or not target_sku
-                    or not isinstance(target_variant, str) or not target_variant
+                    or (target_kind != "single" and
+                        (isinstance(target_package_version, bool) or not isinstance(target_package_version, int)
+                         or target_package_version < 1))
+                    or (target_package is not None and not isinstance(target_package, str))
+                    or not target_identity_valid
                     or not isinstance(binding_id, str) or not binding_id):
                 raise _invalid_state("listing_binding_invalid")
             return {
@@ -4904,8 +4968,12 @@ class SQLiteChannelStore:
                 "packaging_id": target_package,
                 "packaging_version": target_package_version,
                 "units_per_sale": target_units,
-                "binding_version_id": binding_id,
-                "binding_effective_at": encode_datetime(effective_at),
+                "binding_version_id": (None if batch_binding else binding_id),
+                "binding_effective_at": (None if batch_binding else encode_datetime(effective_at)),
+                "batch_binding_version_id": (binding_id if batch_binding else None),
+                "batch_binding_effective_at": (encode_datetime(effective_at) if batch_binding else None),
+                "target_kind": target_kind,
+                "components": tuple(components),
             }
         except sqlite3.Error as exc:
             raise _storage_error() from exc
@@ -4937,9 +5005,13 @@ class SQLiteChannelStore:
                     get_effective_link_occupancy,
                 )
 
+                if getattr(binding, "target_kind", None) == "fixed_bundle":
+                    raise _invalid_state("fixed_bundle_component_occupancy_required")
+                target_sku = getattr(binding, "target_internal_sku", None)
+
                 effective = get_effective_link_occupancy(
                     conn, account, listing_id, member_id,
-                    as_of=binding_as_of,
+                    as_of=binding_as_of, internal_sku=target_sku if hasattr(binding, "target_kind") else None,
                 )
                 if effective is None:
                     raise _invalid_state("listing_binding_occupancy_missing")
@@ -4950,14 +5022,17 @@ class SQLiteChannelStore:
                         or not isinstance(effective_at, datetime)
                         or effective_at.tzinfo is None or effective_at.utcoffset() is None):
                     raise _invalid_state("listing_binding_occupancy_mismatch")
-                target_sku = getattr(binding, "target_internal_sku", None)
                 target_package = getattr(binding, "target_packaging_id", None)
                 target_units = getattr(binding, "target_units_per_sale", None)
                 confirmed_units = effective.get("confirmed_base_units")
                 unknown_units = effective.get("unknown_base_units")
                 if (effective.get("internal_sku") != target_sku
-                        or effective.get("packaging_id") != target_package
-                        or effective.get("units_per_sale") != target_units
+                        or (effective.get("target_kind") == "fixed_bundle")
+                        or (hasattr(binding, "target_kind")
+                            and effective.get("quantity_per_sale") != target_units)
+                        or (not hasattr(binding, "target_kind")
+                            and (effective.get("packaging_id") != target_package
+                                 or effective.get("units_per_sale") != target_units))
                         or effective.get("plan_id") != getattr(binding, "source_plan_id", None)
                         or effective.get("snapshot_seq") != getattr(binding, "source_snapshot_seq", None)
                         or isinstance(confirmed_units, bool)
@@ -4971,8 +5046,10 @@ class SQLiteChannelStore:
                 packaging = self.get_confirmed_member_packaging(
                     account, listing_id, member_id, as_of=binding_as_of,
                 )
-                if (packaging is None
-                        or packaging.get("binding_version_id") != binding_id):
+                packaging_binding_id = (packaging.get("batch_binding_version_id")
+                                        if packaging is not None and hasattr(binding, "target_kind")
+                                        else packaging.get("binding_version_id") if packaging is not None else None)
+                if packaging is None or packaging_binding_id != binding_id:
                     raise _invalid_state("listing_binding_occupancy_mismatch")
                 return {
                     **effective,
@@ -5014,6 +5091,30 @@ class SQLiteChannelStore:
         conn = self._database.connect()
         try:
             _require_schema(conn)
+            binding_as_of = self._binding_clock() if self._binding_resolver is not None else None
+            binding = self._resolve_listing_binding(account, listing_id, member_id, as_of=binding_as_of)
+            if binding is not None and getattr(binding, "target_kind", None) == "fixed_bundle":
+                component_quantity = dict(getattr(binding, "components", ())).get(sku)
+                if component_quantity is None:
+                    return None
+                from commerce_ops.infrastructure.sqlite.existing_listing_binding import get_effective_link_occupancy
+                effective = get_effective_link_occupancy(
+                    conn, account, listing_id, member_id, as_of=binding_as_of, internal_sku=sku,
+                )
+                if effective is None or effective.get("binding_version_id") != getattr(binding, "binding_version_id", None):
+                    raise _invalid_state("listing_binding_occupancy_missing")
+                return {
+                    "channel_account_key": account, "listing_key": listing_id,
+                    "member_key": member_id, "internal_sku": sku,
+                    "sale_identity": f"fixed_bundle:{binding.target_packaging_id}:{binding.target_packaging_version}",
+                    "plan_id": binding.source_plan_id,
+                    "snapshot_seq": binding.source_snapshot_seq,
+                    "component_quantity": component_quantity,
+                    "base_units": effective["confirmed_base_units"],
+                    "state": "unknown" if effective["unknown_base_units"] else "confirmed",
+                    "binding_version_id": binding.binding_version_id,
+                    "unknown_base_units": effective["unknown_base_units"],
+                }
             row = conn.execute(
                 "SELECT sale_identity,plan_id,snapshot_seq,component_quantity,base_units,state "
                 "FROM fixed_bundle_channel_occupancy WHERE channel_account_key=? AND listing_key=? "

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from commerce_ops.application.channel.existing_listing_binding import (
+    AllocationFact, BatchBindingLocalFacts, BatchRemoteLinkFact, BatchSkuTarget,
+    BatchSourceProduct, BindingMemberFact, FixedBundleBindingBatchRequest, SkuBalanceFact,
     BindingMigrationRequest,
     BindingRemoteLinkFact,
     LegacyLinkExposure,
@@ -16,11 +18,12 @@ from commerce_ops.application.channel.existing_listing_binding import (
     TargetPackagingVersion,
     prove_legacy_occupancy,
     validate_target_capacity,
+    build_batch_binding_preview,
 )
 from commerce_ops.application.contracts.errors import InvalidArgumentError
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import ConflictError, InvalidStateError
-from commerce_ops.infrastructure.sqlite import SQLiteDatabase, SQLiteInventoryLedgerRepository
+from commerce_ops.infrastructure.sqlite import SQLiteChannelStore, SQLiteDatabase, SQLiteInventoryLedgerRepository
 from commerce_ops.infrastructure.sqlite.existing_listing_binding import (
     SQLiteExistingListingBindingRepository,
     append_binding_occupancy_effect_locked,
@@ -88,6 +91,168 @@ def test_capacity_counts_recomputed_pack_units_against_500_and_blocks_unknown():
     with pytest.raises(InvalidArgumentError, match="unknown inventory exposure"):
         validate_target_capacity(new_confirmed={"sku-target": 10}, other_confirmed={},
                                  unknown_exposure={"sku-target": 1}, on_hand={"sku-target": 500})
+
+
+def test_batch_preview_explicitly_maps_three_scalar_members_to_fixed_bundle_components():
+    sources = (BatchSourceProduct("source-18", "rev-18"),
+               BatchSourceProduct("source-22", "rev-22"),
+               BatchSourceProduct("source-set", "rev-set"))
+    targets = (BatchSkuTarget("old-18", "single", "target-18"),
+               BatchSkuTarget("old-22", "single", "target-22"),
+               BatchSkuTarget("old-set", "fixed_bundle", packaging_id="bundle-3", packaging_version=1),
+               BatchSkuTarget("old-26", "single", "target-26"))
+    request = FixedBundleBindingBatchRequest.create(
+        target_product_key="target", expected_target_revision_id="rev-target",
+        source_products=sources, sku_targets=targets,
+    )
+    members = (
+        BindingMemberFact("ml", "l18", "m18", "source-18", "old-18", "v18", "p18", 1, 1, 1, "link_ledger", "a" * 64),
+        BindingMemberFact("ml", "l22", "m22", "source-22", "old-22", "v22", "p22", 1, 1, 1, "link_ledger", "b" * 64),
+        BindingMemberFact("ml", "lset", "mset", "source-set", "old-set", "vset", "pset", 1, 1, 1, "link_ledger", "c" * 64),
+        BindingMemberFact("ml", "l26", "m26", "target", "old-26", "vold", "p26", 1, 1, 1, "link_ledger", "d" * 64),
+    )
+    remote = tuple(BatchRemoteLinkFact("ml", f"l{suffix}", f"m{suffix}", str(index) * 64, 1)
+                   for index, suffix in enumerate(("18", "22", "set", "26"), start=1))
+    old_skus = ("old-18", "old-22", "old-set", "old-26")
+    facts = BatchBindingLocalFacts(
+        revisions=(("source-18", "rev-18"), ("source-22", "rev-22"),
+                   ("source-set", "rev-set"), ("target", "rev-target")),
+        members=members,
+        inventory=tuple(SkuBalanceFact(sku, 130, 1) for sku in ("target-18", "target-22", "target-26")),
+        allocations=tuple(AllocationFact("ml", sku, 1, 0) for sku in old_skus),
+        unresolved_jobs=0, unresolved_orders=0, order_fingerprint="e" * 64,
+        target_sku_variants=(("target-18", "v18"), ("target-22", "v22"), ("target-26", "v26")),
+        fixed_bundle_versions=(("bundle-3", 1, 3, (("target-18", 1), ("target-22", 1), ("target-26", 1))),),
+    )
+    preview = build_batch_binding_preview(request, remote, facts)
+    assert preview.binding_count == 4
+    assert {sku for sku, _, _ in preview.capacity_by_target_sku} == {"target-18", "target-22", "target-26"}
+    assert all(used == 2 and capacity == 130 for _, used, capacity in preview.capacity_by_target_sku)
+
+
+def test_batch_request_does_not_allow_bundle_to_hide_a_representative_sku():
+    with pytest.raises(InvalidArgumentError, match="representative SKU"):
+        FixedBundleBindingBatchRequest.create(
+            target_product_key="target", expected_target_revision_id="rev-target",
+            source_products=(BatchSourceProduct("source", "rev-source"),),
+            sku_targets=(BatchSkuTarget("old", "fixed_bundle", "target-representative",
+                                        "bundle-3", 1),),
+        )
+
+
+def test_batch_binding_resolver_and_component_occupancy_effects_are_idempotent(tmp_path):
+    db, source, target = _binding_test_env(tmp_path)
+    effective = t(20)
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO existing_listing_binding_batch_migrations
+                   (migration_id,actor,target_product_key,target_revision_id,request_fingerprint,evidence_fingerprint,effective_at,created_at)
+                   VALUES('batch-1','admin','pkey-2','rev-2',?,?,?,?)""", ("a" * 64, "b" * 64, effective.isoformat(), effective.isoformat()))
+            conn.execute("INSERT INTO existing_listing_binding_batch_sources VALUES('batch-1','pkey-1','rev-1')")
+            conn.execute(
+                """INSERT INTO existing_listing_binding_batch_versions
+                   (binding_version_id,migration_id,channel_account_key,listing_key,member_key,source_product_key,
+                    source_internal_sku,source_variant_key,source_plan_id,source_snapshot_seq,source_units_per_sale,
+                    target_product_key,target_kind,target_internal_sku,target_variant_key,target_packaging_id,
+                    target_packaging_version,target_units_per_sale,remote_fingerprint,effective_at)
+                   VALUES('batch-version-1','batch-1','ml-main-01','listing-source','member-source','pkey-1',
+                    'sku-1','vk-sku-1','plan-source',1,1,'pkey-2','single','sku-3','vk-sku-3',NULL,NULL,1,?,?)""",
+                ("c" * 64, effective.isoformat()),
+            )
+            conn.execute("INSERT INTO existing_listing_binding_batch_components VALUES('batch-version-1','sku-3',1,1)")
+            conn.execute(
+                """INSERT INTO existing_listing_binding_batch_occupancy
+                   VALUES('batch-version-1','ml-main-01','listing-source','member-source','sku-3',1,1,0)"""
+            )
+    finally:
+        conn.close()
+
+    repository = SQLiteExistingListingBindingRepository(db)
+    resolved = repository.resolve_member("ml-main-01", "listing-source", "member-source", as_of=t(21))
+    assert resolved is not None
+    assert resolved.target_kind == "single"
+    assert resolved.target_internal_sku == "sku-3"
+    assert resolved.components == (("sku-3", 1),)
+    assert repository.canonical_product_key("pkey-1", as_of=t(21)) == "pkey-2"
+    assert len(repository.list_for_product("pkey-2", as_of=t(21))) == 1
+    conn = db.connect()
+    try:
+        with db.transaction(conn):
+            first = append_binding_occupancy_effect_locked(
+                conn, effect_id="effect-batch-1", binding_version_id="batch-version-1", internal_sku="sku-3",
+                effect_kind="CONFIRM", confirmed_delta=2, unknown_delta=0, fingerprint="d" * 64,
+                occurred_at=t(21).isoformat(),
+            )
+            replay = append_binding_occupancy_effect_locked(
+                conn, effect_id="effect-batch-1", binding_version_id="batch-version-1", internal_sku="sku-3",
+                effect_kind="CONFIRM", confirmed_delta=2, unknown_delta=0, fingerprint="d" * 64,
+                occurred_at=t(21).isoformat(),
+            )
+            assert first["confirmed_base_units"] == replay["confirmed_base_units"] == 3
+    finally:
+        conn.close()
+
+
+def test_structure_archive_guard_allows_retained_balance_only_with_complete_batch_binding(tmp_path):
+    from commerce_ops.cli.structure_composition import _RuntimeStructureArchiveGuard
+
+    db, source_listing, _target_listing = _binding_test_env(tmp_path)
+    effective = t(20)
+    conn = db.connect()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO existing_listing_binding_batch_migrations
+                   (migration_id,actor,target_product_key,target_revision_id,request_fingerprint,evidence_fingerprint,effective_at,created_at)
+                   VALUES('batch-archive','admin','pkey-2','rev-2',?,?,?,?)""", ("a" * 64, "b" * 64, effective.isoformat(), effective.isoformat()))
+            conn.execute("INSERT INTO existing_listing_binding_batch_sources VALUES('batch-archive','pkey-1','rev-1')")
+            conn.execute(
+                """INSERT INTO existing_listing_binding_batch_versions
+                   (binding_version_id,migration_id,channel_account_key,listing_key,member_key,source_product_key,
+                    source_internal_sku,source_variant_key,source_plan_id,source_snapshot_seq,source_units_per_sale,
+                    target_product_key,target_kind,target_internal_sku,target_variant_key,target_packaging_id,
+                    target_packaging_version,target_units_per_sale,remote_fingerprint,effective_at)
+                   VALUES('archive-binding','batch-archive','ml-main-01','listing-source','member-source','pkey-1',
+                    'sku-1','vk-sku-1','plan-source',1,1,'pkey-2','single','sku-3','vk-sku-3',NULL,NULL,1,?,?)""",
+                ("c" * 64, effective.isoformat()),
+            )
+            conn.execute("INSERT INTO existing_listing_binding_batch_components VALUES('archive-binding','sku-3',1,1)")
+            conn.execute(
+                """INSERT INTO existing_listing_binding_batch_occupancy
+                   VALUES('archive-binding','ml-main-01','listing-source','member-source','sku-3',1,1,0)"""
+            )
+            conn.execute("INSERT INTO occupancy_change_history(change_id,status,operation_id,internal_sku,channel_account_key,quantity_delta,confirmed_after,unknown_after,request_fingerprint) VALUES('archive-release','confirmed','archive-release','sku-1','ml-main-01',-1,0,0,?)", ('f'*64,))
+            conn.execute("UPDATE channel_allocations SET confirmed_quantity=0,writer_id='archive-release',writer_state='confirmed' WHERE internal_sku='sku-1'")
+    finally:
+        conn.close()
+    channel_store = SQLiteChannelStore(db)
+    runtime = SimpleNamespace(
+        database=db,
+        inventory_ledger=SQLiteInventoryLedgerRepository(db),
+        channel_store=SimpleNamespace(list_accounts=channel_store.list_accounts,
+            list_listings_for_account=channel_store.list_listings_for_account,
+            list_plans_for_account=lambda account: (),
+            list_external_listing_associations_for_product=channel_store.list_external_listing_associations_for_product),
+    )
+    guard = _RuntimeStructureArchiveGuard(runtime)
+    guard.check(product_key="pkey-1", variant_ids=("var-sku-1",),
+                assignments=(SimpleNamespace(internal_sku="sku-1"),),
+                context=ExecutionContext(actor="admin", source=Source.CLI,
+                                         capabilities=[Capability.ADMIN]))
+
+
+def test_structure_archive_guard_rejects_retained_stock_without_binding(tmp_path):
+    from commerce_ops.cli.structure_composition import _RuntimeStructureArchiveGuard
+    db, *_ = _binding_test_env(tmp_path)
+    runtime = SimpleNamespace(database=db, inventory_ledger=SQLiteInventoryLedgerRepository(db),
+                              channel_store=SQLiteChannelStore(db))
+    with pytest.raises(InvalidStateError) as exc:
+        _RuntimeStructureArchiveGuard(runtime).check(product_key="pkey-1", variant_ids=("var-sku-1",),
+            assignments=(SimpleNamespace(internal_sku="sku-1"),),
+            context=ExecutionContext(actor="admin",source=Source.CLI,capabilities=[Capability.ADMIN]))
+    assert exc.value.details['reason']=='inventory_not_zero'
 
 
 def _binding_test_env(tmp_path, *, package_skus=("sku-3",), proven_units=1):
@@ -399,3 +564,61 @@ def test_confirm_detects_package_version_advance_after_preview(tmp_path):
         assert conn.execute("SELECT count(*) FROM audit_events WHERE action='channel.listing.binding_migrate'").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_batch_transaction_fixed_components_replay_and_rollback(tmp_path):
+    db, *_ = _binding_test_env(tmp_path)
+    stamp = t(2).isoformat(timespec="microseconds")
+    conn = db.connect()
+    with conn:
+        for n in (4, 5):
+            conn.execute("INSERT INTO sku_assignments VALUES(?, 'p2', ?, ?, 0, '{}', ?)",
+                         (f'sku-{n}', f'var-sku-{n}', f'vk-sku-{n}', stamp))
+        conn.execute("INSERT INTO fixed_bundle_identities VALUES('bundle-3','pkey-2','fixed_bundle',0,?,?)", (stamp, stamp))
+        components = json.dumps([{'internal_sku': f'sku-{n}', 'quantity': 1} for n in (3,4,5)])
+        conn.execute("INSERT INTO fixed_bundle_versions VALUES('bundle-3','pkey-2',1,'Synthetic trio',?,3,?,NULL,'[]',1,?,?,'alice','rev-2','rev-2','{}')",
+                     (components, json.dumps(['sku-3','sku-4','sku-5']), stamp, stamp))
+        conn.execute("UPDATE fixed_bundle_identities SET current_version=1 WHERE bundle_id='bundle-3'")
+    conn.close()
+    ledger = SQLiteInventoryLedgerRepository(db)
+    ledger.commit_adjustment(InventoryAdjustmentRequest(operation_id='stock-components', actor_id='alice',
+        reason='synthetic stock', idempotency_key='stock-components', occurred_at=t(3),
+        lines=tuple(InventoryAdjustmentLine(f'sku-{n}', MovementType.MANUAL_ADJUSTMENT, 130) for n in (4,5))))
+    calls = []
+    def reader(request, members):
+        calls.append(True)
+        return tuple(BatchRemoteLinkFact(m.channel_account_key,m.listing_key,m.member_key,'f'*64,1) for m in members)
+    repository = SQLiteExistingListingBindingRepository(db, remote_facts=reader,
+        active_variant_ids=lambda key, revision: ("var-sku-3","var-sku-4","var-sku-5"))
+    request = FixedBundleBindingBatchRequest.create(target_product_key='pkey-2', expected_target_revision_id='rev-2',
+        source_products=(BatchSourceProduct('pkey-1','rev-1'),),
+        sku_targets=(BatchSkuTarget('sku-1','fixed_bundle',packaging_id='bundle-3',packaging_version=1),
+                     BatchSkuTarget('sku-3','single','sku-3')))
+    preview = repository.preview_batch(request=request)
+    context = ExecutionContext('alice',Source.CLI,frozenset({Capability.ADMIN}),idempotency_key='batch-test')
+    class RejectAudit:
+        def require_write_allowed_in_transaction(self, context, operation, conn):
+            conn.execute("CREATE TEMP TRIGGER reject_batch_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END")
+    kwargs = dict(context=context,request=request,expected_fingerprint=preview.expected_fingerprint,
+                  migration_id='batch-test',idempotency_key='batch-test',clock=lambda:datetime(2026,10,20,tzinfo=timezone.utc))
+    with pytest.raises(Exception):
+        repository.confirm_batch(write_gate=RejectAudit(),**kwargs)
+    conn = db.connect()
+    assert conn.execute('SELECT count(*) FROM existing_listing_binding_batch_migrations').fetchone()[0] == 0
+    assert conn.execute("SELECT confirmed_quantity FROM channel_allocations WHERE internal_sku='sku-1'").fetchone()[0] == 1
+    conn.close()
+    result = repository.confirm_batch(write_gate=_AllowWrite(),**kwargs)
+    assert result['status'] == 'completed'
+    calls_before = len(calls)
+    assert repository.confirm_batch(write_gate=_AllowWrite(),**kwargs) == result
+    assert len(calls) == calls_before
+    conn = db.connect()
+    assert dict(conn.execute('SELECT internal_sku,confirmed_quantity FROM channel_allocations')) == {'sku-1':0,'sku-3':2,'sku-4':1,'sku-5':1}
+    assert conn.execute('SELECT count(*) FROM existing_listing_binding_batch_components').fetchone()[0] == 4
+    conn.close()
+    effective = datetime.fromisoformat(result['effective_at'])
+    assert repository.resolve_member('ml-main-01','listing-source','member-source',as_of=t(0)) is None
+    binding = repository.resolve_member('ml-main-01','listing-source','member-source',as_of=effective)
+    assert binding.target_kind == 'fixed_bundle'
+    assert binding.target_internal_sku is None
+    assert ledger.get_balance('sku-4').on_hand == 130

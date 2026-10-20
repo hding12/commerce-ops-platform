@@ -878,7 +878,7 @@ class SQLiteInventoryDistributionStore:
                 conn, effect_id=effect_id, binding_version_id=link.binding_version_id,
                 effect_kind=binding_kind, confirmed_delta=confirmed_delta,
                 unknown_delta=unknown_delta, fingerprint=_sha256(facts),
-                occurred_at=encode_datetime(occurred_at),
+                occurred_at=encode_datetime(occurred_at), internal_sku=link.internal_sku,
             )
             return
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
@@ -918,6 +918,7 @@ class SQLiteInventoryDistributionStore:
 
         occupancy = get_effective_link_occupancy(
             conn, link.channel_account_key, link.listing_key, link.member_key,
+            internal_sku=link.internal_sku,
         )
         if link.binding_version_id is None:
             if occupancy is not None:
@@ -926,13 +927,14 @@ class SQLiteInventoryDistributionStore:
         expected = {
             "binding_version_id": link.binding_version_id,
             "internal_sku": link.internal_sku,
-            "packaging_id": link.packaging_id,
-            "plan_id": link.plan_id,
-            "snapshot_seq": link.snapshot_seq,
-            "units_per_sale": link.units_per_sale,
             "confirmed_base_units": link.confirmed_base_quantity,
             "unknown_base_units": expected_unknown,
         }
+        expected.update({"plan_id": link.plan_id, "snapshot_seq": link.snapshot_seq})
+        if occupancy is not None and occupancy.get("target_kind") in {"single", "fixed_bundle"}:
+            expected["quantity_per_sale"] = link.units_per_sale
+        else:
+            expected.update({"packaging_id": link.packaging_id, "units_per_sale": link.units_per_sale})
         if not isinstance(occupancy, dict) or any(occupancy.get(key) != value for key, value in expected.items()):
             raise ConflictError("the effective binding occupancy changed after distribution preview",
                                 details={"reason": "binding_version_conflict"})

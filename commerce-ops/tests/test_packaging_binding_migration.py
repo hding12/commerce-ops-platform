@@ -1,4 +1,4 @@
-"""Schema 52 is additive, append-only, and leaves old listing facts untouched."""
+"""Binding batch schema is additive, append-only, and leaves old listing facts untouched."""
 from __future__ import annotations
 
 import sqlite3
@@ -8,11 +8,11 @@ from commerce_ops.infrastructure.sqlite import SQLiteDatabase, get_migrations
 
 def test_binding_migration_is_registered_at_tail_and_creates_append_only_tables(tmp_path):
     database = SQLiteDatabase(tmp_path / "synthetic.sqlite")
-    assert database.migrate()[-1] == 52
-    assert database.schema_version() == 52
+    assert database.migrate()[-1] == 53
+    assert database.schema_version() == 53
     assert database.migrate() == ()
     migration = get_migrations()[-1]
-    assert migration.name == "create-existing-listing-packaging-bindings"
+    assert migration.name == "create-explicit-fixed-bundle-binding-batches"
     conn = database.connect()
     try:
         names = {row[0] for row in conn.execute(
@@ -22,11 +22,25 @@ def test_binding_migration_is_registered_at_tail_and_creates_append_only_tables(
             "existing_listing_binding_migrations", "existing_listing_binding_versions",
             "existing_listing_binding_occupancy", "existing_listing_binding_effects",
             "existing_listing_binding_occupancy_effects", "existing_listing_binding_idempotency",
+            "existing_listing_binding_batch_migrations", "existing_listing_binding_batch_sources",
+            "existing_listing_binding_batch_versions", "existing_listing_binding_batch_components",
+            "existing_listing_binding_batch_occupancy", "existing_listing_binding_batch_occupancy_effects",
+            "existing_listing_binding_batch_idempotency",
         }
         triggers = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'existing_listing_binding_%'"
         ).fetchall()}
-        assert len(triggers) == 14
+        assert len(triggers) == 28
+        assert {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'batch_binding_sales_%'"
+        ).fetchall()} == {
+            "batch_binding_sales_item_pair_check", "batch_binding_sales_item_insert_pair_check",
+            "batch_binding_sales_item_immutable", "batch_binding_sales_fact_immutable",
+        }
+        item_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_order_items)")}
+        bundle_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_bundle_facts)")}
+        assert {"batch_binding_version_id", "batch_binding_effective_at"} <= item_columns
+        assert "batch_binding_version_id" in bundle_columns
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert all(any(token in statement for token in ("CREATE TABLE", "CREATE INDEX", "CREATE TRIGGER", "ALTER TABLE", "DROP TRIGGER"))
                    for statement in migration.statements)

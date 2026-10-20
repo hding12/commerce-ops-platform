@@ -196,3 +196,38 @@ def test_schema36_database_upgrades_and_legacy_single_item_still_deducts(tmp_pat
     result = _service(db).process_order(_context(), "acct-1", "order-1")
     assert (result.status, result.applied_items, result.pending_items) == ("applied", 1, 0)
     assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 18
+
+
+@pytest.mark.parametrize('before_cutover', [False, True])
+def test_scalar_listing_migrated_to_bundle_uses_sale_time_and_all_components(tmp_path, before_cutover):
+    import datetime as dt
+    from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
+    db = _bundle_sales_db(tmp_path / 'migrated.sqlite', quantity=1)
+    # Repoint the synthetic order to the pre-existing scalar listing.
+    import json, hashlib
+    conn = db.connect()
+    effective = NOW + dt.timedelta(seconds=1 if before_cutover else -1)
+    with conn:
+        conn.execute("UPDATE sales_orders SET item_rows_json=?", (json.dumps([{'item_id':'EXT-1','variation_id':None,'quantity':1}]),))
+        row = conn.execute("SELECT payload_json FROM sales_resource_snapshots WHERE resource_kind='order'").fetchone()
+        payload = json.loads(row[0]);payload['resource']['order_items'][0]['item']['id'] = 'EXT-1'
+        value = json.dumps(payload,sort_keys=True,separators=(',',':'))
+        # Archive is immutable: append the corrected synthetic observation.
+        conn.execute("INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) SELECT account_key,resource_kind,resource_id,2,?,?,observed_at,upstream_updated_at,source,is_complete FROM sales_resource_snapshots WHERE resource_kind='order'", (hashlib.sha256(value.encode()).hexdigest(),value))
+        conn.execute("INSERT INTO sales_resource_observations(account_key,resource_kind,resource_id,snapshot_version,observed_at) VALUES('acct-1','order','order-1',2,?)",(TS,))
+        conn.execute("INSERT INTO existing_listing_binding_batch_migrations VALUES('batch-sale','admin','pkey-1','rev-1',?,?,?,?)",('a'*64,'b'*64,effective.isoformat(),TS))
+        conn.execute("INSERT INTO existing_listing_binding_batch_versions VALUES('batch-sale-version','batch-sale','acct-1','listing-key-1','member-1','pkey-1','SKU-1','vkey-1','plan-1',1,2,'pkey-1','fixed_bundle',NULL,NULL,'bundle-1',1,3,?,?)",('c'*64,effective.isoformat()))
+        conn.execute("INSERT INTO existing_listing_binding_batch_components VALUES('batch-sale-version','SKU-A',1,1)")
+        conn.execute("INSERT INTO existing_listing_binding_batch_components VALUES('batch-sale-version','SKU-B',2,2)")
+    conn.close()
+    # Changing the current package must not change this frozen binding.
+    _save_bundle_config(db,version=2,components=(BundleComponent('SKU-A',2),BundleComponent('SKU-B',1)),hero_sha256='b'*64,detail_sha256s=('c'*64,))
+    resolver = SQLiteExistingListingBindingRepository(db)
+    service = _service(db,binding_resolver=resolver)
+    first = service.process_order(_context(),'acct-1','order-1')
+    assert first.status == 'applied'
+    assert service.process_order(_context(),'acct-1','order-1') == first
+    ledger = SQLiteInventoryLedgerRepository(db)
+    assert ledger.get_balance('SKU-1').on_hand == (18 if before_cutover else 20)
+    assert ledger.get_balance('SKU-A').on_hand == (10 if before_cutover else 9)
+    assert ledger.get_balance('SKU-B').on_hand == (10 if before_cutover else 8)

@@ -149,11 +149,6 @@ def _seed(path, *, items=None, units=2, units_by_plan=None, legacy_packaging=Fal
                 conn.execute("INSERT INTO channel_allocations VALUES('SKU-1','acct-1',?,0,'change','occ-1','succeeded')", (occupancy,))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_inventory_orders'").fetchone() is None:
                 create_sales_inventory_tables(conn)
-            order_item_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sales_inventory_order_items)")}
-            if "binding_version_id" not in order_item_columns:
-                conn.execute("ALTER TABLE sales_inventory_order_items ADD COLUMN binding_version_id TEXT")
-            if "binding_effective_at" not in order_item_columns:
-                conn.execute("ALTER TABLE sales_inventory_order_items ADD COLUMN binding_effective_at TEXT")
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_link_occupancy'").fetchone() is None:
                 from commerce_ops.infrastructure.sqlite.packaging_inventory_migration import create_packaging_inventory_tables
                 create_packaging_inventory_tables(conn)
