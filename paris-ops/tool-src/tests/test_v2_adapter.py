@@ -210,6 +210,9 @@ class FakePublic:
     def get_stock_by_sku(self, sku: str) -> ApiResult:
         return self._answer("get_stock_by_sku", sku)
 
+    def get_stock(self, params: dict[str, str] | None = None) -> ApiResult:
+        return self._answer("get_stock", params)
+
 
 class FakeBff:
     def __init__(self) -> None:
@@ -1872,6 +1875,27 @@ def _stock_ok(sku: str, quantity: int) -> ApiResult:
     return _ok({"data": [{"sku": sku, "quantity": quantity, "status": "ENABLED"}]})
 
 
+def _queue_verified_product(public: FakePublic) -> None:
+    product = _load_fixture("product_view.json")
+    product["sellerId"] = "seller-1"
+    product["variants"][0]["sku"] = "MP-1"
+    product["variants"][1]["sku"] = "MP-2"
+    public.enqueue("authenticate", _ok({"jwtPayload": {"seller_id": "seller-1"}}))
+    public.enqueue("get_product", _ok(product))
+
+
+def _inventory_listing() -> ChannelListing:
+    listing = make_listing("1000123")
+    return replace(listing, members=(
+        replace(listing.members[0], external_variant_id="2000001"),
+        replace(listing.members[1], external_variant_id="2000002"),
+    ))
+
+
+def _stock_page(rows: list[dict], *, total: int, limit: int = 25, offset: int = 0) -> ApiResult:
+    return _ok({"pagging": {"quantity": total, "limit": limit, "offset": offset}, "skus": rows})
+
+
 def test_sync_status_stock_propagation_delay_is_observed_not_failure():
     public = FakePublic()
     public.enqueue("get_product", _ok(_load_fixture("product_view.json")))
@@ -2485,19 +2509,93 @@ def test_mirror_sanitized_exchange_matches_platform_contract():
     assert mirror.request_body.stored_bytes == platform.request_body.stored_bytes
 
 
-@pytest.mark.parametrize("quantity", [0, 12])
+@pytest.mark.parametrize("quantity", [0, 12, 12.0])
 def test_inventory_read_exact_sku_is_readonly(quantity):
     public = FakePublic()
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-2", quantity))
+    _queue_verified_product(public)
+    public.enqueue("get_stock", _stock_page([{"sku": "MP-2", "quantity": quantity,
+                                               "warehouseName": "WH-A"}], total=1))
     adapter = make_adapter(public)
-    result = adapter.read_inventory_quantity(make_account(), make_listing("product-external"), "internal-sku-2")
+    result = adapter.read_inventory_quantity(make_account(), _inventory_listing(), "internal-sku-2")
     assert result.status == "unsupported" and result.reason == "inventory_sync_unsupported"
     assert result.quantity == quantity
-    assert len(public.calls_named("get_stock_by_sku")) == 1
+    assert public.calls_named("get_stock")[0][0] == ({"sku": "MP-2", "limit": "25", "offset": "0"},)
+    assert not public.calls_named("get_stock_by_sku")
 
 
 def test_inventory_read_does_not_return_another_skus_quantity():
     public = FakePublic()
-    public.enqueue("get_stock_by_sku", _stock_ok("SKU-1", 20))
-    result = make_adapter(public).read_inventory_quantity(make_account(), make_listing("product-external"), "internal-sku-2")
+    _queue_verified_product(public)
+    public.enqueue("get_stock", _stock_page([{"sku": "MP-1", "quantity": 20}], total=1))
+    result = make_adapter(public).read_inventory_quantity(make_account(), _inventory_listing(), "internal-sku-2")
     assert result.status == "error" and result.quantity is None
+
+
+def test_inventory_read_uses_verified_parent_and_exact_marketplace_variant_sku():
+    public = FakePublic()
+    _queue_verified_product(public)
+    public.enqueue("get_stock", _stock_page([
+        {"sku": "MP-2", "quantity": 12, "warehouse": "WH-A"},
+    ], total=1))
+
+    result = make_adapter(public).read_inventory_quantity(
+        make_account(), _inventory_listing(), "internal-sku-2",
+    )
+
+    assert result.status == "unsupported" and result.reason == "inventory_sync_unsupported"
+    assert result.quantity == 12
+    assert public.calls_named("get_stock")[0][0] == ({"sku": "MP-2", "limit": "25", "offset": "0"},)
+
+
+def test_inventory_read_rejects_duplicate_warehouse_rows_across_pages():
+    public = FakePublic()
+    _queue_verified_product(public)
+    first_page = [{"sku": "MP-2", "quantity": i, "warehouseName": f"WH-{i}"}
+                  for i in range(25)]
+    public.enqueue("get_stock",
+                   _stock_page(first_page, total=26),
+                   _stock_page([{"sku": "MP-2", "quantity": 25, "warehouseName": "WH-25"}],
+                               total=26, offset=25))
+
+    result = make_adapter(public).read_inventory_quantity(
+        make_account(), _inventory_listing(), "internal-sku-2",
+    )
+
+    assert result.status == "error" and result.quantity is None
+    assert len(public.calls_named("get_stock")) == 2
+
+
+@pytest.mark.parametrize("stock_page", [
+    {"pagging": {"quantity": 1, "limit": 25, "offset": 0},
+     "skus": [{"sku": "MP-2", "warehouseName": "WH-A"}]},
+    {"pagging": {"quantity": 1, "limit": 25, "offset": 0},
+     "skus": [{"sku": "MP-2", "quantity": -1, "warehouseName": "WH-A"}]},
+    {"pagging": {"quantity": 1, "limit": 25, "offset": 0}, "skus": []},
+])
+def test_inventory_read_does_not_guess_missing_or_incomplete_stock(stock_page):
+    public = FakePublic()
+    _queue_verified_product(public)
+    public.enqueue("get_stock", _ok(stock_page))
+
+    result = make_adapter(public).read_inventory_quantity(
+        make_account(), _inventory_listing(), "internal-sku-2",
+    )
+
+    assert result.status == "error" and result.quantity is None
+
+
+@pytest.mark.parametrize("status_code", [403, 404])
+def test_inventory_read_never_turns_stock_http_errors_into_zero(status_code):
+    public = FakePublic()
+    _queue_verified_product(public)
+    public.enqueue("get_stock", _http(status_code))
+    if status_code == 403:
+        with pytest.raises(ParisChannelFailure):
+            make_adapter(public).read_inventory_quantity(
+                make_account(), _inventory_listing(), "internal-sku-2",
+            )
+    else:
+        result = make_adapter(public).read_inventory_quantity(
+            make_account(), _inventory_listing(), "internal-sku-2",
+        )
+        assert result.status == "error" and result.quantity is None

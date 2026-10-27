@@ -1946,8 +1946,15 @@ class ParisV2Adapter:
         return self._observe_listing(account, listing, detail=False)
 
     def read_inventory_quantity(self, account, listing, internal_sku):
-        """只读精确 SKU 库存；尚未开放平台库存写入。"""
+        """只读精确变体库存；尚未开放平台库存写入。
+
+        官方 OpenAPI 1.0.11 的 ``GET /v2/stock`` 支持按 Marketplace 变体 SKU
+        精确过滤，并要求分页参数。先复用身份核验读取，再完整读取该 SKU 的
+        分页结果；多仓重复行或响应不完整时不猜测、不汇总。OpenAPI 中另列的
+        ``GET /v2/stock/sku/{skuParent}`` 已标为 ``Deprecado``，此处不使用。
+        """
         import re
+        import math
         from commerce_ops.application.channel.inventory_adapter import InventoryChannelRead
         now = utc_now()
         external = getattr(listing, "external_listing_id", None)
@@ -1957,20 +1964,77 @@ class ParisV2Adapter:
         if listing.channel_account_key != account.channel_account_key or len(members) != 1:
             return unavailable("inventory_mapping_unavailable", "blocked")
         self._require_account_enabled(account)
-        sku = self._effective_seller_sku(members[0])
-        if not isinstance(sku, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", sku):
+        if not isinstance(external, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", external):
             return unavailable("inventory_mapping_unavailable", "blocked")
-        result = self._call(lambda: self._public().get_stock_by_sku(sku), method="GET", path="/v2/stock/sku/{sku}")
-        self._channel_failure(result, member_skus=(sku,), not_found_allowed=True)
-        if not result.ok:
+        # The identity read authenticates the seller and confirms the product
+        # ID plus every local member's external variant ID/seller SKU.
+        product = self.description_update_read(account, listing)
+        external_variant_id = getattr(members[0], "external_variant_id", None)
+        variants = product.get("variants") if isinstance(product, dict) else None
+        variant_rows = [row for row in variants if isinstance(row, dict)
+                        and row.get("id") == external_variant_id] if isinstance(variants, list) else []
+        if len(variant_rows) != 1:
+            return unavailable("inventory_mapping_unavailable", "blocked")
+        marketplace_sku = variant_rows[0].get("sku")
+        if not isinstance(marketplace_sku, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", marketplace_sku):
+            return unavailable("inventory_mapping_unavailable", "blocked")
+        limit = 25
+        offset = 0
+        total: int | None = None
+        entries: list[dict[str, Any]] = []
+        complete = False
+
+        def exact_integer(value: Any) -> int | None:
+            if type(value) is int:
+                return value
+            if type(value) is float and math.isfinite(value) and value.is_integer():
+                return int(value)
+            return None
+
+        for _ in range(20):
+            params = {"sku": marketplace_sku, "limit": str(limit), "offset": str(offset)}
+            result = self._call(
+                lambda: self._public().get_stock(params), method="GET", path="/v2/stock",
+            )
+            self._channel_failure(
+                result, member_skus=(self._effective_seller_sku(members[0]),),
+                not_found_allowed=True,
+            )
+            if not result.ok:
+                return unavailable("inventory_quantity_unavailable")
+            data = result.data
+            page = data.get("skus") if isinstance(data, dict) else None
+            paging = data.get("pagging") if isinstance(data, dict) else None
+            page_total = exact_integer(paging.get("quantity")) if isinstance(paging, dict) else None
+            page_limit = exact_integer(paging.get("limit")) if isinstance(paging, dict) else None
+            page_offset = exact_integer(paging.get("offset")) if isinstance(paging, dict) else None
+            if (not isinstance(page, list) or page_total is None or page_limit is None
+                    or page_offset is None or page_limit != limit or page_offset != offset
+                    or page_total < 0 or len(page) > limit):
+                return unavailable("inventory_quantity_unavailable")
+            if total is None:
+                total = page_total
+            elif total != page_total:
+                return unavailable("inventory_quantity_unavailable")
+            if offset + len(page) > total:
+                return unavailable("inventory_quantity_unavailable")
+            if any(not isinstance(row, dict) or not isinstance(row.get("sku"), str)
+                   or row.get("sku") != marketplace_sku for row in page):
+                return unavailable("inventory_quantity_unavailable")
+            entries.extend(page)
+            offset += len(page)
+            if offset == total:
+                complete = True
+                break
+            if not page:
+                return unavailable("inventory_quantity_unavailable")
+        if not complete or total is None or len(entries) != total:
             return unavailable("inventory_quantity_unavailable")
-        data = result.data
-        entries = data.get("data") if isinstance(data, dict) and "data" in data else data
-        entries = entries if isinstance(entries, list) else [entries]
-        matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("sku") == sku]
-        if len(matches) != 1 or type(matches[0].get("quantity")) is not int or matches[0]["quantity"] < 0:
+        matches = [entry for entry in entries if entry.get("sku") == marketplace_sku]
+        quantity = exact_integer(matches[0].get("quantity")) if len(matches) == 1 else None
+        if quantity is None or quantity < 0:
             return unavailable("inventory_quantity_unavailable")
-        return unavailable("inventory_sync_unsupported", "unsupported", matches[0]["quantity"])
+        return unavailable("inventory_sync_unsupported", "unsupported", quantity)
 
     def read_listing(
         self, account: ChannelAccount, listing: ChannelListing

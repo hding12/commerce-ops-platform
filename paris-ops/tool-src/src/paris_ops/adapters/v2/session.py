@@ -59,6 +59,9 @@ class PublicClient(Protocol):
     def get_stock_by_sku(self, sku: str) -> ApiResult:
         """GET /v2/stock/sku/{sku} — 单 SKU 库存只读查询。"""
 
+    def get_stock(self, params: dict[str, str] | None = None) -> ApiResult:
+        """GET /v2/stock — 分页 Marketplace SKU 库存只读查询。"""
+
 
 @runtime_checkable
 class BffClient(Protocol):

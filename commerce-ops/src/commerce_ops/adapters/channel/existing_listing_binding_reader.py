@@ -87,9 +87,10 @@ class BindingBatchRemoteFactsReader:
 
     Paris product identity and variant fields follow the official GET
     ``/v2/products/{id}`` OpenAPI documentation (reviewed 2026-10-27,
-    https://back-dev-portal.ecomm.cencosud.cl/documentations). That contract
-    does not list a per-SKU stock endpoint; quantity is collected through the
-    existing read-only Paris adapter behavior and is not treated as an atomic
+    https://back-dev-portal.ecomm.cencosud.cl/documentations). Stock quantity
+    follows its non-deprecated GET ``/v2/stock`` filter by verified Marketplace
+    variant SKU; the separate ``/v2/stock/sku/{skuParent}`` operation is marked
+    deprecated. The stock query is read-only and is not treated as an atomic
     snapshot or consistency guarantee.
     """
 
