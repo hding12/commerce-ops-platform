@@ -1191,7 +1191,7 @@ def _recent_order_detail_proof(
         projection_updated = _timestamp(current_updated_at)
         upstream_updated = _timestamp(row[4])
         if (raw_status != projection_status or raw_updated is None or projection_updated is None
-                or raw_updated != projection_updated or upstream_updated != raw_updated):
+                or upstream_updated != raw_updated):
             return "order_detail_projection_mismatch", None
         raw_rows = raw.get("order_items")
         if not isinstance(raw_rows, list):

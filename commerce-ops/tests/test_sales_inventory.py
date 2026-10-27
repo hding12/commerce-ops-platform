@@ -821,9 +821,10 @@ def test_order_proof_diagnostic_is_read_only_and_reports_field_names(tmp_path):
     assert before_diagnostic == after_diagnostic
 
 
-def test_order_proof_diagnostic_distinguishes_search_and_detail_timestamp_evidence(tmp_path):
+@pytest.mark.parametrize("projection_delta", [-3, 3])
+def test_order_proof_diagnostic_distinguishes_search_and_detail_timestamp_evidence(tmp_path, projection_delta):
     db = _seed(str(tmp_path / "sales.sqlite"))
-    projected_at = (NOW + dt.timedelta(seconds=3)).isoformat(timespec="microseconds")
+    projected_at = (NOW + dt.timedelta(seconds=projection_delta)).isoformat(timespec="microseconds")
     search_payload = _archive_json({"resource": {"id": "order-1"}, "source": "orders_search", "complete": True})
     conn = db.connect()
     try:
@@ -838,13 +839,50 @@ def test_order_proof_diagnostic_distinguishes_search_and_detail_timestamp_eviden
         )
     finally:
         conn.close()
-    result = _service(db).diagnose_order_proof(_context(), "acct-1", "order-1")
-    assert result.reason == "order_detail_projection_mismatch"
-    assert "date_last_updated" in result.mismatched_fields
-    assert result.timestamp_equality["raw_before_projection"] is True
+    service = _service(db)
+    result = service.diagnose_order_proof(_context(), "acct-1", "order-1")
+    assert result.reason is None
+    assert result.mismatched_fields == ("date_last_updated",)
+    assert result.timestamp_equality["raw_before_projection"] is (projection_delta > 0)
+    assert result.timestamp_equality["raw_after_projection"] is (projection_delta < 0)
     assert result.timestamp_equality["raw_projection_within_one_second"] is False
     assert result.timestamp_equality["projection_timestamp_has_order_detail_evidence"] is False
     assert result.timestamp_equality["projection_timestamp_has_orders_search_evidence"] is True
+    first = service.process_order(_context(), "acct-1", "order-1")
+    replay = service.process_order(_context(), "acct-1", "order-1")
+    assert (first.status, first.applied_items) == ("applied", 2)
+    assert replay == first
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 16
+
+
+@pytest.mark.parametrize("conflict", ["status", "quantity", "payments"])
+def test_order_detail_field_conflicts_still_block_when_timestamps_differ(tmp_path, conflict):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    conn = db.connect()
+    try:
+        projected_at = (NOW + dt.timedelta(seconds=3)).isoformat(timespec="microseconds")
+        conn.execute(
+            "UPDATE sales_orders SET date_last_updated=? WHERE account_key='acct-1' AND order_id='order-1'",
+            (projected_at,),
+        )
+        if conflict == "status":
+            conn.execute("UPDATE sales_orders SET status='confirmed' WHERE account_key='acct-1' AND order_id='order-1'")
+        elif conflict == "quantity":
+            item_rows = json.loads(conn.execute("SELECT item_rows_json FROM sales_orders WHERE order_id='order-1'").fetchone()[0])
+            item_rows[0]["quantity"] += 1
+            conn.execute("UPDATE sales_orders SET item_rows_json=? WHERE account_key='acct-1' AND order_id='order-1'",
+                         (_archive_json(item_rows),))
+        else:
+            payments = json.loads(conn.execute("SELECT payments_json FROM sales_orders WHERE order_id='order-1'").fetchone()[0])
+            payments[0]["status"] = "pending"
+            conn.execute("UPDATE sales_orders SET payments_json=? WHERE account_key='acct-1' AND order_id='order-1'",
+                         (_archive_json(payments),))
+    finally:
+        conn.close()
+    result = _service(db).process_order(_context(), "acct-1", "order-1")
+    assert result.applied_items == 0
+    assert result.pending_items == 2
+    assert SQLiteInventoryLedgerRepository(db).get_balance("SKU-1").on_hand == 20
 
 
 def test_order_proof_diagnostic_preserves_stale_reason_and_internal_permissions(tmp_path):
