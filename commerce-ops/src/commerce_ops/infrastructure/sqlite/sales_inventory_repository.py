@@ -1190,6 +1190,8 @@ def _recent_order_detail_proof(
         raw_updated = _timestamp(raw.get("date_last_updated") or raw.get("last_updated"))
         projection_updated = _timestamp(current_updated_at)
         upstream_updated = _timestamp(row[4])
+        # Search projections may advance independently of detail snapshots; freshness is
+        # enforced by observed_at above, while detail integrity and business facts remain strict.
         if (raw_status != projection_status or raw_updated is None or projection_updated is None
                 or upstream_updated != raw_updated):
             return "order_detail_projection_mismatch", None
