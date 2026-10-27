@@ -11,6 +11,7 @@ from commerce_ops.adapters.channel.external_listing_reader import MercadoExterna
 from commerce_ops.adapters.channel.existing_listing_binding_reader import (
     BindingBatchRemoteFactsReader, BindingRemoteFactsReader,
 )
+from commerce_ops.adapters.channel.paris_account_router import ParisAccountRouter
 from commerce_ops.infrastructure.sales import MercadoSalesTransport
 from commerce_ops.infrastructure.sqlite.existing_listing_binding import SQLiteExistingListingBindingRepository
 from commerce_ops.cli.channel_composition import _default_credential_resolver
@@ -47,7 +48,9 @@ def build_fixed_bundle_binding_batch_service(runtime, context):
                 raise InvalidStateError("无法核对渠道商品，合并尚未执行", details={"reason": exc.code}) from None
 
     query = ChannelQueryService(store=runtime.channel_store)
-    remote = BindingBatchRemoteFactsReader(query, Gateway(), context)
+    paris_gateway = ParisAccountRouter(resolver=_default_credential_resolver(runtime))
+    remote = BindingBatchRemoteFactsReader(query, Gateway(), context,
+                                           paris_gateway=paris_gateway)
     from commerce_ops.adapters.product_core.revision_adapter import ProductCoreRevisionAdapter
     products = ProductCoreRevisionAdapter(runtime.revision_files)
     def active_variant_ids(product_key, revision_id):

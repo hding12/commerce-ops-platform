@@ -7,6 +7,7 @@ import json
 from commerce_ops.application.channel.existing_listing_binding import (
     BatchRemoteLinkFact, BindingRemoteLinkFact,
 )
+from commerce_ops.application.channel.accounts import Channel
 from commerce_ops.application.channel.services import ChannelQueryService
 from commerce_ops.application.contracts import InvalidStateError
 
@@ -83,10 +84,83 @@ class BindingBatchRemoteFactsReader:
     Target packaging is selected by the trusted request. This reader therefore
     validates remote identity and availability without deriving packaging from
     listing attributes or quantity.
+
+    Paris product identity and variant fields follow the official GET
+    ``/v2/products/{id}`` OpenAPI documentation (reviewed 2026-10-27,
+    https://back-dev-portal.ecomm.cencosud.cl/documentations). That contract
+    does not list a per-SKU stock endpoint; quantity is collected through the
+    existing read-only Paris adapter behavior and is not treated as an atomic
+    snapshot or consistency guarantee.
     """
 
-    def __init__(self, query: ChannelQueryService, gateway: object, context: object):
+    def __init__(self, query: ChannelQueryService, gateway: object, context: object,
+                 *, paris_gateway: object | None = None):
         self._query, self._gateway, self._context = query, gateway, context
+        self._paris_gateway = paris_gateway
+
+    def _paris_listing_facts(self, account, listing):
+        gateway = self._paris_gateway
+        if (gateway is None
+                or not callable(getattr(gateway, "description_update_read", None))
+                or not callable(getattr(gateway, "read_inventory_quantity", None))):
+            raise _invalid("paris_remote_reader_unavailable")
+        members = tuple(listing.members)
+        if not members:
+            raise _invalid("remote_variation_coverage_mismatch")
+        doc = gateway.description_update_read(account, listing)
+        if (not isinstance(doc, dict) or doc.get("id") != listing.external_listing_id
+                or not isinstance(doc.get("sellerId"), str) or not doc["sellerId"]):
+            raise _invalid("remote_identity_mismatch")
+        variants = doc.get("variants")
+        if not isinstance(variants, list) or len(variants) != len(members):
+            raise _invalid("remote_variation_coverage_mismatch")
+        by_id: dict[str, dict] = {}
+        for row in variants:
+            if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                    or not isinstance(row.get("sku"), str) or not row["sku"]
+                    or not isinstance(row.get("skuSeller"), str) or not row["skuSeller"]):
+                raise _invalid("remote_variations_invalid")
+            if row["id"] in by_id:
+                raise _invalid("remote_variations_invalid")
+            by_id[row["id"]] = row
+        expected_ids = [member.external_variant_id for member in members]
+        if (any(not isinstance(value, str) or not value for value in expected_ids)
+                or len(set(expected_ids)) != len(expected_ids)
+                or set(expected_ids) != set(by_id)):
+            raise _invalid("remote_variation_coverage_mismatch")
+        quantity_by_id: dict[str, int] = {}
+        for member in members:
+            external_variant_id = member.external_variant_id
+            row = by_id[external_variant_id]
+            seller_sku = getattr(member, "seller_sku", None) or member.internal_sku
+            if not isinstance(seller_sku, str) or not seller_sku or row["skuSeller"] != seller_sku:
+                raise _invalid("remote_variant_identity_mismatch")
+            if not isinstance(member.internal_sku, str) or not member.internal_sku:
+                raise _invalid("remote_quantity_missing")
+            observation = gateway.read_inventory_quantity(account, listing, member.internal_sku)
+            quantity = getattr(observation, "quantity", None)
+            if (getattr(observation, "status", None) != "unsupported"
+                    or getattr(observation, "reason", None) != "inventory_sync_unsupported"
+                    or type(quantity) is not int or quantity < 0
+                    or getattr(observation, "external_listing_id", None) != listing.external_listing_id
+                    or getattr(observation, "external_member_id", None) not in {None, external_variant_id}):
+                raise _invalid("remote_quantity_missing")
+            quantity_by_id[external_variant_id] = quantity
+        fingerprint_payload = {
+            "channel": Channel.PARIS.value,
+            "product_id": doc["id"],
+            "seller_id": doc["sellerId"],
+            "variants": [
+                {"id": variant_id, "sku": by_id[variant_id]["sku"],
+                 "skuSeller": by_id[variant_id]["skuSeller"],
+                 "quantity": quantity_by_id[variant_id]}
+                for variant_id in sorted(by_id)
+            ],
+        }
+        fingerprint = hashlib.sha256(json.dumps(
+            fingerprint_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+        return fingerprint, quantity_by_id
 
     def __call__(self, request, members):
         result = []
@@ -94,9 +168,18 @@ class BindingBatchRemoteFactsReader:
             for listing in self._query.list_listings_for_product(self._context, product_key):
                 if listing.lifecycle_status.value not in {"active", "stopping"}:
                     continue
-                if listing.product_key != product_key or listing.channel.value != "mercado_libre":
+                if listing.product_key != product_key or listing.channel not in {Channel.MERCADO_LIBRE, Channel.PARIS}:
                     raise _invalid("unsupported_listing_identity")
                 account = self._query.get_account(self._context, listing.channel_account_key)
+                if listing.channel is Channel.PARIS:
+                    fingerprint, quantity_by_id = self._paris_listing_facts(account, listing)
+                    for member in listing.members:
+                        result.append(BatchRemoteLinkFact(
+                            listing.channel_account_key, listing.listing_key,
+                            member.member_key, fingerprint,
+                            quantity_by_id[member.external_variant_id],
+                        ))
+                    continue
                 doc = self._gateway.fetch(account, listing.external_listing_id)
                 if not isinstance(doc, dict) or doc.get("id") != listing.external_listing_id:
                     raise _invalid("remote_identity_mismatch")
