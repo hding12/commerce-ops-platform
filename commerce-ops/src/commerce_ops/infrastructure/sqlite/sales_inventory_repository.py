@@ -658,6 +658,13 @@ class SQLiteSalesInventoryRepository:
             mismatches.update(detail.get("mismatched_fields", ()))
             presence = detail.get("timestamp_presence", {})
             equality = detail.get("timestamp_equality", {})
+            timestamp_sources = conn.execute(
+                "SELECT DISTINCT source FROM sales_resource_snapshots WHERE account_key=? "
+                "AND resource_kind='order' AND resource_id=? AND upstream_updated_at=?",
+                (account, order, order_row["date_last_updated"]),
+            ).fetchall()
+            equality["projection_timestamp_has_order_detail_evidence"] = any(x[0] == "order_detail" for x in timestamp_sources)
+            equality["projection_timestamp_has_orders_search_evidence"] = any(x[0] == "orders_search" for x in timestamp_sources)
             conn.execute("COMMIT")
             return SalesOrderProofDiagnostic(
                 reason=reason,
@@ -1355,6 +1362,11 @@ def _collect_order_detail_mismatches(
     diagnostics["timestamp_equality"] = {
         "raw_projection": raw_updated is not None and projection_updated is not None and raw_updated == projection_updated,
         "raw_upstream": raw_updated is not None and upstream_updated is not None and raw_updated == upstream_updated,
+        "alternate_last_updated_matches_projection": isinstance(raw,dict) and _timestamp(raw.get("last_updated")) is not None and _timestamp(raw.get("last_updated")) == projection_updated,
+        "both_raw_update_fields_present": isinstance(raw,dict) and raw.get("date_last_updated") is not None and raw.get("last_updated") is not None,
+        "raw_before_projection": raw_updated is not None and projection_updated is not None and raw_updated < projection_updated,
+        "raw_after_projection": raw_updated is not None and projection_updated is not None and raw_updated > projection_updated,
+        "raw_projection_within_one_second": raw_updated is not None and projection_updated is not None and abs((raw_updated - projection_updated).total_seconds()) < 1,
     }
 
 

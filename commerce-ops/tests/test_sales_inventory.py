@@ -806,9 +806,45 @@ def test_order_proof_diagnostic_is_read_only_and_reports_field_names(tmp_path):
         "projection_date_last_updated": True,
         "upstream_updated_at": True,
     }
-    assert result.timestamp_equality == {"raw_projection": False, "raw_upstream": True}
+    assert result.timestamp_equality == {
+        "raw_projection": False,
+        "raw_upstream": True,
+        "alternate_last_updated_matches_projection": False,
+        "both_raw_update_fields_present": False,
+        "raw_before_projection": False,
+        "raw_after_projection": True,
+        "raw_projection_within_one_second": False,
+        "projection_timestamp_has_order_detail_evidence": False,
+        "projection_timestamp_has_orders_search_evidence": False,
+    }
     assert "synthetic-private-buyer-note" not in repr(result)
     assert before_diagnostic == after_diagnostic
+
+
+def test_order_proof_diagnostic_distinguishes_search_and_detail_timestamp_evidence(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    projected_at = (NOW + dt.timedelta(seconds=3)).isoformat(timespec="microseconds")
+    search_payload = _archive_json({"resource": {"id": "order-1"}, "source": "orders_search", "complete": True})
+    conn = db.connect()
+    try:
+        conn.execute(
+            "UPDATE sales_orders SET date_last_updated=? WHERE account_key='acct-1' AND order_id='order-1'",
+            (projected_at,),
+        )
+        conn.execute(
+            "INSERT INTO sales_resource_snapshots(account_key,resource_kind,resource_id,version,payload_sha256,payload_json,observed_at,upstream_updated_at,source,is_complete) "
+            "VALUES('acct-1','order','order-1',2,?,?,?,?, 'orders_search',1)",
+            (hashlib.sha256(search_payload.encode()).hexdigest(), search_payload, TS, projected_at),
+        )
+    finally:
+        conn.close()
+    result = _service(db).diagnose_order_proof(_context(), "acct-1", "order-1")
+    assert result.reason == "order_detail_projection_mismatch"
+    assert "date_last_updated" in result.mismatched_fields
+    assert result.timestamp_equality["raw_before_projection"] is True
+    assert result.timestamp_equality["raw_projection_within_one_second"] is False
+    assert result.timestamp_equality["projection_timestamp_has_order_detail_evidence"] is False
+    assert result.timestamp_equality["projection_timestamp_has_orders_search_evidence"] is True
 
 
 def test_order_proof_diagnostic_preserves_stale_reason_and_internal_permissions(tmp_path):
@@ -822,7 +858,17 @@ def test_order_proof_diagnostic_preserves_stale_reason_and_internal_permissions(
     result = service.diagnose_order_proof(_context(), "acct-1", "order-1")
     assert result.reason == "order_detail_proof_stale_or_incomplete"
     assert result.mismatched_fields == ("status",)
-    assert result.timestamp_equality == {"raw_projection": True, "raw_upstream": True}
+    assert result.timestamp_equality == {
+        "raw_projection": True,
+        "raw_upstream": True,
+        "alternate_last_updated_matches_projection": False,
+        "both_raw_update_fields_present": False,
+        "raw_before_projection": False,
+        "raw_after_projection": False,
+        "raw_projection_within_one_second": True,
+        "projection_timestamp_has_order_detail_evidence": True,
+        "projection_timestamp_has_orders_search_evidence": False,
+    }
     with pytest.raises(PermissionDeniedError):
         service.diagnose_order_proof(_context(actor="machine:old-token"), "acct-1", "order-1")
 
