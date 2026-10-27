@@ -31,6 +31,7 @@ from commerce_ops.application.inventory.contracts import (
 )
 from commerce_ops.application.sales.inventory import (
     SalesInventoryResult,
+    SalesOrderProofDiagnostic,
     SalesInventoryService,
     SalesInventoryWriteGate,
 )
@@ -614,6 +615,67 @@ class SQLiteSalesInventoryRepository:
         finally:
             conn.close()
 
+    def diagnose_order_proof(
+        self, context: ExecutionContext, account_key: str, order_id: str, *, now: datetime
+    ) -> SalesOrderProofDiagnostic:
+        """Read-only diagnosis of the latest order detail proof and projection."""
+        SalesInventoryService._require_internal_admin(context)
+        account = _token(account_key, "account_key")
+        order = _token(order_id, "order_id")
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise InvalidArgumentError("now must be timezone-aware", details={"field": "now", "reason": "invalid_datetime"})
+        conn = self._database.connect()
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            _require_sales_inventory_schema(conn)
+            order_row = conn.execute(
+                "SELECT status,date_last_updated,item_rows_json,payments_json "
+                "FROM sales_orders WHERE account_key=? AND order_id=?", (account, order)
+            ).fetchone()
+            if order_row is None:
+                raise NotFoundError("Sales order does not exist", details={"field": "order_id", "reason": "not_found"})
+            mismatches: set[str] = set()
+            try:
+                items = _parse_items(order_row["item_rows_json"])
+                payments = _parse_payments(order_row["payments_json"])
+            except (ValueError, TypeError, InvalidArgumentError):
+                items, payments = (), ()
+                mismatches.add("sales_order_projection")
+                reason = "corrupt_sales_order"
+            else:
+                reason = None
+            detail: dict[str, Any] = {}
+            proof_reason, _ = _recent_order_detail_proof(
+                conn, account=account, order=order,
+                current_status=order_row["status"],
+                current_updated_at=order_row["date_last_updated"],
+                current_items=items, current_payments=payments, now=now,
+                diagnostics=detail,
+            )
+            if reason is None:
+                reason = proof_reason
+            mismatches.update(detail.get("mismatched_fields", ()))
+            presence = detail.get("timestamp_presence", {})
+            equality = detail.get("timestamp_equality", {})
+            conn.execute("COMMIT")
+            return SalesOrderProofDiagnostic(
+                reason=reason,
+                mismatched_fields=tuple(sorted(mismatches)),
+                timestamp_presence=dict(presence),
+                timestamp_equality=dict(equality),
+            )
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise _storage_error() from exc
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def list_candidate_order_ids(self, account_key: str, limit: int, *, now: datetime) -> tuple[str, ...]:
         account = _token(account_key, "account_key")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
@@ -1070,6 +1132,7 @@ def _recent_order_detail_proof(
     conn: sqlite3.Connection, *, account: str, order: str, current_status: object,
     current_updated_at: object, current_items: tuple[dict[str, Any], ...],
     current_payments: tuple[dict[str, str], ...], now: datetime,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Require the latest archived observation to prove the current projection.
 
@@ -1097,6 +1160,12 @@ def _recent_order_detail_proof(
         return "order_detail_proof_missing", None
     if not isinstance(row[0], str) or hashlib.sha256(str(row[2]).encode("utf-8")).hexdigest() != row[0]:
         return "order_detail_proof_corrupt", None
+    if diagnostics is not None:
+        _collect_order_detail_mismatches(
+            diagnostics, row=row, order=order, current_status=current_status,
+            current_updated_at=current_updated_at, current_items=current_items,
+            current_payments=current_payments,
+        )
     observed = _timestamp(row[3])
     current_time = now.astimezone(timezone.utc) if now.tzinfo is not None else None
     if (row[5] != "order_detail" or row[6] != 1 or observed is None or current_time is None
@@ -1160,6 +1229,133 @@ def _recent_order_detail_proof(
     except (ValueError, TypeError, InvalidArgumentError):
         return "order_detail_projection_mismatch", None
     return None, raw
+
+
+def _collect_order_detail_mismatches(
+    diagnostics: dict[str, Any], *, row: sqlite3.Row, order: str,
+    current_status: object, current_updated_at: object,
+    current_items: tuple[dict[str, Any], ...],
+    current_payments: tuple[dict[str, str], ...],
+) -> None:
+    """Collect comparison facts only; never retain or return archived values."""
+    mismatches: set[str] = set()
+    raw_updated = projection_updated = upstream_updated = None
+    try:
+        envelope = _strict_json(row[2])
+        if row[5] != "order_detail":
+            mismatches.add("source")
+        if row[6] != 1:
+            mismatches.add("is_complete")
+        if isinstance(envelope, dict):
+            if envelope.get("source") != "order_detail":
+                mismatches.add("source")
+            if envelope.get("complete") is not True:
+                mismatches.add("complete")
+        raw = envelope.get("resource") if isinstance(envelope, dict) else None
+        if not isinstance(raw, dict):
+            mismatches.add("resource")
+        else:
+            if str(raw.get("id", "")) != order:
+                mismatches.add("resource.id")
+            raw_status = str(raw.get("status", "")).strip().lower()
+            projection_status = str(current_status or "").strip().lower()
+            if raw_status != projection_status:
+                mismatches.add("status")
+            raw_updated = _timestamp(raw.get("date_last_updated") or raw.get("last_updated"))
+            projection_updated = _timestamp(current_updated_at)
+            upstream_updated = _timestamp(row[4])
+            if raw_updated is None or projection_updated is None or raw_updated != projection_updated:
+                mismatches.add("date_last_updated")
+            if raw_updated is None or upstream_updated is None or upstream_updated != raw_updated:
+                mismatches.add("upstream_updated_at")
+            raw_rows = raw.get("order_items")
+            normalized_raw: list[tuple[str, str, int]] = []
+            if not isinstance(raw_rows, list):
+                mismatches.add("order_items")
+            else:
+                for raw_row in raw_rows:
+                    if not isinstance(raw_row, dict) or not isinstance(raw_row.get("item"), dict):
+                        mismatches.add("order_items")
+                        continue
+                    try:
+                        external_id = _token(raw_row["item"].get("id"), "item_id")
+                        raw_variation = raw_row["item"].get("variation_id")
+                        if raw_variation is None:
+                            variation = ""
+                        elif isinstance(raw_variation, bool) or not isinstance(raw_variation, (str, int)):
+                            raise ValueError("invalid variation")
+                        else:
+                            variation = _token(str(raw_variation), "variation_id")
+                        quantity = raw_row.get("quantity")
+                        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 0:
+                            raise ValueError("invalid quantity")
+                        normalized_raw.append((external_id, variation, quantity))
+                    except (ValueError, TypeError, InvalidArgumentError):
+                        mismatches.add("order_items")
+                normalized_current = [(item["item_id"], item["variation_id"], item["quantity"]) for item in current_items]
+                if sorted(normalized_raw) != sorted(normalized_current):
+                    mismatches.add("order_items")
+                    raw_by_id = Counter(normalized_raw)
+                    current_by_id = Counter(normalized_current)
+                    if {x[0] for x in raw_by_id} != {x[0] for x in current_by_id}:
+                        mismatches.add("order_items.item_id")
+                    if {(x[0], x[1]) for x in raw_by_id} != {(x[0], x[1]) for x in current_by_id}:
+                        mismatches.add("order_items.variation_id")
+                    raw_quantity_by_key: Counter[tuple[str, str, int]] = Counter()
+                    current_quantity_by_key: Counter[tuple[str, str, int]] = Counter()
+                    for (item_id, variation, quantity), count in raw_by_id.items():
+                        raw_quantity_by_key[(item_id, variation, quantity)] += count
+                    for (item_id, variation, quantity), count in current_by_id.items():
+                        current_quantity_by_key[(item_id, variation, quantity)] += count
+                    shared_keys = {(item_id, variation) for item_id, variation, _ in raw_by_id} & {
+                        (item_id, variation) for item_id, variation, _ in current_by_id
+                    }
+                    raw_quantities = Counter({key: count for key, count in raw_quantity_by_key.items()
+                                              if (key[0], key[1]) in shared_keys})
+                    current_quantities = Counter({key: count for key, count in current_quantity_by_key.items()
+                                                  if (key[0], key[1]) in shared_keys})
+                    if raw_quantities != current_quantities:
+                        mismatches.add("order_items.quantity")
+            raw_payments = raw.get("payments")
+            payment_facts: list[dict[str, str]] = []
+            if not isinstance(raw_payments, list):
+                mismatches.add("payments")
+            else:
+                for payment in raw_payments:
+                    if not isinstance(payment, dict):
+                        mismatches.add("payments")
+                        continue
+                    detail = payment.get("status_detail")
+                    payment_facts.append({
+                        "status": str(payment.get("status", "")).strip().lower(),
+                        "status_detail": "" if detail is None else str(detail).strip().lower(),
+                    })
+                raw_statuses = sorted(item["status"] for item in payment_facts)
+                current_statuses = sorted(item["status"] for item in current_payments)
+                if raw_statuses != current_statuses:
+                    mismatches.add("payments.status")
+                raw_details = sorted(item["status_detail"] for item in payment_facts)
+                current_details = sorted(item["status_detail"] for item in current_payments)
+                if raw_details != current_details:
+                    mismatches.add("payments.status_detail")
+                if sorted((x["status"], x["status_detail"]) for x in payment_facts) != sorted(
+                    (x["status"], x["status_detail"]) for x in current_payments
+                ):
+                    mismatches.add("payments")
+    except (ValueError, TypeError, InvalidArgumentError):
+        mismatches.add("order_detail_payload")
+    observed = _timestamp(row[3])
+    diagnostics["mismatched_fields"] = tuple(sorted(mismatches))
+    diagnostics["timestamp_presence"] = {
+        "observed_at": observed is not None,
+        "raw_date_last_updated": raw_updated is not None,
+        "projection_date_last_updated": projection_updated is not None,
+        "upstream_updated_at": upstream_updated is not None,
+    }
+    diagnostics["timestamp_equality"] = {
+        "raw_projection": raw_updated is not None and projection_updated is not None and raw_updated == projection_updated,
+        "raw_upstream": raw_updated is not None and upstream_updated is not None and raw_updated == upstream_updated,
+    }
 
 
 def _recent_shipment_detail_proof(

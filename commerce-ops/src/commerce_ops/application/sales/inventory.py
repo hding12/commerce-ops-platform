@@ -47,6 +47,16 @@ class SalesInventoryBatchItem:
     error_code: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SalesOrderProofDiagnostic:
+    """PII-free comparison details for the latest archived order proof."""
+
+    reason: str | None
+    mismatched_fields: tuple[str, ...]
+    timestamp_presence: Mapping[str, bool]
+    timestamp_equality: Mapping[str, bool]
+
+
 @runtime_checkable
 class SalesInventoryWriteGate(Protocol):
     def require_write_allowed_in_transaction(
@@ -218,6 +228,38 @@ class SalesInventoryService:
         if result is not None and not isinstance(result, SalesInventoryResult):
             raise InvalidArgumentError(
                 "Sales inventory repository returned an invalid result",
+                details={"field": "repository", "reason": "invalid_result"},
+            )
+        return result
+
+    def diagnose_order_proof(
+        self, context: object, account_key: object, order_id: object
+    ) -> SalesOrderProofDiagnostic:
+        """Compare archived order proof with its projection without processing it."""
+        if not isinstance(context, ExecutionContext):
+            raise InvalidArgumentError(
+                "context must be an ExecutionContext",
+                details={"field": "context", "reason": "invalid_type"},
+            )
+        self._require_internal_admin(context)
+        account = clean_required_token(account_key, field="account_key")
+        order = clean_required_token(order_id, field="order_id")
+        now = self._clock()
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise InvalidArgumentError(
+                "clock must return a timezone-aware datetime",
+                details={"field": "clock", "reason": "invalid_datetime"},
+            )
+        method = getattr(self._repository, "diagnose_order_proof", None)
+        if not callable(method):
+            raise InvalidArgumentError(
+                "Sales inventory repository does not support proof diagnostics",
+                details={"field": "repository", "reason": "diagnostic_unavailable"},
+            )
+        result = method(context, account, order, now=now)
+        if not isinstance(result, SalesOrderProofDiagnostic):
+            raise InvalidArgumentError(
+                "Sales inventory repository returned an invalid diagnostic",
                 details={"field": "repository", "reason": "invalid_result"},
             )
         return result

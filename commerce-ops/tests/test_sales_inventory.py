@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -777,6 +778,53 @@ def test_exact_worker_and_admin_status_read_are_available(tmp_path):
     assert service.get_order_result(_context(), "acct-1", "order-1") == result
     with pytest.raises(PermissionDeniedError):
         service.get_order_result(_context(source=Source.WORKER, actor="system:other_job"), "acct-1", "order-1")
+
+
+def test_order_proof_diagnostic_is_read_only_and_reports_field_names(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"), buyer_note="synthetic-private-buyer-note")
+    service = _service(db)
+    conn = db.connect()
+    try:
+        conn.execute(
+            "UPDATE sales_orders SET date_last_updated=?,item_rows_json=?,payments_json=? "
+            "WHERE account_key='acct-1' AND order_id='order-1'",
+            ((NOW - dt.timedelta(minutes=1)).isoformat(),
+             '[{"item_id":"EXT-1","variation_id":null,"quantity":3},{"item_id":"EXT-2","variation_id":"VAR-9","quantity":1}]',
+             '[{"status":"pending","status_detail":"review"}]'),
+        )
+    finally:
+        conn.close()
+    before_diagnostic = hashlib.sha256(Path(db.path).read_bytes()).digest()
+    result = service.diagnose_order_proof(_context(), "acct-1", "order-1")
+    after_diagnostic = hashlib.sha256(Path(db.path).read_bytes()).digest()
+    assert result.reason == "order_detail_projection_mismatch"
+    assert {"date_last_updated", "order_items", "order_items.variation_id",
+            "order_items.quantity", "payments.status", "payments.status_detail"}.issubset(result.mismatched_fields)
+    assert result.timestamp_presence == {
+        "observed_at": True,
+        "raw_date_last_updated": True,
+        "projection_date_last_updated": True,
+        "upstream_updated_at": True,
+    }
+    assert result.timestamp_equality == {"raw_projection": False, "raw_upstream": True}
+    assert "synthetic-private-buyer-note" not in repr(result)
+    assert before_diagnostic == after_diagnostic
+
+
+def test_order_proof_diagnostic_preserves_stale_reason_and_internal_permissions(tmp_path):
+    db = _seed(str(tmp_path / "sales.sqlite"))
+    service = _service(db, clock=lambda: NOW + dt.timedelta(hours=1))
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE sales_orders SET status='confirmed' WHERE account_key='acct-1' AND order_id='order-1'")
+    finally:
+        conn.close()
+    result = service.diagnose_order_proof(_context(), "acct-1", "order-1")
+    assert result.reason == "order_detail_proof_stale_or_incomplete"
+    assert result.mismatched_fields == ("status",)
+    assert result.timestamp_equality == {"raw_projection": True, "raw_upstream": True}
+    with pytest.raises(PermissionDeniedError):
+        service.diagnose_order_proof(_context(actor="machine:old-token"), "acct-1", "order-1")
 
 
 def test_bounded_pending_worker_returns_pii_free_per_order_outcomes(tmp_path):
