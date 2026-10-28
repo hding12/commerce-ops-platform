@@ -192,3 +192,5 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 2026-10-14 用户批准商品资料页独立「尺码与测量」卡片：正式测量事实保存在 Product Revision 的可选 `size_measurements`，空字段保持旧 canonical 兼容；记录明确 SKU、尺码、人体/成衣/平铺类型和数值单位。Editor 经既有 PRODUCT_WRITE、CAS、幂等、维护门禁与审计确认保存；不改原始描述，不自动推定精确测量或创建 SKU，不改库存/渠道。历史归档 SKU 引用原样保留，新增/修改记录须引用当前活动 SKU；旧机器凭证不扩权。见 [合同](plans/2026-10-13-product-size-measurements.md)。
 
 2026-10-17 用户批准 Paris 已有拒审链接受控重新送审：首版 Admin CLI/Application，保留原链接身份、资料、媒体、价格与库存，仅提交必要复审标志；预览/执行复核远端指纹，新尝试独立冻结、持久 claim、幂等与审计，UNKNOWN 只读核对，不自动重发，不扩旧机器凭证。见 [合同](plans/2026-10-17-paris-existing-review-repair.md)。
+
+2026-10-29 用户批准 Paris 已有渠道链接内容的 API-only 机机能力：Admin 显式独立 `channel.paris_content.read/draft/execute` scope，旧凭证不扩权；支持标题及现有商品/变体文本和官方枚举属性。完整上下文预览、关联与远端/schema 指纹复核、持久互斥、幂等、审计和 UNKNOWN 只读对账，沿用生产门禁；不改商品库、类目、SKU 身份、图片、价格、库存或复审标志。能力合同见 [Paris 内容机机接口](plans/machine-access/2026-10-29-paris-content.md)。部署状态以验收记录为准。
