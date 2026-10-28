@@ -35,6 +35,7 @@ MACHINE_SCOPES = frozenset({
     "product.source.read", "product.archive", "inventory.cost.write",
     "channel.link.read", "channel.link.write",
     "channel.content.read", "channel.content.draft", "channel.content.execute",
+    "channel.paris_content.read", "channel.paris_content.draft", "channel.paris_content.execute",
     "product.packaging.read", "product.packaging.write",
 })
 MAX_CREDENTIAL_LIFETIME_SECONDS = 30 * 24 * 60 * 60

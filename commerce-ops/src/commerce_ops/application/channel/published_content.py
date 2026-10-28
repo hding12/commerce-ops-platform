@@ -168,7 +168,14 @@ class PublishedContentService:
         self._authorize(ctx, "read"); self._account(ctx, account_key); return self._plan(account_key, plan_id)
 
     def list(self, ctx: ExecutionContext, account_key: str, limit: int = 50) -> list[dict[str, Any]]:
-        self._authorize(ctx, "read"); self._account(ctx, account_key); return self._store.list_plans(account_key, limit=limit)
+        self._authorize(ctx, "read"); self._account(ctx, account_key)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise InvalidArgumentError("limit must be between 1 and 100", details={"field": "limit", "reason": "out_of_range"})
+        # The repository is shared with Paris maintenance, whose snapshots contain
+        # full product payloads. Legacy Mercado plans have no schema field; keep
+        # those readable while isolating explicitly typed plans.
+        plans = self._store.list_plans(account_key, limit=100)
+        return [plan for plan in plans if plan.get("schema") is None][:limit]
 
     def reconcile(self, ctx: ExecutionContext, account_key: str, plan_id: str) -> dict[str, Any]:
         self._authorize(ctx, "execute"); self._account(ctx, account_key)
@@ -202,7 +209,7 @@ class PublishedContentService:
 
     def _plan(self, account_key, plan_id):
         plan = self._store.get_plan(plan_id)
-        if plan is None or plan.get("account_key") != account_key:
+        if plan is None or plan.get("account_key") != account_key or plan.get("schema") is not None:
             raise NotFoundError("Published content plan was not found", details={"reason": "plan_not_found"})
         return plan
 

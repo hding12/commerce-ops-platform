@@ -56,8 +56,17 @@ class ParisV2AdapterBridge(ChannelAdapterBridge):
     def description_update_read(self, account, listing):
         return self._adapter.description_update_read(account, listing)
 
+    def paris_content_update_read(self, account, listing):
+        return self._adapter.paris_content_update_read(account, listing)
+
+    def paris_content_update_verify(self, account, listing, expected_document, expected_snapshot):
+        return self._adapter.paris_content_update_verify(account, listing, expected_document, expected_snapshot)
+
     def description_update_write(self, account, listing, document, expected_fingerprint):
         return self._adapter.description_update_write(account, listing, document, expected_fingerprint)
 
     def description_update_verify(self, account, listing, expected_description, expected_document):
         return self._adapter.description_update_verify(account, listing, expected_description, expected_document)
+
+    def paris_content_update_verify(self, account, listing, expected_document, expected_snapshot):
+        return self._adapter.paris_content_update_verify(account, listing, expected_document, expected_snapshot)

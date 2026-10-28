@@ -67,6 +67,9 @@ def web_execution_context(request: Request) -> ExecutionContext:
             "channel.content.read": frozenset({Capability.READ}),
             "channel.content.draft": frozenset({Capability.PRODUCT_WRITE}),
             "channel.content.execute": frozenset({Capability.CHANNEL_PUBLISH}),
+            "channel.paris_content.read": frozenset({Capability.ADMIN}),
+            "channel.paris_content.draft": frozenset({Capability.ADMIN}),
+            "channel.paris_content.execute": frozenset({Capability.ADMIN}),
         }
         for scope_name, scoped_capabilities in scope_capabilities.items():
             if scope_name in machine_scopes:

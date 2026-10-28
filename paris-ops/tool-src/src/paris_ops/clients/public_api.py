@@ -251,6 +251,13 @@ class PublicApiClient:
             headers=self._headers(),
         )
 
+    def get_attribute_options(self, attribute_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        """GET /v2/attributes-options/attribute/{id} (paginated)."""
+        return self.http.get(
+            f"/v2/attributes-options/attribute/{attribute_id}?limit={limit}&offset={offset}",
+            headers=self._headers(),
+        )
+
     def get_categories(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
         """GET /v2/categories/family/{familyId}"""
         return self.http.get(

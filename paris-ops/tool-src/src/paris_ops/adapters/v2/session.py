@@ -47,6 +47,9 @@ class PublicClient(Protocol):
     def get_variant_family_attributes(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
         """GET /v2/attributes/variant/family/{familyId} — 官方变体轴 Schema。"""
 
+    def get_attribute_options(self, attribute_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
+        """GET /v2/attributes-options/attribute/{id} — 属性选项完整分页。"""
+
     def get_categories(self, family_id: str, limit: int = 100, offset: int = 0) -> ApiResult:
         """GET /v2/categories/family/{familyId} — family 下类别树（编译映射用）。"""
 

@@ -267,3 +267,16 @@ def test_reconcile_stales_unclaimed_ready_rows_after_interrupted_execution():
     store.locks.add("description:MLC1")
     reconciled = service.reconcile(ctx("publisher", "r-crash"), "acct", plan["plan_id"])
     assert any(row["status"] == "STALE" for row in reconciled["rows"])
+
+
+def test_legacy_published_content_service_cannot_read_or_list_typed_paris_plans():
+    from commerce_ops.application.contracts.errors import NotFoundError
+
+    service, _, store = setup()
+    store.plans["paris-plan"] = {
+        "schema": "paris-content-update-plan.v1", "plan_id": "paris-plan", "account_key": "acct",
+        "status": "UNKNOWN", "version": 2, "rows": [{"status": "UNKNOWN", "remote_snapshot": {"sensitive": "internal"}}],
+    }
+    with pytest.raises(NotFoundError):
+        service._plan("acct", "paris-plan")
+    assert all(plan.get("schema") is None for plan in service.list(ctx("editor", "legacy-list"), "acct"))

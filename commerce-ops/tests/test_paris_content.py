@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from types import SimpleNamespace
+from datetime import datetime, timezone
+
+import pytest
+
+from commerce_ops.application.channel.paris_content import _patch, _local_binding_fingerprint
+from commerce_ops.application.contracts.errors import InvalidArgumentError
+from commerce_ops.application.channel.paris_content import ParisContentService
+from commerce_ops.application.contracts import Capability, ExecutionContext, Source
+from commerce_ops.application.contracts.errors import NotFoundError, PermissionDeniedError
+
+
+def snapshot(variants=16):
+    return {
+        "product": {
+            "id": "p-1", "name": "Old title", "sellerSku": "seller-family",
+            "family": {"id": "family-1"}, "category": {"id": "category-1"},
+            "attributes": [
+                {"id": "description", "value": "Original description"},
+                {"id": "material", "value": "cotton-id", "optionId": "cotton-id"},
+                {"id": "unknown", "value": "opaque"},
+            ],
+            "variants": [
+                {"id": f"v-{index}", "skuSeller": f"SKU-{index}", "status": "Enabled",
+                 "attributes": [{"id": "color", "value": "black-id", "optionId": "black-id"},
+                                {"id": "size", "value": f"size-{index}"}],
+                 "medias": [{"position": 1, "src": f"https://img.invalid/{index}.jpg", "name": f"image-{index}"}]}
+                for index in range(variants)
+            ],
+        },
+        "schema": {
+            "product": [
+                {"id": "description", "type": "text", "editable": True, "options": []},
+                {"id": "material", "type": "LIST", "editable": True,
+                 "options": [{"id": "cotton-id", "label": "Cotton"}, {"id": "linen-id", "label": "Linen"}]},
+                {"id": "unknown", "type": None, "editable": False, "options": [], "reason": "unsupported_or_incomplete_schema"},
+            ],
+            "variant": [
+                {"id": "color", "type": "LIST", "editable": True,
+                 "options": [{"id": "black-id", "label": "Black"}, {"id": "blue-id", "label": "Blue"}]},
+                {"id": "size", "type": "text", "editable": True, "options": []},
+            ],
+        },
+    }
+
+
+def test_full_patch_preserves_all_variants_and_non_target_content():
+    current = snapshot()
+    before = deepcopy(current["product"])
+    doc, diff = _patch(current, {
+        "title": "New title",
+        "product_attributes": {"description": {"text": "Revised description"}, "material": {"option_id": "linen-id"}},
+        "variants": [{"variant_id": "v-3", "attributes": {"color": {"option_id": "blue-id"}}}],
+    })
+    assert len(doc["variants"]) == 16
+    assert doc["product"]["name"] == "New title"
+    assert doc["product"]["attributes"][1] == {"id": "material", "value": "linen-id"}
+    assert doc["product"]["attributes"][2] == {"id": "unknown", "value": "opaque"}
+    assert doc["variants"][3]["attributes"][0]["value"] == "blue-id"
+    assert doc["variants"][3]["medias"] == [{"position": 1, "src": "https://img.invalid/3.jpg", "name": "image-3"}]
+    assert doc["variants"][3]["status"] == "Enabled"
+    assert doc["variants"][2] == {
+        "skuSeller": "SKU-2", "status": "Enabled",
+        "attributes": [{"id": "color", "value": "black-id"}, {"id": "size", "value": "size-2"}],
+        "medias": [{"position": 1, "src": "https://img.invalid/2.jpg", "name": "image-2"}],
+    }
+    assert len(diff) == 4
+    assert current["product"] == before
+
+
+@pytest.mark.parametrize("changes", [
+    {"unexpected": "x"},
+    {"title": None},
+    {"product_attributes": {"unknown": {"text": "no"}}},
+    {"product_attributes": {"unknown": {"option_id": "x"}}},
+    {"product_attributes": {"material": {"option_id": "outside-family"}}},
+    {"product_attributes": {"description": {"text": ""}}},
+    {"product_attributes": {"description": {"text": "   "}}},
+    {"product_attributes": {"description": {"text": "x", "option_id": "x"}}},
+    {"variants": [{"variant_id": "v-0", "attributes": {"color": {"option_id": "not-an-option"}}}]},
+    {"variants": [{"variant_id": "missing", "attributes": {"color": {"option_id": "black-id"}}}]},
+    {"variants": [{"variant_id": "v-0", "attributes": {"unknown": {"text": "x"}}}]},
+])
+def test_invalid_or_unknown_content_changes_fail_closed(changes):
+    with pytest.raises(InvalidArgumentError):
+        _patch(snapshot(), changes)
+
+
+def test_read_projection_accepts_no_changes_and_empty_option_id_preserves_value():
+    current = snapshot(1)
+    current["product"]["attributes"][2]["optionId"] = ""
+    current["product"]["attributes"][2]["value"] = "legacy-value"
+    doc, diff = _patch(current, require_changes=False)
+    assert doc["product"]["attributes"][2]["value"] == "legacy-value"
+    assert diff == []
+
+
+def test_non_target_list_label_without_provable_option_identity_blocks_full_patch():
+    current = snapshot(1)
+    current["product"]["attributes"][1].pop("optionId")
+    current["product"]["attributes"][1]["value"] = "Linen"
+    with pytest.raises(Exception) as error:
+        _patch(current, {"title": "Changed title"})
+    assert error.value.details["reason"] == "remote_option_identity_missing"
+
+
+def test_local_binding_fingerprint_tracks_product_and_physical_sku_mapping():
+    member_row = {"member_key": "m1", "product_key": "p1", "variant_key": "v1", "internal_sku": "SKU-A",
+                  "seller_sku": "REMOTE-SKU", "external_variant_id": "remote-1"}
+    member = SimpleNamespace(external_variant_id="remote-1", effective_seller_sku="REMOTE-SKU",
+                             to_public=lambda: dict(member_row))
+    listing = SimpleNamespace(channel_account_key="acct", listing_key="listing", external_listing_id="remote-p",
+                              members=(member,))
+    first = _local_binding_fingerprint(listing)
+    member_row["product_key"] = "p2"
+    member_row["internal_sku"] = "SKU-B"
+    assert _local_binding_fingerprint(listing) != first
+
+
+def _integrated_service(tmp_path, *, gateway=None, gate=None):
+    from test_paris_description_update import make_sqlite_service, ATTR_ID
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    legacy, legacy_gateway, db = make_sqlite_service(tmp_path, gateway)
+    gateway = gateway or legacy_gateway
+    listing = legacy._query.get_listing(None, "acct", "listing-1")
+    member = listing.members[0]
+    member.effective_seller_sku = "SKU-OS"
+    member.to_public = lambda: {"member_key": "member-1", "product_key": member.product_key,
+                                "variant_key": "variant-key", "internal_sku": member.internal_sku,
+                                "seller_sku": "SKU-OS", "external_variant_id": "variant-1"}
+    gateway.current["variants"][0]["status"] = "Enabled"
+    def content_read(account, listing):
+        gateway.reads += 1
+        return {"product": deepcopy(gateway.current),
+        "schema": {"product": [
+            {"id": "color", "name": "Color", "type": "LIST", "editable": True,
+             "options": [{"id": "option-black", "label": "Black"}]},
+            {"id": ATTR_ID, "name": "Description", "type": "text", "editable": True, "options": [], "max_length": 12000},
+        ], "variant": [{"id": "size", "name": "Size", "type": "LIST", "editable": True,
+                        "options": [{"id": "size-os", "label": "One size"}]}]},
+        }
+    def content_verify(account, listing, document, old_snapshot):
+        product = gateway.current
+        attrs = [{"id": item["id"], "value": item.get("optionId") or item["value"]} for item in product["attributes"]]
+        variants = []
+        for variant in product["variants"]:
+            attrs_v = [{"id": item["id"], "value": item.get("optionId") or item["value"]} for item in variant["attributes"]]
+            media = [{"position": item["position"], "src": item["src"], **({"name": item["name"]} if "name" in item else {})} for item in variant["medias"]]
+            item = {"skuSeller": variant["skuSeller"], "attributes": attrs_v, "medias": media}
+            if variant.get("status") is not None: item["status"] = variant["status"]
+            variants.append(item)
+        observed = {"product": {"name": product["name"], "sellerSku": product["sellerSku"],
+                    "familyId": product["family"]["id"], "attributes": attrs, "category": product["category"]["id"]},
+                    "variants": variants}
+        return {"matches": observed == document, "observed": {"difference_paths": [] if observed == document else ["$.product.name"]}}
+    gateway.paris_content_update_read = content_read
+    gateway.paris_content_update_verify = content_verify
+    from commerce_ops.application.channel.paris_content import ParisContentService
+    service = ParisContentService(accounts=legacy._accounts, query=legacy._query, gateway=gateway,
+        store=legacy._store, write_gate=gate or legacy._gate,
+        clock=lambda: datetime(2026, 10, 29, tzinfo=timezone.utc))
+    return service, legacy, gateway, db
+
+
+def _admin_context(key=None):
+    return ExecutionContext(actor="machine:synthetic-admin", source=Source.WEB,
+                            capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE, Capability.CHANNEL_PUBLISH, Capability.ADMIN}),
+                            idempotency_key=key)
+
+
+def test_sqlite_read_preview_confirm_get_and_replay_are_one_patch(tmp_path):
+    import json
+    from paris_ops.adapters.v2.adapter import ParisV2Adapter
+    from paris_ops.adapters.v2.session import ParisSession
+
+    service, _legacy, gateway, db = _integrated_service(tmp_path)
+    adapter = ParisV2Adapter(ParisSession(public=SimpleNamespace()))
+    adapter.description_update_read = lambda account, listing: deepcopy(gateway.current)
+    gateway.paris_content_update_verify = lambda account, listing, document, old_snapshot: adapter.paris_content_update_verify(
+        account, listing, document, old_snapshot)
+    read = service.read(_admin_context(), "acct", "listing-1")
+    assert read["variants"][0]["id"] == "variant-1"
+    plan = service.preview(_admin_context("preview-1"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Correction", changes={"product_attributes": {"5682e0f6-0c29-11ec-a00e-0242ac140002": {"text": "Updated description"}}})
+    assert plan["status"] == "PREVIEW" and gateway.writes == 0
+    result = service.confirm(_admin_context("confirm-1"), "acct", plan["plan_id"], expected_version=1)
+    assert result["rows"][0]["status"] == "SUCCEEDED" and gateway.writes == 1
+    json.dumps(result["rows"][0]["observed"], ensure_ascii=False, allow_nan=False)
+    assert service.get(_admin_context(), "acct", plan["plan_id"])["rows"][0]["diff"][0]["after"] == "Updated description"
+    replay = service.confirm(_admin_context("confirm-1"), "acct", plan["plan_id"], expected_version=1)
+    assert replay["rows"][0]["status"] == "SUCCEEDED" and gateway.writes == 1
+    conn = db.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM published_content_confirmation_idempotency").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM published_content_locks").fetchone()[0] == 0
+        stored = conn.execute("SELECT plan_json FROM published_content_plans WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0]
+        assert json.loads(stored)["rows"][0]["status"] == "SUCCEEDED"
+    finally:
+        conn.close()
+
+
+def test_sqlite_drift_blocks_patch_and_unknown_keeps_shared_lock_for_readonly_reconcile(tmp_path):
+    service, _legacy, gateway, _db = _integrated_service(tmp_path / "stale")
+    read = service.read(_admin_context(), "acct", "listing-1")
+    stale = service.preview(_admin_context("preview-stale"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Correction", changes={"title": "New title"})
+    gateway.current["name"] = "External edit"
+    result = service.confirm(_admin_context("confirm-stale"), "acct", stale["plan_id"], expected_version=1)
+    assert result["rows"][0]["status"] == "STALE" and gateway.writes == 0
+
+    local, legacy_local, local_gateway, _ = _integrated_service(tmp_path / "stale-local")
+    local_read = local.read(_admin_context(), "acct", "listing-1")
+    local_plan = local.preview(_admin_context("preview-local"), "acct", "listing-1",
+        expected_remote_fingerprint=local_read["remote_fingerprint"], expected_schema_fingerprint=local_read["schema_fingerprint"],
+        reason="Correction", changes={"title": "New title"})
+    local_listing = legacy_local._query.get_listing(None, "acct", "listing-1")
+    local_listing.members[0].product_key = "moved-product"
+    local_listing.members[0].internal_sku = "moved-sku"
+    local_result = local.confirm(_admin_context("confirm-local"), "acct", local_plan["plan_id"], expected_version=1)
+    assert local_result["rows"][0]["status"] == "STALE" and local_gateway.writes == 0
+
+    from test_paris_description_update import FakeGateway
+    unknown_gateway = FakeGateway(fail_write=True)
+    unknown, legacy, unknown_gateway, db = _integrated_service(tmp_path / "unknown", gateway=unknown_gateway)
+    read = unknown.read(_admin_context(), "acct", "listing-1")
+    plan = unknown.preview(_admin_context("preview-unknown"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Correction", changes={"title": "New title"})
+    unknown_result = unknown.confirm(_admin_context("confirm-unknown"), "acct", plan["plan_id"], expected_version=1)
+    assert unknown_result["rows"][0]["status"] == "UNKNOWN" and unknown_gateway.writes == 1
+    reconciled = unknown.reconcile(_admin_context("reconcile-unknown"), "acct", plan["plan_id"])
+    assert reconciled["rows"][0]["status"] == "UNKNOWN" and unknown_gateway.writes == 1
+    legacy_plan = legacy.preview(__import__("test_paris_description_update").admin("legacy-preview"), "acct", "listing-1", reason="legacy operation")
+    legacy_result = legacy.confirm(__import__("test_paris_description_update").admin("legacy-confirm"), "acct", legacy_plan["plan_id"], expected_version=1)
+    assert legacy_result["rows"][0]["status"] == "BLOCKED" and unknown_gateway.writes == 1
+    conn = db.connect()
+    try:
+        locks = conn.execute("SELECT content_identity,state FROM published_content_locks").fetchall()
+        assert [(row[0], row[1]) for row in locks] == [(f"paris-description:{gateway.current['id']}", "UNKNOWN")]
+    finally:
+        conn.close()
+
+
+def test_reconcile_leaves_unconfirmed_preview_unchanged_and_gate_denies_preview_before_read(tmp_path):
+    service, _legacy, gateway, _db = _integrated_service(tmp_path)
+    read = service.read(_admin_context(), "acct", "listing-1")
+    plan = service.preview(_admin_context("preview-ready"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Correction", changes={"title": "New title"})
+    result = service.reconcile(_admin_context("reconcile-preview"), "acct", plan["plan_id"])
+    assert result["status"] == "PREVIEW" and result["rows"][0]["status"] == "READY"
+    assert gateway.writes == 0
+
+    class DeniedGate:
+        def require_write_allowed(self, *_): raise PermissionDeniedError("read only", details={"reason": "maintenance_read_only"})
+        def require_write_allowed_in_transaction(self, *_): raise PermissionDeniedError("read only")
+    denied, _legacy, gateway, _db = _integrated_service(tmp_path / "denied", gate=DeniedGate())
+    before_reads = gateway.reads
+    read = denied.read(_admin_context(), "acct", "listing-1")
+    with pytest.raises(PermissionDeniedError):
+        denied.preview(_admin_context("preview-denied"), "acct", "listing-1",
+            expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+            reason="Correction", changes={"title": "New title"})
+    assert gateway.reads == before_reads + 1
+
+
+def test_wrong_account_is_rejected_before_remote_read_and_production_composition_exposes_gateway_methods(tmp_path):
+    service, _legacy, gateway, db = _integrated_service(tmp_path)
+    with pytest.raises(NotFoundError):
+        service.read(_admin_context(), "other-account", "listing-1")
+    with pytest.raises(NotFoundError):
+        service.read(_admin_context(), "acct", "missing-listing")
+    assert gateway.reads == 0
+
+    from commerce_ops.cli.paris_content_composition import build_paris_content_service
+    from commerce_ops.infrastructure.sqlite.channel_repository import SQLiteChannelStore
+
+    class Resolver:
+        def token_for(self, *_): return "unused"
+        def paris_credentials_for(self, *_): return object()
+
+    runtime = SimpleNamespace(channel_store=SQLiteChannelStore(db), database=db, maintenance_gate=service._gate)
+    composed = build_paris_content_service(runtime, credential_resolver=Resolver())
+    assert callable(composed._gateway.paris_content_update_read)
+    assert callable(composed._gateway.description_update_write)
+    assert callable(composed._gateway.paris_content_update_verify)

@@ -575,6 +575,7 @@ def create_app(
     machine_identity: Any | None = None,
     published_content_service: Any | None = None,
     published_content_catalog: Any | None = None,
+    paris_content_service: Any | None = None,
 ) -> FastAPI:
     """构造 Web FastAPI 应用。
 
@@ -692,6 +693,12 @@ def create_app(
             "published content services are not configured",
             details={"field": "published_content_service", "reason": "dependency_invalid"},
         )
+    if paris_content_service is not None and not all(
+        callable(getattr(paris_content_service, method, None))
+        for method in ("read", "preview", "get", "confirm", "reconcile")
+    ):
+        raise ConfigurationError("Paris content service is not configured",
+                                 details={"field": "paris_content_service", "reason": "dependency_invalid"})
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
@@ -887,6 +894,9 @@ def create_app(
     if published_content_service is not None:
         from .api.channel_content import create_channel_content_router
         app.include_router(create_channel_content_router(published_content_service, published_content_catalog))
+    if paris_content_service is not None:
+        from .api.paris_content import create_paris_content_router
+        app.include_router(create_paris_content_router(paris_content_service))
     if ads_services is not None:
         from .api.ads import create_ads_router
         from .pages.ads import create_ads_pages

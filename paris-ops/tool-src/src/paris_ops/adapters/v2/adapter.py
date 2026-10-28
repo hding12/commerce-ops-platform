@@ -1556,6 +1556,195 @@ class ParisV2Adapter:
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product variants do not match the local listing", code="description_variant_mismatch")
         return data
 
+    def paris_content_update_read(self, account, listing):
+        """Read a bound product plus complete, current product/variant edit schemas."""
+        product = self.description_update_read(account, listing)
+        family = product.get("family")
+        family_id = family.get("id") if isinstance(family, dict) else None
+        if not isinstance(family_id, str) or not family_id:
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris family identity could not be verified", code="content_family_missing")
+        schemas = {}
+        for scope, variant in (("product", False), ("variant", True)):
+            attrs = self._get_attribute_items(family_id, variant=variant)
+            schemas[scope] = []
+            for attr in attrs:
+                attribute_id = attr["attribute_id"]
+                family_option_ids = list(attr.get("domain") or [])
+                options = []
+                if attr.get("domain") is not None:
+                    if len(family_option_ids) != len(set(family_option_ids)):
+                        self._raise_attribute_pagination()
+                    all_options = self._get_content_attribute_options(attribute_id)
+                    options = self._narrow_content_attribute_options(family_option_ids, all_options)
+                value_type = attr.get("value_type")
+                free_text = isinstance(value_type, str) and value_type.casefold() in {"string", "text", "textarea", "richtext", "rich_text"}
+                editable = bool(not attr.get("read_only") and (free_text or options))
+                schemas[scope].append({
+                    "id": attribute_id,
+                    "name": attr.get("name"),
+                    "type": value_type,
+                    "editable": editable,
+                    "options": options,
+                    "reason": None if editable else "unsupported_or_incomplete_schema",
+                    "max_length": attr.get("value_max_length"),
+                })
+        return {"product": product, "schema": schemas, "family_id": family_id}
+
+    @staticmethod
+    def _narrow_content_attribute_options(family_option_ids, all_options):
+        option_by_id = {option["id"]: option for option in all_options}
+        if len(option_by_id) != len(all_options) or any(option_id not in option_by_id for option_id in family_option_ids):
+            ParisV2Adapter._raise_attribute_pagination()
+        # Global endpoint provides labels only; family schema remains authoritative.
+        return [option_by_id[option_id] for option_id in family_option_ids]
+
+    def _get_content_attribute_options(self, attribute_id: str) -> list[dict[str, str]]:
+        """Read every documented option page; truncation or ambiguity blocks editing."""
+        options: list[dict[str, str]] = []
+        seen: set[str] = set()
+        total: int | None = None
+        offset = 0
+        for _ in range(_MAX_SCHEMA_PAGES):
+            result = self._call(
+                lambda offset=offset: self._public().get_attribute_options(attribute_id, limit=_SCHEMA_PAGE_SIZE, offset=offset),
+                method="GET", path=f"/v2/attributes-options/attribute/{attribute_id}?limit={_SCHEMA_PAGE_SIZE}&offset={offset}",
+            )
+            self._channel_failure(result, not_found_allowed=False)
+            data = result.data
+            paging = data.get("paging") if isinstance(data, dict) else None
+            rows = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(paging, dict) or not isinstance(rows, list) or len(rows) > _SCHEMA_PAGE_SIZE:
+                self._raise_attribute_pagination()
+            page_total, page_limit, page_offset = paging.get("total"), paging.get("limit"), paging.get("offset")
+            if (isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0
+                    or isinstance(page_limit, bool) or page_limit != _SCHEMA_PAGE_SIZE
+                    or isinstance(page_offset, bool) or page_offset != offset
+                    or (total is not None and total != page_total)):
+                self._raise_attribute_pagination()
+            total = page_total
+            for option in rows:
+                option_id = option.get("id") if isinstance(option, dict) else None
+                name = option.get("name") if isinstance(option, dict) else None
+                if not isinstance(option_id, str) or not option_id or not isinstance(name, str) or not name.strip() or option_id in seen:
+                    self._raise_attribute_pagination()
+                seen.add(option_id)
+                options.append({"id": option_id, "label": name.strip()})
+            offset += len(rows)
+            if len(options) > _MAX_SCHEMA_ITEMS:
+                self._raise_attribute_pagination()
+            if offset == total:
+                return options
+            if offset > total or not rows or len(rows) < _SCHEMA_PAGE_SIZE:
+                self._raise_attribute_pagination()
+        self._raise_attribute_pagination()
+
+    def paris_content_update_verify(self, account, listing, expected_document, _expected_snapshot):
+        """Read-only full-contract comparison after a generic content update."""
+        current = self.description_update_read(account, listing)
+        observed = self._paris_content_patch_projection(current)
+        differences = self._paris_content_diff(expected_document, observed)
+        review = []
+        for variant in current.get("variants", []):
+            if not isinstance(variant, dict):
+                continue
+            present = "rejectionReasons" in variant
+            reasons = variant.get("rejectionReasons")
+            if present:
+                try:
+                    reasons = json.loads(json.dumps(reasons, ensure_ascii=False, allow_nan=False))
+                except (TypeError, ValueError):
+                    reasons = "unavailable"
+            review.append({"variant_id": variant.get("id"), "sku_seller": variant.get("skuSeller"),
+                           "present": present, "value": reasons if present else None})
+        return {"matches": not differences,
+                "observed": {"difference_paths": differences[:100],
+                             "fingerprint": hashlib.sha256(json.dumps(observed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest(),
+                             "approval_status": current.get("statusApproval"), "variant_review": review},
+                "observed_at": utc_now().isoformat()}
+
+    @staticmethod
+    def _paris_content_diff(expected, observed):
+        description_id = "5682e0f6-0c29-11ec-a00e-0242ac140002"
+        output: list[str] = []
+
+        def visit(left, right, path="$", attribute_id=None):
+            if len(output) >= 101:
+                return
+            if attribute_id == description_id and isinstance(left, str) and isinstance(right, str):
+                norm = lambda value: re.sub(r"<br ?/?>", "\n", value.replace("\r\n", "\n").replace("\r", "\n"), flags=re.IGNORECASE)
+                if norm(left) != norm(right): output.append(path)
+                return
+            if isinstance(left, dict) and isinstance(right, dict):
+                for key in sorted(set(left) | set(right)):
+                    next_path = f"{path}.{key}"
+                    if key not in left or key not in right:
+                        output.append(next_path)
+                    else:
+                        next_attribute = attribute_id
+                        if key == "value" and isinstance(left.get("id"), str):
+                            next_attribute = left["id"]
+                        visit(left[key], right[key], next_path, next_attribute)
+            elif isinstance(left, list) and isinstance(right, list):
+                for index in range(max(len(left), len(right))):
+                    next_path = f"{path}[{index}]"
+                    if index >= len(left) or index >= len(right): output.append(next_path)
+                    else: visit(left[index], right[index], next_path, attribute_id)
+            elif left != right:
+                output.append(path)
+
+        visit(expected, observed)
+        return output
+
+    @staticmethod
+    def _paris_content_patch_projection(current):
+        if not isinstance(current, dict):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product snapshot is invalid", code="content_snapshot_invalid")
+        family, category = current.get("family"), current.get("category")
+        family_id = family.get("id") if isinstance(family, dict) else None
+        category_id = category.get("id") if isinstance(category, dict) else None
+        attrs, variants = current.get("attributes"), current.get("variants")
+        if (not all(isinstance(v, str) and v for v in (current.get("name"), current.get("sellerSku"), family_id, category_id))
+                or not isinstance(attrs, list) or not isinstance(variants, list)):
+            raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product snapshot is incomplete", code="content_snapshot_incomplete")
+        product_attrs = []
+        for attr in attrs:
+            if not isinstance(attr, dict) or not isinstance(attr.get("id"), str) or not isinstance(attr.get("value"), str):
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product attributes are invalid", code="content_attribute_invalid")
+            value = attr.get("optionId") if isinstance(attr.get("optionId"), str) and attr["optionId"] else attr["value"]
+            product_attrs.append({"id": attr["id"], "value": value})
+        patch_variants = []
+        for variant in variants:
+            if not isinstance(variant, dict) or not isinstance(variant.get("skuSeller"), str):
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris variants are invalid", code="content_variant_invalid")
+            variant_attrs, medias = variant.get("attributes"), variant.get("medias")
+            if not isinstance(variant_attrs, list) or not isinstance(medias, list):
+                raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris variant content is incomplete", code="content_variant_incomplete")
+            copied_attrs = []
+            for attr in variant_attrs:
+                if not isinstance(attr, dict) or not isinstance(attr.get("id"), str) or not isinstance(attr.get("value"), str):
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris variant attributes are invalid", code="content_variant_attribute_invalid")
+                value = attr.get("optionId") if isinstance(attr.get("optionId"), str) and attr["optionId"] else attr["value"]
+                copied_attrs.append({"id": attr["id"], "value": value})
+            copied_medias = []
+            for media in medias:
+                if not isinstance(media, dict) or isinstance(media.get("position"), bool) or not isinstance(media.get("position"), int) or not isinstance(media.get("src"), str):
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris variant media is invalid", code="content_media_invalid")
+                item = {"position": media["position"], "src": media["src"]}
+                if "name" in media:
+                    if not isinstance(media["name"], str):
+                        raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris media name is invalid", code="content_media_invalid")
+                    item["name"] = media["name"]
+                copied_medias.append(item)
+            item = {"skuSeller": variant["skuSeller"], "attributes": copied_attrs, "medias": copied_medias}
+            status = variant.get("status")
+            if status is not None:
+                if status not in {"Enabled", "Disabled"}:
+                    raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris variant status is invalid", code="content_variant_status_invalid")
+                item["status"] = status
+            patch_variants.append(item)
+        return {"product": {"name": current["name"], "sellerSku": current["sellerSku"], "familyId": family_id,
+                             "attributes": product_attrs, "category": category_id}, "variants": patch_variants}
+
     def description_update_write(self, account, listing, document, expected_fingerprint):
         """Issue exactly one Public API full-context PATCH for a claimed description row."""
         live = self.description_update_read(account, listing)

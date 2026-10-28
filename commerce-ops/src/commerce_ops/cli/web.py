@@ -719,6 +719,8 @@ def serve(
         app_kwargs["published_content_service"], app_kwargs["published_content_catalog"] = (
             build_published_content_services(runtime)
         )
+        from commerce_ops.cli.paris_content_composition import build_paris_content_service
+        app_kwargs["paris_content_service"] = build_paris_content_service(runtime)
     if is_production_runtime and intake_settings is not None:
         # create_app 在注册机器 alias 时必须已经看到结构源路由；将真实 Runtime 的
         # structure service 放入同一次组合参数，确保 `/machine/v1/capabilities`
