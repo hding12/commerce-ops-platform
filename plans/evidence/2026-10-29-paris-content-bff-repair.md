@@ -53,3 +53,12 @@
 - BFF 读回的 32 张图片地址和顺序与冻结文档相同；仅媒体 name/hash/isNew 元数据有差异（hash=null、isNew=true 变成缺失，name 变化）。价格、状态、发布标志和其余字段无差异。原始图片未下载，真实业务响应未复制进本文或测试。
 - 商品目标内容已生效，但计划仍 UNKNOWN：没有将元数据差异忽略、没有放宽成功条件或重发。已有另一个 Public UNKNOWN 计划只读对账仍有原四字段差异，继续保留锁。
 - 当前证据只能证明该目标内容与关键非目标字段的回读结果；仓库及已阅官方资料未找到 BFF hash/isNew/name 变化的正式语义，不能据此取消 UNKNOWN 保护。
+
+## 用户授权的一次人工恢复续验
+
+- 用户明确授权旧 Public UNKNOWN 的一次受控人工恢复，并确认旧请求迟到风险。提交 `bcc66542` 新增 Admin CLI/Application 恢复记录，复用原共享锁、维护门禁、CAS、幂等及原子审计；未扩展机器权限。
+- 定向命令：`COMMERCE_OPS_DATA_ROOT=/private/tmp/paris-content-recovery-test/data COMMERCE_OPS_SECRETS_ROOT=/private/tmp/paris-content-recovery-test/secrets PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=commerce-ops/src:paris-ops/tool-src/src:product-core/tool-src/src:product-ingest/src /Users/huangweiding/Documents/CodexProject/mercado-ops/commerce-ops/.venv/bin/python -m pytest -q commerce-ops/tests/test_paris_content_recovery.py commerce-ops/tests/test_paris_content.py commerce-ops/tests/test_machine_paris_content.py commerce-ops/tests/test_published_content_repository.py -p no:cacheprovider`，43 passed、exit 0，两个既有弃用警告。CLI help 与 diff check 均 exit 0。
+- 主代理完成代码、写集、状态机和故障恢复审查；部署四个源码文件前核验生产基线，安装备份后 Web/Worker 均 active。部署清单与提交源码 SHA256 一致。
+- Admin CLI 以服务身份读取最新快照并生成预览，主代理核对仅原四字段变化及尺码指南保留后，使用显式风险确认参数执行一次 BFF PATCH。
+- 写后 Public 完整投影差异为空，BFF 无非媒体字段差异；媒体仅 name/hash/isNew 共 96 个差异路径，图片地址和位置不变。授权的两个目标链接文案均已生效；不据此声称 BFF 媒体元数据语义已确定。
+- 恢复记录保持 UNKNOWN；原 Public 行前后完整相等、原 UNKNOWN 历史与锁保持，不伪称旧请求成功、不再次写入。未修改商品库、库存、类目、SKU 身份或主动更换图片。测试仅合成数据；未读取凭证正文、未复制真实商品响应至证据或 fixture。
