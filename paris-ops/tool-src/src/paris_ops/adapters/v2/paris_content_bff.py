@@ -49,11 +49,10 @@ def read_context(adapter, account, listing, public_product):
         method="GET", path="/api/products/search")
     adapter._channel_failure(result, member_skus=adapter._member_skus(listing))
     body = result.data
-    paging = body.get("paging") if isinstance(body, dict) else None
     rows = body.get("results") if isinstance(body, dict) else None
-    if not isinstance(paging, dict) or not isinstance(rows, list) or len(rows) > _PAGE_SIZE:
+    if not isinstance(body, dict) or not isinstance(rows, list) or len(rows) > _PAGE_SIZE:
         _reject(adapter, "content_bff_paging_invalid")
-    total, limit, offset = paging.get("total"), paging.get("limit"), paging.get("offset")
+    total, limit, offset = body.get("total"), body.get("limit"), body.get("offset")
     if (isinstance(total, bool) or not isinstance(total, int) or total < 0 or total > _PAGE_SIZE
             or limit != _PAGE_SIZE or isinstance(limit, bool) or offset != 0 or isinstance(offset, bool)
             or len(rows) != total):

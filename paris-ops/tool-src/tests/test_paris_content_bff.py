@@ -48,7 +48,7 @@ class _Bff:
 
     def search_products(self, params):
         self.search_calls.append(dict(params))
-        return ApiResult(success=True, status_code=200, data={"paging": {"total": self.total, "limit": 100, "offset": 0}, "results": self.rows})
+        return ApiResult(success=True, status_code=200, data={"total": self.total, "limit": 100, "offset": 0, "results": self.rows})
 
     def patch_product(self, product_id, payload):
         self.patch_calls.append((product_id, copy.deepcopy(payload)))

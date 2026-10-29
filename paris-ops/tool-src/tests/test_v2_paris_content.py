@@ -75,7 +75,7 @@ def test_listing_read_uses_family_domain_as_option_allowlist():
                    "variants": [{"id": "variant-1", "sku": "remote-1", "skuSeller": "SKU-1", "status": "ENABLED",
                        "attributes": [{"id": "size", "name": "Size", "value": "One", "optionId": "size-one", "optionName": "One"}],
                        "prices": [{"id": "price", "value": 1200}], "medias": [{"position": 1, "src": "https://img.invalid/a.jpg", "name": "front"}]}]}
-            return ApiResult(success=True, status_code=200, data={"paging": {"total": 1, "limit": 100, "offset": 0}, "results": [row]})
+            return ApiResult(success=True, status_code=200, data={"total": 1, "limit": 100, "offset": 0, "results": [row]})
         def patch_product(self, product_id, payload):
             return ApiResult(success=True, status_code=200, data={})
     client.authenticate = lambda: ApiResult(success=True, status_code=200, data={"accessToken": "synthetic", "jwtPayload": {"seller_id": "seller-1"}})
