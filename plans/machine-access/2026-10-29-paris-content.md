@@ -63,3 +63,5 @@ STALE 表示商品、schema 或本地关联已变，应重新 read/preview；BLO
 已配置专用 `~/.local/share/commerce-ops/machine-access/paris-content-ops`。先运行 `discover` 获取操作与参数；随后使用 `invoke channel.paris_content_read --params <JSON文件>`，预览/确认仍须按本文传入版本、指纹及幂等键。该入口使用独立新凭证和注册表，复用已有受限隧道，不扩展旧凭证。凭证有效期 7 天，到期须管理员显式轮换。部署及真实验收结论以对应证据文档为准。
 
 专用客户端读取超时为 180 秒、响应上限 16MiB（包含完整品牌枚举）；这些是客户端界限，不代表渠道 SLA。`channel.paris_content_reconcile` 的请求体须明确提供空对象 `{}`，并携带幂等键；它只读渠道并保存核对结果，不重发原 PATCH。
+
+已有旧 Public 计划若已进入 UNKNOWN，不得用新 BFF 传输自动重试。仅在用户明确授权一次人工恢复时，按 [人工恢复合同](../2026-10-29-paris-content-manual-recovery.md) 使用 Admin CLI；原 UNKNOWN 记录和共享锁始终保留，恢复状态独立展示。

@@ -452,6 +452,10 @@ class ParisContentService:
                 return _public_plan(plan)
             for row in plan["rows"]:
                 if row["status"] not in {"SENDING", "UNKNOWN", "READY"}: continue
+                # A separate manual recovery owns its own readback state; the original
+                # UNKNOWN row and lock must remain untouched and cannot be inferred successful.
+                if row["status"] == "UNKNOWN" and isinstance(plan.get("manual_recovery"), dict):
+                    continue
                 try:
                     listing = self._listing(context, account_key, row["listing_key"])
                     self._require_published_source(context, listing)
@@ -560,8 +564,11 @@ class ParisContentService:
 
 
 def _public_plan(plan):
-    result = dict(plan)
+    result = {key: value for key, value in plan.items() if not key.startswith("_")}
     result["rows"] = [{key: value for key, value in row.items() if key not in {"remote_snapshot", "patch_document", "bff_patch_document", "bff_fingerprint", "changes"}} for row in plan.get("rows", [])]
+    recovery = result.get("manual_recovery")
+    if isinstance(recovery, dict):
+        result["manual_recovery"] = {key: value for key, value in recovery.items() if key not in {"patch_document", "bff_patch_document", "remote_snapshot"}}
     return result
 
 

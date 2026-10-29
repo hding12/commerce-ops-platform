@@ -192,6 +192,97 @@ class SQLitePublishedContentRepository:
         finally:
             conn.close()
 
+    def save_manual_recovery(self, context: ExecutionContext, plan_id: str, *, expected_version: int,
+                             recovery: dict, expected_status: str, now: str, write_gate: Any,
+                             confirmation_fingerprint: str | None = None,
+                             preview_fingerprint: str | None = None) -> dict:
+        """CAS one recovery envelope while preserving the original UNKNOWN row and lock."""
+        conn = self._database.connect()
+        try:
+            with self._database.transaction(conn):
+                write_gate.require_write_allowed_in_transaction(context, "channel.write", conn)
+                key = context.idempotency_key
+                if preview_fingerprint is not None:
+                    prior = conn.execute("SELECT request_fingerprint,plan_id FROM published_content_idempotency WHERE actor=? AND idempotency_key=?", (context.actor, key)).fetchone()
+                    if prior:
+                        if prior[0] != preview_fingerprint or prior[1] != plan_id:
+                            raise ConflictError("Idempotency key was already used", details={"reason": "idempotency_conflict"})
+                        replay = self._load(conn, plan_id); replay["_recovery_replay"] = True; return replay
+                if confirmation_fingerprint is not None:
+                    prior = conn.execute("SELECT request_fingerprint,plan_id FROM published_content_confirmation_idempotency WHERE actor=? AND idempotency_key=?", (context.actor, key)).fetchone()
+                    if prior:
+                        if prior[0] != confirmation_fingerprint or prior[1] != plan_id:
+                            raise ConflictError("Confirmation idempotency key was already used", details={"reason": "idempotency_conflict"})
+                        result = self._load(conn, plan_id); result["_recovery_replay"] = True; return result
+                plan = self._load(conn, plan_id)
+                if plan["version"] != expected_version:
+                    raise ConflictError("Published content plan version changed", details={"reason": "version_conflict", "current_version": plan["version"]})
+                if len(plan.get("rows", [])) != 1 or plan["rows"][0].get("status") != "UNKNOWN":
+                    raise InvalidStateError("Original Paris content request is not recoverable", details={"reason": "recovery_source_invalid"})
+                row = plan["rows"][0]
+                lock = conn.execute("SELECT plan_id,row_id,state FROM published_content_locks WHERE account_key=? AND content_identity=?", (plan["account_key"], row["content_identity"])).fetchone()
+                if lock is None or lock[0] != plan_id or lock[1] != row["row_id"] or lock[2] != "UNKNOWN":
+                    raise ConflictError("Original UNKNOWN lock ownership changed", details={"reason": "recovery_lock_changed"})
+                existing = plan.get("manual_recovery")
+                if expected_status == "ABSENT":
+                    if existing is not None:
+                        raise ConflictError("A manual recovery already exists", details={"reason": "recovery_already_exists"})
+                elif not isinstance(existing, dict) or existing.get("status") != expected_status:
+                    raise ConflictError("Manual recovery state changed", details={"reason": "recovery_state_changed"})
+                allowed = {"ABSENT": {"PREVIEW"}, "PREVIEW": {"SENDING", "STALE"},
+                           "SENDING": {"SUCCEEDED", "UNKNOWN", "STALE"}, "UNKNOWN": {"SUCCEEDED", "UNKNOWN"}}
+                if recovery.get("status") not in allowed.get(expected_status, set()):
+                    raise InvalidStateError("Invalid manual recovery state transition", details={"reason": "recovery_transition_invalid"})
+                if existing is not None:
+                    immutable = ("recovery_id", "row_id", "changes_fingerprint", "binding_fingerprint", "public_fingerprint",
+                                 "schema_fingerprint", "bff_fingerprint", "patch_document", "bff_patch_document", "remote_snapshot")
+                    if any(existing.get(name) != recovery.get(name) for name in immutable):
+                        raise ConflictError("Manual recovery frozen context changed", details={"reason": "recovery_context_changed"})
+                plan["manual_recovery"] = recovery
+                plan["version"] += 1
+                self._save(conn, plan)
+                if preview_fingerprint is not None:
+                    conn.execute("INSERT INTO published_content_idempotency(actor,idempotency_key,request_fingerprint,plan_id) VALUES(?,?,?,?)", (context.actor, key, preview_fingerprint, plan_id))
+                if confirmation_fingerprint is not None:
+                    conn.execute("INSERT INTO published_content_confirmation_idempotency(actor,idempotency_key,request_fingerprint,plan_id) VALUES(?,?,?,?)", (context.actor, key, confirmation_fingerprint, plan_id))
+                details = {"recovery_id": recovery.get("recovery_id"), "recovery_status": recovery.get("status"),
+                           "version": recovery.get("version"), "reason": recovery.get("reason"),
+                           "confirmation_reason": recovery.get("confirmation_reason"),
+                           "risk_acknowledged": recovery.get("risk_acknowledged", False),
+                           "source_plan_id": plan_id, "source_row_id": row["row_id"],
+                           "frozen_fingerprints": {key: recovery.get(key) for key in ("changes_fingerprint", "binding_fingerprint", "public_fingerprint", "schema_fingerprint", "bff_fingerprint")},
+                           "diff": recovery.get("diff"), "observed": recovery.get("observed")}
+                self._audit(conn, context, plan, f"manual_recovery_{recovery.get('status', '').lower()}", row, recovery.get("status"), details)
+            return plan
+        except (ConflictError, InvalidArgumentError, InvalidStateError, NotFoundError):
+            raise
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
+    def manual_recovery_confirmation_replay(self, context: ExecutionContext, plan_id: str, *, fingerprint: str) -> dict | None:
+        return self._manual_recovery_replay(context, plan_id, fingerprint=fingerprint, table="published_content_confirmation_idempotency")
+
+    def manual_recovery_preview_replay(self, context: ExecutionContext, plan_id: str, *, fingerprint: str) -> dict | None:
+        return self._manual_recovery_replay(context, plan_id, fingerprint=fingerprint, table="published_content_idempotency")
+
+    def _manual_recovery_replay(self, context, plan_id, *, fingerprint, table):
+        conn = self._database.connect()
+        try:
+            row = conn.execute(f"SELECT request_fingerprint,plan_id FROM {table} WHERE actor=? AND idempotency_key=?", (context.actor, context.idempotency_key)).fetchone()
+            if row is None:
+                return None
+            if row[0] != fingerprint or row[1] != plan_id:
+                raise ConflictError("Confirmation idempotency key was already used", details={"reason": "idempotency_conflict"})
+            return self._load(conn, plan_id)
+        except (ConflictError, NotFoundError):
+            raise
+        except sqlite3.Error as exc:
+            raise _storage_error() from exc
+        finally:
+            conn.close()
+
     def _audit(self, conn, context, plan, action, row, state, details):
         conn.execute("INSERT INTO published_content_audit(event_at,actor,action,plan_id,row_id,state,details_json) VALUES(?,?,?,?,?,?,?)", (self._now(), context.actor, action, plan["plan_id"], row.get("row_id") if row else None, state, self._json(details)))
 
