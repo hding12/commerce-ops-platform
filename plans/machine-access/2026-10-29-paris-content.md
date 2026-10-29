@@ -6,6 +6,8 @@
 
 API-only，无新增界面。仅维护本系统已成功发布且逐变体映射完整的 Paris 链接：标题、现有描述、现有商品/变体自由文本或枚举属性。读取当前官方家族 schema；枚举只能提交允许的 option ID。首版不添加/删除属性，不改类目、SKU、图片、价格、库存、上下架和复审标志，也不改商品库及冻结发布记录。
 
+新预览冻结完整 BFF 上下文并只经既有 `PATCH /api/products/{id}` 更新；写前按 BFF 指纹复核，写后同时回读 Public 与 BFF 视图。Public API PATCH 仅保留给已有无 `transport` 的旧计划，失败的 UNKNOWN 不转换传输、不重发。官方资料未公开 BFF 文本/枚举更新字段契约；当前实现只允许有可比 Public before 的自由文本与标题编辑。枚举继续显示为可读 schema，但新 BFF 计划对枚举变更 fail closed，直到 BFF 更新字段映射有可验证依据；不回退到 Public PATCH。
+
 Admin 显式授予三个独立 scope：`channel.paris_content.read`、`channel.paris_content.draft`、`channel.paris_content.execute`。旧凭证不扩权。仍经既有回环机器代理、身份认证、Application 和生产维护门禁；不是公网匿名接口。新凭证签发与传递遵循 [共同运营入口](operations.md)，凭证正文不得进入参数文件、聊天或日志。
 
 ## 操作顺序
@@ -13,7 +15,7 @@ Admin 显式授予三个独立 scope：`channel.paris_content.read`、`channel.p
 1. `ops discover` 检查当前服务器是否实际列出下面的能力；文档存在不代表已部署或当前凭证有权限。
 2. `channel.paris_content_read`：传入 `account_key`、`listing_key`。读取当前值、可编辑字段、官方选项和两个指纹。
 3. `channel.paris_content_preview`：带上刚读到的 `expected_remote_fingerprint`、`expected_schema_fingerprint`、明确 reason 和 changes；不发送渠道写入。检查逐字段前后差异，保留返回的 plan_id/version。
-4. `channel.paris_content_confirm`：使用独立幂等键，提交 expected_version。最多一次渠道 PATCH，并回读验证。
+4. `channel.paris_content_confirm`：使用独立幂等键，提交 expected_version。新计划最多一次 BFF PATCH，并回读验证；无 `transport` 的既有计划继续使用其冻结的 Public PATCH 路径。
 5. `channel.paris_content_plan`：查询状态和原因。需要同时看计划和行状态。
 6. `channel.paris_content_reconcile`：UNKNOWN 或进程中断时使用，仅 GET 核对，绝不重发 PATCH。仍未知时保持锁定，不能另建计划绕过。
 

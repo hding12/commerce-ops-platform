@@ -71,6 +71,27 @@ def test_full_patch_preserves_all_variants_and_non_target_content():
     assert current["product"] == before
 
 
+def test_bff_transport_rejects_enum_edits_and_preserves_real_text_and_enum_shapes(tmp_path):
+    service, _legacy, gateway, _db = _integrated_service(tmp_path)
+    read = service.read(_admin_context(), "acct", "listing-1")
+    with pytest.raises(InvalidStateError) as error:
+        service.preview(_admin_context("preview-enum"), "acct", "listing-1",
+            expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+            reason="Enum change", changes={"product_attributes": {"color": {"option_id": "option-blue"}}})
+    assert error.value.details["reason"] == "bff_enum_update_unsupported"
+
+    plan = service.preview(_admin_context("preview-text-shape"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Text change", changes={"product_attributes": {"5682e0f6-0c29-11ec-a00e-0242ac140002": {"text": "New text"}}})
+    attrs = plan["rows"][0]["after"]
+    assert attrs[0]["after"] == "New text"
+    result = service.confirm(_admin_context("confirm-text-shape"), "acct", plan["plan_id"], expected_version=1)
+    assert result["rows"][0]["status"] == "SUCCEEDED"
+    written = gateway.last_bff_document["product"]["attributes"]
+    assert written[0] == {"id": "color", "name": "Color", "value": "Black", "optionId": "option-black", "optionName": "Black"}
+    assert written[1] == {"id": "5682e0f6-0c29-11ec-a00e-0242ac140002", "name": "Descripción", "value": "New text"}
+
+
 @pytest.mark.parametrize("changes", [
     {"unexpected": "x"},
     {"title": None},
@@ -152,15 +173,34 @@ def _integrated_service(tmp_path, *, gateway=None, gate=None):
                                 "variant_key": "variant-key", "internal_sku": member.internal_sku,
                                 "seller_sku": "SKU-OS", "external_variant_id": "variant-1"}
     gateway.current["variants"][0]["status"] = "Enabled"
+    gateway.current["attributes"][0].update(name="Color", optionName="Black")
     def content_read(account, listing):
         gateway.reads += 1
+        bff_attrs = [{"id": item["id"], "name": item.get("name", "Attribute"), "value": item["value"],
+                      **({"optionId": item["optionId"], "optionName": item.get("optionName", "Option")}
+                         if item.get("optionId") else {})} for item in gateway.current["attributes"]]
+        bff_variants = [{"id": item["id"], "sku": item.get("sku", "remote-sku"), "skuSeller": item["skuSeller"],
+                         "status": item.get("status", "ENABLED"), "attributes": [
+                             {"id": attr["id"], "name": attr.get("name", "Attribute"), "value": attr["value"],
+                              **({"optionId": attr["optionId"], "optionName": attr.get("optionName", "Option")}
+                                 if attr.get("optionId") else {})} for attr in item["attributes"]],
+                         "prices": [{"id": "price", "value": 123}],
+                         "medias": deepcopy(item["medias"])} for item in gateway.current["variants"]]
+        bff_document = {"product": {"id": gateway.current["id"], "name": gateway.current["name"],
+            "sellerSku": gateway.current["sellerSku"], "familyId": gateway.current["family"]["id"],
+            "category": gateway.current["category"]["id"], "attributes": bff_attrs,
+            "publish": {"channel": [{"variantSku": "remote-sku", "publish": False, "allowEvent": False}]},
+            "schPublish": {"channel": []}}, "variants": bff_variants}
         return {"product": deepcopy(gateway.current),
         "schema": {"product": [
             {"id": "color", "name": "Color", "type": "LIST", "editable": True,
-             "options": [{"id": "option-black", "label": "Black"}]},
+             "options": [{"id": "option-black", "label": "Black"}, {"id": "option-blue", "label": "Blue"}]},
             {"id": ATTR_ID, "name": "Description", "type": "text", "editable": True, "options": [], "max_length": 12000},
         ], "variant": [{"id": "size", "name": "Size", "type": "LIST", "editable": True,
                         "options": [{"id": "size-os", "label": "One size"}]}]},
+        "transport": "bff", "bff_document": bff_document,
+        "bff_fingerprint": __import__("hashlib").sha256(__import__("json").dumps(
+            bff_document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest(),
         }
     def content_verify(account, listing, document, old_snapshot):
         product = gateway.current
@@ -175,9 +215,35 @@ def _integrated_service(tmp_path, *, gateway=None, gate=None):
         observed = {"product": {"name": product["name"], "sellerSku": product["sellerSku"],
                     "familyId": product["family"]["id"], "attributes": attrs, "category": product["category"]["id"]},
                     "variants": variants}
-        return {"matches": observed == document, "observed": {"difference_paths": [] if observed == document else ["$.product.name"]}}
+        bff_expected = old_snapshot.get("bff_document") if isinstance(old_snapshot, dict) else None
+        bff_matches = bff_expected is None or bff_expected == gateway.last_bff_document
+        return {"matches": observed == document and bff_matches, "observed": {"difference_paths": [] if observed == document else ["$.product.name"], "bff_difference_paths": [] if bff_matches else ["$"]}}
     gateway.paris_content_update_read = content_read
+    gateway.paris_content_update_read_public = content_read
     gateway.paris_content_update_verify = content_verify
+    gateway.last_bff_document = None
+    def content_write(account, listing, document, expected_fingerprint):
+        gateway.writes += 1
+        if getattr(gateway, "fail_write", False):
+            raise TimeoutError("no response")
+        gateway.last_bff_document = deepcopy(document)
+        gateway.current["name"] = document["product"]["name"]
+        by_product = {item["id"]: item for item in document["product"]["attributes"]}
+        for item in gateway.current["attributes"]:
+            if item["id"] in by_product and not item.get("optionId"):
+                item["value"] = by_product[item["id"]]["value"]
+        return {"accepted": True}
+    gateway.paris_content_update_write = content_write
+    def legacy_public_write(account, listing, document, expected_fingerprint):
+        gateway.writes += 1
+        if getattr(gateway, "fail_write", False):
+            raise TimeoutError("no response")
+        gateway.current["name"] = document["product"]["name"]
+        for attr in gateway.current["attributes"]:
+            updated = next((item for item in document["product"]["attributes"] if item["id"] == attr["id"]), None)
+            if updated and not attr.get("optionId"):
+                attr["value"] = updated["value"]
+    gateway.description_update_write = legacy_public_write
     from commerce_ops.application.channel.paris_content import ParisContentService
     service = ParisContentService(accounts=legacy._accounts, query=legacy._query, gateway=gateway,
         store=legacy._store, write_gate=gate or legacy._gate,
@@ -216,24 +282,28 @@ def test_classified_remote_read_failure_becomes_safe_application_error(tmp_path,
     assert "credential" not in str(error.value)
 
 
-def test_sqlite_read_preview_confirm_get_and_replay_are_one_patch(tmp_path):
+def test_sqlite_read_preview_confirm_get_and_replay_are_one_patch(tmp_path, monkeypatch):
     import json
+    from paris_ops.adapters.v2 import paris_content_bff
     from paris_ops.adapters.v2.adapter import ParisV2Adapter
     from paris_ops.adapters.v2.session import ParisSession
-
     service, _legacy, gateway, db = _integrated_service(tmp_path)
     adapter = ParisV2Adapter(ParisSession(public=SimpleNamespace()))
     adapter.description_update_read = lambda account, listing: deepcopy(gateway.current)
-    gateway.paris_content_update_verify = lambda account, listing, document, old_snapshot: adapter.paris_content_update_verify(
-        account, listing, document, old_snapshot)
+    monkeypatch.setattr(paris_content_bff, "read_context", lambda _adapter, _account, _listing, _product: {
+        "document": deepcopy(gateway.last_bff_document), "fingerprint": "verified-synthetic"})
+    gateway.paris_content_update_verify = adapter.paris_content_update_verify
     read = service.read(_admin_context(), "acct", "listing-1")
-    assert read["variants"][0]["id"] == "variant-1"
+    assert read["variants"][0]["id"] == "variant-1" and read["transport"] == "bff"
     plan = service.preview(_admin_context("preview-1"), "acct", "listing-1",
         expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
         reason="Correction", changes={"product_attributes": {"5682e0f6-0c29-11ec-a00e-0242ac140002": {"text": "Updated description"}}})
     assert plan["status"] == "PREVIEW" and gateway.writes == 0
+    assert plan["rows"][0]["transport"] == "bff"
     result = service.confirm(_admin_context("confirm-1"), "acct", plan["plan_id"], expected_version=1)
     assert result["rows"][0]["status"] == "SUCCEEDED" and gateway.writes == 1
+    assert gateway.last_bff_document["product"]["attributes"][1]["value"] == "Updated description"
+    assert gateway.last_bff_document["product"]["attributes"][0]["optionId"] == "option-black"
     json.dumps(result["rows"][0]["observed"], ensure_ascii=False, allow_nan=False)
     assert service.get(_admin_context(), "acct", plan["plan_id"])["rows"][0]["diff"][0]["after"] == "Updated description"
     replay = service.confirm(_admin_context("confirm-1"), "acct", plan["plan_id"], expected_version=1)
@@ -289,6 +359,50 @@ def test_sqlite_drift_blocks_patch_and_unknown_keeps_shared_lock_for_readonly_re
         assert [(row[0], row[1]) for row in locks] == [(f"paris-description:{gateway.current['id']}", "UNKNOWN")]
     finally:
         conn.close()
+
+
+def test_preexisting_public_transport_plan_keeps_public_write_path(tmp_path):
+    import json
+    service, _legacy, gateway, db = _integrated_service(tmp_path)
+    read = service.read(_admin_context(), "acct", "listing-1")
+    plan = service.preview(_admin_context("preview-old-shape"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Old Public plan", changes={"title": "Old transport title"})
+    conn = db.connect()
+    try:
+        stored = json.loads(conn.execute("SELECT plan_json FROM published_content_plans WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0])
+        row = stored["rows"][0]
+        row.pop("transport", None)
+        row.pop("bff_fingerprint", None)
+        row.pop("bff_patch_document", None)
+        row["remote_snapshot"] = deepcopy(gateway.current)
+        conn.execute("UPDATE published_content_plans SET plan_json=? WHERE plan_id=?", (json.dumps(stored), plan["plan_id"]))
+    finally:
+        conn.close()
+    gateway.paris_content_update_read = lambda *_: pytest.fail("old Public plan must not require BFF read")
+    result = service.confirm(_admin_context("confirm-old-shape"), "acct", plan["plan_id"], expected_version=1)
+    assert result["rows"][0]["status"] == "SUCCEEDED"
+    assert gateway.writes == 1 and gateway.last_bff_document is None
+
+    unknown, _legacy, gateway, db = _integrated_service(tmp_path / "old-unknown", gateway=__import__("test_paris_description_update").FakeGateway(fail_write=True))
+    read = unknown.read(_admin_context(), "acct", "listing-1")
+    plan = unknown.preview(_admin_context("preview-old-unknown"), "acct", "listing-1",
+        expected_remote_fingerprint=read["remote_fingerprint"], expected_schema_fingerprint=read["schema_fingerprint"],
+        reason="Old Public unknown", changes={"title": "Unknown title"})
+    conn = db.connect()
+    try:
+        stored = json.loads(conn.execute("SELECT plan_json FROM published_content_plans WHERE plan_id=?", (plan["plan_id"],)).fetchone()[0])
+        row = stored["rows"][0]
+        row.pop("transport", None); row.pop("bff_fingerprint", None); row.pop("bff_patch_document", None)
+        row["remote_snapshot"] = deepcopy(gateway.current)
+        conn.execute("UPDATE published_content_plans SET plan_json=? WHERE plan_id=?", (json.dumps(stored), plan["plan_id"]))
+    finally:
+        conn.close()
+    gateway.paris_content_update_read = lambda *_: pytest.fail("old Public reconcile must not require BFF read")
+    uncertain = unknown.confirm(_admin_context("confirm-old-unknown"), "acct", plan["plan_id"], expected_version=1)
+    assert uncertain["rows"][0]["status"] == "UNKNOWN" and gateway.writes == 1
+    reconciled = unknown.reconcile(_admin_context("reconcile-old-unknown"), "acct", plan["plan_id"])
+    assert reconciled["rows"][0]["status"] == "UNKNOWN" and gateway.writes == 1
 
 
 def test_reconcile_leaves_unconfirmed_preview_unchanged_and_gate_denies_preview_before_read(tmp_path):

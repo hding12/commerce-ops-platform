@@ -53,6 +53,73 @@ def _clone_json(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
 
 
+def _bff_update_document(template: dict[str, Any], public_document: dict[str, Any], current_product: dict[str, Any], changes: dict[str, Any], schemas: dict[str, Any]) -> dict[str, Any]:
+    """Apply only proven free-text changes to the preserved BFF context."""
+    result = _clone_json(template)
+    product, edited = result.get("product"), public_document.get("product")
+    if not isinstance(product, dict) or not isinstance(edited, dict):
+        raise InvalidStateError("Paris BFF product context cannot be preserved", details={"reason": "bff_context_invalid"})
+    if any(product.get(key) != edited.get(key) for key in ("sellerSku", "familyId", "category")):
+        raise InvalidStateError("Paris BFF product identity changed", details={"reason": "bff_identity_changed"})
+    if "title" in changes:
+        if product.get("name") != current_product.get("name"):
+            raise InvalidStateError("Paris BFF title differs from the Public view", details={"reason": "bff_context_mismatch"})
+        product["name"] = edited["name"]
+    variant_edits = changes.get("variants", [])
+    targets: list[tuple[str, str, str, str]] = []
+    for attribute_id in changes.get("product_attributes", {}):
+        targets.append(("product", "", attribute_id, "product"))
+    for variant in variant_edits:
+        for attribute_id in variant["attributes"]:
+            targets.append(("variant", variant["variant_id"], attribute_id, "variant"))
+    public_attrs = {"product": {item["id"]: item for item in edited.get("attributes", [])}}
+    current_attrs = {"product": {item["id"]: item for item in current_product.get("attributes", []) if isinstance(item, dict)}}
+    current_variants = current_product.get("variants")
+    edited_variant_rows = public_document.get("variants")
+    if not isinstance(current_variants, list) or not isinstance(edited_variant_rows, list) or len(current_variants) != len(edited_variant_rows):
+        raise InvalidStateError("Paris BFF variant identities changed", details={"reason": "bff_identity_changed"})
+    edited_variants = {}
+    for before_variant, edited_variant in zip(current_variants, edited_variant_rows, strict=True):
+        if (not isinstance(before_variant, dict) or not isinstance(edited_variant, dict)
+                or not isinstance(before_variant.get("id"), str)
+                or before_variant.get("skuSeller") != edited_variant.get("skuSeller")):
+            raise InvalidStateError("Paris BFF variant identities changed", details={"reason": "bff_identity_changed"})
+        edited_variants[before_variant["id"]] = edited_variant
+    source_variants = {item["id"]: item for item in result.get("variants", [])}
+    if len(source_variants) != len(result.get("variants", [])) or set(source_variants) != set(edited_variants):
+        raise InvalidStateError("Paris BFF variant identities changed", details={"reason": "bff_identity_changed"})
+    for variant_id, item in edited_variants.items():
+        if source_variants[variant_id].get("skuSeller") != item.get("skuSeller"):
+            raise InvalidStateError("Paris BFF variant seller identity changed", details={"reason": "bff_identity_changed"})
+        public_attrs[variant_id] = {attr["id"]: attr for attr in item.get("attributes", [])}
+        current_remote = next((remote for remote in current_product.get("variants", []) if isinstance(remote, dict) and remote.get("id") == variant_id), None)
+        if current_remote is None:
+            raise InvalidStateError("Paris Public variant context is incomplete", details={"reason": "bff_context_mismatch"})
+        current_attrs[variant_id] = {attr["id"]: attr for attr in current_remote.get("attributes", []) if isinstance(attr, dict)}
+    source_attrs = {"product": product.get("attributes")}
+    source_attrs.update({variant_id: variant.get("attributes") for variant_id, variant in source_variants.items()})
+    schema_scopes = {scope: {item.get("id"): item for item in values if isinstance(item, dict)}
+                     for scope, values in schemas.items() if isinstance(values, list)}
+    for scope, variant_id, attribute_id, schema_scope in targets:
+        schema = schema_scopes.get(schema_scope, {}).get(attribute_id)
+        if not isinstance(schema, dict) or not isinstance(schema.get("type"), str) or schema["type"].casefold() not in _FREE_TEXT:
+            raise InvalidStateError("Paris BFF enum attribute update is not yet supported", details={"reason": "bff_enum_update_unsupported"})
+        source_list = source_attrs.get(variant_id if scope == "variant" else "product")
+        if not isinstance(source_list, list):
+            raise InvalidStateError("Paris BFF attributes cannot be preserved", details={"reason": "bff_attribute_invalid"})
+        matched = [item for item in source_list if isinstance(item, dict) and item.get("id") == attribute_id]
+        target = public_attrs.get(variant_id if scope == "variant" else "product", {}).get(attribute_id)
+        before = current_attrs.get(variant_id if scope == "variant" else "product", {}).get(attribute_id)
+        if len(matched) != 1 or not isinstance(matched[0].get("value"), str) or not isinstance(target, dict) or not isinstance(target.get("value"), str):
+            raise InvalidStateError("Paris BFF text attribute shape is unsupported", details={"reason": "bff_attribute_invalid"})
+        if not isinstance(before, dict) or before.get("value") != matched[0]["value"]:
+            raise InvalidStateError("Paris BFF text attribute differs from the Public view", details={"reason": "bff_context_mismatch"})
+        if "optionId" in matched[0] or "optionName" in matched[0]:
+            raise InvalidStateError("Paris BFF text attribute carries enum fields", details={"reason": "bff_attribute_shape_unsupported"})
+        matched[0]["value"] = target["value"]
+    return result
+
+
 def _patch(snapshot: dict[str, Any], changes: dict[str, Any] | None = None, *, require_changes: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Map current GET facts to the documented full PATCH DTO and apply typed edits."""
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("product"), dict):
@@ -239,7 +306,7 @@ class ParisContentService:
         _patch(snapshot, require_changes=False)
         raw = snapshot["product"]
         schemas = snapshot["schema"]
-        return {"account_key": account_key, "listing_key": listing_key,
+        return {"account_key": account_key, "listing_key": listing_key, "transport": snapshot.get("transport", "public"),
                 "remote_fingerprint": _digest(raw), "schema_fingerprint": _digest(schemas),
                 "observed_at": self._clock().astimezone(timezone.utc).isoformat(),
                 "title": raw["name"], "attributes": self._read_attributes(raw.get("attributes"), schemas.get("product", [])),
@@ -263,6 +330,16 @@ class ParisContentService:
         if remote_fp != expected_remote_fingerprint or schema_fp != expected_schema_fingerprint:
             raise ConflictError("Paris listing or edit schema changed; read again before preview", details={"reason": "snapshot_stale"})
         document, diff = _patch(snapshot, changes)
+        transport = snapshot.get("transport", "public")
+        bff_document = None
+        bff_fingerprint = None
+        if transport == "bff":
+            if not isinstance(snapshot.get("bff_document"), dict) or not isinstance(snapshot.get("bff_fingerprint"), str):
+                raise InvalidStateError("Paris BFF content context is incomplete", details={"reason": "bff_context_invalid"})
+            bff_document = _bff_update_document(snapshot["bff_document"], document, snapshot["product"], changes, snapshot["schema"])
+            bff_fingerprint = snapshot["bff_fingerprint"]
+        elif transport != "public":
+            raise InvalidStateError("Paris content transport is unsupported", details={"reason": "transport_invalid"})
         now = self._clock().astimezone(timezone.utc)
         plan_id = hashlib.sha256(f"paris-content\n{account_key}\n{listing_key}\n{context.idempotency_key}".encode()).hexdigest()[:32]
         row_id = hashlib.sha256(f"{plan_id}\n{remote_fp}\n{schema_fp}".encode()).hexdigest()[:32]
@@ -275,9 +352,12 @@ class ParisContentService:
                               "after": [{key: value for key, value in item.items() if key != "before"} for item in diff],
                               "diff": diff, "fingerprint": remote_fp,
                               "schema_fingerprint": schema_fp, "changes": changes,
+                              "transport": transport, "bff_fingerprint": bff_fingerprint,
                               "binding_fingerprint": binding_fp,
                               "proposal_fingerprint": _digest({"remote": remote_fp, "schema": schema_fp, "changes": changes}),
-                              "patch_document": document, "remote_snapshot": snapshot["product"],
+                              "patch_document": document, "bff_patch_document": bff_document,
+                              "remote_snapshot": ({"product": snapshot["product"], "transport": "bff",
+                                                   "bff_document": bff_document} if transport == "bff" else snapshot["product"]),
                               "status": "READY", "affected_item_ids": [listing.external_listing_id]}]}
         request_fp = _digest({"account_key": account_key, "listing_key": listing_key, "reason": reason.strip(),
                               "remote": remote_fp, "schema": schema_fp, "changes": changes})
@@ -317,7 +397,10 @@ class ParisContentService:
                 if listing.external_listing_id != row["item_id"]:
                     self._finish(context, plan_id, row, "STALE", "本地 listing 绑定已变化。", None, True)
                     return _public_plan(self._plan(account_key, plan_id))
-                live = self._gateway.paris_content_update_read(account, listing)
+                if row.get("transport") == "bff":
+                    live = self._gateway.paris_content_update_read(account, listing)
+                else:
+                    live = self._gateway.paris_content_update_read_public(account, listing)
                 binding_fp = self._assert_binding(listing, live)
                 if binding_fp != row.get("binding_fingerprint"):
                     self._finish(context, plan_id, row, "STALE", "本地 SKU 与远端变体映射已变化。", None, True)
@@ -329,15 +412,23 @@ class ParisContentService:
                 if fresh_doc != row["patch_document"]:
                     self._finish(context, plan_id, row, "STALE", "渠道完整更新文档与预览不一致。", None, True)
                     return _public_plan(self._plan(account_key, plan_id))
+                if row.get("transport") == "bff":
+                    if (live.get("transport") != "bff" or live.get("bff_fingerprint") != row.get("bff_fingerprint")
+                            or _bff_update_document(live.get("bff_document"), fresh_doc, live["product"], row["changes"], live["schema"]) != row.get("bff_patch_document")):
+                        self._finish(context, plan_id, row, "STALE", "BFF 完整上下文已变化，请重新读取并预览。", None, True)
+                        return _public_plan(self._plan(account_key, plan_id))
             except Exception as exc:
                 code = _reason(exc)
                 self._finish(context, plan_id, row, "BLOCKED", f"发送前复核失败 ({code or 'preflight_failed'})。", _safe_diagnostic(exc), True)
                 return _public_plan(self._plan(account_key, plan_id))
             try:
                 self._gate.require_write_allowed(context, "channel.write")
-                self._gateway.description_update_write(account, listing, row["patch_document"], row["fingerprint"])
+                if row.get("transport") == "bff":
+                    self._gateway.paris_content_update_write(account, listing, row["bff_patch_document"], row["bff_fingerprint"])
+                else:
+                    self._gateway.description_update_write(account, listing, row["patch_document"], row["fingerprint"])
             except Exception as exc:
-                if _reason(exc) == "description_snapshot_stale":
+                if _reason(exc) in {"description_snapshot_stale", "content_bff_snapshot_stale"}:
                     self._finish(context, plan_id, row, "STALE", "远端商品在执行前发生变化，请重新预览。", None, True)
                 else:
                     self._finish(context, plan_id, row, "UNKNOWN", "Paris 写入结果未知，只能只读对账。", _safe_diagnostic(exc), False)
@@ -470,7 +561,7 @@ class ParisContentService:
 
 def _public_plan(plan):
     result = dict(plan)
-    result["rows"] = [{key: value for key, value in row.items() if key not in {"remote_snapshot", "patch_document", "changes"}} for row in plan.get("rows", [])]
+    result["rows"] = [{key: value for key, value in row.items() if key not in {"remote_snapshot", "patch_document", "bff_patch_document", "bff_fingerprint", "changes"}} for row in plan.get("rows", [])]
     return result
 
 

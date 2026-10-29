@@ -1557,8 +1557,8 @@ class ParisV2Adapter:
             raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris product variants do not match the local listing", code="description_variant_mismatch")
         return data
 
-    def paris_content_update_read(self, account, listing):
-        """Read a bound product plus complete, current product/variant edit schemas."""
+    def paris_content_update_read_public(self, account, listing):
+        """Legacy Public-only read retained for existing Public transport plans."""
         product = self.description_update_read(account, listing)
         family = product.get("family")
         family_id = family.get("id") if isinstance(family, dict) else None
@@ -1589,7 +1589,16 @@ class ParisV2Adapter:
                     "reason": None if editable else "unsupported_or_incomplete_schema",
                     "max_length": attr.get("value_max_length"),
                 })
-        return {"product": product, "schema": schemas, "family_id": family_id}
+        return {"product": product, "schema": schemas, "family_id": family_id, "transport": "public"}
+
+    def paris_content_update_read(self, account, listing):
+        """Read a bound Public product/schema plus exact complete BFF write context."""
+        result = self.paris_content_update_read_public(account, listing)
+        from .paris_content_bff import read_context
+        bff = read_context(self, account, listing, result["product"])
+        return {**result,
+                "bff_document": bff["document"], "bff_fingerprint": bff["fingerprint"],
+                "transport": "bff"}
 
     @staticmethod
     def _narrow_content_attribute_options(family_option_ids, all_options):
@@ -1640,8 +1649,8 @@ class ParisV2Adapter:
                 self._raise_attribute_pagination()
         self._raise_attribute_pagination()
 
-    def paris_content_update_verify(self, account, listing, expected_document, _expected_snapshot):
-        """Read-only full-contract comparison after a generic content update."""
+    def paris_content_update_verify(self, account, listing, expected_document, expected_snapshot):
+        """Read-only Public and BFF full-context comparison after content update."""
         current = self.description_update_read(account, listing)
         observed = self._paris_content_patch_projection(current)
         differences = self._paris_content_diff(expected_document, observed)
@@ -1658,11 +1667,25 @@ class ParisV2Adapter:
                     reasons = "unavailable"
             review.append({"variant_id": variant.get("id"), "sku_seller": variant.get("skuSeller"),
                            "present": present, "value": reasons if present else None})
-        return {"matches": not differences,
+        bff_differences = []
+        transport = expected_snapshot.get("transport") if isinstance(expected_snapshot, dict) else None
+        if transport == "bff":
+            from .paris_content_bff import read_context
+            bff = read_context(self, account, listing, current)
+            expected_bff = expected_snapshot.get("bff_document")
+            bff_differences = self._paris_content_diff(expected_bff, bff["document"])
+        return {"matches": not differences and not bff_differences,
                 "observed": {"difference_paths": differences[:100],
+                             "bff_difference_paths": bff_differences[:100],
+                             "transport": transport or "public",
                              "fingerprint": hashlib.sha256(json.dumps(observed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest(),
                              "approval_status": current.get("statusApproval"), "variant_review": review},
                 "observed_at": utc_now().isoformat()}
+
+    def paris_content_update_write(self, account, listing, document, expected_bff_fingerprint):
+        """Issue exactly one full-context BFF PATCH after fresh BFF fingerprint validation."""
+        from .paris_content_bff import patch_once
+        return patch_once(self, account, listing, document, expected_bff_fingerprint)
 
     @staticmethod
     def _paris_content_diff(expected, observed):

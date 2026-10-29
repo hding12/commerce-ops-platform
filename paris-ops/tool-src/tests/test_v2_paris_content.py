@@ -61,15 +61,35 @@ def test_attribute_options_read_all_pages_and_reject_incomplete_or_duplicate_pag
 
 def test_listing_read_uses_family_domain_as_option_allowlist():
     client = Public()
-    adapter = ParisV2Adapter(ParisSession(public=client))
-    adapter.description_update_read = lambda account, listing: product()
+    current = product()
+    class Bff:
+        def set_token(self, token): self.token = token
+        def set_seller_id(self, seller_id): self.seller_id = seller_id
+        def search_products(self, params):
+            assert params == {"sellerId": "seller-1", "sort": "-createdAt", "limit": "100", "offset": "0"}
+            row = {"id": "product-1", "sellerId": "seller-1", "name": "Title", "sellerSku": "family-sku",
+                   "family": {"id": "family-1"}, "category": {"id": "category-1"},
+                   "attributes": [{"id": "color", "name": "Color", "value": "Blue", "optionId": "blue-id", "optionName": "Blue"}],
+                   "publish": {"site": [{"variantSku": "remote-1", "publish": False, "allowEvent": False}]},
+                   "schPublish": {"site": []},
+                   "variants": [{"id": "variant-1", "sku": "remote-1", "skuSeller": "SKU-1", "status": "ENABLED",
+                       "attributes": [{"id": "size", "name": "Size", "value": "One", "optionId": "size-one", "optionName": "One"}],
+                       "prices": [{"id": "price", "value": 1200}], "medias": [{"position": 1, "src": "https://img.invalid/a.jpg", "name": "front"}]}]}
+            return ApiResult(success=True, status_code=200, data={"paging": {"total": 1, "limit": 100, "offset": 0}, "results": [row]})
+        def patch_product(self, product_id, payload):
+            return ApiResult(success=True, status_code=200, data={})
+    client.authenticate = lambda: ApiResult(success=True, status_code=200, data={"accessToken": "synthetic", "jwtPayload": {"seller_id": "seller-1"}})
+    adapter = ParisV2Adapter(ParisSession(public=client, bff=Bff()))
+    adapter.description_update_read = lambda account, listing: current
     adapter._get_attribute_items = lambda family_id, *, variant: ([] if variant else [{
         "attribute_id": "color", "name": "Color", "value_type": "LIST", "domain": ["option-3"],
         "read_only": False, "value_max_length": None,
     }])
-    listing = type("Listing", (), {"external_listing_id": "product-1", "members": ()})()
-    result = adapter.paris_content_update_read(None, listing)
+    listing = type("Listing", (), {"external_listing_id": "product-1", "members": (), "channel": "paris", "channel_account_key": "acct"})()
+    account = type("Account", (), {"channel": "paris", "status": "enabled", "channel_account_key": "acct"})()
+    result = adapter.paris_content_update_read(account, listing)
     assert result["schema"]["product"][0]["options"] == [{"id": "option-3", "label": "Option 3"}]
+    assert result["transport"] == "bff" and result["bff_document"]["variants"][0]["prices"] == [{"id": "price", "value": 1200}]
     assert {option["id"] for option in result["schema"]["product"][0]["options"]} == {"option-3"}
 
     adapter._get_attribute_items = lambda family_id, *, variant: ([] if variant else [{
