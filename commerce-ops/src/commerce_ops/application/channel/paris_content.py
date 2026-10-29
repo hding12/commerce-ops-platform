@@ -17,10 +17,30 @@ SCHEMA = "paris.content_update.v1"
 _MAX_VARIANTS = 100
 _MAX_CHANGES = 100
 _FREE_TEXT = {"string", "text", "textarea", "richtext", "rich_text"}
+_VARIANT_STATUS = {"enabled": "Enabled", "disabled": "Disabled"}
+_SAFE_ERROR_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _normalize_variant_status(value: Any) -> str | None:
+    return _VARIANT_STATUS.get(value.casefold()) if isinstance(value, str) else None
+
+
+def _classified_read_error(exc: Exception) -> InvalidStateError | None:
+    channel_error = getattr(exc, "channel_error", None)
+    if channel_error is None:
+        return None
+    kind = getattr(channel_error, "kind", None)
+    kind = getattr(kind, "value", kind)
+    code = getattr(channel_error, "code", None)
+    kind = kind if isinstance(kind, str) and _SAFE_ERROR_TOKEN.fullmatch(kind) else "unknown"
+    code = code if isinstance(code, str) and _SAFE_ERROR_TOKEN.fullmatch(code) else "classified_channel_failure"
+    return InvalidStateError("Paris remote content could not be read", details={
+        "reason": "channel_read_failed", "channel_kind": kind, "channel_code": code,
+    })
 
 
 def _admin(ctx: object) -> ExecutionContext:
@@ -141,9 +161,10 @@ def _patch(snapshot: dict[str, Any], changes: dict[str, Any] | None = None, *, r
         copied = {"skuSeller": sku, "attributes": copied_attrs, "medias": copied_medias}
         status = variant.get("status")
         if status is not None:
-            if status not in {"Enabled", "Disabled"}:
+            normalized_status = _normalize_variant_status(status)
+            if normalized_status is None:
                 raise InvalidStateError("Paris variant status is unsupported", details={"reason": "variant_status_invalid"})
-            copied["status"] = status
+            copied["status"] = normalized_status
         patch_variants.append(copied)
 
     title = product.get("name")
@@ -201,10 +222,19 @@ class ParisContentService:
         self._gate = write_gate
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
+    def _read_remote_content(self, account, listing):
+        try:
+            return self._gateway.paris_content_update_read(account, listing)
+        except Exception as exc:
+            mapped = _classified_read_error(exc)
+            if mapped is None:
+                raise
+            raise mapped from exc
+
     def read(self, ctx, account_key: str, listing_key: str) -> dict[str, Any]:
         context = _admin(ctx); account = self._account(context, account_key); listing = self._listing(context, account_key, listing_key)
         self._require_published_source(context, listing)
-        snapshot = self._gateway.paris_content_update_read(account, listing)
+        snapshot = self._read_remote_content(account, listing)
         binding_fp = self._assert_binding(listing, snapshot)
         _patch(snapshot, require_changes=False)
         raw = snapshot["product"]
@@ -227,7 +257,7 @@ class ParisContentService:
         self._require_published_source(context, listing)
         if listing.channel.value != "paris" or not isinstance(listing.external_listing_id, str):
             raise InvalidStateError("a mapped Paris listing is required", details={"reason": "listing_not_supported"})
-        snapshot = self._gateway.paris_content_update_read(account, listing)
+        snapshot = self._read_remote_content(account, listing)
         binding_fp = self._assert_binding(listing, snapshot)
         remote_fp, schema_fp = _digest(snapshot["product"]), _digest(snapshot["schema"])
         if remote_fp != expected_remote_fingerprint or schema_fp != expected_schema_fingerprint:
@@ -424,9 +454,18 @@ class ParisContentService:
 
     @classmethod
     def _read_variants(cls, variants, schema):
-        return [{"id": item.get("id"), "sku_seller": item.get("skuSeller"), "attributes": cls._read_attributes(item.get("attributes", []), schema),
-                 "medias": [{"position": media.get("position"), "src": media.get("src"), **({"name": media["name"]} if "name" in media else {})} for media in item.get("medias", [])]}
-                for item in variants]
+        output = []
+        for item in variants:
+            result = {"id": item.get("id"), "sku_seller": item.get("skuSeller"),
+                      "attributes": cls._read_attributes(item.get("attributes", []), schema),
+                      "medias": [{"position": media.get("position"), "src": media.get("src"),
+                                  **({"name": media["name"]} if "name" in media else {})}
+                                 for media in item.get("medias", [])]}
+            status = item.get("status")
+            if status is not None:
+                result["status"] = _normalize_variant_status(status)
+            output.append(result)
+        return output
 
 
 def _public_plan(plan):

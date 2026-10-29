@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from commerce_ops.application.channel.paris_content import _patch, _local_binding_fingerprint
-from commerce_ops.application.contracts.errors import InvalidArgumentError
+from commerce_ops.application.contracts.errors import InvalidArgumentError, InvalidStateError
 from commerce_ops.application.channel.paris_content import ParisContentService
 from commerce_ops.application.contracts import Capability, ExecutionContext, Source
 from commerce_ops.application.contracts.errors import NotFoundError, PermissionDeniedError
@@ -98,6 +98,25 @@ def test_read_projection_accepts_no_changes_and_empty_option_id_preserves_value(
     assert diff == []
 
 
+@pytest.mark.parametrize("remote, expected", [("ENABLED", "Enabled"), ("disabled", "Disabled"), ("Disabled", "Disabled")])
+def test_variant_status_is_case_normalized_in_full_patch_and_read_projection(remote, expected):
+    from commerce_ops.application.channel.paris_content import ParisContentService
+
+    current = snapshot(1)
+    current["product"]["variants"][0]["status"] = remote
+    document, _ = _patch(current, {"title": "Changed title"})
+    assert document["variants"][0]["status"] == expected
+    assert ParisContentService._read_variants(current["product"]["variants"], current["schema"]["variant"])[0]["status"] == expected
+
+
+def test_unknown_variant_status_still_blocks_full_patch():
+    current = snapshot(1)
+    current["product"]["variants"][0]["status"] = "SUSPENDED"
+    with pytest.raises(InvalidStateError) as error:
+        _patch(current, {"title": "Changed title"})
+    assert error.value.details["reason"] == "variant_status_invalid"
+
+
 def test_non_target_list_label_without_provable_option_identity_blocks_full_patch():
     current = snapshot(1)
     current["product"]["attributes"][1].pop("optionId")
@@ -170,6 +189,31 @@ def _admin_context(key=None):
     return ExecutionContext(actor="machine:synthetic-admin", source=Source.WEB,
                             capabilities=frozenset({Capability.READ, Capability.PRODUCT_WRITE, Capability.CHANNEL_PUBLISH, Capability.ADMIN}),
                             idempotency_key=key)
+
+
+@pytest.mark.parametrize("operation", ["read", "preview"])
+def test_classified_remote_read_failure_becomes_safe_application_error(tmp_path, operation):
+    class ClassifiedFailure(Exception):
+        channel_error = SimpleNamespace(kind=SimpleNamespace(value="listing"), code="content_attribute_pagination")
+
+    service, _legacy, gateway, _db = _integrated_service(tmp_path)
+    def fail_read(account, listing):
+        raise ClassifiedFailure("credential=do-not-leak")
+    gateway.paris_content_update_read = fail_read
+
+    with pytest.raises(InvalidStateError) as error:
+        if operation == "read":
+            service.read(_admin_context(), "acct", "listing-1")
+        else:
+            service.preview(_admin_context("preview-read-failure"), "acct", "listing-1",
+                expected_remote_fingerprint="a" * 64, expected_schema_fingerprint="b" * 64,
+                reason="test read failure", changes={"title": "Changed title"})
+
+    assert error.value.details == {
+        "reason": "channel_read_failed", "channel_kind": "listing",
+        "channel_code": "content_attribute_pagination",
+    }
+    assert "credential" not in str(error.value)
 
 
 def test_sqlite_read_preview_confirm_get_and_replay_are_one_patch(tmp_path):

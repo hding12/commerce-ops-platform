@@ -107,6 +107,7 @@ _SUPPORTED_SCHEMAS = frozenset({SCHEMA_PUBLISH, SCHEMA_PUBLISH_V2, SCHEMA_PUBLIC
 
 # 渠道状态/审核 token 集（与 parse 模块一致）。
 _APPROVAL_TOKENS = frozenset({"approved", "pending", "rejected"})
+_PARIS_CONTENT_STATUSES = {"enabled": "Enabled", "disabled": "Disabled"}
 
 # 固定语言中性文案（ChannelError.message 不回显渠道原文）。
 _MSG = {
@@ -1739,9 +1740,10 @@ class ParisV2Adapter:
             item = {"skuSeller": variant["skuSeller"], "attributes": copied_attrs, "medias": copied_medias}
             status = variant.get("status")
             if status is not None:
-                if status not in {"Enabled", "Disabled"}:
+                normalized_status = _PARIS_CONTENT_STATUSES.get(status.casefold()) if isinstance(status, str) else None
+                if normalized_status is None:
                     raise _raise_channel(kind=ChannelFailureKind.LISTING, message="Paris variant status is invalid", code="content_variant_status_invalid")
-                item["status"] = status
+                item["status"] = normalized_status
             patch_variants.append(item)
         return {"product": {"name": current["name"], "sellerSku": current["sellerSku"], "familyId": family_id,
                              "attributes": product_attrs, "category": category_id}, "variants": patch_variants}

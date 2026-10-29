@@ -118,6 +118,22 @@ def test_patch_http_400_is_definite_error_not_success_or_retry():
     assert len(client.patch_calls) == 1
 
 
+@pytest.mark.parametrize("status, expected", [("ENABLED", "Enabled"), ("disabled", "Disabled")])
+def test_full_patch_projection_normalizes_documented_variant_status_case(status, expected):
+    current = product()
+    current["variants"][0]["status"] = status
+    document = ParisV2Adapter._paris_content_patch_projection(current)
+    assert document["variants"][0]["status"] == expected
+
+
+def test_full_patch_projection_rejects_unknown_variant_status():
+    current = product()
+    current["variants"][0]["status"] = "SUSPENDED"
+    with pytest.raises(ParisChannelFailure) as error:
+        ParisV2Adapter._paris_content_patch_projection(current)
+    assert error.value.code == "content_variant_status_invalid"
+
+
 def test_attribute_options_continue_short_page_until_declared_total():
     class ShortPages(Public):
         def get_attribute_options(self, attribute_id, limit=100, offset=0):
