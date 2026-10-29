@@ -14,12 +14,12 @@ class Public:
     def __init__(self):
         self.option_calls = []
         self.patch_calls = []
-        self.option_rows = [{"id": f"option-{i}", "name": f"Option {i}"} for i in range(101)]
+        self.option_rows = [{"id": f"option-{i}", "name": f"Option {i}"} for i in range(1001)]
         self.patch_result = ApiResult(success=True, status_code=200, data={})
 
     def get_attribute_options(self, attribute_id, limit=100, offset=0):
         self.option_calls.append((attribute_id, limit, offset))
-        rows = self.option_rows[offset:offset + limit]
+        rows = self.option_rows[offset * limit:(offset + 1) * limit]
         return ApiResult(success=True, status_code=200,
                          data={"paging": {"total": len(self.option_rows), "limit": limit, "offset": offset}, "results": rows})
 
@@ -41,8 +41,8 @@ def test_attribute_options_read_all_pages_and_reject_incomplete_or_duplicate_pag
     client = Public()
     adapter = ParisV2Adapter(ParisSession(public=client))
     options = adapter._get_content_attribute_options("attribute-1")
-    assert len(options) == 101
-    assert client.option_calls == [("attribute-1", 100, 0), ("attribute-1", 100, 100)]
+    assert len(options) == 1001
+    assert client.option_calls == [("attribute-1", 1000, 0), ("attribute-1", 1000, 1)]
 
     class Truncated(Public):
         def get_attribute_options(self, attribute_id, limit=100, offset=0):
@@ -116,3 +116,17 @@ def test_patch_http_400_is_definite_error_not_success_or_retry():
         adapter.description_update_write(None, listing, document, fingerprint)
     assert error.value.code == "http_400"
     assert len(client.patch_calls) == 1
+
+
+def test_attribute_options_continue_short_page_until_declared_total():
+    class ShortPages(Public):
+        def get_attribute_options(self, attribute_id, limit=100, offset=0):
+            self.option_calls.append((attribute_id, limit, offset))
+            return ApiResult(success=True, status_code=200, data={
+                "paging": {"total": len(self.option_rows), "limit": limit, "offset": offset},
+                "results": self.option_rows[offset * 50:(offset + 1) * 50],
+            })
+    client = ShortPages()
+    result = ParisV2Adapter(ParisSession(public=client))._get_content_attribute_options("attribute-1")
+    assert len(result) == 1001
+    assert [call[2] for call in client.option_calls] == list(range(21))

@@ -1604,20 +1604,21 @@ class ParisV2Adapter:
         seen: set[str] = set()
         total: int | None = None
         offset = 0
+        page_size = 1000
         for _ in range(_MAX_SCHEMA_PAGES):
             result = self._call(
-                lambda offset=offset: self._public().get_attribute_options(attribute_id, limit=_SCHEMA_PAGE_SIZE, offset=offset),
-                method="GET", path=f"/v2/attributes-options/attribute/{attribute_id}?limit={_SCHEMA_PAGE_SIZE}&offset={offset}",
+                lambda offset=offset: self._public().get_attribute_options(attribute_id, limit=page_size, offset=offset),
+                method="GET", path=f"/v2/attributes-options/attribute/{attribute_id}?limit={page_size}&offset={offset}",
             )
             self._channel_failure(result, not_found_allowed=False)
             data = result.data
             paging = data.get("paging") if isinstance(data, dict) else None
             rows = data.get("results") if isinstance(data, dict) else None
-            if not isinstance(paging, dict) or not isinstance(rows, list) or len(rows) > _SCHEMA_PAGE_SIZE:
+            if not isinstance(paging, dict) or not isinstance(rows, list) or len(rows) > page_size:
                 self._raise_attribute_pagination()
             page_total, page_limit, page_offset = paging.get("total"), paging.get("limit"), paging.get("offset")
             if (isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0
-                    or isinstance(page_limit, bool) or page_limit != _SCHEMA_PAGE_SIZE
+                    or isinstance(page_limit, bool) or page_limit != page_size
                     or isinstance(page_offset, bool) or page_offset != offset
                     or (total is not None and total != page_total)):
                 self._raise_attribute_pagination()
@@ -1629,12 +1630,12 @@ class ParisV2Adapter:
                     self._raise_attribute_pagination()
                 seen.add(option_id)
                 options.append({"id": option_id, "label": name.strip()})
-            offset += len(rows)
-            if len(options) > _MAX_SCHEMA_ITEMS:
+            offset += 1
+            if len(options) > page_size * _MAX_SCHEMA_PAGES:
                 self._raise_attribute_pagination()
-            if offset == total:
+            if len(options) == total:
                 return options
-            if offset > total or not rows or len(rows) < _SCHEMA_PAGE_SIZE:
+            if len(options) > total or not rows:
                 self._raise_attribute_pagination()
         self._raise_attribute_pagination()
 
