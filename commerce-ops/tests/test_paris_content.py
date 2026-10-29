@@ -334,3 +334,33 @@ def test_wrong_account_is_rejected_before_remote_read_and_production_composition
     assert callable(composed._gateway.paris_content_update_read)
     assert callable(composed._gateway.description_update_write)
     assert callable(composed._gateway.paris_content_update_verify)
+
+@pytest.mark.parametrize('phase', ['after_write', 'reconcile'])
+def test_readback_failure_retains_safe_diagnostic_without_resending(tmp_path, phase):
+    service, _legacy, gateway, db = _integrated_service(tmp_path)
+    read = service.read(_admin_context(), 'acct', 'listing-1')
+    plan = service.preview(_admin_context('preview-diagnostic'), 'acct', 'listing-1',
+        expected_remote_fingerprint=read['remote_fingerprint'], expected_schema_fingerprint=read['schema_fingerprint'],
+        reason='Correction', changes={'title': 'New title'})
+    class ReadFailure(Exception):
+        reason = 'timeout'
+    def fail(*args):
+        raise ReadFailure('credential=must-not-leak')
+    if phase == 'after_write':
+        gateway.paris_content_update_verify = fail
+    else:
+        gateway.paris_content_update_verify = lambda *args: {'matches': False}
+    result = service.confirm(_admin_context('confirm-diagnostic'), 'acct', plan['plan_id'], expected_version=1)
+    if phase == 'reconcile':
+        gateway.paris_content_update_verify = fail
+        result = service.reconcile(_admin_context('reconcile-diagnostic'), 'acct', plan['plan_id'])
+    row = result['rows'][0]
+    assert row['status'] == 'UNKNOWN'
+    assert row['observed']['read_error']['code'] == 'timeout'
+    assert 'must-not-leak' not in str(row)
+    assert gateway.writes == 1
+    conn = db.connect()
+    try:
+        assert conn.execute('SELECT COUNT(*) FROM published_content_locks').fetchone()[0] == 1
+    finally:
+        conn.close()

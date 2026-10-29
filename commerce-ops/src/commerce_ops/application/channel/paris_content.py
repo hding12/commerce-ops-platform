@@ -344,8 +344,8 @@ class ParisContentService:
                 return _public_plan(self._plan(account_key, plan_id))
             try:
                 observed = self._gateway.paris_content_update_verify(account, listing, row["patch_document"], row["remote_snapshot"])
-            except Exception:
-                observed = None
+            except Exception as exc:
+                observed = _readback_failure(exc)
             matches = isinstance(observed, dict) and observed.get("matches") is True
             self._finish(context, plan_id, row, "SUCCEEDED" if matches else "UNKNOWN",
                          None if matches else "写后只读回读未确认完整内容。", observed, matches)
@@ -375,8 +375,8 @@ class ParisContentService:
                         continue
                     observed = self._gateway.paris_content_update_verify(account, listing, row["patch_document"], row["remote_snapshot"])
                     matches = isinstance(observed, dict) and observed.get("matches") is True
-                except Exception:
-                    observed, matches = None, False
+                except Exception as exc:
+                    observed, matches = _readback_failure(exc), False
                 self._finish(context, plan_id, row, "SUCCEEDED" if matches else "UNKNOWN",
                              None if matches else "只读对账仍未确认内容修改。", observed, matches, reconcile=True)
             return _public_plan(self._plan(account_key, plan_id))
@@ -497,6 +497,10 @@ def _reason(exc):
             value = getattr(item, "code", None) or getattr(item, "reason", None)
             if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value): return value
     return None
+
+
+def _readback_failure(exc):
+    return {"matches": False, "read_error": _safe_diagnostic(exc) or {"code": _reason(exc) or "read_failed"}}
 
 
 def _safe_diagnostic(exc):
