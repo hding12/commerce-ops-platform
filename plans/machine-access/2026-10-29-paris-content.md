@@ -55,3 +55,9 @@ STALE 表示商品、schema 或本地关联已变，应重新 read/preview；BLO
 ## 官方依据
 
 2026-10-29 阅读 [Cencosud OpenAPI 1.0.11](https://back-dev-portal.ecomm.cencosud.cl/documentations) 的 GET/PATCH `/v2/products/{id}`、商品/变体家族属性及选项分页正文。官方要求完整商品上下文更新，LIST 属性提交 option ID。未公开说明的幂等、错误无副作用和审核影响不做推断保证。具体依据和未决项见实施方案第一节。
+
+## 本机调用入口
+
+已配置专用 `~/.local/share/commerce-ops/machine-access/paris-content-ops`。先运行 `discover` 获取操作与参数；随后使用 `invoke channel.paris_content_read --params <JSON文件>`，预览/确认仍须按本文传入版本、指纹及幂等键。该入口使用独立新凭证和注册表，复用已有受限隧道，不扩展旧凭证。凭证有效期 7 天，到期须管理员显式轮换。部署及真实验收结论以对应证据文档为准。
+
+专用客户端读取超时为 180 秒、响应上限 16MiB（包含完整品牌枚举）；这些是客户端界限，不代表渠道 SLA。`channel.paris_content_reconcile` 的请求体须明确提供空对象 `{}`，并携带幂等键；它只读渠道并保存核对结果，不重发原 PATCH。
