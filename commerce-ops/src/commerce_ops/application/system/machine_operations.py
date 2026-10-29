@@ -364,6 +364,8 @@ MACHINE_OPERATIONS: tuple[MachineOperation, ...] = (
     _op("products.structure_create", "POST", "/products/{product_key}/structure", "product-structure:create", "product.structure.write", Capability.PRODUCT_WRITE,
         effect="business_write"),
     _op("products.source_description", "GET", "/products/{product_key}/source-description", "product-source-description:get", "product.source.read", Capability.READ),
+    _op("products.source_description_update", "POST", "/products/{product_key}/source-description", "product-source-description:update", "product.source.write", Capability.ADMIN, effect="business_write"),
+    _op("products.text_fields_update", "POST", "/products/{product_key}/text-fields", "product-text-fields:update", "product.text.write", Capability.ADMIN, effect="business_write"),
     _op("products.management_get", "GET", "/products/{product_key}/management", "product-management:get", "product.archive", Capability.READ),
     _op("products.management_archive", "POST", "/products/{product_key}/management", "product-management:update", "product.archive", Capability.PRODUCT_WRITE,
         actions=(BodyActionRule("action", ("archive",)),), effect="business_write"),

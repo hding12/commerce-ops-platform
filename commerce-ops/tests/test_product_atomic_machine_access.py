@@ -115,6 +115,7 @@ def test_new_product_operation_scopes_are_admin_only_and_old_grants_stay_narrow(
     new_scopes = {
         "intake.read", "intake.write", "product.structure.write", "product.media.write",
         "product.source.read", "product.archive", "inventory.cost.write", "product.facts.read",
+        "product.text.write", "product.source.write",
     }
     assert new_scopes <= MACHINE_SCOPES
     assert validate_scopes(new_scopes, Role.ADMIN) == new_scopes
@@ -144,6 +145,8 @@ def test_alias_registry_is_limited_to_manual_workflow_and_existing_product_handl
         ("POST", "/machine/v1/products/{product_key}/hero-versions/actions"): ("media.hero_actions", "product.media.write"),
         ("GET", "/machine/v1/products/{product_key}/structure/facts"): ("products.facts", "product.facts.read"),
         ("GET", "/machine/v1/products/{product_key}/source-description"): ("products.source_description", "product.source.read"),
+        ("POST", "/machine/v1/products/{product_key}/source-description"): ("products.source_description_update", "product.source.write"),
+        ("POST", "/machine/v1/products/{product_key}/text-fields"): ("products.text_fields_update", "product.text.write"),
         ("GET", "/machine/v1/products/{product_key}/management"): ("products.management_get", "product.archive"),
         ("POST", "/machine/v1/products/{product_key}/management"): ("products.management_archive", "product.archive"),
     }
@@ -151,8 +154,11 @@ def test_alias_registry_is_limited_to_manual_workflow_and_existing_product_handl
         operation = aliases[key]
         assert operation.name == name
         assert operation.required_scopes == {scope}
+        if scope in {"product.text.write", "product.source.write"}:
+            from commerce_ops.application.contracts import Capability
+            assert operation.required_capability is Capability.ADMIN
     assert get_machine_operation("POST", "/machine/v1/intake/sessions/{session_id}/ai-runs") is None
-    assert get_machine_operation("POST", "/machine/v1/products/{product_key}/source-description") is None
+    assert get_machine_operation("POST", "/machine/v1/products/{product_key}/source-description").name == "products.source_description_update"
     assert get_machine_operation("POST", "/machine/v1/products/{product_key}/structure/archive-variant") is None
 
 

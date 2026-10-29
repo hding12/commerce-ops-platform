@@ -167,6 +167,10 @@ from .api.source_description import (
     SourceDescriptionApiService,
     create_source_description_router,
 )
+from .api.product_text_fields import (
+    ProductTextFieldsApiService,
+    create_product_text_fields_router,
+)
 from .api.size_measurements import (
     SizeMeasurementsApiService,
     create_size_measurements_router,
@@ -433,6 +437,14 @@ def _validate_source_description_composition(service: SourceDescriptionApiServic
         )
 
 
+def _validate_product_text_fields_composition(service: ProductTextFieldsApiService | None) -> None:
+    if service is None:
+        return
+    if not isinstance(service, ProductTextFieldsApiService):
+        raise ConfigurationError("product_text_fields must satisfy ProductTextFieldsApiService",
+                                 details={"field": "product_text_fields", "reason": "dependency_invalid"})
+
+
 def _validate_size_measurements_composition(service: SizeMeasurementsApiService | None) -> None:
     if service is None:
         return
@@ -567,6 +579,7 @@ def create_app(
     product_catalog: CatalogQueryProtocol | None = None,
     product_structure: ProductStructureApiService | None = None,
     source_description: SourceDescriptionApiService | None = None,
+    product_text_fields: ProductTextFieldsApiService | None = None,
     size_measurements: SizeMeasurementsApiService | None = None,
     product_management: Any | None = None,
     intake_notes: Any | None = None,
@@ -702,6 +715,7 @@ def create_app(
     _validate_product_catalog_composition(product_catalog)
     _validate_product_structure_composition(product_structure)
     _validate_source_description_composition(source_description)
+    _validate_product_text_fields_composition(product_text_fields)
     _validate_size_measurements_composition(size_measurements)
     for service_name, service in (("product_management", product_management), ("intake_notes", intake_notes)):
         if service is not None and not all(callable(getattr(service, method, None)) for method in ("get", "update")):
@@ -750,6 +764,7 @@ def create_app(
     app.state.product_catalog = product_catalog
     app.state.product_structure = product_structure
     app.state.source_description = source_description
+    app.state.product_text_fields = product_text_fields
     app.state.size_measurements = size_measurements
     app.state.product_management = product_management
     app.state.intake_notes = intake_notes
@@ -764,6 +779,8 @@ def create_app(
         app.include_router(create_product_structure_router(product_structure))
     if source_description is not None:
         app.include_router(create_source_description_router(source_description))
+    if product_text_fields is not None:
+        app.include_router(create_product_text_fields_router(product_text_fields))
     if size_measurements is not None:
         app.include_router(create_size_measurements_router(size_measurements))
     if product_management is not None:

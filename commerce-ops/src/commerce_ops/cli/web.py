@@ -730,6 +730,11 @@ def serve(
         app_kwargs["product_structure"] = build_product_structure_service(
             runtime, intake_settings.product_types
         )
+        from commerce_ops.cli.text_fields_composition import build_product_text_field_service
+
+        app_kwargs["product_text_fields"] = build_product_text_field_service(
+            runtime, intake_settings.product_types
+        )
     app = app_factory(**app_kwargs)
     # 真实生产 Runtime 上装配图片命名建议；注入的非 Web 测试 runner 保持窄 seam。
     if is_production_runtime and isinstance(app, FastAPI) and intake_settings is not None:

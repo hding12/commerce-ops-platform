@@ -86,6 +86,19 @@ def _input_schema(operation: MachineOperation, route: Any) -> dict[str, Any] | N
             "action": {"type": "string", "const": "archive"},
             "change_reason": {"type": "string", "minLength": 1},
         }, "required": ["expected_revision_id", "action", "change_reason"]}
+    if operation.name == "products.source_description_update":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "expected_revision_id": {"type": "string", "minLength": 1},
+            "source_description": {"type": ["string", "null"]},
+            "change_reason": {"type": "string", "minLength": 1},
+        }, "required": ["expected_revision_id", "source_description", "change_reason"]}
+    if operation.name == "products.text_fields_update":
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "expected_revision_id": {"type": "string", "minLength": 1},
+            "field_key": {"type": "string", "minLength": 1},
+            "value": {"type": "string", "minLength": 1},
+            "change_reason": {"type": "string", "minLength": 1},
+        }, "required": ["expected_revision_id", "field_key", "value", "change_reason"]}
     if operation.name == "intake.review":
         string = {"type": "string"}
         action_specs = {

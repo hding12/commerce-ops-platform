@@ -426,6 +426,8 @@ class ProductStructureService:
                 "product_type_key": product.product_type_key,
                 "adapter_version": product.adapter_version,
                 "fields": field_values(product.fields),
+                "supplementary_facts": as_public(product.supplementary_facts),
+                "size_measurements": as_public(product.size_measurements),
             },
             "styles": [
                 {

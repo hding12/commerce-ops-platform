@@ -130,3 +130,9 @@ AI 默认最多等待 180 秒，其他操作默认 20 秒，可通过 `--timeout
 客户端更新：在已验收代码上用 `uv pip install --python <私有目录>/client-venv/bin/python --no-deps ./product-core/tool-src ./product-ingest ./mercado-ops/tool-src ./paris-ops/tool-src ./commerce-ops` 安装固定本地包；不使用开发 venv 或 editable 临时 worktree。
 
 执行前 discover，按返回 schema 组合原子能力；写后回读。错误区分凭证到期、scope 不足、维护只读、业务校验失败和 UNKNOWN。不得为消除错误自行扩大权限、重复提交或直接改库。共享凭证审计显示共同身份，任务应记录请求幂等键及操作结果以便追溯；暂未实现逐线程身份隔离。
+
+## 商品文本维护（2026-10-29 能力扩展）
+
+合同见 [商品文本维护](2026-10-29-product-text-write.md)。独立 `product-text-ops` 客户端使用新凭证 `product-text.token`，只授予 Admin 的 `product.facts.read`、`product.source.read`、`product.text.write`、`product.source.write`；原 `ops` / `product-ops` 凭证保持不变。安装及显式签发后，以 `~/.local/share/commerce-ops/machine-access/product-text-ops discover` 核对实际能力。
+
+先读取当前正式事实与来源描述；`products.text_fields_update` 只修改已存在且 Product Type 定义允许的 Product 层 TEXT 字段，`products.source_description_update` 单独修改内部多语来源。每次均携带当前 `expected_revision_id`、原因和唯一幂等键。连续修改需使用上一次成功返回的新 Revision；写后分别回读，两次操作不宣称整体原子性。超时先核对，不换 key 盲目重发。历史 Revision 和渠道内容不随此次修正改写。

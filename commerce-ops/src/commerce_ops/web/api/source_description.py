@@ -48,7 +48,7 @@ def create_source_description_router(service: SourceDescriptionApiService) -> AP
         public = result.to_public() if hasattr(result, "to_public") else result
         return {"data": public}
 
-    @router.post("")
+    @router.post("", name="product-source-description:update")
     async def update_source_description(
         product_key: str,
         request: Request,
