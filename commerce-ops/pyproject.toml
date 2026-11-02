@@ -49,7 +49,7 @@ dev = [
 [tool.setuptools.package-data]
 # S3-04A：Web 中文模板与静态 CSS 随包发布（wheel 安装后仍可用，不进锁文件）。
 # S3-04D3：Intake 前端 ES Module 同样随包发布（static/js/*.js）。
-"commerce_ops.web" = ["templates/*.html", "static/css/*.css", "static/js/*.js"]
+"commerce_ops.web" = ["templates/*.html", "static/css/*.css", "static/js/*.js", "static/frontend/manifest.json", "static/frontend/assets/**/*"]
 
 [project.scripts]
 # S7-01 A1：统一 commerce-ops CLI 骨架注册 console script。只注册根/帮助/版本与

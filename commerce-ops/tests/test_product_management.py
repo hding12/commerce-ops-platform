@@ -480,6 +480,9 @@ def test_resume_requires_full_product_type_validation(tmp_path, monkeypatch) -> 
     view = service.get(PRODUCT_KEY, _context("resume-read-stopped"))
     assert view.status == ProductStatus.STOPPED.value
     assert "resume" not in view.actions
+    assert view.blockers
+    assert all(item.get("field") and item.get("code") for item in view.blockers)
+    assert all(item.get("message") != "商品尚未通过启用校验" for item in view.blockers)
     with pytest.raises(InvalidStateError) as error:
         service.update(
             ProductManagementCommand(

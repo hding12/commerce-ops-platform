@@ -1,0 +1,49 @@
+.publish-target { display: grid; gap: 14px; min-width: 0; }
+.publish-target__heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.publish-target__heading h2 { margin: 0; font-size: 1.2rem; }
+.publish-target__eyebrow { margin: 0 0 4px; color: var(--primary); font-size: .85rem; font-weight: 700; }
+.publish-target__count { color: var(--muted); font-size: .9rem; white-space: nowrap; }
+.publish-target__intro, .publish-target__state, .publish-target__package-note,
+.publish-target__skus p, .publish-target__hero p, .publish-target__bundle p { margin: 0; color: var(--muted); }
+.publish-target__identity { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 16px; margin: 0; }
+.publish-target__identity > div { min-width: 0; padding-top: 7px; border-top: 1px solid var(--border); }
+.publish-target__identity dt { color: var(--muted); font-size: .82rem; }
+.publish-target__identity dd { margin: 3px 0 0; overflow-wrap: anywhere; font-weight: 600; }
+.publish-target__packaging, .publish-target__skus, .publish-target__hero, .publish-target__bundle {
+  display: grid; gap: 10px; min-width: 0; margin: 0; padding: 15px; border: 1px solid var(--border);
+  border-radius: var(--radius); background: #fbfaf7;
+}
+.publish-target__packaging legend, .publish-target__skus legend, .publish-target__hero legend { padding: 0 6px; font-weight: 700; }
+.publish-target__packaging label, .publish-target__hero label { font-weight: 600; }
+.publish-target__packaging select, .publish-target__hero select {
+  width: 100%; min-height: 42px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--ink); font: inherit;
+}
+.publish-target__package-note { font-size: .9rem; }
+.publish-target__skus ul, .publish-target__bundle ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.publish-target__skus li, .publish-target__bundle li {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
+  padding: 9px 3px; border-bottom: 1px solid var(--border);
+}
+.publish-target__skus li:last-child, .publish-target__bundle li:last-child { border-bottom: 0; }
+.publish-target__skus li label { display: inline-flex; align-items: center; gap: 9px; min-width: 0; }
+.publish-target__skus li strong, .publish-target__skus code, .publish-target__bundle li span { overflow-wrap: anywhere; }
+.publish-target__skus code, .publish-target__bundle code { font-size: .83rem; }
+.publish-target__bundle { border-left: 3px solid var(--primary); background: var(--surface); }
+.publish-target__bundle h3 { margin: 5px 0 2px; font-size: 1.02rem; }
+.publish-target__badge { display: inline-flex; padding: 3px 9px; border-radius: 999px; color: var(--primary); background: var(--primary-soft); font-size: .82rem; font-weight: 700; }
+.publish-target__sale-identity { padding-top: 8px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.publish-target__unknown-sku { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px; border: 1px solid #ead3aa; border-radius: var(--radius); color: var(--warn); background: var(--warn-bg); }
+.publish-target__unknown-sku span { overflow-wrap: anywhere; }
+.publish-target__warning, .publish-target__error, .publish-target__issues {
+  color: var(--warn); background: var(--warn-bg); border: 1px solid #ead3aa; border-radius: var(--radius);
+}
+.publish-target__warning { padding: 9px 11px; }
+.publish-target__error { margin: 0; padding: 12px 14px; color: var(--err); background: var(--err-bg); border-color: #ecc2c2; }
+.publish-target__issues { display: grid; gap: 6px; margin: 0; padding: 12px 14px 12px 32px; }
+.publish-target__ready { margin: 0; padding: 10px 12px; border-radius: var(--radius); color: var(--ok); background: var(--ok-bg); }
+.publish-target [disabled] { opacity: .72; }
+@media (max-width: 700px) {
+  .publish-target__identity { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .publish-target__unknown-sku { align-items: flex-start; flex-direction: column; }
+}

@@ -59,14 +59,29 @@ class Gate:
 
 
 class Suggest:
-    def __init__(self) -> None:
+    def __init__(self, *, rejected: bool = False) -> None:
         self.calls = 0
+        self.rejected = rejected
 
     def suggest(self, *_args: object, **_kwargs: object) -> OptionalAttributeSuggestion:
         self.calls += 1
+        rejected = ()
+        if self.rejected:
+            from commerce_ops.application.channel.attribute_advisory import parse_advisory_output
+            from commerce_ops.application.channel.adapter import CategoryAttribute
+            metadata = {}
+            output = {"schema_version": "attribute-advisory.v1", "product_attributes": [], "variant_attributes": [{
+                "variant_key": "STD", "attribute_id": "SIZE", "value": "XXXL", "evidence_ids": [],
+                "confidence": "medium", "state": "suggested", "blank_reason": ""}], "conflicts": []}
+            parsed = parse_advisory_output(output, product_attributes=[],
+                variant_attributes=[CategoryAttribute("SIZE", domain=("S", "M", "L"))],
+                variant_keys=["STD"], claims=[], lenient_value_validation=True, metadata_collector=metadata)
+            assert parsed[2] == {}
+            rejected = tuple((key, tuple((aid, item["value"], item["reason"]) for aid, item in values.items()))
+                for key, values in metadata["rejected_variant_suggestions"].items())
         return OptionalAttributeSuggestion(
             attributes=(("COLOR", "azul"),), hero_version_id="hero-v1",
-            source_revision_id="revision-v1",
+            source_revision_id="revision-v1", rejected_variant_suggestions=rejected,
         )
 
 
@@ -255,11 +270,15 @@ def test_sqlite_result_is_persisted_without_description(tmp_path) -> None:
     finally:
         conn.close()
     repo = SQLiteOptionalAttributeTaskRepository(database)
-    sugg, gate = Suggest(), Gate()
+    sugg, gate = Suggest(rejected=True), Gate()
     service = make_service(repo, sugg, gate, thread_factory=InlineThread)
     result = start(service)
     stored = repo.get(result.task.task_id)
     assert stored is not None and stored.status is OptionalAttributeTaskStatus.SUCCEEDED
+    persisted = json.loads(stored.result_json or "{}")
+    assert persisted["rejected_variant_suggestions"] == {"STD": {
+        "SIZE": {"value": "XXXL", "reason": "model_output_invalid"}}}
+    assert persisted["variant_attributes"] == {}
     conn = database.connect()
     try:
         raw = conn.execute("SELECT * FROM optional_attribute_tasks WHERE task_id=?", (stored.task_id,)).fetchone()

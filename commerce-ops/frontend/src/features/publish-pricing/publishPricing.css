@@ -1,0 +1,33 @@
+.publish-pricing { display: grid; gap: 1rem; color: var(--ink, #272824); }
+.publish-pricing-heading { display: flex; align-items: start; justify-content: space-between; gap: 1rem; }
+.publish-pricing-heading h3 { margin: .1rem 0 0; font-size: 1.15rem; }
+.publish-pricing-channel { border: 1px solid var(--line, #d9d9d2); border-radius: 999px; padding: .2rem .65rem; color: var(--muted, #66685f); font-size: .82rem; }
+.publish-pricing-note, .publish-pricing-muted { color: var(--muted, #66685f); font-size: .9rem; }
+.publish-pricing-modes, .publish-pricing-paris { display: grid; gap: .7rem; border: 1px solid var(--line, #d9d9d2); border-radius: .8rem; padding: 1rem; background: var(--surface, #fff); }
+.publish-pricing-modes legend { padding: 0 .25rem; font-weight: 650; }
+.publish-pricing-modes label, .publish-pricing-sites label, .publish-pricing-toggle { display: flex; align-items: center; gap: .55rem; }
+.publish-pricing-modes input, .publish-pricing-sites input, .publish-pricing-toggle input { accent-color: var(--accent, #087f72); }
+.publish-pricing-bulk { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; }
+.publish-pricing-bulk label, .publish-pricing-controls label { display: grid; gap: .35rem; min-width: 10rem; color: var(--muted, #66685f); font-size: .86rem; }
+.publish-pricing input:not([type="radio"]):not([type="checkbox"]), .publish-pricing select { min-height: 2.5rem; border: 1px solid var(--line, #d9d9d2); border-radius: .45rem; padding: .45rem .6rem; color: inherit; background: var(--surface, #fff); font: inherit; }
+.publish-pricing input[aria-invalid="true"] { border-color: var(--danger, #b54735); }
+.publish-pricing button { min-height: 2.4rem; border: 1px solid var(--line, #c9cbc2); border-radius: .45rem; padding: .35rem .7rem; background: var(--surface, #fff); color: inherit; font: inherit; cursor: pointer; }
+.publish-pricing button:disabled, .publish-pricing input:disabled, .publish-pricing select:disabled { cursor: not-allowed; opacity: .62; }
+.publish-pricing-bulk button { background: var(--accent, #087f72); border-color: var(--accent, #087f72); color: #fff; }
+.publish-pricing-table-wrap { overflow-x: auto; border: 1px solid var(--line, #d9d9d2); border-radius: .7rem; }
+.publish-pricing-table { width: 100%; min-width: 720px; border-collapse: collapse; }
+.publish-pricing-table th, .publish-pricing-table td { border-bottom: 1px solid var(--line, #e5e5de); padding: .7rem; text-align: left; vertical-align: top; }
+.publish-pricing-table thead th { color: var(--muted, #66685f); background: var(--surface-muted, #f5f5f1); font-size: .8rem; font-weight: 600; }
+.publish-pricing-table tbody th { min-width: 9rem; font-weight: 600; }
+.publish-pricing-table tbody th small { display: block; margin-top: .25rem; color: var(--muted, #66685f); font-weight: 400; overflow-wrap: anywhere; }
+.publish-pricing-cell-label { display: grid; gap: .3rem; min-width: 7rem; color: var(--muted, #66685f); font-size: .8rem; }
+.publish-pricing-alert { color: var(--danger, #a13e2c); font-size: .85rem; }
+.publish-pricing-paris h4, .publish-pricing-overrides h5 { margin: 0; }
+.publish-pricing-sites { display: flex; flex-wrap: wrap; gap: .6rem 1.4rem; padding: 0; margin: 0; list-style: none; }
+.publish-pricing-controls { display: flex; align-items: end; flex-wrap: wrap; gap: .8rem; }
+.publish-pricing-toggle { min-height: 2.5rem; color: var(--muted, #66685f); font-size: .86rem; }
+.publish-pricing-overrides { display: grid; gap: .65rem; }
+.publish-pricing-overrides fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .7rem; border: 1px solid var(--line, #d9d9d2); border-radius: .6rem; padding: .8rem; }
+.publish-pricing-overrides legend { padding: 0 .25rem; font-weight: 600; }
+.publish-pricing-overrides label { display: grid; gap: .3rem; overflow-wrap: anywhere; color: var(--muted, #66685f); font-size: .82rem; }
+@media (max-width: 640px) { .publish-pricing-heading { align-items: center; } .publish-pricing-bulk { align-items: stretch; flex-direction: column; } .publish-pricing-bulk label, .publish-pricing-controls label { min-width: 100%; } }

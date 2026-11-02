@@ -774,6 +774,31 @@ def test_variation_combos_empty_duplicate_or_invalid() -> None:
     assert reason_of(exc.value) == "combos_invalid_value"
 
 
+def test_variation_combos_reject_duplicate_full_combinations_but_allow_repeated_values() -> None:
+    plan = confirmed(make_plan("sku-red-s", "sku-red-m"))
+    distinct_combinations = {
+        "sku-red-s": combos_for(("COLOR", "Rojo"), ("SIZE", "S")),
+        "sku-red-m": combos_for(("COLOR", "Rojo"), ("SIZE", "M")),
+    }
+    payload = compose(plan, variation_combinations=distinct_combinations)
+    variations = doc_of(payload)["variations"]
+    assert isinstance(variations, list)
+    actual = [
+        {item["id"]: item["value_name"] for item in variation["attribute_combinations"]}
+        for variation in variations
+    ]
+    assert actual == [{"COLOR": "Rojo", "SIZE": "S"}, {"COLOR": "Rojo", "SIZE": "M"}]
+
+    duplicate_combinations = {
+        "sku-red-s": combos_for(("COLOR", "Rojo"), ("SIZE", "S")),
+        "sku-red-s-copy": combos_for(("COLOR", "rojo"), ("SIZE", "S")),
+    }
+    duplicate_plan = confirmed(make_plan("sku-red-s", "sku-red-s-copy"))
+    with pytest.raises(InvalidStateError) as exc:
+        compose(duplicate_plan, variation_combinations=duplicate_combinations)
+    assert reason_of(exc.value) == "variation_invalid"
+
+
 def test_variation_combos_must_not_collide_with_item_attributes() -> None:
     plan = confirmed(
         make_plan(

@@ -950,6 +950,7 @@ class OptionalAttributeSuggestion:
     unfilled_attributes: tuple[tuple[str, str], ...] = ()
     variant_attributes: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     unfilled_variant_attributes: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
+    rejected_variant_suggestions: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = ()
     review_required_attributes: tuple[str, ...] = ()
     review_required_variant_attributes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     prompt_revision: str = ""
@@ -969,6 +970,12 @@ class OptionalAttributeSuggestion:
             "hero_version_id": self.hero_version_id,
             "source_revision_id": self.source_revision_id,
         }
+        if self.rejected_variant_suggestions:
+            result["rejected_variant_suggestions"] = {
+                key: {attribute_id: {"value": value, "reason": reason}
+                      for attribute_id, value, reason in values}
+                for key, values in self.rejected_variant_suggestions
+            }
         if self.prompt_revision:
             result.update({
                 "review_required_attributes": list(self.review_required_attributes),
@@ -2593,6 +2600,12 @@ class ChannelOptionalAttributeService:
                                      for key in variant_keys if variants.get(key)),
             unfilled_variant_attributes=tuple((key, tuple(reasons.items()))
                                               for key, reasons in variant_blank.items() if reasons),
+            rejected_variant_suggestions=tuple(
+                (key, tuple((aid, row["value"], row["reason"])
+                            for aid, row in values.items() if aid not in variants.get(key, {})))
+                for key, values in review_metadata.get("rejected_variant_suggestions", {}).items()
+                if any(aid not in variants.get(key, {}) for aid in values)
+            ),
             review_required_attributes=tuple(
                 item.attribute_id for item in candidates
                 if item.attribute_id in review_metadata["product"]
@@ -2802,6 +2815,7 @@ class ChannelOptionalAttributeService:
             product_proposal, candidates, field="attributes")
         variant_pairs: list[tuple[str, tuple[tuple[str, str], ...]]] = []
         variant_unfilled: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+        rejected_variant_suggestions: list[tuple[str, tuple[tuple[str, str, str], ...]]] = []
         if variant_candidates and variant_keys:
             raw_variants = proposal.get("variant_attributes")
             if raw_variants is None:
@@ -2827,9 +2841,27 @@ class ChannelOptionalAttributeService:
                         variant_unfilled.append((key, tuple(
                             (item.attribute_id, "invalid_suggestion") for item in variant_candidates)))
                         continue
+                    safe_values = dict(raw_values)
+                    rejected = []
+                    for item in variant_candidates:
+                        raw = safe_values.get(item.attribute_id)
+                        if (isinstance(raw, str) and item.domain is not None and raw.strip()
+                                and not item.allow_custom_value and item.attribute_id != "COLOR"
+                                and raw.strip() not in item.domain):
+                            try:
+                                cleaned = _clean_value(raw)
+                            except InvalidArgumentError:
+                                continue
+                            rejected.append((item.attribute_id, cleaned, "model_output_invalid"))
+                            safe_values.pop(item.attribute_id, None)
+                    if rejected:
+                        rejected_variant_suggestions.append((key, tuple(rejected)))
                     valid, missing = ChannelOptionalAttributeService._extract_values(
-                        raw_values, variant_candidates, field="variant_attributes",
+                        safe_values, variant_candidates, field="variant_attributes",
                         allow_variant_color_free_text=True)
+                    if rejected:
+                        missing = [(aid, "invalid_suggestion") if aid in {row[0] for row in rejected}
+                                   else (aid, reason) for aid, reason in missing]
                     if valid:
                         variant_pairs.append((key, tuple(valid)))
                     if missing:
@@ -2846,6 +2878,7 @@ class ChannelOptionalAttributeService:
             unfilled_attributes=tuple(unfilled),
             variant_attributes=tuple(variant_pairs),
             unfilled_variant_attributes=tuple((key, tuple(values.items())) for key, values in merged_unfilled.items()),
+            rejected_variant_suggestions=tuple(rejected_variant_suggestions),
         )
 
     @staticmethod

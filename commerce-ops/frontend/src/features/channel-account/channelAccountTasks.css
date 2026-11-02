@@ -1,0 +1,7 @@
+.channel-account-tasks { display: grid; gap: 1rem; }
+.channel-account-tasks__toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .75rem; }
+.channel-account-tasks__toolbar [aria-pressed="true"] { font-weight: 700; outline: 2px solid currentColor; }
+.channel-account-tasks__list { list-style: none; padding: 0; display: grid; gap: .75rem; }
+.channel-account-tasks__list article { border: 1px solid var(--border, #ccd2d8); border-radius: .5rem; padding: 1rem; overflow-wrap: anywhere; }
+.channel-account-tasks details { margin-top: .75rem; }
+@media (max-width: 600px) { .channel-account-tasks__toolbar { align-items: stretch; flex-direction: column; } }

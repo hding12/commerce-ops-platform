@@ -520,7 +520,10 @@ class ProductManagementService:
                     raise InvalidStateError("definition unavailable", details={"reason": "product_type_definition_missing"})
                 candidate = product.transition_status(ProductStatus.ACTIVE)
                 result = ProductValidator().validate(candidate, definition, self._media_evidence(candidate))
-                resume_blockers = tuple({"code": issue.code, "message": "商品尚未通过启用校验"} for issue in result.issues)
+                resume_blockers = tuple(
+                    {"field": issue.field, "code": issue.code, "message": issue.message}
+                    for issue in result.issues
+                )
             except Exception:
                 resume_blockers = ({"code": "resume_validation_unavailable", "message": "无法确认商品满足启用要求"},)
         actions = {

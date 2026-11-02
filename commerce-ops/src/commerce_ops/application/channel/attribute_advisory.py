@@ -923,7 +923,12 @@ def parse_advisory_output(
         if domain is not None and value not in domain and (
                 paris_text_attribute_types or paris_color or not getattr(attr, "allow_custom_value", False)):
             if lenient_value_validation:
-                return None, "schema_mismatch"
+                if (scope == "variant" and metadata_collector is not None
+                        and len(raw_value) <= 2000
+                        and not any(ord(char) < 0x20 or ord(char) == 0x7f for char in raw_value)):
+                    metadata_collector.setdefault("rejected_variant_suggestions", {}).setdefault(
+                        variant_key, {})[aid] = {"value": raw_value, "reason": "model_output_invalid"}
+                return None, "model_output_invalid" if scope == "variant" else "schema_mismatch"
             raise _invalid("schema_mismatch")
         if value_type in {"boolean", "bool"} \
                 and value.casefold() not in {"sí", "si", "no", "true", "false"}:
@@ -985,6 +990,17 @@ def parse_advisory_output(
                 if not lenient_value_validation:
                     raise
                 variant_missing.setdefault(key, {})[attribute_id] = "model_output_invalid"
+                # Preserve only bounded, harmless domain text for review when evidence was rejected.
+                candidate = row.get("value")
+                domain = getattr(attr, "domain", None)
+                if (metadata_collector is not None and row.get("evidence_ids") == []
+                        and isinstance(candidate, str) and candidate.strip()
+                        and len(candidate) <= 2000
+                        and not any(ord(char) < 0x20 or ord(char) == 0x7f for char in candidate)
+                        and domain is not None and candidate.strip() not in domain
+                        and not getattr(attr, "allow_custom_value", False)):
+                    metadata_collector.setdefault("rejected_variant_suggestions", {}).setdefault(
+                        key, {})[attribute_id] = {"value": candidate, "reason": "model_output_invalid"}
                 continue
             if result is None:
                 variant_missing.setdefault(key, {})[attribute_id] = reason

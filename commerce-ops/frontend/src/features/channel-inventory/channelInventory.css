@@ -1,0 +1,18 @@
+.ci-page { max-width: 1080px; }
+.ci-section { margin: 18px 0; padding: 22px; }
+.ci-section h2 { margin: 0 0 14px; }
+.ci-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; }
+.ci-toolbar label { display: grid; gap: 6px; min-width: 220px; font-weight: 600; }
+.ci-toolbar select, .ci-toolbar input { min-height: 40px; padding: 8px 10px; }
+.ci-row { display: grid; grid-template-columns: 20px 1fr; gap: 12px; padding: 13px 4px; border-top: 1px solid var(--border, #d8dedc); cursor: pointer; }
+.ci-row span { display: grid; gap: 4px; }
+.ci-row small, .ci-muted { color: var(--muted, #58635f); }
+.ci-error { color: #a12f26; }
+.ci-preview { margin-top: 18px; padding: 16px; border-left: 4px solid #23735f; background: #f1f7f4; }
+.ci-preview h3 { margin-top: 0; }
+@media (max-width: 640px) { .ci-toolbar { align-items: stretch; flex-direction: column; } .ci-toolbar label { min-width: 0; } }
+
+.ci-filters { margin: 16px 0; }
+.ci-group { margin: 12px 0; border: 1px solid var(--border, #d8dedc); border-radius: 8px; padding: 10px; }
+.ci-group-toggle { width: 100%; text-align: left; padding: 10px; font-weight: 600; }
+.ci-row:has(input:disabled) { cursor: default; }

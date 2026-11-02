@@ -302,3 +302,31 @@ def test_prompts_request_full_targets_and_do_not_require_single_field_uniqueness
     assert "eligible_targets 内的多个目标重复引用同一 evidence_id" in CONTEXT_TEXT_PROMPT
     assert "每个目标的建议只选择一条证据路径" in CONTEXT_TEXT_PROMPT
     assert "context_evidence 或与目标完全匹配的 visual_evidence" in CONTEXT_TEXT_PROMPT
+
+
+def test_lenient_domain_rejection_preserves_only_safe_variant_review_text():
+    attr = CategoryAttribute("SIZE", value_type="string", allow_variations=True, domain=("S", "M", "L"))
+    data = payload(variants=[dict(variant_key="variant-red", attribute_id="SIZE",
+        value="XXXL", evidence_ids=["e-size"], confidence="medium", state="suggested", blank_reason="")])
+    metadata = {}
+    parsed = parse_advisory_output(data, product_attributes=[], variant_attributes=[attr],
+        variant_keys=["variant-red"], claims=[claim("e-size", "XXXL", key="variant-red", attribute="SIZE")],
+        lenient_value_validation=True, metadata_collector=metadata)
+    assert parsed[2] == {}
+    assert parsed[3] == {"variant-red": {"SIZE": "model_output_invalid"}}
+    assert metadata["rejected_variant_suggestions"] == {"variant-red": {
+        "SIZE": {"value": "XXXL", "reason": "model_output_invalid"}}}
+
+
+@pytest.mark.parametrize("candidate,safe", [("XXXL", True), ("X" * 2001, False), ("XXX\nL", False), ("XXX\x00L", False)])
+def test_no_evidence_domain_candidate_is_review_only(candidate, safe):
+    attr = CategoryAttribute("SIZE", value_type="string", allow_variations=True, domain=("S", "M", "L"))
+    data = payload(variants=[dict(variant_key="STD", attribute_id="SIZE", value=candidate,
+        evidence_ids=[], confidence="medium", state="suggested", blank_reason="")])
+    metadata = {}
+    parsed = parse_advisory_output(data, product_attributes=[], variant_attributes=[attr],
+        variant_keys=["STD"], claims=[], lenient_value_validation=True, metadata_collector=metadata)
+    assert parsed[2] == {}
+    assert parsed[3] == {"STD": {"SIZE": "model_output_invalid"}}
+    assert metadata.get("rejected_variant_suggestions", {}) == ({"STD": {"SIZE": {
+        "value": "XXXL", "reason": "model_output_invalid"}}} if safe else {})

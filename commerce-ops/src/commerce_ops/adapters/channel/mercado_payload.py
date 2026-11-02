@@ -80,6 +80,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -285,6 +286,20 @@ def _normalize_variation_combinations(
             "combos_dimension_mismatch",
             "all members of a variation listing must share the same combination dimensions",
         )
+    combination_owners: dict[tuple[tuple[str, str], ...], str] = {}
+    for sku, values in result.items():
+        signature = tuple(
+            (item.attribute_id, " ".join(unicodedata.normalize("NFKC", item.value_name).split()).casefold())
+            for item in values
+        )
+        previous = combination_owners.get(signature)
+        if previous:
+            raise _invalid_state(
+                "variations",
+                "variation_invalid",
+                "variation attribute combinations must be unique across plan members",
+            )
+        combination_owners[signature] = sku
     return result
 
 

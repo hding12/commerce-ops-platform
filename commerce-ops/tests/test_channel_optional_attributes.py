@@ -320,6 +320,16 @@ def _reason(exc: pytest.ExceptionInfo[Exception], reason: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_rejected_variant_suggestion_is_serialized_separately():
+    result = OptionalAttributeSuggestion(
+        attributes=(), hero_version_id="hero", source_revision_id="rev",
+        rejected_variant_suggestions=(("variant-red", (("SIZE", "XXXL", "model_output_invalid"),)),),
+    ).to_public()
+    assert result["rejected_variant_suggestions"] == {"variant-red": {
+        "SIZE": {"value": "XXXL", "reason": "model_output_invalid"}}}
+    assert result["variant_attributes"] == {}
+
+
 def test_success_returns_whitelisted_attributes_in_schema_order() -> None:
     harness = Harness(raw_text=json.dumps({_FIT: "Regular", _MATERIAL: "Algodón"}))
     result = harness.suggest(
