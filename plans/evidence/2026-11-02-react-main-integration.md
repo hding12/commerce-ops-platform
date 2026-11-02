@@ -25,3 +25,13 @@
 ## 后续边界
 
 本次交付是统一开发基线，不是 React 与旧版全功能等价证明。生产切换仍需补齐或明确分批范围、核对未迁移入口、准备兼容发布包与回滚演练；现有历史验收证据按具体源码/夹具范围复用，不能机械累加计数。
+
+## 部署预检发现的线上热修复补回
+
+用户随后授权尝试部署。只读核对线上应用源码，发现 2026-10-21 类目输入边界热修复尚在 `react-migration-design` 未提交工作树，未进入合并提交。已核实 Python 与旧版 `channel.js` 文件 SHA-256 分别为 `4eaa556085f412095a9aabca2c950d86635ec0f825ee9fcba6e4f48875939419`、`28fc46aed52386a4cd1c6ec088d59d1461937720505cc5703acb3029ddfebde8`，与实际安装文件一致；原工作树保持不变。
+
+本轮补回这两个源码文件的增量及两份直接测试，保留 2,000 字正式事实限制、1 MiB 总上下文限制、不发送内部原始描述、错误时终止后续批次及安全提示。修正旧恢复测试缺失的既有品牌预填/重绘依赖桩，不改变业务行为。
+
+- 显式临时数据与 secrets 根沿用上文；`uv run --project commerce-ops pytest -q commerce-ops/tests/test_channel_category_recommendation.py`：35 passed，退出0。
+- `node --test commerce-ops/tests/js/channel_publish_loading.test.mjs`：24 passed，退出0。首次执行暴露旧测试缺少品牌预填依赖，补齐测试桩后通过。
+- 两份生产源码补回后与已安装版本逐字节一致。未修改真实业务数据、凭证或渠道；旧版入口继续保留。

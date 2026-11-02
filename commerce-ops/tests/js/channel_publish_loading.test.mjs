@@ -299,6 +299,43 @@ test("authentication, CSRF, and network failures stop later batches and list une
   }
 });
 
+test("invalid product facts stop recommendation batches and show a safe actionable message", async () => {
+  for (const details of [
+    { field: "description", limit: 2_000, actual_length: 2_321,
+      expected: /商品资料无法用于推荐：字段“description”超过支持长度（上限 2,000 字符）；请联系管理员处理/ },
+    { field: "description",
+      expected: /商品资料无法用于推荐：字段“description”结构或内容不符合支持范围；请联系管理员处理/ },
+    { expected: /商品资料无法用于推荐：商品事实结构或总上下文超出支持范围；请联系管理员处理/ },
+    { field: "secret.text", limit: 2_000,
+      expected: /商品资料无法用于推荐：商品事实结构或总上下文超出支持范围；请联系管理员处理/ },
+  ]) {
+    const state = {
+      categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
+      targetAccountKey: "account-a", targetProductKey: "product-a", targetRevision: "rev-a", planView: null,
+    };
+    let calls = 0;
+    const fields = {
+      "category-search-input": { value: "polera mujer sin mangas" },
+      "category-recommendation-terms": { value: Array.from({ length: 12 }, (_, index) => `term-${index}`).join("\n") },
+    };
+    const flow = buildRecommendationRequestFlow({ state, apiFetch: async () => {
+      calls += 1;
+      throw Object.assign(new Error("PRIVATE FACT TEXT MUST NOT APPEAR"), {
+        code: "invalid_state", reason: "input_context_invalid", ...details,
+      });
+    } });
+
+    await flow.run();
+
+    assert.equal(calls, 1, "invalid product facts must stop later keyword batches");
+    assert.equal(flow.painted.length, 0, "invalid input must not paint partial official results or a category suggestion");
+    assert.match(flow.fields["category-recommendation-status"].textContent, details.expected);
+    assert.doesNotMatch(flow.fields["category-recommendation-status"].textContent, /PRIVATE FACT TEXT/);
+    assert.equal(flow.fields["category-recommendation-terms"].value, Array.from({ length: 12 }, (_, index) => `term-${index}`).join("\n"));
+    assert.equal(flow.fields["category-search-input"].value, "polera mujer sin mangas");
+  }
+});
+
 test("revision drift stops recommendation batches and exposes the explicit recovery action", async () => {
   const state = {
     categorySearchBusy: false, categoryRecommendationBusy: false, categorySearchTermSuggestionBusy: false,
@@ -586,15 +623,16 @@ test("local publish recovery reapplies Paris measurement text after restoring sa
   const start = source.indexOf("  async function restorePublishRecoverySettled() {");
   const end = source.indexOf("\n  async function recoverRevisionDrift()", start);
   assert.ok(start >= 0 && end > start, "could not locate settled local recovery wrapper");
-  let applied = 0, notice = "";
+  let applied = 0, brandPrefilled = 0, notice = "";
   const restore = new Function("restorePublishRecovery", "applyParisMeasurementDescription", "isParisTarget",
-    "state", "setNotice", `let recoveryRestoreSettled = false; ${source.slice(start, end)}; return {
+    "state", "setNotice", "prefillParisBrand", "paintCategoryAttributes", "$", `let recoveryRestoreSettled = false; ${source.slice(start, end)}; return {
       restore: restorePublishRecoverySettled, get settled() { return recoveryRestoreSettled; },
     };`)(async () => true, () => { applied++; }, () => true,
-      { parisMeasurementsStatus: "error", parisMeasurementsError: "synthetic failure" }, (message) => { notice = message; });
+      { parisMeasurementsStatus: "error", parisMeasurementsError: "synthetic failure" }, (message) => { notice = message; }, () => { brandPrefilled++; }, () => {}, () => null);
   assert.equal(await restore.restore(), true);
   assert.equal(restore.settled, true);
   assert.equal(applied, 1);
+  assert.equal(brandPrefilled, 1);
   assert.match(notice, /尺码测量读取失败/);
 });
 

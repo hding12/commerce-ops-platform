@@ -518,6 +518,64 @@ def test_non_finite_numeric_facts_are_rejected_before_ai():
     assert not ai.calls
 
 
+def test_legal_long_formal_fact_is_projected_but_private_source_text_is_excluded():
+    context = _Inputs().context
+    long_description = ("Descripción formal de producto " * 100)[:2_000]
+    assert len(long_description) == 2_000
+    context["product"]["facts"].extend([
+        {"field": "description", "value": long_description},
+    ])
+    ai = _Ai()
+    _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+        _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+        source_revision_id="rev-1", search_term="camisa",
+    )
+    sent = ai.calls[0][0].context
+    facts = sent["product"]["facts"]
+    assert {"field": "description", "value": long_description} in facts
+    serialized = json.dumps(sent, ensure_ascii=False)
+    assert "MATERIAL SENSIBLE RAW DESCRIPTION" not in serialized
+
+
+def test_formal_fact_above_workspace_contract_is_rejected_without_echoing_value():
+    context = _Inputs().context
+    context["product"]["facts"].append({"field": "description", "value": "PRIVATE_TOO_LONG_FACT" + "x" * 2_000})
+    ai = _Ai()
+    with pytest.raises(InvalidStateError) as exc:
+        _service(ai=ai, inputs=_Inputs(context=context)).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_term="camisa",
+        )
+    assert exc.value.details == {
+        "field": "description", "limit": 2_000,
+        "actual_length": 2_021, "reason": "input_context_invalid",
+    }
+    assert "PRIVATE_TOO_LONG_FACT" not in str(exc.value)
+    assert not ai.calls
+
+
+def test_aggregate_context_over_bound_fails_closed_without_echoing_formal_facts():
+    results_by_term = {}
+    for term_index in range(12):
+        candidates = []
+        for candidate_index in range(8):
+            category_id = f"CAT-{term_index}-{candidate_index}"
+            path = tuple((f"NODE-{depth}", "ñ" * 500) for depth in range(31)) + ((category_id, "ñ" * 500),)
+            candidates.append(_candidate(category_id, "ñ" * 500, path))
+        term = f"term-{term_index}"
+        results_by_term[term] = CategorySearchResult(term, tuple(candidates))
+    catalog = _Catalog(results_by_term=results_by_term)
+    ai = _Ai()
+    with pytest.raises(InvalidStateError) as exc:
+        _service(ai=ai, catalog=catalog).recommend(
+            _account(), _context(Capability.READ, Capability.AI_INVOKE), product_key="p1",
+            source_revision_id="rev-1", search_terms=[f"term-{index}" for index in range(12)],
+        )
+    assert exc.value.details == {"reason": "input_context_invalid"}
+    assert "ñ" not in str(exc.value)
+    assert not ai.calls
+
+
 def test_variant_projection_deduplicates_and_has_count_and_text_bounds():
     context = _Inputs().context
     context["variants"] = [

@@ -1522,6 +1522,7 @@ function categoryRecommendationRequestMustStop(error) {
   const signals = [error?.code, error?.reason].filter((value) => typeof value === "string")
     .map((value) => value.toLocaleLowerCase());
   if (signals.some((value) => ["unauthorized", "forbidden", "csrf_refreshed", "csrf_refresh_failed",
+    "input_context_invalid",
     "network_error", "revision_drift", "http_401", "http_403", "http_502", "http_503", "http_504"].includes(value)
     || /^http_(401|403|502|503|504)$/.test(value) || value.startsWith("csrf_"))) return true;
   const message = typeof error?.message === "string" ? error.message : "";
@@ -1530,6 +1531,18 @@ function categoryRecommendationRequestMustStop(error) {
 
 function categoryRecommendationSafeApiMessage(error) {
   if (error?.reason === "revision_drift") return "商品资料已更新，需先重新读取最新资料。";
+  if (error?.reason === "input_context_invalid") {
+    const field = typeof error?.field === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(error.field)
+      ? error.field : "";
+    const limit = Number.isSafeInteger(error?.limit) && error.limit > 0 && error.limit <= 20_000
+      ? error.limit.toLocaleString("en-US") : "";
+    if (field && limit) {
+      return `商品资料无法用于推荐：字段“${field}”超过支持长度（上限 ${limit} 字符）；请联系管理员处理。`;
+    }
+    return field
+      ? `商品资料无法用于推荐：字段“${field}”结构或内容不符合支持范围；请联系管理员处理。`
+      : "商品资料无法用于推荐：商品事实结构或总上下文超出支持范围；请联系管理员处理。";
+  }
   if (typeof error?.code !== "string" && typeof error?.reason !== "string"
       && !categoryRecommendationRequestMustStop(error)) return "";
   const message = typeof error?.message === "string" ? error.message.trim() : "";
@@ -3747,6 +3760,10 @@ async function apiFetch(path, { method = "GET", body, idempotency } = {}) {
     const field = payload && payload.error && payload.error.details
       ? payload.error.details.field : null;
     if (typeof field === "string" && field) err.field = field;
+    const details = payload && payload.error ? payload.error.details : null;
+    if (details && Number.isSafeInteger(details.limit) && details.limit > 0 && details.limit <= 20_000) {
+      err.limit = details.limit;
+    }
     throw err;
   }
   return payload;
@@ -11611,6 +11628,20 @@ async function initPlanPage() {
           status.append(button("更新资料并继续推荐", "button-ghost",
             async () => { if (await recoverRevisionDrift()) void requestCategoryRecommendation(); }));
         }
+        const panel = $("category-adjustment-panel");
+        if (panel) panel.open = true;
+        return;
+      }
+      const invalidInput = batchResults.find((row) => row.status === "failed" && row.stop
+        && row.errorReason === "input_context_invalid");
+      if (invalidInput) {
+        state.categoryRecommendationId = "";
+        state.categoryRecommendationConfirmedId = "";
+        for (const id of ["category-recommendation-result", "category-recommendation-search-results"]) {
+          const node = $(id);
+          if (node) { node.hidden = true; clearNode(node); }
+        }
+        if (status) { status.hidden = false; status.textContent = invalidInput.errorMessage; }
         const panel = $("category-adjustment-panel");
         if (panel) panel.open = true;
         return;

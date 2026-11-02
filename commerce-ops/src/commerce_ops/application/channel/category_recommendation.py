@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -37,7 +38,11 @@ MAX_REASON = 500
 MAX_UNCERTAINTIES = 8
 MAX_UNCERTAINTY = 200
 MAX_PRODUCT_FACTS = 40
-MAX_FACT_TEXT = 500
+# Keep the existing local product-name bound. Formal product facts match the
+# read-only MediaWorkspace projection contract; aggregate bytes cap model input.
+MAX_PRODUCT_NAME_TEXT = 500
+MAX_FACT_TEXT = 2_000
+MAX_CONTEXT_BYTES = 1024 * 1024
 MAX_VARIANTS = 256
 MAX_VARIANT_TEXT = 160
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -135,8 +140,11 @@ def _safe_product_context(raw: Mapping[str, Any]) -> dict[str, Any]:
     clean_product: dict[str, Any] = {}
     name = product.get("product_name")
     if isinstance(name, str) and name.strip():
-        if len(name) > MAX_FACT_TEXT:
-            raise InvalidStateError("the product facts projection exceeds its text bound", details={"reason": "input_context_invalid"})
+        if len(name) > MAX_PRODUCT_NAME_TEXT:
+            raise InvalidStateError("the product facts projection exceeds its text bound", details={
+                "field": "product_name", "limit": MAX_PRODUCT_NAME_TEXT,
+                "actual_length": len(name), "reason": "input_context_invalid",
+            })
         clean_product["name"] = name
     product_type = product.get("product_type_key")
     if isinstance(product_type, str) and product_type:
@@ -158,7 +166,10 @@ def _safe_product_context(raw: Mapping[str, Any]) -> dict[str, Any]:
         value = fact["value"]
         if isinstance(value, str):
             if len(value) > MAX_FACT_TEXT:
-                raise InvalidStateError("the product facts projection exceeds its text bound", details={"reason": "input_context_invalid"})
+                raise InvalidStateError("the product facts projection exceeds its text bound", details={
+                    "field": field, "limit": MAX_FACT_TEXT,
+                    "actual_length": len(value), "reason": "input_context_invalid",
+                })
         elif isinstance(value, bool) or value is None:
             pass
         elif isinstance(value, int):
@@ -213,7 +224,19 @@ def _safe_product_context(raw: Mapping[str, Any]) -> dict[str, Any]:
                 )) if isinstance(rem_dims, Mapping) else ()
                 if (rem_style, rem_projected) not in seen_variants:
                     raise InvalidStateError("the product facts projection exceeds its variant bound", details={"reason": "input_context_invalid"})
-    return {"product": clean_product, "variants": clean_variants}
+    projection = {"product": clean_product, "variants": clean_variants}
+    _ensure_context_bound(projection)
+    return projection
+
+
+def _ensure_context_bound(context: Mapping[str, Any]) -> None:
+    """Reject oversized serialized model context without truncating formal facts."""
+    try:
+        encoded_size = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (TypeError, ValueError, UnicodeError):
+        raise InvalidStateError("the category recommendation context is invalid", details={"reason": "input_context_invalid"}) from None
+    if encoded_size > MAX_CONTEXT_BYTES:
+        raise InvalidStateError("the category recommendation context exceeds its bound", details={"reason": "input_context_invalid"})
 
 
 def _candidate_public(candidate: CategoryCandidate) -> dict[str, Any]:
@@ -425,6 +448,7 @@ class ChannelCategoryRecommendationService:
             ], "source_search_terms": merged[item.category_id]["source_search_terms"]}
             for item in verified_candidates
         ]
+        _ensure_context_bound(context_projection)
         schema = copy.deepcopy(CATEGORY_RECOMMENDATION_SCHEMA)
         schema["properties"]["recommended_category_id"]["enum"] = ["", *(item.category_id for item in verified_candidates)]
         try:
@@ -746,6 +770,7 @@ class ChannelCategoryRecommendationService:
             return None, None
         context_projection = _safe_product_context(snapshot.context)
         context_projection["verified_paris_categories"] = list(candidates)
+        _ensure_context_bound(context_projection)
         schema = copy.deepcopy(CATEGORY_RECOMMENDATION_SCHEMA)
         schema["properties"]["recommended_category_id"]["enum"] = [
             "", *(item["category_id"] for item in candidates)
@@ -832,6 +857,7 @@ class ChannelCategoryRecommendationService:
                 "attempted_families": list(prior_attempt),
                 "outcome": "此前尝试的family已读取官方可发布leaf，但没有leaf得到可靠推荐。",
             }
+        _ensure_context_bound(context_projection)
         schema = copy.deepcopy(_PARIS_FAMILY_SELECTION_SCHEMA)
         schema["properties"]["family_ids"]["items"]["enum"] = [
             item["family_id"] for item in official_families
