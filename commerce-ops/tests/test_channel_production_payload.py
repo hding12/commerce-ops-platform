@@ -34,6 +34,7 @@ import pytest
 
 import commerce_ops.application.channel as ch
 from commerce_ops.application.channel.fixed_bundle import BundleComponent
+from commerce_ops.application.channel.plans import ParisClassification, ParisPricing
 from commerce_ops.application.channel.media_preparation import ChannelMediaPreparationStatus
 from commerce_ops.adapters.channel import (
     MediaPreparationInspector,
@@ -137,6 +138,9 @@ def make_paris_plan(
     member_skus = skus or ("sku-a", "sku-b")
     content = ch.ListingContent(
         category_id=FAMILY_ID,
+        paris_classification=ParisClassification(FAMILY_ID, "leaf-synthetic-001"),
+        paris_pricing=ParisPricing("store-synthetic", "type-base"),
+        paris_description_attribute_id="attr-description",
         title="Chal de Prueba Sintetico",
         description="Producto de prueba sintetico para fixtures del composer.",
         attributes={"attr-a": "Marca de Prueba", "attr-b": "Algodon"},
@@ -485,6 +489,9 @@ def test_paris_payload_never_injects_or_leaks_model_mode() -> None:
     """Paris 保持官方字段：不注入 MODEL，也不泄漏内部 MODEL_MODE。"""
     content = ch.ListingContent(
         category_id=FAMILY_ID,
+        paris_classification=ParisClassification(FAMILY_ID, "leaf-synthetic-001"),
+        paris_pricing=ParisPricing("store-synthetic", "type-base"),
+        paris_description_attribute_id="attr-description",
         title="Chal de Prueba Sintetico",
         description="Producto de prueba sintetico para fixtures del composer.",
         attributes={"attr-a": "Marca de Prueba", "attr-b": "Algodon",
@@ -500,6 +507,7 @@ def test_paris_payload_never_injects_or_leaks_model_mode() -> None:
     assert attrs == [
         {"id": "attr-a", "value": "Marca de Prueba"},
         {"id": "attr-b", "value": "Algodon"},
+        {"id": "attr-description", "value": content.description},
     ]
     assert all(entry["id"] not in ("MODEL", "MODEL_MODE") for entry in attrs)
 
@@ -520,9 +528,9 @@ def test_paris_per_sku_outputs_scoped_documents_in_members_order() -> None:
     # 每份 = 单 member 建品文档：variants/prices 只含该 member，medias 用 READY URL。
     doc_a = by_sku["sku-a"]
     assert isinstance(doc_a, Mapping)
-    assert [v["sellerSku"] for v in doc_a["variants"]] == ["sku-a"]
+    assert [v["skuSeller"] for v in doc_a["variants"]] == ["sku-a"]
     assert as_json(doc_a["prices"]) == [
-        {"value": 19990, "type": "base", "storePrice": ""}
+        {"value": 19990, "type": "type-base", "storePrice": "store-synthetic"}
     ]
     assert doc_a["variants"][0]["medias"][0]["src"].startswith("https://cdn.example.test/")
 

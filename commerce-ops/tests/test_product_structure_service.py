@@ -164,8 +164,10 @@ def test_api_permissions_gate_and_safe_validation(tmp_path,monkeypatch):
         assert facts['product']['fields'] == {key: as_public(value) for key, value in product.fields.items()}
         assert set(facts['product']) == {
             'product_id', 'product_key', 'name', 'status', 'product_type_key',
-            'adapter_version', 'fields',
+            'adapter_version', 'fields', 'supplementary_facts', 'size_measurements',
         }
+        assert facts['product']['supplementary_facts'] == []
+        assert facts['product']['size_measurements'] == []
         assert facts['styles']
         for style in facts['styles']:
             assert {'style_id', 'style_key', 'name', 'status', 'fields', 'variants'} == set(style)
@@ -177,7 +179,7 @@ def test_api_permissions_gate_and_safe_validation(tmp_path,monkeypatch):
                 domain_variant = next(item for item in domain_style.variants if item.variant_id == variant['variant_id'])
                 assert variant['fields'] == {key: as_public(value) for key, value in domain_variant.fields.items()}
         assert 'source_description' not in response.text
-        assert 'supplementary_facts' not in response.text
+        assert 'supplementary_facts' in response.text
         assert '/private/' not in response.text
         assert client.post(url,json=body,headers=headers('alice')).status_code==403
         assert client.post(url,content='{',headers=headers('bob')).status_code==400

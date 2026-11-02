@@ -9,9 +9,10 @@ from commerce_ops.application.channel.media_preparation import UploadStatus
 def test_upgrade_preserves_failed_upload_and_is_idempotent(tmp_path,monkeypatch):
     db=SQLiteDatabase(str(tmp_path/'upgrade.sqlite3'))
     full=migrations.MIGRATIONS
-    assert full[-2].version==47
+    retry_index = next(i for i, migration in enumerate(full) if migration.version == 47)
+    assert full[retry_index].version == 47
     with monkeypatch.context() as patch:
-        patch.setattr(migrations,'MIGRATIONS',full[:-2])
+        patch.setattr(migrations,'MIGRATIONS',full[:retry_index])
         db.migrate()
     assert db.schema_version()==46
     conn=db.connect()
@@ -21,9 +22,13 @@ def test_upgrade_preserves_failed_upload_and_is_idempotent(tmp_path,monkeypatch)
         before=tuple(conn.execute('SELECT * FROM channel_media_uploads').fetchone())
     finally:conn.close()
     with monkeypatch.context() as patch:
-        patch.setattr(migrations,'MIGRATIONS',full[:-1])
+        patch.setattr(migrations,'MIGRATIONS',full[:retry_index + 1])
         assert db.migrate()==(47,)
-    assert db.migrate()==(48,)
+    attr_index = next(i for i, migration in enumerate(full) if migration.version == 48)
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations,'MIGRATIONS',full[:attr_index + 1])
+        assert db.migrate()==(48,)
+    assert db.migrate()==tuple(m.version for m in full if m.version > 48)
     assert db.migrate()==()
     conn=db.connect()
     try:

@@ -939,8 +939,9 @@ def test_schema_39_preserves_occupancy_and_reallocation_history_and_triggers(tmp
 
 def test_schema_41_preserves_fixed_bundle_occupancy_and_allows_zero_units(tmp_path, monkeypatch) -> None:
     registry = migrations_module.get_migrations()
-    assert registry[-1].version == 41
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry[:40])
+    migration_41_index = next(i for i, migration in enumerate(registry) if migration.version == 41)
+    assert registry[migration_41_index].version == 41
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry[:migration_41_index])
     database, _store, worker, _adapter = _queued_bundle_worker(tmp_path, schema_versions=40)
     assert worker.run_once() is True
     conn = database.connect()
@@ -953,7 +954,8 @@ def test_schema_41_preserves_fixed_bundle_occupancy_and_allows_zero_units(tmp_pa
     finally:
         conn.close()
 
-    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
+    through_41 = registry[:migration_41_index + 1]
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", through_41)
     database.migrate()
     assert database.schema_version() == 41
     conn = database.connect()
@@ -969,3 +971,6 @@ def test_schema_41_preserves_fixed_bundle_occupancy_and_allows_zero_units(tmp_pa
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         conn.close()
+    monkeypatch.setattr(migrations_module, "MIGRATIONS", registry)
+    database.migrate()
+    assert database.schema_version() == registry[-1].version

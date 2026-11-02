@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,6 +17,7 @@ from fixtures.channel import attribute_assist_fixture as fixture
 _ROOT = Path(__file__).resolve().parents[1]
 _JS = _ROOT / "src/commerce_ops/web/static/js/channel.js"
 _SIZE_JS = _JS.parent / "channel_size_guidance.js"
+_PROGRESS_JS = _JS.parent / "channel_progress.js"
 
 
 def _node_listing_copy_facts(tmp_path: Path) -> dict[str, Any]:
@@ -26,8 +28,14 @@ def _node_listing_copy_facts(tmp_path: Path) -> dict[str, Any]:
         '/static/js/channel_size_guidance.js?v=size-guidance-ui-v1',
         "./channel_size_guidance.mjs",
     )
+    source, replacements = re.subn(
+        r'(["\'])/static/js/channel_progress\.js(?:\?[^"\']*)?\1',
+        '"./channel_progress.mjs"', source,
+    )
+    assert replacements == 1
     (tmp_path / "channel.mjs").write_text(source, encoding="utf-8")
     (tmp_path / "channel_size_guidance.mjs").write_bytes(_SIZE_JS.read_bytes())
+    (tmp_path / "channel_progress.mjs").write_bytes(_PROGRESS_JS.read_bytes())
     driver = tmp_path / "listing-copy-contract.mjs"
     driver.write_text(r'''import * as m from './channel.mjs';
 import assert from 'node:assert/strict';
@@ -203,7 +211,7 @@ def test_listing_copy_browser_ui_has_distinct_status_and_preview_controls() -> N
     assert '"应用 AI 草稿"' in source
     assert '"来源：AI 草稿 · 请核对后保存。"' in source
     assert 'plan-copy-status' in template and 'role="status"' in template
-    assert '/static/js/channel.js?v=paris-size-footer-auto-apply-20261018-r1' in template
+    assert '/static/js/channel.js?v=attribute-state-completion-20261019' in template
     assert "正在根据商品事实、类目和所选 SKU 生成文案" in source
     assert "listing-copy-spinner" in source
     assert "本页不通过 VLM" not in template

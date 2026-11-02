@@ -1740,6 +1740,41 @@ class TestOperationalDomainTablesSchemaCurrent:
             set(_operational_domain_tables())
         )
 
+    def test_latest_registered_business_table_rows_are_rejected(self, tmp_path, monkeypatch) -> None:
+        """Migration 53 binding-batch state is schema-owned but not migration-owned."""
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute(
+                "INSERT INTO existing_listing_binding_batch_idempotency "
+                "(actor, idempotency_key, request_fingerprint, migration_id, created_at) "
+                "VALUES ('admin:test', 'idem-1', ?, 'binding-1', '2026-11-02T00:00:00Z')",
+                ("a" * 64,),
+            )
+        finally:
+            conn.close()
+
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "unknown_target_content"
+        assert _count(database, "existing_listing_binding_batch_idempotency") == 1
+        assert _count(database, "migration_run_intents") == 0
+
+    def test_unknown_schema_table_is_still_rejected(self, tmp_path, monkeypatch) -> None:
+        paths, database = _create_target(tmp_path, monkeypatch)
+        _boot(paths, database)
+        conn = sqlite3.connect(database.path, autocommit=True)
+        try:
+            conn.execute("CREATE TABLE unexpected_unregistered_table (id TEXT)")
+        finally:
+            conn.close()
+
+        with pytest.raises(ConfigurationError) as exc:
+            _guard(paths, database).inspect(_expectation())
+        assert exc.value.details["reason"] == "schema_mismatch"
+        assert _count(database, "migration_run_intents") == 0
+
     @pytest.mark.parametrize(
         "sql, params",
         [

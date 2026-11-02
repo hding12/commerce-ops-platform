@@ -14,7 +14,9 @@ from support.react_acceptance_fixture import (
 from fixtures.channel import browser_fixture as channel_fixture
 
 
-def test_react_acceptance_fixture_assembles_consistent_product_channel_contracts(tmp_path: Path) -> None:
+def test_react_acceptance_fixture_assembles_consistent_product_channel_contracts(
+    tmp_path: Path, monkeypatch,
+) -> None:
     static_dir = tmp_path / "static" / "frontend"
     static_dir.mkdir(parents=True)
     (static_dir / "manifest.json").write_text(
@@ -23,6 +25,17 @@ def test_react_acceptance_fixture_assembles_consistent_product_channel_contracts
     (static_dir / "assets").mkdir()
     (static_dir / "assets" / "app.js").write_text("export {};", encoding="utf-8")
     (static_dir / "assets" / "app.css").write_text("", encoding="utf-8")
+
+    # build_fixture temporarily rebinds these module globals to the isolated
+    # frontend build. Register their prior values so pytest restores them even
+    # though build_fixture assigns directly instead of using this monkeypatch.
+    from commerce_ops.web import app as web_app_module
+    from commerce_ops.web import frontend_assets, pages
+
+    monkeypatch.setattr(web_app_module, "STATIC_DIR", web_app_module.STATIC_DIR)
+    monkeypatch.setattr(frontend_assets, "STATIC_DIR", frontend_assets.STATIC_DIR)
+    monkeypatch.setattr(pages, "STATIC_DIR", pages.STATIC_DIR)
+
     composition, app = build_fixture(static_dir=static_dir)
     try:
         with TestClient(app) as client:

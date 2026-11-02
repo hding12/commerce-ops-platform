@@ -883,7 +883,7 @@ def test_channels_page_renders_only_when_channel_service_is_composed(tmp_path) -
         assert 'data-product-channels' in channels.text
         assert 'id="detail-overview"' not in channels.text
         assert 'id="detail-styles"' not in channels.text
-        assert 'src="/static/js/product_channels.js"' in channels.text
+        assert re.search(r'src="/static/js/product_channels\.js(?:\?[^\"]*)?"', channels.text)
         assert 'aria-current="page">渠道链接与状态</a>' in channels.text
     finally:
         composition.close()

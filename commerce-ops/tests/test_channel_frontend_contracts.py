@@ -100,6 +100,10 @@ _SIZE_GUIDANCE_JS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "js" / "channel_size_guidance.js"
 )
+_CHANNEL_PROGRESS_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "channel_progress.js"
+)
 
 
 def _copy_channel_modules(tmp_path: Path) -> Path:
@@ -112,8 +116,14 @@ def _copy_channel_modules(tmp_path: Path) -> Path:
         source,
     )
     assert replacements == 1, "channel.js 必须只引用一个尺码引导模块"
+    source, progress_replacements = re.subn(
+        r'(["\'])/static/js/channel_progress\.js(?:\?[^"\']*)?\1',
+        '"./channel_progress.mjs"', source,
+    )
+    assert progress_replacements == 1, "channel.js 必须只引用一个发布进度模块"
     module.write_text(source, encoding="utf-8")
     (tmp_path / "channel_size_guidance.mjs").write_bytes(_SIZE_GUIDANCE_JS_PATH.read_bytes())
+    (tmp_path / "channel_progress.mjs").write_bytes(_CHANNEL_PROGRESS_JS_PATH.read_bytes())
     return module
 
 
@@ -611,7 +621,7 @@ def test_plan_wizard_role_gated_controls_server_side() -> None:
         text = client.get(url).text
         assert 'id="plan-confirm"' in text
         assert 'name="app-can-publish" content="1"' in text
-        assert "notice notice-editor" not in text
+        assert "但不可确认发布/重提" not in text
         # S7-01o2：Publisher 才渲染显式「准备渠道图片」按钮（Web 层唯一上传入口）
         assert 'id="plan-media-prepare"' in text
         assert "准备渠道图片" in text
@@ -1448,9 +1458,17 @@ def test_default_members_and_attribute_assistance_merge_are_stable(tmp_path):
     source = _JS_PATH.read_text(encoding="utf-8").replace(
         "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1", "./channel_size_guidance.mjs"
     )
+    source, progress_replacements = re.subn(
+        r'(["\'])/static/js/channel_progress\.js(?:\?[^"\']*)?\1',
+        '"./channel_progress.mjs"', source,
+    )
+    assert progress_replacements == 1
     (tmp_path / "channel.mjs").write_text(source, encoding="utf-8")
     (tmp_path / "channel_size_guidance.mjs").write_bytes(
         (_JS_PATH.parent / "channel_size_guidance.js").read_bytes()
+    )
+    (tmp_path / "channel_progress.mjs").write_bytes(
+        (_JS_PATH.parent / "channel_progress.js").read_bytes()
     )
     driver = tmp_path / "attribute-ui-assist.mjs"
     driver.write_text(r'''
@@ -1678,8 +1696,8 @@ def test_channel_js_no_innerhtml_no_external_urls() -> None:
                   "document.write", "eval(", "new Function",
                   "http://", "https://", "//cdn."):
         assert token not in src, f"channel.js 代码禁止出现：{token}"
-    assert "渠道错误码：" in src
-    assert "text: attemptDetail" in src
+    assert "错误代码 ${codes.join" in src
+    assert "text: detail" in src
     # 只使用本地 ES Module（路径前缀 /static/ 与相对 /api 均不含外链协议）
     assert "/static/js/channel.js" not in src  # 模块自身不引用自己
     assert "encodeURIComponent(" in src
@@ -1771,7 +1789,8 @@ def test_selected_packaging_remains_authoritative_after_schema_and_ai_updates(fa
     }
     src = _src()
     autofill = src[src.index("function autoFillAttributesFromProduct"):src.index("//: 清除全部商品级属性状态")]
-    ai_merge = src[src.index("const result = mergeOptionalAttributes({"):src.index("const reviewRequiredAttributes")]
+    merge_start = src.index("const result = mergeOptionalAttributes({")
+    ai_merge = src[merge_start:src.index("const reviewRequiredAttributes", merge_start)]
     assert "applyPackagingAttributeValues();" in autofill
     assert "applyPackagingAttributeValues();" in ai_merge
 
@@ -2014,8 +2033,8 @@ def test_channel_js_confirm_checks_failed_refetches_once_and_repaints() -> None:
     assert "请先修正后再确认" in src
     assert "已更新。" in src
     # 阻断路径不进入 Job 追踪/成功面板（不伪装成功、不自动重发）。
-    assert "showJobPanel(job, submission, { focus: true });" in src  # 成功分支仍存在
-    assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
+    assert "showJobPanel(null, null, { focus: true });" in src  # 成功分支仍存在
+    assert "await refreshPlanProgress({ manual: true, focus: false });" in src
     assert "alertError(alertNode, LOAD_FALLBACK_TEXT);" in src  # 其它错误仍白名单
 
 
@@ -2029,7 +2048,7 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     assert "const confirmedPlan = data.plan || null;" in src
     # 成功分支切片：从拿到 confirmedPlan 到展示 Job 之间。
     start = src.index("const confirmedPlan = data.plan || null;")
-    end = src.index("showJobPanel(job, submission, { focus: true });")
+    end = src.index("showJobPanel(null, null, { focus: true });")
     block = src[start:end]
     # 立即重绘：页首身份/状态/更新时间 + 更新校验区（以服务端 validation 重建）。
     assert "state.planView = confirmedPlan;" in block
@@ -2051,8 +2070,8 @@ def test_channel_js_confirm_success_redraws_confirmed_plan_immediately() -> None
     # 向导前后导航也受 confirmed 守卫，无法回改编辑步骤。
     assert "if (state.confirmed) return;" in src
     # 确认响应与只读恢复都能初始化追踪器。
-    assert "showJobPanel(job, submission, { focus: true });" in src
-    assert "trackJob(job, submission, data.jobs || [], (data.submissions || []).map" in src
+    assert "showJobPanel(null, null, { focus: true });" in src
+    assert "await refreshPlanProgress({ manual: true, focus: false });" in src
     assert "restorePlanProgress(data.progress, { focus: true, resetAttempts: true });" in src
     template = (Path(__file__).resolve().parents[1] / "src/commerce_ops/web/templates/listing_plan.html").read_text(encoding="utf-8")
     assert template.index('id="plan-job"') < template.index('id="plan-wizard"')
@@ -2770,7 +2789,8 @@ def test_paris_prefill_unique_size_preserves_official_identity(tmp_path):
     if not node:
         pytest.skip("node unavailable")
     source = _src()
-    functions = source[source.index("  function parisFactName("):source.index("  function parisProductFactForAttribute(")]
+    functions = source[source.index("export function normalizeFactToken("):source.index("export function parisBrandPrefillDecision(")].replace("export ", "")
+    functions += source[source.index("  function parisFactName("):source.index("  function parisProductFactForAttribute(")]
     script = tmp_path / "paris-size-prefill.cjs"
     script.write_text("const assert = require('node:assert/strict');\n" + functions + """
 const attr={name:'Talla',allow_variations:true,domain:['size-uuid'],value_labels:[{value_id:'size-uuid',label:'Única'}]};
@@ -2778,7 +2798,7 @@ assert.equal(parisFactValue(attr,'one_size'),'size-uuid');
 assert.equal(parisFactValue({...attr,value_labels:[{value_id:'size-uuid',label:'Talla Única'}]},'one_size'),'size-uuid');
 assert.equal(parisFactValue({...attr,name:'Talla Maleta'},'one_size'),'');
 assert.equal(parisFactValue({...attr,allow_variations:false},'one_size'),'');
-assert.equal(parisFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]},'one_size'),'');
+assert.equal(parisFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]},'one_size'),'size-uuid');
 assert.equal(parisFactValue(attr,'M'),'');
 """)
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
@@ -2791,6 +2811,7 @@ def test_paris_recommendation_auto_starts_once_per_new_target(tmp_path):
         pytest.skip("node unavailable")
     source = _src()
     helper = source[source.index("  const parisAutoCategoryAttempts"):source.index("  function gotoStep(")]
+    helper = source[source.index("export function publishRecoveryBlocksAutomaticAi("):source.index("export function ", source.index("export function publishRecoveryBlocksAutomaticAi(") + 1)].replace("export ", "") + helper
     script = tmp_path / "paris-auto-category.cjs"
     script.write_text("const assert = require('node:assert/strict');\n" + """
 let paris=true, calls=0;
@@ -2813,7 +2834,8 @@ def test_paris_pack_unitario_uses_current_packaging_and_official_options(tmp_pat
     if not node:
         pytest.skip("node unavailable")
     source = _src()
-    helpers = source[source.index("  function parisFactName("):source.index("  function parisProductFactForAttribute(")]
+    helpers = source[source.index("export function normalizeFactToken("):source.index("export function parisBrandPrefillDecision(")].replace("export ", "")
+    helpers += source[source.index("  function parisFactName("):source.index("  function parisProductFactForAttribute(")]
     helpers += source[source.index("  function parisPackagingFactValue("):source.index("  function prefillParisProductFacts(")]
     script = tmp_path / "paris-pack-format.cjs"
     script.write_text("const assert = require('node:assert/strict'); const state={packagingId:'',packagingUnits:null};\n" + helpers + """
@@ -2823,7 +2845,7 @@ state.packagingId='P'; state.packagingUnits=3; assert.equal(parisPackagingFactVa
 state.packagingUnits=null; assert.equal(parisPackagingFactValue(attr),'');
 state.packagingUnits=3; assert.equal(parisPackagingFactValue({...attr,name:'Cantidad de unidades'}),'');
 assert.equal(parisPackagingFactValue({...attr,domain:[]}),'');
-assert.equal(parisPackagingFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]}),'');
+assert.equal(parisPackagingFactValue({...attr,value_labels:[...attr.value_labels,...attr.value_labels]}),'pack-id');
 """)
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr

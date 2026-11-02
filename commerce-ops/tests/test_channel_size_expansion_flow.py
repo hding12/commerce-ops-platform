@@ -104,9 +104,14 @@ def test_eight_sources_x_two_sizes_keep_skus_inventory_and_payload_rows(
 
     # 用同一批 16 个新 members 构造真实生产 composer 输入，SIZE_GRID_ROW_ID
     # 作为每个 variation 自己的结构属性保留，不被并入普通变体维度。
+    source_colors = {
+        variant["variant_id"]: variant["color"]
+        for style in service.options(product_key, read_context)["styles"]
+        for variant in style["variants"]
+    }
     variation_attributes = {
         item.internal_sku: {
-            "COLOR": "Rojo",
+            "COLOR": source_colors[item.source_variant_id],
             "SIZE": item.size.upper(),
             "SIZE_GRID_ROW_ID": f"8174398:{index + 1}",
         }

@@ -1,5 +1,6 @@
 """User Products 前端行为回归，仅合成数据与本地 Node。"""
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -8,10 +9,29 @@ import pytest
 JS = Path(__file__).parents[1] / 'src/commerce_ops/web/static/js/channel.js'
 
 
+def write_channel_module(tmp_path):
+    source = re.sub(
+        r'(["\'])/static/js/channel_(?:progress|size_guidance)\.js(?:\?[^"\']*)?\1',
+        lambda match: '"./' + ('channel_progress' if 'progress' in match.group(0) else 'channel_size_guidance') + '.mjs"',
+        JS.read_text(encoding='utf-8'),
+    )
+    (tmp_path / 'channel.mjs').write_text(source, encoding='utf-8')
+    (tmp_path / 'channel_progress.mjs').write_bytes((JS.parent / 'channel_progress.js').read_bytes())
+    (tmp_path / 'channel_size_guidance.mjs').write_bytes((JS.parent / 'channel_size_guidance.js').read_bytes())
+
+
 def run_js(tmp_path, source):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
+    source = re.sub(
+        r'(["\'])/static/js/channel_(?:progress|size_guidance)\.js(?:\?[^"\']*)?\1',
+        lambda match: '"./' + ('channel_progress' if 'progress' in match.group(0) else 'channel_size_guidance') + '.mjs"',
+        source,
+    )
+    source = "import {latestPublicationRows, groupedPublicationIssues} from './channel_progress.mjs';\n" + source
+    (tmp_path / 'channel_progress.mjs').write_bytes((JS.parent / 'channel_progress.js').read_bytes())
+    (tmp_path / 'channel_size_guidance.mjs').write_bytes((JS.parent / 'channel_size_guidance.js').read_bytes())
     file = tmp_path / 'check.mjs'
     file.write_text(source)
     p = subprocess.run([node, str(file)], capture_output=True, text=True)
@@ -22,6 +42,7 @@ def run_js(tmp_path, source):
 def test_user_products_keeps_per_sku_fields_and_frozen_model(tmp_path):
     src = JS.read_text()
     helpers = src[src.index('  function isUserProduct()'):src.index('  // ----- 第 1 步：目标 -----')]
+    helpers += src[src.index('  function isParisTarget()'):src.index('  function parisAttributeName(')]
     helpers += src[src.index('  function isFixedBundle()'):src.index('  function componentDescription(')]
     result = run_js(tmp_path, '''const state = { modeValue: 'one_listing_per_sku', targetAccount: {check: {publishing_model: 'user_product'}}};\n''' + helpers + '''
 const detected = usesSkuAttributes();
@@ -38,21 +59,73 @@ console.log(JSON.stringify({detected,frozenLegacy,restored}));
 def test_all_jobs_are_polled_and_independent_failures_display(tmp_path):
     src = JS.read_text()
     code = src[src.index('  const jobTracker ='):src.index('  //: 只读 GET 当前计划一次')]
-    result = run_js(tmp_path, '''
+    code += src[src.index('function button('):src.index('function chip(')]
+    write_channel_module(tmp_path)
+    result = run_js(tmp_path, r'''
 const nodes = new Map();
-function $(id) { if(!nodes.has(id)) nodes.set(id,{children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},focus(){}}); return nodes.get(id); }
-const state={targetAccountKey:'account-a'};
+function $(id) { if(!nodes.has(id)) nodes.set(id,{children:[],replaceChildren(){this.children=[]},append(x){this.children.push(x)},focus(){},querySelectorAll(selector){
+  const match = /^details(?:\.([a-z-]+))?(?:\[open\]|\[data-recovery-range\])$/.exec(selector);
+  if(!match) throw new Error(`unexpected selector: ${selector}`);
+  const matches=[]; const visit=node=>{if(!node||typeof node!=='object')return;
+    const matchesClass=!match[1] || node.attrs?.class===match[1];
+    const matchesAttribute=selector.endsWith('[data-recovery-range]') ? node.attrs?.['data-recovery-range'] !== undefined : node.open===true;
+    if(node.tag==='details' && matchesClass && matchesAttribute) matches.push(node);
+    for(const child of node.children||[]) visit(child);
+  }; for(const child of this.children) visit(child); return matches;
+},querySelector(selector){return this.querySelectorAll(selector)[0]||null;}}); return nodes.get(id); }
+const document = {querySelector(selector) {
+  const match = /^\[data-progress-count="([^"]+)"\]$/.exec(selector);
+  if (!match) throw new Error(`unexpected selector: ${selector}`);
+  const visit = node => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.attrs?.['data-progress-count'] === match[1]) return node;
+    for (const child of node.children || []) { const found = visit(child); if (found) return found; }
+    return null;
+  };
+  for (const host of nodes.values()) { const found = visit(host); if (found) return found; }
+  return null;
+}};
+const state={targetAccountKey:'account-a',planId:'plan-a'};
+const m=await import('./channel.mjs');
+const trackedJobRole=m.trackedJobRole;
+const trackedJobProgressState=m.trackedJobProgressState;
+const trackedJobStatusLine=m.trackedJobStatusLine;
+const submissionActionsFor=m.submissionActionsFor;
+const attemptValidationDetails=m.attemptValidationDetails;
+const trackedJobDetailAction=m.trackedJobDetailAction;
+const caps={canWrite:false,canPublish:false,canSync:false,isAdmin:false};
 const fillText=(id,text)=>{$(id).textContent=text};
-const el=(tag,attrs,children)=>({tag,attrs,children});
-const jobStatusLine=(job)=>({text:job.status,tone:'running',help:job.status});
+const el=(tag,attrs={},children=[])=>({tag,attrs,children:Array.isArray(children)?[...children]:[children],
+  dataset:Object.fromEntries(Object.entries(attrs).filter(([key])=>key.startsWith('data-')
+    ).map(([key,value])=>[key.slice(5).replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()),value])),
+  open:false,classList:{remove(){},toggle(){}},
+  append(...items){this.children.push(...items)},
+  appendChild(item){this.children.push(item)},
+  addEventListener(){},
+  setAttribute(name,value){this.attrs[name]=String(value)},
+  removeAttribute(name){delete this.attrs[name]},
+  querySelectorAll(selector){const matches=[];const visit=node=>{if(!node||typeof node!=='object')return;
+    const match=/^details(?:\.([a-z-]+))?(?:\[open\]|\[data-recovery-range\])$/.exec(selector);
+    if(!match)throw new Error(`unexpected selector: ${selector}`);
+    const matchesClass=!match[1]||node.attrs?.class===match[1];
+    const matchesAttribute=selector.endsWith('[data-recovery-range]')?node.attrs?.['data-recovery-range']!==undefined:node.open===true;
+    if(node.tag==='details'&&matchesClass&&matchesAttribute)matches.push(node);
+    for(const child of node.children||[])visit(child);
+  };for(const child of this.children)visit(child);return matches},
+  querySelector(selector){return this.querySelectorAll(selector)[0]||null},
+});
+const jobStatusLine=m.jobStatusLine;
 const formatDateTime=(v)=>v;
-const isOpaqueToken=(v)=>typeof v==='string' && !!v;
+const isOpaqueToken=m.isOpaqueToken;
 let ticks=[];
 const setTimeout=(fn)=>{ticks.push(fn);return ticks.length};
 const clearTimeout=()=>{};
-const CHANNEL_API={job:id=>id};
+const CHANNEL_API={plan:id=>id};
 const calls=[];
-const apiFetch=async(id)=>{calls.push(id);return {job:{job_id:id,status:id==='job-a'?'succeeded':'failed'}}};
+const apiFetch=async(id)=>{calls.push(id);return {plan:{plan_id:'plan-a',status:'confirmed',channel_account_key:'account-a'},progress:{submissions:[
+ {submission:{submission_id:'sub-a',status:'succeeded',channel_account_key:'account-a',listing_key:'listing-a',sale_item:'A'},jobs:[{job_id:'job-a',status:'succeeded'}]},
+ {submission:{submission_id:'sub-b',status:'failed',channel_account_key:'account-a',listing_key:'listing-b',sale_item:'B',latest_attempt:{error_code:'seller_error'}},jobs:[{job_id:'job-b',status:'failed'}]},
+]}}};
 const requireObject=x=>x;
 ''' + code + '''
 trackJob({job_id:'job-a'}, {submission_id:'sub-a'},
@@ -61,16 +134,17 @@ trackJob({job_id:'job-a'}, {submission_id:'sub-a'},
 await ticks.shift()();
 console.log(JSON.stringify({calls,statuses:jobTracker.rows.map(r=>r.job.status),rows:$('plan-job-list').children.length,summary:$('plan-job-status').textContent,timers:ticks.length}));
 ''')
-    assert result['calls'] == ['job-a', 'job-b']
+    assert result['calls'] == ['plan-a']
     assert result['statuses'] == ['succeeded', 'failed']
     assert result['rows'] == 2
-    assert '成功 1，失败 1' in result['summary']
+    assert '1 项商品创建成功' in result['summary']
+    assert '1 项失败或阻断' in result['summary']
     assert result['timers'] == 0
 
 
 def test_user_products_request_retains_each_sku_color(tmp_path):
     module = tmp_path / 'channel.mjs'
-    module.write_text(JS.read_text())
+    write_channel_module(tmp_path)
     result = run_js(tmp_path, '''
 const m=await import('./channel.mjs');
 const input={channel_account_key:'account-a',product_key:'product-a',source_revision_id:'rev-a',
@@ -89,7 +163,7 @@ console.log(JSON.stringify({up:up.content.variation_attributes,legacy:legacy.con
 
 
 def test_official_error_only_displays_safe_structured_codes(tmp_path):
-    (tmp_path / 'channel.mjs').write_text(JS.read_text())
+    write_channel_module(tmp_path)
     result = run_js(tmp_path, '''
 const m=await import('./channel.mjs');
 console.log(JSON.stringify({
@@ -125,7 +199,7 @@ timeout:officialValidationMessage({error:{details:{reason:'official_validation_f
 
 
 def test_plan_model_label_uses_frozen_capability(tmp_path):
-    (tmp_path / 'channel.mjs').write_text(JS.read_text())
+    write_channel_module(tmp_path)
     result = run_js(tmp_path, """
 const m=await import('./channel.mjs');
 console.log(JSON.stringify(m.planModeZh({listing_mode:'one_listing_per_sku',account_config_snapshot:{publishing_model:'user_product'}})));

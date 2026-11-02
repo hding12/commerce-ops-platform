@@ -2,6 +2,7 @@
 import shutil
 import subprocess
 import json
+import re
 from pathlib import Path
 import pytest
 
@@ -9,11 +10,25 @@ JS = Path(__file__).resolve().parents[1] / 'src/commerce_ops/web/static/js/chann
 
 
 def _write_importable_channel(tmp_path):
-    source = JS.read_text().replace(
-        '"/static/js/channel_size_guidance.js?v=size-guidance-ui-v1"', '"./channel_size_guidance.mjs"')
+    source, replacements = re.subn(
+        r'(["\'])/static/js/channel_size_guidance\.js(?:\?[^"\']*)?\1',
+        '"./channel_size_guidance.mjs"', JS.read_text(encoding='utf-8'))
+    assert replacements == 1
+    source, replacements = re.subn(
+        r'(["\'])/static/js/channel_progress\.js(?:\?[^"\']*)?\1',
+        '"./channel_progress.mjs"', source)
+    assert replacements == 1
     (tmp_path / 'channel.mjs').write_text(source)
     (tmp_path / 'channel_size_guidance.mjs').write_bytes(
         (JS.parent / 'channel_size_guidance.js').read_bytes())
+    (tmp_path / 'channel_progress.mjs').write_bytes(
+        (JS.parent / 'channel_progress.js').read_bytes())
+
+
+def _extract_js_function(source, name, next_name):
+    start = source.index(f'  function {name}(')
+    end = source.index(f'\n  function {next_name}(', start)
+    return source[start:end]
 
 
 def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
@@ -22,12 +37,26 @@ def test_product_switch_resets_and_reselects_ready_hero(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
+    revision_start = source.index('export function channelSourceRevision(')
+    revision_end = source.index('\nexport function ', revision_start + 1)
+    revision_helper = source[revision_start:revision_end].replace('export ', '', 1)
     fixed_bundle_helper = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
     functions = source[
         source.index('  async function onProductSelected('):
         source.index('  // ----- 第 2 步：内容 -----')
     ]
-    functions = fixed_bundle_helper + functions
+    category_helpers = ''.join(
+        _extract_js_function(source, name, next_name)
+        for name, next_name in [
+            ('invalidateCategoryRecommendation', 'invalidateCategorySearch'),
+            ('invalidateCategorySearch', 'invalidateCategorySuggestion'),
+            ('invalidateCategorySuggestion', 'clearCategoryCandidates'),
+            ('clearCategoryCandidates', 'clearAiSuggestedCategoryTerms'),
+            ('clearAiSuggestedCategoryTerms', 'clearAllCategoryRecommendationTerms'),
+            ('clearAllCategoryRecommendationTerms', 'appendAiSuggestedCategoryTerms'),
+        ]
+    )
+    functions = revision_helper + _extract_js_function(source, 'isParisTarget', 'parisAttributeName') + category_helpers + fixed_bundle_helper + functions
     functions += source[source.index('  function sizeSelectionKey()'):source.index('  window.addEventListener("pagehide"')]
     functions += source[
         source.index('  function paintHeroSelect()'):
@@ -55,13 +84,28 @@ const apiFetch=async(path)=>path==='/workspace'
   : {data:[{hero_version_id:'hero-new',version_name:'ml-ready',status:'ready',bindings:[]}]};
 const requireObject=(payload)=>payload.data,requireHeroVersions=(payload)=>payload.data;
 const skuOptionsOf=()=>[],autoFillProductDraft=()=>{},autoFillAttributesFromProduct=()=>{};
-const paintCategoryAttributes=()=>{},paintPackagingSelector=()=>{},updateModeLockUI=()=>{},setNotice=()=>{};
+const paintCategoryAttributes=()=>{},paintPackagingSelector=()=>{},updateModeLockUI=()=>{};
+let publishedContextPaints=0,measurementReads=0,noticeMessages=[];
+const noticeNode={textContent:'',hidden:true,className:''};
+const setNotice=(message)=>{noticeMessages.push(message);noticeNode.textContent=message;noticeNode.hidden=!message;};
+const paintPublishedContext=()=>{publishedContextPaints++;};
+const loadParisMeasurements=async(productKey,revisionId)=>{measurementReads++;state.parisMeasurementsStatus='success';return Boolean(productKey&&revisionId);};
 const channelZh=()=>'',requestAiSuggestion=async()=>{};
-const fillText=()=>{};
-const paintContent=()=>{paintHeroSelect();};
+const fillText=()=>{};let categorySuggestionRequest=0,productFactsSelectionRequest=0,productSelectionRequest=0,publishingContextRequest=0;
+let publishContextLoadRequest=0,categoryRequest=0,categorySearchRequest=0,categoryRecommendationRequest=0,sizeGridRequest=0;
+let memberSelectionInitialized=false,recoveryRestoreSettled=false,recoveryAttemptedFor='',recoveryCleared=false,recoveryStaleBlocked=false;
+let categorySyncs=0;const syncCategorySearchControls=()=>{categorySyncs++;};
+const resetListingCopyForNewTarget=()=>{state.listingCopy={status:'idle',manuallyEdited:false};};
+const productFactsPromises=new Map();
+const recoveryPreview={status:'idle',data:null,error:'',reviewedContentKey:'',savedReviewKey:'',loading:false,sourceChanged:false};
+const paintContent=()=>{paintHeroSelect();};let stepPaints=0;const paintSteps=()=>{stepPaints++;};
 ''' + functions + r'''
 (async()=>{
-  await onProductSelected('new-product');
+  assert.equal(await onProductSelected('new-product'),true,noticeMessages.join(' | '));
+  assert.equal(publishedContextPaints,1,'product selection refreshes published-source context');
+  assert.equal(measurementReads,1,'product selection waits for current-revision measurement context');
+  assert.ok(stepPaints>0,'product selection refreshes the visible wizard step');
+  assert.equal(noticeNode.textContent,'','successful product selection clears any stale notice');
   assert.equal(state.heroRef,'hero-new','新商品必须选择自己的 READY 主图');
   assert.equal(select.value,'hero-new');
   state.heroRef='hero-old';
@@ -79,7 +123,7 @@ def test_optional_attribute_actual_page_lifecycle(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'driver.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
@@ -88,16 +132,19 @@ import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const source = fs.readFileSync(new URL('./channel.mjs', import.meta.url), 'utf8');
-const functions = source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'), source.indexOf('  //: 一个商品级属性'))
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const publishedSourceGuard=source.slice(source.indexOf('  function hasCurrentCategoryPublishedSource()'),source.indexOf('  function paintPublishedContext('));
+const packagingValues=source.slice(source.indexOf('  function applyPackagingAttributeValues('),source.indexOf('  function applyPackagingSelection('));
+const functions = publishedSourceGuard + parisTarget + packagingValues + source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'), source.indexOf('  //: 一个商品级属性'))
   + source.slice(source.indexOf('  function optionalAiContext()'), source.indexOf('  //: 隐藏变体属性区'));
 const renderer = source.slice(source.indexOf('  function productInputFor('), source.indexOf('  //: 商品级属性区'));
 const select = source.slice(source.indexOf('  async function selectCategory('), source.indexOf('  function applySuggestion('));
 const schema = [{attribute_id:'MATERIAL',required:false,allow_variations:false,domain:['lana','algodón']},
   {attribute_id:'COLOR',required:false,allow_variations:false,domain:null}];
-const state = {step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',
+const state = {step:2,targetAccount:{channel:'mercado_libre'},targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',
   category:{category_id:'c'},categorySchema:[],attributes:{},attributeSources:{},variationDims:[],variationAttributes:[],selected:[],options:[],
   optionalAi:{status:'idle',request:0,attempted:false},attributeEvidence:{status:'idle',request:0},autoAttributes:new Set()};
-let calls=0, resolve, reject, nextDisabled=false;
+let calls=0, resolve, reject, nextDisabled=false, recoverySchedules=0;
 const summary={textContent:''};
 const nodeStub={value:'descripción',append(){},querySelector:()=>summary};
 const el=(tag,attrs)=>({value:attrs.value||'',textContent:attrs.text||'',attrs:{...attrs},events:{},
@@ -115,13 +162,15 @@ const args = {state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_va
   optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
   mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,
   unappliedVariantSuggestions:m.unappliedVariantSuggestions,CHANNEL_API:m.CHANNEL_API,
-  duplicateColorSkus:m.duplicateColorSkus,
-  updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
-      attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeSourceText:id=>
+  duplicateColorSkus:m.duplicateColorSkus,variationCapableAttrs:m.variationCapableAttrs,
+  publishRecoveryBlocksAutomaticAi:m.publishRecoveryBlocksAutomaticAi,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,document:{querySelectorAll:()=>[]},
+      attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:m.variationValueKind,
+      attributeUsesEditableText:m.attributeUsesEditableText,attributeTextMaxLength:m.attributeTextMaxLength,attributeSourceText:id=>
         state.attributeSources[id]==='ai'?m.aiAttributeReviewLabel(state.optionalAi.reviewRequiredAttributes?.includes(id)):'来源：人工修改',
-      attributeSemantic:()=>'',
+      attributeSemantic:()=>'',optionalAttributeSummaryText:m.optionalAttributeSummaryText,
       aiAttributeReviewLabel:m.aiAttributeReviewLabel,attributeAllowsCustom:m.attributeAllowsCustom,attributeRequirement:m.attributeRequirement,fillText:noop,
-      autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,
+      autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],setNotice:noop,lockedVariantAttributeIds:m.lockedVariantAttributeIds,selectedPackaging:()=>null,
+      schedulePublishRecovery:()=>{recoverySchedules++;},
   alertError:()=>{throw Error('unexpected schema failure');},alertNode:nodeStub};
 const {requestOptionalAttributes:request,invalidateOptionalAi:invalidate,selectCategory:choose,productInputFor} =
   new Function(...Object.keys(args), functions+renderer+select+';return {requestOptionalAttributes,invalidateOptionalAi,selectCategory,productInputFor};')(...Object.values(args));
@@ -177,13 +226,13 @@ def test_next_button_shows_validation_reason_at_navigation(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
-    function = source[source.index('  function bindStepNav()'):source.index('  function currentStepIssue()')]
+    function = _extract_js_function(source, 'isListingCopyBusy', 'isAttributeAnalysisBusy') + source[source.index('  function bindStepNav()'):source.index('  function currentStepIssue()')]
     driver = tmp_path / 'navigation.cjs'
     driver.write_text('''
 const assert = require('node:assert/strict');
-const state={step:2,confirmed:false}; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
+const state={step:2,confirmed:false,listingCopy:{status:'idle'}}; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
 const isAttributeAnalysisBusy=()=>false;
-const nodes={};
+const nodes={};const document={listeners:new Map(),addEventListener(type,fn){this.listeners.set(type,fn);}};
 const $=id=>nodes[id] ||= {textContent:'',addEventListener(type,fn){this.click=fn;}};
 let next=0, issue='请填写必填属性：COLOR';
 const currentStepIssue=()=>issue;
@@ -193,6 +242,7 @@ const syncStep3Rows=()=>{};
 const gotoStep=step=>{next=step};
 ''' + function + '''
 bindStepNav();
+assert.deepEqual([...document.listeners.keys()].sort(),['change','input']);
 (async()=>{
 await $('wizard-next').click();
 assert.match($('wizard-hint').textContent,/COLOR/);
@@ -238,7 +288,8 @@ const state={selected:[{internal_sku:'A',variant_key:'a'},{internal_sku:'B',vari
  variationAttributeSources:{B:{COLOR:'manual'}},optionalAi:{variantAttributes:{a:{COLOR:'Rojo'},b:{},c:{}},unfilledVariant:{b:{COLOR:'input_missing'},c:{COLOR:'model_output_invalid'}},reviewRequiredVariantAttributes:{}},
  step:2,categorySchema:[]};
 state.categorySchema=[{attribute_id:'COLOR',allow_variations:true,domain:['Rojo'],allow_custom_value:false}];
-const body=source.slice(source.indexOf('  function applyVariantAiSuggestions()'),source.indexOf('  async function requestOptionalAttributes('));
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const body=parisTarget+source.slice(source.indexOf('  function applyVariantAiSuggestions()'),source.indexOf('  async function requestOptionalAttributes('));
 const apply=new Function('state','document','optionalAiContext','variationCapableAttrs','isUserProduct','attributeAllowsCustom','matchDomainValue','mergeVariantAttributes','unappliedVariantSuggestions','paintVariationPanel',body+';return applyVariantAiSuggestions')(
  state,{querySelectorAll:()=>[]},()=> 'ctx',m.variationCapableAttrs,()=>false,()=>false,(domain,value)=>domain.find(x=>x.toLowerCase()===value.toLowerCase())||'',m.mergeVariantAttributes,m.unappliedVariantSuggestions,()=>{});
 state.variantDimensionChoices.excluded=['COLOR'];
@@ -314,7 +365,7 @@ def test_text_attribute_evidence_request_and_required_attribute_assistance(tmp_p
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'evidence.mjs'
     driver.write_text('''
 import * as m from './channel.mjs';
@@ -350,7 +401,7 @@ def test_text_attribute_evidence_requires_approval_and_preserves_late_manual_edi
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'evidence-lifecycle.mjs'
     driver.write_text(r'''
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
@@ -358,7 +409,10 @@ import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
-const functions=source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const publishedSourceGuard=source.slice(source.indexOf('  function hasCurrentCategoryPublishedSource()'),source.indexOf('  function paintPublishedContext('));
+const packagingValues=source.slice(source.indexOf('  function applyPackagingAttributeValues('),source.indexOf('  function applyPackagingSelection('));
+const functions=publishedSourceGuard+parisTarget+packagingValues+source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
   +source.slice(source.indexOf('  function optionalAiContext()'),source.indexOf('  //: 隐藏变体属性区'));
 const state={step:2,targetAccountKey:'a',targetProductKey:'p',targetRevision:'r',heroRef:'h',category:{category_id:'c'},
   categorySchema:[{attribute_id:'MATERIAL',required:false},{attribute_id:'GENDER',required:true},{attribute_id:'COLOR',allow_variations:true},
@@ -381,9 +435,11 @@ const noop=()=>{};const args={state,caps:{canWrite:true},$:()=>mk('div'),apiFetc
   paintCategoryAttributes:noop,paintVariationPanel:noop,paintSteps:noop,optionalAttributesContext:m.optionalAttributesContext,
   optionalAttributesRequest:m.optionalAttributesRequest,mergeOptionalAttributes:m.mergeOptionalAttributes,
   mergeVariantAttributes:m.mergeVariantAttributes,unappliedVariantSuggestions:m.unappliedVariantSuggestions,
-  CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
-  usesSkuAttributes:()=>true,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{},
-  attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
+  CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,variationCapableAttrs:m.variationCapableAttrs,
+  publishRecoveryBlocksAutomaticAi:m.publishRecoveryBlocksAutomaticAi,usesSkuAttributes:()=>true,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{},
+  schedulePublishRecovery:()=>{},lockedVariantAttributeIds:m.lockedVariantAttributeIds,selectedPackaging:()=>null,
+  attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:m.variationValueKind,attributeAllowsCustom:m.attributeAllowsCustom,
+  attributeUsesEditableText:m.attributeUsesEditableText,attributeTextMaxLength:m.attributeTextMaxLength};
 const api=new Function(...Object.keys(args),functions+';return {requestOptionalAttributes,paintAttributeEvidence};')(...Object.values(args));
 (async()=>{
   const automatic=api.requestOptionalAttributes({approvedEvidenceIds:['e-1']});
@@ -429,7 +485,7 @@ def test_bound_vision_evidence_uses_selected_hero_and_p2_approval_flow(tmp_path)
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'bound-vision.mjs'
     driver.write_text(r'''
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
@@ -437,9 +493,12 @@ import * as m from './channel.mjs';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
-const functions=source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const publishedSourceGuard=source.slice(source.indexOf('  function hasCurrentCategoryPublishedSource()'),source.indexOf('  function paintPublishedContext('));
+const packagingValues=source.slice(source.indexOf('  function applyPackagingAttributeValues('),source.indexOf('  function applyPackagingSelection('));
+const functions=publishedSourceGuard+parisTarget+packagingValues+source.slice(source.indexOf('  const OPTIONAL_UNFILLED_ZH'),source.indexOf('  //: 一个商品级属性'))
   +source.slice(source.indexOf('  function optionalAiContext()'),source.indexOf('  //: 隐藏变体属性区'));
-const state={step:2,targetAccountKey:'account-a',targetProductKey:'product-a',targetRevision:'revision-a',heroRef:'hero-a',category:{category_id:'category-a'},
+const state={step:2,targetAccount:{channel:'mercado_libre'},targetAccountKey:'account-a',targetProductKey:'product-a',targetRevision:'revision-a',heroRef:'hero-a',category:{category_id:'category-a'},
   categorySchema:[{attribute_id:'MATERIAL',required:false}],attributes:{MATERIAL:''},attributeSources:{MATERIAL:'manual'},variationDims:[],variationAttributes:{},
   variationAttributeSources:{},selected:[],options:[],optionalAi:{status:'idle',request:0,attempted:false,variantAttributes:{}},
   attributeEvidence:{status:'idle',mode:'',context:'',request:0,previewId:'',claims:[],excludedCount:0,selected:{},error:''}};
@@ -458,8 +517,9 @@ const noop=()=>{};
 const args={state,caps:{canWrite:true},$:()=>makeNode('div'),apiFetch,requireObject:p=>p.data,paintCategoryAttributes:noop,
   paintVariationPanel:noop,paintSteps:noop,optionalAttributesContext:m.optionalAttributesContext,optionalAttributesRequest:m.optionalAttributesRequest,
   mergeOptionalAttributes:m.mergeOptionalAttributes,mergeVariantAttributes:m.mergeVariantAttributes,
-  unappliedVariantSuggestions:m.unappliedVariantSuggestions,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,
-  usesSkuAttributes:()=>false,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{missing:'待补充'},
+  unappliedVariantSuggestions:m.unappliedVariantSuggestions,CHANNEL_API:m.CHANNEL_API,duplicateColorSkus:m.duplicateColorSkus,variationCapableAttrs:m.variationCapableAttrs,
+  publishRecoveryBlocksAutomaticAi:m.publishRecoveryBlocksAutomaticAi,usesSkuAttributes:()=>false,document:{querySelectorAll:()=>[]},el,button,ATTRIBUTE_SOURCE_ZH:{missing:'待补充'},
+  schedulePublishRecovery:()=>{},lockedVariantAttributeIds:m.lockedVariantAttributeIds,selectedPackaging:()=>null,
   attributeShortLabel:m.attributeShortLabel,attributeLabelText:a=>a.attribute_id,variationValueKind:()=>'',attributeAllowsCustom:m.attributeAllowsCustom};
 const api=new Function(...Object.keys(args),functions+';return {requestAttributeEvidencePreview,requestOptionalAttributes,paintAttributeEvidence,attributeEvidenceContext};')(...Object.values(args));
 (async()=>{
@@ -476,7 +536,8 @@ const api=new Function(...Object.keys(args),functions+';return {requestAttribute
   assert.match(text,/来自原始描述/);
   const imageAction=all.find(n=>n.tag==='button'&&n.textContent.includes('商品资料与主图'));
   assert.ok(imageAction,'the no-text-evidence action must not claim pure text assistance');
-  assert.equal(await api.requestOptionalAttributes({manual:true,approvedEvidenceIds:['e-a','not-approved']}),true);
+  const optionalResult=await api.requestOptionalAttributes({manual:true,approvedEvidenceIds:['e-a','not-approved']});
+  assert.equal(optionalResult,true);
   assert.equal(optionalBody.description,null,'raw description stays out of the selected-evidence request');
   assert.equal(optionalBody.evidence_preview_id,'preview-a');
   assert.deepEqual(optionalBody.approved_evidence_ids,['e-a']);
@@ -515,7 +576,9 @@ def test_member_selection_navigation_and_price_rows(tmp_path):
         pytest.skip('node unavailable')
     source = JS.read_text()
     fixed_bundle_helper = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
-    functions = source[source.index('  function gotoStep('):source.index('  function currentStepIssue()')]
+    paris_measurement_helper = _extract_js_function(source, 'applyParisMeasurementDescription', 'parisMeasurementsReady')
+    paris_target_helper = _extract_js_function(source, 'isParisTarget', 'parisAttributeName')
+    functions = paris_target_helper + paris_measurement_helper + _extract_js_function(source, 'isListingCopyBusy', 'isAttributeAnalysisBusy') + source[source.index('  function gotoStep('):source.index('  function currentStepIssue()')]
     functions += source[source.index('  function syncSelectionsFromContent()'):source.index('  function defaultPriceFor(')]
     functions += source[source.index('  function sizeSelectionKey()'):source.index('  window.addEventListener("pagehide"')]
     functions = fixed_bundle_helper + functions
@@ -524,19 +587,27 @@ def test_member_selection_navigation_and_price_rows(tmp_path):
 // Dependencies outside the extracted page-function snippets.
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 const assert=require('node:assert/strict');
-const state={step:2,confirmed:false,selected:[],options:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],categorySchema:[]};
+const state={step:2,confirmed:false,targetAccount:{channel:'mercado_libre'},publishContextReady:false,listingCopy:{status:'idle'},selected:[],options:[{internal_sku:'SKU-A',variant_key:'a'},{internal_sku:'SKU-B',variant_key:'b'}],categorySchema:[]};
 const nodes={};
 const $=id=>nodes[id] ||= {value:'',checked:false,textContent:'',addEventListener(t,f){this[t]=f;}};
 let checked=['SKU-A','SKU-B'], rows=[];
-const document={querySelectorAll:()=>checked.map(value=>({value})),querySelector:()=>({scrollIntoView(){}})};
+const document={listeners:new Map(),addEventListener(type,fn){this.listeners.set(type,fn);},querySelectorAll:()=>checked.map(value=>({value})),querySelector:()=>({scrollIntoView(){}})};
 const currentStepIssue=()=>state.step===2 && !state.selected.length ? '请选择成员' : '';
 const syncStep3Rows=()=>{rows=state.selected.map(m=>({...m}));};
 const defaultPriceFor=()=> '100'; const caps={canWrite:true}; const saveSelectedChannelPrices=async()=>true;
 const noop=()=>{};
+let staleListingInvalidations=0;
+const invalidateStaleListingCopy=()=>{staleListingInvalidations++;if(state.listingCopy.context){state.listingCopy.status='idle';state.listingCopy.suggestion=null;}};
 const setNotice=noop,reconcileVariationState=noop,updateModeLockUI=noop,invalidateOptionalAi=noop,suspendOptionalAi=noop;
+let recoverySchedules=0;const schedulePublishRecovery=()=>{recoverySchedules++;};
+let autoRecommendationChecks=0,parisAutoRecommendations=0;
+const maybeAutoRecommendParisCategory=()=>{autoRecommendationChecks++;if(state.targetAccount.channel==='paris')parisAutoRecommendations++;};
+let listingCopyAutoChecks=0;const maybeAutoGenerateListingCopy=()=>{listingCopyAutoChecks++;assert.equal(state.publishContextReady,false);return false;};
+let pricingPaints=0;const paintParisPricingOptions=()=>{pricingPaints++;};
 const paintStep4=noop,ensureContentPainted=noop,requestOptionalAttributes=noop,paintSteps=noop,applyVariantAiSuggestions=noop;
 ''' + functions + r'''
 bindStepNav();
+assert.deepEqual([...document.listeners.keys()].sort(),['change','input']);
 (async()=>{
 await $('wizard-next').click();
 assert.equal(state.step,3,'默认全选必须直接通过');
@@ -551,6 +622,11 @@ assert.equal(state.step,3);assert.deepEqual(rows.map(m=>m.internal_sku),['SKU-B'
 state.selected[0].price='350';state.selected[0].qty='2';
 $('wizard-prev').click();await $('wizard-next').click();
 assert.equal(rows[0].price,'350');assert.equal(rows[0].qty,'2');
+assert.ok(staleListingInvalidations>=4,'member selection changes invalidate any stale copy context');
+assert.ok(pricingPaints>0,'step navigation refreshes the price table');
+assert.ok(recoverySchedules>0,'step navigation persists the current plan snapshot');
+assert.ok(autoRecommendationChecks>0&&parisAutoRecommendations===0,'Mercado Libre navigation does not trigger Paris category discovery');
+assert.ok(listingCopyAutoChecks>0,'incomplete publish context does not start listing-copy generation');
 })();
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
@@ -562,13 +638,15 @@ def test_save_draft_refreshes_media_without_upload(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
-    function = source[source.index('  async function runSaveDraft()'):source.index('  //: 显式渠道图片准备')]
+    readiness = source[source.index('  function parisMeasurementsReady()'):source.index('  function parisAttributeName(')]
+    function = readiness + source[source.index('  async function runSaveDraft()'):source.index('  //: 显式渠道图片准备')]
     driver = tmp_path / 'save.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 const assert=require('node:assert/strict');
-const state={inFlight:false,planId:'p'};let reads=0,paint=0,saved=0,fail=false;
+const state={inFlight:false,planId:'p',targetAccount:{channel:'mercado_libre'}};let reads=0,paint=0,saved=0,fail=false;
+const recoveryPreview={status:'idle',data:null,error:'',reviewedContentKey:'',savedReviewKey:'',loading:false,sourceChanged:false};
 const noop=()=>{};
 const setControlsBusy=noop,setNotice=noop,clearAlert=noop,liveStatus=noop,clearLiveStatus=noop;
 const alertNode={},live={},history={replaceState:noop},isOpaqueToken=()=>true,planStatusZh=()=> '草稿';
@@ -592,7 +670,9 @@ def test_variation_cell_color_custom_datalist_and_manual_clear(tmp_path):
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
-    function = source[source.index('  function variationCellFor('):source.index('  //: 变体维度勾选切换')]
+    editable_text = source[source.index('export function attributeUsesEditableText('):source.index('export function attributeTextMaxLength(')].replace('export ', '', 1)
+    max_length = source[source.index('export function attributeTextMaxLength('):source.index('/** 将官方 Schema 的必填语义统一', source.index('export function attributeTextMaxLength('))].replace('export ', '', 1)
+    function = editable_text + max_length + _extract_js_function(source, 'isParisTarget', 'parisAttributeName') + source[source.index('  function variationCellFor('):source.index('  //: 变体维度勾选切换')]
     driver = tmp_path / 'variation-cell.cjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
@@ -648,21 +728,24 @@ def test_explicit_channel_price_save_uses_inputs_and_stops_on_failure(tmp_path):
         pytest.skip('node unavailable')
     source = JS.read_text()
     start = source.index('  async function saveSelectedChannelPrices()')
-    function = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
+    notice_function = _extract_js_function(source, 'setNotice', 'isListingCopyBusy')
+    function = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')] + notice_function
     function += source[start:source.index('  function updateUnitsCell(', start)]
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'prices.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import assert from 'node:assert/strict';
-import {priceSetBody,CHANNEL_API} from './channel.mjs';
-const state={inFlight:false,targetAccountKey:'account',selected:[
+import {priceSetBody,CHANNEL_API,parsePositiveInt} from './channel.mjs';
+const noticeNode={textContent:'',hidden:true,className:''};
+const state={inFlight:false,targetAccountKey:'account',priceSaveErrors:{},selected:[
  {internal_sku:'SKU-A',price:'9990'},{internal_sku:'SKU-B',price:'10000'}]};
     const caps={canWrite:true},status={textContent:''},$=()=>status;
-    const document={getElementById:()=>null};
+    const document={listeners:new Map(),addEventListener(type,fn){this.listeners.set(type,fn);},getElementById:()=>null};
 const setControlsBusy=()=>{};
-let calls=[],fail=false;
+let calls=[],fail=false;const renderedRows=[];
+const syncStep3Rows=()=>{renderedRows.splice(0,renderedRows.length,...state.selected.map(member=>({...member,error:state.priceSaveErrors[member.internal_sku]||null})));};
 const apiFetch=async(url,options)=>{calls.push({url,...options});if(fail&&calls.length===2)throw Error('failure');};
 ''' + function + r'''
 assert.equal(calls.length,0);
@@ -670,9 +753,10 @@ await saveSelectedChannelPrices();
 assert.equal(calls.length,2);assert.deepEqual(calls.map(c=>c.body.amount),[9990,10000]);
 assert(calls.every(c=>c.url===CHANNEL_API.setPrice() && c.method==='POST'));
 assert.match(status.textContent,/已保存 2/);
-calls=[];state.selected[1].price='invalid';await saveSelectedChannelPrices();assert.equal(calls.length,0);
+calls=[];state.selected[1].price='invalid';await saveSelectedChannelPrices();assert.equal(calls.length,0);assert.equal(renderedRows[1].error.invalid,true);
 state.selected[1].price='10000';state.selected.push({internal_sku:'SKU-C',price:'12000'});
     fail=true;await saveSelectedChannelPrices();assert.equal(calls.length,2);assert.match(status.textContent,/已保存 1/);assert.match(status.textContent,/SKU-B/);assert.match(status.textContent,/未自动重试/);
+assert.equal(renderedRows[1].error.invalid,false,'the failed SKU remains visible as a retryable saved-price error');
 assert.equal(state.inFlight,false);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
@@ -683,7 +767,7 @@ def test_color_uniqueness_real_controls_and_default_dimensions(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'unique.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
@@ -720,26 +804,33 @@ setAttribute(k,v){this.attrs[k]=v},removeAttribute(k){delete this.attrs[k]},appe
 addEventListener(k,f){this.events[k]=f}}; if(tag==='input')Object.defineProperty(n,'list',{get(){return null}});return n;}
 const document={createElement:nodeFor,createTextNode:v=>({nodeType:3,textContent:v}),querySelectorAll:sel=>sel==='[data-variation-cell]'?cells: selected.map(m=>({value:m.internal_sku,checked:true}))};
 const el=new Function('document',source.slice(source.indexOf('function el('),source.indexOf('function clearNode('))+';return el')(document);
-const state={selected:selected.slice(0,2),options:selected.slice(0,2),attributes:{},variationDims:['COLOR'],variationAttributes:{A:{COLOR:'Rojo'},B:{COLOR:' rojo '}},variationAttributeSources:{},optionalAi:{unfilledVariant:{}},modeValue:'one_listing_with_variations'};
-const fn=source.slice(source.indexOf('  function variationCellFor('),source.indexOf('  //: 变体维度勾选切换'));
+const state={selected:selected.slice(0,2),options:selected.slice(0,2),categorySchema:schema,attributes:{},variationDims:['COLOR'],variationAttributes:{A:{COLOR:'Rojo'},B:{COLOR:' rojo '}},variationAttributeSources:{},optionalAi:{unfilledVariant:{}},modeValue:'one_listing_with_variations'};
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const fn=parisTarget+source.slice(source.indexOf('  function variationCellFor('),source.indexOf('  //: 变体维度勾选切换'));
 const attributeAllowsCustom=attr=>attr && (attr.allow_custom===true || attr.customizable===true || attr.attribute_id==='COLOR');
-const cellFor=new Function('state','el','document','duplicateColorSkus','variationValueKind','attributeShortLabel','OPTIONAL_UNFILLED_ZH','attributeAllowsCustom',fn+';return variationCellFor')(state,el,document,m.duplicateColorSkus,m.variationValueKind,x=>x,{},attributeAllowsCustom);
+const cellFor=new Function('state','el','document','duplicateColorSkus','variationValueKind','attributeShortLabel','OPTIONAL_UNFILLED_ZH','attributeAllowsCustom','attributeUsesEditableText','attributeTextMaxLength',fn+';return variationCellFor')(state,el,document,m.duplicateColorSkus,m.variationValueKind,x=>x,{},attributeAllowsCustom,m.attributeUsesEditableText,m.attributeTextMaxLength);
 for(const member of state.selected)cells.push(cellFor(member,'COLOR',{...schema[0],allow_custom:true}));
 assert.equal(cells[0].children[0].attrs.list,'variant-domain-A-COLOR');
-for(const cell of cells){assert.equal(cell.className,'variation-cell-error');assert.equal(cell.children[0].attrs['aria-invalid'],'true');assert.match(cell.children.at(-1).textContent,/颜色与尺码组合重复/);}
-const issuesFn=source.slice(source.indexOf('  function variationAttributeIssues('),source.indexOf('  //: 结构归一'));
+for(const cell of cells){assert.equal(cell.className,'variation-cell-error');assert.equal(cell.children[0].attrs['aria-invalid'],'true');assert.match(cell.children.at(-1).textContent,/已填写的变体规格组合重复/);}
+const issuesFn=parisTarget+source.slice(source.indexOf('  function variationAttributeIssues('),source.indexOf('  //: 结构归一'));
 const issues=new Function('state','duplicateColorSkus','const usesSkuAttributes=()=>state.modeValue==="one_listing_with_variations";'+issuesFn+';return variationAttributeIssues')(state,m.duplicateColorSkus);
-assert.match(issues().join(' '),/颜色与尺码组合重复/);
+assert.match(issues().join(' '),/已填写的变体规格组合重复/);
 cells[1].children[0].value='Rojo - regalos';cells[1].children[0].events.input();
 assert.deepEqual(issues(),[]);for(const cell of cells){assert.equal(cell.className,'');assert.equal(cell.children[0].attrs['aria-invalid'],undefined);assert.equal(cell.children.at(-1).hidden,true);}
 // Execute actual schema loading: new plans default all dimensions; saved plans retain choice.
-Object.assign(state,{targetAccountKey:'account',category:null,categorySchema:[],loadedCategoryId:'',attributes:{},step:1,planView:null});
+Object.assign(state,{targetAccountKey:'account',category:null,categorySchema:[],loadedCategoryId:'',attributes:{},attributeSources:{},autoAttributes:new Set(),step:1,planView:null,publishContextReady:false});
 const noop=()=>{};const host={append:noop};
-const body=source.slice(source.indexOf('  async function selectCategory('),source.indexOf('  function applySuggestion('));
+const selectionHelpers=source.slice(source.indexOf('  function transferSelectedProductAttributesToVariants('),source.indexOf('  function resetAttributeState('));
+const body=selectionHelpers+parisTarget+source.slice(source.indexOf('  async function selectCategory('),source.indexOf('  function applySuggestion('));
 let categoryRequest=0;
-const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,paintPackagingSelector:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,requireCategorySchema:p=>p.data,categoryRequest,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,alertError:(_node,error)=>{throw Error(error?.message||String(error))},alertNode:{},defaultPriceFor:()=> '100',document,attributeAllowsCustom};
+const categorySchemaLoads=new Map();
+let listingCopyInvalidations=0;const listingCopy={status:'idle',context:'',suggestion:null};Object.assign(state,{listingCopy});
+const invalidateStaleListingCopy=()=>{listingCopyInvalidations++;if(listingCopy.context){listingCopy.status='idle';listingCopy.suggestion=null;}};
+let categoryControlSyncs=0;
+let listingCopyAutoChecks=0;const maybeAutoGenerateListingCopy=()=>{listingCopyAutoChecks++;assert.equal(state.publishContextReady,false);return false;};
+const args={state,usesSkuAttributes:()=>state.modeValue==='one_listing_with_variations',$:()=>host,invalidateOptionalAi:noop,paintCategoryAttributes:noop,paintPackagingSelector:noop,updateModeLockUI:noop,hideVariationPanel:noop,clearNode:noop,el,apiFetch:async()=>({data:{attributes:schema}}),requireObject:p=>p.data,requireCategorySchema:p=>p.data,categoryRequest,categorySchemaLoads,autoFillAttributesFromProduct:noop,reconcileVariationToSchema:()=>[],requestOptionalAttributes:noop,setNotice:noop,schedulePublishRecovery:()=>{},maybeAutoGenerateListingCopy,invalidateStaleListingCopy,syncCategorySearchControls:()=>{categoryControlSyncs++;},defaultVariationDimsForSchema:m.defaultVariationDimsForSchema,variationCapableAttrs:m.variationCapableAttrs,mergeSharedAttributeToVariants:m.mergeSharedAttributeToVariants,isFixedBundle:()=>false,isUserProduct:()=>false,alertError:(_node,error)=>{throw Error(error?.message||String(error))},alertNode:{},defaultPriceFor:()=> '100',document,attributeAllowsCustom,publishRecoveryContextChanged:m.publishRecoveryContextChanged};
 const choose=new Function(...Object.keys(args),body+';return selectCategory')(...Object.values(args));
-await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR','SIZE']);assert.equal(state.selected.length,2);
+await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR','SIZE']);assert.equal(state.selected.length,2);assert.ok(listingCopyInvalidations>0);assert.ok(categoryControlSyncs>0);assert.ok(listingCopyAutoChecks>0);
 state.planView={};state.variationDims=['COLOR'];state.loadedCategoryId='';await choose({category_id:'c'});assert.deepEqual(state.variationDims,['COLOR']);
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
@@ -750,7 +841,7 @@ def test_size_alias_matching_preserves_rows_and_reports_ambiguity(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     size_js = Path(__file__).parents[1] / 'src/commerce_ops/web/static/js/size_variant_editor.js'
     (tmp_path / 'size_variant_editor.js').write_bytes(size_js.read_bytes())
     driver = tmp_path / 'size-alias.mjs'
@@ -795,7 +886,7 @@ def test_size_grid_matching_uses_internal_and_channel_values_without_overwriting
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'size-grid-match-regression.mjs'
     driver.write_text(r'''
 import assert from 'node:assert/strict';
@@ -872,7 +963,7 @@ def test_read_only_attributes_excluded_from_prefill_and_saved_draft(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'read-only.mjs'
     driver.write_text(r'''
 // Dependencies outside the extracted page-function snippets.
@@ -889,9 +980,10 @@ assert.deepEqual(m.writableChannelAttributes(prior,schema),{MATERIAL:'Lana',SELL
 assert.equal(prior.CATALOG_TITLE,'old');
 const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
 const helper=source.slice(source.indexOf('  function isFixedBundle()'),source.indexOf('  function componentDescription('));
-const fn=helper+source.slice(source.indexOf('  function collectDraftInput('),source.indexOf('  function paintStep4('));
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const fn=helper+parisTarget+source.slice(source.indexOf('  function collectDraftInput('),source.indexOf('  function paintStep4('));
 const state={categorySchema:schema,selected:[],modeValue:'one_listing_with_variations',variationAttributes:{SKU:{LOCKED_COLOR:'old',COLOR:'Rojo'}},category:{category_id:'c'}};
-const collect=new Function('state','syncSelectionsFromContent','syncStep3Rows','$','modelAttributesForDraft','writableChannelAttributes','writableVariationAttributes',fn+';return collectDraftInput')(state,()=>{},()=>{},()=>({value:'text'}),()=>prior,m.writableChannelAttributes,m.writableVariationAttributes);
+const collect=new Function('state','syncSelectionsFromContent','syncStep3Rows','$','modelAttributesForDraft','writableChannelAttributes','writableVariationAttributes','nonEmptyVariationAttributes',fn+';return collectDraftInput')(state,()=>{},()=>{},()=>({value:'text'}),()=>prior,m.writableChannelAttributes,m.writableVariationAttributes,m.nonEmptyVariationAttributes);
 const draft=collect();assert.equal(draft.content.attributes.CATALOG_TITLE,undefined);
 assert.deepEqual(draft.content.variation_attributes,{SKU:{COLOR:'Rojo'}});
 assert.equal(draft.content.attributes.MATERIAL,'Lana');
@@ -904,11 +996,12 @@ def test_step_three_waits_for_price_save_and_stops_on_failure(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'price-next.mjs'
     source = JS.read_text()
     fixed_bundle_helper = source[source.index('  function isFixedBundle()'):source.index('  function componentDescription(')]
-    nav = source[source.index('  function bindStepNav('):source.index('  function currentStepIssue(')]
+    notice = _extract_js_function(source, 'setNotice', 'isListingCopyBusy')
+    nav = notice + _extract_js_function(source, 'isListingCopyBusy', 'isAttributeAnalysisBusy') + source[source.index('  function bindStepNav('):source.index('  function currentStepIssue(')]
     save = source[source.index('  async function saveSelectedChannelPrices('):source.index('  function updateUnitsCell(')]
     nav = fixed_bundle_helper + nav
     driver.write_text(r'''
@@ -916,18 +1009,21 @@ def test_step_three_waits_for_price_save_and_stops_on_failure(tmp_path):
 globalThis.updateModeLockUI=()=>{};globalThis.isUserProduct=()=>false;globalThis.syncAttributeAnalysisBusy=()=>{};globalThis.isAttributeAnalysisBusy=()=>false;
 import assert from 'node:assert/strict';
 import {priceSetBody,CHANNEL_API} from './channel.mjs';
-const state={step:3,inFlight:false,targetAccountKey:'account',selected:[{internal_sku:'A',price:'9990'},{internal_sku:'B',price:'9990'}]};
+const noticeNode={textContent:'',hidden:true,className:''};
+const state={step:3,inFlight:false,listingCopy:{status:'idle'},targetAccountKey:'account',priceSaveErrors:{},selected:[{internal_sku:'A',price:'9990'},{internal_sku:'B',price:'9990'}]};
     const caps={canWrite:true};const nodes={};const $=id=>nodes[id] ||= {textContent:'',addEventListener(k,f){this[k]=f}};
-    const document={getElementById:()=>null};
-const setNotice=()=>{},setControlsBusy=()=>{},syncSelectionsFromContent=()=>{},currentStepIssue=()=>'';
+    const document={listeners:new Map(),addEventListener(type,fn){this.listeners.set(type,fn);},getElementById:()=>null};
+const setControlsBusy=()=>{},syncSelectionsFromContent=()=>{},currentStepIssue=()=>'';
+const renderedRows=[];const syncStep3Rows=()=>{renderedRows.splice(0,renderedRows.length,...state.selected.map(member=>({...member,error:state.priceSaveErrors[member.internal_sku]||null})));};
 const gotoStep=step=>{state.step=step};let calls=0,release,fail=false;
 const apiFetch=async()=>{calls++;if(fail)throw Error('failure');if(calls===1)await new Promise(r=>release=r);};
 ''' + nav + save + r'''
 bindStepNav();const running=$('wizard-next').click();
-assert.equal(state.step,3);assert.equal(state.inFlight,true);assert.match($('wizard-hint').textContent,/正在保存/);
+assert.equal(state.step,3);assert.equal(state.inFlight,true);assert.match(noticeNode.textContent,/正在保存渠道售价/);
 await $('wizard-next').click();assert.equal(calls,1);
 release();await running;assert.equal(calls,2);assert.equal(state.step,4);
-state.step=3;fail=true;await $('wizard-next').click();assert.equal(state.step,3);assert.match($('wizard-hint').textContent,/保存中断/);assert.equal(state.inFlight,false);
+state.step=3;fail=true;await $('wizard-next').click();assert.equal(state.step,3);assert.match(noticeNode.textContent,/保存失败/);assert.equal(state.inFlight,false);
+assert.equal(renderedRows[0].error.invalid,false,'a partial save failure remains attached to the displayed SKU row');
 ''')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -1004,7 +1100,7 @@ def test_selected_equivalent_skus_require_explicit_choice(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'equivalent-choice.mjs'
     driver.write_text(r'''
 import assert from 'node:assert/strict';
@@ -1051,14 +1147,15 @@ def test_restore_explicit_grid_loads_and_refreshes_saved_row(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('node unavailable')
-    (tmp_path / 'channel.mjs').write_bytes(JS.read_bytes())
+    _write_importable_channel(tmp_path)
     driver = tmp_path / 'restore-grid.mjs'
     driver.write_text(r'''
 import assert from 'node:assert/strict';
 import {matchSizeGridRows} from './channel.mjs';
 import fs from 'node:fs';
 const source=fs.readFileSync(new URL('./channel.mjs',import.meta.url),'utf8');
-const restore=source.slice(source.indexOf('  function restoreSizeSelection('),source.indexOf('  window.addEventListener("pagehide"'));
+const parisTarget=source.slice(source.indexOf('  function isParisTarget()'),source.indexOf('  function parisAttributeName('));
+const restore=parisTarget+source.slice(source.indexOf('  function restoreSizeSelection('),source.indexOf('  window.addEventListener("pagehide"'));
 const gridFns=source.slice(source.indexOf('  function sizeGridContext('),source.indexOf('  function renderSizeGridBlock('));
 const state={planId:'',targetAccountKey:'account',targetProductKey:'product',category:{category_id:'cat'},attributes:{SIZE_GRID_ID:'grid-1'},attributeSources:{},targetRevision:'',heroRef:'',selected:[],options:[{internal_sku:'SKU-1',variant_id:'v1'}],variationAttributes:{},variationAttributeSources:{},sizeGrids:{context:'',status:'idle',grids:[],required:false,error:''}};
 let memberSelectionInitialized=false, sizeGridRequest=0, requests=0, painted=0;
@@ -1087,7 +1184,8 @@ def test_member_change_repaints_equivalent_choice_without_losing_focus(tmp_path)
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
-    handler = source[source.index('  document.addEventListener("change"'):source.index('  document.addEventListener("click"')]
+    handler_start = source.rindex('  document.addEventListener("change"')
+    handler = _extract_js_function(source, 'isParisTarget', 'parisAttributeName') + source[handler_start:source.index('  document.addEventListener("click"', handler_start)]
     driver = tmp_path / 'member-choice-lifecycle.cjs'
     driver.write_text(r'''
 const assert=require('node:assert/strict');
@@ -1246,7 +1344,7 @@ const apiFetch=async(url,options={})=>{
 };
 const apiFetchFail=async()=>{getCalls++;throw Object.assign(new Error('无法连接服务，请检查网络后重试'),{reason:'network_error'});};
 const apiFetchForbidden=async()=>{getCalls++;throw Object.assign(new Error('当前账号无权执行此操作。'),{code:'forbidden',reason:'http_403'});};
-const noop=()=>{};
+const noop=()=>{};let recoverySchedules=0;globalThis.schedulePublishRecovery=(immediate)=>{if(immediate)recoverySchedules++;};
 const channelApi={optionalAttributeTasks:()=>'/tasks',optionalAttributeTask:(id,account)=>`/tasks/${id}?account=${account}`};
 const requireObject=p=>p.data;const isOpaqueToken=value=>typeof value==='string'&&value.length>0;
 const optionalAiContext=()=> 'account-a|product-a|revision-a|category-a|hero-a';
@@ -1271,6 +1369,7 @@ const {optionalAttributeTaskContext,optionalAttributeTaskContextMatches,findOpti
   task.key=saveOptionalAttributeTask(task);
   const result=await resumeOptionalAttributeTask(task);
   assert.equal(assertPersistedBeforePost,true);
+  assert.equal(recoverySchedules,1,'accepted task schedules recovery persistence');
   assert.equal(result.ai_run.run_id,'run-a','single task result retains tracking metadata');
   assert.equal(getCalls,1);
   assert.equal(readOptionalAttributeTasks()[0].status,'succeeded');
@@ -1362,9 +1461,13 @@ def test_local_recovery_preserves_selected_skus_before_category_schema_load(tmp_
     if not node:
         pytest.skip('node unavailable')
     source = JS.read_text()
+    recovery_version = re.search(r'const PUBLISH_RECOVERY_VERSION = (\d+);', source).group(1)
     start = source.index('  async function restorePublishRecovery() {')
     end = source.index('\n  async function restorePublishRecoverySettled()', start)
     driver = tmp_path / 'publish-recovery-selected-skus.cjs'
+    recovered_start = source.index('export function recoveredVariantValueIds(')
+    recovered_end = source.index('\nexport function ', recovered_start + 1)
+    recovered_ids = source[recovered_start:recovered_end].replace('export ', '', 1)
     driver.write_text(r'''
 const assert=require('node:assert/strict');
 const checkboxA={value:'SKU-A',checked:true},checkboxB={value:'SKU-B',checked:true};
@@ -1375,7 +1478,7 @@ const schema=[{attribute_id:'BRAND',hierarchy:'ITEM',allow_variations:false},
   {attribute_id:'COLOR',hierarchy:'CHILD_PK',allow_variations:false},
   {attribute_id:'SIZE',hierarchy:'CHILD_DEPENDENT',allow_variations:false},
   {attribute_id:'MATERIAL',hierarchy:null,allow_variations:false}];
-const saved={version:1,accountKey:'account-a',productKey:'product-a',revisionId:'revision-a',
+const saved={version:__RECOVERY_VERSION__,accountKey:'account-a',productKey:'product-a',revisionId:'revision-a',
   packagingId:'',packagingVersion:null,selected:[{internal_sku:'SKU-B',price:'120',qty:'1'}],
   modeValue:'one_listing_with_variations',heroRef:'',category:{category_id:'category-a',name:'A'},
   parisClassification:null,parisDescriptionAttributeId:'',parisPricing:{selectedStorePriceIds:[],storePriceId:'',priceTypeId:'',
@@ -1407,13 +1510,12 @@ const variationCapableAttrs=(attrs,userProduct)=>attrs.filter(attr=>attr&&attr.r
 const recoveryActor='actor-a',preselectProduct='product-a';
 let recoveryAttemptedFor='',recoveryStorageKey='',recoveryPointerKey='';
 const recoveryCleared=false,recoveryStaleBlocked=false;
-let memberSelectionInitialized=false;
 const caps={canWrite:true};
-const PUBLISH_RECOVERY_VERSION=1;
+const PUBLISH_RECOVERY_VERSION=__RECOVERY_VERSION__;
 const recoveryTargetKey='pointer';
 const publishRecoveryTargetKey=()=>recoveryTargetKey;
 const publishRecoveryStorageKey=()=> 'snapshot';
-const readRecoveryTarget=()=>({version:1,accountKey:'account-a',packagingId:'',revisionId:'revision-a'});
+const readRecoveryTarget=()=>({version:__RECOVERY_VERSION__,accountKey:'account-a',packagingId:'',revisionId:'revision-a'});
 const localStorage={getItem:key=>key==='snapshot'?JSON.stringify(saved):null};
 const sanitizePublishRecoverySnapshot=value=>value;
 const recoveryToken=value=>value||'';
@@ -1430,7 +1532,7 @@ const restore=new Function('state','caps','recoveryActor','preselectProduct','re
   'sanitizePublishRecoverySnapshot','recoveryToken','isOpaqueToken','isParisTarget','isFixedBundle',
   'applyPackagingSelection','ensureContentPainted','paintContent','paintCategoryAttributes',
   'paintParisPricingOptions','setRecoveryStatus','listingCopyContextKey','listingCopyContextBody',
-  'selectCategory','gotoStep','$','document','variationCapableAttrs','isUserProduct',`${code};return restorePublishRecovery;`)
+  'selectCategory','gotoStep','$','document','variationCapableAttrs','isUserProduct',`let memberSelectionInitialized=false;${code};return restorePublishRecovery;`)
   (state,caps,recoveryActor,preselectProduct,recoveryAttemptedFor,recoveryStorageKey,recoveryPointerKey,
    recoveryCleared,recoveryStaleBlocked,recoveryTargetKey,PUBLISH_RECOVERY_VERSION,publishRecoveryTargetKey,publishRecoveryStorageKey,
    readRecoveryTarget,localStorage,sanitizePublishRecoverySnapshot,recoveryToken,isOpaqueToken,isParisTarget,
@@ -1448,7 +1550,7 @@ const restore=new Function('state','caps','recoveryActor','preselectProduct','re
   assert.deepEqual(state.optionalAi.reviewRequiredVariantAttributes,{'SKU-B':['COLOR','SIZE']});
   assert.equal(paintedStep,2,'the saved step is restored after required category context loads');
 })();
-'''.replace('__RESTORE__', json.dumps(source[start:end])), encoding='utf-8')
+'''.replace('__RECOVERY_VERSION__', recovery_version).replace('__RESTORE__', json.dumps(recovered_ids + source[start:end])), encoding='utf-8')
     result = subprocess.run([node, str(driver)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
 

@@ -107,7 +107,17 @@ def test_fixed_bundle_http_create_and_reload_use_real_get_dto(tmp_path: Path) ->
         node = shutil.which("node")
         if node:
             channel_js = Path(__file__).resolve().parents[1] / "src/commerce_ops/web/static/js/channel.js"
-            (tmp_path / "channel-fixed-bundle-loader.mjs").write_text(channel_js.read_text())
+            channel_source = channel_js.read_text(encoding="utf-8")
+            channel_source, replacements = re.subn(
+                r'(["\'])/static/js/channel_(progress|size_guidance)\.js(?:\?[^"\']*)?\1',
+                lambda match: f'"./channel_{match.group(2)}.mjs"', channel_source,
+            )
+            assert replacements == 2
+            (tmp_path / "channel-fixed-bundle-loader.mjs").write_text(channel_source)
+            for dependency in ("channel_progress", "channel_size_guidance"):
+                (tmp_path / f"{dependency}.mjs").write_bytes(
+                    (channel_js.parent / f"{dependency}.js").read_bytes()
+                )
             driver = tmp_path / "fixed-bundle-loader.mjs"
             driver.write_text(r'''
 import * as m from "./channel-fixed-bundle-loader.mjs";
@@ -120,18 +130,112 @@ const requireObject = new Function("LOAD_FALLBACK_TEXT", `${envelopeSource}; ret
 const data = requireObject(payload, "计划数据");
 const plan = data.plan;
 const fromPlanSource = source.slice(source.indexOf("  function fromPlanView("), source.indexOf("  async function initResume("));
-const state = {};
-const isFixedBundle = () => state.packagingKind === "fixed_bundle";
-const usesSkuAttributes = () => !isFixedBundle() && state.modeValue === "one_listing_with_variations";
-const fromPlanView = new Function("state", "isFixedBundle", "usesSkuAttributes", "variationAttrsOf", "variationDimsUnion", "setNotice",
-  `${fromPlanSource}; return fromPlanView`)(state, isFixedBundle, usesSkuAttributes, m.variationAttrsOf, m.variationDimsUnion, () => {});
-fromPlanView(plan);
+const extract = (start, end) => {
+  const from = source.indexOf(start);
+  const to = source.indexOf(end, from);
+  assert.notEqual(from, -1, `missing source marker: ${start}`);
+  assert.notEqual(to, -1, `missing source marker: ${end}`);
+  return source.slice(from, to);
+};
+const categoryAndPricingHelpers = [
+  extract("  function isParisTarget()", "  function parisAttributeName("),
+  extract("  function paintParisPricingOptions()", "  function invalidateParisPricingEligibility("),
+  extract("  function syncParisCategoryControls()", "  function syncCategorySearchControls()"),
+  extract("  function syncCategorySearchControls()", "  function invalidateCategoryRecommendation()"),
+  extract("  function invalidateCategoryRecommendation()", "  function invalidateCategorySearch()"),
+  extract("  function clearAllCategoryRecommendationTerms()", "  function appendAiSuggestedCategoryTerms("),
+  extract("  function setNotice(", "  function isListingCopyBusy()"),
+  extract("  function isUserProduct()", "  function usesSkuAttributes()"),
+  extract("  function usesSkuAttributes()", "  // ----- 第 1 步：目标 -----"),
+  extract("  function isFixedBundle()", "  function packagingHeroSha("),
+  extract("  function invalidateStaleListingCopy()", "  function invalidateListingCopyForContentSourceChange()"),
+  extract("function clearNode(", "function pick("),
+].join("\n");
+const nodes = new Map();
+const node = (props = {}) => ({
+  value: "", disabled: false, hidden: false, textContent: "", children: [], attrs: {},
+  classList: { toggle() {}, remove() {} },
+  replaceChildren(...children) { this.children = [...children]; },
+  append(...children) { this.children.push(...children); },
+  querySelector() { return null; }, querySelectorAll() { return []; }, closest() { return null; },
+  setAttribute(name, value) { this.attrs[name] = String(value); },
+  removeAttribute(name) { delete this.attrs[name]; },
+  ...props,
+});
+const terms = node({ value: "旧推荐词" });
+const parisPricingSection = node();
+nodes.set("category-recommendation-terms", terms);
+nodes.set("paris-pricing-options", parisPricingSection);
+const $ = (id) => nodes.get(id) || null;
+const document = { querySelector() { return null; } };
+const state = {
+  parisPricing: { status: "idle", stores: [], priceTypes: [], storePriceId: "", priceTypeId: "",
+    selectedStorePriceIds: [], samePrice: true, priceOverrides: {}, eligibleChannelIds: [], eligibleStoreIds: [] },
+  categoryRecommendationAiTerms: ["旧推荐词"], categoryRecommendationId: "old-recommendation",
+  categoryRecommendationConfirmedId: "old-recommendation", categoryRecommendationBusy: true,
+  listingCopy: { context: "", request: 0, status: "idle", suggestion: null },
+};
+const noticeNode = node();
+const harness = new Function("state", "$", "document", "noticeNode", "m", `
+  const { isOpaqueToken, variationAttrsOf, variationDimsUnion, sanitizeParisPriceOverrides } = m;
+  let memberSelectionInitialized = false;
+  let categorySearchRequest = 0;
+  let categoryRecommendationRequest = 0;
+  ${categoryAndPricingHelpers}
+  ${fromPlanSource}
+  return { fromPlanView, invalidateStaleListingCopy,
+    memberSelectionInitialized: () => memberSelectionInitialized,
+    categoryRecommendationRequest: () => categoryRecommendationRequest,
+    categorySearchRequest: () => categorySearchRequest };
+`)(state, $, document, noticeNode, m);
+harness.fromPlanView(plan);
+assert.equal(harness.memberSelectionInitialized(), true);
+assert.equal(harness.categoryRecommendationRequest(), 1);
+assert.equal(harness.categorySearchRequest(), 0);
+assert.equal(terms.value, "");
+assert.deepEqual(state.categoryRecommendationAiTerms, []);
+assert.equal(parisPricingSection.hidden, true);
+harness.invalidateStaleListingCopy();
+assert.equal(state.listingCopy.request, 0);
 const saleIdentity = plan.members[0].sale_identity;
 assert.equal(state.packagingKind, "fixed_bundle");
 assert.equal(state.selected[0].internal_sku, null);
 assert.equal(state.selected[0].sale_identity, saleIdentity);
 assert.equal(state.variationAttributes[saleIdentity].COLOR, "rojo");
-console.log(JSON.stringify({saleIdentity, kind: state.packagingKind, color: state.variationAttributes[saleIdentity].COLOR}));
+const draft = m.planDraftBody({
+  channel_account_key: state.targetAccountKey,
+  product_key: state.targetProductKey,
+  source_revision_id: state.targetRevision,
+  listing_mode: state.modeValue,
+  packaging_id: state.packagingId,
+  packaging_version: state.packagingVersion,
+  members: state.selected.map((member) => ({
+    packaging_kind: member.packaging_kind,
+    sale_identity: member.sale_identity,
+    components: member.components,
+    packaging_name: member.packaging_name,
+    price_clp: member.price,
+    publish_quantity: member.qty,
+    units_per_sale: member.units,
+  })),
+  content: {
+    category_id: state.category.category_id,
+    title: state.title,
+    description: state.description,
+    attributes: state.attributes,
+    variation_attributes: state.variationAttributes,
+  },
+  hero_version_refs: state.heroRef ? [state.heroRef] : [],
+});
+const restoredJson = JSON.parse(JSON.stringify(draft));
+assert.equal(restoredJson.members[0].sale_identity, saleIdentity);
+assert.deepEqual(restoredJson.members[0].components, plan.members[0].components);
+assert.deepEqual(restoredJson.content.variation_attributes, {
+  [saleIdentity]: { COLOR: "rojo" },
+});
+console.log(JSON.stringify({saleIdentity, kind: state.packagingKind,
+  color: restoredJson.content.variation_attributes[saleIdentity].COLOR,
+  terms: terms.value, parisHidden: parisPricingSection.hidden}));
 ''')
             result = subprocess.run(
                 [node, str(driver)], input=json.dumps(refreshed.json()),

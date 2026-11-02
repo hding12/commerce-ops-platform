@@ -13,6 +13,7 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1]
 _JS = _ROOT / "src/commerce_ops/web/static/js/channel.js"
 _GUIDANCE_JS = _ROOT / "src/commerce_ops/web/static/js/channel_size_guidance.js"
+_PROGRESS_JS = _ROOT / "src/commerce_ops/web/static/js/channel_progress.js"
 
 
 def test_bulk_quantity_and_price_apply_validate_scope_and_preserve_other_fields(tmp_path: Path) -> None:
@@ -25,8 +26,14 @@ def test_bulk_quantity_and_price_apply_validate_scope_and_preserve_other_fields(
         '"./channel_size_guidance.mjs"', source,
     )
     assert replacements == 1
+    source, progress_replacements = re.subn(
+        r'(["\'])/static/js/channel_progress\.js(?:\?[^"\']*)?\1',
+        '"./channel_progress.mjs"', source,
+    )
+    assert progress_replacements == 1
     (tmp_path / "channel.mjs").write_text(source, encoding="utf-8")
     shutil.copyfile(_GUIDANCE_JS, tmp_path / "channel_size_guidance.mjs")
+    shutil.copyfile(_PROGRESS_JS, tmp_path / "channel_progress.mjs")
     driver = tmp_path / "bulk.mjs"
     driver.write_text(r'''
 import assert from 'node:assert/strict';

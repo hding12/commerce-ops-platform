@@ -49,6 +49,10 @@ _SIZE_GUIDANCE_JS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "js" / "channel_size_guidance.js"
 )
+_CHANNEL_PROGRESS_JS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "src" / "commerce_ops" / "web" / "static" / "js" / "channel_progress.js"
+)
 _CSS_PATH = (
     Path(__file__).resolve().parents[1]
     / "src" / "commerce_ops" / "web" / "static" / "css" / "channel.css"
@@ -423,8 +427,14 @@ def _run_channel_js_facts(tmp_path: Path) -> dict[str, Any]:
         _JS_PATH.read_text(encoding="utf-8"),
     )
     assert replacements == 1, "channel.js 必须只引用一个尺码引导模块"
+    source, progress_replacements = re.subn(
+        r'(["\'])/static/js/channel_progress\.js(?:\?[^"\']*)?\1',
+        '"./channel_progress.mjs"', source,
+    )
+    assert progress_replacements == 1, "channel.js 必须只引用一个发布进度模块"
     copy.write_text(source, encoding="utf-8")
     shutil.copyfile(_SIZE_GUIDANCE_JS_PATH, tmp_path / "channel_size_guidance.mjs")
+    shutil.copyfile(_CHANNEL_PROGRESS_JS_PATH, tmp_path / "channel_progress.mjs")
     driver = tmp_path / "driver.mjs"
     driver.write_text(_JS_FACT_SCRIPT, encoding="utf-8")
     import os
@@ -455,7 +465,7 @@ def facts(tmp_path_factory: Any) -> dict[str, Any]:
 
 def test_js_sources_and_semantic_labels(facts: dict[str, Any]) -> None:
     env = facts["env"]
-    assert env["sources"] == "default_brand,manual,missing,packaging,product,product_code,published_listing,sku_code"
+    assert env["sources"] == "default_brand,manual,missing,packaging,paris_policy_default,product,product_code,product_style,published_listing,sku_code"
     assert env["sourceZh"] == "商品库,默认品牌,商品编码,SKU 编码,历史发布资料,人工修改,待补充"
     assert env["defaultBrand"] == "Genérica"
     assert env["semanticZh"] == "brand,color,material,measurements,model,size"
@@ -525,14 +535,18 @@ def test_published_content_reuses_exact_copy_and_respects_manual_values() -> Non
     assert 'if (!fixed) {' in src
 
 
-def test_existing_category_skips_automatic_attribute_ai_and_recommendation_is_explicit() -> None:
+def test_existing_category_skips_automatic_attribute_ai_and_category_recommendation() -> None:
     src = _src()
     # A matching published source suppresses only automatic attribute assistance;
-    # manual requests remain available. Category recommendations stay user-triggered.
-    assert 'if (!manual && hasCurrentCategoryPublishedSource()) return false;' in src
+    # manual requests remain available. Existing categories block automatic recommendations.
+    assert 'if (!manual && !resumeExistingTask && hasCurrentCategoryPublishedSource()) return false;' in src
     assert 'source?.plan?.content?.category_id === state.category.category_id' in src
     assert '$("category-ai-recommend").addEventListener("click", analyzeRecommendedCategory)' in src
-    assert 'void analyzeRecommendedCategory();' not in src
+    start = src.index('function maybeAutoRecommendParisCategory()')
+    automatic = src[start:src.index('function gotoStep(', start)]
+    assert 'state.planView || state.category' in automatic
+    assert 'publishRecoveryBlocksAutomaticAi(state)' in automatic
+    assert 'parisAutoCategoryAttempts.has(key)' in automatic
     assert 'productRequest === productSelectionRequest' in src
     assert 'await selectCategory(state.category);' in src
 
@@ -721,7 +735,7 @@ def test_published_source_selection_contract_preserves_explicit_and_async_guards
     optional_start = src.index("async function requestOptionalAttributes(")
     optional_end = src.index("async function ", optional_start + 1)
     optional = src[optional_start:optional_end]
-    assert "if (!manual && hasCurrentCategoryPublishedSource()) return false;" in optional
+    assert "if (!manual && !resumeExistingTask && hasCurrentCategoryPublishedSource()) return false;" in optional
     assert "已复用匹配包装和类目的历史发布资料，请核对；需要补充时可手动使用 AI。" in src
 
 
@@ -745,10 +759,10 @@ def test_channel_js_resume_loads_existing_category_schema() -> None:
 
 
 def test_channel_js_no_dependency_added() -> None:
-    """不新增依赖：只保留原有内部尺码引导模块 import。"""
+    """只允许同源发布进度及尺码引导模块，不引入外部依赖。"""
     src = _src()
     imports = [item.strip() for item in re.findall(r"(?m)^import\s+[^\n]+;\s*$", src)]
-    assert imports == ['import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";']
+    assert imports == ['import {latestPublicationRows, groupedPublicationIssues, recoveryErrorText} from "/static/js/channel_progress.js?v=publication-recovery-permission-20261019";', 'import {mountChannelSizeGuidance} from "/static/js/channel_size_guidance.js?v=size-guidance-ui-v1";']
     assert "require(" not in _code_only()
 
 

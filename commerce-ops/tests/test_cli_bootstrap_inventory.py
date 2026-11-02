@@ -785,7 +785,7 @@ def test_channel_media_composition_reads_registry_sku(tmp_path):
             _migrated_variant("v-1", "NEGRO-42", color="negro", size="talla 42")]))
     service = _build_media_preparation(
         seed.runtime, resolver=SimpleNamespace(token_for=lambda *a: None, paris_credentials_for=lambda *a: None, account_for=lambda *a: None),
-        reader=SimpleNamespace(account_for=lambda *a: None), clock_now=lambda: _T0,
+        reader=SimpleNamespace(account_for=lambda *a: None), plan_reader=SimpleNamespace(), clock_now=lambda: _T0,
         upload_id_factory=lambda _: "test-upload", mercado_transport=None)
     resolver = service._resolver
     product = resolver._products.get("cal-8011", "rev-cal-8011")

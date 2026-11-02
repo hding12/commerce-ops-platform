@@ -1504,7 +1504,8 @@ def test_reconcile_not_found_fails_keeping_safe_occupancy(db_path: str) -> None:
                              submission_id=submission_id, at=t(8))
     assert bundle.worker.run_once() is True
     failed = store.get_submission(submission_id)
-    assert failed.status is ch.SubmissionStatus.FAILED
+    assert failed.status is ch.SubmissionStatus.NEEDS_REVIEW
+    assert failed.needs_review_reason
     assert failed.attempts[-1].kind is ch.AttemptKind.RECONCILE
     # 对账失败不自动释放 UNKNOWN 暴露量。
     assert occupancy(db_path) == (0, 5)

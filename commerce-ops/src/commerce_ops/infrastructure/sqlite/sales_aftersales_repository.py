@@ -209,7 +209,7 @@ class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
                                        "date_created": row[6], "last_updated": row[7],
                                        "needs_attention": bool(row[8]), "fetch_status": str(row[9]),
                                        "last_error_code": row[10], "order_ids": order_ids})
-                    projection["orders"] = self._orders_for_aftersales(conn, account, order_ids)
+                    projection["orders"] = self._orders_for_aftersales(conn, account, order_ids, now)
                     projection.setdefault("returns", [])
                     items.append(projection)
                 return {"items": items, "page": page, "page_size": page_size, "total": total}
@@ -220,7 +220,7 @@ class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
         finally:
             conn.close()
 
-    def _orders_for_aftersales(self, conn: sqlite3.Connection, account: str, order_ids: object) -> list[dict[str, Any]]:
+    def _orders_for_aftersales(self, conn: sqlite3.Connection, account: str, order_ids: object, now: datetime) -> list[dict[str, Any]]:
         if not isinstance(order_ids, list):
             return []
         output = []
@@ -231,7 +231,7 @@ class SQLiteSalesAftersalesRepository(SQLiteSalesRepository):
             order = self._with_item_pictures(conn, self._decode_order(row))
             order["archive_status"] = self._order_archive_status(conn, account, order_id, order.get("date_last_updated")) if self._sales_archive_tables_available(conn) else "pending"
             order["inventory_status"] = self._sales_inventory_status(conn, account, order_id) if self._sales_inventory_tables_available(conn) else None
-            output.append(self._with_shipment_summary(conn, order))
+            output.append(self._with_shipment_summary(conn, order, now))
         return output
 
     @staticmethod
