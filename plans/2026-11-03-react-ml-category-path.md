@@ -22,3 +22,17 @@
 - 所有自动测试使用显式临时 data/secrets 根；平台测试复用既有 venv、通过 PYTHONPATH 加载当前补丁。现有依赖弃用警告未改动；ML 首轮缓存目录权限警告不影响断言。
 - 真实 Chrome 在本地合成 API 下操作实际组件：展开、逐级浏览、面包屑返回、浏览不改草稿、采用叶节点、属性兼容确认通过。截图 `/private/tmp/react-ml-category-browser/category-path.png`。刷新保留验证基于测试 harness sessionStorage，不宣称已验证生产草稿持久化。
 - 本次未做真实渠道查询；官方正文访问受阻的限制如上。既有发布 preflight、角色及渠道写门禁保持不变。
+
+## 部署验收（2026-11-03）
+
+用户明确授权部署。发布提交 `b3434acc1bfdf7c9f9727a5b51a58172dfbee8e9`，release `react-ml-path-b3434acc`，页面版本 `b3434acc1bfd`；已整合本地主线，无远端推送。官方 clean build、服务账号 CLI smoke、deploy dry-run/update/postflight 均通过；安装包4149项文件哈希与候选一致，未变包与旧线上一致。
+
+平台全量10926通过/2跳过，导入隔离与真实Caddy分别独立补跑1通过，共10928唯一用例；React全量431通过，typecheck、49安全工具测试、153 ML Adapter定向通过。均退出0。代理误启动的重复平台测试已终止，保留原始日志，不把中断运行作为通过证据。安全扫描98项旧告警无新增，仅既有合成测试常量行号随导入移动；扫描器原退出1如实保留。
+
+首次备份因磁盘98%失败；只清理前两次发布的临时隔离恢复副本，保留正式数据、备份、证据和实际旧release。重试正式备份/verify/隔离restore成功：4212文件、5119617959字节、1603媒体引用、933版本引用，新旧release对恢复根system doctor均7项通过。恢复首次因目标父目录不存在受控拒绝，创建0700父目录后执行成功。正式数据未复制到开发机或测试fixture。
+
+SSH直连途中超时；用户确认页面正常，AWS只读核对实例及系统状态ok。经本机既有代理恢复SSH，未改网络权限、未重启实例、未重发结果未明的恢复操作。通过原进程输出及落盘报告核实恢复成功。
+
+候选13维报告SHA256 `81f78119f89b95538cc66339f517f95e764b806d1cd634e9a79740c3257d43c7`；回滚报告 `0eaaef6adf2db914c1c41d312734e35d260fb4871e095601e18941071e5caf84`。服务账号EvidenceBundleReader均通过。首次授权后重启发现source_commit漂移并正确降为只读；当前模块及源提交复核无误，服务启动完成后重新经官方enable-writes授权，服务账号同一Application复验通过，再次重启后UTC `2026-11-03T10:04:40.827301+00:00`为write_enabled、4项状态检查正常、deploy doctor全绿。初次漂移时序原因未进一步定论；未绕过任何门禁或修改绑定。
+
+证据与完整命令日志：`/private/tmp/ml-path-release/`、`/private/tmp/ml-path-release-tests/`；服务器保留候选与回滚bundle及完整旧release。未读取凭证正文，未执行渠道业务写入。本地真实浏览器验收沿用本文件上节，生产页面按用户安排由用户验收：ML发布→类目→按类目路径选择。
