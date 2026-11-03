@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
 import "./publishCategory.css";
+import { MercadoCategoryBrowser } from "./MercadoCategoryBrowser";
 
 const id = z.string().min(1);
 const pathNode = z.object({ id: z.string().optional(), name: z.string() }).passthrough();
@@ -482,6 +483,7 @@ function CategorySection({ snapshot, onChange, channel, disabled = false }: Publ
     <header><div><p className="plan-eyebrow">发布内容</p><h2 id="publish-category-title">官方类目</h2></div><span className="badge badge-neutral">建议需人工确认</span></header>
     <p className="publish-category-note">搜索和推荐只提供官方候选及参考理由。类目选择会更新本地草稿，渠道是否允许发布仍由服务端检查。</p>
     <p className="publish-category-selected" aria-live="polite"><strong>当前选择</strong><span>{selectedLabel}</span></p>
+    {(channel === "mercado" || channel === "mercado_libre") && <MercadoCategoryBrowser key={`${account}\u0000${product}\u0000${revision}`} account={account} disabled={disabled || loading || applying} onChoose={(candidate) => { void choose(candidate); }} />}
     <div className="publish-category-search">
       <label>商品关键词<input value={query} maxLength={200} disabled={disabled} onChange={(event) => { requestSeq.current += 1; abortRef.current?.abort(); setLoading(false); setQuery(event.target.value); }} /></label>
       <button type="button" disabled={disabled || loading} onClick={() => void search()}>搜索官方候选</button>

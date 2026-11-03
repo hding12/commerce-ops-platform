@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { MercadoCategoryBrowser } from "./MercadoCategoryBrowser";
 import { PublishCategorySection } from "./PublishCategorySection";
 import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
 
@@ -291,5 +292,73 @@ describe("PublishCategorySection", () => {
     fireEvent.click(screen.getByRole("button", { name: "搜索官方候选" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("服务暂时无法完成请求");
     expect(onChange).not.toHaveBeenCalled();
+  });
+});
+
+
+const rootNode = { category_id: "MLC100", name: "Ropa" };
+const leafNode = { category_id: "MLC101", name: "Vestidos" };
+function treeResult(category: string | null, selectable = true) {
+  return { site_id: "MLC", retrieved_at: "2026-11-03T00:00:00Z",
+    current_category: category ? { ...(category === "MLC100" ? rootNode : leafNode),
+      path_from_root: [{ id: "MLC100", name: "Ropa" }, ...(category === "MLC101" ? [{ id: "MLC101", name: "Vestidos" }] : [])],
+      is_selectable: category === "MLC101" && selectable } : null,
+    children: category === null ? [rootNode] : category === "MLC100" ? [leafNode] : [] };
+}
+
+describe("ML category path browsing", () => {
+  it("browses without changing the draft and applies a leaf through the existing attribute confirmation", async () => {
+    const onChange = vi.fn();
+    installFetch((url) => {
+      if (url.includes("/mercado/categories/tree")) return response(treeResult(new URL(url, "http://fixture").searchParams.get("category_id")));
+      if (url.includes("/attributes")) return response({ category_id: "MLC101", attributes: [{ attribute_id: "COLOR", allow_variations: false }] });
+      if (url.includes("/check")) return response({ account: { channel_account_key: "account-1", check: { publishing_model: "legacy" } } });
+      throw new Error(url);
+    });
+    render(<PublishCategorySection snapshot={snapshot()} onChange={onChange} channel="mercado" />);
+    fireEvent.click(screen.getByRole("button", { name: "按类目路径选择" }));
+    fireEvent.click(await screen.findByRole("button", { name: "浏览 Ropa" }));
+    fireEvent.click(await screen.findByRole("button", { name: "浏览 Vestidos" }));
+    const use = await screen.findByRole("button", { name: "使用此类目" });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.click(use);
+    fireEvent.click(await screen.findByRole("button", { name: "应用并移除不兼容属性" }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledOnce());
+    expect(onChange.mock.calls[0]?.[0].category).toEqual({ category_id: "MLC101", name: "Vestidos" });
+    expect(onChange.mock.calls[0]?.[0].categoryAttributes).toEqual({ COLOR: "azul" });
+  });
+
+  it("supports breadcrumb return, failed query retry, unavailable leaves and disabled controls", async () => {
+    let fail = true;
+    installFetch((url) => {
+      const category = new URL(url, "http://fixture").searchParams.get("category_id");
+      if (category === "MLC101" && fail) { fail = false; return response({ error: { code: "unavailable", message: "读取失败" } }, 503); }
+      return response(treeResult(category, false));
+    });
+    const view = render(<MercadoCategoryBrowser account="account-1" onChoose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "按类目路径选择" }));
+    fireEvent.click(await screen.findByRole("button", { name: "浏览 Ropa" }));
+    fireEvent.click(await screen.findByRole("button", { name: "浏览 Vestidos" }));
+    fireEvent.click(await screen.findByRole("button", { name: "重试类目查询" }));
+    await screen.findByText("此类目暂不可用于发布，请返回上级选择其他类目。");
+    expect(screen.queryByRole("button", { name: "使用此类目" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "返回 Ropa" }));
+    await screen.findByRole("button", { name: "浏览 Vestidos" });
+    view.rerender(<MercadoCategoryBrowser account="account-1" onChoose={vi.fn()} disabled />);
+    expect(screen.getByRole("button", { name: "浏览 Vestidos" })).toBeDisabled();
+  });
+
+  it("discards a late result when the account changes", async () => {
+    let release: ((r: Response) => void) | undefined;
+    installFetch((url) => url.includes("account-1") ? new Promise<Response>((resolve) => { release = resolve; }) : response(treeResult(null)));
+    const onChoose = vi.fn();
+    const view = render(<MercadoCategoryBrowser account="account-1" onChoose={onChoose} />);
+    fireEvent.click(screen.getByRole("button", { name: "按类目路径选择" }));
+    view.rerender(<MercadoCategoryBrowser account="account-2" onChoose={onChoose} />);
+    release?.(response(treeResult("MLC101")));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "使用此类目" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "按类目路径选择" }));
+    await screen.findByRole("button", { name: "浏览 Ropa" });
+    expect(onChoose).not.toHaveBeenCalled();
   });
 });
