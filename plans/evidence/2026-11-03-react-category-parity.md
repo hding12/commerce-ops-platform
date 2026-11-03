@@ -9,3 +9,19 @@
 验证：代理typecheck退出0、两个直接测试文件23项通过；主代理diff --check、生产build及stage-build退出0。Chrome以26件不同日期商品和三级分类合成fixture验证默认折叠、分别展开两级、选择叶类、刷新恢复路径和高亮、收起不改变筛选；第一页25至02，第二页01及00，日期持续倒序。截图/private/tmp/react-category-acceptance/category-final.png；构建日志同目录build.log。
 
 测试仅使用临时合成数据和临时secrets；未读取/修改正式敏感目录，未执行生产业务写入。状态：本地验收通过，尚未部署，不将本地浏览器验收表述为线上已生效。
+
+## 部署验收（2026-11-03）
+
+发布提交15f7bf6209d002acd7ca26bfe8f00901bf660ae7，release `react-category-15f7bf62`，版本标记 `15f7bf6209d0`。相对fffd4b2e仅修复测试等待异步分类加载的时机；运行文件569项完全一致。误解范围补丁f7686243未合入。已快进整合本地集成分支及正式源码，无远端推送，保留正式树既有未跟踪文件。
+
+当前平台全量10919通过/2跳过，跳过项（导入隔离、真实Caddy）各自独立补跑1通过，共10921唯一用例通过；49安全工具测试、React全量428项、typecheck均退出0。初次React全量427通过/1测试时序失败，修正等待后全量通过；原失败日志保留。两项Python依赖弃用警告未隐藏。最终安全扫描仍98项、退出1，与上次逐项完全一致，人工复核范围无新增告警，不冒称扫描器零告警。
+
+官方clean build、CLI smoke、deploy dry-run通过。当前正式一致备份及verify、服务器受限新空根restore通过：4212文件、5074701223字节、1603媒体引用、933版本引用；新旧包分别执行恢复根system doctor，7项检查正常，schema53/53、integrity/FK/pending均正常。正式数据未复制到开发机、Git或测试fixture；隔离恢复未启动Worker或连接渠道。实际旧31f43e0e完整release已保留，569文件哈希与切换前线上一致。
+
+候选与回滚13维证据均通过当前RuntimeBindingProbe及EvidenceBundleReader组装/校验。候选报告SHA256 `1d8858189224bb161cc9d313a123b1be4b6dd0262a15de93c8b8892fe248f2d3`，manifest `45de68d76e17467c36d86b5a824ae91cf1eff613bcd61b6ef047976439213f0c`；回滚报告 `0034beed3b3c9312136413a654968fa7e3cf2d0f8051193a5996f98297f7d92e`。旧报告只作已校验历史来源，不机械改绑定、不填reused_from。
+
+官方deploy update/postflight完成，安装文件与候选569项完全一致。首次重启发现新证据目录不能被服务账号读取，原门禁正确降为只读；已修正为root管理、既有commerce-ops组只读（目录0750/文件0640），实际服务账号再次验证两份bundle完整性通过，未改变报告内容。经原enable-writes重新授权并重启，UTC 2026-11-03T06:36:55.875812+00:00确认write_enabled，system status四项正常、deploy doctor全绿、三单元运行中。未绕过门禁、修改数据库mode或执行渠道业务测试写入。
+
+用户明确由代理本地验证、用户线上验证。本地Chrome主链路证据及32个候选资源一致性已核验；生产浏览器页面验收交付用户，不冒称代理已完成。入口 `/preview/react`；核对分类展开/收起、选中高亮、刷新路径和首次入库倒序。
+
+原始命令及退出码/日志：`/private/tmp/react-category-release/`；本地候选证据：`/private/tmp/react-category-evidence-15f7bf62/`。服务器新备份、恢复、发布报告及完整回滚包保留。仅经已授权管理员工具执行部署/备份/恢复/门禁操作，未读取凭证正文，未绕过Application读取或修改正式业务数据。
