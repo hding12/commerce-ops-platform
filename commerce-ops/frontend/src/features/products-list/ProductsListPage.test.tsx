@@ -150,10 +150,52 @@ describe("ProductsListPage", () => {
     expect(Array.from(parent.options).map((option) => option.textContent)).toEqual(["顶级类目", "Casa", "Casa / Textil"]);
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
 
-    fireEvent.click(screen.getByRole("button", { name: "编辑Casa" }));
+    fireEvent.click(screen.getByRole("button", { name: "管理类目" }));
+    fireEvent.change(screen.getByLabelText("操作"), { target: { value: "root" } });
     fireEvent.change(screen.getByLabelText("操作"), { target: { value: "root" } });
     const editParent = screen.getByLabelText("上级类目") as HTMLSelectElement;
     expect(Array.from(editParent.options).map((option) => option.textContent)).toEqual(["顶级类目"]);
+  });
+
+  it("keeps category selection separate from expansion and expands deep-linked paths", async () => {
+    const deepTax = { data: { ...tax().data, categories: [
+      { category_id: "root", parent_id: null, label: "Casa", sort_order: 0 },
+      { category_id: "middle", parent_id: "root", label: "Textil", sort_order: 1 },
+      { category_id: "leaf", parent_id: "middle", label: "Alfombras", sort_order: 2 },
+    ], items: [{ ...tax().data.items[0], category_id: "leaf", category_path: ["root", "middle", "leaf"] }] } };
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: [product] }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json(deepTax.data));
+      return Promise.resolve(json(publications));
+    }));
+    renderPage("/preview/products?category=leaf");
+    await screen.findByRole("heading", { name: "Alfombra" });
+    expect(screen.getByRole("button", { name: "收起Casa子类" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "收起Textil子类" })).toHaveAttribute("aria-expanded", "true");
+    const leaf = screen.getByRole("button", { name: "Alfombras1" });
+    expect(leaf).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "收起Casa子类" }));
+    expect(screen.getByRole("button", { name: "展开Casa子类" })).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("counts categories against the selected active or archived product view, including missing projections", async () => {
+    const products = [product, { ...product, product_key: "p2", name: "Unprojected" }, { ...product, product_key: "p3", name: "Archived", status: "archived" }];
+    const taxonomy = { ...tax().data, items: [tax().data.items[0], { ...tax().data.items[0], product_key: "p3" }] };
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/products/catalog")) return Promise.resolve(json({ items: products }));
+      if (url.endsWith("/catalog/classifications")) return Promise.resolve(json(taxonomy));
+      return Promise.resolve(json({ products: {} }));
+    }));
+    renderPage();
+    await screen.findByRole("heading", { name: "Alfombra" });
+    expect(screen.getByRole("button", { name: "Casa1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "待分类1" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "历史商品" }));
+    expect(await screen.findByRole("heading", { name: "Archived" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Casa1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "待分类0" })).toBeInTheDocument();
   });
 
   it("posts only selected keys with an idempotency key, validates the response and preserves manual classification semantics", async () => {

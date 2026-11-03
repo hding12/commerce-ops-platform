@@ -147,6 +147,7 @@ export function ProductsListPage() {
   const navigate = useNavigate();
   const navigationType = useNavigationType();
   const route = useMemo(() => readRoute(location.search), [location.search]);
+  const [expandedCategories, setExpandedCategories] = useState<Set<string>>(() => new Set());
   const [products, setProducts] = useState<Product[]>([]);
   const [taxonomy, setTaxonomy] = useState<Taxonomy | null>(null);
   const [publications, setPublications] = useState<Record<string, PublicationSummary>>({});
@@ -239,9 +240,9 @@ export function ProductsListPage() {
   const writeLocked = !actorKey || Boolean(pending) || pendingInvalid || busy;
   const counts = useMemo(() => {
     const result = new Map<string, number>();
-    for (const category of taxonomy?.categories ?? []) result.set(category.category_id, (taxonomy?.items ?? []).filter((item) => item.category_path.includes(category.category_id)).length);
+    for (const category of taxonomy?.categories ?? []) result.set(category.category_id, activeProducts.filter((product) => itemByKey.get(product.product_key)?.category_path.includes(category.category_id)).length);
     return result;
-  }, [taxonomy]);
+  }, [activeProducts, itemByKey, taxonomy]);
 
   const setRouteValue = (patch: Partial<RouteState>, replace = false) => {
     const next = { ...route, ...patch };
@@ -255,6 +256,11 @@ export function ProductsListPage() {
     }
     return map;
   }, [taxonomy]);
+  useEffect(() => {
+    const selectedPath = route.category && route.category !== "__unclassified__" ? categoryPathIds(route.category, taxonomy?.categories ?? []) : [];
+    if (!selectedPath.length) return;
+    setExpandedCategories((current) => new Set([...current, ...selectedPath]));
+  }, [route.category, taxonomy]);
   const flatCategories = useMemo(() => { const out: Category[] = []; const visit = (parent: string | null) => { for (const row of treeChildren.get(parent) ?? []) { out.push(row); visit(row.category_id); } }; visit(null); return out; }, [treeChildren]);
 
   const submitFrozen = async (request: Pending, classificationUpdates?: ReturnType<typeof classificationBody>["updates"]) => {
@@ -382,15 +388,20 @@ export function ProductsListPage() {
     triggerElement.current?.focus(); triggerElement.current = null;
   };
 
-  const renderTree = (parent: string | null, depth = 0): ReactNode => (treeChildren.get(parent) ?? []).map((node) => <li key={node.category_id}>
-    <div className="pl-tree-row" style={{ paddingInlineStart: `${depth * 12}px` }}>
-      <button type="button" className={route.category === node.category_id ? "is-active" : ""} aria-current={route.category === node.category_id ? "page" : undefined} onClick={() => setRouteValue({ category: node.category_id, page: 1 })}>{node.label}<span>{counts.get(node.category_id) ?? 0}</span></button>
-      {taxonomy?.can_manage && depth < 2 && <button type="button" className="pl-tree-edit" aria-label={`编辑${node.label}`} onClick={() => { setEditingId(node.category_id); setCategoryLabelValue(node.label); setCategoryParent(node.parent_id ?? ""); setCategoryOrder(String(node.sort_order)); setEditorOpen(true); }}>编辑</button>}
-    </div>{depth < 2 && (treeChildren.get(node.category_id)?.length ?? 0) > 0 && <ul>{renderTree(node.category_id, depth + 1)}</ul>}
-  </li>);
+  const renderTree = (parent: string | null, depth = 0): ReactNode => (treeChildren.get(parent) ?? []).map((node) => {
+    const childCategories = treeChildren.get(node.category_id) ?? [];
+    const expanded = expandedCategories.has(node.category_id);
+    const childListId = `pl-tree-children-${encodeURIComponent(node.category_id)}`;
+    return <li key={node.category_id}>
+      <div className="pl-tree-row">
+        <button type="button" className={`pl-tree-select${route.category === node.category_id ? " is-active" : ""}`} style={{ paddingInlineStart: `${8 + depth * 12}px` }} aria-current={route.category === node.category_id ? "page" : undefined} onClick={() => setRouteValue({ category: node.category_id, page: 1 })}><span>{node.label}</span><span className="pl-tree-count">{counts.get(node.category_id) ?? 0}</span></button>
+        {childCategories.length > 0 && <button type="button" className="pl-tree-toggle" aria-controls={childListId} aria-expanded={expanded} aria-label={`${expanded ? "收起" : "展开"}${node.label}子类`} onClick={() => setExpandedCategories((current) => { const next = new Set(current); if (next.has(node.category_id)) next.delete(node.category_id); else next.add(node.category_id); return next; })}>{expanded ? "▾" : "▸"}</button>}
+      </div>{childCategories.length > 0 && <ul id={childListId} className="pl-tree-children" hidden={!expanded}>{renderTree(node.category_id, depth + 1)}</ul>}
+    </li>;
+  });
 
   return <main className="products-list-page">
-    <header className="pl-header"><div><p className="pl-kicker">全部商品</p><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1><p>共 <strong>{activeProducts.length}</strong> 件商品</p></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
+    <header className="pl-header"><div><p className="pl-kicker">全部商品</p><h1>{route.view === "archived" ? "历史商品" : "商品库"}</h1><p>共 <strong>{activeProducts.length}</strong> 件商品 · 按首次入库时间从新到旧排列</p></div><Link className="pl-button pl-quiet" to={route.view === "archived" ? "/products" : "/products?view=archived"}>{route.view === "archived" ? "返回商品库" : "历史商品"}</Link></header>
     <section className="pl-tools" aria-label="商品搜索与分类操作">
       <label htmlFor="pl-search">搜索商品</label><input id="pl-search" type="search" value={route.query} placeholder="按名称或商品 key 搜索" onChange={(event) => setRouteValue({ query: event.currentTarget.value, page: 1 }, true)} />
       <span className="pl-count" role="status" aria-live="polite">{shown.length} / {activeProducts.length} 件商品</span>
@@ -405,7 +416,7 @@ export function ProductsListPage() {
     <div className="pl-layout">
       <aside className="pl-taxonomy" aria-label="商品分类"><div className="pl-taxonomy-head"><h2>商品分类</h2><button type="button" onClick={() => setRouteValue({ category: "", page: 1 })}>全部 <span>{activeProducts.length}</span></button></div>
         {taxonomyError ? <p className="pl-error" role="alert">分类服务暂不可用：{taxonomyError}</p> : <>
-          <ul className="pl-tree"><li><button className={route.category === "__unclassified__" ? "is-active" : ""} aria-current={route.category === "__unclassified__" ? "page" : undefined} onClick={() => setRouteValue({ category: "__unclassified__", page: 1 })}>待分类 <span>{taxonomy?.items.filter((item) => item.category_id === null).length ?? 0}</span></button></li>{renderTree(null)}</ul>
+          <ul className="pl-tree"><li><button className={`pl-tree-select${route.category === "__unclassified__" ? " is-active" : ""}`} aria-current={route.category === "__unclassified__" ? "page" : undefined} onClick={() => setRouteValue({ category: "__unclassified__", page: 1 })}><span>待分类</span><span className="pl-tree-count">{activeProducts.filter((product) => categoryBelongs(itemByKey.get(product.product_key), "__unclassified__")).length}</span></button></li>{renderTree(null)}</ul>
           {!taxonomy?.can_write && <p className="pl-muted">当前身份可查看分类；归类操作不可用。</p>}
         </>}
       </aside>
@@ -425,7 +436,7 @@ export function ProductsListPage() {
             </Link>
             <div className="pl-card-body"><p className="pl-type">{classification ? categoryLabel(classification.category_id, taxonomy?.categories ?? []) : productType(product.product_type_key)}</p><h2><Link onClick={rememberDetailPosition} to={`/products/${encodeURIComponent(product.product_key)}`}>{product.name}</Link></h2><p className="pl-key">{product.product_key}</p>
               <ul className="pl-stats"><li>款式 <strong>{product.style_count}</strong></li><li>活动 SKU <strong>{product.active_variant_count}</strong></li><li>历史 SKU <strong>{Math.max(0, product.variant_count - product.active_variant_count)}</strong></li></ul>
-              <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>Revision #{product.revision_number}</span>{product.thumbnail_hero_version_name && <span>主图版本：{product.thumbnail_hero_version_name}</span>}</p>
+              <p className="pl-meta"><span className="pl-badge">{statusName[product.status] ?? `未知状态（${product.status}）`}</span><span>首次入库：{formatTime(product.intake_created_at)}</span><span>Revision #{product.revision_number}</span>{product.thumbnail_hero_version_name && <span>主图版本：{product.thumbnail_hero_version_name}</span>}</p>
               {classification && <p className="pl-source">{classification.classification_source === "manual" ? "人工分类" : classification.classification_source === "suggested" ? "系统建议 · 可人工调整" : "尚未分类"}{classification.needs_refinement ? " · 需要细化" : ""}</p>}
               <section className="pl-publication" aria-label="发布状态" title="按本系统已关联记录"><p>{publication ? publication.state === "published" ? "已发布" : publication.state === "uncertain" ? "发布结果待核实" : publication.pending_count ? `尚未发布 · 待发布 ${publication.pending_count}` : "尚未发布" : publicationError ? "发布信息暂不可用" : publicationLoaded ? "尚未发布" : "正在读取发布信息…"}</p>
                 {publication?.channels.map((channel) => { const names = channel.accounts.map((account) => account.display_name || account.channel_account_key); const label = names.slice(0, 2).join("、") + (names.length > 2 ? ` +${names.length - 2}账号` : ""); return <button key={channel.channel} type="button" className="pl-publication-channel" title={channel.accounts.map((account) => `${account.display_name}（${account.channel_account_key}）`).join("、")} aria-label={`查看${channelName[channel.channel] ?? channel.channel}发布信息`} onClick={(event) => openPublication(product.product_key, channel.channel, event.currentTarget)}>{channelName[channel.channel] ?? channel.channel}{label ? ` · ${label}` : ""}</button>; })}

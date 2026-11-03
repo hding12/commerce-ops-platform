@@ -27,4 +27,11 @@ describe("products list contracts", () => {
     const rows = ["missing", "b", "a"].map((product_key) => ({ product_key, name: product_key, status: "active", revision_id: "r", revision_number: 1, style_count: 0, variant_count: 0, active_variant_count: 0, intake_created_at: product_key === "missing" ? null : "2026-01-01T00:00:00Z" }));
     expect(sortProducts(rows).map((row) => row.product_key)).toEqual(["a", "b", "missing"]);
   });
+  it("keeps newest intake dates first across the 24 item pagination boundary", () => {
+    const rows = Array.from({ length: 26 }, (_, index) => ({ product_key: `p-${index + 1}`, name: `Product ${index + 1}`, status: "active", revision_id: "r", revision_number: 1, style_count: 0, variant_count: 0, active_variant_count: 0, intake_created_at: new Date(Date.UTC(2026, 0, index + 1)).toISOString() }));
+    const sorted = sortProducts(rows);
+    expect(sorted.slice(0, 24).every((row) => Date.parse(row.intake_created_at!) > Date.parse(sorted[24]!.intake_created_at!))).toBe(true);
+    expect(sorted[0]?.product_key).toBe("p-26");
+    expect(sorted[24]?.product_key).toBe("p-2");
+  });
 });
