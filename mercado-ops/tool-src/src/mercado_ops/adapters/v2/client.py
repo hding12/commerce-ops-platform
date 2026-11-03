@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import json
+import re
 import random
 import time
 import unicodedata
@@ -364,6 +365,19 @@ class MeliClient:
                 "channel returned a non-object category document",
                 method="GET",
                 endpoint="categories/{id}",
+            )
+        return doc
+
+    def get_category_root(self, site_id: str) -> list[dict[str, Any]]:
+        """Return official root categories for one site (read-only GET)."""
+        if not isinstance(site_id, str) or not re.fullmatch(r"ML[A-Z]", site_id):
+            raise ValueError("site_id is invalid")
+        doc = self._request_json("GET", f"/sites/{site_id}/categories")
+        if not isinstance(doc, list) or any(not isinstance(item, dict) for item in doc):
+            raise TransportFailure(
+                TransportFailureReason.MALFORMED_RESPONSE,
+                "channel returned an invalid category root document",
+                method="GET", endpoint="sites/{site_id}/categories",
             )
         return doc
 

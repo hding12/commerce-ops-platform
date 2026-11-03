@@ -142,6 +142,7 @@ from commerce_ops.application.channel import (
     AccountCheckResult,
     AttributeSchemaResult,
     CategorySearchResult,
+    MercadoCategoryTreeResult,
     Channel,
     ChannelAccount,
     ChannelError,
@@ -209,6 +210,7 @@ CATALOG_PUBLICATIONS_PATH: Final[str] = "/catalog-publications"
 PRICES_PATH: Final[str] = "/prices"
 #: 官方类目候选实时查询端点相对路径。
 CATEGORY_SEARCH_PATH: Final[str] = "/categories/search"
+MERCADO_CATEGORY_TREE_PATH: Final[str] = "/mercado/categories/tree"
 #: 目标类目属性 Schema 实时查询端点相对路径。
 CATEGORY_ATTRIBUTES_PATH: Final[str] = "/categories/{category_id}/attributes"
 PARIS_CATEGORIES_PATH: Final[str] = "/paris/families/{family_id}/categories"
@@ -2273,6 +2275,22 @@ def _execute_category_search(
     return _json_data(result.to_public())
 
 
+def _execute_mercado_category_tree(query_service: ChannelQueryProtocol, catalog_service: ChannelCatalogService, *, channel_account_key: str, category_id: str | None, ctx: ExecutionContext) -> Response:
+    _require_read(ctx)
+    _require_sync(ctx)
+    account = _require_account_row(query_service, ctx, channel_account_key)
+    if account.channel is not Channel.MERCADO_LIBRE:
+        raise InvalidArgumentError("Mercado category tree is unsupported for this channel", details={"field": "channel", "reason": "unsupported"})
+    cleaned = None if category_id is None else _require_category_id(category_id)
+    query_tree = getattr(catalog_service, "mercado_category_tree", None)
+    if not callable(query_tree):
+        raise ConfigurationError("Mercado category tree is unavailable", details={"field": "category", "reason": "unsupported"})
+    result = query_tree(account, cleaned)
+    if not isinstance(result, MercadoCategoryTreeResult):
+        raise _invalid_state()
+    return _json_data(result.to_public())
+
+
 def _execute_category_attributes(
     query_service: ChannelQueryProtocol,
     catalog_service: ChannelCatalogService,
@@ -3408,6 +3426,15 @@ def create_channel_router(
             ctx=ctx,
         )
 
+    @router.get(MERCADO_CATEGORY_TREE_PATH, name="channel:mercado_category_tree")
+    def channel_mercado_category_tree(
+        channel_account_key: str = Query(default=""),
+        category_id: str | None = Query(default=None),
+        ctx: ExecutionContext = Depends(web_execution_context),
+    ) -> Response:
+        return _execute_mercado_category_tree(query_service, catalog_service,
+            channel_account_key=_require_account_key(channel_account_key), category_id=category_id, ctx=ctx)
+
     @router.get(CATEGORY_ATTRIBUTES_PATH, name="channel:category_attributes")
     def channel_category_attributes(
         category_id: str,
@@ -3663,6 +3690,7 @@ __all__ = [
     "CATALOG_PUBLICATIONS_PATH",
     "PRICES_PATH",
     "CATEGORY_SEARCH_PATH",
+    "MERCADO_CATEGORY_TREE_PATH",
     "CATEGORY_ATTRIBUTES_PATH",
     "SIZE_GRIDS_PATH",
     "AI_SUGGESTIONS_PATH",

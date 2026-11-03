@@ -52,6 +52,7 @@ from commerce_ops.application.channel.adapter import (
     CategorySearchResult,
     CategoryTreeNode,
     CategoryTreeResult,
+    MercadoCategoryTreeResult,
     ParisPricingOption,
     ParisPricingOptionsResult,
     SizeGrid,
@@ -212,6 +213,18 @@ def _rebuild_category_tree_result(doc: Mapping[str, Any]) -> CategoryTreeResult:
         categories=tuple(rebuilt),
         retrieved_at=_iso_to_aware(doc.get("retrieved_at")),
     )
+
+
+def _rebuild_mercado_category_tree_result(doc: Mapping[str, Any]) -> MercadoCategoryTreeResult:
+    current = doc.get("current_category")
+    if current is not None and not isinstance(current, Mapping):
+        raise TypeError("invalid current category")
+    children = doc.get("children")
+    if not isinstance(children, (list, tuple)) or any(not isinstance(item, Mapping) for item in children):
+        raise TypeError("invalid category children")
+    return MercadoCategoryTreeResult(site_id=doc["site_id"], current_category=current,
+        children=tuple((item["category_id"], item["name"]) for item in children),
+        retrieved_at=_iso_to_aware(doc.get("retrieved_at")))
 
 
 def _rebuild_paris_pricing_options_result(doc: Mapping[str, Any]) -> ParisPricingOptionsResult:
@@ -383,6 +396,7 @@ _SUCCESS_REBUILDERS: Mapping[str, Callable[[Mapping[str, Any]], Any]] = {
     "check_account": _rebuild_account_check_result,
     "search_categories": _rebuild_category_search_result,
     "get_category_tree": _rebuild_category_tree_result,
+    "get_mercado_category_tree": _rebuild_mercado_category_tree_result,
     "get_attribute_schema": _rebuild_attribute_schema_result,
     "get_variant_attribute_schema": _rebuild_attribute_schema_result,
     "get_pricing_options": _rebuild_paris_pricing_options_result,
@@ -576,6 +590,12 @@ class ChannelAdapterBridge:
         if not callable(method):
             raise _invalid("channel adapter does not implement category tree query", field="adapter", reason="missing_method")
         return self._run("get_category_tree", account, family_id)
+
+    def get_mercado_category_tree(self, account: ChannelAccount, category_id: str | None = None) -> MercadoCategoryTreeResult:
+        method = getattr(self._adapter, "get_mercado_category_tree", None)
+        if not callable(method):
+            raise InvalidArgumentError("channel adapter lacks category tree query", details={"field": "adapter", "reason": "missing_method"})
+        return self._run("get_mercado_category_tree", account, category_id)
 
     def get_attribute_schema(self, account: ChannelAccount, category_id: str) -> AttributeSchemaResult:
         return self._run("get_attribute_schema", account, category_id)

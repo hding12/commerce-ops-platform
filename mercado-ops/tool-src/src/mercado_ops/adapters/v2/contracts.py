@@ -26,6 +26,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from ._clean import (
@@ -180,6 +182,76 @@ class CategorySearchResult:
             "searched_at": self.searched_at.isoformat(),
         }
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class MercadoCategoryTreeResult:
+    site_id: str
+    current_category: Mapping[str, Any] | None
+    children: tuple[tuple[str, str], ...]
+    retrieved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "site_id", clean_identity_token(self.site_id, field="site_id"))
+        if not re.fullmatch(r"[A-Z]{3}", self.site_id):
+            raise _invalid("site_id", "invalid_shape", "site id is invalid")
+        site_re = re.compile(re.escape(self.site_id) + r"[0-9]+\Z")
+        if self.current_category is not None and not isinstance(self.current_category, Mapping):
+            raise _invalid("current_category", "invalid_type", "current_category must be an object")
+        current = self.current_category
+        if current is not None:
+            cid = clean_identity_token(current.get("category_id"), field="current_category.category_id")
+            name = clean_required_free_text(current.get("name"), field="current_category.name", max_length=500)
+            path = current.get("path_from_root")
+            selectable = current.get("is_selectable")
+            if not site_re.fullmatch(cid) or not isinstance(path, (list, tuple)) or not path or len(path) > 32 or not isinstance(selectable, bool):
+                raise _invalid("current_category", "invalid_shape", "current category is invalid")
+            frozen_path: list[tuple[str, str]] = []
+            seen_path: set[str] = set()
+            for entry in path:
+                if not isinstance(entry, Mapping):
+                    raise _invalid("path_from_root", "invalid_entry", "category path entry is invalid")
+                entry_id = clean_identity_token(entry.get("id"), field="path.id")
+                entry_name = clean_required_free_text(entry.get("name"), field="path.name", max_length=500)
+                if not site_re.fullmatch(entry_id) or entry_id in seen_path:
+                    raise _invalid("path_from_root", "invalid_path", "category path is invalid")
+                seen_path.add(entry_id)
+                frozen_path.append((entry_id, entry_name))
+            if frozen_path[-1] != (cid, name):
+                raise _invalid("path_from_root", "leaf_mismatch", "category path does not end at current category")
+            current = MappingProxyType({"category_id": cid, "name": name, "path_from_root": tuple(frozen_path), "is_selectable": selectable})
+            object.__setattr__(self, "current_category", current)
+        ancestor_ids = {path_id for path_id, _ in current["path_from_root"]} if current else set()
+        if not isinstance(self.children, (list, tuple)):
+            raise _invalid("children", "invalid_type", "children must be a sequence")
+        normalized_children: list[tuple[str, str]] = []
+        seen_children: set[str] = set()
+        for row in self.children:
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                raise _invalid("children", "invalid_entry", "children must contain id/name pairs")
+            child_id = clean_identity_token(row[0], field="children.category_id")
+            child_name = clean_required_free_text(row[1], field="children.name", max_length=500)
+            if not site_re.fullmatch(child_id) or child_id in seen_children or child_id in ancestor_ids:
+                raise _invalid("children", "invalid_identity", "category child is invalid")
+            seen_children.add(child_id)
+            normalized_children.append((child_id, child_name))
+        object.__setattr__(self, "children", tuple(normalized_children))
+        if current is not None and current["is_selectable"] and normalized_children:
+            raise _invalid("current_category.is_selectable", "inconsistent", "selectable category cannot have children")
+        if self.retrieved_at is None:
+            object.__setattr__(self, "retrieved_at", utc_now())
+        else:
+            object.__setattr__(self, "retrieved_at", ensure_aware_datetime(self.retrieved_at, field="retrieved_at"))
+
+    def to_public(self) -> dict[str, Any]:
+        current = None if self.current_category is None else {
+            "category_id": self.current_category["category_id"], "name": self.current_category["name"],
+            "path_from_root": [{"id": cid, "name": name} for cid, name in self.current_category["path_from_root"]],
+            "is_selectable": self.current_category["is_selectable"],
+        }
+        return {"site_id": self.site_id, "current_category": current,
+                "children": [{"category_id": cid, "name": name} for cid, name in self.children],
+                "retrieved_at": self.retrieved_at.isoformat()}
 
 
 @dataclass(frozen=True, slots=True)

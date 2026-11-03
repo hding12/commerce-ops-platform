@@ -50,6 +50,7 @@ from .contracts import (
     CategoryAttributeValueLabel,
     CategoryCandidate,
     CategorySearchResult,
+    MercadoCategoryTreeResult,
     ChannelAccountView,
     ChannelListingView,
     DESCRIPTION_PLAIN_TEXT_KEY,
@@ -282,6 +283,48 @@ class MercadoChannelAdapter:
             candidates=tuple(enriched),
             searched_at=utc_now(),
         )
+
+    def get_mercado_category_tree(self, account: ChannelAccountView, category_id: str | None = None) -> MercadoCategoryTreeResult:
+        """Read site roots or one verified category branch; never infer missing children."""
+        self._require_mercado_account(account)
+        pattern = re.compile(re.escape(self._site_id) + r"[0-9]+\Z")
+        if category_id is not None and (not isinstance(category_id, str) or not pattern.fullmatch(category_id) or any(ch.isspace() for ch in category_id)):
+            raise AdapterInputError("category id is invalid", details={"field": "category_id", "reason": "invalid"})
+        try:
+            if category_id is None:
+                rows = self._client.get_category_root(self._site_id)
+                children = []
+                for row in rows:
+                    cid, name = row.get("id"), row.get("name")
+                    if not isinstance(cid, str) or not pattern.fullmatch(cid) or not isinstance(name, str):
+                        raise AdapterInputError("channel returned an invalid category tree", details={"field": "category", "reason": "invalid_response"})
+                    children.append((cid, clean_required_free_text(name, field="category.name", max_length=500)))
+                return MercadoCategoryTreeResult(site_id=self._site_id, current_category=None, children=tuple(children), retrieved_at=utc_now())
+            doc = self._client.get_category(category_id)
+            if doc.get("id") != category_id or not isinstance(doc.get("name"), str):
+                raise AdapterInputError("channel returned an invalid category tree", details={"field": "category", "reason": "invalid_response"})
+            raw_path, raw_children = doc.get("path_from_root"), doc.get("children_categories")
+            if not isinstance(raw_path, list) or not raw_path or len(raw_path) > 32 or not isinstance(raw_children, list):
+                raise AdapterInputError("channel returned an invalid category tree", details={"field": "category", "reason": "invalid_response"})
+            path = []
+            for item in raw_path:
+                if not isinstance(item, Mapping) or not isinstance(item.get("id"), str) or not pattern.fullmatch(item["id"]) or not isinstance(item.get("name"), str):
+                    raise AdapterInputError("channel returned an invalid category tree", details={"field": "category", "reason": "invalid_response"})
+                path.append({"id": item["id"], "name": clean_required_free_text(item["name"], field="path.name", max_length=500)})
+            name = clean_required_free_text(doc["name"], field="category.name", max_length=500)
+            if path[-1] != {"id": category_id, "name": name}:
+                raise AdapterInputError("channel returned an invalid category tree", details={"field": "category", "reason": "invalid_response"})
+            children = []
+            for item in raw_children:
+                if not isinstance(item, Mapping) or not isinstance(item.get("id"), str) or not pattern.fullmatch(item["id"]) or not isinstance(item.get("name"), str):
+                    raise AdapterInputError("channel returned an invalid category tree", details={"field": "category", "reason": "invalid_response"})
+                children.append((item["id"], clean_required_free_text(item["name"], field="child.name", max_length=500)))
+            settings = doc.get("settings")
+            selectable = isinstance(settings, Mapping) and settings.get("listing_allowed") is True and not raw_children
+            current = {"category_id": category_id, "name": name, "path_from_root": path, "is_selectable": selectable}
+            return MercadoCategoryTreeResult(site_id=self._site_id, current_category=current, children=tuple(children), retrieved_at=utc_now())
+        except (TransportFailure, HttpFailure) as exc:
+            raise self._channel_error_from_http(exc) if isinstance(exc, HttpFailure) else self._uncertain_from_transport(exc)
 
     def _enrich_category_path(self, candidate: CategoryCandidate) -> CategoryCandidate:
         """Attach only a category path verified against that exact official detail."""

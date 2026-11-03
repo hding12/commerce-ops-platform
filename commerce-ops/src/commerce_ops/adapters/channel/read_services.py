@@ -66,6 +66,7 @@ from commerce_ops.application.channel.adapter import (
     AttributeSchemaResult,
     CategorySearchResult,
     CategoryTreeResult,
+    MercadoCategoryTreeResult,
     ParisPricingOptionsResult,
     ListingStatusResult,
     SizeGridResult,
@@ -314,6 +315,17 @@ class ChannelReadServices:
         bridge = self._bridge_for(account.channel)
         try:
             return bridge.search_categories(account, search_term)
+        except ChannelBridgeError as exc:
+            raise _catalog_error(exc.channel_error) from exc
+        except ChannelBridgeTransportError as exc:
+            raise _catalog_transport_error() from exc
+
+    def mercado_category_tree(self, account: ChannelAccount, category_id: str | None = None) -> MercadoCategoryTreeResult:
+        if account.channel is not Channel.MERCADO_LIBRE:
+            raise ConfigurationError("the selected channel does not expose Mercado categories", details={"field": "channel", "reason": "unsupported"})
+        bridge = self._bridge_for(account.channel)
+        try:
+            return bridge.get_mercado_category_tree(account, category_id)
         except ChannelBridgeError as exc:
             raise _catalog_error(exc.channel_error) from exc
         except ChannelBridgeTransportError as exc:

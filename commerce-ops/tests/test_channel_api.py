@@ -58,6 +58,7 @@ from commerce_ops.application.channel import (
     AccountCheckResult,
     CategoryCandidate,
     CategorySearchResult,
+    MercadoCategoryTreeResult,
     CategoryAttribute,
     AttributeSchemaResult,
     Channel,
@@ -226,6 +227,13 @@ def prices_url() -> str:
 
 def category_search_url(account: str = ACCOUNT, q: str = "calza") -> str:
     return f"{API_PREFIX}{CATEGORY_SEARCH_PATH}?channel_account_key={account}&q={q}"
+
+
+def mercado_category_tree_url(account: str = ACCOUNT, category: str | None = None) -> str:
+    query = f"?channel_account_key={account}"
+    if category is not None:
+        query += f"&category_id={category}"
+    return f"{API_PREFIX}/mercado/categories/tree{query}"
 
 
 def category_attributes_url(account: str = ACCOUNT, category: str = CATEGORY) -> str:
@@ -1310,6 +1318,17 @@ class FakeCatalog:
     def __init__(self) -> None:
         self.searches: list[tuple[str, str]] = []
         self.schemas: list[tuple[str, str]] = []
+        self.tree_queries: list[tuple[str, str | None]] = []
+
+    def mercado_category_tree(self, account: ChannelAccount, category_id: str | None = None) -> MercadoCategoryTreeResult:
+        self.tree_queries.append((account.channel_account_key, category_id))
+        if category_id is None:
+            return MercadoCategoryTreeResult(site_id="MLC", current_category=None, children=(("MLC100", "Ropa"),), retrieved_at=_at(2000))
+        return MercadoCategoryTreeResult(site_id="MLC", current_category={
+            "category_id": category_id, "name": "Vestidos",
+            "path_from_root": [{"id": "MLC100", "name": "Ropa"}, {"id": category_id, "name": "Vestidos"}],
+            "is_selectable": True,
+        }, children=(), retrieved_at=_at(2000))
 
     def search_categories(self, account: ChannelAccount, search_term: str) -> CategorySearchResult:
         self.searches.append((account.channel_account_key, search_term))
@@ -2277,6 +2296,39 @@ def test_category_search_and_attributes_shape() -> None:
     assert data["attributes"][1]["allow_variations"] is True
     assert data["attributes"][2]["allow_variations"] is False
     assert harness.catalog.schemas == [(ACCOUNT, CATEGORY)]
+
+
+def test_mercado_category_tree_root_branch_and_safe_rejections(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = make_harness()
+    with harness.client("bob") as client:
+        root = client.get(mercado_category_tree_url())
+        assert root.status_code == 200
+        assert root.json()["data"]["children"] == [{"category_id": "MLC100", "name": "Ropa"}]
+        leaf = client.get(mercado_category_tree_url(category="MLC101"))
+        assert leaf.status_code == 200
+        assert leaf.json()["data"]["current_category"]["path_from_root"][-1] == {"id": "MLC101", "name": "Vestidos"}
+        assert leaf.json()["data"]["current_category"]["is_selectable"] is True
+        bad = client.get(mercado_category_tree_url(category="MLC%2F100"))
+        assert bad.status_code == 404  # Existing identity-token rejection contract.
+        unknown = client.get(mercado_category_tree_url(account="missing"))
+        assert unknown.status_code == 404
+    assert harness.catalog.tree_queries == [(ACCOUNT, None), (ACCOUNT, "MLC101")]
+
+    with pytest.raises(PermissionDeniedError) as exc:
+        channel_api._execute_mercado_category_tree(harness.queries, harness.catalog,
+            channel_account_key=ACCOUNT, category_id=None, ctx=_read_only_ctx())
+    assert exc.value.details["reason"] == "channel_sync_required"
+    assert len(harness.catalog.tree_queries) == 2
+
+    original = channel_api._require_account_row
+    monkeypatch.setattr(channel_api, "_require_account_row", lambda query, ctx, key: replace(original(query, ctx, key), channel=Channel.PARIS))
+    read_sync_ctx = ExecutionContext(actor="reader", source=Source.WEB,
+        capabilities=frozenset({Capability.READ, Capability.CHANNEL_SYNC}))
+    with pytest.raises(InvalidArgumentError) as exc:
+        channel_api._execute_mercado_category_tree(harness.queries, harness.catalog,
+            channel_account_key=ACCOUNT, category_id=None, ctx=read_sync_ctx)
+    assert exc.value.details["reason"] == "unsupported"
+    assert len(harness.catalog.tree_queries) == 2
 
 
 def test_category_search_empty_term_and_unknown_category() -> None:

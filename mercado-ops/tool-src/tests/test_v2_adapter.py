@@ -344,6 +344,43 @@ def make_adapter(transport: FakeHttpTransport) -> MercadoChannelAdapter:
     )
 
 
+def test_mercado_category_tree_root_and_verified_branch_are_get_only() -> None:
+    root_transport = make_transport(responses=[(200, {}, b'[{"id":"MLC100","name":"Ropa"}]')])
+    root = make_adapter(root_transport).get_mercado_category_tree(FakeAccount())
+    assert root.to_public()["children"] == [{"category_id": "MLC100", "name": "Ropa"}]
+    assert len(root_transport.calls) == 1
+    assert root_transport.calls[0]["method"] == "GET"
+    assert root_transport.calls[0]["url"].endswith("/sites/MLC/categories")
+
+    branch_transport = make_transport(responses=[(200, {}, json.dumps({
+        "id": "MLC101", "name": "Vestidos", "path_from_root": [
+            {"id": "MLC100", "name": "Ropa"}, {"id": "MLC101", "name": "Vestidos"}],
+        "children_categories": [], "settings": {"listing_allowed": True},
+    }).encode())])
+    branch = make_adapter(branch_transport).get_mercado_category_tree(FakeAccount(), "MLC101").to_public()
+    assert branch["current_category"]["is_selectable"] is True
+    assert branch["current_category"]["path_from_root"][-1] == {"id": "MLC101", "name": "Vestidos"}
+    assert branch_transport.calls[0]["url"].endswith("/categories/MLC101")
+    assert branch_transport.calls[0]["method"] == "GET"
+
+
+@pytest.mark.parametrize("category_id", ["MLC/101", "MLC 101", "MLB101", ""])
+def test_mercado_category_tree_rejects_untrusted_ids_without_http(category_id: str) -> None:
+    transport = make_transport(responses=[])
+    with pytest.raises(Exception):
+        make_adapter(transport).get_mercado_category_tree(FakeAccount(), category_id)
+    assert transport.calls == []
+
+
+def test_mercado_category_tree_rejects_missing_children_and_foreign_path() -> None:
+    for doc in (
+        {"id": "MLC101", "name": "X", "path_from_root": [{"id": "MLC101", "name": "X"}]},
+        {"id": "MLC101", "name": "X", "path_from_root": [{"id": "MLB101", "name": "X"}], "children_categories": []},
+    ):
+        with pytest.raises(Exception):
+            make_adapter(make_transport(responses=[(200, {}, json.dumps(doc).encode())])).get_mercado_category_tree(FakeAccount(), "MLC101")
+
+
 # ---------------------------------------------------------------------------
 # 1. 脱敏与错误分类（快照/白名单/稳定错误）
 # ---------------------------------------------------------------------------
