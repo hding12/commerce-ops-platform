@@ -171,7 +171,7 @@ describe("ProductsListPage", () => {
     }));
     renderPage("/preview/products?category=leaf");
     await screen.findByRole("heading", { name: "Alfombra" });
-    expect(screen.getByRole("button", { name: "收起Casa子类" })).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByRole("button", { name: "收起Casa子类" })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("button", { name: "收起Textil子类" })).toHaveAttribute("aria-expanded", "true");
     const leaf = screen.getByRole("button", { name: "Alfombras1" });
     expect(leaf).toHaveAttribute("aria-current", "page");
