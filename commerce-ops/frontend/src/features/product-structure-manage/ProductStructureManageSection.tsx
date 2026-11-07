@@ -7,7 +7,7 @@ import {
 import type { ArchiveBody, HeroVersion, PendingArchive, StructureOptions, Workspace } from "./productStructureManageDomain";
 import "./productStructureManage.css";
 
-type Props = { productKey: string; disabled?: boolean; onRevisionChange?: (revisionId: string) => void };
+type Props = { productKey: string; disabled?: boolean; refreshRevision?: string | null; onRevisionChange?: (revisionId: string) => void };
 type PendingState = { value: PendingArchive | null; invalid: boolean };
 type ViewData = { options: StructureOptions; workspace: Workspace; heroes: HeroVersion[]; heroUnavailable: boolean };
 
@@ -45,12 +45,12 @@ function errorText(error: unknown): string {
 }
 function knownRejection(error: unknown) { return error instanceof ApiError && error.status !== undefined && error.status >= 400 && error.status < 500; }
 
-export function ProductStructureManageSection({ productKey, disabled = false, onRevisionChange }: Props) {
+export function ProductStructureManageSection({ productKey, disabled = false, refreshRevision = null, onRevisionChange }: Props) {
   const actor = actorFromMeta();
-  return <ProductStructureManageContent key={`${actor ?? "missing"}:${productKey}`} actor={actor} productKey={productKey} disabled={disabled} onRevisionChange={onRevisionChange} />;
+  return <ProductStructureManageContent key={`${actor ?? "missing"}:${productKey}`} actor={actor} productKey={productKey} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={onRevisionChange} />;
 }
 
-function ProductStructureManageContent({ productKey, actor, disabled, onRevisionChange }: Props & { actor: string | null }) {
+function ProductStructureManageContent({ productKey, actor, disabled, refreshRevision, onRevisionChange }: Props & { actor: string | null }) {
   const [view, setView] = useState<ViewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -62,6 +62,7 @@ function ProductStructureManageContent({ productKey, actor, disabled, onRevision
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<PendingState>(() => readPending(actor, productKey));
   const requestSequence = useRef(0);
+  const previousRefreshRevision = useRef(refreshRevision);
   const disabledRef = useRef(disabled);
   const busyRef = useRef(false);
   const writable = Boolean(actor && canWriteFromMeta() && !disabled && !busy && !pending.value && !pending.invalid);
@@ -111,7 +112,17 @@ function ProductStructureManageContent({ productKey, actor, disabled, onRevision
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load(controller.signal);
     return () => { controller.abort(); requestSequence.current += 1; };
-  }, [load]);
+  }, [load, refreshRevision]);
+
+  useEffect(() => {
+    if (previousRefreshRevision.current === refreshRevision) return;
+    previousRefreshRevision.current = refreshRevision;
+    if (!refreshRevision || pending.value || pending.invalid) return;
+    // The archive form is still user input; preserve it while requiring a fresh impact review.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setConfirmed(false);
+    setNotice("商品版本已更新，归档理由与选择已保留；请重新核对当前 SKU 和归档影响。");
+  }, [pending.invalid, pending.value, refreshRevision]);
 
   const beginArchive = (variantId: string) => {
     if (!writable) return;

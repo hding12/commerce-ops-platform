@@ -147,7 +147,11 @@ export function maxCompleteRun(days: DailyPoint[]): number {
   let longest = 0;
   let current = 0;
   let previous = "";
-  for (const day of [...days].filter((value) => value.metrics !== null).sort((a, b) => a.date.localeCompare(b.date))) {
+  // A represented day is usable only if it has at least one observed numeric fact.
+  // Zero is a real observation; empty objects and all-null records are missing history.
+  const hasObservedMetric = (metrics: DailyPoint["metrics"]): boolean =>
+    metrics != null && Object.values(metrics).some((value) => numberValue(value) !== null);
+  for (const day of [...days].filter((value) => hasObservedMetric(value.metrics)).sort((a, b) => a.date.localeCompare(b.date))) {
     current = previous && addDays(previous, 1) === day.date ? current + 1 : 1;
     longest = Math.max(longest, current);
     previous = day.date;

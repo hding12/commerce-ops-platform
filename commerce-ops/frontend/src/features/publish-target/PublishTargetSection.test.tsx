@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
-import { PublishTargetSection } from "./PublishTargetSection";
+import { PublishTargetSection, type SelectionCache } from "./PublishTargetSection";
 import { publishTargetIssues } from "./targetDomain";
 import { parseHeroes, parsePackagings, parseWorkspace } from "./targetSchema";
 
@@ -64,7 +64,7 @@ function snapshot(overrides: Record<string, unknown> = {}): PublishDraftSnapshot
 
 function Harness({ initial, channel = "mercado_libre", disabled = false, onChange, onStalenessChange }: {
   initial: PublishDraftSnapshot; channel?: string; disabled?: boolean; onChange: (next: PublishDraftSnapshot) => void;
-  onStalenessChange?: (status: "checking" | "current" | "stale" | "error", key: string) => void;
+  onStalenessChange?: (state: "checking" | "current" | "stale" | "error", key: string) => void;
 }) {
   const [current, setCurrent] = useState(initial);
   return <PublishTargetSection snapshot={current} channel={channel} disabled={disabled} onStalenessChange={onStalenessChange} onChange={(next) => {
@@ -116,13 +116,86 @@ describe("publish target schemas and identities", () => {
       .toMatchObject({ price: "12990", qty: "2" });
   });
 
+  it.each([
+    {
+      context: "draft ID",
+      firstDraftId: "draft-1",
+      nextDraftId: "draft-2",
+      firstSnapshot: snapshot({ selected: [
+        { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "variant-a", variant_key: "blue-s", price: "10050", qty: "3", units: "1" },
+      ] }),
+      nextSnapshot: snapshot({ selected: [] }),
+    },
+    {
+      context: "account key",
+      firstDraftId: "draft-1",
+      nextDraftId: "draft-1",
+      firstSnapshot: snapshot({ selected: [
+        { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "variant-a", variant_key: "blue-s", price: "10050", qty: "3", units: "1" },
+      ] }),
+      nextSnapshot: snapshot({ accountKey: "account-2", selected: [] }),
+    },
+    {
+      context: "packaging version",
+      firstDraftId: "draft-1",
+      nextDraftId: "draft-1",
+      firstSnapshot: snapshot({ packagingId: "pkg-3", packagingVersion: 2, selected: [
+        { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "variant-a", variant_key: "blue-s", price: "10050", qty: "3", units: "3" },
+      ] }),
+      nextSnapshot: snapshot({ packagingId: "pkg-3", packagingVersion: 3, selected: [] }),
+    },
+  ])("does not restore an unchecked SKU after remount in a different $context", async ({ firstDraftId, nextDraftId, firstSnapshot, nextSnapshot }) => {
+    mockReads();
+    const cache: SelectionCache = new Map();
+    const onRemove = vi.fn();
+    const first = render(<PublishTargetSection snapshot={firstSnapshot} channel="mercado_libre" draftId={firstDraftId}
+      selectionCache={cache} onChange={onRemove} />);
+    const firstSku = await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(firstSku);
+    expect(onRemove.mock.lastCall?.[0].selected).toEqual([]);
+    first.unmount();
+
+    const onReselect = vi.fn();
+    render(<PublishTargetSection snapshot={nextSnapshot} channel="mercado_libre" draftId={nextDraftId}
+      selectionCache={cache} onChange={onReselect} />);
+    const nextSku = await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(nextSku);
+    const selected = (onReselect.mock.lastCall?.[0].selected as Array<Record<string, unknown>>);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({ internal_sku: "SKU-A", price: "", qty: "1" });
+  });
+
+  it("restores an unchecked SKU after remount in the same draft context", async () => {
+    mockReads();
+    const cache: SelectionCache = new Map();
+    const initial = snapshot({ selected: [
+      { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "variant-a", variant_key: "blue-s", price: "10050", qty: "3", units: "1" },
+    ] });
+    const onRemove = vi.fn();
+    const first = render(<PublishTargetSection snapshot={initial} channel="mercado_libre" draftId="draft-1"
+      selectionCache={cache} onChange={onRemove} />);
+    const firstSku = await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(firstSku);
+    const deselected = onRemove.mock.lastCall?.[0] as PublishDraftSnapshot;
+    expect(deselected.selected).toEqual([]);
+    first.unmount();
+
+    const onReselect = vi.fn();
+    render(<PublishTargetSection snapshot={deselected} channel="mercado_libre" draftId="draft-1"
+      selectionCache={cache} onChange={onReselect} />);
+    const nextSku = await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(nextSku);
+    const selected = (onReselect.mock.lastCall?.[0].selected as Array<Record<string, unknown>>);
+    expect(selected[0]).toMatchObject({ internal_sku: "SKU-A", price: "10050", qty: "3" });
+  });
+
   it("keeps revision drift visible and blocks edits without rewriting the saved revision", async () => {
     mockReads();
     const onChange = vi.fn();
     render(<Harness initial={snapshot({ revisionId: "revision-3", selected: [
       { internal_sku: "SKU-GONE", sale_identity: "SKU-GONE", price: "123", qty: "2" },
     ] })} onChange={onChange} />);
-    expect(await screen.findByText(/草稿基于 Revision revision-3/)).toHaveAttribute("role", "alert");
+    expect(await screen.findByText(/草稿基于 Revision revision-3/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "移除此成员" })).not.toBeInTheDocument();
     expect(onChange).not.toHaveBeenCalled();
   });

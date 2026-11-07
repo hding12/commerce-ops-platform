@@ -37,7 +37,15 @@ describe("Ads analytics calculations", () => {
   it("builds explicit missing dates, counts only uninterrupted history, and sorts missing values last", () => {
     expect(datesBetween("2026-10-01", "2026-10-03")).toEqual(["2026-10-01", "2026-10-02", "2026-10-03"]);
     expect(periodDays([point("2026-10-01", { spend: 0 })], "2026-10-01", "2026-10-02").map((day) => day.metrics)).toEqual([{ spend: 0 }, null]);
-    expect(maxCompleteRun([point("2026-10-01", {}), point("2026-10-02", {}), point("2026-10-04", {})])).toBe(2);
+    expect(maxCompleteRun([point("2026-10-01", {}), point("2026-10-02", {}), point("2026-10-04", {})])).toBe(0);
+    expect(maxCompleteRun([
+      point("2026-10-12", { spend: null, revenue: null }),
+      point("2026-10-13", { clicks: null }),
+      point("2026-10-14", { spend: 12 }),
+      point("2026-10-15", { spend: 0 }),
+      point("2026-10-16", {}),
+    ])).toBe(2);
+    expect(smoothAt([point("2026-10-10", { spend: null }), point("2026-10-11", { spend: 0 })], 1, "spend", 1)).toBe(0);
     const rows = [{ key: "a", level: "campaign", name: "A", metrics: { spend: null } }, { key: "b", level: "campaign", name: "B", metrics: { spend: 1 } }];
     expect(filteredSortedRows(rows, "", "spend", false).map((row) => row.key)).toEqual(["b", "a"]);
     expect(filteredSortedRows(rows, "b", "spend", false).map((row) => row.key)).toEqual(["b"]);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useBlocker } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
   activeVariants, apiPath, canWriteRole, chooseHero, detailResultEnvelope, galleryEnvelope,
@@ -11,7 +11,7 @@ import "./productMedia.css";
 
 declare global { interface Window { CommerceOpsMediaPreview?: { open: (input: { src: string; alt?: string; title?: string; filename?: string }) => boolean } } }
 
-export type ProductMediaView = "gallery" | "hero" | "detail";
+export type ProductMediaView = "gallery" | "hero" | "detail" | "diagnostics";
 type Props = { productKey: string; view: ProductMediaView };
 type Data = { workspace: Workspace; gallery: GalleryAsset[]; heroes: HeroVersion[] };
 type Pending = { upload: PendingUpload | null; write: PendingWrite | null; invalid: boolean };
@@ -80,7 +80,6 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const [lastObservedAt, setLastObservedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [navigationBlocked, setNavigationBlocked] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [filter, setFilter] = useState<"all" | "used" | "unused">("all");
@@ -94,6 +93,11 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   const [heroNameCreateError, setHeroNameCreateError] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const shouldBlockLeave = busy || Boolean(pending.write || pending.upload);
+  const blocker = useBlocker(shouldBlockLeave);
+  const leaveDialogRef = useRef<HTMLElement>(null);
+  const leaveStayRef = useRef<HTMLButtonElement>(null);
+  const leaveFocusRef = useRef<HTMLElement | null>(null);
   const requestSeq = useRef(0);
   const latestDataRef = useRef<Data | null>(null);
   const mountedRef = useRef(false);
@@ -145,7 +149,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
     return () => { mountedRef.current = false; requestSeq.current += 1; };
   }, [load]);
   useEffect(() => {
-    if (!busy) return;
+    // Register before any request starts; the ref changes synchronously at send time.
     const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
       if (!busyRef.current) return;
       event.preventDefault();
@@ -153,7 +157,33 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
     };
     window.addEventListener("beforeunload", warnBeforeLeaving);
     return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
-  }, [busy]);
+  }, []);
+  useEffect(() => {
+    if (blocker.state !== "blocked" || shouldBlockLeave) return;
+    // A confirmed navigation may be waiting while the request settles. Once
+    // the intent is resolved and no UNKNOWN recovery remains, let it proceed.
+    blocker.proceed();
+  }, [blocker.state, blocker, shouldBlockLeave]);
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    leaveFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    leaveStayRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); blocker.reset(); return; }
+      if (event.key !== "Tab") return;
+      const focusable = Array.from(leaveDialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), [href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])') ?? []);
+      if (!focusable.length) return;
+      const first = focusable[0]!; const last = focusable[focusable.length - 1]!;
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (leaveFocusRef.current?.isConnected) leaveFocusRef.current.focus();
+      leaveFocusRef.current = null;
+    };
+  }, [blocker.state, blocker]);
   useEffect(() => {
     if (!preview) return;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -199,7 +229,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
   };
   const executeWrite = async (intent: PendingWrite, kind: "detail" | "hero") => {
     if (!actor || disabledRef.current || busyRef.current || intent.actor !== actor || intent.productKey !== productKey) return;
-    busyRef.current = true; setBusy(true); setNavigationBlocked(false); setPending((current) => ({ ...current, write: intent })); setError(""); setNotice(`${intent.action} 正在保存…`);
+    busyRef.current = true; setBusy(true); setPending((current) => ({ ...current, write: intent })); setError(""); setNotice(`${intent.action} 正在保存…`);
     try {
       const result = kind === "detail"
         ? await apiRequest(intent.endpoint, { method: "POST", body: intent.body, idempotencyKey: intent.key, schema: detailResultEnvelope })
@@ -242,7 +272,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       }
       catch { throw new Error("无法安全保存上传请求，文件未发送。"); }
     }
-    busyRef.current = true; setBusy(true); setNavigationBlocked(false); setPending((current) => ({ ...current, upload: intent })); setError(""); setNotice(`正在上传 ${file.name}…`);
+    busyRef.current = true; setBusy(true); setPending((current) => ({ ...current, upload: intent })); setError(""); setNotice(`正在上传 ${file.name}…`);
     try {
       const form = new FormData(); form.append("file", file, file.name);
       const response = await fetch(api.gallery, { method: "POST", body: form, credentials: "same-origin", redirect: "error", headers: { Accept: "application/json", "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? "", "Idempotency-Key": intent.key } });
@@ -260,6 +290,7 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       await load(); return parsed.data.data.sha256;
     } catch (cause) {
       if (!mountedRef.current) throw cause;
+      setNotice("");
       if (knownFailure(cause)) { sessionStorage.removeItem(storageKey(actor, productKey, "upload")); setPending((current) => ({ ...current, upload: null })); }
       else setPending((current) => ({ ...current, upload: intent }));
       throw cause;
@@ -360,23 +391,18 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
     detailBody("move", { variant_id: selectedVariantRecord.variant.variant_id, from_index: from, to_index: to });
   };
 
-  return <main className="pm-page" aria-busy={loading || busy} onClickCapture={(event) => {
-    if (!busyRef.current || !(event.target instanceof Element) || !event.target.closest("a[href]")) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setNavigationBlocked(true);
-  }}>
+  return <main className="pm-page" aria-busy={loading || busy}>
     <header className="pm-page-head"><div><p className="pm-eyebrow">商品媒体工作区</p><h1>{data?.workspace.product_name || "图片与主图版本"}</h1><p>{productKey} · Revision {data?.workspace.revision_number ?? "—"} · {data?.gallery.length ?? 0} 项素材</p>{lastObservedAt && <p className="pm-observed-at">最近成功读取时间：{lastObservedAt}</p>}</div><button type="button" className="pm-button" disabled={loading || busy} onClick={() => void load()}>刷新状态</button></header>
     <nav className="pm-tabs" aria-label="图片页面">
       <Link to={`/products/${encodeURIComponent(productKey)}/gallery`} aria-current={activeView === "gallery" ? "page" : undefined}>素材库</Link>
       <Link to={`/products/${encodeURIComponent(productKey)}/hero`} aria-current={activeView === "hero" ? "page" : undefined}>主图版本</Link>
       <Link to={`/products/${encodeURIComponent(productKey)}/detail-media`} aria-current={activeView === "detail" ? "page" : undefined}>详情图</Link>
+      <Link to={`/products/${encodeURIComponent(productKey)}/media/diagnostics`} aria-current={activeView === "diagnostics" ? "page" : undefined}>媒体诊断</Link>
     </nav>
     {viewerRole && <p className="pm-readonly">只读查看：可预览素材和版本，不能上传或修改图片。</p>}
     {!actor && <p className="pm-alert pm-alert-warning" role="status">操作者身份无法验证；可只读查看，写操作不可用。</p>}
     {error && <div className="pm-alert pm-alert-error" role="alert"><span>{error}</span><button type="button" onClick={() => setError("")}>关闭</button></div>}
     {notice && <p className="pm-notice" role="status">{notice}</p>}
-    {busy && navigationBlocked && <p className="pm-alert pm-alert-error" role="alert">媒体写入正在处理中，请等待请求结束后再离开；本次操作不会因点击链接而取消。</p>}
     {pending.invalid && <p className="pm-alert pm-alert-error" role="alert">恢复记录无法核验。为避免重复写入，上传和编辑入口已停用；请保留浏览器会话并联系管理员核对。</p>}
     {pending.upload && !busy && <section className="pm-pending"><div><strong>上传结果待核对</strong><p>请重新选择原文件。只有文件名、大小和 SHA-256 都匹配时，才会使用同一上传幂等键恢复。</p></div><button type="button" disabled={!canWriteRole(roleMeta())} onClick={startUploadPicker}>选择原文件恢复上传</button><input ref={fileInputRef} className="pm-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择原文件以恢复上传" onChange={(event) => void retryUpload(event)} /></section>}
     {pending.write && !busy && <section className="pm-pending"><div><strong>写入结果未知</strong><p>请求正文和幂等键已冻结；重试只会发送原请求。重试后请刷新核对服务端结果。</p></div><button type="button" disabled={!canWriteRole(roleMeta())} onClick={retryWrite}>重试原请求</button></section>}
@@ -398,10 +424,10 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
       {!selectedVariantRecord ? <p className="pm-empty">当前没有可编辑的活动变体。</p> : detailList.length === 0 ? <p className="pm-empty">该变体暂无详情图，可上传或从素材库添加。</p> : <div className="pm-detail-list" aria-label={`${selectedVariantRecord.variant.variant_key} 当前详情图`} onDragOver={(event) => event.preventDefault()}>{detailList.map((ref, index) => { const asset = assetsBySha.get(ref.sha256); return <DetailCard key={`${index}:${ref.sha256}`} index={index} total={detailList.length} sha={ref.sha256} label={asset?.basename ?? ref.filename ?? `媒体 ${ref.sha256.slice(0, 10)}…`} src={imageUrl(ref.sha256)} canWrite={canWrite} onPreview={() => openPreview(ref.sha256, asset?.basename ?? `详情图 ${index + 1}`)} onMove={(to) => moveDetail(index, to)} onRemove={() => removeDetail(index)} onReplace={(event) => replaceDetail(index, event)} />; })}</div>}
       {canWrite && <details className="pm-gallery-picker"><summary>从素材库添加已有图片</summary><div className="pm-choice-grid">{data.gallery.map((asset) => <button key={asset.sha256} type="button" disabled={detailList.some((item) => item.sha256 === asset.sha256)} onClick={() => addExistingDetail(asset.sha256)}><img src={imageUrl(asset.sha256)} alt="" /><span>{asset.basename}</span><small>{detailList.some((item) => item.sha256 === asset.sha256) ? "已在当前列表" : "添加到末尾"}</small></button>)}</div></details>}
     </section>}
-    {data && <section className="pm-diagnostics"><header><div><p className="pm-eyebrow">只读检查</p><h2>媒体诊断</h2></div><button type="button" onClick={() => void load()} disabled={loading || busy}>重新检查</button></header><p>{issues.length ? `发现 ${issues.length} 项媒体就绪问题 · 检查时间 ${new Date().toLocaleString("zh-CN")}` : `全部检查通过：${actives.length} 个活动变体都有 READY 主图绑定和详情图。`}</p>{issues.map((issue) => <article key={issue.key} className={`pm-issue severity-${issue.severity}`}><span>{issue.severity}优先</span><strong>{issue.impact}</strong><p>{issue.fact}</p><p>建议：{issue.suggestion}</p><Link to={`/products/${encodeURIComponent(productKey)}/${issue.view === "detail" ? "detail-media" : issue.view}?variant_id=${encodeURIComponent(issue.variantId)}`}>前往{issue.view === "hero" ? "主图版本" : issue.view === "detail" ? "详情图" : "素材库"}</Link></article>)}</section>}
+    {data && <section id="diagnostics" className="pm-diagnostics" aria-labelledby="pm-diagnostics-title"><header><div><p className="pm-eyebrow">只读检查</p><h2 id="pm-diagnostics-title">媒体诊断</h2></div><button type="button" onClick={() => void load()} disabled={loading || busy}>重新检查</button></header><p>{issues.length ? `发现 ${issues.length} 项媒体就绪问题 · 检查时间 ${new Date().toLocaleString("zh-CN")}` : `全部检查通过：${actives.length} 个活动变体都有 READY 主图绑定和详情图。`}</p>{issues.map((issue) => <article key={issue.key} className={`pm-issue severity-${issue.severity}`}><span>{issue.severity}优先</span><strong>{issue.impact}</strong><p>{issue.fact}</p><p>建议：{issue.suggestion}</p><Link to={`/products/${encodeURIComponent(productKey)}/${issue.view === "detail" ? "detail-media" : issue.view}?variant_id=${encodeURIComponent(issue.variantId)}`}>前往{issue.view === "hero" ? "主图版本" : issue.view === "detail" ? "详情图" : "素材库"}</Link></article>)}</section>}
+    {blocker.state === "blocked" && <div className="pm-confirm-backdrop" role="presentation"><section ref={leaveDialogRef} className="pm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-leave-title" aria-describedby="pm-leave-description"><p className="pm-eyebrow">操作仍在进行</p><h2 id="pm-leave-title">确定离开媒体工作区？</h2><p id="pm-leave-description">当前上传或写入尚未确认完成。继续留在此页可等待结果；离开后，原请求会保留，可返回此商品核对或恢复，不会自动重发。</p><footer><button ref={leaveStayRef} type="button" onClick={() => blocker.reset()}>继续留在页面</button><button type="button" className="pm-primary" onClick={() => blocker.proceed()}>离开媒体工作区</button></footer></section></div>}
     {confirmation && <div className="pm-confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirmation(null); }}><section ref={confirmationRef} className="pm-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="pm-confirm-title" aria-describedby="pm-confirm-description"><p className="pm-eyebrow">请核对操作影响</p><h2 id="pm-confirm-title">{confirmation.title}</h2><p id="pm-confirm-description">{confirmation.description}</p><footer><button ref={confirmationCancelRef} type="button" onClick={() => setConfirmation(null)}>取消</button><button type="button" className={confirmation.tone === "danger" ? "pm-danger" : "pm-primary"} onClick={acceptConfirmation}>{confirmation.confirmLabel}</button></footer></section></div>}
     {preview && <div className="pm-preview-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget) setPreview(null); }}><section className="pm-preview" role="dialog" aria-modal="true" aria-label="素材大图预览"><header><strong>{preview.title}</strong><button ref={previewCloseRef} type="button" onClick={() => setPreview(null)} aria-label="关闭大图预览">关闭</button></header><img src={imageUrl(preview.sha)} alt={preview.alt} /><p>{preview.sha}</p></section></div>}
-    <input className="pm-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择图片文件" onChange={(event) => { void retryUpload(event); }} />
   </main>;
 }
 

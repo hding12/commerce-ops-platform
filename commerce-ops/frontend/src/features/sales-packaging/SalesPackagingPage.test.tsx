@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { SalesPackagingPage } from "./SalesPackagingPage";
 import {
   fixedBundleMedia, normalizeChannelListings, normalizeFixedComponents, normalizeHeroes, normalizePackagingList,
@@ -85,6 +86,38 @@ describe("sales packaging domain", () => {
     expect(indexed.byPackaging.get("bundle-1")?.get("account-1")?.[0]).toMatchObject({ externalId: "ML-SYNTH", version: 2, stale: true });
     const single = { ...listing, frozen_packaging: null, frozen_plan_members: [{ packaging_kind: "single", units_per_sale: 1 }] };
     expect(normalizeChannelListings({ data: { visible_accounts: channelListings.data.visible_accounts, listings: [single] } }, [bundleItem]).unattributed.size).toBe(0);
+  });
+});
+
+describe("sales packaging navigation", () => {
+  it("keeps the listing detail link inside the React basename", async () => {
+    metadata();
+    const linkedBundle = { ...bundleItem, components: bundleItem.components, frozen_plan_members: [] };
+    const fixture = apiFixture((url) => {
+      if (url.endsWith("/sales-packagings")) return response(packages([bundleItem]));
+      if (url.endsWith("/media-workspace")) return response(workspace);
+      if (url.endsWith("/hero-versions")) return response(heroList);
+      if (url.endsWith("/gallery")) return response(gallery);
+      if (url.endsWith("/listings")) return response({ data: { product_key: PRODUCT,
+        visible_accounts: [{ channel_account_key: "account-1", display_name: "Synthetic shop" }], accounts: [],
+        listings: [{ listing_key: "listing-1", channel_account_key: "account-1", product_key: PRODUCT,
+          external_listing_id: "ML-SYNTH", lifecycle_status: "active", members: [{ member_key: "member-1" }],
+          frozen_packaging: { packaging_id: linkedBundle.packaging_id, packaging_version: linkedBundle.version, kind: "fixed_bundle" } }] } });
+      if (url.endsWith("/listings/account-1/listing-1")) return response({ data: { query: { query_status: "succeeded",
+        snapshot_is_stale: false, snapshot: { values: { channel_status: "active" } } } } });
+      throw new Error(`unexpected GET ${url}`);
+    });
+    render(<MemoryRouter basename="/preview" initialEntries={[`/preview/products/${PRODUCT}/sales-packaging`]}>
+      <Routes>
+        <Route path="/products/:productKey/sales-packaging" element={<SalesPackagingPage productKey={PRODUCT} />} />
+        <Route path="/channel/listings/:account/:listing" element={<p>React 渠道记录路由</p>} />
+      </Routes>
+    </MemoryRouter>);
+    const link = await screen.findByRole("link", { name: "查看渠道记录" });
+    expect(link).toHaveAttribute("href", "/preview/channel/listings/account-1/listing-1");
+    fireEvent.click(link);
+    expect(await screen.findByText("React 渠道记录路由")).toBeInTheDocument();
+    expect(fixture).toHaveBeenCalled();
   });
 });
 
@@ -259,10 +292,10 @@ describe("SalesPackagingPage", () => {
         snapshot: { values: { channel_status: "paused" } } } } });
       return payloadFor([uniformItem])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter basename="/preview" initialEntries={[`/preview/products/${PRODUCT}/sales-packaging`]}><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText(/实时状态：暂停/);
     expect(screen.getByText(/已发布 ML-SYNTH-1/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "查看渠道记录" })).toHaveAttribute("href", "/channel/listings/account-1/listing-1");
+    expect(screen.getByRole("link", { name: "查看渠道记录" })).toHaveAttribute("href", "/preview/channel/listings/account-1/listing-1");
   });
 
   it("sends active changes through the CAS PATCH endpoint with an idempotency key", async () => {

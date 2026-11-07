@@ -71,6 +71,36 @@ describe("ProductStructureManageSection", () => {
     expect(sessionStorage.getItem("commerce-ops.product-structure-manage.archive.v1.editor-1.p1")).toBeNull();
   });
 
+  it("refreshes structure after a sibling write, keeping the reason but clearing the old impact confirmation", async () => {
+    identity();
+    let revision = "rev-4";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (url.endsWith("/structure/options")) return ok({ ...options, revision_id: revision });
+      if (url.endsWith("/media-workspace")) return ok({ ...workspace, revision_id: revision });
+      if (url.endsWith("/hero-versions")) return ok(heroes);
+      if (init.method === "POST") throw new Error("Refresh-only test must not write");
+      throw new Error(url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<ProductStructureManageSection productKey="p1" />);
+    await screen.findByText("Revision rev-4");
+    fireEvent.click(screen.getByRole("button", { name: "归档变体" }));
+    fireEvent.change(screen.getByLabelText("归档理由（必填）"), { target: { value: "保留的审核理由" } });
+    const checkbox = screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。") as HTMLInputElement;
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+
+    revision = "rev-5";
+    view.rerender(<ProductStructureManageSection productKey="p1" refreshRevision="2:rev-5" />);
+    await screen.findByText("Revision rev-5");
+    expect((screen.getByLabelText("归档理由（必填）") as HTMLInputElement).value).toBe("保留的审核理由");
+    expect((screen.getByLabelText("我已核对商品、变体和 Revision，并确认请求归档。") as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText(/当前 SKU 和归档影响/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/structure/options"))).toHaveLength(2);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+  });
+
   it("reports server-side inventory guard rejection without retaining an uncertain request", async () => {
     identity(); const fetchMock = apiFetch(() => new Response(JSON.stringify({ error: { code: "invalid_state", details: { reason: "inventory_not_zero" } } }), { status: 409 })); vi.stubGlobal("fetch", fetchMock);
     render(<ProductStructureManageSection productKey="p1" />);

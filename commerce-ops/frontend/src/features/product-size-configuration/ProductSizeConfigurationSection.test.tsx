@@ -17,15 +17,15 @@ function workspace(revision = "rev-0001", variantList?: unknown[], productKey = 
       variants: variantList ?? [{ variant_id: "v-1", variant_key: "azul-m", status: "active", dimensions: { color: "azul", size: "M" },
         internal_sku: "SKU-1", detail_media: [{ sha256: SHA1, filename: "a.png" }] }] }] } };
 }
-function heroes(bindings: Array<{ variant_id: string; sha256: string }> = [{ variant_id: "v-1", sha256: SHA2 }], productKey = KEY) {
-  return { data: [{ hero_version_id: "hero-1", product_key: productKey, version_name: "Portada azul", status: "ready",
+function heroes(bindings: Array<{ variant_id: string; sha256: string }> = [{ variant_id: "v-1", sha256: SHA2 }], productKey = KEY, heroId = "hero-1", status = "ready") {
+  return { data: [{ hero_version_id: heroId, product_key: productKey, version_name: "Portada azul", status,
     created_by: "synthetic-editor", created_at: "2026-09-01T08:00:00Z", updated_at: "2026-09-01T08:00:00Z", bindings }] };
 }
-function result(revision = "rev-0002") {
+function result(revision = "rev-0002", heroId = "hero-1") {
   return { data: { revision_id: revision, assignments: [
     { source_variant_id: "v-1", variant_id: "v-1", internal_sku: "SKU-1", size: "M" },
     { source_variant_id: "v-1", variant_id: "v-2", internal_sku: "SKU-2", size: "L" },
-  ], hero_version_id: "hero-1", replayed: false, created_count: 1, reused_count: 1, retired_count: 0, no_op: false } };
+  ], hero_version_id: heroId, replayed: false, created_count: 1, reused_count: 1, retired_count: 0, no_op: false } };
 }
 function setupMeta(role = "editor", actor = "editor-1") {
   document.head.innerHTML = `<meta name="app-role" content="${role}"><meta name="app-actor" content="${actor}"><meta name="csrf-token" content="synthetic">`;
@@ -76,23 +76,22 @@ describe("ProductSizeConfigurationSection", () => {
         { variant_id: "v-1", variant_key: "azul-m", status: "active", dimensions: { color: "azul", size: "M" }, internal_sku: "SKU-1", detail_media: [{ sha256: SHA1, filename: "a.png" }] },
         { variant_id: "v-2", variant_key: "azul-l", status: "active", dimensions: { color: "azul", size: "L" }, internal_sku: "SKU-2", detail_media: [{ sha256: SHA1, filename: "a.png" }] },
       ] : undefined));
-      if (url.endsWith("/hero-versions")) return response(heroes());
+      if (url.endsWith("/hero-versions")) return response(postBody
+        ? heroes([{ variant_id: "v-1", sha256: SHA2 }, { variant_id: "v-2", sha256: SHA2 }], KEY, "hero-size-2")
+        : heroes());
       if (url.endsWith("/structure/configure-sizes")) {
         postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
         postKey = new Headers(init.headers).get("Idempotency-Key");
-        return response({ ...result(), data: { ...result().data, hero_version_id: "hero-clone-2" } });
+        return response(result("rev-0002", "hero-size-2"));
       }
       throw new Error(url);
     });
     const onRevisionChange = vi.fn();
-    render(<ProductSizeConfigurationSection productKey={KEY} onRevisionChange={onRevisionChange} />);
+    const onConfigured = vi.fn();
+    render(<ProductSizeConfigurationSection productKey={KEY} onRevisionChange={onRevisionChange} onConfigured={onConfigured} />);
     await screen.findByText(/商品版本 rev-0001/);
     fireEvent.change(screen.getByPlaceholderText("S M L XL 2XL"), { target: { value: "M L" } });
     fireEvent.click(screen.getByRole("button", { name: "预览并确认配置" }));
-    expect(screen.getByRole("list", { name: "目标 SKU 变化清单" })).toHaveTextContent("M");
-    expect(screen.getByRole("list", { name: "目标 SKU 变化清单" })).toHaveTextContent("复用 SKU SKU-1");
-    expect(screen.getByRole("list", { name: "目标 SKU 变化清单" })).toHaveTextContent("L");
-    expect(screen.getByRole("list", { name: "目标 SKU 变化清单" })).toHaveTextContent("新增 SKU");
     expect(screen.getByRole("group", { name: "确认尺码配置" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "确认保存尺码配置" }));
     await waitFor(() => expect(postBody).toBeDefined());
@@ -101,8 +100,101 @@ describe("ProductSizeConfigurationSection", () => {
     expect(postKey).toBeTruthy();
     expect(mock.mock.calls.some(([url, init]) => String(url).endsWith("/structure/size-variants") || init?.method === "PUT")).toBe(false);
     await waitFor(() => expect(onRevisionChange).toHaveBeenCalledWith("rev-0002"));
-    expect(screen.getByRole("status")).toHaveTextContent(/配置完成：新增 1 个，复用 1 个，归档 0 个/);
+    expect(onConfigured).toHaveBeenCalledOnce();
+    expect(onConfigured.mock.calls[0]?.[0]).toMatchObject({
+      result: { revision_id: "rev-0002", hero_version_id: "hero-size-2", assignments: [{ variant_id: "v-1", internal_sku: "SKU-1" }, { variant_id: "v-2", internal_sku: "SKU-2" }] },
+      request: { body: { expected_revision_id: "rev-0001", source_variant_ids: ["v-1"], sizes: ["M", "L"] } },
+      workspace: { revision_id: "rev-0002", options: [{ variant_id: "v-1", internal_sku: "SKU-1" }, { variant_id: "v-2", internal_sku: "SKU-2" }] },
+    });
     expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it("accepts a service-created READY hero only after it covers every active SKU", async () => {
+    setupMeta();
+    let postBody: Record<string, unknown> | undefined;
+    const mock = mockApi((url, init) => {
+      if (url.endsWith("/media-workspace")) return response(workspace(postBody ? "rev-0002" : "rev-0001", postBody ? [
+        { variant_id: "v-1", variant_key: "azul-m", status: "active", dimensions: { color: "azul", size: "M" }, internal_sku: "SKU-1", detail_media: [{ sha256: SHA1, filename: "a.png" }] },
+        { variant_id: "v-2", variant_key: "azul-l", status: "active", dimensions: { color: "azul", size: "L" }, internal_sku: "SKU-2", detail_media: [{ sha256: SHA1, filename: "a.png" }] },
+      ] : undefined));
+      if (url.endsWith("/hero-versions")) return response(postBody
+        ? heroes([{ variant_id: "v-1", sha256: SHA2 }, { variant_id: "v-2", sha256: SHA2 }], KEY, "hero-size-2")
+        : heroes());
+      if (url.endsWith("/structure/configure-sizes")) {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return response(result("rev-0002", "hero-size-2"));
+      }
+      throw new Error(url);
+    });
+    const onRevisionChange = vi.fn();
+    render(<ProductSizeConfigurationSection productKey={KEY} onRevisionChange={onRevisionChange} />);
+    await screen.findByText(/商品版本 rev-0001/);
+    fireEvent.change(screen.getByPlaceholderText("S M L XL 2XL"), { target: { value: "M L" } });
+    fireEvent.click(screen.getByRole("button", { name: "预览并确认配置" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存尺码配置" }));
+    await screen.findByText(/配置完成：新增 1 个，复用 1 个/);
+    expect(onRevisionChange).toHaveBeenCalledWith("rev-0002");
+    expect(window.sessionStorage.length).toBe(0);
+    expect(mock.mock.calls.filter(([url]) => String(url).endsWith("/hero-versions"))).toHaveLength(2);
+  });
+
+  it.each([
+    { label: "omits an active SKU", status: "ready", bindings: [{ variant_id: "v-1", sha256: SHA2 }] },
+    { label: "is not READY", status: "draft", bindings: [{ variant_id: "v-1", sha256: SHA2 }, { variant_id: "v-2", sha256: SHA2 }] },
+  ])("keeps the exact request pending if the returned hero $label", async ({ status, bindings }) => {
+    setupMeta();
+    let postBody: Record<string, unknown> | undefined;
+    const mock = mockApi((url, init) => {
+      if (url.endsWith("/media-workspace")) return response(workspace(postBody ? "rev-0002" : "rev-0001", postBody ? [
+        { variant_id: "v-1", variant_key: "azul-m", status: "active", dimensions: { color: "azul", size: "M" }, internal_sku: "SKU-1", detail_media: [{ sha256: SHA1, filename: "a.png" }] },
+        { variant_id: "v-2", variant_key: "azul-l", status: "active", dimensions: { color: "azul", size: "L" }, internal_sku: "SKU-2", detail_media: [{ sha256: SHA1, filename: "a.png" }] },
+      ] : undefined));
+      if (url.endsWith("/hero-versions")) return response(postBody
+        ? heroes(bindings, KEY, "hero-size-2", status)
+        : heroes());
+      if (url.endsWith("/structure/configure-sizes")) {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return response(result("rev-0002", "hero-size-2"));
+      }
+      throw new Error(url);
+    });
+    render(<ProductSizeConfigurationSection productKey={KEY} />);
+    await screen.findByText(/商品版本 rev-0001/);
+    fireEvent.change(screen.getByPlaceholderText("S M L XL 2XL"), { target: { value: "M L" } });
+    fireEvent.click(screen.getByRole("button", { name: "预览并确认配置" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存尺码配置" }));
+    await screen.findByText(/新主图版本尚未就绪或未覆盖当前全部活动 SKU/);
+    expect(window.sessionStorage.length).toBe(1);
+    expect(screen.getByRole("button", { name: "重试原请求" })).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([url]) => String(url).endsWith("/structure/configure-sizes"))).toHaveLength(1);
+  });
+
+  it("refreshes on a sibling Revision change while preserving choices and invalidating the old preview", async () => {
+    setupMeta();
+    let revision = "rev-0001";
+    const mock = mockApi((url) => url.endsWith("/media-workspace") ? response(workspace(revision)) : response(heroes()));
+    const view = render(<ProductSizeConfigurationSection productKey={KEY} />);
+    await screen.findByText(/商品版本 rev-0001/);
+    const sizeInput = screen.getByPlaceholderText("S M L XL 2XL") as HTMLTextAreaElement;
+    fireEvent.change(sizeInput, { target: { value: "M L" } });
+    fireEvent.click(screen.getByRole("button", { name: "预览并确认配置" }));
+    expect(screen.getByRole("group", { name: "确认尺码配置" })).toBeInTheDocument();
+
+    revision = "rev-0002";
+    view.rerender(<ProductSizeConfigurationSection productKey={KEY} refreshRevision="2:rev-0002" />);
+    await screen.findByText(/商品版本 rev-0002/);
+    expect((screen.getByPlaceholderText("S M L XL 2XL") as HTMLTextAreaElement).value).toBe("M L");
+    expect(screen.queryByRole("group", { name: "确认尺码配置" })).not.toBeInTheDocument();
+    expect(screen.getByText(/当前输入与选择已保留；请重新核对预览/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "预览并确认配置" })).toBeEnabled();
+    expect(mock.mock.calls.filter(([url]) => String(url).endsWith("/media-workspace"))).toHaveLength(2);
+  });
+
+  it("links image management to the React hero route", async () => {
+    setupMeta(); mockApi((url) => url.endsWith("/media-workspace") ? response(workspace()) : response(heroes()));
+    render(<ProductSizeConfigurationSection productKey={KEY} />);
+    await screen.findByText(/商品版本 rev-0001/);
+    expect(screen.getByRole("link", { name: "管理图片与主图版本" })).toHaveAttribute("href", `/products/${KEY}/hero`);
   });
 
   it("blocks a selected source when its detail media or READY hero binding is absent", async () => {

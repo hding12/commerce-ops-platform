@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { createMemoryRouter, Link, Route, RouterProvider, Routes, useLocation, useParams } from "react-router-dom";
 import { ProductMediaPage } from "./ProductMediaPage";
 
 const a = "a".repeat(64); const b = "b".repeat(64); const c = "c".repeat(64);
@@ -15,6 +15,7 @@ const workspace = { product_key: "p-media", product_name: "Synthetic product", p
 const heroReady = { hero_version_id: "hero-ready", product_key: "p-media", version_name: "Ready invierno", status: "ready", created_at: "2026-10-10T00:00:00Z", updated_at: "2026-10-19T00:00:00Z", bindings: [{ variant_id: "v1", sha256: a }] };
 const heroDraft = { hero_version_id: "hero-draft", product_key: "p-media", version_name: "Draft primavera", status: "draft", created_at: "2026-10-18T00:00:00Z", updated_at: "2026-10-20T00:00:00Z", bindings: [{ variant_id: "v1", sha256: b }] };
 const initialHeroes = [heroReady, heroDraft];
+const testRouters: Array<ReturnType<typeof createMemoryRouter>> = [];
 const response = (data: unknown, status = 200) => new Response(JSON.stringify(status >= 400 ? data : { data }), { status, headers: { "Content-Type": "application/json" } });
 function identity(actor = "editor-media", role = "EDITOR") {
   const values: Array<[string, string]> = [["app-actor", actor], ["app-role", role], ["csrf-token", "synthetic-csrf"]];
@@ -24,13 +25,26 @@ function readPath(url: string) { return new URL(url, window.location.origin).pat
 function RoutedMediaPage() {
   const { productKey = "p-media", mediaView = "gallery" } = useParams();
   const location = useLocation();
-  const view = mediaView === "detail-media" ? "detail" : mediaView === "hero" ? "hero" : "gallery";
-  return <><output data-testid="media-route">{location.pathname}</output><ProductMediaPage productKey={productKey} view={view} /></>;
+  const view = mediaView === "detail-media" ? "detail" : mediaView === "hero" ? "hero" : mediaView === "diagnostics" ? "diagnostics" : "gallery";
+  return <><output data-testid="media-route">{location.pathname}</output><Link to="/outside">离开媒体页</Link><ProductMediaPage productKey={productKey} view={view} /></>;
 }
-function renderMediaPage(view: "gallery" | "hero" | "detail", productKey = "p-media") {
+function RoutedMediaDiagnosticsPage() {
+  const { productKey = "p-media" } = useParams();
+  const location = useLocation();
+  return <><output data-testid="media-route">{location.pathname}</output><ProductMediaPage productKey={productKey} view="diagnostics" /></>;
+}
+function renderMediaPage(view: "gallery" | "hero" | "detail" | "diagnostics", productKey = "p-media", initialEntries?: string[]) {
   const routeView = view === "detail" ? "detail-media" : view;
-  const initial = `/preview/react/products/${encodeURIComponent(productKey)}/${routeView}`;
-  return render(<MemoryRouter basename="/preview/react" initialEntries={[initial]}><Routes><Route path="/products/:productKey/:mediaView" element={<RoutedMediaPage />} /></Routes></MemoryRouter>);
+  const initial = view === "diagnostics"
+    ? `/preview/react/products/${encodeURIComponent(productKey)}/media/diagnostics`
+    : `/preview/react/products/${encodeURIComponent(productKey)}/${routeView}`;
+  const router = createMemoryRouter([{ path: "*", element: <Routes>
+    <Route path="/products/:productKey/media/diagnostics" element={<RoutedMediaDiagnosticsPage />} />
+    <Route path="/products/:productKey/:mediaView" element={<RoutedMediaPage />} />
+    <Route path="/outside" element={<><p>其他工作区</p><Link to="/products/p-media/detail-media">返回媒体工作区</Link></>} />
+  </Routes> }], { basename: "/preview/react", initialEntries: initialEntries ?? [initial] });
+  testRouters.push(router);
+  return { ...render(<RouterProvider router={router} />), router };
 }
 function fixtureFetch(overrides: { upload?: (init: RequestInit) => Response | Promise<Response>; detail?: (init: RequestInit) => Response | Promise<Response>; hero?: (init: RequestInit) => Response | Promise<Response>; gallery?: () => unknown; heroes?: () => unknown; currentWorkspace?: () => unknown } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
@@ -44,9 +58,19 @@ function fixtureFetch(overrides: { upload?: (init: RequestInit) => Response | Pr
     throw new Error("Unexpected request " + (init.method ?? "GET") + " " + path);
   });
 }
-afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); document.querySelectorAll('meta[name="app-actor"],meta[name="app-role"],meta[name="csrf-token"]').forEach((node) => node.remove()); vi.restoreAllMocks(); });
+afterEach(() => { testRouters.splice(0).forEach((router) => router.dispose()); vi.unstubAllGlobals(); sessionStorage.clear(); document.querySelectorAll('meta[name="app-actor"],meta[name="app-role"],meta[name="csrf-token"]').forEach((node) => node.remove()); vi.restoreAllMocks(); });
 
 describe("ProductMediaPage", () => {
+  it("opens the diagnostics route directly on the existing media diagnostics panel", async () => {
+    identity(); vi.stubGlobal("fetch", fixtureFetch());
+    renderMediaPage("diagnostics");
+    expect(await screen.findByRole("heading", { name: "媒体诊断" })).toBeInTheDocument();
+    expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/media/diagnostics");
+    expect(screen.getByRole("link", { name: "媒体诊断" })).toHaveAttribute("aria-current", "page");
+    expect(document.querySelector('input[type="file"]')).toBeNull();
+    expect(screen.queryByRole("heading", { name: "素材库" })).not.toBeInTheDocument();
+  });
+
   it("keeps internal navigation, deep links, and refresh aligned with the basename route", async () => {
     identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
     const mounted = renderMediaPage("gallery");
@@ -106,6 +130,17 @@ describe("ProductMediaPage", () => {
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "GET")).toHaveLength(3);
   });
 
+  it("clears the uploading notice after a definite rejection", async () => {
+    identity(); vi.stubGlobal("fetch", fixtureFetch({ upload: () => new Response(JSON.stringify({ error: { code: "invalid_input" } }), { status: 422, headers: { "content-type": "application/json" } }) }));
+    renderMediaPage("gallery");
+    await screen.findByRole("heading", { name: "素材库" });
+    const file = new File([new Uint8Array([1, 2, 3])], "small.webp", { type: "image/webp" });
+    fireEvent.change(document.querySelector<HTMLInputElement>("#pm-gallery-upload")!, { target: { files: [file] } });
+    await waitFor(() => expect(screen.getAllByText(/图片上传未完成/).length).toBeGreaterThan(0));
+    expect(screen.queryByText(/正在上传 small.webp/)).not.toBeInTheDocument();
+    expect(sessionStorage.getItem("commerce-ops.product-media.upload.v1.editor-media.p-media")).toBeNull();
+  });
+
   it("uploads one multipart file with actor CSRF and an idempotency key, then refreshes the gallery", async () => {
     identity(); let uploaded = false; const fetchMock = fixtureFetch({ gallery: () => uploaded ? [assetA, assetB, { ...assetA, sha256: uploadHash1, basename: "added.webp" }] : [assetA, assetB], upload: async () => { uploaded = true; return response({ mutation_id: "upload-1", product_key: "p-media", sha256: uploadHash1, basename: "added.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false }); } }); vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("gallery");
@@ -131,7 +166,8 @@ describe("ProductMediaPage", () => {
     await waitFor(() => expect(finishClone).toBeTypeOf("function"));
     fireEvent.click(screen.getAllByRole("link", { name: linkName })[0]!);
     expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/hero");
-    expect(screen.getByRole("alert")).toHaveTextContent("媒体写入正在处理中，请等待请求结束后再离开；本次操作不会因点击链接而取消。");
+    expect(await screen.findByRole("dialog", { name: "确定离开媒体工作区？" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "继续留在页面" }));
     heroes = [...initialHeroes, { ...heroDraft, hero_version_id: "hero-cloned", version_name: "Cloned-synthetic" }];
     finishClone(response({ product_key: "p-media", action: "clone_draft", status: "applied", hero_version_id: "hero-cloned", mutation_id: "clone-1", replayed: false }));
     await screen.findByText("已保存并重新读取当前媒体状态。");
@@ -149,18 +185,67 @@ describe("ProductMediaPage", () => {
 
   it("warns before leaving while an upload is unresolved, then removes the warning after completion", async () => {
     identity(); let finishUpload!: (value: Response) => void;
-    const fetchMock = fixtureFetch({ upload: () => new Promise((resolve) => { finishUpload = resolve; }) }); vi.stubGlobal("fetch", fetchMock);
+    let preventedAtSend: boolean | undefined;
+    const fetchMock = fixtureFetch({ upload: () => {
+      const immediateUnload = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(immediateUnload);
+      preventedAtSend = immediateUnload.defaultPrevented;
+      return new Promise((resolve) => { finishUpload = resolve; });
+    } }); vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("gallery");
     await screen.findByRole("heading", { name: "素材库" });
     const file = new File([new Uint8Array([1, 2, 3])], "leave-warning.webp", { type: "image/webp" });
     fireEvent.change(document.querySelector<HTMLInputElement>("#pm-gallery-upload")!, { target: { files: [file] } });
     await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => readPath(String(input)).endsWith("/gallery") && init?.method === "POST")).toBe(true));
+    expect(preventedAtSend).toBe(true);
     const pendingUnload = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(pendingUnload);
     expect(pendingUnload.defaultPrevented).toBe(true);
     finishUpload(response({ mutation_id: "upload-1", product_key: "p-media", sha256: uploadHash1, basename: "leave-warning.webp", image_format: "webp", width: 100, height: 100, byte_size: 3, created_at: "2026-10-20T00:00:00Z", replayed: false }));
     await screen.findByText("leave-warning.webp");
     const settledUnload = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(settledUnload);
     expect(settledUnload.defaultPrevented).toBe(false);
+  });
+
+  it("blocks an internal link and a real POP while a write is unresolved, then resumes without replay on return", async () => {
+    identity(); let writes = 0;
+    const fetchMock = fixtureFetch({ detail: () => { writes += 1; return new Promise(() => {}); } }); vi.stubGlobal("fetch", fetchMock);
+    const mounted = renderMediaPage("detail", "p-media", ["/preview/react/outside", "/preview/react/products/p-media/detail-media"]);
+    await screen.findByRole("heading", { name: "详情图" });
+    fireEvent.click(screen.getAllByRole("button", { name: "下移" })[0]!);
+    await waitFor(() => expect(writes).toBe(1));
+
+    fireEvent.click(screen.getByRole("link", { name: "主图版本" }));
+    expect(await screen.findByRole("dialog", { name: "确定离开媒体工作区？" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "确定离开媒体工作区？" })).not.toBeInTheDocument());
+    expect(screen.getByTestId("media-route")).toHaveTextContent("/products/p-media/detail-media");
+
+    await act(async () => { await mounted.router.navigate(-1); });
+    expect(await screen.findByRole("dialog", { name: "确定离开媒体工作区？" })).toBeInTheDocument();
+    const frozen = sessionStorage.getItem("commerce-ops.product-media.write.v1.editor-media.p-media");
+    fireEvent.click(screen.getByRole("button", { name: "离开媒体工作区" }));
+    expect(await screen.findByText("其他工作区")).toBeInTheDocument();
+    expect(sessionStorage.getItem("commerce-ops.product-media.write.v1.editor-media.p-media")).toBe(frozen);
+
+    fireEvent.click(screen.getByRole("link", { name: "返回媒体工作区" }));
+    expect(await screen.findByRole("button", { name: "重试原请求" })).toBeInTheDocument();
+    expect(writes).toBe(1);
+    expect(sessionStorage.getItem("commerce-ops.product-media.write.v1.editor-media.p-media")).toBe(frozen);
+  });
+
+  it("automatically continues a confirmed route transition after the pending write settles", async () => {
+    identity(); let finishWrite!: (value: Response) => void;
+    const fetchMock = fixtureFetch({ detail: () => new Promise((resolve) => { finishWrite = resolve; }) }); vi.stubGlobal("fetch", fetchMock);
+    renderMediaPage("detail");
+    await screen.findByRole("heading", { name: "详情图" });
+    fireEvent.click(screen.getAllByRole("button", { name: "下移" })[0]!);
+    await waitFor(() => expect(finishWrite).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("link", { name: "离开媒体页" }));
+    expect(await screen.findByRole("dialog", { name: "确定离开媒体工作区？" })).toBeInTheDocument();
+    finishWrite(response({ product_key: "p-media", action: "move", status: "applied", source_revision_id: "rev-7", source_revision_number: 7, revision_id: "rev-8", mutation_id: "detail-mutation-1", replayed: false }));
+    expect(await screen.findByText("其他工作区")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "确定离开媒体工作区？" })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([input, init]) => readPath(String(input)).endsWith("/detail-media/actions") && init?.method === "POST")).toHaveLength(1);
   });
 
   it("reports an unsupported file by name and continues the rest of a multi-file upload", async () => {
@@ -356,11 +441,13 @@ describe("ProductMediaPage", () => {
   });
 
   it("requires explicit confirmation before applying one variant order to its style", async () => {
-    identity(); const fetchMock = fixtureFetch(); vi.stubGlobal("fetch", fetchMock);
+    identity(); const multiStyle = { ...workspace, styles: [...workspace.styles, { ...workspace.styles[0], style_id: "s2", style_key: "ST-2", name: "Liso", variants: [{ ...workspace.styles[0]!.variants[0], variant_id: "v3", variant_key: "V-3" }] }] };
+    const fetchMock = fixtureFetch({ currentWorkspace: () => multiStyle }); vi.stubGlobal("fetch", fetchMock);
     renderMediaPage("detail");
     await screen.findByRole("heading", { name: "详情图" });
     const trigger = screen.getByRole("button", { name: "应用到全部启用中变体" }); trigger.focus(); fireEvent.click(trigger);
     expect(screen.getByRole("dialog", { name: "应用到同款式的全部活动变体？" })).toHaveTextContent("2 个启用中变体");
+    expect(screen.getByRole("dialog")).toHaveTextContent("其他款式不受影响");
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(trigger).toHaveFocus();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);

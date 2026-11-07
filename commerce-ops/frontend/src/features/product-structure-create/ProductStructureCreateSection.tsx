@@ -12,7 +12,7 @@ import "./productStructureCreate.css";
 type Kind = "style" | "variant";
 type Stage = "edit" | "review";
 type Suggestion = { name_es: string; variant_name_es?: string | null; explanation_zh?: string; conflict?: unknown };
-type Props = { productKey: string; disabled?: boolean; onRevisionChange?: (revisionId: string) => void };
+type Props = { productKey: string; disabled?: boolean; refreshRevision?: string | null; onRevisionChange?: (revisionId: string) => void };
 type UploadIntentState = { pending: PendingUpload | null; invalid: boolean };
 
 const actorFromMeta = () => {
@@ -48,12 +48,12 @@ const uploadHash = async (file: File) => {
   return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
 };
 
-export function ProductStructureCreateSection({ productKey, disabled = false, onRevisionChange }: Props) {
+export function ProductStructureCreateSection({ productKey, disabled = false, refreshRevision = null, onRevisionChange }: Props) {
   const actor = actorFromMeta();
-  return <ProductStructureCreateContent key={`${actor ?? "missing"}:${productKey}`} productKey={productKey} actor={actor} disabled={disabled} onRevisionChange={onRevisionChange} />;
+  return <ProductStructureCreateContent key={`${actor ?? "missing"}:${productKey}`} productKey={productKey} actor={actor} disabled={disabled} refreshRevision={refreshRevision} onRevisionChange={onRevisionChange} />;
 }
 
-function ProductStructureCreateContent({ productKey, actor, disabled, onRevisionChange }: Props & { actor: string | null }) {
+function ProductStructureCreateContent({ productKey, actor, disabled, refreshRevision, onRevisionChange }: Props & { actor: string | null }) {
   const [options, setOptions] = useState<StructureOptions | null>(null);
   const [media, setMedia] = useState<GalleryMedia[]>([]);
   const [loading, setLoading] = useState(true);
@@ -81,6 +81,7 @@ function ProductStructureCreateContent({ productKey, actor, disabled, onRevision
   });
   const sequence = useRef(0);
   const suggestionSequence = useRef(0);
+  const previousRefreshRevision = useRef(refreshRevision);
   const uploadLock = useRef(false);
   const disabledRef = useRef(disabled);
   const canWrite = Boolean(actor && mayWrite() && !disabled && !busy && !pending.value && !pending.invalid && !uploadIntent.pending && !uploadIntent.invalid);
@@ -123,7 +124,18 @@ function ProductStructureCreateContent({ productKey, actor, disabled, onRevision
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void load(controller.signal);
     return () => { controller.abort(); sequence.current += 1; suggestionSequence.current += 1; };
-  }, [load]);
+  }, [load, refreshRevision]);
+
+  useEffect(() => {
+    if (previousRefreshRevision.current === refreshRevision) return;
+    previousRefreshRevision.current = refreshRevision;
+    if (!refreshRevision || pending.value || pending.invalid) return;
+    // Keep the editor values, but invalidate any review or AI suggestion based on an older Revision.
+    suggestionSequence.current += 1;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSuggestion(null); setSuggestionBusy(false); setStage("edit");
+    setSuggestionNote("商品版本已更新，当前输入已保留；请重新预览后确认新增。");
+  }, [pending.invalid, pending.value, refreshRevision]);
 
   const openEditor = (nextKind: Kind) => {
     suggestionSequence.current += 1;
@@ -295,7 +307,6 @@ function ProductStructureCreateContent({ productKey, actor, disabled, onRevision
     if (!actor || !canWrite) return;
     const body = buildBody(); const problem = validate(body);
     if (problem || !body || !isValidCreateBody(body)) { setError(problem || "新增内容格式无法验证，未发送。"); return; }
-    if (!window.confirm("确认按上方内容新增结构？本操作会分配新 SKU，初始库存为 0。已有 SKU 与渠道记录不会替换。")) return;
     const intent: PendingCreate = { actor, productKey, endpoint: apiPath(productKey, "structure"), key: newKey(), body };
     try { sessionStorage.setItem(pendingStorageKey(actor, productKey, "create"), JSON.stringify(intent)); }
     catch { setError("浏览器无法保存原始请求，未发送。请检查会话存储后重试。"); return; }

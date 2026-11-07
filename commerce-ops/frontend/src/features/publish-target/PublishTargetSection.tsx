@@ -17,6 +17,7 @@ const memberSchema = z.object({
   units: z.union([z.string(), z.number()]).optional(),
 }).passthrough();
 type SelectedMember = z.infer<typeof memberSchema>;
+export type SelectionCache = Map<string, Map<string, SelectedMember>>;
 
 type Props = {
   snapshot: PublishDraftSnapshot;
@@ -24,6 +25,8 @@ type Props = {
   onStalenessChange?: (state: "checking" | "current" | "stale" | "error", key: string) => void;
   validationKey?: string;
   channel: string;
+  draftId?: string;
+  selectionCache?: SelectionCache;
   disabled?: boolean;
 };
 
@@ -37,6 +40,14 @@ const selectedMembers = (snapshot: PublishDraftSnapshot): SelectedMember[] => Ar
 
 function contextKey(snapshot: PublishDraftSnapshot, channel: string): string {
   return JSON.stringify([channel, text(snapshot.accountKey), text(snapshot.productKey), text(snapshot.revisionId)]);
+}
+
+function selectionScope(snapshot: PublishDraftSnapshot, channel: string, draftId: string): string {
+  return JSON.stringify([draftId, contextKey(snapshot, channel)]);
+}
+
+function selectionMemberKey(snapshot: PublishDraftSnapshot, internalSku: string): string {
+  return JSON.stringify([text(snapshot.packagingId), snapshot.packagingVersion ?? null, internalSku]);
 }
 
 function packageKey(item: PackagingItem): string {
@@ -104,15 +115,16 @@ function initialSnapshot(snapshot: PublishDraftSnapshot, data: TargetData, chann
   return next;
 }
 
-export function PublishTargetSection({ snapshot, onChange, onStalenessChange, validationKey, channel, disabled = false }: Props) {
+export function PublishTargetSection({ snapshot, onChange, onStalenessChange, validationKey, channel, draftId = "", selectionCache, disabled = false }: Props) {
   const snapshotRef = useRef(snapshot);
   const callbackRef = useRef(onChange);
   const disabledRef = useRef(disabled);
-  const cacheRef = useRef(new Map<string, SelectedMember>());
+  const localCacheRef = useRef<SelectionCache>(new Map());
+  const cache = selectionCache ?? localCacheRef.current;
   const initializedRef = useRef("");
   const productKey = text(snapshot.productKey);
   const requestKey = contextKey(snapshot, channel);
-  const cacheContextRef = useRef(requestKey);
+  const cacheScope = selectionScope(snapshot, channel, draftId);
   const [data, setData] = useState<TargetData | null>(null);
   const [loadError, setLoadError] = useState<{ key: string; message: string } | null>(null);
   const [reload, setReload] = useState(0);
@@ -126,17 +138,14 @@ export function PublishTargetSection({ snapshot, onChange, onStalenessChange, va
   }, [disabled, onChange, snapshot]);
 
   useEffect(() => {
-    if (cacheContextRef.current !== requestKey) {
-      cacheRef.current.clear();
-      cacheContextRef.current = requestKey;
-      return;
-    }
     if (text(snapshot.productKey)) {
+      const scopedCache = cache.get(cacheScope) ?? new Map<string, SelectedMember>();
+      cache.set(cacheScope, scopedCache);
       for (const member of selectedMembers(snapshot)) {
-        if (member.internal_sku) cacheRef.current.set(member.internal_sku, member);
+        if (member.internal_sku) scopedCache.set(selectionMemberKey(snapshot, member.internal_sku), member);
       }
     }
-  }, [requestKey, snapshot]);
+  }, [cache, cacheScope, snapshot]);
 
   useEffect(() => {
     if (!productKey) return;
@@ -206,7 +215,7 @@ export function PublishTargetSection({ snapshot, onChange, onStalenessChange, va
     const current = selectedMembers(latest);
     if (packaging?.kind === "fixed_bundle") return;
     if (checked) {
-      const cached = cacheRef.current.get(option.internal_sku);
+      const cached = cache.get(cacheScope)?.get(selectionMemberKey(latest, option.internal_sku));
       const restored = cached ? { ...cached, internal_sku: option.internal_sku, sale_identity: option.internal_sku,
         variant_id: option.variant_id, variant_key: option.variant_key,
         units: String(packaging?.units_per_sale || 1) } : {
@@ -217,7 +226,11 @@ export function PublishTargetSection({ snapshot, onChange, onStalenessChange, va
       return;
     }
     const removed = current.find((member) => member.internal_sku === option.internal_sku);
-    if (removed) cacheRef.current.set(option.internal_sku, removed);
+    if (removed) {
+      const scopedCache = cache.get(cacheScope) ?? new Map<string, SelectedMember>();
+      scopedCache.set(selectionMemberKey(latest, option.internal_sku), removed);
+      cache.set(cacheScope, scopedCache);
+    }
     emit({ selected: current.filter((member) => member.internal_sku !== option.internal_sku) });
   };
 
@@ -237,7 +250,7 @@ export function PublishTargetSection({ snapshot, onChange, onStalenessChange, va
       return;
     }
     setPendingPackaging(null);
-    cacheRef.current.clear();
+    cache.get(cacheScope)?.clear();
     const nextSelected: SelectedMember[] = nextPackage?.kind === "fixed_bundle" ? [{
       internal_sku: null,
       sale_identity: saleKey(nextPackage.packaging_id, nextPackage.version),

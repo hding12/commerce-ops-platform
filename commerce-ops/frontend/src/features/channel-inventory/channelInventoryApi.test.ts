@@ -1,0 +1,59 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChannelInventoryError, confirmChannelPlan, fetchChannelAccounts, fetchChannelPlan, previewChannelInventory, readChannelInventory, reconcileChannelPlan } from "./channelInventoryApi";
+
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+const mockCsrf = () => vi.spyOn(document, "querySelector").mockImplementation((selector) => selector.includes("csrf-token") ? { content: "synthetic-csrf" } as HTMLMetaElement : null);
+
+describe("channel inventory API contract", () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+  it("reads account and plan routes through the local Application API", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(json({ data: { accounts: [{ channel_account_key: "acct 1", display_name: "Store", channel: "mercado_libre" }] } })).mockResolvedValueOnce(json({ data: { plan_id: "p/1", status: "UNKNOWN" } }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(fetchChannelAccounts()).resolves.toMatchObject([{ channel_account_key: "acct 1" }]);
+    await expect(fetchChannelPlan("acct 1", "p/1")).resolves.toMatchObject({ plan_id: "p/1" });
+    expect(String(fetch.mock.calls[0]?.[0])).toBe("/api/v1/channel/inventory/accounts");
+    expect(String(fetch.mock.calls[1]?.[0])).toBe("/api/v1/channel/inventory/accounts/acct%201/plans/p%2F1");
+  });
+  it("sends read, preview, confirm, and reconcile DTOs with CSRF and stable idempotency headers", async () => {
+    mockCsrf();
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(json({ data: { rows: [] } }))
+      .mockResolvedValueOnce(json({ data: { rows: [], plan_id: "plan-1", status: "PREVIEW", version: 1 } }))
+      .mockResolvedValueOnce(json({ data: { plan_id: "plan-1", status: "QUEUED", version: 2 } }))
+      .mockResolvedValueOnce(json({ data: { plan_id: "plan-1", status: "RUNNING", version: 3 } }));
+    vi.stubGlobal("fetch", fetch);
+    await readChannelInventory("acct-1", [{ item_id: "MLC123", variation_id: null }], "read-key");
+    const body = { reason: "physical check", targets: [{ item_id: "MLC123", variation_id: null, quantity: 0, expected_quantity: 9 }] };
+    await previewChannelInventory("acct-1", body, "preview-key");
+    await confirmChannelPlan("acct-1", "plan-1", 1, "confirm-key");
+    await reconcileChannelPlan("acct-1", "plan-1", "reconcile-key");
+    const requests = fetch.mock.calls.map((call) => call[1] as RequestInit);
+    expect(requests.map((request) => request.body)).toEqual([JSON.stringify({ targets: [{ item_id: "MLC123", variation_id: null }] }), JSON.stringify(body), JSON.stringify({ expected_version: 1 }), JSON.stringify({})]);
+    for (const [index, key] of ["read-key", "preview-key", "confirm-key", "reconcile-key"].entries()) {
+      const headers = new Headers(requests[index]?.headers);
+      expect(headers.get("X-CSRF-Token")).toBe("synthetic-csrf");
+      expect(headers.get("Idempotency-Key")).toBe(key);
+    }
+    expect(String(fetch.mock.calls[2]?.[0])).toContain("/plans/plan-1/confirm");
+    expect(String(fetch.mock.calls[3]?.[0])).toContain("/plans/plan-1/reconcile");
+  });
+  it("marks uncertain mutation outcomes separately from safe GET failures", async () => {
+    mockCsrf();
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
+    await expect(confirmChannelPlan("a", "p", 1, "confirm-key")).rejects.toMatchObject({ unknown: true });
+    await expect(fetchChannelPlan("a", "p")).rejects.toMatchObject({ unknown: false });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ error: { code: "conflict" } }, 409)));
+    await expect(previewChannelInventory("a", { reason: "count", targets: [{ item_id: "MLC1", variation_id: null, quantity: 1, expected_quantity: 2 }] }, "k"))
+      .rejects.toMatchObject({ unknown: false, status: 409 });
+  });
+  it("treats malformed successful confirmation responses as unknown", async () => {
+    mockCsrf();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ unexpected: true })));
+    await expect(confirmChannelPlan("a", "p", 1, "same-key")).rejects.toMatchObject({ unknown: true });
+  });
+
+  it("does not hide permission and maintenance failures behind an unknown response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ error: { code: "MAINTENANCE_READ_ONLY" } }, 503)));
+    await expect(fetchChannelAccounts()).rejects.toMatchObject<Partial<ChannelInventoryError>>({ message: "系统处于只读维护模式。", unknown: false });
+  });
+});

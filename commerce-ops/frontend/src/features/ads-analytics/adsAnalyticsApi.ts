@@ -53,9 +53,9 @@ export async function fetchAnalytics(query: AnalyticsQuery, signal?: AbortSignal
   return response.data as AnalyticsReport;
 }
 
-export async function enqueueAnalyticsRefresh(input: Pick<AnalyticsQuery, "accountKey" | "dateFrom" | "dateTo">): Promise<{ run_id?: string; status?: string }> {
+export async function enqueueAnalyticsRefresh(input: Pick<AnalyticsQuery, "accountKey" | "dateFrom" | "dateTo">, idempotencyKey: string): Promise<{ run_id?: string; status?: string }> {
   const response = await apiRequest<z.infer<typeof refreshSchema>>("/api/ads/analytics/refresh", {
-    method: "POST", body: { account_key: input.accountKey, date_from: input.dateFrom, date_to: input.dateTo }, schema: refreshSchema,
+    method: "POST", body: { account_key: input.accountKey, date_from: input.dateFrom, date_to: input.dateTo }, idempotencyKey, schema: refreshSchema,
   });
   return response.data;
 }

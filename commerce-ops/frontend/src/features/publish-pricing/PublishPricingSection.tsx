@@ -5,7 +5,7 @@ import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
 import "./publishPricing.css";
 
 const memberSchema = z.object({
-  internal_sku: z.string().nullable().optional(), sale_identity: z.string().optional(), variant_key: z.string().nullable().optional(),
+  internal_sku: z.string().nullable().optional(), sale_identity: z.string().nullable().optional(), variant_key: z.string().nullable().optional(),
   price: z.unknown().optional(), qty: z.unknown().optional(), units: z.unknown().optional(), seller_sku: z.unknown().optional(),
   packaging_kind: z.string().optional(), packaging_name: z.string().optional(), components: z.array(z.object({
     internal_sku: z.string().optional(), quantity: z.unknown().optional(),
@@ -32,11 +32,15 @@ type PricingOption = z.infer<typeof pricingOptionSchema>;
 type PricingOptions = z.infer<typeof pricingEnvelopeSchema>["data"];
 type Mode = "one_listing_with_variations" | "one_listing_per_sku";
 type ParisState = "idle" | "loading" | "ready" | "error";
+type SavedPlanPricing = { plan_id: string; members: Array<Record<string, unknown>> };
 
 export interface PublishPricingSectionProps {
   snapshot: PublishDraftSnapshot;
   onChange: (next: PublishDraftSnapshot) => void;
   channel: string;
+  costingState?: "unsaved" | "loading" | "ready" | "error";
+  onCostingRequest?: (memberKey: string) => void;
+  serverPlan?: SavedPlanPricing | null;
   disabled?: boolean;
 }
 
@@ -45,8 +49,17 @@ const text = (value: unknown): string => typeof value === "string" ? value : typ
 const obj = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const validToken = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value === value.trim()
   && Array.from(value).every((character) => character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127);
-const selectedMembers = (snapshot: PublishDraftSnapshot): Member[] => Array.isArray(snapshot.selected)
-  ? snapshot.selected.filter((row) => row && typeof row === "object" && !Array.isArray(row)).map((row) => memberSchema.parse(row)) : EMPTY_ROWS;
+function parseSelectedMembers(snapshot: PublishDraftSnapshot): { members: Member[]; error: string } {
+  if (!Array.isArray(snapshot.selected)) return { members: EMPTY_ROWS, error: "" };
+  const members: Member[] = [];
+  for (const [index, row] of snapshot.selected.entries()) {
+    const parsed = memberSchema.safeParse(row);
+    if (!parsed.success) return { members: EMPTY_ROWS, error: `第 ${index + 1} 个销售成员的资料无法识别。原草稿快照已保留，售价编辑与核算已停止；请回到商品选择步骤核对。` };
+    members.push(parsed.data);
+  }
+  return { members, error: "" };
+}
+const selectedMembers = (snapshot: PublishDraftSnapshot): Member[] => parseSelectedMembers(snapshot).members;
 const saleKey = (member: Member): string => text(member.sale_identity) || text(member.internal_sku);
 const fixedBundleOf = (snapshot: PublishDraftSnapshot, members: Member[]): boolean => members.some((member) => member.packaging_kind === "fixed_bundle")
   || Boolean(text(snapshot.packagingKind) === "fixed_bundle")
@@ -62,7 +75,9 @@ const positiveIntegerError = (value: string): string => {
   return "";
 };
 export function pricingFieldErrors(snapshot: PublishDraftSnapshot): Record<string, string> {
-  const members = selectedMembers(snapshot);
+  const parsed = parseSelectedMembers(snapshot);
+  if (parsed.error) return { selection: parsed.error };
+  const members = parsed.members;
   const fixedBundle = fixedBundleOf(snapshot, members);
   const packageMode = Boolean(text(snapshot.packagingId ?? snapshot.packaging_id)) || fixedBundle;
   const errors: Record<string, string> = {};
@@ -76,7 +91,7 @@ export function pricingFieldErrors(snapshot: PublishDraftSnapshot): Record<strin
   return errors;
 }
 export function validatePricingSnapshot(snapshot: PublishDraftSnapshot): string[] {
-  return Object.entries(pricingFieldErrors(snapshot)).map(([key, error]) => `${key.split(":").slice(0, -1).join(":")}：${key.endsWith(":price") ? "售价" : key.endsWith(":qty") ? "数量" : "每件组数"}${error}`);
+  return Object.entries(pricingFieldErrors(snapshot)).map(([key, error]) => key === "selection" ? error : `${key.split(":").slice(0, -1).join(":")}：${key.endsWith(":price") ? "售价" : key.endsWith(":qty") ? "数量" : "每件组数"}${error}`);
 }
 const parisKind = (name: string): string => name.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
   .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -114,7 +129,7 @@ function eligibleParisStores(data: PricingOptions, categoryId: string): { stores
   return { stores, eligible: stores.filter((store) => store.channel_id && channels.has(store.channel_id)).map((store) => store.id) };
 }
 
-export function PublishPricingSection({ snapshot, onChange, channel, disabled = false }: PublishPricingSectionProps) {
+export function PublishPricingSection({ snapshot, onChange, channel, costingState = "unsaved", onCostingRequest, serverPlan = null, disabled = false }: PublishPricingSectionProps) {
   const snapshotRef = useRef(snapshot);
   const disabledRef = useRef(disabled);
   const onChangeRef = useRef(onChange);
@@ -125,10 +140,13 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
   const [bulkError, setBulkError] = useState("");
   const [pricingLoad, setPricingLoad] = useState<{ key: string; status: Exclude<ParisState, "idle">; data: PricingOptions | null; error: string } | null>(null);
   const [accountModeLoad, setAccountModeLoad] = useState<{ accountKey: string; status: "ready" | "error"; model: "legacy" | "user_product" | null; error: string } | null>(null);
-  const members = useMemo(() => selectedMembers(snapshot), [snapshot]);
+  const selectedResult = useMemo(() => parseSelectedMembers(snapshot), [snapshot]);
+  const members = selectedResult.members;
+  const invalidSelectionError = selectedResult.error;
+  const fieldErrors = useMemo(() => pricingFieldErrors(snapshot), [snapshot]);
+  const editDisabled = disabled || Boolean(invalidSelectionError);
   const fixedBundle = fixedBundleOf(snapshot, members);
   const packageMode = Boolean(text(snapshot.packagingId ?? snapshot.packaging_id)) || fixedBundle;
-  const fieldErrors = useMemo(() => pricingFieldErrors(snapshot), [snapshot]);
   const paris = channel === "paris";
   const accountKey = text(snapshot.accountKey);
   const parisLeaf = text(obj(snapshot.parisClassification).category_id);
@@ -159,13 +177,13 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
 
   useLayoutEffect(() => {
     snapshotRef.current = snapshot;
-    disabledRef.current = disabled;
+    disabledRef.current = editDisabled;
     onChangeRef.current = onChange;
-  }, [disabled, onChange, snapshot]);
+  }, [editDisabled, onChange, snapshot]);
 
   const commit = useCallback((patch: Record<string, unknown>) => {
-    if (disabledRef.current) return false;
     const latest = snapshotRef.current;
+    if (disabledRef.current || parseSelectedMembers(latest).error) return false;
     const next = { ...latest, ...patch } as PublishDraftSnapshot;
     snapshotRef.current = next;
     onChangeRef.current(next);
@@ -235,12 +253,24 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
   }, [accountKey, loadPricingOptions, paris, parisLeaf]);
 
   useEffect(() => {
-    if ((fixedBundle || (channel === "mercado_libre" && publishingModel === "user_product"))
-        && snapshot.modeValue !== "one_listing_per_sku" && !disabled) commit({ modeValue: "one_listing_per_sku" });
-  }, [channel, commit, disabled, fixedBundle, publishingModel, snapshot.modeValue]);
+    if (editDisabled) return;
+    const hasMode = snapshot.modeValue === "one_listing_with_variations" || snapshot.modeValue === "one_listing_per_sku";
+    const forcedPerSku = fixedBundle || (channel === "mercado_libre" && modelState === "ready" && publishingModel === "user_product");
+    if (forcedPerSku) {
+      if (snapshot.modeValue !== "one_listing_per_sku") commit({ modeValue: "one_listing_per_sku" });
+      return;
+    }
+    // Do not normalize an unknown saved value. For Mercado Libre, wait for the
+    // account check before persisting the legacy default.
+    if (hasMode || (snapshot.modeValue != null && snapshot.modeValue !== "")) return;
+    if (channel === "mercado_libre" && modelState !== "ready") return;
+    if ((channel === "mercado_libre" || paris) && validToken(accountKey)) {
+      commit({ modeValue: "one_listing_with_variations" });
+    }
+  }, [accountKey, channel, commit, editDisabled, fixedBundle, modelState, paris, publishingModel, snapshot.modeValue]);
 
   useEffect(() => {
-    if (!paris || pricingState !== "ready" || !eligibleData || disabled) return;
+    if (!paris || pricingState !== "ready" || !eligibleData || editDisabled) return;
     const prior = obj(snapshotRef.current.parisPricing);
     const selection = parisStoreSelection(eligibleData.stores, eligibleData.eligible, prior);
     const samePrice = selection.ids.length < 2 ? true : typeof prior.samePrice === "boolean" ? prior.samePrice : true;
@@ -254,7 +284,7 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
       commit({ parisPricing: { ...prior, selectedStorePriceIds: selection.ids, storePriceId: selection.primary,
         priceTypeId: typeId, siteSelectionInitialized: true, samePrice, priceOverrides } });
     }
-  }, [commit, disabled, eligibleData, members, paris, pricingData, pricingState]);
+  }, [commit, editDisabled, eligibleData, members, paris, pricingData, pricingState]);
 
   const chooseMode = (mode: Mode) => {
     if (disabledRef.current || fixedBundle || (channel === "mercado_libre" && publishingModel === "user_product")) return;
@@ -336,6 +366,21 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
 
   const modeLocked = fixedBundle || (channel === "mercado_libre" && publishingModel === "user_product");
   const needsModeCheck = channel === "mercado_libre" && modelState !== "ready";
+  const modeSummary = (() => {
+    if (fixedBundle) return "发布摘要：1 个固定组合销售成员；组合组件不会拆成多个 Listing。";
+    if (channel === "mercado_libre" && modelState !== "ready") return "发布摘要：账号发布模式待确认。";
+    if (channel === "mercado_libre" && publishingModel === "user_product") {
+      return `发布摘要：同一商品系列 · 变体平铺；${members.length} 个所选 SKU 作为系列变体。`;
+    }
+    if (snapshot.modeValue != null && snapshot.modeValue !== ""
+        && snapshot.modeValue !== "one_listing_with_variations" && snapshot.modeValue !== "one_listing_per_sku") {
+      return "发布摘要：保存的发布方式待核对，未按未知方式推算。";
+    }
+    if (!members.length) return "发布摘要：尚未选择销售项。";
+    if (activeMode === "one_listing_per_sku") return `发布摘要：${members.length} 个独立 Listing，每个所选 SKU 单独发布。`;
+    return `发布摘要：1 个 Listing，包含 ${members.length} 个所选 SKU。`;
+  })();
+  const additionalEligibleStores = eligibleStores.filter((store) => selectedSiteIds.includes(store.id) && store.id !== primaryStoreId);
   const packageUnits = text(snapshot.packagingUnits) || text(members[0]?.units) || "1";
   const totalFor = (member: Member): string => {
     const quantity = Number(text(member.qty));
@@ -347,18 +392,20 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
   return <section className="publish-pricing" aria-labelledby="publish-pricing-heading">
     <div className="publish-pricing-heading"><div><p className="plan-eyebrow">售价与库存</p><h3 id="publish-pricing-heading">售价、数量与刊登方式</h3></div><span className="publish-pricing-channel">{paris ? "Paris" : "Mercado Libre"}</span></div>
     <p className="publish-pricing-note">修改只更新当前草稿快照；不会写入渠道售价或库存。批量设置只作用于下方已选销售项。</p>
+    {invalidSelectionError && <p className="publish-pricing-alert" role="alert">{invalidSelectionError}</p>}
 
     <fieldset className="publish-pricing-modes">
       <legend>组合方式</legend>
-      <label><input type="radio" name="publish-listing-mode" checked={activeMode === "one_listing_with_variations"} disabled={disabled || modeLocked || needsModeCheck} onChange={() => chooseMode("one_listing_with_variations")} />一个 Listing 含全部所选变体</label>
-      <label><input type="radio" name="publish-listing-mode" checked={activeMode === "one_listing_per_sku"} disabled={disabled || modeLocked || needsModeCheck} onChange={() => chooseMode("one_listing_per_sku")} />每个 SKU 独立 Listing</label>
+      <label><input type="radio" name="publish-listing-mode" checked={activeMode === "one_listing_with_variations"} disabled={editDisabled || modeLocked || needsModeCheck} onChange={() => chooseMode("one_listing_with_variations")} />一个 Listing 含全部所选变体</label>
+      <label><input type="radio" name="publish-listing-mode" checked={activeMode === "one_listing_per_sku"} disabled={editDisabled || modeLocked || needsModeCheck} onChange={() => chooseMode("one_listing_per_sku")} />{channel === "mercado_libre" && publishingModel === "user_product" ? "同一商品系列 · 变体平铺" : "每个 SKU 独立 Listing"}</label>
+      <p className="publish-pricing-muted" role="status">{modeSummary}</p>
       {fixedBundle && <p className="publish-pricing-muted" role="status">固定组合按一个独立销售成员发布，此方式已锁定。</p>}
       {channel === "mercado_libre" && modelState === "loading" && <p role="status">正在检查账号发布模式…</p>}
       {channel === "mercado_libre" && modelState === "error" && <p className="publish-pricing-alert" role="alert">{modelError} 刊登方式未自动变更。</p>}
-      {channel === "mercado_libre" && publishingModel === "user_product" && !fixedBundle && <p className="publish-pricing-muted" role="status">账号已确认使用 User Product；此账号只能按每 SKU 独立 Listing 发布。</p>}
+      {channel === "mercado_libre" && publishingModel === "user_product" && !fixedBundle && <p className="publish-pricing-muted" role="status">账号已确认使用 User Product；所选 SKU 属于同一商品系列，按平铺变体提交。</p>}
     </fieldset>
 
-    {!disabled && members.length > 0 && !fixedBundle && <div className="publish-pricing-bulk">
+    {!editDisabled && members.length > 0 && !fixedBundle && <div className="publish-pricing-bulk">
       <label>批量售价（CLP）<input inputMode="numeric" value={bulkPrice} onChange={(event) => setBulkPrice(event.target.value)} /></label>
       <label>{packageMode ? "批量销售套数 Q" : "批量发布数量"}<input inputMode="numeric" value={bulkQty} onChange={(event) => setBulkQty(event.target.value)} /></label>
       <button type="button" onClick={applyBulk}>应用到已选项</button>
@@ -366,46 +413,71 @@ export function PublishPricingSection({ snapshot, onChange, channel, disabled = 
     </div>}
 
     <div className="publish-pricing-table-wrap"><table className="publish-pricing-table"><thead><tr>
-      <th scope="col">SKU / 销售项</th><th scope="col">售价（CLP）</th><th scope="col">{packageMode ? "销售套数 Q" : "发布数量"}</th>
+      <th scope="col">SKU / 销售项</th><th scope="col">{costingState === "unsaved" ? "售价（CLP）" : "已保存计划售价（CLP）"}</th><th scope="col">{packageMode ? "销售套数 Q" : "发布数量"}</th>
       <th scope="col">每套实物件数 N</th><th scope="col">实物占用 Q × N</th>
     </tr></thead><tbody>{members.map((member, index) => {
       const key = saleKey(member) || `row-${index}`;
+      const internalSku = text(member.internal_sku);
+      const saleIdentity = text(member.sale_identity);
+      const costingMemberKey = !internalSku && saleIdentity ? `sale:${saleIdentity}` : internalSku ? `sku:${internalSku}` : "";
+      const linked = costingState !== "unsaved";
+      const savedPlanMembers = serverPlan?.members ?? [];
+      const matchingPlanMembers = internalSku
+        ? savedPlanMembers.filter((saved) => text(saved.internal_sku) === internalSku)
+        : saleIdentity ? savedPlanMembers.filter((saved) => !text(saved.internal_sku) && text(saved.sale_identity) === saleIdentity) : [];
+      const savedPlanMember = matchingPlanMembers.length === 1 ? matchingPlanMembers[0] : null;
+      const savedPlanPrice = savedPlanMember ? text(savedPlanMember.price_clp) : "";
+      const meliCostingSupported = channel.trim().toLowerCase() === "mercado_libre";
       const units = packageMode ? packageUnits : text(member.units) || "1";
       return <tr key={`${key}-${index}`}>
         <th scope="row"><strong>{key}</strong><small>{text(member.packaging_name) || text(member.internal_sku) || "固定组合"}</small>
           {text(member.seller_sku) && <small>Seller SKU：{text(member.seller_sku)}</small>}
           {Array.isArray(member.components) && <small>{member.components.map((component) => `${text(component.internal_sku)} × ${text(component.quantity)}`).join("；")}</small>}
         </th>
-        <td><label className="publish-pricing-cell-label">{paris && !samePrice && primaryStoreId ? `${eligibleStores.find((store) => store.id === primaryStoreId)?.name || "主站"} 售价` : "售价"}<input type="text" inputMode="numeric" value={text(member.price)} disabled={disabled} aria-label={`${key} 售价`} aria-invalid={Boolean(fieldErrors[`${key}:price`])} onChange={(event) => updateMember(key, "price", event.target.value)} /></label>
+        <td><label className="publish-pricing-cell-label">{paris && !samePrice && primaryStoreId ? `${eligibleStores.find((store) => store.id === primaryStoreId)?.name || "主站"} 售价` : linked ? "已保存售价" : "售价"}
+          {linked && !serverPlan ? <span role="status">计划售价尚未读取</span>
+            : linked && !savedPlanMember ? <span role="alert">无法唯一匹配计划成员</span>
+              : <input type="text" inputMode="numeric" value={linked ? savedPlanPrice || "未设置" : text(member.price)} disabled={editDisabled || linked} aria-label={`${key} 售价`} aria-invalid={Boolean(fieldErrors[`${key}:price`])} onChange={(event) => updateMember(key, "price", event.target.value)} />}</label>
           {fieldErrors[`${key}:price`] && <small role="alert" className="publish-pricing-alert">{fieldErrors[`${key}:price`]}</small>}
+          {onCostingRequest && costingMemberKey && meliCostingSupported && <div className="publish-pricing-costing">
+            <button type="button" className="button button-ghost" aria-label={`核算此售价 ${key}`}
+              disabled={costingState === "loading" || costingState === "error" || (linked && (!serverPlan || !savedPlanMember || !savedPlanPrice))}
+              onClick={() => onCostingRequest(costingMemberKey)}>核算此售价</button>
+            {costingState === "unsaved" && <small>先保存并关联发布计划，再按此销售身份核算。</small>}
+            {costingState === "loading" && <small role="status">正在读取已保存计划…</small>}
+            {costingState === "error" && <small role="alert">暂无法确认已保存计划，核算入口已关闭。</small>}
+            {linked && serverPlan && !savedPlanMember && <small role="alert">未找到唯一对应的已保存计划成员，无法按该行核算。</small>}
+            {linked && serverPlan && savedPlanMember && !savedPlanPrice && <small role="alert">已保存计划未返回此成员的售价，无法核算。</small>}
+          </div>}
+          {onCostingRequest && costingMemberKey && !meliCostingSupported && <small role="status">当前渠道暂不支持此成本核算入口。</small>}
         </td>
-        <td><label className="publish-pricing-cell-label">{packageMode ? "销售套数 Q" : "发布数量"}<input type="text" inputMode="numeric" value={text(member.qty)} disabled={disabled} aria-label={`${key} 数量`} aria-invalid={Boolean(fieldErrors[`${key}:qty`])} onChange={(event) => updateMember(key, "qty", event.target.value)} /></label>
+        <td><label className="publish-pricing-cell-label">{packageMode ? "销售套数 Q" : "发布数量"}<input type="text" inputMode="numeric" value={text(member.qty)} disabled={editDisabled} aria-label={`${key} 数量`} aria-invalid={Boolean(fieldErrors[`${key}:qty`])} onChange={(event) => updateMember(key, "qty", event.target.value)} /></label>
           {fieldErrors[`${key}:qty`] && <small role="alert" className="publish-pricing-alert">{fieldErrors[`${key}:qty`]}</small>}
         </td>
-        <td>{packageMode ? <span>{units}（固定）</span> : <label className="publish-pricing-cell-label">每件组数<input type="text" inputMode="numeric" value={text(member.units)} disabled={disabled} aria-label={`${key} 每件组数`} aria-invalid={Boolean(fieldErrors[`${key}:units`])} onChange={(event) => updateMember(key, "units", event.target.value)} /></label>}
+        <td>{packageMode ? <span>{units}（固定）</span> : <label className="publish-pricing-cell-label">每件组数<input type="text" inputMode="numeric" value={text(member.units)} disabled={editDisabled} aria-label={`${key} 每件组数`} aria-invalid={Boolean(fieldErrors[`${key}:units`])} onChange={(event) => updateMember(key, "units", event.target.value)} /></label>}
           {!packageMode && fieldErrors[`${key}:units`] && <small role="alert" className="publish-pricing-alert">{fieldErrors[`${key}:units`]}</small>}
         </td><td>{totalFor(member)}</td>
       </tr>;
-    })}{!members.length && <tr><td colSpan={5} className="publish-pricing-muted">请先选择至少一个销售项。</td></tr>}</tbody></table></div>
+    })}{!members.length && <tr><td colSpan={5} className="publish-pricing-muted">{invalidSelectionError ? "销售成员资料有误，未丢弃原快照；当前操作已阻止。" : "请先选择至少一个销售项。"}</td></tr>}</tbody></table></div>
 
     {paris && <section className="publish-pricing-paris" aria-label="Paris 站点价格">
       <div><h4>Paris 可发布站点与价格</h4><p className="publish-pricing-muted">站点资格按当前具体类目读取；仅将选择保存在草稿中。</p></div>
       {pricingState === "loading" && <p role="status">正在确认当前具体类目的站点资格…</p>}
-      {pricingState === "error" && <div role="alert" className="publish-pricing-alert"><span>{pricingError}</span><button type="button" disabled={disabled} onClick={() => { setPricingLoad({ key: pricingLoadKey, status: "loading", data: null, error: "" }); void loadPricingOptions(parisLeaf); }}>重新读取</button></div>}
+      {pricingState === "error" && <div role="alert" className="publish-pricing-alert"><span>{pricingError}</span><button type="button" disabled={editDisabled} onClick={() => { setPricingLoad({ key: pricingLoadKey, status: "loading", data: null, error: "" }); void loadPricingOptions(parisLeaf); }}>重新读取</button></div>}
       {pricingState === "idle" && <p role="status">请先确认 Paris 具体类目，再读取站点资格。</p>}
       {pricingState === "ready" && eligibleData && <>
         <ul className="publish-pricing-sites">{eligibleData.stores.map((store) => {
           const isEligible = eligibleStoreIds.includes(store.id);
-          return <li key={store.id}><label><input type="checkbox" checked={selectedSiteIds.includes(store.id)} disabled={disabled || !isEligible} onChange={(event) => selectSite(store.id, event.target.checked)} />{store.name}{!isEligible && " · 当前类目不可发布"}</label></li>;
+          return <li key={store.id}><label><input type="checkbox" checked={selectedSiteIds.includes(store.id)} disabled={editDisabled || !isEligible} onChange={(event) => selectSite(store.id, event.target.checked)} />{store.name}{!isEligible && " · 当前类目不可发布"}</label></li>;
         })}</ul>
         {!eligibleStoreIds.length && <p className="publish-pricing-alert" role="status">当前 Paris 具体类目没有可发布站点。</p>}
         <div className="publish-pricing-controls">
-          <label>主站价目<select value={primaryStoreId} disabled={disabled || selectedSiteIds.length < 2} onChange={(event) => changePrimaryStore(event.target.value)}><option value="">选择主站价目</option>{eligibleStores.filter((store) => selectedSiteIds.includes(store.id)).map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label>
-          <label>价格类型<select value={text(parisState.priceTypeId)} disabled={disabled || !eligibleData} onChange={(event) => commit({ parisPricing: { ...obj(snapshotRef.current.parisPricing), priceTypeId: event.target.value } })}><option value="">选择官方价格类型</option>{pricingData?.price_types.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label>
-          <label className="publish-pricing-toggle"><input type="checkbox" checked={samePrice} disabled={disabled || selectedSiteIds.length < 2} onChange={(event) => commit({ parisPricing: { ...obj(snapshotRef.current.parisPricing), samePrice: event.target.checked } })} />各站点使用相同售价</label>
+          <label>主站价目<select value={primaryStoreId} disabled={editDisabled || selectedSiteIds.length < 2} onChange={(event) => changePrimaryStore(event.target.value)}><option value="">选择主站价目</option>{eligibleStores.filter((store) => selectedSiteIds.includes(store.id)).map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label>
+          <label>价格类型<select value={text(parisState.priceTypeId)} disabled={editDisabled || !eligibleData} onChange={(event) => commit({ parisPricing: { ...obj(snapshotRef.current.parisPricing), priceTypeId: event.target.value } })}><option value="">选择官方价格类型</option>{pricingData?.price_types.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label>
+          <label className="publish-pricing-toggle"><input type="checkbox" checked={samePrice} disabled={editDisabled || selectedSiteIds.length < 2} onChange={(event) => commit({ parisPricing: { ...obj(snapshotRef.current.parisPricing), samePrice: event.target.checked } })} />各站点使用相同售价</label>
         </div>
-        {!samePrice && primaryStoreId && <div className="publish-pricing-overrides"><h5>附加站点售价</h5>{eligibleStores.filter((store) => selectedSiteIds.includes(store.id) && store.id !== primaryStoreId).map((store) => <fieldset key={store.id}>
-          <legend>{store.name}（留空时沿用主站价格）</legend>{members.map((member, index) => { const key = saleKey(member) || `row-${index}`; const value = text(obj(obj(parisState.priceOverrides)[store.id])[key]); const error = value ? positiveIntegerError(value) : ""; return <label key={`${store.id}-${key}`}>{key}<input type="text" inputMode="numeric" value={value} placeholder={text(member.price)} disabled={disabled} aria-label={`${store.name} · ${key} 售价（CLP）`} aria-invalid={Boolean(error)} onChange={(event) => updateOverride(store.id, key, event.target.value)} />{error && <small role="alert" className="publish-pricing-alert">{error}</small>}</label>; })}
+        {!samePrice && primaryStoreId && additionalEligibleStores.length > 0 && <div className="publish-pricing-overrides"><h5>附加站点售价</h5>{additionalEligibleStores.map((store) => <fieldset key={store.id}>
+          <legend>{store.name}（留空时沿用主站价格）</legend>{members.map((member, index) => { const key = saleKey(member) || `row-${index}`; const value = text(obj(obj(parisState.priceOverrides)[store.id])[key]); const error = value ? positiveIntegerError(value) : ""; return <label key={`${store.id}-${key}`}>{key}<input type="text" inputMode="numeric" value={value} placeholder={text(member.price)} disabled={editDisabled} aria-label={`${store.name} · ${key} 售价（CLP）`} aria-invalid={Boolean(error)} onChange={(event) => updateOverride(store.id, key, event.target.value)} />{error && <small role="alert" className="publish-pricing-alert">{error}</small>}</label>; })}
         </fieldset>)}</div>}
       </>}
       {parisPriceError && <p className="publish-pricing-alert" role="alert">{parisPriceError}</p>}

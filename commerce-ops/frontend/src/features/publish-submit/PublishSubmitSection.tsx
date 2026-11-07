@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
 import { ApiError } from "../../shared/api/client";
 import {
@@ -10,6 +11,7 @@ import {
   newSubmitKey, roleCanEdit, roleCanPublish, saveIntent, type StoredIntent,
 } from "./submitModel";
 import type { PublishPlan } from "./submitSchema";
+import { PlanCostingSection } from "./PlanCostingSection";
 import "./publishSubmit.css";
 
 export type PublishSubmitSectionProps = {
@@ -22,26 +24,112 @@ export type PublishSubmitSectionProps = {
   onChange: (next: PublishDraftSnapshot) => void;
   onPersist: (nextSnapshot: PublishDraftSnapshot) => Promise<{ version: number }>;
   onLinked?: (planId: string) => void;
-  onBusyChange?: (busy: boolean) => void;
+  onPlanState?: (planId: string, state: "idle" | "loading" | "ready" | "error", plan: PublishPlan | null) => void;
+  requestedCostingMember?: { key: string; requestId: number } | null;
   onEditAttributes?: (attributeIds?: string[]) => void;
+  onBusyChange?: (busy: boolean) => void;
+  onWriteLockChange?: (locked: boolean) => void;
   disabled?: boolean;
 };
 
 type ServerPlan = PublishPlan;
 type ActionName = "save-plan" | "link-draft" | "prepare-media" | "retry-media" | "confirm-plan";
 type RecoveryCheck = "loading" | "ready" | "not-recovery" | "error";
+const LONG_DIFF_TEXT_LIMIT = 160;
+const RECOVERY_DIFF_FIELD_LABELS: Record<string, string> = {
+  active: "启用状态",
+  category_id: "类目 ID",
+  channel_account_key: "渠道账号键",
+  components: "组合组成",
+  currency: "币种",
+  description: "描述",
+  family_id: "商品族 ID",
+  hero_version_id: "主图版本 ID",
+  hero_version_ref: "主图版本引用",
+  internal_sku: "内部 SKU",
+  listing_key: "渠道 Listing 键",
+  members: "销售成员",
+  note: "备注",
+  price: "售价",
+  price_clp: "售价（CLP）",
+  publish_quantity: "发布数量",
+  product_key: "商品键",
+  qty: "数量",
+  quantity: "数量",
+  sale_identity: "销售身份",
+  seller_sku: "卖家 SKU",
+  title: "标题",
+  units_per_sale: "每套件数",
+  variant_key: "款式/规格键",
+  variation_id: "变体 ID",
+};
+
+function recoveryDiffFieldLabel(field: string): string {
+  return RECOVERY_DIFF_FIELD_LABELS[field] || field;
+}
+
+function RecoveryDiffValue({ value }: { value: unknown }): ReactNode {
+  if (value === undefined) return <span className="publish-submit__diff-empty">（未提供）</span>;
+  if (value === null) return <span className="publish-submit__diff-empty">空值（null）</span>;
+  if (typeof value === "string") {
+    if (!value.length) return <span className="publish-submit__diff-empty">空字符串</span>;
+    if (value.length <= LONG_DIFF_TEXT_LIMIT) return <span>{value}</span>;
+    return <details className="publish-submit__diff-expandable"><summary>展开长文本（{value.length} 字符）</summary><pre>{value}</pre></details>;
+  }
+  if (typeof value === "number") return <span>{String(value)}</span>;
+  if (typeof value === "boolean") return <span>{value ? "是（true）" : "否（false）"}</span>;
+  if (Array.isArray(value)) {
+    if (!value.length) return <span className="publish-submit__diff-empty">空列表</span>;
+    return <ol className="publish-submit__diff-array">{value.map((item, index) => <li key={index}><span className="publish-submit__diff-index">第 {index + 1} 项</span><div><RecoveryDiffValue value={item} /></div></li>)}</ol>;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (!entries.length) return <span className="publish-submit__diff-empty">空对象</span>;
+    return <dl className="publish-submit__diff-object">{entries.map(([field, fieldValue]) => <div key={field}><dt>{recoveryDiffFieldLabel(field)}</dt><dd><RecoveryDiffValue value={fieldValue} /></dd></div>)}</dl>;
+  }
+  return <span>{String(value)}</span>;
+}
 
 function actorId(): string {
   return document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim() || "";
 }
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 function opaqueToken(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 }
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
 function errorText(error: unknown): string {
+  if (error instanceof ApiError) {
+    const details = [
+      typeof error.status === "number" ? `HTTP ${error.status}` : "",
+      error.code ? `错误码 ${error.code}` : "",
+      error.reason ? `原因 ${error.reason}` : "",
+      error.field ? `字段 ${error.field}` : "",
+      error.requestId ? `请求 ID ${error.requestId}` : "",
+    ].filter(Boolean);
+    const message = error.reason === "recovery_member_set_drift" || error.code === "recovery_member_set_drift"
+      ? "恢复草稿的成员资料与来源不一致，暂不能确认；请核对并保留原 SKU、售价、数量和包装。"
+      : "请求未完成";
+    return `${message}${details.length ? `（${details.join("；")}）` : ""}若请求结果未知，请先核对服务器状态，不要重复提交。`;
+  }
   return error instanceof Error ? error.message : "请求未完成，请核对当前状态。";
+}
+function isChecksFailed(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409
+    && error.code === "invalid_state" && error.reason === "checks_failed";
+}
+function failedChecks(value: unknown): boolean {
+  return Array.isArray(value) && value.some((item) => record(item).ok === false);
+}
+function checksFailedText(error: ApiError): string {
+  const details = [
+    typeof error.status === "number" ? `HTTP ${error.status}` : "",
+    error.code ? `错误码 ${error.code}` : "",
+    error.reason ? `原因 ${error.reason}` : "",
+    error.requestId ? `请求 ID ${error.requestId}` : "",
+  ].filter(Boolean);
+  return `确认未提交：服务器确认计划仍为草稿，且发布校验未通过。请核对下方失败项、修正后再明确确认。${details.length ? `（${details.join("；")}）` : ""}`;
 }
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
@@ -56,6 +144,16 @@ function recoveryReviewToken(planId: string, preview: Record<string, unknown> | 
 }
 function actionKey(actor: string, draftId: string, planId: string, action: ActionName): string {
   return intentStorageKey(actor, draftId, planId, action);
+}
+function storedAction(actor: string, draftId: string, planId: string): ActionName | "" {
+  const actions: ActionName[] = planId
+    ? ["confirm-plan", "retry-media", "prepare-media"]
+    : ["link-draft", "save-plan"];
+  return actions.find((action) => loadIntent(actionKey(actor, draftId, action === "link-draft" || action === "save-plan" ? "new" : planId, action))) || "";
+}
+function intentIdentity(actor: string, draftId: string, planId: string, action: ActionName | ""): string {
+  const scopePlan = action === "save-plan" || action === "link-draft" ? "draft" : planId;
+  return `${actor}\u0000${draftId}\u0000${scopePlan}`;
 }
 async function derivedPlanId(actor: string, idempotencyKey: string): Promise<string> {
   const source = `channel.plan\0${actor.trim()}\0${idempotencyKey.trim()}`;
@@ -108,7 +206,7 @@ function ConfirmationSummary({ plan, snapshot, waiting }: { plan: ServerPlan | n
 }
 
 export function PublishSubmitSection(props: PublishSubmitSectionProps) {
-  const { snapshot, draftId, draftVersion, role, channel, planId: linkedPlanId, onChange, onPersist, onLinked, onBusyChange, onEditAttributes, disabled } = props;
+  const { snapshot, draftId, draftVersion, role, channel, planId: linkedPlanId, onChange, onPersist, onLinked, onPlanState, requestedCostingMember, onEditAttributes, onBusyChange, onWriteLockChange, disabled } = props;
   const actor = useMemo(() => actorId(), []);
   const actorReady = Boolean(actor && actor !== "anonymous");
   const [plan, setPlan] = useState<ServerPlan | null>(null);
@@ -123,12 +221,17 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [unknownAction, setUnknownAction] = useState<ActionName | "">("");
   const active = useRef(true);
   const operationLock = useRef(false);
   const versionRef = useRef(draftVersion);
   const snapshotRef = useRef(snapshot);
   const planId = plan?.plan_id || linkedPlanId || "";
+  const [unknownIntent, setUnknownIntent] = useState<{ identity: string; action: ActionName | "" }>(() => {
+    const action = storedAction(actor, draftId, linkedPlanId || "");
+    return { identity: intentIdentity(actor, draftId, linkedPlanId || "", action), action };
+  });
+  const unknownAction = unknownIntent.identity === intentIdentity(actor, draftId, planId, unknownIntent.action) ? unknownIntent.action : "";
+  const planStatus = plan?.status;
   const editable = actorReady && roleCanEdit(role) && !disabled && !linkedPlanId;
   const canPublish = actorReady && roleCanPublish(role) && !disabled;
   const parsedReadiness = mediaReadiness(media);
@@ -148,6 +251,9 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
 
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useLayoutEffect(() => { versionRef.current = draftVersion; snapshotRef.current = snapshot; }, [draftVersion, snapshot]);
+  useLayoutEffect(() => {
+    onWriteLockChange?.(busy || Boolean(unknownAction) || Boolean(planId && !plan) || Boolean(planStatus && planStatus !== "draft"));
+  }, [busy, unknownAction, planId, plan, planStatus, onWriteLockChange]);
 
   const setActionBusy = useCallback((value: boolean) => {
     operationLock.current = value;
@@ -156,26 +262,36 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
   }, [onBusyChange]);
 
   useEffect(() => {
-    const candidates: ActionName[] = planId
-      ? ["confirm-plan", "retry-media", "prepare-media"]
-      : ["link-draft", "save-plan"];
-    const pending = candidates.find((action) => loadIntent(actionKey(actor, draftId, action === "link-draft" || action === "save-plan" ? "new" : planId, action)));
-    if (pending) void Promise.resolve().then(() => { if (active.current) setUnknownAction(pending); });
+    const pending = storedAction(actor, draftId, planId);
+    if (!pending) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => { if (!cancelled) setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, pending), action: pending }); }, 0);
+    return () => { cancelled = true; window.clearTimeout(timer); };
   }, [actor, draftId, planId]);
 
   const acceptPlanData = useCallback((data: Record<string, unknown>) => {
     const nextPlan = record(data.plan) as ServerPlan;
-    if (!nextPlan.plan_id) return;
-    if (nextPlan.channel_account_key !== snapshot.accountKey || nextPlan.product_key !== snapshot.productKey
+    if (!nextPlan.plan_id) {
+      setPlan(null);
+      setMedia(null);
+      onPlanState?.(linkedPlanId || "", "error", null);
+      return;
+    }
+    if ((linkedPlanId && nextPlan.plan_id !== linkedPlanId)
+        || nextPlan.channel_account_key !== snapshot.accountKey || nextPlan.product_key !== snapshot.productKey
         || nextPlan.source_revision_id !== String(snapshot.revisionId ?? snapshot.sourceRevisionId ?? snapshot.source_revision_id ?? "")
         || nextPlan.channel.trim().toLowerCase() !== channel.trim().toLowerCase()) {
+      setPlan(null);
+      setMedia(null);
       setError("发布计划与当前草稿的账号、商品、Revision 或渠道不匹配；已停止处理。");
+      onPlanState?.(linkedPlanId || nextPlan.plan_id, "error", null);
       return;
     }
     setPlan(nextPlan);
     setMedia(data.media_preparation && typeof data.media_preparation === "object" ? record(data.media_preparation) : null);
+    onPlanState?.(nextPlan.plan_id, "ready", nextPlan);
     if (nextPlan.status !== "draft") setNotice(`发布计划${statusLabel(nextPlan.status)}，当前只读。`);
-  }, [snapshot.accountKey, snapshot.productKey, snapshot.revisionId, snapshot.sourceRevisionId, snapshot.source_revision_id, channel]);
+  }, [snapshot.accountKey, snapshot.productKey, snapshot.revisionId, snapshot.sourceRevisionId, snapshot.source_revision_id, channel, linkedPlanId, onPlanState]);
 
   const refreshPlan = useCallback(async (id: string, signal?: AbortSignal) => {
     const data = await getPlan(id, signal);
@@ -185,17 +301,22 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
 
   useEffect(() => {
     if (!linkedPlanId) {
+      onPlanState?.("", "idle", null);
       void Promise.resolve().then(() => { if (active.current) { setPlan(null); setMedia(null); setRecovery(null); } });
       return;
     }
+    onPlanState?.(linkedPlanId, "loading", null);
     const controller = new AbortController();
     void getPlan(linkedPlanId, controller.signal).then((data) => {
       if (active.current && !controller.signal.aborted) acceptPlanData(data as Record<string, unknown>);
     }).catch((cause: unknown) => {
-      if (active.current && !controller.signal.aborted) setError(errorText(cause));
+      if (active.current && !controller.signal.aborted) {
+        setError(errorText(cause));
+        onPlanState?.(linkedPlanId, "error", null);
+      }
     });
     return () => controller.abort();
-  }, [linkedPlanId, acceptPlanData]);
+  }, [linkedPlanId, acceptPlanData, onPlanState]);
 
   const persistSnapshotIntent = useCallback(async (action: ActionName, body: Record<string, unknown>, key: string) => {
     const nextSnapshot = structuredClone(snapshot);
@@ -216,7 +337,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
 
   const runPlanSave = useCallback(async (replay?: StoredIntent) => {
     if (!actorReady || !roleCanEdit(role) || disabled || (unknownAction && !replay) || (operationLock.current && !replay)) return;
-    setError(""); setNotice(""); setActionBusy(true); setUnknownAction("");
+    setError(""); setNotice(""); setActionBusy(true); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
     const originalSnapshot = JSON.stringify(snapshot);
     let savedPlanId = plan?.plan_id || "";
     let linking = false;
@@ -284,17 +405,18 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
       try { await refreshPlan(savedPlanId); } catch { /* The saved response remains authoritative for this turn. */ }
     } catch (cause) {
       setError(errorText(cause));
-      setUnknownAction(linking ? "link-draft" : planRequestSent ? "save-plan" : "");
+      const unknown = linking ? "link-draft" : planRequestSent ? "save-plan" : "";
+      setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, unknown), action: unknown });
       if (!planRequestSent && !linking && pendingStorageKey) clearIntent(pendingStorageKey);
       if (savedPlanId) {
         try { await refreshPlan(savedPlanId); setNotice("已读取计划状态；若请求仍未完成，只能使用原请求恢复。"); } catch { /* preserve original error */ }
       }
     } finally { setActionBusy(false); }
-  }, [plan, snapshot, channel, actorReady, role, disabled, unknownAction, operationLock, setActionBusy, persistSnapshotIntent, linkedPlanId, actor, draftId, onLinked, refreshPlan]);
+  }, [plan, snapshot, channel, actorReady, role, disabled, unknownAction, operationLock, setActionBusy, persistSnapshotIntent, linkedPlanId, actor, draftId, onLinked, refreshPlan, planId]);
 
   const runMediaPrepare = useCallback(async (replay?: StoredIntent) => {
     if (!planId || !actorReady || !roleCanPublish(role) || disabled || (unknownAction && !replay) || (operationLock.current && !replay)) return;
-    setError(""); setActionBusy(true); setUnknownAction("");
+    setError(""); setActionBusy(true); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
     const key = replay?.key ?? newSubmitKey("prepare-media");
     const body = replay?.body ?? { action: "prepare" };
     const storageKey = actionKey(actor, draftId, planId, "prepare-media");
@@ -304,7 +426,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
       const result = await preparePlanMedia(planId, key);
       setMedia(record(result)); clearIntent(storageKey); setNotice("媒体准备已完成。请检查准备状态后再确认发布。");
     } catch (cause) {
-      setError(errorText(cause)); setUnknownAction("prepare-media");
+      setError(errorText(cause)); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, "prepare-media"), action: "prepare-media" });
       try { await refreshPlan(planId); setNotice("已刷新服务器状态。媒体写入结果未知时不会自动重复准备。"); } catch { /* state remains unknown */ }
       if (replay) saveIntent(storageKey, { ...intent, status: "unknown" });
     } finally { setActionBusy(false); }
@@ -315,7 +437,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
     const current = mediaReadiness(media);
     const retryToken = typeof replay?.body.expected_retry_token === "string" ? replay.body.expected_retry_token : current?.retryToken || "";
     if (!/^[0-9a-f]{64}$/.test(retryToken)) { setError("媒体重试凭据缺失或格式无效；未发送重试请求。"); return; }
-    setError(""); setActionBusy(true); setUnknownAction("");
+    setError(""); setActionBusy(true); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
     const key = replay?.key ?? newSubmitKey("retry-media");
     const body = replay?.body ?? { action: "retry_failed", expected_retry_token: retryToken };
     const storageKey = actionKey(actor, draftId, planId, "retry-media");
@@ -325,7 +447,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
       const result = await retryFailedPlanMedia(planId, retryToken, key);
       setMedia(record(result)); clearIntent(storageKey); setNotice("失败媒体已按当前恢复凭据重试；请再次检查完整状态。");
     } catch (cause) {
-      setError(errorText(cause)); setUnknownAction("retry-media");
+      setError(errorText(cause)); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, "retry-media"), action: "retry-media" });
       try { await refreshPlan(planId); } catch { /* state remains unknown */ }
       saveIntent(storageKey, { ...intent, status: "unknown" });
     } finally { setActionBusy(false); }
@@ -362,7 +484,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
   const runConfirm = useCallback(async (replay?: StoredIntent) => {
     if (!planId || !actorReady || !canPublish || !canConfirmRecovery || (unknownAction && !replay)
         || (operationLock.current && !replay)) return;
-    setError(""); setActionBusy(true); setUnknownAction("");
+    setError(""); setActionBusy(true); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
     const body = replay?.body ?? {
       action: "confirm",
       ...(needsRecovery ? { recovery_confirmation: {
@@ -376,6 +498,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
     const storageKey = actionKey(actor, draftId, planId, "confirm-plan");
     const intent: StoredIntent = replay ?? { action: "confirm-plan", key, body, planId, status: "pending" };
     if (!replay && !saveIntent(storageKey, intent)) { setActionBusy(false); setError("浏览器无法保存确认请求的恢复信息；未发送请求。"); return; }
+    let confirmRequestSent = false;
     try {
       if (needsRecovery) {
         const fresh = await getRecoveryPreview(planId) as Record<string, unknown>;
@@ -383,27 +506,65 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
           setRecovery(fresh); setError("恢复来源指纹已变化。请重新查看预览并确认后再提交。"); return;
         }
       }
+      confirmRequestSent = true;
       await confirmPlan(planId, body, key);
       clearIntent(storageKey);
       const latest = await refreshPlan(planId);
       const latestPlan = record(latest.plan) as ServerPlan;
       setNotice(`确认请求已接受，计划${statusLabel(latestPlan.status)}。`);
     } catch (cause) {
-      setError(errorText(cause)); setUnknownAction("confirm-plan");
-      try {
-        const latest = await refreshPlan(planId);
-        const current = record(latest.plan) as ServerPlan;
-        if (current.status !== "draft") { setUnknownAction(""); setNotice(`已从服务器读取：计划${statusLabel(current.status)}，不会重复确认。`); clearIntent(storageKey); }
-        else saveIntent(storageKey, { ...intent, status: "unknown" });
-      } catch { saveIntent(storageKey, { ...intent, status: "unknown" }); }
+      const isKnownChecksFailure = confirmRequestSent && isChecksFailed(cause);
+      if (isKnownChecksFailure) {
+        try {
+          const latest = await refreshPlan(planId);
+          const current = record(latest.plan) as ServerPlan;
+          const identityMatches = current.plan_id === planId
+            && current.channel.trim().toLowerCase() === channel.trim().toLowerCase()
+            && current.channel_account_key === snapshot.accountKey
+            && current.product_key === snapshot.productKey
+            && current.source_revision_id === String(snapshot.revisionId ?? snapshot.sourceRevisionId ?? snapshot.source_revision_id ?? "");
+          if (identityMatches && current.status === "draft" && failedChecks(current.validation)) {
+            clearIntent(storageKey);
+            setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
+            setError(checksFailedText(cause));
+            setNotice("服务器已明确拒绝本次确认，未创建发布任务。草稿可修正后再次确认。");
+            return;
+          }
+        } catch { /* a failed read cannot prove a terminal validation rejection */ }
+      }
+      setError(errorText(cause)); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, "confirm-plan"), action: "confirm-plan" });
+      if (isKnownChecksFailure) {
+        // The precise rejection did not prove the result if the read-back was
+        // missing, mismatched, non-draft, or lacked a failed check.
+        saveIntent(storageKey, { ...intent, status: "unknown" });
+      } else {
+        try {
+          const latest = await refreshPlan(planId);
+          const current = record(latest.plan) as ServerPlan;
+          if (current.status !== "draft") { setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" }); setNotice(`已从服务器读取：计划${statusLabel(current.status)}，不会重复确认。`); clearIntent(storageKey); }
+          else saveIntent(storageKey, { ...intent, status: "unknown" });
+        } catch { saveIntent(storageKey, { ...intent, status: "unknown" }); }
+      }
     } finally { setActionBusy(false); }
-  }, [planId, actorReady, canPublish, canConfirmRecovery, unknownAction, operationLock, needsRecovery, recoveryFingerprint, recovery, manualNotFound, duplicateRiskAcknowledged, recoveryReason, actor, draftId, refreshPlan, setActionBusy]);
+  }, [planId, actorReady, canPublish, canConfirmRecovery, unknownAction, operationLock, needsRecovery, recoveryFingerprint, recovery, manualNotFound, duplicateRiskAcknowledged, recoveryReason, actor, draftId, refreshPlan, setActionBusy, channel, snapshot.accountKey, snapshot.productKey, snapshot.revisionId, snapshot.sourceRevisionId, snapshot.source_revision_id]);
 
   const recoverIntent = useCallback(async (action: ActionName) => {
-    if (operationLock.current || !actorReady || disabled
+    if (operationLock.current || !actorReady || (disabled && (!plan || plan.status === "draft"))
         || ((action === "save-plan" || action === "link-draft") ? !roleCanEdit(role) : !roleCanPublish(role))) return;
     setActionBusy(true);
     try {
+    if (disabled && plan && plan.status !== "draft" && planId && action !== "save-plan" && action !== "link-draft") {
+      const current = await refreshPlan(planId);
+      const currentPlan = record(current.plan) as ServerPlan;
+      if (currentPlan.status !== "draft") {
+        clearIntent(actionKey(actor, draftId, planId, action));
+        setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
+        setNotice(`当前计划${statusLabel(currentPlan.status)}；已完成只读核对，不会重新发送请求。`);
+      } else {
+        setNotice("已只读核对服务器状态；当前计划仍为草稿，但工作台条件未就绪，原请求保留且未重新发送。");
+      }
+      return;
+    }
     if (action === "save-plan") {
       const pending = loadIntent(actionKey(actor, draftId, linkedPlanId || "new", action));
       if (!pending) { setError("没有可恢复的原请求记录。请刷新草稿核对。"); return; }
@@ -422,7 +583,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
         } catch (cause) { setError(errorText(cause)); return; }
       }
       if (currentReady) {
-        clearIntent(actionKey(actor, draftId, planId, action)); setUnknownAction("");
+        clearIntent(actionKey(actor, draftId, planId, action)); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" });
         setNotice("服务器已确认媒体准备就绪；未重复发送准备请求。"); return;
       }
       const pending = loadIntent(actionKey(actor, draftId, planId, action));
@@ -433,7 +594,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
           const current = await refreshPlan(planId);
           const status = mediaReadiness(current.media_preparation);
           const pending = loadIntent(actionKey(actor, draftId, planId, action));
-          if (status?.ready) { clearIntent(actionKey(actor, draftId, planId, action)); setUnknownAction(""); setNotice("服务器已确认媒体就绪；未重复重试。"); return; }
+          if (status?.ready) { clearIntent(actionKey(actor, draftId, planId, action)); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" }); setNotice("服务器已确认媒体就绪；未重复重试。"); return; }
           if (!status || status.pending > 0 || status.unknown > 0 || status.retryToken !== pending?.body.expected_retry_token) {
             setError("媒体状态或重试凭据已变化；未重复发送重试请求。"); return;
           }
@@ -445,7 +606,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
       try {
         const current = await refreshPlan(planId);
         const currentPlan = record(current.plan) as ServerPlan;
-        if (currentPlan.status !== "draft") { setUnknownAction(""); setNotice(`当前计划${statusLabel(currentPlan.status)}；不会再次发送确认。`); return; }
+        if (currentPlan.status !== "draft") { setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" }); setNotice(`当前计划${statusLabel(currentPlan.status)}；不会再次发送确认。`); return; }
         const pending = loadIntent(actionKey(actor, draftId, planId, action));
         if (pending) await runConfirm(pending);
       } catch (cause) { setError(errorText(cause)); }
@@ -468,7 +629,7 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
         if (draft.plan_id) {
           if (pending && draft.plan_id !== pending.planId) { setError("草稿已关联到其他计划，身份不匹配；已停止恢复。"); return; }
           clearIntent(actionKey(actor, draftId, "new", action));
-          onLinked?.(draft.plan_id); setUnknownAction(""); setNotice("已读取到草稿关联计划。"); return;
+          onLinked?.(draft.plan_id); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" }); setNotice("已读取到草稿关联计划。"); return;
         }
         const expectedVersion = Number(pending.body.expected_version);
         if (draft.version !== expectedVersion) {
@@ -479,11 +640,11 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
         if (linked.draft_id !== draftId || linked.plan_id !== pending.planId) {
           setError("关联响应与原请求不一致；已停止恢复，请刷新草稿核对。"); return;
         }
-        clearIntent(actionKey(actor, draftId, "new", action)); setUnknownAction(""); onLinked?.(pending.planId);
+        clearIntent(actionKey(actor, draftId, "new", action)); setUnknownIntent({ identity: intentIdentity(actor, draftId, planId, ""), action: "" }); onLinked?.(pending.planId);
       } catch (cause) { setError(errorText(cause)); }
     }
     } finally { setActionBusy(false); }
-  }, [operationLock, actorReady, disabled, role, setActionBusy, actor, draftId, linkedPlanId, planId, refreshPlan, runPlanSave, runMediaPrepare, runMediaRetry, runConfirm, onLinked, snapshot.accountKey, snapshot.productKey, snapshot.revisionId, snapshot.sourceRevisionId, snapshot.source_revision_id, channel]);
+  }, [operationLock, actorReady, disabled, role, plan, setActionBusy, actor, draftId, linkedPlanId, planId, refreshPlan, runPlanSave, runMediaPrepare, runMediaRetry, runConfirm, onLinked, snapshot.accountKey, snapshot.productKey, snapshot.revisionId, snapshot.sourceRevisionId, snapshot.source_revision_id, channel]);
 
   const prepare = () => void runMediaPrepare();
   const confirm = () => void runConfirm();
@@ -521,6 +682,8 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
       {plan && <div className="publish-submit__card"><div><strong>发布计划</strong><span>{plan.plan_id}</span></div><div><strong>渠道</strong><span>{plan.channel}</span></div><div><strong>商品</strong><span>{plan.product_key}</span></div></div>}
       <ConfirmationSummary plan={plan} snapshot={snapshot} waiting={Boolean(linkedPlanId && !plan)} />
       {!plan && parisDescriptionMissingField && <p className="publish-submit__alert" role="alert">Paris 商品描述尚未映射到当前官方可写文本字段；请返回“发布内容”选择字段。若当前类目没有可写字段，请调整类目或清空描述后再保存计划。</p>}
+      <PlanCostingSection plan={plan} channel={plan?.channel || channel} draftId={draftId}
+        requestedMember={requestedCostingMember} disabled={busy} />
       {!plan && <div className="publish-submit__actions"><button type="button" className="publish-submit__primary" disabled={!canSave} onClick={() => void runPlanSave()}>{busy ? "处理中…" : "保存计划并关联草稿"}</button></div>}
       {plan && <>
         <div className="publish-submit__card publish-submit__media"><div><strong>图片准备状态</strong><span>{mediaText}</span></div>
@@ -534,14 +697,17 @@ export function PublishSubmitSection(props: PublishSubmitSectionProps) {
         </div>}
       </>}
       {unknownAction && <div className="publish-submit__recovery" role="group" aria-label="恢复未确认的请求">
-        <p>上次请求结果需要核对。恢复时只会检查服务器状态；若仍需操作，将使用同一请求键和原正文。</p>
-        <button type="button" disabled={busy || !actorReady || disabled || ((unknownAction === "save-plan" || unknownAction === "link-draft") ? !roleCanEdit(role) : !roleCanPublish(role))} onClick={() => void recoverIntent(unknownAction)}>核对原请求</button>
+        <p>上次请求结果需要核对。先核对服务器状态；若原请求尚未完成，仅使用原请求键和正文恢复，不另建请求。</p>
+        <button type="button" disabled={busy || !actorReady || (disabled && (!plan || plan.status === "draft")) || ((unknownAction === "save-plan" || unknownAction === "link-draft") ? !roleCanEdit(role) : !roleCanPublish(role))} onClick={() => void recoverIntent(unknownAction)}>核对原请求</button>
       </div>}
       {needsRecovery && <div className="publish-submit__recovery-preview">
         <h3>Paris 恢复发布核对</h3>
         {recoveryUnsafe ? <p className="publish-submit__alert">来源指纹已变化，当前不能确认。</p> : <>
           <p>来源计划：<code>{String(recovery?.source_plan_id || "")}</code>。所选失败或未知记录：{Array.isArray(recovery?.source_submission_ids) ? recovery!.source_submission_ids.length : 0} 项。</p>
-          {diffs.length > 0 && <ul>{diffs.map((item, index) => <li key={`${String(item.field)}-${index}`}>{String(item.label || item.field)}：{String(item.before ?? "（空）")} → {String(item.after ?? "（空）")}</li>)}</ul>}
+          {diffs.length > 0 && <ul className="publish-submit__diff-list">{diffs.map((item, index) => <li className="publish-submit__diff-item" key={`${String(item.field)}-${index}`}>
+            <strong>{String(item.label || recoveryDiffFieldLabel(String(item.field ?? "未命名字段")))}</strong>
+            <div className="publish-submit__diff-values"><div><span>之前</span><RecoveryDiffValue value={item.before} /></div><div><span>之后</span><RecoveryDiffValue value={item.after} /></div></div>
+          </li>)}</ul>}
           <label className="publish-submit__check"><input type="checkbox" checked={recoveryReviewedKey === recoveryReviewToken(planId, recovery)} onChange={(event) => setRecoveryReviewedKey(event.currentTarget.checked ? recoveryReviewToken(planId, recovery) : "")} />我已核对恢复来源、计划差异与渠道现状</label>
           {recovery?.attestation_required === true && role.trim().toLowerCase() === "admin" && <>
             <label className="publish-submit__check"><input type="checkbox" checked={manualNotFound} onChange={(event) => setManualNotFound(event.currentTarget.checked)} />我已人工确认渠道上未存在重复商品</label>

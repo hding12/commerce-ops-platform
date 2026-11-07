@@ -362,7 +362,7 @@ describe("ProductsListPage", () => {
     expect(screen.getByText("渠道状态：审核中")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "打开渠道商品" })).toHaveAttribute("href", "https://paris.cl/product/EXT-2");
     const parisLiveCall = calls.find((call) => call.url.endsWith("/listings/paris-1/listing-2"));
-    expect(screen.getByRole("link", { name: "打开商品渠道详情" })).toHaveAttribute("href", "/products/p1/channels");
+    expect(screen.getByRole("link", { name: "打开商品渠道详情" })).toHaveAttribute("href", "/preview/products/p1/channels");
     fireEvent.click(screen.getByRole("button", { name: "关闭发布信息" }));
     expect(dialog).not.toHaveAttribute("open");
     expect(document.activeElement).toBe(trigger);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AdsAnalyticsPage } from "./AdsAnalyticsPage";
 import type { AnalyticsQuery } from "./adsAnalyticsApi";
 import type { AnalyticsReport } from "./adsAnalyticsModel";
@@ -52,6 +52,80 @@ describe("AdsAnalyticsPage", () => {
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("version")).toBe("5"));
   });
 
+  it("clears the pinned version when exact dates change and loads the selected range's current version", async () => {
+    api.fetchAnalytics.mockImplementation(async (query: AnalyticsQuery) => ({
+      ...reportFor(query), version: query.dateFrom === "2026-10-02" ? 5 : 4,
+    }));
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: "2026-10-02" } });
+
+    await waitFor(() => expect(api.fetchAnalytics).toHaveBeenCalledWith(
+      expect.objectContaining({ accountKey: "ml-one", dateFrom: "2026-10-02", dateTo: "2026-10-03", version: null }),
+      expect.any(AbortSignal),
+    ));
+    await waitFor(() => expect(api.fetchAnalytics).toHaveBeenLastCalledWith(
+      expect.objectContaining({ dateFrom: "2026-10-02", version: 5 }), expect.any(AbortSignal),
+    ));
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("date_from")).toBe("2026-10-02");
+      expect(params.get("date_to")).toBe("2026-10-03");
+      expect(params.get("version")).toBe("5");
+    });
+  });
+
+  it("falls back to raw daily values only after matching short-history data loads", async () => {
+    setupUrl();
+    const initialUrl = new URL(window.location.href);
+    initialUrl.searchParams.set("smooth", "7");
+    window.history.replaceState(null, "", initialUrl);
+    let resolveFirst!: (report: AnalyticsReport) => void;
+    api.fetchAnalytics.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(async (query: AnalyticsQuery) => reportFor(query));
+    render(<AdsAnalyticsPage />);
+
+    await screen.findByLabelText("正在读取广告分析");
+    expect(new URLSearchParams(window.location.search).get("smooth")).toBe("7");
+    expect(screen.queryByText(/已改为原始日值/)).toBeNull();
+    await act(async () => {
+      resolveFirst({ ...reportFor({ accountKey: "ml-one", dateFrom: "2026-10-01", dateTo: "2026-10-03", scopeKey: "store", view: "groups", version: 4 }), daily: daily.slice(1), coverage: { expected_days: 3, available_days: 2 } });
+    });
+
+    await waitFor(() => expect((screen.getByLabelText("平滑") as HTMLSelectElement).value).toBe("1"));
+    expect(screen.getByText(/所选 7 天平滑窗口.*已改为原始日值/)).toBeTruthy();
+    expect((screen.getByLabelText("平滑").querySelector('option[value="7"]') as HTMLOptionElement).disabled).toBe(true);
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("smooth")).toBe("1");
+    expect(params.get("date_from")).toBe("2026-10-01");
+    expect(params.get("date_to")).toBe("2026-10-03");
+    expect(params.get("version")).toBe("4");
+
+    const queryCount = api.fetchAnalytics.mock.calls.length;
+    fireEvent.click(screen.getByLabelText("对比上一周期"));
+    await waitFor(() => expect(JSON.parse(localStorage.getItem("ads-analytics-view") || "{}").compare).toBe(true));
+    expect(api.fetchAnalytics).toHaveBeenCalledTimes(queryCount);
+    const afterCompare = new URLSearchParams(window.location.search);
+    expect(afterCompare.get("date_from")).toBe("2026-10-01");
+    expect(afterCompare.get("date_to")).toBe("2026-10-03");
+    expect(afterCompare.get("version")).toBe("4");
+    fireEvent.click(screen.getByText("导出与同步"));
+    fireEvent.click(screen.getByRole("button", { name: "当前分析 CSV" }));
+    await waitFor(() => expect(api.exportAnalytics).toHaveBeenCalledWith(expect.objectContaining({
+      dateFrom: "2026-10-01", dateTo: "2026-10-03", version: 4,
+    })));
+  });
+
+  it("clears parent object search when drilling into another analysis scope", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("button", { name: "Campaign One" });
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索" }), { target: { value: "c1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Campaign One" }));
+    await screen.findByRole("button", { name: "Group A" });
+    expect(screen.getByRole("searchbox", { name: "搜索" })).toHaveValue("");
+    expect(api.fetchAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ scopeKey: "campaign:c1", version: 4 }), expect.any(AbortSignal));
+  });
+
   it("supports store, campaign, group, and item navigation while retaining the same selected version", async () => {
     render(<AdsAnalyticsPage />);
     await screen.findByRole("heading", { name: "店铺广告表现" });
@@ -96,10 +170,19 @@ describe("AdsAnalyticsPage", () => {
   });
 
   it("keeps refresh a local queue action and does not replace the displayed version", async () => {
+    const page = render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.click(screen.getByRole("button", { name: /刷新数据/ }));
+    await waitFor(() => expect(api.enqueueAnalyticsRefresh).toHaveBeenCalledTimes(1));
+    const firstKey = api.enqueueAnalyticsRefresh.mock.calls[0]?.[1];
+    expect(firstKey).toMatch(/^ads-refresh-[A-Za-z0-9-]+$/);
+    expect(localStorage.getItem("ads-analytics-refresh:v1:anonymous:ml-one:2026-10-01:2026-10-03")).toBe(firstKey);
+    page.unmount();
     render(<AdsAnalyticsPage />);
     await screen.findByRole("heading", { name: "店铺广告表现" });
     fireEvent.click(screen.getByRole("button", { name: /刷新数据/ }));
-    await waitFor(() => expect(api.enqueueAnalyticsRefresh).toHaveBeenCalledWith({ accountKey: "ml-one", dateFrom: "2026-10-01", dateTo: "2026-10-03" }));
+    await waitFor(() => expect(api.enqueueAnalyticsRefresh).toHaveBeenCalledTimes(2));
+    expect(api.enqueueAnalyticsRefresh.mock.calls[1]?.[1]).toBe(firstKey);
     expect(new URLSearchParams(window.location.search).get("version")).toBe("4");
     expect(document.querySelector(".ads-version-chip")?.textContent).toContain("4");
   });
@@ -111,6 +194,22 @@ describe("AdsAnalyticsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "当前分析 CSV" }));
     await waitFor(() => expect(api.exportAnalytics).toHaveBeenCalledWith(expect.objectContaining({ version: 4, kind: "table", format: "csv", scopeKey: "store" })));
     expect(screen.getByRole("button", { name: "原始完整 JSON" })).toBeTruthy();
+  });
+
+  it("exports changed date bounds from the fixed displayed version, independent of smoothing", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-10-02" } });
+    await waitFor(() => expect(api.fetchAnalytics).toHaveBeenLastCalledWith(
+      expect.objectContaining({ dateFrom: "2026-10-01", dateTo: "2026-10-02", version: 4 }), expect.any(AbortSignal),
+    ));
+    fireEvent.change(screen.getByLabelText("平滑"), { target: { value: "3" } });
+    fireEvent.click(screen.getByText("导出与同步"));
+    fireEvent.click(screen.getByRole("button", { name: "当前分析 CSV" }));
+    await waitFor(() => expect(api.exportAnalytics).toHaveBeenCalledWith(expect.objectContaining({
+      accountKey: "ml-one", dateFrom: "2026-10-01", dateTo: "2026-10-02", version: 4,
+      kind: "table", format: "csv", scopeKey: "store",
+    })));
   });
 
   it("clears the old account report before loading another authorized account", async () => {
@@ -130,4 +229,24 @@ describe("AdsAnalyticsPage", () => {
     fireEvent.click(within(screen.getByRole("dialog", { name: "数据与同步" })).getByRole("button", { name: "关闭" }));
     expect(new URLSearchParams(window.location.search).get("version")).toBe("4");
   });
+  it("keeps polling unchanged queued state until completion without switching the selected version", async () => {
+    render(<AdsAnalyticsPage />);
+    await screen.findByRole("heading", { name: "店铺广告表现" });
+    let reads = 0;
+    api.fetchAnalytics.mockImplementation(async (query: AnalyticsQuery) => ({
+      ...reportFor(query), latest_version: reads >= 2 ? 6 : 4,
+      sync: { run_id: "refresh-1", status: ++reads >= 3 ? "SUCCEEDED" : "QUEUED" },
+    }));
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /刷新数据/ })); });
+      for (let n = 0; n < 3; n++) await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(reads).toBe(3);
+      expect(screen.getByText("已有新数据版本 6 可查看")).toBeTruthy();
+      expect(new URLSearchParams(window.location.search).get("version")).toBe("4");
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect(reads).toBe(3);
+    } finally { vi.useRealTimers(); }
+  });
+
 });

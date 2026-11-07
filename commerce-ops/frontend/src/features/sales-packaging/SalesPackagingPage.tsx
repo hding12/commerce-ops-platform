@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { ErrorState, LoadingState } from "../../shared/components/States";
 import {
@@ -451,7 +452,7 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
                 const unattributed = channel.unattributed.has(account.key);
                 return <li key={account.key}><span>{account.name}</span>{links.length ? <ul>{links.map((link) => <li key={`${link.listingKey}:${link.version}`}>
                   已发布 {link.externalId} · 配置 v{link.version}{link.version === item.version ? "" : "（历史版本）"} · 实时状态：{link.status}
-                  <a href={`/channel/listings/${encodeURIComponent(account.key)}/${encodeURIComponent(link.listingKey)}`}>查看渠道记录</a></li>)}</ul>
+                  <Link to={`/channel/listings/${encodeURIComponent(account.key)}/${encodeURIComponent(link.listingKey)}`}>查看渠道记录</Link></li>)}</ul>
                   : <span className={unattributed ? "is-unknown" : "is-unpublished"}>{unattributed ? "已有链接但包装归属未知" : "未发布"}</span>}</li>;
               })}</ul>}
             </div>

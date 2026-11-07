@@ -55,6 +55,12 @@ const memberSchema = z.object({
   seller_sku: z.string().optional(),
   sale_identity: z.string().optional(),
   variant_key: z.string().nullable().optional(),
+  price_clp: z.number().int().positive().optional(),
+  publish_quantity: z.number().int().positive().optional(),
+  units_per_sale: z.number().int().positive().optional(),
+  packaging_kind: z.string().optional(),
+  packaging_name: z.string().nullable().optional(),
+  components: z.array(z.unknown()).optional(),
 }).passthrough();
 
 const planSchema = z.object({
@@ -62,9 +68,14 @@ const planSchema = z.object({
   channel: z.string(),
   channel_account_key: z.string(),
   product_key: z.string(),
+  source_revision_id: z.string().optional(),
+  listing_mode: z.string().optional(),
   status: z.string(),
   content: z.object({ title: z.string() }).passthrough(),
   members: z.array(memberSchema),
+  hero_version_refs: z.array(z.string()).optional(),
+  packaging_id: z.string().nullable().optional(),
+  packaging_version: z.number().int().nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).passthrough();

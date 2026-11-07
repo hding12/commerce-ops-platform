@@ -28,6 +28,7 @@ const d16Envelope = (data: unknown) => new Response(JSON.stringify({ data }), { 
 function installD16Fetch() {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), window.location.origin).pathname;
+    if (path.endsWith("/api/v1/channel/products/p-d16/listings")) return d16Envelope({ product_key: "p-d16", listings: [], accounts: [], visible_accounts: [] });
     if (path.endsWith("/detail")) return d16Envelope(d16Product);
     if (path.endsWith("/management")) return d16Envelope({ product_key: "p-d16", revision_id: "rev-d16", status: "active", name: d16Product.name, description: null, editable_fields: [], actions: [], blockers: [] });
     if (path.endsWith("/source-description")) return d16Envelope({ revision_id: "rev-d16", source_description: null });
@@ -48,41 +49,46 @@ function renderLegacyRoute(entries: string[], initialIndex: number) {
   return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={entries} initialIndex={initialIndex}><App /><RouteProbe /></MemoryRouter></QueryClientProvider>);
 }
 
-describe("development preview shell", () => {
+describe("React application shell", () => {
   beforeEach(() => {
     document.head.innerHTML = '<meta name="app-actor" content=""><meta name="app-role" content=""><meta name="app-build" content="vite-dev">';
   });
 
-  it("labels itself as a preview and accurately describes the supported draft writes", () => {
-    document.head.innerHTML = '<meta name="app-actor" content="preview-user"><meta name="app-role" content="Admin"><meta name="app-build" content="build-123">';
+  it("shows operational entry points only for mounted modules", () => {
+    document.head.innerHTML = '<meta name="app-actor" content="preview-user"><meta name="app-role" content="admin"><meta name="app-catalog-enabled" content="1">';
     renderApp();
-    expect(screen.getByRole("heading", { name: "React 前端工程基础" })).toBeInTheDocument();
-    expect(screen.getByText("开发预览", { selector: "span" })).toBeInTheDocument();
-    expect(screen.getByText("已迁移页面调用现有业务接口；生产环境尚未切换")).toBeInTheDocument();
-    expect(screen.getByText("迁移中的功能预览；业务操作沿用服务端权限、确认和审计。请仅在隔离测试环境验收。")).toBeInTheDocument();
-    expect(screen.getByText("preview-user")).toBeInTheDocument();
-    expect(screen.getByText("Admin")).toBeInTheDocument();
-    expect(screen.getByText("build-123")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "预览信息页" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "商品运营工作台" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /打开商品库/ })).toHaveAttribute("href", "/products");
+    expect(screen.queryByRole("link", { name: "广告" })).not.toBeInTheDocument();
   });
 
   it("provides a global navigation for the React modules that have routes", () => {
+    document.head.innerHTML = '<meta name="app-actor" content="admin-user"><meta name="app-role" content="ADMIN"><meta name="app-build" content="release-fixture"><meta name="app-catalog-enabled" content="1"><meta name="app-channel-enabled" content="1"><meta name="app-ads-enabled" content="1">';
     renderApp("/info");
     const navigation = screen.getByRole("navigation", { name: "主导航" });
     expect(within(navigation).getByRole("link", { name: "商品库" })).toHaveAttribute("href", "/products");
     expect(within(navigation).getByRole("link", { name: "广告" })).toHaveAttribute("href", "/ads");
+    expect(within(navigation).getByRole("link", { name: "渠道账号" })).toHaveAttribute("href", "/channel");
+    expect(within(navigation).queryByRole("link", { name: "销售" })).not.toBeInTheDocument();
+  });
+
+  it("shows the injected build identifier in the shared production footer", () => {
+    document.head.innerHTML = '<meta name="app-actor" content="admin-user"><meta name="app-role" content="admin"><meta name="app-build" content="release-fixture">';
+    renderApp("/info");
+    expect(screen.getByText("Commerce Ops Platform · release-fixture")).toBeInTheDocument();
+    expect(screen.queryByText(/开发预览/)).not.toBeInTheDocument();
   });
 
   it("does not turn an unknown route into a pretend business page", () => {
     renderApp("/not-a-real-module");
-    expect(screen.getByRole("heading", { name: "开发预览路由不存在" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "页面不存在" })).toBeInTheDocument();
   });
 
   it("supports navigation back from the engineering preview information route", () => {
     renderApp("/info");
-    expect(screen.getByRole("heading", { name: "工程预览信息" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "应用信息" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "返回首页" }));
-    expect(screen.getByRole("heading", { name: "React 前端工程基础" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "商品运营工作台" })).toBeInTheDocument();
   });
 
   it("matches the new plan route before the dynamic plan result route", async () => {
@@ -147,26 +153,25 @@ describe("development preview shell", () => {
 
 describe("legacy product navigation", () => {
   beforeEach(() => {
-    document.head.innerHTML = '<meta name="app-actor" content=""><meta name="app-role" content=""><meta name="app-build" content="vite-dev">';
+    document.head.innerHTML = '<meta name="app-actor" content="admin-user"><meta name="app-role" content="admin"><meta name="app-build" content="vite-dev"><meta name="app-catalog-enabled" content="1"><meta name="app-channel-enabled" content="1">';
     installD16Fetch();
   });
 
   it("routes the old styles anchor and browser back skips the replaced legacy URL", async () => {
     renderLegacyRoute(["/info", "/products/p-d16?source=legacy#detail-styles"], 1);
 
-    expect(await screen.findByRole("heading", { level: 1, name: "款式与变体" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "款式、SKU 与尺码" })).toBeInTheDocument();
     expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/products\/p-d16\/styles\?source=legacy$/);
     fireEvent.click(screen.getByRole("button", { name: "浏览器返回" }));
     await waitFor(() => expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/info$/));
-    expect(screen.getByRole("heading", { level: 1, name: "工程预览信息" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "应用信息" })).toBeInTheDocument();
   });
 
-  it("clears an unavailable old channels anchor and keeps the same product profile", async () => {
+  it("routes the old channels anchor to the React channel-link page", async () => {
     renderLegacyRoute(["/info", "/products/p-d16?source=legacy#detail-channels"], 1);
 
-    expect(await screen.findByRole("heading", { level: 1, name: "Synthetic D16 Product" })).toBeInTheDocument();
-    expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/products\/p-d16\?source=legacy$/);
-    expect(screen.getByText("p-d16", { selector: ".profile-key" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "渠道链接与状态" })).toBeInTheDocument();
+    expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/products\/p-d16\/channels\?source=legacy$/);
     fireEvent.click(screen.getByRole("button", { name: "浏览器返回" }));
     await waitFor(() => expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/info$/));
   });

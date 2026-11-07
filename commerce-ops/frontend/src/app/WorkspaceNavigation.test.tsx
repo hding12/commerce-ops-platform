@@ -1,0 +1,118 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { afterEach, describe, expect, it } from "vitest";
+import { WorkspaceHome } from "./WorkspaceHome";
+import { readWorkspaceCapabilities, WorkspaceNavigation } from "./WorkspaceNavigation";
+
+function setIdentity(role: string, actor = "fixture-operator") {
+  document.head.innerHTML = `<meta name="app-role" content="${role}"><meta name="app-actor" content="${actor}">`;
+}
+
+function RouteProbe() {
+  const location = useLocation();
+  return <output data-testid="route">{location.pathname}</output>;
+}
+
+afterEach(() => { document.head.innerHTML = ""; });
+
+describe("WorkspaceNavigation", () => {
+  it("uses Router links with basename and marks the current module", () => {
+    setIdentity("editor");
+    render(<MemoryRouter basename="/preview/react" initialEntries={["/preview/react/channel/size-grids"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+      <RouteProbe />
+    </MemoryRouter>);
+
+    const sizeGrids = screen.getByRole("link", { name: "尺码表" });
+    expect(sizeGrids).toHaveAttribute("href", "/preview/react/channel/size-grids");
+    expect(sizeGrids).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("link", { name: "商品库" }));
+    expect(screen.getByTestId("route")).toHaveTextContent("/products");
+  });
+
+  it("applies legacy sales role filtering and explicit service capabilities", () => {
+    setIdentity("viewer");
+    const { rerender } = render(<MemoryRouter initialEntries={["/channel"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} />
+    </MemoryRouter>);
+    expect(screen.queryByRole("link", { name: "销售" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "活动" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "广告" })).toBeInTheDocument();
+
+    setIdentity("editor");
+    rerender(<MemoryRouter initialEntries={["/channel"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+    </MemoryRouter>);
+    expect(screen.queryByRole("link", { name: "销售" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "活动" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "广告" })).not.toBeInTheDocument();
+  });
+
+  it("fails closed when the injected role is absent or unknown", () => {
+    setIdentity("");
+    const { rerender } = render(<MemoryRouter><WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} /></MemoryRouter>);
+    expect(screen.getByRole("status")).toHaveTextContent("业务入口已隐藏");
+    expect(screen.queryByRole("link", { name: "商品库" })).not.toBeInTheDocument();
+
+    setIdentity("unexpected-role");
+    rerender(<MemoryRouter><WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} /></MemoryRouter>);
+    expect(screen.queryByRole("link", { name: "渠道账号" })).not.toBeInTheDocument();
+  });
+
+  it("reads only explicit server capability markers and defaults missing flags to false", () => {
+    setIdentity("editor");
+    document.head.insertAdjacentHTML("beforeend", '<meta name="app-sales-enabled" content="1"><meta name="app-promotions-enabled" content="0"><meta name="app-catalog-enabled" content="1"><meta name="app-intake-enabled" content="0"><meta name="app-channel-enabled" content="1">');
+    expect(readWorkspaceCapabilities()).toEqual({ catalog: true, intake: false, channel: true, sales: true, promotions: false, ads: false });
+  });
+
+  it("does not expose a publication shortcut without product context", () => {
+    setIdentity("editor");
+    render(<MemoryRouter initialEntries={["/channel"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+    </MemoryRouter>);
+    expect(screen.getByRole("link", { name: "渠道账号" })).toHaveAttribute("href", "/channel");
+    expect(screen.queryByRole("link", { name: "发布计划" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /plans\/new/ })).not.toBeInTheDocument();
+  });
+
+  it("fails closed if the role exists but the actor is missing", () => {
+    setIdentity("editor", "");
+    render(<MemoryRouter><WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} /></MemoryRouter>);
+    expect(screen.getByRole("status")).toHaveTextContent("身份未确认");
+    expect(screen.queryByRole("link", { name: "商品库" })).not.toBeInTheDocument();
+  });
+});
+
+describe("WorkspaceHome", () => {
+  it("makes the catalog the primary destination and lists only enabled modules", () => {
+    setIdentity("publisher");
+    render(<MemoryRouter basename="/preview/react" initialEntries={["/preview/react/"]}>
+      <WorkspaceHome capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: false, ads: true }} />
+    </MemoryRouter>);
+
+    expect(screen.getByRole("heading", { name: "商品运营工作台" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /打开商品库/ })).toHaveAttribute("href", "/preview/react/products");
+    expect(screen.getByRole("link", { name: /渠道账号/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /发布计划/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /销售/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /广告/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /活动/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps the business directory unavailable for an unrecognized identity", () => {
+    setIdentity("unknown");
+    render(<MemoryRouter><WorkspaceHome capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} /></MemoryRouter>);
+    expect(screen.getByRole("alert")).toHaveTextContent("无法确认当前身份");
+    expect(screen.queryByRole("link", { name: /打开商品库/ })).not.toBeInTheDocument();
+  });
+
+  it("explains an unassembled catalog while keeping other enabled modules available", () => {
+    setIdentity("editor");
+    document.head.insertAdjacentHTML("beforeend", '<meta name="app-catalog-enabled" content="0"><meta name="app-intake-enabled" content="1"><meta name="app-channel-enabled" content="1">');
+    render(<MemoryRouter><WorkspaceHome /></MemoryRouter>);
+    expect(screen.getByRole("status")).toHaveTextContent("商品目录尚未装配");
+    expect(screen.queryByRole("link", { name: /打开商品库/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /商品入库/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /渠道账号/ })).toBeInTheDocument();
+  });
+});

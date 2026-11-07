@@ -81,17 +81,24 @@ describe("ChannelPlanResultPage", () => {
   });
   afterEach(() => { vi.useRealTimers(); sessionStorage.clear(); });
 
-  it.each([["paris", true], ["mercado", false]] as const)("renders recovery only for %s plans", async (channel, visible) => {
+  it.each([["paris", "category"], ["mercado", "submission"]] as const)("connects %s plans to the React recovery workflow when eligible", async (channel, recoveryKind) => {
     document.head.innerHTML += '<meta name="app-role" content="admin"><meta name="app-can-publish" content="1">';
-    const payload = result("plan-1");
+    const payload = result("plan-1", [group("submission-1", "failed", {
+      recovery: { can_resubmit: true, can_reconcile: true },
+    })]);
     payload.data.plan.channel = channel;
-    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(response(payload))
-      .mockResolvedValueOnce(response({ data: { source_plan_id: "plan-1", units: [], active_recovery_plan_id: null } }));
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(response(payload));
+    if (channel === "paris") fetch.mockResolvedValueOnce(response({ data: { source_plan_id: "plan-1", units: [
+        { source_submission_id: "submission-1", listing_key: "listing-submission-1", internal_skus: ["SKU-1"], status: "failed", eligible: true, unknown: false },
+      ], active_recovery_plan_id: null } }));
     mount();
-    if (visible) await screen.findByRole("heading", { name: "Paris 发布恢复" });
-    else await screen.findByRole("heading", { name: "Parka azul" });
-    expect(Boolean(screen.queryByRole("heading", { name: "Paris 发布恢复" }))).toBe(visible);
-    expect(fetch).toHaveBeenCalledTimes(visible ? 2 : 1);
+    await screen.findByRole("heading", { name: "发布恢复" });
+    expect(fetch).toHaveBeenCalledTimes(channel === "paris" ? 2 : 1);
+    if (recoveryKind === "category") expect(await screen.findByRole("button", { name: /创建所选恢复草稿/ })).toBeInTheDocument();
+    else {
+      expect(screen.getByRole("button", { name: "重新提交（生成新记录）" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "发起只读对账" })).toBeInTheDocument();
+    }
     expect(screen.getByRole("link", { name: "返回该账号任务" })).toHaveAttribute("href", "/channel/accounts/account-1");
   });
 
@@ -243,7 +250,7 @@ describe("ChannelPlanResultPage", () => {
     expect(within(progress).getByText("远端创建成功；审核状态尚未查询")).toBeInTheDocument();
     expect(screen.getByText("款式/规格键：style/blue/M")).toBeInTheDocument();
     expect(screen.getByText("后台任务排队中")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "返回旧版同计划页面" })).toHaveAttribute("href", "/channel/plans/plan-1");
+    expect(screen.queryByRole("link", { name: /旧版/ })).not.toBeInTheDocument();
     const [, init] = vi.mocked(globalThis.fetch).mock.calls[0]!;
     expect(init?.method).toBe("GET");
     expect(vi.mocked(globalThis.fetch).mock.calls.every(([, request]) => request?.method === "GET")).toBe(true);

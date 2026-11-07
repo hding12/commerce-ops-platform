@@ -64,8 +64,9 @@ describe("ProductStructureCreateSection", () => {
     fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
     expect(screen.getByText("Lino editado")).toBeInTheDocument();
     expect(screen.getByText(/synthetic-a.webp、synthetic-b.webp/)).toBeInTheDocument();
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "确认新增并分配 SKU" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     await screen.findByText("结构已新增，正在读取最新 Revision…");
     const createCall = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith("/structure") && init?.method === "POST");
     expect(new Headers(createCall?.[1]?.headers).get("Idempotency-Key")).toBeTruthy();
@@ -84,6 +85,37 @@ describe("ProductStructureCreateSection", () => {
     fireEvent.change(screen.getByLabelText("color *"), { target: { value: "verde" } });
     fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
     expect(screen.getByRole("alert")).toHaveTextContent("请填写必填字段：Material");
+  });
+
+  it("reloads a sibling's new Revision without remounting or discarding the in-progress form", async () => {
+    setIdentity();
+    let currentOptions = options;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/structure/options")) return Promise.resolve(json(currentOptions));
+      if (url.endsWith("/gallery")) return Promise.resolve(json(gallery));
+      throw new Error(`Unexpected request ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<ProductStructureCreateSection productKey="p1" />);
+    await screen.findByText("Revision revision-7");
+    fireEvent.click(screen.getByRole("button", { name: "新增款式与首个变体" }));
+    fireEvent.change(screen.getByLabelText("款式名称（西语） *"), { target: { value: "Borrador conservado" } });
+    fireEvent.click(screen.getByRole("button", { name: /synthetic-a.webp/ }));
+    fireEvent.change(screen.getByLabelText("首个变体名称（西语） *"), { target: { value: "Variante conservada" } });
+    fireEvent.change(screen.getByLabelText("color *"), { target: { value: "natural" } });
+    fireEvent.change(screen.getByLabelText("Material"), { target: { value: "cotton" } });
+    fireEvent.click(screen.getByRole("button", { name: "预览本次新增内容" }));
+    expect(screen.getByText("Borrador conservado")).toBeInTheDocument();
+
+    currentOptions = { ...options, revision_id: "revision-8" };
+    view.rerender(<ProductStructureCreateSection productKey="p1" refreshRevision="2:revision-8" />);
+    await screen.findByText("Revision revision-8");
+    expect((screen.getByLabelText("款式名称（西语） *") as HTMLInputElement).value).toBe("Borrador conservado");
+    expect((screen.getByLabelText("首个变体名称（西语） *") as HTMLInputElement).value).toBe("Variante conservada");
+    expect(screen.queryByText("Borrador conservado")).not.toBeInTheDocument();
+    expect(screen.getByText(/当前输入已保留；请重新预览/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/structure/options"))).toHaveLength(2);
   });
 
   it("does not let a late suggestion replace manual typing made while the request is pending", async () => {

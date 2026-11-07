@@ -244,6 +244,7 @@ function ProductProfileContent({ productKey, disabled = false, measurementsSlot,
       <Link to={`/products/${encodeURIComponent(productKey)}/gallery`}>素材库</Link>
       <Link to={`/products/${encodeURIComponent(productKey)}/hero`}>主图版本</Link>
       <Link to={`/products/${encodeURIComponent(productKey)}/detail-media`}>详情图</Link>
+      <Link to={`/products/${encodeURIComponent(productKey)}/media/diagnostics#diagnostics`}>媒体诊断</Link>
       {detail.status === "active" && canWriteFromMeta() && <Link to={`/channel/plans/new?product_key=${encodeURIComponent(productKey)}`}>去渠道发布</Link>}
       </>}
     </nav>

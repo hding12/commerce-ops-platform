@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import * as React from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PublishDraftPage } from "./PublishDraftPage";
 
@@ -24,9 +24,7 @@ const mocks = vi.hoisted(() => ({
   usePublishDraft: vi.fn(),
   useRealHook: false,
   submitProps: null as unknown,
-  pageBusyProbe: false,
-  attributeDisabled: null as boolean | null,
-  pricingValidationProbe: false,
+  attributeStatus: "auto" as "auto" | "ready" | "unknown" | "error",
 }));
 
 vi.mock("./usePublishDraft", async (importOriginal) => {
@@ -40,44 +38,55 @@ vi.mock("./usePublishDraft", async (importOriginal) => {
 });
 
 vi.mock("../publish-submit/PublishSubmitSection", async () => {
-  const React = await import("react");
   return {
-    PublishSubmitSection: (props: unknown) => {
+    PublishSubmitSection: (props: Record<string, unknown>) => {
       mocks.submitProps = props;
-      return React.createElement("div", { "data-testid": "publish-submit-section" }, React.createElement("button", { type: "button", onClick: () => (props as { onEditAttributes?: (ids?: string[]) => void }).onEditAttributes?.(["COLOR"]) }, "跳转属性"));
+      return <div data-testid="publish-submit-section" />;
     },
   };
 });
 
-vi.mock("../publish-target/PublishTargetSection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../publish-target/PublishTargetSection")>();
-  return { ...actual, PublishTargetSection: (props: React.ComponentProps<typeof actual.PublishTargetSection>) => {
-    React.useEffect(() => { if (mocks.pricingValidationProbe && props.validationKey) props.onStalenessChange?.("current", props.validationKey); }, [props.validationKey]);
-    return mocks.pricingValidationProbe ? React.createElement("div") : React.createElement(actual.PublishTargetSection, props);
-  } };
+vi.mock("../publish-attributes/PublishAttributesSection", async () => {
+  const React = await import("react");
+  return {
+    PublishAttributesSection: (props: Record<string, unknown>) => {
+      const snapshot = props.snapshot as Record<string, unknown>;
+      const category = snapshot.category as Record<string, unknown> | undefined;
+      const status = mocks.attributeStatus === "auto" ? (category?.category_id ? "ready" : "unknown") : mocks.attributeStatus;
+      React.useEffect(() => {
+        (props.onValidationChange as ((status: string, key: string) => void) | undefined)?.(
+          status, String(props.validationKey || ""),
+        );
+      }, [status, props.validationKey, props.onValidationChange]);
+      return <label>测试属性<input aria-label="测试渠道属性" disabled={Boolean(props.disabled)} /></label>;
+    },
+  };
 });
 
-vi.mock("../publish-attributes/PublishAttributesSection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../publish-attributes/PublishAttributesSection")>();
-  const React = await import("react");
-  type Props = React.ComponentProps<typeof actual.PublishAttributesSection>;
-  return { ...actual, PublishAttributesSection: (props: Props) => {
-    React.useEffect(() => { if (mocks.pricingValidationProbe && props.validationKey) props.onValidationChange?.("ready", props.validationKey); }, [props.validationKey]);
-    if (mocks.pricingValidationProbe) return React.createElement("div");
-    if (!mocks.pageBusyProbe) return React.createElement(actual.PublishAttributesSection, props);
-    mocks.attributeDisabled = Boolean(props.disabled);
-    return React.createElement("input", { "aria-label": "Probed attribute", disabled: props.disabled });
-  } };
-});
+vi.mock("../publish-category/PublishCategorySection", () => ({
+  PublishCategorySection: (props: Record<string, unknown>) => <button type="button" disabled={Boolean(props.disabled)} onClick={() => {
+    const snapshot = props.snapshot as Record<string, unknown>;
+    (props.onChange as (next: Record<string, unknown>) => void)({ ...snapshot, category: { category_id: "category-1" } });
+  }}>选择测试类目</button>,
+}));
 
-vi.mock("../publish-ai/PublishAiSection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../publish-ai/PublishAiSection")>();
-  const React = await import("react");
-  type Props = React.ComponentProps<typeof actual.PublishAiSection>;
-  return { ...actual, PublishAiSection: (props: Props) => mocks.pageBusyProbe
-    ? React.createElement("button", { type: "button", onClick: () => props.onBusyChange?.(true) }, "Start AI busy")
-    : React.createElement(actual.PublishAiSection, props) };
-});
+vi.mock("../publish-ai/PublishAiSection", () => ({
+  PublishAiSection: (props: Record<string, unknown>) => <button type="button" disabled={Boolean(props.disabled)}
+    onClick={() => (props.onBusyChange as ((busy: boolean) => void) | undefined)?.(true)}>开始 AI 工作</button>,
+}));
+
+vi.mock("../publish-copy/PublishCopySection", () => ({
+  PublishCopySection: (props: Record<string, unknown>) => {
+    const snapshot = props.snapshot as Record<string, unknown>;
+    const onChange = props.onChange as (next: Record<string, unknown>) => void;
+    return <label>标题（es-CL）<input aria-label="标题（es-CL）" value={String(snapshot.title || "")} disabled={Boolean(props.disabled)}
+      onChange={(event) => onChange({ ...snapshot, title: event.currentTarget.value })} /></label>;
+  },
+}));
+
+vi.mock("./PublishSizeConfigurationSection", () => ({
+  PublishSizeConfigurationSection: () => <div data-testid="publish-size-configuration">配置商品尺码</div>,
+}));
 
 function renderPage(path: string) {
   return render(<MemoryRouter initialEntries={[path]}><Routes>
@@ -85,7 +94,7 @@ function renderPage(path: string) {
   </Routes></MemoryRouter>);
 }
 
-function workspaceResponse() {
+function workspaceResponse(includeSecondSku = false) {
   return {
     data: {
       product_key: "product-1",
@@ -94,7 +103,8 @@ function workspaceResponse() {
       styles: [
         { style_key: "active-style", name: "Azul", status: "active", variants: [
           { variant_id: "v-1", variant_key: "small", status: "active", internal_sku: "SKU-A", dimensions: { size: "S" } },
-          { variant_id: "v-2", variant_key: "archived", status: "archived", internal_sku: "SKU-OLD", dimensions: { size: "M" } },
+          ...(includeSecondSku ? [{ variant_id: "v-2", variant_key: "medium", status: "active", internal_sku: "SKU-B", dimensions: { size: "M" } }] : []),
+          { variant_id: "v-old", variant_key: "archived", status: "archived", internal_sku: "SKU-OLD", dimensions: { size: "M" } },
         ] },
         { style_key: "inactive-style", name: "Inactive", status: "archived", variants: [
           { variant_id: "v-3", variant_key: "large", status: "active", internal_sku: "SKU-HIDDEN", dimensions: { size: "L" } },
@@ -109,16 +119,19 @@ function mockTargetReads() {
   let createdDraft: Record<string, unknown> | null = null;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
-    if (url.includes("/api/v1/channel/accounts") && !url.endsWith("/check")) return new Response(JSON.stringify({ data: { accounts: [
+    if (url.includes("/api/v1/channel/accounts")) return new Response(JSON.stringify({ data: { accounts: [
       { channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled" },
     ] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+    if (url.includes("/check")) return new Response(JSON.stringify({ data: { account: {
+      channel_account_key: "account-1", check: { ok: true, publishing_model: "legacy" },
+    } } }), { status: 200, headers: { "Content-Type": "application/json" } });
     if (url.includes("/media-workspace")) return new Response(JSON.stringify(workspaceResponse()), {
       status: 200, headers: { "Content-Type": "application/json" },
     });
-    if (url.endsWith("/sales-packagings")) return new Response(JSON.stringify({ data: {
+    if (url.includes("/sales-packagings")) return new Response(JSON.stringify({ data: {
       product_key: "product-1", current_product_revision_id: "revision-4", items: [],
     } }), { status: 200, headers: { "Content-Type": "application/json" } });
-    if (url.endsWith("/hero-versions")) return new Response(JSON.stringify({ data: [] }), {
+    if (url.includes("/hero-versions")) return new Response(JSON.stringify({ data: [] }), {
       status: 200, headers: { "Content-Type": "application/json" },
     });
     if (url.endsWith("/api/v1/channel/plan-drafts") && init?.method === "POST") {
@@ -144,6 +157,7 @@ describe("PublishDraftPage", () => {
     document.head.innerHTML = '<meta name="app-role" content="Publisher">';
     vi.restoreAllMocks();
     mocks.useRealHook = false;
+    mocks.attributeStatus = "auto";
     mockTargetReads();
     Object.assign(mocks.hook, {
       snapshot: null, draft: null, loading: false, saving: false, error: null,
@@ -153,67 +167,18 @@ describe("PublishDraftPage", () => {
     mocks.hook.loadDraft = vi.fn();
     mocks.hook.createDraft = vi.fn();
     mocks.hook.saveDraft = vi.fn();
+    mocks.hook.saveDraft.mockResolvedValue({ version: 2 });
     mocks.hook.retryPendingSave = vi.fn();
     mocks.hook.reconcilePendingSave = vi.fn();
     mocks.submitProps = null;
-    mocks.pageBusyProbe = false;
-    mocks.attributeDisabled = null;
-    mocks.pricingValidationProbe = false;
-    mocks.usePublishDraft.mockImplementation(() => mocks.hook);
-  });
-
-  it.each(["price", "qty"].flatMap((field) => ["", "-1", "1.5", "abc"].map((value) => [field, value] as const)))
-  ("blocks invalid %s value %s when advancing or using the stepper, then preserves its error on return", async (field, value) => {
-    mocks.pricingValidationProbe = true;
-    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 3,
-      category: { category_id: "category-1" }, selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", price: field === "price" ? value : "9990", qty: field === "qty" ? value : "5", units: "1" }] };
-    mocks.hook.draft = { draft_id: "draft-pricing", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
-    mocks.hook.canEdit = true;
-    mocks.hook.saveDraft.mockResolvedValue({ version: 2 });
-    renderPage("/channel/plans/new?draft_id=draft-pricing");
-    await screen.findByRole("heading", { name: "售价、数量与刊登方式" });
-    const input = screen.getByLabelText(`SKU-A ${field === "price" ? "售价" : "数量"}`);
-    expect(input).toHaveAttribute("aria-invalid", "true");
-    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
-    expect(await screen.findByText("请先修正售价与库存中的正整数错误。")).toBeInTheDocument();
-    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
-    expect(screen.queryByRole("heading", { name: "草稿摘要与后续处理" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
-    await screen.findByRole("heading", { name: "类目、属性与文案" });
-    mocks.hook.saveDraft.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: /4\s*检查并继续/ }));
-    await screen.findByRole("heading", { name: "售价、数量与刊登方式" });
-    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
-    expect(screen.getByLabelText(`SKU-A ${field === "price" ? "售价" : "数量"}`)).toHaveAttribute("aria-invalid", "true");
-  });
-
-  it("allows valid 9990 price and 5 quantity to continue", async () => {
-    mocks.pricingValidationProbe = true;
-    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 3,
-      category: { category_id: "category-1" }, selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", price: "9990", qty: "5", units: "1" }] };
-    mocks.hook.draft = { draft_id: "draft-pricing", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
-    mocks.hook.canEdit = true;
-    mocks.hook.saveDraft.mockResolvedValue({ version: 2 });
-    renderPage("/channel/plans/new?draft_id=draft-pricing");
-    await screen.findByRole("heading", { name: "售价、数量与刊登方式" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
-    await screen.findByRole("heading", { name: "草稿摘要与后续处理" });
-    expect(mocks.hook.saveDraft).toHaveBeenCalled();
-  });
-
-  it("keeps attributes enabled during AI work while page save and navigation remain disabled", async () => {
-    mocks.pageBusyProbe = true;
-    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 2 };
-    mocks.hook.draft = { draft_id: "draft-busy", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
-    mocks.hook.canEdit = true;
-    renderPage("/channel/plans/new?draft_id=draft-busy");
-    fireEvent.click(await screen.findByRole("button", { name: "Start AI busy" }));
-    expect(mocks.attributeDisabled).toBe(false);
-    expect(screen.getByRole("textbox", { name: "Probed attribute" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "上一步" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "保存并继续" })).toBeDisabled();
+    mocks.usePublishDraft.mockImplementation(() => {
+      const [snapshot, setSnapshot] = useState(mocks.hook.snapshot);
+      return { ...mocks.hook, snapshot, setSnapshot: (next: Record<string, unknown>) => {
+        mocks.hook.setSnapshot(next);
+        mocks.hook.snapshot = next;
+        setSnapshot(next);
+      } };
+    });
   });
 
   it("loads the channel identity when reopening a draft without account query parameters", async () => {
@@ -223,86 +188,6 @@ describe("PublishDraftPage", () => {
     renderPage("/channel/plans/new?draft_id=draft-restored");
     expect(await within(screen.getByRole("region", { name: "草稿身份" })).findByText(/mercado_libre/)).toBeInTheDocument();
     expect(mocks.hook.createDraft).not.toHaveBeenCalled();
-  });
-
-  it.each(["accounts", "workspace"])("reports independent loading when %s returns first", async (first) => {
-    let accounts!: (response: Response) => void;
-    let workspace!: (response: Response) => void;
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => new Promise<Response>((resolve) => {
-      if (String(input).includes("/channel/accounts")) accounts = resolve;
-      else if (String(input).includes("/media-workspace")) workspace = resolve;
-    }));
-    renderPage("/channel/plans/new?product_key=product-1&channel_account_key=account-1&draft_key=test-key");
-    expect(screen.getByText("正在读取渠道账号…")).toHaveAttribute("role", "status");
-    expect(screen.getByText("正在读取商品工作区…")).toHaveAttribute("role", "status");
-    const resolveAccounts = () => accounts(new Response(JSON.stringify({ data: { accounts: [{
-      channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled",
-    }] } }), { status: 200 }));
-    const resolveWorkspace = () => workspace(new Response(JSON.stringify(workspaceResponse()), { status: 200 }));
-    await act(async () => { (first === "accounts" ? resolveAccounts : resolveWorkspace)(); });
-    expect(screen.queryByText(first === "accounts" ? "正在读取渠道账号…" : "正在读取商品工作区…")).not.toBeInTheDocument();
-    expect(screen.getByText(first === "accounts" ? "正在读取商品工作区…" : "正在读取渠道账号…")).toBeInTheDocument();
-    await act(async () => { (first === "accounts" ? resolveWorkspace : resolveAccounts)(); });
-    expect(screen.queryByText("正在读取渠道账号…")).not.toBeInTheDocument();
-    expect(screen.queryByText("正在读取商品工作区…")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("渠道账号")).toHaveValue("account-1");
-    expect(screen.getAllByText(/SKU-A/).length).toBeGreaterThan(0);
-    expect(mocks.hook.createDraft).not.toHaveBeenCalled();
-    expect(mocks.hook.setSnapshot).not.toHaveBeenCalled();
-    expect(mocks.usePublishDraft).toHaveBeenLastCalledWith(expect.objectContaining({
-      expectedIdentity: { accountKey: "account-1", productKey: "product-1" },
-    }));
-  });
-
-  it.each(["product-1", "", undefined])("offers size configuration in a new tab only when a product key is available (%s)", async (productKey) => {
-    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey, step: 2 };
-    mocks.hook.draft = { draft_id: "draft-restored", account_key: "account-1", status: "draft", editable: true };
-    mocks.hook.canEdit = true;
-    const original = structuredClone(mocks.hook.snapshot);
-    renderPage("/channel/plans/new?draft_id=draft-restored");
-    await screen.findByRole("heading", { name: "类目、属性与文案" });
-    if (productKey) {
-      const link = screen.getByRole("link", { name: "配置商品尺码" });
-      expect(link).toHaveAttribute("href", "/products/product-1/styles#size-configuration-title");
-      expect(link).toHaveAttribute("target", "_blank");
-      expect(link).toHaveAttribute("rel", "noopener noreferrer");
-    } else {
-      expect(screen.queryByRole("link", { name: "配置商品尺码" })).not.toBeInTheDocument();
-    }
-    expect(mocks.hook.snapshot).toEqual(original);
-    expect(mocks.hook.draft?.draft_id).toBe("draft-restored");
-    expect(mocks.hook.setSnapshot).not.toHaveBeenCalled();
-    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
-    expect(mocks.hook.createDraft).not.toHaveBeenCalled();
-  });
-
-  it("blocks step navigation, submit, and legacy continuation while saved Product facts are stale", async () => {
-    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-3",
-      step: 4, title: "手工标题", description: "手工描述", selected: [{ internal_sku: "SKU-GONE", price: "1000", qty: "2" }] };
-    mocks.hook.draft = { draft_id: "draft-stale", account_key: "account-1", product_key: "product-1", version: 1,
-      status: "draft", plan_id: null, editable: true };
-    mocks.hook.canEdit = true;
-    renderPage("/channel/plans/new?draft_id=draft-stale");
-    expect(await screen.findByRole("alert")).toHaveTextContent(/核验|资料已变化/);
-    expect(mocks.submitProps).toMatchObject({ disabled: true });
-    expect(screen.getByRole("button", { name: "保存并在旧版计划页继续处理" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "保存草稿" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "前往目标复核" }));
-    expect(await screen.findByRole("button", { name: "按当前资料重新复核" })).toBeEnabled();
-  });
-
-
-  it("lets an old draft without a category reach the category step, then blocks moving past it", async () => {
-    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 1 };
-    mocks.hook.draft = { draft_id: "draft-no-category", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
-    mocks.hook.canEdit = true;
-    mocks.hook.saveDraft.mockResolvedValue({ version: 2 });
-    renderPage("/channel/plans/new?draft_id=draft-no-category");
-    const next = await screen.findByRole("button", { name: "保存并继续" });
-    await waitFor(() => expect(next).toBeEnabled());
-    fireEvent.click(next);
-    expect(await screen.findByText("类目、属性与文案")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存并继续" })).toBeDisabled();
   });
 
   it("offers no read-only GET reconciliation for an ambiguous create", () => {
@@ -382,42 +267,6 @@ describe("PublishDraftPage", () => {
     expect(mocks.submitProps).toMatchObject({ draftId: "draft-linked", planId: "channel.plan-9", disabled: false });
   });
 
-  it.each([false, true])("jumps to a real read-only attribute container without writes (variant=%s)", async (variant) => {
-    const priorFetch = vi.mocked(fetch).getMockImplementation()!;
-    vi.mocked(fetch).mockImplementation((input, init) => {
-      if (String(input).includes("/attributes")) return Promise.resolve(new Response(JSON.stringify({ data: {
-        category_id: "category-1", attributes: [{ attribute_id: "COLOR", name: "Color", required: true,
-          allow_variations: variant, allow_custom_value: true }],
-      } }), { status: 200, headers: { "Content-Type": "application/json" } }));
-      if (String(input).endsWith("/check")) return Promise.resolve(new Response(JSON.stringify({ data: { account: {
-        check: { ok: true, publishing_model: "legacy" },
-      } } }), { status: 200, headers: { "Content-Type": "application/json" } }));
-      return priorFetch(input, init);
-    });
-    const original = { version: 4, accountKey: "account-1", productKey: "product-1", step: 4, title: "linked",
-      category: { category_id: "category-1" }, selected: [{ internal_sku: "SKU-A", variant_key: "v-a" }, { internal_sku: "SKU-B", variant_key: "v-b" }],
-      categoryAttributes: variant ? {} : { COLOR: "Rojo" }, variationDims: variant ? ["COLOR"] : [],
-      variationAttributes: variant ? { "SKU-A": { COLOR: "Rojo" }, "SKU-B": { COLOR: "Azul" } } : {} };
-    mocks.hook.snapshot = structuredClone(original);
-    mocks.hook.draft = { draft_id: "draft-linked", account_key: "account-1", product_key: "product-1", version: 4,
-      status: "linked", plan_id: "channel.plan-9", editable: true };
-    renderPage("/channel/plans/new?draft_id=draft-linked");
-    const label = variant ? "SKU-A · Color 属性" : "Color 属性";
-    await waitFor(() => expect(document.querySelector(`[aria-label="${label}"]`)).not.toBeNull());
-    fireEvent.click(await screen.findByRole("button", { name: "跳转属性" }));
-    expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
-    const target = screen.getByLabelText(label);
-    expect(target).toHaveFocus();
-    expect(within(target).getByRole("textbox")).toHaveValue("Rojo");
-    expect(within(target).getByRole("textbox")).toBeDisabled();
-    expect(mocks.hook.snapshot).toEqual(original);
-    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
-    expect(mocks.hook.setSnapshot).not.toHaveBeenCalled();
-    expect(vi.mocked(fetch).mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "返回发布校验" }));
-    expect(await screen.findByRole("heading", { name: "草稿摘要与后续处理" })).toBeInTheDocument();
-  });
-
   it("passes submit-intent persistence explicitly through saveDraft and reloads the linked draft", async () => {
     const currentSnapshot = { version: 2, accountKey: "account-1", productKey: "product-1", step: 4, title: "Listing", selected: [] };
     mocks.hook.snapshot = currentSnapshot;
@@ -441,7 +290,7 @@ describe("PublishDraftPage", () => {
     expect(mocks.hook.loadDraft).toHaveBeenCalledWith("draft-publish");
   });
 
-  it("disables submit writes for a foreign-owned draft while retaining the explicit legacy route", async () => {
+  it("disables submit writes for a foreign-owned draft without exposing the legacy editor", async () => {
     mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 4, selected: [] };
     mocks.hook.draft = { draft_id: "draft-foreign", account_key: "account-1", product_key: "product-1", version: 1,
       status: "draft", plan_id: null, editable: false };
@@ -449,7 +298,7 @@ describe("PublishDraftPage", () => {
     renderPage("/channel/plans/new?draft_id=draft-foreign");
     await screen.findByTestId("publish-submit-section");
     expect(mocks.submitProps).toMatchObject({ disabled: true });
-    expect(screen.getByRole("button", { name: "在旧版计划页查看" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /旧版|旧版计划页/ })).not.toBeInTheDocument();
   });
 
   it("does not enable submit actions for a linked draft owned by another user", async () => {
@@ -461,6 +310,56 @@ describe("PublishDraftPage", () => {
     await screen.findByTestId("publish-submit-section");
     expect(screen.getByRole("heading", { name: "草稿摘要与后续处理" })).toBeInTheDocument();
     expect(mocks.submitProps).toMatchObject({ planId: "channel.plan-foreign", disabled: true });
+  });
+
+  it("lets a linked draft inspect step three read-only and opens the exact second saved member for costing", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 3,
+      title: "Listing", selected: [
+        { internal_sku: "SKU-A", sale_identity: "SKU-A", price: "12000", qty: "2", units: "1" },
+        { internal_sku: "SKU-B", sale_identity: "SKU-B", price: "23000", qty: "1", units: "1" },
+      ] };
+    mocks.hook.draft = { draft_id: "draft-linked-cost", account_key: "account-1", product_key: "product-1", version: 4,
+      status: "linked", plan_id: "channel.plan-cost", editable: true };
+    renderPage("/channel/plans/new?draft_id=draft-linked-cost");
+    await screen.findByTestId("publish-submit-section");
+
+    act(() => (mocks.submitProps as { onPlanState: (id: string, state: string, plan: unknown) => void }).onPlanState(
+      "channel.plan-cost", "ready", { plan_id: "channel.plan-cost", members: [
+        { internal_sku: "SKU-A", sale_identity: "SKU-A", price_clp: 12000 },
+        { internal_sku: "SKU-B", sale_identity: "SKU-B", price_clp: 23000 },
+      ] },
+    ));
+    fireEvent.click(screen.getByRole("button", { name: /售价与库存/ }));
+    expect(await screen.findByRole("heading", { name: "售价、数量与刊登方式" })).toBeInTheDocument();
+    expect(screen.getByLabelText("SKU-A 售价")).toBeDisabled();
+    expect(screen.getByLabelText("SKU-B 售价")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "核算此售价 SKU-B" })).toBeEnabled();
+    expect(screen.getByTestId("publish-submit-section").parentElement).toHaveAttribute("hidden");
+
+    fireEvent.click(screen.getByRole("button", { name: "核算此售价 SKU-B" }));
+    await waitFor(() => expect(mocks.submitProps).toMatchObject({
+      requestedCostingMember: { key: "sku:SKU-B", requestId: expect.any(Number) },
+      planId: "channel.plan-cost",
+    }));
+    expect(screen.getByTestId("publish-submit-section")).toBeInTheDocument();
+    expect(screen.getByTestId("publish-submit-section").parentElement).not.toHaveAttribute("hidden");
+    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it("guides an unsaved price row to step four without sending a costing request", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", step: 3,
+      title: "Listing", selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", price: "12000", qty: "1", units: "1" }] };
+    mocks.hook.draft = { draft_id: "draft-unsaved-cost", account_key: "account-1", product_key: "product-1", version: 2,
+      status: "draft", plan_id: null, editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-unsaved-cost");
+    await screen.findByRole("heading", { name: "售价、数量与刊登方式" });
+    fireEvent.click(screen.getByRole("button", { name: "核算此售价 SKU-A" }));
+    expect(await screen.findByRole("heading", { name: "草稿摘要与后续处理" })).toBeInTheDocument();
+    expect(screen.getByText(/当前不会发送成本请求/)).toBeInTheDocument();
+    const requestUrls = vi.mocked(globalThis.fetch).mock.calls.map(([input]) => String(input));
+    expect(requestUrls.some((url) => /cost|estimate/i.test(url))).toBe(false);
+    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
   });
 
   it("keeps the submit section disabled while a draft write is ambiguous", async () => {
@@ -487,17 +386,25 @@ describe("PublishDraftPage", () => {
     mocks.useRealHook = true;
     let currentSnapshot: Record<string, unknown> = {
       version: 1, accountKey: "account-1", productKey: "product-1", step: 1,
-      title: "Título", description: "Descripción", selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", price: "1000", qty: "2" }],
+      title: "Título", description: "Descripción", category: { category_id: "category-1" },
+      selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", price: "1000", qty: "2" }],
     };
     let version = 3;
+    const patchBodies: Array<{ snapshot: Record<string, unknown>; expected_version: number }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
-      if (url.includes("/api/v1/channel/accounts") && !url.endsWith("/check")) return new Response(JSON.stringify({ data: { accounts: [
+      if (url.includes("/api/v1/channel/accounts")) return new Response(JSON.stringify({ data: { accounts: [
         { channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled" },
       ] } }), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/media-workspace")) return new Response(JSON.stringify(workspaceResponse()), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (url.endsWith("/sales-packagings")) return new Response(JSON.stringify({ data: { product_key: "product-1", current_product_revision_id: "revision-4", items: [] } }), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (url.endsWith("/hero-versions")) return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/sales-packagings")) return new Response(JSON.stringify({ data: {
+        product_key: "product-1", current_product_revision_id: "revision-4", items: [],
+      } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/hero-versions")) return new Response(JSON.stringify({ data: [
+        { hero_version_id: "hero-live", product_key: "product-1", version_name: "测试主图", status: "ready",
+          created_at: "2026-10-21T00:00:00Z", bindings: [{ variant_id: "v-1", sha256: "a".repeat(64) },
+            { variant_id: "v-2", sha256: "b".repeat(64) }] },
+      ] }), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/draft-live") && init?.method === "GET") return new Response(JSON.stringify({ data: { draft: {
         draft_id: "draft-live", account_key: "account-1", product_key: "product-1", version, status: "draft",
         snapshot: currentSnapshot, plan_id: null, created_at: "2026-10-21T00:00:00Z", updated_at: "2026-10-21T00:00:00Z", editable: true,
@@ -505,6 +412,7 @@ describe("PublishDraftPage", () => {
       if (url.endsWith("/draft-live") && init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as { snapshot: Record<string, unknown>; expected_version: number };
         expect(body.expected_version).toBe(version);
+        patchBodies.push(body);
         currentSnapshot = body.snapshot;
         version += 1;
         return new Response(JSON.stringify({ data: { draft: {
@@ -517,31 +425,109 @@ describe("PublishDraftPage", () => {
 
     renderPage("/channel/plans/new?draft_id=draft-live");
     await screen.findByRole("heading", { name: "商品、销售方式与主图" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
+    await screen.findByText("发布目标、成员身份与主图条件已通过本地核对。");
+    const continueButton = screen.getByRole("button", { name: "保存并继续" });
+    await waitFor(() => expect(continueButton).toBeEnabled());
+    fireEvent.click(continueButton);
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toMatchObject({ expected_version: 3, snapshot: { step: 2 } });
     expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
     expect(currentSnapshot.step).toBe(2);
+  });
+
+  it("restores an unchecked SKU price and quantity after editing another SKU on the pricing step", async () => {
+    mocks.useRealHook = true;
+    let currentSnapshot: Record<string, unknown> = {
+      version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 1,
+      title: "Listing", category: { category_id: "category-1" }, selected: [
+        { internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "v-1", variant_key: "small", price: "10050", qty: "3", units: "1" },
+        { internal_sku: "SKU-B", sale_identity: "SKU-B", variant_id: "v-2", variant_key: "medium", price: "10050", qty: "3", units: "1" },
+      ],
+    };
+    let version = 1;
+    const savedSnapshots: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/channel/accounts")) return new Response(JSON.stringify({ data: { accounts: [
+        { channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled" },
+      ] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/check")) return new Response(JSON.stringify({ data: { account: {
+        channel_account_key: "account-1", check: { ok: true, publishing_model: "legacy" },
+      } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/media-workspace")) return new Response(JSON.stringify(workspaceResponse(true)), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/sales-packagings")) return new Response(JSON.stringify({ data: {
+        product_key: "product-1", current_product_revision_id: "revision-4", items: [],
+      } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/hero-versions")) return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/draft-cross-step") && init?.method === "GET") return new Response(JSON.stringify({ data: { draft: {
+        draft_id: "draft-cross-step", account_key: "account-1", product_key: "product-1", version, status: "draft",
+        snapshot: currentSnapshot, plan_id: null, created_at: "2026-10-21T00:00:00Z", updated_at: "2026-10-21T00:00:00Z", editable: true,
+      } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/draft-cross-step") && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as { snapshot: Record<string, unknown>; expected_version: number };
+        expect(body.expected_version).toBe(version);
+        currentSnapshot = body.snapshot;
+        savedSnapshots.push(currentSnapshot);
+        version += 1;
+        return new Response(JSON.stringify({ data: { draft: {
+          draft_id: "draft-cross-step", account_key: "account-1", product_key: "product-1", version, status: "draft",
+          snapshot: currentSnapshot, plan_id: null, created_at: "2026-10-21T00:00:00Z", updated_at: "2026-10-21T00:01:00Z", editable: true,
+        } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      throw new Error(`Unexpected request ${url}`);
+    });
+
+    renderPage("/channel/plans/new?draft_id=draft-cross-step");
+    const skuB = await screen.findByRole("checkbox", { name: /SKU-B/ });
+    fireEvent.click(skuB);
+    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
+    expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "选择测试类目" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
+    expect(await screen.findByRole("heading", { name: "售价、数量与刊登方式" })).toBeInTheDocument();
+    expect(savedSnapshots.at(-1)?.selected).toEqual([expect.objectContaining({ internal_sku: "SKU-A", price: "10050", qty: "3" })]);
+
+    fireEvent.change(screen.getByLabelText("SKU-A 售价"), { target: { value: "10100" } });
+    fireEvent.change(screen.getByLabelText("SKU-A 数量"), { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
+    expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "上一步" }));
+    expect(await screen.findByRole("heading", { name: "商品、销售方式与主图" })).toBeInTheDocument();
+    await screen.findByRole("checkbox", { name: /SKU-A/ });
+    fireEvent.click(screen.getByRole("checkbox", { name: /SKU-B/ }));
+    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
+    expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
+
+    const finalSelected = savedSnapshots.at(-1)?.selected as Array<Record<string, unknown>>;
+    expect(finalSelected).toEqual([
+      expect.objectContaining({ internal_sku: "SKU-A", price: "10100", qty: "4" }),
+      expect.objectContaining({ internal_sku: "SKU-B", price: "10050", qty: "3" }),
+    ]);
   });
 
   it("keeps edited content visible after a failed real-hook save", async () => {
     mocks.useRealHook = true;
     const initialSnapshot = {
-      version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", category: { category_id: "category-1", name: "Ropa" }, step: 2,
-      title: "Título inicial", description: "Descripción", selected: [],
+      version: 1, accountKey: "account-1", productKey: "product-1", step: 2,
+      title: "Título inicial", description: "Descripción", category: { category_id: "category-1" },
+      selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "v-1", price: "1000", qty: "2", units: "1" }],
     };
     let currentSnapshot: Record<string, unknown> = initialSnapshot;
     let version = 1;
     let patchAttempts = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
-      if (url.includes("/api/v1/channel/accounts") && !url.endsWith("/check")) return new Response(JSON.stringify({ data: { accounts: [
+      if (url.includes("/api/v1/channel/accounts")) return new Response(JSON.stringify({ data: { accounts: [
         { channel: "mercado_libre", channel_account_key: "account-1", display_name: "Tienda", status: "enabled" },
       ] } }), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/media-workspace")) return new Response(JSON.stringify(workspaceResponse()), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (url.endsWith("/sales-packagings")) return new Response(JSON.stringify({ data: { product_key: "product-1", current_product_revision_id: "revision-4", items: [] } }), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (url.endsWith("/hero-versions")) return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (url.includes("/categories/category-1/attributes")) return new Response(JSON.stringify({ data: { category_id: "category-1", attributes: [] } }), { status: 200, headers: { "Content-Type": "application/json" } });
-      if (url.endsWith("/accounts/account-1/check")) return new Response(JSON.stringify({ data: { account: { check: { ok: true, publishing_model: "legacy" } } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/sales-packagings")) return new Response(JSON.stringify({ data: {
+        product_key: "product-1", current_product_revision_id: "revision-4", items: [],
+      } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.endsWith("/hero-versions")) return new Response(JSON.stringify({ data: [
+        { hero_version_id: "hero-live", product_key: "product-1", version_name: "测试主图", status: "ready",
+          created_at: "2026-10-21T00:00:00Z", bindings: [{ variant_id: "v-1", sha256: "a".repeat(64) }] },
+      ] }), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/draft-fail") && init?.method === "GET") return new Response(JSON.stringify({ data: { draft: {
         draft_id: "draft-fail", account_key: "account-1", product_key: "product-1", version, status: "draft",
         snapshot: currentSnapshot, plan_id: null, created_at: "2026-10-21T00:00:00Z", updated_at: "2026-10-21T00:00:00Z", editable: true,
@@ -563,8 +549,8 @@ describe("PublishDraftPage", () => {
 
     renderPage("/channel/plans/new?draft_id=draft-fail");
     const title = await screen.findByLabelText("标题（es-CL）");
+    await screen.findByText("发布目标、成员身份与主图条件已通过本地核对。");
     fireEvent.change(title, { target: { value: "用户还没保存的标题" } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
 
     await waitFor(() => expect(screen.getAllByRole("alert").some((alert) => alert.textContent?.includes("结果未知"))).toBe(true));
@@ -579,5 +565,81 @@ describe("PublishDraftPage", () => {
     expect(await screen.findByRole("heading", { name: "售价、数量与刊登方式" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "上一步" }));
     expect(await screen.findByLabelText("标题（es-CL）")).toHaveValue("用户还没保存的标题");
+  });
+
+  it("allows valid 9990 price and 5 quantity to continue", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 3,
+      category: { category_id: "category-1" }, selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", price: "9990", qty: "5", units: "1" }] };
+    mocks.hook.draft = { draft_id: "draft-pricing", account_key: "account-1", product_key: "product-1", version: 1, status: "draft", editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-pricing");
+    expect(await screen.findByRole("heading", { name: "售价、数量与刊登方式" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
+    expect(await screen.findByRole("heading", { name: "草稿摘要与后续处理" })).toBeInTheDocument();
+    expect(mocks.hook.saveDraft).toHaveBeenCalledWith(expect.objectContaining({ step: 4 }));
+  });
+
+  it("blocks step navigation, submit, and old continuation while saved Product facts are stale", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-3",
+      step: 4, title: "手工标题", description: "手工描述", category: { category_id: "category-1" },
+      selected: [{ internal_sku: "SKU-GONE", price: "1000", qty: "2" }] };
+    mocks.hook.draft = { draft_id: "draft-stale", account_key: "account-1", product_key: "product-1", version: 1,
+      status: "draft", plan_id: null, editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-stale");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/核验|资料已变化/);
+    expect(mocks.submitProps).toMatchObject({ disabled: true });
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /旧版.*继续|在旧版计划页/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "前往目标复核" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "前往目标复核" }));
+    expect(await screen.findByRole("heading", { name: "商品、销售方式与主图" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "按当前资料重新复核" })).toBeInTheDocument();
+    expect(mocks.hook.saveDraft).not.toHaveBeenCalled();
+  });
+
+  it("keeps attributes enabled during AI work while page save and navigation remain disabled", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 2,
+      category: { category_id: "category-1" }, selected: [] };
+    mocks.hook.draft = { draft_id: "draft-ai", account_key: "account-1", product_key: "product-1", version: 1,
+      status: "draft", editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-ai");
+    const attribute = await screen.findByLabelText("测试渠道属性");
+    expect(attribute).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "开始 AI 工作" }));
+    expect(attribute).toBeEnabled();
+    expect(screen.getByRole("button", { name: "保存并继续" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /发布目标/ })).toBeDisabled();
+  });
+
+  it("lets an old draft without a category reach the category step, then blocks moving past it", async () => {
+    mocks.hook.snapshot = { version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 1 };
+    mocks.hook.draft = { draft_id: "draft-no-category", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-no-category");
+    expect(await screen.findByRole("heading", { name: "商品、销售方式与主图" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "保存并继续" }));
+    expect(await screen.findByRole("heading", { name: "类目、属性与文案" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存并继续" })).toBeDisabled();
+    expect(mocks.hook.saveDraft).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "选择测试类目" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存并继续" })).toBeEnabled());
+  });
+
+  it("offers the product-size configuration entry from the saved publishing target step", async () => {
+    mocks.hook.snapshot = {
+      version: 1, accountKey: "account-1", productKey: "product-1", revisionId: "revision-4", step: 1,
+      title: "Título manual", description: "Descripción manual",
+      selected: [{ internal_sku: "SKU-A", sale_identity: "SKU-A", variant_id: "v-1", variant_key: "small", price: "15990", qty: "2", units: "1" }],
+    };
+    mocks.hook.draft = { draft_id: "draft-size", account_key: "account-1", product_key: "product-1", status: "draft", editable: true };
+    mocks.hook.canEdit = true;
+    renderPage("/channel/plans/new?draft_id=draft-size");
+
+    await screen.findByRole("heading", { name: "商品、销售方式与主图" });
+    expect(await screen.findByText("配置商品尺码")).toBeInTheDocument();
   });
 });

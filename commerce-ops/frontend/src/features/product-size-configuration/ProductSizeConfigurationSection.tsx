@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Link, useInRouterContext } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { ErrorState, LoadingState } from "../../shared/components/States";
 import {
   canonicalSizeKey, groupSizeSources, normalizeSizeHeroes, normalizeSizeWorkspace, parsePendingSizeConfiguration, parseProductSizes,
-  planSizeConfigurationTargets, sizeConfigurationPreview, validateSizeConfigurationResult,
+  sizeConfigurationPreview, validateSizeConfigurationResult,
   type PendingSizeConfiguration, type SizeConfigurationBody, type SizeHero, type SizeVariantOption, type SizeWorkspace,
 } from "./sizeConfigurationDomain";
 import "./productSizeConfiguration.css";
@@ -11,7 +12,15 @@ import "./productSizeConfiguration.css";
 export type ProductSizeConfigurationSectionProps = {
   productKey: string;
   disabled?: boolean;
+  refreshRevision?: string | null;
   onRevisionChange?: (revision: string) => void;
+  onConfigured?: (completion: SizeConfigurationCompletion) => void;
+};
+
+export type SizeConfigurationCompletion = {
+  result: NonNullable<ReturnType<typeof validateSizeConfigurationResult>>;
+  request: PendingSizeConfiguration;
+  workspace: SizeWorkspace;
 };
 
 const actorKey = () => document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim() ?? "";
@@ -83,7 +92,7 @@ function messageFor(error: unknown) {
   return known[error.reason ?? ""] ?? error.message;
 }
 
-export function ProductSizeConfigurationSection({ productKey, disabled = false, onRevisionChange }: ProductSizeConfigurationSectionProps) {
+export function ProductSizeConfigurationSection({ productKey, disabled = false, refreshRevision = null, onRevisionChange, onConfigured }: ProductSizeConfigurationSectionProps) {
   const actor = actorKey();
   const context = `${productKey}\u001f${actor}`;
   const [workspace, setWorkspace] = useState<SizeWorkspace | null>(null);
@@ -106,20 +115,23 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
   const actorRef = useRef(actor);
   const disabledRef = useRef(disabled);
   const callbackRef = useRef(onRevisionChange);
+  const configuredCallbackRef = useRef(onConfigured);
   const pendingRef = useRef(pending);
   const busyRef = useRef(false);
   const invalidPendingRef = useRef(invalidPending);
   const previousContextRef = useRef<string | null>(null);
+  const previousRefreshRevision = useRef(refreshRevision);
 
   useLayoutEffect(() => {
     contextRef.current = context;
     actorRef.current = actorKey();
     disabledRef.current = disabled;
     callbackRef.current = onRevisionChange;
+    configuredCallbackRef.current = onConfigured;
     pendingRef.current = pending;
     busyRef.current = busy;
     invalidPendingRef.current = invalidPending;
-  }, [actor, busy, context, disabled, invalidPending, onRevisionChange, pending]);
+  }, [actor, busy, context, disabled, invalidPending, onConfigured, onRevisionChange, pending]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -171,7 +183,17 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
       }).finally(() => { if (!controller.signal.aborted && contextRef.current === key) setLoading(false); });
     }, 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [actor, context, productKey, refresh]);
+  }, [actor, context, productKey, refresh, refreshRevision]);
+
+  useEffect(() => {
+    if (previousRefreshRevision.current === refreshRevision) return;
+    previousRefreshRevision.current = refreshRevision;
+    if (!refreshRevision || pendingRef.current || invalidPendingRef.current) return;
+    // Keep source/size/hero inputs, but discard a preview calculated from an older product Revision.
+    setConfirmation(null);
+    setNeedsRefresh(false);
+    setStatus("商品版本已更新，当前输入与选择已保留；请重新核对预览并确认保存。");
+  }, [refreshRevision]);
 
   const sources = useMemo(() => workspace?.options.filter((option) => selectedIds.includes(option.variant_id)) ?? [], [selectedIds, workspace]);
   let sizes: string[] = [];
@@ -184,7 +206,6 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
     }
   } catch (reason) { previewError = reason instanceof Error ? reason.message : "尺码配置无效。"; }
   const selectedHero = heroes.find((hero) => hero.hero_version_id === heroId);
-  const targetPlan = workspace ? planSizeConfigurationTargets(workspace.options, sources, sizes) : [];
   const coverage = new Set(selectedHero?.bindings.map((binding) => binding.variant_id) ?? []);
   const heroError = !pending && sources.some((source) => !source.detail_media.length || !coverage.has(source.variant_id))
     ? "所选颜色缺少详情图或未被该 READY 主图版本覆盖，请先管理图片或选择其他主图版本。" : "";
@@ -204,14 +225,22 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
         method: "POST", body: request.body, idempotencyKey: request.key,
       });
       const result = validateSizeConfigurationResult(payload, request.body);
-      // Application clones the selected READY version to cover newly created SKUs.
       if (!result) throw new Error("尺码配置结果不完整；原请求已保留，请重试同一请求核对。");
       if (!current()) return;
-      const latestRaw = await apiRequest(`/api/v1/products/${encodeURIComponent(request.productKey)}/media-workspace`);
+      const [latestRaw, latestHeroesRaw] = await Promise.all([
+        apiRequest(`/api/v1/products/${encodeURIComponent(request.productKey)}/media-workspace`),
+        apiRequest(`/api/v1/products/${encodeURIComponent(request.productKey)}/hero-versions`),
+      ]);
       const latest = normalizeSizeWorkspace(latestRaw, request.productKey);
+      const latestHeroes = normalizeSizeHeroes(latestHeroesRaw, request.productKey);
       if (!latest || result.assignments.some((assignment) =>
         !latest.options.some((option) => option.variant_id === assignment.variant_id && option.internal_sku === assignment.internal_sku))) {
         throw new Error("保存结果尚未完整载入；原请求已保留，请重试同一请求核对。");
+      }
+      const committedHero = latestHeroes?.find((hero) => hero.hero_version_id === result.hero_version_id && hero.status === "ready");
+      const committedCoverage = new Set(committedHero?.bindings.map((binding) => binding.variant_id) ?? []);
+      if (!committedHero || latest.options.some((option) => !committedCoverage.has(option.variant_id))) {
+        throw new Error("新主图版本尚未就绪或未覆盖当前全部活动 SKU；原请求已保留，请重试同一请求核对。");
       }
       removePending(request);
       if (!current()) return;
@@ -219,6 +248,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
       setSelectedIds([]); setConfirmation(null); setRetireIds([]);
       setStatus(`配置完成：新增 ${result.created_count} 个，复用 ${result.reused_count} 个，归档 ${result.retired_count} 个。`);
       callbackRef.current?.(result.revision_id);
+      configuredCallbackRef.current?.({ result, request, workspace: latest });
     } catch (reason) {
       if (!current()) return;
       const known = safeRejection(reason);
@@ -293,18 +323,15 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
           {pending && !heroes.some((hero) => hero.hero_version_id === pending.body.hero_version_id) && <option value={pending.body.hero_version_id}>原请求的主图版本</option>}
         </select></label>
       </div>
-      <a href={`/products/${encodeURIComponent(productKey)}/media`} target="_blank" rel="noreferrer">管理图片与主图版本</a>
+      <HeroManagementLink productKey={productKey} />
       {(previewError || heroError) && !pending && <p className="size-configuration-alert" role="alert">{previewError || heroError}</p>}
       {preview && <div className="size-configuration-preview" aria-live="polite"><h4>配置预览</h4>
         <strong>{sources.length} 组款式与颜色 × {sizes.length} 个尺码 = {preview.target} 个目标 SKU</strong>
         <p>将复用 {preview.reused} 个已有组合，新增 {preview.created} 个，归档 {preview.retired} 个；预计最终活动 SKU {preview.final} 个。</p>
-        <ul aria-label="目标 SKU 变化清单">{targetPlan.map((item) => <li key={item.key}>
-          {item.label} — {item.existing ? `复用 SKU ${item.existing.internal_sku || item.existing.variant_id}` : "新增 SKU（保存时分配）"}
-        </li>)}</ul>
         {preview.candidates.length > 0 && <fieldset disabled={!editable}><legend>归档其他旧尺码 <span>默认保留</span></legend>
           {preview.candidates.map((option) => <label key={option.variant_id}><input type="checkbox" checked={retireIds.includes(option.variant_id)} onChange={(event) => {
             setConfirmation(null); setRetireIds((current) => event.target.checked ? [...current, option.variant_id] : current.filter((id) => id !== option.variant_id));
-          }} />{option.style_name || option.style_key} · {option.dimensions.color || "未设置颜色"} · {option.dimensions.size} · {option.internal_sku || option.variant_id}（{preview.retire_variant_ids.includes(option.variant_id) ? "将归档" : "保留"}）</label>)}
+          }} />{option.style_name || option.style_key} · {option.dimensions.color || "未设置颜色"} · {option.dimensions.size} · {option.internal_sku || option.variant_id}</label>)}
         </fieldset>}
       </div>}
       <p className="size-configuration-note">已有组合会复用。库存、成本和渠道分配不变；新 SKU 库存为 0 并沿用来源变体图片。无尺码来源记录会自动归档；存在库存或渠道占用时，服务端会阻止归档。</p>
@@ -318,4 +345,10 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
       </button><span>写入商品结构前会再次检查商品版本、库存与渠道占用。</span></div>}
     </section>
   );
+}
+
+function HeroManagementLink({ productKey }: { productKey: string }) {
+  const to = `/products/${encodeURIComponent(productKey)}/hero`;
+  const inRouter = useInRouterContext();
+  return inRouter ? <Link to={to}>管理图片与主图版本</Link> : <a href={to}>管理图片与主图版本</a>;
 }

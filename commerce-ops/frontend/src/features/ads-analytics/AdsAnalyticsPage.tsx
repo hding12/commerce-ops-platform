@@ -17,6 +17,27 @@ type SavedView = {
 };
 const DEFAULT_VIEW: SavedView = { search: "", sort: "spend", ascending: false, pageSize: 20, page: 1, compare: false, columnPreset: "core" };
 const EMPTY_DAILY: DailyPoint[] = [];
+const REFRESH_KEY_PREFIX = "ads-analytics-refresh:v1:";
+const TERMINAL_REFRESH_STATES = new Set(["SUCCEEDED", "PARTIAL", "FAILED"]);
+
+function refreshStorageKey(accountKey: string, dateFrom: string, dateTo: string): string {
+  const actor = document.querySelector<HTMLMetaElement>('meta[name="app-actor"]')?.content.trim() || "anonymous";
+  return `${REFRESH_KEY_PREFIX}${actor}:${accountKey}:${dateFrom}:${dateTo}`;
+}
+
+function pendingRefreshKey(accountKey: string, dateFrom: string, dateTo: string): string {
+  const storageKey = refreshStorageKey(accountKey, dateFrom, dateTo);
+  const stored = localStorage.getItem(storageKey);
+  if (stored && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(stored)) return stored;
+  const uuid = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const key = `ads-refresh-${uuid}`;
+  localStorage.setItem(storageKey, key);
+  return key;
+}
+
+function clearPendingRefreshKey(accountKey: string, dateFrom: string, dateTo: string): void {
+  localStorage.removeItem(refreshStorageKey(accountKey, dateFrom, dateTo));
+}
 const validMetric = (value: string): value is MetricKey => (metricOrder as readonly string[]).includes(value);
 const columnPresetFor = (name: string): MetricKey[] => columnPresets[name as keyof typeof columnPresets] || columnPresets.core;
 
@@ -186,7 +207,7 @@ export function AdsAnalyticsPage() {
   const [scopeKey, setScopeKey] = useState(initial.scopeKey);
   const [version, setVersion] = useState<number | null>(initial.version);
   const [view, setView] = useState<"groups" | "items">(initial.view);
-  const [smooth, setSmooth] = useState(initial.smooth);
+  const [smooth, setSmoothState] = useState(initial.smooth);
   const [metrics, setMetrics] = useState<MetricKey[]>(initial.metrics.length ? initial.metrics : [...(metricPresets.efficiency || [])]);
   const [savedView, setSavedView] = useState(readSavedView);
   const [report, setReport] = useState<AnalyticsReport | null>(null);
@@ -205,6 +226,18 @@ export function AdsAnalyticsPage() {
   const initialEnqueued = useRef("");
   const activeController = useRef<AbortController | null>(null);
   const previousVersionDuringSwitch = useRef<{ version: number | null } | null>(null);
+  const latestSmooth = useRef(initial.smooth);
+  const setSmooth = useCallback((value: number) => {
+    latestSmooth.current = value;
+    setSmoothState(value);
+  }, []);
+  const fallBackToRawIfNeeded = useCallback((data: AnalyticsReport): string => {
+    const longest = maxCompleteRun(data.daily ?? []);
+    if (latestSmooth.current === 1 || latestSmooth.current <= longest) return "";
+    const previous = latestSmooth.current;
+    setSmooth(1);
+    return `所选 ${previous} 天平滑窗口所需的连续历史不足（当前最长 ${longest} 天），已改为原始日值。`;
+  }, [setSmooth]);
   const urlVersion = report && loading && report.version !== version ? report.version : version;
 
   const writeUrl = useCallback((push = false) => {
@@ -252,17 +285,20 @@ export function AdsAnalyticsPage() {
     activeController.current = controller;
     void fetchAnalytics({ accountKey, dateFrom, dateTo, scopeKey, view, version }, controller.signal).then((data) => {
       if (controller.signal.aborted || activeController.current !== controller) return;
+      const smoothingNotice = fallBackToRawIfNeeded(data);
       setReport(data);
       previousVersionDuringSwitch.current = null;
       if (version === null && data.version !== null) setVersion(data.version);
       setError("");
       const runStatus = String(data.sync?.status || "").toUpperCase();
       if (String(data.status || "").toLowerCase() === "empty" && !data.sync?.run_id && !data.sync?.status && data.version === null) {
-        const key = `${accountKey}|${dateFrom}|${dateTo}`;
-        if (initialEnqueued.current !== key) {
-          initialEnqueued.current = key;
+        const scopeIdentity = `${accountKey}|${dateFrom}|${dateTo}`;
+        if (initialEnqueued.current !== scopeIdentity) {
+          initialEnqueued.current = scopeIdentity;
           setNotice("首次数据读取正在排队。已有可用数据后会自动显示。");
-          void enqueueAnalyticsRefresh({ accountKey, dateFrom, dateTo }).then((queued) => {
+          const idempotencyKey = pendingRefreshKey(accountKey, dateFrom, dateTo);
+          void enqueueAnalyticsRefresh({ accountKey, dateFrom, dateTo }, idempotencyKey).then((queued) => {
+            if (TERMINAL_REFRESH_STATES.has(String(queued.status || "").toUpperCase())) clearPendingRefreshKey(accountKey, dateFrom, dateTo);
             if (!controller.signal.aborted && activeController.current === controller) setReport((current) => current ? { ...current, sync: queued } : current);
           }).catch((cause: unknown) => {
             if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "首次广告数据读取无法启动。");
@@ -270,6 +306,7 @@ export function AdsAnalyticsPage() {
         }
       } else if (["QUEUED", "RUNNING"].includes(runStatus)) setNotice("广告数据读取进行中；当前分析数据继续保留。 ");
       else setNotice("");
+      if (smoothingNotice) setNotice(smoothingNotice);
     }).catch((cause: unknown) => {
       if (controller.signal.aborted || activeController.current !== controller) return;
       setError(cause instanceof Error ? cause.message : "广告分析暂时无法载入，请稍后重试。");
@@ -282,26 +319,38 @@ export function AdsAnalyticsPage() {
     });
     return () => controller.abort();
     // report omitted to keep polling and refresh updates from retriggering the read.
-  }, [accountKey, dateFrom, dateTo, scopeKey, view, version, accounts, loadingAccounts]);
+  }, [accountKey, dateFrom, dateTo, scopeKey, view, version, accounts, loadingAccounts, fallBackToRawIfNeeded]);
 
   const runStatus = String(report?.sync?.status || "").toUpperCase();
   useEffect(() => {
+    if (accountKey && TERMINAL_REFRESH_STATES.has(runStatus)) clearPendingRefreshKey(accountKey, dateFrom, dateTo);
+  }, [accountKey, dateFrom, dateTo, runStatus]);
+  useEffect(() => {
     if (!["QUEUED", "RUNNING"].includes(runStatus) || !accountKey) return;
-    const timer = window.setTimeout(() => {
+    let disposed = false;
+    let timer: number;
+    let pending: AbortController | null = null;
+    const poll = () => {
       activeController.current?.abort();
       const controller = new AbortController();
       activeController.current = controller;
+      pending = controller;
       void fetchAnalytics({ accountKey, dateFrom, dateTo, scopeKey, view, version }, controller.signal).then((data) => {
-        if (!controller.signal.aborted && activeController.current === controller) {
+        if (!disposed && !controller.signal.aborted && activeController.current === controller) {
+          const smoothingNotice = fallBackToRawIfNeeded(data);
           setReport(data);
           if (version === null && data.version !== null) setVersion(data.version);
+          if (smoothingNotice) setNotice(smoothingNotice);
         }
       }).catch((cause: unknown) => {
-        if (!controller.signal.aborted && activeController.current === controller) setError(cause instanceof Error ? cause.message : "广告同步状态读取失败。");
+        if (!disposed && !controller.signal.aborted && activeController.current === controller) setError(cause instanceof Error ? cause.message : "广告同步状态读取失败。");
+      }).finally(() => {
+        if (!disposed && !controller.signal.aborted) timer = window.setTimeout(poll, 5000);
       });
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [runStatus, accountKey, dateFrom, dateTo, scopeKey, view, version]);
+    };
+    timer = window.setTimeout(poll, 5000);
+    return () => { disposed = true; window.clearTimeout(timer); pending?.abort(); };
+  }, [runStatus, accountKey, dateFrom, dateTo, scopeKey, view, version, fallBackToRawIfNeeded]);
 
   useEffect(() => {
     const listener = () => {
@@ -315,7 +364,7 @@ export function AdsAnalyticsPage() {
     };
     window.addEventListener("popstate", listener);
     return () => window.removeEventListener("popstate", listener);
-  }, [accountKey, dateFrom, dateTo]);
+  }, [accountKey, dateFrom, dateTo, setSmooth]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { setDialog(null); setImagePreview(""); } };
@@ -353,7 +402,7 @@ export function AdsAnalyticsPage() {
   };
   const navigateScope = (key: string) => {
     previousVersionDuringSwitch.current = null;
-    setLoading(true); setReport(null); setScopeKey(key || "store"); setSavedView((current) => ({ ...current, page: 1 }));
+    setLoading(true); setReport(null); setScopeKey(key || "store"); setSavedView((current) => ({ ...current, search: "", page: 1 }));
     window.history.pushState(null, "", window.location.href);
     window.scrollTo({ top: 0, behavior: "instant" });
   };
@@ -369,9 +418,16 @@ export function AdsAnalyticsPage() {
   };
   const refresh = async () => {
     if (refreshing || !accountKey) return;
+    let idempotencyKey: string;
+    try { idempotencyKey = pendingRefreshKey(accountKey, dateFrom, dateTo); }
+    catch {
+      setError("浏览器无法保存读取请求凭据，因此没有提交广告刷新。请启用本地存储后重试。");
+      return;
+    }
     setRefreshing(true); setError(""); setNotice("正在提交读取任务；当前视图保持在已选数据版本。");
     try {
-      const queued = await enqueueAnalyticsRefresh({ accountKey, dateFrom, dateTo });
+      const queued = await enqueueAnalyticsRefresh({ accountKey, dateFrom, dateTo }, idempotencyKey);
+      if (TERMINAL_REFRESH_STATES.has(String(queued.status || "").toUpperCase())) clearPendingRefreshKey(accountKey, dateFrom, dateTo);
       setReport((current) => current ? { ...current, sync: queued } : current);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "无法开始广告数据读取。"); }
     finally { setRefreshing(false); }

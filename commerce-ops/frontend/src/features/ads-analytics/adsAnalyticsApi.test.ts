@@ -29,9 +29,10 @@ describe("Ads analytics API contracts", () => {
     const fetch = vi.fn().mockResolvedValue(jsonResponse({ data: { run_id: "run-1", status: "QUEUED", future_status: "new" } }));
     vi.stubGlobal("fetch", fetch);
     vi.spyOn(document, "querySelector").mockReturnValue({ content: "csrf-test" } as HTMLMetaElement);
-    await expect(enqueueAnalyticsRefresh({ accountKey: "ml-1", dateFrom: "2026-10-01", dateTo: "2026-10-14" })).resolves.toMatchObject({ run_id: "run-1", status: "QUEUED" });
+    await expect(enqueueAnalyticsRefresh({ accountKey: "ml-1", dateFrom: "2026-10-01", dateTo: "2026-10-14" }, "ads-refresh-stable-key-1")).resolves.toMatchObject({ run_id: "run-1", status: "QUEUED" });
     expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "POST", body: JSON.stringify({ account_key: "ml-1", date_from: "2026-10-01", date_to: "2026-10-14" }) });
     expect(new Headers((fetch.mock.calls[0]?.[1] as RequestInit).headers).get("X-CSRF-Token")).toBe("csrf-test");
+    expect(new Headers((fetch.mock.calls[0]?.[1] as RequestInit).headers).get("Idempotency-Key")).toBe("ads-refresh-stable-key-1");
   });
 
   it("exports current analytics only with a fixed version and keeps legacy raw export routes distinct", async () => {

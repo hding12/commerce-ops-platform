@@ -4,7 +4,7 @@ import { Link, useParams } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import type { PlanResult, PlanSubmissionGroup } from "./planResultSchema";
 import { usePlanResult } from "./planResultQuery";
-import { ChannelRecoverySection } from "../channel-recovery/ChannelRecoverySection";
+import { PublishRecoverySection } from "../publish-recovery/PublishRecoverySection";
 
 const planStatusLabels: Record<string, string> = {
   draft: "草稿",
@@ -357,30 +357,28 @@ export function ChannelPlanResultPage() {
     ["unauthorized", "forbidden"].includes(query.error.code) || query.error.status === 401 || query.error.status === 403
   );
   const result = authFailure ? undefined : query.data?.data;
-  const legacyHref = `/channel/plans/${encodeURIComponent(planId)}`;
-  const queryMessage = query.error instanceof Error ? query.error.message : "计划暂时无法读取，请回到旧版计划页核对。";
+  const queryMessage = query.error instanceof Error ? query.error.message : "计划暂时无法读取，请稍后手动刷新核对。";
 
   return (
     <main className="shell main plan-preview-page" id="main" tabIndex={-1}>
       <div className="plan-page-toolbar">
-        <Link to="/">返回预览首页</Link>
+          <Link to="/">返回首页</Link>
         <div>
           {result && <Link to={`/channel/accounts/${encodeURIComponent(result.plan.channel_account_key)}`}>返回该账号任务</Link>}
-          <a className="plan-legacy-link" href={legacyHref}>返回旧版同计划页面</a>
           <button type="button" onClick={() => void query.refetch()} disabled={query.isFetching}>
             {query.isFetching ? "正在刷新…" : "手动刷新状态"}
           </button>
         </div>
       </div>
       {query.isPending && <section className="card" role="status">正在读取计划结果…</section>}
-      {query.isError && !result && <section className="card"><h1>计划结果暂时无法读取</h1><p role="alert">{queryMessage}</p><p>此页面只读，不会自动重试；可手动刷新或返回旧版计划页处理。</p></section>}
+      {query.isError && !result && <section className="card"><h1>计划结果暂时无法读取</h1><p role="alert">{queryMessage}</p><p>此页面只读，不会自动重试；可手动刷新状态。</p></section>}
       {query.isError && result && <section className="plan-stale-notice" role="alert">
         状态暂未更新。以下是最近一次成功读取的历史结果；查询失败后已停止自动轮询，请手动刷新核对。
         <span>最近成功读取：{formatTime(new Date(query.dataUpdatedAt).toISOString())}</span>
       </section>}
-      {result && <><ResultContent result={result} />{result.plan.channel === "paris" && <ChannelRecoverySection planId={result.plan.plan_id} accountKey={result.plan.channel_account_key} productKey={result.plan.product_key} disabled={query.isError || query.isFetching} />}<CloneBlockedPlan key={`${actorFromMeta()}:${planId}`} plan={result.plan} disabled={query.isError || query.isFetching} /></>}
+      {result && <><ResultContent result={result} /><PublishRecoverySection planId={result.plan.plan_id} initialPlan={result} /><CloneBlockedPlan key={`${actorFromMeta()}:${planId}`} plan={result.plan} disabled={query.isError || query.isFetching} /></>}
       {query.isFetching && result && <p className="plan-refreshing" role="status">正在只读更新计划状态…</p>}
-      <p className="plan-footer-note">本页可将价格阻断计划克隆为新草稿，不会发布或重试原计划。其他失败任务请使用旧版同计划页面处理。</p>
+      <p className="plan-footer-note">本页可将价格阻断计划克隆为新草稿，不会发布或重试原计划。其他失败任务请在 React 渠道工作区继续处理。</p>
     </main>
   );
 }

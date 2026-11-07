@@ -2,19 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { usePublishDraft } from "./usePublishDraft";
-import { PublishTargetSection } from "../publish-target/PublishTargetSection";
-import { PublishPricingSection, validatePricingSnapshot } from "../publish-pricing/PublishPricingSection";
+import { PublishTargetSection, type SelectionCache } from "../publish-target/PublishTargetSection";
+import { PublishPricingSection, pricingFieldErrors } from "../publish-pricing/PublishPricingSection";
 import { PublishCopySection } from "../publish-copy/PublishCopySection";
 import { PublishCategorySection } from "../publish-category/PublishCategorySection";
 import { PublishAiSection } from "../publish-ai/PublishAiSection";
 import { PublishAttributesSection } from "../publish-attributes/PublishAttributesSection";
-import { PublishSizeGuidanceSection } from "../publish-size-guidance/PublishSizeGuidanceSection";
 import { PublishSubmitSection } from "../publish-submit/PublishSubmitSection";
+import { PublishSizeConfigurationSection } from "./PublishSizeConfigurationSection";
+import type { PublishPlan } from "../publish-submit/submitSchema";
 import type { PublishDraftSnapshot } from "./draftSchema";
 import { loadProductWorkspace, loadPublishAccounts, skuLabelText, skuOptionsOf, type ProductWorkspace, type PublishAccount, type SkuOption } from "./publishTarget";
 
 const stepLabels = ["发布目标", "发布内容", "售价与库存", "检查并继续"];
 type SearchTarget = { draftId: string; productKey: string; accountKey: string; createKey: string };
+type CostingPlanState = { draftId: string; planId: string; state: "idle" | "loading" | "ready" | "error"; plan: PublishPlan | null };
+type CostingMemberRequest = { draftId: string; key: string; requestId: number };
 
 function readSearch(search: string): SearchTarget {
   const params = new URLSearchParams(search);
@@ -80,7 +83,6 @@ export function PublishDraftPage() {
   const [displayedStep, setDisplayedStep] = useState<number | null>(null);
   const [attributeFocusIds, setAttributeFocusIds] = useState<string[] | undefined>();
   const attributesPanelRef = useRef<HTMLDivElement>(null);
-  const [legacyLeaving, setLegacyLeaving] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [copyBusy, setCopyBusy] = useState(false);
   const [submitBusy, setSubmitBusy] = useState(false);
@@ -88,6 +90,11 @@ export function PublishDraftPage() {
   const [pricingStepError, setPricingStepError] = useState("");
   const [targetValidation, setTargetValidation] = useState<{ key: string; status: "checking" | "current" | "stale" | "error" }>({ key: "", status: "checking" });
   const [attributeValidation, setAttributeValidation] = useState<{ key: string; status: "checking" | "ready" | "error" | "unknown" }>({ key: "", status: "checking" });
+  const [costingPlanState, setCostingPlanState] = useState<CostingPlanState | null>(null);
+  const [requestedCostingMember, setRequestedCostingMember] = useState<CostingMemberRequest | null>(null);
+  const [costingGuideMemberKey, setCostingGuideMemberKey] = useState("");
+  const costingRequestId = useRef(0);
+  const selectionCache = useRef<SelectionCache>(new Map());
   const handleTargetValidation = useCallback((status: "checking" | "current" | "stale" | "error", key: string) => {
     setTargetValidation((current) => current.key === key && current.status === status ? current : { key, status });
   }, []);
@@ -155,20 +162,27 @@ export function PublishDraftPage() {
   const metaCanWrite = ["admin", "publisher", "editor"].includes(role.toLowerCase());
   const canEdit = hook.draft ? hook.canEdit && metaCanWrite : metaCanWrite;
   const readOnly = !canEdit || ownerReadOnly || linked;
-  const currentStep = linked ? (displayedStep === 2 ? 2 : 4) : displayedStep ?? Math.max(1, Math.min(4, Number.isInteger(snapshot?.step) ? Number(snapshot?.step) : 1));
+  const currentStep = linked ? (displayedStep === 3 ? 3 : 4) : displayedStep ?? Math.max(1, Math.min(4, Number.isInteger(snapshot?.step) ? Number(snapshot?.step) : 1));
+  const activeCostingPlanState = costingPlanState?.draftId === draftId && costingPlanState.planId === planId ? costingPlanState : null;
+  const costingPlan = activeCostingPlanState?.state === "ready" ? activeCostingPlanState.plan : null;
+  const costingState = !linked ? "unsaved" : activeCostingPlanState?.state === "error" ? "error"
+    : costingPlan ? "ready" : "loading";
+  const activeCostingRequest = requestedCostingMember?.draftId === draftId
+    ? { key: requestedCostingMember.key, requestId: requestedCostingMember.requestId } : null;
   const accountsEnabled = accounts.filter((account) => account.status === "enabled");
   const accountInfo = accounts.find((account) => account.channel_account_key === (snapshot?.accountKey || selectedAccount));
   const targetValidationKey = snapshot && accountInfo
     ? JSON.stringify([accountInfo.channel, token(snapshot.accountKey), token(snapshot.productKey), token(snapshot.revisionId),
       token(snapshot.packagingId), snapshot.packagingVersion ?? null,
-      selected.map((member) => token(member.internal_sku)).filter(Boolean).sort()]) : "";
-  const categoryId = token((snapshot?.category as Record<string, unknown> | undefined)?.category_id);
+      selected.map((member) => [token(member.internal_sku), token(member.sale_identity)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))]) : "";
+  const categoryId = token(isRecord(snapshot?.category) ? snapshot.category.category_id : "");
   const orderedEntries = (value: unknown) => isRecord(value)
     ? Object.entries(value).sort(([left], [right]) => left.localeCompare(right)) : [];
   const attributeValidationKey = snapshot && accountInfo
     ? JSON.stringify([accountInfo.channel.toLowerCase(), token(snapshot.accountKey), token(snapshot.productKey), token(snapshot.revisionId), categoryId,
       Array.isArray(snapshot.variationDims) ? [...snapshot.variationDims].sort() : [],
-      selected.map((member) => [token(member.internal_sku), token(member.sale_identity), token(member.variant_key), token(member.variant_id)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+      selected.map((member) => [token(member.internal_sku), token(member.sale_identity), token(member.variant_key), token(member.variant_id)])
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
       orderedEntries(snapshot.categoryAttributes),
       orderedEntries(snapshot.variationAttributes).map(([member, values]) => [member, orderedEntries(values)]),
     ]) : "";
@@ -179,7 +193,7 @@ export function PublishDraftPage() {
   const targetLoading = !target.draftId && Boolean(target.productKey) && !workspace && !targetError;
   const accountTargetError = !target.draftId && accountsReady && Boolean(target.accountKey)
     && !accountsEnabled.some((account) => account.channel_account_key === target.accountKey)
-    ? "指定的渠道账号不存在或未启用。请返回旧版计划页核对。"
+    ? "指定的渠道账号不存在或未启用。请返回商品渠道入口核对。"
     : "";
   const error = targetError || accountTargetError || accountLoadError || hook.error || "";
 
@@ -188,9 +202,8 @@ export function PublishDraftPage() {
     const panel = attributesPanelRef.current;
     if (!panel) return;
     const candidates = [...panel.querySelectorAll<HTMLElement>("[data-publish-attribute]")];
-    const matches = attributeFocusIds?.length ? candidates.filter((node) => attributeFocusIds.includes(node.dataset.publishAttribute ?? "")) : [];
-    const focusTarget = matches[0];
-    (focusTarget ?? panel).focus();
+    const matches = attributeFocusIds.length ? candidates.filter((node) => attributeFocusIds.includes(node.dataset.publishAttribute ?? "")) : [];
+    (matches[0] ?? panel).focus();
   }, [attributeFocusIds, currentStep, displayedStep]);
 
   useEffect(() => {
@@ -231,18 +244,33 @@ export function PublishDraftPage() {
   const handleSubmitLinked = (linkedPlanId: string) => {
     if (!draftId || !linkedPlanId) return;
     setDisplayedStep(4);
+    setCostingGuideMemberKey("");
     void hook.loadDraft(draftId);
   };
 
+  const handlePlanState = useCallback((observedPlanId: string, state: CostingPlanState["state"], plan: PublishPlan | null) => {
+    setCostingPlanState({ draftId: draftId || "", planId: observedPlanId, state, plan });
+  }, [draftId]);
+
+  const requestCostingForMember = (memberKey: string) => {
+    if (!memberKey) return;
+    const requestId = ++costingRequestId.current;
+    setRequestedCostingMember({ draftId: draftId || "", key: memberKey, requestId });
+    if (linked) setCostingGuideMemberKey("");
+    else setCostingGuideMemberKey(memberKey);
+    setDisplayedStep(4);
+  };
+
   const moveStep = async (step: number) => {
+    if (linked) {
+      if (step === 3 || step === 4) setDisplayedStep(step);
+      return;
+    }
     if (readOnly || staleTarget || (staleAttributes && !(currentStep === 1 && step === 2)) || hook.saving || submitBusy || !snapshot || !draftId) return;
-    if (step === 4) {
-      const errors = validatePricingSnapshot(snapshot);
-      if (errors.length) {
-        setPricingStepError("请先修正售价与库存中的正整数错误。");
-        setDisplayedStep(3);
-        return;
-      }
+    if (step === 4 && Object.keys(pricingFieldErrors(snapshot)).length > 0) {
+      setPricingStepError("请先修正售价与库存中的正整数错误。");
+      setDisplayedStep(3);
+      return;
     }
     setPricingStepError("");
     setDisplayedStep(currentStep);
@@ -275,26 +303,6 @@ export function PublishDraftPage() {
     await persist();
   };
 
-  const leaveToLegacy = async () => {
-    if (legacyLeaving || submitBusy || hook.pendingOperation || ((staleTarget || staleAttributes) && !linked) || (!draftId && !workspace)) return;
-    setLegacyLeaving(true);
-    let savedDraft = hook.draft;
-    if (hook.hasUnsavedChanges || !draftId) {
-      savedDraft = await persist() || null;
-      if (!savedDraft) { setLegacyLeaving(false); return; }
-    }
-    const id = savedDraft?.draft_id || draftId;
-    const linkedPlanId = savedDraft?.plan_id || planId;
-    const url = new URL(id && linked && linkedPlanId
-      ? `/channel/plans/${encodeURIComponent(linkedPlanId)}`
-      : "/channel/plans/new", window.location.origin);
-    if (id) url.searchParams.set("draft_id", id);
-    else if (target.createKey) url.searchParams.set("draft_key", target.createKey);
-    if (snapshot?.productKey) url.searchParams.set("product_key", token(snapshot.productKey));
-    if (snapshot?.accountKey) url.searchParams.set("channel_account_key", token(snapshot.accountKey));
-    window.location.assign(`${url.pathname}${url.search}`);
-  };
-
   const returnHome = (event: MouseEvent<HTMLAnchorElement>) => {
     if (submitBusy) { event.preventDefault(); return; }
     if (!hook.hasUnsavedChanges) return;
@@ -305,7 +313,7 @@ export function PublishDraftPage() {
   return (
     <main className="shell main publish-draft-page" id="main" tabIndex={-1}>
       <div className="draft-toolbar">
-        <Link to="/" onClick={returnHome}>返回预览首页</Link>
+        <Link to="/" onClick={returnHome}>返回首页</Link>
         <span className="badge badge-neutral">当前角色：{role} · 写入能力以服务端判定为准</span>
       </div>
       <header className="draft-page-head">
@@ -315,9 +323,18 @@ export function PublishDraftPage() {
       </header>
 
       {hook.loading && <section className="card" role="status">正在读取草稿与身份…</section>}
-      {!accountsReady && !accountLoadError && <section className="card" role="status">正在读取渠道账号…</section>}
-      {targetLoading && <section className="card" role="status">正在读取商品工作区…</section>}
+      {targetLoading && <section className="card" role="status">正在读取账号与商品工作区…</section>}
       {error && <section className="draft-alert draft-alert-error" role="alert"><strong>{hook.draft ? "草稿操作未完成" : "无法继续编辑"}</strong><span>{error}</span><p>请核对草稿身份和服务端状态；结果不确定时使用上方只读核对或显式恢复操作。</p></section>}
+      {(staleTarget || staleAttributes) && <section className="draft-alert draft-alert-warning" role="alert">
+        <strong>{targetStatus === "error" || attributeStatus === "error" ? "资料核验失败，已暂停继续" : targetStatus === "checking" || attributeStatus === "checking" ? "正在核验发布资料" : "商品或发布属性资料已变化"}</strong>
+        <span>{targetStatus === "error" || attributeStatus === "error"
+          ? "当前资料读取失败。请重试读取；不能确认全部目标和属性前不会保存并继续或提交。"
+          : targetStatus === "checking" || attributeStatus === "checking"
+            ? "正在核对商品 Revision、包装、活动 SKU 与当前渠道属性 schema；如草稿尚无类目，可进入属性步骤选择类目。"
+            : "请回到目标和属性步骤处理差异；售价、数量和主图需重新确认，手工文案及有效属性会保留。"}</span>
+        {targetStatus !== "current" && <button type="button" onClick={() => setDisplayedStep(1)}>前往目标复核</button>}
+        {staleAttributes && <button type="button" onClick={() => setDisplayedStep(2)}>前往属性复核</button>}
+      </section>}
       {hook.pendingOperation?.status === "ambiguous" && <section className="draft-alert draft-alert-warning" role="alert">
         <strong>草稿写入结果待核对</strong><span>{hook.pendingOperation.message}</span>
         <div className="draft-action-row">
@@ -333,25 +350,20 @@ export function PublishDraftPage() {
         {ownerReadOnly && <strong>其他用户创建 · 只读</strong>}
         {linked && <strong>已关联计划 · 只读</strong>}
       </section>}
-      {(staleTarget || staleAttributes) && <section className="draft-alert draft-alert-warning" role="alert">
-        <strong>{targetStatus === "error" || attributeStatus === "error" ? "资料核验失败，已暂停继续" : targetStatus === "checking" || attributeStatus === "checking" ? "正在核验发布资料" : "商品或发布属性资料已变化"}</strong>
-        <span>{targetStatus === "error" || attributeStatus === "error" ? "当前资料读取失败。请重试读取；不能确认全部目标和属性前不会保存并继续、提交或转入旧版编辑。" : targetStatus === "checking" || attributeStatus === "checking" ? "正在核对商品 Revision、包装、活动 SKU 与当前渠道属性 schema；如草稿尚无类目，可进入属性步骤选择类目。" : "请回到目标和属性步骤处理差异；售价、数量、主图需重新确认，手工文案及有效属性会保留。"}</span>
-        {targetStatus !== "current" && <button type="button" onClick={() => setDisplayedStep(1)}>前往目标复核</button>}
-        {staleAttributes && <button type="button" onClick={() => setDisplayedStep(2)}>前往属性复核</button>}
-      </section>}
-      {!target.draftId && !target.productKey && <section className="draft-alert draft-alert-warning" role="alert"><strong>新建草稿需要指定商品</strong><span>请从商品详情或旧版计划页选择商品后进入此页面。未指定商品时不会建立草稿。</span></section>}
+      {!target.draftId && !target.productKey && <section className="draft-alert draft-alert-warning" role="alert"><strong>新建草稿需要指定商品</strong><span>请从商品资料页选择商品后进入此页面。未指定商品时不会建立草稿。</span></section>}
       {(linked || ownerReadOnly) && <section className="draft-alert draft-alert-warning" role="status">
         <strong>{linked ? "草稿已关联到计划" : "此草稿由其他用户创建"}</strong>
         <span>{linked ? "草稿内容保持只读；可在下方准备图片、确认提交或查看发布进度。" : "你可以查看保存的快照，写入仍由服务端权限控制。"}</span>
-        <div><button type="button" disabled={legacyLeaving || submitBusy || (staleTarget && !linked) || !draftId} onClick={() => void leaveToLegacy()}>{linked ? "打开旧版关联计划" : "在旧版计划页查看"}</button></div>
       </section>}
 
       {!targetError && (!hook.error || Boolean(hook.draft)) && !hook.loading && snapshot && (target.draftId ? Boolean(hook.draft) : Boolean(workspace)) && <>
         <nav className="draft-stepper" aria-label="草稿编辑步骤">
           {stepLabels.map((label, index) => {
             const step = index + 1;
+            const stepDisabled = linked ? (step < 3 || step > 4 || submitBusy)
+              : readOnly || staleTarget || staleAttributes || aiBusy || copyBusy || submitBusy || hook.saving || !draftId;
             return <button type="button" key={step} className={currentStep === step ? "draft-step draft-step-active" : "draft-step"}
-              aria-current={currentStep === step ? "step" : undefined} disabled={readOnly || staleTarget || staleAttributes || aiBusy || copyBusy || submitBusy || hook.saving || !draftId}
+              aria-current={currentStep === step ? "step" : undefined} disabled={stepDisabled}
               onClick={() => void moveStep(step)}><span>{step}</span>{label}</button>;
           })}
         </nav>
@@ -368,41 +380,57 @@ export function PublishDraftPage() {
           <ul className="draft-sku-list">{workspace && skuOptionsOf(workspace).map((option) => <li key={option.internal_sku}><strong>{skuLabelText(option)}</strong><span>{option.internal_sku}</span></li>)}</ul>
         </section>}
 
-        {draftId && accountInfo && <div hidden={currentStep !== 1}><PublishTargetSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} validationKey={targetValidationKey} onStalenessChange={handleTargetValidation} /></div>}
+        {draftId && accountInfo && <div hidden={currentStep !== 1}>
+          <PublishTargetSection snapshot={snapshot} channel={accountInfo.channel} draftId={draftId} selectionCache={selectionCache.current}
+            validationKey={targetValidationKey} onStalenessChange={handleTargetValidation}
+            disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />
+          <PublishSizeConfigurationSection key={`${snapshot.accountKey}:${snapshot.productKey}`} snapshot={snapshot}
+            disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />
+        </div>}
 
-        {draftId && accountInfo && <div ref={attributesPanelRef} tabIndex={-1} aria-label="渠道商品属性" hidden={currentStep !== 2}><PublishAttributesSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} validationKey={attributeValidationKey} onValidationChange={handleAttributeValidation} /></div>}
+        {draftId && accountInfo && <div ref={attributesPanelRef} tabIndex={-1} aria-label="渠道商品属性" hidden={currentStep !== 2}>
+          <PublishAttributesSection snapshot={snapshot} channel={accountInfo.channel}
+            disabled={readOnly || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot}
+            validationKey={attributeValidationKey} onValidationChange={handleAttributeValidation} />
+        </div>}
+
         {currentStep === 2 && <section className="card draft-panel" aria-labelledby="draft-content-title">
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 2 步 / 4</p><h2 id="draft-content-title">类目、属性与文案</h2></div></div>
           <p className="plan-muted">核对渠道属性与文案。修改保存在当前草稿，尚未提交渠道。</p>
-          {token(snapshot.productKey) && <p>
-            <Link to={`/products/${encodeURIComponent(token(snapshot.productKey))}/styles#size-configuration-title`} target="_blank" rel="noopener noreferrer">配置商品尺码</Link>
-            <span className="plan-muted">（新标签页）维护商品内部尺码，区别于渠道 Talla 属性；配置后请返回核对商品版本与 SKU。</span>
-          </p>}
           {accountInfo && <PublishCategorySection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} />}
-          {accountInfo && <PublishSizeGuidanceSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} />}
           {accountInfo && <PublishAiSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} onBusyChange={setAiBusy} />}
           {accountInfo ? <PublishCopySection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} onBusyChange={setCopyBusy} /> : <p role="status">正在读取文案所需的渠道信息…</p>}
         </section>}
 
-        {currentStep === 3 && accountInfo && <>{pricingStepError && validatePricingSnapshot(snapshot).length > 0 && <p role="alert">{pricingStepError}</p>}<PublishPricingSection snapshot={snapshot} channel={accountInfo.channel} disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} /></>}
+        {currentStep === 3 && accountInfo && <>{pricingStepError && Object.keys(pricingFieldErrors(snapshot)).length > 0 && <p role="alert">{pricingStepError}</p>}<PublishPricingSection snapshot={snapshot} channel={accountInfo.channel}
+          costingState={costingState} onCostingRequest={requestCostingForMember} serverPlan={linked ? costingPlan : null}
+          disabled={readOnly || aiBusy || copyBusy || hook.saving || Boolean(hook.pendingOperation)} onChange={hook.setSnapshot} /> </>}
 
-        {currentStep === 4 && <section className="card draft-panel" aria-labelledby="draft-review-title">
+        {(currentStep === 4 || linked) && <section className="card draft-panel" aria-labelledby="draft-review-title" hidden={currentStep !== 4}>
           <div className="draft-panel-heading"><div><p className="plan-eyebrow">第 4 步 / 4</p><h2 id="draft-review-title">草稿摘要与后续处理</h2></div></div>
+          {costingGuideMemberKey && !linked && <section className="draft-alert draft-alert-warning" role="status">
+            <strong>核算需要已保存并关联的发布计划</strong>
+            <span>已选中 {costingGuideMemberKey.replace(/^(sku|sale):/, "")}。请先明确保存计划并关联草稿；保存成功后，成本核算会按服务端计划中的对应成员打开。当前不会发送成本请求。</span>
+          </section>}
           <dl className="plan-meta-grid"><div><dt>标题</dt><dd>{token(snapshot.title) || "尚未填写"}</dd></div><div><dt>已选 SKU / 销售项</dt><dd>{selected.length}</dd></div><div><dt>来源 Revision</dt><dd>{token(snapshot.revisionId) || "未记录"}</dd></div><div><dt>渠道账号</dt><dd>{token(snapshot.accountKey) || selectedAccount || "未选择"}</dd></div></dl>
           {draftId && accountInfo && snapshot && <PublishSubmitSection snapshot={snapshot} draftId={draftId}
             draftVersion={hook.draft?.version ?? snapshot.version ?? 0} role={role} channel={accountInfo.channel}
             {...(planId ? { planId } : {})} onChange={hook.setSnapshot} onPersist={persistSubmitIntent}
-            onEditAttributes={(ids) => { if (submitBusy || hook.saving || hook.pendingOperation) return; setAttributeFocusIds(ids ?? []); setDisplayedStep(2); }} onLinked={handleSubmitLinked} onBusyChange={setSubmitBusy}
+            onEditAttributes={(ids) => {
+              if (submitBusy || hook.saving || hook.pendingOperation) return;
+              setAttributeFocusIds(ids ?? []);
+              setDisplayedStep(2);
+            }} onLinked={handleSubmitLinked} onBusyChange={setSubmitBusy} onPlanState={handlePlanState}
+            requestedCostingMember={activeCostingRequest}
             disabled={ownerReadOnly || (!linked && !canEdit) || staleTarget || staleAttributes || Boolean(hook.pendingOperation)} />}
           {linked && planId && <p className="draft-next-step"><Link to={`/channel/plans/${encodeURIComponent(planId)}`} onClick={(event) => { if (submitBusy) event.preventDefault(); }}>打开只读发布进度与结果</Link></p>}
-          {!linked && !ownerReadOnly && <section className="draft-next-step"><h3>旧版计划页</h3><p>如需使用旧版完整编辑与提交流程，可继续在旧版计划页办理图片准备、校验和确认。</p><button type="button" disabled={legacyLeaving || submitBusy || staleTarget || staleAttributes || (!draftId && !workspace) || Boolean(hook.pendingOperation)} onClick={() => void leaveToLegacy()}>{legacyLeaving ? "正在保存并打开旧版…" : "保存并在旧版计划页继续处理"}</button></section>}
         </section>}
 
         <div className="draft-footer-actions">
           <span role="status" aria-live="polite">{hook.saving ? "正在保存草稿…" : hook.hasUnsavedChanges ? "有未保存更改" : draftId ? "草稿已保存" : "尚未创建草稿"}</span>
-          <div>{linked && currentStep === 2 && <button type="button" onClick={() => setDisplayedStep(4)}>返回发布校验</button>}{!linked && currentStep > 1 && <button type="button" disabled={readOnly || staleTarget || staleAttributes || aiBusy || copyBusy || submitBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
+          <div>{currentStep > 1 && <button type="button" disabled={readOnly || staleTarget || staleAttributes || aiBusy || copyBusy || submitBusy || hook.saving} onClick={() => void moveStep(currentStep - 1)}>上一步</button>}
             {!draftId && currentStep === 1 && <button className="button-primary" type="button" disabled={!metaCanWrite || hook.saving || Boolean(hook.pendingOperation) || !accountsReady || !accountInfo || !workspace?.revision_id} onClick={() => void createAndContinue()}>{hook.saving ? "正在创建…" : "创建草稿并开始编辑"}</button>}
-            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || staleTarget || staleAttributes || aiBusy || copyBusy || submitBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
+            {draftId && currentStep < 4 && <button className="button-primary" type="button" disabled={readOnly || staleTarget || (staleAttributes && !(currentStep === 1)) || aiBusy || copyBusy || submitBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void moveStep(currentStep + 1)}>{hook.saving ? "正在保存…" : "保存并继续"}</button>}
             {draftId && currentStep === 4 && !linked && <button className="button-primary" type="button" disabled={readOnly || staleTarget || staleAttributes || aiBusy || copyBusy || submitBusy || hook.saving || Boolean(hook.pendingOperation)} onClick={() => void persist()}>{hook.saving ? "正在保存…" : "保存草稿"}</button>}
           </div>
         </div>

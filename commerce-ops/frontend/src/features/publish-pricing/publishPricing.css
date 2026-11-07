@@ -21,6 +21,8 @@
 .publish-pricing-table tbody th { min-width: 9rem; font-weight: 600; }
 .publish-pricing-table tbody th small { display: block; margin-top: .25rem; color: var(--muted, #66685f); font-weight: 400; overflow-wrap: anywhere; }
 .publish-pricing-cell-label { display: grid; gap: .3rem; min-width: 7rem; color: var(--muted, #66685f); font-size: .8rem; }
+.publish-pricing-costing { display: grid; justify-items: start; gap: .25rem; margin-top: .35rem; }
+.publish-pricing-costing small { color: var(--muted, #66685f); max-width: 18rem; }
 .publish-pricing-alert { color: var(--danger, #a13e2c); font-size: .85rem; }
 .publish-pricing-paris h4, .publish-pricing-overrides h5 { margin: 0; }
 .publish-pricing-sites { display: flex; flex-wrap: wrap; gap: .6rem 1.4rem; padding: 0; margin: 0; list-style: none; }
