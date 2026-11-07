@@ -24,7 +24,17 @@ def react_preview(request: Request, path: str = "") -> HTMLResponse:
     response = templates.TemplateResponse(
         request,
         "react_preview.html",
-        {**page_context(request), "assets": assets},
+        {**page_context(request), "assets": assets,
+         "app_base": "/" if getattr(request.app.state, "ui_release_type", "legacy") == "react" else "/preview/react",
+         "page_title": "Commerce Ops" if getattr(request.app.state, "ui_release_type", "legacy") == "react" else "React 预览",
+         "page_capabilities": {
+             "catalog": bool(getattr(request.app.state, "catalog_pages_enabled", False)),
+             "intake": bool(getattr(request.app.state, "intake_pages_enabled", False)),
+             "channel": bool(getattr(request.app.state, "channel_pages_enabled", False)),
+             "sales": bool(getattr(request.app.state, "sales_pages_enabled", False)),
+             "promotions": bool(getattr(request.app.state, "promotions_pages_enabled", False)),
+             "ads": bool(getattr(request.app.state, "ads_pages_enabled", False)),
+         }},
         status_code=status_code,
     )
     response.headers["Cache-Control"] = "no-store"

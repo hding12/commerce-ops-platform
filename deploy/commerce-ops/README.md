@@ -75,7 +75,7 @@ chmod 0640 /etc/commerce-ops-platform/secrets/credentials/*.json` 校正（此�
 ## 3. 首次部署 runbook（防鸡生蛋）
 
 0. 构建 release（见 §9）：在干净 Git 基线执行
-   `deploy/commerce-ops/build-release.sh <绝对输出目录>`，产出可整体复制到
+   `deploy/commerce-ops/build-release.sh [--ui react|legacy] <绝对输出目录>`，产出可整体复制到
    `/opt/commerce-ops` 后仍可运行的 release（位置无关 wrapper + venv python +
    share/deploy + 最小 .git/HEAD + commerce-ops/uv.lock）。
 
@@ -153,7 +153,7 @@ CommandRunner 不在此执行）与 S7-01ag 可迁移 release 构建/部署前�
 ### 9.1 build-release.sh（唯一 release 构建器）
 
 ```
-build-release.sh <绝对输出目录>
+build-release.sh [--ui react|legacy] <绝对输出目录>
 ```
 
 Linux 生产构建使用系统 Python，并禁用构建缓存，避免服务用户无法访问构建用户家目录中的解释器，或本地路径依赖复用旧 wheel：
@@ -161,6 +161,16 @@ Linux 生产构建使用系统 Python，并禁用构建缓存，避免服务用�
 ```sh
 UV_PYTHON_PREFERENCE=only-system UV_NO_CACHE=1 deploy/commerce-ops/build-release.sh /tmp/<唯一产物目录>
 ```
+
+UI 类型在构建时固定，默认 `legacy`。React 与 legacy release 是独立完整包；回退时重新部署旧包，不回滚业务数据库。React 包清单 `ui-release.json` 记录 `source_commit`、固定 Python marker 与 React manifest 的 SHA-256。部署前从 release 根校验：
+
+```sh
+python3 /opt/commerce-ops/share/deploy/verify-ui-release.py /opt/commerce-ops --expected-ui react
+```
+
+该清单用于部署时识别和校验 UI 包，不改变 `enable-writes` 的 RuntimeBindingProbe 绑定合同。
+
+两份包必须使用不同的部署 `--release-id`，例如 `<提交短号>-react` 与 `<提交短号>-legacy`。`deploy update` 的无变化判断包含源码/依赖基线，但不包含 UI 类型；切换同一提交的两份包时不能省略此参数。回退前先对保留的完整包运行上述校验（`--expected-ui legacy`），再经原有 Admin 部署入口执行 `deploy update --release-dir <legacy包绝对路径> --release-id <提交短号>-legacy`；先使用同参数加 `--dry-run` 检查。完成后核验已安装包类型、服务健康和写入门禁，按既有验收报告及 `system enable-writes` 流程恢复可写。此操作只替换应用发布，不执行业务数据 restore。
 
 部署前检查 `venv/bin/python` 最终指向系统 Python 3.12，并以服务用户执行产物的 `commerce-ops --version`。核对本轮变更的已安装源码/静态资源与 Git 源文件校验和；仅 `.git/HEAD` 一致不足以证明打包正确。同一提交重新构建时使用新的 release ID，避免部署指纹判定为无变化。重启后等待 HTTP 就绪再验收，systemd active 不等于已经监听端口。这是操作规程，构建脚本尚未自动强制上述环境变量。
 

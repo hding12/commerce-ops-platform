@@ -27,7 +27,7 @@
 #     （生产数据/写门禁不受影响）。
 #
 # 用法：
-#   build-release.sh <绝对输出目录>
+#   build-release.sh [--ui react|legacy] <绝对输出目录>
 #
 # 退出码（与部署 CLI 约定一致）：0 成功；1 前置/构建/冒烟失败；2 用法错误；
 # 3 目标目录配置错误。
@@ -44,6 +44,7 @@ readonly WRAPPER_REL="venv/bin/commerce-ops"
 readonly VENV_PYTHON_VERSION="3.12"  # pyproject requires-python >=3.12,<3.13
 
 OUT_DIR=""
+UI_TYPE="legacy"
 STAGING=""
 SMOKE_TMP=""
 BUILD_SOURCE=""
@@ -52,7 +53,7 @@ UV_PROJECT_ROOT=""
 
 usage() {
   cat <<EOF
-用法：$PROG <绝对输出目录>
+用法：$PROG [--ui react|legacy] <绝对输出目录>
 
 从当前仓库的干净 Git 基线构建可迁移 release（S7-01ag）：
 
@@ -101,29 +102,22 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 # 参数解析（用法错误退出 2）
 # ---------------------------------------------------------------------------
-case "${1:-}" in
-  "")
-    printf '用法错误：缺少输出目录参数（必须是绝对路径）\n' >&2
-    exit 2
-    ;;
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  -*)
-    printf '用法错误：未知选项 %s\n' "$1" >&2
-    exit 2
-    ;;
-  /*)
-    OUT_DIR="$1"
-    ;;
-  *)
-    printf '用法错误：输出目录必须是绝对路径（拒绝相对路径 %s）\n' "$1" >&2
-    exit 2
-    ;;
-esac
-if [[ $# -gt 1 ]]; then
-  printf '用法错误：只接受一个绝对输出目录参数\n' >&2
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --ui)
+      [[ $# -ge 2 ]] || { printf '用法错误：--ui 需要 react 或 legacy\n' >&2; exit 2; }
+      case "$2" in react|legacy) UI_TYPE="$2" ;; *) printf '用法错误：未知 UI 类型 %s\n' "$2" >&2; exit 2 ;; esac
+      shift 2 ;;
+    /*)
+      [[ -z "$OUT_DIR" ]] || { printf '用法错误：只能指定一个输出目录\n' >&2; exit 2; }
+      OUT_DIR="$1"
+      shift ;;
+    *) printf '用法错误：未知参数或输出目录不是绝对路径：%s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+if [[ -z "$OUT_DIR" ]]; then
+  printf '用法错误：缺少输出目录参数（必须是绝对路径）\n' >&2
   exit 2
 fi
 
@@ -156,7 +150,7 @@ fi
 # React 前端仅在锁文件属于干净 Git 基线时启用。Node/npm 只作为构建时工具，
 # 任何安装依赖和编译都发生在归档副本，不写入当前源码工作树。
 FRONTEND_ENABLED=0
-if git -C "$REPO_ROOT" ls-files --error-unmatch "$COMMERCE_OPS_DIR/frontend/package-lock.json" >/dev/null 2>&1; then
+if [[ "$UI_TYPE" = "react" ]] && git -C "$REPO_ROOT" ls-files --error-unmatch "$COMMERCE_OPS_DIR/frontend/package-lock.json" >/dev/null 2>&1; then
   FRONTEND_ENABLED=1
   if [[ ! -f "$REPO_ROOT/$COMMERCE_OPS_DIR/frontend/package.json" || \
         ! -f "$REPO_ROOT/$COMMERCE_OPS_DIR/frontend/scripts/stage-build.mjs" ]]; then
@@ -165,6 +159,9 @@ if git -C "$REPO_ROOT" ls-files --error-unmatch "$COMMERCE_OPS_DIR/frontend/pack
   if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
     die "前置失败：React release 构建需要 Node.js 与 npm（仅构建时使用）"
   fi
+fi
+if [[ "$UI_TYPE" = "react" && "$FRONTEND_ENABLED" != "1" ]]; then
+  die "前置失败：React release 需要 tracked frontend/package-lock.json"
 fi
 
 # ---------------------------------------------------------------------------
@@ -210,17 +207,15 @@ esac
 
 mkdir -p "$STAGING"
 
-# React 资产需要进入 wheel，但绝不能让 npm 改写正式源码工作树。使用 HEAD 的
-# tracked-only 归档副本保留 monorepo 相邻路径依赖布局；legacy fixture 无前端锁时
-# 仍从原仓库执行原有构建流程。
-UV_PROJECT_ROOT="$REPO_ROOT"
-if [[ "$FRONTEND_ENABLED" = "1" ]]; then
-  BUILD_SOURCE="$(mktemp -d "${TMPDIR:-/tmp}/commerce-ops-build-source.XXXXXX")" || \
-    die "构建失败：无法创建隔离源码副本"
-  if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -xf - -C "$BUILD_SOURCE"; then
-    die "构建失败：无法从 Git 基线创建隔离源码副本"
-  fi
-  UV_PROJECT_ROOT="$BUILD_SOURCE"
+# Both UI modes build only from the same tracked Git snapshot so ignored frontend
+# leftovers cannot leak into a legacy wheel. React's npm work also stays isolated.
+BUILD_SOURCE="$(mktemp -d "${TMPDIR:-/tmp}/commerce-ops-build-source.XXXXXX")" || \
+  die "构建失败：无法创建隔离源码副本"
+if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -xf - -C "$BUILD_SOURCE"; then
+  die "构建失败：无法从 Git 基线创建隔离源码副本"
+fi
+UV_PROJECT_ROOT="$BUILD_SOURCE"
+if [[ "$UI_TYPE" = "react" ]]; then
   FRONTEND_DIR="$BUILD_SOURCE/$COMMERCE_OPS_DIR/frontend"
   FRONTEND_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/commerce-ops-react-assets.XXXXXX")" || \
     die "构建失败：无法创建 React 资产临时目录"
@@ -241,6 +236,21 @@ if [[ "$FRONTEND_ENABLED" = "1" ]]; then
   mkdir -p "$FRONTEND_PACKAGE_DIR"
   cp -a "$FRONTEND_STAGE/manifest.json" "$FRONTEND_STAGE/assets" "$FRONTEND_PACKAGE_DIR/"
 fi
+
+# The immutable Python package marker is covered by the release wheel and cannot be
+# changed by runtime environment variables. Write only in the isolated build source.
+if [[ "$UI_TYPE" = "react" ]]; then
+  printf '"""Build-time UI release identity."""\n\nUI_RELEASE_TYPE = "react"\nif UI_RELEASE_TYPE not in {"react", "legacy"}:\n    raise RuntimeError("invalid UI release type")\n' \
+    > "$UV_PROJECT_ROOT/$COMMERCE_OPS_DIR/src/commerce_ops/web/ui_release.py"
+fi
+UI_MARKER_SHA="$(shasum -a 256 "$UV_PROJECT_ROOT/$COMMERCE_OPS_DIR/src/commerce_ops/web/ui_release.py" | cut -d ' ' -f 1)"
+FRONTEND_MANIFEST_SHA="none"
+if [[ "$UI_TYPE" = "react" ]]; then
+  FRONTEND_MANIFEST_SHA="$(shasum -a 256 "$UV_PROJECT_ROOT/$COMMERCE_OPS_DIR/src/commerce_ops/web/static/frontend/manifest.json" | cut -d ' ' -f 1)"
+fi
+cat > "$STAGING/ui-release.json" <<EOF
+{"ui_type":"$UI_TYPE","source_commit":"$HEAD_SHA","marker_sha256":"$UI_MARKER_SHA","frontend_manifest_sha256":"$FRONTEND_MANIFEST_SHA"}
+EOF
 
 # 1) venv（--python 3.12 == pyproject requires-python >=3.12,<3.13）
 if ! uv venv --python "$VENV_PYTHON_VERSION" "$STAGING/venv"; then
@@ -303,7 +313,7 @@ chmod 0755 "$STAGING/$WRAPPER_REL"
 
 # 4) 部署资产副本（release/share/deploy；与 REQUIRED_ASSETS 布局一致）
 mkdir -p "$STAGING/share/deploy"
-cp -a "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/README.md" "$STAGING/share/deploy/"
+cp -a "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/verify-ui-release.py" "$STAGING/share/deploy/"
 cp -a "$SCRIPT_DIR/env" "$SCRIPT_DIR/units" "$SCRIPT_DIR/caddy" "$STAGING/share/deploy/"
 
 # 5) 最小只读基线：.git/HEAD（detached 当前 commit）与 commerce-ops/uv.lock
@@ -312,6 +322,10 @@ printf '%s\n' "$HEAD_SHA" > "$STAGING/.git/HEAD"
 chmod 0444 "$STAGING/.git/HEAD"
 chmod 0755 "$STAGING/.git"
 cp -a "$REPO_ROOT/$LOCK_REL" "$STAGING/commerce-ops/uv.lock"
+
+if ! python3 "$SCRIPT_DIR/verify-ui-release.py" "$STAGING" --expected-ui "$UI_TYPE"; then
+  die "构建失败：UI release 清单校验未通过"
+fi
 chmod 0444 "$STAGING/commerce-ops/uv.lock"
 
 # ---------------------------------------------------------------------------

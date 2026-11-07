@@ -6,9 +6,10 @@
     <meta name="app-actor" content="{{ actor }}">
     <meta name="app-role" content="{{ role_value }}">
     <meta name="csrf-token" content="{{ csrf_token }}">
-    <meta name="app-base" content="/preview/react">
+    <meta name="app-base" content="{{ app_base }}">
+    {% for capability, enabled in page_capabilities.items() %}<meta name="app-{{ capability }}-enabled" content="{{ '1' if enabled else '0' }}">{% endfor %}
     <meta name="app-build" content="{{ assets.build_id }}">
-    <title>React 预览</title>
+    <title>{{ page_title }}</title>
     {% for style in assets.styles %}<link rel="stylesheet" href="/static/frontend/{{ style }}">{% endfor %}
     {% for preload in assets.preloads %}<link rel="modulepreload" href="/static/frontend/{{ preload }}">{% endfor %}
   </head>
@@ -17,7 +18,7 @@
       <div id="root"></div>
       <script type="module" src="/static/frontend/{{ assets.entry }}"></script>
     {% else %}
-      <main><h1>React 预览暂不可用</h1><p>前端构建资源尚未安装，请稍后再试。</p></main>
+      <main><h1>{{ '界面资源暂不可用' if app_base == '/' else 'React 预览暂不可用' }}</h1><p>前端构建资源尚未安装，请稍后再试。</p></main>
     {% endif %}
   </body>
 </html>

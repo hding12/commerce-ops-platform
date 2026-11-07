@@ -25,6 +25,7 @@ def export_analytics(report, *, kind, format, search="", sort="spend", ascending
     writer = csv.DictWriter(stream, fieldnames=fields)
     writer.writeheader()
     for row in rows:
-        flat = {**metadata, **row, **row.get("metrics", {})}
+        metrics = row.get("metrics")
+        flat = {**metadata, **row, **(metrics if isinstance(metrics, dict) else {})}
         writer.writerow({k: _csv_cell(flat.get(k)) for k in fields})
     return "\ufeff" + stream.getvalue()

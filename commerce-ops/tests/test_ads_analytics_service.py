@@ -698,3 +698,35 @@ def test_schedule_only_recent_seven_days_every_twelve_hours(tmp_path):
     assert len(queued) == 1
     assert queued[0]["date_from"] == "2026-10-11"
     assert queued[0]["date_to"] == "2026-10-17"
+
+
+def test_derived_ratios_without_raw_ratio_keys_match_report_and_exports():
+    import csv
+    import io
+    import json
+    from datetime import date
+    from commerce_ops.application.ads.analytics_service import _aggregate_rows, _aggregate_daily
+    from commerce_ops.application.ads.export_service import export_analytics
+
+    day = date(2026, 10, 7)
+    def fact(key, **metrics):
+        return {"key": key, "date": day.isoformat(), "entity": {"key": key, "id": key, "level": "campaign", "name": key}, "metrics": metrics}
+    facts = [fact("c1", spend=500, revenue=2800, clicks=10, impressions=100, conversions=2),
+             fact("c2", spend=2000, revenue=10600, clicks=30, impressions=300, conversions=3)]
+    rows = _aggregate_rows(facts, day, day)
+    daily = _aggregate_daily(facts, day, day, "store")
+    current = next(row for row in daily if row["date"] == day.isoformat())
+    assert rows[0]["metrics"]["roas"] == 5.6
+    assert current["metrics"]["roas"] == 5.36
+    assert current["metrics"]["ctr"] == 10
+    assert current["metrics"]["cvr"] == 12.5
+    report = {"version": 44, "rows": rows, "daily": [current]}
+    for kind, expected in (("daily", 5.36), ("table", 5.6)):
+        exported = export_analytics(report, kind=kind, format="json", sort="roas")
+        assert json.loads(exported)["rows"][0]["metrics"]["roas"] == expected
+        exported_csv = export_analytics(report, kind=kind, format="csv", sort="roas")
+        assert float(next(csv.DictReader(io.StringIO(exported_csv.lstrip("\ufeff"))))["roas"]) == expected
+    for metrics in ({"spend": 0, "revenue": 5}, {"spend": 5}, {"revenue": 5}):
+        incomplete = [fact("c1", **metrics)]
+        assert _aggregate_rows(incomplete, day, day)[0]["metrics"]["roas"] is None
+        assert _aggregate_daily(incomplete, day, day, "store")[-1]["metrics"]["roas"] is None

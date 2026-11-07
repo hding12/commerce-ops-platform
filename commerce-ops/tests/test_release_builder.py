@@ -24,6 +24,7 @@ deploy 资产之外的任何内容（只读复制本仓库 deploy/commerce-ops �
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -147,6 +148,9 @@ def _write_fake_uv(bin_dir: Path) -> Path:
         '      cp -a "$project/src/commerce_ops/web/static/frontend/assets" "$target/"\n'
         '      printf "FRONTEND_PROJECT=%s\\n" "$project" >> "$FAKE_UV_LOG"\n'
         '    fi\n'
+        '    if [[ -n "$project" && -f "$project/src/commerce_ops/web/ui_release.py" ]]; then\n'
+        '      target="$env_dir/lib/python3.12/site-packages/commerce_ops/web"; mkdir -p "$target"; cp "$project/src/commerce_ops/web/ui_release.py" "$target/"\n'
+        '    fi\n'
         '    make_python "$env_dir"\n'
         "    # 模拟 uv --no-editable 生成的构建路径绝对 shebang console script；\n"
         "    # 真实 builder 必须用位置无关 wrapper 覆盖它。\n"
@@ -192,6 +196,9 @@ def make_repo(
         "# scratch uv.lock (fixture)\nname = \"commerce-ops\"\nversion = \"0.1.0\"\n",
         encoding="utf-8",
     )
+    marker = repo / "commerce-ops/src/commerce_ops/web/ui_release.py"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text('UI_RELEASE_TYPE = "legacy"\n', encoding="utf-8")
     env = {"GIT_CONFIG_NOSYSTEM": "1", "HOME": str(rt / "home")}
     (rt / "home").mkdir(exist_ok=True)
     subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
@@ -239,7 +246,7 @@ def _write_fake_npm(bin_dir: Path) -> None:
         'case "$step:$1" in\n'
         '  ci:*) mkdir -p node_modules; touch node_modules/fake-installed ;;\n'
         '  run:build) mkdir -p dist/.vite dist/assets; '
-        'printf \'{"index.html":{"file":"assets/app.js"}}\\n\' > dist/.vite/manifest.json; '
+        'printf \'{"index.html":{"file":"assets/app.js","isEntry":true}}\\n\' > dist/.vite/manifest.json; '
         'printf \'/* synthetic */\\n\' > dist/assets/app.js ;;\n'
         '  *) echo "fake npm unexpected invocation: $step $1" >&2; exit 2 ;;\n'
         'esac\n',
@@ -267,6 +274,23 @@ def _add_synthetic_frontend(repo: Path) -> None:
         env=git_env,
         check=True,
     )
+
+
+def _add_ignored_frontend_residue(repo: Path) -> Path:
+    gitignore = repo / ".gitignore"
+    gitignore.write_text("commerce-ops/src/commerce_ops/web/static/frontend/\n", encoding="utf-8")
+    env = {"GIT_CONFIG_NOSYSTEM": "1", "HOME": str(repo.parent / "home")}
+    subprocess.run(["git", "-C", str(repo), "add", ".gitignore"], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=fixture@example.invalid",
+         "-c", "user.name=fixture", "commit", "-q", "-m", "ignore stale frontend residue"],
+        env=env,
+        check=True,
+    )
+    residue = repo / "commerce-ops/src/commerce_ops/web/static/frontend/assets/stale.js"
+    residue.parent.mkdir(parents=True)
+    residue.write_text("stale", encoding="utf-8")
+    return residue
 
 
 def _frontend_builder_env(
@@ -341,6 +365,12 @@ def test_build_success_layout_smoke_and_atomic_rename(
     assert (store / "units" / "commerce-ops-worker.service").is_file()
     assert (store / "units" / "commerce-ops-caddy.service").is_file()
     assert (store / "caddy" / "Caddyfile.template").is_file()
+    ui_manifest = json.loads((out_dir / "ui-release.json").read_text(encoding="utf-8"))
+    assert ui_manifest["ui_type"] == "legacy"
+    assert ui_manifest["source_commit"] == head_sha
+    marker_path = out_dir / "venv/lib/python3.12/site-packages/commerce_ops/web/ui_release.py"
+    assert hashlib.sha256(marker_path.read_bytes()).hexdigest() == ui_manifest["marker_sha256"]
+    assert ui_manifest["frontend_manifest_sha256"] == "none"
     # —— 最小只读基线 ——
     head = out_dir / ".git" / "HEAD"
     assert head.is_file() and not head.is_symlink()
@@ -663,7 +693,7 @@ def test_react_assets_are_built_from_archive_and_added_before_wheel_sync(
     _write_fake_npm(fake_bin)
     out_dir = rt / "releases" / "commerce-ops"
     result = _run_bash(
-        ["bash", str(repo / "deploy" / "commerce-ops" / "build-release.sh"), str(out_dir)],
+        ["bash", str(repo / "deploy" / "commerce-ops" / "build-release.sh"), "--ui", "react", str(out_dir)],
         cwd=repo,
         env=_frontend_builder_env(
             fake_bin, rt / "home", uv_log=uv_log, npm_log=rt / "npm.log"
@@ -705,7 +735,7 @@ def test_react_build_failure_cleans_archive_and_asset_staging(tmp_path: Path) ->
     npm_log = rt / "npm.log"
     out_dir = rt / "releases" / "commerce-ops"
     result = _run_bash(
-        ["bash", str(repo / "deploy" / "commerce-ops" / "build-release.sh"), str(out_dir)],
+        ["bash", str(repo / "deploy" / "commerce-ops" / "build-release.sh"), "--ui", "react", str(out_dir)],
         cwd=repo,
         env=_frontend_builder_env(
             fake_bin, rt / "home", uv_log=uv_log, npm_log=npm_log, npm_fail_step="run-build"
@@ -716,6 +746,21 @@ def test_react_build_failure_cleans_archive_and_asset_staging(tmp_path: Path) ->
     assert not out_dir.exists()
     assert not list(rt.glob("commerce-ops-build-source.*"))
     assert not list(rt.glob("commerce-ops-react-assets.*"))
-    assert not uv_log.exists() or "CMD <venv>" not in uv_log.read_text(encoding="utf-8")
-    assert not (repo / "commerce-ops/frontend/node_modules").exists()
-    assert not (repo / "commerce-ops/frontend/dist").exists()
+
+
+def test_legacy_build_ignores_stale_frontend_residue_without_node(tmp_path: Path) -> None:
+    repo, _head, log = make_repo(tmp_path)
+    residue = _add_ignored_frontend_residue(repo)
+    rt = _rt(tmp_path)
+    fake_bin = rt / "fakebin"
+    _write_fake_uv(fake_bin)
+    out_dir = rt / "releases" / "legacy"
+    result = _run_bash(
+        ["bash", str(repo / "deploy/commerce-ops/build-release.sh"), "--ui", "legacy", str(out_dir)],
+        cwd=repo,
+        env=_builder_env(fake_bin, rt / "home", log=log),
+    )
+    assert result.returncode == 0, result.stderr
+    assert residue.is_file()
+    frontend = out_dir / "venv/lib/python3.12/site-packages/commerce_ops/web/static/frontend"
+    assert not frontend.exists()

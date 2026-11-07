@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 from test_ads_web import ReadService, build_client
 from commerce_ops.application.contracts.errors import PermissionDeniedError
@@ -39,6 +41,16 @@ def test_export_sort_null_last_and_csv_injection():
     assert result.startswith('\ufeff')
     parsed=json.loads(export_analytics(REPORT,kind='table',format='json',ascending=True))
     assert [r['id'] for r in parsed['rows']]==['B','A']
+
+def test_daily_export_preserves_missing_day_metrics_as_unknown():
+    report={**REPORT,'daily':[{'date':'2026-10-12','metrics':None}]}
+    result=export_analytics(report,kind='daily',format='csv')
+    assert result.startswith('\ufeff')
+    rows=list(csv.DictReader(io.StringIO(result.lstrip('\ufeff'))))
+    assert rows[0]['date']=='2026-10-12'
+    assert all(rows[0][metric]=='' for metric in ('impressions','clicks','conversions','units','revenue','spend','roas','ctr','cvr','share','topShare'))
+    payload=json.loads(export_analytics(report,kind='daily',format='json'))
+    assert payload['rows'][0]['metrics'] is None
 
 def test_sync_daemon_uses_worker_identity_and_once():
     from commerce_ops.cli.ads_sync import run_sync

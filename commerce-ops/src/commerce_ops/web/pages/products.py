@@ -435,7 +435,7 @@ def _product_detail_json(request: Request, product_key: str, *, query: CatalogQu
     )}, "merged_target": merged_target}}
 
 
-def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
+def create_products_router(query: CatalogQueryProtocol, *, include_pages: bool = True) -> APIRouter:
     """构造商品库页面 router（列表 + 落地页 + 全局目录 JSON）。
 
     只有 ``create_app`` 显式注入合法目录查询服务时才会调用本工厂；图片 / 库存 /
@@ -487,4 +487,6 @@ def create_products_router(query: CatalogQueryProtocol) -> APIRouter:
             raise HTTPException(status_code=404)
         return _render_product_detail(request, product_key, query=query, view="channels")
 
+    if not include_pages:
+        router.routes[:] = [route for route in router.routes if route.path in {CATALOG_PATH, PRODUCT_DETAIL_JSON_PATH}]
     return router

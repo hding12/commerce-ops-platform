@@ -534,7 +534,7 @@ def _aggregate_rows(records: list[dict[str, Any]], start: date, end: date) -> li
     for key, facts in grouped.items():
         entity = facts[-1]["entity"]
         metrics: dict[str, Any] = {}
-        metric_names = set().union(*(f["metrics"].keys() for f in facts))
+        metric_names = set().union(*(f["metrics"].keys() for f in facts)) | {"roas", "ctr", "cvr"}
         for metric in metric_names:
             values = [f["metrics"].get(metric) for f in facts]
             present = [v for v in values if _number(v) is not None]
@@ -586,7 +586,7 @@ def _aggregate_daily(records: list[dict[str, Any]], start: date, end: date, scop
         metrics: dict[str, Any] | None = None
         if facts:
             metrics = {}
-            for key in set().union(*(f["metrics"].keys() for f in facts)):
+            for key in set().union(*(f["metrics"].keys() for f in facts)) | {"roas", "ctr", "cvr"}:
                 vals = [f["metrics"].get(key) for f in facts]
                 numbers = [v for v in vals if _number(v) is not None]
                 if numbers and len(numbers) == len(vals) and key in _COUNT_METRICS | {"revenue", "spend"}:

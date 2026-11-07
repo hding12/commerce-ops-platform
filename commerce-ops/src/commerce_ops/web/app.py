@@ -87,7 +87,7 @@ import json
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
@@ -108,6 +108,7 @@ from .pages.media import router as media_pages_router
 from .pages.inventory import router as inventory_pages_router
 # S6-05C：渠道运营页面 router（与全部渠道 API Router 绑定同一整组开关）。
 from .pages.channel import router as channel_pages_router
+from .ui_release import UI_RELEASE_TYPE
 # Inventory 组合内部：四个 Router 工厂与五个注入 Protocol 直接从
 # ``web.api.inventory`` 具体模块导入（供组合装配与构造期校验使用），不经
 # ``web.api`` 根公开（与 Media 组合同一纪律）。
@@ -746,14 +747,20 @@ def create_app(
     app.state.resolve_user_role = resolve_user_role
     app.state.trusted_proxy_hosts = gate.trusted_proxy_hosts
     app.state.allowed_hosts = gate.allowed_hosts
+    app.state.ui_release_type = UI_RELEASE_TYPE
 
     register_error_handlers(app)
     from .security.machine import MachineSecurityGate
     machine_gate = MachineSecurityGate(machine_identity, gate.trusted_proxy_hosts)
     app.add_middleware(SecurityMiddleware, gate=gate, machine_gate=machine_gate)
-    app.include_router(pages.router)
+    if UI_RELEASE_TYPE == "legacy":
+        app.include_router(pages.router)
+    else:
+        from fastapi.routing import APIRoute
+        app.router.routes.append(APIRoute("/healthz", pages.healthz, methods=["GET"]))
     from .pages.react_preview import router as react_preview_router
-    app.include_router(react_preview_router)
+    if UI_RELEASE_TYPE == "legacy":
+        app.include_router(react_preview_router)
     # 页面组可用性标记：导航与跨页链接只渲染真实可用入口（未装配组不出链接）。
     app.state.catalog_pages_enabled = product_catalog is not None
     app.state.media_pages_enabled = media_services is not None
@@ -776,7 +783,7 @@ def create_app(
     # 进入本段即代表组合合法：列表页与落地页同时注册（不半启用）。页面导航与
     # 跨页（图片 / 库存 / 新建入库）链接按**实际注册路由**渲染，只出真实可用入口。
     if product_catalog is not None:
-        app.include_router(create_products_router(product_catalog))
+        app.include_router(create_products_router(product_catalog, include_pages=UI_RELEASE_TYPE == "legacy"))
     if product_structure is not None:
         app.include_router(create_product_structure_router(product_structure))
     if source_description is not None:
@@ -808,7 +815,8 @@ def create_app(
     # -- S3-04D3：Intake 显式组合装配（校验已在 FastAPI 构造前完成） --------
     # 进入本段即代表组合合法：Intake 页面与 API 同时挂载（不半启用）。
     if intake_services is not None:
-        app.include_router(intake_pages_router)
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(intake_pages_router)
         app.include_router(create_intake_router(intake_services, ai_scheduler=intake_ai_scheduler))
 
     # -- S4-02G1/02H1 + S4-03C：Media 显式整组组合装配（校验已在 FastAPI 构造
@@ -817,7 +825,8 @@ def create_app(
     # （页面 → detail → gallery → hero query → hero actions → workspace；不半
     # 启用），端点统一经过既有 SecurityMiddleware。
     if media_services is not None:
-        app.include_router(media_pages_router)
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(media_pages_router)
         app.include_router(create_detail_media_router(media_services.detail_action))
         app.include_router(
             create_gallery_router(
@@ -834,7 +843,8 @@ def create_app(
     # 注册（页面 → workspace → movements → actions → reallocations；不半启用），
     # 端点统一经过既有 SecurityMiddleware。
     if inventory_services is not None:
-        app.include_router(inventory_pages_router)
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(inventory_pages_router)
         app.include_router(
             create_inventory_router(
                 inventory_query=inventory_services.inventory_query,
@@ -863,7 +873,8 @@ def create_app(
     # 注入的依赖（真实 concrete service 或测试专用确定性实现）；本段不复制任何
     # Application 逻辑、不启动线程/网络/Worker。
     if channel_services is not None:
-        app.include_router(channel_pages_router)
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(channel_pages_router)
         app.include_router(
             create_channel_router(
                 query=channel_services.query,
@@ -899,17 +910,20 @@ def create_app(
         from .api.sales import create_sales_router
         from .pages.sales import create_sales_pages
         app.include_router(create_sales_router(sales_services))
-        app.include_router(create_sales_pages())
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(create_sales_pages())
     if promotions_service is not None:
         from .api.promotions import create_promotions_router
         from .pages.promotions import create_promotions_pages
         app.include_router(create_promotions_router(promotions_service))
-        app.include_router(create_promotions_pages())
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(create_promotions_pages())
     if costing_service is not None:
         from .api.costing import create_costing_router
         from .costing_pages import create_costing_pages
         app.include_router(create_costing_router(costing_service))
-        app.include_router(create_costing_pages())
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(create_costing_pages())
     if published_content_service is not None:
         from .api.channel_content import create_channel_content_router
         app.include_router(create_channel_content_router(published_content_service, published_content_catalog))
@@ -920,10 +934,69 @@ def create_app(
         from .api.ads import create_ads_router
         from .pages.ads import create_ads_pages
         app.include_router(create_ads_router(ads_services))
-        app.include_router(create_ads_pages())
+        if UI_RELEASE_TYPE == "legacy":
+            app.include_router(create_ads_pages())
     if machine_identity is not None:
         from .api.machine_operations import create_machine_operations_router
         mounted_operations = create_machine_operations_router(app)
         machine_gate.register_operations(mounted_operations)
         app.state.machine_operations = mounted_operations
+    if UI_RELEASE_TYPE == "react":
+        _install_react_release_routes(app)
     return app
+
+
+_REACT_RELEASE_PATHS = (
+    "/", "/info", "/products", "/products/{productKey}/styles",
+    "/products/{productKey}/sales-packaging", "/products/{productKey}/gallery",
+    "/products/{productKey}/hero", "/products/{productKey}/detail-media",
+    "/products/{productKey}/media/diagnostics",
+    "/products/{productKey}/inventory", "/products/{productKey}/channels",
+    "/products/{productKey}", "/channel", "/channel/accounts/{channelAccountKey}",
+    "/channel/listings/{channelAccountKey}/{listingKey}", "/channel/size-grids",
+    "/channel/size-grids/new", "/channel/content", "/channel/costing",
+    "/channel/inventory", "/channel/plans/new", "/channel/plans/{planId}",
+    "/channel/plans/{planId}/recovery", "/intake", "/intake/{sessionId}",
+    "/sales", "/sales/orders", "/sales/aftersales", "/promotions", "/ads",
+)
+
+
+def _install_react_release_routes(app: FastAPI) -> None:
+    """Replace business HTML endpoints with only the compiled React route contract.
+
+    API, machine, static and health endpoints remain registered from their existing
+    routers. This is a build-time choice; there is no request or environment switch.
+    """
+    from fastapi.routing import APIRoute
+    from fastapi.responses import RedirectResponse
+    from urllib.parse import quote
+    from .pages import NAVIGABLE_PRODUCT_KEY_RE
+    from .pages.react_preview import react_preview
+
+    def make_renderer(path: str):
+        def render(request: Request):
+            return react_preview(request, path=path.lstrip("/"))
+        return render
+
+    for path in _REACT_RELEASE_PATHS:
+        app.router.routes.append(APIRoute(path, make_renderer(path), methods=["GET"], include_in_schema=False))
+
+    def add_alias(old_path: str, destination: str):
+        def redirect(request: Request):
+            params = request.path_params
+            product_key = params.get("productKey")
+            if product_key is not None and not NAVIGABLE_PRODUCT_KEY_RE.fullmatch(product_key):
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
+            target = destination.format(**{key: quote(str(value), safe="") for key, value in params.items()})
+            query = request.url.query
+            return RedirectResponse(target + (f"?{query}" if query else ""), status_code=307)
+        app.router.routes.append(APIRoute(old_path, redirect, methods=["GET"], include_in_schema=False))
+
+    add_alias("/preview/react", "/")
+    for path in _REACT_RELEASE_PATHS:
+        if path != "/":
+            add_alias("/preview/react" + path, path)
+    add_alias("/products/{productKey}/media", "/products/{productKey}/gallery")
+    add_alias("/products/{productKey}/media/gallery", "/products/{productKey}/gallery")
+    add_alias("/products/{productKey}/media/detail", "/products/{productKey}/detail-media")
+    add_alias("/products/{productKey}/media/hero", "/products/{productKey}/hero")
