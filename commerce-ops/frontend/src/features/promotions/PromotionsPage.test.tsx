@@ -99,11 +99,19 @@ describe("PromotionsPage", () => {
     expect(screen.getByRole("button", { name: /预览所选 1 项/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /预览所选 1 项/ }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/promotions/previews"))).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "待处理" }));
+    fireEvent.click(screen.getByRole("tab", { name: "待处理" }));
     expect(await screen.findByText(/优惠活动 · 报名 · 1 项 · 可执行 · 版本 1/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Admin 确认执行" }));
-    expect(screen.getByRole("dialog", { name: "确认逐项执行" })).toBeTruthy();
+    const confirmTrigger = screen.getByRole("button", { name: "Admin 确认执行" });
+    confirmTrigger.focus();
+    fireEvent.click(confirmTrigger);
+    const dialog = screen.getByRole("dialog", { name: "确认逐项执行" });
+    expect(dialog).toBeTruthy();
+    await waitFor(() => expect(dialog).toHaveFocus());
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST" && String(init.body).includes('"confirm":true'))).toBe(false);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认逐项执行" })).toBeNull());
+    expect(confirmTrigger).toHaveFocus();
+    fireEvent.click(confirmTrigger);
     fireEvent.click(screen.getByRole("button", { name: "明确确认并执行" }));
     await waitFor(() => expect(screen.getByText("成功")).toBeTruthy());
     expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/execute")).length).toBe(1);
@@ -112,8 +120,9 @@ describe("PromotionsPage", () => {
   it("restores UNKNOWN plans and only offers a read-only reconciliation path", async () => {
     window.history.replaceState({}, "", "/preview/react/promotions?plan=plan-unknown");
     render(<PromotionsPage/>);
-    fireEvent.click(await screen.findByRole("button", { name: "待处理" }));
-    expect(await screen.findByText("UNKNOWN", { exact: false })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("tab", { name: "待处理" }));
+    expect(await screen.findByText("待核对", { selector: ".promotions-state" })).toBeTruthy();
+    expect(screen.getByText(/结果未知/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "只读对账" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "只读对账" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/reconcile"))).toBe(true));
@@ -138,7 +147,7 @@ describe("PromotionsPage", () => {
     });
 
     render(<PromotionsPage/>);
-    fireEvent.click(await screen.findByRole("button", { name: "待处理" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "待处理" }));
     fireEvent.click(await screen.findByRole("button", { name: "只读对账" }));
     await waitFor(() => expect(reconcileCalls).toBe(1));
     expect(await screen.findByText(/只读对账已完成/)).toBeTruthy();
@@ -152,8 +161,8 @@ describe("PromotionsPage", () => {
     canExecute = false;
     window.history.replaceState({}, "", "/preview/react/promotions?plan=plan-unknown");
     render(<PromotionsPage/>);
-    fireEvent.click(await screen.findByRole("button", { name: "待处理" }));
-    expect(await screen.findByText("UNKNOWN", { exact: false })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("tab", { name: "待处理" }));
+    expect(await screen.findByText("待核对", { selector: ".promotions-state" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "只读对账" })).toBeNull();
   });
 
@@ -165,7 +174,7 @@ describe("PromotionsPage", () => {
     cleanup();
     window.history.replaceState({}, "", "/preview/react/promotions");
     accountLoadMode = "reject";
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), window.location.origin);
       if (url.pathname === "/api/promotions/accounts") return new Response(JSON.stringify({ error: { message: "合成账号服务失败" } }), { status: 503, headers: { "Content-Type": "application/json" } });
       throw new Error(`unexpected request ${url.pathname}`);
@@ -250,7 +259,7 @@ describe("PromotionsPage", () => {
     fireEvent.change(screen.getByRole("spinbutton", { name: "活动价（CLP）" }), { target: { value: "7800" } });
     fireEvent.click(screen.getByRole("button", { name: /预览所选 1 项/ }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/promotions/previews"))).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "待处理" }));
+    fireEvent.click(screen.getByRole("tab", { name: "待处理" }));
     await screen.findByText(/优惠活动 · 报名 · 1 项/);
     expect(screen.queryByRole("button", { name: "Admin 确认执行" })).toBeNull();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST" && String(init.body).includes('"confirm":true'))).toBe(false);
@@ -260,7 +269,7 @@ describe("PromotionsPage", () => {
     currentPlan = plan({ plan_id: "plan-blocked", state: "BLOCKED", can_execute: false, rows: [{ ...plan().rows[0]!, state: "BLOCKED", reason: "合成预览校验失败", parameters: { deal_price: 8900 } }] });
     window.history.replaceState({}, "", "/preview/react/promotions?plan=plan-blocked");
     render(<PromotionsPage/>);
-    fireEvent.click(await screen.findByRole("button", { name: "待处理" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "待处理" }));
     fireEvent.click(await screen.findByRole("button", { name: "修正后重新预览" }));
     expect(await screen.findByRole("spinbutton", { name: "活动价（CLP）" })).toHaveValue(8900);
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/promotions/catalog"))).toBe(true);

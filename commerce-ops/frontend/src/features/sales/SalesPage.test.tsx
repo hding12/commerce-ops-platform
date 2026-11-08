@@ -75,6 +75,27 @@ describe("SalesPage", () => {
     expect(JSON.parse(String(labelRequest?.[1]?.body))).toEqual({ account_key: "synthetic-shop", shipment_ids: ["ship-1"] });
   });
 
+  it("moves focus into the label confirmation and restores it after Escape", async () => {
+    render(<SalesPage/>);
+    const trigger = await screen.findByRole("button", { name: "下载此包裹面单" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "确认下载运单" });
+    await waitFor(() => expect(dialog).toHaveFocus());
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "确认下载运单" })).toBeNull());
+    expect(trigger).toHaveFocus();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/sales/labels"))).toBe(false);
+  });
+
+  it("uses concise labels for known shipment and return facts while preserving unknown raw states", async () => {
+    window.history.replaceState({}, "", "/preview/react/sales?view=aftersales&account_key=synthetic-shop");
+    render(<SalesPage/>);
+    fireEvent.click(await screen.findByRole("button", { name: "展开" }));
+    expect(await screen.findByText(/资金状态：资金保留/)).toBeTruthy();
+    expect(screen.getByText(/退货数量 1 \/ 2/).textContent).toContain("部分");
+  });
+
   it("deep-links to orders and loads detail from the account-bound read endpoint", async () => {
     window.history.replaceState({}, "", "/preview/react/sales?view=all&account_key=synthetic-shop");
     render(<SalesPage/>);

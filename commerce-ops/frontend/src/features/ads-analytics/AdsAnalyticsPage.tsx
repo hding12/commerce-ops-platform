@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTabListKeyboard } from "../../shared/hooks/useTabListKeyboard";
+import { useModalFocus } from "../../shared/hooks/useModalFocus";
 import {
   downloadSnapshot, enqueueAnalyticsRefresh, exportAnalytics, exportLegacyCsv, fetchAdsAccounts,
   fetchAnalytics, streamLegacySnapshot,
@@ -219,6 +221,8 @@ export function AdsAnalyticsPage() {
   const [notice, setNotice] = useState("");
   const [dialog, setDialog] = useState<"sync" | "image" | null>(null);
   const [imagePreview, setImagePreview] = useState("");
+  const dialogRef = useRef<HTMLElement>(null);
+  useModalFocus(Boolean(dialog), dialogRef, () => { setDialog(null); setImagePreview(""); });
   const [inspect, setInspect] = useState<{ date: string; values: Partial<Record<MetricKey, number | null>> } | null>(null);
   const [showDaily, setShowDaily] = useState(false);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
@@ -368,12 +372,6 @@ export function AdsAnalyticsPage() {
     return () => window.removeEventListener("popstate", listener);
   }, [accountKey, dateFrom, dateTo, setSmooth]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { setDialog(null); setImagePreview(""); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
   const level = report?.scope?.level || "store";
   const breadcrumbs = report?.breadcrumbs || [];
   const daily = report?.daily ?? EMPTY_DAILY;
@@ -493,6 +491,9 @@ export function AdsAnalyticsPage() {
   const reportStatus = String(report?.status || "empty").toLowerCase();
   const coverage = report?.coverage;
 
+  const objectTabValues = ["groups", "items"] as const;
+  const objectTabs = useTabListKeyboard(objectTabValues, view, changeObjectView);
+
   return <main id="main" tabIndex={-1} className="ads-analytics-page">
     <header className="ads-page-heading">
       <div><h1>广告表现</h1></div>
@@ -530,9 +531,9 @@ export function AdsAnalyticsPage() {
       </section>
 
       <section className="ads-scope-heading">
-        <div className="ads-scope-image">{safeImage(image) && ["group", "item"].includes(level) ? <button type="button" className="ads-image-button" aria-label={`放大${levelLabel(level)}图片`} onClick={() => { setImagePreview(image); setDialog("image"); }}><img src={image} alt={`${levelLabel(level)}缩略图`} /></button> : <span>{level === "store" ? "店" : level === "campaign" ? "活" : "图"}</span>}</div>
-        <div className="ads-scope-copy"><div className="ads-breadcrumbs" aria-label="分析层级导航">{breadcrumbs.map((crumb, index) => <span key={`${crumb.key}-${index}`}>{index > 0 && <i aria-hidden="true">/</i>}<button type="button" aria-current={crumb.key === scopeKey ? "page" : undefined} onClick={() => navigateScope(crumb.key)}>{objectName(crumb)}</button></span>)}</div>
-          <span className="ads-current-level">{levelLabel(level)}</span><h2>{objectName(report.scope)}</h2><p>{dateFrom} 至 {dateTo} · {report.time_zone || "America/Santiago"} · {report.currency_id || "币种以账号为准"} · {accountName}</p></div>
+        <div className="ads-scope-image">{safeImage(image) && ["group", "item"].includes(level) ? <button type="button" className="ads-image-button" aria-label={`放大${levelLabel(level)}图片`} onClick={() => { setImagePreview(image); setDialog("image"); }}><img src={image} alt={`${levelLabel(level)}缩略图`} /></button> : null}</div>
+        <div className="ads-scope-copy"><div className="ads-breadcrumbs" aria-label="分析层级导航">{breadcrumbs.length > 1 && breadcrumbs.slice(0, -1).map((crumb, index) => <span key={`${crumb.key}-${index}`}>{index > 0 && <i aria-hidden="true">/</i>}<button type="button" onClick={() => navigateScope(crumb.key)}>{objectName(crumb)}</button></span>)}</div>
+          <h2>{objectName(report.scope)}</h2><p>{dateFrom} 至 {dateTo} · {report.time_zone || "America/Santiago"} · {report.currency_id || "币种以账号为准"} · {accountName}</p></div>
         <span className="ads-version-chip">数据版本 {report.version ?? "未生成"}</span>
       </section>
 
@@ -542,14 +543,15 @@ export function AdsAnalyticsPage() {
           const prev = previousTotal?.[key] ?? null;
           const change = value === null || prev === null || prev === 0 ? null : (value - prev) / Math.abs(prev) * 100;
           const complete = currentDaily.length > 0 && previousDaily.length === currentDaily.length && currentDaily.every((day) => day.metrics !== null) && previousDaily.every((day) => day.metrics !== null);
-          return <article key={key} className="ads-kpi-card"><div><span>{metricDefinitions[key].label}</span><button type="button" aria-label={`${metricDefinitions[key].label}指标说明`} title={metricDefinitions[key].description}>?</button></div><strong>{renderValue(currentTotal, key)}</strong>{savedView.compare && <small>{complete && change !== null ? `${change > 0 ? "+" : ""}${change.toFixed(1)}% 上一周期` : "当前或上一周期数据不完整 / 前值不可计算"}</small>}<p>{metricDefinitions[key].description}</p></article>;
+          return <article key={key} className="ads-kpi-card"><div><span>{metricDefinitions[key].label}</span></div><strong>{renderValue(currentTotal, key)}</strong>{savedView.compare && <small>{complete && change !== null ? `${change > 0 ? "+" : ""}${change.toFixed(1)}% 上一周期` : "—"}</small>}<p>{metricDefinitions[key].description}</p></article>;
         })}
       </section>
+      {savedView.compare && <p className="ads-compare-note">对比值只在当前与上一周期数据完整时计算；“—”表示无法计算。</p>}
 
-      {level === "campaign" && <div className="ads-object-tabs" role="tablist" aria-label="广告活动对象视图"><button type="button" role="tab" aria-selected={view === "groups"} className={view === "groups" ? "active" : ""} onClick={() => changeObjectView("groups")}>官方商品组</button><button type="button" role="tab" aria-selected={view === "items"} className={view === "items" ? "active" : ""} onClick={() => changeObjectView("items")}>全部商品</button></div>}
+      {level === "campaign" && <div className="ads-object-tabs" role="tablist" aria-label="广告活动对象视图" onKeyDown={objectTabs.onKeyDown}>{objectTabValues.map((key) => <button key={key} type="button" role="tab" id={`ads-object-tab-${key}`} data-tab-value={key} tabIndex={objectTabs.tabIndex(key)} aria-controls="ads-object-panel" aria-selected={view === key} className={view === key ? "active" : ""} onClick={() => changeObjectView(key)}>{key === "groups" ? "官方商品组" : "全部商品"}</button>)}</div>}
 
       <section className="ads-panel ads-trend-panel">
-        <header className="ads-panel-heading"><div><h2>每日趋势</h2><p>{dateFrom} 至 {dateTo} · 数据版本 {report.version ?? "未知"} · 站点日期</p></div><label>平滑<select value={smooth} onChange={(event) => setSmooth(Number(event.target.value))}><option value={1}>1 天 · 原始</option><option value={3} disabled={longestRun < 3}>3 天均值{longestRun < 3 ? " · 不足历史" : ""}</option><option value={7} disabled={longestRun < 7}>7 天均值{longestRun < 7 ? " · 不足历史" : ""}</option></select></label></header>
+        <header className="ads-panel-heading"><div><h2>每日趋势</h2><p>按站点日期统计</p></div><label>平滑<select value={smooth} onChange={(event) => setSmooth(Number(event.target.value))}><option value={1}>1 天 · 原始</option><option value={3} disabled={longestRun < 3}>3 天均值{longestRun < 3 ? " · 不足历史" : ""}</option><option value={7} disabled={longestRun < 7}>7 天均值{longestRun < 7 ? " · 不足历史" : ""}</option></select></label></header>
         <div className="ads-preset-row" role="group" aria-label="指标预设">{([ ["efficiency", "投入产出"], ["traffic", "流量转化"], ["competition", "曝光竞争"] ] as const).map(([key, label]) => <button type="button" className={JSON.stringify(metrics) === JSON.stringify(metricPresets[key]) ? "active" : ""} key={key} onClick={() => setMetrics([...metricPresets[key]])}>{label}</button>)}</div>
         <div className="ads-metric-picker" aria-label="选择图表指标">{metricOrder.map((key) => <label key={key} className={!supportedMetric(key, level) ? "disabled" : ""}><input type="checkbox" checked={metrics.includes(key)} disabled={!supportedMetric(key, level)} onChange={(event) => setMetrics(event.target.checked ? [...new Set([...metrics, key])] : metrics.filter((item) => item !== key))} /><i style={{ background: metricDefinitions[key].color }} />{metricDefinitions[key].label}</label>)}</div>
         <p className="ads-capability-note">{level !== "campaign" ? "曝光份额仅在广告活动层由数据源明确提供；不会从子对象推算。" : "份额仅按当前广告对象可用事实显示，不代表整店竞争份额。"}</p>
@@ -560,7 +562,7 @@ export function AdsAnalyticsPage() {
         {showDaily && <div className="ads-table-scroll ads-daily-detail"><table><thead><tr><th>站点日期</th>{dailyMetrics.map((key) => <th key={key}>{metricDefinitions[key].label}</th>)}</tr></thead><tbody>{dailyTable.map((day) => <tr key={day.date}><th>{labelDate(day.date)}</th>{dailyMetrics.map((key) => <td key={key} className={day.metrics?.[key] === null || day.metrics?.[key] === undefined ? "missing" : ""}>{day.metrics ? formatMetric(day.metrics[key], key, report.currency_id || "CLP") : "数据缺失 · —"}</td>)}</tr>)}</tbody></table></div>}
       </section>
 
-      <section className="ads-panel ads-object-panel">
+      <section id="ads-object-panel" role={level === "campaign" ? "tabpanel" : "region"} aria-labelledby={level === "campaign" ? `ads-object-tab-${view}` : undefined} aria-label={level === "campaign" ? undefined : "广告对象表现"} tabIndex={0} className="ads-panel ads-object-panel">
         <header className="ads-panel-heading"><div><h2>{level === "item" ? "每日数据" : level === "group" ? "组内商品表现" : "广告对象"}</h2><p>{level === "item" ? "按站点日期列出原始事实；缺失日期保留为空。" : level === "group" ? "点击商品名称查看该商品表现。" : level === "campaign" ? "官方商品组是美客多广告资源中的分组。" : "选择广告活动查看商品组和商品表现。"}</p></div><div className="ads-table-controls"><label>搜索<input type="search" value={savedView.search} placeholder="名称或 ID" onChange={(event) => updateView({ search: event.target.value, page: 1 })} /></label>{level !== "item" && <label>列预设<select value={savedView.columnPreset} onChange={(event) => updateView({ columnPreset: event.target.value })}><option value="core">核心表现</option><option value="traffic">流量转化</option><option value="competition">曝光竞争</option></select></label>}</div></header>
         <div className="ads-table-scroll"><table className="ads-object-table"><thead><tr><th className="ads-identity-col">{level === "item" ? "站点日期" : "广告对象"}</th>{level !== "item" && <th>状态</th>}{(level === "item" ? metricOrder.filter((key) => !["share", "topShare"].includes(key)) : visibleColumns).map((key) => <th key={key} className="ads-number-col"><button type="button" onClick={() => updateView({ sort: key, ascending: savedView.sort === key ? !savedView.ascending : false, page: 1 })}>{metricDefinitions[key].label}{savedView.sort === key ? savedView.ascending ? " ↑" : " ↓" : ""}</button></th>)}</tr></thead>
           <tbody>{level === "item" ? dailyTable.map((day) => <tr key={day.date}><th>{labelDate(day.date)}</th>{metricOrder.filter((key) => !["share", "topShare"].includes(key)).map((key) => <td key={key} className={day.metrics?.[key] === null || day.metrics?.[key] === undefined ? "missing" : ""}>{day.metrics ? formatMetric(day.metrics[key], key, report.currency_id || "CLP") : "数据缺失 · —"}</td>)}</tr>) : pageRows.map((row) => <tr key={`${row.key}-${row.id}`}>
@@ -573,11 +575,11 @@ export function AdsAnalyticsPage() {
       <section className="ads-panel ads-export-panel"><details><summary>导出与同步</summary><p>当前分析导出使用固定数据版本；平滑设置不会改写导出事实。原始完整导出直接读取原始广告报表，可能与固定分析版本不同。</p><div className="ads-export-actions"><button className="ads-button" type="button" onClick={() => void exportCurrent("csv")}>当前分析 CSV</button><button className="ads-button" type="button" onClick={() => void exportCurrent("json")}>当前分析 JSON</button><button className="ads-button" type="button" disabled={snapshotBusy} onClick={() => void exportRawJson()}>{snapshotBusy ? "正在生成原始 JSON…" : "原始完整 JSON"}</button><button className="ads-button" type="button" hidden={!snapshotBusy} onClick={() => snapshotController.current?.abort()}>取消完整导出</button><button className="ads-button" type="button" onClick={() => void exportRawCsv("campaigns")}>广告活动 CSV</button><button className="ads-button" type="button" disabled={!campaignId} title={!campaignId ? "请先进入具体广告活动" : ""} onClick={() => void exportRawCsv("groups")}>广告组 CSV</button><button className="ads-button" type="button" disabled={!campaignId} title={!campaignId ? "请先进入具体广告活动" : ""} onClick={() => void exportRawCsv("items")}>商品 CSV</button><button className="ads-button" type="button" disabled={!campaignId} title={!campaignId ? "请先进入具体广告活动" : ""} onClick={() => void exportRawCsv("daily")}>每日数据 CSV</button></div>{snapshotProgress && <p role="status">{snapshotProgress}</p>}</details></section>
     </>}
 
-    {dialog === "sync" && <div className="ads-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDialog(null); }}><section className="ads-dialog" role="dialog" aria-modal="true" aria-labelledby="ads-sync-title"><header><h2 id="ads-sync-title">数据与同步</h2><button type="button" className="ads-icon-button" aria-label="关闭数据与同步" onClick={() => setDialog(null)}>×</button></header>
+    {dialog === "sync" && <div className="ads-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDialog(null); }}><section ref={dialogRef} tabIndex={-1} className="ads-dialog" role="dialog" aria-modal="true" aria-labelledby="ads-sync-title"><header><h2 id="ads-sync-title">数据与同步</h2><button type="button" className="ads-icon-button" aria-label="关闭数据与同步" onClick={() => setDialog(null)}>×</button></header>
       <dl className="ads-definition-list"><div><dt>分析账号</dt><dd>{accountName || "未知"}</dd></div><div><dt>当前数据版本</dt><dd>{report?.version ?? "未知"}</dd></div><div><dt>最新数据版本</dt><dd>{report?.latest_version ?? "未知"}</dd></div><div><dt>站点时区</dt><dd>{report?.time_zone || "America/Santiago"}</dd></div><div><dt>数据覆盖</dt><dd>{coverage?.available_days ?? 0}/{coverage?.expected_days ?? 0} 日</dd></div><div><dt>最近观察</dt><dd>{when(report?.observed_at)}</dd></div><div><dt>读取任务</dt><dd>{report?.sync?.run_id || "暂无任务"}</dd></div><div><dt>任务状态</dt><dd>{report?.sync?.status || "暂无任务"}</dd></div></dl>
       <section className="ads-change-list"><h3>数据修正</h3>{report?.changes?.length ? report.changes.map((change, index) => <article key={`${change.date}-${change.entity_key}-${change.metric}-${index}`}><strong>{change.date} · {change.metric}</strong><span>{formatMetric(change.before, validMetric(change.metric) ? change.metric : "spend", report.currency_id || "CLP")} → {formatMetric(change.after, validMetric(change.metric) ? change.metric : "spend", report.currency_id || "CLP")}</span><small>对象 {change.entity_key}</small></article>) : <p>当前响应没有修正明细。失败读取会保留已有快照。</p>}<p className="ads-subtle">仅显示接口返回的前后值，不推测变化原因。同步完成后需显式更新视图才会切换数据版本。</p><h3>定时复核</h3><p>系统每 12 小时复核最近 7 个完整站点日；首次历史补采独立执行，不进行每周额外全量复核。</p><p>同步状态：{report?.sync?.status || "暂无活动任务"}{report?.sync?.error ? ` · ${report.sync.error}` : ""}</p></section>
       <footer><button type="button" className="ads-button" onClick={() => { setDialog(null); void refresh(); }}>读取当前范围</button><button type="button" className="ads-button" onClick={() => setDialog(null)}>关闭</button></footer></section></div>}
-    {dialog === "image" && <div className="ads-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) { setDialog(null); setImagePreview(""); } }}><section className="ads-image-dialog" role="dialog" aria-modal="true" aria-label="广告对象图片预览"><button type="button" className="ads-icon-button" aria-label="关闭图片预览" onClick={() => { setDialog(null); setImagePreview(""); }}>×</button><img src={imagePreview} alt="广告对象大图" /></section></div>}
+    {dialog === "image" && <div className="ads-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) { setDialog(null); setImagePreview(""); } }}><section ref={dialogRef} tabIndex={-1} className="ads-image-dialog" role="dialog" aria-modal="true" aria-label="广告对象图片预览"><button type="button" className="ads-icon-button" aria-label="关闭图片预览" onClick={() => { setDialog(null); setImagePreview(""); }}>×</button><img src={imagePreview} alt="广告对象大图" /></section></div>}
   </main>;
 }
 

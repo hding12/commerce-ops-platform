@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { ApiError, apiRequest } from "../../shared/api/client";
+import { useModalFocus } from "../../shared/hooks/useModalFocus";
+import { useTabListKeyboard } from "../../shared/hooks/useTabListKeyboard";
 import {
   accountsEnvelopeSchema, activityKey, allowedActions, catalogEnvelopeSchema, costCalculationEnvelopeSchema, costEstimatesEnvelopeSchema, displayState, groupActivities, historyEnvelopeSchema,
   isRepairableBlockedPlan, parameterInteger, planEnvelopeSchema, safeThumbnail,
@@ -161,7 +163,6 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
   const [validation, setValidation] = useState<string[]>([]);
   const catalogController = useRef<AbortController | null>(null);
   const confirmationDialogRef = useRef<HTMLElement | null>(null);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
   const accountGeneration = useRef(0);
   const planGeneration = useRef(0);
   const historyGeneration = useRef(0);
@@ -170,15 +171,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
   const planRef = useRef(plan);
   useLayoutEffect(() => { accountRef.current = accountKey; }, [accountKey]);
   useLayoutEffect(() => { planRef.current = plan; }, [plan]);
-  useEffect(() => {
-    if (!confirmOpen) { returnFocusRef.current?.focus(); returnFocusRef.current = null; return; }
-    const active = document.activeElement;
-    returnFocusRef.current = active instanceof HTMLElement ? active : null;
-    confirmationDialogRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape" && !busyPlanAction) setConfirmOpen(false); };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmOpen, busyPlanAction]);
+  useModalFocus(confirmOpen, confirmationDialogRef, () => { if (!busyPlanAction) setConfirmOpen(false); }, busyPlanAction);
 
   const activeAccount = accounts.find((account) => account.account_key === accountKey) ?? null;
   const activities = useMemo(() => groupActivities(items), [items]);
@@ -292,7 +285,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
       if (generation !== accountGeneration.current || targetAccount !== accountRef.current) return { items: loaded, complete: false };
       const complete = allPagesComplete && !hadError && !controller.signal.aborted;
       setScanComplete(complete);
-      setStatus({ message: complete ? `扫描完成，共 ${loaded.length} 个商品。` : `已载入 ${loaded.length} 个商品，但目录不完整；全选和完整筛选已禁用。`, tone: complete ? "success" : "warning" });
+      setStatus({ message: "", tone: complete ? "success" : "warning" });
       await loadCostEstimates(targetAccount, generation, loaded);
       return { items: loaded, complete };
     } catch (error) {
@@ -542,6 +535,9 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
     const url = new URL(window.location.href); url.searchParams.set("view", next); if (next !== "pending") url.searchParams.delete("plan"); window.history.replaceState({}, "", url);
   };
 
+  const promotionTabValues = ["available", "joined", "pending", "history"] as const;
+  const promotionTabs = useTabListKeyboard(promotionTabValues, view, switchView);
+
   const repairBlockedPreview = async () => {
     const oldPlan = planRef.current;
     if (!oldPlan || !isRepairableBlockedPlan(oldPlan)) return;
@@ -588,20 +584,20 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
   };
 
   return <main id="main" tabIndex={-1} className="promotions-page">
-    <header className="promotions-header"><div><h1>活动中心</h1><p className="promotions-muted">查看商品资格，先预览变更，再由 Admin 明确确认。计划逐商品执行，UNKNOWN 项只读对账。</p></div></header>
+    <header className="promotions-header"><h1>活动中心</h1></header>
 
     <section className="promotions-panel promotions-toolbar" aria-label="活动查询条件">
       <label>渠道账号<select value={accountKey} disabled={!accounts.length} onChange={(event) => switchAccount(event.target.value)}><option value="">选择渠道账号</option>{accounts.map((entry) => <option key={entry.account_key} value={entry.account_key}>{entry.label}</option>)}</select></label>
       <button type="button" className="promotions-button" disabled={!accountKey || queryBusy} onClick={() => void loadCatalog()}>{queryBusy ? "正在刷新…" : "刷新活动"}</button>
       {queryBusy && <button type="button" className="promotions-button" onClick={() => { catalogController.current?.abort(); setStatus({ message: `已取消加载；保留当前已载入商品，结果仍不完整（${items.length} 项）。`, tone: "warning" }); }}>取消加载</button>}
-      <p role="status" aria-live="polite" className={`promotions-status tone-${status.tone}`}>{status.message}</p>
+      {status.message && <p role={status.tone === "error" ? "alert" : "status"} aria-live="polite" className={`promotions-status tone-${status.tone}`}>{status.message}</p>}
       {queryProgress && <div className="promotions-progress">{queryProgress}</div>}
     </section>
 
-    <nav className="promotions-tabs" aria-label="活动视图">{(["available", "joined", "pending", "history"] as const).map((key) => <button type="button" key={key} aria-pressed={view === key} className="promotions-tab" onClick={() => switchView(key)}>{({ available: "可报名", joined: "已参加", pending: "待处理", history: "操作记录" })[key]}</button>)}</nav>
+    <nav className="promotions-tabs" aria-label="活动视图" role="tablist" onKeyDown={promotionTabs.onKeyDown}>{promotionTabValues.map((key) => <button type="button" role="tab" id={`promotion-tab-${key}`} data-tab-value={key} tabIndex={promotionTabs.tabIndex(key)} aria-controls={`promotion-panel-${key}`} key={key} aria-selected={view === key} className="promotions-tab" onClick={() => switchView(key)}>{({ available: "可报名", joined: "已参加", pending: "待处理", history: "操作记录" })[key]}</button>)}</nav>
 
-    {(view === "available" || view === "joined") && <section className="promotions-panel">
-      <div className="promotions-section-heading"><div><h2>{view === "joined" ? "已参加活动" : "可报名活动"}</h2><p className="promotions-muted">展开活动查看逐商品价格、成本估算、规则与可用动作。成本依赖本地采购来源和官方费用报价，来源缺失或过期时会明确显示未知。</p></div>
+    {(view === "available" || view === "joined") && <section className="promotions-panel" id={`promotion-panel-${view}`} role="tabpanel" aria-labelledby={`promotion-tab-${view}`} tabIndex={0}>
+      <div className="promotions-section-heading"><div><h2>{view === "joined" ? "已参加活动" : "可报名活动"}</h2></div>
         <label className="promotions-filter">筛选<select value={filter} disabled={!scanComplete} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="all">全部</option><option value="eligible">可报名</option><option value="joined">已参加</option></select></label>
         {selectedActivity && view === "available" && <button type="button" className="promotions-button" disabled={!scanComplete} onClick={() => chooseActivity(selectedActivity, selectedActivity.products.filter((item) => { const own = item.activities.find((activity) => activityKey(activity) === selectedActivity.key); return !item.error && !own?.error && item.activities_complete !== false && Boolean(own && allowedActions(own).includes("join")); }).map((item) => item.item_id))}>选择本活动可报名商品</button>}
       </div>
@@ -655,9 +651,9 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
       <button type="button" className="promotions-button promotions-primary" disabled={!selectedItems.size || !scanComplete || !activeAccount?.can_draft || busyPlanAction} onClick={() => void makePreview()}>{busyPlanAction ? "正在预览…" : `预览所选 ${selectedItems.size} 项`}</button>
     </section>}
 
-    {view === "history" && <section className="promotions-panel"><h2>活动操作记录</h2><p className="promotions-muted">历史计划仅在恢复查看时载入，不会自动执行。</p><div className="promotions-table-scroll"><table className="promotions-table"><thead><tr><th>计划</th><th>活动</th><th>动作</th><th>状态</th><th>商品数</th><th>创建时间</th><th>恢复</th></tr></thead><tbody>{historyRows.map((row) => <tr key={String(row.plan_id)}><td>{String(row.plan_id)}</td><td>{String(row.promotion_type ?? "活动")} · {String(row.promotion_id ?? "")}</td><td>{actionLabel[row.action as Action] ?? String(row.action)}</td><td>{displayState(String(row.state))}</td><td>{String(row.row_count ?? "—")}</td><td>{String(row.created_at ?? "—")}</td><td><button type="button" className="promotions-button" onClick={() => void loadPlan(String(row.plan_id))}>恢复查看</button></td></tr>)}</tbody></table></div>{!historyRows.length && <p className="promotions-empty">暂无活动操作记录。</p>}</section>}
+    {view === "history" && <section className="promotions-panel" id="promotion-panel-history" role="tabpanel" aria-labelledby="promotion-tab-history" tabIndex={0}><h2>活动操作记录</h2><p className="promotions-muted">历史计划仅在恢复查看时载入，不会自动执行。</p><div className="promotions-table-scroll"><table className="promotions-table"><thead><tr><th>计划</th><th>活动</th><th>动作</th><th>状态</th><th>商品数</th><th>创建时间</th><th>恢复</th></tr></thead><tbody>{historyRows.map((row) => <tr key={String(row.plan_id)}><td>{String(row.plan_id)}</td><td>{String(row.promotion_type ?? "活动")} · {String(row.promotion_id ?? "")}</td><td>{actionLabel[row.action as Action] ?? String(row.action)}</td><td>{displayState(String(row.state))}</td><td>{String(row.row_count ?? "—")}</td><td>{String(row.created_at ?? "—")}</td><td><button type="button" className="promotions-button" onClick={() => void loadPlan(String(row.plan_id))}>恢复查看</button></td></tr>)}</tbody></table></div>{!historyRows.length && <p className="promotions-empty">暂无活动操作记录。</p>}</section>}
 
-    {view === "pending" && <section className="promotions-panel"><div className="promotions-section-heading"><div><h2>待处理计划</h2><p className="promotions-muted">{plan ? `${plan.type_label ?? plan.promotion_type} · ${actionLabel[plan.action]} · ${plan.rows.length} 项 · ${displayState(plan.state)} · 版本 ${plan.version}` : "从操作记录恢复计划，或从活动预览生成新计划。"}</p></div>
+    {view === "pending" && <section className="promotions-panel" id="promotion-panel-pending" role="tabpanel" aria-labelledby="promotion-tab-pending" tabIndex={0}><div className="promotions-section-heading"><div><h2>待处理计划</h2><p className="promotions-muted">{plan ? `${plan.type_label ?? plan.promotion_type} · ${actionLabel[plan.action]} · ${plan.rows.length} 项 · ${displayState(plan.state)} · 版本 ${plan.version}` : "从操作记录恢复计划，或从活动预览生成新计划。"}</p></div>
       {activeAccount?.can_execute && plan?.rows.some((row) => ["UNKNOWN", "SENDING"].includes(row.state)) && <button type="button" className="promotions-button" disabled={busyPlanAction} onClick={() => void reconcile()}>只读对账</button>}
       {plan?.can_execute && !plan.confirmed_at && plan.rows.some((row) => row.state === "READY") && <button type="button" className="promotions-button promotions-primary" disabled={busyPlanAction} onClick={() => setConfirmOpen(true)}>Admin 确认执行</button>}
       {plan?.can_execute && plan.confirmed_at && plan.rows.some((row) => row.state === "READY") && <button type="button" className="promotions-button" disabled={runBusy || plan.rows.some((row) => row.state === "SENDING")} onClick={() => void runNext()}>执行下一项</button>}

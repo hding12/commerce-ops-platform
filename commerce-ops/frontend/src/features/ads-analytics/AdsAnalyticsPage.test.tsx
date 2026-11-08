@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AdsAnalyticsPage } from "./AdsAnalyticsPage";
 import type { AnalyticsQuery } from "./adsAnalyticsApi";
 import type { AnalyticsReport } from "./adsAnalyticsModel";
@@ -237,10 +237,16 @@ describe("AdsAnalyticsPage", () => {
   it("shows sync facts and closes the revision panel without changing the selected version", async () => {
     render(<AdsAnalyticsPage />);
     await screen.findByRole("heading", { name: "店铺广告表现" });
-    fireEvent.click(screen.getByRole("button", { name: "数据与同步" }));
-    expect(screen.getByRole("dialog", { name: "数据与同步" })).toBeTruthy();
+    const trigger = screen.getByRole("button", { name: "数据与同步" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "数据与同步" });
+    expect(dialog).toBeTruthy();
+    await waitFor(() => expect(dialog).toHaveFocus());
     expect(screen.getByText(/每 12 小时复核最近 7 个完整站点日/)).toBeTruthy();
-    fireEvent.click(within(screen.getByRole("dialog", { name: "数据与同步" })).getByRole("button", { name: "关闭" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "数据与同步" })).toBeNull());
+    expect(trigger).toHaveFocus();
     expect(new URLSearchParams(window.location.search).get("version")).toBe("4");
   });
   it("keeps polling unchanged queued state until completion without switching the selected version", async () => {
