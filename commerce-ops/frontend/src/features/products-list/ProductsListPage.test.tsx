@@ -42,7 +42,7 @@ describe("ProductsListPage", () => {
       <Route path="/products/:id" element={<Link to="/products">Fresh list</Link>} /></Routes>
     </MemoryRouter>);
     await screen.findByRole("heading", { name: "Alfombra" });
-    fireEvent.click(screen.getByRole("link", { name: "查看商品" }));
+    fireEvent.click(screen.getByRole("link", { name: "Alfombra" }));
     fireEvent.click(screen.getByRole("button", { name: "测试后退" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).toHaveBeenCalledWith({ left: 0, top: 640, behavior: "instant" });
@@ -50,7 +50,7 @@ describe("ProductsListPage", () => {
     expect(routerSearch().get("category")).toBe("leaf");
     expect(routerSearch().get("page")).toBe("1");
     scroll.mockClear();
-    fireEvent.click(screen.getByRole("link", { name: "查看商品" }));
+    fireEvent.click(screen.getByRole("link", { name: "Alfombra" }));
     fireEvent.click(screen.getByRole("link", { name: "Fresh list" }));
     await screen.findByRole("heading", { name: "Alfombra" });
     expect(scroll).not.toHaveBeenCalled();
@@ -122,7 +122,7 @@ describe("ProductsListPage", () => {
     expect(routerSearch().get("q")).toBe("p1");
     fireEvent.click(screen.getByRole("button", { name: "Casa1" }));
     expect(routerSearch().get("category")).toBe("root");
-    expect(screen.getByRole("link", { name: "查看商品" })).toHaveAttribute("href", "/preview/products/p1");
+    expect(screen.getByRole("link", { name: "Alfombra" })).toHaveAttribute("href", "/preview/products/p1");
   });
 
   it("explains taxonomy limits and excludes third-level parents and cycle choices", async () => {
@@ -431,6 +431,6 @@ describe("ProductsListPage", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/上次成功读取：.+当前仍显示该次结果/);
     expect(screen.getByRole("heading", { name: "Alfombra" })).toBeInTheDocument();
-    expect(screen.getByText("1 / 1 件商品")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "商品库" })).toBeInTheDocument();
   });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiRequest } from "../../shared/api/client";
-import { EmptyState, ErrorState, LoadingState } from "../../shared/components/States";
+import { ErrorState, LoadingState } from "../../shared/components/States";
 import { isArchivedMeasurementRecord, parseSizeMeasurements, rebaseMeasurementRecords, resolveMeasurementConflicts, validateMeasurementRecords,
   parsePendingSizeMeasurementIntent, serializePendingSizeMeasurementIntent,
   type MeasurementConflictChoices, type MeasurementMergeConflict, type MeasurementRecord, type MeasurementValue, type SizeMeasurementsData } from "./sizeMeasurementSchema";
@@ -78,6 +78,7 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
   const [loadError, setLoadError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
+  const [editing, setEditing] = useState(false);
   const [reason, setReason] = useState("");
   const [confirmation, setConfirmation] = useState<MeasurementRecord[] | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -166,6 +167,9 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
   const hasWritePermission = canWriteAsCurrentRole();
   const canEdit = !disabled && hasWritePermission && Boolean(sessionActor) && sessionActor === actorKey() && !invalidPendingIntent
     && !loading && Boolean(data) && !busy && !pending && conflicts.length === 0;
+  // An UNKNOWN request must reopen its exact frozen form after remount so the
+  // operator can inspect the payload context and retry with the stored key.
+  const editingView = editing || Boolean(pending);
   const updateRecord = (recordKey: string, patch: Partial<MeasurementRecord>) => {
     if (disabledRef.current || !actorRef.current || actorRef.current !== actorKey() || invalidPendingIntent) { setStatus("当前账号身份无法验证或待恢复请求异常，请重新读取后再编辑。"); return; }
     setDrafts((items) => items.map((item) => item.record_key === recordKey ? { ...item, ...patch } : item));
@@ -221,7 +225,7 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
       clearPersistedPending(request);
       if (!isCurrent()) return;
       setData(parsed); baseRef.current = structuredClone(parsed.records); setDrafts(structuredClone(parsed.records)); setPending(null); pendingRef.current = null;
-      setConfirmation(null); setReason(""); setNeedsRefresh(false); setConflicts([]); setConflictChoices({}); setStatus("已保存。"); revisionCallbackRef.current?.(parsed.revision_id);
+      setConfirmation(null); setReason(""); setNeedsRefresh(false); setConflicts([]); setConflictChoices({}); setStatus("已保存。"); setEditing(false); revisionCallbackRef.current?.(parsed.revision_id);
       setInvalidPendingIntent(false);
     } catch (error) {
       if (!isCurrent()) return;
@@ -259,8 +263,14 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
   if (!data) return null;
 
   return <section className="size-measurements" aria-label="尺码与测量">
-    <header className="size-measurements-heading"><div><h3>尺码与测量</h3><p>以商品版本 {data.revision_id} 为基准；测量值按原单位记录。</p></div>
-      <button type="button" onClick={() => void loadLatest()} disabled={disabled || loading || busy || Boolean(pending) || conflicts.length > 0}>获取最新版本</button></header>
+    <header className="size-measurements-heading"><div><h3>尺码与测量</h3>{editingView && <p>以商品版本 {data.revision_id} 为基准</p>}</div>
+      {editingView && <button type="button" onClick={() => void loadLatest()} disabled={disabled || loading || busy || Boolean(pending) || conflicts.length > 0}>获取最新版本</button>}
+      {canEdit && !editing && !pending && <button type="button" onClick={() => { setDrafts(structuredClone(data.records)); setReason(""); setEditing(true); }}>编辑</button>}
+      {editing && !pending && <button type="button" disabled={busy} onClick={() => {
+        const changed = drafts.length !== data.records.length || drafts.some((draft, index) => JSON.stringify(draft) !== JSON.stringify(data.records[index])) || Boolean(reason.trim());
+        if (changed && !window.confirm("放弃尚未保存的测量修改？")) return;
+        setDrafts(structuredClone(data.records)); setReason(""); setConfirmation(null); setEditing(false); setStatus(changed ? "已放弃未保存修改。" : "已退出编辑。");
+      }}>取消编辑</button>}</header>
     {status && <p role="status" className="size-measurements-status">{status}</p>}
     {missingMeasurementOptions.length > 0 && <p role="status" className="size-measurements-alert">
       尚有 {missingMeasurementOptions.length} 个活动 SKU 缺少尺码测量：{missingMeasurementOptions.slice(0, 5).map((option) =>
@@ -278,8 +288,9 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
       </fieldset>)}
       <p role="status">{unresolvedConflicts.length ? `尚有 ${unresolvedConflicts.length} 项冲突未解决。` : "冲突已解决；草稿已应用所选版本，可继续核对。"}</p>
     </section>}
-    {data.records.length === 0 && drafts.length === 0 ? <EmptyState>尚无尺码测量记录。可添加记录并关联当前活动 SKU。</EmptyState> : null}
-    <div className="size-measurements-records">
+    {!editingView && data.records.length === 0 && <p>尚无尺码测量记录。</p>}
+    {!editingView && data.records.length > 0 && <ul className="size-measurements-summary">{data.records.map((record) => <li key={record.record_key}><strong>{record.size_label || "未命名尺码"}</strong><span>{typeLabels[record.measurement_type]} · {record.values.length} 项</span>{record.sku_refs.length > 0 && <small>{record.sku_refs.join("、")}</small>}</li>)}</ul>}
+    {editingView && <div className="size-measurements-records">
       {finalDrafts.map((record) => {
         const historic = isArchivedMeasurementRecord(record, data.sku_options);
         const editable = canEdit && !historic;
@@ -310,8 +321,8 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
           {canEdit && historic && <button type="button" onClick={() => setDrafts((items) => [...items, { ...structuredClone(record), record_key: newKey(), sku_refs: [] }])}>复制为新活动 SKU 记录</button>}
         </article>;
       })}
-    </div>
-    {!disabled && hasWritePermission && <div className="size-measurements-actions"><label>修改理由<input value={reason} maxLength={500} disabled={!canEdit || busy || Boolean(pending)} onChange={(event) => setReason(event.target.value)} /></label>
+    </div>}
+    {editingView && !disabled && hasWritePermission && <div className="size-measurements-actions"><label>修改理由<input value={reason} maxLength={500} disabled={!canEdit || busy || Boolean(pending)} onChange={(event) => setReason(event.target.value)} /></label>
       {!confirmation ? <button type="button" disabled={!canEdit || busy || Boolean(pending) || loading} onClick={addRecord}>添加尺码记录</button> : null}
       <button type="button" disabled={disabled || loading || busy || (pending ? !sessionActor || sessionActor !== actorKey() : (!canEdit || needsRefresh || unresolvedConflicts.length > 0))} onClick={confirm}>{pending ? "重试同一保存请求" : confirmation ? "确认保存" : "确认并保存"}</button>
       {confirmation && !pending && <button type="button" disabled={busy} onClick={() => { setDrafts(structuredClone(confirmation)); setConfirmation(null); setStatus("已返回编辑；尚未保存。"); }}>返回编辑</button>}

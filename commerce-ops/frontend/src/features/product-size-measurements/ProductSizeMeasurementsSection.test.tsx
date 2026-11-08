@@ -28,6 +28,24 @@ function deferred<T>() {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); document.head.innerHTML = ""; window.sessionStorage.clear(); });
 
 describe("ProductSizeMeasurementsSection", () => {
+  it("shows a compact summary, then confirms discarding unsaved edits on cancel", async () => {
+    setupMeta();
+    fetchMock(() => response());
+    render(<ProductSizeMeasurementsSection productKey="product-1" />);
+    await screen.findByText(/已读取 1 条记录/);
+    expect(screen.getByText("M")).toBeInTheDocument();
+    expect(screen.queryByLabelText("尺码名称")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("尺码名称"), { target: { value: "M editado" } });
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
+    expect(screen.getByLabelText("尺码名称")).toHaveValue("M editado");
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
+    expect(screen.queryByLabelText("尺码名称")).not.toBeInTheDocument();
+    expect(screen.getByText("M")).toBeInTheDocument();
+  });
+
   it("identifies active SKUs without measurements and keeps archived SKU records separate", async () => {
     setupMeta();
     const activeLarge = { internal_sku: "sku-unmeasured", style_name: "Modelo", variant_key: "L", dimensions: "size=L", active: true };
@@ -37,7 +55,7 @@ describe("ProductSizeMeasurementsSection", () => {
     render(<ProductSizeMeasurementsSection productKey="product-d06" />);
     await screen.findByText(/已读取 2 条记录/);
     expect(screen.getByText("尚有 1 个活动 SKU 缺少尺码测量：sku-unmeasured · Modelo · L · size=L。")).toBeInTheDocument();
-    expect(screen.getByText("历史 SKU，只读")).toBeInTheDocument();
+    expect(screen.getByText("sku-archived")).toBeInTheDocument();
   });
 
   it("preserves source and unknown record/value DTO fields through the confirmed POST", async () => {
@@ -51,6 +69,7 @@ describe("ProductSizeMeasurementsSection", () => {
     const onRevisionChange = vi.fn();
     render(<ProductSizeMeasurementsSection productKey="product-1" onRevisionChange={onRevisionChange} />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     expect(screen.getByText(/future_source: keep/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "修正测量" } });
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
@@ -78,6 +97,7 @@ describe("ProductSizeMeasurementsSection", () => {
     });
     const view = render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "再次核对" } });
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
@@ -107,6 +127,7 @@ describe("ProductSizeMeasurementsSection", () => {
     });
     render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("尺码名称"), { target: { value: "M 本地修改" } });
     fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "修正尺码" } });
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
@@ -147,6 +168,7 @@ describe("ProductSizeMeasurementsSection", () => {
     });
     render(<ProductSizeMeasurementsSection productKey="product-d25" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
 
     fireEvent.change(screen.getAllByLabelText("最小值")[1]!, { target: { value: "74" } });
     fireEvent.change(screen.getAllByLabelText("最大值")[1]!, { target: { value: "78" } });
@@ -215,6 +237,7 @@ describe("ProductSizeMeasurementsSection", () => {
     fetchMock(() => response());
     render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     expect(screen.getByRole("button", { name: "添加尺码记录" })).toBeInTheDocument();
     expect(screen.getByLabelText("修改理由")).toBeInTheDocument();
   });
@@ -229,6 +252,7 @@ describe("ProductSizeMeasurementsSection", () => {
     });
     const view = render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "旧商品修改" } });
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
@@ -251,6 +275,7 @@ describe("ProductSizeMeasurementsSection", () => {
     });
     const view = render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "旧账号修改" } });
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
@@ -338,6 +363,7 @@ describe("ProductSizeMeasurementsSection", () => {
     const mock = fetchMock(() => response());
     render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "保存说明" } });
     fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
@@ -352,6 +378,7 @@ describe("ProductSizeMeasurementsSection", () => {
     fetchMock(() => response([historic]));
     render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     expect(screen.getByLabelText("尺码名称")).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "复制为新活动 SKU 记录" }));
     await waitFor(() => expect(screen.getAllByLabelText("尺码名称")).toHaveLength(2));

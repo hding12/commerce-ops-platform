@@ -224,8 +224,7 @@ function NewIntake({ actor }: { actor: string }) {
 
   return (
     <main className="shell main intake-page" id="main" tabIndex={-1}>
-      <header className="intake-heading"><span className="eyebrow">PRODUCT INTAKE</span><h1>新建商品入库</h1>
-        <p className="muted">描述商品并选择所有变体的主图。创建会话后，可按需启动分析；分析结果仍需人工审核。</p></header>
+      <header className="intake-heading"><h1>新建商品入库</h1></header>
       {error && <p className="intake-alert" role="alert">{error}</p>}
       {status && <p className="intake-status" role="status" aria-live="polite">{status}</p>}
       {!canWrite && <p className="intake-readonly" role="note">当前身份没有商品写入权限，页面仅供查看。</p>}
@@ -345,15 +344,15 @@ function SessionIntake({ sessionId, actor }: { sessionId: string; actor: string 
     } finally { if (actorValue() === actor && actorRef.current === actor) { setBusy(false); busyRef.current = false; } }
   };
 
-  if (!opaqueToken(sessionId)) return <main className="shell main intake-page"><ErrorState>会话标识无效，请从商品入库页面重新进入。</ErrorState><Link to="/intake">返回商品入库</Link></main>;
-  if (loading) return <main className="shell main intake-page"><LoadingState>正在恢复入库会话…</LoadingState></main>;
-  if (loadError || !session) return <main className="shell main intake-page"><header className="intake-heading"><h1>恢复入库会话</h1><p className="intake-alert" role="alert">{loadError || "会话暂不可用。"}</p></header><button type="button" onClick={() => void load(true)} disabled={refreshing}>{refreshing ? "正在读取…" : "重新读取会话"}</button><p><Link to="/intake">返回新建入库</Link></p></main>;
+  if (!opaqueToken(sessionId)) return <main id="main" tabIndex={-1} className="shell main intake-page"><ErrorState>会话标识无效，请从商品入库页面重新进入。</ErrorState><Link to="/intake">返回商品入库</Link></main>;
+  if (loading) return <main id="main" tabIndex={-1} className="shell main intake-page"><LoadingState>正在恢复入库会话…</LoadingState></main>;
+  if (loadError || !session) return <main id="main" tabIndex={-1} className="shell main intake-page"><header className="intake-heading"><h1>恢复入库会话</h1><p className="intake-alert" role="alert">{loadError || "会话暂不可用。"}</p></header><button type="button" onClick={() => void load(true)} disabled={refreshing}>{refreshing ? "正在读取…" : "重新读取会话"}</button><p><Link to="/intake">返回新建入库</Link></p></main>;
 
   const aiLabel = aiLabels[session.ai.status] ?? `未知状态（${session.ai.status}）`;
   const sessionLabel = statusLabels[session.status] ?? `未知状态（${session.status}）`;
   const proposalName = session.proposal && typeof session.proposal.name_es === "string" ? session.proposal.name_es : "";
   return <main className="shell main intake-page" id="main" tabIndex={-1}>
-    <header className="intake-heading"><Link to="/intake" className="intake-back">← 商品入库</Link><span className="eyebrow">INTAKE SESSION</span>
+    <header className="intake-heading"><Link to="/intake" className="intake-back">← 商品入库</Link>
       <h1>{proposalName || "商品入库会话"}</h1><p className="muted">会话 {session.session_id} · {sessionLabel}</p>
     </header>
     <section className="intake-session-card" aria-labelledby="intake-ai-status-title">
