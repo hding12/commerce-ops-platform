@@ -394,7 +394,6 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
 
   return <main id="main" tabIndex={-1} className="pm-page" aria-busy={loading || busy}>
     <ProductBackLink productKey={productKey} />
-    <ProductBackLink productKey={productKey} />
     <header className="pm-page-head"><div><h1>{data?.workspace.product_name || "图片与主图版本"}</h1><p>{productKey} · Revision {data?.workspace.revision_number ?? "—"} · {data?.gallery.length ?? 0} 项素材</p>{lastObservedAt && <p className="pm-observed-at">最近成功读取时间：{lastObservedAt}</p>}</div><button type="button" className="pm-button" disabled={loading || busy} onClick={() => void load()}>刷新状态</button></header>
     <nav className="pm-tabs" aria-label="图片页面">
       <Link to={`/products/${encodeURIComponent(productKey)}/gallery`} aria-current={activeView === "gallery" ? "page" : undefined}>素材库</Link>

@@ -51,7 +51,7 @@ describe("sales packaging domain", () => {
   it.each(["0", "-1", "1.5", ""])("locates invalid quantity %s and preserves input", async (value) => {
     metadata();
     apiFixture(async (url) => payloadFor([])(url));
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
     fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Synthetic" } });
@@ -125,7 +125,7 @@ describe("SalesPackagingPage", () => {
   it("identifies the product in the page header", async () => {
     metadata();
     apiFixture(async (url) => payloadFor([])(url));
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
     expect(screen.getByText(`商品标识：${PRODUCT}`)).toBeInTheDocument();
   });
@@ -138,7 +138,7 @@ describe("SalesPackagingPage", () => {
       if (url.endsWith("/sales-packagings")) return response(list);
       return payloadFor([uniformItem])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByRole("heading", { name: "2 件装" });
     fireEvent.click(screen.getByRole("button", { name: "编辑适用 SKU 与图片" }));
     fireEvent.click(screen.getByRole("checkbox", { name: /SKU-RED-M/ }));
@@ -159,7 +159,7 @@ describe("SalesPackagingPage", () => {
       if (init.method === "PUT") return response({ data: { packaging: { ...bundleItem, version: 1 }, replayed: false } });
       return payloadFor([])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
     fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Synthetic mixed set" } });
@@ -189,7 +189,7 @@ describe("SalesPackagingPage", () => {
       if (init.method === "PUT") return response({ data: { packaging: { ...bundleItem, version: 3 }, replayed: false } });
       return payloadFor([bundleItem])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByRole("heading", { name: "Blue and red set" });
     fireEvent.click(screen.getByRole("button", { name: "编辑组合" }));
     fireEvent.click(screen.getByRole("button", { name: "继续" }));
@@ -211,7 +211,7 @@ describe("SalesPackagingPage", () => {
       if (url.endsWith("/gallery") && init.method === "POST") return response({ data: { sha256: uploadSha, basename: "uploaded.webp" } });
       return payloadFor([])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
     fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Upload fixture bundle" } });
@@ -237,7 +237,7 @@ describe("SalesPackagingPage", () => {
       }
       return payloadFor([])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
     fireEvent.click(screen.getByRole("button", { name: "新建固定组合" }));
     fireEvent.change(screen.getByLabelText("组合名称"), { target: { value: "Invalid upload bundle" } });
@@ -266,7 +266,7 @@ describe("SalesPackagingPage", () => {
       }
       return payloadFor([])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByText("还没有销售包装。新建后可选择适用 SKU。");
     fireEvent.click(screen.getByRole("button", { name: "新建同规格包装" }));
     fireEvent.click(screen.getByRole("button", { name: "核对后保存" }));
@@ -307,7 +307,7 @@ describe("SalesPackagingPage", () => {
       }
       return payloadFor([inactive])(url);
     });
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByRole("heading", { name: "2 件装" });
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
     await waitFor(() => expect(fetcher.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
@@ -321,7 +321,7 @@ describe("SalesPackagingPage", () => {
   it("does not expose edits to a Viewer even when a synthetic service advertises can_write", async () => {
     metadata("viewer");
     apiFixture((url) => payloadFor([uniformItem])(url));
-    render(<SalesPackagingPage productKey={PRODUCT} />);
+    render(<MemoryRouter><SalesPackagingPage productKey={PRODUCT} /></MemoryRouter>);
     await screen.findByRole("heading", { name: "2 件装" });
     expect(screen.getByRole("button", { name: "新建同规格包装" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "编辑适用 SKU 与图片" })).toBeDisabled();

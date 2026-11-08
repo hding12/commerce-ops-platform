@@ -224,7 +224,7 @@ describe("ProductMediaPage", () => {
     expect(await screen.findByRole("dialog", { name: "确定离开媒体工作区？" })).toBeInTheDocument();
     const frozen = sessionStorage.getItem("commerce-ops.product-media.write.v1.editor-media.p-media");
     fireEvent.click(screen.getByRole("button", { name: "离开媒体工作区" }));
-    expect(await screen.findByText("其他工作区")).toBeInTheDocument();
+    await waitFor(() => expect(mounted.router.state.location.pathname).toBe("/preview/react/outside"));
     expect(sessionStorage.getItem("commerce-ops.product-media.write.v1.editor-media.p-media")).toBe(frozen);
 
     fireEvent.click(screen.getByRole("link", { name: "返回媒体工作区" }));
@@ -236,14 +236,15 @@ describe("ProductMediaPage", () => {
   it("automatically continues a confirmed route transition after the pending write settles", async () => {
     identity(); let finishWrite!: (value: Response) => void;
     const fetchMock = fixtureFetch({ detail: () => new Promise((resolve) => { finishWrite = resolve; }) }); vi.stubGlobal("fetch", fetchMock);
-    renderMediaPage("detail");
+    const mounted = renderMediaPage("detail");
     await screen.findByRole("heading", { name: "详情图" });
     fireEvent.click(screen.getAllByRole("button", { name: "下移" })[0]!);
     await waitFor(() => expect(finishWrite).toBeTypeOf("function"));
-    fireEvent.click(screen.getByRole("link", { name: "离开媒体页" }));
+    expect(screen.getAllByRole("link", { name: "返回商品资料" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("link", { name: "返回商品资料" }));
     expect(await screen.findByRole("dialog", { name: "确定离开媒体工作区？" })).toBeInTheDocument();
     finishWrite(response({ product_key: "p-media", action: "move", status: "applied", source_revision_id: "rev-7", source_revision_number: 7, revision_id: "rev-8", mutation_id: "detail-mutation-1", replayed: false }));
-    expect(await screen.findByText("其他工作区")).toBeInTheDocument();
+    await waitFor(() => expect(mounted.router.state.location.pathname).toBe("/preview/react/products/p-media"));
     expect(screen.queryByRole("dialog", { name: "确定离开媒体工作区？" })).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([input, init]) => readPath(String(input)).endsWith("/detail-media/actions") && init?.method === "POST")).toHaveLength(1);
   });
