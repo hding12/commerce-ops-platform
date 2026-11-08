@@ -64,3 +64,8 @@
   .cc-manual { grid-template-columns: 1fr; }
   .cc-rule { grid-template-columns: 1fr; }
 }
+
+.channel-costing-page { width: min(calc(100% - 48px), 1440px); margin-inline: auto; }
+.cc-heading { padding: 12px 0; border: 0; border-bottom: 1px solid var(--cc-line); border-radius: 0; background: transparent; }
+.cc-heading h1 { margin: 0 0 7px; font-size: 1.5rem; letter-spacing: 0; }
+@media (max-width: 760px) { .channel-costing-page { width: calc(100% - 32px); } }

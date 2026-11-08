@@ -586,7 +586,7 @@ export function SizeGridsPage() {
   const missingTemplate = schema?.missing_template_attribute_ids ?? [];
   const isReadOnly = !actor || !["viewer", "editor", "publisher", "admin"].includes(roleNow());
 
-  return <main className="size-grids-page">
+  return <main id="main" tabIndex={-1} className="size-grids-page">
     <header className="size-grids-header">
       <div><p className="size-grids-kicker">渠道运营 · 目录尺码表</p><h1>尺码表管理</h1>
         <p>查找、查看和维护可用于发布的官方尺码表。创建或关联尺码表不会新增 SKU，也不会改变库存。</p></div>

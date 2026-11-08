@@ -585,8 +585,8 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
       }} />;
   };
 
-  return <main className="promotions-page">
-    <header className="promotions-header"><div><p className="promotions-eyebrow">Mercado Libre · Promociones</p><h1>活动中心</h1><p className="promotions-muted">查看商品资格，先预览变更，再由 Admin 明确确认。计划逐商品执行，UNKNOWN 项只读对账。</p></div><span className="promotions-badge">逐项执行 · 可恢复</span></header>
+  return <main id="main" tabIndex={-1} className="promotions-page">
+    <header className="promotions-header"><div><h1>活动中心</h1><p className="promotions-muted">查看商品资格，先预览变更，再由 Admin 明确确认。计划逐商品执行，UNKNOWN 项只读对账。</p></div></header>
 
     <section className="promotions-panel promotions-toolbar" aria-label="活动查询条件">
       <label>渠道账号<select value={accountKey} disabled={!accounts.length} onChange={(event) => switchAccount(event.target.value)}><option value="">选择渠道账号</option>{accounts.map((entry) => <option key={entry.account_key} value={entry.account_key}>{entry.label}</option>)}</select></label>
@@ -603,7 +603,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
         <label className="promotions-filter">筛选<select value={filter} disabled={!scanComplete} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="all">全部</option><option value="eligible">可报名</option><option value="joined">已参加</option></select></label>
         {selectedActivity && view === "available" && <button type="button" className="promotions-button" disabled={!scanComplete} onClick={() => chooseActivity(selectedActivity, selectedActivity.products.filter((item) => { const own = item.activities.find((activity) => activityKey(activity) === selectedActivity.key); return !item.error && !own?.error && item.activities_complete !== false && Boolean(own && allowedActions(own).includes("join")); }).map((item) => item.item_id))}>选择本活动可报名商品</button>}
       </div>
-      {!scanComplete && <p className="promotions-callout">目录尚未完整载入；部分结果可查看，但不能全选或使用完整筛选。</p>}
+      {accountKey && items.length > 0 && !scanComplete && <p className="promotions-callout">目录尚未完整载入；部分结果可查看，但不能全选或使用完整筛选。</p>}
       <div className="promotions-activity-list">{visibleActivities.map((activity) => {
         const groupEligible = activity.products.filter((item) => { const own = item.activities.find((entry) => activityKey(entry) === activity.key); return !item.error && !own?.error && item.activities_complete !== false && Boolean(own && allowedActions(own).length); }).length;
         const expanded = selectedActivity?.key === activity.key;

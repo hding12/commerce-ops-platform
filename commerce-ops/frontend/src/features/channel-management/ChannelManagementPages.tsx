@@ -83,9 +83,8 @@ export function ChannelOverviewPage() {
   useEffect(() => { void load(); return () => { controllerRef.current?.abort(); }; }, [load]);
   /* eslint-enable react-hooks/set-state-in-effect */
   const accounts = asRows(data?.accounts);
-  return <main className="main shell cm-page">
-    <header className="cm-heading"><div><p className="cm-eyebrow">运营工作台 · 渠道</p><h1>渠道总览</h1><p>按账号查看轻量授权检查与本地发布记录。Listing 实时状态只在详情页查询。</p></div><button type="button" onClick={() => void load()} disabled={loading}>重新检查</button></header>
-    <div className="cm-notice">总览每次载入会对当前可见账号各做一次轻量检查；不会逐 Listing 查询。账号创建与凭证维护由管理员入口管理。</div>
+  return <main id="main" tabIndex={-1} className="main shell cm-page">
+    <header className="cm-heading"><div><h1>渠道总览</h1><p>按账号查看本地发布记录；Listing 状态在详情页查询。</p></div><button type="button" onClick={() => void load()} disabled={loading}>重新检查</button></header>
     {error && <ErrorState>{error}</ErrorState>}{loading && !data && <LoadingState>正在检查可见渠道账号…</LoadingState>}
     {!loading && data && accounts.length === 0 && <EmptyState>当前没有可见渠道账号。</EmptyState>}
     <section className="cm-account-grid" aria-label="渠道账号">
@@ -204,7 +203,7 @@ export function ChannelAccountPage({ channelAccountKey }: { channelAccountKey: s
     ...listings.filter((listing) => listing.lifecycle_status === "stopping").map((listing) => ({ kind: "Listing", id: listing.listing_key, status: listing.lifecycle_status, href: `/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(listing.listing_key, ""))}`, detail: "下架处理中；结果未知前仍可能在线。", time: listing.created_at })),
     ...submissions.filter((sub) => ["queued", "blocked", "sending", "unknown", "reconciling", "needs_review", "failed"].includes(String(sub.status))).map((sub) => ({ kind: "提交", id: sub.submission_id, status: sub.status, href: `/channel/listings/${encodeURIComponent(channelAccountKey)}/${encodeURIComponent(text(sub.listing_key, ""))}`, detail: pendingDescription(sub.status), time: sub.updated_at || sub.created_at })),
   ].sort((a, b) => String(a.time || "").localeCompare(String(b.time || "")));
-  return <main className="main shell cm-page">
+  return <main id="main" tabIndex={-1} className="main shell cm-page">
     <nav className="cm-crumb"><Link to="/channel">渠道总览</Link><span>/</span><span>账号详情</span></nav>
     {error && <ErrorState>{error}</ErrorState>}{notice && <p className="cm-notice" role="status">{notice}</p>}
     {loading && !data ? <LoadingState>正在读取账号本地记录…</LoadingState> : data && <>
@@ -271,7 +270,7 @@ export function ChannelListingPage({ channelAccountKey, listingKey }: { channelA
   const reviewListingIntent = async (intent: ChannelIntent) => { if (await load()) setReviewedScopes((current) => new Set(current).add(intent.scope)); };
   const succeeded = query.query_status === "succeeded" && Object.keys(snapshot).length > 0;
   const stale = query.snapshot_is_stale === true;
-  return <main className="main shell cm-page cm-listing-page">
+  return <main id="main" tabIndex={-1} className="main shell cm-page cm-listing-page">
     <nav className="cm-crumb"><Link to="/channel">渠道总览</Link><span>/</span><Link to={`/channel/accounts/${encodeURIComponent(channelAccountKey)}`}>账号</Link><span>/</span><span>Listing</span></nav>
     {error && <ErrorState>{error}</ErrorState>}{notice && <p className="cm-notice" role="status">{notice}</p>}
     <header className="cm-heading"><div><p className="cm-eyebrow">渠道 Listing · {channelLabel(listing.channel)}</p><h1>{text(listing.listing_key, listingKey)}</h1><p>本地身份与本次渠道观测分开展示，旧快照不会当作实时状态。</p></div><button type="button" onClick={() => void load()} disabled={loading}>重新查询渠道状态</button></header>

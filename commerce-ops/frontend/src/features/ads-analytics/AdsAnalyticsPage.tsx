@@ -491,9 +491,9 @@ export function AdsAnalyticsPage() {
   const reportStatus = String(report?.status || "empty").toLowerCase();
   const coverage = report?.coverage;
 
-  return <main className="ads-analytics-page">
+  return <main id="main" tabIndex={-1} className="ads-analytics-page">
     <header className="ads-page-heading">
-      <div><p className="ads-eyebrow">MERCADO LIBRE · PRODUCT ADS</p><h1>广告表现</h1><p>按店铺、广告活动、官方商品组和商品查看持久化日数据。</p></div>
+      <div><h1>广告表现</h1></div>
       <div className="ads-heading-actions">
         <button type="button" className="ads-button" onClick={() => setDialog("sync")}>数据与同步</button>
         <button type="button" className="ads-button ads-button-primary" disabled={refreshing || loadingAccounts || !accountKey} onClick={() => void refresh()}>{refreshing ? "正在请求…" : "↻ 刷新数据"}</button>

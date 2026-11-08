@@ -219,9 +219,9 @@ export function ChannelCostingPage({ initialAccountKey }: Props) {
     setProgress(stoppedUnknown ? `已停止在结果待核对的项目；${failed.join("、")} 之后的项目未启动。` : failed.length ? `已完成 ${complete}/${selectedRows.length} 项；失败 ${failed.join("、")}，可单独重试。` : `已完成 ${complete}/${selectedRows.length} 个所选项目。`); setSelected(new Set());
   };
 
-  return <main className="channel-costing-page" aria-busy={busy}>
+  return <main id="main" tabIndex={-1} className="channel-costing-page" aria-busy={busy}>
     <nav className="cc-crumb" aria-label="面包屑"><Link to="/">工作台</Link><span>/</span><Link to="/channel">渠道运营</Link><span>/</span><span aria-current="page">成本核算</span></nav>
-    <header className="cc-heading"><div><p className="cc-kicker">渠道运营 · 成本核算</p><h1>已发布商品成本核算</h1><p>由你明确发起核算。缺少采购成本或平台费用时保留已知金额并标记不完整，不按零计算。</p></div><label>渠道账号<select value={accountKey} onChange={(event) => { if (rulesDirty && !window.confirm("切换账号会放弃尚未保存的本地规则编辑。是否继续？")) return; generation.current += 1; setSelected(new Set()); setRulesDirty(false); setDataReady(false); setLoadedAccount(""); setRulesAccount(""); setAccountKey(event.target.value); }} disabled={busy}><option value="">选择账号…</option>{accounts.map((item) => <option key={item.account_key} value={item.account_key}>{item.label} · Mercado Libre</option>)}</select></label></header>
+    <header className="cc-heading"><div><h1>已发布商品成本核算</h1><p>由你明确发起核算。缺少采购成本或平台费用时保留已知金额并标记不完整，不按零计算。</p></div><label>渠道账号<select value={accountKey} onChange={(event) => { if (rulesDirty && !window.confirm("切换账号会放弃尚未保存的本地规则编辑。是否继续？")) return; generation.current += 1; setSelected(new Set()); setRulesDirty(false); setDataReady(false); setLoadedAccount(""); setRulesAccount(""); setAccountKey(event.target.value); }} disabled={busy}><option value="">选择账号…</option>{accounts.map((item) => <option key={item.account_key} value={item.account_key}>{item.label} · Mercado Libre</option>)}</select></label></header>
     <aside className="cc-scope-note"><strong>成本核算仅供经营参考</strong><span>销售佣金与物流费由服务端读取官方报价；包装实物成本按绑定 SKU 与件数展开。这里不会改变售价、库存或刊登。</span></aside>
     {error && <p className="cc-alert" role="alert">{error}</p>}
     {!dataReady && accountKey && <p className="cc-warning" role="status">正在读取当前账号目录与最近核算。读取失败或未完成前，写入操作保持关闭。</p>}

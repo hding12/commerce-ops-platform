@@ -176,3 +176,6 @@
   .ads-status-line > span:not(:first-child) { padding-left: 8px; }
 }
 @media (prefers-reduced-motion: reduce) { .ads-skeleton span { animation: none; } .ads-button { transition: none; } }
+
+.ads-compare-toggle { display: inline-flex; align-items: center; gap: 8px; }
+.ads-compare-toggle input[type="checkbox"] { width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 0; flex: none; }

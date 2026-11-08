@@ -409,8 +409,8 @@ export function PublishRecoveryWorkbench({ planId }: PublishRecoveryWorkbenchPro
     } finally { lock.current = false; if (active.current) setSaving(false); }
   };
 
-  return <main className="publish-recovery-workbench">
-    <header><p className="publish-recovery__eyebrow">Paris · 改类目恢复</p><h1>保留资料并重新提交</h1><p>恢复计划：<code>{planId}</code>。来源指纹变化、状态异常或恢复资格读取失败时，发布确认会保持禁用。</p>
+  return <main id="main" tabIndex={-1} className="publish-recovery-workbench">
+    <header><h1>保留资料并重新提交</h1><p>恢复计划：<code>{planId}</code>。来源指纹变化、状态异常或恢复资格读取失败时，发布确认会保持禁用。</p>
       {status === "ready" && plan && <nav aria-label="恢复计划导航">
         {token(preview?.source_plan_id) && <Link to={`/channel/plans/${encodeURIComponent(token(preview?.source_plan_id))}`}>查看来源计划</Link>}
         <Link className="publish-recovery__primary" to={`/channel/plans/${encodeURIComponent(planId)}`}>查看发布进度</Link>
