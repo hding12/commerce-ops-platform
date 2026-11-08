@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useId, useRef, type KeyboardEvent } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, type KeyboardEvent } from "react";
 
-export function useTabListKeyboard<T extends string>(values: readonly T[], selected: T, onSelect: (value: T) => void) {
+export function useTabListKeyboard<T extends string>(values: readonly T[], selected: T, onSelect: (value: T) => void, keepPendingFocus = false) {
   const tabListId = useId();
-  const focusObserver = useRef<MutationObserver | null>(null);
-  useEffect(() => () => focusObserver.current?.disconnect(), []);
+  const pendingFocus = useRef<{ value: T; origin: HTMLElement } | null>(null);
 
   const onKeyDown = useCallback((event: KeyboardEvent<HTMLElement>) => {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
@@ -16,31 +15,31 @@ export function useTabListKeyboard<T extends string>(values: readonly T[], selec
     const next = event.key === "Home" ? 0 : event.key === "End" ? values.length - 1 : (index + (["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1) + values.length) % values.length;
     const value = values[next];
     if (!value) return;
-    focusObserver.current?.disconnect();
-    focusObserver.current = null;
+    pendingFocus.current = { value, origin: target };
     onSelect(value);
-    const focusSelected = () => {
-      const currentTabList = document.getElementById(tabListId);
-      const nextTab = currentTabList && [...currentTabList.querySelectorAll<HTMLElement>("[role=tab][data-tab-value]")].find((tab) => tab.dataset.tabValue === value);
-      if (!nextTab) return false;
+  }, [onSelect, values]);
+
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current;
+    if (!pending) return;
+    const active = document.activeElement;
+    if (active !== pending.origin && active !== document.body) {
+      pendingFocus.current = null;
+      return;
+    }
+    if (selected !== pending.value) {
+      if (!keepPendingFocus) pendingFocus.current = null;
+      return;
+    }
+    const tabList = document.getElementById(tabListId);
+    const nextTab = tabList && [...tabList.querySelectorAll<HTMLElement>("[role=tab][data-tab-value]")].find((tab) => tab.dataset.tabValue === pending.value);
+    if (nextTab) {
+      pendingFocus.current = null;
       nextTab.focus();
-      return true;
-    };
-    requestAnimationFrame(() => {
-      if (focusSelected()) return;
-      const observer = new MutationObserver(() => {
-        if (document.activeElement !== document.body || focusSelected()) {
-          observer.disconnect();
-          if (focusObserver.current === observer) focusObserver.current = null;
-        }
-      });
-      focusObserver.current = observer;
-      observer.observe(document.body, { childList: true, subtree: true });
-      if (focusSelected()) {
-        observer.disconnect();
-        focusObserver.current = null;
-      }
-    });
-  }, [onSelect, tabListId, values]);
+    } else if (!keepPendingFocus) {
+      pendingFocus.current = null;
+    }
+  });
+
   return { onKeyDown, tabListId, tabIndex: (value: T) => selected === value ? 0 : -1 };
 }

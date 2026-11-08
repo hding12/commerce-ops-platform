@@ -492,7 +492,7 @@ export function AdsAnalyticsPage() {
   const coverage = report?.coverage;
 
   const objectTabValues = ["groups", "items"] as const;
-  const objectTabs = useTabListKeyboard(objectTabValues, view, changeObjectView);
+  const objectTabs = useTabListKeyboard(objectTabValues, view, changeObjectView, loading);
 
   return <main id="main" tabIndex={-1} className="ads-analytics-page">
     <header className="ads-page-heading">
