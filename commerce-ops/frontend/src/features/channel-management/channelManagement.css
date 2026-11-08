@@ -34,6 +34,7 @@
 .cm-tabs { display:flex; gap:4px; overflow:auto; border-bottom:1px solid var(--border); margin:20px 0 4px; }
 .cm-tabs button { flex:none; min-height:44px; border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; padding:10px 14px; color:var(--muted); }
 .cm-tabs button[aria-selected="true"] { border-color:var(--primary); color:var(--primary); font-weight:700; }
+.cm-tabs button:focus-visible,.cm-tabs + [role="tabpanel"]:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 .cm-table-wrap { max-width:100%; overflow:auto; border:1px solid var(--border); border-radius:6px; }
 .cm-table { width:100%; min-width:680px; border-collapse:collapse; text-align:left; }
 .cm-table th,.cm-table td { padding:10px 12px; vertical-align:top; border-bottom:1px solid #eeece5; }
