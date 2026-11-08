@@ -1,7 +1,33 @@
 import { useState } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { useTabListKeyboard } from "./useTabListKeyboard";
 const values = ["one", "two", "three"] as const;
-function Fixture() { const [value, setValue] = useState<(typeof values)[number]>("one"); const tabs = useTabListKeyboard(values, value, setValue); return <div role="tablist" onKeyDown={tabs.onKeyDown}>{values.map((item) => <div className="tab-group" key={item}><button key={item} role="tab" data-tab-value={item} tabIndex={tabs.tabIndex(item)} aria-selected={item === value}>{item}</button><button type="button" aria-label={`action ${item}`}>Action</button></div>)}</div>; }
-describe("useTabListKeyboard", () => { it("moves with arrows and supports Home and End", async () => { render(<Fixture/>); const one = screen.getByRole("tab", { name: "one" }); one.focus(); fireEvent.keyDown(one, { key: "ArrowRight" }); await waitFor(() => expect(screen.getByRole("tab", { name: "two" })).toHaveFocus()); expect(screen.getByRole("tab", { name: "two" })).toHaveAttribute("tabindex", "0"); fireEvent.keyDown(screen.getByRole("tab", { name: "two" }), { key: "End" }); await waitFor(() => expect(screen.getByRole("tab", { name: "three" })).toHaveFocus()); }); });
+function Fixture({ asyncSwap = false }: { asyncSwap?: boolean }) {
+  const [value, setValue] = useState<(typeof values)[number]>("one");
+  const [loading, setLoading] = useState(false);
+  const tabs = useTabListKeyboard(values, value, (next) => { setValue(next); if (asyncSwap) setLoading(true); });
+  return <>
+    {!loading && <div role="tablist" id={tabs.tabListId} onKeyDown={tabs.onKeyDown}>{values.map((item) => <div className="tab-group" key={item}><button role="tab" data-tab-value={item} tabIndex={tabs.tabIndex(item)} aria-selected={item === value}>{item}</button><button type="button" aria-label={`action ${item}`}>Action</button></div>)}</div>}
+    {asyncSwap && loading && <button type="button" onClick={() => setLoading(false)}>Finish load</button>}
+  </>;
+}
+describe("useTabListKeyboard", () => {
+  it("moves with arrows and supports Home and End across nested wrappers", async () => {
+    render(<Fixture/>);
+    const one = screen.getByRole("tab", { name: "one" }); one.focus(); fireEvent.keyDown(one, { key: "ArrowRight" });
+    await waitFor(() => expect(screen.getByRole("tab", { name: "two" })).toHaveFocus());
+    expect(screen.getByRole("tab", { name: "two" })).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(screen.getByRole("tab", { name: "two" }), { key: "End" });
+    await waitFor(() => expect(screen.getByRole("tab", { name: "three" })).toHaveFocus());
+  });
+
+  it("restores focus to the selected tab after an async tablist remount", async () => {
+    render(<Fixture asyncSwap/>);
+    const one = screen.getByRole("tab", { name: "one" }); one.focus(); fireEvent.keyDown(one, { key: "ArrowRight" });
+    expect(screen.queryByRole("tablist")).toBeNull();
+    await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())); });
+    fireEvent.click(screen.getByRole("button", { name: "Finish load" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "two" })).toHaveFocus());
+  });
+});

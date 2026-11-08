@@ -45,6 +45,7 @@ describe("AdsAnalyticsPage", () => {
   it("keeps the requested dataset version fixed until the user explicitly applies the new version", async () => {
     render(<AdsAnalyticsPage />);
     expect(await screen.findByRole("heading", { name: "店铺广告表现" })).toBeTruthy();
+    expect(document.querySelector(".ads-scope-image")).toBeNull();
     expect(api.fetchAnalytics).toHaveBeenCalledWith(expect.objectContaining({ accountKey: "ml-one", scopeKey: "store", version: 4 }), expect.any(AbortSignal));
     expect(screen.getByText(/当前分析固定在版本 4/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "更新当前视图" }));
@@ -151,6 +152,7 @@ describe("AdsAnalyticsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Item One" }));
     await screen.findByText("每日数据");
     expect(api.fetchAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ scopeKey: "item:i1", version: 4 }), expect.any(AbortSignal));
+    expect(document.querySelector(".ads-scope-image")).toBeTruthy();
     expect(screen.getByRole("button", { name: "放大商品图片" })).toBeTruthy();
   });
 
@@ -165,6 +167,29 @@ describe("AdsAnalyticsPage", () => {
     await screen.findByRole("heading", { name: "Campaign One" });
     expect(api.fetchAnalytics).toHaveBeenCalledWith(expect.objectContaining({ scopeKey: "campaign:c1", view: "items", version: 4, dateFrom: "2026-10-01", dateTo: "2026-10-03" }), expect.any(AbortSignal));
     expect((screen.getByLabelText("平滑") as HTMLSelectElement).value).toBe("3");
+  });
+
+  it("returns focus to the selected campaign tab after its asynchronous report reload", async () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("scope_key", "campaign:c1");
+    window.history.replaceState(null, "", url);
+    let resolveItems: (() => void) | undefined;
+    api.fetchAnalytics.mockImplementation((query: AnalyticsQuery) => {
+      if (query.scopeKey === "campaign:c1" && query.view === "items") {
+        return new Promise<AnalyticsReport>((resolve) => { resolveItems = () => resolve(reportFor(query)); });
+      }
+      return Promise.resolve(reportFor(query));
+    });
+    render(<AdsAnalyticsPage/>);
+    const groupsTab = await screen.findByRole("tab", { name: "官方商品组" });
+    groupsTab.focus();
+    fireEvent.keyDown(groupsTab, { key: "ArrowRight" });
+    await waitFor(() => expect(resolveItems).toBeDefined());
+    expect(screen.queryByRole("tablist", { name: "广告活动对象视图" })).toBeNull();
+    await act(async () => { resolveItems?.(); });
+    const itemsTab = await screen.findByRole("tab", { name: "全部商品" });
+    await waitFor(() => expect(itemsTab).toHaveFocus());
+    expect(itemsTab).toHaveAttribute("aria-selected", "true");
   });
 
   it("searches and paginates the currently loaded rows without changing the remote query", async () => {

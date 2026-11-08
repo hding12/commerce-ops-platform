@@ -531,7 +531,7 @@ export function AdsAnalyticsPage() {
       </section>
 
       <section className="ads-scope-heading">
-        <div className="ads-scope-image">{safeImage(image) && ["group", "item"].includes(level) ? <button type="button" className="ads-image-button" aria-label={`放大${levelLabel(level)}图片`} onClick={() => { setImagePreview(image); setDialog("image"); }}><img src={image} alt={`${levelLabel(level)}缩略图`} /></button> : null}</div>
+        {safeImage(image) && ["group", "item"].includes(level) && <div className="ads-scope-image"><button type="button" className="ads-image-button" aria-label={`放大${levelLabel(level)}图片`} onClick={() => { setImagePreview(image); setDialog("image"); }}><img src={image} alt={`${levelLabel(level)}缩略图`} /></button></div>}
         <div className="ads-scope-copy"><div className="ads-breadcrumbs" aria-label="分析层级导航">{breadcrumbs.length > 1 && breadcrumbs.slice(0, -1).map((crumb, index) => <span key={`${crumb.key}-${index}`}>{index > 0 && <i aria-hidden="true">/</i>}<button type="button" onClick={() => navigateScope(crumb.key)}>{objectName(crumb)}</button></span>)}</div>
           <h2>{objectName(report.scope)}</h2><p>{dateFrom} 至 {dateTo} · {report.time_zone || "America/Santiago"} · {report.currency_id || "币种以账号为准"} · {accountName}</p></div>
         <span className="ads-version-chip">数据版本 {report.version ?? "未生成"}</span>
@@ -548,7 +548,7 @@ export function AdsAnalyticsPage() {
       </section>
       {savedView.compare && <p className="ads-compare-note">对比值只在当前与上一周期数据完整时计算；“—”表示无法计算。</p>}
 
-      {level === "campaign" && <div className="ads-object-tabs" role="tablist" aria-label="广告活动对象视图" onKeyDown={objectTabs.onKeyDown}>{objectTabValues.map((key) => <button key={key} type="button" role="tab" id={`ads-object-tab-${key}`} data-tab-value={key} tabIndex={objectTabs.tabIndex(key)} aria-controls="ads-object-panel" aria-selected={view === key} className={view === key ? "active" : ""} onClick={() => changeObjectView(key)}>{key === "groups" ? "官方商品组" : "全部商品"}</button>)}</div>}
+      {level === "campaign" && <div className="ads-object-tabs" role="tablist" id={objectTabs.tabListId} aria-label="广告活动对象视图" onKeyDown={objectTabs.onKeyDown}>{objectTabValues.map((key) => <button key={key} type="button" role="tab" id={`ads-object-tab-${key}`} data-tab-value={key} tabIndex={objectTabs.tabIndex(key)} aria-controls="ads-object-panel" aria-selected={view === key} className={view === key ? "active" : ""} onClick={() => changeObjectView(key)}>{key === "groups" ? "官方商品组" : "全部商品"}</button>)}</div>}
 
       <section className="ads-panel ads-trend-panel">
         <header className="ads-panel-heading"><div><h2>每日趋势</h2><p>按站点日期统计</p></div><label>平滑<select value={smooth} onChange={(event) => setSmooth(Number(event.target.value))}><option value={1}>1 天 · 原始</option><option value={3} disabled={longestRun < 3}>3 天均值{longestRun < 3 ? " · 不足历史" : ""}</option><option value={7} disabled={longestRun < 7}>7 天均值{longestRun < 7 ? " · 不足历史" : ""}</option></select></label></header>

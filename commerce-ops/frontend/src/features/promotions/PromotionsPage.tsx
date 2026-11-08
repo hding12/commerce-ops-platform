@@ -594,7 +594,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
       {queryProgress && <div className="promotions-progress">{queryProgress}</div>}
     </section>
 
-    <nav className="promotions-tabs" aria-label="活动视图" role="tablist" onKeyDown={promotionTabs.onKeyDown}>{promotionTabValues.map((key) => <button type="button" role="tab" id={`promotion-tab-${key}`} data-tab-value={key} tabIndex={promotionTabs.tabIndex(key)} aria-controls={`promotion-panel-${key}`} key={key} aria-selected={view === key} className="promotions-tab" onClick={() => switchView(key)}>{({ available: "可报名", joined: "已参加", pending: "待处理", history: "操作记录" })[key]}</button>)}</nav>
+    <nav className="promotions-tabs" aria-label="活动视图" role="tablist" id={promotionTabs.tabListId} onKeyDown={promotionTabs.onKeyDown}>{promotionTabValues.map((key) => <button type="button" role="tab" id={`promotion-tab-${key}`} data-tab-value={key} tabIndex={promotionTabs.tabIndex(key)} aria-controls={`promotion-panel-${key}`} key={key} aria-selected={view === key} className="promotions-tab" onClick={() => switchView(key)}>{({ available: "可报名", joined: "已参加", pending: "待处理", history: "操作记录" })[key]}</button>)}</nav>
 
     {(view === "available" || view === "joined") && <section className="promotions-panel" id={`promotion-panel-${view}`} role="tabpanel" aria-labelledby={`promotion-tab-${view}`} tabIndex={0}>
       <div className="promotions-section-heading"><div><h2>{view === "joined" ? "已参加活动" : "可报名活动"}</h2></div>

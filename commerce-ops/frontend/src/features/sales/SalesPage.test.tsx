@@ -20,7 +20,7 @@ describe("SalesPage", () => {
       if (url.pathname === "/api/v1/sales/shipments") return json({ items: [shipment], total: 1, page: Number(url.searchParams.get("page") || 1), page_size: Number(url.searchParams.get("page_size") || 50), coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" } });
       if (url.pathname === "/api/v1/sales/orders") return json({ items: [order], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
       if (url.pathname === "/api/v1/sales/aftersales") return json({ items: [aftersales], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
-      if (url.pathname === "/api/v1/sales/orders/order-1") return json({ order: { ...order, timeline: [{ status: "paid", date_created: "2026-10-20T09:00:00Z" }] }, shipment: null, pictures: [] });
+      if (url.pathname === "/api/v1/sales/orders/order-1") return json({ order: { ...order, timeline: [{ status: "paid", date_created: "2026-10-20T09:00:00Z" }] }, shipment: { ...shipment, history: [{ status: "ready_to_ship", substatus: "ready_to_print" }, { status: "mystery_status", substatus: "mystery_status" }, { status: "paid", substatus: "paid" }] }, pictures: [] });
       if (url.pathname === "/api/v1/sales/export") return new Response("order_id\r\norder-1\r\n", { headers: { "Content-Type": "text/csv" } });
       if (url.pathname === "/api/v1/sales/labels" && init?.method === "POST") return new Response("%PDF-synthetic", { headers: { "Content-Type": "application/pdf" } });
       throw new Error(`unexpected request ${url.pathname}`);
@@ -103,12 +103,17 @@ describe("SalesPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "展开" }));
     expect(await screen.findByText("订单详情 order-1")).toBeTruthy();
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/sales/orders/order-1?account_key=synthetic-shop"))).toBe(true);
+    const timeline = screen.getByText("物流状态时间线").parentElement!;
+    expect(timeline.textContent).toContain("待发货 · 待打印");
+    expect(timeline.textContent).toContain("mystery_status");
+    expect(timeline.textContent?.match(/已付款/g)).toHaveLength(1);
   });
 
   it("shows aftersales facts, including partial return details, without write controls", async () => {
     window.history.replaceState({}, "", "/preview/react/sales?view=aftersales&account_key=synthetic-shop");
     render(<SalesPage/>);
     expect(await screen.findByText("合成退款核对")).toBeTruthy();
+    expect(screen.getByText("阶段 处理中")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开" }));
     expect(await screen.findByText(/退货 return-1/)).toBeTruthy();
     expect(screen.getByText(/退货数量 1 \/ 2/)).toBeTruthy();
