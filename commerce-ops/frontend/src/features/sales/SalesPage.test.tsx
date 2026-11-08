@@ -40,6 +40,13 @@ describe("SalesPage", () => {
     fetchMock.mockImplementation(async () => json([], status));
     render(<SalesPage/>);
     expect(await screen.findByRole("option", { name: label })).toBeTruthy();
+    if (status === 200) {
+      expect(screen.getByRole("status", { name: "" }).textContent).toContain("没有可访问的销售账号");
+      expect(screen.queryByText("等待首次同步")).toBeNull();
+      expect(screen.queryByText("本地同步未完整，空列表不能确认没有记录")).toBeNull();
+    } else {
+      expect(screen.getByText(/销售账号读取失败/)).toBeTruthy();
+    }
     expect(screen.getByRole("combobox", { name: /销售账号/ })).toBeDisabled();
     expect(screen.queryByText("正在载入可访问账号…")).toBeNull();
     expect(fetchMock.mock.calls).toHaveLength(1);

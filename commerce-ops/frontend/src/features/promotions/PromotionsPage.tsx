@@ -621,7 +621,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
             })}</tbody></table></div>
           </div>}
         </article>;
-      })}{visibleActivities.length === 0 && <p className="promotions-empty">{items.length ? "没有符合筛选条件的活动。" : "请选择账号并刷新活动。"}</p>}</div>
+      })}{visibleActivities.length === 0 && <p className="promotions-empty">{items.length ? "没有符合筛选条件的活动。" : accountKey ? "请选择账号并刷新活动。" : accounts.length ? "请选择渠道账号。" : "当前身份没有可访问的活动账号。"}</p>}</div>
     </section>}
 
     {view === "available" && repairSourcePlan && repairMissing.length > 0 && <div className="promotions-callout"><strong>未能按最新资格恢复这些商品：</strong><ul>{repairMissing.map((id) => <li key={id}>{id}</li>)}</ul><label><input type="checkbox" checked={repairAcknowledged} onChange={(event) => setRepairAcknowledged(event.target.checked)} />我已核对清单，本次预览只包含已恢复商品</label></div>}

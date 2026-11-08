@@ -52,6 +52,13 @@ describe("AdsAnalyticsPage", () => {
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("version")).toBe("5"));
   });
 
+  it("shows one neutral empty state when no ad account is authorized", async () => {
+    api.fetchAdsAccounts.mockResolvedValueOnce([]);
+    render(<AdsAnalyticsPage/>);
+    expect(await screen.findByText("当前用户没有已授权的 Mercado Libre 广告账号。")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("clears the pinned version when exact dates change and loads the selected range's current version", async () => {
     api.fetchAnalytics.mockImplementation(async (query: AnalyticsQuery) => ({
       ...reportFor(query), version: query.dateFrom === "2026-10-02" ? 5 : 4,

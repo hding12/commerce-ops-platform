@@ -269,7 +269,7 @@ export function AdsAnalyticsPage() {
       if (chosen !== accountKey) {
         setAccountKey(chosen); setScopeKey("store"); setVersion(null); setReport(null);
       }
-      if (!items.length) { setReport(null); setLoading(false); setError("当前用户没有已授权的 Mercado Libre 广告账号。"); }
+      if (!items.length) { setReport(null); setLoading(false); setError(""); }
     }).catch((cause: unknown) => {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "广告账号暂时无法载入。");
     }).finally(() => { if (!controller.signal.aborted) setLoadingAccounts(false); });
@@ -512,7 +512,7 @@ export function AdsAnalyticsPage() {
       <button type="button" className="ads-button ads-copy-link" onClick={() => void copyLink()}>复制链接</button>
     </section>
 
-    {(error || notice) && <div className={`ads-message ${error ? "ads-message-error" : ""}`} role={error ? "alert" : "status"}>{error || notice}</div>}
+    {(error || notice) && (accounts.length > 0 || loadingAccounts) && <div className={`ads-message ${error ? "ads-message-error" : ""}`} role={error ? "alert" : "status"}>{error || notice}</div>}
     {newVersion && <section className="ads-revision-banner" aria-live="polite"><div><strong>已有新数据版本 {report?.latest_version} 可查看</strong><span>{report?.changes?.length ? `检测到 ${report.changes.length} 项修正。` : ""} 当前分析固定在版本 {report?.version}。</span></div><div><button className="ads-button" type="button" onClick={() => setDialog("sync")}>查看差异</button><button className="ads-button ads-button-primary" type="button" onClick={selectLatestVersion}>更新当前视图</button></div></section>}
 
     {loadingAccounts && <section className="ads-skeleton" aria-label="正在载入广告账号"><span /><span /><span /><span /></section>}
