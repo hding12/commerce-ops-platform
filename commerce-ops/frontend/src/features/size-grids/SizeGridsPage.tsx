@@ -68,8 +68,9 @@ const safeOperation = (raw: unknown): Operation | null => {
 const rowsOf = (raw: unknown): GridRow[] => Array.isArray(raw) ? raw.filter(isObject) : [];
 const templateFromGrid = (grid: JsonObject): Record<string, unknown> => {
   const result: Record<string, unknown> = {};
-  if (!isObject(grid.filters)) return result;
-  Object.entries(grid.filters).forEach(([key, raw]) => {
+  const attributes = isObject(grid.template_attributes) ? grid.template_attributes : grid.filters;
+  if (!isObject(attributes)) return result;
+  Object.entries(attributes).forEach(([key, raw]) => {
     const values = (Array.isArray(raw) ? raw : [raw]).flatMap((item) => isObject(item) ? [item.id ?? item.name].filter(Boolean) : [item])
       .filter((item) => typeof item === "string" && item.length > 0);
     if (values.length) result[key] = values.length === 1 ? values[0] : values;
@@ -287,8 +288,10 @@ export function SizeGridsPage() {
       if (!active) return null;
       setBusy(true); setError(""); setOperation(null);
       return fetchGrid(id, accountKey, categoryId, requestedDetailTemplate);
-    }).then((result) => {
+    }).then(async (result) => {
       if (!result) return;
+      const gridTemplate = templateFromGrid(result);
+      await getSchema(Object.keys(gridTemplate).length ? gridTemplate : requestedDetailTemplate, accountKey, categoryId);
       if (!active || account !== accountKey || category !== categoryId || actorNow() !== actorKey) return;
       setDetail(result); setSelectedGrid(result); setRenameName(textValue(result.name));
       const intent = readJson(pendingRenameKey(actor, id));
@@ -303,6 +306,15 @@ export function SizeGridsPage() {
       .finally(() => { if (active) { setBusy(false); setHasInitialized(true); } });
     return () => { active = false; };
   }, [requestedDetailId, requestedDetailTemplate, account, category, actor, mode, fetchGrid]);
+
+  useEffect(() => {
+    if (!createdGrid || schema || !account || !category) return;
+    const restoredTemplate = templateFromGrid(createdGrid);
+    const values = Object.keys(restoredTemplate).length ? restoredTemplate : template;
+    void getSchema(values, account, category);
+  // A restored operation result may not carry schema metadata; reuse the existing read-only schema endpoint.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createdGrid, schema, account, category]);
 
   const createDraft = async (initialRows: GridRow[] = rows) => {
     if (!canDraft || !schema) throw new Error("请先载入官方字段定义并具备尺码表草稿权限。");
@@ -643,7 +655,7 @@ export function SizeGridsPage() {
           })}</div>}
       </section>
     </>}
-    {renderedView === "detail" && detail && <DetailView grid={detail} managed={selectedMeta} canDraft={canDraft} canPublish={canPublish} busy={busy}
+    {renderedView === "detail" && detail && <DetailView grid={detail} schemaFields={schema?.row_fields ?? []} managed={selectedMeta} canDraft={canDraft} canPublish={canPublish} busy={busy}
       renameName={renameName} setRenameName={setRenameName} renamePending={pendingRename !== null} onRename={() => void renameGrid()}
       onCopy={() => void copyGridToDraft(detail)} onBack={returnFromDetail} />}
     {mode === "create" && renderedView !== "detail" && renderedView !== "created" && <WizardView step={step} setStep={setStep} busy={busy} canDraft={canDraft} canPublish={canPublish} returnTo={returnTo}
@@ -657,7 +669,7 @@ export function SizeGridsPage() {
       onNextTemplate={() => void nextTemplate()} onSave={() => { void (draft ? patchDraft() : createDraft()).then(() => setStatus("草稿已保存；刷新后可从当前地址继续。"), (cause) => setError(shortError(cause))); }}
       onPreview={saveAndGoPreview} onPublish={() => void publishDraft()} onRefreshOperation={() => void refreshOperation()} onReconcile={() => void reconcileOperation()}
       onChooseGrid={(grid) => void chooseGrid(grid)} onOpenDetail={(grid) => void openDetail(grid)} onBack={() => navigate({ pathname: "/channel/size-grids", search: withQuery(account, category, product) })} />}
-    {mode === "create" && renderedView === "created" && createdGrid && <CreatedGridView grid={createdGrid} account={account} category={category} onBack={() => { setView("list"); navigate({ pathname: "/channel/size-grids", search: withQuery(account, category, product) }); }} />}
+    {mode === "create" && renderedView === "created" && createdGrid && <CreatedGridView grid={createdGrid} account={account} category={category} schemaFields={schema?.row_fields ?? []} onBack={() => { setView("list"); navigate({ pathname: "/channel/size-grids", search: withQuery(account, category, product) }); }} />}
   </main>;
 }
 type WizardProps = {
@@ -798,20 +810,18 @@ function OperationPanel({ operation, pending, canPublish, busy, onRefresh, onRec
   </section>;
 }
 
-function DetailView({ grid, managed, canDraft, canPublish, busy, renameName, setRenameName, renamePending, onRename, onCopy, onBack }: {
-  grid: JsonObject; managed: JsonObject | null; canDraft: boolean; canPublish: boolean; busy: boolean; renameName: string; setRenameName: (value: string) => void; renamePending: boolean; onRename: () => void; onCopy: () => void; onBack: () => void;
+function DetailView({ grid, schemaFields, managed, canDraft, canPublish, busy, renameName, setRenameName, renamePending, onRename, onCopy, onBack }: {
+  grid: JsonObject; schemaFields: GridField[]; managed: JsonObject | null; canDraft: boolean; canPublish: boolean; busy: boolean; renameName: string; setRenameName: (value: string) => void; renamePending: boolean; onRename: () => void; onCopy: () => void; onBack: () => void;
 }) {
   const rows = rowsOf(grid.rows); const related = isObject(grid.related_products) ? grid.related_products : {};
   const visible = grid.related_products_visible === true; const items = Array.isArray(related.items) ? related.items.filter(isObject) : [];
   const columns = [...new Set(rows.flatMap((row) => ["row_id", "size", "filtrable_size", ...Object.keys(isObject(row.measurements) ? row.measurements : {})]))];
-  const embeddedSchema = isObject(grid.schema) ? grid.schema : {};
-  const schemaFields = Array.isArray(embeddedSchema.row_fields) ? embeddedSchema.row_fields.filter(isObject) : [];
   const columnLabel = (column: string) => {
     if (column === "row_id") return "真实行 ID";
     if (column === "size") return "尺码";
     if (column === "filtrable_size") return "可筛选尺码";
     const field = schemaFields.find((item) => item.id === column);
-    return textValue(field?.description_zh) || textValue(field?.name) || column;
+    return field ? fieldLabel(field as GridField) : column;
   };
   const retrievedAt = textValue(grid.retrieved_at);
   const retrievedDate = retrievedAt ? new Date(retrievedAt) : null;
@@ -831,11 +841,18 @@ function DetailView({ grid, managed, canDraft, canPublish, busy, renameName, set
   </section>;
 }
 
-function CreatedGridView({ grid, account, category, onBack }: { grid: JsonObject; account: string; category: string; onBack: () => void }) {
+function CreatedGridView({ grid, account, category, schemaFields, onBack }: { grid: JsonObject; account: string; category: string; schemaFields: GridField[]; onBack: () => void }) {
   const rows = rowsOf(grid.rows); const columns = ["row_id", "size", "filtrable_size", ...new Set(rows.flatMap((row) => Object.keys(isObject(row.measurements) ? row.measurements : {})))];
+  const columnLabel = (column: string) => {
+    if (column === "row_id") return "真实行 ID";
+    if (column === "size") return "尺码";
+    if (column === "filtrable_size") return "可筛选尺码";
+    const field = schemaFields.find((item) => item.id === column);
+    return field ? fieldLabel(field) : column;
+  };
   return <section className="sg-card"><h2>尺码表创建结果</h2><p>账号 {account} · 类目 {category} · 官方表 ID <code>{gridId(grid) || "未知"}</code></p>
     <p className="sg-notice">行 ID 来自服务端回读，可用于核对 SKU 与官方行的对应关系。</p>
-    {rows.length > 0 ? <div className="sg-table-wrap" tabIndex={0} aria-label="已创建尺码行，可横向滚动"><table className="sg-table"><thead><tr>{columns.map((column) => <th key={column}>{column === "row_id" ? "真实行 ID" : column}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatValue(column === "row_id" ? row.row_id ?? row.id : column === "size" ? row.SIZE ?? row.size : column === "filtrable_size" ? row.FILTRABLE_SIZE ?? row.filtrable_size : isObject(row.measurements) ? row.measurements[column] : null) || (column === "row_id" ? "缺少回读行 ID" : "")}</td>)}</tr>)}</tbody></table></div> : <ErrorState>尺码表已创建，但没有回读尺码行；请在管理页核对。</ErrorState>}
+    {rows.length > 0 ? <div className="sg-table-wrap" tabIndex={0} aria-label="已创建尺码行，可横向滚动"><table className="sg-table"><thead><tr>{columns.map((column) => <th key={column}><span>{columnLabel(column)}</span><details><summary>字段 ID</summary><code>{column}</code></details></th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatValue(column === "row_id" ? row.row_id ?? row.id : column === "size" ? row.SIZE ?? row.size : column === "filtrable_size" ? row.FILTRABLE_SIZE ?? row.filtrable_size : isObject(row.measurements) ? row.measurements[column] : null) || (column === "row_id" ? "缺少回读行 ID" : "")}</td>)}</tr>)}</tbody></table></div> : <ErrorState>尺码表已创建，但没有回读尺码行；请在管理页核对。</ErrorState>}
     <div className="sg-actions"><button type="button" onClick={onBack}>返回尺码表管理</button></div>
   </section>;
 }

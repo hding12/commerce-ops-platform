@@ -36,6 +36,7 @@ describe("SizeGridsPage", () => {
       if (url.pathname.endsWith("/search")) return json({ data: { grids: [{ grid_id: "123456", name: "Tabla" }] } });
       if (url.pathname.endsWith("/managed")) return json({ data: { items: [] } });
       if (url.pathname.endsWith("/grids/123456")) return json({ data: { grid: { grid_id: "123456", name: "Tabla", type: "STANDARD", rows: [], related_products_visible: false } } });
+      if (url.pathname.endsWith("/schema")) return json(schema("fixture-female"));
       throw new Error(`Unexpected request ${url.pathname}`);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -57,7 +58,7 @@ describe("SizeGridsPage", () => {
     expect(screen.getByTestId("route-url")).not.toHaveTextContent("template_attributes=");
   });
 
-  it("uses embedded schema labels in detail tables and exposes official IDs on demand", async () => {
+  it("loads the official schema for real detail DTOs, labels known fields, and preserves unknown IDs", async () => {
     setupMeta("viewer");
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
@@ -66,17 +67,26 @@ describe("SizeGridsPage", () => {
       if (url.pathname.endsWith("/managed")) return json({ data: { items: [] } });
       if (url.pathname.endsWith("/grids/123456")) return json({ data: { grid: {
         grid_id: "123456", name: "Tabla", type: "STANDARD", measure_type: "BODY_MEASURE",
-        rows: [{ row_id: "row-synthetic-1", SIZE: "S", measurements: { WAIST_FROM: { number: 68, unit: "cm" }, WAIST_TO: { number: 74, unit: "cm" } } }],
-        schema: { row_fields: [{ id: "WAIST_FROM", name: "腰围下限" }, { id: "WAIST_TO", description_zh: "腰围上限" }] },
+        template_attributes: { GENDER: "fixture-female" },
+        rows: [{ row_id: "row-synthetic-1", SIZE: "S", measurements: { WAIST_FROM: { number: 68, unit: "cm" }, WAIST_TO: { number: 74, unit: "cm" }, FUTURE_FIELD: "保留值" } }],
         related_products_visible: false,
       } } });
+      if (url.pathname.endsWith("/schema")) return json(schema("fixture-female"));
       throw new Error(`Unexpected request ${url.pathname}`);
     });
     vi.stubGlobal("fetch", fetchMock);
     renderPage(`/channel/size-grids?channel_account_key=${account.channel_account_key}&category_id=${category}&view=detail&grid_id=123456`);
     expect(await screen.findByText("本平台已知关联")).toBeInTheDocument();
-    expect(screen.getByRole("columnheader", { name: /腰围下限/ })).toBeInTheDocument();
+    expect(await screen.findByRole("columnheader", { name: /腰围下限/ })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: /腰围上限/ })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /FUTURE_FIELD/ })).toBeInTheDocument();
+    expect(screen.getByText("保留值")).toBeInTheDocument();
+    const schemaCall = fetchMock.mock.calls.find(([input]) => new URL(String(input)).pathname.endsWith("/schema"));
+    expect(schemaCall).toBeDefined();
+    const schemaUrl = new URL(String(schemaCall?.[0]));
+    expect(schemaUrl.searchParams.get("channel_account_key")).toBe(account.channel_account_key);
+    expect(schemaUrl.searchParams.get("category_id")).toBe(category);
+    expect(JSON.parse(schemaUrl.searchParams.get("template_attributes") ?? "{}")).toEqual({ GENDER: "fixture-female" });
     expect(screen.getAllByRole("button", { name: "返回查询列表" })).toHaveLength(1);
     expect(screen.getByLabelText("尺码表数据，可横向滚动")).toHaveAttribute("tabindex", "0");
   });
@@ -89,12 +99,39 @@ describe("SizeGridsPage", () => {
       if (url.pathname === "/api/v1/products/catalog") return json({ data: { items: [] } });
       if (url.pathname.endsWith("/managed")) return json({ data: { items: [] } });
       if (url.pathname.endsWith("/grids/123456")) return json({ data: { grid: { grid_id: "123456", name: "Tabla de enlace", type: "STANDARD", rows: [], related_products_visible: false } } });
+      if (url.pathname.endsWith("/schema")) return json(schema("fixture-female"));
       throw new Error(`Unexpected request ${url.pathname}`);
     });
     vi.stubGlobal("fetch", fetchMock);
     renderPage(`/channel/size-grids?channel_account_key=${account.channel_account_key}&category_id=${category}&view=detail&grid_id=123456`);
     expect(await screen.findByRole("heading", { name: "Tabla de enlace" })).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([input]) => new URL(String(input)).pathname.endsWith("/grids/123456"))).toBe(true);
+  });
+
+  it("labels a restored created-grid result with the official schema and keeps unknown IDs visible", async () => {
+    setupMeta("publisher");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v1/channel/overview") return json({ data: { accounts: [account] } });
+      if (url.pathname === "/api/v1/products/catalog") return json({ data: { items: [] } });
+      if (url.pathname.endsWith("/operations/operation-1")) return json({ data: { operation: {
+        id: "operation-1", kind: "create", status: "succeeded", version: 1,
+        grid: { grid_id: "123456", name: "Tabla", template_attributes: { GENDER: "fixture-female" }, rows: [
+          { row_id: "row-synthetic-1", SIZE: "S", measurements: { WAIST_FROM: { number: 68, unit: "cm" }, FUTURE_FIELD: "retained" } },
+        ] },
+      } } });
+      if (url.pathname.endsWith("/schema")) return json(schema("fixture-female"));
+      throw new Error(`Unexpected request ${url.pathname}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderPage(`/channel/size-grids/new?channel_account_key=${account.channel_account_key}&category_id=${category}&operation_id=operation-1`);
+    expect(await screen.findByRole("heading", { name: "尺码表创建结果" })).toBeInTheDocument();
+    expect(await screen.findByRole("columnheader", { name: /腰围下限/ })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /FUTURE_FIELD/ })).toBeInTheDocument();
+    expect(screen.getByText("68 cm")).toBeInTheDocument();
+    const schemaCall = fetchMock.mock.calls.find(([input]) => new URL(String(input)).pathname.endsWith("/schema"));
+    expect(schemaCall).toBeDefined();
+    expect(JSON.parse(new URL(String(schemaCall?.[0])).searchParams.get("template_attributes") ?? "{}")).toEqual({ GENDER: "fixture-female" });
   });
 
   it("labels a copied grid as unsaved until the first server draft write", async () => {
@@ -132,6 +169,7 @@ describe("SizeGridsPage", () => {
       if (url.pathname.endsWith("/search")) return json({ data: { grids: [{ grid_id: "123456", name: "Tabla" }] } });
       if (url.pathname.endsWith("/managed")) return json({ data: { items: [] } });
       if (url.pathname.endsWith("/grids/123456")) return json({ data: { grid: { grid_id: "123456", name: "Tabla", type: "STANDARD", rows: [], related_products_visible: false } } });
+      if (url.pathname.endsWith("/schema")) return json(schema("fixture-female"));
       throw new Error(`Unexpected request ${url.pathname}`);
     });
     vi.stubGlobal("fetch", fetchMock);
