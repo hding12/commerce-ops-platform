@@ -294,7 +294,7 @@ export function ProductSizeConfigurationSection({ productKey, disabled = false, 
 
   return (
     <section className="size-configuration" aria-labelledby="size-configuration-title">
-      <header className="size-configuration-heading"><div><p className="size-configuration-eyebrow">商品结构</p><h3 id="size-configuration-title">批量配置尺码</h3>
+      <header className="size-configuration-heading"><div><h3 id="size-configuration-title">批量配置尺码</h3>
         <p>按款式与颜色扩展销售尺码，复用已有 SKU；需选择覆盖来源变体的 READY 主图。</p></div><span className="size-configuration-revision">商品版本 {workspace.revision_id}</span></header>
       {!canWrite && <p className="size-configuration-notice">当前身份只读。需要编辑者及以上角色并提供有效账号身份。</p>}
       {invalidPending && <p className="size-configuration-warning" role="alert">发现无法识别的待处理请求。为避免重复创建 SKU，当前禁止编辑或提交；请保留本页签状态并联系管理员核对。</p>}

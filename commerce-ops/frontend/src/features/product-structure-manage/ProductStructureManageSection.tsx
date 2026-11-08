@@ -175,7 +175,7 @@ function ProductStructureManageContent({ productKey, actor, disabled, refreshRev
   };
 
   return <section className="card psm-card" aria-busy={loading || busy}>
-    <header className="psm-heading"><div><p className="psm-eyebrow">商品结构</p><h2>款式与变体</h2><p>活动 SKU 与历史记录按当前已应用 Revision 展示。主图仅作 READY 绑定预览。</p></div><span className="psm-revision">{view ? `Revision ${view.options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
+    <header className="psm-heading"><div><h2>现有款式与变体</h2><p>活动 SKU 与历史记录按当前已应用 Revision 展示。主图仅作 READY 绑定预览。</p></div><span className="psm-revision">{view ? `Revision ${view.options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
     {error && <div className="psm-alert psm-alert-error" role="alert"><span>{error}</span>{!pending.value && <button type="button" disabled={loading || busy} onClick={() => void load()}>重新读取</button>}</div>}
     {mediaWarning && <p className="psm-warning" role="status">{mediaWarning}</p>}
     {!actor && <p className="psm-warning" role="status">无法验证当前操作者身份；仍可只读查看，归档操作不可用。</p>}

@@ -1,0 +1,2 @@
+.product-back-link { display: inline-flex; width: fit-content; margin-bottom: 10px; color: var(--primary); font-weight: 600; text-decoration: none; }
+.product-back-link:hover { text-decoration: underline; }

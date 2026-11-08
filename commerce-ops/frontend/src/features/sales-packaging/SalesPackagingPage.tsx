@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Link } from "react-router-dom";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { ErrorState, LoadingState } from "../../shared/components/States";
+import { ProductBackLink } from "../../shared/components/ProductBackLink";
 import {
   dataOf, exactJsonFingerprint, fixedBundleMedia, normalizeChannelListings, normalizeFixedComponents,
   normalizeGallery, normalizeHeroes, normalizePackagingList, normalizeSkuOptions, parsePendingWrite,
@@ -408,7 +409,8 @@ export function SalesPackagingPage({ productKey }: SalesPackagingPageProps) {
   const showBasisWarning = basisBlocked || Boolean(editor && needsUnitConfirmation) || Boolean(unitConfirmationFor);
   const itemCards = packaging.items;
 
-  return <main className="sales-packaging-page">
+  return <main id="main" tabIndex={-1} className="sales-packaging-page">
+    <ProductBackLink productKey={productKey} />
     <header className="sales-packaging-header">
       <div><p className="sales-packaging-kicker">实物 SKU 不变 · 库存按基础件数核算</p><h1>销售包装</h1><p className="sales-packaging-product-key">商品标识：{productKey}</p>
         <p>同规格多件装与固定组合共享实物库存。这里不创建组合 SKU，售价仍在渠道发布计划中手工填写。</p></div>

@@ -1,0 +1,19 @@
+.product-structure-page {
+  width: min(1440px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 24px 0 40px;
+}
+
+.product-structure-page-heading {
+  margin: 0 0 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.product-structure-page-heading h1 { margin: 0; font-size: 24px; }
+
+@media (max-width: 640px) {
+  .product-structure-page { width: calc(100% - 28px); padding-top: 18px; }
+}

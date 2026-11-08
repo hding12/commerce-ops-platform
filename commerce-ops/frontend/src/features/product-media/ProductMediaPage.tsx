@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Link, useLocation, useBlocker } from "react-router-dom";
+import { ProductBackLink } from "../../shared/components/ProductBackLink";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
   activeVariants, apiPath, canWriteRole, chooseHero, detailResultEnvelope, galleryEnvelope,
@@ -391,8 +392,10 @@ function ProductMediaContent({ productKey, initialView, actor }: Omit<Props, "vi
     detailBody("move", { variant_id: selectedVariantRecord.variant.variant_id, from_index: from, to_index: to });
   };
 
-  return <main className="pm-page" aria-busy={loading || busy}>
-    <header className="pm-page-head"><div><p className="pm-eyebrow">商品媒体工作区</p><h1>{data?.workspace.product_name || "图片与主图版本"}</h1><p>{productKey} · Revision {data?.workspace.revision_number ?? "—"} · {data?.gallery.length ?? 0} 项素材</p>{lastObservedAt && <p className="pm-observed-at">最近成功读取时间：{lastObservedAt}</p>}</div><button type="button" className="pm-button" disabled={loading || busy} onClick={() => void load()}>刷新状态</button></header>
+  return <main id="main" tabIndex={-1} className="pm-page" aria-busy={loading || busy}>
+    <ProductBackLink productKey={productKey} />
+    <ProductBackLink productKey={productKey} />
+    <header className="pm-page-head"><div><h1>{data?.workspace.product_name || "图片与主图版本"}</h1><p>{productKey} · Revision {data?.workspace.revision_number ?? "—"} · {data?.gallery.length ?? 0} 项素材</p>{lastObservedAt && <p className="pm-observed-at">最近成功读取时间：{lastObservedAt}</p>}</div><button type="button" className="pm-button" disabled={loading || busy} onClick={() => void load()}>刷新状态</button></header>
     <nav className="pm-tabs" aria-label="图片页面">
       <Link to={`/products/${encodeURIComponent(productKey)}/gallery`} aria-current={activeView === "gallery" ? "page" : undefined}>素材库</Link>
       <Link to={`/products/${encodeURIComponent(productKey)}/hero`} aria-current={activeView === "hero" ? "page" : undefined}>主图版本</Link>

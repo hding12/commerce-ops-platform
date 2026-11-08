@@ -346,9 +346,9 @@ function ProductStructureCreateContent({ productKey, actor, disabled, refreshRev
     return <input {...common} type={inputType} step={field.type === "integer" ? "1" : undefined} value={typeof value === "string" ? value : ""} />;
   };
 
-  if (!actor) return <section className="card psc-card"><h2>款式与变体</h2><p className="psc-note">无法验证当前操作者身份，新增入口保持只读。</p></section>;
+  if (!actor) return <section className="card psc-card"><h2>新增款式与变体</h2><p className="psc-note">无法验证当前操作者身份，新增入口保持只读。</p></section>;
   return <section className="card psc-card" aria-busy={loading || busy || uploadBusy}>
-    <header className="psc-head"><div><p className="psc-eyebrow">商品结构</p><h2>款式与变体</h2><p>按当前商品类型填写字段，系统会为新增变体分配独立 SKU。</p></div><span className="psc-revision">{options ? `Revision ${options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
+    <header className="psc-head"><div><h2>新增款式与变体</h2><p>按当前商品类型填写字段，系统会为新增变体分配独立 SKU。</p></div><span className="psc-revision">{options ? `Revision ${options.revision_id}` : loading ? "正在读取…" : "未读取"}</span></header>
     {loadError && <div className="psc-alert psc-alert-error" role="alert"><span>{loadError}</span><button type="button" disabled={loading} onClick={() => void load()}>重新读取</button></div>}
     {pending.invalid && <div className="psc-alert psc-alert-error" role="alert"><span>发现无法验证的新增请求记录。为避免重复分配 SKU，暂不允许建立新请求；请保留此会话并联系管理员核对。</span></div>}
     {pending.value && <div className="psc-alert psc-alert-warning" role="status"><div><strong>新增请求结果待核对</strong><p>已保存操作者、商品、Revision、全部字段、图片引用和原幂等键。重试只发送这份冻结请求。</p></div><button type="button" disabled={disabled || busy || !mayWrite()} onClick={() => void submitPending(pending.value!)}>重试原新增请求</button></div>}

@@ -586,7 +586,7 @@ export function ProductInventoryPage({ productKey }: { productKey: string }) {
   const selectedActionMeta = editorAction === "stocktake" ? "实盘数是盘点后的目标库存" : editorAction === "receive" ? "数量会增加实物库存" : editorAction === "issue" ? "数量会减少实物库存" : "成本记录不改变库存数量";
   const editorError = operationError;
 
-  return <main className="product-inventory-page">
+  return <main id="main" tabIndex={-1} className="product-inventory-page">
     <nav className="pi-crumb" aria-label="面包屑"><Link to="/products">返回商品列表</Link><span>/</span><Link to={`/products/${encodeURIComponent(productKey)}`}>商品资料</Link><span>/</span><span aria-current="page">库存与分配</span></nav>
     <header className="pi-identity" aria-busy={loading}>
       <div className="pi-cover">{typeof workspace?.cover_sha256 === "string" ? <img src={`/api/v1/products/${encodeURIComponent(productKey)}/gallery/${encodeURIComponent(workspace.cover_sha256)}`} alt="商品缩略图" /> : <span>识别封面</span>}</div>

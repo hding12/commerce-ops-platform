@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 import { ProductStructurePage } from "./ProductStructurePage";
 
 const key = "p-structure-sync";
@@ -49,7 +50,9 @@ describe("ProductStructurePage Revision coordination", () => {
       throw new Error(`Unexpected request ${url} ${init.method ?? "GET"}`);
     });
     vi.stubGlobal("fetch", fetchMock);
-    render(<ProductStructurePage productKey={key} />);
+    render(<MemoryRouter><ProductStructurePage productKey={key} /></MemoryRouter>);
+    expect(screen.getByRole("link", { name: "返回商品资料" })).toHaveAttribute("href", `/products/${encodeURIComponent(key)}`);
+    expect(screen.getByRole("main")).toHaveAttribute("id", "main");
     await screen.findAllByText("Revision rev-1");
     await screen.findByText(/商品版本 rev-1/);
     const textarea = await screen.findByPlaceholderText("S M L XL 2XL");

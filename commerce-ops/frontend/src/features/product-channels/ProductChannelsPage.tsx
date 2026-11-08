@@ -135,13 +135,13 @@ export function ProductChannelsPage({ productKey }: ProductChannelsPageProps) {
   const channelRows = useMemo(() => index?.listings.filter((row) => row.channel === selectedChannel) ?? [], [index, selectedChannel]);
   const accountByKey = useMemo(() => new Map((index?.accounts ?? []).map((account) => [account.channel_account_key, account])), [index]);
 
-  if ((loading && (loadedProductKey !== productKey || !index)) || loadedProductKey !== productKey) return <main className="pc-page"><LoadingState>正在读取商品渠道关联…</LoadingState></main>;
-  if (loadError && loadedProductKey === productKey && !index) return <main className="pc-page"><ErrorState>{loadError}</ErrorState><button type="button" className="pc-button pc-primary" onClick={() => { setLoading(true); setRefresh((n) => n + 1); }}>重新读取</button></main>;
+  if ((loading && (loadedProductKey !== productKey || !index)) || loadedProductKey !== productKey) return <main id="main" tabIndex={-1} className="pc-page"><LoadingState>正在读取商品渠道关联…</LoadingState></main>;
+  if (loadError && loadedProductKey === productKey && !index) return <main id="main" tabIndex={-1} className="pc-page"><ErrorState>{loadError}</ErrorState><button type="button" className="pc-button pc-primary" onClick={() => { setLoading(true); setRefresh((n) => n + 1); }}>重新读取</button></main>;
 
   const accountGroups = new Map<string, ChannelListing[]>();
   for (const row of channelRows) accountGroups.set(row.channel_account_key, [...(accountGroups.get(row.channel_account_key) ?? []), row]);
 
-  return <main className="pc-page">
+  return <main id="main" tabIndex={-1} className="pc-page">
     <header className="pc-header"><div><p className="pc-eyebrow">只读实时查询</p><h1>渠道链接与状态</h1><p>查看本地关联身份和当前可查询的渠道状态；失败时会明确区分历史快照与未知状态。</p></div><button type="button" className="pc-button" onClick={() => { setLoading(true); setLoadingDetails(false); setLoadError(""); setIndex(null); setDetails(new Map()); setRefresh((n) => n + 1); }} disabled={loading || loadingDetails}>重新读取</button></header>
     {loadError && <p className="pc-alert" role="alert">{loadError}</p>}
     {index && index.listings.length > 0 ? <>
