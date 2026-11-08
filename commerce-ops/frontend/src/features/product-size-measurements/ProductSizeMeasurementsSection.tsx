@@ -110,7 +110,7 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
     const controller = new AbortController();
     const reset = window.setTimeout(() => {
       setData(null); setDrafts([]); setConfirmation(null); setPending(null); pendingRef.current = null;
-      setBusy(false); setNeedsRefresh(false); setConflicts([]); setConflictChoices({}); setInvalidPendingIntent(false);
+      setBusy(false); setNeedsRefresh(false); setConflicts([]); setConflictChoices({}); setInvalidPendingIntent(false); setEditing(false);
       setLoading(true); setLoadError(false); setStatus(""); setReason(""); baseRef.current = [];
       setSessionActor(actorKey());
       const actor = actorKey();
@@ -263,13 +263,13 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
   if (!data) return null;
 
   return <section className="size-measurements" aria-label="尺码与测量">
-    <header className="size-measurements-heading"><div><h3>尺码与测量</h3>{editingView && <p>以商品版本 {data.revision_id} 为基准</p>}</div>
+    <header className="size-measurements-heading"><div><h3>尺码与测量</h3><p>以商品版本 {data.revision_id} 为基准</p></div>
       {editingView && <button type="button" onClick={() => void loadLatest()} disabled={disabled || loading || busy || Boolean(pending) || conflicts.length > 0}>获取最新版本</button>}
       {canEdit && !editing && !pending && <button type="button" onClick={() => { setDrafts(structuredClone(data.records)); setReason(""); setEditing(true); }}>编辑</button>}
       {editing && !pending && <button type="button" disabled={busy} onClick={() => {
         const changed = drafts.length !== data.records.length || drafts.some((draft, index) => JSON.stringify(draft) !== JSON.stringify(data.records[index])) || Boolean(reason.trim());
         if (changed && !window.confirm("放弃尚未保存的测量修改？")) return;
-        setDrafts(structuredClone(data.records)); setReason(""); setConfirmation(null); setEditing(false); setStatus(changed ? "已放弃未保存修改。" : "已退出编辑。");
+        setDrafts(structuredClone(data.records)); setReason(""); setConfirmation(null); setConflicts([]); setConflictChoices({}); setNeedsRefresh(false); setEditing(false); setStatus(changed ? "已放弃未保存修改。" : "已退出编辑。");
       }}>取消编辑</button>}</header>
     {status && <p role="status" className="size-measurements-status">{status}</p>}
     {missingMeasurementOptions.length > 0 && <p role="status" className="size-measurements-alert">
@@ -289,7 +289,15 @@ export function ProductSizeMeasurementsSection({ productKey, disabled = false, o
       <p role="status">{unresolvedConflicts.length ? `尚有 ${unresolvedConflicts.length} 项冲突未解决。` : "冲突已解决；草稿已应用所选版本，可继续核对。"}</p>
     </section>}
     {!editingView && data.records.length === 0 && <p>尚无尺码测量记录。</p>}
-    {!editingView && data.records.length > 0 && <ul className="size-measurements-summary">{data.records.map((record) => <li key={record.record_key}><strong>{record.size_label || "未命名尺码"}</strong><span>{typeLabels[record.measurement_type]} · {record.values.length} 项</span>{record.sku_refs.length > 0 && <small>{record.sku_refs.join("、")}</small>}</li>)}</ul>}
+    {!editingView && data.records.length > 0 && <ul className="size-measurements-summary">{data.records.map((record) => {
+      const historic = isArchivedMeasurementRecord(record, data.sku_options);
+      return <li key={record.record_key}>
+        <div className="size-measurements-summary-heading"><strong>{record.size_label || "未命名尺码"}</strong><span>{typeLabels[record.measurement_type]}</span>{historic && <span className="size-measurements-badge">历史 SKU，只读</span>}</div>
+        {record.sku_refs.length > 0 && <small>SKU：{record.sku_refs.map((sku) => `${sku}${data.sku_options.some((option) => option.internal_sku === sku && option.active) ? "" : "（历史/未知）"}`).join("、")}</small>}
+        <ul>{record.values.map((value, index) => <li key={`${record.record_key}-${index}`}><span>{value.label_es || value.dimension || "未命名测量项"}</span><strong>{value.minimum || value.maximum ? `${value.minimum || "—"}–${value.maximum || "—"}` : value.minimum || value.maximum || "未记录数值"} {value.unit}</strong></li>)}</ul>
+        {record.source && <details><summary>来源证据</summary><dl>{Object.entries(record.source).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl></details>}
+      </li>;
+    })}</ul>}
     {editingView && <div className="size-measurements-records">
       {finalDrafts.map((record) => {
         const historic = isArchivedMeasurementRecord(record, data.sku_options);

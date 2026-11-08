@@ -33,7 +33,7 @@ describe("ProductSizeMeasurementsSection", () => {
     fetchMock(() => response());
     render(<ProductSizeMeasurementsSection productKey="product-1" />);
     await screen.findByText(/已读取 1 条记录/);
-    expect(screen.getByText("M")).toBeInTheDocument();
+    expect(screen.getAllByText("M").length).toBeGreaterThan(0);
     expect(screen.queryByLabelText("尺码名称")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("尺码名称"), { target: { value: "M editado" } });
@@ -43,7 +43,7 @@ describe("ProductSizeMeasurementsSection", () => {
     vi.mocked(window.confirm).mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
     expect(screen.queryByLabelText("尺码名称")).not.toBeInTheDocument();
-    expect(screen.getByText("M")).toBeInTheDocument();
+    expect(screen.getAllByText("M").length).toBeGreaterThan(0);
   });
 
   it("identifies active SKUs without measurements and keeps archived SKU records separate", async () => {
@@ -55,7 +55,24 @@ describe("ProductSizeMeasurementsSection", () => {
     render(<ProductSizeMeasurementsSection productKey="product-d06" />);
     await screen.findByText(/已读取 2 条记录/);
     expect(screen.getByText("尚有 1 个活动 SKU 缺少尺码测量：sku-unmeasured · Modelo · L · size=L。")).toBeInTheDocument();
-    expect(screen.getByText("sku-archived")).toBeInTheDocument();
+    expect(screen.getByText((_, element) => element?.textContent === "SKU：sku-archived（历史/未知）")).toBeInTheDocument();
+    expect(screen.getByText("历史 SKU，只读")).toBeInTheDocument();
+    expect(screen.getAllByText("88–92 cm")).toHaveLength(2);
+    expect(screen.getAllByText("衣物成品尺寸")).toHaveLength(2);
+  });
+
+  it("keeps exact measurements and archived identity readable to a Viewer", async () => {
+    setupMeta("viewer", "viewer-1");
+    const archived = { ...record, sku_refs: ["sku-archived"], size_label: "S" };
+    fetchMock(() => response([archived]));
+    render(<ProductSizeMeasurementsSection productKey="product-viewer" />);
+    await screen.findByText(/已读取 1 条记录/);
+    expect(screen.getByText("Pecho")).toBeInTheDocument();
+    expect(screen.getByText("88–92 cm")).toBeInTheDocument();
+    expect(screen.getByText("衣物成品尺寸")).toBeInTheDocument();
+    expect(screen.getByText((_, element) => element?.textContent === "SKU：sku-archived（历史/未知）")).toBeInTheDocument();
+    expect(screen.getByText("历史 SKU，只读")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "编辑" })).not.toBeInTheDocument();
   });
 
   it("preserves source and unknown record/value DTO fields through the confirmed POST", async () => {
@@ -139,6 +156,24 @@ describe("ProductSizeMeasurementsSection", () => {
     await screen.findByText(/已获取最新版本/);
     expect(screen.getByLabelText("尺码名称")).toHaveValue("M 本地修改");
     expect(screen.getByText(/以商品版本 rev-2 为基准/)).toBeInTheDocument();
+  });
+
+  it("clears conflict and refresh state when a user confirms discarding the editor draft", async () => {
+    setupMeta();
+    fetchMock((_url, init) => init.method === "POST"
+      ? new Response(JSON.stringify({ error: { code: "invalid_state", details: { reason: "revision_conflict" } } }), { status: 409, headers: { "Content-Type": "application/json" } })
+      : response());
+    render(<ProductSizeMeasurementsSection productKey="product-conflict-cancel" />);
+    await screen.findByText(/已读取 1 条记录/);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("修改理由"), { target: { value: "并发修改" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认并保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
+    await screen.findByText("当前数据状态已变化，请刷新后核对。");
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
+    expect(screen.queryByRole("region", { name: "并发冲突" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "编辑" })).toBeInTheDocument();
   });
 
   it("shows merged independent measurements and requires a choice for same-field conflicts", async () => {
@@ -260,7 +295,8 @@ describe("ProductSizeMeasurementsSection", () => {
     view.rerender(<ProductSizeMeasurementsSection productKey="product-next" />);
     await screen.findByText(/以商品版本 rev-next 为基准/);
     oldWrite.resolve(response([record], "rev-late"));
-    await waitFor(() => expect(screen.getByLabelText("尺码名称")).toHaveValue("L"));
+    expect(screen.queryByLabelText("尺码名称")).not.toBeInTheDocument();
+    expect(screen.getByText("L")).toBeInTheDocument();
     expect(screen.getByText(/以商品版本 rev-next 为基准/)).toBeInTheDocument();
   });
 
@@ -285,7 +321,8 @@ describe("ProductSizeMeasurementsSection", () => {
     await screen.findByText(/以商品版本 rev-actor 为基准/);
     oldWrite.resolve(response([record], "rev-late-actor"));
     await waitFor(() => expect(screen.getByText(/以商品版本 rev-actor 为基准/)).toBeInTheDocument());
-    expect(screen.getByLabelText("尺码名称")).toHaveValue("M");
+    expect(screen.queryByLabelText("尺码名称")).not.toBeInTheDocument();
+    expect(screen.getAllByText("M").length).toBeGreaterThan(0);
   });
 
   it("rejects malformed official DTOs and rebases local input without discarding it", () => {

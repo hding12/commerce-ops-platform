@@ -6,8 +6,15 @@
 .size-measurements-record { display: grid; gap: 12px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius); background: #fbfaf7; }
 .size-measurements-record-heading h4 { font-size: 1rem; }
 .size-measurements-summary { display:grid; gap:8px; padding:0; margin:0; list-style:none; }
-.size-measurements-summary li { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px 14px; padding:8px 0; border-bottom:1px solid var(--border); }
-.size-measurements-summary li span,.size-measurements-summary li small { color:var(--muted); }
+.size-measurements-summary > li { display:grid; gap:6px; padding:8px 0; border-bottom:1px solid var(--border); }
+.size-measurements-summary-heading { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px 14px; }
+.size-measurements-summary-heading > span:not(.size-measurements-badge),.size-measurements-summary small { color:var(--muted); }
+.size-measurements-summary ul { display:grid; gap:4px; padding:0; margin:0; list-style:none; }
+.size-measurements-summary ul li { display:flex; justify-content:space-between; gap:12px; }
+.size-measurements-summary details dl { display:grid; gap:4px; margin:8px 0 0; }
+.size-measurements-summary details dl div { display:grid; grid-template-columns:minmax(120px,auto) 1fr; gap:8px; }
+.size-measurements-summary dt { color:var(--muted); }
+.size-measurements-summary dd { margin:0; overflow-wrap:anywhere; }
 .size-measurements-badge { padding: 4px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); background: var(--surface); font-size: .82rem; }
 .size-measurements-fields, .size-measurements-value { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .size-measurements-values { display: grid; gap: 10px; }
