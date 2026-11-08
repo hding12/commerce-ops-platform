@@ -6,8 +6,7 @@
 }
 
 .draft-page-head h1,
-.plan-preview-page h1,
-.plan-preview-page .plan-overview { padding: 20px 24px; }
+.plan-preview-page h1 { font-size: 24px; }
 
 @media (max-width: 640px) {
   .publish-draft-page,

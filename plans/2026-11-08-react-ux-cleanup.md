@@ -45,3 +45,41 @@
 | 发布草稿/目标/结果/恢复 | 必要选择、版本冲突与UNKNOWN提示不属于冗余 | 保留；本轮不改渠道执行行为 |
 
 未覆盖所有真实账号组合、长订单/大型SKU数据、设备和网络失败序列；不将“未发现”或既有单测视为全量浏览器证明。旧HTML模板审查曾误入范围，已退回重做；只采用React实际代码与本地浏览器证据。
+
+## 全站复核（用户要求追加）
+
+不得以商品页或空状态代表整站验收。以 App.tsx 的全部 31 个路由声明为清单，覆盖主要子视图、非空数据、键盘、弹窗、筛选/刷新与响应式；复杂写入用合成服务，不触碰生产。下表记录当前证据，后续逐项更新。
+
+| 路由 | 代码审查 | 浏览器复核 |
+|---|---|---|
+| `/` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/info` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/styles` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/sales-packaging` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/gallery` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/media/diagnostics` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/hero` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/detail-media` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/inventory` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/accounts/:channelAccountKey` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/listings/:channelAccountKey/:listingKey` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/size-grids` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/size-grids/new` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/content` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/costing` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/inventory` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey/channels` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/plans/:planId/recovery` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/intake` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/intake/:sessionId` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/sales` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/sales/orders` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/sales/aftersales` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/promotions` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/ads` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/products/:productKey` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/plans/new` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/channel/plans/:planId` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `*` | 已读相关 React；问题登记中 | 待本阶段复核 |
