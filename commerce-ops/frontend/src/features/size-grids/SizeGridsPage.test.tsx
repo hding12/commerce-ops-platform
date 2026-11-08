@@ -57,6 +57,30 @@ describe("SizeGridsPage", () => {
     expect(screen.getByTestId("route-url")).not.toHaveTextContent("template_attributes=");
   });
 
+  it("uses embedded schema labels in detail tables and exposes official IDs on demand", async () => {
+    setupMeta("viewer");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/v1/channel/overview") return json({ data: { accounts: [account] } });
+      if (url.pathname === "/api/v1/products/catalog") return json({ data: { items: [] } });
+      if (url.pathname.endsWith("/managed")) return json({ data: { items: [] } });
+      if (url.pathname.endsWith("/grids/123456")) return json({ data: { grid: {
+        grid_id: "123456", name: "Tabla", type: "STANDARD", measure_type: "BODY_MEASURE",
+        rows: [{ row_id: "row-synthetic-1", SIZE: "S", measurements: { WAIST_FROM: { number: 68, unit: "cm" }, WAIST_TO: { number: 74, unit: "cm" } } }],
+        schema: { row_fields: [{ id: "WAIST_FROM", name: "腰围下限" }, { id: "WAIST_TO", description_zh: "腰围上限" }] },
+        related_products_visible: false,
+      } } });
+      throw new Error(`Unexpected request ${url.pathname}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderPage(`/channel/size-grids?channel_account_key=${account.channel_account_key}&category_id=${category}&view=detail&grid_id=123456`);
+    expect(await screen.findByText("本平台已知关联")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /腰围下限/ })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /腰围上限/ })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "返回查询列表" })).toHaveLength(1);
+    expect(screen.getByLabelText("尺码表数据，可横向滚动")).toHaveAttribute("tabindex", "0");
+  });
+
   it("restores a deep-linked grid detail after a fresh mount", async () => {
     setupMeta("viewer");
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -92,8 +116,8 @@ describe("SizeGridsPage", () => {
     await screen.findByText("远端查询结果");
     fireEvent.click(await screen.findByRole("button", { name: "查看详情" }));
     fireEvent.click(await screen.findByRole("button", { name: "复制为新表" }));
-    await screen.findByRole("heading", { name: /第 3 步/ });
-    expect(screen.getByText(/此副本尚未保存为服务端草稿/)).toHaveTextContent("刷新或离开将丢失");
+    await screen.findByRole("heading", { name: /模板条件与测量方式/ });
+    expect(screen.getByText(/副本尚未保存/)).toHaveTextContent("刷新或离开会丢失");
     expect(methods.every((method) => method === "GET")).toBe(true);
   });
 
@@ -162,14 +186,14 @@ describe("SizeGridsPage", () => {
     renderPage(`/channel/size-grids/new?channel_account_key=${account.channel_account_key}&category_id=${category}`);
     fireEvent.click(await screen.findByRole("button", { name: "查询已有表并继续" }));
     fireEvent.click(await screen.findByRole("button", { name: "创建新表" }));
-    await screen.findByRole("heading", { name: /第 3 步/ });
+    await screen.findByRole("heading", { name: /模板条件与测量方式/ });
     fireEvent.change(screen.getByLabelText(/Género/), { target: { value: "fixture-female" } });
     fireEvent.click(screen.getByRole("button", { name: "按当前官方条件重新读取字段" }));
     await screen.findByLabelText("测量方式");
     fireEvent.change(screen.getByLabelText("尺码表名称"), { target: { value: "Synthetic grid" } });
     fireEvent.change(screen.getByLabelText("测量方式"), { target: { value: "BODY_MEASURE" } });
     fireEvent.click(screen.getByRole("button", { name: "下一步：填写行" }));
-    await screen.findByRole("heading", { name: /第 4 步/ });
+    await screen.findByRole("heading", { name: /添加尺码行/ });
     fireEvent.click(screen.getByRole("button", { name: "预览并确认" }));
     await screen.findByText("预览通过。确认后会创建官方表并读取真实行 ID。");
     expect(screen.getByRole("button", { name: "确认创建尺码表" })).toBeEnabled();

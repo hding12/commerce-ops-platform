@@ -40,6 +40,7 @@ describe("ChannelCostingPage", () => {
     expect(screen.getByRole("link", { name: "工作台" })).toHaveAttribute("href", "/ops");
     expect(screen.getByRole("link", { name: "渠道运营" })).toHaveAttribute("href", "/ops/channel");
     expect(await screen.findByText("Polera azul")).toBeTruthy();
+    expect(screen.getByLabelText("已关联商品成本表，可横向滚动")).toHaveAttribute("tabindex", "0");
     expect(screen.getByText(/2件套 · 2 件\/套/)).toBeTruthy();
     expect(screen.getByText(/官方报价超过 24 小时/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("默认售价场景"), { target: { value: "promotion" } });

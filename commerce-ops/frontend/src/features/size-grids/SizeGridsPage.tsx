@@ -504,7 +504,7 @@ export function SizeGridsPage() {
     if (!nextSchema) return;
     const query = withQuery(account, category, product, { return_to: returnTo || "" });
     navigate({ pathname: "/channel/size-grids/new", search: query ? `?${query}` : "" });
-    setStep(3); setView("wizard"); setStatus("已复制已有表的条件与行；副本尚未保存为服务端草稿。不会更改原表。");
+    setStep(3); setView("wizard"); setStatus("已生成可编辑副本；原表未更改。");
   };
 
   const chooseGrid = async (grid: JsonObject) => {
@@ -588,8 +588,7 @@ export function SizeGridsPage() {
 
   return <main id="main" tabIndex={-1} className="size-grids-page">
     <header className="size-grids-header">
-      <div><h1>尺码表管理</h1>
-        <p>查找、查看和维护可用于发布的官方尺码表。创建或关联尺码表不会新增 SKU，也不会改变库存。</p></div>
+      <div><h1>尺码表管理</h1></div>
       <nav aria-label="尺码表页面"><Link aria-current={mode === "manage" ? "page" : undefined} to={{ pathname: SIZE_GRIDS_ROUTES.manage, search: withQuery(account, category, product) }}>表格管理</Link>
         <Link aria-current={mode === "create" ? "page" : undefined} to={{ pathname: SIZE_GRIDS_ROUTES.create, search: withQuery(account, category, product, { return_to: returnTo }) }}>创建向导</Link></nav>
     </header>
@@ -597,7 +596,7 @@ export function SizeGridsPage() {
     {lookupError && <div className="sg-error" role="alert"><span>{lookupError}</span><button type="button" disabled={lookupsBusy} onClick={() => void loadLookups()}>重新读取账号</button></div>}
     {error && <div className="sg-error" role="alert">{error}</div>}
     {requestedDetailId && (!account || !category) && <div className="sg-error" role="alert">详情链接缺少账号或官方类目；请从查询列表重新打开。</div>}
-    {copiedDraftUnsaved && <p className="sg-warning" role="status">此副本尚未保存为服务端草稿；刷新或离开将丢失。请先保存草稿。</p>}
+    {copiedDraftUnsaved && <p className="sg-warning" role="status">副本尚未保存；刷新或离开会丢失，请先保存草稿。</p>}
     {status && <p className="sg-status" role="status">{status}</p>}
     {busy && <LoadingState>正在读取或保存尺码表资料…</LoadingState>}
     {mode === "manage" && operation && <OperationPanel operation={operation} pending={null} canPublish={canPublish} busy={busy}
@@ -683,13 +682,12 @@ function WizardView(props: WizardProps) {
     catch (cause) { setTsvError(cause instanceof Error ? cause.message : "TSV 格式错误。"); }
   };
   return <section className="sg-card sg-wizard" aria-busy={props.busy}>
-    <header className="sg-section-heading"><div><p className="size-grids-kicker">五步向导</p><h2>{props.draft?.name ? `尺码表向导 · ${props.draft.name}` : "创建尺码表"}</h2>
-      <p>先查找可复用表格，再按实时官方 schema 填写真实测量值。</p></div>{props.draft && <span>草稿 v{props.draft.version}</span>}</header>
+    <header className="sg-section-heading"><div><h2>{props.draft?.name ? `尺码表向导 · ${props.draft.name}` : "创建尺码表"}</h2></div>{props.draft && <span>草稿 v{props.draft.version}</span>}</header>
     <ol className="sg-stepper" aria-label="尺码表创建步骤">{titles.map((title, index) => <li key={title} aria-current={props.step === index + 1 ? "step" : undefined} className={props.step === index + 1 ? "is-current" : props.step > index + 1 ? "is-complete" : ""}><span>{index + 1}</span>{title}</li>)}</ol>
     <p className="sg-notice">新建或选择尺码表不会新增 SKU，也不会修改库存。请录入真实测量数据；系统不会代填或换算。</p>
     {!props.canDraft && <p className="sg-notice" role="status">只读查看：当前角色不能保存草稿或修改本地管理状态。</p>}
     {props.step === 1 && <>
-      <h3>第 1 步 · 选择渠道账号、商品和官方类目</h3>
+      <h3>选择渠道账号、商品和官方类目</h3>
       <div className="sg-filter-grid"><label>Mercado Libre 账号<select value={props.account} onChange={(event) => props.onAccount(event.target.value)}><option value="">请选择账号</option>{props.accounts.map((row) => <option key={row.channel_account_key} value={row.channel_account_key}>{row.display_name || row.channel_account_key}</option>)}</select></label>
         <label>商品（可选）<select value={props.product} onChange={(event) => props.onProduct(event.target.value)}><option value="">不限定商品</option>{props.products.map((row) => <option key={row.product_key} value={row.product_key}>{row.label}</option>)}</select></label>
         <label>已选择类目<select value={props.category} onChange={(event) => props.onCategory(event.target.value)}><option value="">请选择类目</option>{props.categories.map((row) => <option key={row.category_id} value={row.category_id}>{row.name || row.category_id}</option>)}{props.category && !props.categories.some((row) => row.category_id === props.category) && <option value={props.category}>{props.category} · 当前选择</option>}</select></label>
@@ -698,7 +696,7 @@ function WizardView(props: WizardProps) {
       <p className="sg-muted">搜索词只用于查询；必须从返回的官方候选中选择类目。</p>
     </>}
     {props.step === 2 && <>
-      <h3>第 2 步 · 优先复用已有尺码表</h3><p className="sg-muted">查询限定当前账号与官方类目。查看远端表不会自动将其纳入本地管理。</p>
+      <h3>优先复用已有尺码表</h3><p className="sg-muted">查询限定当前账号与官方类目。查看远端表不会自动将其纳入本地管理。</p>
       {props.grids.length ? <div className="sg-grid-list">{props.grids.map((grid) => { const id = gridId(grid); const meta = props.managed.find((item) => gridId(item) === id); return <article className="sg-grid-row" key={id}>
         <div><h4>{textValue(grid.name) || id}</h4><p><code>{id}</code><span>{rowsOf(grid.rows).length} 行</span>{meta?.enabled === false && <span>本地停用</span>}</p></div>
         <div className="sg-row-actions"><button type="button" disabled={props.busy} onClick={() => props.onOpenDetail(grid)}>查看详情</button><button type="button" disabled={props.busy || meta?.enabled === false} onClick={() => props.setSelectedGrid(grid)}>选择此表</button></div>
@@ -708,7 +706,7 @@ function WizardView(props: WizardProps) {
         <button type="button" disabled={!props.canDraft || props.busy} onClick={() => { props.setStep(3); void props.getSchema(); }}>创建新表</button><button type="button" onClick={() => props.setStep(1)}>上一步</button><button type="button" onClick={props.onBack}>返回管理</button></div>
     </>}
     {props.step === 3 && <>
-      <h3>第 3 步 · 模板条件与测量方式</h3>
+      <h3>模板条件与测量方式</h3>
       {!props.schema ? <div className="sg-empty"><p>尚未读取官方字段定义。</p><button type="button" disabled={props.busy || !props.account || !props.category} onClick={() => void props.getSchema()}>载入官方字段</button></div> : <>
         {(props.schema.enabled === false || props.schema.supported === false) && <p className="sg-error" role="alert">{props.schema.unsupported_reason || "此类目不支持尺码表；SIZE 必填不代表一定需要尺码表。"}</p>}
         {templateFields.filter((field) => !field.read_only).map((field) => <DynamicField key={field.id} field={field} value={props.template[field.id]} disabled={!props.canDraft || props.busy}
@@ -724,9 +722,9 @@ function WizardView(props: WizardProps) {
       <div className="sg-actions"><button type="button" className="sg-primary" disabled={!props.canDraft || props.busy || !props.schema?.supported || props.schema.enabled === false || props.missingTemplate.length > 0} onClick={props.onNextTemplate}>下一步：填写行</button><button type="button" onClick={() => props.setStep(2)}>上一步</button></div>
     </>}
     {props.step === 4 && <>
-      <h3>第 4 步 · 添加尺码行</h3><p className="sg-muted">首行使用官方字段 ID。未知复杂字段保留在草稿中并明确标记，不猜测字段语义。</p>
+      <h3>添加尺码行</h3>
       {props.rowFields.some((field) => !["text", "string", "number", "integer", "enum", "array", "list", "number_unit"].includes(field.value_type)) && <p className="sg-warning">未支持字段：{props.rowFields.filter((field) => !["text", "string", "number", "integer", "enum", "array", "list", "number_unit"].includes(field.value_type)).map((field) => `${field.name || field.id}（${field.id}）`).join("、")}。该字段值仍保留于现有草稿。</p>}
-      <div className="sg-table-wrap"><table className="sg-table"><thead><tr><th>行</th>{props.rowFields.map((field) => <th key={field.id}>{fieldLabel(field)} · <code>{field.id}</code>{field.required ? " *" : ""}</th>)}<th>操作</th></tr></thead><tbody>
+      <div className="sg-table-wrap" tabIndex={0} aria-label="尺码行编辑表，可横向滚动"><table className="sg-table"><thead><tr><th>行</th>{props.rowFields.map((field) => <th key={field.id}>{fieldLabel(field)} · <code>{field.id}</code>{field.required ? " *" : ""}</th>)}<th>操作</th></tr></thead><tbody>
         {props.rows.map((row, index) => <tr key={index}><th>{index + 1}</th>{props.rowFields.map((field) => <td key={field.id}><RowField field={field} value={row[field.id]} disabled={!props.canDraft || props.busy} onChange={(value) => updateRow(index, field.id, value)} /></td>)}
           <td><button type="button" disabled={!props.canDraft || props.busy} onClick={() => props.setRows(props.rows.filter((_, rowIndex) => rowIndex !== index))}>删除行</button></td></tr>)}
       </tbody></table></div>
@@ -738,7 +736,7 @@ function WizardView(props: WizardProps) {
         <button type="button" className="sg-primary" disabled={!props.canDraft || props.busy || !props.rows.length} onClick={props.onPreview}>预览并确认</button><button type="button" onClick={() => props.setStep(3)}>上一步</button></div>
     </>}
     {props.step === 5 && <>
-      <h3>第 5 步 · 预览并确认</h3>
+      <h3>预览并确认</h3>
       {!props.draft ? <p className="sg-warning">草稿尚未保存；先回到行数据并保存。</p> : <dl className="sg-review">
         <dt>账号</dt><dd>{textValue(props.draft.channel_account_key) || props.account}</dd><dt>官方类目</dt><dd>{textValue(props.draft.category_id) || props.category}</dd>
         <dt>表名</dt><dd>{textValue(props.draft.name) || props.draftName}</dd><dt>测量方式</dt><dd>{measureTypeLabel(props.draft.measure_type || props.measureType)}</dd>
@@ -788,7 +786,7 @@ function RowField({ field, value, disabled, onChange }: { field: GridField; valu
 
 function GridRowsPreview({ rows, fields }: { rows: GridRow[]; fields: GridField[] }) {
   const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))];
-  return <div className="sg-table-wrap"><table className="sg-table"><thead><tr>{columns.map((key) => <th key={key}>{fields.find((field) => field.id === key)?.name || key}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((key) => <td key={key}>{formatValue(row[key])}</td>)}</tr>)}</tbody></table></div>;
+  return <div className="sg-table-wrap" tabIndex={0} aria-label="尺码表预览，可横向滚动"><table className="sg-table"><thead><tr>{columns.map((key) => <th key={key}>{fields.find((field) => field.id === key)?.name || key}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((key) => <td key={key}>{formatValue(row[key])}</td>)}</tr>)}</tbody></table></div>;
 }
 
 function OperationPanel({ operation, pending, canPublish, busy, onRefresh, onReconcile }: { operation: Operation; pending: PendingPublish | null; canPublish: boolean; busy: boolean; onRefresh: () => void; onReconcile: () => void }) {
@@ -806,16 +804,30 @@ function DetailView({ grid, managed, canDraft, canPublish, busy, renameName, set
   const rows = rowsOf(grid.rows); const related = isObject(grid.related_products) ? grid.related_products : {};
   const visible = grid.related_products_visible === true; const items = Array.isArray(related.items) ? related.items.filter(isObject) : [];
   const columns = [...new Set(rows.flatMap((row) => ["row_id", "size", "filtrable_size", ...Object.keys(isObject(row.measurements) ? row.measurements : {})]))];
+  const embeddedSchema = isObject(grid.schema) ? grid.schema : {};
+  const schemaFields = Array.isArray(embeddedSchema.row_fields) ? embeddedSchema.row_fields.filter(isObject) : [];
+  const columnLabel = (column: string) => {
+    if (column === "row_id") return "真实行 ID";
+    if (column === "size") return "尺码";
+    if (column === "filtrable_size") return "可筛选尺码";
+    const field = schemaFields.find((item) => item.id === column);
+    return textValue(field?.description_zh) || textValue(field?.name) || column;
+  };
+  const retrievedAt = textValue(grid.retrieved_at);
+  const retrievedDate = retrievedAt ? new Date(retrievedAt) : null;
+  const retrievedLabel = retrievedDate && !Number.isNaN(retrievedDate.getTime())
+    ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(retrievedDate)
+    : retrievedAt || "未知";
   return <section className="sg-card"><header className="sg-section-heading"><div><h2>{textValue(grid.name) || gridId(grid)}</h2><p><code>{gridId(grid)}</code> · {textValue(grid.type) || "类型未知"} · {rows.length} 行</p></div><button type="button" onClick={onBack}>返回查询列表</button></header>
-    <dl className="sg-review"><dt>测量方式</dt><dd>{measureTypeLabel(grid.measure_type)}</dd><dt>官方域</dt><dd>{textValue(grid.domain_id) || "未知"}</dd><dt>站点</dt><dd>{textValue(grid.site_id) || "未知"}</dd><dt>读取时间</dt><dd>{textValue(grid.retrieved_at) || "未知"}</dd><dt>本地状态</dt><dd>{managed ? managed.enabled === false ? "本地停用" : "本地已管理" : "未纳入本地管理"}</dd></dl>
-    {rows.length ? <div className="sg-table-wrap"><table className="sg-table"><thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatValue(column === "row_id" ? row.row_id ?? row.id : column === "size" ? row.SIZE ?? row.size : column === "filtrable_size" ? row.FILTRABLE_SIZE ?? row.filtrable_size : isObject(row.measurements) ? row.measurements[column] : undefined)}</td>)}</tr>)}</tbody></table></div> : <p className="sg-empty">没有可显示的尺码行。</p>}
+    <dl className="sg-review"><dt>测量方式</dt><dd>{measureTypeLabel(grid.measure_type)}</dd><dt>官方域</dt><dd>{textValue(grid.domain_id) || "未知"}</dd><dt>站点</dt><dd>{textValue(grid.site_id) || "未知"}</dd><dt>读取时间</dt><dd>{retrievedLabel}</dd><dt>本地状态</dt><dd>{managed ? managed.enabled === false ? "本地停用" : "本地已管理" : "未纳入本地管理"}</dd></dl>
+    {rows.length ? <div className="sg-table-wrap" tabIndex={0} aria-label="尺码表数据，可横向滚动"><table className="sg-table"><thead><tr>{columns.map((column) => <th key={column}><span>{columnLabel(column)}</span><details><summary>字段 ID</summary><code>{column}</code></details></th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatValue(column === "row_id" ? row.row_id ?? row.id : column === "size" ? row.SIZE ?? row.size : column === "filtrable_size" ? row.FILTRABLE_SIZE ?? row.filtrable_size : isObject(row.measurements) ? row.measurements[column] : undefined)}</td>)}</tr>)}</tbody></table></div> : <p className="sg-empty">没有可显示的尺码行。</p>}
     <section className="sg-related"><h3>本平台已知关联</h3>{!visible ? <p>当前未提供本平台关联信息；这不代表远端没有其它引用。</p> : <><p>仅显示本平台已知的计划引用（{Number.isInteger(related.count) ? String(related.count) : String(items.length)} 项{related.truncated ? "，列表已截断" : ""}）；不代表远端完整清单。</p>
       {!items.length ? <p>当前没有已知的计划关联。</p> : <ul>{items.map((item, index) => <li key={`${textValue(item.plan_id)}-${index}`}>
         <span>{[item.title, item.product_key, item.status].filter((value) => typeof value === "string" && value).map(String).join(" · ")}</span>
         {isSafeToken(item.plan_id) && <Link to={`/channel/plans/${encodeURIComponent(item.plan_id)}`}>计划 {item.plan_id}</Link>}{isSafeToken(item.product_key) && <Link to={`/products/${encodeURIComponent(item.product_key)}`}>商品 {item.product_key}</Link>}
       </li>)}</ul>}</>}</section>
     {canPublish && managed && grid.type === "SPECIFIC" && <div className="sg-rename"><label>新尺码表名称<input value={renameName} maxLength={60} disabled={busy || renamePending} onChange={(event) => setRenameName(event.target.value)} /></label>{renamePending && <p className="sg-warning" role="status">有未核对的原请求，已冻结改名入口。请重新读取远端名称或查询操作状态。</p>}<button type="button" disabled={busy || renamePending || !renameName.trim()} onClick={onRename}>改名（只更新名称）</button></div>}
-    <div className="sg-actions">{canDraft && <button type="button" disabled={busy} onClick={onCopy}>复制为新表</button>}<button type="button" onClick={onBack}>返回查询列表</button></div>
+    <div className="sg-actions">{canDraft && <button type="button" disabled={busy} onClick={onCopy}>复制为新表</button>}</div>
   </section>;
 }
 
@@ -823,7 +835,7 @@ function CreatedGridView({ grid, account, category, onBack }: { grid: JsonObject
   const rows = rowsOf(grid.rows); const columns = ["row_id", "size", "filtrable_size", ...new Set(rows.flatMap((row) => Object.keys(isObject(row.measurements) ? row.measurements : {})))];
   return <section className="sg-card"><h2>尺码表创建结果</h2><p>账号 {account} · 类目 {category} · 官方表 ID <code>{gridId(grid) || "未知"}</code></p>
     <p className="sg-notice">行 ID 来自服务端回读，可用于核对 SKU 与官方行的对应关系。</p>
-    {rows.length > 0 ? <div className="sg-table-wrap"><table className="sg-table"><thead><tr>{columns.map((column) => <th key={column}>{column === "row_id" ? "真实行 ID" : column}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatValue(column === "row_id" ? row.row_id ?? row.id : column === "size" ? row.SIZE ?? row.size : column === "filtrable_size" ? row.FILTRABLE_SIZE ?? row.filtrable_size : isObject(row.measurements) ? row.measurements[column] : null) || (column === "row_id" ? "缺少回读行 ID" : "")}</td>)}</tr>)}</tbody></table></div> : <ErrorState>尺码表已创建，但没有回读尺码行；请在管理页核对。</ErrorState>}
+    {rows.length > 0 ? <div className="sg-table-wrap" tabIndex={0} aria-label="已创建尺码行，可横向滚动"><table className="sg-table"><thead><tr>{columns.map((column) => <th key={column}>{column === "row_id" ? "真实行 ID" : column}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{formatValue(column === "row_id" ? row.row_id ?? row.id : column === "size" ? row.SIZE ?? row.size : column === "filtrable_size" ? row.FILTRABLE_SIZE ?? row.filtrable_size : isObject(row.measurements) ? row.measurements[column] : null) || (column === "row_id" ? "缺少回读行 ID" : "")}</td>)}</tr>)}</tbody></table></div> : <ErrorState>尺码表已创建，但没有回读尺码行；请在管理页核对。</ErrorState>}
     <div className="sg-actions"><button type="button" onClick={onBack}>返回尺码表管理</button></div>
   </section>;
 }

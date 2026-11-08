@@ -60,13 +60,23 @@ describe("PublishedContentPage", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "选择商品 标题旧值" }));
     fireEvent.click(screen.getByRole("button", { name: "编辑所选" }));
     const title = await screen.findByRole("textbox", { name: "标题：标题旧值" });
+    expect(screen.queryByLabelText("统一标题")).not.toBeInTheDocument();
+    expect(document.querySelector(".pc-target summary")?.textContent).toContain("已启用 0 个字段");
     fireEvent.click(screen.getByRole("checkbox", { name: "修改标题" }));
     fireEvent.change(title, { target: { value: "标题新值" } });
     fireEvent.click(screen.getByRole("button", { name: "预览改动" }));
     expect(await screen.findByText("标题新值")).toBeInTheDocument();
     expect(window.location.search).toContain("plan_id=plan-synthetic");
     expect(screen.getByRole("button", { name: "确认并执行" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "确认并执行" }));
+    const confirmTrigger = screen.getByRole("button", { name: "确认并执行" });
+    confirmTrigger.focus();
+    fireEvent.click(confirmTrigger);
+    const dialog = screen.getByRole("dialog", { name: "明确确认并执行" });
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "明确确认并执行" })).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(confirmTrigger);
+    fireEvent.click(confirmTrigger);
     expect(screen.getByRole("dialog", { name: "明确确认并执行" })).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST" && String(init.body).includes("expected_version"))).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "明确确认并执行" }));
@@ -227,7 +237,8 @@ describe("PublishedContentPage", () => {
     fireEvent.click(await screen.findByRole("checkbox", { name: "修改标题" }));
     fireEvent.change(await screen.findByRole("textbox", { name: "标题：标题旧值" }), { target: { value: "标题新值" } });
     fireEvent.click(screen.getByRole("button", { name: "预览改动" }));
-    expect(await screen.findByText(/预览失败/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/预览失败/)).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("alert").some((alert) => alert.textContent?.includes("预览失败"))).toBe(true);
     expect(screen.getByRole("textbox", { name: "标题：标题旧值" })).toHaveValue("标题新值");
   });
 

@@ -63,6 +63,21 @@ describe("ChannelInventoryPage", () => {
     expect(api.readChannelInventory.mock.calls[1]?.[1]).toEqual([{ item_id: "MLC123", variation_id: null }]);
   });
 
+  it("shows readable variant attributes and keeps SKU and copyable channel IDs", async () => {
+    api.fetchChannelCatalog.mockResolvedValue({ ...catalog, rows: [{
+      ...catalog.rows[0], label: null, display_label: null,
+      attributes: [{ id: "COLOR", name: "Color", value_name: "Azul" }, { id: "SIZE", name: "Talla", value_name: "M" }],
+    }] });
+    renderInRouter(<ChannelInventoryPage />);
+    const expanders = await screen.findAllByRole("button", { name: "Polera" });
+    fireEvent.click(expanders[0]!);
+    expect(await screen.findByText("Color: Azul · Talla: M")).toBeInTheDocument();
+    expect(screen.getByText(/SKU-1/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制 MLCID" })).toBeInTheDocument();
+    const tableScroll = screen.getByLabelText("渠道销售项目表格，可横向滚动");
+    expect(tableScroll).toHaveAttribute("tabindex", "0");
+  });
+
   it("fails closed when the catalog belongs to a different account", async () => {
     api.fetchChannelCatalog.mockResolvedValue({ ...catalog, account: { ...accounts[0], channel_account_key: "account-other" } });
     renderInRouter(<ChannelInventoryPage />);

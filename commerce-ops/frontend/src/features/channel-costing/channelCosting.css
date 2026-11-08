@@ -69,3 +69,14 @@
 .cc-heading { padding: 12px 0; border: 0; border-bottom: 1px solid var(--cc-line); border-radius: 0; background: transparent; }
 .cc-heading h1 { margin: 0 0 7px; font-size: 1.5rem; letter-spacing: 0; }
 @media (max-width: 760px) { .channel-costing-page { width: calc(100% - 32px); } }
+
+.channel-costing-page{width:min(calc(100% - 48px),1440px);margin-inline:auto;padding-top:0}
+.cc-heading{margin:0 0 24px;padding:0 0 16px}
+.cc-heading h1{font-size:24px;letter-spacing:0;margin:0 0 6px}
+.cc-heading label,.cc-manual label,.cc-rule label{color:var(--cc-ink)}
+.cc-status,.cc-toolbar,.cc-rule-actions{border-radius:8px}
+.cc-manual,.cc-rules,.cc-rule,.cc-recovery,.cc-alert{border-radius:8px}
+.cc-table-wrap{border-radius:8px}
+.cc-table-wrap:focus-visible{outline:3px solid var(--cc-primary);outline-offset:2px}
+.cc-product small{overflow-wrap:anywhere}
+@media(max-width:760px){.channel-costing-page{width:calc(100% - 32px)}}

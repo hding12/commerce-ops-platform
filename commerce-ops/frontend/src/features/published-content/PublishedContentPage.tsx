@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiRequest } from "../../shared/api/client";
+import { useModalFocus } from "../../shared/hooks/useModalFocus";
 import {
   accountApiUrl, accountEnvelope, buildPreviewTargets, canConfirmPlan, catalogEnvelope, catalogPageUrl,
   groupFamilies, MAX_SELECTION, modeLabel, normalizeStatus, planApiUrl, planEnvelope, plansEnvelope,
@@ -55,8 +56,8 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
   const controller = useRef<AbortController | null>(null);
   const accountRef = useRef("");
   const planRef = useRef<Plan | null>(null);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLElement | null>(null);
+  const imageDialogRef = useRef<HTMLElement | null>(null);
   const confirmBlockedRef = useRef(false);
   const [confirmBlocked, setConfirmBlocked] = useState(false);
   const updateConfirmBlocked = (blocked: boolean) => { confirmBlockedRef.current = blocked; setConfirmBlocked(blocked); };
@@ -71,14 +72,8 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
 
   useEffect(() => { accountRef.current = accountKey; }, [accountKey]);
   useEffect(() => { planRef.current = plan; }, [plan]);
-  useEffect(() => {
-    if (!confirmOpen) { returnFocusRef.current?.focus(); returnFocusRef.current = null; return; }
-    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialogRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape" && !busy) setConfirmOpen(false); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirmOpen, busy]);
+  useModalFocus(confirmOpen, dialogRef, () => setConfirmOpen(false), busy);
+  useModalFocus(Boolean(imagePreview), imageDialogRef, () => setImagePreview(null));
 
   const updateUrl = useCallback((next: { account?: string; view?: View; planId?: string | null }) => {
     const url = new URL(window.location.href);
@@ -373,7 +368,7 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
   const updateBulkState = (field: "title" | "description", enabled: boolean, value: string) => applyBulk(field, enabled, value);
 
   return <main className="shell main published-content-page" id="main" tabIndex={-1}>
-    <header className="pc-heading"><div><p className="pc-eyebrow">渠道运营 · 已发布内容</p><h1>编辑商品标题与描述</h1><p>只更新已发布美客多商品的标题或描述。Editor 可拟定，Publisher/Admin 可明确确认；未知结果只读核对。</p></div>
+    <header className="pc-heading"><div><h1>编辑商品标题与描述</h1></div>
       <label className="pc-account">渠道账号<select aria-label="渠道账号" value={accountKey} disabled={busy || !accounts.length} onChange={(event) => changeAccount(event.target.value)}><option value="">选择渠道账号</option>{accounts.map((account) => <option key={account.channel_account_key} value={account.channel_account_key}>{account.display_name || account.channel_account_key}</option>)}</select></label>
     </header>
     {!canDraft && <p className="pc-callout">当前角色没有标题与描述拟定权限；可查看目录和历史计划。</p>}
@@ -384,7 +379,7 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
       {initialProductKey && <p className="pc-context">仅显示本商品已关联的渠道链接。</p>}
       <div className="pc-toolbar"><label>筛选已载入商品<input type="search" value={search} disabled={catalogLoading} onChange={(event) => setSearch(event.target.value)} placeholder="标题、商品名称或 Item ID" /></label><span aria-live="polite">已选 {selected.size} 项（最多 {MAX_SELECTION}）</span><button type="button" disabled={!accountKey || busy} onClick={() => void loadCatalog(true)}>刷新目录</button><button type="button" disabled={!canDraft || busy || !selected.size} onClick={() => void readSelection()}>编辑所选</button><button type="button" disabled={!accountKey || busy} onClick={() => setViewAndUrl("plans")}>查看计划与结果</button></div>
       {cursor && <p className="pc-muted" role="status">目录仍有下一页；当前 Family 与商品组只汇总已载入链接。Family 名称的实际影响范围以预览列出的链接为准。</p>}
-      <div className="pc-table-scroll"><table className="pc-table"><thead><tr><th>选择</th><th>商品 / 家族</th><th>已发布标题</th><th>渠道状态</th></tr></thead><tbody>
+      <div className="pc-table-scroll" tabIndex={0} aria-label="已发布商品目录，可横向滚动"><table className="pc-table"><thead><tr><th>选择</th><th>商品 / 家族</th><th>已发布标题</th><th>渠道状态</th></tr></thead><tbody>
         {families.map((family) => {
           const ids = family.rows.map((row) => row.item_id); const checked = checkedState(ids);
           const hasFamily = family.rows.some((row) => row.mode === "user_product");
@@ -402,18 +397,20 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
 
     {view === "catalog" && canDraft && selected.size > 0 && <section className="pc-panel pc-editor"><h2>拟定内容</h2><p className="pc-muted">只有勾选字段会覆盖渠道值；未勾选的字段不提交，空白不会被当作删除。</p>
       {readRows.size === 0 ? <p>先选择「编辑所选」读取当前渠道内容。</p> : <>
-        <div className="pc-bulk"><h3>统一编辑（可逐项覆盖）</h3>
+        {selected.size > 1 && <div className="pc-bulk"><h3>统一编辑（可逐项覆盖）</h3>
           <label><input type="checkbox" checked={titleBulkChecked} ref={(node) => { if (node) node.indeterminate = titleBulkMixed; }} disabled={busy || titleReady.length === 0} onChange={(event) => updateBulkState("title", event.target.checked, titleBulkValue)} />修改所有可编辑标题{titleBulkMixed && <span className="pc-warning">（部分项目已启用）</span>}</label>
           <input aria-label="统一标题" maxLength={Math.min(1000, ...titleReady.map((id) => readRows.get(id)?.max_title_length ?? 300))} value={titleBulkValue} disabled={busy || !titleBulkChecked} onChange={(event) => { setTitleBulkValue(event.target.value); if (titleBulkChecked) applyBulk("title", true, event.target.value); }} />
           <label><input type="checkbox" checked={descriptionBulkChecked} ref={(node) => { if (node) node.indeterminate = descriptionBulkMixed; }} disabled={busy || descriptionReady.length === 0} onChange={(event) => updateBulkState("description", event.target.checked, descriptionBulkValue)} />修改所有可编辑描述{descriptionBulkMixed && <span className="pc-warning">（部分项目已启用）</span>}</label>
           <textarea aria-label="统一描述" rows={4} maxLength={5000} value={descriptionBulkValue} disabled={busy || !descriptionBulkChecked} onChange={(event) => { setDescriptionBulkValue(event.target.value); if (descriptionBulkChecked) applyBulk("description", true, event.target.value); }} />
-        </div>
+        </div>}
+        {status.tone === "error" && <p className="pc-editor-error" role="alert">{status.message}</p>}
         <div className="pc-targets">{[...selected].map((id) => {
           const row = readRows.get(id); const edit = edits.get(id);
-          if (!row || !edit) return <fieldset key={id}><legend>{id}</legend><p className="pc-warning">读取结果缺失，不能拟定修改。</p></fieldset>;
+          if (!row || !edit) return <details className="pc-target" key={id} open><summary>{id} · 读取结果缺失</summary><p className="pc-warning">读取结果缺失，不能拟定修改。</p></details>;
           const blocked = row.read_state === "BLOCKED";
           const label = row.title || id;
-          return <fieldset key={id}><legend>{label} <small>{id} · {modeLabel(row.mode)}</small></legend>
+          const changedCount = Number(edit.titleEnabled) + Number(edit.descriptionEnabled);
+          return <details className="pc-target" key={id} open><summary>{label} <small>{id} · {modeLabel(row.mode)} · 已启用 {changedCount} 个字段</small></summary>
             {blocked && <p className="pc-warning">当前链接不可修改：{row.reason_code || "渠道读取或状态核验失败"}</p>}
             <label className="pc-field-check"><input type="checkbox" checked={edit.titleEnabled} disabled={busy || blocked || row.title_editable === false} onChange={(event) => updateEdit(id, { titleEnabled: event.target.checked })} />{row.mode === "user_product" ? "修改 Family 共用名称（平台生成各链接标题）" : "修改标题"}</label>
             <input aria-label={`${row.mode === "user_product" ? "Family 共用名称" : "标题"}：${label}`} maxLength={row.max_title_length ?? 300} value={edit.title} disabled={busy || blocked || !edit.titleEnabled || row.title_editable === false} onChange={(event) => updateEdit(id, { title: event.target.value })} />
@@ -421,10 +418,10 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
             <label className="pc-field-check"><input type="checkbox" checked={edit.descriptionEnabled} disabled={busy || blocked || row.description_editable === false} onChange={(event) => updateEdit(id, { descriptionEnabled: event.target.checked })} />修改描述（此字段按链接独立处理）</label>
             <textarea aria-label={`描述：${label}`} rows={5} maxLength={5000} value={edit.description} disabled={busy || blocked || !edit.descriptionEnabled || row.description_editable === false} onChange={(event) => updateEdit(id, { description: event.target.value })} />
             {row.description_editable === false && <p className="pc-muted">当前描述不可修改。</p>}
-          </fieldset>;
+          </details>;
         })}</div>
-        <label className="pc-reason">修改原因<input id="pc-reason" maxLength={500} value={reasonValue} onChange={(event) => setReasonValue(event.target.value)} /></label>
-        <button type="button" className="pc-primary" disabled={busy || !canDraft} onClick={() => void preview()}>预览改动</button>
+        <div className="pc-editor-actions"><label className="pc-reason">修改原因<input id="pc-reason" maxLength={500} value={reasonValue} onChange={(event) => setReasonValue(event.target.value)} /></label>
+        <button type="button" className="pc-primary" disabled={busy || !canDraft} onClick={() => void preview()}>预览改动</button></div>
       </>}
     </section>}
 
@@ -433,7 +430,7 @@ export function PublishedContentPage({ initialAccountKey, productKey }: Publishe
     </section>}
 
     {confirmOpen && plan && <div className="pc-dialog-backdrop" role="presentation"><section ref={dialogRef} className="pc-dialog" tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="pc-confirm-title"><h2 id="pc-confirm-title">明确确认并执行</h2><p>将按预览中的字段逐项核对并更新。Family 名称可能影响整个共享 Family；描述逐链接修改。未知结果不会自动重发。</p><PlanRows plan={plan} /><footer><button type="button" disabled={busy} onClick={() => setConfirmOpen(false)}>返回检查</button><button type="button" className="pc-primary" disabled={busy || !canConfirmPlan(plan, canExecute, confirmBlocked)} onClick={() => void confirmPlan()}>明确确认并执行</button></footer></section></div>}
-    {imagePreview && <div className="pc-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setImagePreview(null); }}><section className="pc-image-dialog" role="dialog" aria-modal="true" aria-labelledby="pc-image-title"><button type="button" aria-label="关闭图片预览" onClick={() => setImagePreview(null)}>关闭</button><h2 id="pc-image-title">{imagePreview.label}</h2><img src={imagePreview.url} alt={`${imagePreview.label}缩略图预览`} /></section></div>}
+    {imagePreview && <div className="pc-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setImagePreview(null); }}><section ref={imageDialogRef} tabIndex={-1} className="pc-image-dialog" role="dialog" aria-modal="true" aria-labelledby="pc-image-title"><button type="button" aria-label="关闭图片预览" onClick={() => setImagePreview(null)}>关闭</button><h2 id="pc-image-title">{imagePreview.label}</h2><img src={imagePreview.url} alt={`${imagePreview.label}缩略图预览`} /></section></div>}
   </main>;
 }
 function ContentFamilyRows({ family, selected, indeterminate, disabled, expanded, expandedItems, selectedIds, onToggle, onExpand, onExpandItem, onImage }: {
