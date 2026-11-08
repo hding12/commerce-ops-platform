@@ -72,6 +72,25 @@ describe("channel management pages", () => {
     await waitFor(() => expect(api.runSubmissionAction).toHaveBeenCalledWith("sub-unknown", { action: "reconcile" }, "intent-1"));
   });
 
+  it("supports tablist arrow and boundary keyboard navigation with an associated panel", async () => {
+    renderWithRouter(<ChannelAccountPage channelAccountKey="acct-a" />);
+    const firstTab = await screen.findByRole("tab", { name: "待处理" });
+    expect(firstTab).toHaveAttribute("tabindex", "0");
+    expect(firstTab).toHaveAttribute("aria-controls", "account-panel-0");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "account-tab-0");
+
+    firstTab.focus();
+    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
+    const plansTab = screen.getByRole("tab", { name: "计划" });
+    expect(plansTab).toHaveFocus();
+    expect(plansTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(plansTab, { key: "End" });
+    const pricesTab = screen.getByRole("tab", { name: "渠道售价" });
+    expect(pricesTab).toHaveFocus();
+    fireEvent.keyDown(pricesTab, { key: "Home" });
+    expect(firstTab).toHaveFocus();
+  });
+
   it("derives edit and publish controls from the real app-role meta for all four roles", async () => {
     for (const entry of [
       { role: "Admin", canWrite: true, canPublish: true },

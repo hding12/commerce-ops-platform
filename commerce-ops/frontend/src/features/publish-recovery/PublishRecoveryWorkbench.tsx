@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import "../publish-draft/publishPresentation.css";
 import { ApiError } from "../../shared/api/client";
 import type { PublishDraftSnapshot } from "../publish-draft/draftSchema";
 import { PublishSubmitSection } from "../publish-submit/PublishSubmitSection";

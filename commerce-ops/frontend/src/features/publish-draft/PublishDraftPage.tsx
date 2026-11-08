@@ -10,6 +10,7 @@ import { PublishAiSection } from "../publish-ai/PublishAiSection";
 import { PublishAttributesSection } from "../publish-attributes/PublishAttributesSection";
 import { PublishSubmitSection } from "../publish-submit/PublishSubmitSection";
 import { PublishSizeConfigurationSection } from "./PublishSizeConfigurationSection";
+import "./publishPresentation.css";
 import type { PublishPlan } from "../publish-submit/submitSchema";
 import type { PublishDraftSnapshot } from "./draftSchema";
 import { loadProductWorkspace, loadPublishAccounts, skuLabelText, skuOptionsOf, type ProductWorkspace, type PublishAccount, type SkuOption } from "./publishTarget";
@@ -317,7 +318,6 @@ export function PublishDraftPage() {
         <span className="badge badge-neutral">当前角色：{role} · 写入能力以服务端判定为准</span>
       </div>
       <header className="draft-page-head">
-        <p className="plan-eyebrow">渠道 · Listing Plan</p>
         <h1>{linked ? "已关联计划草稿" : "发布计划草稿"}</h1>
         <p>依次核对商品、内容与售价，最后准备渠道图片并明确确认发布。保存草稿不会触发渠道发布。</p>
       </header>

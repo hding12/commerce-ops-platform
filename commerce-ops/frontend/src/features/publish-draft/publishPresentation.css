@@ -1,0 +1,30 @@
+.publish-draft-page,
+.plan-preview-page,
+.publish-recovery-workbench {
+  max-width: 1440px;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+.draft-page-head h1,
+.plan-preview-page h1,
+.publish-recovery-workbench > header h1 {
+  font-size: 24px;
+}
+
+.plan-preview-page .plan-overview { padding: 20px 24px; }
+
+.cm-tabs [role="tab"]:focus-visible,
+.cm-tabs [role="tabpanel"]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .publish-draft-page,
+  .plan-preview-page,
+  .publish-recovery-workbench {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}

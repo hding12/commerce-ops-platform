@@ -5,6 +5,7 @@ import { ApiError, apiRequest } from "../../shared/api/client";
 import type { PlanResult, PlanSubmissionGroup } from "./planResultSchema";
 import { usePlanResult } from "./planResultQuery";
 import { PublishRecoverySection } from "../publish-recovery/PublishRecoverySection";
+import "../publish-draft/publishPresentation.css";
 
 const planStatusLabels: Record<string, string> = {
   draft: "草稿",
