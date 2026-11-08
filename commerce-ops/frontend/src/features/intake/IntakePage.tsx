@@ -107,10 +107,16 @@ async function postCreate(form: FormData, key: string): Promise<unknown> {
   let payload: unknown;
   try { payload = await response.json(); } catch { throw new Error("服务响应无法读取；请求结果需要核对。"); }
   if (!response.ok || (payload && typeof payload === "object" && "error" in payload)) {
-    const code = payload && typeof payload === "object" && "error" in payload && payload.error && typeof payload.error === "object" && "code" in payload.error
-      ? String(payload.error.code) : "request_failed";
+    const error = payload && typeof payload === "object" && "error" in payload && payload.error && typeof payload.error === "object"
+      ? payload.error as Record<string, unknown> : null;
+    const code = typeof error?.code === "string" ? error.code : "request_failed";
+    const reason = error?.details && typeof error.details === "object" && "reason" in error.details && typeof error.details.reason === "string"
+      ? error.details.reason : "";
     throw new ApiError({ code, status: response.status, message: response.status >= 500 || response.status === 408 || response.status === 429
-      ? "服务暂时无法确认请求结果，请核对会话后再继续。" : "请求未完成，请检查内容并重试。" });
+      ? "服务暂时无法确认请求结果，请核对会话后再继续。"
+      : code === "forbidden" && reason === "csrf_expired"
+        ? "页面安全校验已过期；本次请求未提交，会话未创建。当前描述和图片仍保留在本页。请先复制描述并保留原图，刷新页面后重新填写、选择图片，再手动重试。"
+        : "请求未完成，请检查内容并重试。" });
   }
   return payload;
 }

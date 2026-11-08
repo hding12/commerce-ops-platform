@@ -115,6 +115,28 @@ describe("intake projection and idempotent recovery", () => {
     expect(screen.getByRole("link", { name: /商品入库/ })).toHaveAttribute("href", "/intake");
   });
 
+  it("explains an expired CSRF token, retains the current form, and does not retry", async () => {
+    meta("app-actor", ACTOR); meta("app-role", "editor"); meta("csrf-token", "expired-synthetic-csrf"); mockImageDecoder();
+    const fetchMock = vi.fn().mockResolvedValue(json({ error: { code: "forbidden", details: { reason: "csrf_expired" } } }, 403));
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute();
+    const description = screen.getByLabelText(/商品描述/) as HTMLTextAreaElement;
+    fireEvent.change(description, { target: { value: "合成商品描述，需保留" } });
+    fireEvent.change(screen.getByLabelText(/选择图片/), { target: { files: [syntheticFile()] } });
+    expect(await screen.findByText("规格通过")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "创建入库会话" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("页面安全校验已过期");
+    expect(screen.getByRole("alert")).toHaveTextContent("请求未提交");
+    expect(screen.getByRole("alert")).toHaveTextContent("刷新页面后重新填写");
+    expect(screen.getByRole("alert")).toHaveTextContent("再手动重试");
+    expect(description).toHaveValue("合成商品描述，需保留");
+    expect(screen.getByText("front.webp")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("heading", { name: "上一次创建结果需要核对" })).not.toBeInTheDocument();
+  });
+
   it("persists uncertain create request and retries the exact body with its key after remount", async () => {
     meta("app-actor", ACTOR); meta("app-role", "editor"); meta("csrf-token", "synthetic-csrf"); mockImageDecoder();
     const firstPost = vi.fn();
