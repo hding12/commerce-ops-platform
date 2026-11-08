@@ -11,8 +11,9 @@ export function useTabListKeyboard<T extends string>(values: readonly T[], selec
     const next = event.key === "Home" ? 0 : event.key === "End" ? values.length - 1 : (index + (["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1) + values.length) % values.length;
     const value = values[next];
     if (!value) return;
+    const tabList = event.currentTarget;
     onSelect(value);
-    requestAnimationFrame(() => target.parentElement?.querySelector<HTMLElement>(`[role=tab][data-tab-value="${CSS.escape(value)}"]`)?.focus());
+    requestAnimationFrame(() => tabList.querySelector<HTMLElement>(`[role=tab][data-tab-value="${CSS.escape(value)}"]`)?.focus());
   }, [onSelect, values]);
   return { onKeyDown, tabIndex: (value: T) => selected === value ? 0 : -1 };
 }

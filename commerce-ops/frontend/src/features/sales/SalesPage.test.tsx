@@ -124,6 +124,17 @@ describe("SalesPage", () => {
     expect(String(orderList?.[0])).toContain("account_key=synthetic-shop");
   });
 
+  it("moves keyboard focus across the nested Sales tab controls", async () => {
+    render(<SalesPage/>);
+    const fulfillmentTab = await screen.findByRole("tab", { name: "配货与物流" });
+    fulfillmentTab.focus();
+    fireEvent.keyDown(fulfillmentTab, { key: "ArrowRight" });
+    const ordersTab = screen.getByRole("tab", { name: "全部订单" });
+    await waitFor(() => expect(ordersTab).toHaveFocus());
+    expect(ordersTab).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("交易组 pack-1")).toBeTruthy();
+  });
+
   it("keeps submodule path, basename, account, and search across navigation, reload, and popstate", async () => {
     window.history.replaceState({}, "", "/preview/react/sales/aftersales?account_key=synthetic-shop");
     const first = render(<SalesPage view="aftersales"/>);
