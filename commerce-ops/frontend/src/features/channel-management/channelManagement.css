@@ -80,5 +80,3 @@
 .cm-content-diff p { display: grid; gap: 4px; margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 700px) { .cm-content-diff { grid-template-columns: 1fr; } }
 
-.cm-page > .cm-stats { padding: 10px 0; border-bottom: 1px solid var(--border); }
-.cm-page > .cm-stats > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 4px 2px; background: transparent; border: 0; border-radius: 0; }

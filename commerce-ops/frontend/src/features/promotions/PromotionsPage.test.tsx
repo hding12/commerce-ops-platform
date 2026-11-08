@@ -166,6 +166,14 @@ describe("PromotionsPage", () => {
     expect(screen.getByRole("button", { name: "选择本活动可报名商品" })).toBeDisabled();
   });
 
+  it("shows incomplete coverage even when a partial scan returned zero items", async () => {
+    catalogPage = { ...catalogPage, items: [], complete: false, next_cursor: null, errors: [{ item_id: "synthetic-missing", reason: "synthetic partial" }] };
+    render(<PromotionsPage/>);
+    fireEvent.click(await screen.findByRole("button", { name: /刷新活动/ }));
+    expect(await screen.findByText(/目录尚未完整载入/)).toBeTruthy();
+    expect(screen.getByText(/请查看上方扫描状态/)).toBeTruthy();
+  });
+
   it("shows a catalog failure without enabling preview actions", async () => {
     catalogFailure = true;
     render(<PromotionsPage/>);

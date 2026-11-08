@@ -59,6 +59,13 @@ describe("AdsAnalyticsPage", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("keeps an account loading failure visible instead of treating it as an empty account list", async () => {
+    api.fetchAdsAccounts.mockRejectedValueOnce(new Error("合成账号服务失败"));
+    render(<AdsAnalyticsPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("合成账号服务失败");
+    expect(screen.queryByText("当前用户没有已授权的 Mercado Libre 广告账号。")).toBeNull();
+  });
+
   it("clears the pinned version when exact dates change and loads the selected range's current version", async () => {
     api.fetchAnalytics.mockImplementation(async (query: AnalyticsQuery) => ({
       ...reportFor(query), version: query.dateFrom === "2026-10-02" ? 5 : 4,

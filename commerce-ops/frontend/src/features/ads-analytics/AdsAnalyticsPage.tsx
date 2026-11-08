@@ -212,6 +212,7 @@ export function AdsAnalyticsPage() {
   const [savedView, setSavedView] = useState(readSavedView);
   const [report, setReport] = useState<AnalyticsReport | null>(null);
   const [loadingAccounts, setLoadingAccounts] = useState(true);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
@@ -264,6 +265,7 @@ export function AdsAnalyticsPage() {
     void fetchAdsAccounts(controller.signal).then((items) => {
       setLoading(true);
       setAccounts(items);
+      setAccountsLoaded(true);
       const urlAccountAllowed = items.some((item) => item.channel_account_key === accountKey);
       const chosen = urlAccountAllowed ? accountKey : items[0]?.channel_account_key || "";
       if (chosen !== accountKey) {
@@ -512,12 +514,12 @@ export function AdsAnalyticsPage() {
       <button type="button" className="ads-button ads-copy-link" onClick={() => void copyLink()}>复制链接</button>
     </section>
 
-    {(error || notice) && (accounts.length > 0 || loadingAccounts) && <div className={`ads-message ${error ? "ads-message-error" : ""}`} role={error ? "alert" : "status"}>{error || notice}</div>}
+    {(error || notice) && <div className={`ads-message ${error ? "ads-message-error" : ""}`} role={error ? "alert" : "status"}>{error || notice}</div>}
     {newVersion && <section className="ads-revision-banner" aria-live="polite"><div><strong>已有新数据版本 {report?.latest_version} 可查看</strong><span>{report?.changes?.length ? `检测到 ${report.changes.length} 项修正。` : ""} 当前分析固定在版本 {report?.version}。</span></div><div><button className="ads-button" type="button" onClick={() => setDialog("sync")}>查看差异</button><button className="ads-button ads-button-primary" type="button" onClick={selectLatestVersion}>更新当前视图</button></div></section>}
 
     {loadingAccounts && <section className="ads-skeleton" aria-label="正在载入广告账号"><span /><span /><span /><span /></section>}
     {!loadingAccounts && loading && !report && <section className="ads-skeleton" aria-label="正在读取广告分析"><span /><span /><span /><span /></section>}
-    {!loadingAccounts && !accounts.length && <section className="ads-empty" role="status">当前用户没有已授权的 Mercado Libre 广告账号。</section>}
+    {accountsLoaded && !accounts.length && !error && <section className="ads-empty" role="status">当前用户没有已授权的 Mercado Libre 广告账号。</section>}
     {report && <>
       <section className="ads-status-line" aria-live="polite">
         <span className={`ads-status-dot ads-status-${reportStatus}`} />

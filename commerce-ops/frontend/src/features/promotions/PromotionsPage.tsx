@@ -603,7 +603,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
         <label className="promotions-filter">筛选<select value={filter} disabled={!scanComplete} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="all">全部</option><option value="eligible">可报名</option><option value="joined">已参加</option></select></label>
         {selectedActivity && view === "available" && <button type="button" className="promotions-button" disabled={!scanComplete} onClick={() => chooseActivity(selectedActivity, selectedActivity.products.filter((item) => { const own = item.activities.find((activity) => activityKey(activity) === selectedActivity.key); return !item.error && !own?.error && item.activities_complete !== false && Boolean(own && allowedActions(own).includes("join")); }).map((item) => item.item_id))}>选择本活动可报名商品</button>}
       </div>
-      {accountKey && items.length > 0 && !scanComplete && <p className="promotions-callout">目录尚未完整载入；部分结果可查看，但不能全选或使用完整筛选。</p>}
+      {accountKey && queryProgress && !scanComplete && <p className="promotions-callout">目录尚未完整载入；部分结果可查看，但不能全选或使用完整筛选。</p>}
       <div className="promotions-activity-list">{visibleActivities.map((activity) => {
         const groupEligible = activity.products.filter((item) => { const own = item.activities.find((entry) => activityKey(entry) === activity.key); return !item.error && !own?.error && item.activities_complete !== false && Boolean(own && allowedActions(own).length); }).length;
         const expanded = selectedActivity?.key === activity.key;
@@ -621,7 +621,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
             })}</tbody></table></div>
           </div>}
         </article>;
-      })}{visibleActivities.length === 0 && <p className="promotions-empty">{items.length ? "没有符合筛选条件的活动。" : accountKey ? "请选择账号并刷新活动。" : accounts.length ? "请选择渠道账号。" : "当前身份没有可访问的活动账号。"}</p>}</div>
+      })}{visibleActivities.length === 0 && <p className="promotions-empty">{items.length ? "没有符合筛选条件的活动。" : accountKey ? queryProgress ? "当前目录没有可显示的活动商品；请查看上方扫描状态。" : "刷新活动以载入目录。" : accounts.length ? "请选择渠道账号。" : "当前身份没有可访问的活动账号。"}</p>}</div>
     </section>}
 
     {view === "available" && repairSourcePlan && repairMissing.length > 0 && <div className="promotions-callout"><strong>未能按最新资格恢复这些商品：</strong><ul>{repairMissing.map((id) => <li key={id}>{id}</li>)}</ul><label><input type="checkbox" checked={repairAcknowledged} onChange={(event) => setRepairAcknowledged(event.target.checked)} />我已核对清单，本次预览只包含已恢复商品</label></div>}
