@@ -2,7 +2,7 @@
 
 目标：使用 impeccable 审查当前 React 页面，再按 ui-ux-pro-max 与 frontend-design 修复；遵守 `avoid unnecessary secondary labels and descriptions. let the layout do the explaining`。
 
-基线：3b63e22c（线上代码79dd58e9）；不改变API、角色、scope、CAS、幂等、审计、UNKNOWN或渠道业务合同。仅合成数据开发与浏览器验收。
+基线：3b63e22c（历史部署记录79dd58e9，本轮未核验线上版本）；不改变API、角色、scope、CAS、幂等、审计、UNKNOWN或渠道业务合同。仅合成数据开发与浏览器验收。
 
 ## 设计约束
 沿用原工作台暖灰背景、白色表面、青绿主色、系统字体、8px圆角。主标题约24px、区块标题18px、正文14–16px；间距8/16/24px。颜色用于选择、操作和状态，不以眉题、彩色顶线或重复卡片装饰层级。必要标签、单位、错误、操作后果、来源限定和未知状态必须保留；正常状态不常驻实现说明。
@@ -26,7 +26,7 @@
 
 最终覆盖、修改与验证结果在验收时补充，不宣称有限审查能证明全站不存在其他问题。
 
-## 审查登记（本轮有限覆盖）
+## 审查登记
 | 区域 | 已确认问题/判断 | 处置 |
 |---|---|---|
 | 首页/主导航 | 顶级入口混杂；说明和身份重复；站内链接外跳箭头 | 六主入口与渠道内工具；去重复 |
@@ -52,34 +52,48 @@
 
 | 路由 | 代码审查 | 浏览器复核 |
 |---|---|---|
-| `/` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/info` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/styles` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/sales-packaging` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/gallery` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/media/diagnostics` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/hero` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/detail-media` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/inventory` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/accounts/:channelAccountKey` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/listings/:channelAccountKey/:listingKey` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/size-grids` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/size-grids/new` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/content` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/costing` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/inventory` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey/channels` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/plans/:planId/recovery` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/intake` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/intake/:sessionId` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/sales` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/sales/orders` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/sales/aftersales` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/promotions` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/ads` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/products/:productKey` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/plans/new` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `/channel/plans/:planId` | 已读相关 React；问题登记中 | 待本阶段复核 |
-| `*` | 已读相关 React；问题登记中 | 待本阶段复核 |
+| `/` | 已审查 | 六工作入口及主导航可用 |
+| `/info` | 已审查 | 构建号与当前路由可读 |
+| `/products` | 已审查 | 分类展开、筛选、详情与刷新保持（第一阶段证据复用） |
+| `/products/:productKey/styles` | 已审查 | 返回入口、三结构区；合成结构维护服务缺失，错误态与尺码预览可见 |
+| `/products/:productKey/sales-packaging` | 已审查 | 返回入口、空配置与禁用操作；未验证非空编辑 |
+| `/products/:productKey/gallery` | 已审查 | 空素材、上传入口、诊断与返回；未验证素材写入 |
+| `/products/:productKey/media/diagnostics` | 已审查 | 10项合成诊断及详情图跳转可用 |
+| `/products/:productKey/hero` | 已审查 | 两个READY版本与绑定/缺图状态；未执行媒体写入 |
+| `/products/:productKey/detail-media` | 已审查 | 四变体切换、诊断定位、返回商品可用 |
+| `/products/:productKey/inventory` | 已审查 | 路由/错误反馈可见；合成库存服务未装配，非空盘点未验 |
+| `/channel` | 已审查 | 4账号、紧凑统计、状态区分和详情跳转 |
+| `/channel/accounts/:channelAccountKey` | 已审查 | 键盘标签实际移焦、计划列表和详情链接 |
+| `/channel/listings/:channelAccountKey/:listingKey` | 已审查 | 本地身份/远端失败区分，UNKNOWN只读对账入口 |
+| `/channel/size-grids` | 已审查 | 查询、详情、官方schema中文标签、返回上下文 |
+| `/channel/size-grids/new` | 已审查 | 合成渠道复制→草稿→确认创建；新构建恢复结果显示测量名称、数值和单位 |
+| `/channel/content` | 已审查 | 单条/批量编辑、折叠保留输入、预览失败保留输入；未执行渠道写入 |
+| `/channel/costing` | 已审查 | 非空估算、展开来源、未知运费/过期标记；未验Admin规则写入 |
+| `/channel/inventory` | 已审查 | Family/链接展开，0/未知/待处理区分，目标输入，UNKNOWN不可再次确认 |
+| `/products/:productKey/channels` | 已审查 | 非空链接、本地/远端状态、SKU和包装事实 |
+| `/channel/plans/:planId/recovery` | 已审查 | 不符合Paris恢复资格的阻断提示与只读重查；未验Paris完整恢复 |
+| `/intake` | 已审查 | 描述/900×1000合成图校验；上传工具长等待导致CSRF过期，完整浏览器创建链路未通过 |
+| `/intake/:sessionId` | 已审查 | 合成HTTP创建后，浏览器假模型分析、四步审核、缺图阻断与数量事实 |
+| `/sales` | 已审查 | 非空配货、面单确认焦点/Tab循环/Escape回焦 |
+| `/sales/orders` | 已审查 | 键盘切换、订单详情、中文状态；390px筛选布局 |
+| `/sales/aftersales` | 已审查 | 刷新保持、部分退货1/2与资金/物流状态 |
+| `/promotions` | 已审查 | 活动展开、选择/价格输入、失败保留输入、四视图；历史计划夹具格式缺失未验恢复成功 |
+| `/ads` | 已审查 | 店铺→活动→商品、每日明细、16px复选框、异步标签实际回焦、同步弹窗、390px布局 |
+| `/products/:productKey` | 已审查 | 身份简化、完整测量摘要、编辑取消与返回（第一阶段证据复用） |
+| `/channel/plans/new` | 已审查 | 创建合成草稿、选主图、保存进入内容；类目路径服务夹具缺失，显示可重试错误 |
+| `/channel/plans/:planId` | 已审查 | 非空结果与UNKNOWN只读保护、恢复入口 |
+| `*` | 已审查 | 直接访问未知地址由HTTP层返回404 JSON，未进入React兜底页；记录为后续错误页改进 |
+
+
+## 本轮验收记录（2026-11-08）
+
+- 所有31个路由声明均已登记；浏览器访问业务路由，复杂状态按上述实际证据记录。完整审核范围不等于每种角色、异常、写入与设备组合全部通过。
+- 全站统一六主入口、渠道工具二级入口、标题/间距；修复销售/广告/活动键盘标签与弹窗焦点，保留未知状态、影响范围、计量单位、来源及操作确认。
+- 尺码表详情实际没有内嵌schema，已复用既有只读schema入口获取名称；未知字段保留ID。销售时间线同时保留主状态与子状态。
+- Intake本地上传工具两次阻塞超过CSRF的30分钟有效期。合成时钟复现403 `csrf_expired`；新提示保留输入并说明刷新后手动重试，不改变安全合同、不自动重发、不推断此前不确定请求结果。HTTP合成创建200与假模型审核成功，不能替代完整浏览器上传创建验收。
+- 验证结果：64个前端测试文件、666项测试通过（exit 0）；typecheck、build、stage-build与diff-check均exit 0。最终销售页截图：`/private/tmp/react-ux-sales-after.png`。
+- 全量前端测试日志：`/private/tmp/react-ux-final-tests.log`；类型检查：`/private/tmp/react-ux-final-typecheck.log`；构建：`/private/tmp/react-ux-final-build.log`。合成测试显式使用临时data/secrets，服务使用`/private/tmp/ui-split-browser-*`临时根。
+- 当前浏览器构建：`ee053396eebeb044`。未变更后端、依赖、认证、生产门禁、API或业务数据；本轮未部署、未推送远端。
+
+### 尚未覆盖与后续项
+上述夹具缺少的结构维护、库存盘点、包装编辑、Admin成本规则、Paris完整恢复与活动成功执行，不能标为浏览器通过。相关已有前端回归通过不代替这些实测。未知HTTP地址的404目前仍是JSON，应另做HTML错误页处理且不影响API错误合同。本轮不借UI整理扩展后端业务或生产写范围。

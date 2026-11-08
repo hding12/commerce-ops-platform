@@ -115,7 +115,7 @@ async function postCreate(form: FormData, key: string): Promise<unknown> {
     throw new ApiError({ code, status: response.status, message: response.status >= 500 || response.status === 408 || response.status === 429
       ? "服务暂时无法确认请求结果，请核对会话后再继续。"
       : code === "forbidden" && reason === "csrf_expired"
-        ? "页面安全校验已过期；本次请求未提交，会话未创建。当前描述和图片仍保留在本页。请先复制描述并保留原图，刷新页面后重新填写、选择图片，再手动重试。"
+        ? "页面安全校验已过期；本次请求已被拒绝，不会自动重试。当前描述和图片仍保留在本页。请先复制描述并保留原图，刷新页面后重新填写、选择图片，再手动重试。"
         : "请求未完成，请检查内容并重试。" });
   }
   return payload;

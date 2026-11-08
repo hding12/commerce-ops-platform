@@ -128,7 +128,7 @@ describe("intake projection and idempotent recovery", () => {
     fireEvent.click(screen.getByRole("button", { name: "创建入库会话" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("页面安全校验已过期");
-    expect(screen.getByRole("alert")).toHaveTextContent("请求未提交");
+    expect(screen.getByRole("alert")).toHaveTextContent("本次请求已被拒绝，不会自动重试");
     expect(screen.getByRole("alert")).toHaveTextContent("刷新页面后重新填写");
     expect(screen.getByRole("alert")).toHaveTextContent("再手动重试");
     expect(description).toHaveValue("合成商品描述，需保留");
