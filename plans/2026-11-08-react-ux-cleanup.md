@@ -97,3 +97,16 @@
 
 ### 尚未覆盖与后续项
 上述夹具缺少的结构维护、库存盘点、包装编辑、Admin成本规则、Paris完整恢复与活动成功执行，不能标为浏览器通过。相关已有前端回归通过不代替这些实测。未知HTTP地址的404目前仍是JSON，应另做HTML错误页处理且不影响API错误合同。本轮不借UI整理扩展后端业务或生产写范围。
+
+## 部署验收（2026-11-08）
+
+用户明确要求部署后线上验收。本轮部署源码 `ede274938099e3154b39f5dea093d42595a95cad`，release `ede27493-react`，前端构建 `ee053396eebeb044`。生产业务数据未因 UI 发布修改，未做渠道写测试。
+
+- 当前提交平台回归 `10935 passed, 2 skipped`，exit 0；两个跳过分别以独立导入隔离及真实 Caddy 代理检查补验，各 1 passed。实际测试 Python 3.12.11，完整日志与提交/命令/临时根/环境绑定在 `/private/tmp/react-ux-release-review/platform-attestation.json`。安全工具 49 项通过；源码扫描 98 项既有告警与基线逐项一致、无新增，不宣称扫描零告警。
+- Linux 官方 builder 构建独立 React / legacy 包；两包后端逐文件核验一致，55 个前端文件与本地浏览器验收构建哈希一致。候选恢复数据 doctor 各 7 项通过，两个部署 dry-run 通过。
+- 经既有 Admin backup/verify/restore 完成正式一致备份和新隔离根恢复：4,333 文件、1,682 blob / 947 revision 引用核验通过。备份 `ui-ux-ede27493` 保留在 `/var/backups/commerce-ops-ui-split/`，隔离恢复根不启动 Worker，验收后清理。
+- 新旧包分别形成 13 维证据；React 报告 SHA256 `95b144108c36ad6d1c3635dfd94b7a5c1c87cd9ffee92ceea1f7ad3c6589c5e3`，legacy `bb4f1a4df27d0c6fab462f2653789756703f5d9ea95e82428fd9264f65f0a01a`，manifest `7f242a6fd4177677a2f5075c3b2a37b8d285628c6639c49bc156fa2c1bce1fcc`。目录 `/var/lib/commerce-ops-release-evidence/ede27493/{react,legacy}`。
+- 构建时 umask 导致包目录仅构建账号可读，发布前已修正纯源码包权限并通过服务账号 CLI 冒烟。首轮重启因证据目录仅 root 可读而安全降级只读；已设为 root:commerce-ops、目录750/文件640（与上一版一致），停止服务后经原有 enable-writes 重新授权，重启复验 `write_enabled`。没有修改凭证权限或绕过写门禁。
+- 最终 `deploy status` 为 `ede27493-react`；web/worker/caddy 三服务运行，`deploy doctor` 10 项通过，schema 53/53，无 pending journal；安装包及前端哈希校验通过。未登录的七个主要入口均返回预期401；线上登录交互按用户约定由用户验收，不把401冒称页面业务通过。
+- 独立旧 UI 完整包：`/opt/commerce-ops-ui-releases/ede27493/legacy`。回退使用 `sudo /opt/commerce-ops-ui-releases/ede27493/redeploy-legacy.sh --execute`，默认不带参数只做 dry-run；重新部署并校验授权，不恢复业务数据。
+- 本地发布过程证据 `/private/tmp/react-ux-deploy-ede27493/`（`deploy.log`保留首轮只读失败，`authorization-retry.log`和`postflight.log`为修复后证据）。开发测试仅使用临时合成数据；部署备份恢复限既有管理员入口，未读取凭证正文或复制正式数据到本地。
