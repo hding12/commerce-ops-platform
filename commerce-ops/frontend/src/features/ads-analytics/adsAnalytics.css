@@ -179,3 +179,4 @@
 
 .ads-compare-toggle { display: inline-flex; align-items: center; gap: 8px; }
 .ads-compare-toggle input[type="checkbox"] { width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 0; flex: none; }
+.ads-compare-toggle input[type="checkbox"] { min-width: 16px; }

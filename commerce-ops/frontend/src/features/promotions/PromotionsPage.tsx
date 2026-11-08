@@ -132,6 +132,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
     return requested === "available" || requested === "joined" || requested === "pending" || requested === "history" ? requested : initialView;
   });
   const [accounts, setAccounts] = useState<PromotionAccount[]>([]);
+  const [accountLoadState, setAccountLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [accountKey, setAccountKey] = useState("");
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [costEstimates, setCostEstimates] = useState<Record<string, CostSnapshot[]>>({});
@@ -211,14 +212,15 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
     void apiRequest("/api/promotions/accounts", { signal: controller.signal, schema: accountsEnvelopeSchema }).then((response) => {
       if (controller.signal.aborted) return;
       setAccounts(response.data);
+      setAccountLoadState("ready");
       const requested = new URL(window.location.href).searchParams.get("account_key");
       const restored = response.data.find((entry) => entry.account_key === requested);
       const savedPlan = new URL(window.location.href).searchParams.get("plan");
       if (savedPlan) { void loadPlan(savedPlan); return; }
       const account = restored ?? (response.data.length === 1 ? response.data[0] : undefined);
       if (account) setAccountKey(account.account_key);
-      setStatus({ message: response.data.length ? "请选择账号并刷新活动。" : "当前身份没有可访问的活动账号。", tone: response.data.length ? "info" : "warning" });
-    }).catch((error: unknown) => { if (!controller.signal.aborted) setStatus({ message: `账号加载失败：${errorText(error)}`, tone: "error" }); });
+      setStatus({ message: response.data.length ? account ? "刷新活动以载入目录。" : "请选择渠道账号。" : "", tone: response.data.length ? "info" : "warning" });
+    }).catch((error: unknown) => { if (!controller.signal.aborted) { setAccountLoadState("error"); setStatus({ message: `账号加载失败：${errorText(error)}`, tone: "error" }); } });
     return () => controller.abort();
   }, [loadPlan]);
 
@@ -621,7 +623,7 @@ export function PromotionsPage({ initialView = "available" }: PromotionsPageProp
             })}</tbody></table></div>
           </div>}
         </article>;
-      })}{visibleActivities.length === 0 && <p className="promotions-empty">{items.length ? "没有符合筛选条件的活动。" : accountKey ? queryProgress ? "当前目录没有可显示的活动商品；请查看上方扫描状态。" : "刷新活动以载入目录。" : accounts.length ? "请选择渠道账号。" : "当前身份没有可访问的活动账号。"}</p>}</div>
+      })}{visibleActivities.length === 0 && items.length > 0 && <p className="promotions-empty">没有符合筛选条件的活动。</p>}{visibleActivities.length === 0 && !items.length && accountLoadState === "ready" && <p className="promotions-empty">{!accounts.length ? "当前身份没有可访问的活动账号。" : !accountKey ? "请选择渠道账号。" : queryProgress ? "当前目录没有可显示的活动商品；请查看上方扫描状态。" : "刷新活动以载入目录。"}</p>}</div>
     </section>}
 
     {view === "available" && repairSourcePlan && repairMissing.length > 0 && <div className="promotions-callout"><strong>未能按最新资格恢复这些商品：</strong><ul>{repairMissing.map((id) => <li key={id}>{id}</li>)}</ul><label><input type="checkbox" checked={repairAcknowledged} onChange={(event) => setRepairAcknowledged(event.target.checked)} />我已核对清单，本次预览只包含已恢复商品</label></div>}

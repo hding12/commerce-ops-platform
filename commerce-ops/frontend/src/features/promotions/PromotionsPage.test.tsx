@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { PromotionsPage } from "./PromotionsPage";
 
 function json(data: unknown, status = 200) { return new Response(JSON.stringify({ data }), { status, headers: { "Content-Type": "application/json" } }); }
@@ -17,14 +17,15 @@ describe("PromotionsPage", () => {
   let costEstimatesFailure = false;
   let costEstimatesEmpty = false;
   let canExecute = true;
+  let accountLoadMode: "ready" | "empty" | "reject" = "ready";
   beforeEach(() => {
     window.history.replaceState({}, "", "/preview/react/promotions");
     catalogPage = { items: [item], next_cursor: null, complete: true, total: 1, queried_at: "2026-10-20T12:00:00Z", errors: [], date_defaults: { timezone: "America/Santiago", min_start_date: "2026-10-20", default_start_date: "2026-10-20", default_finish_date: "2026-11-02", max_duration_days: 14 } };
     currentPlan = plan();
-    catalogFailure = false; costEstimatesFailure = false; costEstimatesEmpty = false; canExecute = true;
+    catalogFailure = false; costEstimatesFailure = false; costEstimatesEmpty = false; canExecute = true; accountLoadMode = "ready";
     fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), window.location.origin);
-      if (url.pathname === "/api/promotions/accounts") return json([{ ...account, can_execute: canExecute }]);
+      if (url.pathname === "/api/promotions/accounts") { if (accountLoadMode === "reject") return new Response(JSON.stringify({ error: { message: "合成账号服务失败" } }), { status: 503, headers: { "Content-Type": "application/json" } }); return json(accountLoadMode === "empty" ? [] : [{ ...account, can_execute: canExecute }]); }
       if (url.pathname === "/api/promotions/catalog") return catalogFailure ? new Response(JSON.stringify({ error: { message: "合成资格服务不可用" } }), { status: 503, headers: { "Content-Type": "application/json" } }) : json(catalogPage);
       if (url.pathname === "/api/costing/accounts/synthetic-shop/listing-estimates" && init?.method === "POST") {
         expect(JSON.parse(String(init.body))).toEqual({ item_ids: [item.item_id] });
@@ -154,6 +155,24 @@ describe("PromotionsPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "待处理" }));
     expect(await screen.findByText("UNKNOWN", { exact: false })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "只读对账" })).toBeNull();
+  });
+
+  it("distinguishes account loading, failed, and successful empty states", async () => {
+    accountLoadMode = "empty";
+    render(<PromotionsPage/>);
+    expect(await screen.findByText("当前身份没有可访问的活动账号。", { selector: ".promotions-empty" })).toBeTruthy();
+    expect(screen.queryByText("账号加载失败：合成账号服务失败")).toBeNull();
+    cleanup();
+    window.history.replaceState({}, "", "/preview/react/promotions");
+    accountLoadMode = "reject";
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === "/api/promotions/accounts") return new Response(JSON.stringify({ error: { message: "合成账号服务失败" } }), { status: 503, headers: { "Content-Type": "application/json" } });
+      throw new Error(`unexpected request ${url.pathname}`);
+    });
+    render(<PromotionsPage/>);
+    expect(await screen.findByText(/账号加载失败：/)).toBeTruthy();
+    expect(screen.queryByText("当前身份没有可访问的活动账号。", { selector: ".promotions-empty" })).toBeNull();
   });
 
   it("keeps partial catalog results visible but disables complete-selection controls", async () => {
