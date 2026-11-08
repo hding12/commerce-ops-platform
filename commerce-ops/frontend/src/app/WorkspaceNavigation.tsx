@@ -77,6 +77,7 @@ function isCurrentPath(pathname: string, item: WorkspaceLink) {
   if (pathname === item.to) return true;
   if (item.to === "/products") return pathname.startsWith("/products/");
   if (item.to === "/sales") return pathname.startsWith("/sales/");
+  if (item.to === "/channel") return pathname.startsWith("/channel/");
   return false;
 }
 
@@ -84,17 +85,22 @@ export function WorkspaceNavigation({ capabilities = readWorkspaceCapabilities()
   const location = useLocation();
   const identity = workspaceIdentity();
   const links = visibleWorkspaceLinks(capabilities, identity.role);
+  const primaryLinks = links.filter((item) => !["/channel/size-grids", "/channel/content", "/channel/inventory", "/channel/costing"].includes(item.to));
+  const channelChildren = links.filter((item) => ["/channel/size-grids", "/channel/content", "/channel/inventory", "/channel/costing"].includes(item.to));
 
   return <header className="workspace-header">
     <div className="workspace-header__inner">
       <Link className="workspace-brand" to="/" aria-label="商品运营平台首页">商品运营平台</Link>
       {identity.role ? <nav className="workspace-nav" aria-label="主导航">
-        {links.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
+        {primaryLinks.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
       </nav> : <p className="workspace-nav__locked" role="status">身份未确认，业务入口已隐藏。</p>}
       <div className="workspace-identity" aria-label="当前身份">
         {identity.actor && <span className="workspace-identity__actor">{identity.actor}</span>}
         <span className="workspace-identity__role">{identity.roleLabel}</span>
       </div>
     </div>
+    {identity.role && capabilities.channel && channelChildren.length > 0 && location.pathname.startsWith("/channel") && <nav className="workspace-subnav" aria-label="渠道工具">
+      {channelChildren.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
+    </nav>}
   </header>;
 }

@@ -26,8 +26,23 @@ describe("WorkspaceNavigation", () => {
     const sizeGrids = screen.getByRole("link", { name: "尺码表" });
     expect(sizeGrids).toHaveAttribute("href", "/preview/react/channel/size-grids");
     expect(sizeGrids).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("navigation", { name: "主导航" }).querySelectorAll("a")).toHaveLength(3);
     fireEvent.click(screen.getByRole("link", { name: "商品库" }));
     expect(screen.getByTestId("route")).toHaveTextContent("/products");
+  });
+
+  it("shows channel tools only inside channel routes and keeps the channel parent active", () => {
+    setIdentity("editor");
+    const { unmount } = render(<MemoryRouter initialEntries={["/products"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+    </MemoryRouter>);
+    expect(screen.queryByRole("navigation", { name: "渠道工具" })).not.toBeInTheDocument();
+    unmount();
+    render(<MemoryRouter initialEntries={["/channel/content"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+    </MemoryRouter>);
+    expect(screen.getByRole("link", { name: "渠道账号" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "已发布文案" })).toHaveAttribute("aria-current", "page");
   });
 
   it("applies legacy sales role filtering and explicit service capabilities", () => {
@@ -91,6 +106,7 @@ describe("WorkspaceHome", () => {
     </MemoryRouter>);
 
     expect(screen.getByRole("heading", { name: "商品运营工作台" })).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "工作入口" }).querySelectorAll("a")).toHaveLength(5);
     expect(screen.getByRole("link", { name: /打开商品库/ })).toHaveAttribute("href", "/preview/react/products");
     expect(screen.getByRole("link", { name: /渠道账号/ })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /发布计划/ })).not.toBeInTheDocument();
