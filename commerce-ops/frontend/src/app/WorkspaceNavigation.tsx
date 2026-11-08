@@ -18,22 +18,22 @@ export type WorkspaceRole = "admin" | "publisher" | "editor" | "viewer";
 export type WorkspaceLink = {
   label: string;
   to: string;
-  group: "商品" | "渠道" | "经营";
-  description: string;
+  level: "primary" | "secondary";
   capability?: keyof WorkspaceCapabilities;
 };
 
 export const WORKSPACE_LINKS: WorkspaceLink[] = [
-  { label: "商品库", to: "/products", group: "商品", description: "查找商品并进入资料、结构、图片、库存和渠道链接。", capability: "catalog" },
-  { label: "商品入库", to: "/intake", group: "商品", description: "创建入库会话，人工审核并完成商品入库。", capability: "intake" },
-  { label: "渠道账号", to: "/channel", group: "渠道", description: "查看渠道账号、计划与已关联商品。", capability: "channel" },
-  { label: "尺码表", to: "/channel/size-grids", group: "渠道", description: "查询、查看和维护渠道尺码表。", capability: "channel" },
-  { label: "已发布文案", to: "/channel/content", group: "渠道", description: "查看并维护已发布商品的文案。", capability: "channel" },
-  { label: "渠道库存", to: "/channel/inventory", group: "渠道", description: "按店铺查看和调整渠道可售数量。", capability: "channel" },
-  { label: "成本核算", to: "/channel/costing", group: "渠道", description: "查看已关联商品的渠道成本估算。", capability: "channel" },
-  { label: "销售", to: "/sales", group: "经营", description: "查看配货、订单与售后信息。", capability: "sales" },
-  { label: "活动", to: "/promotions", group: "经营", description: "查看活动资格并处理活动计划。", capability: "promotions" },
-  { label: "广告", to: "/ads", group: "经营", description: "查看广告表现、趋势并导出分析。", capability: "ads" },
+  { label: "商品库", to: "/products", level: "primary", capability: "catalog" },
+  { label: "商品入库", to: "/intake", level: "primary", capability: "intake" },
+  { label: "渠道", to: "/channel", level: "primary", capability: "channel" },
+  { label: "账号", to: "/channel", level: "secondary", capability: "channel" },
+  { label: "尺码表", to: "/channel/size-grids", level: "secondary", capability: "channel" },
+  { label: "已发布文案", to: "/channel/content", level: "secondary", capability: "channel" },
+  { label: "渠道库存", to: "/channel/inventory", level: "secondary", capability: "channel" },
+  { label: "成本核算", to: "/channel/costing", level: "secondary", capability: "channel" },
+  { label: "销售", to: "/sales", level: "primary", capability: "sales" },
+  { label: "活动", to: "/promotions", level: "primary", capability: "promotions" },
+  { label: "广告", to: "/ads", level: "primary", capability: "ads" },
 ];
 
 const ROLE_LABELS: Record<WorkspaceRole, string> = {
@@ -74,19 +74,15 @@ export function visibleWorkspaceLinks(capabilities: WorkspaceCapabilities, role:
 }
 
 function isCurrentPath(pathname: string, item: WorkspaceLink) {
-  if (pathname === item.to) return true;
-  if (item.to === "/products") return pathname.startsWith("/products/");
-  if (item.to === "/sales") return pathname.startsWith("/sales/");
-  if (item.to === "/channel") return pathname.startsWith("/channel/");
-  return false;
+  return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
 
 export function WorkspaceNavigation({ capabilities = readWorkspaceCapabilities() }: { capabilities?: WorkspaceCapabilities }) {
   const location = useLocation();
   const identity = workspaceIdentity();
   const links = visibleWorkspaceLinks(capabilities, identity.role);
-  const primaryLinks = links.filter((item) => !["/channel/size-grids", "/channel/content", "/channel/inventory", "/channel/costing"].includes(item.to));
-  const channelChildren = links.filter((item) => ["/channel/size-grids", "/channel/content", "/channel/inventory", "/channel/costing"].includes(item.to));
+  const primaryLinks = links.filter((item) => item.level === "primary");
+  const channelChildren = links.filter((item) => item.level === "secondary");
 
   return <header className="workspace-header">
     <div className="workspace-header__inner">

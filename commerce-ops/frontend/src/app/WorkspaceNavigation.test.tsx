@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it } from "vitest";
 import { WorkspaceHome } from "./WorkspaceHome";
@@ -41,8 +41,21 @@ describe("WorkspaceNavigation", () => {
     render(<MemoryRouter initialEntries={["/channel/content"]}>
       <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
     </MemoryRouter>);
-    expect(screen.getByRole("link", { name: "渠道账号" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("navigation", { name: "主导航" }).querySelector("a[href='/channel']")).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "已发布文案" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("highlights nested intake sessions and new size-grid routes", () => {
+    setIdentity("editor");
+    const { unmount } = render(<MemoryRouter initialEntries={["/intake/session-123"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+    </MemoryRouter>);
+    expect(screen.getByRole("link", { name: "商品入库" })).toHaveAttribute("aria-current", "page");
+    unmount();
+    render(<MemoryRouter initialEntries={["/channel/size-grids/new"]}>
+      <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
+    </MemoryRouter>);
+    expect(screen.getByRole("link", { name: "尺码表" })).toHaveAttribute("aria-current", "page");
   });
 
   it("applies legacy sales role filtering and explicit service capabilities", () => {
@@ -85,7 +98,7 @@ describe("WorkspaceNavigation", () => {
     render(<MemoryRouter initialEntries={["/channel"]}>
       <WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: false, promotions: false, ads: false }} />
     </MemoryRouter>);
-    expect(screen.getByRole("link", { name: "渠道账号" })).toHaveAttribute("href", "/channel");
+    expect(within(screen.getByRole("navigation", { name: "主导航" })).getByRole("link", { name: "渠道" })).toHaveAttribute("href", "/channel");
     expect(screen.queryByRole("link", { name: "发布计划" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /plans\/new/ })).not.toBeInTheDocument();
   });
@@ -107,8 +120,10 @@ describe("WorkspaceHome", () => {
 
     expect(screen.getByRole("heading", { name: "商品运营工作台" })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "工作入口" }).querySelectorAll("a")).toHaveLength(5);
-    expect(screen.getByRole("link", { name: /打开商品库/ })).toHaveAttribute("href", "/preview/react/products");
-    expect(screen.getByRole("link", { name: /渠道账号/ })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "工作入口" })).getByRole("link", { name: "商品库" })).toHaveAttribute("href", "/preview/react/products");
+    expect(within(screen.getByRole("navigation", { name: "工作入口" })).getByRole("link", { name: "渠道" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /打开商品库/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("↗")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /发布计划/ })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /销售/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /广告/ })).toBeInTheDocument();
@@ -129,6 +144,6 @@ describe("WorkspaceHome", () => {
     expect(screen.getByRole("status")).toHaveTextContent("商品目录尚未装配");
     expect(screen.queryByRole("link", { name: /打开商品库/ })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /商品入库/ })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /渠道账号/ })).toBeInTheDocument();
+    expect(within(screen.getByRole("navigation", { name: "工作入口" })).getByRole("link", { name: "渠道" })).toBeInTheDocument();
   });
 });

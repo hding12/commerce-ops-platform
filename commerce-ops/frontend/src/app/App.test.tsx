@@ -58,7 +58,7 @@ describe("React application shell", () => {
     document.head.innerHTML = '<meta name="app-actor" content="preview-user"><meta name="app-role" content="admin"><meta name="app-catalog-enabled" content="1">';
     renderApp();
     expect(screen.getByRole("heading", { name: "商品运营工作台" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /打开商品库/ })).toHaveAttribute("href", "/products");
+    expect(within(screen.getByRole("navigation", { name: "工作入口" })).getByRole("link", { name: "商品库" })).toHaveAttribute("href", "/products");
     expect(screen.queryByRole("link", { name: "广告" })).not.toBeInTheDocument();
   });
 
@@ -68,7 +68,7 @@ describe("React application shell", () => {
     const navigation = screen.getByRole("navigation", { name: "主导航" });
     expect(within(navigation).getByRole("link", { name: "商品库" })).toHaveAttribute("href", "/products");
     expect(within(navigation).getByRole("link", { name: "广告" })).toHaveAttribute("href", "/ads");
-    expect(within(navigation).getByRole("link", { name: "渠道账号" })).toHaveAttribute("href", "/channel");
+    expect(within(navigation).getByRole("link", { name: "渠道" })).toHaveAttribute("href", "/channel");
     expect(within(navigation).queryByRole("link", { name: "销售" })).not.toBeInTheDocument();
   });
 
