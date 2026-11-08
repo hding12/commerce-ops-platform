@@ -129,6 +129,8 @@ V2 权威依据：`plans/2026-09-02-commerce-ops-platform-v2-design.md`（权威
 
 ## Impeccable 交互优化（项目 skill）
 
+avoid unnecessary secondary labels and descriptions. let the layout do the explaining
+
 现有页面的可用性、层级、提示、加载/错误状态和引导优化，按需使用 [.agents/skills/impeccable/SKILL.md](.agents/skills/impeccable/SKILL.md)，仅加载对应 playbook；审查默认只读。保留现有视觉与业务约束，不安装/运行上游引擎、hooks 或注入脚本。新页面设计仍按既有 ui-ux-pro-max / frontend-design 规则；Ponytail 约束实施范围，真实浏览器负责交互验收。
 
 ## Ponytail 研发补充（项目适配版）
