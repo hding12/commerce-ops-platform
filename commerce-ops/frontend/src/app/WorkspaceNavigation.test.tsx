@@ -58,6 +58,18 @@ describe("WorkspaceNavigation", () => {
     expect(screen.getByRole("link", { name: "尺码表" })).toHaveAttribute("aria-current", "page");
   });
 
+  it.each([
+    ["/channel/accounts/a", "账号"],
+    ["/channel/size-grids/new", "尺码表"],
+    ["/channel/content", "已发布文案"],
+  ])("marks only one channel tool active on %s", (path, label) => {
+    setIdentity("editor");
+    render(<MemoryRouter initialEntries={[path]}><WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} /></MemoryRouter>);
+    const tools = screen.getByRole("navigation", { name: "渠道工具" });
+    expect(tools.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+    expect(within(tools).getByRole("link", { name: label })).toHaveAttribute("aria-current", "page");
+  });
+
   it("applies legacy sales role filtering and explicit service capabilities", () => {
     setIdentity("viewer");
     const { rerender } = render(<MemoryRouter initialEntries={["/channel"]}>
@@ -84,7 +96,7 @@ describe("WorkspaceNavigation", () => {
 
     setIdentity("unexpected-role");
     rerender(<MemoryRouter><WorkspaceNavigation capabilities={{ catalog: true, intake: true, channel: true, sales: true, promotions: true, ads: true }} /></MemoryRouter>);
-    expect(screen.queryByRole("link", { name: "渠道账号" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "渠道" })).not.toBeInTheDocument();
   });
 
   it("reads only explicit server capability markers and defaults missing flags to false", () => {

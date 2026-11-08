@@ -74,6 +74,9 @@ export function visibleWorkspaceLinks(capabilities: WorkspaceCapabilities, role:
 }
 
 function isCurrentPath(pathname: string, item: WorkspaceLink) {
+  if (item.level === "secondary" && item.to === "/channel") {
+    return pathname === "/channel" || ["/channel/accounts/", "/channel/listings/", "/channel/plans/"].some((prefix) => pathname.startsWith(prefix));
+  }
   return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
 
@@ -95,7 +98,7 @@ export function WorkspaceNavigation({ capabilities = readWorkspaceCapabilities()
         <span className="workspace-identity__role">{identity.roleLabel}</span>
       </div>
     </div>
-    {identity.role && capabilities.channel && channelChildren.length > 0 && location.pathname.startsWith("/channel") && <nav className="workspace-subnav" aria-label="渠道工具">
+    {identity.role && capabilities.channel && channelChildren.length > 0 && (location.pathname === "/channel" || location.pathname.startsWith("/channel/")) && <nav className="workspace-subnav" aria-label="渠道工具">
       {channelChildren.map((item) => <Link key={item.to} to={item.to} aria-current={isCurrentPath(location.pathname, item) ? "page" : undefined}>{item.label}</Link>)}
     </nav>}
   </header>;
