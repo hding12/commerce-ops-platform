@@ -4,7 +4,7 @@ import { SalesPage } from "./SalesPage";
 
 function json(data: unknown, status = 200) { return new Response(JSON.stringify({ data }), { status, headers: { "Content-Type": "application/json" } }); }
 const account = { channel_account_key: "synthetic-shop", display_name: "合成销售账号", coverage: { status: "complete", last_success_at: "2026-10-20T10:00:00Z" }, facets: {} };
-const shipment = { account_key: "synthetic-shop", shipment_id: "ship-1", order_ids: ["order-1"], status: "ready_to_ship", substatus: "ready_to_print", mode: "me2", logistics_stage: "awaiting_shipment", logistic_type: "drop_off", expected_dispatch_date: "2026-10-21T10:00:00Z", item_rows: [{ item_id: "item-1", title: "合成商品", seller_sku: "SKU-SYN", quantity: 1, picture_url: "https://images.example.invalid/synthetic.jpg" }] };
+const shipment = { account_key: "synthetic-shop", shipment_id: "ship-1", order_ids: ["order-1"], orders: [{ order_id: "order-1", date_created: "2026-10-20T09:00:00Z" }], status: "ready_to_ship", substatus: "ready_to_print", mode: "me2", logistics_stage: "awaiting_shipment", logistic_type: "drop_off", expected_dispatch_date: "2026-10-21T10:00:00Z", item_rows: [{ item_id: "item-1", title: "合成商品", seller_sku: "SKU-SYN", quantity: 1, picture_url: "https://images.example.invalid/synthetic.jpg" }] };
 const order = { account_key: "synthetic-shop", order_id: "order-1", pack_id: "pack-1", status: "paid", date_created: "2026-10-20T09:00:00Z", total_amount: 1200, currency_id: "CLP", item_rows: [{ item_id: "item-1", title: "合成商品", quantity: 1 }] };
 const aftersales = { account_key: "synthetic-shop", claim_id: "case-1", type: "claim", stage: "open", status: "pending", title: "合成退款核对", date_created: "2026-10-20T09:00:00Z", needs_attention: true, orders: [{ order_id: "order-1", item_rows: [{ item_id: "item-1", title: "合成商品", quantity: 2 }] }], returns: [{ return_id: "return-1", status: "opened", status_money: "retained", orders: [{ order_id: "order-1", item_id: "item-1", return_quantity: 1, total_quantity: 2, context_type: "partial" }], shipments: [{ id: "return-ship-1", status: "in_transit" }] }] };
 
@@ -73,6 +73,42 @@ describe("SalesPage", () => {
     const labelRequest = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/sales/labels"));
     expect(new Headers(labelRequest?.[1]?.headers).get("Idempotency-Key")).toMatch(/^sales-label-/);
     expect(JSON.parse(String(labelRequest?.[1]?.body))).toEqual({ account_key: "synthetic-shop", shipment_ids: ["ship-1"] });
+  });
+
+  it("shows each linked order creation time in picking cards and table, and marks missing times", async () => {
+    const multi = { ...shipment, order_ids: ["order-1", "order-2"], orders: [{ order_id: "order-1", date_created: "2026-10-20T09:00:00Z" }, { order_id: "order-2", date_created: "2026-10-21T12:30:00Z" }] };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      if (url.pathname === "/api/v1/sales/shipments") return json({ items: [multi], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
+      if (url.pathname === "/api/v1/sales/orders" || url.pathname === "/api/v1/sales/aftersales") return json({ items: [], total: 0, page: 1, page_size: 50, coverage: { status: "complete" } });
+      throw new Error(`unexpected request ${url.pathname}`);
+    });
+    render(<SalesPage/>);
+    const cardTimes = await screen.findByText(/下单时间：订单 order-1/);
+    expect(cardTimes.textContent).toContain("10月20日");
+    expect(cardTimes.textContent).toContain("10月21日");
+    fireEvent.click(screen.getByRole("button", { name: "表格视图" }));
+    const tableOrderOne = await screen.findByText(/订单 order-1 ·/);
+    const tableOrderTwo = screen.getByText(/订单 order-2 ·/);
+    expect(tableOrderOne.textContent).toContain("10月20日");
+    expect(tableOrderTwo.textContent).toContain("10月21日");
+
+  });
+
+  it("marks a linked order without date_created as pending without using the shipment date", async () => {
+    const missing = { ...shipment, date_created: "2026-10-22T10:00:00Z", order_ids: ["order-1", "order-2"], orders: [{ order_id: "order-1", date_created: "2026-10-20T09:00:00Z" }, { order_id: "order-2" }] };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname === "/api/v1/sales/accounts") return json([account]);
+      if (url.pathname === "/api/v1/sales/shipments") return json({ items: [missing], total: 1, page: 1, page_size: 50, coverage: { status: "complete" } });
+      return json({ items: [], total: 0, page: 1, page_size: 50, coverage: { status: "complete" } });
+    });
+    render(<SalesPage/>);
+    expect(await screen.findByText(/order-2 时间待同步/)).toBeTruthy();
+    expect(screen.queryByText(/2026年10月22日/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "表格视图" }));
+    expect(screen.getByText(/订单 order-2 · 时间待同步/)).toBeTruthy();
   });
 
   it("moves focus into the label confirmation and restores it after Escape", async () => {
