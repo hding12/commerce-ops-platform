@@ -1,6 +1,6 @@
 # 商品库图片与首屏优化
 
-用户批准列表低清缩略图与有界内存缓存；不修改或覆盖原图，不把正式媒体复制为测试资料。本轮实现完成，尚未部署。
+用户批准列表低清缩略图与有界内存缓存；不修改或覆盖原图，不把正式媒体复制为测试资料。本轮已部署，发布验收见 `plans/evidence/2026-11-10-catalog-thumbnails-release.md`。
 
 - 商品库封面使用方形固定容器、绝对定位contain，纵横图片完整显示。首张优先加载、其余lazy、异步解码；卡片预留空间。商品目录不等待分类/发布摘要；辅助失败和分类未知不显示假空结果，旧刷新响应不能覆盖新结果。
 - 列表请求既有gallery URL的 `rendition=thumbnail`；无参数原图读取不变。固定最长边480px、WebP quality70/method4，不放大小图，处理EXIF方向并保留透明度。参数集中在 `commerce-ops/src/commerce_ops/infrastructure/media/thumbnail.py`，不开放任意尺寸转换。
